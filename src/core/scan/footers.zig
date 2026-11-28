@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
+const huge_pages = @import("../huge_pages.zig");
 const spawn_util = @import("../spawn.zig");
 const profile = @import("../../profile.zig");
 const scan_types = @import("types.zig");
@@ -32,7 +33,7 @@ fn parseWorker(c: *ParseCtx) void {
         if (i >= c.inputs.len) break;
         const span = profile.Span.begin(prof);
         defer span.end(.footer_parse, profile.args(.{ i, footerLen(c.inputs[i].bytes) }));
-        c.out[i] = metadata.open(c.arena.allocator(), c.inputs[i].bytes) catch |e| {
+        c.out[i] = parseFooter(c.arena.allocator(), c.inputs[i].bytes) catch |e| {
             if (c.err == null) {
                 c.err = e;
                 c.bad_index = i;
@@ -41,6 +42,25 @@ fn parseWorker(c: *ParseCtx) void {
             continue;
         };
     }
+}
+
+/// `metadata.open` into one block of `arena`, by a bump allocator: the parse runs on this thread alone, and
+/// the arena's thread-safe step (an atomic per allocation) was a large footer's (hits.parquet: 2.4 MB of footer,
+/// 12.6 MB parsed). What outgrows the block goes to the arena. Its last byte stays unused: no parsed slice then ends
+/// where the arena's newest allocation does, so the arena never resizes or frees into it. A footer whose block would
+/// be under 4 MiB parses in the arena itself: its own block buys nothing measurable there, and a scan of thousands of
+/// small files paid one in address space for each. No huge pages: under defrag=madvise a fault in an advised block can
+/// stall on direct compaction, a poor trade for a block that lives one query. A block that cannot be had (the footer
+/// is not yet validated: its length may be bogus) leaves the parse to the arena, which reports what the footer is.
+pub fn parseFooter(arena: std.mem.Allocator, bytes: []const u8) !schema.FileMetaData {
+    if (bytes.len < 12) return metadata.open(arena, bytes);
+    const footer_len = @min(std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little), bytes.len);
+    // hits.parquet parses to 5.2 bytes per footer byte.
+    const len = footer_len *| 6 +| 1;
+    if (len < 4 << 20) return metadata.open(arena, bytes);
+    const block = arena.alloc(u8, len) catch return metadata.open(arena, bytes);
+    var region: huge_pages.Region = .{ .child = arena, .buf = block[0 .. block.len - 1] };
+    return metadata.open(region.allocator(), bytes);
 }
 
 /// Outcome of parsing every input's footer. Failure reports the LOWEST failing index, not whichever worker lost the

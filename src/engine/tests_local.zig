@@ -2182,3 +2182,192 @@ test "an ILIKE prefilters with its fold: the rows a case-folded match keeps are 
         try std.testing.expectEqual(case.replays, slice_reader.test_replays.load(.monotonic) != replays_before);
     }
 }
+
+test "local footers parse on several threads in input order, naming the first bad file as one thread names it" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    // Told apart by their row counts. many_tiny's 199 KB footer is past a device's usual 128 KiB read-ahead.
+    const fixtures = [_][]const u8{
+        "ci/fixtures/parquet/nullable_mix.parquet",
+        "ci/fixtures/parquet/many_tiny.parquet",
+        "ci/fixtures/parquet/group_order.parquet",
+    };
+    for (fixtures) |f| std.Io.Dir.cwd().access(std.testing.io, f, .{}) catch return error.SkipZigTest;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bytes: [fixtures.len][]const u8 = undefined;
+    for (fixtures, &bytes) |f, *b| b.* = try metadata.readFileSlice(f, arena);
+    const n = 24;
+    const paths = try arena.alloc([]const u8, n);
+    const rows = try arena.alloc(i64, n);
+    const put = struct {
+        fn put(path: []const u8, data: []const u8) !void {
+            const fd = try local_fs.createFile(path);
+            defer local_fs.close(fd);
+            try local_fs.writeAll(fd, data);
+        }
+    }.put;
+    for (paths, rows, 0..) |*p, *r, i| {
+        p.* = try std.fmt.allocPrint(arena, "{s}/f{d:0>2}.parquet", .{ tmp.path, i });
+        try put(p.*, bytes[i % fixtures.len]);
+        r.* = (try metadata.open(arena, bytes[i % fixtures.len])).num_rows;
+    }
+    const serial = [_:null]?[*:0]const u8{"ZPQ_FOOTER_PARSE=serial"};
+    const envs = [_]std.process.Environ{ .empty, .{ .block = .{ .slice = &serial } } };
+    const jobs = [_]usize{ 0, 1, 2, 4, 16 };
+    for (envs) |env| for (jobs) |j| {
+        var opened = try openInputs(.{ .gpa = gpa, .env = env, .io = std.testing.io }, arena, .{ .inputs = paths, .parallelism = j }, .{ .limit = 1 << 30 });
+        defer opened.deinit();
+        const metas = try materializeMetas(arena, opened, null, null);
+        for (metas, rows) |m, r| try std.testing.expectEqual(r, m.num_rows);
+    };
+
+    // A file cut before its trailer, one that is not Parquet, one of three bytes, the bare magic, and one whose footer
+    // length runs past its start: each in turn the first bad file, the ones after it still bad.
+    const junk: [64]u8 = @splat('x');
+    var bogus = try arena.dupe(u8, bytes[0]);
+    std.mem.writeInt(u32, bogus[bogus.len - 8 ..][0..4], std.math.maxInt(u32) - 1, .little);
+    const bad = [_]struct { at: usize, data: []const u8 }{
+        .{ .at = 3, .data = bytes[0][0 .. bytes[0].len / 2] },
+        .{ .at = 8, .data = &junk },
+        .{ .at = 11, .data = "PAR" },
+        .{ .at = 15, .data = "PAR1" },
+        .{ .at = 20, .data = bogus },
+    };
+    for (bad) |b| try put(paths[b.at], b.data);
+    for (bad) |first| {
+        var cause: ?anyerror = null;
+        for (envs) |env| for (jobs) |j| {
+            var diag: Diag = .{};
+            var opened = try openInputs(.{ .gpa = gpa, .env = env, .io = std.testing.io }, arena, .{ .inputs = paths, .parallelism = j }, .{ .limit = 1 << 30 });
+            defer opened.deinit();
+            try std.testing.expectError(error.NotParquet, materializeMetas(arena, opened, &diag, null));
+            try std.testing.expectEqualStrings(paths[first.at], diag.input.?);
+            if (cause) |c| try std.testing.expectEqual(c, diag.cause.?) else cause = diag.cause.?;
+        };
+        try put(paths[first.at], bytes[first.at % fixtures.len]);
+    }
+
+    // An empty file is refused as it is opened, before any footer parses.
+    try put(paths[7], "");
+    for (envs) |env| for (jobs) |j| {
+        var diag: Diag = .{};
+        try std.testing.expectError(error.EmptyFile, openInputs(.{ .gpa = gpa, .env = env, .io = std.testing.io }, arena, .{ .inputs = paths, .parallelism = j, .diag = &diag }, .{ .limit = 1 << 30 }));
+        try std.testing.expectEqualStrings(paths[7], diag.input.?);
+    };
+}
+
+test "a many-file aggregate answers the same with its footers parsed on one thread or several" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const fixture = "ci/fixtures/parquet/many_tiny.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try metadata.readFileSlice(fixture, arena);
+    const paths = try arena.alloc([]const u8, 8);
+    for (paths, 0..) |*p, i| {
+        p.* = try std.fmt.allocPrint(arena, "{s}/f{d}.parquet", .{ tmp.path, i });
+        const fd = try local_fs.createFile(p.*);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, bytes);
+    }
+    const serial = [_:null]?[*:0]const u8{"ZPQ_FOOTER_PARSE=serial"};
+    const one: std.process.Environ = .{ .block = .{ .slice = &serial } };
+    // Grouped under a LIMIT: the footers parse before the scan, to steer it (`joinedMetas`).
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        const args: QueryArgs = .{
+            .inputs = paths,
+            .group_by = "g",
+            .aggregate = "count(*) AS n,sum(id) AS s",
+            .parallelism = j,
+            .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
+        };
+        var want = try runQuery(.{ .gpa = gpa, .env = one, .io = std.testing.io }, args);
+        defer want.deinit(gpa);
+        var got = try runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, args);
+        defer got.deinit(gpa);
+        try std.testing.expectEqualDeep(want.aggregate.output.group_rows, got.aggregate.output.group_rows);
+        try std.testing.expectEqualDeep(want.aggregate.output.aggs, got.aggregate.output.aggs);
+    }
+}
+
+test "footers parsed on several threads draw on a charged budget as one thread's do, and a refusal names the same file" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const fixture = "ci/fixtures/parquet/many_tiny.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    const memory = @import("../core/memory.zig");
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try metadata.readFileSlice(fixture, arena);
+    const paths = try arena.alloc([]const u8, 24);
+    for (paths, 0..) |*p, i| {
+        p.* = try std.fmt.allocPrint(arena, "{s}/f{d:0>2}.parquet", .{ tmp.path, i });
+        const fd = try local_fs.createFile(p.*);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, bytes);
+    }
+    // A query arena over a charged budget, as a fan-out plan's is (`fanout_plan.prepare`).
+    const Run = struct { peak: usize, parallel: bool };
+    const run = struct {
+        fn run(env: std.process.Environ, inputs: []const []const u8, j: usize, limit: usize, diag: *Diag) !Run {
+            var budget: memory.SharedBudget = .{ .limit = limit };
+            defer std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic)) catch @panic("budget not given back");
+            var charged: memory.Charged = .{ .child = std.testing.allocator, .budget = &budget };
+            var state = std.heap.ArenaAllocator.init(charged.allocator());
+            defer state.deinit();
+            const a = state.allocator();
+            var opened = try openInputs(.{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io }, a, .{ .inputs = inputs, .parallelism = j }, .{ .limit = 1 << 30 });
+            defer opened.deinit();
+            _ = try materializeMetas(a, opened, diag, null);
+            return .{ .peak = budget.peak.load(.monotonic), .parallel = opened.footer_arenas.?.items.len > 0 };
+        }
+    }.run;
+    const serial = [_:null]?[*:0]const u8{"ZPQ_FOOTER_PARSE=serial"};
+    const one: std.process.Environ = .{ .block = .{ .slice = &serial } };
+    var d: Diag = .{};
+    const want = try run(one, paths, 0, std.math.maxInt(usize), &d);
+    try std.testing.expect(!want.parallel);
+    const jobs = [_]usize{ 2, 4, 16 };
+    for (jobs) |j| {
+        const got = try run(.empty, paths, j, std.math.maxInt(usize), &d);
+        try std.testing.expect(got.parallel);
+        // Each worker's arena strands at most its last block's slack, as the one arena does.
+        try std.testing.expect(got.peak <= want.peak + want.peak / 4);
+    }
+    // At one thread's peak every parse answers. Under it, a parse on several threads that fits answers; any other is
+    // refused as one thread refuses it, naming the file one thread names.
+    for (jobs) |j| _ = try run(.empty, paths, j, want.peak, &d);
+    for ([_]usize{ want.peak - 1, want.peak / 2, want.peak / 5 }) |limit| {
+        var at: Diag = .{};
+        try std.testing.expectError(error.OutOfMemory, run(one, paths, 0, limit, &at));
+        for (jobs) |j| {
+            var got: Diag = .{};
+            if (run(.empty, paths, j, limit, &got)) |fit| {
+                try std.testing.expect(fit.parallel and fit.peak <= limit);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqualStrings(at.input.?, got.input.?);
+                try std.testing.expectEqual(at.cause, got.cause);
+            }
+        }
+    }
+    // Far under both, every parse is refused as one thread refuses it.
+    var at: Diag = .{};
+    try std.testing.expectError(error.OutOfMemory, run(one, paths, 0, want.peak / 20, &at));
+    for (jobs) |j| {
+        var got: Diag = .{};
+        try std.testing.expectError(error.OutOfMemory, run(.empty, paths, j, want.peak / 20, &got));
+        try std.testing.expectEqualStrings(at.input.?, got.input.?);
+    }
+}

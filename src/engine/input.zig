@@ -16,7 +16,6 @@ const metadata = @import("../core/parquet/metadata.zig");
 const scan = @import("../core/scan.zig");
 const consumer = @import("../core/consumer.zig");
 const system = @import("../core/system.zig");
-const huge_pages = @import("../core/huge_pages.zig");
 const core_memory = @import("../core/memory.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_prune = @import("../core/filter/prune.zig");
@@ -93,6 +92,13 @@ pub const OpenedInputs = struct {
     /// `QueryArgs.row_groups`, applied to each footer as it is parsed (`restrictRowGroups`).
     row_groups: ?[]const ?types.RowGroupRange = null,
     has_preparsed_meta: bool = false,
+    /// Threads for the local footers' parse (`materializeMetas`): `QueryArgs.parallelism`, or 1 under
+    /// `ZPQ_FOOTER_PARSE=serial` (path parity: the same footers parsed on one thread).
+    footer_parallelism: usize = 0,
+    /// The arenas footers parsed on several threads went into (`parallelMetas`): drawn from the query arena's own
+    /// allocator, so charged where it is, and freed here with the mappings the footers borrow from. Null: footers
+    /// parse on one thread, into the query arena.
+    footer_arenas: ?*std.ArrayList(std.heap.ArenaAllocator) = null,
     /// Per-input mmap state — set for local files so we can munmap on
     /// deinit. Null for s3 inputs (their bytes live in the arena).
     mmaps: []const ?local_fs.Mapped,
@@ -156,6 +162,7 @@ pub const OpenedInputs = struct {
                 m.unmap();
             }
         };
+        if (self.footer_arenas) |kept| if (!self.leave_mappings) for (kept.items) |a| a.deinit();
         // Joined before its buffers go: a batch may still be landing in them.
         if (self.s3_fetcher) |f| f.stop();
         for (self.s3_mapped) |buf| s3_window.unmapBuffer(buf);
@@ -202,6 +209,9 @@ pub fn materializeMetas(
     prof: ?*profile.Thread,
 ) ![]const schema.FileMetaData {
     var metas = try arena.alloc(schema.FileMetaData, opened.inputs.len);
+    // A row-group range is applied file by file as each parses, its refusal ordered among the files'.
+    if (opened.row_groups == null and opened.footer_parallelism != 1 and parallelMetas(arena, opened, metas, prof))
+        return metas;
     for (opened.inputs, 0..) |in, i| {
         if (opened.meta_ready[i]) {
             metas[i] = opened.metas[i];
@@ -209,36 +219,93 @@ pub fn materializeMetas(
         }
         const span = profile.Span.begin(prof);
         defer span.end(.footer_parse, profile.args(.{ i, in.bytes.len }));
-        metas[i] = parseFooter(arena, in.bytes) catch |err| {
-            Diag.setInput(diag, in.name, err);
-            return switch (err) {
-                // Memory, not the file: a valid footer that cannot be held is no reason to call the file invalid.
-                error.EncryptedFile, error.ExternalColumnChunk, error.InvalidDecimalType, error.OutOfMemory => err,
-                else => error.NotParquet,
-            };
-        };
+        metas[i] = scan.scan_footers.parseFooter(arena, in.bytes) catch |err| return footerError(diag, in.name, err);
         if (opened.row_groups) |ranges| try restrictRowGroups(arena, &metas[i], ranges[i], diag, in.name);
     }
     return metas;
 }
 
-/// `metadata.open` into one block of the query arena, by a bump allocator: the parse runs on this thread alone, and
-/// the arena's thread-safe step (an atomic per allocation) was a large footer's (hits.parquet: 2.4 MB of footer,
-/// 12.6 MB parsed). What outgrows the block goes to the arena. Its last byte stays unused: no parsed slice then ends
-/// where the arena's newest allocation does, so the arena never resizes or frees into it. A footer whose block would
-/// be under 4 MiB parses in the arena itself: its own block buys nothing measurable there, and a scan of thousands of
-/// small files paid one in address space for each. No huge pages: under defrag=madvise a fault in an advised block can
-/// stall on direct compaction, a poor trade for a block that lives one query. A block that cannot be had (the footer
-/// is not yet validated: its length may be bogus) leaves the parse to the arena, which reports what the footer is.
-fn parseFooter(arena: std.mem.Allocator, bytes: []const u8) !schema.FileMetaData {
-    if (bytes.len < 12) return metadata.open(arena, bytes);
-    const footer_len = @min(std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little), bytes.len);
-    // hits.parquet parses to 5.2 bytes per footer byte.
-    const len = footer_len *| 6 +| 1;
-    if (len < 4 << 20) return metadata.open(arena, bytes);
-    const block = arena.alloc(u8, len) catch return metadata.open(arena, bytes);
-    var region: huge_pages.Region = .{ .child = arena, .buf = block[0 .. block.len - 1] };
-    return metadata.open(region.allocator(), bytes);
+/// Parse the local footers on several threads (`parseFooters`) into `metas`, so a cold file's faults on its two ends
+/// wait beside the other files' instead of one file at a time. False, with nothing kept, when there are fewer than two
+/// or any of them fails: the caller then parses them on one thread, so the error, the file it names, and what a
+/// budget refuses are one thread's. Everything here draws on the allocator under the query arena (`arenaChild`), never
+/// on the arena itself: workers sharing it stranded slack in it (181 footers under a charged budget: 110-170 MiB for
+/// one thread's 72), and what the arena holds cannot be given back before the parse on one thread runs.
+fn parallelMetas(
+    arena: std.mem.Allocator,
+    opened: OpenedInputs,
+    metas: []schema.FileMetaData,
+    prof: ?*profile.Thread,
+) bool {
+    const kept = opened.footer_arenas orelse return false;
+    const child = arenaChild(arena) orelse return false;
+    var n: usize = 0;
+    for (opened.meta_ready) |ready| n += @intFromBool(!ready);
+    if (n < 2) return false;
+    var scratch: std.heap.ArenaAllocator = .init(child);
+    var meta_arenas: []std.heap.ArenaAllocator = &.{};
+    var keep = false;
+    defer if (!keep) {
+        for (meta_arenas) |a| a.deinit();
+        scratch.deinit();
+    };
+    const s = scratch.allocator();
+    const pending = s.alloc(scan.Input, n) catch return false;
+    const slots = s.alloc(usize, n) catch return false;
+    var k: usize = 0;
+    for (opened.inputs, opened.meta_ready, 0..) |in, ready, i| {
+        if (ready) continue;
+        pending[k] = in;
+        slots[k] = i;
+        k += 1;
+    }
+    const profiler = if (prof) |p| p.profiler else null;
+    const parsed = switch (scan.scan_footers.parseFooters(s, child, pending, opened.footer_parallelism, &meta_arenas, profiler) catch return false) {
+        .ok => |ok| ok,
+        .failed => return false,
+    };
+    kept.ensureUnusedCapacity(arena, meta_arenas.len + 1) catch return false;
+    kept.appendAssumeCapacity(scratch);
+    kept.appendSliceAssumeCapacity(meta_arenas);
+    keep = true;
+    for (opened.inputs, 0..) |_, i| if (opened.meta_ready[i]) {
+        metas[i] = opened.metas[i];
+    };
+    for (slots, parsed) |i, m| metas[i] = m;
+    return true;
+}
+
+/// The allocator under `arena` when it is a `std.heap.ArenaAllocator`, as every query arena is; else null.
+fn arenaChild(arena: std.mem.Allocator) ?std.mem.Allocator {
+    var probe: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    if (arena.vtable != probe.allocator().vtable) return null;
+    const outer: *std.heap.ArenaAllocator = @ptrCast(@alignCast(arena.ptr));
+    return outer.child_allocator;
+}
+
+/// `QueryArgs.parallelism` for the footers' parse, or 1 under `ZPQ_FOOTER_PARSE=serial`.
+fn footerParallelism(env: std.process.Environ, parallelism: usize) usize {
+    if (comptime @import("builtin").os.tag == .windows) return parallelism;
+    const v = env.getPosix("ZPQ_FOOTER_PARSE") orelse return parallelism;
+    return if (std.mem.eql(u8, v, "serial")) 1 else parallelism;
+}
+
+/// A footer that did not parse, as the query reports it: named, and the file called invalid unless the failure is
+/// memory's or a feature's, not the file's.
+fn footerError(
+    diag: ?*Diag,
+    name: []const u8,
+    err: anyerror,
+) error{ EncryptedFile, ExternalColumnChunk, InvalidDecimalType, OutOfMemory, NotParquet } {
+    Diag.setInput(diag, name, err);
+    return switch (err) {
+        error.EncryptedFile => error.EncryptedFile,
+        error.ExternalColumnChunk => error.ExternalColumnChunk,
+        error.InvalidDecimalType => error.InvalidDecimalType,
+        // Memory, not the file: a valid footer that cannot be held is no reason to call the file invalid.
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.NotParquet,
+    };
 }
 
 /// Keep the row groups `range` resolves to in a footer (`RowGroupRange.resolve`), and the row count they hold. A range
@@ -379,6 +446,8 @@ pub fn openInputs(
         .footer_resident_peak = &footer_resident_peak,
     };
     if (s3_indices.items.len > 0) if (try remote.open()) |opened| return opened;
+    const footer_arenas = try arena.create(std.ArrayList(std.heap.ArenaAllocator));
+    footer_arenas.* = .empty;
 
     return .{
         .gpa = ctx.gpa,
@@ -387,6 +456,8 @@ pub fn openInputs(
         .snapshots = snapshots,
         .meta_ready = meta_ready,
         .has_preparsed_meta = s3_indices.items.len > 0,
+        .footer_parallelism = footerParallelism(ctx.env, args.parallelism),
+        .footer_arenas = footer_arenas,
         .row_groups = args.row_groups,
         .mmaps = mmaps,
         .owned_pools = try owned_pools.toOwnedSlice(arena),

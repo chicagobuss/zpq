@@ -4,6 +4,10 @@
 
 - Aggregate queries can filter and group dictionary-encoded INT96 timestamps by code while preserving exact epoch nanoseconds.
 
+**Performance:**
+
+- **A query over many local files parses their footers on several threads.** Each footer was parsed in turn on one thread before the scan, so a cold file's two metadata reads (its leading magic and its footer) waited one file at a time. They now wait beside each other on the query's threads (`-j`). On a 181-file cost-report month, a grouped count fell from about 110 to 49 ms cold and from 49 to 31 ms hot. Answers, error messages and exit codes are unchanged: a bad file is still named as the first one in input order. `ZPQ_FOOTER_PARSE=serial` parses on one thread, as before.
+
 ## 0.6.2 — 2026-11-27
 
 Bug fixes and one performance improvement for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.

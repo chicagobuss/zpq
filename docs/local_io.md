@@ -48,7 +48,8 @@ cache and the query continues. A short read of the file's last page is finished 
 direct.
 
 The footers are parsed and the query planned before the choice, so pruned row groups and unread columns don't count
-toward the share read. `--explain` names the choice before any file is opened (`cold, O_DIRECT where the file
+toward the share read. Several local files' footers parse on the query's threads (`-j`), so a cold file's footer
+reads wait beside the other files' instead of one file at a time. `--explain` names the choice before any file is opened (`cold, O_DIRECT where the file
 allows it; --cache reads through the page cache`, or `through the page cache (--cache)`). The profile summary says
 what the reads actually used, per file. Neither reads column data to decide. A row group the reader cannot hold is
 read through the mapping (`over_budget`), including when the profile asked for direct.
@@ -75,6 +76,7 @@ No registered buffers are used, so the default `memlock` limit is enough.
 | `ZPQ_IO_PROFILE` | `auto` | `auto`, `mmap`, `pread`, or `uring` (explicit direct) |
 | `ZPQ_IO_WINDOW_MIB` | 1024 | bytes read ahead of the workers and not yet released |
 | `ZPQ_IO_THREADS` | 8 | reader threads |
+| `ZPQ_FOOTER_PARSE` | parallel | `serial` parses the local footers on one thread (path parity) |
 
 `--profile-summary` names the backend a query used, and on a `read mode:` line what `ZPQ_IO_PROFILE` asked for, what was
 chosen and, for `auto`, the cached share and the share the query plans to read, plus a `why:` line for that choice.

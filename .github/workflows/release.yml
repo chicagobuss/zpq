@@ -355,15 +355,9 @@ jobs:
           python3 tools/homebrew_formula.py release/release.json --out release/zpq.rb \
             --base-url "https://github.com/chicagobuss/zpq/releases/download/${TAG}"
           ls -la release/
-          # The release body is the tag's CHANGELOG section, kept outside release/ so it isn't uploaded as an asset.
-          python3 - <<'PY_NOTES'
-          import os, re
-          version = os.environ["TAG"].removeprefix("v").split("-")[0]  # v0.5.0-rc3 uses the 0.5.0 section
-          text = open("CHANGELOG.md").read()
-          m = re.search(r"^## " + re.escape(version) + r"\b.*?\n(.*?)(?=^## )", text, re.S | re.M)
-          assert m, f"CHANGELOG.md has no section for {version}"
-          open("RELEASE_NOTES.md", "w").write(m.group(1).strip() + "\n")
-          PY_NOTES
+          # The release body is the tag's CHANGELOG section (v0.5.0-rc3 uses the 0.5.0 one), kept outside release/ so it
+          # isn't uploaded as an asset; the local commit tier checks that the section exists.
+          python3 tools/package_release.py --release-notes "$TAG" > RELEASE_NOTES.md
 
       # A tag push has no inputs, so it publishes; a dispatch or a call (the platform gate) publishes only without dry_run.
       - name: Create GitHub Release

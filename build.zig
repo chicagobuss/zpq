@@ -476,6 +476,14 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "bench-self", "plain", 300)) |r| {
         r.addArgs(&.{ "--", python, "-m", "unittest", "discover", "-s", "bench/tests" });
     };
+    // The packaging checks release.yml and Verify run, which need no build or network: the generated CLI docs and the
+    // manual's pin, every doc the archive's man page and guides name being in the archive, the CHANGELOG section a
+    // release publishes, and the runner's spawn paths. Failing here, a release's last step can't be the first to fail.
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "release-checks", "plain", 300)) |r| {
+        r.addArgs(&.{ "--", "sh", "-ec", "\"$1\" tools/generate_cli_docs.py --check; \"$1\" tools/package_release.py --check-docs; " ++
+            "\"$1\" tools/check/test_runner_paths.py \"$2\"", "release-checks", python });
+        r.addArtifactArg(runner);
+    };
     // The shipped Macs still compile (nothing runs): the Linux gate is where a Linux-only std call must fail.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "cross-macos", "plain", 900)) |r| {
         r.addArgs(&.{ "--", b.graph.zig_exe, "build", "cross-macos", "-j2" });

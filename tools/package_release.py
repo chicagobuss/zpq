@@ -76,6 +76,15 @@ def dangling_references(files):
     return missing
 
 
+def release_notes(tag):
+    """The release's body: the CHANGELOG section for the tag's version (v0.5.0-rc3 uses the 0.5.0 section)."""
+    version = tag.removeprefix("v").split("-")[0]
+    m = re.search(r"^## " + re.escape(version) + r"\b.*?\n(.*?)(?=^## )", (ROOT / "CHANGELOG.md").read_text(), re.S | re.M)
+    if not m or not m[1].strip():
+        raise SystemExit(f"CHANGELOG.md has no section for {version}, or it is empty")
+    return m[1].strip() + "\n"
+
+
 def man_gzip(page):
     """gzip -9n of the man page. Deflate output differs between zlib builds (zlib-ng does), so pin the bytes."""
     deflate = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS, zlib.DEF_MEM_LEVEL, 0)
@@ -128,7 +137,10 @@ def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--build-timeout", type=positive_seconds, default=os.environ.get("ZPQ_RELEASE_BUILD_TIMEOUT", "3600"),
                         help="seconds per build (default: 3600; or ZPQ_RELEASE_BUILD_TIMEOUT)")
-    parser.add_argument("--check-docs", action="store_true", help="only check the archive's doc references")
+    parser.add_argument("--check-docs", action="store_true",
+                        help="only check what a release needs of the tree: the archive's doc references, and the "
+                        "CHANGELOG section for build.zig.zon's version")
+    parser.add_argument("--release-notes", metavar="TAG", help="only print the release body for TAG (its CHANGELOG section)")
     parser.add_argument("--tag", help="release tag, v<version> or v<version>-<prerelease>; a prerelease suffix is "
                         "built into the binary's and the manifest's version (e.g. v0.5.0-rc2)")
     parser.add_argument("--packages", action="store_true", help="also write .deb and .rpm for Linux targets (nfpm)")
@@ -139,9 +151,13 @@ def main():
             raise SystemExit("unsupported release target: " + args.zig_target)
         print(zig_target(args.zig_target))
         return
+    if args.release_notes:
+        print(release_notes(args.release_notes), end="")
+        return
     if missing := dangling_references(SHARED_FILES):
         raise SystemExit("shipped docs reference files the archive lacks:\n  " + "\n  ".join(missing))
     if args.check_docs:
+        release_notes("v" + re.search(r'\.version = "([^"]+)"', (ROOT / "build.zig.zon").read_text())[1])
         return
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)

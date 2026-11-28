@@ -149,11 +149,7 @@ pub const Lower = struct {
                 }
                 break :blk .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(cs.else_expr, depth + 1) } };
             },
-            c.LP_EXPR_CAST => if (textType(node.u.cast.type_name)) .{
-                .cast_text = try self.ptr(node.u.cast.expr orelse return error.SqlParseError, depth + 1),
-            } else if (numericTarget(node.u.cast.type_name)) |target| try self.castCall(node, target, depth) else .{
-                .call = .{ .name = "CAST", .args = &.{} },
-            },
+            c.LP_EXPR_CAST => if (numericTarget(node.u.cast.type_name)) |target| try self.castCall(node, target, depth) else try self.unsupportedCast(node, depth),
             else => error.UnexpectedChar,
         };
     }
@@ -162,6 +158,13 @@ pub const Lower = struct {
     /// `nullif(x, v)` is `CASE WHEN x = v THEN NULL ELSE x END`. Its first argument is a column (the CASE's condition
     /// compares a column with a literal) and its second a literal; any other form is no function zpq has, and refuses.
     fn sugarCall(self: *Lower, f: anytype, func: []const u8, depth: u32) Error!?syntax.Expr {
+        if (std.ascii.eqlIgnoreCase(func, "if")) {
+            if (f.args.count != 3) return error.WrongArity;
+            if (f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0) return error.ExpectedRParen;
+            const whens = try self.arena.alloc(syntax.Expr.When, 1);
+            whens[0] = .{ .cond = try self.predicate(f.args.items[0] orelse return error.SqlParseError, 0), .then = try self.nullable(f.args.items[1], depth + 1) };
+            return .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(f.args.items[2], depth + 1) } };
+        }
         const is_concat = std.ascii.eqlIgnoreCase(func, "concat");
         const is_ifnull = std.ascii.eqlIgnoreCase(func, "ifnull");
         const part = datePartAlias(func);
@@ -189,7 +192,11 @@ pub const Lower = struct {
         const column = self.operand(arg_node) catch return error.ExpressionInPredicate;
         const value = try self.ptr(arg_node, depth + 1);
         const whens = try self.arena.alloc(syntax.Expr.When, 1);
-        whens[0] = .{ .cond = .{ .comparison = .{ .operand = column, .op = .Eq, .value = try self.literal(other) } }, .then = null };
+        const condition: syntax.Predicate = switch (other.kind) {
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => .{ .expr_compare = .{ .left = value, .op = .Eq, .right = try self.ptr(other, depth + 1) } },
+            else => .{ .comparison = .{ .operand = column, .op = .Eq, .value = try self.literal(other) } },
+        };
+        whens[0] = .{ .cond = condition, .then = null };
         return .{ .case_ = .{ .whens = whens, .else_ = value } };
     }
 
@@ -280,6 +287,9 @@ pub const Lower = struct {
             .{ .spelling = "DOUBLE", .name = "cast$double" },
             .{ .spelling = "DOUBLE PRECISION", .name = "cast$double" },
             .{ .spelling = "FLOAT8", .name = "cast$double" },
+            .{ .spelling = "VARCHAR", .name = "cast$varchar" },
+            .{ .spelling = "TEXT", .name = "cast$varchar" },
+            .{ .spelling = "STRING", .name = "cast$varchar" },
             .{ .spelling = "DATE", .name = "cast$date" },
             .{ .spelling = "TIMESTAMP", .name = "cast$timestamp" },
             .{ .spelling = "DATETIME", .name = "cast$timestamp" },
@@ -309,12 +319,14 @@ pub const Lower = struct {
         return .{ .call = .{ .name = call_name, .args = args } };
     }
 
-    /// DuckDB's names for its one string type that a cast takes; a length (`VARCHAR(10)`) DuckDB ignores, so zpq does.
-    fn textType(type_name: ?[*:0]const u8) bool {
-        const t = withoutMarker(std.mem.span(type_name orelse return false)).text;
-        const base = std.mem.trim(u8, t[0 .. std.mem.indexOfScalar(u8, t, '(') orelse t.len], " ");
-        for ([_][]const u8{ "VARCHAR", "TEXT", "STRING" }) |n| if (std.ascii.eqlIgnoreCase(base, n)) return true;
-        return false;
+    fn unsupportedCast(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
+        const target = withoutMarker(std.mem.span(node.u.cast.type_name orelse return error.SqlParseError));
+        const args = try self.arena.alloc(*const syntax.Expr, 2);
+        args[0] = try self.ptr(node.u.cast.expr orelse return error.SqlParseError, depth + 1);
+        const type_name = try self.arena.create(syntax.Expr);
+        type_name.* = .{ .string = try self.arena.dupe(u8, target.text) };
+        args[1] = type_name;
+        return .{ .call = .{ .name = if (target.lenient) "TRY_CAST" else "CAST", .args = args } };
     }
 
     fn nullable(self: *Lower, node: ?*c.LpNode, depth: u32) !?*const syntax.Expr {
@@ -579,7 +591,18 @@ pub const Lower = struct {
                 if (!readsColumn(right)) if (try self.literalOrNull(right)) |value| {
                     if (self.operand(left)) |column| break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } } else |_| {}
                 };
-                if (!readsColumn(left)) _ = try self.literalOrNull(left);
+                if (!readsColumn(left)) if (try self.literalOrNull(left)) |value| {
+                    if (filters.typedLiteral(value) != null and right.kind == c.LP_EXPR_COLUMN_REF) {
+                        const reversed: filter.Operator = switch (op) {
+                            .Eq, .NotEq => op,
+                            .Lt => .Gt,
+                            .LtEq => .GtEq,
+                            .Gt => .Lt,
+                            .GtEq => .LtEq,
+                        };
+                        break :blk .{ .comparison = .{ .operand = try self.operand(right), .op = reversed, .value = value } };
+                    }
+                };
                 const sides = try self.arena.alloc(syntax.Expr, 2);
                 sides[0] = try self.expression(left, depth + 1);
                 sides[1] = try self.expression(right, depth + 1);
@@ -658,6 +681,7 @@ pub const Lower = struct {
             .default_name = if (alias != null) null else try self.copy(display),
             .state = state,
             .boolean_only = boolean_only,
+            .sql_temporals = true,
         };
     }
 };

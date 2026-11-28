@@ -50,6 +50,10 @@ const Kind = union(enum) {
     /// branches must agree on its signature and on its nullability.
     plain: []const u8,
 
+    fn label(self: Kind) []const u8 {
+        return if (self == .plain) self.plain else @tagName(self);
+    }
+
     fn eql(a: Kind, b: Kind) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
@@ -185,7 +189,7 @@ const Run = struct {
             } else if ((x.kind == .int and y.kind == .double) or (x.kind == .double and y.kind == .int)) {
                 k.* = .double;
             } else {
-                self.say("sql: column {d} of the set operation has different types on its two sides (zpq combines equal types, integers of any width, and an integer with a DOUBLE)\n", .{i + 1});
+                self.say("sql: column {d} of the set operation has different types on its two sides ({s} and {s}; zpq combines equal types, integers of any width, and an integer with a DOUBLE)\n", .{ i + 1, x.kind.label(), y.kind.label() });
                 return error.SetOperationTypes;
             }
         }

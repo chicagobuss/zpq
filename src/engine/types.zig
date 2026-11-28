@@ -133,6 +133,8 @@ pub const ColumnarSink = struct {
 };
 
 pub const QueryArgs = struct {
+    /// SQL intermediates carry INT96 projections as TIMESTAMP before the next relational operator reads them.
+    stage_timestamps: bool = false,
     /// Immutable frontend syntax. Every engine invocation owns its own metadata-bound cache.
     plan_source: ?bound_plan.Source = null,
     /// The query's join once its builds are read (`engine/join.zig`); set by the engine, never by a caller.

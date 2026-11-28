@@ -449,6 +449,8 @@ pub const Func = enum {
     to_epoch_ms,
     to_epoch_us,
     to_epoch_ns,
+    widen_timestamp_ns,
+    store_timestamp_ns,
     /// `date_trunc('part', t)`: `t` floored to the part, a TIMESTAMP in microseconds (a DATE argument too, as DuckDB).
     date_trunc,
     /// `date_part('part', t)`, which `EXTRACT(part FROM t)` is: the part's BIGINT value.
@@ -647,6 +649,7 @@ pub const DiffPart = enum {
 /// The parts `date_trunc` and `date_part` take, by DuckDB's names (singular or plural). `date_trunc` takes the ones
 /// up to `.year` except `.dow`, `.isodow` and `.doy`.
 pub const DatePart = enum {
+    nanosecond,
     microsecond,
     millisecond,
     second,
@@ -711,6 +714,8 @@ pub const Call = struct {
 /// the value (UNKNOWN is not TRUE), else ELSE, else NULL. A branch is evaluated only over the rows that select it,
 /// so a fault in one no row takes (`1 / 0`) is no error. A null branch is SQL NULL.
 pub const Case = struct {
+    temporal: ?Temporal = null,
+    utc: bool = false,
     whens: []const When,
     else_: ?*Expr,
     result_type: Type,
@@ -812,8 +817,14 @@ pub const Expr = union(enum) {
         return switch (self) {
             .col_ref => |c| c.temporal,
             .call => |c| c.temporal,
-            .literal, .binop, .case_ => null,
+            .case_ => |c| c.temporal,
+            .literal, .binop => null,
         };
+    }
+
+    /// INT96 shares the exact integer lane with DECIMAL but counts nanoseconds.
+    pub fn isInt96(self: Expr) bool {
+        return self.temporal() == .ts_ns and self.typeOf() == .dec;
     }
 
     /// Whether the TIMESTAMP this expression stands for is UTC-adjusted.
@@ -821,7 +832,8 @@ pub const Expr = union(enum) {
         return switch (self) {
             .col_ref => |c| c.utc,
             .call => |c| c.utc,
-            .literal, .binop, .case_ => false,
+            .case_ => |c| c.utc,
+            .literal, .binop => false,
         };
     }
 
@@ -1003,7 +1015,7 @@ pub const Expr = union(enum) {
                 break :blk false;
             },
             .call => |c| switch (c.func) {
-                .strlen, .epoch_ms, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .strftime, .floor, .ceil, .sqrt, .round, .sign, .trunc, .ascii, .chr, .repeat => c.args[0].mayBeNull(),
+                .strlen, .epoch_ms, .regexp_replace, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .strftime, .floor, .ceil, .sqrt, .round, .sign, .trunc, .ascii, .chr, .repeat => c.args[0].mayBeNull(),
                 .math => for (c.args) |a| {
                     if (a.mayBeNull()) break true;
                 } else false,
@@ -1011,13 +1023,14 @@ pub const Expr = union(enum) {
                 // Infinite times give NULL whatever the columns say.
                 .date_name, .last_day => true,
                 .concat_ws => false,
+                .cast_text => (c.lenient and c.args[0].isInt96()) or c.args[0].mayBeNull(),
                 .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp => c.lenient or c.args[0].mayBeNull(),
                 // Any of the three can be NULL (a literal year over a nullable month).
                 // A lenient one is a TRY_CAST's text that was no time: NULL throughout.
                 .make_date => c.lenient or (for (c.args) |a| {
                     if (a.mayBeNull()) break true;
                 } else false),
-                .make_timestamp => c.lenient or c.args[0].mayBeNull(),
+                .widen_timestamp_ns, .store_timestamp_ns, .make_timestamp => c.lenient or c.args[0].mayBeNull(),
                 .date_trunc => c.args[1].mayBeNull(),
                 // Infinite times give NULL whatever the columns say.
                 .date_part, .date_diff, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => true,

@@ -111,6 +111,13 @@ pub fn passThroughSource(call: expr_agg.AggCall, meta: *const schema.FileMetaDat
 /// would print and write a number: a BOOLEAN, a DATE, or a TIMESTAMP in its unit and time zone. Null for anything else.
 pub fn computedAnswer(e: expr_ast.Expr) ?schema.SchemaElement {
     if (e.isBoolean()) return boolean_answer;
+    if (e.isInt96()) {
+        var elem = date_answer;
+        elem.type = .INT96;
+        elem.logical_type = null;
+        elem.converted_type = null;
+        return elem;
+    }
     return e.temporalElement();
 }
 

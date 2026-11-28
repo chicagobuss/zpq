@@ -57,6 +57,17 @@ pub const Error = error{
     InsufficientPadding,
     /// A `CAST` whose value does not fit the type it casts to, or is NaN or infinite (DuckDB: "Conversion Error").
     ConversionOutOfRange,
+    Int96CastDateOutOfRange,
+    Int96CastTimestampOutOfRange,
+    Int96CastVarcharOutOfRange,
+    Int96DateTruncOutOfRange,
+    Int96DatePartOutOfRange,
+    Int96StrftimeOutOfRange,
+    Int96DateDiffOutOfRange,
+    Int96DateNameOutOfRange,
+    Int96EpochOutOfRange,
+    Int96EpochNsOutOfRange,
+    Int96OutOfRange,
     /// A side of a WHERE comparison of two expressions does not fit the DECIMAL type both convert to
     /// (`filter_eval.commonDec`), as DuckDB's conversion fails.
     ComparisonValueOutOfRange,
@@ -1358,11 +1369,24 @@ fn evalCall(
         .strlen => return evalStrlen(arena, batch, column_lookup, c.args[0].*),
         .make_date => return if (c.args.len == 3) evalMakeDate3(arena, batch, column_lookup, c) else evalTemporal(arena, batch, column_lookup, c),
         .epoch_ms, .make_timestamp, .date_trunc, .date_part => return evalTemporal(arena, batch, column_lookup, c),
-        .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => return evalEpoch(arena, batch, column_lookup, c),
+        .widen_timestamp_ns => {
+            const arg = c.args[0].*;
+            const col = (try evalGroupKeyExpr(arena, batch, column_lookup, arg)).i64;
+            const factor: i128 = switch (arg.temporal().?) {
+                .date => ns_per_day,
+                .ts_ms => std.time.ns_per_ms,
+                .ts_us => std.time.ns_per_us,
+                .ts_ns => 1,
+            };
+            const out = try arena.alloc(i128, col.values.len);
+            for (col.values, out) |v, *o| o.* = @as(i128, v) * factor;
+            return .{ .i128 = .{ .values = out, .def_levels = col.def_levels, .max_def = col.max_def, .has_nulls = col.has_nulls } };
+        },
+        .store_timestamp_ns, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => return evalEpoch(arena, batch, column_lookup, c),
         .date_diff => return evalDateDiff(arena, batch, column_lookup, c),
         .strftime => return evalStrftime(arena, batch, column_lookup, c),
         .regexp_replace => return evalRegexpReplace(arena, batch, column_lookup, c, false),
-        .cast_text => return evalCastText(arena, batch, column_lookup, c.args[0].*),
+        .cast_text => return evalCastText(arena, batch, column_lookup, c.args[0].*, c.lenient),
         .abs => return evalAbs(arena, batch, column_lookup, c),
         .length => return evalLength(arena, batch, column_lookup, c.args[0].*),
         .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .repeat => return evalStringFn(arena, batch, column_lookup, c),
@@ -1693,11 +1717,11 @@ const month_names = [_][]const u8{ "January", "February", "March", "April", "May
 /// `dayname(t)`, `monthname(t)` and `last_day(t)`; an infinite time is NULL.
 fn evalDateName(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
     const arg = c.args[0].*;
-    const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+    const col, const temporal = try calendarInput(arena, batch, column_lookup, arg, c.func, false);
     if (col != .i64) return error.TypeMismatch;
     const in = col.i64;
     if (in.max_rep > 0) return error.NestedNotSupported;
-    const unit = arg.temporal().?;
+    const unit = temporal.?;
     const n = in.values.len;
     const def = try arena.alloc(u32, n);
     const names: [][]const u8 = if (c.func == .date_name) try arena.alloc([]const u8, n) else &.{};
@@ -2274,6 +2298,59 @@ inline fn castFails(c: ast.Call, nulls: *CastNulls, batch: *const Batch, col: Ba
     return err;
 }
 
+/// Calendar operations use microseconds, DuckDB's default INT96 read precision. Floor before splitting into
+/// calendar fields so the last nanosecond of a day belongs to that day. The exact source lane stays available
+/// for comparisons, keys and aggregates. A DATE cast can use the day directly even outside TIMESTAMP's range.
+fn calendarInput(
+    arena: std.mem.Allocator,
+    batch: *const Batch,
+    lookup: []const ?usize,
+    arg: ast.Expr,
+    func: ast.Func,
+    lenient: bool,
+) Error!struct { Batch.Column, ?ast.Temporal } {
+    const col = try evalGroupKeyExpr(arena, batch, lookup, arg);
+    return calendarColumn(arena, batch, arg, func, lenient, col);
+}
+
+fn calendarColumn(arena: std.mem.Allocator, batch: *const Batch, arg: ast.Expr, func: ast.Func, lenient: bool, col: Batch.Column) Error!struct { Batch.Column, ?ast.Temporal } {
+    if (!arg.isInt96()) return .{ col, arg.temporal() };
+    const in = col.i128;
+    const to_date = func == .cast_date;
+    const inf: i128 = if (to_date) std.math.maxInt(i32) else std.math.maxInt(i64);
+    const out = try arena.alloc(i64, in.values.len);
+    var nulls: CastNulls = .{ .arena = arena, .n = out.len, .base = in.def_levels };
+    for (in.values, out, 0..) |v, *o, i| {
+        const ticks = if (to_date) @divFloor(v, ns_per_day) else @divFloor(v, std.time.ns_per_us);
+        // INT96 has no infinity. A finite instant must never acquire a sentinel on conversion.
+        if (ticks > -inf and ticks < inf) {
+            o.* = @intCast(ticks);
+        } else if (quietRow(batch, col, i)) {
+            o.* = 0;
+        } else if (lenient) {
+            try nulls.mark(i);
+            o.* = 0;
+        } else return switch (func) {
+            .cast_date => error.Int96CastDateOutOfRange,
+            .cast_timestamp => error.Int96CastTimestampOutOfRange,
+            .cast_text => error.Int96CastVarcharOutOfRange,
+            .date_trunc => error.Int96DateTruncOutOfRange,
+            .date_part => error.Int96DatePartOutOfRange,
+            .strftime => error.Int96StrftimeOutOfRange,
+            .date_diff => error.Int96DateDiffOutOfRange,
+            .date_name, .last_day => error.Int96DateNameOutOfRange,
+            .epoch, .to_epoch_us, .to_epoch_ms => error.Int96EpochOutOfRange,
+            else => unreachable,
+        };
+    }
+    return .{ .{ .i64 = .{
+        .values = out,
+        .def_levels = nulls.defLevels(),
+        .max_def = nulls.levels(in.max_def),
+        .has_nulls = nulls.hasNulls(in.has_nulls),
+    } }, if (to_date) .date else .ts_us };
+}
+
 /// `CAST(x AS TINYINT | SMALLINT | INTEGER | BIGINT | DOUBLE | DECIMAL(p, s))`, converted as DuckDB does: an
 /// integer to another by range, a DECIMAL to an integer or to fewer places half away from zero, a DOUBLE to an integer
 /// half to even and to a DECIMAL as `round(x * 10^s)` in double; a text by DuckDB's reading of it (`text_cast.zig`). A value
@@ -2281,6 +2358,7 @@ inline fn castFails(c: ast.Call, nulls: *CastNulls, batch: *const Batch, col: Ba
 /// data does not make NULL; `TRY_CAST` makes such a row NULL instead.
 fn evalCast(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
     const arg = c.args[0].*;
+    if (arg.isInt96()) return (try calendarInput(arena, batch, column_lookup, arg, c.func, c.lenient))[0];
     if (arg.typeOf() == .dec) return evalCastDecimal(arena, batch, column_lookup, c, arg);
     const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
     const target_dec: ast.Dec = c.dec orelse .{ .precision = 38, .scale = 0 };
@@ -2477,20 +2555,22 @@ fn evalMakeDate3(arena: std.mem.Allocator, batch: *const Batch, column_lookup: [
 /// `strftime(t, format)`: each time as text by the compiled format; NULL for NULL, and a row the query does not consume is
 /// left empty, so a time it cannot print raises no error.
 fn evalStrftime(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
-    const col = try evalGroupKeyExpr(arena, batch, column_lookup, c.args[0].*);
+    const arg = c.args[0].*;
+    const raw = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+    const col, const temporal = try calendarColumn(arena, batch, arg, c.func, false, raw);
     const in = switch (col) {
         .i64 => |v| v,
         else => return error.TypeMismatch,
     };
     if (in.max_rep > 0) return error.NestedNotSupported;
-    const t = c.args[0].temporal().?;
+    const t = temporal.?;
     const n = in.values.len;
     var bytes: std.ArrayList(u8) = .empty;
     // Offsets, as the buffer moves while it grows.
     const ends = try arena.alloc([2]usize, n);
     for (in.values, ends, 0..) |v, *e, i| {
         const start = bytes.items.len;
-        if (!(rowIsNull(col, i) or (batch.sel != null and !batch.sel.?.isActive(i)))) try c.format.?.render(arena, &bytes, t, v);
+        if (!(rowIsNull(col, i) or (batch.sel != null and !batch.sel.?.isActive(i)))) try c.format.?.renderFraction(arena, &bytes, t, v, if (arg.isInt96()) @intCast(@mod(raw.i128.values[i], 1000)) else 0);
         e.* = .{ start, bytes.items.len };
     }
     const values = try arena.alloc([]const u8, n);
@@ -2500,12 +2580,10 @@ fn evalStrftime(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
 
 /// `date_diff(part, start, end)`: BIGINT boundaries between two times of any unit, NULL where either is NULL or infinite.
 fn evalDateDiff(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
-    const a = try evalGroupKeyExpr(arena, batch, column_lookup, c.args[1].*);
-    const b = try evalGroupKeyExpr(arena, batch, column_lookup, c.args[2].*);
+    const a, const ua = try calendarInput(arena, batch, column_lookup, c.args[1].*, c.func, false);
+    const b, const ub = try calendarInput(arena, batch, column_lookup, c.args[2].*, c.func, false);
     if (a != .i64 or b != .i64) return error.TypeMismatch;
     if (a.i64.max_rep > 0 or b.i64.max_rep > 0) return error.NestedNotSupported;
-    const ua = c.args[1].temporal().?;
-    const ub = c.args[2].temporal().?;
     const n = a.i64.values.len;
     const out = try arena.alloc(i64, n);
     const def = try arena.alloc(u32, n);
@@ -2517,7 +2595,7 @@ fn evalDateDiff(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
             any_null = true;
             continue;
         }
-        const r = calendar.diff(c.diff.?, ua, a.i64.values[i], ub, b.i64.values[i]) catch |err| {
+        const r = calendar.diff(c.diff.?, ua.?, a.i64.values[i], ub.?, b.i64.values[i]) catch |err| {
             if (batch.sel != null and !batch.sel.?.isActive(i)) {
                 any_null = true;
                 continue;
@@ -2586,15 +2664,32 @@ fn epochSeconds(unit: ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRang
     return @as(f64, @floatFromInt(us)) / 1e6;
 }
 
+/// Materialize selected, present INT96 instants as INT64 nanoseconds without touching NULL placeholders.
+pub fn narrowInt96(arena: std.mem.Allocator, in: filter_eval.ColumnT(i128), sel: ?*const selection.SelectionVector) !filter_eval.ColumnT(i64) {
+    const out = try arena.alloc(i64, in.values.len);
+    for (in.values, out, 0..) |v, *o, i| {
+        const present = if (in.def_levels) |dl| dl[i] >= in.max_def else true;
+        o.* = if (present and (sel == null or sel.?.isActive(i))) std.math.cast(i64, v) orelse return error.Int96OutOfRange else 0;
+    }
+    return .{ .values = out, .def_levels = in.def_levels, .max_def = in.max_def, .has_nulls = in.has_nulls };
+}
+
 /// `epoch`, `epoch_ms`, `epoch_us` and `epoch_ns` of a time. An infinite time is NULL; a row a selection leaves out
 /// raises no error.
 fn evalEpoch(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
     const arg = c.args[0].*;
-    const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+    if ((c.func == .to_epoch_ns or c.func == .store_timestamp_ns) and arg.isInt96()) {
+        const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+        return .{ .i64 = narrowInt96(arena, col.i128, batch.sel) catch |err| switch (err) {
+            error.Int96OutOfRange => if (c.func == .store_timestamp_ns) return err else return error.Int96EpochNsOutOfRange,
+            else => |e| return e,
+        } };
+    }
+    const col, const temporal = try calendarInput(arena, batch, column_lookup, arg, c.func, false);
     if (col != .i64) return error.TypeMismatch;
     const in = col.i64;
     if (in.max_rep > 0) return error.NestedNotSupported;
-    const unit = arg.temporal().?;
+    const unit = temporal.?;
     const n = in.values.len;
     const def = try arena.alloc(u32, n);
     const ints: []i64 = if (c.func == .epoch) &.{} else try arena.alloc(i64, n);
@@ -2641,7 +2736,6 @@ const roundDivAway = calendar.roundDivAway;
 /// reach microseconds exactly, and one beyond the range of a TIMESTAMP is `ConversionOutOfRange`. Infinity stays infinity.
 /// A UTC-adjusted value is read in UTC, as the date parts do; but a UTC-adjusted nanosecond (TIMESTAMPTZ_NS) floors to
 /// its day from the nanosecond, not the microsecond nearest it.
-
 /// `unit` is the argument's, `utc` its time-zone flag: a UTC-adjusted nanosecond (DuckDB's TIMESTAMPTZ_NS) floors to
 /// its day from the nanosecond itself, a plain TIMESTAMP_NS from the microsecond nearest it. A TIMESTAMP_MS reaches
 /// microseconds first, an error past an i64 of them (the millisecond count of a day 2^31 from the epoch).
@@ -2856,8 +2950,8 @@ fn evalCastDecimal(arena: std.mem.Allocator, batch: *const Batch, column_lookup:
 
 /// `CAST(x AS VARCHAR)` of a number, BOOLEAN, DECIMAL, DATE or TIMESTAMP: each row's text as DuckDB prints it
 /// (`text_format.zig`), NULL where the argument is, a row the query does not consume left empty.
-fn evalFormat(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr) Error!Batch.Column {
-    const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+fn evalFormat(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr, lenient: bool) Error!Batch.Column {
+    const col, const temporal = try calendarInput(arena, batch, column_lookup, arg, .cast_text, lenient);
     const n: usize = switch (col) {
         inline .i64, .f64, .i128 => |v| blk: {
             if (v.max_rep > 0) return error.NestedNotSupported;
@@ -2867,7 +2961,6 @@ fn evalFormat(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []co
     };
     var bytes: std.ArrayList(u8) = .empty;
     const ends = try arena.alloc(usize, n);
-    const temporal = arg.temporal();
     const utc = arg.isUtc();
     const is_bool = arg.isBoolean();
     const is_float = arg == .col_ref and arg.col_ref.physical_type == .FLOAT;
@@ -2903,8 +2996,8 @@ fn evalFormat(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []co
 
 /// `CAST(s AS VARCHAR)`: the argument's texts as they are, a bare column read as decoded, codes and all; any other
 /// argument is printed (`evalFormat`).
-fn evalCastText(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr) Error!Batch.Column {
-    if (arg.typeOf() != .str) return evalFormat(arena, batch, column_lookup, arg);
+fn evalCastText(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr, lenient: bool) Error!Batch.Column {
+    if (arg.typeOf() != .str) return evalFormat(arena, batch, column_lookup, arg, lenient);
     const col = if (arg == .col_ref)
         batch.cols[column_lookup[arg.col_ref.col_idx] orelse return error.BadColumn]
     else
@@ -3016,14 +3109,19 @@ fn evalTemporal(
     c: ast.Call,
 ) Error!Batch.Column {
     const arg = c.args[c.args.len - 1].*;
-    const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+    if (c.func == .date_part and c.part == .nanosecond and arg.isInt96()) {
+        const in = (try evalGroupKeyExpr(arena, batch, column_lookup, arg)).i128;
+        const out = try arena.alloc(i64, in.values.len);
+        for (in.values, out) |v, *o| o.* = @intCast(@mod(v, std.time.ns_per_min));
+        return .{ .i64 = .{ .values = out, .def_levels = in.def_levels, .max_def = in.max_def, .has_nulls = in.has_nulls } };
+    }
+    const col, const t = try calendarInput(arena, batch, column_lookup, arg, c.func, false);
     const in = switch (col) {
         .i64 => |v| v,
         else => return error.TypeMismatch,
     };
     if (in.max_rep > 0) return error.NestedNotSupported;
     const out = try arena.alloc(i64, in.values.len);
-    const t = arg.temporal();
     // A `make_date` or `make_timestamp` a TRY_CAST's text bound to when it was no time (`Call.lenient`).
     if (c.lenient) {
         @memset(out, 0);
@@ -3047,7 +3145,7 @@ fn evalTemporal(
         .make_timestamp => @memcpy(out, in.values),
         // An infinite time truncates to the TIMESTAMP infinity of its sign, as DuckDB's does.
         .date_trunc => switch (c.part.?) {
-            .dow, .isodow, .doy => unreachable,
+            .nanosecond, .dow, .isodow, .doy => unreachable,
             inline else => |p| try mapRows(col, batch.sel, out, struct {
                 fn f(tt: ?ast.Temporal, v: i64) calendar.Error!i64 {
                     if (calendar.infinity(tt.?, v)) |sign| return @as(i64, sign) * std.math.maxInt(i64);
@@ -3076,7 +3174,7 @@ fn evalTemporal(
             };
             if (def) |d| return .{ .i64 = .{ .values = out, .def_levels = d, .max_def = 1, .has_nulls = true } };
         },
-        .coalesce, .strlen, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .date_diff, .strftime, .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .floor, .ceil, .sqrt, .round, .least, .greatest, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .math, .sign, .trunc, .str_test, .regexp_matches, .strpos, .concat_ws, .date_name, .last_day, .ascii, .chr, .repeat => unreachable,
+        .widen_timestamp_ns, .store_timestamp_ns, .coalesce, .strlen, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .date_diff, .strftime, .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .floor, .ceil, .sqrt, .round, .least, .greatest, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .math, .sign, .trunc, .str_test, .regexp_matches, .strpos, .concat_ws, .date_name, .last_day, .ascii, .chr, .repeat => unreachable,
     }
     return .{ .i64 = .{
         .values = out,

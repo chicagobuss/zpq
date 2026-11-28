@@ -219,6 +219,35 @@ pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const s
             fetch[i] = true;
         };
     }
+    // A whole nested projection must keep its schema tree and repetition levels. Its
+    // byte-copy path carries the original INT96 bytes losslessly to the next reader.
+    // A raw copy or unfiltered SELECT * preserves source chunks, including wide INT96.
+    // Limited and ordered Parquet row sinks request timestamp staging explicitly.
+    const copy_leaves = select_items == null and (args.plan_source == null or filter == null);
+    const store_timestamps = args.stage_timestamps or (args.output != null and !copy_leaves);
+    const nested_copy = store_timestamps and select_items == null and blk: {
+        var walk = schema.LeafIterator.init(meta0.schema.items);
+        for (kept) |keep| {
+            const leaf = walk.next() orelse return error.SchemaLookupFailed;
+            if (keep and leaf.path.len > 1) break :blk true;
+        }
+        break :blk false;
+    };
+    if (store_timestamps) for (output_specs.items) |*spec| {
+        if (spec.* == .computed) {
+            if (spec.computed.expr.isInt96()) spec.computed.expr = try expr_parser.exactTimestamp(arena, spec.computed.expr, .store_timestamp_ns);
+            continue;
+        }
+        if (nested_copy) continue;
+        const pt = spec.passthrough;
+        const elem = metadata.leafSchemaElement(meta0, pt.ci) orelse return error.SchemaLookupFailed;
+        if (elem.type != .INT96) continue;
+        const path = (try metadata.leafPathSegments(arena, meta0, pt.ci)) orelse return error.SchemaLookupFailed;
+        if (path.len != 1) return error.NestedReencodeNotSupported;
+        const column = try expr_parser.bindColumn(arena, meta0, try metadata.quotePath(arena, path), args.diag);
+        spec.* = .{ .computed = .{ .expr = try expr_parser.exactTimestamp(arena, column, .store_timestamp_ns), .alias = pt.name orelse elem.name } };
+        any_computed = true;
+    };
     if (filter) |f| {
         var filter_cols: std.ArrayList(usize) = .empty;
         try f.collectColumns(&filter_cols, arena);

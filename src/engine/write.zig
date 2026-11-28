@@ -232,10 +232,9 @@ fn runWriteOver(
     const kept_set = proj.kept_set;
     const kept_arr = proj.kept;
     const fetch_arr = proj.fetch;
-    const select_items = proj.select_items;
+    const select_schema = proj.select_items != null or proj.any_computed;
     const filter_opt = proj.filter;
     const output_specs = proj.output_specs;
-    const any_computed = proj.any_computed;
     const num_leaves = kept_arr.len;
     var probed = opened.membership;
     probed.add(try loadLocalMembership(arena, opened, metas, filter_opt, args.scan_all, true));
@@ -332,7 +331,7 @@ fn runWriteOver(
     // copied row-group data (N chunks, M<N columns). Routing it through the
     // encoder makes the footer match what's written. (`--columns` keeps the
     // fast lossless subset path via `kept_set`.)
-    var need_encoder = filter_opt != null or any_computed or select_items != null;
+    var need_encoder = filter_opt != null or select_schema;
     // Byte-copied bounds keep their source's column order. Inputs that disagree on one leave no footer that is
     // truthful for every row group, so re-encode, which writes every bound in TYPE_DEFINED_ORDER.
     if (!need_encoder) {
@@ -401,7 +400,7 @@ fn runWriteOver(
         .fetch_arr = fetch_arr,
         .filter_opt = filter_opt,
         .output_specs = output_specs,
-        .select_items = select_items,
+        .select_schema = select_schema,
         .num_leaves = num_leaves,
         .need_encoder = need_encoder,
         .zstd = zstd,
@@ -477,7 +476,7 @@ const WriteRows = struct {
     fetch_arr: []const bool,
     filter_opt: ?filter_ast.Filter,
     output_specs: []const consumer.OutputCol,
-    select_items: ?[]expr_ast.SelectItem,
+    select_schema: bool,
     num_leaves: usize,
     need_encoder: bool,
     zstd: compression.ZstdPlan,
@@ -754,7 +753,7 @@ const WriteRows = struct {
             // (which the footer coerces on re-encode) would make a byte-copied RG
             // disagree with the footer, so exclude those.
             var has_widened_output = false;
-            if (self.select_items == null and self.filter_opt != null) {
+            if (!self.select_schema and self.filter_opt != null) {
                 for (0..self.num_leaves) |ci| {
                     if (!self.kept_arr[ci]) continue;
                     const e = metadata.leafSchemaElement(self.meta0, ci) orelse continue;
@@ -764,7 +763,7 @@ const WriteRows = struct {
                     }
                 }
             }
-            const bytecopy_ok = self.select_items == null and self.filter_opt != null and !has_widened_output;
+            const bytecopy_ok = !self.select_schema and self.filter_opt != null and !has_widened_output;
 
             // 1. Collect surviving row groups (serial, cheap stats-only pruning).
             var jobs: std.ArrayList(RGJob) = .empty;
@@ -926,7 +925,7 @@ const WriteRows = struct {
             self.out_offset = so.offset;
         }
         var new_schema_items = self.meta0.schema;
-        if (self.select_items != null) {
+        if (self.select_schema) {
             // Build a flat schema for --select. Each output_spec produces
             // one leaf in the output. (Lifted from cli/query.zig.)
             new_schema_items = try buildSelectSchema(self.arena, self.meta0, self.output_specs);
@@ -952,7 +951,7 @@ const WriteRows = struct {
         // readers reject the file. This guard must survive ReleaseFast, so it
         // is an error instead of a debug assert.
         const footer_leaves = invariant.footerLeafCount(new_schema_items.items);
-        const kept_map: ?[]const usize = if (self.select_items == null and self.kept_set != null) kept_in_order else null;
+        const kept_map: ?[]const usize = if (!self.select_schema and self.kept_set != null) kept_in_order else null;
         // Encoded column data makes the file zpq's (row groups copied beside it keep only bounds no writer quirk
         // reads differently); a pure byte copy or recompression stays its source's.
         if (self.need_encoder or self.has_coalesced) for (self.new_row_groups.items) |*rg| for (rg.columns.items) |*c| schema.dropForeignDeprecatedBounds(c);
@@ -1801,14 +1800,8 @@ pub fn retypeOutputCol(arena: std.mem.Allocator, out: expr_agg.OutputCol, src: s
 /// An INT96 key or min/max, read as exact nanoseconds, written as INT64 TIMESTAMP(NANOS) as before; one past what
 /// 64 bits of nanoseconds hold has no such column, and is refused rather than wrapped.
 fn int96OutputCol(arena: std.mem.Allocator, out: expr_agg.OutputCol) !expr_agg.OutputCol {
-    const c = out.col.i128;
-    const vals = try arena.alloc(i64, c.values.len);
-    for (c.values, vals, 0..) |v, *o, i| {
-        const present = if (c.def_levels) |dl| dl[i] >= c.max_def else true;
-        o.* = if (present) std.math.cast(i64, v) orelse return error.Int96OutOfRange else 0;
-    }
     var res = out;
-    res.col = .{ .i64 = sameNulls(i64, c, vals) };
+    res.col = .{ .i64 = try @import("../core/expr/eval.zig").narrowInt96(arena, out.col.i128, null) };
     res.parquet_type = .INT64;
     res.dec = null;
     res.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } };

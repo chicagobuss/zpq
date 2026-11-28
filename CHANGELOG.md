@@ -4,6 +4,19 @@
 
 - Aggregate queries can filter and group dictionary-encoded INT96 timestamps by code while preserving exact epoch nanoseconds.
 
+- **Calendar expressions accept Parquet INT96 timestamps.** Use `date_trunc`, `CAST AS DATE`, `CAST AS TIMESTAMP`,
+  `EXTRACT`, `date_part` and `strftime` to filter, group, sort or aggregate INT96 data. Calendar operations keep the last
+  nanosecond of a day on that day. Direct comparisons and min/max retain nanosecond precision. Unsupported forms
+  name the function and INT96 in the diagnostic.
+
+- Conditional expressions, grouping, CTEs, set operations and windows preserve INT96 nanoseconds.
+  Whole-file copies preserve the original INT96 bytes. Re-encoded timestamp columns write TIMESTAMP_NS
+  and report out-of-range instants. CASE rejects
+  numeric branches mixed with INT96. An out-of-range INT96 becomes NULL under TRY_CAST to text.
+  DATE and TIMESTAMP literals can appear on either side of a comparison with an INT96 column.
+
+- sum and avg over INT96 timestamp columns are refused by name. zpq 0.6.2 answered them as raw nanosecond numbers.
+
 **Performance:**
 
 - **A query over many local files parses their footers on several threads.** Each footer was parsed in turn on one thread before the scan, so a cold file's two metadata reads (its leading magic and its footer) waited one file at a time. They now wait beside each other on the query's threads (`-j`). On a 181-file cost-report month, a grouped count fell from about 110 to 49 ms cold and from 49 to 31 ms hot. Answers, error messages and exit codes are unchanged: a bad file is still named as the first one in input order. `ZPQ_FOOTER_PARSE=serial` parses on one thread, as before.

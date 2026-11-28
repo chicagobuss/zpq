@@ -796,7 +796,9 @@ fn runPrintSinkOver(
 
     const tree0 = try schema_tree.SchemaTree.build(arena, meta0.schema.items);
 
-    var proj = try planProjection(arena, args, meta0);
+    var projection_args = args;
+    if (format == .parquet and (args.select != null or args.plan_source != null)) projection_args.stage_timestamps = true;
+    var proj = try planProjection(arena, projection_args, meta0);
     const filter_opt = proj.filter;
     const output_specs = proj.output_specs;
     if (limit != 0) _ = try loadLocalMembership(arena, opened, metas, filter_opt, args.scan_all, true);

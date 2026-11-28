@@ -221,6 +221,7 @@ fn runMain(init: std.process.Init) !void {
 }
 
 const QueryOptions = struct {
+    stage_timestamps: bool = false,
     inputs_raw: std.ArrayList([]const u8) = .empty,
     output: ?[]const u8 = null,
     filter: ?[]const u8 = null,
@@ -563,6 +564,7 @@ fn stageOptions(base: QueryOptions, sql: []const u8, out: []const u8, leaf: bool
     var o = base;
     o.query = sql;
     o.output = out;
+    o.stage_timestamps = true;
     o.format = .parquet;
     o.limit = null;
     o.summary = false;
@@ -1114,6 +1116,7 @@ fn runParsedOnce(
         .remote_read_policies = if (remote_join and parsed_join != null) &memo.read_policies else null,
         .output = if (fmt == .parquet) engine_output orelse "-" else null,
         .output_fd = if (fmt == .parquet) (if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd) else null,
+        .stage_timestamps = options.stage_timestamps,
         .output_restartable = fmt == .parquet and !to_stdout and publication.fd != null,
         .typed_answer = fmt == .parquet,
         .text_output = if (fmt != .parquet) .{

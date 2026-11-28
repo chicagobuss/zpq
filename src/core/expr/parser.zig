@@ -332,7 +332,24 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
         .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
         .binary => |b| bindBinop(arena, file, diag, b.op, try bindSyntaxAt(arena, b.left.*, file, diag, depth + 1), try bindSyntaxAt(arena, b.right.*, file, diag, depth + 1)),
         .call => |c| blk: {
-            const func = resolveFunc(c.name) orelse return error.UnknownFunction;
+            const func = resolveFunc(c.name) orelse {
+                if (diag != null) for (c.args) |arg| {
+                    const e = bindSyntaxAt(arena, arg.*, file, null, depth + 1) catch continue;
+                    if (!e.isInt96()) continue;
+                    const d = noteMismatch(diag) orelse break;
+                    d.what.append(c.name);
+                    d.what.append("(INT96");
+                    if ((asciiEqIgnoreCase(c.name, "CAST") or asciiEqIgnoreCase(c.name, "TRY_CAST")) and
+                        c.args.len == 2 and c.args[1].* == .string)
+                    {
+                        d.what.append(" AS ");
+                        d.what.append(c.args[1].string);
+                    }
+                    d.what.append(")");
+                    break;
+                };
+                return error.UnknownFunction;
+            };
             const args = try arena.alloc(*ast.Expr, c.args.len);
             for (c.args, args) |arg, *out| {
                 out.* = try arena.create(ast.Expr);
@@ -349,7 +366,7 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
         .case_ => |c| blk: {
             const whens = try arena.alloc(ast.Case.When, c.whens.len);
             for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntax(arena, w.cond, file, diag), .then = try bindNullableSyntax(arena, w.then, file, diag, depth + 1) };
-            break :blk bindCase(whens, try bindNullableSyntax(arena, c.else_, file, diag, depth + 1));
+            break :blk bindCase(arena, file, diag, whens, try bindNullableSyntax(arena, c.else_, file, diag, depth + 1));
         },
     };
 }
@@ -382,14 +399,26 @@ pub fn bindAggSyntax(arena: std.mem.Allocator, node: syntax.Aggregate, file: *co
     const where = if (node.where) |f| try filter_parser.bindSyntax(arena, f, file, diag) else null;
     if (arg == null and node.func != .count) return error.StarOnlyValidInCount;
     if (node.state and node.func != .avg) return error.BadAggArg;
-    try checkSketchColumn(node.func, arg, file);
+    if (node.sql_temporals and (node.func == .sum or node.func == .avg) and arg != null and arg.?.temporal() != null)
+        return noteAggError(error.UnsupportedAggType, diag, file, node.func, arg);
+    checkSketchColumn(node.func, arg, file) catch |err| return noteAggError(err, diag, file, node.func, arg);
     const second = if (node.arg2) |a| try bindSyntax(arena, a, file, diag) else null;
     return bindAggregate(node.func, arg, second, where, node.alias, node.default_name, node.state, node.boolean_only) catch |err|
-        noteBooleanAgg(err, diag, file, node.func, arg);
+        noteAggError(err, diag, file, node.func, arg);
 }
 
 /// `bool_and`/`bool_or` (`min`/`max` of a BOOLEAN) over another type, the one type mismatch an aggregate's binding has.
-fn noteBooleanAgg(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, func: agg.AggFunc, arg: ?ast.Expr) Error {
+fn noteAggError(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, func: agg.AggFunc, arg: ?ast.Expr) Error {
+    if (err == error.UnsupportedAggType and arg != null and (arg.?.isInt96() or
+        ((func == .sum or func == .avg) and arg.?.temporal() != null)))
+    {
+        const d = noteMismatch(diag) orelse return error.TypeMismatch;
+        d.what.append(@tagName(func));
+        d.what.append("(");
+        appendType(&d.what, file, arg.?);
+        d.what.append(")");
+        return error.TypeMismatch;
+    }
     if (err != error.TypeMismatch) return err;
     const d = noteMismatch(diag) orelse return err;
     d.what.append(if (func == .min) "bool_and(" else "bool_or(");
@@ -716,7 +745,7 @@ fn parseCase(comptime bound: bool, arena: std.mem.Allocator, lex: *Lexer, file: 
         if (first.kind != .ident or !asciiEqIgnoreCase(first.text, "END")) return error.UnsupportedCase;
         break;
     }
-    return if (bound) bindCase(whens.items, else_) else .{ .case_ = .{ .whens = whens.items, .else_ = else_ } };
+    return if (bound) bindCase(arena, file, lex.diag, whens.items, else_) else .{ .case_ = .{ .whens = whens.items, .else_ = else_ } };
 }
 
 /// A CASE branch value: NULL (null), or an expression.
@@ -819,6 +848,7 @@ pub fn resolveFunc(name: []const u8) ?ast.Func {
     if (asciiEqIgnoreCase(cast_name, "cast$bigint")) return .cast_i64;
     if (asciiEqIgnoreCase(cast_name, "cast$double")) return .cast_double;
     if (asciiEqIgnoreCase(cast_name, "cast$decimal")) return .cast_dec;
+    if (asciiEqIgnoreCase(cast_name, "cast$varchar")) return .cast_text;
     if (asciiEqIgnoreCase(cast_name, "cast$date")) return .cast_date;
     if (asciiEqIgnoreCase(cast_name, "cast$timestamp")) return .cast_timestamp;
     return null;
@@ -849,6 +879,7 @@ fn separateClock(e: ast.Expr) ?u2 {
 
 fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.FileMetaData) Error!ast.Type {
     switch (func) {
+        .widen_timestamp_ns, .store_timestamp_ns => unreachable,
         .coalesce => {
             if (args.len < 2) return error.WrongArity;
             // Reduce arg types via Type.promote — every cross-lane
@@ -860,7 +891,8 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             // Dates and times of different units, or UTC-adjusted and not, are different SQL types; DuckDB converts
             // them to a common one and zpq would otherwise answer the ticks of incompatible clocks, so they are refused.
             for (args[1..]) |a| {
-                if (a.temporal() != args[0].temporal() or a.isUtc() != args[0].isUtc()) return error.TypeMismatch;
+                if (a.temporal() != args[0].temporal() or a.isUtc() != args[0].isUtc() or
+                    a.isInt96() != args[0].isInt96()) return error.TypeMismatch;
             }
             return t;
         },
@@ -879,11 +911,11 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (!integerArgument(args[0].*, file)) return error.TypeMismatch;
             return .i64;
         },
-        // A DATE or a TIMESTAMP (not TIMESTAMP_NS, whose DuckDB fields are inconsistent) by a constant format.
+        // DuckDB reads INT96 as TIMESTAMP for formatting, even though we keep its nanoseconds.
         .strftime => {
             if (args.len != 2) return error.WrongArity;
             const t = args[0].temporal() orelse return error.TypeMismatch;
-            if (t == .ts_ns or !isStrLiteral(args[1].*)) return error.TypeMismatch;
+            if ((t == .ts_ns and !args[0].isInt96()) or !isStrLiteral(args[1].*)) return error.TypeMismatch;
             return .str;
         },
         .date_diff => {
@@ -917,10 +949,11 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (args[0].* != .literal or args[0].literal != .str) return error.TypeMismatch;
             const part = ast.DatePart.parse(args[0].literal.str) orelse return error.UnsupportedDatePart;
             if (args[1].temporal() == null) return error.TypeMismatch;
+            if (part == .nanosecond and args[1].temporal() != .ts_ns) return error.UnsupportedDatePart;
             // DuckDB has no date_trunc or date_part of a TIMESTAMPTZ_NS (UTC-adjusted nanoseconds).
             if (args[1].temporal() == .ts_ns and args[1].isUtc()) return error.TypeMismatch;
             if (func == .date_trunc and switch (part) {
-                .dow, .isodow, .doy => true,
+                .nanosecond, .dow, .isodow, .doy => true,
                 else => false,
             }) return error.UnsupportedDatePart;
             return .i64;
@@ -1112,11 +1145,9 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (p < 1 or p > ast.Dec.max_precision or sc < 0 or sc > p) return error.TypeMismatch;
             return .dec;
         },
-        // Text as it is; a number, BOOLEAN, DECIMAL, DATE or TIMESTAMP as DuckDB prints it. An INT96 timestamp has no
-        // DuckDB type to print by.
+        // Text as it is; a number, BOOLEAN, DECIMAL, DATE or TIMESTAMP as DuckDB prints it.
         .cast_text => {
             if (args.len != 1) return error.WrongArity;
-            if (args[0].* == .col_ref and args[0].col_ref.physical_type == .INT96) return error.TypeMismatch;
             // DuckDB computes with a FLOAT in single precision and prints it by its own digits; zpq computes a DOUBLE, so
             // only the bare column is printed that way.
             if (args[0].* != .col_ref and args[0].involvesFloat()) return error.TypeMismatch;
@@ -1251,7 +1282,10 @@ fn noteMismatch(diag: ?*Diag) ?*@FieldType(diag_mod.Detail, "type_mismatch") {
 /// `err` from binding the call `name(args)`; a type mismatch is named in `diag` by the function over its arguments'
 /// types, a text constant shown as itself.
 pub fn noteCall(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, name: []const u8, func: ast.Func, args: []const *ast.Expr) Error {
-    if (err != error.TypeMismatch) return err;
+    if (err != error.TypeMismatch and !(err == error.UnsupportedDatePart and
+        for (args) |a| {
+            if (a.isInt96()) break true;
+        } else false)) return err;
     const d = noteMismatch(diag) orelse return err;
     const cast_target: ?[]const u8 = switch (func) {
         .cast_date => "DATE",
@@ -1280,7 +1314,7 @@ pub fn noteCall(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, name
         }
         d.what.append(")");
     }
-    d.hint = callHint(func, args);
+    d.hint = if (err == error.UnsupportedDatePart) "unsupported date part" else callHint(func, args);
     return err;
 }
 
@@ -1293,6 +1327,7 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
         t.append("'");
         return;
     }
+    if (e.isInt96()) return t.append("INT96");
     if (e.temporal()) |unit| {
         t.append(switch (unit) {
             .date => "DATE",
@@ -1568,7 +1603,7 @@ fn parseAggCall(
     return if (bound) blk: {
         try checkSketchColumn(func, arg, file);
         break :blk bindAggregate(func, arg, second, where, alias, default_name, state, boolean_only) catch |err|
-            noteBooleanAgg(err, lex.diag, file, func, arg);
+            noteAggError(err, lex.diag, file, func, arg);
     } else .{ .func = func, .arg = arg, .arg2 = second, .where = where, .alias = alias, .default_name = default_name, .state = state, .boolean_only = boolean_only };
 }
 
@@ -1877,6 +1912,14 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     }
     const math: ?ast.MathFn = if (func == .math) ast.MathFn.parse(name) else null;
     if (math) |m| if (args.len != m.arity()) return error.WrongArity;
+    if (func == .coalesce and for (args) |a| {
+        if (a.isInt96()) break true;
+    } else false) {
+        for (args) |a| if (a.temporal() == null or a.isUtc())
+            return noteCall(error.TypeMismatch, diag, file, name, func, args);
+        // Each argument converts only on the rows reached by COALESCE.
+        for (args) |a| a.* = try exactTimestamp(arena, a.*, .widen_timestamp_ns);
+    }
     // Named as written: `date_part('epoch', x)` keeps its first argument.
     var e = bindCall(arena, file, func, args) catch |err| return noteCall(err, diag, file, name, func_named, args_named);
     if (isTryCast(name)) e.call.lenient = true;
@@ -1922,6 +1965,7 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
             .dec = dec,
             .temporal = switch (func) {
                 .make_date, .cast_date, .last_day => .date,
+                .widen_timestamp_ns, .store_timestamp_ns => unreachable,
                 .epoch_ms, .make_timestamp, .date_trunc, .cast_timestamp => .ts_us,
                 // Values of one unit (and one time zone) keep it; `resolveCallType` refuses a mix.
                 .coalesce => args[0].temporal(),
@@ -1984,7 +2028,33 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
     };
 }
 
-pub fn bindCase(whens: []const ast.Case.When, else_: ?*ast.Expr) Error!ast.Expr {
+/// Widen another temporal branch to INT96's exact lane, or narrow an INT96 result at a storage boundary.
+pub fn exactTimestamp(arena: std.mem.Allocator, e: ast.Expr, func: ast.Func) Error!ast.Expr {
+    if (func == .widen_timestamp_ns and e.isInt96()) return e;
+    const args = try arena.alloc(*ast.Expr, 1);
+    args[0] = try arena.create(ast.Expr);
+    args[0].* = e;
+    if (e.depth() >= MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+    const wide = func == .widen_timestamp_ns;
+    return .{ .call = .{
+        .func = func,
+        .args = args,
+        .depth = e.depth() + 1,
+        .temporal = .ts_ns,
+        .result_type = if (wide) .dec else .i64,
+        .dec = if (wide) .{ .precision = 38, .scale = 0 } else null,
+    } };
+}
+
+pub fn asTimestamp(arena: std.mem.Allocator, file: *const schema.FileMetaData, e: ast.Expr) Error!ast.Expr {
+    if (e.temporal() == .ts_us) return e;
+    const args = try arena.alloc(*ast.Expr, 1);
+    args[0] = try arena.create(ast.Expr);
+    args[0].* = e;
+    return bindCall(arena, file, .cast_timestamp, args);
+}
+
+pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?*Diag, whens: []const ast.Case.When, else_: ?*ast.Expr) Error!ast.Expr {
     // The common type of the non-NULL branches: strings with strings, numbers promoted; a DECIMAL result holds every
     // branch's digits (`Dec.common`), integers widened as SQL widens them.
     var result: ?ast.Type = null;
@@ -1998,8 +2068,34 @@ pub fn bindCase(whens: []const ast.Case.When, else_: ?*ast.Expr) Error!ast.Expr 
         }
     };
     const branches: Branches = .{ .whens = whens, .else_ = else_ };
+    const has_int96 = for (0..whens.len + 1) |i| {
+        if (branches.at(i)) |v| if (v.isInt96()) break true;
+    } else false;
+    // DATE (midnight) and milliseconds both widen exactly to a microsecond TIMESTAMP.
+    const common_us = for (0..whens.len + 1) |i| {
+        if (branches.at(i)) |v| if (v.temporal() == .ts_us and !v.isUtc()) break true;
+    } else false;
+    var first: ?*ast.Expr = null;
     for (0..whens.len + 1) |i| {
         const v = branches.at(i) orelse continue;
+        if (has_int96) {
+            if (v.temporal() == null or v.isUtc()) {
+                if (noteMismatch(diag)) |d| {
+                    d.what.append("CASE mixes INT96 and ");
+                    appendType(&d.what, file, v.*);
+                }
+                return error.TypeMismatch;
+            }
+            v.* = try exactTimestamp(arena, v.*, .widen_timestamp_ns);
+        } else if (common_us and !v.isUtc() and (v.temporal() == .date or v.temporal() == .ts_ms)) {
+            v.* = try asTimestamp(arena, file, v.*);
+        }
+        if (first) |f| {
+            if (f.temporal() != v.temporal() or f.isUtc() != v.isUtc()) {
+                if (noteMismatch(diag)) |d| d.what.append("CASE branches have different temporal types");
+                return error.TypeMismatch;
+            }
+        } else first = v;
         deepest = @max(deepest, v.depth());
         try rejectUnsigned64Operand(v.*);
         const t = v.typeOf();
@@ -2012,6 +2108,8 @@ pub fn bindCase(whens: []const ast.Case.When, else_: ?*ast.Expr) Error!ast.Expr 
     return .{ .case_ = .{
         .whens = whens,
         .else_ = else_,
+        .temporal = first.?.temporal(),
+        .utc = first.?.isUtc(),
         .result_type = result_type,
         .depth = depth,
         .dec = if (result_type == .dec) dec else null,

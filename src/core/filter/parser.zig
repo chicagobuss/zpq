@@ -90,6 +90,15 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step; zpq's DOUBLE lane would compare other values.
     for (sides) |e| if (e.float32() == .computed) return error.FloatArithmeticComparison;
+    // A DATE literal against a computed TIMESTAMP means midnight, just as on the column-literal path.
+    for (sides, 0..) |*side, i| {
+        if (sides[1 - i].isInt96() and side.temporal() != null and !side.isUtc()) {
+            side.* = expr_parser.exactTimestamp(arena, side.*, .widen_timestamp_ns) catch |err| return intoError(err);
+        }
+        if (side.* == .call and side.call.func == .make_date and side.call.args.len == 1 and
+            side.call.args[0].* == .literal and sides[1 - i].temporal() == .ts_us and !sides[1 - i].isUtc())
+            side.* = expr_parser.asTimestamp(arena, file, side.*) catch |err| return intoError(err);
+    }
     if (!std.meta.eql(sides[0].temporal(), sides[1].temporal()))
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
@@ -878,12 +887,12 @@ fn buildTypedLiteralComparison(
     }
     const tk = temporalKind(elem) orelse return refuse(diag, elem);
     if (tk.literal != .date_time) return refuse(diag, elem);
+    if (elem.type == .INT96) return .{ .decimal = try int96Leaf(operand.col_idx, op, t.text) };
     const lit = try parseDateTimeNs(t.text);
     if (!convertsToColumn(lit.ns, t.kind == .date, tk.ns_per_tick)) {
         Diag.setColumn(diag, elem.name);
         return error.TemporalOutOfRange;
     }
-    if (elem.type == .INT96) return .{ .decimal = try int96Leaf(operand.col_idx, op, t.text) };
     const inexact = lit.sub_ns or @mod(lit.ns, tk.ns_per_tick) != 0;
     return markStored(bindExact(operand.col_idx, op, tk.lane, @divFloor(lit.ns, tk.ns_per_tick), inexact));
 }

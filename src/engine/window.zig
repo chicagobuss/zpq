@@ -676,6 +676,10 @@ fn compute(a: std.mem.Allocator, t: Table, r: Runs, spec: Spec, call: Call) !Out
             // The default is held in the column's INT32 or INT64 lane, which an 8- or 16-bit annotation does not fill (a
             // default past its range would be written to the pass's file and fail to read back) and an unsigned one reads
             // as the type's maximum when it is negative.
+            if (call.default != .null) if (t.elems[ci].effectiveLogicalType()) |lt| {
+                if (lt == .DATE) return error.WindowDefaultType;
+                if (lt == .TIMESTAMP) return error.WindowTimestampDefault;
+            };
             if (call.default == .int) {
                 if (column_mod.IntRange.of(t.elems[ci])) |range| {
                     if (call.default.int < range.min or call.default.int > range.max) return error.WindowDefaultType;

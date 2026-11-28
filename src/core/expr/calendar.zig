@@ -205,6 +205,10 @@ pub const Format = struct {
 
     /// Append the time `v` in unit `t` to `out`. DuckDB's infinite DATE and TIMESTAMP print as `infinity` and `-infinity`.
     pub fn render(f: Format, gpa: std.mem.Allocator, out: *std.ArrayList(u8), t: ast.Temporal, v: i64) (Error || std.mem.Allocator.Error)!void {
+        return f.renderFraction(gpa, out, t, v, 0);
+    }
+
+    pub fn renderFraction(f: Format, gpa: std.mem.Allocator, out: *std.ArrayList(u8), t: ast.Temporal, v: i64, sub_us: u16) (Error || std.mem.Allocator.Error)!void {
         if (infinity(t, v)) |sign| return out.appendSlice(gpa, if (sign > 0) "infinity" else "-infinity");
         const x = try split(t, v);
         const c = civilFromDays(x.days);
@@ -224,7 +228,7 @@ pub const Format = struct {
                 .second => try number(gpa, out, @divFloor(@mod(x.of_day, us_per_min), us_per_s), 2, fl.pad),
                 .micro => try number(gpa, out, @mod(x.of_day, us_per_s), 6, true),
                 .milli => try number(gpa, out, @divFloor(@mod(x.of_day, us_per_s), std.time.us_per_ms), 3, true),
-                .nano => try number(gpa, out, @mod(x.of_day, us_per_s) * 1000, 9, true),
+                .nano => try number(gpa, out, @mod(x.of_day, us_per_s) * 1000 + sub_us, 9, true),
                 .doy => try number(gpa, out, doy + 1, 3, fl.pad),
                 .wday_abbr => try out.appendSlice(gpa, weekdays[@intCast(wday)][0..3]),
                 .wday_name => try out.appendSlice(gpa, weekdays[@intCast(wday)]),
@@ -320,6 +324,10 @@ pub inline fn trunc(comptime p: ast.DatePart, t: ast.Temporal, v: i64) Error!i64
 /// before a boundary stays before it (23:59:59.999999999 is in the second and the day it began, not the next one).
 pub inline fn partOf(comptime p: ast.DatePart, t: ast.Temporal, v: i64) Error!i64 {
     if (infinity(t, v) != null) return error.InfiniteDate;
+    if (p == .nanosecond) {
+        std.debug.assert(t == .ts_ns);
+        return @mod(v, std.time.ns_per_min);
+    }
     return if (t == .ts_ns) part(p, .ts_us, @divFloor(v, std.time.ns_per_us)) else part(p, t, v);
 }
 
@@ -329,6 +337,7 @@ pub inline fn part(comptime p: ast.DatePart, t: ast.Temporal, v: i64) Error!i64 
     const x = try split(t, v);
     const of_minute = @mod(x.of_day, us_per_min);
     return switch (p) {
+        .nanosecond => unreachable,
         .microsecond => of_minute,
         .millisecond => @divFloor(of_minute, std.time.us_per_ms),
         .second => @divFloor(of_minute, us_per_s),

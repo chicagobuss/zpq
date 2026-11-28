@@ -43,6 +43,8 @@ pub const Aggregate = struct {
     state: bool = false,
     /// `bool_or` and `bool_and`, which are `max` and `min` of a BOOLEAN and take nothing else.
     boolean_only: bool = false,
+    /// SQL aggregates interpret temporal operands as dates and timestamps. The raw aggregate API also sums stored ticks.
+    sql_temporals: bool = false,
     /// The second argument of a function that has one (`quantile_cont(x, q)`).
     arg2: ?Expr = null,
 };

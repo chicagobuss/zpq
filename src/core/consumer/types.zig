@@ -276,7 +276,7 @@ pub fn computedSchemaElem(c: OutputCol.Computed) schema.SchemaElement {
             .precision = null,
             .field_id = null,
         };
-        decimalElem(&elem, c.expr.decSpec().?);
+        if (c.expr.isInt96()) elem.type = .INT96 else decimalElem(&elem, c.expr.decSpec().?);
         return elem;
     }
     if (c.source) |src| if (c.expr == .col_ref and !schema.isFloat16(src) and (src.type == .BYTE_ARRAY or
@@ -290,7 +290,7 @@ pub fn computedSchemaElem(c: OutputCol.Computed) schema.SchemaElement {
     // A computed date or time is the DATE or TIMESTAMP a column of it would be (`make_date`, the casts, `date_trunc`,
     // `epoch_ms`, `coalesce` of timestamps), so it is written, exported and printed as one. A DATE is INT32 (its i64
     // lane narrowed on the way into the buffer, `output.computedLane`); a TIMESTAMP keeps its unit.
-    if (c.expr == .call) if (c.expr.temporalElement()) |temporal| {
+    if (c.expr != .col_ref) if (c.expr.temporalElement()) |temporal| {
         var elem = temporal;
         elem.repetition_type = repetition;
         elem.name = c.alias;

@@ -220,8 +220,7 @@ DOUBLE, FLOAT column, DATE or TIMESTAMP as DuckDB 2.0 prints it (a DOUBLE by its
 its digits, which is not always the shortest; a year before 1 as `0001-12-31 (BC)`; a TIMESTAMP with its fraction cut of
 trailing zeros in the unit's own 3, 6 or 9 digits, a UTC-adjusted one with `+00`), in a SELECT, an aggregate argument or a
 GROUP BY key (a NaN prints with its sign, `-nan` as well as `nan`, and `-x` of a DOUBLE flips the sign bit, a zero's and a
-NaN's too; a TIMESTAMP_MS whose microseconds overflow is a conversion error, as in DuckDB, where ±9223372036854775807 milliseconds are the infinite timestamps); an expression computed from a FLOAT, which DuckDB evaluates in single precision, and an
-INT96 timestamp are refused by name,
+NaN's too; a TIMESTAMP_MS whose microseconds overflow is a conversion error, as in DuckDB, where ±9223372036854775807 milliseconds are the infinite timestamps); an expression computed from a FLOAT, which DuckDB evaluates in single precision, is refused by name,
 `CAST(t AS DATE)` and
 `CAST(x AS TIMESTAMP)` (also `::` and `DATETIME`) between a DATE and a TIMESTAMP of any unit (a time's day is its floor,
 before 1970 too; a TIMESTAMP_NS reaches microseconds to the nearest, a tie away from zero, in `date_trunc` and
@@ -229,7 +228,12 @@ a cast, and by flooring in `date_part` and `epoch_us`; a DATE past the TIMESTAMP
 range of microseconds (as a DATE too) are conversion errors; a UTC-adjusted value is read
 in UTC, as the date parts read it, so DuckDB's answer differs under another session time zone; a UTC-adjusted
 TIMESTAMP_NS, which DuckDB keeps as a type of its own, casts to a DATE from its nanosecond and has no `date_trunc`,
-`date_part`, `date_diff` or cast to TIMESTAMP here: those are refused by name), `floor`, `ceil`/`ceiling`, `sqrt` and
+`date_part`, `date_diff` or cast to TIMESTAMP here: those are refused by name). Parquet INT96 uses the floor of its
+exact nanoseconds for calendar date boundaries and conversion to microseconds. CASE, IF, NULLIF and COALESCE
+(including IFNULL) return an exact nanosecond TIMESTAMP when choosing an INT96 value. The same type carries through
+grouping, CTEs, set operations, window value functions and Parquet output. Writing an INT64 nanosecond
+timestamp outside its range raises `Int96OutOfRange`. Direct comparisons, `min` and `max`
+retain the exact nanoseconds, including timestamps outside the INT64 nanosecond range. `floor`, `ceil`/`ceiling`, `sqrt` and
 `round(x [, n])` of a number (a DECIMAL floors and ceils to DECIMAL(p, 0) and rounds half away from zero, in the
 precision DuckDB gives it; an integer or a DOUBLE floors and ceils to a DOUBLE; `sqrt` is a DOUBLE and NaN below zero;
 `n` is a constant, and an integer is not rounded to tens or up), `least` and `greatest` over numbers (NULLs skipped,
@@ -265,7 +269,8 @@ functions beside them, as is `strftime(t, format)` of a DATE or TIMESTAMP (the f
 specifiers: `%Y %y %m %d %H %I %M %S %j` and their `%-` unpadded forms, `%f %g %n %p %a %A %b %B %h %w %u %U %W %V %G
 %Z %z %c %x %X %T %%`; years print four digits from 0000 to 9999 and as many as they have beyond; infinite times print
 `infinity`; `%Z` is empty for a TIMESTAMP and `UTC` for one with a time zone, which is read in UTC; an empty or unknown
-format, such as `%e`, and a TIMESTAMP_NS or INT96 argument are refused), and
+format, such as `%e`, and a TIMESTAMP_NS argument from an INT64 column are refused). For INT96, `%n` prints all nine fractional digits and
+`extract(nanosecond FROM t)` counts nanoseconds within the minute for INT96 and unadjusted TIMESTAMP_NS. Other supported functions include
 `regexp_extract(s, pattern [, group [, options]])` one group of the first match (`''` where there is none, group 0 the
 whole match, groups 0 to 9, DuckDB's option letters; the form with a list of group names is refused), the pattern, group
 and separator being constants. `trim`, `ltrim` and `rtrim` strip Unicode's space
@@ -279,7 +284,8 @@ A computed date or time (`make_date`, the casts, `date_trunc`, `epoch_ms`, `coal
 TIMESTAMP a column of it would be, in its unit and time zone, wherever it leaves: a Parquet type, CSV text, a group key,
 a `min` or `max`; JSON and JSONL print the stored integer, as for a column. Each distinct text is computed once, a dictionary-coded
 column once per entry. A DOUBLE column and a DECIMAL default (`coalesce(d, 0.0)`) coalesce to DOUBLE, as in DuckDB.
-`coalesce` of dates and times of different kinds (a DATE and a TIMESTAMP, two units, UTC-adjusted and not, a time and a
+With INT96, conditional branches accept a DATE or a timestamp without a time zone and convert it to exact nanoseconds.
+Otherwise, `coalesce` of dates and times of different kinds (a DATE and a TIMESTAMP, two units, UTC-adjusted and not, a time and a
 number) is refused by name: DuckDB converts them to a common type, and answering their ticks as they are would mix
 clocks. `make_date(y, m, d)` is NULL where any of its three arguments is, a literal year included.
 A DECIMAL used as a DOUBLE (an operand of `/`, of a DOUBLE `%` when the DECIMAL remainder would need more than 38

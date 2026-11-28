@@ -2,7 +2,9 @@
 
 Arguments: two parts with different dictionaries per row group and per file (the second falls back to PLAIN part-way
 through each key chunk); then a gated file whose dictionary-coded `c` page over rows [8192, 16384), where every key is
-NULL, is corrupt (as are no other columns'); then the same rows uncorrupted, for the oracle.
+NULL, is corrupt (as are no other columns'); then the same rows uncorrupted, for the oracle; then one dictionary-coded
+payload of each kind (DECIMAL on INT64, INT96, INT64, DOUBLE, FLOAT, string, small INT32) beside a string key, two
+row groups with different dictionaries, for the folds that do and do not read a gated payload's codes.
 
 Each part's row groups hold more than 4096 distinct keys, about half the keys are NULL, and some keys are empty or
 differ only past byte 16. `c` sums exactly (quarters) and ties at the cut; `u` does not sum exactly, so its bits show
@@ -76,11 +78,41 @@ def gated(out, corrupt):
     out.write_bytes(data)
 
 
+def kinds(out):
+    rows = 20_000
+    n = 2 * rows
+    k = [None if i % 4 == 3 else f"i-{(i * 7919 + i // rows * 31) % 5003:05d}" for i in range(n)]
+    cents = [(i * 7919) % 2001 - 1000 for i in range(n)]
+    ns = [86_400_000_000_000 * ((i * 13) % 17) - 1 + i % 3 for i in range(n)]
+    pq.write_table(
+        pa.table({
+            "k": pa.array(k, pa.string()),
+            "dec": pa.array([None if i % 29 == 0 else c for i, c in enumerate(cents)], pa.int64()).cast(
+                pa.decimal128(22, 0)).cast(pa.decimal128(18, 4), safe=False),
+            "t": pa.array(ns, pa.timestamp("ns")),
+            "ns": pa.array(ns, pa.int64()),
+            "i": pa.array([None if i % 31 == 0 else c for i, c in enumerate(cents)], pa.int64()),
+            "f": pa.array([float(c % 97) / 4 for c in cents], pa.float64()),
+            "g": pa.array([float(c % 89) / 8 for c in cents], pa.float32()),
+            "s": pa.array([None if i % 37 == 0 else f"svc-{c % 41:02d}" for i, c in enumerate(cents)], pa.string()),
+            "k2": pa.array([(i * 5) % 16 for i in range(n)], pa.int32()),
+        }),
+        out,
+        row_group_size=rows,
+        use_dictionary=["k", "dec", "t", "i", "f", "g", "s", "k2"],
+        use_deprecated_int96_timestamps=True,
+        store_decimal_as_integer=True,
+        data_page_size=8192,
+        write_statistics=False,
+    )
+
+
 def main():
     part(pathlib.Path(sys.argv[1]), 0)
     part(pathlib.Path(sys.argv[2]), 1)
     gated(pathlib.Path(sys.argv[3]), True)
     gated(pathlib.Path(sys.argv[4]), False)
+    kinds(pathlib.Path(sys.argv[5]))
 
 
 if __name__ == "__main__":

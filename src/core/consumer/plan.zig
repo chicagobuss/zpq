@@ -624,6 +624,28 @@ pub fn foldWantsCodes(target: AggTarget, ci: usize, rg: *const schema.RowGroup) 
     return true;
 }
 
+/// Whether every aggregate of a group that reads column `ci` reads its codes through the dictionary: a bare SUM or
+/// AVG of a DOUBLE (`FloatRoot.coded`), a bare argument of a string, or of count(DISTINCT). Every other fold
+/// materializes codes into a row-sized copy (`agg_coded.materialize`), which for a gated column costs more than
+/// decoding its values at the survivors.
+pub fn foldReadsCodes(target: AggTarget, ci: usize, cm: schema.ColumnMetaData) bool {
+    if (target != .grouped) return false;
+    for (target.grouped.keys) |k| if (exprMentions(k, ci)) return false;
+    var any = false;
+    for (target.grouped.calls) |call| {
+        if (call.where) |w| if (filterMentions(w, ci)) return false;
+        if (call.arg2) |e| if (exprMentions(e, ci)) return false;
+        const arg = call.arg orelse continue;
+        if (!exprMentions(arg, ci)) continue;
+        if (arg != .col_ref or call.where != null or call.offset != 0 or call.func.extended()) return false;
+        const reads = call.func == .count_distinct or arg.col_ref.expr_type == .str or
+            (cm.type == .DOUBLE and agg_coded.floatSum(call));
+        if (!reads) return false;
+        any = true;
+    }
+    return any;
+}
+
 pub fn flatGroupKey(target: AggTarget, ci: usize) bool {
     if (target != .grouped) return false;
     for (target.grouped.keys) |k| if (k == .col_ref and k.col_ref.col_idx == ci) return true;
@@ -814,11 +836,13 @@ pub const ChunkDecoder = struct {
         const every_page = if (prune_info) |p| self.keep == null and !pruned_pages and
             std.mem.indexOfScalar(bool, p.page_is_always_match, true) == null else true;
         // A fold grouped by one key that decodes ungated (a filter on the key) also reads a gated payload column as
-        // codes: the coded reader passes the pages the gate rejects unread, as the value reader does (`advancePage`),
-        // and switches to values at the first of them. A gated key, or a composite of several, keeps values: its row
-        // fold would materialize the codes again.
+        // codes when its aggregates read them through the dictionary (`foldReadsCodes`): the coded reader passes the
+        // pages the gate rejects unread, as the value reader does (`advancePage`), and switches to values at the
+        // first of them. A gated key, or a composite of several, keeps values: its row fold would materialize the
+        // codes again, as would any other aggregate.
         const gated_codes = self.target == .grouped and self.target.grouped.records == null and !self.refill and
-            self.target.grouped.keys.len == 1 and !self.keyGated(self.target.grouped.keys);
+            self.target.grouped.keys.len == 1 and !self.keyGated(self.target.grouped.keys) and
+            (if (self.payload) |p| ci < p.len and p[ci] else false) and foldReadsCodes(self.target, ci, cm);
         const encoded = decode_options.encoded and (every_page or keyed_whole) and ci < uses.code.len and
             (decode_options.row_gate == null or gated_codes);
         const levels_only = encoded and uses.levels[ci] and !uses.code[ci] and !uses.value[ci] and

@@ -722,6 +722,17 @@ pub const ChunkDecoder = struct {
     pages_total: usize = 0,
     pages_skipped: usize = 0,
 
+    /// Whether a GROUP BY key column decodes gated (an expression key counts as one).
+    fn keyGated(self: *const ChunkDecoder, keys: []const expr_ast.Expr) bool {
+        const p = self.payload orelse return false;
+        for (keys) |k| {
+            if (k != .col_ref) return true;
+            const ci = k.col_ref.col_idx;
+            if (ci < p.len and p[ci] and !(if (self.whole) |w| w[ci] else false)) return true;
+        }
+        return false;
+    }
+
     pub fn column(
         self: *ChunkDecoder,
         a: std.mem.Allocator,
@@ -803,8 +814,14 @@ pub const ChunkDecoder = struct {
         // read whole does: codes serve a filter as they do without one, and a corrupt page fails either way.
         const every_page = if (prune_info) |p| self.keep == null and !pruned_pages and
             std.mem.indexOfScalar(bool, p.page_is_always_match, true) == null else true;
+        // A fold grouped by one key that decodes ungated (a filter on the key) also reads a gated payload column as
+        // codes: the coded reader passes the pages the gate rejects unread, as the value reader does (`advancePage`),
+        // and switches to values at the first of them. A gated key, or a composite of several, keeps values: its row
+        // fold would materialize the codes again.
+        const gated_codes = self.target == .grouped and self.target.grouped.records == null and !self.refill and
+            self.target.grouped.keys.len == 1 and !self.keyGated(self.target.grouped.keys);
         const encoded = decode_options.encoded and (every_page or keyed_whole) and ci < uses.code.len and
-            decode_options.row_gate == null;
+            (decode_options.row_gate == null or gated_codes);
         const levels_only = encoded and uses.levels[ci] and !uses.code[ci] and !uses.value[ci] and
             self.target == .scalar;
         const firsts = self.target == .grouped;

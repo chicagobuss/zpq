@@ -54,6 +54,9 @@ pub fn decodeAggColumnCoded(
             .INT96 => blk: {
                 var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(chunk, cm.codec, levels, ra, decode_options, scratch);
                 reader.type_length = int96_mod.INT96_WIDTH;
+                // The INT96 value decode reads every page whatever the row gate (`int96.decodeColumnAsI64Nanos`), so
+                // the codes do too: a gated page would only switch this read to values, to be decoded again there.
+                reader.gate = null;
                 reader.recycleDataPages();
                 _ = (try reader.coveredDictionary(n_leaves)) orelse break :blk null;
                 const result = (try reader.readAllCodes(n_leaves)) orelse break :blk null;
@@ -86,8 +89,13 @@ pub fn decodeAggColumnCoded(
                         for (d, c.dict) |*o, v| o.* = @as(u32, @bitCast(v));
                         break :blk .{ .i64 = codedCol(i64, c, d, levels) };
                     },
-                    // Rare (unsigned INT32 whose dictionary overflowed): decode again the ordinary way.
-                    .values => break :blk null,
+                    // A dictionary that overflowed, or a page the row gate passed: the values already read (gated as
+                    // `decodeU32ColumnAsI64Pruned` reads them), widened as it widens them.
+                    .values => |v| {
+                        const d = try ra.alloc(i64, v.values.len);
+                        for (d, v.values) |*o, x| o.* = @as(u32, @bitCast(x));
+                        break :blk .{ .i64 = valuesCol(i64, .{ .values = d, .def_levels = v.def_levels, .has_nulls = v.has_nulls }, levels) };
+                    },
                 }
             }
             break :blk try codedOrValues(i32, .i32, ra, chunk, cm, levels, n_leaves, decode_options, scratch);

@@ -646,15 +646,27 @@ pub fn groupedCodedWithContext(
     }
     defer if (charged > 0) budget.?.release(charged);
 
+    // A lone key none of whose selected rows is null (an `IS NOT NULL` filter on it) groups as if it had no nulls.
+    const lone_present = keys.len == 1 and if (key_cols[0].nullInfo().def_levels) |dl|
+        selectsNoNull(sel, dl, key_cols[0].nullInfo().max_def)
+    else
+        true;
     // Composites that can occur: a key without null rows never fills its null slot.
     var reachable: usize = 1;
-    for (key_cols) |col| reachable *= col.dictLen() + @intFromBool(col.nullInfo().def_levels != null);
-    // Composite code per selected row. A lone key without nulls is its own codes, so it neither copies them nor
-    // touches a fresh row-sized buffer.
-    const comp: []const u32 = if (keys.len == 1 and key_cols[0].nullInfo().def_levels == null)
+    for (key_cols) |col| reachable *= col.dictLen() + @intFromBool(col.nullInfo().def_levels != null and !lone_present);
+    // Composite code per selected row. A lone key without (selected) nulls is its own codes, so it neither copies
+    // them nor touches a fresh row-sized buffer.
+    const comp: []const u32 = if (lone_present)
         key_cols[0].codes().?[0..num_rows]
     else comp: {
         const out = try ra.alloc(u32, num_rows);
+        // A lone nullable key: its codes, with null rows in the null slot, written in one pass.
+        if (keys.len == 1) {
+            const ni = key_cols[0].nullInfo();
+            const null_slot: u32 = @intCast(key_cols[0].dictLen());
+            for (out, key_cols[0].codes().?, ni.def_levels.?) |*cp, code, d| cp.* = if (d < ni.max_def) null_slot else code;
+            break :comp out;
+        }
         @memset(out, 0);
         for (key_cols, strides) |col, stride| {
             const codes = col.codes().?;
@@ -705,6 +717,12 @@ pub fn groupedCodedWithContext(
         for (ids, comp) |*id, cp| id.* = gid_of[cp];
         try agg.sinkSketchRows(table, ids, &sunk);
         if (table.countOnly()) return true;
+        // A sunk composite holds a cell's id (`CountSketch.sinkId`), not a group's, and every one of its rows has
+        // left `sunk`: it resolves to no group, so no fold seeds from or writes to the state past the table's end.
+        const groups = table.groupCount();
+        for (gid_of) |*g| if (g.* >= groups) {
+            g.* = unresolved;
+        };
         break :blk &sunk;
     } else sel;
     if (try foldRewriteDictionary(ra, gpa, table, calls, keys, gid_of, comp, space, batch, lookup, fold_sel, ctx))
@@ -722,6 +740,20 @@ pub fn groupedCodedWithContext(
         try @call(.never_inline, foldGroupedCallWithContext, .{
             ra, gpa, accs, gid_of, comp, space, ai, agg_len, call, batch, lookup, fold_sel, table, ctx,
         });
+    }
+    return true;
+}
+
+/// Whether every row `sel` keeps is present in `def_levels`. Reads the levels of the 64-row words that keep a row.
+fn selectsNoNull(sel: *const Sel, def_levels: []const u32, max_def: u32) bool {
+    for (sel.mask, 0..) |word, w| {
+        const base = w * 64;
+        if (base >= def_levels.len) break;
+        if (word == 0) continue;
+        var nulls: u64 = 0;
+        for (def_levels[base..@min(base + 64, def_levels.len)], 0..) |d, i|
+            nulls |= @as(u64, @intFromBool(d < max_def)) << @intCast(i);
+        if (word & nulls != 0) return false;
     }
     return true;
 }
@@ -873,22 +905,22 @@ pub fn foldDenseCallsWithContext(
     }
 }
 
-/// Whether a float sum's partials can start from their groups' sums: every composite that occurs is its own group,
-/// and few enough to check. Two composites of one group (a float key's 0.0 and -0.0 entries) would each start from
+/// Whether a float sum's partials can start from their groups' sums: every composite that occurs is its own group.
+/// Two composites of one group (a float key's 0.0 and -0.0 entries) would each start from
 /// the same sum and the second write back would drop the first's rows.
 pub fn seedable(ra: std.mem.Allocator, gid_of: []const u32) !bool {
     // One pass for the count and the largest id, a second through a bit per id: this runs once per batch, and a sort
-    // of a few thousand ids per row group was 5% of a two-key star query.
+    // of a few thousand ids per row group was 5% of a two-key star query. No cap on the count: refusing sends every
+    // row through the per-row fold, which costs far more than this check (a 10K-entry key dictionary per row group).
     var n: usize = 0;
     var top: u32 = 0;
     for (gid_of) |g| if (g != unresolved) {
         n += 1;
-        if (n > 4096) return false;
         top = @max(top, g);
     };
     if (n < 2) return true;
     // Ids far past the count (a large table's late groups): a sort of the few ids beats a bitset of all of them.
-    if (top >= 64 * 4096) {
+    if (top >= 64 * @max(n, 4096)) {
         const gids = try ra.alloc(u32, n);
         defer ra.free(gids);
         var i: usize = 0;
@@ -1192,7 +1224,27 @@ pub fn foldGroupedCallWithContext(
     );
 }
 
-const FloatRoot = struct { ai: usize, values: []const f64 };
+/// A float SUM/AVG argument as a fold reads it: row values, or a dictionary and each row's code into it. Reading
+/// through the code gives each row the value `materialize` would, without writing and rereading a row-sized copy.
+const FloatRoot = struct {
+    ai: usize,
+    values: []const f64,
+    codes: ?[]const u32 = null,
+
+    inline fn at(self: FloatRoot, r: usize) f64 {
+        return if (self.codes) |c| self.values[c[r]] else self.values[r];
+    }
+
+    fn rows(self: FloatRoot) usize {
+        return if (self.codes) |c| c.len else self.values.len;
+    }
+
+    /// A DOUBLE column decoded as codes only, read through its dictionary; null for anything else.
+    fn coded(ai: usize, col: Column) ?FloatRoot {
+        if (col != .f64 or !col.f64.codesOnly() or col.f64.dict.len == 0) return null;
+        return .{ .ai = ai, .values = col.f64.dict, .codes = col.f64.codes.? };
+    }
+};
 
 pub const fuse_probe = if (@import("builtin").is_test) struct {
     pub threadlocal var passes: usize = 0;
@@ -1217,8 +1269,9 @@ fn foldFloatPartials(
     const parts = try ra.alloc([]f64, roots.len);
     for (roots, parts) |root, *part| {
         const p = try ra.alloc(f64, space);
+        // An id past the state has no selected row, so its partial is never written back.
         for (p, gid_of) |*slot, g| {
-            slot.* = if (g == unresolved) 0 else switch (accs[g * agg_len + root.ai]) {
+            slot.* = if (g == unresolved or g * agg_len + root.ai >= accs.len) 0 else switch (accs[g * agg_len + root.ai]) {
                 .sum_f => |t| t orelse 0,
                 .avg => |a| a.sum,
                 else => 0,
@@ -1232,7 +1285,7 @@ fn foldFloatPartials(
         fn f(ctx: anytype, r: usize) void {
             const cp = ctx.comp[r];
             ctx.seen[cp] += 1;
-            for (ctx.roots, ctx.parts) |root, part| part[cp] += root.values[r];
+            for (ctx.roots, ctx.parts) |root, part| part[cp] += root.at(r);
         }
     }.f, .{ .comp = comp, .seen = seen, .roots = roots, .parts = parts });
     for (roots, parts) |root, part| {
@@ -1270,7 +1323,7 @@ fn bareFloatValues(
     lookup: []const ?usize,
     table: *agg.GroupTable,
     ai: usize,
-) !?[]const f64 {
+) !?FloatRoot {
     if (!floatSum(call) or call.where != null or floatFoldSkipped(table, ai)) return null;
     const arg = call.arg orelse return null;
     if (arg != .col_ref or arg.col_ref.expr_type != .f64) return null;
@@ -1281,8 +1334,8 @@ fn bareFloatValues(
         inline else => |c| c.has_nulls,
     };
     if (has_nulls) return null;
-    const raw = try materialize(ra, col);
-    return try expr_eval.widenToF64(ra, raw);
+    if (FloatRoot.coded(ai, col)) |root| return root;
+    return .{ .ai = ai, .values = try expr_eval.widenToF64(ra, try materialize(ra, col)) };
 }
 
 /// Two or more bare float sums share one pass. Fewer than two leaves every call on its own path.
@@ -1302,9 +1355,9 @@ fn fuseBareFloats(
     const roots = try ra.alloc(FloatRoot, calls.len);
     var n: usize = 0;
     for (calls, 0..) |call, ai| {
-        const values = (try bareFloatValues(ra, call, batch, lookup, table, ai)) orelse continue;
-        if (values.len != comp.len) continue;
-        roots[n] = .{ .ai = ai, .values = values };
+        const root = (try bareFloatValues(ra, call, batch, lookup, table, ai)) orelse continue;
+        if (root.rows() != comp.len) continue;
+        roots[n] = root;
         n += 1;
     }
     if (n < 2) return;
@@ -1462,6 +1515,12 @@ fn foldGroupedValue(
         return;
     }
 
+    // A coded DOUBLE folds through its dictionary, as `foldGroupedNumeric` folds its materialized values.
+    if (float_sum and call.arg.? == .col_ref and call.arg.?.col_ref.expr_type == .f64) {
+        if (FloatRoot.coded(ai, arg_col.?)) |root| if (root.rows() == comp.len and try seedable(ra, gid_of)) {
+            return foldFloatPartials(ra, accs, gid_of, comp, space, agg_len, sel, table, &.{root});
+        };
+    }
     // Values argument (flat column or computed expression): typed per-row fold into per-composite partials.
     var vals_col: Column = undefined;
     var unsigned_64 = false;

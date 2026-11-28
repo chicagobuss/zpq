@@ -1387,4 +1387,90 @@ test "seedable: distinct resolved group ids, through a bitset or, past it, a sor
     try std.testing.expect(try seedable(a, &.{ u, 5 }));
     try std.testing.expect(try seedable(a, &.{ 64 * 4096 + 9, 2, 64 * 4096 }));
     try std.testing.expect(!try seedable(a, &.{ 64 * 4096 + 9, 2, 64 * 4096 + 9 }));
+    // More resolved ids than the old 4096 cap (a 10K-entry key dictionary), every one distinct, then one repeated.
+    var many: [10_000]u32 = undefined;
+    for (&many, 0..) |*g, i| g.* = @intCast((i * 7919) % many.len);
+    try std.testing.expect(try seedable(a, &many));
+    many[9_999] = many[17];
+    try std.testing.expect(!try seedable(a, &many));
+}
+
+test "regression: a sketched admit pass folds float sums over more than 4096 groups without its rejected cells' ids" {
+    const testing = std.testing;
+    const CountSketch = @import("aggregate/census.zig").CountSketch;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 5002 keys, each on two rows; the admit pass rejects the cells of exactly two of them, so more than 4096 groups
+    // are made and two composites hold a rejected cell's id (`CountSketch.sinkId`, past every group).
+    const n_keys = 5002;
+    const dict = try a.alloc([]const u8, n_keys);
+    for (dict, 0..) |*k, i| k.* = try std.fmt.allocPrint(a, "i-{x:0>16}", .{i *% 0x9e3779b97f4a7c15});
+    const codes = try a.alloc(u32, 2 * n_keys);
+    const vals = try a.alloc(f64, 2 * n_keys);
+    for (codes, vals, 0..) |*c, *v, r| {
+        c.* = @intCast(r % n_keys);
+        v.* = @as(f64, @floatFromInt(r)) * 0.1 + 1.0 / 3.0;
+    }
+    const vcodes = try a.alloc(u32, 2 * n_keys);
+    for (vcodes, 0..) |*c, r| c.* = @intCast(r);
+    const key: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const arg: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    const count: AggCall = .{ .func = .count, .arg = null, .result = .i64, .where = null, .alias = "n" };
+    const sum: AggCall = .{ .func = .sum, .arg = arg, .result = .f64, .where = null, .alias = "s" };
+    const avg: AggCall = .{ .func = .avg, .arg = arg, .result = .f64, .where = null, .alias = "a" };
+    const lookup = [_]?usize{ 0, 1 };
+    const shift: u6 = 64 - 16;
+    // The cell each key routes to, from the key image the coded fold resolves.
+    const key_col: Column = .{ .string = .{ .values = &.{}, .codes = codes, .dict = dict } };
+    const kd = try ac.keyDictColumn(a, key_col, key.col_ref, lookup.len);
+    var probe: CountSketch = .{ .cells = &.{}, .shift = shift };
+    const cell_of = try a.alloc(u32, n_keys);
+    const per_cell = try a.alloc(u32, 1 << 16);
+    @memset(per_cell, 0);
+    var image: std.ArrayList(u8) = .empty;
+    for (cell_of, 0..) |*cell, i| {
+        try ac.serializeKeyAt(&image, a, &.{kd}, &.{i});
+        cell.* = probe.cellOf(probe.keyHash(image.items));
+        per_cell[cell.*] += 1;
+    }
+    var rejected: [2]usize = undefined;
+    var found: usize = 0;
+    for (cell_of, 0..) |cell, i| if (found < 2 and cell != 0 and per_cell[cell] == 1) {
+        rejected[found] = i;
+        found += 1;
+    };
+    try testing.expectEqual(@as(usize, 2), found);
+    const shapes = [_]struct { calls: []const AggCall, coded_values: bool }{
+        .{ .calls = &.{ count, sum }, .coded_values = false }, // one float root
+        .{ .calls = &.{ count, sum, avg }, .coded_values = false }, // fused roots
+        .{ .calls = &.{ count, sum }, .coded_values = true }, // a coded DOUBLE read through its dictionary
+    };
+    for (shapes) |shape| {
+        var cells: [1 << 16]u32 = @splat(0);
+        var admit: [(1 << 16) / 64]u64 = @splat(std.math.maxInt(u64));
+        for (rejected) |i| admit[cell_of[i] / 64] &= ~(@as(u64, 1) << @intCast(cell_of[i] % 64));
+        var sketch: CountSketch = .{ .cells = &cells, .shift = shift, .admit = &admit };
+        var table = agg.GroupTable.init(testing.allocator, 1 << 30);
+        defer table.deinit();
+        table.sketch = &sketch;
+        const value_col: Column = if (shape.coded_values)
+            .{ .f64 = .{ .values = &.{}, .codes = vcodes, .dict = vals } }
+        else
+            .{ .f64 = .{ .values = vals } };
+        const cols = [_]Column{ key_col, value_col };
+        const batch: filter_eval.Batch = .{ .cols = &cols, .num_rows = codes.len };
+        var sel = try Sel.init(a, codes.len);
+        try testing.expect(try groupedCoded(a, testing.allocator, shape.calls, &.{key}, &table, 0, &batch, &lookup, &sel, null, null));
+        try testing.expectEqual(@as(usize, n_keys - 2), table.groupCount());
+        // Groups are made in code order; each adds its two rows in row order.
+        var g: usize = 0;
+        for (0..n_keys) |i| {
+            if (i == rejected[0] or i == rejected[1]) continue;
+            const accs = table.accumulators.items[g * shape.calls.len ..];
+            try testing.expectEqual(@as(u64, 2), accs[0].count);
+            try testing.expectEqual(@as(f64, (0 + vals[i]) + vals[i + n_keys]), accs[1].sum_f.?);
+            g += 1;
+        }
+    }
 }

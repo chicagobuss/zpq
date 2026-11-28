@@ -791,6 +791,27 @@ test "regression: a filtered group's dictionary keys stay codes for a fold that 
     // One key its dictionary does not cover leaves the composite uncoded: that key's peer goes to the byte rule.
     columns[1] = chunk(&fell_back, &path);
     try std.testing.expect(!foldWantsCodes(target, 0, &rg));
+
+    // A calendar key over a coded INT96 column groups by its source's codes, as a bare key does: under a filter on
+    // another column the source decodes as codes for every row, not as survivor values for the row path.
+    columns[1] = chunk(&dict_only, &path);
+    var day: expr_ast.Expr = .{ .literal = .{ .str = "day" } };
+    var ts: expr_ast.Expr = .{ .col_ref = .{
+        .col_idx = 0,
+        .physical_type = .INT96,
+        .expr_type = .dec,
+        .dec = .{ .precision = 38, .scale = 0 },
+        .temporal = .ts_ns,
+    } };
+    const day_args = [_]*expr_ast.Expr{ &day, &ts };
+    const day_keys = [_]expr_ast.Expr{
+        .{ .call = .{ .func = .date_trunc, .args = &day_args, .result_type = .i64, .depth = 2, .temporal = .ts_us, .part = .day } },
+        keys[1],
+    };
+    const by_day: AggTarget = .{ .grouped = .{ .calls = &calls, .keys = &day_keys, .table = &table, .pos_base = 0 } };
+    try std.testing.expect(flatGroupKey(by_day, 0));
+    try std.testing.expect(foldWantsCodes(by_day, 0, &rg));
+    try std.testing.expect(foldWantsCodes(by_day, 1, &rg));
 }
 
 test "a filtered group's dictionary key decodes as codes only where they materialize less than its survivors" {

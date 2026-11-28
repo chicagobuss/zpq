@@ -615,8 +615,7 @@ pub fn foldWantsCodes(target: AggTarget, ci: usize, rg: *const schema.RowGroup) 
     if (!target.codedKey(ci)) return target.grouped.dense != null;
     if (target.grouped.dense != null or target.grouped.records != null) return true;
     for (target.grouped.keys) |k| {
-        if (k != .col_ref) return false;
-        const kc = k.col_ref.col_idx;
+        const kc = (flatKeyRef(k) orelse return false).col_idx;
         if (kc >= rg.columns.items.len) return false;
         const km = rg.columns.items[kc].meta_data orelse return false;
         if (!@import("../filter/membership.zig").dictionaryCoversChunk(&km)) return false;
@@ -648,8 +647,14 @@ pub fn foldReadsCodes(target: AggTarget, ci: usize, cm: schema.ColumnMetaData) b
 
 pub fn flatGroupKey(target: AggTarget, ci: usize) bool {
     if (target != .grouped) return false;
-    for (target.grouped.keys) |k| if (k == .col_ref and k.col_ref.col_idx == ci) return true;
+    for (target.grouped.keys) |k| if (flatKeyRef(k)) |c| if (c.col_idx == ci) return true;
     return false;
+}
+
+/// The column a key groups by code: itself, or the source of a key evaluated per dictionary entry
+/// (`agg_coded.entryKeyRef`), whose codes the fold groups by as it does a bare key's.
+fn flatKeyRef(k: expr_ast.Expr) ?expr_ast.ColRef {
+    return if (k == .col_ref) k.col_ref else agg_coded.entryKeyRef(k);
 }
 
 /// Whether a filtered group's dictionary-covered key costs less as its codes for every row than as values at the
@@ -748,7 +753,7 @@ pub const ChunkDecoder = struct {
     fn keyGated(self: *const ChunkDecoder, keys: []const expr_ast.Expr) bool {
         const p = self.payload orelse return false;
         for (keys) |k| {
-            const ci = if (k == .col_ref) k.col_ref.col_idx else (agg_coded.entryKeyRef(k) orelse return true).col_idx;
+            const ci = (flatKeyRef(k) orelse return true).col_idx;
             if (ci < p.len and p[ci] and !(if (self.whole) |w| w[ci] else false)) return true;
         }
         return false;

@@ -1044,14 +1044,16 @@ test "an S3 query whose every row group prunes frees all it fetched" {
 }
 
 test "lambda reopens S3 connections the server dropped while it sat idle, without backing off" {
-    // The server drops a connection after 150 ms idle. A second query 400 ms later finds every pooled connection dead
-    // (younger than the pool's idle timeout, so still offered for reuse) and must retry each at once on a new
-    // connection. A third query after more than the idle timeout must not try them at all.
+    // The server drops a connection after 1500 ms idle. A second query 2500 ms later finds every pooled connection
+    // dead (younger than the pool's 4 s idle timeout, so still offered for reuse) and must retry each at once on a new
+    // connection. A third query after more than the idle timeout must not try them at all. The drop is long next to
+    // one query, so only these sleeps can outlast it: at 150 ms a slow host's own pauses between a query's requests
+    // also did, and its retries then counted against the third query.
     const a = std.testing.allocator;
     const object = try paddedParquet(a, S3_FIXTURE, 128 * 1024);
     defer a.free(object);
     var s3: FakeS3 = undefined;
-    try s3.start(object, 150);
+    try s3.start(object, 1500);
     defer s3.deinit();
 
     var server = try FakeServer.start();
@@ -1071,7 +1073,7 @@ test "lambda reopens S3 connections the server dropped while it sat idle, withou
     };
 
     const Step = struct { idle_ms: u64, stale: bool };
-    for ([_]Step{ .{ .idle_ms = 400, .stale = true }, .{ .idle_ms = 4300, .stale = false } }) |step| {
+    for ([_]Step{ .{ .idle_ms = 2500, .stale = true }, .{ .idle_ms = 4300, .stale = false } }) |step| {
         const ts: posix.timespec = .{ .sec = @intCast(step.idle_ms / 1000), .nsec = @intCast((step.idle_ms % 1000) * std.time.ns_per_ms) };
         _ = sys.nanosleep(&ts, null);
         const resp = try invoke(&server, a, body);

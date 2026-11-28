@@ -524,18 +524,31 @@ pub fn groupedCoded(
     return groupedCodedWithContext(ra, gpa, calls, keys, table, pos_base, batch, lookup, sel, budget, region, .{});
 }
 
-/// A key expression whose dictionary mapping preserves the source codes. Other expressions keep the row path.
+/// A key expression evaluated over its source column's dictionary, by code. Other expressions keep the row path.
 pub fn codedKeyRef(key: expr_ast.Expr) ?expr_ast.ColRef {
     if (key == .col_ref) return key.col_ref;
+    if (entryKeyRef(key)) |source| return source;
     if (key != .call or key.call.func != .regexp_replace) return null;
     const arg = key.call.args[0].*;
     return if (arg == .col_ref and arg.col_ref.expr_type == .str) arg.col_ref else null;
 }
 
+/// A calendar function of one INT96 column, whose value depends on the timestamp alone: it is evaluated once per
+/// dictionary entry, and entries with one value (the hours of a day) share a group code.
+pub fn entryKeyRef(key: expr_ast.Expr) ?expr_ast.ColRef {
+    if (key != .call) return null;
+    const arg = switch (key.call.func) {
+        .date_trunc, .date_part => key.call.args[1].*,
+        .cast_date => key.call.args[0].*,
+        else => return null,
+    };
+    return if (arg == .col_ref and arg.col_ref.physical_type == .INT96 and arg.isInt96()) arg.col_ref else null;
+}
+
 /// A single dictionary supplies all keys and values. Weighted folds are exact for counts, byte lengths and
 /// string extrema; arbitrary floating sums and faulting expressions retain their established row order.
 pub fn rewriteSource(calls: []const AggCall, keys: []const expr_ast.Expr) ?expr_ast.ColRef {
-    if (keys.len != 1 or keys[0] != .call) return null;
+    if (keys.len != 1 or keys[0] != .call or keys[0].call.func != .regexp_replace) return null;
     const source = codedKeyRef(keys[0]) orelse return null;
     for (calls) |call| {
         if (call.where != null or call.offset != 0 or call.func == .count_distinct) return null;
@@ -619,13 +632,20 @@ pub fn groupedCodedWithContext(
         }
     };
     const key_cols = try ra.alloc(Column, keys.len);
+    // Each key's dictionary plus a trailing null entry as group-key values, for an entry key already evaluated.
+    const entry_kd = try ra.alloc(?Column, keys.len);
     const strides = try ra.alloc(usize, keys.len);
     var space: usize = 1;
     for (keys, 0..) |k, i| {
         const source = codedKeyRef(k) orelse return false;
         const pos = lookup[source.col_idx] orelse return false;
         if (batch.cols[pos].codes() == null) return false;
-        const col = try expr_eval.evalCodedKey(ra, &batch.restrictedTo(sel), lookup, k);
+        entry_kd[i] = null;
+        const col = if (entryKeyRef(k) != null) entry: {
+            const e = (try entryKeyCodes(ra, batch.cols[pos], k, source, lookup.len)) orelse return false;
+            entry_kd[i] = e.keys;
+            break :entry e.col;
+        } else try expr_eval.evalCodedKey(ra, &batch.restrictedTo(sel), lookup, k);
         if (col.codes() == null or col.nullInfo().max_rep > 0) return false;
         key_cols[i] = col;
         strides[i] = space;
@@ -687,8 +707,8 @@ pub fn groupedCodedWithContext(
     @memset(gid_of, unresolved);
     // Each key's dictionary plus a trailing null entry, widened exactly as the row path widens key values.
     const kd_cols = try ra.alloc(Column, keys.len);
-    for (keys, key_cols, 0..) |k, col, i| {
-        kd_cols[i] = try keyDictColumn(ra, col, codedKeyRef(k).?, lookup.len);
+    for (keys, key_cols, entry_kd, kd_cols) |k, col, known, *kd| {
+        kd.* = known orelse try keyDictColumn(ra, col, codedKeyRef(k).?, lookup.len);
     }
     var scratch: std.ArrayList(u8) = .empty;
     const rows = try ra.alloc(usize, keys.len);
@@ -815,6 +835,85 @@ fn groupedHist(
 
 /// The dictionary of a key column as a group-key column: entries 0..n-1, then a null at n.
 pub fn keyDictColumn(ra: std.mem.Allocator, col: Column, c: expr_ast.ColRef, lookup_len: usize) !Column {
+    return dictKeyExpr(ra, col, .{ .col_ref = c }, c, lookup_len);
+}
+
+/// An entry key's column with its codes renumbered so entries of one key value share a code, which keeps one code
+/// per group and so the float folds' row order, and the key values of the renumbered dictionary plus its trailing
+/// null entry. Null, for the row path, when some entry's key fails (an instant past the timestamp range), which the
+/// row path raises only if a selected row holds it, or is NULL (`TRY_CAST`), which would give the NULL group a code
+/// beside the null slot.
+fn entryKeyCodes(
+    ra: std.mem.Allocator,
+    col: Column,
+    key: expr_ast.Expr,
+    c: expr_ast.ColRef,
+    lookup_len: usize,
+) !?struct { col: Column, keys: Column } {
+    const keyed = dictKeyExpr(ra, col, key, c, lookup_len) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    // A calendar key is a plain i64 lane, from which the renumbered entries' values are gathered.
+    if (keyed != .i64 or keyed.i64.codes != null or keyed.i64.unscaled != null or keyed.i64.max_rep > 0) return null;
+    const n = col.dictLen();
+    const kv = keyed.i64;
+    if (kv.def_levels) |dl| for (dl[0..n]) |d| if (d < kv.max_def) return null;
+    const remap = try ra.alloc(u32, n + 1);
+    const firsts = try ra.alloc(u32, n + 1);
+    var unique: u32 = 0;
+    var seen: KeyHashMapUnmanaged(u32) = .empty;
+    var one: std.ArrayList(u8) = .empty;
+    for (0..n) |e| {
+        one.clearRetainingCapacity();
+        try agg.serializeRowKey(&one, ra, &.{keyed}, e);
+        const got = try seen.getOrPut(ra, one.items);
+        if (!got.found_existing) {
+            got.key_ptr.* = try ra.dupe(u8, one.items);
+            got.value_ptr.* = unique;
+            firsts[unique] = @intCast(e);
+            unique += 1;
+        }
+        remap[e] = got.value_ptr.*;
+    }
+    if (unique == n) return .{ .col = col, .keys = keyed };
+    remap[n] = unique;
+    firsts[unique] = @intCast(n);
+    const reps = firsts[0 .. unique + 1];
+    var keys = kv;
+    const values = try ra.alloc(i64, reps.len);
+    for (values, reps) |*v, e| v.* = kv.values[e];
+    keys.values = values;
+    if (kv.def_levels) |dl| {
+        const levels = try ra.alloc(u32, reps.len);
+        for (levels, reps) |*l, e| l.* = dl[e];
+        keys.def_levels = levels;
+    }
+    return .{ .keys = .{ .i64 = keys }, .col = switch (col) {
+        inline else => |cc, tag| blk: {
+            var out = cc;
+            const codes = cc.codes.?;
+            const renumbered = try ra.alloc(u32, codes.len);
+            // A null row's code is a placeholder the dictionary need not cover.
+            for (renumbered, codes) |*o, code| o.* = remap[@min(code, n)];
+            out.codes = renumbered;
+            const dict = try ra.alloc(@TypeOf(cc.dict[0]), unique);
+            for (dict, reps[0..unique]) |*d, e| d.* = cc.dict[e];
+            out.dict = dict;
+            if (cc.dict_unscaled) |du| out.dict_unscaled = switch (du) {
+                inline else => |entries, dtag| ext: {
+                    const u = try ra.alloc(@TypeOf(entries[0]), unique);
+                    for (u, reps[0..unique]) |*d, e| d.* = entries[e];
+                    break :ext @unionInit(filter_eval.Exact, @tagName(dtag), u);
+                },
+            };
+            break :blk @unionInit(Column, @tagName(tag), out);
+        },
+    } };
+}
+
+/// `e`, a key over column `c` alone, evaluated once per entry of `col`'s dictionary plus a trailing null entry.
+fn dictKeyExpr(ra: std.mem.Allocator, col: Column, e: expr_ast.Expr, c: expr_ast.ColRef, lookup_len: usize) !Column {
     const n = col.dictLen();
     const dl = try ra.alloc(u32, n + 1);
     @memset(dl[0..n], 1);
@@ -844,7 +943,7 @@ pub fn keyDictColumn(ra: std.mem.Allocator, col: Column, c: expr_ast.ColRef, loo
     const lk = try ra.alloc(?usize, lookup_len);
     @memset(lk, null);
     lk[c.col_idx] = 0;
-    return expr_eval.evalGroupKeyExpr(ra, &fake, lk, .{ .col_ref = c });
+    return expr_eval.evalGroupKeyExpr(ra, &fake, lk, e);
 }
 
 /// `agg.serializeRowKey` with each key column at its own row.

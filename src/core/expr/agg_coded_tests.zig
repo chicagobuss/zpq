@@ -1474,3 +1474,134 @@ test "regression: a sketched admit pass folds float sums over more than 4096 gro
         }
     }
 }
+
+const Int96Key = struct {
+    var day_part: expr_ast.Expr = .{ .literal = .{ .str = "day" } };
+    var ts: expr_ast.Expr = .{ .col_ref = .{
+        .col_idx = 0,
+        .physical_type = .INT96,
+        .expr_type = .dec,
+        .dec = .{ .precision = 38, .scale = 0 },
+        .temporal = .ts_ns,
+    } };
+    const day_args = [_]*expr_ast.Expr{ &day_part, &ts };
+    const cast_args = [_]*expr_ast.Expr{&ts};
+    const trunc: expr_ast.Expr = .{ .call = .{
+        .func = .date_trunc,
+        .args = &day_args,
+        .result_type = .i64,
+        .depth = 2,
+        .temporal = .ts_us,
+        .part = .day,
+    } };
+    const cast: expr_ast.Expr = .{ .call = .{ .func = .cast_date, .args = &cast_args, .result_type = .i64, .depth = 2, .temporal = .date } };
+    const try_cast: expr_ast.Expr = .{ .call = .{ .func = .cast_date, .args = &cast_args, .result_type = .i64, .depth = 2, .temporal = .date, .lenient = true } };
+    const cost: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    const calls = [_]AggCall{
+        .{ .func = .sum, .arg = cost, .result = .f64, .where = null, .alias = "s" },
+        .{ .func = .count, .arg = null, .result = .i64, .where = null, .alias = "n" },
+    };
+
+    fn batch(a: std.mem.Allocator, exact: []const i128, codes: []const u32, defs: []const u32, costs: []const f64) ![]Column {
+        const scaled = try a.alloc(f64, exact.len);
+        for (exact, scaled) |e, *s| s.* = @floatFromInt(e);
+        const cols = try a.alloc(Column, 2);
+        cols[0] = .{ .f64 = .{
+            .values = &.{},
+            .codes = codes,
+            .dict = scaled,
+            .dict_unscaled = .{ .i128 = exact },
+            .def_levels = defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } };
+        cols[1] = .{ .f64 = .{ .values = costs } };
+        return cols;
+    }
+};
+
+fn rowSum(xs: []const f64) f64 {
+    var s: f64 = 0;
+    for (xs) |x| s += x;
+    return s;
+}
+
+test "INT96 calendar keys group by dictionary entry, merging the entries of one day" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(usize, 0), ac.entryKeyRef(Int96Key.trunc).?.col_idx);
+    try testing.expectEqual(@as(usize, 0), ac.entryKeyRef(Int96Key.cast).?.col_idx);
+    // A calendar key is no string rewrite, even under count(*) alone.
+    try testing.expect(ac.rewriteSource(Int96Key.calls[1..], &.{Int96Key.trunc}) == null);
+
+    const hour: i128 = 3_600_000_000_000;
+    const day = 24 * hour;
+    // Two entries of 1970-01-01, its last nanosecond among them, two of the day before and one of the day after.
+    const exact = [_]i128{ 3 * hour, -hour, day - 1, -day, day + 5 * hour };
+    const codes = [_]u32{ 0, 1, 2, 3, 4, 2, 0, 0, 1, 4 };
+    const defs = [_]u32{ 1, 1, 1, 1, 1, 1, 0, 1, 1, 1 };
+    const costs = [_]f64{ 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0 };
+    const cols = try Int96Key.batch(a, &exact, &codes, &defs, &costs);
+    const lookup = [_]?usize{ 0, 1 };
+    for ([_]expr_ast.Expr{ Int96Key.trunc, Int96Key.cast }) |key| {
+        var table = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer table.deinit();
+        var sel = try Sel.init(a, codes.len);
+        const b: filter_eval.Batch = .{ .cols = cols, .num_rows = codes.len };
+        try testing.expect(try groupedCoded(a, testing.allocator, &Int96Key.calls, &.{key}, &table, 0, &b, &lookup, &sel, null, null));
+        // 1970-01-01, 1969-12-31, 1970-01-02 and NULL, each summed in row order; a group is known by its count.
+        try testing.expectEqual(@as(usize, 4), table.groupCount());
+        // Added one row at a time, as f64: a comptime sum of the literals would round only once.
+        const want_sums = [_]f64{ rowSum(&.{ 0.1, 0.3, 0.6, 0.8 }), rowSum(&.{ 0.2, 0.4, 0.9 }), rowSum(&.{ 0.5, 1.0 }), 0.7 };
+        var seen: [4]bool = @splat(false);
+        for (0..4) |g| {
+            const i: usize = @intCast(4 - table.readAcc(g, 1, 2).count);
+            try testing.expect(!seen[i]);
+            seen[i] = true;
+            try testing.expectEqual(@as(u64, @bitCast(want_sums[i])), @as(u64, @bitCast(table.readAcc(g, 0, 2).sum_f.?)));
+        }
+    }
+}
+
+test "INT96 calendar keys decline a dictionary holding an instant the calendar cannot read" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Past the largest TIMESTAMP in microseconds: only the row path knows whether a selected row holds it.
+    const exact = [_]i128{ 0, @as(i128, std.math.maxInt(i64)) * 1000 + 1000 };
+    const codes = [_]u32{ 0, 0, 1 };
+    const defs = [_]u32{ 1, 1, 1 };
+    const costs = [_]f64{ 1, 2, 3 };
+    const cols = try Int96Key.batch(a, &exact, &codes, &defs, &costs);
+    const lookup = [_]?usize{ 0, 1 };
+    var table = agg.GroupTable.init(testing.allocator, 1 << 20);
+    defer table.deinit();
+    var sel = try Sel.init(a, codes.len);
+    sel.clearRange(2, 3);
+    const b: filter_eval.Batch = .{ .cols = cols, .num_rows = codes.len };
+    try testing.expect(!try groupedCoded(a, testing.allocator, &Int96Key.calls, &.{Int96Key.trunc}, &table, 0, &b, &lookup, &sel, null, null));
+    try testing.expectEqual(@as(usize, 0), table.groupCount());
+}
+
+test "INT96 calendar keys decline an entry TRY_CAST makes NULL, which would split the NULL group" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A day before DATE's range is NULL under TRY_CAST, as the NULL row is: one group, not a code beside the null slot.
+    const exact = [_]i128{ -(@as(i128, 1) << 31) * 86_400_000_000_000, 0 };
+    const codes = [_]u32{ 0, 0, 1 };
+    const defs = [_]u32{ 0, 1, 1 };
+    const costs = [_]f64{ 1, 2, 3 };
+    const cols = try Int96Key.batch(a, &exact, &codes, &defs, &costs);
+    const lookup = [_]?usize{ 0, 1 };
+    var table = agg.GroupTable.init(testing.allocator, 1 << 20);
+    defer table.deinit();
+    var sel = try Sel.init(a, codes.len);
+    const b: filter_eval.Batch = .{ .cols = cols, .num_rows = codes.len };
+    try testing.expect(!try groupedCoded(a, testing.allocator, &Int96Key.calls, &.{Int96Key.try_cast}, &table, 0, &b, &lookup, &sel, null, null));
+    try testing.expectEqual(@as(usize, 0), table.groupCount());
+}

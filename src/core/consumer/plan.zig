@@ -726,8 +726,7 @@ pub const ChunkDecoder = struct {
     fn keyGated(self: *const ChunkDecoder, keys: []const expr_ast.Expr) bool {
         const p = self.payload orelse return false;
         for (keys) |k| {
-            if (k != .col_ref) return true;
-            const ci = k.col_ref.col_idx;
+            const ci = if (k == .col_ref) k.col_ref.col_idx else (agg_coded.entryKeyRef(k) orelse return true).col_idx;
             if (ci < p.len and p[ci] and !(if (self.whole) |w| w[ci] else false)) return true;
         }
         return false;
@@ -922,7 +921,7 @@ pub fn planCodeUses(ra: std.mem.Allocator, in: AggRowGroup, target: AggTarget) !
     switch (target) {
         .grouped => |g| for (g.keys) |k| switch (k) {
             .col_ref => |c| mark(u.code, c.col_idx),
-            else => markExprValues(u, k),
+            else => if (agg_coded.entryKeyRef(k)) |c| mark(u.code, c.col_idx) else markExprValues(u, k),
         },
         .scalar => {},
     }

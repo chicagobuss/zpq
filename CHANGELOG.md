@@ -25,6 +25,8 @@
 
 - **A GROUP BY of one dictionary-encoded string key with a float SUM or AVG runs about a third faster**, such as the top 20 parent resources by cost behind `IS NOT NULL`. It now groups by dictionary code when a row group holds more than 4096 keys, reads the summed columns as dictionary codes when the filter is on the key itself, and uses the key's codes directly when the filter leaves no NULL key. Answers, including the bits of every float sum, are unchanged at every `-j`.
 
+- **A GROUP BY of `date_trunc`, `CAST AS DATE` or `EXTRACT`/`date_part` of a dictionary-encoded INT96 timestamp runs about 4× faster on a month of cost-report data**, such as the daily cost trend `GROUP BY date_trunc('day', line_item_usage_start_date)`. The calendar function is evaluated once per dictionary entry instead of once per row, and entries that share a value (the hours of one day) share one group, so rows fold by dictionary code as a GROUP BY of the timestamp itself does. Answers, including the bits of every float sum, are unchanged at every `-j`. `ZPQ_ENCODED=0` evaluates per row, as before.
+
 ## 0.6.2 — 2026-11-27
 
 Bug fixes and one performance improvement for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.

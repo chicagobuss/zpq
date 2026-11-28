@@ -303,7 +303,8 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
     // memory the query's ledger refused also runs on one worker (`FastPath.decode_memory`), and there once more on a
     // small decode budget, so the tables have nearly all of the ledger. A plain grouping a cost rule chose over a cut
     // gives way to that cut, with a serial retry for parallel table refusals. Each step only narrows (`narrowed`):
-    // at most seven general scans, plus the shared-string prefix, an admitted record scan and its serial decode retry
+    // at most seven general scans, plus an ordered GROUP BY's one-table rerun (`FastPath.ordered_parts`), the
+    // shared-string prefix, an admitted record scan and its serial decode retry
     // before the general chain. Each arms its paths only over inputs a scan reads again, whole, from the start.
     var attempt = joinPaths(args);
     const bound_filter = if (args.bound_aggregate) |b| b.filter else null;
@@ -406,6 +407,11 @@ pub fn narrowed(
     // A finished windowed source may already have discarded its pages. No budget retry can read it again.
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
+    // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
+    if (taken.contains(.ordered_parts)) {
+        next.ordered_parts = false;
+        return next;
+    }
     if (taken.contains(.grouped_distinct_bitmap)) {
         next.grouped_distinct_bitmap = .off;
         return next;
@@ -1617,11 +1623,23 @@ fn prepareAggregateWithMetas(
     defer if (!leave_tables) for (all_tables) |*gt| gt.deinit();
     errdefer if (leave_tables) for (all_tables) |*gt| gt.deinit();
     var block_cursor = std.atomic.Value(usize).init(0);
-    var merged_table = expr_agg.GroupTable.init(gpa, 0);
-    merged_table.shared = group_budget;
-    merged_table.fixed_stride = fixed_stride;
-    defer if (!leave_tables) merged_table.deinit();
-    errdefer if (leave_tables) merged_table.deinit();
+    // Ordered blocks merge into parts split by key hash, merged at once by the workers that finish blocks
+    // (`BlockMerge.partsFor`); one part under `ZPQ_ORDERED_PARTS=0`. Parts hold more beside the scan than the one
+    // table (each block's split, each part's first chunks, finishers that go on to their next block), so only a scan
+    // whose refusal can run again on one part (`FastPath.ordered_parts`) takes them: a windowed source's refusal is
+    // the query's, and keeps the single table's budget.
+    const merged_parts = try arena.alloc(expr_agg.GroupTable, if (use_blocks and args.ordered_parts and
+        allRescannable(args.inputs))
+        BlockMerge.partsFor(n_workers, group_budget.limit)
+    else
+        1);
+    for (merged_parts) |*gt| {
+        gt.* = expr_agg.GroupTable.init(gpa, 0);
+        gt.shared = group_budget;
+        gt.fixed_stride = fixed_stride;
+    }
+    defer if (!leave_tables) for (merged_parts) |*gt| gt.deinit();
+    errdefer if (leave_tables) for (merged_parts) |*gt| gt.deinit();
     var part_state: ?partagg.PartAgg = null;
     defer if (!leave_tables) if (part_state) |*p| p.deinit();
     // A refused scan runs again: what it held goes back, to the OS and to the query's ledger.
@@ -1709,6 +1727,7 @@ fn prepareAggregateWithMetas(
         if (spill_on) taken.insert(.spill);
         // Chosen by the cost rules rather than asked for, a partitioned plan has the plain one to fall back to.
         if (part_on and !args.partagg and rescannable) taken.insert(.partitioned);
+        if (merged_parts.len > 1) taken.insert(.ordered_parts);
         // Cuts hold worker tables too: competing quota draws must retain the serial retry.
         if (decision.strategy != .scalar and n_workers > 1 and rescannable) taken.insert(.worker_tables);
         if (decision.strategy == .plain_hash and !use_blocks and partAggSupported(args, agg_calls, true) and
@@ -1796,18 +1815,11 @@ fn prepareAggregateWithMetas(
             };
         }
     }
-    var block_merge: ?BlockMerge = if (use_blocks) .{
-        .tables = group_tables,
-        .merged = &merged_table,
-        .calls = agg_calls,
-        .gpa = gpa,
-        .done = blk: {
-            const d = try arena.alloc(std.atomic.Value(bool), n_tables);
-            @memset(d, .init(false));
-            break :blk d;
-        },
-        .ahead = n_workers,
-    } else null;
+    var block_merge: ?BlockMerge = if (use_blocks)
+        try .init(arena, gpa, group_tables, merged_parts, agg_calls, n_workers, group_budget)
+    else
+        null;
+    defer if (block_merge) |*m| m.deinit();
 
     var winners: WinnerCharge = .{ .ledger = if (group_by_keys == null) args.ledger else group_budget };
     errdefer winners.settle(0);
@@ -2077,7 +2089,7 @@ fn prepareAggregateWithMetas(
         const lists = if (args.merge_memory) |m| m.allocator() else gpa;
         const result_cut = resultCut(group_outputs.?, agg_calls, args.result_order, args.unordered);
         const out_tables: []expr_agg.GroupTable = if (use_blocks)
-            (&merged_table)[0..1]
+            merged_parts
         else if (dense_merged) blk: {
             for (group_tables) |gt| if (gt.groupCount() > 0) break :blk all_tables;
             break :blk all_tables[n_tables..];

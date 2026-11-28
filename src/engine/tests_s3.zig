@@ -539,6 +539,45 @@ test "a windowed S3 aggregate answers exactly as the up-front fetch does, whatev
     }
 }
 
+test "a windowed S3 ordered GROUP BY answers on the budget its one merged table fits, at every parallelism" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
+    const gpa = std.testing.allocator;
+    // 64 row groups of PLAIN 100-byte-prefixed keys under a float sum: ordered blocks. A windowed source cannot be
+    // read again after a refusal, so its merge must need no more than the one merged table does: the hash parts
+    // (`BlockMerge`) refused these budgets, which v0.6.2 answers.
+    const fixture = "ci/fixtures/parquet/ordered_budget.parquet";
+    const bytes = metadata.readFileSlice(fixture, gpa) catch return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    try fake.serveBytes("t/budget.parquet", bytes);
+    const keys = [_][]const u8{"t/budget.parquet"};
+    var q: QueryArgs = .{
+        .inputs = &.{},
+        .aggregate = "sum(v) AS s",
+        .group_by = "k",
+        .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
+    };
+    const whole = try fakeS3AggregateJson(gpa, &fake, &keys, q, null);
+    defer gpa.free(whole);
+    const one = [_][*:0]const u8{"ZPQ_ORDERED_PARTS=0"};
+    for ([_]struct { jobs: usize, kib: usize }{ .{ .jobs = 2, .kib = 11264 }, .{ .jobs = 7, .kib = 13056 } }) |point| {
+        q.parallelism = point.jobs;
+        q.max_memory = point.kib * 1024;
+        q.max_memory_explicit = q.max_memory;
+        for ([_][]const [*:0]const u8{ &.{}, &one }) |extra| {
+            const windowed = fakeS3AggregateJsonEnv(gpa, &fake, &keys, q, 1, extra) catch |err| {
+                std.debug.print("-j{d} --max-memory {d}K, {d} env: {s}\n", .{ point.jobs, point.kib, extra.len, @errorName(err) });
+                return err;
+            };
+            defer gpa.free(windowed);
+            try std.testing.expectEqualStrings(whole, windowed);
+        }
+    }
+}
+
 test "a suffix that covers the file serves a windowed aggregate from one GET per file" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");

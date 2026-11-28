@@ -194,6 +194,15 @@
     "pair_kind": "enable_partitioned"
   },
   {
+    "name": "ZPQ_ORDERED_PARTS",
+    "off": "0",
+    "cases": [
+      "ordered-parts:topk-not-null"
+    ],
+    "evidence": "unavailable",
+    "note": "an ordered GROUP BY's blocks merge into one table instead of hash parts; every key's partials meet in the same block order"
+  },
+  {
     "name": "ZPQ_SHARE_BLOCKS",
     "off": "0",
     "cases": [

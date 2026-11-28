@@ -10,7 +10,7 @@ SCENARIOS = {
         'filtered_records', 'filtered_records_ordered', 'group_stream', 'json_escape', 'list_int64',
         'many_tiny', 'min_fill', 'm1_finish',
         'mixed_codec', 'nested', 'nested_key',
-        'null_pages', 'overflow_rows', 'packed_count', 'partagg_budget', 'repeat_keys', 'scalar_strings', 'lambda_int8',
+        'null_pages', 'ordered_budget', 'overflow_rows', 'packed_count', 'partagg_budget', 'repeat_keys', 'scalar_strings', 'lambda_int8',
         'skew_filter', 'spawn_budget', 'topk', 'topn_budget', 'topn_descending', 'topn_gather', 'typed_root',
     )
 }

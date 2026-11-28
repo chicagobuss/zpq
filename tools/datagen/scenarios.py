@@ -518,6 +518,16 @@ def spawn_budget(out_dir):
         print(f"wrote {path} ({path.stat().st_size} bytes)")
 
 
+def ordered_budget(out_dir):
+    """the windowed S3 ordered GROUP BY budget test: 64 row groups of PLAIN 100-byte-prefixed keys, 40,001 of them,
+    with a float sum, which a small --max-memory holds in one merged table only just."""
+    rows = range(160_000)
+    table = pa.table({"k": ["ab" * 50 + str((i * 1709) % 40001) for i in rows], "v": [(i % 11) * 0.1 for i in rows]})
+    path = out_dir / "ordered_budget.parquet"
+    pq.write_table(table, path, row_group_size=2500, use_dictionary=False, compression="zstd")
+    print(f"wrote {path} ({path.stat().st_size} bytes)")
+
+
 def topk(out_dir):
     """the skewed GROUP BY fixture for the top-k merge tests in src/core/scan/."""
     ROWS_PER_GROUP = 1250

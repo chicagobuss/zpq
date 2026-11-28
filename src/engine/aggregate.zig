@@ -724,6 +724,7 @@ inline fn aggregateScanArgs(
             0,
         .auto_decode_batches = decode_rows_env == null,
         .dependent_keys = !envDisables(ctx.env, "ZPQ_GROUP_KEY_FD"),
+        .ordered_parts = !envDisables(ctx.env, "ZPQ_ORDERED_PARTS"),
         // Under a LIMIT, fetched values wait for the cut (`fetchAfterCut`).
         .defer_fetches = args.result_order.limit != null and !envDisables(ctx.env, "ZPQ_LATE_FETCH"),
         .expr_batch_rows = if (vars.getPosix("ZPQ_EXPR_BATCH_ROWS")) |v|

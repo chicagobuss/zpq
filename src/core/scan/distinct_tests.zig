@@ -945,7 +945,8 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
             var count: usize = 0;
             for (std.enums.values(FastPath)) |path| {
                 // Independent executor prefixes are checked below this general-chain walk.
-                if (path == .msd_records or path == .shared_strings or path == .grouped_distinct_bitmap) continue;
+                if (path == .msd_records or path == .shared_strings or path == .grouped_distinct_bitmap or
+                    path == .ordered_parts) continue;
                 if (path == .integer_records and (!st.a.integer_records or !st.a.typed_answer)) continue;
                 candidates[count] = path;
                 count += 1;
@@ -990,6 +991,13 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     const declined = narrowed(integer_args, integer_args, S.initMany(&.{.integer_records}), &integer_chain, false).?;
     try testing.expect(!declined.integer_records and declined.parallelism == args.parallelism);
     try testing.expect(!integer_chain.parts_tried);
+    // So are ordered parts: they arm only on ordered blocks, which no other plain path takes, and the rerun is the one
+    // merged table at the same parallelism, the chain from there the plain one's.
+    var parts_chain: Chain = .{ .parts_tried = false };
+    const one_table = narrowed(args, args, S.initMany(&.{ .ordered_parts, .worker_tables, .one_table_may_fit }), &parts_chain, true).?;
+    try testing.expect(!one_table.ordered_parts);
+    try testing.expectEqual(args.parallelism, one_table.parallelism);
+    try testing.expect(!parts_chain.parts_tried and !parts_chain.lean_tried);
     var strings_chain: Chain = .{ .parts_tried = false };
     const strings_declined = narrowed(args, args, S.initMany(&.{.shared_strings}), &strings_chain, false).?;
     try testing.expect(!strings_declined.shared_strings);

@@ -52,6 +52,8 @@ pub const FastPath = enum {
     pairs,
     partitioned,
     private_runs,
+    /// An ordered GROUP BY merged into hash parts (`BlockMerge`): its refusal runs again on the one merged table.
+    ordered_parts,
     /// A plain grouping the cost rules chose over a bounded cut (`fewEntries`, `selective_share`) from facts that
     /// cannot bound its table: its refusal runs the cut instead.
     plain_rule,
@@ -212,6 +214,9 @@ pub const MultiAggArgs = struct {
     /// Plain GROUP BY through shared partition tables (`partagg.zig`). The CLI sets this from `ZPQ_PARTAGG=1`.
     /// A count cut, sketch, census, or first-keys cut ignores it and keeps the per-worker tables.
     partagg: bool = false,
+    /// Ordered GROUP BY blocks merge into hash parts on every worker (`BlockMerge`). The CLI clears it from
+    /// `ZPQ_ORDERED_PARTS=0`: the one merged table, for path parity.
+    ordered_parts: bool = true,
     /// Admitted private runs for poorly reducing long composite count keys; a refusal retries shared partitions.
     private_runs: bool = true,
     /// Grouped count(DISTINCT) through sorted pairs (`distinctPairsCall`): where they pay (`pairsPay`), always, or

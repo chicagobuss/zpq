@@ -325,6 +325,18 @@ pub const GroupTable = struct {
         return self.insertVariable(false, key, true, agg_calls, pos, hash);
     }
 
+    /// The hash `getOrInsert` takes for `key` in table form: another table's `keyAt` of the same stride.
+    pub fn insertHash(self: *const GroupTable, key: []const u8) u64 {
+        return if (self.fixed_stride != 0) hashFixed(key) else std.hash.Wyhash.hash(0, key);
+    }
+
+    /// `getOrInsert` of a key in table form whose `insertHash` is known, into a table with no sketch or discovery.
+    pub fn getOrInsertHashed(self: *GroupTable, key: []const u8, agg_calls: []const AggCall, pos: u64, hash: u64) !u32 {
+        std.debug.assert(self.sketch == null and self.discovery == null);
+        if (self.fixed_stride != 0) return self.getOrInsertFixedHashed(key, agg_calls, pos, hash);
+        return self.insertVariable(false, key, true, agg_calls, pos, hash);
+    }
+
     /// A direct string table hashes unframed bytes once. Its arena still stores the canonical key frame, so all
     /// output consumers remain shared. Only a new global key writes that frame and copies its bytes.
     pub fn getOrInsertStringHashed(

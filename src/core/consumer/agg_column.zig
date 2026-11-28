@@ -51,6 +51,26 @@ pub fn decodeAggColumnCoded(
                     },
                 }
             },
+            .INT96 => blk: {
+                var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(chunk, cm.codec, levels, ra, decode_options, scratch);
+                reader.type_length = int96_mod.INT96_WIDTH;
+                reader.recycleDataPages();
+                _ = (try reader.coveredDictionary(n_leaves)) orelse break :blk null;
+                const result = (try reader.readAllCodes(n_leaves)) orelse break :blk null;
+                const c = switch (result) {
+                    .codes => |codes| codes,
+                    .values => break :blk null,
+                };
+                const exact = try ra.alloc(i128, c.dict.len);
+                const scaled = try ra.alloc(f64, c.dict.len);
+                for (c.dict, exact, scaled) |bytes, *ns, *value| {
+                    ns.* = int96_mod.int96ToNanos(bytes);
+                    value.* = @floatFromInt(ns.*);
+                }
+                var col = codedCol(f64, c, scaled, levels);
+                col.dict_unscaled = .{ .i128 = exact };
+                break :blk .{ .f64 = col };
+            },
             else => null,
         };
     }

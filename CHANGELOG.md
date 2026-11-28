@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Aggregate queries can filter and group dictionary-encoded INT96 timestamps by code while preserving exact epoch nanoseconds.
+
 ## 0.6.2 — 2026-11-27
 
 Bug fixes and one performance improvement for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.

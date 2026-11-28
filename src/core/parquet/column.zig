@@ -822,6 +822,10 @@ pub fn ColumnChunkReader(comptime T: type) type {
             }
         }
 
+        fn keepCodes(self: *const Self, entries: usize, leaves: usize) bool {
+            return entries != 0 and (self.options.any_dictionary or entries <= leaves / 8);
+        }
+
         fn readAllCodesImpl(self: *Self, num_leaves: usize) (Error || error{ShortDecode})!?CodedOrValues {
             if (self.levels.max_rep > 0) return null;
             // All-present pages are proven from the level stream's opening run (never a false positive) and their
@@ -847,7 +851,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                     if (dict_ptr) |p| {
                         if (p != d.ptr)
                             return .{ .values = try self.finishAsValues(codes, def_out, written, num_leaves) };
-                    } else if (d.len == 0 or (!self.options.any_dictionary and d.len > num_leaves / 8)) {
+                    } else if (!self.keepCodes(d.len, num_leaves)) {
                         // Near-unique dictionary: codes buy nothing over values, and per-entry work rivals per-row.
                         return .{ .values = try self.finishAsValues(codes, def_out, written, num_leaves) };
                     } else {
@@ -984,8 +988,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 if (remaining_in_page > 0) {
                     const first = dict_ptr == null;
                     const usable = self.active == .rle_dict and self.dictionary != null and
-                        self.dictionary.?.len != 0 and
-                        (self.options.any_dictionary or self.dictionary.?.len <= num_leaves / 8);
+                        self.keepCodes(self.dictionary.?.len, num_leaves);
                     if (first and !usable) {
                         // Nothing folded yet: decode this chunk as values in place instead of starting over.
                         return .{ .values = try self.finishAsValues(&.{}, null, 0, num_leaves) };
@@ -1294,12 +1297,21 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// every page header first, and the dictionary page only once they all qualify; never a data page's body.
         /// For a fresh reader.
         pub fn dictionaryOfEveryPage(self: *Self) Error!?[]const T {
+            return self.coveredDictionary(null);
+        }
+
+        // When a caller needs codes or nothing, decline mixed pages and costly dictionaries by header alone.
+        pub fn coveredDictionary(self: *Self, code_rows: ?usize) Error!?[]const T {
             try self.holdScratch();
             var dict_at: ?usize = null;
             while (try self.pages.peek()) |p| {
                 switch (p.header.type) {
                     .DICTIONARY_PAGE => {
                         if (dict_at != null) return error.UnexpectedDictionaryPage;
+                        if (code_rows) |n| {
+                            const dh = p.header.dictionary_page_header orelse return error.UnexpectedPage;
+                            if (!self.keepCodes(@intCast(dh.num_values), n)) return null;
+                        }
                         dict_at = self.pages.pos;
                     },
                     .INDEX_PAGE => {},

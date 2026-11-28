@@ -172,6 +172,11 @@ pub fn updateOneGroupedValuesWithContext(
 ) Error!void {
     _ = arena;
     if (call.func == .count_distinct) {
+        if (call.narrowInt96Values(values.?)) |nanos| {
+            var rows = sel.iterator();
+            while (rows.next()) |r| try accs[group_id_arr[r] * agg_len + agg_idx].distinct.insertI128(persist, nanos[r]);
+            return;
+        }
         return foldDistinctGrouped(persist, accs, group_id_arr, agg_idx, agg_len, values.?, sel, ctx);
     }
     var r: usize = 0;

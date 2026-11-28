@@ -13,6 +13,9 @@ name: Platform gate
 # Each job builds cold (no build cache), passes the runner's physical memory as --maxrss and its core count as -j,
 # and records what it took (.github/ci/resources.py) next to its receipts.
 #
+# Forgejo mirrors keep this workflow disabled in their Actions settings: it needs the hosted runners, and Forgejo 9
+# queues a job for a runner before it reads the job's if, so a guard in this file can't stop the wait.
+#
 # Not here, by name: the clickbench shard, whose ~14 GB of partitions don't fit a hosted runner's disk; it runs on
 # the fleet's build hosts (tools/check/fleet.sh). The canonical shard is also inside corpus, so it isn't run twice.
 
@@ -36,9 +39,9 @@ env:
   GATE: >-
     ubuntu-24.04:units-core ubuntu-24.04:units ubuntu-24.04:cases ubuntu-24.04:corpus ubuntu-24.04:os
     ubuntu-24.04:cpu ubuntu-24.04:libzpq
-    ubuntu-24.04-arm:units-core ubuntu-24.04-arm:units ubuntu-24.04-arm:corpus ubuntu-24.04-arm:os
-    ubuntu-24.04-arm:cpu ubuntu-24.04-arm:libzpq
-    macos-15:units macos-15:corpus macos-15:cpu
+    ubuntu-24.04-arm:units-core ubuntu-24.04-arm:units ubuntu-24.04-arm:cases ubuntu-24.04-arm:corpus
+    ubuntu-24.04-arm:os ubuntu-24.04-arm:cpu ubuntu-24.04-arm:libzpq
+    macos-15:units macos-15:cases macos-15:corpus macos-15:os macos-15:cpu macos-15:libzpq
     macos-15-intel:units-core macos-15-intel:units macos-15-intel:corpus macos-15-intel:cpu
 
 permissions:
@@ -135,10 +138,14 @@ jobs:
           tar -xzf cli.tar.gz
           "$ORACLE" --version
 
+      # Apple silicon runs its core units ReleaseSafe: in Debug, the test allocator's stack trace at every allocation
+      # and free (unwound from debug info on aarch64 macOS) takes them past the stage's hour; Debug runs elsewhere.
       - name: Full tier shard
+        env:
+          UNITS: ${{ matrix.runner == 'macos-15' && matrix.shard == 'units-core' && '-Dunits-optimize=ReleaseSafe' || '' }}
         run: >-
           "$PY" .github/ci/resources.py run "${{ matrix.runner }}-${{ matrix.shard }}" --
-          zig build check -Dtier=full -Dshard=${{ matrix.shard }} -Dduckdb="$ORACLE" -Dpython="$PY"
+          zig build check -Dtier=full -Dshard=${{ matrix.shard }} $UNITS -Dduckdb="$ORACLE" -Dpython="$PY"
           -j"$cores" --maxrss "$mem" --summary all
 
       - name: Keep the receipts and measurements

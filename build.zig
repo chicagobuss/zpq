@@ -405,6 +405,8 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     const Tier = enum { edit, commit, full };
     const tier = b.option(Tier, "tier", "Gate to run with `check`: edit, commit (default) or full") orelse .commit;
     const shard = b.option([]const u8, "shard", "Run one full-tier shard of tools/check/shards.json");
+    const UnitsOptimize = enum { Debug, ReleaseSafe };
+    const units_optimize = b.option(UnitsOptimize, "units-optimize", "Mode of the full tier's unit tests (default Debug)") orelse .Debug;
     const home = b.graph.environ_map.get("HOME") orelse "";
     const duckdb = cfg.duckdb;
     const python = b.option([]const u8, "python", "Python with PyArrow (readback, contracts)") orelse
@@ -453,7 +455,14 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     };
     if (tier == .full) {
         const debug = artifacts(b, cfg, .Debug);
-        for (debug.unit_tests) |t| if (add(b, &stages, wanted, runner, dir, tier_name, t.stage, "units", 3600)) |r| {
+        // ReleaseSafe keeps every safety check and the leak count, without the test allocator's stack trace at each
+        // allocation and free: aarch64 macOS unwinds those from debug info so slowly that the Debug units outlast
+        // their stage there.
+        const units = switch (units_optimize) {
+            .Debug => debug,
+            .ReleaseSafe => safe,
+        };
+        for (units.unit_tests) |t| if (add(b, &stages, wanted, runner, dir, tier_name, t.stage, "units", 3600)) |r| {
             r.addArg("--");
             r.addArtifactArg(t.exe);
         };

@@ -1,8 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 — 2026-11-29
+
+Faster queries over many files and over AWS Cost and Usage Report (CUR) exports, and date functions on INT96 timestamps, for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
+
+**Faster:**
 
 - Aggregate queries can filter and group dictionary-encoded INT96 timestamps by code while preserving exact epoch nanoseconds.
+
+- **A query over many local files parses their footers on several threads.** Each footer was parsed in turn on one thread before the scan, so a cold file's two metadata reads (its leading magic and its footer) waited one file at a time. They now wait beside each other on the query's threads (`-j`). On a 181-file cost-report month, a grouped count fell from about 110 to 49 ms cold and from 49 to 31 ms hot. Answers, error messages and exit codes are unchanged: a bad file is still named as the first one in input order. `ZPQ_FOOTER_PARSE=serial` parses on one thread, as before.
+
+- **A GROUP BY of one dictionary-encoded string key with a float SUM or AVG runs about a third faster**, such as the top 20 parent resources by cost behind `IS NOT NULL`. It now groups by dictionary code when a row group holds more than 4096 keys, reads the summed DOUBLE columns (and a string argument) as dictionary codes when the filter is on the key itself, and uses the key's codes directly when the filter leaves no NULL key. Answers, including the bits of every float sum, are unchanged at every `-j`.
+
+- **A GROUP BY with a DOUBLE sum or average over millions of groups merges its partial results on several threads.** To keep a float sum's bits the same at every `-j`, such a query folds fixed blocks of the input into tables of their own and merges them in input order. That merge ran on one thread into one table, and with millions of groups the other threads waited on it for most of the query. The merged groups are now split by key hash into parts, each merging the blocks in input order on whichever thread is free, so every group still adds its partial sums in the same order. Ranking 2.2 million resources by cost over a 181-file cost-report month fell from about 9.5 to 6.2 s. Answers are unchanged, and so is the memory a query needs: a scan the parts make too big for `--max-memory` runs again on one table, and an input that cannot be read twice (a windowed S3 read) keeps the one table. `ZPQ_ORDERED_PARTS=0` merges into one table, as before.
+
+- **A GROUP BY of `date_trunc`, `CAST AS DATE` or `EXTRACT`/`date_part` of a dictionary-encoded INT96 timestamp groups by dictionary entry**, such as the daily cost trend `GROUP BY date_trunc('day', line_item_usage_start_date)`, with or without a filter on another column. The calendar function is evaluated once per dictionary entry instead of once per row, and entries that share a value (the hours of one day) share one group, so rows fold by dictionary code as a GROUP BY of the timestamp itself does. A row group whose dictionary holds an entry the function cannot read, or one it makes NULL (`TRY_CAST`), is evaluated per row, as are other functions of the column (`strftime`, arithmetic), a calendar key beside a computed key that is not one of these, calendar expressions in a WHERE, and INT64 TIMESTAMP and DATE columns. Answers, including the bits of every float sum, are unchanged at every `-j`. `ZPQ_ENCODED=0` evaluates per row.
+
+- **`count(DISTINCT)` of a DECIMAL column keeps a value that fits 64 bits as a 64-bit key**, as it does an integer, however wide the column is stored. A GROUP BY's groups then keep a few values inline instead of each holding a set of 128-bit keys: `count(DISTINCT)` of a DECIMAL by a 10,000-value key runs about 20% faster than in 0.6.2, and INT96 timestamps, now read exactly, as fast as before. Values past 64 bits still count exactly beside the rest. Answers are unchanged. Known limitation: a `count(DISTINCT)` set holding values wider than 64 bits (wide DECIMALs, INT96 instants far from today) in a few large groups is up to about 40% slower than in 0.6.2.
+
+**Queries that now answer:**
 
 - **Calendar expressions accept Parquet INT96 timestamps.** Use `date_trunc`, `CAST AS DATE`, `CAST AS TIMESTAMP`,
   `EXTRACT`, `date_part` and `strftime` to filter, group, sort or aggregate INT96 data. Calendar operations keep the last
@@ -15,19 +31,9 @@
   numeric branches mixed with INT96. An out-of-range INT96 becomes NULL under TRY_CAST to text.
   DATE and TIMESTAMP literals can appear on either side of a comparison with an INT96 column.
 
+**Changed:**
+
 - sum and avg over INT96 timestamp columns are refused by name. zpq 0.6.2 answered them as raw nanosecond numbers.
-
-**Performance:**
-
-- **A GROUP BY with a DOUBLE sum or average over millions of groups merges its partial results on several threads.** To keep a float sum's bits the same at every `-j`, such a query folds fixed blocks of the input into tables of their own and merges them in input order. That merge ran on one thread into one table, and with millions of groups the other threads waited on it for most of the query. The merged groups are now split by key hash into parts, each merging the blocks in input order on whichever thread is free, so every group still adds its partial sums in the same order. Ranking 2.2 million resources by cost over a 181-file cost-report month fell from about 9.5 to 6.2 s. Answers are unchanged, and so is the memory a query needs: a scan the parts make too big for `--max-memory` runs again on one table, and an input that cannot be read twice (a windowed S3 read) keeps the one table. `ZPQ_ORDERED_PARTS=0` merges into one table, as before.
-
-- **A query over many local files parses their footers on several threads.** Each footer was parsed in turn on one thread before the scan, so a cold file's two metadata reads (its leading magic and its footer) waited one file at a time. They now wait beside each other on the query's threads (`-j`). On a 181-file cost-report month, a grouped count fell from about 110 to 49 ms cold and from 49 to 31 ms hot. Answers, error messages and exit codes are unchanged: a bad file is still named as the first one in input order. `ZPQ_FOOTER_PARSE=serial` parses on one thread, as before.
-
-- **A GROUP BY of one dictionary-encoded string key with a float SUM or AVG runs about a third faster**, such as the top 20 parent resources by cost behind `IS NOT NULL`. It now groups by dictionary code when a row group holds more than 4096 keys, reads the summed DOUBLE columns (and a string argument) as dictionary codes when the filter is on the key itself, and uses the key's codes directly when the filter leaves no NULL key. Answers, including the bits of every float sum, are unchanged at every `-j`.
-
-- **`count(DISTINCT)` of a DECIMAL column keeps a value that fits 64 bits as a 64-bit key**, as it does an integer, however wide the column is stored. A GROUP BY's groups then keep a few values inline instead of each holding a set of 128-bit keys: `count(DISTINCT)` of a DECIMAL by a 10,000-value key runs about 20% faster than in 0.6.2, and INT96 timestamps, now read exactly, as fast as before. Values past 64 bits still count exactly beside the rest. Answers are unchanged.
-
-- **A GROUP BY of `date_trunc`, `CAST AS DATE` or `EXTRACT`/`date_part` of a dictionary-encoded INT96 timestamp groups by dictionary entry**, such as the daily cost trend `GROUP BY date_trunc('day', line_item_usage_start_date)`, with or without a filter on another column. The calendar function is evaluated once per dictionary entry instead of once per row, and entries that share a value (the hours of one day) share one group, so rows fold by dictionary code as a GROUP BY of the timestamp itself does. A row group whose dictionary holds an entry the function cannot read, or one it makes NULL (`TRY_CAST`), is evaluated per row, as are other functions of the column (`strftime`, arithmetic), a calendar key beside another computed key, calendar expressions in a WHERE, and INT64 TIMESTAMP and DATE columns. Answers, including the bits of every float sum, are unchanged at every `-j`. `ZPQ_ENCODED=0` evaluates per row.
 
 ## 0.6.2 — 2026-11-27
 

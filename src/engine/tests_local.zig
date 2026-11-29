@@ -2323,7 +2323,7 @@ test "footers parsed on several threads draw on a charged budget as one thread's
         fn run(env: std.process.Environ, inputs: []const []const u8, j: usize, limit: usize, diag: *Diag) !Run {
             var budget: memory.SharedBudget = .{ .limit = limit };
             defer std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic)) catch @panic("budget not given back");
-            var charged: memory.Charged = .{ .child = std.testing.allocator, .budget = &budget };
+            var charged: memory.Charged = .{ .child = std.testing.allocator, .budget = &budget, .grow_in_place = false };
             var state = std.heap.ArenaAllocator.init(charged.allocator());
             defer state.deinit();
             const a = state.allocator();

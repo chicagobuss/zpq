@@ -677,6 +677,12 @@ pub const Charged = struct {
     refused: std.atomic.Value(bool) = .init(false),
     /// Set by the first draw, and kept: whether this allocator has held any of the budget.
     drew: std.atomic.Value(bool) = .init(false),
+    /// False under an arena whose refusals must depend only on what it is asked for: the arena then takes a new block
+    /// where it would have grown its newest one in place. Whether `child` can grow a block in place depends on what it
+    /// allocated before (a bucketing allocator grows one only while nothing follows it in its bucket), and a grown
+    /// block sizes the arena's next one, so the same parse could draw differently from run to run and be refused at a
+    /// different file.
+    grow_in_place: bool = true,
 
     pub fn allocator(self: *Charged) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -707,7 +713,7 @@ pub const Charged = struct {
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
         const self: *Charged = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len and !self.take(new_len - memory.len)) return false;
+        if (new_len > memory.len and (!self.grow_in_place or !self.take(new_len - memory.len))) return false;
         if (!self.child.rawResize(memory, alignment, new_len, ret)) {
             if (new_len > memory.len) self.budget.release(new_len - memory.len);
             return false;
@@ -754,6 +760,24 @@ test "Charged draws what it hands out, gives it back on free, and refuses past t
     list.deinit(a);
     a.free(x);
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+}
+
+test "an arena over Charged without growth in place draws the same whatever its child can grow" {
+    // A fixed buffer grows its newest allocation in place while it has room; page mappings only within a page.
+    const buf = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(buf);
+    var peaks: [2]usize = undefined;
+    for (&peaks, 0..) |*peak, i| {
+        var fixed: std.heap.FixedBufferAllocator = .init(buf);
+        var budget: SharedBudget = .{ .limit = std.math.maxInt(usize) };
+        var c: Charged = .{ .child = if (i == 0) fixed.allocator() else std.heap.page_allocator, .budget = &budget, .grow_in_place = false };
+        var arena = std.heap.ArenaAllocator.init(c.allocator());
+        for (0..400) |k| _ = try arena.allocator().alloc(u8, 64 + k * 37 % 3000);
+        arena.deinit();
+        try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        peak.* = budget.peak.load(.monotonic);
+    }
+    try std.testing.expectEqual(peaks[0], peaks[1]);
 }
 
 test "Charged gives back the draw when its child fails" {

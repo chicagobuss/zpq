@@ -19,7 +19,9 @@ pub const MergeColumn = struct { function: []const u8, name: []const u8 };
 
 pub fn prepare(ctx: types.Context, args: types.QueryArgs, result_limit: usize, version: u32) ![]u8 {
     var ledger: memory.SharedBudget = .{ .limit = args.max_memory };
-    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
+    // Blocks, never grown in place: the footers' parse then refuses at the same file on one thread, after a refused
+    // parse on several (`parallelMetas`), and on any platform.
+    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger, .grow_in_place = false };
     return prepareOver(ctx, args, result_limit, version, charged.allocator(), &ledger) catch |err| return charged.refusal(err);
 }
 

@@ -1,6 +1,6 @@
 {
   "fixtures": [
-    {"script": "tools/check/prepare_int96.py", "files": ["int96_part0", "int96_part1", "whole_dict", "whole_plain", "width"]},
+    {"script": "tools/check/prepare_int96.py", "files": ["int96_part0", "int96_part1", "whole_dict", "whole_plain", "width", "width_first", "dec_width"]},
     {"name": "whole", "glob": "whole_*.parquet"},
     {"name": "parts", "glob": "int96_part*.parquet"}
   ],
@@ -32,6 +32,11 @@
     {"id": "int96-dict:refuse-quantile_cont", "fixture": "whole", "cli": ["query", "--query", "SELECT quantile_cont(t,0.5) AS v FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "type mismatch in expression `quantile_cont(INT96)`", "exit": 2, "no_output": true}},
     {"id": "int96-dict:refuse-string_agg", "fixture": "whole", "cli": ["query", "--query", "SELECT string_agg(t) AS v FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "type mismatch in expression `string_agg(INT96)`", "exit": 2, "no_output": true}},
     {"id": "int96-dict:refuse-arg_min", "fixture": "whole", "cli": ["query", "--query", "SELECT arg_min(t,s) AS v FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "type mismatch in expression `arg_min(INT96)`", "exit": 2, "no_output": true}},
-    {"id": "int96-dict:refuse-arg_max", "fixture": "whole", "cli": ["query", "--query", "SELECT arg_max(t,s) AS v FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "type mismatch in expression `arg_max(INT96)`", "exit": 2, "no_output": true}}
+    {"id": "int96-dict:refuse-arg_max", "fixture": "whole", "cli": ["query", "--query", "SELECT arg_max(t,s) AS v FROM '{path}'", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "type mismatch in expression `arg_max(INT96)`", "exit": 2, "no_output": true}},
+    {"id": "int96-dict:width-first-distinct", "fixture": "width_first", "axes": "paths", "sql": "SELECT count(DISTINCT t) AS d FROM '{path}'", "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT t) AS d FROM '{path}'"}},
+    {"id": "int96-dict:width-first-distinct-grouped", "fixture": "width_first", "axes": "paths", "sql": "SELECT g AS k, count(DISTINCT t) AS d, count(t) AS n FROM '{path}' GROUP BY k ORDER BY k", "oracle": {"compare": "ordered", "sql": "SELECT g AS k, count(DISTINCT t) AS d, count(t) AS n FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "int96-dict:dec-width-distinct", "fixture": "dec_width", "axes": "paths", "sql": "SELECT count(DISTINCT dec) AS d FROM '{path}'", "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT dec) AS d FROM '{path}'"}},
+    {"id": "int96-dict:dec-width-distinct-grouped", "fixture": "dec_width", "axes": "paths", "sql": "SELECT g AS k, count(DISTINCT dec) AS d FROM '{path}' GROUP BY k ORDER BY k", "oracle": {"compare": "ordered", "sql": "SELECT g AS k, count(DISTINCT dec) AS d FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "int96-dict:dec-width-distinct-filtered", "fixture": "dec_width", "axes": "paths", "sql": "SELECT g AS k, count(DISTINCT dec) AS d FROM '{path}' WHERE g < 2 GROUP BY k ORDER BY k", "oracle": {"compare": "ordered", "sql": "SELECT g AS k, count(DISTINCT dec) AS d FROM '{path}' WHERE g < 2 GROUP BY k ORDER BY k"}}
   ]
 }

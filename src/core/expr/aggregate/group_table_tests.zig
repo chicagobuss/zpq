@@ -1234,3 +1234,68 @@ test "group buffer overlap is funded before replacement" {
     try std.testing.expectEqual(@as(usize, 0), counter.live);
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
+
+test "regression: count(DISTINCT) of exact integers holds one image per value across widths, sets and partitions" {
+    const a = testing.allocator;
+    const wide: i128 = @as(i128, std.math.maxInt(i64)) + 7;
+    var budget: SharedBudget = .{ .limit = 64 << 20 };
+    {
+        // Narrow values, then a wide one widens the set, then the narrow ones again (as i128 and as u64).
+        var set: DistinctSet = .{ .shared = &budget };
+        defer set.deinit(a);
+        for (0..40) |i| try set.insertI128(a, @as(i128, @intCast(i)) - 20);
+        try testing.expect(set.val_set == .u64 or set.val_set == .bitmap);
+        try set.insertI128(a, wide);
+        try testing.expect(set.val_set == .i128);
+        for (0..40) |i| try set.insertI128(a, @as(i128, @intCast(i)) - 20);
+        try set.insertU64(a, @bitCast(@as(i64, -20)));
+        try testing.expectEqual(@as(usize, 41), set.count());
+
+        // Merged both ways with a set that stayed narrow and one that holds the wide value only.
+        var narrow: DistinctSet = .{ .shared = &budget };
+        defer narrow.deinit(a);
+        for (0..60) |i| try narrow.insertI128(a, @as(i128, @intCast(i)) - 20);
+        var widened: DistinctSet = .{ .shared = &budget };
+        defer widened.deinit(a);
+        try widened.insertI128(a, wide);
+        try widened.insertI128(a, -20);
+        try narrow.merge(&widened, a);
+        try testing.expectEqual(@as(usize, 61), narrow.count());
+        try set.merge(&narrow, a);
+        try testing.expectEqual(@as(usize, 61), set.count());
+    }
+    {
+        // Partitioned sets route each value by its one image, so partition-wise merges stay exact.
+        var left: DistinctSet = .{};
+        defer left.deinit(a);
+        try left.initPartitions(a, &budget);
+        var right: DistinctSet = .{};
+        defer right.deinit(a);
+        try right.initPartitions(a, &budget);
+        for (0..500) |i| try left.insertI128(a, @intCast(i));
+        try left.insertI128(a, wide);
+        for (250..750) |i| try right.insertU64(a, i);
+        try right.insertI128(a, wide);
+        try left.merge(&right, a);
+        try testing.expectEqual(@as(usize, 751), left.count());
+    }
+    {
+        // A group's inline accumulator keeps narrow exact values inline, and spills to a widened set for a wide one.
+        var acc: DistinctAcc = .initEmpty(&budget);
+        defer acc.deinit(a);
+        try acc.insertI128(a, -1);
+        try acc.insertI128(a, 5);
+        try testing.expect(acc.heap() == null);
+        try acc.insertI128(a, wide);
+        try acc.insertI128(a, -1);
+        try acc.insertU64(a, 5);
+        try testing.expectEqual(@as(usize, 3), acc.count());
+        var other: DistinctAcc = .initEmpty(&budget);
+        defer other.deinit(a);
+        try other.insertI128(a, 5);
+        try other.insertI128(a, 6);
+        try acc.mergeFrom(other, a);
+        try testing.expectEqual(@as(usize, 4), acc.count());
+    }
+    try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+}

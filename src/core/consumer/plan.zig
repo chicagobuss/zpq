@@ -624,9 +624,10 @@ pub fn foldWantsCodes(target: AggTarget, ci: usize, rg: *const schema.RowGroup) 
 }
 
 /// Whether every aggregate of a group that reads column `ci` reads its codes through the dictionary: a bare SUM or
-/// AVG of a DOUBLE (`FloatRoot.coded`), a bare argument of a string, or of count(DISTINCT). Every other fold
-/// materializes codes into a row-sized copy (`agg_coded.materialize`), which for a gated column costs more than
-/// decoding its values at the survivors.
+/// AVG of a DOUBLE (`FloatRoot.coded`), or a bare argument of a string. Every other fold materializes codes into a
+/// row-sized copy (`agg_coded.materialize`), which for a gated column costs more than decoding its values at the
+/// survivors. That includes count(DISTINCT) of a number: its coded bitset and histogram fit only small group ×
+/// entry spaces, and a DECIMAL or INT96 copy writes an exact lane and a float lane per row.
 pub fn foldReadsCodes(target: AggTarget, ci: usize, cm: schema.ColumnMetaData) bool {
     if (target != .grouped) return false;
     for (target.grouped.keys) |k| if (exprMentions(k, ci)) return false;
@@ -637,8 +638,7 @@ pub fn foldReadsCodes(target: AggTarget, ci: usize, cm: schema.ColumnMetaData) b
         const arg = call.arg orelse continue;
         if (!exprMentions(arg, ci)) continue;
         if (arg != .col_ref or call.where != null or call.offset != 0 or call.func.extended()) return false;
-        const reads = call.func == .count_distinct or arg.col_ref.expr_type == .str or
-            (cm.type == .DOUBLE and agg_coded.floatSum(call));
+        const reads = arg.col_ref.expr_type == .str or (cm.type == .DOUBLE and agg_coded.floatSum(call));
         if (!reads) return false;
         any = true;
     }

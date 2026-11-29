@@ -169,13 +169,6 @@ pub const AggCall = struct {
     sep: []const u8 = ",",
     /// The values `arg_max` and `arg_min` order by; `arg` is what they return.
     arg2: ?expr_ast.Expr = null,
-
-    // INT96 chunks can decode to either exact width. DISTINCT keys must agree across chunks.
-    pub fn narrowInt96Values(self: AggCall, col: filter_eval.Batch.Column) ?[]const i64 {
-        const arg = self.arg orelse return null;
-        if (col == .i64 and arg == .col_ref and arg.col_ref.physical_type == .INT96) return col.i64.values;
-        return null;
-    }
 };
 
 /// How an aggregate folds, and what it emits in the final 1-row parquet:

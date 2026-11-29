@@ -507,6 +507,8 @@ pub const DistinctSet = struct {
                 self.settleMap(u64, map.capacity(), map.count(), u64_entry_bytes);
             },
             .bitmap => try self.insertBitmap(allocator, v),
+            // A set widened for an exact integer past 64 bits (`insertI128`) takes the rest sign-extended.
+            .inline_i128, .i128 => try self.insertWide(allocator, @as(i64, @bitCast(v))),
             .u64 => |*s| {
                 if (s.available == 0) {
                     @branchHint(.cold);
@@ -644,12 +646,50 @@ pub const DistinctSet = struct {
         self.settleMap(u64, map.capacity(), map.count(), u64_entry_bytes);
     }
 
+    /// An exact integer (an INT96 instant, a DECIMAL's unscaled value). One that fits 64 bits is held as the
+    /// 64-bit value `insertU64` takes, in every set and partition, whatever width the chunk decoded to: each value
+    /// has one image, so sets fed by narrow and wide chunks of a column merge exactly, and a set holds 128-bit
+    /// entries only once a value needs them (`widen`).
     pub fn insertI128(self: *DistinctSet, allocator: std.mem.Allocator, v: i128) !void {
+        if (std.math.cast(i64, v)) |n| return self.insertU64(allocator, @bitCast(n));
         if (self.parts) |parts| {
             const h = std.hash.Wyhash.hash(0, std.mem.asBytes(&v));
             const p = partOf(h, parts.len);
             return parts[p].insertI128(allocator, v);
         }
+        try self.widen(allocator);
+        return self.insertWide(allocator, v);
+    }
+
+    /// Re-holds a set of 64-bit integers as 128-bit entries, sign-extended, for a value past 64 bits.
+    fn widen(self: *DistinctSet, allocator: std.mem.Allocator) !void {
+        var held: std.ArrayList(i128) = .empty;
+        defer held.deinit(allocator);
+        switch (self.val_set) {
+            .none, .inline_i128, .i128 => return,
+            .inline_u64 => |s| for (s.vals[0..s.len]) |x| try held.append(allocator, @as(i64, @bitCast(x))),
+            .bitmap => |bits| {
+                var it = bits.iterator();
+                while (it.next()) |bit| try held.append(allocator, @as(i64, @bitCast(bits.base + bit)));
+            },
+            .u64 => |m| {
+                var it = m.keyIterator();
+                while (it.next()) |x| try held.append(allocator, @as(i64, @bitCast(x.*)));
+            },
+            else => return error.UnsupportedAggType,
+        }
+        switch (self.val_set) {
+            .u64 => |*m| m.deinit(allocator),
+            .bitmap => |b| allocator.free(b.words),
+            else => {},
+        }
+        self.allocated_bytes -= held.items.len * u64_entry_bytes + self.map_extra;
+        self.map_extra = 0;
+        self.val_set = .none;
+        for (held.items) |x| try self.insertWide(allocator, x);
+    }
+
+    fn insertWide(self: *DistinctSet, allocator: std.mem.Allocator, v: i128) !void {
         switch (self.val_set) {
             .none => {
                 const entry_size = 32;
@@ -1048,8 +1088,9 @@ pub const DistinctAcc = struct {
         return self.insertU64(allocator, @bitCast(f));
     }
 
+    /// As `DistinctSet.insertI128`: a value that fits 64 bits stays inline as one.
     pub fn insertI128(self: *DistinctAcc, allocator: std.mem.Allocator, v: i128) !void {
-        if (self.tag() != 0 and self.tag() != heap_mark) return error.UnsupportedAggType;
+        if (std.math.cast(i64, v)) |n| return self.insertU64(allocator, @bitCast(n));
         const ds = try self.ensureHeap(allocator);
         try ds.insertI128(allocator, v);
     }

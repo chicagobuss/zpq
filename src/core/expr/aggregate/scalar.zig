@@ -771,7 +771,7 @@ pub fn updateOneWithCharge(
 
     switch (call.func) {
         .count => state.count += sel.count(),
-        .count_distinct => try foldDistinct(persist, state, call, values.?, sel),
+        .count_distinct => try foldDistinct(persist, state, values.?, sel),
         .sum => try foldSum(state, values.?, sel, u64_col, call.offset, if (input.gathered_from) |*g| g else null),
         .min => if (call.result == .bytes)
             try foldMinMaxBytesWithCharge(persist, true, state, values.?, sel, charge)
@@ -943,15 +943,9 @@ fn sharedIntegerStats(comptime ops: u3, vals: anytype, sel: *const filter_select
 fn foldDistinct(
     persist: std.mem.Allocator,
     state: *Accumulator,
-    call: AggCall,
     col: filter_eval.Batch.Column,
     sel: *const filter_selection.SelectionVector,
 ) Error!void {
-    if (call.narrowInt96Values(col)) |nanos| {
-        var rows = sel.iterator();
-        while (rows.next()) |r| try state.distinct.insertI128(persist, nanos[r]);
-        return;
-    }
     var r: usize = 0;
     while (r < sel.len) : (r += 1) {
         if (sel.isActive(r)) try state.distinct.insertColRow(persist, col, r);

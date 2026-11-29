@@ -36,3 +36,17 @@ times = [t0] * 64 + list(range(t0, t0 + 64)) + [253_402_214_400, t0] * 32
 pq.write_table(pa.table({"t": pa.array(times, pa.timestamp("s")), "g": [0, 1] * 96}),
                sys.argv[5], row_group_size=64, use_deprecated_int96_timestamps=True,
                use_dictionary=True, write_statistics=False)
+
+# DISTINCT sets holding 64-bit and wider values at once. The wide row group comes first, so a worker widens its sets
+# before it meets the narrow values the other row groups repeat; NULLs too.
+times = [253_402_214_400, t0, None, t0 + 1] * 16 + [t0] * 64 + list(range(t0, t0 + 64))
+pq.write_table(pa.table({"t": pa.array(times, pa.timestamp("s")), "g": [0, 1] * 96}),
+               sys.argv[6], row_group_size=64, use_deprecated_int96_timestamps=True,
+               use_dictionary=True, write_statistics=False)
+# A DECIMAL(38,4) whose row groups hold values that fit 64 bits, values past them, and both.
+from decimal import Decimal
+small = [Decimal(i % 7) / 4 for i in range(64)]
+huge = [Decimal(10) ** 30 + i % 5 for i in range(32)] + [Decimal(i % 7) / 4 for i in range(32)]
+pq.write_table(pa.table({"dec": pa.array(small + huge + [None] * 8 + small[::-1], pa.decimal128(38, 4)),
+                         "g": ([0, 1, 2] * 67)[:200]}),
+               sys.argv[7], row_group_size=64, use_dictionary=True, write_statistics=False)

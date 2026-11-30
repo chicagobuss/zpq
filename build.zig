@@ -588,19 +588,23 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     b.step("check", "Run a gate: -Dtier=edit|commit|full [-Dshard=NAME]; receipts in zig-out/receipts").dependOn(&verdict.step);
 }
 
-/// The case files a tier runs: every file under tools/check/cases, less the full tier's own sweeps.
+/// The case files a tier runs: every file under tools/check/cases, less the full tier's own sweeps, and the type
+/// contracts under tools/check/contracts.
 fn caseFiles(b: *std.Build, full_only: bool) []const []const u8 {
     const full = [_][]const u8{ "corpus.json", "decode_errors.json", "hardware.json", "clickbench.json" };
-    var dir = b.root.openDir(b.graph.io, "tools/check/cases", .{ .iterate = true }) catch @panic("tools/check/cases");
-    defer dir.close(b.graph.io);
     var out: std.ArrayList([]const u8) = .empty;
-    var it = dir.iterate();
-    while (it.next(b.graph.io) catch @panic("tools/check/cases")) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".json")) continue;
-        const is_full = for (full) |f| {
-            if (std.mem.eql(u8, f, e.name)) break true;
-        } else false;
-        if (is_full == full_only) out.append(b.allocator, b.fmt("tools/check/cases/{s}", .{e.name})) catch @panic("OOM");
+    for ([_][]const u8{ "tools/check/cases", "tools/check/contracts" }) |path| {
+        if (full_only and !std.mem.endsWith(u8, path, "cases")) continue;
+        var dir = b.root.openDir(b.graph.io, path, .{ .iterate = true }) catch @panic(path);
+        defer dir.close(b.graph.io);
+        var it = dir.iterate();
+        while (it.next(b.graph.io) catch @panic(path)) |e| {
+            if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".json")) continue;
+            const is_full = for (full) |f| {
+                if (std.mem.eql(u8, f, e.name)) break true;
+            } else false;
+            if (is_full == full_only) out.append(b.allocator, b.fmt("{s}/{s}", .{ path, e.name })) catch @panic("OOM");
+        }
     }
     std.mem.sort([]const u8, out.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {

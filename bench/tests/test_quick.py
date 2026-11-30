@@ -52,7 +52,7 @@ class Quick(unittest.TestCase):
         counter = self.root / (name + ".count")
         path.write_text(
             "#!" + sys.executable + "\nimport sys,time,pathlib\n"
-            "if '--version' in sys.argv:\n print('zpq " + sha[:12] + "\\noptimize=ReleaseFast cpu=baseline strip=true');sys.exit(0)\n"
+            "if '--version' in sys.argv:\n print('zpq " + sha[:12] + "\\noptimize=fast cpu=baseline strip=true');sys.exit(0)\n"
             "p=pathlib.Path(" + repr(str(counter)) + ")\n"
             "n=int(p.read_text()) if p.exists() else 0\np.write_text(str(n+1))\n"
             "time.sleep(" + repr(delay) + " if n==0 else " + repr(hot_delay) + ")\n"

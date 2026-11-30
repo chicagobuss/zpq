@@ -37,7 +37,7 @@ def build_pair(candidate, base, probe):
     observed = []
     for role, path in (("candidate", candidate), ("base", base)):
         version = probe([str(path), "--version", "--build-info"]).decode().strip()
-        match = re.search(r"^optimize=(Debug|ReleaseFast|ReleaseSafe|ReleaseSmall) cpu=(\S+) strip=(true|false)$",
+        match = re.search(r"^optimize=(debug|fast|safe|small) cpu=(\S+) strip=(true|false)$",
                           version, re.MULTILINE)
         if not match:
             raise ValueError(f"{role} binary lacks build fingerprint: {path}")

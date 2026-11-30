@@ -536,12 +536,13 @@ fn addTiers(b: *std.Build, cfg: Config) void {
             r.addArtifactArg(runner);
         }
         // Hardware choices must preserve output bytes: the same cases, answers only, through native-CPU and
-        // baseline-CPU builds, must hash alike case for case.
+        // baseline-CPU builds, must hash alike case for case. 2400 s per part, not 1800: the part holding
+        // layout.json (one file, and most of the sweep's time) needed about 1300 s on the slowest runner seen.
         var base_cfg = cfg;
         base_cfg.target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
         const base_check = artifacts(b, base_cfg, .ReleaseSafe).check;
         const base_cli = artifacts(b, base_cfg, .ReleaseFast).cli;
-        for (parts, 1..) |files, i| if (add(b, &stages, wanted, runner, dir, tier_name, b.fmt("cpu-parity-{d}", .{i}), "plain", 1800)) |r| {
+        for (parts, 1..) |files, i| if (add(b, &stages, wanted, runner, dir, tier_name, b.fmt("cpu-parity-{d}", .{i}), "plain", 2400)) |r| {
             var script: std.ArrayList(u8) = .empty;
             script.appendSlice(b.allocator, "set -e; c=\"") catch @panic("OOM");
             for (files) |f| script.print(b.allocator, " --cases {s}", .{f}) catch @panic("OOM");

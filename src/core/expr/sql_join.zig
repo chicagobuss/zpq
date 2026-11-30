@@ -214,7 +214,11 @@ fn fromTable(n: *c.LpNode) ?FromTable {
 /// The two tables' paths when `sql` is a join this binder may take, so the caller can read their footers; else null
 /// (an ordinary single-table query, left to the established parser).
 pub fn tables(a: std.mem.Allocator, sql: [:0]const u8) Error!?[]const []const u8 {
-    const p = parse(sql) catch return null;
+    // A query too deep to read is refused here, once: the other parsers would only refuse it again.
+    const p = parse(sql) catch |err| switch (err) {
+        error.QueryTooDeep, error.OutOfMemory => return err,
+        else => return null,
+    };
     defer p.deinit();
     const lowered = try lowerExists(a, p.root);
     const from = p.root.u.select.from orelse return null;

@@ -26,6 +26,8 @@ const Shape = struct {
     sizes: ?[2]usize = null,
     /// A chain some walk still recurses on, link by link: it must still grow, and joins the others once it stops.
     pending: bool = false,
+    /// Levels of nesting a link opens.
+    levels: usize = 1,
 
     fn at(self: Shape) [2]usize {
         return self.sizes orelse switch (self.kind) {
@@ -48,6 +50,9 @@ const shapes = [_]Shape{
     .{ .name = "AND group", .kind = .nesting, .head = where, .link = "i > 0 AND (", .core = "i = 1", .close = ")", .sizes = .{ 150, 300 } },
     .{ .name = "constant group", .kind = .nesting, .head = where ++ "i < ", .link = "-(", .core = "1", .close = ")" },
     .{ .name = "call", .kind = .nesting, .head = where, .link = "abs(", .core = "i", .close = ")", .tail = " > 0", .sizes = .{ 150, 300 } },
+    // Within the lowering's 32-level caps, so the expression and filter lowering recurse at every level too.
+    .{ .name = "lowered call", .kind = .nesting, .head = "SELECT ", .link = "abs(", .core = "i", .close = ")", .tail = " AS x FROM 't'", .sizes = .{ 8, 28 } },
+    .{ .name = "lowered AND/OR", .kind = .nesting, .head = where, .link = "i = 1 OR (i > 0 AND (", .core = "i = 1", .close = "))", .sizes = .{ 4, 14 }, .levels = 2 },
     // Until the chain walks loop (the C visitor, clone, equality and unparser; the constant fold).
     .{ .name = "OR chain", .kind = .chain, .head = where ++ "i = 1", .link = " OR i = 1", .pending = true },
     .{ .name = "AND chain", .kind = .chain, .head = where ++ "i > 0", .link = " AND i > 0", .pending = true },
@@ -84,6 +89,12 @@ fn read(sql: []const u8, outcome: *?anyerror) void {
 }
 
 fn quiet(_: []const u8) void {}
+
+/// Whether a read got past the parse: an answer, or a refusal by a later walk.
+fn readPastParse(outcome: ?anyerror) bool {
+    const err = outcome orelse return true;
+    return err != error.QueryTooDeep and err != error.SqlParseError;
+}
 
 const Marks = struct {
     shape: Shape,
@@ -125,9 +136,10 @@ test "the stack a query's read takes does not grow with its chains, and grows by
         const lo = m.marks[0] orelse return error.TestUnexpectedResult;
         const hi = m.marks[1] orelse return error.TestUnexpectedResult;
         const grew = hi -| lo;
-        const per = grew / (sizes[1] - sizes[0]);
-        // Both sizes take one path, or the marks compare two different reads.
-        const same = m.outcomes[0] == m.outcomes[1];
+        const per = grew / ((sizes[1] - sizes[0]) * shape.levels);
+        // Both sizes take one path, or the marks compare two different reads; and a refusal by the parse itself
+        // reads nothing after it, so it measures nothing.
+        const same = m.outcomes[0] == m.outcomes[1] and readPastParse(m.outcomes[0]);
         const ok = same and switch (shape.kind) {
             .chain => (grew < chain_slack) != shape.pending,
             .nesting => per < nesting_ceiling,
@@ -211,4 +223,7 @@ test "a parse with too little stack left is refused as QueryTooDeep, and one pas
     defer sql_parser.diagnostic_fn = saved;
     const deep = try text(arena.allocator(), shapes[4], 1_100);
     try std.testing.expectError(error.QueryTooDeep, sql_parser.parseSqlPlan(arena.allocator(), deep));
+    // The join binder's look at the tables refuses it too, rather than leave the next parser to read it again.
+    const deep_z = try arena.allocator().dupeSentinel(u8, deep, 0);
+    try std.testing.expectError(error.QueryTooDeep, @import("sql_join.zig").tables(arena.allocator(), deep_z));
 }

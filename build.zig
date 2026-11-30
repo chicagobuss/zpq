@@ -511,6 +511,11 @@ fn addTiers(b: *std.Build, cfg: Config) void {
             r.addArg(b.fmt("{d}", .{t[1] + (32 << 10)}));
         }
     };
+    // The Linux release binaries are static musl, whose main-thread stack bounds glibc's tests would never see: the
+    // guard's own tests run as one, on this host's architecture.
+    if (tier != .edit and b.graph.host.result.os.tag == .linux) if (add(b, &stages, wanted, runner, dir, tier_name, "stack-musl", "plain", 600)) |r| {
+        r.addArgs(&.{ "--", b.graph.zig_exe, "test", "src/core/stack_guard.zig", "-lc", "-OReleaseSafe", "-target", b.fmt("{s}-linux-musl", .{@tagName(b.graph.host.result.cpu.arch)}) });
+    };
     // The shipped Macs still compile (nothing runs): the Linux gate is where a Linux-only std call must fail.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "cross-macos", "plain", 900)) |r| {
         r.addArgs(&.{ "--", b.graph.zig_exe, "build", "cross-macos", "-j2" });

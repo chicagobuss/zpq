@@ -15,6 +15,7 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 
 SOURCES = ["arena.c", "liteparser.c", "lp_tokenize.c", "lp_unparse.c", "parse.c"]
 # The unparser recurses on nesting the parser bounds (its 1000-entry stack).
@@ -28,29 +29,39 @@ PENDING = {
 }
 
 
-def call_graph(zig, src_dir):
+def call_graph(zig, src_dir, scratch):
+    """The merged call graph, and for each function the files that define it (that it calls something in: a function
+    that calls nothing is in no cycle). Clang runs on every file: a fresh Zig cache each run, since a cached `zig cc`
+    replays its output file and prints nothing."""
     graph = {}
     defined = {}
-    for name in SOURCES:
-        out = subprocess.run(
-            [zig, "cc", "--analyze", "-Xclang", "-analyzer-checker=debug.DumpCallGraph", "-DNDEBUG",
-             "-I", src_dir, os.path.join(src_dir, name), "-o", os.devnull],
-            capture_output=True, text=True)
-        if out.returncode != 0:
-            sys.exit(f"stack-lint: clang could not read {name}:\n{out.stderr}")
-        text = out.stdout + out.stderr
-        for line in text.splitlines():
-            line = line.strip()
-            if not line.startswith("Function: ") or " calls:" not in line:
-                continue
-            head, _, calls = line[len("Function: "):].partition(" calls:")
-            fn = head.strip()
-            if fn == "< root >":
-                continue
-            callees = calls.split()
-            graph.setdefault(fn, set()).update(callees)
-            if callees or fn not in defined:
-                defined.setdefault(fn, name)
+    os.makedirs(scratch, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="stack-lint-", dir=scratch) as cache:
+        env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=os.path.join(cache, "local"),
+                   ZIG_GLOBAL_CACHE_DIR=os.path.join(cache, "global"))
+        for name in SOURCES:
+            out = subprocess.run(
+                [zig, "cc", "--analyze", "-Xclang", "-analyzer-checker=debug.DumpCallGraph", "-DNDEBUG",
+                 "-I", src_dir, os.path.join(src_dir, name), "-o", os.devnull],
+                capture_output=True, text=True, env=env)
+            if out.returncode != 0:
+                sys.exit(f"stack-lint: clang could not read {name}:\n{out.stderr}")
+            found = 0
+            for line in (out.stdout + out.stderr).splitlines():
+                line = line.strip()
+                if not line.startswith("Function: ") or " calls:" not in line:
+                    continue
+                head, _, calls = line[len("Function: "):].partition(" calls:")
+                fn = head.strip()
+                if fn == "< root >":
+                    continue
+                callees = calls.split()
+                graph.setdefault(fn, set()).update(callees)
+                if callees:
+                    defined.setdefault(fn, set()).add(name)
+                    found += 1
+            if found == 0:
+                sys.exit(f"stack-lint: clang reported no functions in {name}; the call graph would be empty")
     return graph, defined
 
 
@@ -98,13 +109,14 @@ def cycles(graph):
     return out
 
 
-def lint_c(zig, src_dir):
-    graph, defined = call_graph(zig, src_dir)
+def lint_c(zig, src_dir, scratch):
+    graph, defined = call_graph(zig, src_dir, scratch)
     found = cycles(graph)
     failures = []
     seen = set()
     for comp in found:
-        if all(defined.get(fn) == ALLOWED_FILE for fn in comp):
+        # A name defined in another file too (a static of the same name) is not the unparser's alone.
+        if all(defined.get(fn) == {ALLOWED_FILE} for fn in comp):
             continue
         seen.add(comp)
         if comp not in PENDING:
@@ -161,15 +173,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--zig", required=True)
     p.add_argument("--src", default="vendor/liteparser")
+    p.add_argument("--scratch", default="zig-out", help="where each run's fresh Zig cache goes (removed after)")
     p.add_argument("--tls", nargs=2, action="append", default=[], metavar=("BINARY", "LIMIT"))
     p.add_argument("--list", action="store_true", help="print every C call cycle found")
     a = p.parse_args()
     if a.list:
-        graph, defined = call_graph(a.zig, a.src)
+        graph, defined = call_graph(a.zig, a.src, a.scratch)
         for comp in cycles(graph):
-            print(sorted({defined.get(fn, "?") for fn in comp}), comp)
+            print(sorted(set().union(*(defined.get(fn, {"?"}) for fn in comp))), comp)
         return 0
-    failures = lint_c(a.zig, a.src) + lint_tls([(b, int(l)) for b, l in a.tls])
+    failures = lint_c(a.zig, a.src, a.scratch) + lint_tls([(b, int(l)) for b, l in a.tls])
     for f in failures:
         print(f"stack-lint: FAIL: {f}")
     return 1 if failures else 0

@@ -116,6 +116,13 @@ fn runMain(init: std.process.Init) !void {
     // Human diagnostics print unbounded; machine ones are captured into the JSON error.
     if (machine_diagnostics) zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
     defer zpq.frontend.diagnostic_fn = null;
+    // And the SQL parser's, before any query is read (a window query is planned before the others).
+    if (comptime build_options.enable_sql) {
+        if (machine_diagnostics) zpq.core.expr.sql_parser.diagnostic_fn = captureSqlDiagnostic;
+    }
+    defer if (comptime build_options.enable_sql) {
+        zpq.core.expr.sql_parser.diagnostic_fn = null;
+    };
     var iter = if (@import("builtin").os.tag == .windows) try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa) else std.process.Args.Iterator.init(init.minimal.args);
     defer if (@import("builtin").os.tag == .windows) iter.deinit();
     _ = iter.next(); // skip program name
@@ -938,8 +945,6 @@ fn runParsedOnce(
         // Zig skips analysis of the untaken branch for a comptime-known
         // condition, which is what keeps the minimal build compiling.
         if (comptime build_options.enable_sql) {
-            if (machine_diagnostics) zpq.core.expr.sql_parser.diagnostic_fn = captureSqlDiagnostic;
-            defer zpq.core.expr.sql_parser.diagnostic_fn = null;
             if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str)) |up| {
                 if (format != null or limit != null or explain or codec != null or bloom_filters.items.len > 0 or profile_out.wanted()) {
                     diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});

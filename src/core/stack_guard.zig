@@ -86,6 +86,10 @@ fn askBounds() ?Bounds {
             return .{ .low = low, .high = high };
         },
         .linux => {
+            // The main thread's stack grows on demand up to its rlimit, and only glibc reports that much: musl reports
+            // the pages mapped so far (about 132 KiB at the start), which would refuse every query. Both get the
+            // answer glibc gives, read the same way here.
+            if (std.os.linux.gettid() == std.os.linux.getpid()) return mainBounds();
             var attr: std.c.pthread_attr_t = undefined;
             if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return null;
             defer _ = std.c.pthread_attr_destroy(&attr);
@@ -106,6 +110,56 @@ fn askBounds() ?Bounds {
         },
         else => return null,
     }
+}
+
+/// Linux's main thread: the mapping that holds this frame is the stack's top, and it may grow down to the stack rlimit,
+/// short of the mapping below it by the kernel's guard gap. Null when /proc cannot be read: then the guard takes the
+/// rlimit's fallback and no parse is refused for stack.
+fn mainBounds() ?Bounds {
+    const here = @frameAddress();
+    const fd = std.c.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    // Each line starts `start-end `; only those two numbers are read.
+    var buf: [4096]u8 = undefined;
+    var field: u2 = 0; // 0: start, 1: end, 2: the rest of the line
+    var start: usize = 0;
+    var end: usize = 0;
+    var below: usize = 0;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n <= 0) return null;
+        for (buf[0..@intCast(n)]) |ch| switch (field) {
+            0, 1 => {
+                const digit: ?u8 = std.fmt.charToDigit(ch, 16) catch null;
+                if (digit) |d| {
+                    const v = if (field == 0) &start else &end;
+                    v.* = v.* *% 16 +% d;
+                } else if (field == 0 and ch == '-') field = 1 else {
+                    if (start <= here and here < end) return stackBelow(end, below);
+                    field = 2;
+                }
+            },
+            2 => if (ch == '\n') {
+                below = end;
+                start = 0;
+                end = 0;
+                field = 0;
+            },
+            3 => unreachable,
+        };
+    }
+}
+
+/// The kernel keeps this much unmapped below a growing stack (`stack_guard_gap`, 256 pages by default).
+const guard_gap: usize = 1 << 20;
+
+fn stackBelow(high: usize, below: usize) ?Bounds {
+    const limit = std.posix.getrlimit(.STACK) catch return null;
+    const rlim: usize = if (limit.cur == std.posix.RLIM.INFINITY) std.math.maxInt(usize) else @intCast(@min(limit.cur, std.math.maxInt(usize)));
+    const low = @max(high -| rlim, below +| guard_gap);
+    if (low >= high) return null;
+    return .{ .low = low, .high = high };
 }
 
 /// A walk's bytes where the thread cannot be asked: the process's stack limit, as if the walk starts near the top of a
@@ -134,7 +188,8 @@ pub fn highWater(comptime function: anytype, args: anytype) ?usize {
     @call(.never_inline, function, args);
     var i: usize = 0;
     while (i < n and words[i] == paint_word) i += 1;
-    if (i == 0) return null;
+    // At the bottom the run may have gone past it; untouched, it used less than the gap above the painting.
+    if (i == 0 or i == n) return null;
     return here - (low + i * word);
 }
 
@@ -185,9 +240,15 @@ test "a walk stops at the stack the thread has, read from the thread, and leaves
         try std.testing.expect(depth > 100);
         try std.testing.expect(left != null);
     }
-    // And on this thread's own stack, whose bounds hold the frame.
+    // And on this thread's own stack, whose bounds hold the frame. The test runner's is the main thread's, which grows
+    // on demand: its bounds reach as far as its rlimit lets it grow, not only the pages mapped so far (musl reports
+    // those).
     const b = threadBounds() orelse return error.TestUnexpectedResult;
     try std.testing.expect(b.low < @frameAddress() and @frameAddress() < b.high);
+    if (builtin.os.tag == .linux and std.os.linux.gettid() == std.os.linux.getpid()) {
+        const limit = try std.posix.getrlimit(.STACK);
+        if (limit.cur >= 4 << 20) try std.testing.expect(stackLeft().? >= 2 << 20);
+    }
     const g = Guard.start();
     try std.testing.expect(g.ok());
     try std.testing.expect(g.floor >= b.low + margin);

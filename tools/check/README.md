@@ -120,12 +120,19 @@ Set `ZPQ_TEST_PARQUET_DIR` to put Parquet test scratch on another disk while kee
   the same cases (`bench/score.py` `bounds`): each neighbour within the stated factor of its headline. A new fast path
   for a headline query brings its neighbours here. Review rule: an admission test may name a function or a physical
   type only where the kernel behind it truly depends on that function or type; a group omits a neighbour only for that
-  reason, said beside it.
+  reason, stated in the commit that adds the group (the `eks` group has no sibling type: its kernel reads DOUBLE
+  codes, and other payload types are slower as codes).
 - **Type contracts (G2).** `contracts/<type>.json` holds, for each aggregate and function over that type, one case: it
   answers (`same`) or it refuses with a named error (`refuse`). A branch that changes a verdict edits that line, so two
   branches that change one verdict conflict in git, and a branch whose code disagrees with the contract it merges onto
   fails the contract. Values are checked by the type's own case files; the contract pins only the verdict. The fixtures
   (`prepare_contracts.py`) give each type a dictionary-coded and a PLAIN row group.
+  A case anywhere else that asserts a verdict over a contracted type must agree with the contract's row, so a branch
+  that changes a verdict another branch's cases rely on fails where the two meet (`verdicts.zig`). It asserts one when
+  its SQL applies a function the contract has a row for to a bare column of that type, as its fixture's footer types
+  it: an answering case asserts "answers" for each such call, and a case refusing with an error some row refuses with
+  asserts that refusal for its only such call. A case whose call the scan cannot see cites its row (`"contract":
+  "contract:int96:sum"`). `--contracts-only` checks every case this way and runs no query.
 
 ## Tiers
 

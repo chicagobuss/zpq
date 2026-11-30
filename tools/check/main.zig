@@ -14,6 +14,7 @@ const forcing = @import("forcing.zig");
 const compare = @import("compare.zig");
 const oracle_mod = @import("oracle.zig");
 const verdict = @import("verdict.zig");
+const verdicts = @import("verdicts.zig");
 const receipt = @import("receipt.zig");
 
 const usage =
@@ -24,6 +25,7 @@ const usage =
     \\zpq-check stage --name N --dir D --kind units|cases|contracts|plain
     \\          [--timeout S] [--artifact NAME=PATH]... -- ARGV...
     \\                           run one tier stage; leave its log and receipt in D
+    \\zpq-check --cases ... --contracts-only   check every case's asserted verdicts against the type contracts, run nothing
     \\zpq-check --cases ... --manifest PATH [--answers-only --reuse-fixtures]
     \\                           hash each case's answer; manifest-diff compares hosts
     \\zpq-check manifest-diff REF OTHER
@@ -171,6 +173,9 @@ const Case = struct {
     same_as: ?[]const []const u8 = null,
     /// Set from the file's `known_red`: who owns the fix for a path this case does not take yet.
     known_red: ?[]const u8 = null,
+    /// The type-contract row (`contract:<type>:<name>`) whose verdict this case asserts, where the scan for bare
+    /// calls cannot see it (`verdicts.zig`).
+    contract: ?[]const u8 = null,
 };
 
 const Fixture = struct {
@@ -230,6 +235,11 @@ const Run = struct {
     answers_only: bool = false,
     /// Keep fixtures already in the work directory (shipped from the reference host) instead of making them.
     reuse_fixtures: bool = false,
+    /// The type contracts' rows, loaded before any case runs (`verdicts.zig`).
+    contracts: verdicts.Table = undefined,
+    /// Check cases' asserted verdicts against the contracts and run no query.
+    contracts_only: bool = false,
+    contract_asserted: usize = 0,
     total: usize = 0,
     matched: usize = 0,
     failed: usize = 0,
@@ -268,6 +278,7 @@ pub fn main(init: std.process.Init) !void {
     var manifest_path: ?[]const u8 = null;
     var answers_only = false;
     var reuse_fixtures = false;
+    var contracts_only = false;
 
     var iter = std.process.Args.Iterator.init(init.minimal.args);
     _ = iter.next();
@@ -317,6 +328,8 @@ pub fn main(init: std.process.Init) !void {
             manifest_path = iter.next() orelse return error.BadArgs;
         } else if (eq(u8, arg, "--answers-only")) {
             answers_only = true;
+        } else if (eq(u8, arg, "--contracts-only")) {
+            contracts_only = true;
         } else if (eq(u8, arg, "--reuse-fixtures")) {
             reuse_fixtures = true;
         } else if (eq(u8, arg, "--limit")) {
@@ -373,10 +386,18 @@ pub fn main(init: std.process.Init) !void {
         .manifest = if (manifest_path != null) &manifest else null,
         .answers_only = answers_only,
         .reuse_fixtures = reuse_fixtures,
+        .contracts = verdicts.Table.init(arena),
+        .contracts_only = contracts_only,
     };
 
     if (self_test) return selfTest(&run, arena);
 
+    // The type contracts first, so a case in any file is checked against every row whatever the files' order.
+    for (case_files.items) |path| if (std.mem.indexOf(u8, path, "contracts/") != null) {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32 << 20));
+        const file = try loadFile(arena, text);
+        for (file.cases) |c| try run.contracts.add(c.id, if (c.refuse) |r| .{ .refuses = r.@"error" } else .answers);
+    };
     var ids = std.StringHashMap(void).init(arena);
     for (case_files.items, 0..) |path, file_i| {
         const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32 << 20));
@@ -428,6 +449,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("check: expected {d}\n", .{run.expected});
     std.debug.print("check: refusals {d}\n", .{run.refusals});
     std.debug.print("check: refusal declarations {d}\n", .{run.declared_refusals});
+    if (run.contract_asserted != 0) std.debug.print("check: contract verdicts asserted {d}\n", .{run.contract_asserted});
     if (run.known_red != 0) std.debug.print("check: known red {d}\n", .{run.known_red});
     std.debug.print("check: oracle cache {d} hits, {d} misses{s}\n", .{
         oracle.hits,
@@ -746,6 +768,19 @@ fn runCase(
         return error.MissingFixture;
     };
     const points = try pointsOf(arena, file, c);
+    if (!std.mem.startsWith(u8, c.id, "contract:")) {
+        if (try contractClash(run, arena, fixture, c)) |why| {
+            run.total += 1;
+            run.failed += 1;
+            std.debug.print("FAIL {s}  contract: {s}\n", .{ c.id, why });
+            return;
+        }
+        if (run.contracts_only) {
+            run.total += 1;
+            run.matched += 1;
+            return;
+        }
+    } else if (run.contracts_only) return;
     const checks = points.len + @intFromBool(c.typed != null);
     run.total += checks;
     const why = checkCase(run, arena, file, file_i, fixtures, fixture, c, points) catch |err|
@@ -766,6 +801,23 @@ fn runCase(
         c.id,
         if (o.sql != null and verdict.pinned_by_oracle) "rows, and the oracle" else "rows",
     });
+}
+
+/// Null when the verdict `c` asserts agrees with the type contracts (`verdicts.zig`), else why not.
+fn contractClash(run: *Run, arena: std.mem.Allocator, fixture: []const u8, c: Case) !?[]const u8 {
+    const sql = c.sql orelse if (c.cli) |args| for (args, 0..) |a, i| {
+        if (std.mem.eql(u8, a, "--query") and i + 1 < args.len) break args[i + 1];
+    } else null else c.query.aggregate;
+    // Cached for the run: the case arena dies with the case.
+    const types = try verdicts.columnTypes(&run.contracts, run.keep, run.io, fixture);
+    const ids = if (sql) |text| try verdicts.calls(arena, text, types) else &.{};
+    if (ids.len == 0 and c.contract == null) return null;
+    run.contract_asserted += 1;
+    const asserted: ?verdicts.Verdict = if (c.refuse) |r| .{ .refuses = r.@"error" } else if (c.safe != null)
+        null
+    else
+        .answers;
+    return verdicts.clash(arena, &run.contracts, ids, c.contract, asserted);
 }
 
 fn checkCase(
@@ -1779,6 +1831,7 @@ test {
     _ = compare;
     _ = oracle_mod;
     _ = verdict;
+    _ = verdicts;
     _ = receipt;
 }
 

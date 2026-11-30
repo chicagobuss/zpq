@@ -37,11 +37,12 @@ on:
 
 env:
   GATE: >-
-    ubuntu-24.04:units-core ubuntu-24.04:units ubuntu-24.04:cases ubuntu-24.04:corpus ubuntu-24.04:os
-    ubuntu-24.04:cpu ubuntu-24.04:libzpq
-    ubuntu-24.04-arm:units-core ubuntu-24.04-arm:units ubuntu-24.04-arm:cases ubuntu-24.04-arm:corpus
-    ubuntu-24.04-arm:os ubuntu-24.04-arm:cpu ubuntu-24.04-arm:libzpq
-    macos-15:units macos-15:cases macos-15:corpus macos-15:os macos-15:cpu macos-15:libzpq
+    ubuntu-24.04:units-core ubuntu-24.04:units ubuntu-24.04:cases ubuntu-24.04:cases-2 ubuntu-24.04:cases-3
+    ubuntu-24.04:corpus ubuntu-24.04:os ubuntu-24.04:cpu ubuntu-24.04:libzpq
+    ubuntu-24.04-arm:units-core ubuntu-24.04-arm:units ubuntu-24.04-arm:cases ubuntu-24.04-arm:cases-2
+    ubuntu-24.04-arm:cases-3 ubuntu-24.04-arm:corpus ubuntu-24.04-arm:os ubuntu-24.04-arm:cpu ubuntu-24.04-arm:libzpq
+    macos-15:units-core macos-15:units macos-15:cases macos-15:cases-2 macos-15:cases-3 macos-15:corpus macos-15:os
+    macos-15:cpu macos-15:libzpq
     macos-15-intel:units-core macos-15-intel:units macos-15-intel:corpus macos-15-intel:cpu
 
 permissions:
@@ -65,7 +66,7 @@ jobs:
           python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
           import json, os
           runners = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"]
-          shards = ["units-core", "units", "cases", "corpus", "os", "cpu", "libzpq"]
+          shards = ["units-core", "units", "cases", "cases-2", "cases-3", "corpus", "os", "cpu", "libzpq"]
           every = [f"{r}:{s}" for r in runners for s in shards]
           gate = os.environ["GATE"].split()
           assert set(gate) <= set(every), sorted(set(gate) - set(every))

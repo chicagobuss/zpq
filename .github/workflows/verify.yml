@@ -187,11 +187,13 @@ jobs:
     name: Full tier (${{ matrix.shard }})
     runs-on: ubuntu-latest
     # 45 per shard; a shard gets more only if it measures over 30: units-core took 30.2 minutes (2026-11-01), so 60.
+    # The commit cases run in three shards (cases, cases-2, cases-3; tools/check/shards.json): in one, a cold cache
+    # took the job past its 45.
     timeout-minutes: ${{ matrix.shard == 'units-core' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [units-core, units, cases, corpus, os, libzpq]
+        shard: [units-core, units, cases, cases-2, cases-3, corpus, os, libzpq]
     steps:
       - uses: actions/checkout@v4
 

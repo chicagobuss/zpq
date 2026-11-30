@@ -247,7 +247,7 @@ if [[ $full == 1 ]]; then
     rsync -a "$h:.cache/zpq-fleet/check/receipts/" "$R/" || true
     phase "$s on $h"
   done
-  for s in cases corpus clickbench os cpu libzpq; do
+  for s in cases cases-2 cases-3 corpus clickbench os cpu libzpq; do
     zig build check -Dtier=full -Dshard="$s" -j8 > "$W/log/shard-$s" 2>&1 || true
     expect+=($(shard_stages "$s"))
     phase "shard $s here"

@@ -502,16 +502,21 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         r.addArgs(&.{ "--", b.graph.zig_exe, "build", "wasm-compile", "-j2" });
     };
     const Cases = struct { name: []const u8, files: []const []const u8, fresh: bool, timeout: u32, data: ?[]const u8 = null };
+    // The full tier sweeps the commit cases in parts (cases-fresh-1..N, cpu-parity-1..N), so each part fits its stage,
+    // and its shard's job, on a slow runner.
+    const parts = if (tier == .full) caseParts(b, commit_cases) else &.{};
+    var full_cases: std.ArrayList(Cases) = .empty;
+    for (parts, 1..) |files, i| full_cases.append(b.allocator, .{ .name = b.fmt("cases-fresh-{d}", .{i}), .files = files, .fresh = true, .timeout = 3600 }) catch @panic("OOM");
+    full_cases.appendSlice(b.allocator, &.{
+        .{ .name = "corpus", .files = &.{"tools/check/cases/corpus.json"}, .fresh = true, .timeout = 1800 },
+        .{ .name = "corpus-odd", .files = &.{ "tools/check/cases/corpus.json", "tools/check/cases/writer_wire.json" }, .fresh = true, .timeout = 1800 },
+        .{ .name = "canonical", .files = &.{ "tools/check/cases/decode_errors.json", "tools/check/cases/hardware.json" }, .fresh = true, .timeout = 1800 },
+        .{ .name = "clickbench", .files = &.{"tools/check/cases/clickbench.json"}, .fresh = true, .timeout = 7200, .data = clickbench },
+    }) catch @panic("OOM");
     const case_stages: []const Cases = switch (tier) {
         .edit => &.{},
         .commit => &.{.{ .name = "cases", .files = commit_cases, .fresh = false, .timeout = 3600 }},
-        .full => &.{
-            .{ .name = "cases-fresh", .files = commit_cases, .fresh = true, .timeout = 3600 },
-            .{ .name = "corpus", .files = &.{"tools/check/cases/corpus.json"}, .fresh = true, .timeout = 1800 },
-            .{ .name = "corpus-odd", .files = &.{ "tools/check/cases/corpus.json", "tools/check/cases/writer_wire.json" }, .fresh = true, .timeout = 1800 },
-            .{ .name = "canonical", .files = &.{ "tools/check/cases/decode_errors.json", "tools/check/cases/hardware.json" }, .fresh = true, .timeout = 1800 },
-            .{ .name = "clickbench", .files = &.{"tools/check/cases/clickbench.json"}, .fresh = true, .timeout = 7200, .data = clickbench },
-        },
+        .full => full_cases.items,
     };
     for (case_stages) |c| if (add(b, &stages, wanted, runner, dir, tier_name, c.name, "cases", c.timeout)) |r| {
         r.addArg("--");
@@ -532,14 +537,14 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         }
         // Hardware choices must preserve output bytes: the same cases, answers only, through native-CPU and
         // baseline-CPU builds, must hash alike case for case.
-        if (add(b, &stages, wanted, runner, dir, tier_name, "cpu-parity", "plain", 1800)) |r| {
-            var base_cfg = cfg;
-            base_cfg.target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
-            const base_check = artifacts(b, base_cfg, .ReleaseSafe).check;
-            const base_cli = artifacts(b, base_cfg, .ReleaseFast).cli;
+        var base_cfg = cfg;
+        base_cfg.target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
+        const base_check = artifacts(b, base_cfg, .ReleaseSafe).check;
+        const base_cli = artifacts(b, base_cfg, .ReleaseFast).cli;
+        for (parts, 1..) |files, i| if (add(b, &stages, wanted, runner, dir, tier_name, b.fmt("cpu-parity-{d}", .{i}), "plain", 1800)) |r| {
             var script: std.ArrayList(u8) = .empty;
             script.appendSlice(b.allocator, "set -e; c=\"") catch @panic("OOM");
-            for (commit_cases) |f| script.print(b.allocator, " --cases {s}", .{f}) catch @panic("OOM");
+            for (files) |f| script.print(b.allocator, " --cases {s}", .{f}) catch @panic("OOM");
             script.appendSlice(b.allocator, "\"; w=\"$6\"; " ++
                 "\"$1\" $c --zpq \"$2\" --work \"$w\" --python \"$5\" --answers-only --manifest \"$w-native.txt\" >/dev/null; " ++
                 "\"$3\" $c --zpq \"$4\" --work \"$w\" --answers-only --reuse-fixtures --manifest \"$w-baseline.txt\" " ++
@@ -550,8 +555,8 @@ fn addTiers(b: *std.Build, cfg: Config) void {
             r.addArtifactArg(base_check);
             r.addArtifactArg(base_cli);
             r.addArg(python);
-            r.addArg(b.pathJoin(&.{ parquet_dir, "check-work-cpu" }));
-        }
+            r.addArg(b.pathJoin(&.{ parquet_dir, b.fmt("check-work-cpu-{d}", .{i}) }));
+        };
         if (add(b, &stages, wanted, runner, dir, tier_name, "contracts", "contracts", 1200)) |r| {
             r.addArgs(&.{ "--", python, "tools/check/contracts.py" });
             r.addArtifactArg(fast.cli);
@@ -599,6 +604,55 @@ fn caseFiles(b: *std.Build, full_only: bool) []const []const u8 {
         }
     }.lt);
     return out.items;
+}
+
+/// The commit cases in the full tier's parts, from tools/check/shards.json: `case_parts` parts, balanced by
+/// `case_seconds` (each file's measured time; a file it doesn't list weighs as much as the heaviest it does, so a new
+/// file can't overload a part unseen). Heaviest first, each file goes to the lightest part, so every file lands in
+/// exactly one part and the split is the same on every host.
+fn caseParts(b: *std.Build, files: []const []const u8) []const []const []const u8 {
+    const text = b.root.root_dir.handle.readFileAlloc(b.graph.io, "tools/check/shards.json", b.allocator, .limited(1 << 20)) catch
+        @panic("tools/check/shards.json");
+    const Doc = struct { case_parts: usize = 1, case_seconds: ?std.json.ArrayHashMap(f64) = null };
+    const doc = std.json.parseFromSliceLeaky(Doc, b.allocator, text, .{ .ignore_unknown_fields = true }) catch
+        @panic("tools/check/shards.json");
+    const Weighed = struct { file: []const u8, seconds: f64 };
+    var heaviest: f64 = 1;
+    if (doc.case_seconds) |m| for (m.map.values()) |v| {
+        heaviest = @max(heaviest, v);
+    };
+    const weighed = b.allocator.alloc(Weighed, files.len) catch @panic("OOM");
+    for (files, weighed) |f, *w| w.* = .{ .file = f, .seconds = if (doc.case_seconds) |m| m.map.get(std.fs.path.basename(f)) orelse heaviest else heaviest };
+    std.mem.sort(Weighed, weighed, {}, struct {
+        fn heavier(_: void, x: Weighed, y: Weighed) bool {
+            return x.seconds > y.seconds or (x.seconds == y.seconds and std.mem.order(u8, x.file, y.file) == .lt);
+        }
+    }.heavier);
+    const n = @max(doc.case_parts, 1);
+    const lists = b.allocator.alloc(std.ArrayList([]const u8), n) catch @panic("OOM");
+    const load = b.allocator.alloc(f64, n) catch @panic("OOM");
+    for (lists, load) |*l, *t| {
+        l.* = .empty;
+        t.* = 0;
+    }
+    for (weighed) |w| {
+        var i: usize = 0;
+        for (load, 0..) |t, j| if (t < load[i]) {
+            i = j;
+        };
+        lists[i].append(b.allocator, w.file) catch @panic("OOM");
+        load[i] += w.seconds;
+    }
+    const out = b.allocator.alloc([]const []const u8, n) catch @panic("OOM");
+    for (lists, out) |*l, *o| {
+        std.mem.sort([]const u8, l.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        o.* = l.items;
+    }
+    return out;
 }
 
 /// The stages a full-tier shard runs, from tools/check/shards.json ({"shards": {NAME: {"stages": [...], ...}}}).

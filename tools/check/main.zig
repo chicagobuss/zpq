@@ -438,7 +438,7 @@ pub fn main(init: std.process.Init) !void {
 // ---- loading: matrices expand into ordinary cases
 
 fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
-    var file = try std.json.parseFromSliceLeaky(File, arena, text, .{});
+    var file = try std.json.parseFromSliceLeaky(File, arena, text, .{ .parse_numbers = false });
     var cases: std.ArrayList(Case) = .empty;
     for (file.matrices) |m| try expand(arena, m, &cases);
     try cases.appendSlice(arena, file.cases);
@@ -963,7 +963,7 @@ fn compareMain(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !vo
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const why: ?[]const u8 = judged: {
-            const req = std.json.parseFromSliceLeaky(Request, arena, line, .{}) catch |err|
+            const req = std.json.parseFromSliceLeaky(Request, arena, line, .{ .parse_numbers = false }) catch |err|
                 break :judged try std.fmt.allocPrint(arena, "bad request: {t}", .{err});
             const text = if (req.parquet) "" else std.Io.Dir.cwd().readFileAlloc(
                 io,

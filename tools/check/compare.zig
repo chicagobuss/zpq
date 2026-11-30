@@ -4,26 +4,21 @@
 //! - Integers compare exactly, including integral results an oracle widens to DECIMAL or HUGEINT, so two large
 //!   sums one apart never pass.
 //! - DECIMAL compares exactly against DECIMAL (lane `exact`). Elsewhere a fractional zpq number is a float.
-//! - Floats compare with a relative tolerance (`rel_tol`, absolute below 1.0): engines sum in different orders.
+//! - Floating-point values compare at their declared precision. Declared DOUBLE sums in unordered goldens use roundFloat.
 //!   NaN equals NaN and each infinity itself, and each equals its token text ("NaN", "Infinity", "-Infinity").
 //! - Booleans keep their type: true never equals 1.
 //! - Temporals compare exactly, as the text the engines print.
 //! - A decimal average is the exact mean rounded half away from zero at the result's scale (`decimalMean`).
 //!
-//! Row comparisons (`sameMultiset`, `sameOrdered`) require equal `canon` keys, where floats round to `float_digits`
-//! significant digits. `exactKey` is raw value equality: a float is its exact binary value, so DECIMAL 0.1 never
+//! Row comparisons use lossless canonical keys. `exactKey` compares the exact binary value of a float, so DECIMAL 0.1 never
 //! equals DOUBLE 0.1, and NaN equals nothing. Parse every input with `parse` so decimal digits survive.
 
 const std = @import("std");
 
-pub const rel_tol = 1e-4;
-/// Significant digits a float keeps in `canon`: ample for f32 (about 7), coarse enough to absorb summation order.
-pub const float_digits = 6;
-
 /// i512 holds a 40-digit DECIMAL sum scaled by 10^38 with room to spare; wider inputs fail rather than wrap.
 pub const Big = i512;
 
-pub const Lane = enum { plain, exact };
+pub const Lane = enum { plain, exact, binary32, binary64 };
 
 pub const Dec = struct {
     /// Never divisible by 10 when scale > 0: equal decimals have equal fields.
@@ -196,9 +191,11 @@ pub fn fromZpq(raw: std.json.Value, lane: Lane) !Val {
     return switch (raw) {
         .null => .null,
         .bool => |b| .{ .boolean = b },
-        .number_string => |s| if (!isFractional(s)) .{ .int = try std.fmt.parseInt(Big, s, 10) } else switch (lane) {
+        .number_string => |s| switch (lane) {
             .exact => exactNumber(s),
-            .plain => floatOfText(s),
+            .binary32 => fromFloat(try std.fmt.parseFloat(f32, s)),
+            .binary64 => floatOfText(s),
+            .plain => if (isFractional(s)) floatOfText(s) else .{ .int = try std.fmt.parseInt(Big, s, 10) },
         },
         .integer => |n| .{ .int = n },
         .float => |f| fromFloat(f),
@@ -222,7 +219,11 @@ pub fn fromOracle(raw: std.json.Value, type_name: []const u8) !Val {
         else => null,
     };
     if (startsWithIgnoreCase(t, "DECIMAL")) return exactNumber(text orelse return error.BadOracleValue);
-    if (startsWithAny(t, &.{ "DOUBLE", "FLOAT", "REAL" })) return floatOfText(text orelse return error.BadOracleValue);
+    if (isFloatType(t)) {
+        const s = text orelse return error.BadOracleValue;
+        if (specialOf(s)) |sp| return .{ .special = sp };
+        return fromZpq(.{ .number_string = s }, laneOf(t));
+    }
     if (startsWithIgnoreCase(t, "BOOL")) return switch (raw) {
         .bool => |b| .{ .boolean = b },
         else => error.BadOracleValue,
@@ -265,22 +266,8 @@ pub fn isFloatType(type_name: []const u8) bool {
 }
 
 pub fn laneOf(type_name: []const u8) Lane {
-    return if (startsWithIgnoreCase(type_name, "DECIMAL")) .exact else .plain;
-}
-
-fn toFloat(v: Val) ?f64 {
-    return switch (v) {
-        .int => |n| bigToFloat(n),
-        .dec => |d| decToFloat(d),
-        .float => |f| f,
-        else => null,
-    };
-}
-
-fn decToFloat(d: Dec) f64 {
-    var buf: [200]u8 = undefined;
-    const text = decText(&buf, d);
-    return std.fmt.parseFloat(f64, text) catch unreachable;
+    if (!isFloatType(type_name)) return .exact;
+    return if (startsWithIgnoreCase(type_name, "DOUBLE")) .binary64 else .binary32;
 }
 
 /// `unscaled` with the point `scale` digits from the right.
@@ -316,9 +303,6 @@ pub fn same(got_in: Val, want_in: Val) bool {
     const want: Val = if (want_in == .special) .{ .text = want_in.special.token() } else want_in;
     if (got == .boolean or want == .boolean) {
         return got == .boolean and want == .boolean and got.boolean == want.boolean;
-    }
-    if (got == .float or want == .float) {
-        if (toFloat(got)) |g| if (toFloat(want)) |w| return @abs(g - w) <= rel_tol * @max(1.0, @abs(w));
     }
     return exactEqual(got, want);
 }
@@ -357,11 +341,6 @@ pub fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
     }
     const x = scalarOf(a) catch return false;
     const y = scalarOf(b) catch return false;
-    if (x == .float or y == .float) {
-        const fx = toFloat(x) orelse return false;
-        const fy = toFloat(y) orelse return false;
-        return fx == fy;
-    }
     return exactEqual(x, y);
 }
 
@@ -380,7 +359,7 @@ fn scalarOf(v: std.json.Value) !Val {
     };
 }
 
-/// The float rounded to `float_digits` significant digits, as canon() sees it.
+/// Six significant digits for a declared DOUBLE sum of unordered partials.
 pub fn roundFloat(f: f64) Val {
     var buf: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{e:.5}", .{f}) catch unreachable;
@@ -397,11 +376,7 @@ pub fn canon(arena: std.mem.Allocator, v: Val) ![]const u8 {
             var buf: [200]u8 = undefined;
             break :blk std.fmt.allocPrint(arena, "d{s}", .{decText(&buf, d)});
         },
-        .float => |f| switch (roundFloat(f)) {
-            .int => |n| std.fmt.allocPrint(arena, "i{d}", .{n}),
-            .float => |r| std.fmt.allocPrint(arena, "f{e}", .{r}),
-            else => unreachable,
-        },
+        .float => |f| std.fmt.allocPrint(arena, "f{e}", .{f}),
         .text => |s| std.fmt.allocPrint(arena, "s{s}", .{s}),
         .nested => |j| blk: {
             var out: std.Io.Writer.Allocating = .init(arena);
@@ -507,59 +482,6 @@ pub fn sameMultiset(arena: std.mem.Allocator, got: []const []const Val, want: []
         clip(y),
     });
     return null;
-}
-
-/// Equal multisets of rows under the scalar policy (`same`): the comparison `modeTiedRows` already makes position by
-/// position, made independent of the order the two engines emit unordered rows in. Rows meet by the `canon` keys of
-/// their columns that are not floats (`float_cols` marks the oracle's DOUBLE, FLOAT and REAL columns); within one key a
-/// row takes the first unclaimed oracle row whose columns are all `same`.
-pub fn sameMultisetNear(
-    arena: std.mem.Allocator,
-    got: []const []const Val,
-    want: []const []const Val,
-    float_cols: []const bool,
-) !?[]const u8 {
-    if (got.len != want.len) return try std.fmt.allocPrint(arena, "zpq={d} rows oracle={d}", .{ got.len, want.len });
-    var buckets: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
-    for (want, 0..) |row, i| {
-        const entry = try buckets.getOrPut(arena, try fixedKey(arena, row, float_cols));
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(arena, i);
-    }
-    const taken = try arena.alloc(bool, want.len);
-    @memset(taken, false);
-    for (got) |row| {
-        const hit: ?usize = blk: {
-            const bucket = buckets.get(try fixedKey(arena, row, float_cols)) orelse break :blk null;
-            for (bucket.items) |i| if (!taken[i] and rowSame(row, want[i])) break :blk i;
-            break :blk null;
-        };
-        const i = hit orelse return try std.fmt.allocPrint(arena, "row zpq={s} has no oracle row within tolerance", .{
-            clip(try rowKey(arena, row)),
-        });
-        taken[i] = true;
-    }
-    return null;
-}
-
-/// A row's key over the columns that never compare by tolerance.
-fn fixedKey(arena: std.mem.Allocator, row: []const Val, float_cols: []const bool) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (row, 0..) |v, c| {
-        if (c < float_cols.len and float_cols[c]) {
-            try out.appendSlice(arena, "~|");
-            continue;
-        }
-        const k = try canon(arena, v);
-        try out.print(arena, "{d}:{s}|", .{ k.len, k });
-    }
-    return out.items;
-}
-
-fn rowSame(got: []const Val, want: []const Val) bool {
-    if (got.len != want.len) return false;
-    for (got, want) |g, w| if (!same(g, w)) return false;
-    return true;
 }
 
 /// Equal rows in order: each pair's `canon` keys must be identical.
@@ -728,6 +650,7 @@ test "the comparator cases each rule exists for" {
             .expect = false,
         },
         .{ .got = try P.z(a, big, .plain), .want = try P.o(a, "\"" ++ big ++ "\"", "HUGEINT"), .expect = true },
+        .{ .got = try P.z(a, "9007199254740992.1", laneOf("BIGINT")), .want = try P.o(a, "9007199254740992", "BIGINT"), .expect = false },
         .{ .got = try P.z(a, "6", .plain), .want = try P.o(a, "\"6\"", "DECIMAL(10,0)"), .expect = true },
         .{ .got = try P.z(a, "1.10", .exact), .want = try P.o(a, "\"1.1\"", "DECIMAL(5,2)"), .expect = true },
         .{
@@ -749,7 +672,7 @@ test "the comparator cases each rule exists for" {
             .expect = false,
         },
         .{ .got = try P.z(a, "1.1", .plain), .want = try P.o(a, "1.10", "DOUBLE"), .expect = true },
-        .{ .got = try P.z(a, "100.00001", .plain), .want = try P.o(a, "100.0", "DOUBLE"), .expect = true },
+        .{ .got = try P.z(a, "100.00001", .plain), .want = try P.o(a, "100.0", "DOUBLE"), .expect = false },
         .{ .got = try P.z(a, "100.1", .plain), .want = try P.o(a, "100.0", "DOUBLE"), .expect = false },
         .{ .got = try P.z(a, "NaN", .plain), .want = try P.o(a, "NaN", "DOUBLE"), .expect = true },
         .{ .got = try P.z(a, "Infinity", .plain), .want = try P.o(a, "Infinity", "DOUBLE"), .expect = true },
@@ -770,23 +693,9 @@ test "the comparator cases each rule exists for" {
     for (cases, 0..) |c, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         try testing.expectEqual(c.expect, same(c.got, c.want));
-        // canon agrees with same() wherever no tolerance is involved
-        if (c.got != .float and c.want != .float) {
-            try testing.expectEqual(c.expect, std.mem.eql(u8, try canon(a, c.got), try canon(a, c.want)));
-        }
+        try testing.expectEqual(c.expect, std.mem.eql(u8, try canon(a, c.got), try canon(a, c.want)));
     }
-    // canon rounds floats to six significant digits, so summation-order noise collapses
-    try testing.expectEqualStrings(try canon(a, try P.z(a, "0.30000000000000004", .plain)), try canon(a, try P.z(
-        a,
-        "0.3",
-        .plain,
-    )));
-    try testing.expect(!std.mem.eql(u8, try canon(a, try P.z(a, "0.300001", .plain)), try canon(a, try P.z(
-        a,
-        "0.3",
-        .plain,
-    ))));
-    try testing.expectEqualStrings(try canon(a, try P.z(a, "1234567.4", .plain)), try canon(a, .{ .int = 1234570 }));
+    try testing.expect(!std.mem.eql(u8, try canon(a, try P.z(a, "0.30000000000000004", .plain)), try canon(a, try P.z(a, "0.3", .plain))));
 }
 
 test "decimal means round half away from zero at the result's scale" {
@@ -826,53 +735,6 @@ test "bare non-finite tokens become floats, distinct from the strings that spell
     try testing.expectEqualStrings("a\"NaN", (try fromZpq(items[4], .plain)).text);
     // The policy still lets a float NaN equal the token text, as the old comparer did.
     try testing.expect(same(try fromZpq(items[0], .plain), try fromZpq(items[1], .plain)));
-}
-
-test "row comparisons need equal canonical values, not values within the scalar tolerance" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const got = [_][]const Val{&.{ .{ .int = 1 }, .{ .float = 0.300001 } }};
-    const want = [_][]const Val{&.{ .{ .int = 1 }, .{ .float = 0.3 } }};
-    try testing.expect(same(got[0][1], want[0][1])); // within 1e-4: a scalar answer passes
-    try testing.expect((try sameMultiset(a, &got, &want)) != null);
-    try testing.expect((try sameOrdered(a, &got, &want)) != null);
-    const near = [_][]const Val{&.{ .{ .int = 1 }, .{ .float = 0.30000000000000004 } }};
-    try testing.expect((try sameOrdered(a, &near, &want)) == null);
-}
-
-test "rows within the scalar tolerance match in any row order, rows beyond it do not" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const float_cols = [_]bool{ false, true, false };
-    // zpq's decimal averages carry fewer digits than the oracle's doubles (0.050007 against 0.05000657): equal within
-    // the scalar tolerance, different at six significant digits, so no canonical comparison accepts them.
-    const zpq = [_][]const Val{
-        &.{ .{ .text = "A" }, .{ .float = 0.050007 }, .{ .int = 14804077 } },
-        &.{ .{ .text = "R" }, .{ .float = 0.049997 }, .{ .int = 14808183 } },
-    };
-    const oracle = [_][]const Val{
-        &.{ .{ .text = "A" }, .{ .float = 0.05000657454 }, .{ .int = 14804077 } },
-        &.{ .{ .text = "R" }, .{ .float = 0.04999679231 }, .{ .int = 14808183 } },
-    };
-    const swapped = [_][]const Val{ oracle[1], oracle[0] };
-    try testing.expect((try sameMultiset(a, &zpq, &oracle)) != null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &oracle, &float_cols)) == null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &swapped, &float_cols)) == null);
-    // A float beyond the tolerance, an integer one apart, or a row claimed twice still fails.
-    const far = [_][]const Val{ oracle[0], &.{ .{ .text = "R" }, .{ .float = 0.06 }, .{ .int = 14808183 } } };
-    const off_by_one = [_][]const Val{ oracle[0], &.{ .{ .text = "R" }, .{ .float = 0.04999679231 }, .{ .int = 14808184 } } };
-    const twice = [_][]const Val{ oracle[0], oracle[0] };
-    try testing.expect((try sameMultisetNear(a, &zpq, &far, &float_cols)) != null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &off_by_one, &float_cols)) != null);
-    try testing.expect((try sameMultisetNear(a, &zpq, &twice, &float_cols)) != null);
-    // Rows that differ only in a float pair up one to one.
-    const ties_got = [_][]const Val{ &.{ .{ .text = "K" }, .{ .float = 1.5 }, .{ .int = 1 } }, &.{ .{ .text = "K" }, .{ .float = 2.5 }, .{ .int = 1 } } };
-    const ties_want = [_][]const Val{ ties_got[1], ties_got[0] };
-    const ties_bad = [_][]const Val{ ties_got[1], ties_got[1] };
-    try testing.expect((try sameMultisetNear(a, &ties_got, &ties_want, &float_cols)) == null);
-    try testing.expect((try sameMultisetNear(a, &ties_got, &ties_bad, &float_cols)) != null);
 }
 
 test "raw equality is exact: a binary 0.1 is not the DECIMAL 0.1, and NaN equals nothing" {

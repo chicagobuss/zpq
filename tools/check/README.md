@@ -3,7 +3,7 @@
 `zig build check -Doptimize=ReleaseSafe` installs `zig-out/bin/zpq-check`, the correctness runner. zpq runs
 in-process; the DuckDB 2.0 CLI is the oracle; PyArrow is the strict reader of every file zpq writes
 (`readback.py`, which prints what it read and holds no comparison policy). `compare.zig` is the one comparison
-policy: NULLs, exact integers and DECIMALs, float tolerance, NaN and infinity tokens, booleans, temporals, and
+policy: NULLs, exact integers and DECIMALs, declared DOUBLE sums, NaN and infinity tokens, booleans, temporals, and
 decimal means rounded half away from zero.
 
 ```sh
@@ -79,9 +79,11 @@ from the spec's hashing alone), `summary` (`rg_pruned`: exactly that many row gr
 Matrices expand parametric cases: every combination of one entry per dimension instantiates `case` (`${VAR}`
 interpolates; a list element exactly `${VAR}` splices a list).
 
-Row modes compare canonical values (floats to six significant digits); `agg`, `stats_agg` and `usame` compare
-values within the scalar tolerance; `dense`, `stats_select` and `product` compare raw values exactly, a float by
-its exact binary value; corpus modes compare each float at its column's width.
+Row and scalar modes compare exact values. Corpus modes read floating-point values at the stored width.
+The `inexact` lists on unordered `golden_rows` cases in `cases/cli_avg.json` declare the DOUBLE
+state sums whose partials can merge in different orders across workers. Only those columns compare
+at six significant digits in JSON, NDJSON and CSV. The engine declares the merge order in
+`src/engine/types.zig` (`MultiAggArgs.unordered`).
 
 Empty, limited (`--only`, `--limit`) and failed runs never exit 0.
 

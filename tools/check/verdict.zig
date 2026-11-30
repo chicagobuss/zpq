@@ -37,7 +37,7 @@ pub const Spec = struct {
     bloom_on: ?[]const u8 = null,
     /// `plan`, `footer`: what the `--explain` JSON, or readback.py's view of the written file, must hold.
     holds: ?std.json.Value = null,
-    /// `golden_rows`: columns whose values fold in any order (float sums and their means), compared at the row
+    /// `golden_rows`: DOUBLE sum columns whose partials merge in worker completion order, compared at the row
     /// policy's precision; every other value compares exactly.
     inexact: ?[]const []const u8 = null,
     /// Fragments a CLI point's stderr must contain (traces), whatever the mode.
@@ -483,40 +483,13 @@ fn epochDays(s: []const u8) !i64 {
     return era * 146097 + doe - 719468;
 }
 
-fn canonVals(in: Inputs, row: []const Val) ![]Val {
-    const out = try in.arena.alloc(Val, row.len);
-    for (row, 0..) |v, i| out[i] = if (v == .float) compare.roundFloat(v.float) else v;
-    return out;
-}
-
-fn sortRows(in: Inputs, rows: []const []const Val) ![][]const Val {
-    const Keyed = struct { key: []const u8, row: []const Val };
-    const keyed = try in.arena.alloc(Keyed, rows.len);
-    for (rows, 0..) |r, i| keyed[i] = .{ .key = try compare.rowKey(in.arena, r), .row = r };
-    std.mem.sort(Keyed, keyed, {}, struct {
-        fn lt(_: void, a: Keyed, b: Keyed) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.lt);
-    const out = try in.arena.alloc([]const Val, rows.len);
-    for (keyed, 0..) |k, i| out[i] = k.row;
-    return out;
-}
-
 fn modeUsame(in: Inputs, spec: Spec) !Reason {
     const z = try zpqRows(in);
     const t = try oracleTable(in, spec);
     const got = try in.arena.alloc([]const Val, z.len);
-    for (z, 0..) |row, i| got[i] = try canonVals(in, (try zpqByName(in, row, t.names, t.lanes, t.types)) orelse
-        return fail(in, "zpq row lacks an oracle column", .{}));
-    const want = try in.arena.alloc([]const Val, t.rows.len);
-    for (t.rows, 0..) |row, i| want[i] = try canonVals(in, row);
-    if (got.len != want.len) return fail(in, "zpq={d} rows duck={d}", .{ got.len, want.len });
-    const a = try sortRows(in, got);
-    const b = try sortRows(in, want);
-    for (a, b) |gr, wr| for (gr, wr) |g, w| if (!compare.same(g, w))
-        return fail(in, "zpq={s} duck={s}", .{ compare.show(in.arena, g), compare.show(in.arena, w) });
-    return null;
+    for (z, 0..) |row, i| got[i] = (try zpqByName(in, row, t.names, t.lanes, t.types)) orelse
+        return fail(in, "zpq row lacks an oracle column", .{});
+    return compare.sameMultiset(in.arena, got, t.rows);
 }
 
 fn exactMultiset(in: Inputs, got: []const []const Val, want: []const []const Val, ordered: bool) !Reason {
@@ -602,7 +575,7 @@ fn modeParquet(in: Inputs, _: Spec) !Reason {
     const z = try zpqRows(in);
     const rb = readback(in, in.path, &.{}) catch |err| return refusedReason(in, err);
     var exact = try in.arena.alloc(Lane, rb.types.len);
-    for (rb.types, 0..) |t, i| exact[i] = if (std.mem.startsWith(u8, t, "decimal")) .exact else .plain;
+    for (rb.types, 0..) |t, i| exact[i] = compare.laneOf(t);
     if (z.len != 0) {
         const want_cols = (try splitState(in.arena, z[0])).keys();
         if (!std.mem.eql(u8, try std.mem.join(in.arena, ",", rb.names), try std.mem.join(in.arena, ",", want_cols)))
@@ -613,12 +586,12 @@ fn modeParquet(in: Inputs, _: Spec) !Reason {
             ) });
     }
     const want = try in.arena.alloc([]const Val, z.len);
-    for (z, 0..) |row, i| want[i] = try canonVals(in, try zpqValues(in, try splitState(in.arena, row), exact));
+    for (z, 0..) |row, i| want[i] = try zpqValues(in, try splitState(in.arena, row), exact);
     const got = try in.arena.alloc([]const Val, rb.rows.len);
     for (rb.rows, 0..) |row, r| {
         const vals = try in.arena.alloc(Val, row.array.items.len);
         for (row.array.items, 0..) |v, c| vals[c] = try utf8Arrow(in.arena, v);
-        got[r] = try canonVals(in, vals);
+        got[r] = vals;
     }
     return compare.sameOrdered(in.arena, got, want);
 }
@@ -1447,7 +1420,7 @@ fn widthOf(type_name: []const u8, annotation: []const u8) u8 {
     return 64;
 }
 
-/// ClickBench's rule: rows equal position by position (within the scalar tolerance); without LIMIT, the same
+/// ClickBench's rule: rows equal position by position (exact values); without LIMIT, the same
 /// multiset; with LIMIT, a cut through tied sort keys may pick any tied rows, so every zpq row must be a row of the
 /// oracle's whole answer (exactly). A DATE the oracle's view makes of stored days is compared as those days.
 fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
@@ -1457,7 +1430,7 @@ fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
     for (z, 0..) |row, i| {
         got[i] = try zpqValues(in, row, t.lanes);
         if (spec.text_numbers) for (row.values(), 0..) |v, c| if (v == .string and c < t.types.len and
-            (isIntegerType(t.types[c]) or compare.isFloatType(t.types[c]) or compare.laneOf(t.types[c]) == .exact))
+            (isIntegerType(t.types[c]) or compare.isFloatType(t.types[c]) or std.ascii.startsWithIgnoreCase(t.types[c], "DECIMAL")))
         {
             got[i][c] = compare.fromOracle(v, t.types[c]) catch got[i][c];
         };
@@ -1487,12 +1460,8 @@ fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
     }
     const sql = try oracleSql(in, spec);
     const upper = try std.ascii.allocUpperString(in.arena, sql);
-    // Unordered rows meet under the same float tolerance as the position-by-position pass above, so the verdict
-    // does not depend on the order the two engines happen to emit them in.
-    const float_cols = try in.arena.alloc(bool, t.types.len);
-    for (t.types, float_cols) |ty, *is_float| is_float.* = compare.isFloatType(ty);
     const cut = std.mem.lastIndexOf(u8, upper, " LIMIT ") orelse
-        return compare.sameMultisetNear(in.arena, got, t.rows, float_cols);
+        return compare.sameMultiset(in.arena, got, t.rows);
     // Membership in DuckDB, as the old check did: an unlimited answer can be every row of the input (Q32's 16M
     // groups), which zpq-check must never hold. Each distinct zpq row needs at least as many exact matches in the
     // whole answer as zpq printed copies of it.

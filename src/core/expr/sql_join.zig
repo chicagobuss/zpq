@@ -29,6 +29,7 @@ pub const Error = error{
     LeftJoinOn,
     LeftJoinWhere,
     OutOfMemory,
+    QueryTooDeep,
 };
 
 pub const Plan = struct {
@@ -137,7 +138,7 @@ fn parse(sql: [:0]const u8) Error!Parsed {
     const arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     errdefer c.arena_destroy(arena);
     var msg: [*c]const u8 = null;
-    const stmts = c.lp_parse_all(sql.ptr, arena, &msg);
+    const stmts = try @import("sql_parser.zig").parseAll(sql.ptr, arena, &msg);
     if (stmts == null or stmts.*.count != 1) return error.SqlParseError;
     const root = stmts.*.items[0] orelse return error.SqlParseError;
     if (root.*.kind != c.LP_STMT_SELECT) return error.SqlParseError;

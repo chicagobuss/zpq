@@ -496,6 +496,21 @@ fn addTiers(b: *std.Build, cfg: Config) void {
             "\"$1\" tools/check/test_runner_paths.py \"$2\"", "release-checks", python });
         r.addArtifactArg(runner);
     };
+    // The C parser recurses only where it may, and no binary's TLS takes a large share of every thread's stack
+    // (glibc carves static TLS out of it): the signal stack std keeps there in a safety-checked build, plus 32 KiB.
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "stack-lint", "plain", 300)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/stack_lint.py", "--zig", b.graph.zig_exe });
+        const safe_signal = (std.Options{}).signal_stack_size orelse 0;
+        for ([_]struct { *std.Build.Step.Compile, u64 }{
+            .{ fast.cli, 0 },
+            .{ fast.libzpq_shared, 0 },
+            .{ safe.core_tests, safe_signal },
+        }) |t| {
+            r.addArg("--tls");
+            r.addArtifactArg(t[0]);
+            r.addArg(b.fmt("{d}", .{t[1] + (32 << 10)}));
+        }
+    };
     // The shipped Macs still compile (nothing runs): the Linux gate is where a Linux-only std call must fail.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "cross-macos", "plain", 900)) |r| {
         r.addArgs(&.{ "--", b.graph.zig_exe, "build", "cross-macos", "-j2" });

@@ -755,6 +755,7 @@ extern void  lp_Parser(void *, int, LpToken);
 static int lp_parse_internal(const char *sql, arena_t *arena,
                               LpParseContext *ctx, int tolerant) {
     memset(ctx, 0, sizeof(*ctx));
+    ctx->error_code = -1;
     ctx->arena = arena;
     ctx->tolerant = tolerant;
     ctx->sql_start = sql;
@@ -902,9 +903,15 @@ LpNode *lp_parse(const char *sql, arena_t *arena, const char **error_msg) {
 }
 
 LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg) {
+    return lp_parse_all_code(sql, arena, error_msg, NULL);
+}
+
+LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code) {
     LpParseContext ctx;
+    if (error_code) *error_code = -1;
     if (lp_parse_internal(sql, arena, &ctx, 0) != 0) {
         if (error_msg) *error_msg = ctx.error_msg;
+        if (error_code) *error_code = ctx.error_code;
         return NULL;
     }
     if (error_msg) *error_msg = NULL;

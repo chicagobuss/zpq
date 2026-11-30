@@ -80,6 +80,7 @@ static inline char *lp_buf_finish(LpBuf *b, arena_t *arena) {
 typedef struct LpParseContext {
     arena_t    *arena;
     char       *error_msg;
+    int         error_code;    /* LpErrorCode of the first error; -1 while there is none */
     int         n_errors;
     LpNode     *result;        /* most recently completed statement */
     LpNodeList  stmts;         /* all completed statements (multi-statement support) */

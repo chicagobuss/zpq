@@ -234,7 +234,7 @@ export fn zpq_run(
 
     var call: Call = .{ .ctx = self, .body = body };
     defer call.publication.abort();
-    if (stackLeft() >= inline_stack) call.run() else {
+    if ((zpq.core.stack_guard.stackLeft() orelse 0) >= inline_stack) call.run() else {
         self.runners.run(&call) catch return fail(out_json, .einternal, "ThreadSpawnFailed");
     }
     var response = call.result catch |err|
@@ -331,42 +331,9 @@ fn arrowProducer(state: *arrow.State) void {
 const request_stack_size = 8 << 20;
 
 /// Stack a caller's thread must have left for a request to run on it: well past what the depth caps let a request
-/// reach (a filter nested to its cap takes about 256 KiB). A thread with less hands the request to `Runners`.
+/// reach (a filter nested to its cap takes about 256 KiB). A thread with less, or one whose bounds the OS does not give
+/// or whose frame is outside them (a fiber the host switched to), hands the request to `Runners`.
 const inline_stack = 4 << 20;
-
-/// The bounds of this thread's stack, found once per thread (glibc reads /proc/self/maps for the main one); 0 where
-/// the platform does not say, which sends every request to `Runners`.
-threadlocal var stack_low: usize = 0;
-threadlocal var stack_high: usize = 0;
-threadlocal var stack_known = false;
-
-extern "c" fn pthread_getattr_np(thread: c.pthread_t, attr: *c.pthread_attr_t) c_int;
-extern "c" fn pthread_attr_getstack(attr: *const c.pthread_attr_t, addr: *?*anyopaque, size: *usize) c_int;
-extern "c" fn pthread_attr_destroy(attr: *c.pthread_attr_t) c_int;
-
-/// Bytes of stack left below the caller's frame.
-fn stackLeft() usize {
-    if (@import("builtin").os.tag != .linux) return 0;
-    if (!stack_known) {
-        stack_known = true;
-        var attr: c.pthread_attr_t = undefined;
-        if (pthread_getattr_np(c.pthread_self(), &attr) == 0) {
-            defer _ = pthread_attr_destroy(&attr);
-            var addr: ?*anyopaque = null;
-            var size: usize = 0;
-            if (pthread_attr_getstack(&attr, &addr, &size) == 0) {
-                stack_low = @intFromPtr(addr);
-                stack_high = stack_low +| size;
-            }
-        }
-    }
-    if (stack_low == 0) return 0;
-    // A frame outside the thread's own stack is on one the host switched to (a fiber, a coroutine) whose size
-    // nothing here knows: none is assumed left, and the request goes to a thread of zpq's own.
-    const frame = @frameAddress();
-    if (frame < stack_low or frame >= stack_high) return 0;
-    return frame - stack_low;
-}
 
 /// One request, run on a thread of zpq's own rather than the caller's: a host thread's stack can be far smaller (musl
 /// gives 128 KiB, a JVM 512 KiB), and a filter nested within the depth cap overflowed it and killed the process.

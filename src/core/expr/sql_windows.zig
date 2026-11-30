@@ -11,10 +11,11 @@ const wp = @import("window_plan.zig");
 const sql_setops = @import("sql_setops.zig");
 const sql_names = @import("sql_names.zig");
 const sql_literals = @import("sql_literals.zig");
+const sql_parser = @import("sql_parser.zig");
 
 const interval_marker = sql_literals.frame_interval;
 
-pub const Error = error{ OutOfMemory, SqlParseError, WindowNotSupported, SelectAliasRequired };
+pub const Error = error{ OutOfMemory, SqlParseError, WindowNotSupported, SelectAliasRequired, QueryTooDeep };
 
 /// Why a window query is refused, for the message.
 pub const Refusal = struct {
@@ -640,7 +641,7 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
         qualify_text = std.mem.trim(u8, full_text[at + "qualify".len .. end], " \t\r\n;");
         text = try std.fmt.allocPrintSentinel(arena, "{s} {s}", .{ full_text[0..at], full_text[end..] }, 0);
     }
-    const stmts = c.lp_parse_all(text.ptr, lp, &error_msg);
+    const stmts = try sql_parser.parseAll(text.ptr, lp, &error_msg);
     if (stmts == null or stmts.*.count != 1) {
         // The grammar has no null treatment on a window call, so it says nothing of why it stopped there.
         if (writesNullTreatment(text)) return why.set("IGNORE NULLS and RESPECT NULLS on a window function are not supported", .{});
@@ -702,7 +703,7 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
     if (qualify_text) |predicate_text| {
         if (predicate_text.len == 0) return error.SqlParseError;
         const wrapped = try std.fmt.allocPrintSentinel(arena, "SELECT {s} FROM t", .{predicate_text}, 0);
-        const pstmts = c.lp_parse_all(wrapped.ptr, lp, &error_msg);
+        const pstmts = try sql_parser.parseAll(wrapped.ptr, lp, &error_msg);
         if (pstmts == null or pstmts.*.count != 1) return error.SqlParseError;
         const proot: *c.LpNode = pstmts.*.items[0] orelse return error.SqlParseError;
         if (proot.*.kind != c.LP_STMT_SELECT or proot.*.u.select.result_columns.count != 1) return error.SqlParseError;

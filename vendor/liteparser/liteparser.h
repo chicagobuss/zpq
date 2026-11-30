@@ -703,6 +703,9 @@ struct LpNode {
 /*  Parse diagnostics (for tolerant/IDE parsing)                       */
 /* ------------------------------------------------------------------ */
 
+/* Entries the parser's own stack holds; a deeper query fails with LP_ERR_STACK_OVERFLOW */
+#define LP_PARSER_STACK_LIMIT 1000
+
 /* Error category codes */
 typedef enum {
     LP_ERR_SYNTAX,          /* grammar-level syntax error */
@@ -751,6 +754,12 @@ LpNode *lp_parse(const char *sql, arena_t *arena, const char **error_msg);
 ** On error, returns NULL and *error_msg describes the first error.
 */
 LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg);
+
+/*
+** lp_parse_all(), also giving the first error's LpErrorCode in *error_code
+** (-1 when the parse failed with none, as on out of memory, or succeeded).
+*/
+LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code);
 
 /*
 ** Tolerant parse: continues past syntax errors for IDE/linter use.

@@ -144,6 +144,7 @@ void lp_error(LpParseContext *ctx, LpErrorCode code, LpSrcPos end_pos,
 
     /* Store first error message (for non-tolerant callers) */
     if (!ctx->error_msg) ctx->error_msg = msg;
+    if (ctx->error_code < 0) ctx->error_code = (int)code;
 
     /* In tolerant mode, also accumulate into the error list */
     if (ctx->tolerant && msg) {

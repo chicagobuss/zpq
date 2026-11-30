@@ -4,6 +4,7 @@ const ast = @import("ast.zig");
 const syntax = @import("syntax.zig");
 const Lower = @import("sql_lower.zig").Lower;
 const parser = @import("parser.zig");
+const stack_guard = @import("../stack_guard.zig");
 const literals = @import("sql_literals.zig");
 const sql_join = @import("sql_join.zig");
 const sql_setops = @import("sql_setops.zig");
@@ -19,6 +20,35 @@ fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
         var buffer: [2048]u8 = undefined;
         report(std.fmt.bufPrint(&buffer, fmt, args) catch return);
     } else std.debug.print(fmt, args);
+}
+
+/// Stack a parse must have left, beyond the guard's margin: the parser keeps its own stack on the heap and every walk
+/// it makes is a loop, so what it takes is a fixed number of frames whatever the query (`stack_tests.zig` measures
+/// it).
+pub const parse_stack: usize = 64 << 10;
+
+/// The one way into the C parser. A query that nests past the parser's own stack, or a parse on a thread with too
+/// little stack left for it, is refused as `QueryTooDeep`, with a diagnostic that says which and what the limit is;
+/// any other failure is null, with the parser's message in `error_msg`.
+pub fn parseAll(sql: [*:0]const u8, lp_arena: *c.arena_t, error_msg: *[*c]const u8) error{QueryTooDeep}![*c]c.LpNodeList {
+    // Where the thread's stack is unknown (WASI, a host's fiber), the parse's fixed need is not checked.
+    if (stack_guard.stackLeft() != null) {
+        const room = @frameAddress() -| stack_guard.Guard.start().floor;
+        if (room < parse_stack) {
+            diagnosticPrint("sql: this thread has too little stack left to parse the query: {d} KiB may be used, and a parse needs {d} KiB\n", .{
+                room / 1024, parse_stack / 1024,
+            });
+            return error.QueryTooDeep;
+        }
+    }
+    var code: c_int = -1;
+    const stmts = c.lp_parse_all_code(sql, lp_arena, error_msg, &code);
+    if (stmts == null and code == c.LP_ERR_STACK_OVERFLOW) {
+        diagnosticPrint("sql: the query nests deeper than the parser reads: its stack holds {d} entries, and each level of\n" ++
+            "  parentheses, calls, CASE or subqueries takes at least one\n", .{c.LP_PARSER_STACK_LIMIT});
+        return error.QueryTooDeep;
+    }
+    return stmts;
 }
 
 pub const ParsedQuery = struct {
@@ -1493,7 +1523,7 @@ pub fn parseSqlUpdate(allocator: std.mem.Allocator, sql: []const u8) !?ParsedUpd
     defer c.arena_destroy(lp_arena);
     var error_msg: [*c]const u8 = null;
     const z = try allocator.dupeSentinel(u8, folded, 0);
-    const stmts = c.lp_parse_all(z, lp_arena, &error_msg);
+    const stmts = try parseAll(z, lp_arena, &error_msg);
     if (stmts == null or stmts.*.count != 1) return null;
     const root = stmts.*.items[0] orelse return null;
     if (root.*.kind != c.LP_STMT_UPDATE) return null;
@@ -1732,7 +1762,7 @@ fn parseFolded(comptime structured: bool, allocator: std.mem.Allocator, folded_s
     // lp_parse() silently stops at the first ';', so trailing statements/clauses
     // would vanish unnoticed. lp_parse_all() returns every statement → we reject
     // anything but exactly one.
-    const stmts = c.lp_parse_all(sql_c, lp_arena, &error_msg);
+    const stmts = try parseAll(sql_c, lp_arena, &error_msg);
     if (stmts == null or stmts.*.count == 0) {
         if (error_msg) |msg| diagnosticPrint("sql parse error: {s}\n", .{std.mem.span(msg)});
         return error.SqlParseError;
@@ -3785,7 +3815,7 @@ test "regression: nesting through right operands is bounded by the parser's own 
         const thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, RightDeep.run, .{&run});
         thread.join();
         if (run.result) |err| {
-            try std.testing.expectEqual(error.SqlParseError, err);
+            try std.testing.expectEqual(error.QueryTooDeep, err);
             break;
         }
         accepted = depth;

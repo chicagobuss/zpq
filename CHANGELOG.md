@@ -4,6 +4,12 @@
 
 - **`--summary=json` names the fast paths a query's scan took**, in a new `paths` list (`coded_group_by`, `entry_keys`, `owner_groups`, `ordered_parts` and the others in docs/output-format.md), and `--explain` lists the ones its plan commits to before it reads a row group. The names are stable, so a script or a test can tell which path answered. Answers and timings are unchanged.
 
+**Changed:**
+
+- **A query nested deeper than zpq reads is refused by name, as `QueryTooDeep` (exit 2).** A query nested past the SQL parser's 1000-entry stack was refused as `SqlParseError` ("parser stack overflow"); the refusal now names what was too deep and the parser's limit. A parse that would leave the thread too little stack is refused the same way, naming the stack it had. Every query that answered before answers the same.
+
+- **libzpq runs a request on the caller's thread on macOS and Windows too**, as on Linux, when the thread has at least 4 MiB of stack left. A thread with less, or a stack the host switched to (a fiber), hands the request to a thread of zpq's own, as before.
+
 ## 0.6.3 — 2026-11-29
 
 Faster queries over many files and over AWS Cost and Usage Report (CUR) exports, and date functions on INT96 timestamps, for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.

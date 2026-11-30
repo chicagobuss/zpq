@@ -33,7 +33,7 @@ static void lp_parser_stack_free(void *pOld, LpParseContext *ctx){
 }
 static int lp_parser_stack_limit(LpParseContext *ctx){
   (void)ctx;
-  return 1000; /* reasonable parser depth limit */
+  return LP_PARSER_STACK_LIMIT;
 }
 
 /* Helper to convert token code to binary op */

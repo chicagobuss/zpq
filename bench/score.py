@@ -12,11 +12,12 @@ UNCERTIFIED when the host gave no PSI, so a stall could not be told from the eng
 control (`zpq_prev`) is reported beside the bar and never changes it.
 """
 
+import json
 import math
 import statistics
 from collections import defaultdict
 
-from bench import stalls
+from bench import stalls, suites
 
 RIVALS = ("duckdb20", "polars")
 QUARANTINE_LIMIT = 0.02
@@ -83,6 +84,37 @@ def control(table, zpq="zpq", prev="zpq_prev"):
     return {"engine": prev, "cases": len(xs), "geomean": geomean(xs)} if xs else None
 
 
+def bounds(table, spec=None):
+    """Release gate G3: each neighbour's zpq median within the stated factor of its group's headline (the check file's
+    `bench` block). A known-red neighbour (`known_red`) is listed by its owner and does not fail the bound; one that
+    meets it is listed too, so its entry can go. Null when the run has no neighbours cells."""
+    if not any(case.startswith("neighbours/") for case in table):
+        return None
+    spec = spec or json.loads(suites.NEIGHBOURS.read_text())
+    bench, known = spec["bench"], spec.get("known_red", {})
+    out = {"factor": bench["factor"], "met": True, "red": [], "known_red": [], "known_red_within": [], "missing": []}
+    for c in spec["cases"]:
+        _, group, role = c["id"].split(":")
+        if role == "headline":
+            continue
+        factor = bench.get("factors", {}).get(group, bench["factor"])
+        head = table.get(f"neighbours/{group}/headline", {}).get("zpq", {})
+        cell = table.get(f"neighbours/{group}/{role}", {}).get("zpq", {})
+        owner = known.get(c["id"])
+        if "median_ns" not in head or "median_ns" not in cell:
+            out["missing"].append(c["id"])
+            out["met"] = False
+            continue
+        row = {"case": c["id"], "ratio": cell["median_ns"] / head["median_ns"], "factor": factor}
+        within = row["ratio"] <= factor
+        if owner:
+            out["known_red_within" if within else "known_red"].append({**row, "owner": owner})
+        elif not within:
+            out["red"].append(row)
+            out["met"] = False
+    return out
+
+
 def confirmations(scored):
     """Cases over the rival threshold or with a disjoint loss against the control."""
     flagged = []
@@ -111,7 +143,7 @@ def score(header, records, planned, max_round=2):
     return {"lane": header["lane"], "host": header["host"], "sha": header["sha"], "verdict": verdict,
             "quarantine_share": share, "quarantined": quarantined, "pending_rerun": pending, "missing": missing,
             "psi": header.get("psi"), "ship_bar": ship_bar(table, planned, quarantined), "control": control(table),
-            "cells": table}
+            "bounds": bounds(table), "cells": table}
 
 
 def render(s):
@@ -130,6 +162,16 @@ def render(s):
     c = s["control"]
     lines.append(f"  control {c['engine']}: {c['cases']} cases, geomean {c['geomean']:.3f}x (not in the bar)" if c
                  else "  control: none")
+    b = s.get("bounds")
+    if b:
+        lines.append(f"  NEIGHBOUR BOUNDS (G3, each within {b['factor']}x of its headline): "
+                     + ("MET" if b["met"] else "NOT MET") + f"; known red {len(b['known_red'])}")
+        for r in b["red"]:
+            lines.append(f"  red {r['case']}: {r['ratio']:.2f}x of its headline, bound {r['factor']}x")
+        for r in b["known_red_within"]:
+            lines.append(f"  known red {r['case']} ({r['owner']}) is within its bound now: {r['ratio']:.2f}x")
+        for case in b["missing"]:
+            lines.append(f"  bound unmeasured {case}")
     for case in bar["zpq_failed"]:
         lines.append(f"  zpq failed {case}: {s['cells'].get(case, {}).get('zpq', {'failed': 'no result'})}")
     for case, why in sorted(s["quarantined"].items()):

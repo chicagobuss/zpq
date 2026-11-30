@@ -124,6 +124,53 @@ class Score(unittest.TestCase):
         self.assertFalse(score.score(self.header(), records, planned)["ship_bar"]["met"])
 
 
+class Neighbours(unittest.TestCase):
+    """Release gate G3's bench bound: each neighbour within the factor of its group's headline."""
+    SPEC = {"bench": {"factor": 2.0, "factors": {"slow": 4.0}},
+            "known_red": {"neighbours:fast:red": "OWNER"},
+            "cases": [{"id": f"neighbours:{g}:{r}"} for g, r in (("fast", "headline"), ("fast", "near"),
+                                                                    ("fast", "far"), ("fast", "red"),
+                                                                    ("slow", "headline"), ("slow", "far"))]}
+
+    def cell(self, ms):
+        return {"zpq": {"median_ns": ms * MS}}
+
+    def test_a_neighbour_past_its_factor_fails_the_bound_and_a_known_red_one_does_not(self):
+        table = {"neighbours/fast/headline": self.cell(100), "neighbours/fast/near": self.cell(190),
+                 "neighbours/fast/far": self.cell(480), "neighbours/fast/red": self.cell(500),
+                 "neighbours/slow/headline": self.cell(100), "neighbours/slow/far": self.cell(390)}
+        b = score.bounds(table, self.SPEC)
+        self.assertFalse(b["met"])
+        self.assertEqual([r["case"] for r in b["red"]], ["neighbours:fast:far"])
+        self.assertEqual([(r["case"], r["owner"]) for r in b["known_red"]], [("neighbours:fast:red", "OWNER")])
+        table["neighbours/fast/far"] = self.cell(150)
+        self.assertTrue(score.bounds(table, self.SPEC)["met"])
+
+    def test_a_known_red_neighbour_within_its_bound_is_named_and_a_missing_cell_fails(self):
+        table = {"neighbours/fast/headline": self.cell(100), "neighbours/fast/near": self.cell(100),
+                 "neighbours/fast/far": self.cell(100), "neighbours/fast/red": self.cell(120),
+                 "neighbours/slow/headline": self.cell(100)}
+        b = score.bounds(table, self.SPEC)
+        self.assertEqual([r["case"] for r in b["known_red_within"]], ["neighbours:fast:red"])
+        self.assertEqual(b["missing"], ["neighbours:slow:far"])
+        self.assertFalse(b["met"])
+        self.assertIsNone(score.bounds({"clickbench/hits/0": self.cell(1)}, self.SPEC))
+
+    def test_the_suite_is_the_check_files_cases_with_their_oracle(self):
+        spec = json.loads(suites.NEIGHBOURS.read_text())
+        built = {c["id"]: c for c in suites.neighbours()}
+        self.assertEqual(len(built), len(spec["cases"]))
+        for c in spec["cases"]:
+            _, group, role = c["id"].split(":")
+            b = built[f"neighbours/{group}/{role}"]
+            self.assertEqual(b["truth"]["mode"], c["oracle"]["compare"])
+            self.assertNotIn("{path}", b["zpq"][2] + b["truth"]["sql"])
+            self.assertTrue(c["oracle"]["took"], c["id"])
+        for group in {c["id"].split(":")[1] for c in spec["cases"]}:
+            self.assertIn(f"neighbours/{group}/headline", built)
+        self.assertTrue(set(spec["known_red"]) <= {c["id"] for c in spec["cases"]})
+
+
 class Answers(unittest.TestCase):
     def test_hash_keeps_order_only_where_the_query_orders(self):
         with tempfile.TemporaryDirectory() as d:

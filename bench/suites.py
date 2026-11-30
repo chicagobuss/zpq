@@ -14,7 +14,9 @@ FAIR = HOME / "bench/zpq-fair"
 GENERAL = HOME / "bench/zpq-general"
 DATA = HOME / "bench/data"
 CLICKBENCH = FAIR / "repos/ClickBench"
-SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins")
+SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins", "neighbours")
+# Release gate G3: each fast path's headline query and its neighbours, from the check cases that assert the path ran.
+NEIGHBOURS = Path(__file__).resolve().parents[1] / "tools/check/cases/neighbours.json"
 STUDY = ("card10 card100k card10m card1k carduniq clust100k clustzipf comp100k compzipf files50_100k heavy i32_100k "
          "lstr100k lstr1m nulls100k nullszipf plain100k plainsstr100k rg64k_100k rg64k_10m sorted100k sorted10m "
          "sstr100k sstr10m zipf11 zipf15").split()
@@ -333,8 +335,25 @@ def joins():
                  {"form": "composite-topk"}, mode="ordered")]
 
 
+def neighbours():
+    """The check suite's neighbour cases (tools/check/cases/neighbours.json) on the larger inputs
+    `neighbours_data.py` writes: the same SQL, the same oracle, and the bench block's bound (score.bounds)."""
+    spec = json.loads(NEIGHBOURS.read_text())
+    out = []
+    for c in spec["cases"]:
+        _, group, role = c["id"].split(":")
+        path = DATA / "neighbours" / f"{c['fixture']}.parquet"
+        argv = c["cli"]
+        sql = argv[argv.index("--query") + 1]
+        zsql = sql.replace("{path}", str(path))
+        truth = c["oracle"]["sql"].replace("{path}", str(path))
+        out.append(case("neighbours", group, role, [path], ["query", "--query", zsql], truth,
+                        {"form": "sql", "sql": sql.replace("'{path}'", "t")}, mode=c["oracle"]["compare"]))
+    return out
+
+
 BUILDERS = {"clickbench": clickbench, "study": study, "pdsh": pdsh, "reads-sf1": reads, "writes": writes,
-            "votes-local": votes, "csv": csv, "joins": joins}
+            "votes-local": votes, "csv": csv, "joins": joins, "neighbours": neighbours}
 
 
 def cases(suites=SUITES, only=None):

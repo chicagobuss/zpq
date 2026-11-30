@@ -47,6 +47,9 @@ def run_remote(a):
     try:
         (stage / "bin").mkdir()
         shutil.copytree(ROOT / "bench", stage / "bench", ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        # The neighbours suite reads its cases from the check suite's file.
+        (stage / suites.NEIGHBOURS.relative_to(ROOT)).parent.mkdir(parents=True)
+        shutil.copy2(suites.NEIGHBOURS, stage / suites.NEIGHBOURS.relative_to(ROOT))
         for name, path in (("zpq", a.binary), ("zpq_prev", a.prev), ("zpq-check", a.zpq_check)):
             shutil.copy2(path, stage / "bin" / name)
         subprocess.run(["ssh", a.host, f"mkdir -p {remote}"], check=True)

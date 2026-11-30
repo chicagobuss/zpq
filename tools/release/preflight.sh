@@ -8,6 +8,10 @@
 # commit <ref> names when the script starts. --tag defaults to v + that commit's build.zig.zon version; the tag
 # itself need not exist (nothing is published on Forgejo).
 #
+# Run it on the release candidate before main moves: besides the release's builds and smokes, the run takes the
+# candidate's core suite on the Linux ARM and Apple silicon runners (release.yml's core job), which hosted runners
+# can only see once the commit is public.
+#
 # The extra runners (one per platform the release smokes on) are registered to the repo once, by hand. None has a
 # service of its own: this script starts each one for the run and stops it on every exit, Ctrl-C included, by its
 # exact systemd unit or pid. Hosts, paths and credentials come from ${ZPQ_PREFLIGHT_CONFIG:-~/.config/zpq/preflight.json},

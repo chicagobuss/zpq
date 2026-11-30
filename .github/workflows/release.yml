@@ -308,6 +308,42 @@ jobs:
           zig-out/bin/zpq-check --cases tools/check/cases/release.json --zpq release/$TARGET/bin/zpq --no-cache
           if [[ $TARGET == *-linux-musl ]]; then release/$TARGET/bin/zpq-integration; fi
 
+  # The pre-flight's own (Forgejo): the candidate's core suite on Linux ARM and Apple silicon, before main moves.
+  # Hosted runners see a commit only once it is public, so this is where a release captain first sees the candidate on
+  # those two; 0.6.3's footer parse first ran there on public main, and went red. Apple silicon runs its units
+  # ReleaseSafe, as the platform gate does. A pre-flight host is somebody's machine: the job takes the host's build
+  # lock and stays nice. GitHub skips it, and the release doesn't wait on it.
+  core:
+    name: Core suite (${{ matrix.runner }})
+    if: github.server_url != 'https://github.com'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Core suite
+        run: |
+          lock=$HOME/.cache/zpq-build.lock
+          mkdir -p "$HOME/.cache"
+          if [ "$(uname -s)" = Darwin ]; then
+            nice -n 10 lockf -k "$lock" zig build check -Dtier=full -Dshard=units-core -Dunits-optimize=ReleaseSafe -j4
+          elif systemd-run --user --scope -q true 2>/dev/null; then
+            systemd-run --user --scope -q -p MemoryMax=16G flock "$lock" \
+              nice -n 10 zig build check -Dtier=full -Dshard=units-core -j4 --maxrss 17179869184
+          else
+            flock "$lock" nice -n 10 zig build check -Dtier=full -Dshard=units-core -j4
+          fi
+
   release:
     name: Create Release
     needs: [build, smoke]

@@ -76,6 +76,11 @@ def sh_quote(s):
 def run(a):
     if a.host != socket.gethostname().split(".")[0]:
         return run_remote(a)
+    from bench.quick import build_pair
+    try:
+        build_pair(a.binary, a.prev, lambda argv: subprocess.check_output(argv, timeout=30))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"bench run: {error}") from error
     if a.resume:
         run_dir = Path(a.resume)
         head = json.loads((run_dir / "header.json").read_text())

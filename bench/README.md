@@ -20,6 +20,10 @@ python -m bench quick --config /configured/fleet.json --host HOST \
   --out /configured/results/new-run --budget-seconds 90
 ~~~
 
+Both `bench run` and `bench quick` probe the candidate and base with `zpq --version --build-info`.
+Timing requires identical optimization modes, resolved CPU models and features, and strip settings.
+Rebuild older binaries with fingerprint support before comparing them.
+
 The command checks configured full source/binary hashes and matching target/CPU/optimization/
 strip/toolchain pins; it does not build engines. For remote HOST, the CLI binary paths identify
 local files to stage. Keep the inventory and host paths outside the repository:

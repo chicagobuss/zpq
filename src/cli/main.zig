@@ -149,7 +149,11 @@ fn runMain(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "version")) {
         var ws: StdoutWriter = .{};
         defer ws.flush() catch {};
-        try ws.print("zpq {s} ({s})\n", .{ build_options.version, @import("cli_version").revision });
+        const info = @import("cli_version");
+        try ws.print("zpq {s} ({s})\n", .{ build_options.version, info.revision });
+        if (iter.next()) |arg| if (std.mem.eql(u8, arg, "--build-info")) {
+            try ws.print("optimize={s} cpu={s} strip={}\n", .{ @tagName(@import("builtin").mode), info.cpu, info.strip });
+        };
         try ws.flush();
         return;
     }

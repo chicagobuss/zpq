@@ -228,6 +228,9 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     const cli_zpq = addBinaryModules(b, deps, target, optimize, .cli, cfg.sql, cfg.strip);
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
+    const cpu_query = std.Target.Query.fromTarget(&target.result);
+    cli_version.addOption([]const u8, "cpu", cpu_query.serializeCpuAlloc(b.allocator) catch @panic("OOM"));
+    cli_version.addOption(bool, "strip", cfg.strip);
     cli_zpq.root.addImport("cli_version", cli_version.createModule());
     const cli = b.addExecutable(.{ .name = "zpq", .root_module = cli_zpq.root });
     addCpuStart(b, cli, target);

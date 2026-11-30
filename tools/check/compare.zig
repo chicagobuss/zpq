@@ -4,7 +4,7 @@
 //! - Integers compare exactly, including integral results an oracle widens to DECIMAL or HUGEINT, so two large
 //!   sums one apart never pass.
 //! - DECIMAL compares exactly against DECIMAL (lane `exact`). Elsewhere a fractional zpq number is a float.
-//! - Floating-point values compare at their declared precision. Declared DOUBLE sums use sumKey.
+//! - Floating-point values compare at their declared precision.
 //!   NaN equals NaN and each infinity itself, and each equals its token text ("NaN", "Infinity", "-Infinity").
 //! - Booleans keep their type: true never equals 1.
 //! - Temporals compare exactly, as the text the engines print.
@@ -18,7 +18,7 @@ const std = @import("std");
 /// i512 holds a 40-digit DECIMAL sum scaled by 10^38 with room to spare; wider inputs fail rather than wrap.
 pub const Big = i512;
 
-pub const Lane = enum { plain, exact, binary32, binary64, sum };
+pub const Lane = enum { plain, exact, binary32, binary64 };
 
 pub const Dec = struct {
     /// Never divisible by 10 when scale > 0: equal decimals have equal fields.
@@ -195,7 +195,6 @@ pub fn fromZpq(raw: std.json.Value, lane: Lane) !Val {
             .exact => exactNumber(s),
             .binary32 => fromFloat(try std.fmt.parseFloat(f32, s)),
             .binary64 => floatOfText(s),
-            .sum => sumKey(try floatOfText(s)),
             .plain => if (isFractional(s)) floatOfText(s) else .{ .int = try std.fmt.parseInt(Big, s, 10) },
         },
         .integer => |n| .{ .int = n },
@@ -360,16 +359,27 @@ fn scalarOf(v: std.json.Value) !Val {
     };
 }
 
-/// Six significant digits for a declared DOUBLE sum of unordered partials.
-pub fn sumKey(value: Val) Val {
-    const f = switch (value) {
-        .float => |x| x,
-        .int => |n| bigToFloat(n),
-        else => return value,
-    };
-    var buf: [64]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{e:.5}", .{f}) catch unreachable;
-    return fromFloat(std.fmt.parseFloat(f64, text) catch unreachable);
+/// Finite binary64 values in numerical order, with both zeros at rank zero.
+fn floatRank(x: f64) i65 {
+    const magnitude: i65 = @as(u64, @bitCast(@abs(x)));
+    return if (x < 0) -magnitude else magnitude;
+}
+
+pub fn withinUlps(x: f64, y: f64, max_ulps: u32) bool {
+    if (x == y) return true;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+    return @abs(floatRank(x) - floatRank(y)) <= max_ulps;
+}
+
+test "ULP distance spans binade and zero boundaries" {
+    const adjacent: f64 = @bitCast(@as(u64, @bitCast(@as(f64, 123456.5))) - 1);
+    try std.testing.expect(withinUlps(123456.5, adjacent, 1));
+    try std.testing.expect(!withinUlps(123456.5, adjacent, 0));
+    const tiny: f64 = @bitCast(@as(u64, 1));
+    try std.testing.expect(withinUlps(-tiny, tiny, 2));
+    try std.testing.expect(!withinUlps(-tiny, tiny, 1));
+    try std.testing.expect(!withinUlps(std.math.inf(f64), std.math.floatMax(f64), 1));
+    try std.testing.expect(!withinUlps(1.0, 1.0000001, 32));
 }
 
 /// A key under which equal values compare equal and sort together.

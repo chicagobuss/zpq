@@ -38,7 +38,7 @@ pub const Spec = struct {
     /// `plan`, `footer`: what the `--explain` JSON, or readback.py's view of the written file, must hold.
     holds: ?std.json.Value = null,
     /// DOUBLE sums with an explicit ordering contract (see README.md).
-    double_sums: ?[]const []const u8 = null,
+    double_sums: ?struct { key: []const u8, columns: []const []const u8, max_ulps: u32 } = null,
     /// In unordered goldens, check a DOUBLE average against the printed state's sum/count.
     state_means: []const struct { mean: []const u8, state: []const u8 } = &.{},
     /// Fragments a CLI point's stderr must contain (traces), whatever the mode.
@@ -97,6 +97,7 @@ fn fail(in: Inputs, comptime fmt: []const u8, args: anytype) Reason {
 
 pub fn run(in_raw: Inputs, spec: Spec) !Reason {
     var in = in_raw;
+    if (spec.double_sums != null and !std.mem.eql(u8, spec.compare, "golden_rows")) return error.UnexpectedSumBound;
     if (spec.setup) |setup| in.setup = setup;
     if (spec.stderr_has) |fragments| for (fragments) |f| {
         if (std.mem.indexOf(u8, in.stderr, f) == null) return fail(in, "stderr lacks {s}", .{f});
@@ -401,12 +402,6 @@ fn applyMean(in: Inputs, t: *Table, mean: ?Mean) !void {
 fn oracleTable(in: Inputs, spec: Spec) !Table {
     var t = try duck(in, try oracleSql(in, spec));
     try applyMean(in, &t, spec.mean);
-    for (spec.double_sums orelse &.{}) |name| {
-        const col = indexOf(t.names, name) orelse return error.MissingDoubleSum;
-        if (!std.ascii.eqlIgnoreCase(t.types[col], "DOUBLE")) return error.ExpectedDoubleSum;
-        t.lanes[col] = .sum;
-        for (t.rows) |row| row[col] = compare.sumKey(row[col]);
-    }
     return t;
 }
 
@@ -1732,28 +1727,85 @@ fn modeGoldenRows(in: Inputs, spec: Spec) !Reason {
     const want_text = std.Io.Dir.cwd().readFileAlloc(in.io, path, in.arena, .limited(64 << 20)) catch
         return fail(in, "no golden {s}", .{path});
     const head = std.mem.trimStart(u8, want_text, " \n");
-    if (head.len != 0 and head[0] != '[' and head[0] != '{') return sameLines(in, spec, in.text, want_text);
+    if (spec.double_sums != null) return boundedGolden(in, spec, want_text, std.mem.endsWith(u8, path, ".csv"));
+    if (head.len != 0 and head[0] != '[' and head[0] != '{') return sameLines(in, in.text, want_text);
     var golden = in;
     golden.text = want_text;
     const want = try zpqRows(golden);
     const got = try zpqRows(in);
     // Both sides are zpq's own text: read every number exactly, so a DECIMAL mean is never rounded through f64.
     const a = try in.arena.alloc([]const Val, got.len);
-    for (got, 0..) |row, i| a[i] = try goldenRow(in, spec, row);
+    for (got, 0..) |row, i| a[i] = try goldenRow(in, row);
     const b = try in.arena.alloc([]const Val, want.len);
-    for (want, 0..) |row, i| b[i] = try goldenRow(in, spec, row);
+    for (want, 0..) |row, i| b[i] = try goldenRow(in, row);
     return compare.sameMultiset(in.arena, a, b);
 }
 
-fn goldenRow(in: Inputs, spec: Spec, raw: std.json.ObjectMap) ![]const Val {
-    var row = try splitState(in.arena, raw);
-    try checkStateMeans(in.arena, spec, &row);
+fn goldenRow(in: Inputs, raw: std.json.ObjectMap) ![]const Val {
+    const row = try splitState(in.arena, raw);
     const out = try in.arena.alloc(Val, row.count());
-    for (row.keys(), row.values(), 0..) |k, v, i| out[i] = if (indexOf(spec.double_sums orelse &.{}, k) != null)
-        try compare.fromZpq(v, .sum)
-    else
-        try compare.fromZpq(v, .exact);
+    for (row.values(), out) |v, *cell| cell.* = try compare.fromZpq(v, .exact);
     return out;
+}
+
+/// The unordered group key identifies one row. Consume each reference once so a duplicate cannot pass.
+fn boundedGolden(in: Inputs, spec: Spec, want_text: []const u8, csv: bool) !Reason {
+    const bounds = spec.double_sums.?;
+    if (csv and !std.mem.eql(u8, firstLine(in.text), firstLine(want_text))) return fail(in, "header differs", .{});
+    var expected: std.StringHashMapUnmanaged(std.json.ObjectMap) = .empty;
+    for ([_][]const u8{ want_text, in.text }, 0..) |body, side| {
+        var input = in;
+        input.text = body;
+        const rows = if (csv) try csvGoldenRows(in.arena, body) else try zpqRows(input);
+        for (rows) |raw| {
+            var row = try splitState(in.arena, raw);
+            try checkStateMeans(in.arena, spec, &row);
+            const key = try compare.canon(in.arena, try compare.fromZpq(row.get(bounds.key) orelse return error.MissingGroupKey, .exact));
+            if (side == 0) {
+                const entry = try expected.getOrPut(in.arena, key);
+                if (entry.found_existing) return error.DuplicateGoldenKey;
+                entry.value_ptr.* = row;
+                continue;
+            }
+            const other = (expected.fetchRemove(key) orelse return fail(in, "unexpected group {s}", .{key})).value;
+            for (bounds.columns) |name| {
+                const value = row.getPtr(name) orelse return error.MissingDoubleSum;
+                const want = other.get(name) orelse return error.MissingDoubleSum;
+                if (value.* == .null or want == .null) continue;
+                if (csv) {
+                    if (value.* != .string or want != .string) return error.ExpectedDoubleSum;
+                } else if (value.* != .number_string or want != .number_string) return error.ExpectedDoubleSum;
+                const x = try std.fmt.parseFloat(f64, try jsonText(value.*));
+                const y = try std.fmt.parseFloat(f64, try jsonText(want));
+                if (!compare.withinUlps(x, y, bounds.max_ulps)) return fail(in, "{s} group {s}: {d} vs {d} (limit {d} ulps)", .{ name, key, x, y, bounds.max_ulps });
+                value.* = want;
+            }
+            if (!compare.jsonEqual(.{ .object = row }, .{ .object = other })) return fail(in, "group {s} differs", .{key});
+        }
+    }
+    return if (expected.count() == 0) null else fail(in, "{d} missing groups", .{expected.count()});
+}
+
+fn firstLine(body: []const u8) []const u8 {
+    return body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len];
+}
+
+/// Scalar AVG fixture fields contain no embedded commas. Keep all text fields byte-exact.
+fn csvGoldenRows(arena: Allocator, body: []const u8) ![]std.json.ObjectMap {
+    const lines = try splitLines(arena, body);
+    if (lines.len == 0) return error.BadCsvRow;
+    const rows = try arena.alloc(std.json.ObjectMap, lines.len - 1);
+    for (lines[1..], rows) |line, *row| {
+        row.* = .empty;
+        var fields = std.mem.splitScalar(u8, line, ',');
+        var header = std.mem.splitScalar(u8, lines[0], ',');
+        while (header.next()) |name| {
+            const field = fields.next() orelse return error.BadCsvRow;
+            try row.put(arena, name, if (field.len == 0) .null else .{ .string = field });
+        }
+        if (fields.next() != null) return error.BadCsvRow;
+    }
+    return rows;
 }
 
 fn checkStateMeans(arena: Allocator, spec: Spec, row: *std.json.ObjectMap) !void {
@@ -1773,38 +1825,14 @@ fn checkStateMeans(arena: Allocator, spec: Spec, row: *std.json.ObjectMap) !void
     }
 }
 
-/// CSV and other line answers in any row order: the same header line and the same multiset of lines, `double_sums`
-/// columns' fields read as floats at the row policy's precision.
-fn sameLines(in: Inputs, spec: Spec, got: []const u8, want: []const u8) !Reason {
-    var a = try splitLines(in.arena, got);
-    var b = try splitLines(in.arena, want);
-    if (a.len == 0 or b.len == 0 or !std.mem.eql(u8, a[0], b[0])) return fail(in, "header differs", .{});
-    if (a.len != b.len) return fail(in, "zpq={d} lines golden={d}", .{ a.len, b.len });
-    var loose: std.ArrayList(usize) = .empty;
-    const header_line = a[0];
-    var names = std.mem.splitScalar(u8, header_line, ',');
-    var col: usize = 0;
-    while (names.next()) |n| : (col += 1) if (indexOf(spec.double_sums orelse
-        &.{}, n) != null) try loose.append(in.arena, col);
-    a = a[1..];
-    b = b[1..];
-    for ([_][][]const u8{ a, b }) |lines| for (lines) |*line| if (loose.items.len != 0) {
-        var fields: std.ArrayList([]const u8) = .empty;
-        var it = std.mem.splitScalar(u8, line.*, ',');
-        while (it.next()) |f| try fields.append(in.arena, f);
-        if (spec.state_means.len > 0) {
-            var row: std.json.ObjectMap = .empty;
-            var header = std.mem.splitScalar(u8, header_line, ',');
-            for (fields.items) |f| try row.put(in.arena, header.next() orelse return error.BadCsvRow,
-                if (f.len == 0) .null else .{ .string = f });
-            try checkStateMeans(in.arena, spec, &row);
-            for (spec.state_means) |m| fields.items[row.getIndex(m.mean).?] = "";
-        }
-        for (loose.items) |c| if (c < fields.items.len) if (std.fmt.parseFloat(f64, fields.items[c])) |f| {
-            fields.items[c] = try std.fmt.allocPrint(in.arena, "{e:.5}", .{f});
-        } else |_| {};
-        line.* = try std.mem.join(in.arena, ",", fields.items);
-    };
+/// Exact multiset of lines, with the header checked separately.
+fn sameLines(in: Inputs, got: []const u8, want: []const u8) !Reason {
+    const got_lines = try splitLines(in.arena, got);
+    const want_lines = try splitLines(in.arena, want);
+    if (got_lines.len == 0 or want_lines.len == 0 or !std.mem.eql(u8, got_lines[0], want_lines[0])) return fail(in, "header differs", .{});
+    if (got_lines.len != want_lines.len) return fail(in, "zpq={d} lines golden={d}", .{ got_lines.len, want_lines.len });
+    const a = got_lines[1..];
+    const b = want_lines[1..];
     std.mem.sort([]const u8, a, {}, compare.lessText);
     std.mem.sort([]const u8, b, {}, compare.lessText);
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return fail(in, "line {s} vs golden {s}", .{ x, y });

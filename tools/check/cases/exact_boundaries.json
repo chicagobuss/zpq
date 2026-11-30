@@ -1,10 +1,12 @@
 {
   "fixtures": [
-    {"name": "boundary", "copy": "COPY (SELECT n::INTEGER AS n, (i = 0)::INTEGER::DECIMAL(4,0) AS x, '0.125'::DECIMAL(4,3) AS tie, '0.00000000000000000000000000000000000001'::DECIMAL(38,38) AS unit FROM (VALUES (200), (201)) t(n), LATERAL range(n) r(i)) TO '{path}' (FORMAT PARQUET)"}
+    {"name": "boundary", "copy": "COPY (SELECT n::INTEGER AS n, (i = 0)::INTEGER::DECIMAL(4,0) AS x, '0.125'::DECIMAL(4,3) AS tie, '0.00000000000000000000000000000000000001'::DECIMAL(38,38) AS unit FROM (VALUES (200), (201)) t(n), LATERAL range(n) r(i)) TO '{path}' (FORMAT PARQUET)"},
+    {"name": "mean_tie", "copy": "COPY (SELECT (i = 0)::INTEGER::DECIMAL(4,0) AS x FROM range(20000) t(i)) TO '{path}' (FORMAT PARQUET)"}
   ],
   "cases": [
     {"id": "exact:mean-threshold", "fixture": "boundary", "cli": ["query", "--query", "SELECT n FROM '{path}' GROUP BY n HAVING avg(x) = 0.005 ORDER BY n"], "oracle": {"compare": "ordered", "sql": "SELECT n FROM '{path}' GROUP BY n HAVING 200 * sum(x)::HUGEINT = count(x) ORDER BY n"}},
     {"id": "exact:rounding-tie", "fixture": "boundary", "cli": ["query", "--query", "SELECT round(tie, 2) AS v FROM '{path}' LIMIT 1"], "oracle": {"compare": "pinned", "rows": [{"v": 0.13}], "why": "125/1000 at scale 2 is 12 + 1/2 units. The positive halfway rule selects 13/100."}},
-    {"id": "exact:decimal-scale-limit", "fixture": "boundary", "cli": ["query", "--query", "SELECT unit / (unit + unit) AS v FROM '{path}' LIMIT 1"], "oracle": {"compare": "pinned", "rows": [{"v": 0.5}], "why": "At scale 38 the unscaled numerator and denominator are 1 and 2. Their ratio is exactly representable as DOUBLE."}}
+    {"id": "exact:decimal-scale-limit", "fixture": "boundary", "cli": ["query", "--query", "SELECT unit / (unit + unit + unit) AS v FROM '{path}' LIMIT 1"], "oracle": {"compare": "pinned", "rows": [{"v": 0.3333333333333333}], "why": "At scale 38 the unscaled numerator and denominator are 1 and 3. Nearest binary64 is 6004799503160661 / 2^54: multiplying the numerator by 3 gives 2^54 - 1."}},
+    {"id": "exact:mean-rounding-tie", "fixture": "mean_tie", "sql": "SELECT avg(x) AS v FROM '{path}'", "oracle": {"compare": "pinned", "rows": [{"v": 0.0001}], "why": "1/20000 is exactly halfway between zero and one unit at the output scale of four. The positive tie rounds to 1/10000."}}
   ]
 }

@@ -80,11 +80,18 @@ Matrices expand parametric cases: every combination of one entry per dimension i
 interpolates; a list element exactly `${VAR}` splices a list).
 
 Row and scalar modes compare exact values. Corpus modes read floating-point values at the stored width.
-A case's `oracle.double_sums` lists the DOUBLE sum columns that compare at six significant digits.
-The ordered scan folds contiguous input blocks and merges them in file order (up to 64 blocks for
-grouped sums, `src/core/scan/plan.zig`). DuckDB can fold the same inputs in a different order.
-The unordered golden cases in `cli_avg.json` use worker completion order (`MultiAggArgs.unordered`).
-Their `state_means` match each printed DOUBLE average exactly to its own sum divided by its count.
+Ordered DOUBLE sums compare exactly. Grouped references sum each group's rows in input order
+inside each contiguous block of row groups, then add the partials in block order. There are
+at most 64 such blocks. Scalar references fold 64-row chunks within each row group, then
+merge row groups in file order. A partially selected chunk adds its selected values in
+row order. A full chunk adds four values per SIMD lane at offsets 0, 16, 32 and 48, then
+reduces the 16 lanes at strides 8, 4, 2 and 1.
+
+Only the `--unordered` AVG goldens in `cli_avg.json` allow worker completion order to vary.
+Their `oracle.double_sums` declaration names the unique group key, the DOUBLE state sum column,
+and an inclusive `max_ulps` of 32. Distance counts adjacent binary64 values, treating both zeros
+as one value. The fixture's FLOAT inputs sum exactly in binary64; only `st_f64__sum` needs
+the allowance. Each printed mean must still equal its own sum divided by its count exactly.
 
 A case file can name shared SQL prologues in `setups` and select one with `oracle.setup`.
 The variance cases ask DuckDB to export and merge states at the fixture's row-group boundary.

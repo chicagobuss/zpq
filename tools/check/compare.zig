@@ -4,7 +4,7 @@
 //! - Integers compare exactly, including integral results an oracle widens to DECIMAL or HUGEINT, so two large
 //!   sums one apart never pass.
 //! - DECIMAL compares exactly against DECIMAL (lane `exact`). Elsewhere a fractional zpq number is a float.
-//! - Floating-point values compare at their declared precision. Declared DOUBLE sums in unordered goldens use roundFloat.
+//! - Floating-point values compare at their declared precision. Declared DOUBLE sums use sumKey.
 //!   NaN equals NaN and each infinity itself, and each equals its token text ("NaN", "Infinity", "-Infinity").
 //! - Booleans keep their type: true never equals 1.
 //! - Temporals compare exactly, as the text the engines print.
@@ -18,7 +18,7 @@ const std = @import("std");
 /// i512 holds a 40-digit DECIMAL sum scaled by 10^38 with room to spare; wider inputs fail rather than wrap.
 pub const Big = i512;
 
-pub const Lane = enum { plain, exact, binary32, binary64 };
+pub const Lane = enum { plain, exact, binary32, binary64, sum };
 
 pub const Dec = struct {
     /// Never divisible by 10 when scale > 0: equal decimals have equal fields.
@@ -195,6 +195,7 @@ pub fn fromZpq(raw: std.json.Value, lane: Lane) !Val {
             .exact => exactNumber(s),
             .binary32 => fromFloat(try std.fmt.parseFloat(f32, s)),
             .binary64 => floatOfText(s),
+            .sum => sumKey(try floatOfText(s)),
             .plain => if (isFractional(s)) floatOfText(s) else .{ .int = try std.fmt.parseInt(Big, s, 10) },
         },
         .integer => |n| .{ .int = n },
@@ -360,7 +361,12 @@ fn scalarOf(v: std.json.Value) !Val {
 }
 
 /// Six significant digits for a declared DOUBLE sum of unordered partials.
-pub fn roundFloat(f: f64) Val {
+pub fn sumKey(value: Val) Val {
+    const f = switch (value) {
+        .float => |x| x,
+        .int => |n| bigToFloat(n),
+        else => return value,
+    };
     var buf: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{e:.5}", .{f}) catch unreachable;
     return fromFloat(std.fmt.parseFloat(f64, text) catch unreachable);

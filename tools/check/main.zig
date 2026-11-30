@@ -188,6 +188,8 @@ const Fixture = struct {
 const File = struct {
     fixtures: []const Fixture = &.{},
     schema: ?[]const []const u8 = null,
+    /// Shared SQL prologues. A case can name one in oracle.setup.
+    setups: ?std.json.ArrayHashMap([]const u8) = null,
     /// Default jobs axis for cases that declare none.
     jobs: ?[]const usize = null,
     axes: ?std.json.ArrayHashMap([]const Point) = null,
@@ -454,7 +456,14 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
         }
     }
     if (cases.items.len == 0) return error.EmptyCaseFile;
-    for (cases.items) |c| try checkExpectation(c);
+    for (cases.items) |*c| {
+        try checkExpectation(c.*);
+        if (file.setups) |setups| if (c.oracle) |*spec| {
+            if (spec.setup) |key| if (setups.map.get(key)) |sql| {
+                spec.setup = sql;
+            };
+        };
+    }
     file.cases = cases.items;
     return file;
 }

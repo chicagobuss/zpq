@@ -37,9 +37,10 @@ pub const Spec = struct {
     bloom_on: ?[]const u8 = null,
     /// `plan`, `footer`: what the `--explain` JSON, or readback.py's view of the written file, must hold.
     holds: ?std.json.Value = null,
-    /// `golden_rows`: DOUBLE sum columns whose partials merge in worker completion order, compared at the row
-    /// policy's precision; every other value compares exactly.
-    inexact: ?[]const []const u8 = null,
+    /// DOUBLE sums with an explicit ordering contract (see README.md).
+    double_sums: ?[]const []const u8 = null,
+    /// In unordered goldens, check a DOUBLE average against the printed state's sum/count.
+    state_means: []const struct { mean: []const u8, state: []const u8 } = &.{},
     /// Fragments a CLI point's stderr must contain (traces), whatever the mode.
     stderr_has: ?[]const []const u8 = null,
     /// The `--profile` trace the case writes (its `{out...}` file) records from 1 to this many scans (plan events).
@@ -400,6 +401,12 @@ fn applyMean(in: Inputs, t: *Table, mean: ?Mean) !void {
 fn oracleTable(in: Inputs, spec: Spec) !Table {
     var t = try duck(in, try oracleSql(in, spec));
     try applyMean(in, &t, spec.mean);
+    for (spec.double_sums orelse &.{}) |name| {
+        const col = indexOf(t.names, name) orelse return error.MissingDoubleSum;
+        if (!std.ascii.eqlIgnoreCase(t.types[col], "DOUBLE")) return error.ExpectedDoubleSum;
+        t.lanes[col] = .sum;
+        for (t.rows) |row| row[col] = compare.sumKey(row[col]);
+    }
     return t;
 }
 
@@ -1424,7 +1431,7 @@ fn widthOf(type_name: []const u8, annotation: []const u8) u8 {
 /// multiset; with LIMIT, a cut through tied sort keys may pick any tied rows, so every zpq row must be a row of the
 /// oracle's whole answer (exactly). A DATE the oracle's view makes of stored days is compared as those days.
 fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
-    const t = duck(in, try oracleSql(in, spec)) catch |err| return refusedReason(in, err);
+    const t = oracleTable(in, spec) catch |err| return refusedReason(in, err);
     const z = try zpqRows(in);
     const got = try in.arena.alloc([]Val, z.len);
     for (z, 0..) |row, i| {
@@ -1739,24 +1746,34 @@ fn modeGoldenRows(in: Inputs, spec: Spec) !Reason {
 }
 
 fn goldenRow(in: Inputs, spec: Spec, raw: std.json.ObjectMap) ![]const Val {
-    const row = try splitState(in.arena, raw);
+    var row = try splitState(in.arena, raw);
+    try checkStateMeans(in.arena, spec, &row);
     const out = try in.arena.alloc(Val, row.count());
-    for (row.keys(), row.values(), 0..) |k, v, i| out[i] = if (indexOf(spec.inexact orelse &.{}, k) != null)
-        try inexactVal(try compare.fromZpq(v, .plain))
+    for (row.keys(), row.values(), 0..) |k, v, i| out[i] = if (indexOf(spec.double_sums orelse &.{}, k) != null)
+        try compare.fromZpq(v, .sum)
     else
         try compare.fromZpq(v, .exact);
     return out;
 }
 
-fn inexactVal(v: Val) !Val {
-    return switch (v) {
-        .float => |f| compare.roundFloat(f),
-        .int => |n| compare.roundFloat(compare.bigToFloat(n)),
-        else => v,
-    };
+fn checkStateMeans(arena: Allocator, spec: Spec, row: *std.json.ObjectMap) !void {
+    for (spec.state_means) |m| {
+        const mean = row.getPtr(m.mean) orelse return error.MissingMeanColumn;
+        const sum = row.get(try std.mem.concat(arena, u8, &.{ m.state, "__sum" })) orelse return error.MissingMeanColumn;
+        const count = row.get(try std.mem.concat(arena, u8, &.{ m.state, "__count" })) orelse return error.MissingMeanColumn;
+        const n = try std.fmt.parseInt(u64, try jsonText(count), 10);
+        if (n == 0) {
+            if (sum != .null or mean.* != .null) return error.ExpectedNullMean;
+        } else {
+            const expected = try std.fmt.parseFloat(f64, try jsonText(sum)) / @as(f64, @floatFromInt(n));
+            if (try std.fmt.parseFloat(f64, try jsonText(mean.*)) != expected) return error.WrongStateMean;
+        }
+        // The sum and count remain in the multiset after checking their mean exactly.
+        mean.* = .null;
+    }
 }
 
-/// CSV and other line answers in any row order: the same header line and the same multiset of lines, `inexact`
+/// CSV and other line answers in any row order: the same header line and the same multiset of lines, `double_sums`
 /// columns' fields read as floats at the row policy's precision.
 fn sameLines(in: Inputs, spec: Spec, got: []const u8, want: []const u8) !Reason {
     var a = try splitLines(in.arena, got);
@@ -1764,9 +1781,10 @@ fn sameLines(in: Inputs, spec: Spec, got: []const u8, want: []const u8) !Reason 
     if (a.len == 0 or b.len == 0 or !std.mem.eql(u8, a[0], b[0])) return fail(in, "header differs", .{});
     if (a.len != b.len) return fail(in, "zpq={d} lines golden={d}", .{ a.len, b.len });
     var loose: std.ArrayList(usize) = .empty;
-    var names = std.mem.splitScalar(u8, a[0], ',');
+    const header_line = a[0];
+    var names = std.mem.splitScalar(u8, header_line, ',');
     var col: usize = 0;
-    while (names.next()) |n| : (col += 1) if (indexOf(spec.inexact orelse
+    while (names.next()) |n| : (col += 1) if (indexOf(spec.double_sums orelse
         &.{}, n) != null) try loose.append(in.arena, col);
     a = a[1..];
     b = b[1..];
@@ -1774,6 +1792,14 @@ fn sameLines(in: Inputs, spec: Spec, got: []const u8, want: []const u8) !Reason 
         var fields: std.ArrayList([]const u8) = .empty;
         var it = std.mem.splitScalar(u8, line.*, ',');
         while (it.next()) |f| try fields.append(in.arena, f);
+        if (spec.state_means.len > 0) {
+            var row: std.json.ObjectMap = .empty;
+            var header = std.mem.splitScalar(u8, header_line, ',');
+            for (fields.items) |f| try row.put(in.arena, header.next() orelse return error.BadCsvRow,
+                if (f.len == 0) .null else .{ .string = f });
+            try checkStateMeans(in.arena, spec, &row);
+            for (spec.state_means) |m| fields.items[row.getIndex(m.mean).?] = "";
+        }
         for (loose.items) |c| if (c < fields.items.len) if (std.fmt.parseFloat(f64, fields.items[c])) |f| {
             fields.items[c] = try std.fmt.allocPrint(in.arena, "{e:.5}", .{f});
         } else |_| {};

@@ -1,4 +1,5 @@
 {
+ "setups": {"decimal_mean":"CREATE MACRO extra_four_units(v) AS (sign(sum(v)) * ((2 * abs(sum(v)) * 10000 + count(v)) // (2 * count(v))));"},
  "fixtures": [
   {"name": "jkp_fact", "copy": "COPY (SELECT (i // 2)::BIGINT AS fk, ((i // 2) % 4)::BIGINT AS fk2, (i // 2)::VARCHAR AS sk, (i * 7 % 101)::BIGINT AS v FROM range(0, 10000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
   {"name": "jkp_fact32", "copy": "COPY (SELECT (i // 2)::INTEGER AS fk, (i * 7 % 101)::BIGINT AS v FROM range(0, 10000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
@@ -9749,7 +9750,8 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT sum(x.ddec) AS s9, avg(x.d18) AS a18, sum(x.d38s) AS s38, min(x.d38) AS lo, max(x.d38) AS hi, min(x.d4) AS m4, count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim_dec}' x WHERE f.fk = x.pk"
+    "sql": "SELECT sum(x.ddec) AS s9, extra_four_units((x.d18 * 10000)::HUGEINT) * 0.00000001 AS a18, sum(x.d38s) AS s38, min(x.d38) AS lo, max(x.d38) AS hi, min(x.d4) AS m4, count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim_dec}' x WHERE f.fk = x.pk",
+    "setup": "decimal_mean"
    }
   },
   {
@@ -9773,7 +9775,8 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT x.d4, count(*) AS n, sum(x.ddec) AS s, avg(x.ddec) AS a, max(x.d38s) AS m FROM '{fixture:fact}' f, '{fixture:dim_dec}' x WHERE f.fk = x.pk GROUP BY x.d4 ORDER BY x.d4 DESC"
+    "sql": "SELECT x.d4, count(*) AS n, sum(x.ddec) AS s, extra_four_units((x.ddec * 100)::HUGEINT) * 0.000001 AS a, max(x.d38s) AS m FROM '{fixture:fact}' f, '{fixture:dim_dec}' x WHERE f.fk = x.pk GROUP BY x.d4 ORDER BY x.d4 DESC",
+    "setup": "decimal_mean"
    }
   },
   {
@@ -10199,7 +10202,8 @@
    ],
    "oracle": {
     "compare": "ordered",
-    "sql": "SELECT count(*) AS n, count(nkind) AS ck, count(nw) AS cw, sum(nw) AS sw, min(nw) AS lo, max(nw) AS hi, avg(nw) AS aw, sum(nprice) AS sp, sum(ndec) AS sd, avg(ndec) AS ad, count(allnull) AS ca, sum(allnull) AS sa, min(nrg) AS lr FROM '{fixture:fact}' f, '{fixture:dim_nulls}' d WHERE f.fk = d.npk"
+    "sql": "SELECT count(*) AS n, count(nkind) AS ck, count(nw) AS cw, sum(nw) AS sw, min(nw) AS lo, max(nw) AS hi, avg(nw) AS aw, sum(nprice) AS sp, sum(ndec) AS sd, extra_four_units((ndec * 100)::HUGEINT) * 0.000001 AS ad, count(allnull) AS ca, sum(allnull) AS sa, min(nrg) AS lr FROM '{fixture:fact}' f, '{fixture:dim_nulls}' d WHERE f.fk = d.npk",
+    "setup": "decimal_mean"
    }
   },
   {

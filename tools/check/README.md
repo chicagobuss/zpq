@@ -80,10 +80,15 @@ Matrices expand parametric cases: every combination of one entry per dimension i
 interpolates; a list element exactly `${VAR}` splices a list).
 
 Row and scalar modes compare exact values. Corpus modes read floating-point values at the stored width.
-The `inexact` lists on unordered `golden_rows` cases in `cases/cli_avg.json` declare the DOUBLE
-state sums whose partials can merge in different orders across workers. Only those columns compare
-at six significant digits in JSON, NDJSON and CSV. The engine declares the merge order in
-`src/engine/types.zig` (`MultiAggArgs.unordered`).
+A case's `oracle.double_sums` lists the DOUBLE sum columns that compare at six significant digits.
+The ordered scan folds contiguous input blocks and merges them in file order (up to 64 blocks for
+grouped sums, `src/core/scan/plan.zig`). DuckDB can fold the same inputs in a different order.
+The unordered golden cases in `cli_avg.json` use worker completion order (`MultiAggArgs.unordered`).
+Their `state_means` match each printed DOUBLE average exactly to its own sum divided by its count.
+
+A case file can name shared SQL prologues in `setups` and select one with `oracle.setup`.
+The variance cases ask DuckDB to export and merge states at the fixture's row-group boundary.
+DECIMAL mean references divide scaled integer sums and round once at the result scale.
 
 Empty, limited (`--only`, `--limit`) and failed runs never exit 0.
 

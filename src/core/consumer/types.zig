@@ -7,6 +7,7 @@ const filter_selection = @import("../filter/selection.zig");
 const expr_agg = @import("../expr/agg.zig");
 const SelectedBatch = @import("../selected_batch.zig").SelectedBatch;
 const profile = @import("../../profile.zig");
+const path_registry = @import("../path_registry.zig");
 const schema = @import("../schema.zig");
 const page_mod = @import("../parquet/page.zig");
 const Diag = @import("../diag.zig").Diag;
@@ -65,6 +66,8 @@ pub const Timings = struct {
     copied_bytes: u64 = 0,
     kernel_bytes: u64 = 0,
     pad_bytes: u64 = 0,
+    /// The fast paths this worker's row groups took (`path_registry`), for `--summary=json`.
+    paths: path_registry.Taken = .{},
     /// The accumulating thread's profile buffer; spans reuse the timestamps these counters are taken from. A Timings
     /// accumulates on one thread at a time, which is what makes handing it the buffer safe.
     prof: ?*profile.Thread = null,

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`--summary=json` names the fast paths a query's scan took**, in a new `paths` list (`coded_group_by`, `entry_keys`, `owner_groups`, `ordered_parts` and the others in docs/output-format.md), and `--explain` lists the ones its plan commits to before it reads a row group. The names are stable, so a script or a test can tell which path answered. Answers and timings are unchanged.
+
 ## 0.6.3 — 2026-11-29
 
 Faster queries over many files and over AWS Cost and Usage Report (CUR) exports, and date functions on INT96 timestamps, for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.

@@ -6,6 +6,7 @@
 
 pub const fanout = @import("fanout.zig");
 pub const core = struct {
+    pub const path_registry = @import("core/path_registry.zig");
     pub const selected_batch = @import("core/selected_batch.zig");
     pub const schema = @import("core/schema.zig");
     pub const thrift = @import("core/thrift.zig");

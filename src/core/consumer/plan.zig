@@ -875,6 +875,7 @@ pub const ChunkDecoder = struct {
         if (self.target == .grouped and self.target.grouped.table.countOnly() and !in.consumed[ci] and decoded.codes() != null) {
             std.debug.assert(!uses.value[ci]);
         }
+        if (gated_codes and decoded.codes() != null) self.ws.timings.paths.mark(.gated_codes);
         if (ci < uses.value.len and uses.value[ci]) decoded = try agg_coded.materialize(a, decoded);
         try checkRowShape(decoded, self.rows_out orelse self.num_rows);
         if (chunk_span.t != null) {

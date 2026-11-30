@@ -19,6 +19,7 @@ const expr_eval = @import("eval.zig");
 const agg = @import("agg.zig");
 const DecodeBudget = @import("../consumer.zig").DecodeBudget;
 const huge_pages = @import("../huge_pages.zig");
+const path_registry = @import("../path_registry.zig");
 
 const Column = filter_eval.Batch.Column;
 const Sel = filter_selection.SelectionVector;
@@ -606,7 +607,28 @@ fn foldRewriteDictionary(
     return true;
 }
 
+/// Grouped by codes (`groupedCoded`), noting the path it took (`path_registry`) when it did.
 pub fn groupedCodedWithContext(
+    ra: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    calls: []const AggCall,
+    keys: []const expr_ast.Expr,
+    table: *agg.GroupTable,
+    pos_base: u64,
+    batch: *const filter_eval.Batch,
+    lookup: []const ?usize,
+    sel: *const Sel,
+    budget: ?*DecodeBudget,
+    region: ?*huge_pages.Region,
+    ctx: agg.FoldContext,
+) !bool {
+    if (!try groupedCodedFold(ra, gpa, calls, keys, table, pos_base, batch, lookup, sel, budget, region, ctx)) return false;
+    path_registry.note(.coded_group_by);
+    for (keys) |k| if (entryKeyRef(k) != null) path_registry.note(.entry_keys);
+    return true;
+}
+
+fn groupedCodedFold(
     ra: std.mem.Allocator,
     gpa: std.mem.Allocator,
     calls: []const AggCall,

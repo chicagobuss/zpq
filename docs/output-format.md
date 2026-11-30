@@ -179,7 +179,7 @@ instead, where `code` is the error's name and `message` the sentence the CLI wou
 $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --summary=json
 {"type":"summary","ok":true,"rows":1,"output":null,"rows_in":3,"rows_scanned":3,"rows_matched":2,"bytes_in":1664,
 "bytes_out":8,"files_in":1,"row_groups_in":2,"row_groups_pruned":0,"row_groups_full_match":1,"cols_stat_pruned":0,
-"codec":null,"membership":{...},"total_ms":0,"total_us":461,"output_us":14,"wall_ms":{"open":0,"parse":0,"scan":0,
+"codec":null,"membership":{...},"paths":[],"total_ms":0,"total_us":461,"output_us":14,"wall_ms":{"open":0,"parse":0,"scan":0,
 "footer":0},"worker_ms":{"decode":0,"filter":0,"fold":0,"encode":0,"sink":0}}
 ```
 
@@ -197,6 +197,16 @@ $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --sum
 `rows_matched <= rows_scanned <= rows_in` always holds. A row output under a LIMIT stops reading once the limit is met,
 so its `rows_scanned` and `rows_matched` count only what was read. The counts are the same at every `-j`, except for
 a LIMIT top-N, whose workers may each read a row group before a cut passes over the rest.
+
+### Paths
+
+`paths` names the fast paths the query's scan took, as a list in a fixed order: `hash_group_by` (keys hashed per row),
+`coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry),
+`dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
+parts), `gated_codes` (a filtered payload column read as codes) and `dict_filter` (a predicate evaluated once per
+dictionary entry). A path appears when any row group took it; the list is empty for a query none of them serves. The
+names are stable (`src/core/path_registry.zig`); `--explain` lists the ones a plan commits to before it reads a row
+group.
 
 ### Byte copy
 

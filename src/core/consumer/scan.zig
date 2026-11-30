@@ -28,6 +28,7 @@ const decode_order = @import("../decode_order.zig");
 const profile = @import("../../profile.zig");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 const types = @import("types.zig");
+const path_registry = @import("../path_registry.zig");
 const AggRowGroup = types.AggRowGroup;
 const Timings = types.Timings;
 const selectedWindow = types.selectedWindow;
@@ -131,6 +132,7 @@ pub fn foldGroupedBatch(
     /// would write more than the masked fold reads past it).
     may_gather: bool,
 ) !void {
+    path_registry.note(.hash_group_by);
     const kept = sel.count();
     if (may_gather and table.sketch == null and kept != 0 and kept != sel.len and sel.len <= std.math.maxInt(u32)) {
         if (try gatherUnder(arena, batch.cols, key_cols, sel, kept)) |g| {
@@ -292,6 +294,7 @@ fn scatterGrouped(
     n: usize,
     ctx: expr_agg.FoldContext,
 ) !void {
+    path_registry.note(.hash_group_by);
     if (!prepared_values.*) {
         for (lookup, 0..) |at, ci| if (at) |p| if (ci < consumed.len and consumed[ci]) {
             cols[p] = try agg_coded.materialize(values, cols[p]);
@@ -482,6 +485,9 @@ pub fn scanRGForAgg(
 ) !u64 {
     var in = in_group;
     in.fuse = !(if (ws.scratch.slice) |pool| pool.fusion_declined else false);
+    // Paths noted below on this thread are this row group's (`path_registry.drain`).
+    _ = path_registry.drain();
+    defer ws.timings.paths.merge(path_registry.drain());
     var execution = ws;
     // A join the slices cannot take publishes on the whole-row-group decode alone.
     const join = join_lookup.inFilter(in.filter);
@@ -1314,6 +1320,7 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
             lookup,
             sel,
         ) else false;
+    if (dense) ws.timings.paths.mark(.dense_fold);
     if (dense or (decode_options.encoded and
         try agg_coded.groupedCodedWithContext(ra, gpa, g.calls, g.keys, g.table, g.pos_base, &batch, lookup, sel, ws.budget, ws.region, ws.fold_context)))
     {
@@ -1324,6 +1331,7 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
     }
     // The row path reads values: gather any column decoded as codes only, but not one only the outer filter
     // read, which it has evaluated already.
+    ws.timings.paths.mark(.hash_group_by);
     for (lookup, 0..) |at, ci| if (at) |pos| if (ci < in.consumed.len and in.consumed[ci]) {
         batch_cols.items[pos] = try agg_coded.materialize(ra, batch_cols.items[pos]);
     };
@@ -2359,7 +2367,10 @@ fn scanRGSlicedExact(
                         window.batch,
                         lookup,
                         &sel,
-                    )) continue;
+                    )) {
+                        ws.timings.paths.mark(.dense_fold);
+                        continue;
+                    }
                 };
                 if (!discovering and decode_options.encoded and (rewrite_ci != null or
                     (ws.decode_batch_rows != 0 and cacheExpressionsSafe(target))))

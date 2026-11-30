@@ -16,6 +16,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const selection = @import("selection.zig");
 const in_set = @import("in_set.zig");
+const path_registry = @import("../path_registry.zig");
 
 pub const Error = error{
     TypeMismatch,
@@ -1054,6 +1055,7 @@ fn evalCodedLeaf(
 ) Error!void {
     const ni = col.nullInfo();
     if (ni.max_rep > 0) return error.NestedFilterNotSupported;
+    path_registry.note(.dict_filter);
     const n_dict = col.dictLen();
     const dict_cols = [_]Batch.Column{col.dictColumn()};
     const dict_batch: Batch = .{ .cols = &dict_cols, .num_rows = n_dict };

@@ -1346,6 +1346,8 @@ fn writeSummary(output: ?[]const u8, rows: usize, s: SummaryStats, elapsed: i64)
     if (s.csv) |r| try writeCsvSummary(&w, r);
     try engine.writeMembershipJson(&w, s.membership);
     const c = s.timings.core;
+    try w.writeAll(",\"paths\":");
+    try c.paths.writeJson(&w);
     if (c.copied_bytes > 0) {
         // Kernel bytes were shared with the input (a reflink filesystem) or copied without user space; nothing here
         // can tell which.

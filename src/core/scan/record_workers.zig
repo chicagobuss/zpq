@@ -141,6 +141,8 @@ pub fn runRecordWorkers(
         run.timings.core.decode_ns += w.timings.decode_ns;
         run.timings.core.eval_ns += w.timings.eval_ns;
         run.timings.core.encode_ns += w.timings.encode_ns;
+        run.timings.core.paths.merge(w.timings.paths);
     }
+    run.timings.core.paths.mark(.owner_groups);
     return run;
 }

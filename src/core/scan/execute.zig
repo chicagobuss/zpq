@@ -1633,6 +1633,7 @@ fn prepareAggregateWithMetas(
         BlockMerge.partsFor(n_workers, group_budget.limit)
     else
         1);
+    if (merged_parts.len > 1) t.core.paths.mark(.ordered_parts);
     for (merged_parts) |*gt| {
         gt.* = expr_agg.GroupTable.init(gpa, 0);
         gt.shared = group_budget;
@@ -1989,6 +1990,7 @@ fn prepareAggregateWithMetas(
                 dense_ranges = merged.ranges;
             }
         } else try agg_dense.intoTable(gpa, arena, dense_lanes, dense_keys, dense_table, dense_lookup, n_workers, cut, denseFirst(args, group_outputs));
+        t.core.paths.mark(.dense_fold);
         if (prof != null) profile.record(
             prof,
             .dense_fold,
@@ -2073,6 +2075,7 @@ fn prepareAggregateWithMetas(
             t.core.decode_ns += w.timings.decode_ns;
             t.core.eval_ns += w.timings.eval_ns;
             t.core.encode_ns += w.timings.encode_ns;
+            t.core.paths.merge(w.timings.paths);
         }
 
         // `group_refs` is the whole merge input, in table order: a filter that drops refs before this point still
@@ -2456,6 +2459,7 @@ fn prepareAggregateWithMetas(
             t.core.decode_ns += w.timings.decode_ns;
             t.core.eval_ns += w.timings.eval_ns;
             t.core.encode_ns += w.timings.encode_ns;
+            t.core.paths.merge(w.timings.paths);
         }
     }
 

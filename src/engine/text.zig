@@ -10,6 +10,7 @@ const std = @import("std");
 const schema = @import("../core/schema.zig");
 const scan = @import("../core/scan.zig");
 const consumer = @import("../core/consumer.zig");
+const path_registry = @import("../core/path_registry.zig");
 const decimal_mod = @import("../core/parquet/decimal.zig");
 const membership = @import("../core/filter/membership.zig");
 
@@ -1071,6 +1072,13 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
             @tagName(r.layout), r.reservation, r.partitions,
         });
     } else try writer.writeAll("null");
+    // The paths the plan commits to before reading a row group (`path_registry`); the rest are chosen per row group
+    // and named by `--summary=json`.
+    var planned: path_registry.Taken = .{};
+    if (a.record_path != null) planned.mark(.owner_groups);
+    if (a.dense) planned.mark(.dense_fold);
+    try writer.writeAll(",\"paths\":");
+    try planned.writeJson(writer);
     try writer.writeAll(",\"ndv\":");
     if (a.plan.ndv_stat) |stat| {
         try writer.print("{{\"source\":\"{s}\",\"lo\":{d},\"hi\":{d},\"rows\":{d},\"covered_rows\":{d},\"encoding_stats_rows\":{d},\"confidence\":\"{s}\",\"dictionary_bytes\":{d},\"column_bytes\":{d},\"key_bytes_estimate\":{d},\"union_attempted\":{},\"union_complete\":{}", .{

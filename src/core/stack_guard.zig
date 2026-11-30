@@ -56,6 +56,10 @@ pub const Guard = struct {
     pub fn start() Guard {
         const here = @frameAddress();
         const b = threadBounds() orelse return .{ .floor = here -| fallbackBytes() };
+        return in(b, here);
+    }
+
+    fn in(b: Bounds, here: usize) Guard {
         if (here <= b.low or here >= b.high) return .{ .floor = here -| foreign_bytes };
         return .{ .floor = b.low +| @max((here - b.low) / 4, margin) };
     }
@@ -112,20 +116,23 @@ fn askBounds() ?Bounds {
     }
 }
 
-/// Linux's main thread: the mapping that holds this frame is the stack's top, and it may grow down to the stack rlimit,
-/// short of the mapping below it by the kernel's guard gap. Null when /proc cannot be read: then the guard takes the
-/// rlimit's fallback and no parse is refused for stack.
+/// Linux's main thread: the mapping the kernel labels `[stack]` is the stack's top, and it may grow down to the stack
+/// rlimit, short of the mapping below it by the kernel's guard gap. Only that mapping grows: a frame in any other (a
+/// fiber's, a signal stack) is outside these bounds, so nothing is assumed of it. Null when /proc cannot be read: then
+/// the guard takes the rlimit's fallback and no parse is refused for stack.
 fn mainBounds() ?Bounds {
-    const here = @frameAddress();
     const fd = std.c.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
-    // Each line starts `start-end `; only those two numbers are read.
+    const limit = std.posix.getrlimit(.STACK) catch return null;
+    // Each line is `start-end perms offset dev inode [path]`: the two numbers, and whether the path is `[stack]`.
+    const label = "[stack]";
     var buf: [4096]u8 = undefined;
     var field: u2 = 0; // 0: start, 1: end, 2: the rest of the line
     var start: usize = 0;
     var end: usize = 0;
     var below: usize = 0;
+    var tail: [label.len]u8 = @splat(0);
     while (true) {
         const n = std.c.read(fd, &buf, buf.len);
         if (n <= 0) return null;
@@ -135,16 +142,18 @@ fn mainBounds() ?Bounds {
                 if (digit) |d| {
                     const v = if (field == 0) &start else &end;
                     v.* = v.* *% 16 +% d;
-                } else if (field == 0 and ch == '-') field = 1 else {
-                    if (start <= here and here < end) return stackBelow(end, below);
-                    field = 2;
-                }
+                } else field = if (field == 0 and ch == '-') 1 else 2;
             },
             2 => if (ch == '\n') {
+                if (std.mem.eql(u8, &tail, label)) return growable(start, end, below, limit.cur);
                 below = end;
                 start = 0;
                 end = 0;
+                tail = @splat(0);
                 field = 0;
+            } else {
+                std.mem.copyForwards(u8, tail[0 .. label.len - 1], tail[1..]);
+                tail[label.len - 1] = ch;
             },
             3 => unreachable,
         };
@@ -154,10 +163,19 @@ fn mainBounds() ?Bounds {
 /// The kernel keeps this much unmapped below a growing stack (`stack_guard_gap`, 256 pages by default).
 const guard_gap: usize = 1 << 20;
 
-fn stackBelow(high: usize, below: usize) ?Bounds {
-    const limit = std.posix.getrlimit(.STACK) catch return null;
-    const rlim: usize = if (limit.cur == std.posix.RLIM.INFINITY) std.math.maxInt(usize) else @intCast(@min(limit.cur, std.math.maxInt(usize)));
-    const low = @max(high -| rlim, below +| guard_gap);
+/// What the main thread's stack is taken to reach when its rlimit is unlimited or larger: a bound on what a guarded walk
+/// may commit, not only on its depth. An unlimited rlimit lets the stack grow until it meets the mapping below, which
+/// can be terabytes away; a quarter-kept budget of that is no guard at all. 64 MiB is eight times Linux's default and
+/// macOS's hard limit, and every walk zpq admits fits in far less.
+const unlimited_stack: usize = 64 << 20;
+
+/// The `[stack]` mapping `[start, high)` grown down as far as `rlimit` lets it, capped at `unlimited_stack` (but never
+/// short of what is already mapped), and short of the mapping that ends at `below` by the guard gap.
+fn growable(start: usize, high: usize, below: usize, rlimit: std.posix.rlim_t) ?Bounds {
+    if (start >= high) return null;
+    const want: usize = if (rlimit == std.posix.RLIM.INFINITY) unlimited_stack else @intCast(@min(rlimit, unlimited_stack));
+    const size = @max(want, high - start);
+    const low = @max(high -| size, below +| guard_gap);
     if (low >= high) return null;
     return .{ .low = low, .high = high };
 }
@@ -269,4 +287,73 @@ test "the high-water mark reads a walk's depth as the stack it used" {
     const per = (marks[1].? - marks[0].?) / 1000;
     // `dive` keeps a 128-byte pad a frame: the mark grows by at least that much a level, and by no more than a frame.
     try std.testing.expect(per >= 128 and per < 1024);
+}
+
+test "an unlimited or oversized stack rlimit bounds the main thread's stack at a fixed size, never the address space" {
+    const mib: usize = 1 << 20;
+    const top: usize = 0x7fff_0000_0000;
+    // Unlimited, with the mapping below terabytes away (where Linux puts it then): 64 MiB.
+    const unlimited = growable(top - 132 * 1024, top, 0x1000_0000, std.posix.RLIM.INFINITY).?;
+    try std.testing.expectEqual(@as(usize, 64) * mib, unlimited.high - unlimited.low);
+    // Larger than the cap, the same; a stack already mapped past it keeps what is mapped.
+    try std.testing.expectEqual(@as(usize, 64) * mib, growable(top - mib, top, 0, 1 << 40).?.high - growable(top - mib, top, 0, 1 << 40).?.low);
+    try std.testing.expectEqual(top - 80 * mib, growable(top - 80 * mib, top, 0, std.posix.RLIM.INFINITY).?.low);
+    // An ordinary rlimit as it is, and the mapping below with its guard gap stops it.
+    try std.testing.expectEqual(top - 8 * mib, growable(top - mib, top, 0, 8 * mib).?.low);
+    try std.testing.expectEqual(top - 3 * mib, growable(top - mib, top, top - 4 * mib, 8 * mib).?.low);
+
+    // On this main thread, under an unlimited rlimit (where the hard limit allows it): bounds capped, and a walk that
+    // guards by them is refused well within them, not run until memory gives out.
+    if (!builtin.link_libc or builtin.os.tag != .linux) return;
+    if (std.os.linux.gettid() != std.os.linux.getpid()) return;
+    const saved = try std.posix.getrlimit(.STACK);
+    if (saved.max != std.posix.RLIM.INFINITY) return;
+    try std.posix.setrlimit(.STACK, .{ .cur = std.posix.RLIM.INFINITY, .max = saved.max });
+    defer std.posix.setrlimit(.STACK, saved) catch {};
+    const bounds = mainBounds() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(bounds.low < @frameAddress() and @frameAddress() < bounds.high);
+    try std.testing.expect(bounds.high - bounds.low <= 64 * mib + (bounds.high - @frameAddress()));
+    try std.testing.expect(dive(Guard.in(bounds, @frameAddress()), 0) > 100);
+}
+
+const AltStack = struct {
+    var here: usize = 0;
+    var fresh: ?Bounds = null;
+    var left: ?usize = null;
+    var floor: usize = 0;
+
+    fn on(_: std.posix.SIG) callconv(.c) void {
+        here = @frameAddress();
+        fresh = askBounds();
+        left = stackLeft();
+        floor = Guard.start().floor;
+    }
+};
+
+test "a main thread on a stack of its own (a signal stack, a fiber) is not given the main stack's bounds" {
+    if (!builtin.link_libc or builtin.os.tag != .linux) return error.SkipZigTest;
+    if (std.os.linux.gettid() != std.os.linux.getpid()) return error.SkipZigTest;
+    const posix = std.posix;
+    // A 64 KiB mapping, with nothing mapped right below it, as a signal stack.
+    const size: usize = 64 << 10;
+    const map = try posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer posix.munmap(map);
+    var old_stack: posix.stack_t = undefined;
+    try posix.sigaltstack(&.{ .sp = map.ptr, .flags = 0, .size = size }, &old_stack);
+    defer posix.sigaltstack(&old_stack, null) catch {};
+    var old: posix.Sigaction = undefined;
+    const act: posix.Sigaction = .{ .handler = .{ .handler = AltStack.on }, .mask = posix.sigemptyset(), .flags = posix.SA.ONSTACK };
+    posix.sigaction(.USR1, &act, &old);
+    defer posix.sigaction(.USR1, &old, null);
+    try posix.raise(.USR1);
+    const lo = @intFromPtr(map.ptr);
+    try std.testing.expect(AltStack.here > lo and AltStack.here < lo + size);
+    // Asked there, the main thread's bounds are still its `[stack]`'s, which do not hold the signal stack's frame...
+    const b = AltStack.fresh orelse return error.TestUnexpectedResult;
+    try std.testing.expect(AltStack.here < b.low or AltStack.here >= b.high);
+    // ...so nothing is assumed left, and a walk there may use what a foreign stack gets, within the 64 KiB.
+    try std.testing.expectEqual(@as(?usize, null), AltStack.left);
+    // (`Guard.start` measures from its own frame, a little below the handler's.)
+    try std.testing.expect(AltStack.floor >= AltStack.here - foreign_bytes - 4096);
+    try std.testing.expect(AltStack.floor > lo);
 }

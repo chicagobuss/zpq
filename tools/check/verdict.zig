@@ -43,6 +43,9 @@ pub const Spec = struct {
     state_means: []const struct { mean: []const u8, state: []const u8 } = &.{},
     /// Fragments a CLI point's stderr must contain (traces), whatever the mode.
     stderr_has: ?[]const []const u8 = null,
+    /// Fast paths the query must have taken, by their `path_registry` names: each must be in the `paths` of the
+    /// `--summary=json` line the CLI point printed, whatever the mode.
+    took: ?[]const []const u8 = null,
     /// The `--profile` trace the case writes (its `{out...}` file) records from 1 to this many scans (plan events).
     max_scans: ?usize = null,
     /// Statements DuckDB runs first (a view over the input), as part of the question.
@@ -102,6 +105,7 @@ pub fn run(in_raw: Inputs, spec: Spec) !Reason {
     if (spec.stderr_has) |fragments| for (fragments) |f| {
         if (std.mem.indexOf(u8, in.stderr, f) == null) return fail(in, "stderr lacks {s}", .{f});
     };
+    if (spec.took) |want| if (try missingPath(in, want)) |why| return why;
     if (spec.max_scans) |most| {
         const trace = std.Io.Dir.cwd().readFileAlloc(in.io, in.path, in.arena, .limited(64 << 20)) catch
             return fail(in, "no profile trace", .{});
@@ -2126,6 +2130,43 @@ fn modeSummary(in: Inputs, spec: Spec) !Reason {
             !std.mem.eql(u8, got.?, want.?))) return fail(in, "summary codec", .{});
     }
     return null;
+}
+
+/// Null when the `--summary=json` line on stderr names every path in `want` (`path_registry`), else the first one it
+/// lacks and the paths it took.
+pub fn missingPath(in: Inputs, want: []const []const u8) !Reason {
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, in.stderr, " \n"), '\n');
+    const paths = while (lines.next()) |line| {
+        const v = compare.parse(in.arena, line) catch continue;
+        if (v != .object) continue;
+        const t = v.object.get("type") orelse continue;
+        if (t != .string or !std.mem.eql(u8, t.string, "summary")) continue;
+        const p = v.object.get("paths") orelse return fail(in, "summary has no paths", .{});
+        break p.array.items;
+    } else return fail(in, "no summary line: run the case with --summary=json", .{});
+    for (want) |w| {
+        const took = for (paths) |p| {
+            if (std.mem.eql(u8, p.string, w)) break true;
+        } else false;
+        if (took) continue;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (paths) |p| try names.append(in.arena, p.string);
+        return fail(in, "did not take {s} (took {s})", .{ w, try std.mem.join(in.arena, ",", names.items) });
+    }
+    return null;
+}
+
+test "took finds each path in the summary's paths, and names what it took when one is missing" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    var in: Inputs = undefined;
+    in.arena = state.allocator();
+    in.stderr = "{\"type\":\"note\"}\n{\"type\":\"summary\",\"ok\":true,\"paths\":[\"coded_group_by\",\"entry_keys\"]}\n";
+    try std.testing.expect(try missingPath(in, &.{ "entry_keys", "coded_group_by" }) == null);
+    const why = (try missingPath(in, &.{ "entry_keys", "owner_groups" })).?;
+    try std.testing.expectEqualStrings("did not take owner_groups (took coded_group_by,entry_keys)", why);
+    in.stderr = "{\"type\":\"error\",\"ok\":false}\n";
+    try std.testing.expect(try missingPath(in, &.{"entry_keys"}) != null);
 }
 
 /// stderr is NDJSON records whose types are exactly `names`.

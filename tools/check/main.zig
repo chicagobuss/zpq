@@ -169,6 +169,8 @@ const Case = struct {
     /// CLI arguments of a second command that must give the same outcome byte for byte at the first point (two
     /// front doors, or a copy path against the path it must equal); it stands beside any expectation.
     same_as: ?[]const []const u8 = null,
+    /// Set from the file's `known_red`: who owns the fix for a path this case does not take yet.
+    known_red: ?[]const u8 = null,
 };
 
 const Fixture = struct {
@@ -197,6 +199,12 @@ const File = struct {
     matrices: []const std.json.Value = &.{},
     /// Declared refusals by case id, for cases a matrix generates.
     refuse: ?std.json.ArrayHashMap(Refuse) = null,
+    /// Cases whose `took` path is not taken yet, by case id, each with the work item that owns the fix. The answer
+    /// must still be right and the path must still be missed: a case that takes its path fails until its entry is
+    /// removed, so the list only shrinks.
+    known_red: ?std.json.ArrayHashMap([]const u8) = null,
+    /// Not the runner's: the bench's bound on these cases (bench/score.py `bounds`), kept beside the cases it bounds.
+    bench: ?std.json.Value = null,
     cases: []const Case = &.{},
 };
 
@@ -228,6 +236,7 @@ const Run = struct {
     expected: usize = 0,
     refusals: usize = 0,
     declared_refusals: usize = 0,
+    known_red: usize = 0,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -419,6 +428,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("check: expected {d}\n", .{run.expected});
     std.debug.print("check: refusals {d}\n", .{run.refusals});
     std.debug.print("check: refusal declarations {d}\n", .{run.declared_refusals});
+    if (run.known_red != 0) std.debug.print("check: known red {d}\n", .{run.known_red});
     std.debug.print("check: oracle cache {d} hits, {d} misses{s}\n", .{
         oracle.hits,
         oracle.misses,
@@ -453,6 +463,17 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
             // The declared refusal is this cell's expectation; the matrix's oracle no longer applies to it.
             c.refuse = e.value_ptr.*;
             c.oracle = null;
+        }
+    }
+    if (file.known_red) |red| {
+        var it = red.map.iterator();
+        while (it.next()) |e| {
+            const c = for (cases.items) |*c| {
+                if (std.mem.eql(u8, c.id, e.key_ptr.*)) break c;
+            } else return error.KnownRedForNoCase;
+            if (c.oracle == null or c.oracle.?.took == null) return error.KnownRedWithoutTook;
+            if (std.mem.trim(u8, e.value_ptr.*, " ").len == 0) return error.EmptyExpectation;
+            c.known_red = e.value_ptr.*;
         }
     }
     if (cases.items.len == 0) return error.EmptyCaseFile;
@@ -737,6 +758,10 @@ fn runCase(
     run.matched += checks;
     if (c.refuse != null) run.expected += checks;
     if (c.same) |note| std.debug.print("BYTE-PARITY {s}: {s}\n", .{ c.id, note });
+    if (c.known_red) |owner| {
+        run.known_red += 1;
+        std.debug.print("KNOWN-RED {s}: path not taken yet, owned by {s}\n", .{ c.id, owner });
+    }
     if (c.oracle) |o| if (std.mem.eql(u8, o.compare, "pinned")) std.debug.print("PINNED {s}: {s}\n", .{
         c.id,
         if (o.sql != null and verdict.pinned_by_oracle) "rows, and the oracle" else "rows",
@@ -907,7 +932,13 @@ fn checkCase(
     if (c.oracle) |spec| {
         var with_schema = spec;
         if (with_schema.schema == null) with_schema.schema = file.schema;
+        if (c.known_red != null) with_schema.took = null;
         if (try verdict.run(in, with_schema)) |why| return why;
+        if (c.known_red) |owner| if (try verdict.missingPath(in, spec.took.?) == null) return try std.fmt.allocPrint(
+            arena,
+            "known red ({s}) now takes its path: remove it from known_red",
+            .{owner},
+        );
     }
     if (c.typed) |typed| {
         const path = try std.fmt.allocPrint(arena, "{s}/f{d}-typed.parquet", .{ run.work, file_i });

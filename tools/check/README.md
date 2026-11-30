@@ -74,7 +74,12 @@ Some modes judge a written file or an explanation instead: `written_as` (DuckDB 
 inputs; `types` adds PyArrow's), `readers_agree`, `footer` and `plan` (readback.py's view or the `--explain` JSON
 `holds` a declared subset: `{"$len": N}`, `{"$list": [...]}`, `{"$all": X}`), `page_index`, `bloom` (filters checked
 from the spec's hashing alone), `summary` (`rg_pruned`: exactly that many row groups ruled out by statistics), and `golden`/`golden_rows` (`--bless` rewrites goldens; review the diff).
-`stderr_has` and `max_scans` (plan events in a `--profile` trace) apply to any mode.
+`stderr_has` and `max_scans` (plan events in a `--profile` trace) apply to any mode. So does `took`: the fast paths
+the query must have taken, by their names in `src/core/path_registry.zig`, read from the `paths` of the
+`--summary=json` line the CLI case prints (`--explain` names the paths a plan commits to before it reads a row group).
+A file-level `known_red` map names cases, by id, whose `took` path is not taken yet, each with the work item that owns
+the fix: the answer must still be right and the path must still be missed, so an entry that turns green fails until it
+is removed. The list only shrinks.
 
 Matrices expand parametric cases: every combination of one entry per dimension instantiates `case` (`${VAR}`
 interpolates; a list element exactly `${VAR}` splices a list).
@@ -106,6 +111,21 @@ DuckDB N threads (part of every cache key). `text_numbers` in a spec reads a JSO
 its number: DuckDB prints HUGEINT that way; zpq never may.
 
 Set `ZPQ_TEST_PARQUET_DIR` to put Parquet test scratch on another disk while keeping builds and compiler caches in their usual locations.
+
+## Release gates in the case files
+
+- **Neighbours (G3).** `cases/neighbours.json` holds, for each fast path a headline query takes, that query and its
+  neighbours: a filter on another column, the same data in a sibling physical type, and another function of the same
+  class. Each case asserts the path ran (`took`), not only the answer. The file's `bench` block is the bench's bound on
+  the same cases (`bench/score.py` `bounds`): each neighbour within the stated factor of its headline. A new fast path
+  for a headline query brings its neighbours here. Review rule: an admission test may name a function or a physical
+  type only where the kernel behind it truly depends on that function or type; a group omits a neighbour only for that
+  reason, said beside it.
+- **Type contracts (G2).** `contracts/<type>.json` holds, for each aggregate and function over that type, one case: it
+  answers (`same`) or it refuses with a named error (`refuse`). A branch that changes a verdict edits that line, so two
+  branches that change one verdict conflict in git, and a branch whose code disagrees with the contract it merges onto
+  fails the contract. Values are checked by the type's own case files; the contract pins only the verdict. The fixtures
+  (`prepare_contracts.py`) give each type a dictionary-coded and a PLAIN row group.
 
 ## Tiers
 

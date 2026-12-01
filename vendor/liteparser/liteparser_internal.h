@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,18 +24,25 @@ typedef struct {
     char   *data;
     size_t  len;
     size_t  cap;
+    int failed;
 } LpBuf;
 
 static inline void lp_buf_init(LpBuf *b) {
-    b->data = NULL; b->len = 0; b->cap = 0;
+    b->data = NULL; b->len = 0; b->cap = 0; b->failed = 0;
 }
 
 static inline void lp_buf_ensure(LpBuf *b, size_t extra) {
-    if (b->len + extra + 1 > b->cap) {
+    if (b->failed) return;
+    if (extra >= SIZE_MAX - b->len) { b->failed = 1; return; }
+    size_t needed = b->len + extra + 1;
+    if (needed > b->cap) {
         size_t nc = b->cap < 256 ? 256 : b->cap;
-        while (nc < b->len + extra + 1) nc *= 2;
+        while (nc < needed) {
+            if (nc > SIZE_MAX / 2) { nc = needed; break; }
+            nc *= 2;
+        }
         char *p = (char *)realloc(b->data, nc);
-        if (!p) return;  /* OOM: leave buffer unchanged */
+        if (!p) { b->failed = 1; return; }
         b->data = p;
         b->cap = nc;
     }
@@ -42,6 +50,7 @@ static inline void lp_buf_ensure(LpBuf *b, size_t extra) {
 
 static inline void lp_buf_putc(LpBuf *b, char c) {
     lp_buf_ensure(b, 1);
+    if (b->failed) return;
     b->data[b->len++] = c;
     b->data[b->len] = '\0';
 }
@@ -50,6 +59,7 @@ static inline void lp_buf_puts(LpBuf *b, const char *s) {
     if (!s) return;
     size_t n = strlen(s);
     lp_buf_ensure(b, n);
+    if (b->failed) return;
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
@@ -59,6 +69,7 @@ void lp_buf_printf(LpBuf *b, const char *fmt, ...);
 
 /* Copy buffer contents to arena and free the buffer */
 static inline char *lp_buf_finish(LpBuf *b, arena_t *arena) {
+    if (b->failed) { free(b->data); b->data = NULL; return NULL; }
     if (!b->data) {
         char *empty = (char *)arena_alloc(arena, 1);
         if (empty) empty[0] = '\0';

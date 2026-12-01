@@ -11,7 +11,7 @@ const stack_guard = @import("../stack_guard.zig");
 const Error = parser.Error || error{ SqlParseError, UnparseError, ConstantTooDeep };
 
 /// Whether `node` reads a column anywhere beneath it.
-fn readsColumn(node: *const c.LpNode) bool {
+fn readsColumn(node: *const c.LpNode) !bool {
     const Find = struct {
         hit: bool = false,
         fn enter(v: [*c]c.LpVisitor, x: [*c]c.LpNode) callconv(.c) c_int {
@@ -23,7 +23,7 @@ fn readsColumn(node: *const c.LpNode) bool {
     };
     var find: Find = .{};
     var visitor: c.LpVisitor = .{ .user_data = &find, .enter = Find.enter, .leave = null };
-    c.lp_ast_walk(@constCast(node), &visitor);
+    if (c.lp_ast_walk(@constCast(node), &visitor) != 0) return error.OutOfMemory;
     return find.hit;
 }
 
@@ -588,10 +588,10 @@ pub const Lower = struct {
                     break :blk .{ .comparison = .{ .operand = try self.operand(left), .op = op, .value = try self.literal(right) } };
                 // A constant side folds as it always has, refusing what DuckDB refuses (`i > 2147483647 + 1`); a column
                 // against it keeps the leaf whose statistics prune.
-                if (!readsColumn(right)) if (try self.literalOrNull(right)) |value| {
+                if (!(try readsColumn(right))) if (try self.literalOrNull(right)) |value| {
                     if (self.operand(left)) |column| break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } } else |_| {}
                 };
-                if (!readsColumn(left)) if (try self.literalOrNull(left)) |value| {
+                if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| {
                     if (filters.typedLiteral(value) != null and right.kind == c.LP_EXPR_COLUMN_REF) {
                         const reversed: filter.Operator = switch (op) {
                             .Eq, .NotEq => op,

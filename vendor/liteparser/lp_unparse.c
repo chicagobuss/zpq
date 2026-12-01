@@ -218,7 +218,76 @@ static void sql_fk_action(LpBuf *out, const char *event, LpFKAction a) {
 /*  Expression output                                                  */
 /* ================================================================== */
 
+typedef struct { LpNode *node; int parens; } ExprFrame;
+
+static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec);
+
 static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
+    ExprFrame *frames = NULL;
+    size_t count = 0, capacity = 0;
+    while (node && !out->failed && (node->kind == LP_EXPR_BINARY_OP || node->kind == LP_EXPR_COLLATE ||
+                                    node->kind == LP_EXPR_BETWEEN || node->kind == LP_EXPR_IN)) {
+        if (count == capacity) {
+            size_t cap = capacity ? capacity * 2 : 64;
+            if (cap < capacity || cap > SIZE_MAX / sizeof(*frames)) { out->failed = 1; break; }
+            ExprFrame *p = realloc(frames, cap * sizeof(*frames));
+            if (!p) { out->failed = 1; break; }
+            frames = p; capacity = cap;
+        }
+        int parens = node->kind == LP_EXPR_BINARY_OP && binop_prec(node->u.binary.op) < parent_prec;
+        frames[count++] = (ExprFrame){ node, parens };
+        if (parens) lp_buf_putc(out, '(');
+        switch (node->kind) {
+            case LP_EXPR_BINARY_OP: parent_prec = binop_prec(node->u.binary.op); node = node->u.binary.left; break;
+            case LP_EXPR_COLLATE: parent_prec = 0; node = node->u.collate.expr; break;
+            case LP_EXPR_BETWEEN: parent_prec = 0; node = node->u.between.expr; break;
+            case LP_EXPR_IN: parent_prec = 0; node = node->u.in.expr; break;
+            default: break;
+        }
+    }
+    if (node && !out->failed) sql_expr_one(node, out, parent_prec);
+    while (count && !out->failed) {
+        ExprFrame f = frames[--count];
+        node = f.node;
+        switch (node->kind) {
+            case LP_EXPR_BINARY_OP: {
+                int prec = binop_prec(node->u.binary.op);
+                lp_buf_puts(out, binop_sql(node->u.binary.op));
+                sql_expr(node->u.binary.right, out, prec + 1);
+                if (node->u.binary.escape) {
+                    lp_buf_puts(out, " ESCAPE ");
+                    sql_expr(node->u.binary.escape, out, 0);
+                }
+                if (f.parens) lp_buf_putc(out, ')');
+                break;
+            }
+            case LP_EXPR_COLLATE:
+                lp_buf_puts(out, " COLLATE ");
+                sql_ident(out, node->u.collate.collation);
+                break;
+            case LP_EXPR_BETWEEN:
+                lp_buf_puts(out, node->u.between.is_not ? " NOT BETWEEN " : " BETWEEN ");
+                sql_expr(node->u.between.low, out, 0);
+                lp_buf_puts(out, " AND ");
+                sql_expr(node->u.between.high, out, 0);
+                break;
+            case LP_EXPR_IN:
+                lp_buf_puts(out, node->u.in.is_not ? " NOT IN " : " IN ");
+                lp_buf_putc(out, '(');
+                if (node->u.in.select) sql_select_body(node->u.in.select, out);
+                else for (int i = 0; i < node->u.in.values.count; i++) {
+                    if (i) lp_buf_puts(out, ", ");
+                    sql_expr(node->u.in.values.items[i], out, 0);
+                }
+                lp_buf_putc(out, ')');
+                break;
+            default: break;
+        }
+    }
+    free(frames);
+}
+
+static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec) {
     if (!node) return;
 
     switch (node->kind) {
@@ -254,21 +323,6 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
                 lp_buf_putc(out, '.');
             }
             sql_ident_q(out, node->u.column_ref.column, q & LP_QUOTED_COLUMN);
-            break;
-        }
-
-        case LP_EXPR_BINARY_OP: {
-            int prec = binop_prec(node->u.binary.op);
-            int need_parens = (prec < parent_prec);
-            if (need_parens) lp_buf_putc(out, '(');
-            sql_expr(node->u.binary.left, out, prec);
-            lp_buf_puts(out, binop_sql(node->u.binary.op));
-            sql_expr(node->u.binary.right, out, prec + 1);
-            if (node->u.binary.escape) {
-                lp_buf_puts(out, " ESCAPE ");
-                sql_expr(node->u.binary.escape, out, 0);
-            }
-            if (need_parens) lp_buf_putc(out, ')');
             break;
         }
 
@@ -336,37 +390,6 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
             lp_buf_puts(out, " AS ");
             lp_buf_puts(out, node->u.cast.type_name);
             lp_buf_putc(out, ')');
-            break;
-
-        case LP_EXPR_COLLATE:
-            sql_expr(node->u.collate.expr, out, 0);
-            lp_buf_puts(out, " COLLATE ");
-            sql_ident(out, node->u.collate.collation);
-            break;
-
-        case LP_EXPR_BETWEEN:
-            sql_expr(node->u.between.expr, out, 0);
-            lp_buf_puts(out, node->u.between.is_not ? " NOT BETWEEN " : " BETWEEN ");
-            sql_expr(node->u.between.low, out, 0);
-            lp_buf_puts(out, " AND ");
-            sql_expr(node->u.between.high, out, 0);
-            break;
-
-        case LP_EXPR_IN:
-            sql_expr(node->u.in.expr, out, 0);
-            lp_buf_puts(out, node->u.in.is_not ? " NOT IN " : " IN ");
-            if (node->u.in.select) {
-                lp_buf_putc(out, '(');
-                sql_select_body(node->u.in.select, out);
-                lp_buf_putc(out, ')');
-            } else {
-                lp_buf_putc(out, '(');
-                for (int i = 0; i < node->u.in.values.count; i++) {
-                    if (i > 0) lp_buf_puts(out, ", ");
-                    sql_expr(node->u.in.values.items[i], out, 0);
-                }
-                lp_buf_putc(out, ')');
-            }
             break;
 
         case LP_EXPR_EXISTS:
@@ -448,7 +471,28 @@ static void sql_expr(LpNode *node, LpBuf *out, int parent_prec) {
 /*  FROM clause output                                                 */
 /* ================================================================== */
 
+static void sql_from_one(LpNode *node, LpBuf *out);
+
 static void sql_from(LpNode *node, LpBuf *out) {
+    LpNode **stack = NULL;
+    size_t count = 0, capacity = 0;
+    while (node && node->kind == LP_JOIN_CLAUSE && !out->failed) {
+        if (count == capacity) {
+            size_t cap = capacity ? capacity * 2 : 64;
+            if (cap < capacity || cap > SIZE_MAX / sizeof(*stack)) { out->failed = 1; break; }
+            LpNode **p = realloc(stack, cap * sizeof(*stack));
+            if (!p) { out->failed = 1; break; }
+            stack = p; capacity = cap;
+        }
+        stack[count++] = node;
+        node = node->u.join.left;
+    }
+    if (node && !out->failed) sql_from_one(node, out);
+    while (count && !out->failed) sql_from_one(stack[--count], out);
+    free(stack);
+}
+
+static void sql_from_one(LpNode *node, LpBuf *out) {
     if (!node) return;
 
     switch (node->kind) {
@@ -493,7 +537,6 @@ static void sql_from(LpNode *node, LpBuf *out) {
             break;
 
         case LP_JOIN_CLAUSE: {
-            sql_from(node->u.join.left, out);
             int jt = node->u.join.join_type;
             if (jt & LP_JOIN_NATURAL) lp_buf_puts(out, " NATURAL");
             if (jt & LP_JOIN_LEFT)       lp_buf_puts(out, " LEFT");

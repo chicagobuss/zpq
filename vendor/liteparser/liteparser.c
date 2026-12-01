@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <stdint.h>
 
 /* ================================================================== */
 /*  String buffer                                                      */
@@ -26,8 +27,10 @@ void lp_buf_printf(LpBuf *b, const char *fmt, ...) {
     va_end(ap2);
     if (n > 0) {
         lp_buf_ensure(b, (size_t)n);
-        vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap);
-        b->len += (size_t)n;
+        if (!b->failed) {
+            vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap);
+            b->len += (size_t)n;
+        }
     }
     va_end(ap);
 }
@@ -1593,24 +1596,6 @@ const char *lp_version(void) {
 }
 
 /* ================================================================== */
-/*  lp_node_count                                                      */
-/* ================================================================== */
-
-static int count_enter(LpVisitor *v, LpNode *node) {
-    (void)node;
-    (*(int *)v->user_data)++;
-    return 0;
-}
-
-int lp_node_count(const LpNode *node) {
-    if (!node) return 0;
-    int count = 0;
-    LpVisitor v = { .user_data = &count, .enter = count_enter, .leave = NULL };
-    lp_ast_walk((LpNode *)node, &v);
-    return count;
-}
-
-/* ================================================================== */
 /*  lp_node_equal                                                      */
 /* ================================================================== */
 
@@ -1620,22 +1605,33 @@ static int str_eq(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
-static int list_eq(const LpNodeList *a, const LpNodeList *b) {
-    if (a->count != b->count) return 0;
-    for (int i = 0; i < a->count; i++) {
-        if (!lp_node_equal(a->items[i], b->items[i])) return 0;
+typedef struct { const LpNode *a, *b; } EqualPair;
+typedef struct { EqualPair *items; size_t count, capacity; int failed; } EqualStack;
+
+static void equal_push(EqualStack *s, const LpNode *a, const LpNode *b) {
+    if (s->failed) return;
+    if (s->count == s->capacity) {
+        size_t cap = s->capacity ? s->capacity * 2 : 64;
+        if (cap < s->capacity || cap > SIZE_MAX / sizeof(*s->items)) { s->failed = 1; return; }
+        EqualPair *items = realloc(s->items, cap * sizeof(*items));
+        if (!items) { s->failed = 1; return; }
+        s->items = items;
+        s->capacity = cap;
     }
-    return 1;
+    s->items[s->count++] = (EqualPair){ a, b };
 }
 
-int lp_node_equal(const LpNode *a, const LpNode *b) {
+static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
     if (a == b) return 1;
-    if (!a || !b) return 0;
-    if (a->kind != b->kind) return 0;
+    if (!a || !b || a->kind != b->kind) return 0;
 
     #define SE(x, y) if (!str_eq((x), (y))) return 0
-    #define NE(x, y) if (!lp_node_equal((x), (y))) return 0
-    #define LE(x, y) if (!list_eq(&(x), &(y))) return 0
+    #define NE(x, y) equal_push(s, (x), (y))
+    #define LE(x, y) do { \
+        const LpNodeList *_a = &(x), *_b = &(y); \
+        if (_a->count != _b->count) return 0; \
+        for (int _i = 0; _i < _a->count; _i++) equal_push(s, _a->items[_i], _b->items[_i]); \
+    } while (0)
     #define IE(x, y) if ((x) != (y)) return 0
 
     switch (a->kind) {
@@ -2052,6 +2048,18 @@ int lp_node_equal(const LpNode *a, const LpNode *b) {
     return 1;
 }
 
+int lp_node_equal(const LpNode *a, const LpNode *b) {
+    EqualStack s = {0};
+    int equal = 1;
+    equal_push(&s, a, b);
+    while (s.count && !s.failed) {
+        EqualPair p = s.items[--s.count];
+        if (!equal_node(&s, p.a, p.b)) { equal = 0; break; }
+    }
+    free(s.items);
+    return s.failed ? -1 : equal;
+}
+
 /* ================================================================== */
 /*  lp_fix_parents                                                     */
 /* ================================================================== */
@@ -2446,19 +2454,48 @@ LpNode *lp_list_remove(LpNodeList *list, int index) {
     return old;
 }
 
-/* Deep clone helpers */
-static LpNodeList clone_list(arena_t *arena, const LpNodeList *src);
+typedef struct { const LpNode *src; LpNode *dst; } ClonePair;
+typedef struct { ClonePair *items; size_t count, capacity; int failed; arena_t *arena; } CloneStack;
 
-LpNode *lp_node_clone(arena_t *arena, const LpNode *node) {
-    if (!node) return NULL;
-    LpNode *n = (LpNode *)arena_zeroalloc(arena, sizeof(LpNode));
-    if (!n) return NULL;
+static LpNode *clone_add(CloneStack *s, const LpNode *src) {
+    if (!src || s->failed) return NULL;
+    LpNode *dst = arena_zeroalloc(s->arena, sizeof(*dst));
+    if (!dst) { s->failed = 1; return NULL; }
+    if (s->count == s->capacity) {
+        size_t cap = s->capacity ? s->capacity * 2 : 64;
+        if (cap < s->capacity || cap > SIZE_MAX / sizeof(*s->items)) { s->failed = 1; return NULL; }
+        ClonePair *items = realloc(s->items, cap * sizeof(*items));
+        if (!items) { s->failed = 1; return NULL; }
+        s->items = items;
+        s->capacity = cap;
+    }
+    s->items[s->count++] = (ClonePair){ src, dst };
+    return dst;
+}
+
+static char *clone_string(CloneStack *s, const char *str) {
+    if (!str) return NULL;
+    char *copy = arena_strdup(s->arena, str);
+    if (!copy) s->failed = 1;
+    return copy;
+}
+
+static LpNodeList clone_list(CloneStack *s, const LpNodeList *src) {
+    LpNodeList dst = {0};
+    if (src->count <= 0 || s->failed) return dst;
+    dst.items = arena_alloc(s->arena, sizeof(*dst.items) * (size_t)src->count);
+    if (!dst.items) { s->failed = 1; return dst; }
+    dst.count = dst.capacity = src->count;
+    for (int i = 0; i < src->count; i++) dst.items[i] = clone_add(s, src->items[i]);
+    return dst;
+}
+
+static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
     n->kind = node->kind;
     n->pos = node->pos;
-
-    #define CS(s) arena_strdup(arena, (s))  /* clone string */
-    #define CN(p) lp_node_clone(arena, (p)) /* clone node */
-    #define CL(l) clone_list(arena, &(l))   /* clone list */
+    #define CS(str) clone_string(s, (str))
+    #define CN(p) clone_add(s, (p))
+    #define CL(l) clone_list(s, &(l))
 
     switch (node->kind) {
         case LP_STMT_SELECT:
@@ -2873,48 +2910,47 @@ LpNode *lp_node_clone(arena_t *arena, const LpNode *node) {
     #undef CN
     #undef CL
 
-    if (lp_fix_parents(n) != 0) return NULL;
-    return n;
 }
 
-static LpNodeList clone_list(arena_t *arena, const LpNodeList *src) {
-    LpNodeList dst;
-    dst.count = 0;
-    dst.capacity = 0;
-    dst.items = NULL;
-    if (!src || src->count <= 0) return dst;
-    dst.capacity = src->count;
-    dst.items = (LpNode **)arena_alloc(arena, sizeof(LpNode *) * dst.capacity);
-    if (!dst.items) { dst.capacity = 0; return dst; }
-    for (int i = 0; i < src->count; i++) {
-        dst.items[i] = lp_node_clone(arena, src->items[i]);
+LpNode *lp_node_clone(arena_t *arena, const LpNode *node) {
+    CloneStack s = { .arena = arena };
+    LpNode *root = clone_add(&s, node);
+    while (s.count && !s.failed) {
+        ClonePair pair = s.items[--s.count];
+        clone_node(&s, pair.src, pair.dst);
     }
-    dst.count = src->count;
-    return dst;
+    free(s.items);
+    if (s.failed || (root && lp_fix_parents(root) != 0)) return NULL;
+    return root;
 }
 
 /* ================================================================== */
 /*  AST Visitor (depth-first traversal)                                */
 /* ================================================================== */
 
-static int walk_node(LpNode *node, LpVisitor *v);
-static int walk_list(LpNodeList *list, LpVisitor *v);
+typedef struct { LpNode *node; int leave; } WalkItem;
+typedef struct { WalkItem *items; size_t count, capacity; int failed; } WalkStack;
 
-static int walk_list(LpNodeList *list, LpVisitor *v) {
-    if (!list || !list->items) return 0;
-    for (int i = 0; i < list->count; i++) {
-        if (list->items[i]) {
-            int rc = walk_node(list->items[i], v);
-            if (rc == 2) return 2;
-        }
+static void walk_push(WalkStack *s, LpNode *node, int leave) {
+    if (!node || s->failed) return;
+    if (s->count == s->capacity) {
+        size_t cap = s->capacity ? s->capacity * 2 : 64;
+        if (cap < s->capacity || cap > SIZE_MAX / sizeof(*s->items)) { s->failed = 1; return; }
+        WalkItem *items = realloc(s->items, cap * sizeof(*items));
+        if (!items) { s->failed = 1; return; }
+        s->items = items;
+        s->capacity = cap;
     }
-    return 0;
+    s->items[s->count++] = (WalkItem){ node, leave };
 }
 
-#define WALK_NODE(n) do { if (n) { int _rc = walk_node(n, v); if (_rc == 2) return 2; } } while(0)
-#define WALK_LIST(l) do { int _rc = walk_list(&(l), v); if (_rc == 2) return 2; } while(0)
+#define WALK_NODE(n) walk_push(s, (n), 0)
+#define WALK_LIST(l) do { \
+    LpNodeList *_list = &(l); \
+    if (_list->items) for (int _i = 0; _i < _list->count; _i++) walk_push(s, _list->items[_i], 0); \
+} while (0)
 
-static int walk_children(LpNode *node, LpVisitor *v) {
+static void walk_children(LpNode *node, WalkStack *s) {
     switch (node->kind) {
         case LP_STMT_SELECT:
             WALK_LIST(node->u.select.result_columns);
@@ -3200,698 +3236,33 @@ static int walk_children(LpNode *node, LpVisitor *v) {
         case LP_NODE_KIND_COUNT:
             break;
     }
-    return 0;
 }
 
-static int walk_node(LpNode *node, LpVisitor *v) {
-    if (!node) return 0;
+#undef WALK_NODE
+#undef WALK_LIST
 
-    int rc = 0;
-    if (v->enter) {
-        rc = v->enter(v, node);
-        if (rc == 2) return 2;
-    }
-
-    if (rc == 0) {
-        int crc = walk_children(node, v);
-        if (crc == 2) return 2;
-    }
-
-    if (v->leave) {
-        rc = v->leave(v, node);
-        if (rc == 2) return 2;
-    }
-
-    return 0;
-}
-
-void lp_ast_walk(LpNode *root, LpVisitor *visitor) {
-    if (!root || !visitor) return;
-    walk_node(root, visitor);
-}
-
-/* ================================================================== */
-/*  JSON Serializer                                                    */
-/* ================================================================== */
-
-static void json_indent(LpBuf *out, int depth, int pretty) {
-    if (!pretty) return;
-    lp_buf_putc(out, '\n');
-    for (int i = 0; i < depth * 2; i++) lp_buf_putc(out, ' ');
-}
-
-static void json_string(LpBuf *out, const char *s) {
-    if (!s) {
-        lp_buf_puts(out, "null");
-        return;
-    }
-    lp_buf_putc(out, '"');
-    for (const char *p = s; *p; p++) {
-        switch (*p) {
-            case '"':  lp_buf_puts(out, "\\\""); break;
-            case '\\': lp_buf_puts(out, "\\\\"); break;
-            case '\b': lp_buf_puts(out, "\\b"); break;
-            case '\f': lp_buf_puts(out, "\\f"); break;
-            case '\n': lp_buf_puts(out, "\\n"); break;
-            case '\r': lp_buf_puts(out, "\\r"); break;
-            case '\t': lp_buf_puts(out, "\\t"); break;
-            default:
-                if ((unsigned char)*p < 0x20) {
-                    lp_buf_printf(out, "\\u%04x", (unsigned char)*p);
-                } else {
-                    lp_buf_putc(out, *p);
-                }
-                break;
+int lp_ast_walk(LpNode *root, LpVisitor *visitor) {
+    if (!root || !visitor) return 0;
+    WalkStack s = {0};
+    walk_push(&s, root, 0);
+    while (s.count && !s.failed) {
+        WalkItem item = s.items[--s.count];
+        if (item.leave) {
+            if (visitor->leave && visitor->leave(visitor, item.node) == 2) break;
+            continue;
+        }
+        int rc = visitor->enter ? visitor->enter(visitor, item.node) : 0;
+        if (rc == 2) break;
+        walk_push(&s, item.node, 1);
+        size_t first = s.count;
+        if (rc == 0) walk_children(item.node, &s);
+        /* Children are collected in source order but consumed from the end. */
+        for (size_t i = first, j = s.count; i < j && i < --j; i++) {
+            WalkItem tmp = s.items[i]; s.items[i] = s.items[j]; s.items[j] = tmp;
         }
     }
-    lp_buf_putc(out, '"');
-}
-
-static void json_node(LpNode *node, LpBuf *out, int depth, int pretty);
-
-static void json_list(LpNodeList *list, LpBuf *out, int depth, int pretty) {
-    lp_buf_putc(out, '[');
-    if (list && list->items && list->count > 0) {
-        for (int i = 0; i < list->count; i++) {
-            if (i > 0) lp_buf_putc(out, ',');
-            json_indent(out, depth + 1, pretty);
-            json_node(list->items[i], out, depth + 1, pretty);
-        }
-        json_indent(out, depth, pretty);
-    }
-    lp_buf_putc(out, ']');
-}
-
-/* Helper macros for JSON output */
-#define J_SEP() do { lp_buf_putc(out, ','); json_indent(out, depth+1, pretty); } while(0)
-#define J_KEY(k) do { json_string(out, k); lp_buf_putc(out, ':'); if (pretty) lp_buf_putc(out, ' '); } while(0)
-#define J_STR(k, v) do { if (v) { J_SEP(); J_KEY(k); json_string(out, v); } } while(0)
-#define J_INT(k, v) do { J_SEP(); J_KEY(k); lp_buf_printf(out, "%d", v); } while(0)
-#define J_BOOL(k, v) do { J_SEP(); J_KEY(k); lp_buf_puts(out, (v) ? "true" : "false"); } while(0)
-#define J_NODE(k, n) do { if (n) { J_SEP(); J_KEY(k); json_node(n, out, depth+1, pretty); } } while(0)
-#define J_LIST(k, l) do { if ((l).count > 0) { J_SEP(); J_KEY(k); json_list(&(l), out, depth+1, pretty); } } while(0)
-
-static const char *drop_type_name(LpDropType t) {
-    switch (t) {
-        case LP_DROP_TABLE:   return "TABLE";
-        case LP_DROP_INDEX:   return "INDEX";
-        case LP_DROP_VIEW:    return "VIEW";
-        case LP_DROP_TRIGGER: return "TRIGGER";
-    }
-    return "UNKNOWN";
-}
-
-static const char *alter_type_name(LpAlterType t) {
-    switch (t) {
-        case LP_ALTER_RENAME_TABLE:   return "RENAME_TABLE";
-        case LP_ALTER_ADD_COLUMN:     return "ADD_COLUMN";
-        case LP_ALTER_DROP_COLUMN:    return "DROP_COLUMN";
-        case LP_ALTER_RENAME_COLUMN:  return "RENAME_COLUMN";
-    }
-    return "UNKNOWN";
-}
-
-static const char *col_cons_type_name(LpColConsType t) {
-    switch (t) {
-        case LP_CCONS_PRIMARY_KEY: return "PRIMARY_KEY";
-        case LP_CCONS_NOT_NULL:    return "NOT_NULL";
-        case LP_CCONS_UNIQUE:      return "UNIQUE";
-        case LP_CCONS_CHECK:       return "CHECK";
-        case LP_CCONS_DEFAULT:     return "DEFAULT";
-        case LP_CCONS_REFERENCES:  return "REFERENCES";
-        case LP_CCONS_COLLATE:     return "COLLATE";
-        case LP_CCONS_GENERATED:   return "GENERATED";
-        case LP_CCONS_NULL:        return "NULL";
-    }
-    return "UNKNOWN";
-}
-
-static const char *table_cons_type_name(LpTableConsType t) {
-    switch (t) {
-        case LP_TCONS_PRIMARY_KEY:  return "PRIMARY_KEY";
-        case LP_TCONS_UNIQUE:       return "UNIQUE";
-        case LP_TCONS_CHECK:        return "CHECK";
-        case LP_TCONS_FOREIGN_KEY:  return "FOREIGN_KEY";
-    }
-    return "UNKNOWN";
-}
-
-static const char *fk_action_name(LpFKAction a) {
-    switch (a) {
-        case LP_FK_NO_ACTION:   return "NO_ACTION";
-        case LP_FK_SET_NULL:    return "SET_NULL";
-        case LP_FK_SET_DEFAULT: return "SET_DEFAULT";
-        case LP_FK_CASCADE:     return "CASCADE";
-        case LP_FK_RESTRICT:    return "RESTRICT";
-    }
-    return "UNKNOWN";
-}
-
-static const char *compound_op_name(LpCompoundOp op) {
-    switch (op) {
-        case LP_COMPOUND_UNION:     return "UNION";
-        case LP_COMPOUND_UNION_ALL: return "UNION_ALL";
-        case LP_COMPOUND_INTERSECT: return "INTERSECT";
-        case LP_COMPOUND_EXCEPT:    return "EXCEPT";
-    }
-    return "UNKNOWN";
-}
-
-static const char *trigger_time_name(LpTriggerTime t) {
-    switch (t) {
-        case LP_TRIGGER_BEFORE:     return "BEFORE";
-        case LP_TRIGGER_AFTER:      return "AFTER";
-        case LP_TRIGGER_INSTEAD_OF: return "INSTEAD_OF";
-    }
-    return "UNKNOWN";
-}
-
-static const char *trigger_event_name(LpTriggerEvent e) {
-    switch (e) {
-        case LP_TRIGGER_INSERT: return "INSERT";
-        case LP_TRIGGER_UPDATE: return "UPDATE";
-        case LP_TRIGGER_DELETE: return "DELETE";
-    }
-    return "UNKNOWN";
-}
-
-static const char *frame_type_name(LpFrameType t) {
-    switch (t) {
-        case LP_FRAME_ROWS:   return "ROWS";
-        case LP_FRAME_RANGE:  return "RANGE";
-        case LP_FRAME_GROUPS: return "GROUPS";
-    }
-    return "UNKNOWN";
-}
-
-static const char *bound_type_name(LpBoundType t) {
-    switch (t) {
-        case LP_BOUND_CURRENT_ROW:          return "CURRENT_ROW";
-        case LP_BOUND_UNBOUNDED_PRECEDING:  return "UNBOUNDED_PRECEDING";
-        case LP_BOUND_UNBOUNDED_FOLLOWING:  return "UNBOUNDED_FOLLOWING";
-        case LP_BOUND_PRECEDING:            return "PRECEDING";
-        case LP_BOUND_FOLLOWING:            return "FOLLOWING";
-    }
-    return "UNKNOWN";
-}
-
-static const char *exclude_type_name(LpExcludeType t) {
-    switch (t) {
-        case LP_EXCLUDE_NONE:        return "NONE";
-        case LP_EXCLUDE_NO_OTHERS:   return "NO_OTHERS";
-        case LP_EXCLUDE_CURRENT_ROW: return "CURRENT_ROW";
-        case LP_EXCLUDE_GROUP:       return "GROUP";
-        case LP_EXCLUDE_TIES:        return "TIES";
-    }
-    return "UNKNOWN";
-}
-
-static const char *raise_type_name(LpRaiseType t) {
-    switch (t) {
-        case LP_RAISE_IGNORE:   return "IGNORE";
-        case LP_RAISE_ROLLBACK: return "ROLLBACK";
-        case LP_RAISE_ABORT:    return "ABORT";
-        case LP_RAISE_FAIL:     return "FAIL";
-    }
-    return "UNKNOWN";
-}
-
-static const char *materialized_name(LpMaterialized m) {
-    switch (m) {
-        case LP_MATERIALIZE_ANY: return "ANY";
-        case LP_MATERIALIZE_YES: return "YES";
-        case LP_MATERIALIZE_NO:  return "NO";
-    }
-    return "UNKNOWN";
-}
-
-static const char *conflict_name(int c) {
-    switch (c) {
-        case LP_CONFLICT_NONE:     return "NONE";
-        case LP_CONFLICT_ROLLBACK: return "ROLLBACK";
-        case LP_CONFLICT_ABORT:    return "ABORT";
-        case LP_CONFLICT_FAIL:     return "FAIL";
-        case LP_CONFLICT_IGNORE:   return "IGNORE";
-        case LP_CONFLICT_REPLACE:  return "REPLACE";
-    }
-    return "UNKNOWN";
-}
-
-static const char *sort_order_name(int s) {
-    switch (s) {
-        case LP_SORT_ASC:       return "ASC";
-        case LP_SORT_DESC:      return "DESC";
-        case LP_SORT_UNDEFINED: return "UNDEFINED";
-    }
-    return "UNKNOWN";
-}
-
-static void json_node(LpNode *node, LpBuf *out, int depth, int pretty) {
-    if (!node) {
-        lp_buf_puts(out, "null");
-        return;
-    }
-
-    lp_buf_putc(out, '{');
-    json_indent(out, depth + 1, pretty);
-    J_KEY("kind");
-    json_string(out, lp_node_kind_name(node->kind));
-
-    /* Source position */
-    if (node->pos.line > 0) {
-        J_SEP(); J_KEY("pos");
-        lp_buf_printf(out, "{\"line\": %u, \"col\": %u, \"offset\": %u}",
-                node->pos.line, node->pos.col, node->pos.offset);
-    }
-
-    switch (node->kind) {
-        case LP_STMT_SELECT:
-            J_BOOL("distinct", node->u.select.distinct);
-            J_LIST("result_columns", node->u.select.result_columns);
-            J_NODE("from", node->u.select.from);
-            J_NODE("where", node->u.select.where);
-            J_LIST("group_by", node->u.select.group_by);
-            J_NODE("having", node->u.select.having);
-            J_LIST("window_defs", node->u.select.window_defs);
-            J_LIST("order_by", node->u.select.order_by);
-            J_NODE("limit", node->u.select.limit);
-            J_NODE("with", node->u.select.with);
-            break;
-
-        case LP_COMPOUND_SELECT:
-            J_SEP(); J_KEY("op"); json_string(out, compound_op_name(node->u.compound.op));
-            J_NODE("left", node->u.compound.left);
-            J_NODE("right", node->u.compound.right);
-            break;
-
-        case LP_STMT_INSERT:
-            J_STR("table", node->u.insert.table);
-            J_STR("schema", node->u.insert.schema);
-            J_STR("alias", node->u.insert.alias);
-            if (node->u.insert.or_conflict != LP_CONFLICT_NONE) {
-                J_SEP(); J_KEY("or_conflict"); json_string(out, conflict_name(node->u.insert.or_conflict));
-            }
-            J_LIST("columns", node->u.insert.columns);
-            J_NODE("source", node->u.insert.source);
-            J_NODE("upsert", node->u.insert.upsert);
-            J_LIST("returning", node->u.insert.returning);
-            break;
-
-        case LP_STMT_UPDATE:
-            J_STR("table", node->u.update.table);
-            J_STR("schema", node->u.update.schema);
-            J_STR("alias", node->u.update.alias);
-            if (node->u.update.or_conflict != LP_CONFLICT_NONE) {
-                J_SEP(); J_KEY("or_conflict"); json_string(out, conflict_name(node->u.update.or_conflict));
-            }
-            J_LIST("set_clauses", node->u.update.set_clauses);
-            J_NODE("from", node->u.update.from);
-            J_NODE("where", node->u.update.where);
-            J_LIST("order_by", node->u.update.order_by);
-            J_NODE("limit", node->u.update.limit);
-            J_LIST("returning", node->u.update.returning);
-            break;
-
-        case LP_STMT_DELETE:
-            J_STR("table", node->u.del.table);
-            J_STR("schema", node->u.del.schema);
-            J_STR("alias", node->u.del.alias);
-            J_NODE("where", node->u.del.where);
-            J_LIST("order_by", node->u.del.order_by);
-            J_NODE("limit", node->u.del.limit);
-            J_LIST("returning", node->u.del.returning);
-            break;
-
-        case LP_STMT_CREATE_TABLE:
-            J_STR("name", node->u.create_table.name);
-            J_STR("schema", node->u.create_table.schema);
-            J_BOOL("if_not_exists", node->u.create_table.if_not_exists);
-            J_BOOL("temp", node->u.create_table.temp);
-            J_INT("options", node->u.create_table.options);
-            J_LIST("columns", node->u.create_table.columns);
-            J_LIST("constraints", node->u.create_table.constraints);
-            J_NODE("as_select", node->u.create_table.as_select);
-            break;
-
-        case LP_STMT_CREATE_INDEX:
-            J_STR("name", node->u.create_index.name);
-            J_STR("schema", node->u.create_index.schema);
-            J_STR("table", node->u.create_index.table);
-            J_BOOL("is_unique", node->u.create_index.is_unique);
-            J_BOOL("if_not_exists", node->u.create_index.if_not_exists);
-            J_LIST("columns", node->u.create_index.columns);
-            J_NODE("where", node->u.create_index.where);
-            break;
-
-        case LP_STMT_CREATE_VIEW:
-            J_STR("name", node->u.create_view.name);
-            J_STR("schema", node->u.create_view.schema);
-            J_BOOL("if_not_exists", node->u.create_view.if_not_exists);
-            J_BOOL("temp", node->u.create_view.temp);
-            J_LIST("col_names", node->u.create_view.col_names);
-            J_NODE("select", node->u.create_view.select);
-            break;
-
-        case LP_STMT_CREATE_TRIGGER:
-            J_STR("name", node->u.create_trigger.name);
-            J_STR("schema", node->u.create_trigger.schema);
-            J_BOOL("if_not_exists", node->u.create_trigger.if_not_exists);
-            J_BOOL("temp", node->u.create_trigger.temp);
-            J_SEP(); J_KEY("time"); json_string(out, trigger_time_name(node->u.create_trigger.time));
-            J_SEP(); J_KEY("event"); json_string(out, trigger_event_name(node->u.create_trigger.event));
-            J_STR("table_name", node->u.create_trigger.table_name);
-            J_LIST("update_columns", node->u.create_trigger.update_columns);
-            J_NODE("when", node->u.create_trigger.when);
-            J_LIST("body", node->u.create_trigger.body);
-            break;
-
-        case LP_STMT_CREATE_VTABLE:
-            J_STR("name", node->u.create_vtable.name);
-            J_STR("schema", node->u.create_vtable.schema);
-            J_BOOL("if_not_exists", node->u.create_vtable.if_not_exists);
-            J_STR("module", node->u.create_vtable.module);
-            J_STR("module_args", node->u.create_vtable.module_args);
-            break;
-
-        case LP_STMT_DROP:
-            J_SEP(); J_KEY("target"); json_string(out, drop_type_name(node->u.drop.target));
-            J_STR("name", node->u.drop.name);
-            J_STR("schema", node->u.drop.schema);
-            J_BOOL("if_exists", node->u.drop.if_exists);
-            break;
-
-        case LP_STMT_BEGIN:
-            J_INT("trans_type", node->u.begin.trans_type);
-            break;
-
-        case LP_STMT_COMMIT:
-        case LP_STMT_ROLLBACK:
-            break;
-
-        case LP_STMT_SAVEPOINT:
-        case LP_STMT_RELEASE:
-        case LP_STMT_ROLLBACK_TO:
-            J_STR("name", node->u.savepoint.name);
-            break;
-
-        case LP_STMT_PRAGMA:
-            J_STR("name", node->u.pragma.name);
-            J_STR("schema", node->u.pragma.schema);
-            J_STR("value", node->u.pragma.value);
-            if (node->u.pragma.is_neg) J_BOOL("is_neg", node->u.pragma.is_neg);
-            break;
-
-        case LP_STMT_VACUUM:
-            J_STR("schema", node->u.vacuum.schema);
-            J_NODE("into", node->u.vacuum.into);
-            break;
-
-        case LP_STMT_REINDEX:
-        case LP_STMT_ANALYZE:
-            J_STR("name", node->u.reindex.name);
-            J_STR("schema", node->u.reindex.schema);
-            break;
-
-        case LP_STMT_ATTACH:
-            J_NODE("filename", node->u.attach.filename);
-            J_NODE("dbname", node->u.attach.dbname);
-            J_NODE("key", node->u.attach.key);
-            break;
-
-        case LP_STMT_DETACH:
-            J_NODE("dbname", node->u.detach.dbname);
-            break;
-
-        case LP_STMT_ALTER:
-            J_SEP(); J_KEY("alter_type"); json_string(out, alter_type_name(node->u.alter.alter_type));
-            J_STR("table_name", node->u.alter.table_name);
-            J_STR("schema", node->u.alter.schema);
-            J_STR("column_name", node->u.alter.column_name);
-            J_STR("new_name", node->u.alter.new_name);
-            J_NODE("column_def", node->u.alter.column_def);
-            break;
-
-        case LP_STMT_EXPLAIN:
-            J_BOOL("is_query_plan", node->u.explain.is_query_plan);
-            J_NODE("stmt", node->u.explain.stmt);
-            break;
-
-        case LP_EXPR_LITERAL_INT:
-        case LP_EXPR_LITERAL_FLOAT:
-        case LP_EXPR_LITERAL_STRING:
-        case LP_EXPR_LITERAL_BLOB:
-        case LP_EXPR_LITERAL_BOOL:
-            J_STR("value", node->u.literal.value);
-            break;
-
-        case LP_EXPR_LITERAL_NULL:
-            break;
-
-        case LP_EXPR_COLUMN_REF:
-            J_STR("schema", node->u.column_ref.schema);
-            J_STR("table", node->u.column_ref.table);
-            J_STR("column", node->u.column_ref.column);
-            break;
-
-        case LP_EXPR_BINARY_OP:
-            J_SEP(); J_KEY("op"); json_string(out, lp_binop_name(node->u.binary.op));
-            J_NODE("left", node->u.binary.left);
-            J_NODE("right", node->u.binary.right);
-            J_NODE("escape", node->u.binary.escape);
-            break;
-
-        case LP_EXPR_UNARY_OP:
-            J_SEP(); J_KEY("op"); json_string(out, lp_unaryop_name(node->u.unary.op));
-            J_NODE("operand", node->u.unary.operand);
-            break;
-
-        case LP_EXPR_FUNCTION:
-            J_STR("name", node->u.function.name);
-            J_BOOL("distinct", node->u.function.distinct);
-            if (node->u.function.is_ctime_kw) J_BOOL("is_ctime_kw", node->u.function.is_ctime_kw);
-            J_LIST("args", node->u.function.args);
-            J_LIST("order_by", node->u.function.order_by);
-            J_NODE("filter", node->u.function.filter);
-            J_NODE("over", node->u.function.over);
-            break;
-
-        case LP_EXPR_CAST:
-            J_NODE("expr", node->u.cast.expr);
-            J_STR("type_name", node->u.cast.type_name);
-            break;
-
-        case LP_EXPR_COLLATE:
-            J_NODE("expr", node->u.collate.expr);
-            J_STR("collation", node->u.collate.collation);
-            break;
-
-        case LP_EXPR_BETWEEN:
-            J_BOOL("is_not", node->u.between.is_not);
-            J_NODE("expr", node->u.between.expr);
-            J_NODE("low", node->u.between.low);
-            J_NODE("high", node->u.between.high);
-            break;
-
-        case LP_EXPR_IN:
-            J_BOOL("is_not", node->u.in.is_not);
-            J_NODE("expr", node->u.in.expr);
-            J_LIST("values", node->u.in.values);
-            J_NODE("select", node->u.in.select);
-            break;
-
-        case LP_EXPR_EXISTS:
-            J_NODE("select", node->u.exists.select);
-            break;
-
-        case LP_EXPR_SUBQUERY:
-            J_NODE("select", node->u.subquery.select);
-            break;
-
-        case LP_EXPR_CASE:
-            J_NODE("operand", node->u.case_.operand);
-            J_LIST("when_exprs", node->u.case_.when_exprs);
-            J_NODE("else_expr", node->u.case_.else_expr);
-            break;
-
-        case LP_EXPR_RAISE:
-            J_SEP(); J_KEY("type"); json_string(out, raise_type_name(node->u.raise.type));
-            J_NODE("message", node->u.raise.message);
-            break;
-
-        case LP_EXPR_VARIABLE:
-            J_STR("name", node->u.variable.name);
-            break;
-
-        case LP_EXPR_STAR:
-            J_STR("table", node->u.star.table);
-            break;
-
-        case LP_EXPR_VECTOR:
-            J_LIST("values", node->u.vector.values);
-            break;
-
-        case LP_RESULT_COLUMN:
-            J_NODE("expr", node->u.result_column.expr);
-            J_STR("alias", node->u.result_column.alias);
-            break;
-
-        case LP_FROM_TABLE:
-            J_STR("name", node->u.from_table.name);
-            J_STR("schema", node->u.from_table.schema);
-            J_STR("alias", node->u.from_table.alias);
-            J_STR("indexed_by", node->u.from_table.indexed_by);
-            if (node->u.from_table.not_indexed) J_BOOL("not_indexed", node->u.from_table.not_indexed);
-            J_LIST("func_args", node->u.from_table.func_args);
-            break;
-
-        case LP_FROM_SUBQUERY:
-            J_NODE("select", node->u.from_subquery.select);
-            J_STR("alias", node->u.from_subquery.alias);
-            break;
-
-        case LP_JOIN_CLAUSE:
-            J_INT("join_type", node->u.join.join_type);
-            J_NODE("left", node->u.join.left);
-            J_NODE("right", node->u.join.right);
-            J_NODE("on_expr", node->u.join.on_expr);
-            J_LIST("using_columns", node->u.join.using_columns);
-            break;
-
-        case LP_ORDER_TERM:
-            J_NODE("expr", node->u.order_term.expr);
-            J_SEP(); J_KEY("direction"); json_string(out, sort_order_name(node->u.order_term.direction));
-            J_INT("nulls", node->u.order_term.nulls);
-            break;
-
-        case LP_LIMIT:
-            J_NODE("count", node->u.limit.count);
-            J_NODE("offset", node->u.limit.offset);
-            break;
-
-        case LP_COLUMN_DEF:
-            J_STR("name", node->u.column_def.name);
-            J_STR("type_name", node->u.column_def.type_name);
-            J_LIST("constraints", node->u.column_def.constraints);
-            break;
-
-        case LP_COLUMN_CONSTRAINT:
-            J_SEP(); J_KEY("constraint_type"); json_string(out, col_cons_type_name(node->u.column_constraint.type));
-            J_STR("name", node->u.column_constraint.name);
-            J_NODE("expr", node->u.column_constraint.expr);
-            J_NODE("fk", node->u.column_constraint.fk);
-            J_STR("collation", node->u.column_constraint.collation);
-            if (node->u.column_constraint.sort_order != 0) {
-                J_SEP(); J_KEY("sort_order"); json_string(out, sort_order_name(node->u.column_constraint.sort_order));
-            }
-            if (node->u.column_constraint.conflict_action != LP_CONFLICT_NONE) {
-                J_SEP(); J_KEY("conflict_action"); json_string(out, conflict_name(node->u.column_constraint.conflict_action));
-            }
-            if (node->u.column_constraint.is_autoinc) J_BOOL("is_autoinc", node->u.column_constraint.is_autoinc);
-            if (node->u.column_constraint.generated_type) J_INT("generated_type", node->u.column_constraint.generated_type);
-            break;
-
-        case LP_TABLE_CONSTRAINT:
-            J_SEP(); J_KEY("constraint_type"); json_string(out, table_cons_type_name(node->u.table_constraint.type));
-            J_STR("name", node->u.table_constraint.name);
-            J_LIST("columns", node->u.table_constraint.columns);
-            J_NODE("expr", node->u.table_constraint.expr);
-            J_NODE("fk", node->u.table_constraint.fk);
-            if (node->u.table_constraint.conflict_action != LP_CONFLICT_NONE) {
-                J_SEP(); J_KEY("conflict_action"); json_string(out, conflict_name(node->u.table_constraint.conflict_action));
-            }
-            if (node->u.table_constraint.is_autoinc) J_BOOL("is_autoinc", node->u.table_constraint.is_autoinc);
-            break;
-
-        case LP_FOREIGN_KEY:
-            J_STR("table", node->u.foreign_key.table);
-            J_LIST("columns", node->u.foreign_key.columns);
-            J_SEP(); J_KEY("on_delete"); json_string(out, fk_action_name(node->u.foreign_key.on_delete));
-            J_SEP(); J_KEY("on_update"); json_string(out, fk_action_name(node->u.foreign_key.on_update));
-            J_INT("deferrable", node->u.foreign_key.deferrable);
-            break;
-
-        case LP_CTE:
-            J_STR("name", node->u.cte.name);
-            J_LIST("columns", node->u.cte.columns);
-            J_NODE("select", node->u.cte.select);
-            J_SEP(); J_KEY("materialized"); json_string(out, materialized_name(node->u.cte.materialized));
-            break;
-
-        case LP_WITH:
-            J_BOOL("recursive", node->u.with.recursive);
-            J_LIST("ctes", node->u.with.ctes);
-            break;
-
-        case LP_UPSERT:
-            J_LIST("conflict_target", node->u.upsert.conflict_target);
-            J_NODE("conflict_where", node->u.upsert.conflict_where);
-            J_LIST("set_clauses", node->u.upsert.set_clauses);
-            J_NODE("where", node->u.upsert.where);
-            J_NODE("next", node->u.upsert.next);
-            break;
-
-        case LP_RETURNING:
-            J_LIST("columns", node->u.returning.columns);
-            break;
-
-        case LP_WINDOW_DEF:
-            J_STR("name", node->u.window_def.name);
-            J_STR("base_name", node->u.window_def.base_name);
-            J_LIST("partition_by", node->u.window_def.partition_by);
-            J_LIST("order_by", node->u.window_def.order_by);
-            J_NODE("frame", node->u.window_def.frame);
-            break;
-
-        case LP_WINDOW_FRAME:
-            J_SEP(); J_KEY("frame_type"); json_string(out, frame_type_name(node->u.window_frame.type));
-            J_NODE("start", node->u.window_frame.start);
-            J_NODE("end", node->u.window_frame.end);
-            J_SEP(); J_KEY("exclude"); json_string(out, exclude_type_name(node->u.window_frame.exclude));
-            break;
-
-        case LP_FRAME_BOUND:
-            J_SEP(); J_KEY("bound_type"); json_string(out, bound_type_name(node->u.frame_bound.type));
-            J_NODE("expr", node->u.frame_bound.expr);
-            break;
-
-        case LP_SET_CLAUSE:
-            J_STR("column", node->u.set_clause.column);
-            J_LIST("columns", node->u.set_clause.columns);
-            J_NODE("expr", node->u.set_clause.expr);
-            break;
-
-        case LP_INDEX_COLUMN:
-            J_NODE("expr", node->u.index_column.expr);
-            J_STR("collation", node->u.index_column.collation);
-            J_SEP(); J_KEY("sort_order"); json_string(out, sort_order_name(node->u.index_column.sort_order));
-            break;
-
-        case LP_VALUES_ROW:
-            J_LIST("values", node->u.values_row.values);
-            break;
-
-        case LP_TRIGGER_CMD:
-            J_NODE("stmt", node->u.trigger_cmd.stmt);
-            break;
-
-        case LP_NODE_KIND_COUNT:
-            break;
-    }
-
-    json_indent(out, depth, pretty);
-    lp_buf_putc(out, '}');
-}
-
-char *lp_ast_to_json(LpNode *root, arena_t *arena, int pretty) {
-    LpBuf buf;
-    lp_buf_init(&buf);
-    if (!root) {
-        lp_buf_puts(&buf, "null");
-    } else {
-        json_node(root, &buf, 0, pretty);
-    }
-    if (pretty) lp_buf_putc(&buf, '\n');
-    return lp_buf_finish(&buf, arena);
+    free(s.items);
+    return s.failed ? -1 : 0;
 }
 
 const char *lp_error_code_name(LpErrorCode code) {
@@ -3904,66 +3275,3 @@ const char *lp_error_code_name(LpErrorCode code) {
     return "unknown";
 }
 
-char *lp_parse_result_to_json(LpParseResult *result, arena_t *arena, int pretty) {
-    if (!result) return NULL;
-    LpBuf buf;
-    lp_buf_init(&buf);
-
-    lp_buf_putc(&buf, '{');
-    if (pretty) lp_buf_putc(&buf, '\n');
-
-    /* "statements": [...] */
-    json_indent(&buf, 1, pretty);
-    lp_buf_puts(&buf, "\"statements\":");
-    if (pretty) lp_buf_putc(&buf, ' ');
-    json_list(&result->stmts, &buf, 1, pretty);
-    lp_buf_putc(&buf, ',');
-    if (pretty) lp_buf_putc(&buf, '\n');
-
-    /* "errors": [...] */
-    json_indent(&buf, 1, pretty);
-    lp_buf_puts(&buf, "\"errors\":");
-    if (pretty) lp_buf_putc(&buf, ' ');
-    lp_buf_putc(&buf, '[');
-    for (int i = 0; i < result->errors.count; i++) {
-        if (i > 0) lp_buf_putc(&buf, ',');
-        if (pretty) lp_buf_putc(&buf, '\n');
-        json_indent(&buf, 2, pretty);
-        LpError *e = &result->errors.items[i];
-        lp_buf_putc(&buf, '{');
-        if (pretty) lp_buf_putc(&buf, '\n');
-
-        json_indent(&buf, 3, pretty);
-        lp_buf_printf(&buf, "\"code\": \"%s\",", lp_error_code_name(e->code));
-        if (pretty) lp_buf_putc(&buf, '\n');
-
-        json_indent(&buf, 3, pretty);
-        lp_buf_printf(&buf, "\"message\": ");
-        json_string(&buf, e->message);
-        lp_buf_putc(&buf, ',');
-        if (pretty) lp_buf_putc(&buf, '\n');
-
-        json_indent(&buf, 3, pretty);
-        lp_buf_printf(&buf, "\"pos\": {\"line\": %u, \"col\": %u, \"offset\": %u},",
-                      e->pos.line, e->pos.col, e->pos.offset);
-        if (pretty) lp_buf_putc(&buf, '\n');
-
-        json_indent(&buf, 3, pretty);
-        lp_buf_printf(&buf, "\"end_pos\": {\"line\": %u, \"col\": %u, \"offset\": %u}",
-                      e->end_pos.line, e->end_pos.col, e->end_pos.offset);
-        if (pretty) lp_buf_putc(&buf, '\n');
-
-        json_indent(&buf, 2, pretty);
-        lp_buf_putc(&buf, '}');
-    }
-    if (result->errors.count > 0 && pretty) lp_buf_putc(&buf, '\n');
-    if (result->errors.count > 0) json_indent(&buf, 1, pretty);
-    lp_buf_putc(&buf, ']');
-    if (pretty) lp_buf_putc(&buf, '\n');
-
-    json_indent(&buf, 0, pretty);
-    lp_buf_putc(&buf, '}');
-    if (pretty) lp_buf_putc(&buf, '\n');
-
-    return lp_buf_finish(&buf, arena);
-}

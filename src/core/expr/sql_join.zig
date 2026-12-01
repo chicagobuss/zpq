@@ -145,7 +145,7 @@ fn parse(sql: [:0]const u8) Error!Parsed {
     // The plan's pieces are unparsed and read back (`toSql`): with NOT only above leaves they mean what was written,
     // as the single-table parser's do, however the planner regroups the conditions (`hoistOrs`).
     // `TRUE` / `FALSE` read as column names until made literals; left so, `d.flag = TRUE` reads a column no table has.
-    @import("sql_parser.zig").boolLiterals(root);
+    try @import("sql_parser.zig").boolLiterals(root);
     @import("sql_parser.zig").pushNotsDown(root, arena) catch return error.OutOfMemory;
     try unquoteAliases(root, arena);
     return .{ .arena = arena, .root = root };
@@ -189,7 +189,7 @@ fn unquoteAliases(root: *c.LpNode, arena: *c.arena_t) Error!void {
     };
     var state: Visit = .{ .arena = arena };
     var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(root, &visitor);
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
     if (state.failed) return error.OutOfMemory;
 }
 
@@ -459,13 +459,13 @@ fn columnRefs(n: *c.LpNode, a: std.mem.Allocator) ![]*c.LpNode {
     if (n.kind == c.LP_STMT_SELECT) {
         // The statement itself: walk its parts, not its FROM.
         const s = n.u.select;
-        for (0..@intCast(s.result_columns.count)) |i| if (s.result_columns.items[i]) |rc| c.lp_ast_walk(rc, &visitor);
-        for (0..@intCast(s.group_by.count)) |i| if (s.group_by.items[i]) |g| c.lp_ast_walk(g, &visitor);
+        for (0..@intCast(s.result_columns.count)) |i| if (s.result_columns.items[i]) |rc| if (c.lp_ast_walk(rc, &visitor) != 0) return error.OutOfMemory;
+        for (0..@intCast(s.group_by.count)) |i| if (s.group_by.items[i]) |g| if (c.lp_ast_walk(g, &visitor) != 0) return error.OutOfMemory;
         for (0..@intCast(s.order_by.count)) |i| if (s.order_by.items[i]) |o| {
-            if (!orderByAlias(n, o)) c.lp_ast_walk(o, &visitor);
+            if (!orderByAlias(n, o)) if (c.lp_ast_walk(o, &visitor) != 0) return error.OutOfMemory;
         };
-        if (s.having) |h| c.lp_ast_walk(h, &visitor);
-    } else c.lp_ast_walk(n, &visitor);
+        if (s.having) |h| if (c.lp_ast_walk(h, &visitor) != 0) return error.OutOfMemory;
+    } else if (c.lp_ast_walk(n, &visitor) != 0) return error.OutOfMemory;
     if (refs.failed) return error.OutOfMemory;
     return refs.list.items;
 }

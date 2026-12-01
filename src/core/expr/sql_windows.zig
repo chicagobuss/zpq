@@ -110,7 +110,7 @@ const Builder = struct {
 
     /// A window-free expression as an input column's name.
     fn column(self: *Builder, node: *c.LpNode, what: []const u8) Error![]const u8 {
-        if (hasWindow(node)) return self.why.set("a window function inside the {s} of a window function is not supported", .{what});
+        if ((try hasWindow(node))) return self.why.set("a window function inside the {s} of a window function is not supported", .{what});
         return self.input(try self.unparse(node));
     }
 
@@ -126,12 +126,16 @@ const Builder = struct {
     fn lower(self: *Builder, node: *c.LpNode) Error![]const u8 {
         if (node.kind == c.LP_RESULT_COLUMN) return self.lower(node.u.result_column.expr orelse return error.SqlParseError);
         if (node.kind == c.LP_EXPR_FUNCTION and node.u.function.over != null) {
-            for (self.planned.items) |p| if (c.lp_node_equal(p.node, node) != 0) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{p.name});
+            for (self.planned.items) |p| {
+                const equal = c.lp_node_equal(p.node, node);
+                if (equal < 0) return error.OutOfMemory;
+                if (equal != 0) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{p.name});
+            }
             const name = try self.window(node);
             try self.planned.append(self.arena, .{ .node = node, .name = name });
             return std.fmt.allocPrint(self.arena, "\"{s}\"", .{name});
         }
-        if (!hasWindow(node)) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.input(try self.unparse(node))});
+        if (!(try hasWindow(node))) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.input(try self.unparse(node))});
         switch (node.kind) {
             c.LP_EXPR_BINARY_OP => {
                 const b = node.u.binary;
@@ -203,7 +207,7 @@ const Builder = struct {
         };
         var found: Found = .{ .arena = self.arena };
         var visitor: c.LpVisitor = .{ .user_data = &found, .enter = Found.enter, .leave = null };
-        c.lp_ast_walk(root, &visitor);
+        if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
         if (found.failed) return error.OutOfMemory;
         for (found.nodes.items) |ref| {
             const name = std.mem.span(ref.u.column_ref.column);
@@ -566,7 +570,7 @@ fn orderedItem(sel: anytype, names: []const []const u8, expr: *c.LpNode) *c.LpNo
     return if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse expr else rc;
 }
 
-fn hasWindow(node: *c.LpNode) bool {
+fn hasWindow(node: *c.LpNode) !bool {
     var found = false;
     const Visit = struct {
         fn enter(data: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
@@ -576,7 +580,7 @@ fn hasWindow(node: *c.LpNode) bool {
         }
     };
     var visitor: c.LpVisitor = .{ .user_data = &found, .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(node, &visitor);
+    if (c.lp_ast_walk(node, &visitor) != 0) return error.OutOfMemory;
     return found;
 }
 
@@ -653,9 +657,9 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
     if (sel.with != null) return why.set("a window function in a query with WITH is not supported", .{});
     if (sel.distinct != 0) return why.set("SELECT DISTINCT with a window function is not supported", .{});
     if (sel.window_defs.count != 0) return why.set("a WINDOW clause is not supported", .{});
-    if (sel.where) |w| if (hasWindow(w)) return why.set("a window function in WHERE is not supported (QUALIFY is not supported yet)", .{});
-    if (sel.having) |h| if (hasWindow(h)) return why.set("a window function in HAVING is not supported", .{});
-    for (0..@intCast(sel.group_by.count)) |i| if (sel.group_by.items[i]) |g| if (hasWindow(g))
+    if (sel.where) |w| if ((try hasWindow(w))) return why.set("a window function in WHERE is not supported (QUALIFY is not supported yet)", .{});
+    if (sel.having) |h| if ((try hasWindow(h))) return why.set("a window function in HAVING is not supported", .{});
+    for (0..@intCast(sel.group_by.count)) |i| if (sel.group_by.items[i]) |g| if ((try hasWindow(g)))
         return why.set("a window function in GROUP BY is not supported", .{});
 
     var b: Builder = .{ .arena = arena, .lp = lp, .why = why, .columns = columns };
@@ -678,7 +682,7 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
             std.mem.span(rc.u.result_column.alias)
         else
             null;
-        const windowed = hasWindow(expr);
+        const windowed = (try hasWindow(expr));
         any_window = any_window or windowed;
         const lowered = try b.lower(expr);
         const shown: []const u8 = if (alias) |al| al else if (windowed) return error.SelectAliasRequired else if (expr.kind == c.LP_EXPR_COLUMN_REF and
@@ -711,7 +715,7 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
         const pexpr: *c.LpNode = if (prc.kind == c.LP_RESULT_COLUMN) prc.u.result_column.expr orelse return error.SqlParseError else prc;
         try b.substituteAliases(pexpr);
         // DuckDB asks for a window function in the select list or in QUALIFY, one of them.
-        if (!any_window and !hasWindow(pexpr)) return why.set("a window function must appear in the select list or in QUALIFY", .{});
+        if (!any_window and !(try hasWindow(pexpr))) return why.set("a window function must appear in the select list or in QUALIFY", .{});
         where_text = try b.predicate(pexpr);
     }
 

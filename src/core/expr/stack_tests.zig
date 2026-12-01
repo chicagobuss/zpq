@@ -54,12 +54,12 @@ const shapes = [_]Shape{
     .{ .name = "lowered call", .kind = .nesting, .head = "SELECT ", .link = "abs(", .core = "i", .close = ")", .tail = " AS x FROM 't'", .sizes = .{ 8, 28 } },
     .{ .name = "lowered AND/OR", .kind = .nesting, .head = where, .link = "i = 1 OR (i > 0 AND (", .core = "i = 1", .close = "))", .sizes = .{ 4, 14 }, .levels = 2 },
     // Until the chain walks loop (the C visitor, clone, equality and unparser; the constant fold).
-    .{ .name = "OR chain", .kind = .chain, .head = where ++ "i = 1", .link = " OR i = 1", .pending = true },
-    .{ .name = "AND chain", .kind = .chain, .head = where ++ "i > 0", .link = " AND i > 0", .pending = true },
+    .{ .name = "OR chain", .kind = .chain, .head = where ++ "i = 1", .link = " OR i = 1" },
+    .{ .name = "AND chain", .kind = .chain, .head = where ++ "i > 0", .link = " AND i > 0" },
     .{ .name = "constant sum", .kind = .chain, .head = where ++ "i < 1", .link = " + 1", .pending = true },
-    .{ .name = "column sum", .kind = .chain, .head = where ++ "i < 1", .link = " + i", .pending = true },
-    .{ .name = "COLLATE chain", .kind = .chain, .head = where ++ "s", .link = " COLLATE nocase", .tail = " = 'a'", .pending = true },
-    .{ .name = "concat chain", .kind = .chain, .head = where ++ "s = 'a'", .link = " || 'a'", .pending = true },
+    .{ .name = "column sum", .kind = .chain, .head = where ++ "i < 1", .link = " + i" },
+    .{ .name = "COLLATE chain", .kind = .chain, .head = where ++ "s", .link = " COLLATE nocase", .tail = " = 'a'" },
+    .{ .name = "concat chain", .kind = .chain, .head = where ++ "s = 'a'", .link = " || 'a'" },
 };
 
 /// A level of nesting may take this much stack: every walk a level passes through (parse, analysis, lowering, the
@@ -145,12 +145,12 @@ test "the stack a query's read takes does not grow with its chains, and grows by
             .nesting => per < nesting_ceiling,
         };
         if (!ok or stack_report) std.debug.print("stack: {s} {s} at {d} and {d}: {d} and {d} bytes, {d} a {s}{s}; {s}, {s}\n", .{
-            shape.name,                                                 @tagName(shape.kind),
-            sizes[0],                                                   sizes[1],
-            lo,                                                         hi,
-            per,                                                        if (shape.kind == .chain) "link" else "level",
-            if (ok) "" else if (shape.pending) " (pending: it no longer grows; assert it)" else " (FAILS)",
-            if (m.outcomes[0]) |e| @errorName(e) else "answered",      if (m.outcomes[1]) |e| @errorName(e) else "answered",
+            shape.name,                                                                                     @tagName(shape.kind),
+            sizes[0],                                                                                       sizes[1],
+            lo,                                                                                             hi,
+            per,                                                                                            if (shape.kind == .chain) "link" else "level",
+            if (ok) "" else if (shape.pending) " (pending: it no longer grows; assert it)" else " (FAILS)", if (m.outcomes[0]) |e| @errorName(e) else "answered",
+            if (m.outcomes[1]) |e| @errorName(e) else "answered",
         });
         if (!ok) failed = true;
     }
@@ -226,4 +226,83 @@ test "a parse with too little stack left is refused as QueryTooDeep, and one pas
     // The join binder's look at the tables refuses it too, rather than leave the next parser to read it again.
     const deep_z = try arena.allocator().dupeSentinel(u8, deep, 0);
     try std.testing.expectError(error.QueryTooDeep, @import("sql_join.zig").tables(arena.allocator(), deep_z));
+}
+
+test "stack-safe C walks preserve traversal and clone deep expressions" {
+    const c = @import("liteparser_c");
+    const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp);
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(std.testing.allocator);
+    try query.appendSlice(std.testing.allocator, "SELECT 1");
+    for (0..10_000) |_| try query.appendSlice(std.testing.allocator, " + 1");
+    const sql = try std.testing.allocator.dupeSentinel(u8, query.items, 0);
+    defer std.testing.allocator.free(sql);
+    var msg: [*c]const u8 = null;
+    const root = c.lp_parse(sql.ptr, lp, &msg) orelse return error.SqlParseError;
+    const Visit = struct {
+        enters: usize = 0,
+        leaves: usize = 0,
+        fn enter(v: [*c]c.LpVisitor, _: [*c]c.LpNode) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            self.enters += 1;
+            return 0;
+        }
+        fn leave(v: [*c]c.LpVisitor, _: [*c]c.LpNode) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            self.leaves += 1;
+            return 0;
+        }
+    };
+    var visit: Visit = .{};
+    var visitor: c.LpVisitor = .{ .user_data = &visit, .enter = Visit.enter, .leave = Visit.leave };
+    try std.testing.expectEqual(@as(c_int, 0), c.lp_ast_walk(root, &visitor));
+    try std.testing.expect(visit.enters > 20_000);
+    try std.testing.expectEqual(visit.enters, visit.leaves);
+    const clone = c.lp_node_clone(lp, root) orelse return error.OutOfMemory;
+    try std.testing.expectEqual(@as(c_int, 1), c.lp_node_equal(root, clone));
+    const result = c.lp_ast_to_sql(clone, lp) orelse return error.OutOfMemory;
+    try std.testing.expectEqualStrings(query.items, std.mem.span(result));
+}
+
+test "stack visitor preserves order, skip and abort" {
+    const c = @import("liteparser_c");
+    const lp = c.arena_create(4096) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp);
+    var msg: [*c]const u8 = null;
+    const root = c.lp_parse("SELECT 1 + 2", lp, &msg) orelse return error.SqlParseError;
+    const Visit = struct {
+        events: [16]i64 = undefined,
+        len: usize = 0,
+        mode: u8 = 0,
+        fn enter(v: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            self.events[self.len] = @intCast(n.*.kind);
+            self.len += 1;
+            if (n.*.kind == c.LP_EXPR_BINARY_OP and self.mode != 0) return self.mode;
+            return 0;
+        }
+        fn leave(v: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            self.events[self.len] = -1 - @as(i64, @intCast(n.*.kind));
+            self.len += 1;
+            return 0;
+        }
+    };
+    var state: Visit = .{};
+    var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = Visit.leave };
+    const select: i64 = c.LP_STMT_SELECT;
+    const result: i64 = c.LP_RESULT_COLUMN;
+    const binary: i64 = c.LP_EXPR_BINARY_OP;
+    const literal: i64 = c.LP_EXPR_LITERAL_INT;
+    try std.testing.expectEqual(@as(c_int, 0), c.lp_ast_walk(root, &visitor));
+    try std.testing.expectEqualSlices(i64, &.{ select, result, binary, literal, -1 - literal, literal, -1 - literal, -1 - binary, -1 - result, -1 - select }, state.events[0..state.len]);
+    state.len = 0;
+    state.mode = 1;
+    try std.testing.expectEqual(@as(c_int, 0), c.lp_ast_walk(root, &visitor));
+    try std.testing.expectEqualSlices(i64, &.{ select, result, binary, -1 - binary, -1 - result, -1 - select }, state.events[0..state.len]);
+    state.len = 0;
+    state.mode = 2;
+    try std.testing.expectEqual(@as(c_int, 0), c.lp_ast_walk(root, &visitor));
+    try std.testing.expectEqualSlices(i64, &.{ select, result, binary }, state.events[0..state.len]);
 }

@@ -771,12 +771,6 @@ LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **erro
 LpParseResult *lp_parse_tolerant(const char *sql, arena_t *arena);
 
 /*
-** Serialize a tolerant parse result (statements + errors) to JSON.
-** Returns an arena-allocated JSON string. Returns NULL on error.
-*/
-char *lp_parse_result_to_json(LpParseResult *result, arena_t *arena, int pretty);
-
-/*
 ** Return the string name of an error code (e.g., "syntax", "illegal_token").
 */
 const char *lp_error_code_name(LpErrorCode code);
@@ -801,14 +795,8 @@ struct LpVisitor {
     int (*leave)(LpVisitor *v, LpNode *node);
 };
 
-void lp_ast_walk(LpNode *root, LpVisitor *visitor);
-
-/*
-** Serialize AST to JSON string.
-** If pretty != 0, output is indented for readability.
-** Returns an arena-allocated string. Returns NULL on error.
-*/
-char *lp_ast_to_json(LpNode *root, arena_t *arena, int pretty);
+/* Returns -1 if the traversal stack cannot be allocated. */
+int lp_ast_walk(LpNode *root, LpVisitor *visitor);
 
 /*
 ** Convert AST back to SQL text.
@@ -845,17 +833,12 @@ const char *lp_node_source(const LpNode *node, const char *sql, unsigned int *le
 const char *lp_version(void);
 
 /*
-** Count the total number of nodes in the AST subtree rooted at `node`.
-** Returns 0 if node is NULL.
-*/
-int lp_node_count(const LpNode *node);
-
-/*
 ** Deep structural equality comparison. Returns 1 if `a` and `b` have
 ** identical kinds and all child nodes/fields match recursively.
 ** Source positions and parent pointers are ignored.
 ** Both NULL returns 1. One NULL returns 0.
 */
+/* Returns -1 on allocation failure, otherwise 1 if equal and 0 if unequal. */
 int lp_node_equal(const LpNode *a, const LpNode *b);
 
 /*

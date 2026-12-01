@@ -21,12 +21,7 @@ SOURCES = ["arena.c", "liteparser.c", "lp_tokenize.c", "lp_unparse.c", "parse.c"
 # The unparser recurses on nesting the parser bounds (its 1000-entry stack).
 ALLOWED_FILE = "lp_unparse.c"
 # Walks that still recurse on a chain, link by link, until they become loops: each cycle as its sorted functions.
-PENDING = {
-    ("json_list", "json_node"),
-    ("clone_list", "lp_node_clone"),
-    ("list_eq", "lp_node_equal"),
-    ("walk_children", "walk_list", "walk_node"),
-}
+PENDING = set()
 
 
 def call_graph(zig, src_dir, scratch):

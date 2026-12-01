@@ -389,7 +389,7 @@ fn rejectUnsupportedClauses(sel: anytype) !void {
 /// them: bare `a.b`, which binds a top-level column so named before the path, or the quoted path `"a"."b"`, which
 /// binds the path only. A path with any quoted segment is quoted whole, as the flag forms have no mixed spelling and
 /// SQL means the same path either way.
-fn quoteWholePaths(root: *c.LpNode) void {
+fn quoteWholePaths(root: *c.LpNode) !void {
     const Visit = struct {
         fn enter(_: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
             if (node.*.kind != c.LP_EXPR_COLUMN_REF) return 0;
@@ -402,7 +402,7 @@ fn quoteWholePaths(root: *c.LpNode) void {
         }
     };
     var visitor: c.LpVisitor = .{ .user_data = null, .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(root, &visitor);
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
 }
 
 /// What a single-table query's columns may be qualified with: the table's alias, else the file's own name (`t.g` for
@@ -445,7 +445,7 @@ fn orderName(expr: *c.LpNode) bool {
 /// A column written `t.g` where `t` names the query's one table is the column `g`: drop the qualifier everywhere, so the
 /// rest of the frontend sees what it always has. A qualifier that names nothing here stays (a nested column's path), as
 /// does a schema-qualified name. Whether it dropped any.
-fn dropTableQualifier(root: *c.LpNode, qualifier: []const u8) bool {
+fn dropTableQualifier(root: *c.LpNode, qualifier: []const u8) !bool {
     const State = struct { qualifier: []const u8, dropped: bool = false };
     const Visit = struct {
         fn enter(data: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
@@ -471,14 +471,14 @@ fn dropTableQualifier(root: *c.LpNode, qualifier: []const u8) bool {
     };
     var state: State = .{ .qualifier = qualifier };
     var visitor: c.LpVisitor = .{ .user_data = @ptrCast(&state), .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(root, &visitor);
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
     return state.dropped;
 }
 
 /// The grammar reads an unquoted `true` / `false` as a column name, which the unparser then quotes (`"true"`), and
 /// no column of that name exists: make each such reference the boolean literal SQL means. A quoted `"true"` stays a
 /// column.
-pub fn boolLiterals(root: *c.LpNode) void {
+pub fn boolLiterals(root: *c.LpNode) !void {
     const Visit = struct {
         fn enter(_: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
             if (node.*.kind != c.LP_EXPR_COLUMN_REF) return 0;
@@ -497,20 +497,22 @@ pub fn boolLiterals(root: *c.LpNode) void {
         }
     };
     var visitor: c.LpVisitor = .{ .user_data = null, .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(root, &visitor);
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
 }
 
 /// Refuse a predicate in a FILTER or a CASE condition whose value side reads a column (`s = t`, `s IN ('a', t)`,
 /// `x BETWEEN 1 AND y`), and in WHERE such a LIKE, IN or BETWEEN: the filter grammar compares a column with literals
 /// only, and before this a value-side identifier, a column or a misspelt one, could bind as literal text and match
 /// incorrect rows. WHERE's own comparisons of two expressions lower as such (`syntax.Predicate.expr_compare`).
-fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{BadValue}!void {
+fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{ BadValue, OutOfMemory }!void {
     const Visit = struct {
         found: ?*c.LpNode = null,
         /// Walking WHERE: a comparison (=, <>, <, <=, >, >=) may read columns on both sides.
         where: bool = false,
 
-        fn readsColumn(node: ?*c.LpNode) bool {
+        failed: bool = false,
+
+        fn readsColumn(outer: *@This(), node: ?*c.LpNode) bool {
             const n = node orelse return false;
             const Find = struct {
                 hit: bool = false,
@@ -523,7 +525,7 @@ fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{BadVa
             };
             var find: Find = .{};
             var visitor: c.LpVisitor = .{ .user_data = &find, .enter = Find.enter, .leave = null };
-            c.lp_ast_walk(n, &visitor);
+            if (c.lp_ast_walk(n, &visitor) != 0) outer.failed = true;
             return find.hit;
         }
 
@@ -537,17 +539,17 @@ fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{BadVa
                     c.LP_OP_LE,
                     c.LP_OP_GT,
                     c.LP_OP_GE,
-                    => !self.where and readsColumn(node.*.u.binary.right),
+                    => !self.where and self.readsColumn(node.*.u.binary.right),
                     c.LP_OP_LIKE,
                     c.LP_OP_GLOB,
                     c.LP_OP_IS,
                     c.LP_OP_ISNOT,
-                    => readsColumn(node.*.u.binary.right) or readsColumn(node.*.u.binary.escape),
+                    => self.readsColumn(node.*.u.binary.right) or self.readsColumn(node.*.u.binary.escape),
                     else => false,
                 },
-                c.LP_EXPR_BETWEEN => readsColumn(node.*.u.between.low) or readsColumn(node.*.u.between.high),
+                c.LP_EXPR_BETWEEN => self.readsColumn(node.*.u.between.low) or self.readsColumn(node.*.u.between.high),
                 c.LP_EXPR_IN => for (0..@intCast(node.*.u.in.values.count)) |i| {
-                    if (readsColumn(node.*.u.in.values.items[i])) break true;
+                    if (self.readsColumn(node.*.u.in.values.items[i])) break true;
                 } else false,
                 else => false,
             };
@@ -558,12 +560,13 @@ fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{BadVa
     };
     var state: Visit = .{ .where = where_expressions };
     var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
-    if (root.u.select.where) |w| c.lp_ast_walk(w, &visitor);
+    if (root.u.select.where) |w| if (c.lp_ast_walk(w, &visitor) != 0) return error.OutOfMemory;
     state.where = false;
     var i: usize = 0;
     while (state.found == null and i < @as(usize, @intCast(root.*.u.select.result_columns.count))) : (i += 1) {
-        if (root.u.select.result_columns.items[i]) |rc| c.lp_ast_walk(rc, &visitor);
+        if (root.u.select.result_columns.items[i]) |rc| if (c.lp_ast_walk(rc, &visitor) != 0) return error.OutOfMemory;
     }
+    if (state.failed) return error.OutOfMemory;
     if (state.found == null) return;
     diagnosticPrint("sql: a comparison takes a literal on its right, not a column or an expression of one\n", .{});
     return error.BadValue;
@@ -614,7 +617,7 @@ pub fn pushNotsDown(root: *c.LpNode, lp_arena: *c.arena_t) error{OutOfMemory}!vo
     };
     var state: Visit = .{ .arena = lp_arena };
     var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(root, &visitor);
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
     if (state.failed) return error.OutOfMemory;
 }
 
@@ -1533,7 +1536,7 @@ pub fn parseSqlUpdate(allocator: std.mem.Allocator, sql: []const u8) !?ParsedUpd
         return error.UnsupportedStatement;
     }
     if (u.table == null) return error.MissingTableName;
-    boolLiterals(root);
+    try boolLiterals(root);
     const where = u.where orelse {
         diagnosticPrint("sql: UPDATE needs a WHERE clause; to rewrite a whole column, use a SELECT written with -o\n", .{});
         return error.UpdateWithoutWhere;
@@ -1709,7 +1712,7 @@ fn namableItems(allocator: std.mem.Allocator, root: *c.LpNode, folded_sql: []con
         var qualified = false;
         if (sel.result_columns.items[i]) |item| {
             var visitor: c.LpVisitor = .{ .user_data = &qualified, .enter = Visit.enter, .leave = null };
-            c.lp_ast_walk(item, &visitor);
+            if (c.lp_ast_walk(item, &visitor) != 0) return error.OutOfMemory;
         }
         ok.* = clean and !qualified;
     }
@@ -1787,15 +1790,15 @@ fn parseFolded(comptime structured: bool, allocator: std.mem.Allocator, folded_s
         const alias: ?[]const u8 = if (from.*.u.from_table.alias) |a| std.mem.span(a) else null;
         const qualifier = tableQualifier(stripQuotes(std.mem.span(from.*.u.from_table.name)), alias);
         markQualifiedOrder(root, qualifier);
-        _ = dropTableQualifier(root, qualifier);
+        _ = try dropTableQualifier(root, qualifier);
     };
     try distinctAsGroupBy(root, lp_arena);
     try groupByAll(root, lp_arena, markers.groupAll());
     const repeated = join_rows and try rowsAsGroups(root, lp_arena);
     // Reject clauses we'd otherwise silently drop → wrong answers.
     try rejectUnsupportedClauses(root.*.u.select);
-    boolLiterals(root);
-    quoteWholePaths(root);
+    try boolLiterals(root);
+    try quoteWholePaths(root);
     try pushNotsDown(root, lp_arena);
     // Only the structured plan carries WHERE's comparisons of two expressions; the fragment strings would read a
     // value-side column as literal text.
@@ -2849,7 +2852,7 @@ fn columnsGrouped(allocator: std.mem.Allocator, sel: anytype, lp_arena: *c.arena
     };
     var state: Visit = .{ .allocator = allocator, .sel = sel, .arena = lp_arena };
     var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
-    c.lp_ast_walk(expr, &visitor);
+    if (c.lp_ast_walk(expr, &visitor) != 0) return error.OutOfMemory;
     if (state.failed) return error.UnparseError;
     return state.all;
 }

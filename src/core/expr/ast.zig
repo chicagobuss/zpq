@@ -26,6 +26,17 @@ const schema = @import("../schema.zig");
 const filter_ast = @import("../filter/ast.zig");
 const regex = @import("regex.zig");
 const calendar = @import("calendar.zig");
+const program = @import("program.zig");
+const program_check = @import("program_check.zig");
+
+/// Where a bound tree node sits in the flat program built beside the tree at bind (`program.zig`): the program and the
+/// node the tree node was interned into. Null on a node built without one (a test's, a rewrite's). Every plan-time
+/// question a program answers is answered the tree's way when this is null, so a node without one is never wrong, only
+/// unmigrated.
+pub const Ref = struct {
+    program: *const program.Program,
+    node: u32,
+};
 
 /// Binary operators. Numeric ops (`add`/`sub`/`mul`/`div`/`mod`/`intdiv`) work on
 /// `i64` or `f64`; `concat` works on `str` and is the SQL `||`
@@ -394,6 +405,8 @@ pub const BinOp = struct {
     /// The SQL integer type of a `mod` or `intdiv` result, where the binder proves it: the type their minimum divided by
     /// -1 overflows in.
     int: ?IntType = null,
+    /// This node in the query's program, set once the whole query is bound.
+    ref: ?*const Ref = null,
 };
 
 /// Built-in scalar functions. The first slice ships only `coalesce`
@@ -679,6 +692,8 @@ pub const Call = struct {
     str_test: ?StrTest = null,
     /// `regexp_matches`'s pattern and options, compiled from its literal arguments.
     match: ?*const regex.Match = null,
+    /// This node in the query's program, set once the whole query is bound.
+    ref: ?*const Ref = null,
 };
 
 /// Searched `CASE WHEN cond THEN value ... [ELSE value] END`: per row, the first WHEN whose condition is TRUE gives
@@ -693,6 +708,8 @@ pub const Case = struct {
     depth: u32,
     /// The result's DECIMAL type when `result_type == .dec`: every non-NULL branch has this one.
     dec: ?Dec = null,
+    /// This node in the query's program, set once the whole query is bound.
+    ref: ?*const Ref = null,
 
     pub const When = struct { cond: filter_ast.Filter, then: ?*Expr };
 };
@@ -1012,26 +1029,46 @@ pub const Expr = union(enum) {
         };
     }
 
-    /// Walk the expression and mark every referenced column index in
-    /// `fetch_arr`. Used by drivers (CLI + Lambda) to compute the set
-    /// of columns to decode for a given expression.
+    /// The node of the query's program this tree node was interned into, if the query was bound with one.
+    pub fn ref(self: Expr) ?*const Ref {
+        return switch (self) {
+            .binop => |b| b.ref,
+            .call => |c| c.ref,
+            .case_ => |c| c.ref,
+            .literal, .col_ref => null,
+        };
+    }
+
+    /// Mark every referenced column index in `fetch_arr`. Used by drivers (CLI + Lambda) to compute the set of columns
+    /// to decode for a given expression. A node with a program reads the column set the program derived for it; the
+    /// walk below is the reference it is held to (`program_check.zig`) and the answer for a node without one.
     pub fn collectColumns(self: Expr, fetch_arr: []bool) void {
+        if (self.ref()) |r| {
+            program_check.answered(.collect_columns);
+            return r.program.markColumns(r.node, fetch_arr, true);
+        }
+        program_check.fallback(self, .collect_columns);
+        self.collectColumnsTree(fetch_arr);
+    }
+
+    /// `collectColumns` by walking the tree.
+    pub fn collectColumnsTree(self: Expr, fetch_arr: []bool) void {
         switch (self) {
             .literal => {},
             .col_ref => |c| if (c.col_idx < fetch_arr.len) {
                 fetch_arr[c.col_idx] = true;
             },
             .binop => |b| {
-                b.left.collectColumns(fetch_arr);
-                b.right.collectColumns(fetch_arr);
+                b.left.collectColumnsTree(fetch_arr);
+                b.right.collectColumnsTree(fetch_arr);
             },
-            .call => |c| for (c.args) |arg| arg.collectColumns(fetch_arr),
+            .call => |c| for (c.args) |arg| arg.collectColumnsTree(fetch_arr),
             .case_ => |c| {
                 for (c.whens) |w| {
                     filter_ast.markColumns(w.cond, fetch_arr);
-                    if (w.then) |t| t.collectColumns(fetch_arr);
+                    if (w.then) |t| t.collectColumnsTree(fetch_arr);
                 }
-                if (c.else_) |e| e.collectColumns(fetch_arr);
+                if (c.else_) |e| e.collectColumnsTree(fetch_arr);
             },
         }
     }

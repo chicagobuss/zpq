@@ -1,10 +1,10 @@
 //! Remove grouping information that is fixed by retained integer column keys. Only a fault-free whitelist is
 //! eligible: a discarded key must never hide a per-row error, including on a group a result cut discards.
+//! The proof is `plan_facts.range`: the interval of an integer tree, which a program derives once for every node.
 
 const std = @import("std");
 const ast = @import("ast.zig");
-
-const Range = struct { lo: i128, hi: i128, column: bool = false };
+const plan_facts = @import("plan_facts.zig");
 
 /// Bare column keys are always retained. Return one dependency's old index for a removable expression; every
 /// reference must have its own retained key. Injectivity is unnecessary: the retained tuple fixes the result.
@@ -19,56 +19,9 @@ pub fn dependency(expr: ast.Expr, keys: []const ast.Expr) ?usize {
         } else null;
     }
     if (expr != .binop) return null;
-    const bounds = range(expr, keys) orelse return null;
+    const bounds = plan_facts.range(expr, keys) orelse return null;
     if (!bounds.column) return null;
-    return firstColumn(expr, keys);
-}
-
-fn firstColumn(expr: ast.Expr, keys: []const ast.Expr) ?usize {
-    return switch (expr) {
-        .col_ref => |c| for (keys, 0..) |k, i| {
-            if (k == .col_ref and k.col_ref.col_idx == c.col_idx) break i;
-        } else null,
-        .binop => |b| firstColumn(b.left.*, keys) orelse firstColumn(b.right.*, keys),
-        else => null,
-    };
-}
-
-fn range(expr: ast.Expr, keys: []const ast.Expr) ?Range {
-    return switch (expr) {
-        .literal => |l| if (l == .i64) .{ .lo = l.i64, .hi = l.i64 } else null,
-        .col_ref => |c| blk: {
-            if (c.expr_type != .i64 or c.unsigned_64 or firstColumn(expr, keys) == null) break :blk null;
-            break :blk switch (c.physical_type) {
-                .BOOLEAN => .{ .lo = 0, .hi = 1, .column = true },
-                .INT32 => if (c.unsigned_32)
-                    .{ .lo = 0, .hi = std.math.maxInt(u32), .column = true }
-                else
-                    .{ .lo = std.math.minInt(i32), .hi = std.math.maxInt(i32), .column = true },
-                .INT64 => .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64), .column = true },
-                else => null,
-            };
-        },
-        .binop => |b| blk: {
-            if (b.result_type != .i64) break :blk null;
-            const l = range(b.left.*, keys) orelse break :blk null;
-            const r = range(b.right.*, keys) orelse break :blk null;
-            // Every child fits i64. Its endpoint products fit i128, including minInt(i64) squared.
-            const bounds: Range = switch (b.op) {
-                .add => .{ .lo = l.lo + r.lo, .hi = l.hi + r.hi },
-                .sub => .{ .lo = l.lo - r.hi, .hi = l.hi - r.lo },
-                .mul => .{
-                    .lo = @min(l.lo * r.lo, l.lo * r.hi, l.hi * r.lo, l.hi * r.hi),
-                    .hi = @max(l.lo * r.lo, l.lo * r.hi, l.hi * r.lo, l.hi * r.hi),
-                },
-                else => break :blk null,
-            };
-            if (bounds.lo < std.math.minInt(i64) or bounds.hi > std.math.maxInt(i64)) break :blk null;
-            break :blk .{ .lo = bounds.lo, .hi = bounds.hi, .column = l.column or r.column };
-        },
-        // Calls, CASE, division and non-integer lanes need separate determinism/fault proofs.
-        else => null,
-    };
+    return plan_facts.firstKey(expr, keys);
 }
 
 /// Evaluate only after `dependency` proved the tree. The resolver reads retained integer key values, never rows.

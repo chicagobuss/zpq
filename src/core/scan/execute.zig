@@ -18,6 +18,7 @@ const read_ahead = @import("read_ahead.zig");
 const metadata = @import("../parquet/metadata.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_parser = @import("../expr/parser.zig");
+const program_check = @import("../expr/program_check.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
 const partagg = @import("../partagg.zig");
@@ -622,6 +623,12 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
         for (items, 0..) |item, i| exprs[i] = item.expr;
         break :blk exprs;
     } else null;
+    // Fragments are bound here, not through a plan cache: this is where their program is made, from the bound trees.
+    if (args.bound_aggregate == null) try program_check.attach(arena, meta0, program_check.AggregateRoots{
+        .calls = agg_calls,
+        .keys = group_by_keys orelse &.{},
+        .filter = if (filter_opt) |*f| f else null,
+    }, program_check.AggregateRoots.add);
     try refuseRepeated(arena, meta0, agg_calls, group_by_keys, args.diag);
     var key_names = try KeyNames.init(arena, meta0, group_by_items orelse &.{});
     key_names.sql = sqlBound(args.select_cols);

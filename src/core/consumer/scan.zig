@@ -14,6 +14,7 @@ const filter_eval = @import("../filter/eval.zig");
 const filter_selection = @import("../filter/selection.zig");
 const join_lookup = @import("../join/lookup.zig");
 const expr_ast = @import("../expr/ast.zig");
+const plan_facts = @import("../expr/plan_facts.zig");
 const expr_eval = @import("../expr/eval.zig");
 const expr_agg = @import("../expr/agg.zig");
 const agg_coded = @import("../expr/agg_coded.zig");
@@ -558,23 +559,13 @@ pub fn probeDecodeFailure(
 fn cacheExpressionsSafe(target: AggTarget) bool {
     for (target.calls()) |call| if (call.arg) |arg| {
         if (arg == .col_ref and (arg.col_ref.unsigned_64 or arg.col_ref.expr_type == .dec)) return false;
-        if (arg != .col_ref and !floatTreeSafe(arg)) return false;
+        if (arg != .col_ref and !plan_facts.floatTreeSafe(arg)) return false;
     };
     if (target == .grouped) for (target.grouped.keys) |key| {
         if (key == .col_ref and (key.col_ref.unsigned_64 or key.col_ref.expr_type == .dec)) return false;
-        if (key != .col_ref and !floatTreeSafe(key)) return false;
+        if (key != .col_ref and !plan_facts.floatTreeSafe(key)) return false;
     };
     return true;
-}
-
-fn floatTreeSafe(e: expr_ast.Expr) bool {
-    return switch (e) {
-        .literal => |l| l != .str,
-        .col_ref => |c| c.expr_type == .f64 and (c.physical_type == .FLOAT or c.physical_type == .DOUBLE),
-        .binop => |b| b.result_type == .f64 and b.op != .concat and
-            floatTreeSafe(b.left.*) and floatTreeSafe(b.right.*),
-        .call, .case_ => false,
-    };
 }
 
 fn cacheFilterNodes(f: filter_ast.Filter) usize {

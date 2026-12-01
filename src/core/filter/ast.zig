@@ -94,6 +94,7 @@ pub const Composite = struct {
 
 const in_set_mod = @import("in_set.zig");
 const expr_ast = @import("../expr/ast.zig");
+const plan_facts = @import("../expr/plan_facts.zig");
 
 /// `left op right` over two expressions of comparable types (`filter/parser.zig` checks them): numbers of any lane,
 /// exactly when neither is DOUBLE; strings byte by byte; a row where either side is NULL is not kept.
@@ -129,24 +130,21 @@ pub fn reads(f: Filter, ci: usize) bool {
 }
 
 fn exprReads(e: expr_ast.Expr, ci: usize) bool {
-    return switch (e) {
-        .literal => false,
-        .col_ref => |c| c.col_idx == ci,
-        .binop => |b| exprReads(b.left.*, ci) or exprReads(b.right.*, ci),
-        .call => |c| for (c.args) |arg| {
-            if (exprReads(arg.*, ci)) break true;
-        } else false,
-        .case_ => |c| blk: {
-            for (c.whens) |w| {
-                if (reads(w.cond, ci)) break :blk true;
-                if (w.then) |t| if (exprReads(t.*, ci)) break :blk true;
-            }
-            break :blk if (c.else_) |x| exprReads(x.*, ci) else false;
-        },
-    };
+    return plan_facts.mentions(e, ci);
 }
 
-fn appendExprColumns(e: expr_ast.Expr, list: *std.ArrayList(usize), allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
+/// Append the column of every leaf `e` reads, left to right, a column once per use. A node with a program reads that
+/// walk from it; the walk below is its reference and the answer for a node without one.
+pub fn appendExprColumns(
+    e: expr_ast.Expr,
+    list: *std.ArrayList(usize),
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error!void {
+    if (e.ref()) |r| {
+        plan_facts.check.answered(.append_columns);
+        return r.program.appendColumns(allocator, r.node, list);
+    }
+    plan_facts.check.fallback(e, .append_columns);
     switch (e) {
         .literal => {},
         .col_ref => |c| try list.append(allocator, c.col_idx),
@@ -166,24 +164,7 @@ fn appendExprColumns(e: expr_ast.Expr, list: *std.ArrayList(usize), allocator: s
 }
 
 fn setExprColumns(e: expr_ast.Expr, set: []bool, v: bool) void {
-    switch (e) {
-        .literal => {},
-        .col_ref => |c| if (c.col_idx < set.len) {
-            set[c.col_idx] = v;
-        },
-        .binop => |b| {
-            setExprColumns(b.left.*, set, v);
-            setExprColumns(b.right.*, set, v);
-        },
-        .call => |c| for (c.args) |arg| setExprColumns(arg.*, set, v),
-        .case_ => |c| {
-            for (c.whens) |w| {
-                setFilterColumns(w.cond, set, v);
-                if (w.then) |t| setExprColumns(t.*, set, v);
-            }
-            if (c.else_) |x| setExprColumns(x.*, set, v);
-        },
-    }
+    plan_facts.markSet(set, e, v);
 }
 
 /// Set every column a leaf of `f` reads to `v` in `set`.

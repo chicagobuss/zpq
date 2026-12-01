@@ -8,6 +8,7 @@ const metadata = @import("../core/parquet/metadata.zig");
 const syntax = @import("../core/expr/syntax.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const filter_ast = @import("../core/filter/ast.zig");
+const program_check = @import("../core/expr/program_check.zig");
 const filters = @import("../core/filter/parser.zig");
 const lookup = @import("../core/join/lookup.zig");
 const core_memory = @import("../core/memory.zig");
@@ -790,6 +791,10 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
         Diag.setColumn(diag, name);
         return err;
     };
+    // This build's filter is read by its own scan, outside the probe's plan: it has its program, made from the trees as
+    // they are now.
+    const roots: program_check.RowRoots = .{ .filter = if (filter) |*f| f else null };
+    try program_check.attach(arena, meta, roots, program_check.RowRoots.add);
     const store = if (aligned != null) &t.aligned_store else &t.store;
     const before = store.capacity();
     const spec: lookup.Spec = .{

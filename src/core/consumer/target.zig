@@ -3,6 +3,7 @@ const owner_groups = @import("../owner_groups.zig");
 const msd_groups = @import("../msd_groups.zig");
 const retained_pages = @import("../retained_pages.zig");
 const expr_ast = @import("../expr/ast.zig");
+const plan_facts = @import("../expr/plan_facts.zig");
 const expr_agg = @import("../expr/agg.zig");
 const agg_dense = @import("../expr/agg_dense.zig");
 const partagg = @import("../partagg.zig");
@@ -259,19 +260,10 @@ pub const AggTarget = union(enum) {
         for (self.grouped.calls) |call| {
             if (call.where != null or call.func == .count_distinct) return false;
             if (call.arg) |arg| {
-                if (arg.typeOf() != .dec or !exactTree(arg)) return false;
+                if (arg.typeOf() != .dec or !plan_facts.exactTree(arg)) return false;
             } else if (call.func != .count) return false;
         }
         return true;
-    }
-
-    fn exactTree(e: expr_ast.Expr) bool {
-        return switch (e) {
-            .literal => |l| l == .dec or l == .i64,
-            .col_ref => |c| c.expr_type == .dec or c.expr_type == .i64,
-            .binop => |b| b.result_type == .dec and exactTree(b.left.*) and exactTree(b.right.*),
-            else => false,
-        };
     }
 
     pub fn codedKey(self: AggTarget, ci: usize) bool {

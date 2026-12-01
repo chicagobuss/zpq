@@ -8,6 +8,7 @@ const consumer = @import("../core/consumer.zig");
 const scan_types = @import("../core/scan/types.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const syntax = @import("../core/expr/syntax.zig");
+const program_check = @import("../core/expr/program_check.zig");
 
 pub const Kind = enum { rows, scalar, grouped };
 pub const Aggregate = scan_types.BoundAggregate;
@@ -88,7 +89,36 @@ pub const Cache = struct {
                 p.filter = try filter_ast.trustStats(arena, f);
             },
         };
+        try attachProgram(arena, meta, &query);
         return query;
+    }
+
+    /// Build the program of this bound query beside its trees and tie them to it. The trees are final here (the
+    /// filter's trust rewrite has run), so every root is a node of the program the plan-time passes read.
+    fn attachProgram(arena: std.mem.Allocator, meta: *const schema.FileMetaData, query: *const Query) !void {
+        switch (query.*) {
+            .aggregate => |*a| try program_check.attach(arena, meta, program_check.AggregateRoots{
+                .calls = a.calls,
+                .keys = a.keys orelse &.{},
+                .filter = if (a.filter) |*f| f else null,
+            }, program_check.AggregateRoots.add),
+            .projection => |*p| {
+                const keys = try arena.alloc(*const expr_ast.Expr, p.row_keys.len);
+                var n: usize = 0;
+                for (p.row_keys) |*key| switch (key.spec) {
+                    .computed => |*c| {
+                        keys[n] = &c.expr;
+                        n += 1;
+                    },
+                    .passthrough => {},
+                };
+                try program_check.attach(arena, meta, program_check.RowRoots{
+                    .items = p.select_items orelse &.{},
+                    .filter = if (p.filter) |*f| f else null,
+                    .sort_keys = keys[0..n],
+                }, program_check.RowRoots.add);
+            },
+        }
     }
 
     /// Every bound aggregate with `extra` as its first AND conjunct: a condition the engine learned from the data that

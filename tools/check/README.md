@@ -183,6 +183,20 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
   asserts that refusal for its only such call. A case whose call the scan cannot see cites its row (`"contract":
   "contract:int96:sum"`). `--contracts-only` checks every case this way and runs no query.
 
+## Expression program parity
+
+A bound query's expressions are also built into one flat program, beside the trees (`src/core/expr/program.zig`).
+With `ZPQ_EXPR_PARITY=1` in a zpq process's environment, each program is held to its trees at bind
+(`program_check.zig`): every tree node's lane, DECIMAL spec, SQL integer type, nullability, boolean-ness, FLOAT typing,
+height and the columns it reads (as an ordered walk, with its repeats, and as the sets the plan-time questions ask) must
+equal what the program derived for the node it was interned into, or the query stops at bind with
+`ProgramMismatch` and the line names the property and the node. Every `cases` stage sets it for the runner and for each
+CLI the runner starts. The runner prints what was checked, summed over every process of the run (they append to
+`ZPQ_EXPR_PARITY_LOG`): programs, roots, tree and array nodes (the difference is what was shared), property comparisons,
+programs that differed, and the plan-time questions (`mentions`, `mark_set`, `exact_tree`, `float_safe`, `range`)
+answered by the program and by the tree. A node without a program (built outside the binders) is answered by the tree,
+which is also the reference.
+
 ## Tiers
 
 The gates are build.zig steps; CI and the justfile call them.

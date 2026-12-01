@@ -99,10 +99,12 @@ fn emitError(err: anyerror) !void {
 
 pub fn main(init: std.process.Init) void {
     runMain(init) catch |err| {
+        zpq.core.expr.program_check.flush();
         if (err == error.BrokenPipe) std.process.exit(141);
         std.debug.print("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
         std.process.exit(1);
     };
+    zpq.core.expr.program_check.flush();
 }
 
 fn runMain(init: std.process.Init) !void {

@@ -9,6 +9,7 @@ const filter_eval = @import("../filter/eval.zig");
 const filter_selection = @import("../filter/selection.zig");
 const join_lookup = @import("../join/lookup.zig");
 const expr_ast = @import("../expr/ast.zig");
+const plan_facts = @import("../expr/plan_facts.zig");
 const expr_agg = @import("../expr/agg.zig");
 const agg_coded = @import("../expr/agg_coded.zig");
 const column_mod = @import("../parquet/column.zig");
@@ -188,25 +189,6 @@ pub fn plainValueEncodings(encodings: []const schema.Encoding) bool {
     return saw_plain;
 }
 
-fn exprMentions(e: expr_ast.Expr, ci: usize) bool {
-    return switch (e) {
-        .literal => false,
-        .col_ref => |c| c.col_idx == ci,
-        .binop => |b| exprMentions(b.left.*, ci) or exprMentions(b.right.*, ci),
-        .call => |c| for (c.args) |arg| {
-            if (exprMentions(arg.*, ci)) break true;
-        } else false,
-        .case_ => |c| blk: {
-            for (c.whens) |w| {
-                if (filterMentions(w.cond, ci)) break :blk true;
-                if (w.then) |t| if (exprMentions(t.*, ci)) break :blk true;
-            }
-            if (c.else_) |other| if (exprMentions(other.*, ci)) break :blk true;
-            break :blk false;
-        },
-    };
-}
-
 fn filterMentions(f: filter_ast.Filter, ci: usize) bool {
     return filter_ast.reads(f, ci);
 }
@@ -236,7 +218,7 @@ pub fn hashOnlyByteArray(target: AggTarget, ci: usize) bool {
             for (s.calls) |call| {
                 if (call.where) |w| if (filterMentions(w, ci)) return false;
                 if (call.arg) |arg| {
-                    if (exprMentions(arg, ci)) {
+                    if (plan_facts.mentions(arg, ci)) {
                         if (call.func != .count_distinct or !bareColumn(arg, ci)) return false;
                         saw = true;
                     }
@@ -248,7 +230,7 @@ pub fn hashOnlyByteArray(target: AggTarget, ci: usize) bool {
             if (g.records != null) return false;
             var saw = false;
             for (g.keys) |k| {
-                if (exprMentions(k, ci)) {
+                if (plan_facts.mentions(k, ci)) {
                     if (!bareColumn(k, ci)) return false;
                     saw = true;
                 }
@@ -256,7 +238,7 @@ pub fn hashOnlyByteArray(target: AggTarget, ci: usize) bool {
             for (g.calls) |call| {
                 if (call.where) |w| if (filterMentions(w, ci)) return false;
                 if (call.arg) |arg| {
-                    if (exprMentions(arg, ci)) {
+                    if (plan_facts.mentions(arg, ci)) {
                         if (call.func != .count_distinct or !bareColumn(arg, ci)) return false;
                         saw = true;
                     }
@@ -288,14 +270,14 @@ fn onlyBareFoldUses(target: AggTarget, ci: usize) bool {
     switch (target) {
         .scalar => |s| for (s.calls) |call| {
             if (call.where) |w| if (filterMentions(w, ci)) return false;
-            if (call.arg) |arg| if (exprMentions(arg, ci) and !bareColumn(arg, ci)) return false;
+            if (call.arg) |arg| if (plan_facts.mentions(arg, ci) and !bareColumn(arg, ci)) return false;
         },
         .grouped => |g| {
             if (g.records != null) return false;
-            for (g.keys) |k| if (exprMentions(k, ci) and !bareColumn(k, ci)) return false;
+            for (g.keys) |k| if (plan_facts.mentions(k, ci) and !bareColumn(k, ci)) return false;
             for (g.calls) |call| {
                 if (call.where) |w| if (filterMentions(w, ci)) return false;
-                if (call.arg) |arg| if (exprMentions(arg, ci) and !bareColumn(arg, ci)) return false;
+                if (call.arg) |arg| if (plan_facts.mentions(arg, ci) and !bareColumn(arg, ci)) return false;
             }
         },
     }
@@ -630,13 +612,13 @@ pub fn foldWantsCodes(target: AggTarget, ci: usize, rg: *const schema.RowGroup) 
 /// entry spaces, and a DECIMAL or INT96 copy writes an exact lane and a float lane per row.
 pub fn foldReadsCodes(target: AggTarget, ci: usize, cm: schema.ColumnMetaData) bool {
     if (target != .grouped) return false;
-    for (target.grouped.keys) |k| if (exprMentions(k, ci)) return false;
+    for (target.grouped.keys) |k| if (plan_facts.mentions(k, ci)) return false;
     var any = false;
     for (target.grouped.calls) |call| {
         if (call.where) |w| if (filterMentions(w, ci)) return false;
-        if (call.arg2) |e| if (exprMentions(e, ci)) return false;
+        if (call.arg2) |e| if (plan_facts.mentions(e, ci)) return false;
         const arg = call.arg orelse continue;
-        if (!exprMentions(arg, ci)) continue;
+        if (!plan_facts.mentions(arg, ci)) continue;
         if (arg != .col_ref or call.where != null or call.offset != 0 or call.func.extended()) return false;
         const reads = arg.col_ref.expr_type == .str or (cm.type == .DOUBLE and agg_coded.floatSum(call));
         if (!reads) return false;
@@ -673,13 +655,13 @@ pub fn keyCodesCheaper(cm: schema.ColumnMetaData, rows: usize, survivors: usize)
 pub fn columnFeedsFold(target: AggTarget, ci: usize) bool {
     switch (target) {
         .scalar => |s| for (s.calls) |call| {
-            if (call.arg) |arg| if (exprMentions(arg, ci)) return true;
+            if (call.arg) |arg| if (plan_facts.mentions(arg, ci)) return true;
             if (call.where) |w| if (filterMentions(w, ci)) return true;
         },
         .grouped => |g| {
-            for (g.keys) |k| if (exprMentions(k, ci)) return true;
+            for (g.keys) |k| if (plan_facts.mentions(k, ci)) return true;
             for (g.calls) |call| {
-                if (call.arg) |arg| if (exprMentions(arg, ci)) return true;
+                if (call.arg) |arg| if (plan_facts.mentions(arg, ci)) return true;
                 if (call.where) |w| if (filterMentions(w, ci)) return true;
             }
             if (g.records != null) return true;
@@ -934,9 +916,9 @@ pub fn planCodeUses(ra: std.mem.Allocator, in: AggRowGroup, target: AggTarget) !
         if (call.arg) |arg| {
             // The functions only the generic fold runs read values, never a histogram of codes.
             if (call.where != null or arg != .col_ref or agg_coded.floatSum(call) or call.func.extended())
-                markExprSet(u.hist_ok, arg, false);
+                plan_facts.markSet(u.hist_ok, arg, false);
         }
-        if (call.arg2) |arg| markExprSet(u.hist_ok, arg, false);
+        if (call.arg2) |arg| plan_facts.markSet(u.hist_ok, arg, false);
     };
     if (in.filter) |f| markFilter(u, f);
     for (target.planCalls()) |call| {
@@ -976,27 +958,6 @@ fn keyOnlyFilter(ra: std.mem.Allocator, f: filter_ast.Filter, key: usize, n: usi
 
 fn markFilterSet(set: []bool, f: filter_ast.Filter, v: bool) void {
     filter_ast.setFilterColumns(f, set, v);
-}
-
-fn markExprSet(set: []bool, e: expr_ast.Expr, v: bool) void {
-    switch (e) {
-        .literal => {},
-        .col_ref => |c| if (c.col_idx < set.len) {
-            set[c.col_idx] = v;
-        },
-        .binop => |b| {
-            markExprSet(set, b.left.*, v);
-            markExprSet(set, b.right.*, v);
-        },
-        .call => |c| for (c.args) |a| markExprSet(set, a.*, v),
-        .case_ => |c| {
-            for (c.whens) |w| {
-                markFilterSet(set, w.cond, v);
-                if (w.then) |t| markExprSet(set, t.*, v);
-            }
-            if (c.else_) |other| markExprSet(set, other.*, v);
-        },
-    }
 }
 
 pub fn mark(set: []bool, ci: usize) void {

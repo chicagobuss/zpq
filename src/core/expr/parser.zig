@@ -1868,7 +1868,7 @@ fn arithInt(file: *const schema.FileMetaData, l: ast.Expr, r: ast.Expr) ?ast.Int
 /// The SQL integer type of an integer-valued expression as DuckDB resolves it, or null where zpq cannot prove it. Row
 /// arithmetic runs in i64 whatever the operands' widths, so the type is not in the values: it comes from the columns'
 /// schema elements, the casts' targets and the literals' magnitudes, joined by DuckDB's rules.
-fn intTypeOf(file: *const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
+pub fn intTypeOf(file: *const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
     switch (e) {
         .literal => |l| return switch (l) {
             .i64 => |v| ast.IntType.ofValue(v),

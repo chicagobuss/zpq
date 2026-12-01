@@ -10,18 +10,51 @@ pub const Error = error{ OutOfMemory, Unnameable };
 
 const max_depth = limits.default.name_print_depth;
 
-/// The name of the select item `node`, or `error.Unnameable` where it is not printed exactly.
+/// A piece of the name still to be written: a node, with how deep it sits, or text that follows the nodes before it.
+const Work = union(enum) {
+    node: struct { node: *const c.LpNode, depth: u32 },
+    text: []const u8,
+};
+
+/// The name of the select item `node`, or `error.Unnameable` where it is not printed exactly. The printing is a loop
+/// over a stack of work, so a name's length never nests the stack: the limit on how deep a printed expression may
+/// sit (`limits.name_print_depth`) is DuckDB's habit of not naming what it nests so far, not ours.
 pub fn of(allocator: std.mem.Allocator, node: *const c.LpNode) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try print(allocator, &out, node, 0);
+    var work: std.ArrayList(Work) = .empty;
+    defer work.deinit(allocator);
+    try work.append(allocator, .{ .node = .{ .node = node, .depth = 0 } });
+    while (work.pop()) |item| switch (item) {
+        .text => |text| try out.appendSlice(allocator, text),
+        .node => |n| try print(allocator, &out, &work, n.node, n.depth),
+    };
     return out.toOwnedSlice(allocator);
 }
 
-fn print(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.LpNode, depth: u32) Error!void {
+/// Write `text` after whatever the work above it writes.
+fn after(allocator: std.mem.Allocator, work: *std.ArrayList(Work), text: []const u8) Error!void {
+    try work.append(allocator, .{ .text = text });
+}
+
+/// Write `node` after what is pushed above it.
+fn then(allocator: std.mem.Allocator, work: *std.ArrayList(Work), node: *const c.LpNode, depth: u32) Error!void {
+    try work.append(allocator, .{ .node = .{ .node = node, .depth = depth } });
+}
+
+/// Write what `node` prints before its operands; its operands and what follows them are pushed on `work`, last first.
+fn print(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    work: *std.ArrayList(Work),
+    node: *const c.LpNode,
+    depth: u32,
+) Error!void {
     if (depth > max_depth) return error.Unnameable;
     switch (node.kind) {
-        c.LP_RESULT_COLUMN => try print(allocator, out, node.u.result_column.expr orelse return error.Unnameable, depth),
+        c.LP_RESULT_COLUMN => {
+            try then(allocator, work, node.u.result_column.expr orelse return error.Unnameable, depth);
+        },
         c.LP_EXPR_COLUMN_REF => {
             const ref = node.u.column_ref;
             // A qualified name is a path DuckDB prints another way.
@@ -51,13 +84,13 @@ fn print(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.L
                     try number(allocator, out, operand, true);
                 } else {
                     try out.appendSlice(allocator, "(-(");
-                    try print(allocator, out, operand, depth + 1);
-                    try out.appendSlice(allocator, "))");
+                    try after(allocator, work, "))");
+                    try then(allocator, work, operand, depth + 1);
                 },
                 c.LP_UOP_PLUS => {
                     try out.appendSlice(allocator, "(+(");
-                    try print(allocator, out, operand, depth + 1);
-                    try out.appendSlice(allocator, "))");
+                    try after(allocator, work, "))");
+                    try then(allocator, work, operand, depth + 1);
                 },
                 else => return error.Unnameable,
             }
@@ -74,13 +107,15 @@ fn print(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.L
                 c.LP_OP_CONCAT => "||",
                 else => return error.Unnameable,
             };
+            const left = b.left orelse return error.Unnameable;
+            const right = b.right orelse return error.Unnameable;
             try out.append(allocator, '(');
-            try print(allocator, out, b.left orelse return error.Unnameable, depth + 1);
-            try out.append(allocator, ' ');
-            try out.appendSlice(allocator, op);
-            try out.append(allocator, ' ');
-            try print(allocator, out, b.right orelse return error.Unnameable, depth + 1);
-            try out.append(allocator, ')');
+            try after(allocator, work, ")");
+            try then(allocator, work, right, depth + 1);
+            try after(allocator, work, " ");
+            try after(allocator, work, op);
+            try after(allocator, work, " ");
+            try then(allocator, work, left, depth + 1);
         },
         c.LP_EXPR_FUNCTION => {
             const f = node.u.function;
@@ -99,11 +134,14 @@ fn print(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.L
                 return error.Unnameable;
             } else try writeName(allocator, out, name);
             try out.append(allocator, '(');
-            for (0..@intCast(f.args.count)) |i| {
-                if (i > 0) try out.appendSlice(allocator, ", ");
-                try print(allocator, out, f.args.items[i] orelse return error.Unnameable, depth + 1);
+            // The arguments, separated by commas, then the parenthesis: pushed last first.
+            try after(allocator, work, ")");
+            var i: usize = @intCast(f.args.count);
+            while (i > 0) {
+                i -= 1;
+                try then(allocator, work, f.args.items[i] orelse return error.Unnameable, depth + 1);
+                if (i > 0) try after(allocator, work, ", ");
             }
-            try out.append(allocator, ')');
         },
         c.LP_EXPR_CAST => {
             const written = std.mem.span(node.u.cast.type_name);
@@ -113,10 +151,10 @@ fn print(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.L
                 .unknown => return error.Unnameable,
             };
             try out.appendSlice(allocator, "CAST(");
-            try print(allocator, out, node.u.cast.expr orelse return error.Unnameable, depth + 1);
-            try out.appendSlice(allocator, " AS ");
-            try out.appendSlice(allocator, target);
-            try out.append(allocator, ')');
+            try after(allocator, work, ")");
+            try after(allocator, work, target);
+            try after(allocator, work, " AS ");
+            try then(allocator, work, node.u.cast.expr orelse return error.Unnameable, depth + 1);
         },
         else => return error.Unnameable,
     }

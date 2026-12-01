@@ -5,6 +5,7 @@ const consumer = @import("../core/consumer.zig");
 const scan = @import("../core/scan.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const expr_parser = @import("../core/expr/parser.zig");
+const program_check = @import("../core/expr/program_check.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_parser = @import("../core/filter/parser.zig");
 const Diag = @import("../core/diag.zig").Diag;
@@ -177,6 +178,12 @@ pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const s
         filter = try bindFilter(arena, fs, meta0, args);
     };
 
+    // Fragments are bound here, not through a plan cache: this is where their program is made.
+    if (bound == null) try program_check.attach(arena, meta0, program_check.RowRoots{
+        .items = select_items orelse &.{},
+        .filter = if (filter) |*f| f else null,
+    }, program_check.RowRoots.add);
+
     const kept = try arena.alloc(bool, num_leaves);
     if (kept_set) |s| @memcpy(kept, s) else @memset(kept, true);
     const fetch = try arena.alloc(bool, num_leaves);
@@ -263,6 +270,19 @@ pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const s
         }
         break :blk keys;
     };
+    if (bound == null) {
+        const sort_exprs = try arena.alloc(*const expr_ast.Expr, row_keys.len);
+        var n: usize = 0;
+        for (row_keys) |*key| switch (key.spec) {
+            .computed => |*c| {
+                sort_exprs[n] = &c.expr;
+                n += 1;
+            },
+            .passthrough => {},
+        };
+        const roots: program_check.RowRoots = .{ .sort_keys = sort_exprs[0..n] };
+        try program_check.attach(arena, meta0, roots, program_check.RowRoots.add);
+    }
     for (row_keys) |key| switch (key.spec) {
         .passthrough => |p| if (p.ci < fetch.len) {
             fetch[p.ci] = true;

@@ -553,6 +553,10 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         .full => full_cases.items,
     };
     for (case_stages) |c| if (add(b, &stages, wanted, runner, dir, tier_name, c.name, "cases", c.timeout)) |r| {
+        // Every query a case binds builds its expression program and holds it to the tree (`program_check.zig`); the
+        // runner and every CLI it starts append what they did to this log, and the runner prints the sum.
+        r.setEnvironmentVariable("ZPQ_EXPR_PARITY", "1");
+        r.setEnvironmentVariable("ZPQ_EXPR_PARITY_LOG", b.fmt("{s}/expr-parity-{s}.log", .{ dir, c.name }));
         r.addArg("--");
         r.addArtifactArg(runner);
         for (c.files) |f| r.addArgs(&.{ "--cases", f });

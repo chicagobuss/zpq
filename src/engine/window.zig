@@ -809,13 +809,11 @@ fn integerWidth(t: Table, ci: usize) !u8 {
     };
 }
 
-/// AVG of `k` values that sum to `total`, as DuckDB finalizes it: up to 16 bits (a DECIMAL of up to 4 digits) the sum over the
-/// count and the scale in doubles, wider in long doubles and rounded once to a double.
-fn averageOf(total: i128, k: u32, width: u8, dec: ?expr_ast.Dec) f64 {
-    const scale: f64 = if (dec) |d| @floatFromInt(expr_ast.pow10(d.scale)) else 1;
-    const small = if (dec) |d| d.precision <= 4 else width <= 16;
-    if (small) return @as(f64, @floatFromInt(total)) / (@as(f64, @floatFromInt(k)) * scale);
-    return expr_ast.longDoubleMean(total, k, scale);
+/// AVG of `k` integers that sum to `total`, as DuckDB finalizes it: up to 16 bits the sum over the count in doubles,
+/// wider in long doubles and rounded once to a double. (A DECIMAL's AVG is a DECIMAL: `Dec.avg`, `expr_agg.meanOf`.)
+fn averageOf(total: i128, k: u32, width: u8) f64 {
+    if (width <= 16) return @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(k));
+    return expr_ast.longDoubleMean(total, k);
 }
 
 /// Row `i` of an integer or DECIMAL column as a 256-bit integer, 0 for NULL.
@@ -846,7 +844,10 @@ fn sumOrAvg(a: std.mem.Allocator, t: Table, r: Runs, spec: Spec, call: Call) !Ou
             // Only the types DuckDB sums as integers and DECIMALs: a DATE, a time or an unsigned integer is another function's.
             const width = try integerWidth(t, ci);
             // The sum of each row's frame, exact: the frames of a partition move forward, so a sliding total adds each row
-            // once and takes it out once, in 256 bits, which no frame's sum or step of it can overflow.
+            // once and takes it out once, in 256 bits, which no frame's sum or step of it can overflow. A DECIMAL's AVG
+            // is finalized from that total before it narrows, since a frame of 38-digit values can pass i128 while its
+            // mean fits.
+            const mean_dec: ?expr_ast.Dec = if (is_avg) if (t.decs[ci]) |d| d.avg() else null else null;
             const sums = try a.alloc(i128, n);
             var at: usize = 0;
             while (at < n) {
@@ -860,9 +861,18 @@ fn sumOrAvg(a: std.mem.Allocator, t: Table, r: Runs, spec: Spec, call: Call) !Ou
                     std.debug.assert(span.lo >= lo_p);
                     while (hi_p < span.hi) : (hi_p += 1) total += integerAt(c, hi_p);
                     while (lo_p < span.lo) : (lo_p += 1) total -= integerAt(c, lo_p);
-                    sums[row] = std.math.cast(i128, total) orelse return error.WindowSumOverflow;
+                    if (mean_dec) |m| {
+                        const k = cnt[span.hi] - cnt[span.lo];
+                        // The frame total is under 2^32 values of under 10^38: it fits the 192 bits the mean takes.
+                        sums[row] = if (k == 0) 0 else try expr_agg.meanOf(@intCast(total), k, m.scale - t.decs[ci].?.scale);
+                    } else sums[row] = std.math.cast(i128, total) orelse return error.WindowSumOverflow;
                 }
                 at = pe;
+            }
+            if (mean_dec) |m| {
+                for (def, spans) |*d, s| d.* = @intFromBool(cnt[s.hi] > cnt[s.lo]);
+                any_null = std.mem.indexOfScalar(u32, def, 0) != null;
+                return .{ .col = .{ .i128 = .{ .values = sums, .def_levels = def, .max_def = 1, .has_nulls = any_null } }, .physical = m.physical(), .dec = m, .nullable = true };
             }
             if (is_avg) {
                 const out = try a.alloc(f64, n);
@@ -874,7 +884,7 @@ fn sumOrAvg(a: std.mem.Allocator, t: Table, r: Runs, spec: Spec, call: Call) !Ou
                         any_null = true;
                         continue;
                     }
-                    o.* = averageOf(sums[i], k, width, t.decs[ci]);
+                    o.* = averageOf(sums[i], k, width);
                 }
                 return .{ .col = .{ .f64 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = any_null } }, .physical = .DOUBLE, .nullable = true };
             }
@@ -1525,13 +1535,11 @@ test "window: a RANGE offset's bound is an error where DuckDB's 38 digits or DAT
     try expectSpans(&.{ .{ 0, 2 }, .{ 1, 2 } }, try keySpans(a, .{ .i128 = .{ .values = &d38_0 } }, intElem(), dec38_0, 2, reachFrame(.current_row, .{ .reach_following = half })));
 }
 
-test "window: AVG finalizes as DuckDB does, short types in doubles and the rest in long doubles" {
+test "window: an integer AVG finalizes as DuckDB does, 16-bit types in doubles and the rest in long doubles" {
     const T = std.testing;
-    // 4-digit DECIMALs and 16-bit integers divide in doubles by count * scale; wider ones in long doubles.
-    try T.expectEqual(@as(f64, 2.5), averageOf(25, 1, 8, .{ .precision = 4, .scale = 1 }));
-    try T.expectEqual(@as(f64, 1.5), averageOf(3, 2, 16, null));
-    try T.expectEqual(@as(f64, 12.3456), averageOf(123456, 1, 128, .{ .precision = 12, .scale = 4 }));
-    try T.expectEqual(@as(f64, 3.5), averageOf(7, 2, 64, null));
+    try T.expectEqual(@as(f64, 2.5), averageOf(5, 2, 8));
+    try T.expectEqual(@as(f64, 1.5), averageOf(3, 2, 16));
+    try T.expectEqual(@as(f64, 3.5), averageOf(7, 2, 64));
 }
 
 test "window: the allocator refuses past its ledger and counts what it hands out" {
@@ -1592,6 +1600,41 @@ test "window: sums slide per frame and do not overflow across partitions or step
     const fits = try columns(a, wt, .{ .partition = &.{0}, .order = &.{}, .calls = &.{current} });
     try T.expectEqualSlices(i64, &.{ std.math.maxInt(i64), 1, 5 }, fits[0].col.i64.values);
     try T.expectError(error.WindowSumOverflow, columns(a, wt, .{ .partition = &.{0}, .order = &.{}, .calls = &.{.{ .func = .sum, .arg = 1 }} }));
+}
+
+test "window: a DECIMAL AVG is the frame's exact sum over its count, rounded once, at the type avg gives it" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const big: i128 = std.math.pow(i128, 10, 38) - 1;
+    const avg_all: Call = .{ .func = .avg, .arg = 1 };
+    const elems = [_]schema.SchemaElement{ intElem(), intElem() };
+    // Two values at the limit sum past i128, which the frame total survives: the mean is the value itself, in the
+    // argument's own type at precision 38.
+    const v = [_]i128{ big, big, -big, -big, 0, 1, -1, 0 };
+    const p = [_]i64{ 1, 1, 2, 2, 3, 3, 4, 4 };
+    const cols = [_]Column{ .{ .i64 = .{ .values = &p } }, .{ .i128 = .{ .values = &v } } };
+    const t38: Table = .{ .rows = 8, .cols = &cols, .elems = &elems, .decs = &.{ null, .{ .precision = 38, .scale = 0 } } };
+    const out = try columns(a, t38, .{ .partition = &.{0}, .order = &.{}, .calls = &.{avg_all} });
+    // Half away from zero at each sign: (0 + 1) / 2 is 1, (-1 + 0) / 2 is -1.
+    try T.expectEqualSlices(i128, &.{ big, big, -big, -big, 1, 1, -1, -1 }, out[0].col.i128.values);
+    try T.expectEqual(expr_ast.Dec{ .precision = 38, .scale = 0 }, out[0].dec.?);
+    // DECIMAL(10, 2) gives DECIMAL(14, 6): 1.01 and 1.02 average to exactly 1.015000, a NULL row is no value, and a
+    // frame of only NULLs is NULL.
+    const c = [_]i128{ 101, 102, 0, 7 };
+    const q = [_]i64{ 1, 1, 2, 2 };
+    const defs = [_]u32{ 1, 1, 0, 0 };
+    const ccols = [_]Column{
+        .{ .i64 = .{ .values = &q } },
+        .{ .i128 = .{ .values = &c, .def_levels = &defs, .max_def = 1, .has_nulls = true } },
+    };
+    const tc: Table = .{ .rows = 4, .cols = &ccols, .elems = &elems, .decs = &.{ null, .{ .precision = 10, .scale = 2 } } };
+    const cents = try columns(a, tc, .{ .partition = &.{0}, .order = &.{}, .calls = &.{avg_all} });
+    try T.expectEqual(expr_ast.Dec{ .precision = 14, .scale = 6 }, cents[0].dec.?);
+    try T.expectEqual(@as(i128, 1_015_000), cents[0].col.i128.values[0]);
+    try T.expectEqual(@as(i128, 1_015_000), cents[0].col.i128.values[1]);
+    try T.expectEqualSlices(u32, &.{ 1, 1, 0, 0 }, cents[0].col.i128.def_levels.?);
 }
 
 test "window: unsigned integers order as the unsigned numbers their raw bits are" {

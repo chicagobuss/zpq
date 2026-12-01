@@ -14,7 +14,9 @@ planner validate the query without running a scan. The response contains:
 - `inputs` and `row_group_counts`, in input order;
 - `plan_version: 1` and `plan`, the schema-independent tagged syntax;
 - `aggregates`, with each merge function and original output name;
-- `groups`, the original group output names in key order.
+- `groups`, the original group output names in key order;
+- `avg_decimal`, the DECIMAL type of each AVG's input by worker alias, `{}` with none. The coordinator finalizes a DECIMAL
+  mean at that type (`Dec.avg`) and refuses a response without it, which a worker that predates it cannot send.
 
 COUNT, SUM, MIN, MAX and AVG merge. DISTINCT and other holistic aggregates refuse
 preparation. Worker aliases `_aN`/`_gN` and AVG partial-state mode are separate
@@ -47,9 +49,10 @@ Query output ordering and LIMIT apply after merging.
 For inputs that are not `*` patterns the coordinator makes no call before the scatter. Each worker receives
 `operation: "partial_aggregate"`, `plan_version: 1`, and a `partial` object holding that worker's inputs, fractional
 `row_groups`, and the caller's aggregate, group_by and filter. The worker builds the same mergeable plan
-`prepare_aggregate` builds, reads its own footers, and answers with `partial_version: 1`, `schema_fingerprint`,
+`prepare_aggregate` builds, reads its own footers, and answers with `partial_version: 2`, `schema_fingerprint`,
 `plan_digest`, `aggregates` and `groups` beside its partial `agg`. The coordinator merges only when every answer
-carries `partial_version: 1` and the same fingerprint, digest, aggregates and groups, and otherwise refuses naming
+carries `partial_version: 2` and the same fingerprint, digest, aggregates, groups and `avg_decimal` (the DECIMAL type of each
+AVG's input, which a DECIMAL mean is finalized at; version 1 had none), and otherwise refuses naming
 the inputs.
 
 A worker that predates `partial_aggregate` receives the envelope but refuses it before it opens an input: 0.5.1

@@ -1,6 +1,7 @@
 //! Shared answer annotations, below query contracts and formatting.
 const std = @import("std");
 const schema = @import("../core/schema.zig");
+const expr_ast = @import("../core/expr/ast.zig");
 
 /// How a byte value is written as JSON text, from its column's annotation (`docs/binary-output.md`). Every form is
 /// lossless and no two values print alike: a string is never equal to an object. An answer column also marks a
@@ -147,6 +148,8 @@ pub const AnswerType = struct {
     temporal: ?Temporal = null,
     avg: bool = false,
     decimal: bool = false,
+    /// An avg_state pair over a DECIMAL: the argument's type, which its sum is at and its mean's (`Dec.avg`) follows.
+    avg_arg: ?expr_ast.Dec = null,
 };
 
 /// Names of DECIMAL output columns, as `QueryArgs.decimal_columns` collects them.

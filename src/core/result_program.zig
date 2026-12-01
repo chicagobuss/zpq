@@ -18,7 +18,6 @@ const expr_ast = @import("expr/ast.zig");
 const expr_agg = @import("expr/agg.zig");
 const core_memory = @import("memory.zig");
 const BorrowedSpan = @import("scan/types.zig").BorrowedSpan;
-const decimalMean = expr_ast.decimalMean;
 
 pub const Error = error{
     OutOfMemory,
@@ -33,6 +32,10 @@ pub const Error = error{
     IntegerOverflowAbs,
     DecimalOverflow,
     DecimalScaleTooLarge,
+    /// The same two refusals in an expression that reads an AVG of a DECIMAL, whose type is the input's widened by up
+    /// to four digits: they name the cast to ask for (`avg(CAST(x AS DOUBLE))`).
+    AvgDecimalOverflow,
+    AvgDecimalScaleTooLarge,
     /// The arithmetic reads a value whose SQL type zpq does not resolve (the min or max of an expression or of a FLOAT
     /// column): refused rather than computed in a type DuckDB would not use.
     PostAggTypeUnknown,
@@ -50,9 +53,6 @@ pub const ResultProgram = struct {
     /// computed columns read, which the scan's own column types (`GroupColType`) leave to the lane.
     calls: []const expr_agg.AggCall = &.{},
     sources: []const ?schema.SchemaElement = &.{},
-    /// The query has a GROUP BY, whether or not any key is selected: it picks the plan an AVG of a DECIMAL is computed
-    /// by (`Facts`), and no `key` column says so when the keys are projected away.
-    grouped: bool = false,
     /// Threads the per-row passes over a large answer (`widen`, `project`) may run on.
     workers: usize = 1,
     /// The query's ledger, which the rows a repeat makes draw from (`repeatRows`).
@@ -92,12 +92,9 @@ pub const ResultProgram = struct {
         col_types: ?*?[]const scan.GroupColType,
     ) Error!void {
         if (self.order.post) return self.finishPost(gpa, out, col_types);
-        if (self.order.having) |h| {
-            try applyHaving(gpa, out, h.*, if (out.group_rows == null) .{ .calls = self.calls } else .{});
-        }
+        if (self.order.having) |h| try applyHaving(gpa, out, h.*);
         const copies = try self.rank(gpa, out);
         defer if (copies) |c| gpa.free(c);
-        try self.printMeans(out, if (col_types) |ct| ct.* else null);
         if (out.group_rows == null) return self.projectScalar(gpa, out);
         try project(self.visible, self.workers, gpa, out, col_types);
         // After the hidden columns are gone: a copy holds only what is shown.
@@ -246,88 +243,39 @@ pub const ResultProgram = struct {
         out.aggs = kept;
     }
 
-    /// Which result columns DuckDB plans with no GROUP BY and no FILTER, where an AVG is its sum over its count
-    /// (`decimalMean`): by column (`finishPost`'s facts) or, for the scan's aggregates without GROUP BY, by call.
-    const Plans = struct {
-        rewritten: []const bool = &.{},
-        calls: []const expr_agg.AggCall = &.{},
-
-        fn of(self: Plans, c: usize) bool {
-            if (c < self.rewritten.len) return self.rewritten[c];
-            return c < self.calls.len and self.calls[c].where == null;
-        }
-    };
-
     /// Drop every group `having` does not make TRUE. The kept rows are listed before any is released.
-    fn applyHaving(
-        gpa: std.mem.Allocator,
-        out: *scan.AggOutput,
-        having: expr_ast.Having,
-        plans: Plans,
-    ) error{OutOfMemory}!void {
+    fn applyHaving(gpa: std.mem.Allocator, out: *scan.AggOutput, having: expr_ast.Having) error{OutOfMemory}!void {
         const rows = out.group_rows orelse {
             const Scalar = struct {
                 aggs: []const scan.AggOutputItem,
-                plans: Plans,
                 fn at(self: @This(), c: usize) scan.AggValue {
-                    return planned(self.aggs[c].value, self.plans.of(c));
+                    return self.aggs[c].value;
                 }
             };
-            out.no_row = truth(having, Scalar{ .aggs = out.aggs, .plans = plans }) != true;
+            out.no_row = truth(having, Scalar{ .aggs = out.aggs }) != true;
             return;
         };
         const Row = struct {
             row: []const scan.AggValue,
-            plans: Plans,
             fn at(self: @This(), c: usize) scan.AggValue {
-                return planned(self.row[c], self.plans.of(c));
+                return self.row[c];
             }
         };
         var n: usize = 0;
         for (rows) |row| {
-            if (truth(having, Row{ .row = row, .plans = plans }) == true) n += 1;
+            if (truth(having, Row{ .row = row }) == true) n += 1;
         }
         if (n == rows.len) return;
         const kept = try gpa.alloc([]const scan.AggValue, n);
         var k: usize = 0;
         for (rows) |row| {
-            if (truth(having, Row{ .row = row, .plans = plans }) == true) {
+            if (truth(having, Row{ .row = row }) == true) {
                 kept[k] = row;
                 k += 1;
             } else out.releaseRow(gpa, row);
         }
         gpa.free(rows);
         out.group_rows = kept;
-    }
-
-    /// A DECIMAL AVG's pair as the DOUBLE of the plan with no GROUP BY and no FILTER, when it is that plan's; any other
-    /// value as it is (`compareLiteral` reads a pair as the aggregate finalizes it).
-    fn planned(v: scan.AggValue, rewritten: bool) scan.AggValue {
-        if (!rewritten or v != .avg_dec) return v;
-        const a = v.avg_dec;
-        if (a.count == 0 or a.sum == null) return v;
-        return .{ .f = decimalMean(a.sum.?, a.spec, a.count, true) };
-    }
-
-    /// A bare AVG of a DECIMAL that HAVING or ORDER BY compared (`AggCall.compared`) kept its exact pair for them;
-    /// once they have, it answers what every bare one does: the exact mean rounded once to its DECIMAL type. Before
-    /// the rows are projected, so the hidden ones are dropped as they are.
-    fn printMeans(self: ResultProgram, out: *scan.AggOutput, col_types: ?[]const scan.GroupColType) Error!void {
-        const rows = out.group_rows orelse {
-            for (out.aggs, 0..) |*item, c| {
-                if (item.value != .avg_dec or c >= self.calls.len or !self.calls[c].compared) continue;
-                item.value = try printedMean(item.value.avg_dec, expr_agg.resultDec(self.calls[c]));
-            }
-            return;
-        };
-        const types = col_types orelse return;
-        if (rows.len == 0) return;
-        // A column is a compared AVG's when its pair sits in a DECIMAL lane (avg_state's lane is its own).
-        for (types, 0..) |t, j| {
-            if (t.lane != .dec or j >= rows[0].len or rows[0][j] != .avg_dec) continue;
-            // The rows are the answer's own (its slab or its copies), so their cells may be rewritten in place.
-            for (rows) |row| @constCast(row)[j] = try printedMean(row[j].avg_dec, t.dec.?);
-        }
     }
 
     /// Three-valued truth of `h` for one result row (`row.at(column)` its value): null is UNKNOWN.
@@ -386,9 +334,7 @@ pub const ResultProgram = struct {
         const arena = scratch.allocator();
         const types = try arena.alloc(scan.GroupColType, width);
         const ints = try arena.alloc(?expr_ast.IntType, width);
-        const rewritten = try arena.alloc(bool, width);
         const programs = try arena.alloc(?*const Compiled, width);
-        const grouped = self.grouped;
         var raw: usize = 0;
         // Without GROUP BY every scanned column is an aggregate (`.named`); with it, the `.agg` ones are, and each takes
         // the next call, as the scan binds them.
@@ -396,7 +342,6 @@ pub const ResultProgram = struct {
         for (0..width) |j| {
             programs[j] = null;
             ints[j] = null;
-            rewritten[j] = false;
             const role = self.column(j).role;
             if (role == .derived) continue;
             types[j] = raw_types[raw];
@@ -405,7 +350,6 @@ pub const ResultProgram = struct {
                 if (next_call < self.calls.len) {
                     const source = if (next_call < self.sources.len) self.sources[next_call] else null;
                     ints[j] = scan.GroupColType.intType(self.calls[next_call], source);
-                    rewritten[j] = !grouped and self.calls[next_call].where == null;
                 }
                 next_call += 1;
             }
@@ -414,7 +358,7 @@ pub const ResultProgram = struct {
         for (0..width) |j| {
             const spec = self.column(j);
             if (spec.role != .derived) continue;
-            const program = try compile(arena, spec.post.?.*, types, .{ .ints = ints, .rewritten = rewritten });
+            const program = try compile(arena, spec.post.?.*, types, .{ .ints = ints });
             programs[j] = program;
             types[j] = program.ty.column();
         }
@@ -441,13 +385,12 @@ pub const ResultProgram = struct {
             };
             h.eachColumn(Reads{ .wanted = wanted }, Reads.mark);
             try computeDerived(out.group_rows.?, programs, wanted, computed, self.workers);
-            try applyHaving(gpa, out, h.*, .{ .rewritten = rewritten });
+            try applyHaving(gpa, out, h.*);
         }
         @memset(wanted, true);
         try computeDerived(out.group_rows.?, programs, wanted, computed, self.workers);
         const copies = try self.rank(gpa, out);
         defer if (copies) |c| gpa.free(c);
-        try self.printMeans(out, col_types.?.*);
         try project(self.select.len, self.workers, gpa, out, col_types);
         if (copies) |c| try self.repeatRows(gpa, out, c);
         out.compactRows(gpa) catch {};
@@ -643,15 +586,6 @@ pub const ResultProgram = struct {
     }
 };
 
-/// A compared AVG's pair as a bare AVG answers it: the exact mean rounded once to `spec`, its DECIMAL type.
-fn printedMean(a: @FieldType(scan.AggValue, "avg_dec"), spec: expr_ast.Dec) Error!scan.AggValue {
-    if (a.count == 0 or a.sum == null) return .null_val;
-    var sum: expr_agg.DecSum = .{};
-    sum.add(a.sum.?, @intCast(a.count));
-    const v = (sum.meanAt(spec.scale - a.spec.scale) catch return error.DecimalOverflow) orelse return .null_val;
-    return .{ .dec = .{ .v = v, .spec = spec } };
-}
-
 /// A HAVING number literal, typed by its text: an integer, an exact decimal (unscaled digits and scale), or a double.
 pub const Number = union(enum) {
     int: i128,
@@ -688,21 +622,10 @@ pub const Number = union(enum) {
     }
 };
 
-// LLVM cannot lower i192-to-f64 on ARM; the limb conversion preserves nearest-even rounding.
-fn wideAsFloat(v: i192) f64 {
-    const Limb = std.math.big.Limb;
-    const width = @bitSizeOf(Limb);
-    var limbs: [192 / width]Limb = undefined;
-    const magnitude = @abs(v);
-    for (&limbs, 0..) |*limb, i| limb.* = @truncate(magnitude >> @intCast(i * width));
-    const number: std.math.big.int.Const = .{ .limbs = &limbs, .positive = v >= 0 };
-    return number.toFloat(f64, .nearest_even)[0];
-}
-
 /// How `v` orders against `lit`, or null when the comparison is UNKNOWN: `v` NULL, a NULL literal, or kinds that do
 /// not compare (refused when the query binds, see `checkHaving`). Integers and DECIMALs compare exactly against
 /// integer and decimal literals; anything with a double compares as doubles, NaN above every number as zpq orders
-/// floats; an AVG compares its mean as the double an expression reads (`decimalMean`), as SQL types it.
+/// floats; an AVG compares its mean, a DECIMAL of its own type.
 pub fn compareLiteral(v: scan.AggValue, lit: expr_ast.HavingLiteral) ?std.math.Order {
     if (lit == .null) return null;
     if (lit == .string) return switch (v) {
@@ -716,10 +639,7 @@ pub fn compareLiteral(v: scan.AggValue, lit: expr_ast.HavingLiteral) ?std.math.O
         .dec => |d| exactOrder(d.v, d.spec.scale, num),
         .f => |f| floatOrder(f, num.asF64()),
         .avg => |a| if (a.count == 0 or a.sum == null) null else floatOrder(a.sum.? / @as(f64, @floatFromInt(a.count)), num.asF64()),
-        .avg_dec => |a| if (a.count == 0 or a.sum == null)
-            null
-        else
-            floatOrder(decimalMean(a.sum.?, a.spec, a.count, false), num.asF64()),
+        .avg_dec => |a| if (a.mean) |m| exactOrder(m, a.spec.avg().scale, num) else null,
     };
 }
 
@@ -755,10 +675,7 @@ const CellNumber = union(enum) {
             .dec => |d| .{ .exact = .{ .v = d.v, .scale = d.spec.scale } },
             .f => |f| .{ .float = f },
             .avg => |a| if (a.count == 0 or a.sum == null) null else .{ .float = a.sum.? / @as(f64, @floatFromInt(a.count)) },
-            .avg_dec => |a| if (a.count == 0 or a.sum == null)
-                null
-            else
-                .{ .float = decimalMean(a.sum.?, a.spec, a.count, false) },
+            .avg_dec => |a| if (a.mean) |m| .{ .exact = .{ .v = m, .scale = a.spec.avg().scale } } else null,
         };
     }
 
@@ -786,9 +703,10 @@ pub fn compareCells(a: scan.AggValue, b: scan.AggValue) ?std.math.Order {
     return floatOrder(x.asF64(), y.asF64());
 }
 
-/// A DECIMAL as the double SQL casts it to: the unscaled value over 10^scale.
+/// A DECIMAL as the double SQL casts it to: the double nearest the exact value, as DuckDB's cast gives it. A division of
+/// two rounded doubles is not it (10^37 is no double), and a ROUND at a cent can tell.
 fn decimalAsFloat(v: i128, scale: u8) f64 {
-    return @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(expr_ast.pow10(scale)));
+    return expr_ast.decimalToDouble(v, scale);
 }
 
 /// What a post-aggregate expression evaluates to, as DuckDB types it: `+ - *` stay exact over integers (each checked in
@@ -828,14 +746,16 @@ const PostType = union(enum) {
 const Compiled = struct {
     ty: PostType,
     node: Node,
+    /// The expression reads an AVG of a DECIMAL (`Error.AvgDecimalOverflow`).
+    avg: bool = false,
     /// An integer literal's value: DuckDB gives a literal the type of the other operand when the value fits it, else
     /// its own (INTEGER, BIGINT, HUGEINT), so it is typed where it meets an operator.
     lit: ?i128 = null,
 
     const Node = union(enum) {
         col: usize,
-        /// An `avg_state` pair read as the double SQL types an AVG, by the formula DuckDB's plan for that AVG uses.
-        mean: struct { column: usize, rewritten: bool },
+        /// An `avg_state` pair read as the AVG its argument's type gives: a DECIMAL's mean, or a DOUBLE.
+        mean: usize,
         int: i128,
         dec: i128,
         float: f64,
@@ -896,9 +816,6 @@ fn mulDec(a: expr_ast.Dec, b: expr_ast.Dec) error{DecimalScaleTooLarge}!expr_ast
 const Facts = struct {
     /// Each column's SQL integer type, where it has one.
     ints: []const ?expr_ast.IntType,
-    /// An AVG column DuckDB plans as `CAST(sum AS DOUBLE) / CAST(count AS DOUBLE)`: one of a query with no GROUP BY, and
-    /// of a call with no FILTER. Every other AVG is finalized from its sum and count by the aggregate itself.
-    rewritten: []const bool,
 };
 
 fn compile(
@@ -914,10 +831,13 @@ fn compile(
             if (singlePrecision(t.source)) return error.PostAggTypeUnknown;
             if (!plainNumber(t.source)) return error.TypeMismatch;
             if (c.mean) {
-                // An AVG is DOUBLE whatever it averages, from the exact sum and count (`avg_state`), never from the
-                // DECIMAL mean zpq answers a bare AVG of a DECIMAL with.
-                if (t.lane != .avg and t.lane != .avg_dec) return error.TypeMismatch;
-                break :blk .{ .ty = .float, .node = .{ .mean = .{ .column = c.column, .rewritten = facts.rewritten[c.column] } } };
+                // An AVG reads its exact sum and count (`avg_state`) and is what a bare one is: the mean of a DECIMAL
+                // is the DECIMAL `Dec.avg` types it, any other is a DOUBLE.
+                break :blk switch (t.lane) {
+                    .avg => .{ .ty = .float, .node = .{ .mean = c.column } },
+                    .avg_dec => .{ .ty = .{ .dec = t.dec.?.avg() }, .node = .{ .mean = c.column }, .avg = true },
+                    else => return error.TypeMismatch,
+                };
             }
             break :blk switch (t.lane) {
                 // A min or max of an expression has no integer type zpq resolves.
@@ -939,7 +859,7 @@ fn compile(
                 const m = std.math.negate(n) catch return error.IntegerOverflowSub;
                 break :blk .{ .ty = .{ .int = expr_ast.IntType.ofValue(m) }, .node = .{ .int = m }, .lit = m };
             }
-            break :blk .{ .ty = v.ty, .node = .{ .neg = v } };
+            break :blk .{ .ty = v.ty, .node = .{ .neg = v }, .avg = v.avg };
         },
         .binary => |b| blk: {
             const left = try compile(arena, b.left.*, types, facts);
@@ -948,12 +868,13 @@ fn compile(
                 .float
             else if (left.ty == .dec or right.ty == .dec)
                 .{ .dec = if (b.op == .mul)
-                    try mulDec(left.ty.asDec(), right.ty.asDec())
+                    mulDec(left.ty.asDec(), right.ty.asDec()) catch |err|
+                        return if (left.avg or right.avg) error.AvgDecimalScaleTooLarge else err
                 else
                     expr_ast.Dec.addSub(left.ty.asDec(), right.ty.asDec()) }
             else
                 .{ .int = intOperation(left, right) };
-            break :blk .{ .ty = ty, .node = .{ .arith = .{ .op = b.op, .left = left, .right = right } } };
+            break :blk .{ .ty = ty, .node = .{ .arith = .{ .op = b.op, .left = left, .right = right } }, .avg = left.avg or right.avg };
         },
         .round => |r| blk: {
             const v = try compile(arena, r.value.*, types, facts);
@@ -965,17 +886,17 @@ fn compile(
                 .dec => |d| .{ .dec = expr_ast.roundedDec(d, r.digits) },
                 else => v.ty,
             };
-            break :blk .{ .ty = ty, .node = .{ .round = .{ .value = v, .digits = r.digits } } };
+            break :blk .{ .ty = ty, .node = .{ .round = .{ .value = v, .digits = r.digits } }, .avg = v.avg };
         },
         .abs => |inner| blk: {
             const v = try compile(arena, inner.*, types, facts);
-            break :blk .{ .ty = v.ty, .node = .{ .abs = v } };
+            break :blk .{ .ty = v.ty, .node = .{ .abs = v }, .avg = v.avg };
         },
         // The value's type, as DuckDB's: `other` only decides which rows are NULL.
         .nullif => |n| blk: {
             const value = try compile(arena, n.value.*, types, facts);
             const other = try compile(arena, n.other.*, types, facts);
-            break :blk .{ .ty = value.ty, .node = .{ .nullif = .{ .value = value, .other = other } } };
+            break :blk .{ .ty = value.ty, .node = .{ .nullif = .{ .value = value, .other = other } }, .avg = value.avg or other.avg };
         },
     };
     return out;
@@ -1006,10 +927,10 @@ fn eval(node: *const Compiled, row: []const scan.AggValue) Error!?Raw {
             .dec => |d| .{ .i = d.v },
             else => error.TypeMismatch,
         },
-        .mean => |m| return switch (row[m.column]) {
+        .mean => |c| return switch (row[c]) {
             .null_val => null,
             .avg => |a| if (a.count == 0) null else .{ .f = (a.sum orelse return null) / @as(f64, @floatFromInt(a.count)) },
-            .avg_dec => |a| if (a.count == 0) null else .{ .f = decimalMean(a.sum orelse return null, a.spec, a.count, m.rewritten) },
+            .avg_dec => |a| if (a.mean) |m| .{ .i = m } else null,
             else => error.TypeMismatch,
         },
         .int, .dec => |v| return .{ .i = v },
@@ -1059,7 +980,8 @@ fn eval(node: *const Compiled, row: []const scan.AggValue) Error!?Raw {
                         .mul => x * y,
                         .div => unreachable,
                     };
-                    if (@abs(v) >= @as(u256, @intCast(expr_ast.pow10(spec.precision)))) return error.DecimalOverflow;
+                    if (@abs(v) >= @as(u256, @intCast(expr_ast.pow10(spec.precision))))
+                        return if (a.left.avg or a.right.avg) error.AvgDecimalOverflow else error.DecimalOverflow;
                     return .{ .i = @intCast(v) };
                 },
             }
@@ -1095,11 +1017,6 @@ fn eval(node: *const Compiled, row: []const scan.AggValue) Error!?Raw {
 /// `v`, which must be a value of the DECIMAL `spec`: fewer digits than its precision.
 fn inPrecision(spec: expr_ast.Dec, v: i128) error{DecimalOverflow}!i128 {
     return if (@abs(v) >= @as(u128, @intCast(expr_ast.pow10(spec.precision)))) error.DecimalOverflow else v;
-}
-
-/// The double nearest `sum / 10^scale`, ties to even: DuckDB's cast of a DECIMAL to DOUBLE.
-fn decimalAsDouble(sum: i192, scale: u8) f64 {
-    return expr_ast.decimalToDouble(sum, scale);
 }
 
 /// How two values of `PostType`s order: exactly when both are integers or DECIMALs (at the larger scale), else as
@@ -1457,42 +1374,42 @@ test "HAVING keeps only TRUE groups before the cut; without GROUP BY it may leav
     try std.testing.expectEqual(@as(usize, 1), scalar.aggs.len);
 }
 
-test "a compared AVG over a DECIMAL filters and ranks by its DOUBLE, then answers its rounded mean" {
+test "an avg_state pair over a DECIMAL filters and ranks by the mean avg answers, so means that round alike tie" {
     const gpa = std.testing.allocator;
-    var out: scan.AggOutput = .{};
-    defer out.deinit(gpa);
-    // Rows (g, avg of a DECIMAL(4, 0)): one 1 among g values. 1/200, 1/201 and 1/202 all print 0.0050 at DECIMAL(8, 4);
-    // only the DOUBLE tells them apart, as DuckDB's does.
+    // Rows (g, the pair of one 1 among g values of a DECIMAL(4, 0)). 1/200, 1/201 and 1/202 all round to 0.0050 at
+    // the DECIMAL(8, 4) avg answers, which is the value both HAVING and the ranking read.
     const groups = [_]i64{ 200, 201, 202 };
-    const rows = try gpa.alloc([]const scan.AggValue, groups.len);
-    @memset(rows, &.{});
-    out.group_rows = rows;
-    for (rows, groups) |*row, g| {
-        const r = try gpa.alloc(scan.AggValue, 2);
-        r[0] = .{ .i = g };
-        r[1] = .{ .avg_dec = .{ .sum = 1, .count = g, .mean = 0, .spec = .{ .precision = 4, .scale = 0 } } };
-        row.* = r;
-    }
-    const cols = try gpa.alloc([]const u8, 2);
-    @memset(cols, "");
-    out.group_cols = cols;
-    const types = [_]scan.GroupColType{
-        .{ .lane = .i64, .nullable = true },
-        .{ .lane = .dec, .dec = .{ .precision = 8, .scale = 4 }, .nullable = true },
-    };
-    var col_types: ?[]const scan.GroupColType = &types;
-    const below: expr_ast.Having = .{ .cmp = .{ .column = 1, .op = .lt, .literal = .{ .number = "0.005" } } };
-    const program: ResultProgram = .{ .order = .{
-        .keys = &.{.{ .column = 1, .descending = false }},
-        .having = &below,
-    } };
-    try program.finish(gpa, &out, &col_types);
-    const got = out.group_rows.?;
-    try std.testing.expectEqual(@as(usize, 2), got.len);
-    for (got, [_]i128{ 202, 201 }) |row, g| {
-        try std.testing.expectEqual(g, row[0].i);
-        const printed: scan.AggValue = .{ .dec = .{ .v = 50, .spec = .{ .precision = 8, .scale = 4 } } };
-        try std.testing.expectEqual(printed, row[1]);
+    for ([_]struct { op: expr_ast.CmpOp, kept: usize }{
+        .{ .op = .eq, .kept = 3 },
+        .{ .op = .lt, .kept = 0 },
+        .{ .op = .gt, .kept = 0 },
+    }) |c| {
+        var out: scan.AggOutput = .{};
+        defer out.deinit(gpa);
+        const rows = try gpa.alloc([]const scan.AggValue, groups.len);
+        @memset(rows, &.{});
+        out.group_rows = rows;
+        for (rows, groups) |*row, g| {
+            const r = try gpa.alloc(scan.AggValue, 2);
+            r[0] = .{ .i = g };
+            r[1] = .{ .avg_dec = .{ .sum = 1, .count = g, .mean = 50, .spec = .{ .precision = 4, .scale = 0 } } };
+            row.* = r;
+        }
+        const cols = try gpa.alloc([]const u8, 2);
+        @memset(cols, "");
+        out.group_cols = cols;
+        const types = [_]scan.GroupColType{
+            .{ .lane = .i64, .nullable = true },
+            .{ .lane = .avg_dec, .dec = .{ .precision = 4, .scale = 0 }, .nullable = true },
+        };
+        var col_types: ?[]const scan.GroupColType = &types;
+        const having: expr_ast.Having = .{ .cmp = .{ .column = 1, .op = c.op, .literal = .{ .number = "0.005" } } };
+        const program: ResultProgram = .{ .order = .{
+            .keys = &.{.{ .column = 1, .descending = false }},
+            .having = &having,
+        } };
+        try program.finish(gpa, &out, &col_types);
+        try std.testing.expectEqual(c.kept, out.group_rows.?.len);
     }
 }
 
@@ -1549,44 +1466,27 @@ test "slab rows: compaction that runs out of memory leaves the rows as they were
     }
 }
 
-test "wide DECIMAL AVG preserves exact and rounded HAVING comparisons" {
-    const exact: i192 = 1 << 53;
-    try std.testing.expectEqual(@as(f64, 9007199254740992), wideAsFloat(exact));
-    try std.testing.expectEqual(@as(f64, 9007199254740992), wideAsFloat(exact + 1));
-    try std.testing.expectEqual(@as(f64, 9007199254740996), wideAsFloat(exact + 3));
-    try std.testing.expectEqual(@as(f64, -9007199254740992), wideAsFloat(-exact - 1));
-    for ([_]i192{ exact, exact + 1, exact + 3 }) |sum| {
+test "an avg_state pair compares exactly, to the digit, past what a double holds" {
+    const exact: i128 = 1 << 53;
+    // The means 2^53, 2^53 + 1 and 2^53 + 3 are one double apart or equal as doubles; as DECIMAL(38, 0) they differ.
+    for ([_]i128{ exact, exact + 1, exact + 3 }) |mean| {
         const value: scan.AggValue = .{ .avg_dec = .{
-            .sum = sum,
+            .sum = mean,
             .count = 1,
-            .mean = @intCast(sum),
+            .mean = mean,
             .spec = .{ .precision = 38, .scale = 0 },
         } };
-        const expected: std.math.Order = if (sum == exact + 3) .gt else .eq;
-        try std.testing.expectEqual(@as(?std.math.Order, expected), compareLiteral(value, .{ .number = "9007199254740992" }));
-        // Ordinary DECIMAL remains exact even where AVG's double representation rounds.
-        const decimal: scan.AggValue = .{ .dec = .{
-            .v = @intCast(sum),
-            .spec = .{ .precision = 38, .scale = 0 },
-        } };
-        try std.testing.expectEqual(@as(?std.math.Order, if (sum == exact) .eq else .gt), compareLiteral(decimal, .{ .number = "9007199254740992" }));
+        const want: std.math.Order = if (mean == exact) .eq else .gt;
+        try std.testing.expectEqual(@as(?std.math.Order, want), compareLiteral(value, .{ .number = "9007199254740992" }));
+        try std.testing.expectEqual(@as(?std.math.Order, want), compareCells(value, .{ .dec = .{ .v = exact, .spec = .{ .precision = 38, .scale = 0 } } }));
     }
-    if (@import("builtin").cpu.arch == .x86_64) {
-        var rng = std.Random.DefaultPrng.init(0x192f64);
-        for (0..10_000) |_| {
-            const sum = rng.random().int(i192);
-            const legacy: f64 = @floatFromInt(sum);
-            try std.testing.expectEqual(@as(u64, @bitCast(legacy)), @as(u64, @bitCast(wideAsFloat(sum))));
-            const value: scan.AggValue = .{ .avg_dec = .{
-                .sum = sum,
-                .count = 7,
-                .mean = null,
-                .spec = .{ .precision = 38, .scale = 9 },
-            } };
-            const expected = floatOrder(legacy / 1e9 / 7, 1e30);
-            try std.testing.expectEqual(@as(?std.math.Order, expected), compareLiteral(value, .{ .number = "1e30" }));
-        }
-    }
+    // No values is no mean, so UNKNOWN.
+    const none: scan.AggValue = .{ .avg_dec = .{ .sum = null, .count = 0, .mean = null, .spec = .{ .precision = 38, .scale = 0 } } };
+    try std.testing.expectEqual(@as(?std.math.Order, null), compareLiteral(none, .{ .number = "0" }));
+    // At the scale avg answers (DECIMAL(22, 6) for a DECIMAL(18, 2) argument), not the argument's.
+    const cents: scan.AggValue = .{ .avg_dec = .{ .sum = 203, .count = 2, .mean = 1_015_000, .spec = .{ .precision = 18, .scale = 2 } } };
+    try std.testing.expectEqual(@as(?std.math.Order, .eq), compareLiteral(cents, .{ .number = "1.015" }));
+    try std.testing.expectEqual(@as(?std.math.Order, .gt), compareLiteral(cents, .{ .number = "1.01" }));
 }
 
 fn threeColumnOutput(gpa: std.mem.Allocator, keys: []const []const u8, a: []const scan.AggValue, b: []const scan.AggValue) !scan.AggOutput {
@@ -1648,7 +1548,6 @@ test "finish computes derived columns once per group, typed as SQL types them, t
         .order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .hidden = &post_hidden, .post = true },
         .select = &post_select,
         .calls = &post_calls,
-        .grouped = true,
         .visible = 3,
     };
     // The strategies before this stage cut nothing, and see neither key nor hidden-term positions.
@@ -1691,7 +1590,6 @@ test "HAVING reads its columns first: a group it drops is never evaluated" {
         .order = .{ .hidden = &post_hidden, .post = true, .having = &only_a },
         .select = &select,
         .calls = &post_calls,
-        .grouped = true,
     };
     try with_having.finish(gpa, &kept, &col_types);
     try std.testing.expectEqual(@as(usize, 1), kept.group_rows.?.len);
@@ -1704,7 +1602,6 @@ test "HAVING reads its columns first: a group it drops is never evaluated" {
         .order = .{ .hidden = &post_hidden, .post = true },
         .select = &select,
         .calls = &post_calls,
-        .grouped = true,
     };
     try std.testing.expectError(error.IntegerOverflowMul, without.finish(gpa, &all, &col_types));
 }
@@ -1725,7 +1622,6 @@ test "HAVING compares two result columns, and a derived column against a literal
         .order = .{ .hidden = &post_hidden, .post = true, .having = &having },
         .select = &post_select,
         .calls = &post_calls,
-        .grouped = true,
     };
     try program.finish(gpa, &out, &col_types);
     try std.testing.expectEqual(@as(usize, 2), out.group_rows.?.len);
@@ -1746,8 +1642,7 @@ fn evalPostInts(
 ) !scan.AggValue {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const rewritten: [16]bool = @splat(false);
-    const program = try compile(arena.allocator(), e, types, .{ .ints = ints, .rewritten = rewritten[0..types.len] });
+    const program = try compile(arena.allocator(), e, types, .{ .ints = ints });
     return postCell(program.ty, try eval(program, row));
 }
 
@@ -1774,7 +1669,7 @@ test "post-aggregate arithmetic types and rounds as DuckDB does" {
         .{ .dec = .{ .v = 250000, .spec = .{ .precision = 38, .scale = 4 } } },
         .{ .i = 7 },
         .{ .f = 2.5 },
-        .{ .avg_dec = .{ .sum = 5000, .count = 2, .mean = 2500, .spec = .{ .precision = 18, .scale = 2 } } },
+        .{ .avg_dec = .{ .sum = 5000, .count = 2, .mean = 25_000_000, .spec = .{ .precision = 18, .scale = 2 } } },
     };
     // DECIMAL(38,2) * DECIMAL(38,4) is DECIMAL(38,6), exactly: 123.45 * 25 = 3086.25.
     const product = try evalPostInts(.{ .binary = .{ .op = .mul, .left = &col0, .right = &col1 } }, &types, &ints, &row);
@@ -1783,13 +1678,15 @@ test "post-aggregate arithmetic types and rounds as DuckDB does" {
     // `+` takes the larger scale; an integer widens to DECIMAL.
     const sum = try evalPostInts(.{ .binary = .{ .op = .add, .left = &col0, .right = &.{ .col = .{ .column = 2 } } } }, &types, &ints, &row);
     try std.testing.expectEqual(@as(i128, 12345 + 700), sum.dec.v);
-    // `/` is DOUBLE, for integers and DECIMALs alike; an AVG's decimal mean is a double already.
+    // `/` is DOUBLE, for integers and DECIMALs alike.
     const quotient = try evalPostInts(.{ .binary = .{ .op = .div, .left = &.{ .col = .{ .column = 2 } }, .right = &.{ .number = "2" } } }, &types, &ints, &row);
     try std.testing.expectEqual(@as(f64, 3.5), quotient.f);
     const ratio_dec = try evalPostInts(.{ .binary = .{ .op = .div, .left = &col0, .right = &col1 } }, &types, &ints, &row);
     try std.testing.expectEqual(@as(f64, 123.45 / 25.0), ratio_dec.f);
-    // An AVG over a DECIMAL is the exact sum over the count: 50.00 / 2.
-    try std.testing.expectEqual(@as(f64, 25.0), (try evalPostInts(mean4, &types, &ints, &row)).f);
+    // An AVG over a DECIMAL(18, 2) is the DECIMAL(22, 6) of the exact sum over the count: 50.00 / 2.
+    const avg = try evalPostInts(mean4, &types, &ints, &row);
+    try std.testing.expectEqual(@as(i128, 25_000_000), avg.dec.v);
+    try std.testing.expectEqual(expr_ast.Dec{ .precision = 22, .scale = 6 }, avg.dec.spec);
     // Double arithmetic stays double; NULL propagates; a zero divisor is an infinity, 0/0 NaN.
     const sum_f = try evalPostInts(.{ .binary = .{ .op = .add, .left = &.{ .col = .{ .column = 3 } }, .right = &.{ .number = "1" } } }, &types, &ints, &row);
     try std.testing.expectEqual(@as(f64, 3.5), sum_f.f);
@@ -1927,73 +1824,54 @@ test "narrow DECIMAL products keep 18 digits, as DuckDB's do" {
     try std.testing.expectError(error.DecimalOverflow, evalPost(binary(.mul, &intCol(0), &intCol(0)), &types, &row));
 }
 
-test "an AVG over a DECIMAL is the exact mean rounded once, never the rounded DECIMAL mean" {
-    const types = [_]scan.GroupColType{.{ .lane = .avg_dec, .dec = .{ .precision = 18, .scale = 0 }, .nullable = true }};
+test "an AVG over a DECIMAL is the DECIMAL mean of its type, rounded once, wherever an expression reads it" {
+    const p18: expr_ast.Dec = .{ .precision = 18, .scale = 0 };
+    const types = [_]scan.GroupColType{.{ .lane = .avg_dec, .dec = p18, .nullable = true }};
     const mean: expr_ast.PostExpr = .{ .col = .{ .column = 0, .mean = true } };
-    // One 1 among 201 values: 1/201 is 0.004975..., which round(., 2) takes to 0.0. The DECIMAL mean 0.0050 rounds up.
-    const row = [_]scan.AggValue{.{ .avg_dec = .{ .sum = 1, .count = 201, .mean = 0, .spec = .{ .precision = 18, .scale = 0 } } }};
+    // One 1 among 201 values: 1/201 is 0.004975..., which DECIMAL(22, 4) holds as 0.0050 and ROUND takes to 0.01.
+    const row = [_]scan.AggValue{.{ .avg_dec = .{ .sum = 1, .count = 201, .mean = 50, .spec = p18 } }};
+    const got = try evalPost(mean, &types, &row);
+    try std.testing.expectEqual(@as(i128, 50), got.dec.v);
+    try std.testing.expectEqual(expr_ast.Dec{ .precision = 22, .scale = 4 }, got.dec.spec);
     const r = try evalPost(.{ .round = .{ .value = &mean, .digits = 2 } }, &types, &row);
-    try std.testing.expectEqual(@as(f64, 0.0), r.f);
-    try std.testing.expectEqual(@as(f64, 1.0 / 201.0), (try evalPost(mean, &types, &row)).f);
-    // 0.00, 0.01, 0.01 at scale 2: sum 2, count 3, the double nearest to 1/150.
-    const cents = [_]scan.AggValue{.{ .avg_dec = .{ .sum = 2, .count = 3, .mean = 1, .spec = .{ .precision = 18, .scale = 2 } } }};
-    try std.testing.expectEqual(@as(f64, 1.0 / 150.0), (try evalPost(mean, &types, &cents)).f);
-    // No values is NULL; a sum past 128 bits still averages.
-    const none = [_]scan.AggValue{.{ .avg_dec = .{ .sum = null, .count = 0, .mean = null, .spec = .{ .precision = 18, .scale = 0 } } }};
+    try std.testing.expectEqual(@as(i128, 1), r.dec.v);
+    try std.testing.expectEqual(@as(u8, 2), r.dec.spec.scale);
+    // No values is NULL, however wide the sum was.
+    const none = [_]scan.AggValue{.{ .avg_dec = .{ .sum = null, .count = 0, .mean = null, .spec = p18 } }};
     try std.testing.expect((try evalPost(mean, &types, &none)) == .null_val);
-    const huge = [_]scan.AggValue{.{ .avg_dec = .{ .sum = @as(i192, 1) << 150, .count = 2, .mean = null, .spec = .{ .precision = 38, .scale = 0 } } }};
-    try std.testing.expectEqual(@as(f64, 0x1p149), (try evalPost(mean, &types, &huge)).f);
-    // An AVG of integers or doubles is its avg_state pair's sum over its count.
+    // At p = 38 the type is the argument's own: the mean of two near-10^38 values fits though their sum does not.
+    const p38: expr_ast.Dec = .{ .precision = 38, .scale = 0 };
+    const top: i128 = expr_ast.pow10(38) - 1;
+    const wide_types = [_]scan.GroupColType{.{ .lane = .avg_dec, .dec = p38, .nullable = true }};
+    const wide = [_]scan.AggValue{.{ .avg_dec = .{ .sum = 2 * @as(i192, top), .count = 2, .mean = top, .spec = p38 } }};
+    const w = try evalPost(mean, &wide_types, &wide);
+    try std.testing.expectEqual(top, w.dec.v);
+    try std.testing.expectEqual(p38, w.dec.spec);
+    // The product of that mean is typed by the ordinary DECIMAL rules, so it overflows rather than wrapping.
+    const three: expr_ast.PostExpr = .{ .number = "3" };
+    const triple: expr_ast.PostExpr = .{ .binary = .{ .op = .mul, .left = &mean, .right = &three } };
+    try std.testing.expectError(error.AvgDecimalOverflow, evalPost(triple, &wide_types, &wide));
+    // An AVG of integers or doubles is its avg_state pair's sum over its count, a DOUBLE.
     const pair = [_]scan.GroupColType{.{ .lane = .avg, .nullable = true }};
     try std.testing.expectEqual(@as(f64, 2.5), (try evalPost(mean, &pair, &.{.{ .avg = .{ .sum = 5, .count = 2 } }})).f);
     try std.testing.expect((try evalPost(mean, &pair, &.{.{ .avg = .{ .sum = null, .count = 0 } }})) == .null_val);
 }
 
-/// `e` over one column with the AVG plan chosen: DuckDB's rewrite (no GROUP BY, no FILTER) or the aggregate's own.
-fn evalPostPlan(e: expr_ast.PostExpr, types: []const scan.GroupColType, row: []const scan.AggValue, rewritten: bool) !scan.AggValue {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const ints: [16]?expr_ast.IntType = @splat(null);
-    const plan: [16]bool = @splat(rewritten);
-    const program = try compile(arena.allocator(), e, types, .{ .ints = ints[0..types.len], .rewritten = plan[0..types.len] });
-    return postCell(program.ty, try eval(program, row));
-}
-
-test "a high-scale DECIMAL AVG is DuckDB's double on each plan: the grouped finalizer's and the ungrouped rewrite's" {
-    // 0.145 as DECIMAL(38, 37), one value among two rows, one NULL. Grouped, DuckDB divides the sum by the double
-    // 10^37 (which is not 10^37) in long double: 0.14500000000000002, and round(., 2) is 0.15. With no GROUP BY it
-    // casts the sum to a double first: 0.145, and 0.14. Both verified against DuckDB 2.0.0.
-    const types = [_]scan.GroupColType{.{ .lane = .avg_dec, .dec = .{ .precision = 38, .scale = 37 }, .nullable = true }};
-    const mean: expr_ast.PostExpr = .{ .col = .{ .column = 0, .mean = true } };
-    const spec: expr_ast.Dec = .{ .precision = 38, .scale = 37 };
-    const row = [_]scan.AggValue{.{ .avg_dec = .{ .sum = 145 * std.math.pow(i192, 10, 34), .count = 1, .mean = null, .spec = spec } }};
-    try std.testing.expectEqual(@as(f64, 0.14500000000000002), (try evalPostPlan(mean, &types, &row, false)).f);
-    try std.testing.expectEqual(@as(f64, 0.145), (try evalPostPlan(mean, &types, &row, true)).f);
-    const rounded: expr_ast.PostExpr = .{ .round = .{ .value = &mean, .digits = 2 } };
-    try std.testing.expectEqual(@as(f64, 0.15), (try evalPostPlan(rounded, &types, &row, false)).f);
-    try std.testing.expectEqual(@as(f64, 0.14), (try evalPostPlan(rounded, &types, &row, true)).f);
-    // Up to 4 digits of precision the finalizer is in double, as DuckDB's SMALLINT states are.
-    const small = [_]scan.AggValue{.{ .avg_dec = .{ .sum = 123 + 456 + 789, .count = 3, .mean = null, .spec = .{ .precision = 4, .scale = 3 } } }};
-    const small_types = [_]scan.GroupColType{.{ .lane = .avg_dec, .dec = .{ .precision = 4, .scale = 3 }, .nullable = true }};
-    try std.testing.expectEqual(@as(f64, 0.456), (try evalPostPlan(mean, &small_types, &small, false)).f);
-    try std.testing.expectEqual(@as(f64, 0.456), (try evalPostPlan(mean, &small_types, &small, true)).f);
-}
-
 test "a DECIMAL becomes the double nearest it, ties to even, however far below a tie it sits" {
-    try std.testing.expectEqual(@as(f64, 1), decimalAsDouble(1, 0));
-    try std.testing.expectEqual(@as(f64, -0.3), decimalAsDouble(-3, 1));
-    try std.testing.expectEqual(@as(f64, 0.145), decimalAsDouble(145 * std.math.pow(i192, 10, 34), 37));
+    try std.testing.expectEqual(@as(f64, 1), expr_ast.decimalToDouble(1, 0));
+    try std.testing.expectEqual(@as(f64, -0.3), expr_ast.decimalToDouble(-3, 1));
+    try std.testing.expectEqual(@as(f64, 0.145), expr_ast.decimalToDouble(145 * std.math.pow(i192, 10, 34), 37));
     // 2^53 + 1 is a tie between 2^53 and 2^53 + 2: the even one. 2^53 + 3 is a tie between two odd multiples of 2.
     const two53: i192 = 1 << 53;
-    try std.testing.expectEqual(@as(f64, 0x1p53), decimalAsDouble(two53 + 1, 0));
-    try std.testing.expectEqual(@as(f64, 0x1p53 + 4), decimalAsDouble(two53 + 3, 0));
+    try std.testing.expectEqual(@as(f64, 0x1p53), expr_ast.decimalToDouble(two53 + 1, 0));
+    try std.testing.expectEqual(@as(f64, 0x1p53 + 4), expr_ast.decimalToDouble(two53 + 3, 0));
     // A tie plus a digit 19 places below the point: above the tie, so up. A quotient kept in 113 bits loses that digit.
     const ten19 = std.math.pow(i192, 10, 19);
-    try std.testing.expectEqual(@as(f64, 0x1p53 + 2), decimalAsDouble((two53 + 1) * ten19 + 1, 19));
-    try std.testing.expectEqual(@as(f64, 0x1p53), decimalAsDouble((two53 + 1) * ten19 - 1, 19));
-    try std.testing.expectEqual(@as(f64, 0x1p53), decimalAsDouble((two53 + 1) * ten19, 19));
+    try std.testing.expectEqual(@as(f64, 0x1p53 + 2), expr_ast.decimalToDouble((two53 + 1) * ten19 + 1, 19));
+    try std.testing.expectEqual(@as(f64, 0x1p53), expr_ast.decimalToDouble((two53 + 1) * ten19 - 1, 19));
+    try std.testing.expectEqual(@as(f64, 0x1p53), expr_ast.decimalToDouble((two53 + 1) * ten19, 19));
     // Sums past 128 bits still convert.
-    try std.testing.expectEqual(@as(f64, 0x1p150), decimalAsDouble(@as(i192, 1) << 150, 0));
+    try std.testing.expectEqual(@as(f64, 0x1p150), expr_ast.decimalToDouble(@as(i192, 1) << 150, 0));
 }
 
 test "ROUND of a DECIMAL fails where the result leaves the precision, and not before" {
@@ -2108,8 +1986,7 @@ test "finish with computed columns leaves the answer whole when it runs out of m
                 .order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .hidden = &post_hidden, .post = true, .having = &having, .limit = 1 },
                 .select = &post_select,
                 .calls = &post_calls,
-                .grouped = true,
-            };
+                    };
             try program.finish(gpa, &out, &col_types);
             try std.testing.expectEqualStrings("b", out.group_rows.?[0][0].s);
         }
@@ -2130,7 +2007,7 @@ test "a result column's scan column, and whether ranking, HAVING or a computed c
         .{ .expr = "round(s / 2)", .alias = "r", .role = .derived, .post = &rounded },
     };
     const by_r = [_]expr_ast.OrderKey{.{ .column = 3, .descending = true }};
-    const p: ResultProgram = .{ .order = .{ .keys = &by_r, .limit = 10, .post = true }, .select = &select, .grouped = true };
+    const p: ResultProgram = .{ .order = .{ .keys = &by_r, .limit = 10, .post = true }, .select = &select };
     try std.testing.expectEqual(@as(?usize, 0), p.scanColumn(0));
     try std.testing.expectEqual(@as(?usize, 2), p.scanColumn(2));
     try std.testing.expectEqual(@as(?usize, null), p.scanColumn(3));
@@ -2141,7 +2018,7 @@ test "a result column's scan column, and whether ranking, HAVING or a computed c
     try std.testing.expect(!p.readsScanColumn(0));
     // Ranked by name itself, it is.
     const by_name = [_]expr_ast.OrderKey{.{ .column = 1, .descending = false }};
-    const q: ResultProgram = .{ .order = .{ .keys = &by_name, .limit = 10, .post = true }, .select = &select, .grouped = true };
+    const q: ResultProgram = .{ .order = .{ .keys = &by_name, .limit = 10, .post = true }, .select = &select };
     try std.testing.expect(q.readsScanColumn(1));
 }
 
@@ -2161,7 +2038,7 @@ test "post-aggregate reserved rows widen in place and stay whole on allocation f
             var col_types: ?[]const scan.GroupColType = &scan_types;
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            const compiled = try compile(arena.allocator(), .{ .number = "1" }, &.{}, .{ .ints = &.{}, .rewritten = &.{} });
+            const compiled = try compile(arena.allocator(), .{ .number = "1" }, &.{}, .{ .ints = &.{} });
             const programs = [_]?*const Compiled{ null, compiled, compiled, null, null };
             const types = [_]scan.GroupColType{ scan_types[0], scan_types[2], scan_types[2], scan_types[1], scan_types[2] };
             const p: ResultProgram = .{ .select = &post_select, .order = .{ .hidden = &post_hidden }, .workers = 8 };
@@ -2205,7 +2082,7 @@ test "post-aggregate parallel evaluation preserves the earliest row error" {
         .left = &add,
         .right = &.{ .col = .{ .column = 1 } },
     } };
-    const program = try compile(arena, expr, &types, .{ .ints = &.{ .i32, .i32 }, .rewritten = &.{ false, false } });
+    const program = try compile(arena, expr, &types, .{ .ints = &.{ .i32, .i32 } });
     const programs = [_]?*const Compiled{ null, null, program };
     for ([_]usize{ 1, 8 }) |workers| {
         for (rows) |row| {

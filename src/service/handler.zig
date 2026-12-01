@@ -1117,6 +1117,21 @@ fn writeDecimalNames(w: *std.Io.Writer, ar: engine.AggResult) !void {
     if (sep.len == 1) try w.writeByte(']');
 }
 
+/// `,"avg_decimal":{...}`: the argument type of each AVG over a DECIMAL in a partial, by answer column name, so a
+/// coordinator finalizes the merged sum and count at the type `Dec.avg` gives it. Always present, `{}` when no AVG is
+/// over a DECIMAL.
+fn writeAvgDecimal(w: *std.Io.Writer, ar: engine.AggResult) !void {
+    try w.writeAll(",\"avg_decimal\":{");
+    var sep: []const u8 = "";
+    for (ar.answer_types, 0..) |ty, ci| if (ty.avg_arg) |arg| {
+        try w.writeAll(sep);
+        sep = ",";
+        try engine.writeJsonQuoted(w, if (ar.output.group_cols) |cols| cols[ci] else ar.output.aggs[ci].alias);
+        try w.print(":{{\"precision\":{d},\"scale\":{d}}}", .{ arg.precision, arg.scale });
+    };
+    try w.writeByte('}');
+}
+
 /// The DECIMAL columns of a SQL answer, as `writeDecimalNames` writes them.
 fn writeDecimalList(w: *std.Io.Writer, names: []const []const u8) !void {
     if (names.len == 0) return;
@@ -1176,6 +1191,7 @@ fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, poo
     if (partial) |members| {
         try w.print(",\"partial_version\":{d},", .{request.partial_version});
         try w.writeAll(members);
+        try writeAvgDecimal(w, ar);
         try w.writeAll(",\"schema_fingerprint\":");
         if (ar.schema_fingerprint) |fp| {
             try w.print("\"{s}\"", .{std.fmt.bytesToHex(fp, .lower)});

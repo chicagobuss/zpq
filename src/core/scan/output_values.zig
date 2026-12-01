@@ -16,9 +16,9 @@ pub const AggValue = union(enum) {
     s: []const u8,
     /// Exact DECIMAL: unscaled value and its type. Printed as exact text, written as DECIMAL. Also avg's mean.
     dec: DecValue,
-    /// avg_state over a DECIMAL, or an avg HAVING or ORDER BY compares (`AggCall.compared`): the exact sum and count,
-    /// which re-aggregate, and the mean rounded to the argument's type, never printed. HAVING and the ranking read
-    /// the DOUBLE an expression reads (`expr_ast.decimalMean`), never a rounded mean.
+    /// avg_state over a DECIMAL: the exact sum and count at `spec`, which re-aggregate, and the mean `avg` of the same
+    /// values answers (`spec.avg()`: rounded once to its scale), never printed. HAVING, the ranking and an expression
+    /// over the pair read that mean, so they agree with a bare avg.
     /// The sum may pass 38 digits while the mean fits (two values near 10^38); JSON prints it whole, and only `-o`,
     /// whose `__sum` column is DECIMAL(38, s), refuses it. `sum` and `mean` are NULL when count is 0.
     avg_dec: struct { sum: ?i192, count: i64, mean: ?i128, spec: expr_ast.Dec },
@@ -84,10 +84,7 @@ pub fn sortKey(v: AggValue) SortKey {
         .f => |f| .{ .float = f },
         .avg => |a| if (a.sum) |s| .{ .float = s / @as(f64, @floatFromInt(a.count)) } else .none,
         .dec => |d| .{ .dec = d },
-        .avg_dec => |a| if (a.sum != null and a.count > 0)
-            .{ .float = expr_ast.decimalMean(a.sum.?, a.spec, a.count, false) }
-        else
-            .none,
+        .avg_dec => |a| if (a.mean) |m| .{ .dec = .{ .v = m, .spec = a.spec.avg() } } else .none,
         .s => |s| .{ .bytes = s },
         .null_val => .none,
     };

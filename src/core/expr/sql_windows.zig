@@ -114,13 +114,6 @@ const Builder = struct {
         return self.input(try self.unparse(node));
     }
 
-    /// `column` for what a window reads the value of (a key it partitions or orders by, its argument): a bare AVG is
-    /// staged as the DOUBLE an AVG in an expression reads (`avg(x) + 0`), not as the rounded DECIMAL mean it prints.
-    fn key(self: *Builder, node: *c.LpNode, what: []const u8) Error![]const u8 {
-        if (!bareAvg(node)) return self.column(node, what);
-        return self.input(try std.fmt.allocPrint(self.arena, "{s} + 0", .{try self.unparse(node)}));
-    }
-
     /// `node` for the final query: a window call its column, a window-free expression its input column, and an
     /// operation on those rebuilt around them.
     fn lower(self: *Builder, node: *c.LpNode) Error![]const u8 {
@@ -174,15 +167,11 @@ const Builder = struct {
         }
     }
 
-    /// An operand of an operation: a literal stays in place, anything else is lowered. A bare AVG here is a value an
-    /// operation or a QUALIFY comparison reads, so it is staged as its DOUBLE (`key`), not the rounded DECIMAL mean.
+    /// An operand of an operation: a literal stays in place, anything else is lowered.
     fn operand(self: *Builder, node: *c.LpNode) Error![]const u8 {
         switch (node.kind) {
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => return self.unparse(node),
-            else => {
-                if (bareAvg(node)) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.key(node, "operand")});
-                return self.lower(node);
-            },
+            else => return self.lower(node),
         }
     }
 
@@ -416,14 +405,14 @@ const Builder = struct {
             .ranking => if (nargs != 0) return self.why.set("{s} takes no arguments", .{raw}),
             .offset => {
                 if (nargs < 1 or nargs > 3) return self.why.set("{s} takes a value, an offset and a default", .{raw});
-                call.arg = try self.key(f.args.items[0] orelse return error.SqlParseError, "argument");
+                call.arg = try self.column(f.args.items[0] orelse return error.SqlParseError, "argument");
                 if (nargs >= 2) call.offset = try self.literalInt(f.args.items[1], "the offset of lag / lead");
                 if (nargs == 3) call.default = try self.default(f.args.items[2] orelse return error.SqlParseError);
             },
             .value => {
                 const want: usize = if (call.func == .nth_value) 2 else 1;
                 if (nargs != want) return self.why.set("{s} takes {d} argument(s)", .{ raw, want });
-                call.arg = try self.key(f.args.items[0] orelse return error.SqlParseError, "argument");
+                call.arg = try self.column(f.args.items[0] orelse return error.SqlParseError, "argument");
                 if (call.func == .nth_value) {
                     call.offset = try self.literalInt(f.args.items[1], "the n of nth_value");
                     if (call.offset < 1) return self.why.set("the n of nth_value must be at least 1", .{});
@@ -441,7 +430,7 @@ const Builder = struct {
                     if (call.func != .count) return self.why.set("{s}(*) is not supported", .{raw});
                     call.func = .count_star;
                 } else if (nargs != 1) return self.why.set("{s} takes one argument", .{raw}) else {
-                    call.arg = try self.key(f.args.items[0] orelse return error.SqlParseError, "argument");
+                    call.arg = try self.column(f.args.items[0] orelse return error.SqlParseError, "argument");
                 }
             },
         }
@@ -451,7 +440,7 @@ const Builder = struct {
         var sort: std.ArrayList(wp.SortKey) = .empty;
         var order: std.ArrayList([]const u8) = .empty;
         for (0..@intCast(wd.partition_by.count)) |i| {
-            const col = try self.key(wd.partition_by.items[i] orelse return error.SqlParseError, "PARTITION BY");
+            const col = try self.column(wd.partition_by.items[i] orelse return error.SqlParseError, "PARTITION BY");
             var seen = false;
             for (partition.items) |p| seen = seen or std.mem.eql(u8, p, col);
             if (seen) continue;
@@ -461,7 +450,7 @@ const Builder = struct {
         for (0..@intCast(wd.order_by.count)) |i| {
             const term: *c.LpNode = wd.order_by.items[i] orelse return error.SqlParseError;
             const t = term.u.order_term;
-            const col = try self.key(t.expr orelse return error.SqlParseError, "ORDER BY");
+            const col = try self.column(t.expr orelse return error.SqlParseError, "ORDER BY");
             try order.append(self.arena, col);
             try sort.append(self.arena, .{
                 .column = col,
@@ -543,31 +532,6 @@ fn sameSort(a: []const wp.SortKey, b: []const wp.SortKey) bool {
         if ((x.nulls_first orelse false) != (y.nulls_first orelse false)) return false;
     }
     return true;
-}
-
-/// Whether `node` is a bare `avg(...)`, an aggregate call and no window function.
-fn bareAvg(node: *const c.LpNode) bool {
-    if (node.kind != c.LP_EXPR_FUNCTION or node.u.function.over != null or node.u.function.name == null) return false;
-    return std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), "avg");
-}
-
-/// The expression an outer ORDER BY term sorts by: the select item a position or an output name gives, else itself.
-fn orderedItem(sel: anytype, names: []const []const u8, expr: *c.LpNode) *c.LpNode {
-    const at: ?usize = if (expr.kind == c.LP_EXPR_LITERAL_INT) blk: {
-        const pos = std.fmt.parseInt(usize, std.mem.span(expr.u.literal.value), 10) catch break :blk null;
-        break :blk if (pos >= 1) pos - 1 else null;
-    } else if (expr.kind == c.LP_EXPR_COLUMN_REF and expr.u.column_ref.table == null) blk: {
-        const col = std.mem.span(expr.u.column_ref.column);
-        for (names, 0..) |al, idx| {
-            const bare = if (al.len >= 2 and al[0] == '"') al[1 .. al.len - 1] else al;
-            if (std.ascii.eqlIgnoreCase(bare, col)) break :blk idx;
-        }
-        break :blk null;
-    } else null;
-    const idx = at orelse return expr;
-    if (idx >= @as(usize, @intCast(sel.result_columns.count))) return expr;
-    const rc: *c.LpNode = sel.result_columns.items[idx] orelse return expr;
-    return if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse expr else rc;
 }
 
 fn hasWindow(node: *c.LpNode) !bool {
@@ -729,12 +693,7 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
             const expr: *c.LpNode = t.expr orelse return error.SqlParseError;
             if (i > 0) try tail.appendSlice(arena, ", ");
             var named = false;
-            // A bare AVG, written or named by position or alias, sorts by its value (`key`); the item still shows it.
-            const item = orderedItem(sel, aliases.items, expr);
-            if (bareAvg(item)) {
-                try tail.print(arena, "\"{s}\"", .{try b.key(item, "ORDER BY")});
-                named = true;
-            } else if (expr.kind == c.LP_EXPR_LITERAL_INT) {
+            if (expr.kind == c.LP_EXPR_LITERAL_INT) {
                 try tail.appendSlice(arena, std.mem.span(expr.u.literal.value));
                 named = true;
             } else if (expr.kind == c.LP_EXPR_COLUMN_REF and expr.u.column_ref.table == null) {
@@ -820,45 +779,6 @@ test "QUALIFY is the final query's WHERE over the window columns, and a column o
     try std.testing.expect(std.mem.indexOf(u8, filtered.final_where, "\"w0\"") == null);
     // Without the table's columns the name cannot be told, and is refused rather than guessed.
     try std.testing.expectError(error.WindowNotSupported, build(a, text, &why, null));
-}
-
-test "a window partitions, orders by and reads its argument of a bare AVG as the DOUBLE" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var why: Refusal = .{};
-    const plan = try build(a, "SELECT g, avg(d) AS m, rank() OVER (PARTITION BY avg(e) ORDER BY avg(d)) AS r, lag(avg(d)) OVER (ORDER BY g) AS p FROM t GROUP BY g", &why, &.{ "g", "d", "e" });
-    try std.testing.expect(std.mem.indexOf(u8, plan.input_sql, "avg(d) AS \"c1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plan.input_sql, "avg(e) + 0 AS") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plan.input_sql, "avg(d) + 0 AS") != null);
-    // The argument alone reads it too: `max(avg(d))` is the largest DOUBLE mean, not the largest rounded one.
-    const arg = try build(a, "SELECT g, max(avg(d)) OVER () AS w FROM t GROUP BY g", &why, &.{ "g", "d" });
-    try std.testing.expect(std.mem.indexOf(u8, arg.input_sql, "avg(d) + 0 AS") != null);
-    try std.testing.expect(std.mem.indexOf(u8, arg.input_sql, "avg(d) AS") == null);
-    // The query's own ORDER BY sorts a bare AVG, written, by position or by alias, by that DOUBLE too.
-    for ([_][:0]const u8{
-        "SELECT g, avg(d) AS m, count(*) OVER () AS n FROM t GROUP BY g ORDER BY avg(d), g DESC",
-        "SELECT g, avg(d) AS m, count(*) OVER () AS n FROM t GROUP BY g ORDER BY m, g DESC",
-        "SELECT g, avg(d) AS m, count(*) OVER () AS n FROM t GROUP BY g ORDER BY 2, g DESC",
-    }) |sql| {
-        const sorted = try build(a, sql, &why, &.{ "g", "d" });
-        try std.testing.expect(std.mem.indexOf(u8, sorted.input_sql, "avg(d) AS \"c1\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, sorted.input_sql, "avg(d) + 0 AS \"c2\"") != null);
-        try std.testing.expect(std.mem.startsWith(u8, sorted.final_tail, "ORDER BY \"c2\", "));
-    }
-    // QUALIFY compares a bare AVG, written or by alias, and an operation reads one, by that DOUBLE.
-    for ([_][2][:0]const u8{
-        .{ "SELECT g, row_number() OVER (ORDER BY g) AS rn FROM t GROUP BY g QUALIFY avg(d) = 0.5", "(\"@\" = 0.5)" },
-        .{ "SELECT g, avg(d) AS m, row_number() OVER (ORDER BY g) AS rn FROM t GROUP BY g QUALIFY m BETWEEN 0.4 AND 0.6", "(\"@\" BETWEEN 0.4 AND 0.6)" },
-        .{ "SELECT g, avg(d) AS m, row_number() OVER (ORDER BY g) AS rn FROM t GROUP BY g QUALIFY avg(d) + rn > 1", "((\"@\" + \"" },
-    }) |case| {
-        const q = try build(a, case[0], &why, &.{ "g", "d" });
-        const staged = "avg(d) + 0 AS \"";
-        const at = (std.mem.indexOf(u8, q.input_sql, staged) orelse return error.TestUnexpectedResult) + staged.len;
-        const name = q.input_sql[at..][0..std.mem.indexOfScalar(u8, q.input_sql[at..], '"').?];
-        const want = try std.mem.replaceOwned(u8, a, case[1], "@", name);
-        try std.testing.expect(std.mem.startsWith(u8, q.final_where, want));
-    }
 }
 
 test "QUALIFY binds a name to the last select item of that alias, in any select item and anywhere in the condition" {

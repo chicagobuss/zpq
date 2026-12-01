@@ -271,7 +271,7 @@ test "fanout Invoke retries transient failures exactly once per split and report
                     req.replyAndClose(a, self.fault.status, headers, body) catch return;
                 } else {
                     req.replyAndClose(a, 200, "",
-                        \\{"partial_version":1,"schema_fingerprint":"s","plan_digest":"p","groups":[],"aggregates":[{"function":"count","name":"n"}],"agg":{"_a0":1}}
+                        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"count","name":"n"}],"agg":{"_a0":1}}
                     ) catch return;
                 }
             }

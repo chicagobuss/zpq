@@ -1313,12 +1313,11 @@ test "DECIMAL aggregates and arithmetic are exact, on every decode path and work
         .{ .alias = "neg", .v = 15150, .p = 38, .s = 2 },
         .{ .alias = "co", .v = 3670000, .p = 38, .s = 2 },
         .{ .alias = "cc", .v = 3649800, .p = 38, .s = 2 },
-        // avg keeps the argument's type, rounded half away from zero: 36700.00 / 133 = 275.939...
-        // avg over DECIMAL(15,2) is DECIMAL(19,6); over DECIMAL(38,10) its own type. avg_state ranks by the mean
-        // at the argument's scale.
+        // avg over DECIMAL(15,2) is DECIMAL(19,6), rounded half away from zero: 36700.00 / 133 = 275.939...; over
+        // DECIMAL(38,10) its own type. avg_state's pair ranks and compares by the same mean.
         .{ .alias = "adn", .v = 275939850, .p = 19, .s = 6 },
         .{ .alias = "a38", .v = 1495000000000, .p = 38, .s = 10 },
-        .{ .alias = "sadn", .v = 27594, .p = 15, .s = 2 },
+        .{ .alias = "sadn", .v = 275939850, .p = 19, .s = 6 },
     };
     const aggregate =
         "sum(d9) AS s9, min(d9) AS mn9, max(d9) AS mx9, sum(d18) AS s18, sum(d38) AS s38, min(d38) AS mn38, " ++

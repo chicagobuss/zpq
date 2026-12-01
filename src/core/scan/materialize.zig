@@ -42,7 +42,7 @@ pub fn materializeOne(gpa: std.mem.Allocator, call: expr_agg.AggCall, state: exp
             .dec => decValue(state.max_d, expr_agg.resultDec(call)),
             .avg_f64, .avg_dec => unreachable,
         },
-        .avg => if (call.state or (call.compared and call.result == .avg_dec))
+        .avg => if (call.state)
             try avgStateValue(call, state)
         else if (call.result == .avg_dec)
             decValue(try expr_agg.avgDecMean(call, state.avg_d), expr_agg.resultDec(call))
@@ -65,15 +65,15 @@ pub fn materializeOne(gpa: std.mem.Allocator, call: expr_agg.AggCall, state: exp
     };
 }
 
-/// avg_state's mergeable pair, also the cell of a `compared` avg over a DECIMAL: the exact sum and count, at the
-/// argument's type.
+/// avg_state's mergeable pair: the exact sum and count at the argument's type, and beside them the mean `avg` of the
+/// same values answers, which a comparison or a ranking reads.
 fn avgStateValue(call: expr_agg.AggCall, state: expr_agg.Accumulator) !AggValue {
     if (call.result != .avg_dec)
         return .{ .avg = .{ .sum = expr_agg.avgSum(state.avg), .count = @intCast(state.avg.count) } };
     return .{ .avg_dec = .{
         .sum = state.avg_d.wide(),
         .count = @intCast(state.avg_d.n),
-        .mean = try state.avg_d.mean(),
+        .mean = try expr_agg.avgDecMean(call, state.avg_d),
         .spec = call.arg.?.decSpec().?,
     } };
 }

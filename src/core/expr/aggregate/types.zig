@@ -157,10 +157,6 @@ pub const AggCall = struct {
     /// `avg_state(x)`: an avg that answers its mergeable sum and count instead of the mean. It folds exactly as
     /// `avg(x)` does (same `func` and `result`); only what it answers differs.
     state: bool = false,
-    /// An avg over a DECIMAL that HAVING or ORDER BY compares (`SelectColumn.compared`): its cell keeps the exact sum
-    /// and count, as avg_state's does, so they read the DOUBLE an expression reads; the result program then answers
-    /// the rounded DECIMAL mean every bare avg does.
-    compared: bool = false,
     /// `min`/`max` of `make_date(col)`, folded over `col` itself (`arg`): the answer is the DATE those days are.
     as_date: bool = false,
     /// The quantile `quantile_cont` takes (`median` is 0.5), a constant in [0, 1].
@@ -174,7 +170,7 @@ pub const AggCall = struct {
 /// How an aggregate folds, and what it emits in the final 1-row parquet:
 ///   - single i64: count, sum/min/max of integer columns
 ///   - single f64: sum/min/max of float columns, avg's mean of a non-DECIMAL argument
-///   - exact DECIMAL sum/min/max, and avg's mean of a DECIMAL argument (`avgDec`)
+///   - exact DECIMAL sum/min/max, and avg's mean of a DECIMAL argument (`Dec.avg`)
 ///   - avg_state's pair: `<alias>__sum` (f64, or DECIMAL(38, s)) + `<alias>__count: i64`
 pub const ResultShape = enum {
     i64,
@@ -185,32 +181,25 @@ pub const ResultShape = enum {
     bytes,
     /// DECIMAL sum (DECIMAL(38, s)), min or max (the argument's type): exact. See `resultDec`.
     dec,
-    /// avg over a DECIMAL: the exact sum and count, folded to the mean (`avgDec`) or answered as avg_state's pair.
+    /// avg over a DECIMAL: the exact sum and count, folded to the mean (`Dec.avg`) or answered as avg_state's pair.
     avg_dec,
 };
 
 /// The DECIMAL type a `.dec`/`.avg_dec` call's result has: sum widens to 38 digits at the argument's scale, as
 /// DuckDB and Trino type it; min, max and avg_state (whose pair re-aggregates at it) keep the argument's type; avg's
-/// mean is `avgDec` of it.
+/// mean is `Dec.avg` of it.
 pub fn resultDec(call: AggCall) expr_ast.Dec {
     const arg = call.arg.?.decSpec().?;
-    if (call.func == .avg and !call.state) return avgDec(arg);
+    if (call.func == .avg and !call.state) return arg.avg();
     return if (call.func == .sum) arg.sum() else arg;
 }
 
-/// avg over DECIMAL(p, s) answers DECIMAL(p', s + p' - p), p' = min(38, p + 4): up to 4 more fractional digits, as
-/// DataFusion's (p + 4, s + 4) whenever p <= 34, but never fewer integer digits, so at p = 38 the argument's own type,
-/// as Trino types it. Never overflows: |mean| <= max |v|, which lies on the s grid and so on the finer s' one, and
-/// rounding half away from zero to that grid cannot pass it.
-pub fn avgDec(arg: expr_ast.Dec) expr_ast.Dec {
-    const p = @min(expr_ast.Dec.max_precision, arg.precision + 4);
-    return .{ .precision = p, .scale = arg.scale + (p - arg.precision) };
-}
-
-/// The rounded DECIMAL mean `call` ranks and answers by: at `avgDec` scale for avg, at the argument's for avg_state.
+/// The exact mean of `st` rounded once, half away from zero, to the scale `Dec.avg` gives `arg`: what avg answers,
+/// and what an avg_state pair is read as wherever it is ranked, compared or computed on. Never overflows: |mean| is at
+/// most the largest value, which lies on the argument's grid and so on the finer one.
 pub fn avgDecMean(call: AggCall, st: DecSum) expr_eval.Error!?i128 {
     const arg = call.arg.?.decSpec().?;
-    return st.meanAt(resultDec(call).scale - arg.scale);
+    return st.meanAt(arg.avg().scale - arg.scale);
 }
 
 /// An exact DECIMAL sum. Wide enough that no run of i128 values can overflow it before 2^64 of them, so only the
@@ -244,28 +233,29 @@ pub const DecSum = struct {
         return try fit38(self.get());
     }
 
-    /// The mean rounded half away from zero to the argument's scale (Trino's rule for avg over a DECIMAL).
-    pub fn mean(self: DecSum) expr_eval.Error!?i128 {
-        return self.meanAt(0);
-    }
-
-    /// The mean at `shift` more digits of scale (at most 4), rounded half away from zero. |sum| * 10^shift can pass
-    /// 192 bits, so it divides the whole quotient first: the remainder is under 2^64, its shifted double under 2^79.
+    /// The mean at `shift` more digits of scale (at most 4), rounded half away from zero: `meanOf` of the sum.
     pub fn meanAt(self: DecSum, shift: u8) expr_eval.Error!?i128 {
-        std.debug.assert(shift <= 4);
         if (self.n == 0) return null;
-        const v = self.get();
-        const n: u192 = self.n;
-        const q = @abs(v) / n;
-        const r: u128 = @intCast(@abs(v) % n);
-        const scale: u128 = @intCast(expr_ast.pow10(shift));
-        const frac = (2 * r * scale + self.n) / (2 * @as(u128, self.n));
-        const whole = std.math.mul(u192, q, scale) catch return error.DecimalOverflow;
-        const m = std.math.add(u192, whole, frac) catch return error.DecimalOverflow;
-        const x = std.math.cast(i192, m) orelse return error.DecimalOverflow;
-        return try fit38(if (v < 0) -x else x);
+        return try meanOf(self.get(), self.n, shift);
     }
 };
+
+/// `sum / n` at `shift` more digits of scale than the sum's (at most 4), rounded once, half away from zero, for `n > 0`
+/// values. |sum| * 10^shift can pass 192 bits, so it divides the whole quotient first: the remainder is under 2^64, its
+/// shifted double under 2^79. The one finalization every avg shares: the aggregate, its avg_state pair, an expression
+/// over either, and a window frame.
+pub fn meanOf(sum: i192, n: u64, shift: u8) expr_eval.Error!i128 {
+    std.debug.assert(shift <= 4 and n > 0);
+    const d: u192 = n;
+    const q = @abs(sum) / d;
+    const r: u128 = @intCast(@abs(sum) % d);
+    const scale: u128 = @intCast(expr_ast.pow10(shift));
+    const frac = (2 * r * scale + n) / (2 * @as(u128, n));
+    const whole = std.math.mul(u192, q, scale) catch return error.DecimalOverflow;
+    const m = std.math.add(u192, whole, frac) catch return error.DecimalOverflow;
+    const x = std.math.cast(i192, m) orelse return error.DecimalOverflow;
+    return try fit38(if (sum < 0) -x else x);
+}
 
 fn fit38(v: i192) expr_eval.Error!i128 {
     const bound: i192 = expr_ast.pow10(expr_ast.Dec.max_precision);
@@ -286,7 +276,7 @@ test "avg over DECIMAL(p, s) types as DECIMAL(min(38, p + 4), s + that widening)
         .{ .p = 38, .s = 37, .want_p = 38, .want_s = 37 },
         .{ .p = 38, .s = 38, .want_p = 38, .want_s = 38 },
     }) |c| {
-        const got = avgDec(.{ .precision = c.p, .scale = c.s });
+        const got = expr_ast.Dec.avg(.{ .precision = c.p, .scale = c.s });
         try testing.expectEqual(c.want_p, got.precision);
         try testing.expectEqual(c.want_s, got.scale);
         // Never fewer integer digits than the argument's, so no mean of its values overflows.
@@ -345,7 +335,6 @@ test "DecSum.meanAt rounds half away from zero at up to 4 more digits, past 192-
         const q: i256 = @intCast((2 * num + n) / (2 * @as(u256, n)));
         const want: i128 = @intCast(if (sum < 0) -q else q);
         try testing.expectEqual(@as(?i128, want), try d.meanAt(shift));
-        if (shift == 0) try testing.expectEqual(@as(?i128, want), try d.mean());
     }
 }
 

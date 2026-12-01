@@ -8,8 +8,10 @@ const RowGroupRange = @import("zpq").engine.RowGroupRange;
 
 pub const plan_version = 1;
 /// `partial_aggregate`: the worker prepares the aggregate itself and answers its partial with what the coordinator
-/// merges by and checks (`handler.zig`); its inputs and query ride in the `partial` object.
-pub const partial_version = 1;
+/// merges by and checks (`handler.zig`); its inputs and query ride in the `partial` object. Version 2 adds
+/// `avg_decimal`, the DECIMAL type each AVG's input has, which a DECIMAL mean is finalized at; a coordinator takes
+/// only this version, so no partial of another is read as if it carried that type.
+pub const partial_version = 2;
 pub const Operation = enum {
     query,
     capabilities,

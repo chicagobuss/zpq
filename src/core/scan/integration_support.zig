@@ -758,7 +758,7 @@ pub fn expectDecimalAnswers(args: MultiAggArgs, want: []const DecWant) !void {
         } else return error.TestUnexpectedResult;
         const got: DecValue = switch (item.value) {
             .dec => |d| d,
-            .avg_dec => |a| .{ .v = a.mean.?, .spec = a.spec },
+            .avg_dec => |a| .{ .v = a.mean.?, .spec = a.spec.avg() },
             else => {
                 std.debug.print("{s}: not a DECIMAL answer ({s})\n", .{ w.alias, @tagName(item.value) });
                 return error.TestUnexpectedResult;

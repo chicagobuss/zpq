@@ -4,6 +4,9 @@ const diag = @import("../core/diag.zig");
 const fanout_plan = @import("fanout_plan.zig");
 const syntax = @import("../core/expr/syntax.zig");
 const types = @import("types.zig");
+const expr_agg = @import("../core/expr/agg.zig");
+const expr_ast = @import("../core/expr/ast.zig");
+const text_format = @import("../core/expr/text_format.zig");
 const V = std.json.Value;
 const A = std.mem.Allocator;
 
@@ -200,12 +203,16 @@ fn requireBuildSources(snapshots: types.SourceSnapshots, build: syntax.Build) er
     for (build.dims) |dim| try requireBuildSources(snapshots, dim.build);
 }
 
+/// The partial version this coordinator reads: 2, whose `avg_decimal` types every AVG over a DECIMAL. A partial of version
+/// 1 has no such type, so a mean over it would be a float of its sum and count; it is refused, whatever its aggregates.
+pub const partial_version = "2";
+
 pub fn agree(a: A, answers: []const V) !void {
     if (answers.len == 0) return error.NoWorkerAnswers;
     for (answers) |answer| {
         try checkWorker(answer);
         const version = try member(answer, "partial_version");
-        if (version != .number_string or !std.mem.eql(u8, version.number_string, "1"))
+        if (version != .number_string or !std.mem.eql(u8, version.number_string, partial_version))
             return error.UnsupportedPartialVersion;
         _ = try member(answer, "agg");
         _ = try string(try member(answer, "schema_fingerprint"));
@@ -216,9 +223,10 @@ pub fn agree(a: A, answers: []const V) !void {
             return error.SchemaMismatch;
         if (!try equal(a, try member(answer, "plan_digest"), try member(answers[0], "plan_digest")))
             return error.PlanMismatch;
-        for ([_][]const u8{ "aggregates", "groups" }) |key| {
+        for ([_][]const u8{ "aggregates", "groups", "avg_decimal" }) |key| {
             if (!try equal(a, try member(answer, key), try member(answers[0], key))) return error.MergeMismatch;
         }
+        if ((try member(answer, "avg_decimal")) != .object) return error.InvalidWorkerResponse;
     }
 }
 
@@ -313,19 +321,46 @@ fn fold(a: A, acc: *V, row: V, aggs: []V) !void {
         try put(a, acc, key, result);
     }
 }
-fn finish(a: A, acc: V, aggs: []V, groups: []V) !V {
+/// The mean of a merged AVG state, as a bare AVG answers it: over a DECIMAL (`input` the type of its values), the exact
+/// sum over the count rounded once, half away from zero, to the scale `Dec.avg` gives that type, as a JSON number with
+/// every digit; any other, a double.
+fn mean(a: A, state: V, input: ?V) !V {
+    const sum = try member(state, "sum");
+    const count = try member(state, "count");
+    if (sum == .null) return .null;
+    const dec = input orelse {
+        const n = try std.fmt.parseFloat(f64, count.number_string);
+        return if (n == 0) .null else .{ .float = try std.fmt.parseFloat(f64, sum.number_string) / n };
+    };
+    const precision = try smallInt(try member(dec, "precision"));
+    const scale = try smallInt(try member(dec, "scale"));
+    if (!expr_ast.Dec.valid(precision, scale)) return error.InvalidWorkerResponse;
+    const arg: expr_ast.Dec = .{ .precision = @intCast(precision), .scale = @intCast(scale) };
+    const n = try Decimal.read(count);
+    const total = try Decimal.read(sum);
+    if (n.scale != 0 or n.coefficient < 0 or n.coefficient > std.math.maxInt(u64) or total.scale > arg.scale)
+        return error.InvalidAggregateState;
+    if (n.coefficient == 0) return .null;
+    const exact = std.math.cast(i192, try total.aligned(arg.scale)) orelse return error.Overflow;
+    const result = arg.avg();
+    const value = expr_agg.meanOf(exact, @intCast(n.coefficient), result.scale - arg.scale) catch return error.Overflow;
+    var text_out: std.ArrayList(u8) = .empty;
+    try text_format.writeDecimal(&text_out, a, value, result.scale);
+    return .{ .number_string = try text_out.toOwnedSlice(a) };
+}
+fn smallInt(v: V) !i64 {
+    if (v != .number_string) return error.InvalidWorkerResponse;
+    return std.fmt.parseInt(i64, v.number_string, 10) catch error.InvalidWorkerResponse;
+}
+fn finish(a: A, acc: V, aggs: []V, groups: []V, avg_decimal: V) !V {
     var out = object();
     for (groups, 0..) |name, i| {
         try put(a, &out, try string(name), try member(acc, try std.fmt.allocPrint(a, "_g{d}", .{i})));
     }
     for (aggs, 0..) |agg, i| {
-        var v = try member(acc, try std.fmt.allocPrint(a, "_a{d}", .{i}));
-        if (std.mem.eql(u8, try string(try member(agg, "function")), "avg")) {
-            const sum = try member(v, "sum");
-            const count = try member(v, "count");
-            const n = try std.fmt.parseFloat(f64, count.number_string);
-            v = if (sum == .null or n == 0) .null else .{ .float = try std.fmt.parseFloat(f64, sum.number_string) / n };
-        }
+        const key = try std.fmt.allocPrint(a, "_a{d}", .{i});
+        var v = try member(acc, key);
+        if (std.mem.eql(u8, try string(try member(agg, "function")), "avg")) v = try mean(a, v, avg_decimal.object.get(key));
         try put(a, &out, try string(try member(agg, "name")), v);
     }
     return out;
@@ -334,6 +369,7 @@ pub fn merge(a: A, answers: []const V) !V {
     try agree(a, answers);
     const aggs = try array(try member(answers[0], "aggregates"));
     const groups = try array(try member(answers[0], "groups"));
+    const avg_decimal = try member(answers[0], "avg_decimal");
     for (groups) |group| _ = try string(group);
     for (aggs) |agg| {
         const function = try string(try member(agg, "function"));
@@ -347,7 +383,7 @@ pub fn merge(a: A, answers: []const V) !V {
     if (groups.len == 0) {
         var acc = object();
         for (answers) |answer| try fold(a, &acc, try member(answer, "agg"), aggs);
-        return finish(a, acc, aggs, groups);
+        return finish(a, acc, aggs, groups, avg_decimal);
     }
     var table: std.array_hash_map.String(V) = .{};
     for (answers) |answer| for (try array(try member(answer, "agg"))) |row| {
@@ -362,7 +398,7 @@ pub fn merge(a: A, answers: []const V) !V {
         try fold(a, entry.value_ptr, row, aggs);
     };
     var out = seq(a);
-    for (table.values()) |acc| try out.array.append(try finish(a, acc, aggs, groups));
+    for (table.values()) |acc| try out.array.append(try finish(a, acc, aggs, groups, avg_decimal));
     return out;
 }
 
@@ -383,7 +419,7 @@ test "fanout: exact wide and decimal sum, AVG partial state, schema refusal" {
     defer arena.deinit();
     const a = arena.allocator();
     const template =
-        \\{"partial_version":1,"schema_fingerprint":"s","plan_digest":"p","groups":[],"aggregates":[{"function":"sum","name":"s"},{"function":"avg","name":"a"}],"agg":{"_a0":9007199254740993.01,"_a1":{"sum":12,"count":3}}}
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"sum","name":"s"},{"function":"avg","name":"a"}],"agg":{"_a0":9007199254740993.01,"_a1":{"sum":12,"count":3}}}
     ;
     const v = try parse(a, template);
     const out = try merge(a, &.{ v, v });
@@ -393,6 +429,86 @@ test "fanout: exact wide and decimal sum, AVG partial state, schema refusal" {
     var bad = try parse(a, template);
     try put(a, &bad, "schema_fingerprint", text("different"));
     try std.testing.expectError(error.SchemaMismatch, merge(a, &.{ v, bad }));
+}
+
+test "fanout: a DECIMAL AVG merges exactly and rounds once at the scale the type gives its mean" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // DECIMAL(10, 2) values: one worker's two (1.01 and 1.02), another's one (2.50), a third's none.
+    const head =
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{"_a0":{"precision":10,"scale":2}},"aggregates":[{"function":"avg","name":"a"}],"agg":
+    ;
+    const two = try parse(a, head ++ \\{"_a0":{"sum":2.03,"count":2}}}
+    );
+    const one = try parse(a, head ++ \\{"_a0":{"sum":2.50,"count":1}}}
+    );
+    const none = try parse(a, head ++ \\{"_a0":{"sum":null,"count":0}}}
+    );
+    // 4.53 / 3 = 1.51 at DECIMAL(14, 6): the exact mean 1.510000, not a double of it.
+    const out = try merge(a, &.{ two, one, none });
+    try std.testing.expectEqualStrings("1.510000", (try member(out, "a")).number_string);
+    // A tie at the result scale rounds away from zero: 1.01 and 1.02 give 1.015 exactly, which a double does not hold.
+    const tie = try merge(a, &.{two});
+    try std.testing.expectEqualStrings("1.015000", (try member(tie, "a")).number_string);
+    // No values is NULL.
+    try std.testing.expect((try member(try merge(a, &.{none}), "a")) == .null);
+    // Negative means round away from zero too, and keep the scale of the type: DECIMAL(4, 0) gives DECIMAL(8, 4).
+    const neg = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{"_a0":{"precision":4,"scale":0}},"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":-2,"count":3}}}
+    );
+    try std.testing.expectEqualStrings("-0.6667", (try member(try merge(a, &.{neg}), "a")).number_string);
+    // An AVG over a DOUBLE or an integer stays a double of its sum over its count.
+    const plain = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":7,"count":2}}}
+    );
+    try std.testing.expectEqual(@as(f64, 3.5), (try member(try merge(a, &.{plain}), "a")).float);
+    // A grouped answer takes the same path per group.
+    const grouped = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":["k"],"avg_decimal":{"_a0":{"precision":38,"scale":0}},"aggregates":[{"function":"avg","name":"a"}],"agg":[{"_g0":"x","_a0":{"sum":99999999999999999999999999999999999999,"count":1}},{"_g0":"y","_a0":{"sum":1,"count":2}}]}
+    );
+    const rows = try array(try merge(a, &.{ grouped, grouped }));
+    // DECIMAL(38, 0) answers its own type: the singleton's mean is its value, and 1/2 rounds away from zero to 1.
+    try std.testing.expectEqualStrings("99999999999999999999999999999999999999", (try member(rows[0], "a")).number_string);
+    try std.testing.expectEqualStrings("1", (try member(rows[1], "a")).number_string);
+}
+
+test "fanout: partial versions are explicit, and no partial of another is read as if it were typed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v2 = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{"_a0":{"precision":10,"scale":2}},"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":2.03,"count":2}}}
+    );
+    // Version 1 answered an AVG over a DECIMAL as its sum and count with no type: never merged, alone or beside version 2.
+    const v1 = try parse(a,
+        \\{"partial_version":1,"schema_fingerprint":"s","plan_digest":"p","groups":[],"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":2.03,"count":2}}}
+    );
+    try std.testing.expectError(error.UnsupportedPartialVersion, merge(a, &.{v1}));
+    try std.testing.expectError(error.UnsupportedPartialVersion, merge(a, &.{ v2, v1 }));
+    try std.testing.expectError(error.UnsupportedPartialVersion, merge(a, &.{ v1, v2 }));
+    // A later version is not guessed at either.
+    var v3 = try parse(a,
+        \\{"partial_version":3,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"count","name":"n"}],"agg":{"_a0":1}}
+    );
+    try std.testing.expectError(error.UnsupportedPartialVersion, merge(a, &.{v3}));
+    try put(a, &v3, "partial_version", .{ .string = "2" });
+    try std.testing.expectError(error.UnsupportedPartialVersion, merge(a, &.{v3}));
+    // Version 2 without its type member is no version 2.
+    const untyped = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":2.03,"count":2}}}
+    );
+    try std.testing.expectError(error.InvalidWorkerResponse, merge(a, &.{untyped}));
+    // Workers that read different types of one column disagree on the mean's type: refused, not averaged.
+    const wider = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{"_a0":{"precision":12,"scale":2}},"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":2.03,"count":2}}}
+    );
+    try std.testing.expectError(error.MergeMismatch, merge(a, &.{ v2, wider }));
+    // A type no DECIMAL has is refused.
+    const bad = try parse(a,
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{"_a0":{"precision":39,"scale":2}},"aggregates":[{"function":"avg","name":"a"}],"agg":{"_a0":{"sum":2.03,"count":2}}}
+    );
+    try std.testing.expectError(error.InvalidWorkerResponse, merge(a, &.{bad}));
 }
 
 pub const Options = struct {
@@ -672,11 +788,16 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
     // Structured-plan responses predate partial metadata: attach the preparation's merge contract.
     if (prepared) |p| for (answers) |*answer| {
         _ = try member(answer.*, "agg");
-        try put(a, answer, "partial_version", try number(a, 1));
+        // A preparation from a worker that predates `avg_decimal` cannot type an AVG over a DECIMAL: refused, never merged
+        // as floats.
+        if (p != .object) return error.InvalidWorkerResponse;
+        const avg_decimal = p.object.get("avg_decimal") orelse return error.UnsupportedPartialVersion;
+        try put(a, answer, "partial_version", .{ .number_string = partial_version });
         try put(a, answer, "schema_fingerprint", text("prepared"));
         try put(a, answer, "plan_digest", text("prepared"));
         try put(a, answer, "aggregates", try member(p, "aggregates"));
         try put(a, answer, "groups", try member(p, "groups"));
+        try put(a, answer, "avg_decimal", avg_decimal);
     };
     var result = try merge(a, answers);
     try order(a, &result, opts.order_by, opts.limit);
@@ -714,7 +835,7 @@ test "fanout: native scatter codec merge and global top k" {
             const partial = try member(req, "partial");
             _ = try member(partial, "inputs");
             return a.dupe(u8,
-                \\{"partial_version":1,"schema_fingerprint":"s","plan_digest":"p","groups":["key"],"aggregates":[{"function":"sum","name":"s"}],"agg":[{"_g0":"a","_a0":1},{"_g0":null,"_a0":9},{"_g0":"b","_a0":2}]}
+                \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":["key"],"avg_decimal":{},"aggregates":[{"function":"sum","name":"s"}],"agg":[{"_g0":"a","_a0":1},{"_g0":null,"_a0":9},{"_g0":"b","_a0":2}]}
             );
         }
     };
@@ -800,7 +921,7 @@ test "fanout: only explicit immutable transport acknowledgement is cached; bool 
                         "{\"prepare_aggregate_version\":1,\"structured_plan_versions\":[1]}");
                 }
                 if (self.refused) return alloc.dupe(u8, "{\"error\":\"bad_json\",\"reason\":\"MissingField\"}");
-                return alloc.dupe(u8, "{\"plan_version\":1,\"plan\":{},\"inputs\":[\"x\"],\"row_group_counts\":[1],\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"groups\":[]}");
+                return alloc.dupe(u8, "{\"plan_version\":1,\"plan\":{},\"inputs\":[\"x\"],\"row_group_counts\":[1],\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"groups\":[],\"avg_decimal\":{}}");
             }
             return alloc.dupe(u8, "{\"agg\":{\"_a0\":1}}");
         }
@@ -869,7 +990,7 @@ test "fanout: a legacy worker must not silently ignore a replicated join" {
             if (req.object.get("inputs") != null) return error.OldWorkerOpenedInput;
             if (std.mem.eql(u8, (try member(req, "operation")).string, "partial_aggregate")) {
                 // A legacy aggregate worker would execute this count while ignoring the unknown join member.
-                return a.dupe(u8, "{\"partial_version\":1,\"schema_fingerprint\":\"s\",\"plan_digest\":\"p\",\"groups\":[],\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"agg\":{\"_a0\":100}}");
+                return a.dupe(u8, "{\"partial_version\":2,\"schema_fingerprint\":\"s\",\"plan_digest\":\"p\",\"groups\":[],\"avg_decimal\":{},\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"agg\":{\"_a0\":100}}");
             }
             return a.dupe(u8, "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"operation\"}");
         }
@@ -886,7 +1007,7 @@ test "fanout: empty grouped answers cannot acknowledge an unsupported merge func
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const answer = try parse(a, "{\"partial_version\":1,\"schema_fingerprint\":\"s\",\"plan_digest\":\"p\",\"groups\":[\"k\"],\"aggregates\":[{\"function\":\"median\",\"name\":\"m\"}],\"agg\":[]}");
+    const answer = try parse(a, "{\"partial_version\":2,\"schema_fingerprint\":\"s\",\"plan_digest\":\"p\",\"groups\":[\"k\"],\"avg_decimal\":{},\"aggregates\":[{\"function\":\"median\",\"name\":\"m\"}],\"agg\":[]}");
     try std.testing.expectError(error.UnsupportedMergeFunction, merge(a, &.{answer}));
 }
 
@@ -909,7 +1030,7 @@ test "fanout aligned: only explicit version acknowledgement is cached; physical 
             }
             if (!std.mem.eql(u8, operation, "partial_aligned_join_aggregate")) return error.InvalidWorkerResponse;
             _ = try member(try member(payload, "partial"), "alignment");
-            return a.dupe(u8, "{\"partial_version\":1,\"schema_fingerprint\":\"s\",\"plan_digest\":\"p\",\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"groups\":[],\"agg\":{\"_a0\":1}}");
+            return a.dupe(u8, "{\"partial_version\":2,\"schema_fingerprint\":\"s\",\"plan_digest\":\"p\",\"avg_decimal\":{},\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"groups\":[],\"agg\":{\"_a0\":1}}");
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

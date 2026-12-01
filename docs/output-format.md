@@ -159,7 +159,9 @@ Notes:
 `avg(x)` is the mean as one plain number, in every format. For integer `x`, the integers are summed exactly and the
 sum is divided by the count once. For DECIMAL(p, s), the mean is exact and rounded half away from zero. It has up to
 four more fractional digits than `x`, and never fewer integer digits: DECIMAL(9, 2) gives DECIMAL(13, 6), and p = 38
-keeps the input type.
+keeps the input type. That DECIMAL is the one value every consumer reads: an expression over it, a comparison, an
+ORDER BY, a window, a CTE and a `-o` file see the same digits, so means that round alike are equal. To average as
+DOUBLE, or at another scale, cast the argument: `avg(CAST(x AS DOUBLE))`, `avg(CAST(x AS DECIMAL(p, s)))`.
 
 `avg_state(x)` is the same average, kept as state that you can merge. Its `sum` is a DOUBLE for integer and float `x`,
 and DECIMAL(38, s) for DECIMAL `x`. Its `count` is the number of non-null values. Over no values it is

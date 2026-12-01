@@ -168,8 +168,10 @@ Results are DuckDB's: ranks and counts BIGINT, `percent_rank` / `cume_dist` DOUB
 `min` / `max` the argument's type, integer sums BIGINT, added exactly frame by frame (DuckDB's is a HUGEINT, which its own Parquet writer
 turns into a DOUBLE; a frame past 64 bits is `WindowSumOverflow`, as zpq's plain `sum` is `AggIntTooWide`), DECIMAL sums DECIMAL(38, s)
 (`WindowSumOverflow` past 38 digits; DuckDB errors on some frames that fit), averages
-of integers and DECIMALs DOUBLE, finalized as DuckDB does. A window call's argument that is a bare `avg()` of a DECIMAL reads the printed DECIMAL mean, as an outer query over a CTE
-does; DuckDB's is a DOUBLE. Compared with DuckDB 2.0.0 on fuzzed data (ties, NULL keys and values,
+of integers DOUBLE, finalized as DuckDB does, and averages of a DECIMAL(p, s) a nullable DECIMAL(q, s + q - p), q = min(38, p + 4):
+the frame's exact sum over its count rounded once, half away from zero, as a bare `avg()` answers it (DuckDB's is a DOUBLE; a
+frame whose sum passes 128 bits still averages). A window call's argument that is a bare `avg()` of a DECIMAL reads that DECIMAL, as an outer query over a CTE
+does. Compared with DuckDB 2.0.0 on fuzzed data (ties, NULL keys and values,
 DESC / NULLS FIRST, frames past the partition's ends, one-row partitions, and RANGE offsets over TINYINT, INTEGER, BIGINT, UBIGINT,
 DECIMAL, DOUBLE, DATE and TIMESTAMP keys, at the edges of a DECIMAL(38, s), a fractional offset on an integer key and a DATE's
 day range: 2,150 queries with no difference) and in `sql_windows.json`.
@@ -328,10 +330,11 @@ group after aggregation, never per input row, and typed as DuckDB types it: `+ -
 DECIMALs (a DECIMAL result of at most 38 digits, else an error), `/` is DOUBLE (a zero divisor gives an infinity or
 NaN), anything with a DOUBLE is DOUBLE, NULL propagates, `round` goes half away from zero (a non-finite input stays
 as it is; a DECIMAL rounds to the same precision, one digit wider for a whole number rounded to tens and up, and a
-result past 38 digits is an overflow error), and an AVG reads as DOUBLE from its exact sum and count (never from the
-rounded DECIMAL mean zpq answers a bare AVG of a DECIMAL column with). That DOUBLE is DuckDB's to the last bit, which
-decides a ROUND at a cent and a HAVING: DuckDB divides the sum by the count times the double 10^scale in `long double`
-inside a GROUP BY or a FILTER, and casts the sum to a double before dividing in a query with neither. Integer results are checked in the SQL type DuckDB gives the operation, not in 128
+result past 38 digits is an overflow error), and an AVG of a DECIMAL reads as the DECIMAL a bare AVG answers (below), the same
+value in every clause, expression, CTE, window and `-o` file, so `round(avg(x), 2)` rounds that DECIMAL, `avg(x) * 3` follows
+DECIMAL's types and overflow rules, and `avg(x) / 2` is DOUBLE as any `/` is (an AVG of anything else is a DOUBLE of its exact sum and count).
+An overflow or a product with too many fractional digits names the cast to ask for: `avg(CAST(x AS DOUBLE))` or a DECIMAL
+of fewer digits. Integer results are checked in the SQL type DuckDB gives the operation, not in 128
 bits: COUNT is BIGINT, SUM HUGEINT, MIN and MAX their column's own type, a literal takes the other operand's type when
 its value fits it, and a result outside the type is an overflow error (`count(*) + 9223372036854775807`,
 `max(int32_col) + 2147483647`, `max(tinyint_col) + max(tinyint_col)`); a product of two DECIMALs that each fit 18 digits
@@ -352,7 +355,7 @@ exactly, divided once by the count), DECIMAL for a DECIMAL `x` (below). `avg_sta
 state for fan-out: `{"sum": .., "count": ..}` in JSON and NDJSON, `<name>__sum` and `<name>__count` columns in CSV and
 Parquet (a DOUBLE or exact DECIMAL(38, s) sum, a non-null INT64 count), so per-file answers merge exactly with
 `sum(<name>__sum) / sum(<name>__count)`; you cannot average means. A double avg is the avg_state sum over its count,
-bit for bit.
+bit for bit, and a DECIMAL avg is the avg_state sum over its count rounded once to the DECIMAL type (below).
 `-o out.parquet` writes the result as parquet: one row, or one row per group with the same columns and values as the
 JSON (avg_state as `<name>__sum` / `<name>__count`), with one difference: the Parquet column of an integer `sum` is an
 INT64, so a sum past the INT64 range (`sum` of BIGINT or UBIGINT values that add past 9223372036854775807) prints in
@@ -414,7 +417,12 @@ sum may pass 38 digits. DuckDB agrees on every scale but keeps some results at 1
 q = min(38, p + 4): up to four more fractional digits and never fewer integer digits, so DataFusion's (p + 4, s + 4)
 for p <= 34, the input's own type at p = 38 as in Trino, and DECIMAL(38, 37) for DECIMAL(36, 35). The mean is exact,
 divided from the exact sum and rounded half away from zero once, so it always fits (it is never larger than the
-largest value). The JSON prints every digit of the scale (`3344516955134.66`) and `-o` writes DECIMAL columns.
+largest value), and that rounded value is what every consumer reads: a comparison, an ORDER BY, a join key, a window, a
+CTE and a `-o` file see the same DECIMAL. A singleton group's mean is its value. Means that round alike are equal: over
+DECIMAL(4, 0), 1/200 and 1/201 both are 0.0050, and `HAVING avg(x) = 0.005` keeps both. A DECIMAL(38, s) has no digits
+to spare, so the mean of 0 and 1 over DECIMAL(38, 0) is 1, as it is for an `avg` over a `sum`; to keep more digits,
+average a DOUBLE (`avg(CAST(x AS DOUBLE))`) or a narrower DECIMAL. The JSON prints every digit of the scale
+(`3344516955134.66`) and `-o` writes DECIMAL columns.
 avg_state's sum is exact at any width in JSON, but `-o`'s `__sum` column is DECIMAL(38, s), so an avg_state whose sum
 passes 38 digits answers in JSON and errors with `-o`; avg itself never does. A value that needs more than its type's
 digits stops the query with an error rather than wrapping or rounding, but only in rows the filter keeps. Filters

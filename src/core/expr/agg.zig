@@ -44,8 +44,8 @@ pub const AggFunc = types.AggFunc;
 pub const AggCall = types.AggCall;
 pub const ResultShape = types.ResultShape;
 pub const resultDec = types.resultDec;
-pub const avgDec = types.avgDec;
 pub const avgDecMean = types.avgDecMean;
+pub const meanOf = types.meanOf;
 pub const DecSum = types.DecSum;
 
 pub const avgMean = types.avgMean;

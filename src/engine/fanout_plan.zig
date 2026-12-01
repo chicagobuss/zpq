@@ -120,6 +120,13 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     var snapshots: std.json.ArrayHashMap(types.SourceSnapshot) = .{};
     for (args.inputs, opened.snapshots) |path, snapshot| if (snapshot) |s| try snapshots.map.put(a, path, s);
     try opened.intact();
+    // The DECIMAL type of each AVG's input, by answer name: the coordinator finalizes a DECIMAL mean at `Dec.avg` of it.
+    const DecimalType = struct { precision: u8, scale: u8 };
+    var avg_decimal: std.json.ArrayHashMap(DecimalType) = .{};
+    for (bound.calls) |call| if (call.func == .avg and call.result == .avg_dec) {
+        const arg = call.arg.?.decSpec().?;
+        try avg_decimal.map.put(a, call.alias, .{ .precision = arg.precision, .scale = arg.scale });
+    };
     const json = try std.json.Stringify.valueAlloc(a, .{
         .plan_version = version,
         .plan = query,
@@ -128,6 +135,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
         .source_snapshots = snapshots,
         .aggregates = merge_columns,
         .groups = groups,
+        .avg_decimal = avg_decimal,
     }, .{});
     if (json.len > result_limit) return error.ResultTooLarge;
     return ctx.gpa.dupe(u8, json);

@@ -611,10 +611,12 @@ pub fn answerTypes(gpa: std.mem.Allocator, out: scan.AggOutput, state: scan.Scan
             const all = state.group_col_types orelse continue;
             if (ci >= all.len) continue;
             ty.avg = all[ci].lane == .avg or all[ci].lane == .avg_dec;
+            if (all[ci].lane == .avg_dec) ty.avg_arg = all[ci].dec;
             if (all[ci].source) |src| ty.temporal = Temporal.of(src);
             ty.decimal = (all[ci].lane == .dec or all[ci].lane == .avg_dec) and ty.temporal == null;
         } else {
             ty.avg = out.aggs[ci].value == .avg or out.aggs[ci].value == .avg_dec;
+            if (out.aggs[ci].value == .avg_dec) ty.avg_arg = out.aggs[ci].value.avg_dec.spec;
             if (ci < state.agg_sources.len) if (state.agg_sources[ci]) |src| {
                 ty.temporal = Temporal.of(src);
             };

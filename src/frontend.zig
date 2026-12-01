@@ -504,6 +504,18 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
                 "type; zpq stops rather than return a rounded or wrapped value\n",
             .{},
         ),
+        error.AvgDecimalOverflow => diagnosticPrint(
+            "zpq query: an expression over avg() of a DECIMAL needs more digits than its type holds (at\n" ++
+                "most 38); avg() answers its input's type widened by up to four digits. Average a DOUBLE\n" ++
+                "(avg(CAST(x AS DOUBLE))) or a DECIMAL of fewer digits (avg(CAST(x AS DECIMAL(p, s))))\n",
+            .{},
+        ),
+        error.AvgDecimalScaleTooLarge => diagnosticPrint(
+            "zpq query: a DECIMAL product over avg() would have more than 38 digits after the point;\n" ++
+                "average a DOUBLE (avg(CAST(x AS DOUBLE))) or a DECIMAL of fewer digits\n" ++
+                "(avg(CAST(x AS DECIMAL(p, s)))), or divide by 1.0 to compute it as a DOUBLE\n",
+            .{},
+        ),
         error.TooLarge => diagnosticPrint(
             "zpq query: the output would hold a value, record or footer larger\n" ++
                 "than Parquet can describe (a page holds at most 2 GiB)\n",

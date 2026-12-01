@@ -144,6 +144,14 @@ pub const Dec = struct {
         return .{ .precision = max_precision, .scale = self.scale };
     }
 
+    /// avg() of this type: DECIMAL(q, s + q - p) with q = min(38, p + 4), so up to 4 more fractional digits and never
+    /// fewer integer digits, which keeps every mean of the column's values inside the type. The exact mean is rounded
+    /// once to that scale, half away from zero, wherever it is read.
+    pub fn avg(self: Dec) Dec {
+        const p = @min(max_precision, self.precision + 4);
+        return .{ .precision = p, .scale = self.scale + (p - self.precision) };
+    }
+
     /// 10^precision, the first magnitude a value of this type cannot hold.
     pub fn bound(self: Dec) i128 {
         return pow10(self.precision);
@@ -190,36 +198,16 @@ pub fn decimalToDouble(sum: i192, scale: u8) f64 {
     return if (sum < 0) -magnitude else magnitude;
 }
 
-/// The DOUBLE an AVG over a DECIMAL(p, s) is, bit for bit as DuckDB 2.0 computes it from its exact sum and count (a
-/// last-bit difference flips a ROUND at a cent and a HAVING with it). Two plans compute it differently:
-///   - with no GROUP BY and no FILTER, DuckDB plans `CAST(sum AS DOUBLE) / CAST(count AS DOUBLE)`: the sum over 10^s
-///     rounded once to double (the cast is exact to the last bit), then divided by the count in double;
-///   - otherwise the aggregate finalizes it (`avg.cpp`): the sum is converted to a double from its two 64-bit words,
-///     divided by the count times the double 10^s. Up to 4 digits of precision (a SMALLINT inside) that is in double,
-///     above it in x87 `long double`, whose quotient rounds to 64 bits before the double's 53.
-/// A sum past 128 bits is no HUGEINT: DuckDB raises an overflow there, zpq answers with the mean from 113 bits.
-pub fn decimalMean(sum: i192, spec: Dec, count: i64, rewritten: bool) f64 {
-    const n: u64 = @intCast(count);
-    if (rewritten) return decimalToDouble(sum, spec.scale) / @as(f64, @floatFromInt(n));
-    const wide = std.math.cast(i128, sum) orelse return decimalMeanWide(sum, spec.scale, count);
-    const scale = hugeintAs(f64, pow10(spec.scale));
-    if (spec.precision <= 4) return @as(f64, @floatFromInt(wide)) / (@as(f64, @floatFromInt(n)) * scale);
-    return longDoubleMean(wide, n, scale);
-}
-
-/// `(long double)sum / ((long double)count * scale)` rounded to a double, as x87 computes it: the sum (the add of its two
-/// words in `Hugeint::Cast`), the product and the quotient each round to a 64-bit significand, ties to even, and the
-/// quotient rounds again to the double's 53 bits. In integers, so every target gives x86_64's bits: Zig's software f80
-/// divide, used off x86, misrounds a quotient's last bit when the numerator's significand is odd and at least the
-/// divisor's, and one bit flips a double that x87 leaves on a tie. `scale` is a positive double and `count` positive,
-/// so every value is normal and no step under- or overflows.
-pub fn longDoubleMean(sum: i128, count: u64, scale: f64) f64 {
-    std.debug.assert(count > 0 and scale >= 1);
+/// `(long double)sum / (long double)count` rounded to a double, as x87 computes DuckDB's AVG over an integer wider than 16
+/// bits (a window frame's): the quotient rounds to a 64-bit significand, ties to even, and the store rounds it again to
+/// the double's 53 bits. In integers, so every target gives x86_64's bits: Zig's software f80 divide, used off x86,
+/// misrounds a quotient's last bit when the numerator's significand is odd and at least the divisor's, and one bit flips
+/// a double that x87 leaves on a tie. `count` is positive, so every value is normal and no step under- or overflows.
+pub fn longDoubleMean(sum: i128, count: u64) f64 {
+    std.debug.assert(count > 0);
     if (sum == 0) return 0;
-    const bits: u64 = @bitCast(scale);
-    const e_scale: i32 = @as(i32, @intCast(bits >> 52)) - 1075;
     const num = Extended.nearest(@abs(sum), 0);
-    const div = Extended.nearest(@as(u128, count) * ((bits & ((1 << 52) - 1)) | (1 << 52)), e_scale);
+    const div = Extended.nearest(count, 0);
     // The two 64-bit significands divide to 64 bits and a remainder: the numerator shifted 63 places when it is at
     // least the divisor (a quotient in [1, 2)), else 64, puts the quotient's top bit at 63.
     const shift: u7 = if (num.m >= div.m) 63 else 64;
@@ -260,23 +248,6 @@ const Extended = struct {
         }
     }
 };
-
-/// `Hugeint::Cast<T>` of DuckDB: the low and the high word converted apart and added, so the only rounding is the add's
-/// (and the multiplication's, for a `double` high word; a power of ten below 2^53 words is exact in both).
-fn hugeintAs(comptime T: type, v: i128) T {
-    const lower: u64 = @truncate(@as(u128, @bitCast(v)));
-    const upper: i64 = @intCast(v >> 64);
-    const max_word: T = @floatFromInt(std.math.maxInt(u64));
-    if (upper == -1) return -@as(T, @floatFromInt(std.math.maxInt(u64) - lower)) - 1;
-    return @as(T, @floatFromInt(lower)) + @as(T, @floatFromInt(upper)) * (max_word + 1);
-}
-
-/// A mean of a sum beyond 128 bits, which DuckDB cannot make: the sum over 10^scale over the count in 113 bits.
-fn decimalMeanWide(sum: i192, scale: u8, count: i64) f64 {
-    const per: f128 = @floatFromInt(pow10(scale));
-    const mean: f128 = decimalToDouble(sum, 0) / per / @as(f128, @floatFromInt(count));
-    return @floatCast(mean);
-}
 
 /// `round(x, digits)` of a double as DuckDB computes it: round the exact value half away from zero, so a double just
 /// under a halfway (0.015, 2.675) rounds down. The scaled product `x * 10^digits` is itself rounded, and only at an
@@ -1339,9 +1310,6 @@ pub const SelectColumn = struct {
     role: Role = .named,
     /// A `derived` column's expression over other result columns.
     post: ?*const PostExpr = null,
-    /// A bare AVG that HAVING or ORDER BY reads: they compare its value, the DOUBLE an expression reads
-    /// (`decimalMean`), not the rounded DECIMAL mean it prints for a DECIMAL (`AggCall.compared`).
-    compared: bool = false,
 
     /// `derived`: computed from the group's other result columns after aggregation (`sum(a) / sum(b)`), so the scan
     /// binds nothing for it; the aggregates it reads are hidden columns (`ResultOrder.hidden`).
@@ -1390,34 +1358,22 @@ test "round of a DOUBLE rounds its exact value half away from zero, even where t
     try std.testing.expectEqual(@as(f64, 1e308), roundDouble(1e308, 5)); // the scaling overflows: x stays
 }
 
-test "a wide DECIMAL AVG is x87's long double mean to the last bit, on every target" {
-    // The mean of 2.505 three times at DECIMAL(38,37): x87's 64-bit quotient lies exactly on a double halfway and the
-    // store rounds it to even, below 2.505, so it rounds to 2.5 at a cent.
-    const tie = decimalMean(7515 * pow10(34), .{ .precision = 38, .scale = 37 }, 3, false);
-    try testing.expectEqual(@as(u64, 0x40040a3d70a3d70a), @as(u64, @bitCast(tie)));
-    try testing.expectEqual(@as(f64, 2.5), roundDouble(tie, 2));
+test "an integer window AVG is x87's long double mean to the last bit, on every target" {
     // Means whose double a misrounded 64-bit quotient changes; the bits are the exact x87 computation's.
-    const cases = [_]struct { sum: i128, count: u64, scale: u64, want: u64 }{
-        .{ .sum = -4135720900000000000000000000000000000, .count = 452, .scale = 0x46293e5939a08cea, .want = 0xc0c1dee99999999a },
-        .{ .sum = -470945917556135593956, .count = 1691819345, .scale = 0x3ff0000000000000, .want = 0xc25033fc1fde808c },
-        .{ .sum = -1790843375850922718686272, .count = 331502503473, .scale = 0x4381e1820ebc1c9c, .want = 0xbf0195f6160e1585 },
-        .{ .sum = 20020318752662125289977942033194781824, .count = 32, .scale = 0x40f86a0000000000, .want = 0x4653bdd6c6963090 },
-        .{ .sum = -69928881533742810057038, .count = 169, .scale = 0x4415af1d78b58c40, .want = 0xc0108d1c65ce50d0 },
-        .{ .sum = 557140701256562903896536, .count = 238563516, .scale = 0x46386f01cb698034, .want = 0x3cd5bb90a83fa889 },
-        .{ .sum = 3809227572213404865282520679472, .count = 156427, .scale = 0x46fed09bead87c03, .want = 0x3e24eaf1f3f9e0b8 },
+    const cases = [_]struct { sum: i128, count: u64, want: u64 }{
+        .{ .sum = -470945917556135593956, .count = 1691819345, .want = 0xc25033fc1fde808c },
     };
-    for (cases) |c| try testing.expectEqual(c.want, @as(u64, @bitCast(longDoubleMean(c.sum, c.count, @bitCast(c.scale)))));
-    try testing.expectEqual(@as(f64, 0), longDoubleMean(0, 7, 1e30));
-    // Where x87 is the hardware, the integers agree with it on any sum, count and scale.
+    for (cases) |c| try testing.expectEqual(c.want, @as(u64, @bitCast(longDoubleMean(c.sum, c.count))));
+    try testing.expectEqual(@as(f64, 0), longDoubleMean(0, 7));
+    // Where x87 is the hardware, the integers agree with it on any sum and count.
     if (@import("builtin").cpu.arch != .x86_64) return;
     var prng = std.Random.DefaultPrng.init(0x62);
     const r = prng.random();
     for (0..20000) |_| {
         const sum = r.int(i128) >> r.uintLessThan(u7, 127);
         const count = (r.int(u64) >> 1 >> r.uintLessThan(u6, 63)) | 1;
-        const scale = hugeintAs(f64, pow10(r.uintLessThan(u8, 38)));
-        const x87: f64 = @floatCast(@as(f80, @floatFromInt(sum)) / (@as(f80, @floatFromInt(count)) * @as(f80, scale)));
-        try testing.expectEqual(@as(u64, @bitCast(x87)), @as(u64, @bitCast(longDoubleMean(sum, count, scale))));
+        const x87: f64 = @floatCast(@as(f80, @floatFromInt(sum)) / @as(f80, @floatFromInt(count)));
+        try testing.expectEqual(@as(u64, @bitCast(x87)), @as(u64, @bitCast(longDoubleMean(sum, count))));
     }
 }
 

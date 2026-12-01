@@ -599,7 +599,6 @@ pub fn answerAggregate(
     const grouped = r.output.group_rows != null;
     if (post and !grouped) try scalarAsRows(ctx.gpa, r);
     const program: ResultProgram = .{
-        .grouped = grouped,
         .order = args.result_order,
         .visible = r.visible_cols,
         .select = if (post) args.select_cols.? else &.{},

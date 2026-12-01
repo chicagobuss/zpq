@@ -12,6 +12,7 @@ const sql_setops = @import("sql_setops.zig");
 const sql_names = @import("sql_names.zig");
 const sql_literals = @import("sql_literals.zig");
 const sql_parser = @import("sql_parser.zig");
+const stack_guard = @import("../stack_guard.zig");
 
 const interval_marker = sql_literals.frame_interval;
 
@@ -82,6 +83,18 @@ const PassB = struct {
     calls: std.ArrayList(usize) = .empty,
 };
 
+/// A binary operator as written, and how tightly it binds, by the C unparser's own table (`binop_prec`).
+const Operator = struct { text: []const u8, prec: u8 };
+
+/// The precedence of what binds to nothing: a name, a literal, a call, anything already in parentheses.
+const atom: u8 = std.math.maxInt(u8);
+
+/// Lowered text and how tightly its outermost operator binds.
+const Piece = struct { text: []const u8, prec: u8 = atom };
+
+/// One operator of a chain and its right operand.
+const Link = struct { op: Operator, right: Piece };
+
 const Builder = struct {
     arena: std.mem.Allocator,
     lp: *c.arena_t,
@@ -95,6 +108,10 @@ const Builder = struct {
     columns: ?[]const []const u8 = null,
     wins: std.ArrayList(Win) = .empty,
     passes: std.ArrayList(PassB) = .empty,
+    /// The nodes that hold a window call, found once for a whole tree (`mark`): the lowering asks of every node it meets.
+    windowed: std.AutoHashMapUnmanaged(*c.LpNode, void) = .empty,
+    /// What the nesting of operands the lowering recurses on may use of the stack (a chain does not recurse).
+    guard: stack_guard.Guard,
 
     fn unparse(self: *Builder, node: *c.LpNode) Error![]const u8 {
         const text_c = c.lp_ast_to_sql(node, self.lp) orelse return error.SqlParseError;
@@ -114,40 +131,62 @@ const Builder = struct {
         return self.input(try self.unparse(node));
     }
 
+    /// Records every node under `root` that holds a window call, in one walk, and says whether `root` does.
+    fn mark(self: *Builder, root: *c.LpNode) Error!bool {
+        const Walk = struct {
+            builder: *Builder,
+            /// Whether each node entered and not yet left holds a window call so far, innermost last.
+            open: std.ArrayList(bool) = .empty,
+            failed: bool = false,
+
+            fn enter(data: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
+                const walk: *@This() = @ptrCast(@alignCast(data.*.user_data));
+                walk.open.append(walk.builder.arena, n.*.kind == c.LP_EXPR_FUNCTION and n.*.u.function.over != null) catch {
+                    walk.failed = true;
+                    return 2;
+                };
+                return 0;
+            }
+
+            fn leave(data: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
+                const walk: *@This() = @ptrCast(@alignCast(data.*.user_data));
+                if (!walk.open.pop().?) return 0;
+                walk.builder.windowed.put(walk.builder.arena, n, {}) catch {
+                    walk.failed = true;
+                    return 2;
+                };
+                if (walk.open.items.len != 0) walk.open.items[walk.open.items.len - 1] = true;
+                return 0;
+            }
+        };
+        var walk: Walk = .{ .builder = self };
+        var visitor: c.LpVisitor = .{ .user_data = &walk, .enter = Walk.enter, .leave = Walk.leave };
+        if (c.lp_ast_walk(root, &visitor) != 0 or walk.failed) return error.OutOfMemory;
+        return self.windowed.contains(root);
+    }
+
     /// `node` for the final query: a window call its column, a window-free expression its input column, and an
     /// operation on those rebuilt around them.
-    fn lower(self: *Builder, node: *c.LpNode) Error![]const u8 {
+    fn lower(self: *Builder, node: *c.LpNode) Error!Piece {
+        if (!self.guard.ok()) return sql_parser.stackRefusal();
         if (node.kind == c.LP_RESULT_COLUMN) return self.lower(node.u.result_column.expr orelse return error.SqlParseError);
         if (node.kind == c.LP_EXPR_FUNCTION and node.u.function.over != null) {
             for (self.planned.items) |p| {
                 const equal = c.lp_node_equal(p.node, node);
                 if (equal < 0) return error.OutOfMemory;
-                if (equal != 0) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{p.name});
+                if (equal != 0) return .{ .text = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{p.name}) };
             }
             const name = try self.window(node);
             try self.planned.append(self.arena, .{ .node = node, .name = name });
-            return std.fmt.allocPrint(self.arena, "\"{s}\"", .{name});
+            return .{ .text = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{name}) };
         }
-        if (!(try hasWindow(node))) return std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.input(try self.unparse(node))});
+        if (!self.windowed.contains(node)) return .{ .text = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.input(try self.unparse(node))}) };
         switch (node.kind) {
-            c.LP_EXPR_BINARY_OP => {
-                const b = node.u.binary;
-                const op: []const u8 = switch (b.op) {
-                    c.LP_OP_ADD => "+",
-                    c.LP_OP_SUB => "-",
-                    c.LP_OP_MUL => "*",
-                    c.LP_OP_DIV => "/",
-                    c.LP_OP_MOD => "%",
-                    c.LP_OP_CONCAT => "||",
-                    else => return self.why.set("a window function inside this operation is not supported", .{}),
-                };
-                const left = try self.operand(b.left orelse return error.SqlParseError);
-                const right = try self.operand(b.right orelse return error.SqlParseError);
-                return std.fmt.allocPrint(self.arena, "({s} {s} {s})", .{ left, op, right });
-            },
+            c.LP_EXPR_BINARY_OP => return self.arithmetic(node),
             c.LP_EXPR_UNARY_OP => {
                 if (node.u.unary.op != c.LP_UOP_MINUS) return self.why.set("a window function inside this operation is not supported", .{});
-                return std.fmt.allocPrint(self.arena, "(-{s})", .{try self.operand(node.u.unary.operand orelse return error.SqlParseError)});
+                const inner = try self.operand(node.u.unary.operand orelse return error.SqlParseError);
+                return .{ .text = try std.fmt.allocPrint(self.arena, "(-{s})", .{try self.within(inner, atom)}) };
             },
             c.LP_EXPR_FUNCTION => {
                 const f = node.u.function;
@@ -155,24 +194,85 @@ const Builder = struct {
                 var args: std.ArrayList(u8) = .empty;
                 for (0..@intCast(f.args.count)) |i| {
                     if (i > 0) try args.appendSlice(self.arena, ", ");
-                    try args.appendSlice(self.arena, try self.operand(f.args.items[i] orelse return error.SqlParseError));
+                    try args.appendSlice(self.arena, (try self.operand(f.args.items[i] orelse return error.SqlParseError)).text);
                 }
-                return std.fmt.allocPrint(self.arena, "{s}({s})", .{ std.mem.span(f.name), args.items });
+                return .{ .text = try std.fmt.allocPrint(self.arena, "{s}({s})", .{ std.mem.span(f.name), args.items }) };
             },
-            c.LP_EXPR_CAST => return std.fmt.allocPrint(self.arena, "CAST({s} AS {s})", .{
-                try self.operand(node.u.cast.expr orelse return error.SqlParseError),
+            c.LP_EXPR_CAST => return .{ .text = try std.fmt.allocPrint(self.arena, "CAST({s} AS {s})", .{
+                (try self.operand(node.u.cast.expr orelse return error.SqlParseError)).text,
                 std.mem.span(node.u.cast.type_name),
-            }),
+            }) },
             else => return self.why.set("a window function inside this expression is not supported", .{}),
         }
     }
 
     /// An operand of an operation: a literal stays in place, anything else is lowered.
-    fn operand(self: *Builder, node: *c.LpNode) Error![]const u8 {
+    fn operand(self: *Builder, node: *c.LpNode) Error!Piece {
         switch (node.kind) {
-            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => return self.unparse(node),
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => return .{ .text = try self.unparse(node) },
             else => return self.lower(node),
         }
+    }
+
+    /// `piece` as an operand of an operator that binds as tightly as `prec`: in parentheses where it binds looser.
+    fn within(self: *Builder, piece: Piece, prec: u8) Error![]const u8 {
+        return if (piece.prec < prec) std.fmt.allocPrint(self.arena, "({s})", .{piece.text}) else piece.text;
+    }
+
+    /// An operation with a window call in it: `a + b * c + ...`. The parser builds a chain of operators left-deep without
+    /// growing its own stack, so the left spine is followed in a loop (each operation's own checks first, as a recursion
+    /// makes them), and each right operand is lowered where its turn comes. The text is written once, front to back.
+    fn arithmetic(self: *Builder, top: *c.LpNode) Error!Piece {
+        var spine: std.ArrayList(*c.LpNode) = .empty;
+        var links: std.ArrayList(Link) = .empty;
+        var node = top;
+        const bottom: *c.LpNode = while (true) {
+            const b = node.u.binary;
+            const op: Operator = switch (b.op) {
+                c.LP_OP_ADD => .{ .text = "+", .prec = 8 },
+                c.LP_OP_SUB => .{ .text = "-", .prec = 8 },
+                c.LP_OP_MUL => .{ .text = "*", .prec = 9 },
+                c.LP_OP_DIV => .{ .text = "/", .prec = 9 },
+                c.LP_OP_MOD => .{ .text = "%", .prec = 9 },
+                c.LP_OP_CONCAT => .{ .text = "||", .prec = 10 },
+                else => return self.why.set("a window function inside this operation is not supported", .{}),
+            };
+            try spine.append(self.arena, node);
+            try links.append(self.arena, .{ .op = op, .right = undefined });
+            const left: *c.LpNode = b.left orelse return error.SqlParseError;
+            if (left.kind == c.LP_EXPR_BINARY_OP and self.windowed.contains(left)) node = left else break left;
+        };
+        const base = try self.operand(bottom);
+        var i = spine.items.len;
+        while (i > 0) {
+            i -= 1;
+            links.items[i].right = try self.operand(spine.items[i].u.binary.right orelse return error.SqlParseError);
+        }
+        std.mem.reverse(Link, links.items);
+        return self.flat(base, links.items);
+    }
+
+    /// `base`, then each link's operator and right operand in turn, with parentheses only where an operand binds looser
+    /// than the operator it meets: a left operand looser than its operator, a right one no tighter. That is the C
+    /// unparser's rule, so a run of one operator is a chain in the text, not one group of parentheses a link.
+    fn flat(self: *Builder, base: Piece, links: []const Link) Error!Piece {
+        var out: std.ArrayList(u8) = .empty;
+        // Which left operands wait in parentheses is known before anything is written: each opens at the front.
+        var opens: usize = 0;
+        var left = base.prec;
+        for (links) |link| {
+            if (left < link.op.prec) opens += 1;
+            left = link.op.prec;
+        }
+        try out.appendNTimes(self.arena, '(', opens);
+        try out.appendSlice(self.arena, base.text);
+        left = base.prec;
+        for (links) |link| {
+            if (left < link.op.prec) try out.append(self.arena, ')');
+            try out.print(self.arena, " {s} {s}", .{ link.op.text, try self.within(link.right, link.op.prec + 1) });
+            left = link.op.prec;
+        }
+        return .{ .text = out.items, .prec = left };
     }
 
     /// QUALIFY reads a name as DuckDB does: a column of the table first, else the last select item with that alias, whatever it is
@@ -220,42 +320,40 @@ const Builder = struct {
 
     /// A QUALIFY predicate for the final query's WHERE: comparisons, AND / OR / NOT, IS NULL, BETWEEN and IN over lowered
     /// operands. A window call, or a column the query reads, is a column of the last file.
-    fn predicate(self: *Builder, node: *c.LpNode) Error![]const u8 {
+    fn predicate(self: *Builder, node: *c.LpNode) Error!Piece {
+        if (!self.guard.ok()) return sql_parser.stackRefusal();
         switch (node.kind) {
             c.LP_EXPR_BINARY_OP => {
                 const b = node.u.binary;
-                const op: []const u8 = switch (b.op) {
-                    c.LP_OP_EQ => "=",
-                    c.LP_OP_NE => "<>",
-                    c.LP_OP_LT => "<",
-                    c.LP_OP_LE => "<=",
-                    c.LP_OP_GT => ">",
-                    c.LP_OP_GE => ">=",
-                    c.LP_OP_IS => "IS",
-                    c.LP_OP_ISNOT => "IS NOT",
-                    c.LP_OP_AND, c.LP_OP_OR => {
-                        const l = try self.predicate(b.left orelse return error.SqlParseError);
-                        const r = try self.predicate(b.right orelse return error.SqlParseError);
-                        return std.fmt.allocPrint(self.arena, "({s} {s} {s})", .{ l, if (b.op == c.LP_OP_AND) "AND" else "OR", r });
-                    },
+                const op: Operator = switch (b.op) {
+                    c.LP_OP_EQ => .{ .text = "=", .prec = 4 },
+                    c.LP_OP_NE => .{ .text = "<>", .prec = 4 },
+                    c.LP_OP_LT => .{ .text = "<", .prec = 4 },
+                    c.LP_OP_LE => .{ .text = "<=", .prec = 4 },
+                    c.LP_OP_GT => .{ .text = ">", .prec = 4 },
+                    c.LP_OP_GE => .{ .text = ">=", .prec = 4 },
+                    c.LP_OP_IS => .{ .text = "IS", .prec = 3 },
+                    c.LP_OP_ISNOT => .{ .text = "IS NOT", .prec = 3 },
+                    c.LP_OP_AND, c.LP_OP_OR => return self.logical(node),
                     else => return self.operand(node),
                 };
                 const l = try self.operand(b.left orelse return error.SqlParseError);
                 const r = try self.operand(b.right orelse return error.SqlParseError);
-                return std.fmt.allocPrint(self.arena, "({s} {s} {s})", .{ l, op, r });
+                return self.flat(l, &.{.{ .op = op, .right = r }});
             },
             c.LP_EXPR_UNARY_OP => {
                 if (node.u.unary.op != c.LP_UOP_NOT) return self.operand(node);
-                return std.fmt.allocPrint(self.arena, "(NOT {s})", .{try self.predicate(node.u.unary.operand orelse return error.SqlParseError)});
+                const inner = try self.predicate(node.u.unary.operand orelse return error.SqlParseError);
+                return .{ .text = try std.fmt.allocPrint(self.arena, "(NOT {s})", .{try self.within(inner, atom)}) };
             },
             c.LP_EXPR_BETWEEN => {
                 const t = node.u.between;
-                return std.fmt.allocPrint(self.arena, "({s} {s}BETWEEN {s} AND {s})", .{
-                    try self.operand(t.expr orelse return error.SqlParseError),
+                return .{ .text = try std.fmt.allocPrint(self.arena, "({s} {s}BETWEEN {s} AND {s})", .{
+                    (try self.operand(t.expr orelse return error.SqlParseError)).text,
                     if (t.is_not != 0) "NOT " else "",
-                    try self.operand(t.low orelse return error.SqlParseError),
-                    try self.operand(t.high orelse return error.SqlParseError),
-                });
+                    (try self.operand(t.low orelse return error.SqlParseError)).text,
+                    (try self.operand(t.high orelse return error.SqlParseError)).text,
+                }) };
             },
             c.LP_EXPR_IN => {
                 const t = node.u.in;
@@ -263,16 +361,38 @@ const Builder = struct {
                 var list: std.ArrayList(u8) = .empty;
                 for (0..@intCast(t.values.count)) |i| {
                     if (i > 0) try list.appendSlice(self.arena, ", ");
-                    try list.appendSlice(self.arena, try self.operand(t.values.items[i] orelse return error.SqlParseError));
+                    try list.appendSlice(self.arena, (try self.operand(t.values.items[i] orelse return error.SqlParseError)).text);
                 }
-                return std.fmt.allocPrint(self.arena, "({s} {s}IN ({s}))", .{
-                    try self.operand(t.expr orelse return error.SqlParseError),
+                return .{ .text = try std.fmt.allocPrint(self.arena, "({s} {s}IN ({s}))", .{
+                    (try self.operand(t.expr orelse return error.SqlParseError)).text,
                     if (t.is_not != 0) "NOT " else "",
                     list.items,
-                });
+                }) };
             },
             else => return self.operand(node),
         }
+    }
+
+    /// A run of AND and OR: the left spine in a loop, as `arithmetic` follows an operator's.
+    fn logical(self: *Builder, top: *c.LpNode) Error!Piece {
+        var spine: std.ArrayList(*c.LpNode) = .empty;
+        var links: std.ArrayList(Link) = .empty;
+        var node = top;
+        const bottom: *c.LpNode = while (true) {
+            const b = node.u.binary;
+            try spine.append(self.arena, node);
+            try links.append(self.arena, .{ .op = if (b.op == c.LP_OP_AND) .{ .text = "AND", .prec = 2 } else .{ .text = "OR", .prec = 1 }, .right = undefined });
+            const left: *c.LpNode = b.left orelse return error.SqlParseError;
+            if (left.kind == c.LP_EXPR_BINARY_OP and (left.u.binary.op == c.LP_OP_AND or left.u.binary.op == c.LP_OP_OR)) node = left else break left;
+        };
+        const base = try self.predicate(bottom);
+        var i = spine.items.len;
+        while (i > 0) {
+            i -= 1;
+            links.items[i].right = try self.predicate(spine.items[i].u.binary.right orelse return error.SqlParseError);
+        }
+        std.mem.reverse(Link, links.items);
+        return self.flat(base, links.items);
     }
 
     fn literalInt(self: *Builder, node: ?*c.LpNode, what: []const u8) Error!u32 {
@@ -626,7 +746,7 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
     for (0..@intCast(sel.group_by.count)) |i| if (sel.group_by.items[i]) |g| if ((try hasWindow(g)))
         return why.set("a window function in GROUP BY is not supported", .{});
 
-    var b: Builder = .{ .arena = arena, .lp = lp, .why = why, .columns = columns };
+    var b: Builder = .{ .arena = arena, .lp = lp, .why = why, .columns = columns, .guard = .start() };
     const cl = clauses(text);
     const from_at = cl.from orelse return why.set("a window query needs a FROM clause", .{});
     const order_at = cl.order;
@@ -646,9 +766,9 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
             std.mem.span(rc.u.result_column.alias)
         else
             null;
-        const windowed = (try hasWindow(expr));
+        const windowed = try b.mark(expr);
         any_window = any_window or windowed;
-        const lowered = try b.lower(expr);
+        const lowered = (try b.lower(expr)).text;
         const shown: []const u8 = if (alias) |al| al else if (windowed) return error.SelectAliasRequired else if (expr.kind == c.LP_EXPR_COLUMN_REF and
             expr.u.column_ref.table == null and expr.u.column_ref.schema == null)
             try quoteName(arena, std.mem.span(expr.u.column_ref.column))
@@ -679,8 +799,9 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
         const pexpr: *c.LpNode = if (prc.kind == c.LP_RESULT_COLUMN) prc.u.result_column.expr orelse return error.SqlParseError else prc;
         try b.substituteAliases(pexpr);
         // DuckDB asks for a window function in the select list or in QUALIFY, one of them.
-        if (!any_window and !(try hasWindow(pexpr))) return why.set("a window function must appear in the select list or in QUALIFY", .{});
-        where_text = try b.predicate(pexpr);
+        const qualified = try b.mark(pexpr);
+        if (!any_window and !qualified) return why.set("a window function must appear in the select list or in QUALIFY", .{});
+        where_text = (try b.predicate(pexpr)).text;
     }
 
     // The outer ORDER BY: a position or an output name stays, any other expression is read like a select item.
@@ -707,7 +828,10 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
                     }
                 }
             }
-            if (!named) try tail.appendSlice(arena, try b.lower(expr));
+            if (!named) {
+                _ = try b.mark(expr);
+                try tail.appendSlice(arena, (try b.lower(expr)).text);
+            }
             if (t.direction == c.LP_SORT_DESC) try tail.appendSlice(arena, " DESC");
             if (t.nulls == c.LP_SORT_ASC) try tail.appendSlice(arena, " NULLS FIRST") else if (t.nulls == c.LP_SORT_DESC) try tail.appendSlice(arena, " NULLS LAST");
         }
@@ -766,7 +890,7 @@ test "QUALIFY is the final query's WHERE over the window columns, and a column o
     var why: Refusal = .{};
     const text: [:0]const u8 = "SELECT id, rank() OVER (PARTITION BY g ORDER BY v) AS r FROM t QUALIFY r <= 2 AND row_number() OVER (ORDER BY id) BETWEEN 1 AND 9 ORDER BY id LIMIT 3";
     const plan = try build(a, text, &why, &.{ "id", "g", "v" });
-    try std.testing.expectEqualStrings("((\"w0\" <= 2) AND (\"w1\" BETWEEN 1 AND 9))", plan.final_where);
+    try std.testing.expectEqualStrings("\"w0\" <= 2 AND (\"w1\" BETWEEN 1 AND 9)", plan.final_where);
     try std.testing.expectEqual(@as(usize, 2), plan.passes.len);
     try std.testing.expect(std.mem.indexOf(u8, plan.final_tail, "LIMIT 3") != null);
     // `r` is a column of this table: QUALIFY reads the column, not the window call that is called `r`.
@@ -789,14 +913,14 @@ test "QUALIFY binds a name to the last select item of that alias, in any select 
     const columns: []const []const u8 = &.{ "id", "v" };
     // The last `r` is the constant, not the rank.
     const dup = try build(a, "SELECT rank() OVER (ORDER BY id) AS r, 100 AS r FROM t QUALIFY r = 100", &why, columns);
-    try std.testing.expectEqualStrings("(100 = 100)", dup.final_where);
+    try std.testing.expectEqualStrings("100 = 100", dup.final_where);
     // An alias of an expression with no window call.
     const plain = try build(a, "SELECT id, v + 1 AS x, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY x > 15 AND rn <= 4 ORDER BY id", &why, columns);
-    try std.testing.expectEqualStrings("((\"c1\" > 15) AND (\"w0\" <= 4))", plain.final_where);
+    try std.testing.expectEqualStrings("\"c1\" > 15 AND \"w0\" <= 4", plain.final_where);
     try std.testing.expect(std.mem.indexOf(u8, plain.input_sql, "v + 1 AS \"c1\"") != null);
     // An alias inside a call.
     const nested = try build(a, "SELECT id, rank() OVER (ORDER BY v) AS r FROM t QUALIFY abs(r) > 2 ORDER BY id", &why, columns);
-    try std.testing.expectEqualStrings("(abs(\"w0\") > 2)", nested.final_where);
+    try std.testing.expectEqualStrings("abs(\"w0\") > 2", nested.final_where);
     // The window written in the select list and again through its alias is one column.
     const once = try build(a, "SELECT rank() OVER (ORDER BY v) AS r FROM t QUALIFY r <= 2 AND rank() OVER (ORDER BY v) < 9", &why, columns);
     try std.testing.expectEqual(@as(usize, 1), once.passes[0].calls.len);
@@ -890,4 +1014,152 @@ test "windows: a RANGE offset is refused where no key or offset of the query rea
     try std.testing.expectError(error.WindowNotSupported, build(a, "SELECT sum(v) OVER (ORDER BY i RANGE BETWEEN NULL PRECEDING AND CURRENT ROW) AS s FROM t", &why, null));
     // An offset that reaches the other way from the key is what the engine refuses, not the planner.
     _ = try build(a, "SELECT sum(v) OVER (ORDER BY i RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS s FROM t", &why, null);
+}
+
+/// The one select item of `text`'s final query, as the parser reads it back.
+fn finalItem(a: std.mem.Allocator, lp: *c.arena_t, items: []const u8) !*c.LpNode {
+    var msg: [*c]const u8 = null;
+    const stmts = try sql_parser.parseAll(try std.fmt.allocPrintSentinel(a, "SELECT {s} FROM t", .{items}, 0), lp, &msg);
+    const rc: *c.LpNode = stmts.*.items[0].*.u.select.result_columns.items[0];
+    return rc.u.result_column.expr;
+}
+
+test "operations on window calls are written with parentheses only where precedence needs them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const columns: []const []const u8 = &.{ "i", "v" };
+    const sum = "sum(v) OVER ()";
+    const rank = "rank() OVER (ORDER BY i)";
+    for ([_][2][]const u8{
+        .{ sum ++ " + " ++ rank ++ " * 2", "\"w0\" + \"w1\" * 2" },
+        .{ "(" ++ sum ++ " + " ++ rank ++ ") * 2", "(\"w0\" + \"w1\") * 2" },
+        .{ sum ++ " - " ++ rank ++ " - 1", "\"w0\" - \"w1\" - 1" },
+        .{ sum ++ " - (" ++ rank ++ " - 1)", "\"w0\" - (\"w1\" - 1)" },
+        .{ sum ++ " || " ++ rank ++ " + 1", "\"w0\" || \"w1\" + 1" },
+        .{ sum ++ " + (" ++ rank ++ " + 1)", "\"w0\" + (\"w1\" + 1)" },
+        .{ "-(" ++ sum ++ " + 1)", "(-(\"w0\" + 1))" },
+        .{ "-" ++ sum ++ " * 2", "(-\"w0\") * 2" },
+        .{ "abs(" ++ sum ++ " + 1) + " ++ rank, "abs(\"w0\" + 1) + \"w1\"" },
+        .{ "CAST(" ++ sum ++ " + 1 AS DOUBLE) / " ++ rank, "CAST(\"w0\" + 1 AS DOUBLE) / \"w1\"" },
+    }) |case| {
+        var why: Refusal = .{};
+        const plan = try build(a, try std.fmt.allocPrintSentinel(a, "SELECT {s} AS s FROM t", .{case[0]}, 0), &why, columns);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} AS s", .{case[1]}), plan.final_items);
+    }
+    // A predicate likewise: AND binds tighter than OR, a comparison tighter than both, NOT and BETWEEN stand alone.
+    for ([_][2][]const u8{
+        .{ rank ++ " = 1 OR " ++ sum ++ " > 2 AND i < 5", "\"w1\" = 1 OR \"w0\" > 2 AND \"c0\" < 5" },
+        .{ "(" ++ rank ++ " = 1 OR " ++ sum ++ " > 2) AND i < 5", "(\"w1\" = 1 OR \"w0\" > 2) AND \"c0\" < 5" },
+        .{ rank ++ " = 1 AND (" ++ sum ++ " > 2 AND (i < 5 OR i > 9))", "\"w1\" = 1 AND (\"w0\" > 2 AND (\"c0\" < 5 OR \"c0\" > 9))" },
+        .{ "NOT (" ++ rank ++ " = 1 OR " ++ sum ++ " > 2)", "(NOT (\"w1\" = 1 OR \"w0\" > 2))" },
+        .{ rank ++ " BETWEEN 1 AND 3 OR " ++ rank ++ " + 1 > 2", "(\"w1\" BETWEEN 1 AND 3) OR \"w1\" + 1 > 2" },
+    }) |case| {
+        var why: Refusal = .{};
+        const plan = try build(a, try std.fmt.allocPrintSentinel(a, "SELECT i, " ++ sum ++ " AS t FROM t QUALIFY {s}", .{case[0]}, 0), &why, columns);
+        try std.testing.expectEqualStrings(case[1], plan.final_where);
+    }
+}
+
+/// `node`'s operator structure, fully parenthesized, with every operand that is no operation on a window call as `_`: what
+/// two texts of one expression share, however they are parenthesized. `windowed` names the nodes that hold a window call
+/// (the whole tree when null, as in the final query, where only the lowered operations are left).
+fn shape(node: *c.LpNode, windowed: ?*const std.AutoHashMapUnmanaged(*c.LpNode, void), out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
+    const in = if (windowed) |w| w.contains(node) else true;
+    if (in and node.kind == c.LP_EXPR_BINARY_OP) {
+        try out.append(a, '(');
+        try shape(node.u.binary.left, windowed, out, a);
+        try out.print(a, " {d} ", .{node.u.binary.op});
+        try shape(node.u.binary.right, windowed, out, a);
+        try out.append(a, ')');
+    } else if (in and node.kind == c.LP_EXPR_UNARY_OP and node.u.unary.op == c.LP_UOP_MINUS) {
+        try out.appendSlice(a, "(-");
+        try shape(node.u.unary.operand, windowed, out, a);
+        try out.append(a, ')');
+    } else try out.append(a, '_');
+}
+
+test "any arithmetic over window calls keeps its structure through the flat text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var prng: std.Random.DefaultPrng = .init(0x57ac);
+    const random = prng.random();
+    const Gen = struct {
+        random: std.Random,
+        a: std.mem.Allocator,
+        fn leaf(g: @This()) []const u8 {
+            const leaves = [_][]const u8{ "sum(v) OVER ()", "rank() OVER (ORDER BY i)", "x", "y", "2", "sum(v) OVER ()", "rank() OVER (ORDER BY i)" };
+            return leaves[g.random.uintLessThan(usize, leaves.len)];
+        }
+        /// A fully parenthesized expression: its tree is what it says, whatever the operators' precedence.
+        fn expr(g: @This(), depth: usize) ![]const u8 {
+            if (depth == 0 or g.random.uintLessThan(u8, 5) == 0) return g.leaf();
+            if (g.random.uintLessThan(u8, 8) == 0) return std.fmt.allocPrint(g.a, "-({s})", .{try g.expr(depth - 1)});
+            const ops = [_][]const u8{ "+", "-", "*", "/", "%", "||", "+", "-", "*" };
+            const left = try g.expr(depth - 1);
+            const right = try g.expr(depth - 1);
+            return std.fmt.allocPrint(g.a, "({s} {s} {s})", .{ left, ops[g.random.uintLessThan(usize, ops.len)], right });
+        }
+    };
+    const gen: Gen = .{ .random = random, .a = a };
+    var checked: usize = 0;
+    for (0..400) |_| {
+        const source = try gen.expr(6);
+        const text = try std.fmt.allocPrintSentinel(a, "SELECT {s} AS s FROM t", .{source}, 0);
+        var why: Refusal = .{};
+        const plan = build(a, text, &why, &.{ "i", "v", "x", "y" }) catch |err| switch (err) {
+            // No window call in it, or one the lowering names as not supported (a window in a function's argument).
+            error.WindowNotSupported => continue,
+            else => return err,
+        };
+        const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer c.arena_destroy(lp);
+        var msg: [*c]const u8 = null;
+        const stmts = try sql_parser.parseAll(text.ptr, lp, &msg);
+        const original: *c.LpNode = stmts.*.items[0].*.u.select.result_columns.items[0].*.u.result_column.expr;
+        var builder: Builder = .{ .arena = a, .lp = lp, .why = &why, .guard = .start() };
+        _ = try builder.mark(original);
+        var want: std.ArrayList(u8) = .empty;
+        try shape(original, &builder.windowed, &want, a);
+        var got: std.ArrayList(u8) = .empty;
+        try shape(try finalItem(a, lp, plan.final_items), null, &got, a);
+        std.testing.expectEqualStrings(want.items, got.items) catch |err| {
+            std.debug.print("source: {s}\nlowered: {s}\n", .{ source, plan.final_items });
+            return err;
+        };
+        checked += 1;
+    }
+    try std.testing.expect(checked > 100);
+}
+
+test "a long chain over a window call reaches the final stage as a chain, and its order of first use is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const columns: []const []const u8 = &.{ "i", "v", "x", "y" };
+    var why: Refusal = .{};
+    // 5,000 terms of OR and of AND in QUALIFY, and of `+` in the select list: each is one run of one operator.
+    for ([_][]const u8{ " OR r = 1", " AND r > 0" }) |link| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, "SELECT i, rank() OVER (ORDER BY i) AS r FROM t QUALIFY r = 1");
+        for (0..5_000) |_| try text.appendSlice(a, link);
+        const plan = try build(a, try a.dupeSentinel(u8, text.items, 0), &why, columns);
+        try std.testing.expectEqual(@as(usize, 1), plan.passes[0].calls.len);
+        try std.testing.expect(std.mem.indexOfScalar(u8, plan.final_where, '(') == null);
+        try std.testing.expectEqual(@as(usize, 5_001), std.mem.count(u8, plan.final_where, "\"w0\""));
+        const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer c.arena_destroy(lp);
+        var msg: [*c]const u8 = null;
+        const reread = try sql_parser.parseAll(try std.fmt.allocPrintSentinel(a, "SELECT 1 FROM t WHERE {s}", .{plan.final_where}, 0), lp, &msg);
+        try std.testing.expect(reread != null and reread.*.count == 1);
+    }
+    var sum: std.ArrayList(u8) = .empty;
+    try sum.appendSlice(a, "SELECT x + sum(v) OVER (ORDER BY i)");
+    for (0..5_000) |_| try sum.appendSlice(a, " + y");
+    try sum.appendSlice(a, " AS s FROM t");
+    const plan = try build(a, try a.dupeSentinel(u8, sum.items, 0), &why, columns);
+    // The inputs are numbered in the order the text reaches them: x, then the window's v and i, then y once.
+    try std.testing.expectEqualStrings("SELECT x AS \"c0\", v AS \"c1\", i AS \"c2\", y AS \"c3\" FROM t", plan.input_sql);
+    try std.testing.expect(std.mem.startsWith(u8, plan.final_items, "\"c0\" + \"w0\" + \"c3\" + \"c3\""));
 }

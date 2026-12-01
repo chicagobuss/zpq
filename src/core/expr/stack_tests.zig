@@ -10,11 +10,14 @@ const stack_guard = @import("../stack_guard.zig");
 const sql_parser = @import("sql_parser.zig");
 const sql_cte = @import("sql_cte.zig");
 const sql_setops = @import("sql_setops.zig");
+const sql_join = @import("sql_join.zig");
+const sql_windows = @import("sql_windows.zig");
 
 const Kind = enum { chain, nesting };
 
-/// What reads a shape's text: the one-SELECT parse, the CTE planner or the set-operation splitter.
-const Via = enum { plan, cte, split };
+/// What reads a shape's text: the one-SELECT parse, the CTE planner, the set-operation splitter, the window planner, or
+/// the join binder's two entries (`tables` for the FROM list, `plan` for the conditions).
+const Via = enum { plan, cte, split, window, tables, join };
 
 const Shape = struct {
     name: []const u8,
@@ -29,10 +32,11 @@ const Shape = struct {
     tail: []const u8 = "",
     /// The two sizes read; a nesting the parser's stack refuses by 400 levels is read at fewer.
     sizes: ?[2]usize = null,
-    /// A chain some walk still recurses on, link by link: it must still grow, and joins the others once it stops.
-    pending: bool = false,
+    /// Both sizes must answer, not only agree: a refusal by a later walk would leave the one under test unmeasured.
+    answers: bool = false,
     /// Levels of nesting a link opens.
     levels: usize = 1,
+    /// Which walk reads it.
     via: Via = .plan,
     /// Refused as `QueryTooDeep` by a depth counter of its own, past 1,000 levels.
     bounded: bool = false,
@@ -69,14 +73,29 @@ const shapes = [_]Shape{
     .{ .name = "derived tables", .kind = .nesting, .bounded = true, .via = .cte, .head = "SELECT i FROM ", .link = "(SELECT i FROM ", .core = "'t'", .close = ")" },
     .{ .name = "CTE chain", .kind = .nesting, .bounded = true, .via = .cte, .gen = cteChain, .head = "", .link = "" },
     .{ .name = "set operation groups", .kind = .nesting, .bounded = true, .via = .split, .head = "SELECT 3 UNION ", .link = "(", .core = "SELECT 1", .close = " UNION SELECT 3)" },
-    // Until the chain walks loop (the C visitor, clone, equality and unparser; the constant fold).
     .{ .name = "OR chain", .kind = .chain, .head = where ++ "i = 1", .link = " OR i = 1" },
     .{ .name = "AND chain", .kind = .chain, .head = where ++ "i > 0", .link = " AND i > 0" },
-    .{ .name = "constant sum", .kind = .chain, .head = where ++ "i < 1", .link = " + 1", .pending = true },
+    .{ .name = "constant sum", .kind = .chain, .head = where ++ "i < 1", .link = " + 1", .answers = true },
+    .{ .name = "constant sum before GROUP BY ALL keys", .kind = .chain, .head = "SELECT 1", .link = " + 1", .tail = " AS k, i, count(*) AS n FROM 't' GROUP BY ALL" },
     .{ .name = "column sum", .kind = .chain, .head = where ++ "i < 1", .link = " + i" },
     .{ .name = "COLLATE chain", .kind = .chain, .head = where ++ "s", .link = " COLLATE nocase", .tail = " = 'a'" },
     .{ .name = "concat chain", .kind = .chain, .head = where ++ "s = 'a'", .link = " || 'a'" },
+    // Operands that nest off the chain, through analysis and lowering.
+    .{ .name = "sum operand", .kind = .nesting, .head = "SELECT ", .link = "i + (", .core = "i", .close = ")", .tail = " AS x FROM 't'", .sizes = .{ 150, 300 } },
+    // The window planner: a chain of one operator is written as a chain, and what is nested is bounded.
+    .{ .name = "QUALIFY OR chain", .kind = .chain, .via = .window, .answers = true, .head = qualify ++ "r = 1", .link = " OR r = 1" },
+    .{ .name = "QUALIFY AND chain", .kind = .chain, .via = .window, .answers = true, .head = qualify ++ "r > 0", .link = " AND r > 0" },
+    .{ .name = "window sum chain", .kind = .chain, .via = .window, .answers = true, .head = "SELECT sum(i) OVER ()", .link = " + 1", .tail = " AS s FROM 't'" },
+    .{ .name = "window concat chain", .kind = .chain, .via = .window, .answers = true, .head = "SELECT min(s) OVER ()", .link = " || 'a'", .tail = " AS s FROM 't'" },
+    .{ .name = "window sum operands", .kind = .nesting, .via = .window, .answers = true, .head = "SELECT ", .link = "sum(i) OVER () + (", .core = "sum(i) OVER ()", .close = ")", .tail = " AS s FROM 't'", .sizes = .{ 100, 200 } },
+    // The join binder: a FROM list refused past 64 tables, a long ON, and an IN deep in a long WHERE.
+    .{ .name = "JOIN list", .kind = .chain, .via = .tables, .head = "SELECT count(*) AS n FROM 'f.parquet' f", .link = " JOIN 'd.parquet' d ON f.fk = d.pk" },
+    .{ .name = "ON conjuncts", .kind = .chain, .via = .join, .answers = true, .head = "SELECT count(*) AS n FROM 'f.parquet' f JOIN 'd.parquet' d ON f.fk = d.pk", .link = " AND d.w > 1" },
+    .{ .name = "WHERE conjuncts before an IN", .kind = .chain, .via = .join, .answers = true, .head = "SELECT count(*) AS n FROM 'f.parquet' f WHERE ", .link = "f.amt > 1 AND ", .tail = "f.fk IN (SELECT pk FROM 'd.parquet')" },
+    .{ .name = "OR branches", .kind = .chain, .via = .join, .answers = true, .head = "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.fk = d.pk AND (d.w > 1", .link = " OR d.w > 1", .tail = ")" },
 };
+
+const qualify = "SELECT i, rank() OVER (ORDER BY i) AS r FROM 't' QUALIFY ";
 
 /// A level of nesting may take this much stack: every walk a level passes through (parse, analysis, lowering, the
 /// constant fold), together, in this build mode.
@@ -105,16 +124,38 @@ fn text(a: std.mem.Allocator, shape: Shape, n: usize) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+/// What the join binder knows of its tables: `f` holds `fk` and `amt`, `d` holds `pk`, `grp` and `w`.
+const Cols = struct {
+    const of = [_][]const []const u8{ &.{ "fk", "amt" }, &.{ "pk", "grp", "w" } };
+    fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+        for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+        return false;
+    }
+};
+
 /// Reads one query as the CLI's planner does; a refusal by name is a read too.
 fn read(via: Via, sql: []const u8, outcome: *?anyerror) void {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    outcome.* = switch (via) {
-        .plan => if (sql_parser.parseSqlPlan(a, sql)) |_| null else |err| err,
-        .cte => if (sql_cte.plan(a, sql, "d")) |_| null else |err| err,
-        .split => if (sql_setops.split(a, sql)) |_| null else |err| err,
-    };
+    outcome.* = if (readWith(via, a, sql)) |_| null else |err| err;
+}
+
+fn readWith(via: Via, a: std.mem.Allocator, sql: []const u8) !void {
+    switch (via) {
+        .plan => _ = try sql_parser.parseSqlPlan(a, sql),
+        .cte => _ = try sql_cte.plan(a, sql, "d"),
+        .split => _ = try sql_setops.split(a, sql),
+        .window => {
+            var why: sql_windows.Refusal = .{};
+            _ = try sql_windows.build(a, try a.dupeSentinel(u8, sql, 0), &why, &.{"i"});
+        },
+        .tables => _ = try sql_join.tables(a, try a.dupeSentinel(u8, sql, 0)),
+        .join => {
+            const t: sql_join.Tables = .{ .paths = &.{ "f.parquet", "d.parquet" }, .has = Cols.has, .rows = &.{ 1000, 100 }, .ctx = undefined };
+            _ = try sql_join.plan(a, try a.dupeSentinel(u8, sql, 0), t);
+        },
+    }
 }
 
 fn quiet(_: []const u8) void {}
@@ -181,17 +222,17 @@ test "the stack a query's read takes does not grow with its chains, and grows by
         const per = grew / ((sizes[1] - sizes[0]) * shape.levels);
         // Both sizes take one path, or the marks compare two different reads; and a refusal by the parse itself
         // reads nothing after it, so it measures nothing.
-        const same = sameOutcome(m.outcomes[0], m.outcomes[1]) and readPastParse(m.outcomes[0]);
+        const same = sameOutcome(m.outcomes[0], m.outcomes[1]) and readPastParse(m.outcomes[0]) and (!shape.answers or m.outcomes[0] == null);
         const ok = same and switch (shape.kind) {
-            .chain => (grew < chain_slack) != shape.pending,
+            .chain => grew < chain_slack,
             .nesting => per < nesting_ceiling,
         };
         if (!ok or stack_report) std.debug.print("stack: {s} {s} at {d} and {d}: {d} and {d} bytes, {d} a {s}{s}; {s}, {s}\n", .{
-            shape.name,                                                                                     @tagName(shape.kind),
-            sizes[0],                                                                                       sizes[1],
-            lo,                                                                                             hi,
-            per,                                                                                            if (shape.kind == .chain) "link" else "level",
-            if (ok) "" else if (shape.pending) " (pending: it no longer grows; assert it)" else " (FAILS)", if (m.outcomes[0]) |e| @errorName(e) else "answered",
+            shape.name,                                           @tagName(shape.kind),
+            sizes[0],                                             sizes[1],
+            lo,                                                   hi,
+            per,                                                  if (shape.kind == .chain) "link" else "level",
+            if (ok) "" else " (FAILS)",                           if (m.outcomes[0]) |e| @errorName(e) else "answered",
             if (m.outcomes[1]) |e| @errorName(e) else "answered",
         });
         if (!ok) failed = true;

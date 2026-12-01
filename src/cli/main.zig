@@ -1423,7 +1423,7 @@ fn queryExitCode(err: anyerror, execution_started: bool) u8 {
         "UnsupportedCoalesce",         "UnsupportedColumnType", "UnlabelledColumn",             "INT96ReencodeNotSupported",   "NestedReencodeNotSupported", "NestedFilterNotSupported",
         "ModuloNotSupported",          "ExpressionInPredicate", "NestedColumnSelected",         "NestedAggregateNotSupported", "NestedGroupKeyNotSupported", "UnsupportedDatePart",
         "InvalidRegex",                "UnsupportedRegex",      "RegexTooBig",                  "TypedLiteralColumn",          "BadInterval",                "IntervalNotSupported",
-        "TemporalOutOfRange",          "ConstantTooDeep",       "IlikePatternNotAscii",         "PostAggNotSupported",         "UpdateWithoutWhere",         "UnparseError",
+        "TemporalOutOfRange",          "IlikePatternNotAscii",          "PostAggNotSupported",         "UpdateWithoutWhere",         "UnparseError",
         "SetOperationAll",             "SetOperationByName",    "SetOperationOrder",            "SetOperationNesting",         "SetOperationColumns",        "SetOperationTypes",
         "SetOperationNullability",     "GroupingSetsKey",       "GroupingSetsDistinct",         "GroupingSetsNesting",         "GroupingSetsGrouping",       "GroupingSetsTooMany",
         "CteRecursive",                "CteDuplicate",          "CteCircular",                  "LateralNotSupported",         "JoinRowsNotSupported",       "JoinRowsShape",

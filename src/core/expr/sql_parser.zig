@@ -57,6 +57,18 @@ pub fn parseAll(sql: [*:0]const u8, lp_arena: *c.arena_t, error_msg: *[*c]const 
     return stmts;
 }
 
+/// A walk the thread's stack cannot follow deeper (`stack_guard.Guard`), refused by name.
+pub fn stackRefusal() error{QueryTooDeep} {
+    diagnosticPrint("sql: the query nests deeper than this thread's stack can follow\n", .{});
+    return error.QueryTooDeep;
+}
+
+/// A walk's depth counter ran out: the query nests as deep as the parser's own stack allows, and no deeper.
+fn nestingRefusal() error{QueryTooDeep} {
+    diagnosticPrint("sql: the query nests deeper than zpq reads ({d} levels of parentheses, calls and subqueries)\n", .{c.LP_PARSER_STACK_LIMIT});
+    return error.QueryTooDeep;
+}
+
 pub const ParsedQuery = struct {
     syntax: ?*const syntax.Query = null,
     syntax_arena: ?*std.heap.ArenaAllocator = null,
@@ -140,7 +152,13 @@ const ExprInfo = struct {
     }
 };
 
-fn analyzeExpr(root: *const c.LpNode) ExprInfo {
+/// `QueryTooDeep` when the operands off the spine nest past what the thread's stack can follow.
+fn analyzeExpr(root: *const c.LpNode) error{QueryTooDeep}!ExprInfo {
+    return analyzeFrom(root, .start());
+}
+
+fn analyzeFrom(root: *const c.LpNode, guard: stack_guard.Guard) error{QueryTooDeep}!ExprInfo {
+    if (!guard.ok()) return stackRefusal();
     var info: ExprInfo = .{};
     // A chain is as long as the query writes it (`a OR b OR ...`, `1 + 1 + ...`, `x COLLATE c COLLATE c ...`), and the
     // parser builds it without growing its own stack: follow the operand a chain continues through in this loop, so the
@@ -165,9 +183,9 @@ fn analyzeExpr(root: *const c.LpNode) ExprInfo {
             var child: ExprInfo = .{};
             var i: usize = 0;
             while (i < @as(usize, @intCast(node.u.function.args.count))) : (i += 1) {
-                if (node.u.function.args.items[i]) |arg| child.merge(analyzeExpr(arg));
+                if (node.u.function.args.items[i]) |arg| child.merge(try analyzeFrom(arg, guard));
             }
-            if (node.u.function.filter) |flt| child.merge(analyzeExpr(flt));
+            if (node.u.function.filter) |flt| child.merge(try analyzeFrom(flt, guard));
             // Column refs inside an aggregate are aggregated, not "bare" —
             // so `sum(a)` is pure-agg, while `sum(a) + b` keeps b's bare flag.
             if (is_agg) child.has_bare_col = false;
@@ -175,22 +193,22 @@ fn analyzeExpr(root: *const c.LpNode) ExprInfo {
             return info;
         },
         c.LP_EXPR_BINARY_OP => {
-            if (node.u.binary.right) |r| info.merge(analyzeExpr(r));
+            if (node.u.binary.right) |r| info.merge(try analyzeFrom(r, guard));
             node = node.u.binary.left orelse return info;
         },
         c.LP_EXPR_UNARY_OP => node = node.u.unary.operand orelse return info,
         c.LP_EXPR_CAST => node = node.u.cast.expr orelse return info,
         c.LP_EXPR_COLLATE => node = node.u.collate.expr orelse return info,
         c.LP_EXPR_BETWEEN => {
-            if (node.u.between.low) |lo| info.merge(analyzeExpr(lo));
-            if (node.u.between.high) |hi| info.merge(analyzeExpr(hi));
+            if (node.u.between.low) |lo| info.merge(try analyzeFrom(lo, guard));
+            if (node.u.between.high) |hi| info.merge(try analyzeFrom(hi, guard));
             node = node.u.between.expr orelse return info;
         },
         c.LP_EXPR_IN => {
             if (node.u.in.select != null) info.has_subquery = true; // IN (SELECT ...)
             var i: usize = 0;
             while (i < @as(usize, @intCast(node.u.in.values.count))) : (i += 1) {
-                if (node.u.in.values.items[i]) |v| info.merge(analyzeExpr(v));
+                if (node.u.in.values.items[i]) |v| info.merge(try analyzeFrom(v, guard));
             }
             node = node.u.in.expr orelse return info;
         },
@@ -203,12 +221,12 @@ fn analyzeExpr(root: *const c.LpNode) ExprInfo {
             return info;
         },
         c.LP_EXPR_CASE => {
-            if (node.u.case_.operand) |op| info.merge(analyzeExpr(op));
+            if (node.u.case_.operand) |op| info.merge(try analyzeFrom(op, guard));
             var i: usize = 0;
             while (i < @as(usize, @intCast(node.u.case_.when_exprs.count))) : (i += 1) {
-                if (node.u.case_.when_exprs.items[i]) |w| info.merge(analyzeExpr(w));
+                if (node.u.case_.when_exprs.items[i]) |w| info.merge(try analyzeFrom(w, guard));
             }
-            if (node.u.case_.else_expr) |e| info.merge(analyzeExpr(e));
+            if (node.u.case_.else_expr) |e| info.merge(try analyzeFrom(e, guard));
             return info;
         },
         c.LP_RESULT_COLUMN => node = node.u.result_column.expr orelse return info,
@@ -233,7 +251,7 @@ fn distinctAsGroupBy(root: *c.LpNode, lp_arena: *c.arena_t) !void {
             diagnosticPrint("sql: SELECT DISTINCT * is not supported yet (name the columns)\n", .{});
             return error.DistinctNotSupported;
         }
-        const info = analyzeExpr(expr);
+        const info = try analyzeExpr(expr);
         if (info.has_agg or info.has_window or info.has_subquery) {
             diagnosticPrint("sql: DISTINCT over an aggregate, window or subquery is not supported yet\n", .{});
             return error.DistinctNotSupported;
@@ -254,7 +272,7 @@ fn rowsAsGroups(root: *c.LpNode, lp_arena: *c.arena_t) !bool {
     const n: usize = @intCast(sel.result_columns.count);
     for (0..n) |i| {
         const expr = selectExpr(sel.*, i) orelse return error.SqlParseError;
-        if (analyzeExpr(expr).has_agg) return false;
+        if ((try analyzeExpr(expr)).has_agg) return false;
     }
     for (0..n) |i| {
         const rc = sel.result_columns.items[i] orelse return error.SqlParseError;
@@ -321,15 +339,19 @@ fn pushGroupTerm(sel: anytype, lp_arena: *c.arena_t, expr: *c.LpNode) !void {
     c.lp_list_push(lp_arena, &sel.group_by, expr);
 }
 
-/// An expression of literals alone (`1`, `-5`, `2 * 3`, `CAST('x' AS date)`): one value, whatever the rows.
-fn constantOnly(node: *const c.LpNode) bool {
-    return switch (node.kind) {
-        c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_BOOL => true,
-        c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |o| constantOnly(o) else false,
-        c.LP_EXPR_BINARY_OP => (if (node.u.binary.left) |l| constantOnly(l) else false) and
-            (if (node.u.binary.right) |r| constantOnly(r) else false),
-        c.LP_EXPR_CAST => if (node.u.cast.expr) |e| constantOnly(e) else false,
-        else => false,
+/// An expression of literals alone (`1`, `-5`, `2 * 3`, `CAST('x' AS date)`): one value, whatever the rows. A chain
+/// (`1 + 2 + ...`) is followed in the loop; only the right operand of an operator, which the parser's stack bounds, recurses.
+fn constantOnly(root: *const c.LpNode) bool {
+    var node = root;
+    while (true) switch (node.kind) {
+        c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_BOOL => return true,
+        c.LP_EXPR_UNARY_OP => node = node.u.unary.operand orelse return false,
+        c.LP_EXPR_CAST => node = node.u.cast.expr orelse return false,
+        c.LP_EXPR_BINARY_OP => {
+            if (!constantOnly(node.u.binary.right orelse return false)) return false;
+            node = node.u.binary.left orelse return false;
+        },
+        else => return false,
     };
 }
 
@@ -353,7 +375,7 @@ fn groupByAll(root: *c.LpNode, lp_arena: *c.arena_t, marker: []const u8) !void {
             diagnosticPrint("sql: GROUP BY ALL with SELECT * is not supported yet (name the columns)\n", .{});
             return error.ColumnMustBeGrouped;
         }
-        const info = analyzeExpr(expr);
+        const info = try analyzeExpr(expr);
         if (info.has_agg or info.has_window or info.has_subquery) {
             any_agg = any_agg or info.has_agg;
             continue;
@@ -1310,7 +1332,7 @@ fn classifyQuery(
     while (i < @as(usize, @intCast(root.*.u.select.result_columns.count))) : (i += 1) {
         const rc = root.*.u.select.result_columns.items[i] orelse continue;
         has_star = has_star or (selectExpr(root.*.u.select, i) orelse rc).*.kind == c.LP_EXPR_STAR;
-        const info = analyzeExpr(rc);
+        const info = try analyzeExpr(rc);
         if (info.has_window) {
             diagnosticPrint("sql: window functions (OVER) are not supported yet\n", .{});
             return error.WindowNotSupported;
@@ -1360,6 +1382,9 @@ pub const Schemas = struct {
     /// Best effort, called once with every table of a join before the first `footer`: a remote reader fetches their
     /// footers together (one round trip) instead of one after another. What it cannot fetch, `footer` reports.
     prefetch: ?*const fn (ctx: *const anyopaque, paths: []const []const u8) error{AlignedJoinSnapshotChanged}!void = null,
+    /// The binder's own, set as it descends into subqueries (`resolveJoin`): how many it is inside, and the stack it may use.
+    depth: u16 = 0,
+    guard: ?stack_guard.Guard = null,
 };
 
 /// A two-table N:1 join (`sql_join.zig`): the probe side's single-table query, with the resolved join on its syntax
@@ -1428,7 +1453,15 @@ const Owners = struct {
 
 /// `unique_ins`: the query this one came out of reduced, so every IN in it is a reduction's too. `user_from`: `sql` is
 /// the query as written, not a piece the binder unparsed (`sql_join.Tables.user_from`).
-fn resolveJoin(a: std.mem.Allocator, sql: [:0]const u8, paths: []const []const u8, schemas: Schemas, markers: literals.Markers, unique_ins: bool, root_path: ?[]const u8, user_from: bool) anyerror!Resolved {
+fn resolveJoin(a: std.mem.Allocator, sql: [:0]const u8, paths: []const []const u8, outer: Schemas, markers: literals.Markers, unique_ins: bool, root_path: ?[]const u8, user_from: bool) anyerror!Resolved {
+    // A subquery (`IN (SELECT ...)`, a snowflake hop) is one more turn of the cycle through `peelSemis` and `resolveBuild`.
+    // The parser's stack bounds how many the query can nest; this counts them, and holds them to the thread's stack too.
+    const guard = outer.guard orelse stack_guard.Guard.start();
+    if (outer.depth >= c.LP_PARSER_STACK_LIMIT) return nestingRefusal();
+    if (!guard.ok()) return stackRefusal();
+    var schemas = outer;
+    schemas.depth += 1;
+    schemas.guard = guard;
     const metas = try a.alloc(*const schema.FileMetaData, paths.len);
     const rows = try a.alloc(u64, paths.len);
     if (schemas.prefetch) |prefetch| try prefetch(schemas.ctx, paths);
@@ -1820,7 +1853,7 @@ fn parseFolded(comptime structured: bool, allocator: std.mem.Allocator, folded_s
     // value-side column as literal text.
     try rejectColumnComparisons(root, structured);
     if (root.*.u.select.where) |w| {
-        const wi = analyzeExpr(w);
+        const wi = try analyzeExpr(w);
         if (wi.has_window) {
             diagnosticPrint("sql: window functions are not supported yet\n", .{});
             return error.WindowNotSupported;
@@ -1890,7 +1923,7 @@ fn parseFolded(comptime structured: bool, allocator: std.mem.Allocator, folded_s
     while (i < @as(usize, @intCast(root.*.u.select.result_columns.count))) : (i += 1) {
         const rc = root.*.u.select.result_columns.items[i] orelse continue;
         try selectColumn(rc, lp_arena, allocator, &select_cols[col_idx]);
-        const has_agg = analyzeExpr(rc).has_agg;
+        const has_agg = (try analyzeExpr(rc)).has_agg;
         // An expression over aggregates is computed after the groups are complete, not by the scan.
         const derived = has_agg and !isAggregateCall(selectExpr(root.*.u.select, i) orelse return error.SqlParseError);
         if (derived) {
@@ -2031,7 +2064,7 @@ fn parseFolded(comptime structured: bool, allocator: std.mem.Allocator, folded_s
         i = 0;
         while (i < @as(usize, @intCast(root.*.u.select.result_columns.count))) : (i += 1) {
             const rc = root.*.u.select.result_columns.items[i] orelse continue;
-            const info = analyzeExpr(rc);
+            const info = try analyzeExpr(rc);
             if (!info.has_agg or select_cols[i].role == .derived) continue;
             const col_sql = try unparseResultColumn(rc, lp_arena, allocator);
             try agg_list.append(allocator, col_sql);
@@ -2256,7 +2289,7 @@ fn rowOrder(
                 break;
             };
         }
-        const info = analyzeExpr(expr);
+        const info = try analyzeExpr(expr);
         if (info.has_agg or info.has_window or info.has_subquery) {
             const text = c.lp_ast_to_sql(expr, lp_arena);
             diagnosticPrint("sql: ORDER BY {s} over plain rows is not supported\n", .{std.mem.span(text)});
@@ -2411,15 +2444,15 @@ const PostBuilder = struct {
 
     /// `node` as a small integer literal (a minus sign folded in), or null.
     fn integerLiteral(node: *c.LpNode) ?i32 {
-        if (node.kind == c.LP_EXPR_UNARY_OP and node.u.unary.op == c.LP_UOP_MINUS) {
-            const operand = node.u.unary.operand orelse return null;
-            const v = integerLiteral(operand) orelse return null;
-            return std.math.negate(v) catch null;
-        }
-        if (node.kind != c.LP_EXPR_LITERAL_INT) return null;
-        const v = std.fmt.parseInt(i32, std.mem.span(node.u.literal.value), 10) catch return null;
+        var minus: usize = 0;
+        var inner = node;
+        while (inner.kind == c.LP_EXPR_UNARY_OP and inner.u.unary.op == c.LP_UOP_MINUS) : (minus += 1) inner = inner.u.unary.operand orelse return null;
+        if (inner.kind != c.LP_EXPR_LITERAL_INT) return null;
+        var v = std.fmt.parseInt(i32, std.mem.span(inner.u.literal.value), 10) catch return null;
         // DuckDB's own bound on a digit count's useful range; past it a result is the input or zero anyway.
-        return if (v > 1000) null else v;
+        if (v > 1000) return null;
+        for (0..minus) |_| v = std.math.negate(v) catch return null;
+        return v;
     }
 };
 
@@ -2471,7 +2504,7 @@ fn hiddenTerm(
     if (text_c == null) return error.UnparseError;
     const text = std.mem.span(text_c);
     const name = if (clause == .order_by) "ORDER BY" else "HAVING";
-    const info = analyzeExpr(expr);
+    const info = try analyzeExpr(expr);
     if (!has_group_by and (clause == .order_by or !info.has_agg)) {
         diagnosticPrint("sql: {s} {s} must name a result column (by position, alias or expression)\n", .{ name, text });
         return if (clause == .order_by) error.OrderByNotSupported else error.ColumnMustBeGrouped;
@@ -2509,8 +2542,8 @@ fn hiddenTerm(
 }
 
 /// Whether `node` reads a result: an aggregate or a column, not a constant.
-fn isResult(node: *const c.LpNode) bool {
-    const info = analyzeExpr(node);
+fn isResult(node: *const c.LpNode) error{QueryTooDeep}!bool {
+    const info = try analyzeExpr(node);
     return info.has_agg or info.has_bare_col;
 }
 
@@ -2540,6 +2573,7 @@ fn HavingBuilder(comptime Sel: type) type {
             OrderByNotSupported,
             ColumnMustBeGrouped,
             PostAggNotSupported,
+            QueryTooDeep,
         } || std.mem.Allocator.Error;
 
         fn unsupported(self: *Self, node: *c.LpNode) error{ UnparseError, HavingNotSupported } {
@@ -2580,7 +2614,7 @@ fn HavingBuilder(comptime Sel: type) type {
                         return .{ .cmp = .{ .column = try self.term(right), .op = cmp.flip(), .literal = lit } };
                     }
                     // Two results compared: each an aggregate or key, or an expression over them.
-                    if (!isResult(left) or !isResult(right)) return self.unsupported(node);
+                    if (!(try isResult(left)) or !(try isResult(right))) return self.unsupported(node);
                     return .{ .cmp_col = .{ .left = try self.term(left), .op = cmp, .right = try self.term(right) } };
                 },
                 c.LP_EXPR_UNARY_OP => {
@@ -2764,7 +2798,7 @@ fn substituteGroupRefs(sel: anytype) !void {
         }
         const rc = sel.result_columns.items[@intCast(pos - 1)] orelse return error.SqlParseError;
         const expr = if (rc.*.kind == c.LP_RESULT_COLUMN) rc.*.u.result_column.expr orelse return error.SqlParseError else rc;
-        if (analyzeExpr(expr).has_agg) {
+        if ((try analyzeExpr(expr)).has_agg) {
             diagnosticPrint("sql: GROUP BY cannot refer to an aggregate\n", .{});
             return error.AggregateInGroupBy;
         }
@@ -2805,7 +2839,7 @@ fn orderTermsAsKeys(allocator: std.mem.Allocator, root: *c.LpNode, lp_arena: *c.
         const term = sel.order_by.items[t] orelse continue;
         const expr: *c.LpNode = term.*.u.order_term.expr orelse continue;
         if (expr.kind == c.LP_EXPR_LITERAL_INT or expr.kind == c.LP_EXPR_COLUMN_REF) continue;
-        const info = analyzeExpr(expr);
+        const info = try analyzeExpr(expr);
         if (info.has_agg or info.has_window or info.has_subquery or !info.has_bare_col) continue;
         if (try groupedExpr(allocator, sel.*, lp_arena, expr)) continue;
         // A term a SELECT item already spells is that column, not a new key.
@@ -2867,7 +2901,7 @@ fn sameTerm(lp_arena: *c.arena_t, expr: *c.LpNode, text: []const u8, other: *c.L
 fn validateGroupBy(allocator: std.mem.Allocator, sel: anytype, lp_arena: *c.arena_t) !void {
     for (0..@intCast(sel.result_columns.count)) |i| {
         const rc = sel.result_columns.items[i] orelse continue;
-        if (!analyzeExpr(rc).has_bare_col) continue;
+        if (!(try analyzeExpr(rc)).has_bare_col) continue;
         const expr_node = rc.*.u.result_column.expr orelse continue;
         if (!try groupedExpr(allocator, sel, lp_arena, expr_node)) {
             const expr_c = c.lp_ast_to_sql(expr_node, lp_arena);
@@ -3812,8 +3846,8 @@ const DeepRead = struct {
             return;
         };
         _ = parseSqlPlan(arena.allocator(), text) catch |err| switch (err) {
-            // The refusals the walks make, by name, of a tree that deep: the fold's stack guard and `MAX_EXPR_DEPTH`.
-            error.ConstantTooDeep, error.ExpressionTooDeep => {},
+            // The refusal the lowering makes, by name, of a tree that deep: `MAX_EXPR_DEPTH`.
+            error.ExpressionTooDeep => {},
             error.UnexpectedChar => if (self.shape != 4) {
                 self.failure = err;
             },
@@ -3838,4 +3872,98 @@ test "regression: a chain deeper than the recursive walks used to overflow at is
         thread.join();
         if (read.failure) |err| return err;
     }
+}
+
+fn muted(_: []const u8) void {}
+
+/// The select items of `sql`, parsed.
+fn itemsOf(sql: [:0]const u8, lp_arena: *c.arena_t) ![]*c.LpNode {
+    var message: [*c]const u8 = null;
+    const stmts = try parseAll(sql, lp_arena, &message);
+    if (stmts == null) return error.SqlParseError;
+    const sel = stmts.*.items[0].*.u.select;
+    const out = try std.testing.allocator.alloc(*c.LpNode, @intCast(sel.result_columns.count));
+    for (out, 0..) |*item, i| item.* = sel.result_columns.items[i].*.u.result_column.expr;
+    return out;
+}
+
+test "an expression is analyzed along its chain in a loop, and off the chain behind the stack guard" {
+    const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp_arena);
+    const saved = diagnostic_fn;
+    diagnostic_fn = muted;
+    defer diagnostic_fn = saved;
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(std.testing.allocator);
+    try long.appendSlice(std.testing.allocator, "SELECT i");
+    for (0..100_000) |_| try long.appendSlice(std.testing.allocator, " + 1");
+    try long.appendSlice(std.testing.allocator, ", 1");
+    for (0..100_000) |_| try long.appendSlice(std.testing.allocator, " + 1");
+    try long.appendSlice(std.testing.allocator, " + sum(i)");
+    for (0..100) |_| try long.appendSlice(std.testing.allocator, " + (1");
+    for (0..100) |_| try long.appendSlice(std.testing.allocator, " + i)");
+    const sql = try std.testing.allocator.dupeSentinel(u8, long.items, 0);
+    defer std.testing.allocator.free(sql);
+    const items = try itemsOf(sql, lp_arena);
+    defer std.testing.allocator.free(items);
+    // The two chains answer, a hundred thousand links each, whatever the thread's stack.
+    const column = try analyzeExpr(items[0]);
+    try std.testing.expect(column.has_bare_col and !column.has_agg);
+    const aggregate = try analyzeExpr(items[1]);
+    try std.testing.expect(aggregate.has_agg and aggregate.has_bare_col);
+    // What nests off the chain is held to the stack it is given: this one is a hundred levels, and 1 KiB cannot hold it.
+    try std.testing.expectError(error.QueryTooDeep, analyzeFrom(items[1], stack_guard.Guard.within(1024)));
+    const roomy = try analyzeFrom(items[1], stack_guard.Guard.within(1 << 20));
+    try std.testing.expect(roomy.has_agg);
+}
+
+test "constantOnly follows a chain in a loop and reads each operand once, whatever the order" {
+    const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp_arena);
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(std.testing.allocator);
+    try long.appendSlice(std.testing.allocator, "SELECT 1 + (2 * -3), CAST('x' AS date), 1 + i, -(-5), (i + 1) + 2, 1 + (2 + i), NULL, 1");
+    for (0..100_000) |_| try long.appendSlice(std.testing.allocator, " + 2");
+    try long.appendSlice(std.testing.allocator, ", i");
+    for (0..100_000) |_| try long.appendSlice(std.testing.allocator, " + 2");
+    try long.appendSlice(std.testing.allocator, ", 1");
+    for (0..100_000) |_| try long.appendSlice(std.testing.allocator, " + 2");
+    try long.appendSlice(std.testing.allocator, " + i");
+    const sql = try std.testing.allocator.dupeSentinel(u8, long.items, 0);
+    defer std.testing.allocator.free(sql);
+    const items = try itemsOf(sql, lp_arena);
+    defer std.testing.allocator.free(items);
+    // A constant, wherever the column would stand: the left end, the right end, nested, or nowhere.
+    const want = [_]bool{ true, true, false, true, false, false, true, true, false, false };
+    try std.testing.expectEqual(want.len, items.len);
+    for (items, want, 0..) |item, expect, i| {
+        std.testing.expectEqual(expect, constantOnly(item)) catch |err| {
+            std.debug.print("item {d}\n", .{i});
+            return err;
+        };
+    }
+}
+
+test "the join binder counts the subqueries it is inside, and holds them to the stack" {
+    const a = std.testing.allocator;
+    const saved = diagnostic_fn;
+    diagnostic_fn = muted;
+    defer diagnostic_fn = saved;
+    const report: literals.Report = .{};
+    const Unused = struct {
+        fn footer(_: *const anyopaque, _: []const u8) anyerror!*const schema.FileMetaData {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const open: Schemas = .{ .ctx = undefined, .footer = Unused.footer };
+    // At the parser's own limit another subquery is refused before anything is read.
+    var deepest = open;
+    deepest.depth = c.LP_PARSER_STACK_LIMIT;
+    try std.testing.expectError(error.QueryTooDeep, resolveJoin(a, "SELECT 1", &.{}, deepest, report.markers, false, null, false));
+    // So is one with no stack left to go on with.
+    var starved = open;
+    starved.guard = stack_guard.Guard.within(0);
+    try std.testing.expectError(error.QueryTooDeep, resolveJoin(a, "SELECT 1", &.{}, starved, report.markers, false, null, false));
+    // Short of both, the walk goes on to read the query, and whatever it makes of this one is not that refusal.
+    if (resolveJoin(a, "SELECT 1", &.{}, open, report.markers, false, null, false)) |_| {} else |err| try std.testing.expect(err != error.QueryTooDeep);
 }

@@ -33,8 +33,7 @@ narrowest of INTEGER, BIGINT and HUGEINT that holds it after its sign (`-2147483
 component fits its field (32-bit months and days, 64-bit microseconds) before any other can cancel it, a TIMESTAMP stays
 within year 294247 (a DATE plus an INTERVAL included), a decimal stays within 38 digits, and a DATE or TIMESTAMP
 literal that does not convert to a column's timestamp type (`TemporalOutOfRange`: TIMESTAMP_NS stops at year 2262)
-is refused, and a constant nested more deeply than the thread's stack allows folding (the budget is read from
-the thread, not fixed) is refused (`ConstantTooDeep`). In a SELECT, an aggregate argument, a GROUP BY key or a WHERE
+is refused. In a SELECT, an aggregate argument, a GROUP BY key or a WHERE
 expression, a DATE or TIMESTAMP literal (and `CAST` or `TRY_CAST` of a constant text to one) is a value of its type,
 as a column of it is: `date_diff('day', DATE '2024-01-01', d)`, `SELECT DATE '2024-01-01' AS x` (written as a DATE);
 a `TRY_CAST` of text that is no date or timestamp is NULL of that type, as in DuckDB, and `CAST` of it is refused.

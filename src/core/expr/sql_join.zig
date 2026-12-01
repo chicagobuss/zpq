@@ -235,7 +235,7 @@ pub fn tables(a: std.mem.Allocator, sql: [:0]const u8) Error!?[]const []const u8
     } else {
         const t0 = fromTable(from) orelse return null;
         // The join `planSemi` makes of a single table: its first IN, else its first NOT EXISTS.
-        const sub = if (semiConjunct(p.root.u.select.where)) |in| blk: {
+        const sub = if (try semiConjunct(p.root.u.select.where, a)) |in| blk: {
             const sub_from = in.node.u.in.select.*.u.select.from orelse return error.UnsupportedJoin;
             break :blk (fromTable(sub_from) orelse return error.UnsupportedJoin).path;
         } else if (lowered.len != 0) lowered[0].path else return null;
@@ -257,14 +257,37 @@ const NullSide = struct { table: usize, on: std.ArrayList(*c.LpNode) = .empty };
 /// Comma, INNER and LEFT joins, a LEFT JOIN's right side one table: NATURAL and USING name no key, and RIGHT and FULL
 /// joins keep the rows of a side this binder does not probe.
 fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), a: std.mem.Allocator) Error!void {
-    if (n.kind == c.LP_JOIN_CLAUSE) {
-        const j = n.u.join;
+    var seen: usize = 1; // the leftmost table; every join below adds the one on its right
+    return flattenTree(n, out, on, nulls, &seen, a);
+}
+
+/// `flattenFrom` over one subtree. `seen` counts the tables found so far in the whole FROM, across left and right
+/// subtrees, as they are discovered: a tree of J joins binds J + 1 tables, so the join that finds the table past
+/// `limits.default.join_tables` is refused as `JoinTooManyTables` before anything else about it, and the walk goes no
+/// deeper. The joins above it, within the limit, are checked first as a recursion would check them.
+fn flattenTree(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), seen: *usize, a: std.mem.Allocator) Error!void {
+    // The join tree is left-deep, as long as the query writes it: its left spine is walked down in a loop (each join's own
+    // checks first, as a recursion makes them), then back up for the right sides, in order. Only a right side that is a
+    // parenthesized join recurses, and the shared count bounds that.
+    var joins: std.ArrayList(*c.LpNode) = .empty;
+    defer joins.deinit(a);
+    var node = n;
+    while (node.kind == c.LP_JOIN_CLAUSE) {
+        const j = node.u.join;
+        seen.* += 1;
+        if (seen.* > limits.default.join_tables) return error.JoinTooManyTables;
         const left = j.join_type & c.LP_JOIN_LEFT != 0;
         const allowed: c_int = if (left) c.LP_JOIN_LEFT | c.LP_JOIN_OUTER else c.LP_JOIN_INNER | c.LP_JOIN_CROSS;
         if (j.join_type & ~allowed != 0) return error.UnsupportedJoin;
         if (j.using_columns.count != 0 and on != null) return error.UsingJoinNotSupported;
-        try flattenFrom(j.left orelse return error.UnsupportedJoin, out, on, nulls, a);
-        if (left) {
+        try joins.append(a, node);
+        node = j.left orelse return error.UnsupportedJoin;
+    }
+    _ = fromTable(node) orelse return error.UnsupportedJoin;
+    try out.append(a, node);
+    while (joins.pop()) |join| {
+        const j = join.u.join;
+        if (j.join_type & c.LP_JOIN_LEFT != 0) {
             const right = j.right orelse return error.UnsupportedJoin;
             _ = fromTable(right) orelse return error.UnsupportedJoin;
             try out.append(a, right);
@@ -273,50 +296,41 @@ fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList
                 try flatten(j.on_expr, &side.on, a);
                 try list.append(a, side);
             }
-            return;
+            continue;
         }
-        try flattenFrom(j.right orelse return error.UnsupportedJoin, out, on, nulls, a);
+        try flattenTree(j.right orelse return error.UnsupportedJoin, out, on, nulls, seen, a);
         if (on) |list| try flatten(j.on_expr, list, a);
-        return;
     }
-    _ = fromTable(n) orelse return error.UnsupportedJoin;
-    try out.append(a, n);
 }
 
 const Conj = struct { node: *c.LpNode, anti: bool };
 
-fn flatten(n: ?*c.LpNode, list: *std.ArrayList(*c.LpNode), a: std.mem.Allocator) !void {
-    const node = n orelse return;
-    if (node.kind == c.LP_EXPR_BINARY_OP and node.u.binary.op == c.LP_OP_AND) {
-        try flatten(node.u.binary.left, list, a);
-        try flatten(node.u.binary.right, list, a);
-        return;
+/// The leaves of the `op` chain `n` heads, in order (`a AND b AND c` is `a`, `b`, `c`; a node that is no `op` is one leaf).
+/// A chain is as long as the query writes it, so it is read from a worklist, never by recursion.
+fn flattenOp(n: ?*c.LpNode, op: c_uint, list: *std.ArrayList(*c.LpNode), a: std.mem.Allocator) !void {
+    var todo: std.ArrayList(*c.LpNode) = .empty;
+    defer todo.deinit(a);
+    if (n) |root| try todo.append(a, root);
+    while (todo.pop()) |node| {
+        if (node.kind != c.LP_EXPR_BINARY_OP or node.u.binary.op != op) {
+            try list.append(a, node);
+            continue;
+        }
+        if (node.u.binary.right) |r| try todo.append(a, r);
+        if (node.u.binary.left) |l| try todo.append(a, l);
     }
-    try list.append(a, node);
+}
+
+fn flatten(n: ?*c.LpNode, list: *std.ArrayList(*c.LpNode), a: std.mem.Allocator) !void {
+    return flattenOp(n, c.LP_OP_AND, list, a);
 }
 
 /// The first top-level `col IN (SELECT ...)` or `col NOT IN (SELECT ...)` conjunct of `where`.
-fn semiConjunct(where: ?*c.LpNode) ?Conj {
-    var stack: [64]*c.LpNode = undefined;
-    var len: usize = 0;
-    if (where) |w| {
-        stack[0] = w;
-        len = 1;
-    }
-    while (len > 0) {
-        len -= 1;
-        const n = stack[len];
-        if (n.kind == c.LP_EXPR_BINARY_OP and n.u.binary.op == c.LP_OP_AND and len + 2 <= stack.len) {
-            if (n.u.binary.right) |r| {
-                stack[len] = r;
-                len += 1;
-            }
-            if (n.u.binary.left) |l| {
-                stack[len] = l;
-                len += 1;
-            }
-            continue;
-        }
+fn semiConjunct(where: ?*c.LpNode, a: std.mem.Allocator) error{OutOfMemory}!?Conj {
+    var conjuncts: std.ArrayList(*c.LpNode) = .empty;
+    defer conjuncts.deinit(a);
+    try flatten(where, &conjuncts, a);
+    for (conjuncts.items) |n| {
         if (n.kind == c.LP_EXPR_IN and n.u.in.select != null and n.u.in.expr != null and
             n.u.in.expr.*.kind == c.LP_EXPR_COLUMN_REF) return .{ .node = n, .anti = n.u.in.is_not != 0 };
     }
@@ -662,16 +676,6 @@ fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts:
     return null;
 }
 
-/// `x OR y`'s branches, nested ORs flattened.
-fn flattenOr(n: *c.LpNode, list: *std.ArrayList(*c.LpNode), a: std.mem.Allocator) !void {
-    if (n.kind == c.LP_EXPR_BINARY_OP and n.u.binary.op == c.LP_OP_OR) {
-        try flattenOr(n.u.binary.left, list, a);
-        try flattenOr(n.u.binary.right, list, a);
-        return;
-    }
-    try list.append(a, n);
-}
-
 fn binaryOf(a: std.mem.Allocator, op: c_uint, l: *c.LpNode, r: *c.LpNode) !*c.LpNode {
     const node = try create(a, c.LP_EXPR_BINARY_OP);
     node.u.binary.op = @intCast(op);
@@ -708,7 +712,7 @@ fn hoistOrs(a: std.mem.Allocator, p: Parsed, s: Sides, conjuncts: []*c.LpNode) E
             continue;
         }
         var branches: std.ArrayList(*c.LpNode) = .empty;
-        try flattenOr(node, &branches, a);
+        try flattenOp(node, c.LP_OP_OR, &branches, a); // `x OR y`'s branches
         const terms = try a.alloc(std.ArrayList(*c.LpNode), branches.items.len);
         for (branches.items, terms) |b, *ts| {
             ts.* = .empty;
@@ -1210,7 +1214,7 @@ fn whereSql(a: std.mem.Allocator, p: Parsed, nodes: []const *c.LpNode) Error!?[]
 /// the first IN, the others staying in the probe query; without an IN it is the first NOT EXISTS (`lowered`), and
 /// every other NOT EXISTS is an ANTI join of the probe beside it.
 fn planSemi(a: std.mem.Allocator, p: Parsed, sel: anytype, from: *c.LpNode, t: Tables, lowered: []const Lowered) Error!Plan {
-    const semi = semiConjunct(sel.where);
+    const semi = try semiConjunct(sel.where, a);
     if (semi == null and lowered.len == 0) return error.UnsupportedJoin;
     const t0 = fromTable(from) orelse return error.UnsupportedJoin;
     // What qualifies the outer table's columns. The binder's own text has no alias left on its FROM, and a qualifier
@@ -1558,4 +1562,187 @@ test "a boolean literal in a build column's condition keeps it the build's" {
     const p = try plan(a, "SELECT count(*) AS n FROM 'f.parquet' f JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.flag = TRUE", t);
     try std.testing.expectEqualStrings("flag = TRUE", p.build_where.?);
     try std.testing.expect(std.mem.indexOf(u8, p.probe_sql, "WHERE") == null);
+}
+
+/// The text of each node, one per line: a conjunct as the plan would write it.
+fn texts(a: std.mem.Allocator, p: Parsed, nodes: []const *c.LpNode) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (nodes) |n| try out.print(a, "{s}\n", .{try toSql(a, p, n)});
+    return out.items;
+}
+
+test "a chain flattens from a worklist: leaves in written order, a duplicate kept, a group among them read through" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try parse("SELECT 1 FROM t WHERE a = 1 AND (b = 2 AND c = 3) AND a = 1 AND ((e = 5 AND f = 6) AND g = 7) AND a = 1");
+    defer p.deinit();
+    var and_leaves: std.ArrayList(*c.LpNode) = .empty;
+    try flatten(p.root.u.select.where, &and_leaves, a);
+    try std.testing.expectEqualStrings("a = 1\nb = 2\nc = 3\na = 1\ne = 5\nf = 6\ng = 7\na = 1\n", try texts(a, p, and_leaves.items));
+    // OR is its own chain, and an AND under it is one leaf; an AND chain is one leaf of an OR flatten.
+    const o = try parse("SELECT 1 FROM t WHERE a = 1 OR b = 2 AND c = 3 OR (d = 4 OR e = 5) OR a = 1");
+    defer o.deinit();
+    var or_leaves: std.ArrayList(*c.LpNode) = .empty;
+    try flattenOp(o.root.u.select.where, c.LP_OP_OR, &or_leaves, a);
+    try std.testing.expectEqualStrings("a = 1\nb = 2 AND c = 3\nd = 4\ne = 5\na = 1\n", try texts(a, o, or_leaves.items));
+    var one: std.ArrayList(*c.LpNode) = .empty;
+    try flatten(o.root.u.select.where, &one, a);
+    try std.testing.expectEqual(@as(usize, 1), one.items.len);
+    var none: std.ArrayList(*c.LpNode) = .empty;
+    try flatten(null, &none, a);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+
+    // As long as the query writes it: ten thousand conjuncts, in order, with no frame a link.
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendSlice(a, "SELECT 1 FROM t WHERE x = 0");
+    for (1..10_000) |i| try long.print(a, " AND x = {d}", .{i});
+    const l = try parse(try a.dupeSentinel(u8, long.items, 0));
+    defer l.deinit();
+    var leaves: std.ArrayList(*c.LpNode) = .empty;
+    try flatten(l.root.u.select.where, &leaves, a);
+    try std.testing.expectEqual(@as(usize, 10_000), leaves.items.len);
+    for ([_]usize{ 0, 1, 4_999, 9_999 }) |i| try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "x = {d}", .{i}), try toSql(a, l, leaves.items[i]));
+}
+
+test "the first IN conjunct is found wherever it stands in a long WHERE" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Past the 64 conjuncts the old fixed stack could hold, an IN went unseen.
+    for ([_]usize{ 0, 3, 62, 63, 100, 5_000 }) |before| {
+        var sql: std.ArrayList(u8) = .empty;
+        try sql.appendSlice(a, "SELECT 1 FROM f WHERE ");
+        for (0..before) |i| try sql.print(a, "(k + {d}) IN (SELECT pk FROM d) AND amt > {d} AND ", .{ i, i });
+        try sql.appendSlice(a, "k NOT IN (SELECT pk FROM d) AND j IN (SELECT pk FROM d)");
+        const p = try parse(try a.dupeSentinel(u8, sql.items, 0));
+        defer p.deinit();
+        const found = (try semiConjunct(p.root.u.select.where, a)).?;
+        // An IN whose subject is no column is no candidate; the first that is, a NOT IN here, is taken, not the second.
+        try std.testing.expect(found.anti);
+        try std.testing.expectEqualStrings("k NOT IN (SELECT pk FROM d)", try toSql(a, p, found.node));
+    }
+    const none = try parse("SELECT 1 FROM f WHERE a = 1 AND b IN (1, 2) AND (c + 1) IN (SELECT pk FROM d)");
+    defer none.deinit();
+    try std.testing.expectEqual(@as(?Conj, null), try semiConjunct(none.root.u.select.where, a));
+    try std.testing.expectEqual(@as(?Conj, null), try semiConjunct(null, a));
+}
+
+test "a join list flattens left to right, each join's checks made from the outside in, and past 64 tables it is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try parse("SELECT 1 FROM 'a.parquet' a JOIN 'b.parquet' b ON a.k = b.k AND b.v = 1 LEFT JOIN 'c.parquet' c ON b.k = c.k AND c.x > 1, 'd.parquet' d");
+    defer p.deinit();
+    var tables_: std.ArrayList(*c.LpNode) = .empty;
+    var on: std.ArrayList(*c.LpNode) = .empty;
+    var nulls: std.ArrayList(NullSide) = .empty;
+    try flattenFrom(p.root.u.select.from.?, &tables_, &on, &nulls, a);
+    var names: std.ArrayList(u8) = .empty;
+    for (tables_.items) |n| try names.print(a, "{s} ", .{fromTable(n).?.path});
+    try std.testing.expectEqualStrings("a.parquet b.parquet c.parquet d.parquet ", names.items);
+    try std.testing.expectEqualStrings("a.k = b.k\nb.v = 1\n", try texts(a, p, on.items));
+    try std.testing.expectEqual(@as(usize, 1), nulls.items.len);
+    try std.testing.expectEqual(@as(usize, 2), nulls.items[0].table);
+    try std.testing.expectEqualStrings("b.k = c.k\nc.x > 1\n", try texts(a, p, nulls.items[0].on.items));
+
+    // The outermost join is checked first: a USING above a RIGHT join answers for the USING, and the other way round.
+    const using_first = try parse("SELECT 1 FROM 'a.parquet' a RIGHT JOIN 'b.parquet' b ON a.k = b.k JOIN 'c.parquet' c USING (k)");
+    defer using_first.deinit();
+    try std.testing.expectError(error.UsingJoinNotSupported, flattenFrom(using_first.root.u.select.from.?, &tables_, &on, &nulls, a));
+    const right_first = try parse("SELECT 1 FROM 'a.parquet' a JOIN 'b.parquet' b USING (k) RIGHT JOIN 'c.parquet' c ON a.k = c.k");
+    defer right_first.deinit();
+    try std.testing.expectError(error.UnsupportedJoin, flattenFrom(right_first.root.u.select.from.?, &tables_, &on, &nulls, a));
+
+    // 64 tables bind; the 65th is refused, and so is a list of thousands, without reading it all.
+    for ([_]usize{ 64, 65, 5_000 }) |n| {
+        var sql: std.ArrayList(u8) = .empty;
+        try sql.appendSlice(a, "SELECT count(*) AS n FROM 't0.parquet' t0");
+        for (1..n) |i| try sql.print(a, " JOIN 't{d}.parquet' t{d} ON t0.k = t{d}.k", .{ i, i, i });
+        const got = tables(a, try a.dupeSentinel(u8, sql.items, 0));
+        if (n == 64) try std.testing.expectEqual(@as(usize, 64), (try got).?.len) else try std.testing.expectError(error.JoinTooManyTables, got);
+    }
+}
+
+/// `n` tables, each the right side of the join above it, in parentheses: `t0 JOIN (t1 JOIN (t2 JOIN t3 ON ..))`. A
+/// parenthesized group the parser unwraps has no alias, ON or USING after it; only the innermost join holds an ON.
+fn nestedFrom(a: std.mem.Allocator, n: usize) ![:0]const u8 {
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(a, "SELECT count(*) AS n FROM");
+    for (0..n - 2) |i| try sql.print(a, " 't{d}.parquet' a{d} JOIN (", .{ i, i });
+    try sql.print(a, " 't{d}.parquet' a{d} JOIN 't{d}.parquet' a{d} ON a{d}.k = a{d}.k", .{ n - 2, n - 2, n - 1, n - 1, n - 2, n - 1 });
+    for (0..n - 2) |_| try sql.append(a, ')');
+    return a.dupeSentinel(u8, sql.items, 0);
+}
+
+/// `left` tables joined left-deep, then joined to a parenthesized group of `right` tables: `left + right` in all.
+fn groupedFrom(a: std.mem.Allocator, left: usize, right: usize) ![:0]const u8 {
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(a, "SELECT count(*) AS n FROM 'l0.parquet' l0");
+    for (1..left) |i| try sql.print(a, " JOIN 'l{d}.parquet' l{d} ON l0.k = l{d}.k", .{ i, i, i });
+    try sql.appendSlice(a, " JOIN ('r0.parquet' r0");
+    for (1..right) |i| try sql.print(a, " JOIN 'r{d}.parquet' r{d} ON r0.k = r{d}.k", .{ i, i, i });
+    try sql.append(a, ')');
+    return a.dupeSentinel(u8, sql.items, 0);
+}
+
+test "the table budget is one count across left and right subtrees, and the 65th table is refused where it is found" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Each table the right side of its join, in parentheses: 64 bind, in written order; the 65th is refused.
+    const nested = (try tables(a, try nestedFrom(a, 64))).?;
+    try std.testing.expectEqual(@as(usize, 64), nested.len);
+    try std.testing.expectEqualStrings("t0.parquet", nested[0]);
+    try std.testing.expectEqualStrings("t63.parquet", nested[63]);
+    try std.testing.expectError(error.JoinTooManyTables, tables(a, try nestedFrom(a, 65)));
+    // A left-deep run and a parenthesized group are counted together, wherever the 65th falls.
+    try std.testing.expectEqual(@as(usize, 64), (try tables(a, try groupedFrom(a, 40, 24))).?.len);
+    try std.testing.expectError(error.JoinTooManyTables, tables(a, try groupedFrom(a, 40, 25)));
+    try std.testing.expectError(error.JoinTooManyTables, tables(a, try groupedFrom(a, 1, 64)));
+    try std.testing.expectEqual(@as(usize, 64), (try tables(a, try groupedFrom(a, 1, 63))).?.len);
+
+    // What is checked above the 65th table is checked first; the join that finds the 65th, and any below, are not.
+    // In a 70-table left-deep list the join that finds the 65th table is the 6th from the bottom.
+    const Spec = struct { at: usize, text: []const u8, want: anyerror };
+    for ([_]Spec{
+        .{ .at = 3, .text = " JOIN 'x.parquet' x USING (k)", .want = error.JoinTooManyTables },
+        .{ .at = 6, .text = " RIGHT JOIN 'x.parquet' x ON t0.k = x.k", .want = error.JoinTooManyTables },
+        .{ .at = 7, .text = " RIGHT JOIN 'x.parquet' x ON t0.k = x.k", .want = error.UnsupportedJoin },
+        .{ .at = 10, .text = " JOIN 'x.parquet' x USING (k)", .want = error.UsingJoinNotSupported },
+    }) |spec| {
+        var sql: std.ArrayList(u8) = .empty;
+        try sql.appendSlice(a, "SELECT 1 FROM 't0.parquet' t0");
+        for (1..70) |i| {
+            if (i == spec.at) try sql.appendSlice(a, spec.text) else try sql.print(a, " JOIN 't{d}.parquet' t{d} ON t0.k = t{d}.k", .{ i, i, i });
+        }
+        const p = try parse(try a.dupeSentinel(u8, sql.items, 0));
+        defer p.deinit();
+        var out: std.ArrayList(*c.LpNode) = .empty;
+        var on: std.ArrayList(*c.LpNode) = .empty;
+        try std.testing.expectError(spec.want, flattenFrom(p.root.u.select.from.?, &out, &on, null, a));
+    }
+}
+
+test "a join with thousands of ON conditions plans them in written order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Cols = struct {
+        const of = [_][]const []const u8{ &.{ "fk", "amt" }, &.{ "pk", "grp", "w" } };
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+            return false;
+        }
+    };
+    const t: Tables = .{ .paths = &.{ "f.parquet", "d.parquet" }, .has = Cols.has, .rows = &.{ 1000, 100 }, .ctx = undefined };
+    var sql: std.ArrayList(u8) = .empty;
+    var want: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(a, "SELECT count(*) AS n FROM 'f.parquet' f JOIN 'd.parquet' d ON f.fk = d.pk");
+    for (0..3_000) |i| {
+        try sql.print(a, " AND d.w > {d}", .{i % 7});
+        try want.print(a, "{s}w > {d}", .{ if (i == 0) "" else " AND ", i % 7 });
+    }
+    const got = try plan(a, try a.dupeSentinel(u8, sql.items, 0), t);
+    try std.testing.expectEqualStrings(want.items, got.build_where.?);
 }

@@ -7,8 +7,7 @@ const filters = @import("../filter/parser.zig");
 const filter = @import("../filter/ast.zig");
 const metadata = @import("../parquet/metadata.zig");
 const lits = @import("sql_literals.zig");
-const stack_guard = @import("../stack_guard.zig");
-const Error = parser.Error || error{ SqlParseError, UnparseError, ConstantTooDeep };
+const Error = parser.Error || error{ SqlParseError, UnparseError };
 
 /// Whether `node` reads a column anywhere beneath it.
 fn readsColumn(node: *const c.LpNode) !bool {
@@ -30,11 +29,6 @@ fn readsColumn(node: *const c.LpNode) !bool {
 pub const Lower = struct {
     arena: std.mem.Allocator,
     lp_arena: *c.arena_t,
-    /// The stack a constant's fold may use, set where a fold starts (`folded`): a constant tree is as deep as the query
-    /// writes it, and nothing else bounds the recursion over it.
-    stack: ?stack_guard.Guard = null,
-    /// Bytes of stack a fold may use in place of what the thread has (`stack_guard.Guard.within`): for tests.
-    stack_limit: ?usize = null,
     /// The string the rewrite gave the ESCAPE of an ILIKE (`Markers.ilikeEscape`); a user's own ESCAPE is no such
     /// string, whatever it spells, and is refused.
     ilike_escape: []const u8 = "",
@@ -403,7 +397,7 @@ pub const Lower = struct {
     /// A constant tree's value. Integers keep DuckDB's width (INTEGER, BIGINT, HUGEINT) so an overflow DuckDB would
     /// raise is refused here, not folded to a value; a number with a fraction is an exact decimal; `/` is DOUBLE there
     /// and `%` is no operator here, so both refuse.
-    const ConstError = error{ BadValue, ConstantTooDeep, NullConstant };
+    const ConstError = error{ BadValue, NullConstant, OutOfMemory };
 
     const Const = union(enum) {
         int: struct { v: i128, width: Width },
@@ -423,69 +417,112 @@ pub const Lower = struct {
         };
     }
 
-    fn constant(self: *Lower, node: *const c.LpNode) ConstError!Const {
-        // Each level of the tree is a frame: refuse by name before the thread's stack runs out, not after.
-        if (!(self.stack orelse return error.BadValue).ok()) return error.ConstantTooDeep;
-        return switch (node.kind) {
-            c.LP_EXPR_LITERAL_INT => blk: {
-                const token = std.mem.span(node.u.literal.value);
-                const v = std.fmt.parseInt(i128, token, 10) catch break :blk .{ .dec = lits.Dec.parse(token, false) orelse return error.BadValue };
+    /// The value of a constant tree. The tree is as deep as the query writes it, so it is folded from a stack of the
+    /// operations still waiting for an operand, in memory, never by recursion: the left operand before the right, and an
+    /// error is the first the evaluation order would raise.
+    fn constant(self: *Lower, root: *const c.LpNode) ConstError!Const {
+        const Op = struct { node: *const c.LpNode, step: u2 = 0, left: Const = undefined };
+        var waiting: std.ArrayList(Op) = .empty;
+        defer waiting.deinit(self.arena);
+        try waiting.append(self.arena, .{ .node = root });
+        var value: Const = undefined; // what the operand just folded came to
+        while (waiting.items.len != 0) {
+            const at = waiting.items.len - 1;
+            const node = waiting.items[at].node;
+            const step = waiting.items[at].step;
+            switch (node.kind) {
+                c.LP_EXPR_LITERAL_INT => {
+                    const token = std.mem.span(node.u.literal.value);
+                    value = if (std.fmt.parseInt(i128, token, 10)) |v| .{ .int = .{ .v = v, .width = Width.of(v) } } else |_| .{
+                        .dec = lits.Dec.parse(token, false) orelse return error.BadValue,
+                    };
+                    _ = waiting.pop();
+                },
+                c.LP_EXPR_LITERAL_FLOAT => {
+                    value = .{ .dec = lits.Dec.parse(std.mem.span(node.u.literal.value), false) orelse return error.BadValue };
+                    _ = waiting.pop();
+                },
+                c.LP_EXPR_LITERAL_STRING => {
+                    value = .{ .text = std.mem.span(node.u.literal.value) };
+                    _ = waiting.pop();
+                },
+                c.LP_EXPR_UNARY_OP, c.LP_EXPR_CAST => if (step == 0) {
+                    waiting.items[at].step = 1;
+                    const inner = if (node.kind == c.LP_EXPR_CAST) node.u.cast.expr else node.u.unary.operand;
+                    try waiting.append(self.arena, .{ .node = inner orelse return error.BadValue });
+                } else {
+                    value = if (node.kind == c.LP_EXPR_CAST) try castConstant(node, value) else try signed(node.u.unary.op, value);
+                    _ = waiting.pop();
+                },
+                c.LP_EXPR_BINARY_OP => switch (step) {
+                    0 => {
+                        const op = node.u.binary.op;
+                        if (op != c.LP_OP_ADD and op != c.LP_OP_SUB and op != c.LP_OP_MUL) return error.BadValue;
+                        waiting.items[at].step = 1;
+                        try waiting.append(self.arena, .{ .node = node.u.binary.left orelse return error.BadValue });
+                    },
+                    1 => {
+                        waiting.items[at].step = 2;
+                        waiting.items[at].left = value;
+                        try waiting.append(self.arena, .{ .node = node.u.binary.right orelse return error.BadValue });
+                    },
+                    else => {
+                        value = try arithmetic(node.u.binary.op, waiting.items[at].left, value);
+                        _ = waiting.pop();
+                    },
+                },
+                else => return error.BadValue,
+            }
+        }
+        return value;
+    }
+
+    /// A unary plus or minus of a folded number.
+    fn signed(op: anytype, inner: Const) ConstError!Const {
+        const negate = switch (op) {
+            c.LP_UOP_MINUS => true,
+            c.LP_UOP_PLUS => false,
+            else => return error.BadValue,
+        };
+        if (!negate) return inner;
+        return switch (inner) {
+            // `-2147483648` is an INTEGER though `2147483648` is a BIGINT: the type follows the signed value.
+            .int => |i| blk: {
+                const v = std.math.negate(i.v) catch return error.BadValue;
                 break :blk .{ .int = .{ .v = v, .width = Width.of(v) } };
             },
-            c.LP_EXPR_LITERAL_FLOAT => .{ .dec = lits.Dec.parse(std.mem.span(node.u.literal.value), false) orelse return error.BadValue },
-            c.LP_EXPR_LITERAL_STRING => .{ .text = std.mem.span(node.u.literal.value) },
-            c.LP_EXPR_UNARY_OP => blk: {
-                const inner = try self.constant(node.u.unary.operand orelse return error.BadValue);
-                const negate = switch (node.u.unary.op) {
-                    c.LP_UOP_MINUS => true,
-                    c.LP_UOP_PLUS => false,
-                    else => return error.BadValue,
-                };
-                if (!negate) break :blk inner;
-                break :blk switch (inner) {
-                    // `-2147483648` is an INTEGER though `2147483648` is a BIGINT: the type follows the signed value.
-                    .int => |i| blk2: {
-                        const v = std.math.negate(i.v) catch return error.BadValue;
-                        break :blk2 .{ .int = .{ .v = v, .width = Width.of(v) } };
-                    },
-                    .dec => |d| .{ .dec = .{ .mant = -d.mant, .scale = d.scale } },
-                    else => return error.BadValue,
-                };
-            },
-            c.LP_EXPR_BINARY_OP => blk: {
-                const op = node.u.binary.op;
-                if (op != c.LP_OP_ADD and op != c.LP_OP_SUB and op != c.LP_OP_MUL) return error.BadValue;
-                const l = try self.constant(node.u.binary.left orelse return error.BadValue);
-                const r = try self.constant(node.u.binary.right orelse return error.BadValue);
-                // `DATE - DATE` is the BIGINT number of days between them.
-                if (op == c.LP_OP_SUB and l == .date and r == .date)
-                    break :blk .{ .int = .{ .v = l.date.days - r.date.days, .width = .i64 } };
-                if (l == .int and r == .int) {
-                    const v = (switch (op) {
-                        c.LP_OP_ADD => std.math.add(i128, l.int.v, r.int.v),
-                        c.LP_OP_SUB => std.math.sub(i128, l.int.v, r.int.v),
-                        else => std.math.mul(i128, l.int.v, r.int.v),
-                    }) catch return error.BadValue;
-                    // The result type is the wider operand's: past it DuckDB raises an overflow error.
-                    const width: Width = @fromBackingInt(@intCast(@max(@backingInt(l.int.width), @backingInt(r.int.width))));
-                    if (!width.holds(v)) return error.BadValue;
-                    break :blk .{ .int = .{ .v = v, .width = width } };
-                }
-                const a = number(l) orelse return error.BadValue;
-                const b = number(r) orelse return error.BadValue;
-                break :blk .{ .dec = (switch (op) {
-                    c.LP_OP_ADD => a.add(b),
-                    c.LP_OP_SUB => a.sub(b),
-                    else => a.mul(b),
-                }) orelse return error.BadValue };
-            },
-            c.LP_EXPR_CAST => self.castConstant(node),
+            .dec => |d| .{ .dec = .{ .mant = -d.mant, .scale = d.scale } },
             else => error.BadValue,
         };
     }
 
-    fn castConstant(self: *Lower, node: *const c.LpNode) ConstError!Const {
-        const child = try self.constant(node.u.cast.expr orelse return error.BadValue);
+    /// `l + r`, `l - r` or `l * r` of two folded values.
+    fn arithmetic(op: anytype, l: Const, r: Const) ConstError!Const {
+        // `DATE - DATE` is the BIGINT number of days between them.
+        if (op == c.LP_OP_SUB and l == .date and r == .date)
+            return .{ .int = .{ .v = l.date.days - r.date.days, .width = .i64 } };
+        if (l == .int and r == .int) {
+            const v = (switch (op) {
+                c.LP_OP_ADD => std.math.add(i128, l.int.v, r.int.v),
+                c.LP_OP_SUB => std.math.sub(i128, l.int.v, r.int.v),
+                else => std.math.mul(i128, l.int.v, r.int.v),
+            }) catch return error.BadValue;
+            // The result type is the wider operand's: past it DuckDB raises an overflow error.
+            const width: Width = @fromBackingInt(@intCast(@max(@backingInt(l.int.width), @backingInt(r.int.width))));
+            if (!width.holds(v)) return error.BadValue;
+            return .{ .int = .{ .v = v, .width = width } };
+        }
+        const x = number(l) orelse return error.BadValue;
+        const y = number(r) orelse return error.BadValue;
+        return .{ .dec = (switch (op) {
+            c.LP_OP_ADD => x.add(y),
+            c.LP_OP_SUB => x.sub(y),
+            else => x.mul(y),
+        }) orelse return error.BadValue };
+    }
+
+    /// `CAST(child AS type)` of the folded `child`.
+    fn castConstant(node: *const c.LpNode, child: Const) ConstError!Const {
         const marked = withoutMarker(std.mem.span(node.u.cast.type_name orelse return error.BadValue));
         const type_text = std.mem.trim(u8, marked.text, " ");
         const open = std.mem.indexOfScalar(u8, type_text, '(');
@@ -528,11 +565,9 @@ pub const Lower = struct {
     }
 
     fn folded(self: *Lower, node: *const c.LpNode) !?[]const u8 {
-        self.stack = if (self.stack_limit) |bytes| .within(bytes) else .start();
-        defer self.stack = null;
         const value = self.constant(node) catch |err| switch (err) {
             error.NullConstant => return null,
-            error.BadValue, error.ConstantTooDeep => |e| return e,
+            error.BadValue, error.OutOfMemory => |e| return e,
         };
         return try switch (value) {
             .int => |i| std.fmt.allocPrint(self.arena, "{d}", .{i.v}),
@@ -693,26 +728,41 @@ pub const Lower = struct {
     }
 };
 
-test "a constant tree deeper than the stack budget is refused by name, and folds within it" {
+/// The constant `text` names, folded, from the first select item.
+fn foldedFirst(a: std.mem.Allocator, lp_arena: *c.arena_t, text: [:0]const u8) !?[]const u8 {
+    var message: [*c]const u8 = null;
+    const stmts = c.lp_parse_all(text, lp_arena, &message);
+    if (stmts == null) return error.SqlParseError;
+    const item = stmts.*.items[0].*.u.select.result_columns.items[0];
+    var lower: Lower = .{ .arena = a, .lp_arena = lp_arena };
+    return lower.folded(item.*.u.result_column.expr);
+}
+
+test "a deep constant tree folds from a worklist, left operand first, with the same values and refusals" {
     const gpa = std.testing.allocator;
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(gpa);
-    // The parser builds `1 + 1 + ...` as one left-deep tree without recursing; the fold recurses once per level.
-    try text.appendSlice(gpa, "SELECT count(*) FROM t WHERE i < 1");
-    for (0..2000) |_| try text.appendSlice(gpa, " + 1");
-    try text.append(gpa, 0);
-    var message: [*c]const u8 = null;
-    const stmts = c.lp_parse_all(text.items[0 .. text.items.len - 1 :0], lp_arena, &message);
-    const where = stmts.*.items[0].*.u.select.where orelse return error.SqlParseError;
-
     var out: std.heap.ArenaAllocator = .init(gpa);
     defer out.deinit();
-    var tight: Lower = .{ .arena = out.allocator(), .lp_arena = lp_arena, .stack_limit = 4096 };
-    try std.testing.expectError(error.ConstantTooDeep, tight.predicate(where, 0));
-    // The thread's own budget holds two thousand levels, so the same tree folds there.
-    var roomy: Lower = .{ .arena = out.allocator(), .lp_arena = lp_arena };
-    const folded = try roomy.predicate(where, 0);
-    try std.testing.expectEqualStrings("2001", folded.comparison.value);
+    const a = out.allocator();
+
+    // The parser builds `1 + 1 + ...` as one left-deep tree without recursing, and the fold used to recurse a frame per link.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(gpa);
+    try long.appendSlice(gpa, "SELECT 1");
+    for (0..20_000) |_| try long.appendSlice(gpa, " + 1");
+    try long.append(gpa, 0);
+    try std.testing.expectEqualStrings("20001", (try foldedFirst(a, lp_arena, long.items[0 .. long.items.len - 1 :0])).?);
+
+    // Right operands, unary signs and casts nest through the same worklist.
+    try std.testing.expectEqualStrings("-13", (try foldedFirst(a, lp_arena, "SELECT 1 - (2 * (3 + 2)) + - + 4")).?);
+    try std.testing.expectEqualStrings("DATE '2024-02-29'", (try foldedFirst(a, lp_arena, "SELECT CAST(CAST('2024-02-29' AS timestamp) AS date)")).?);
+    // Integers keep DuckDB's width: INTEGER overflows, a BIGINT operand widens the sum, and BIGINT overflows in turn.
+    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT 2147483647 + 1"));
+    try std.testing.expectEqualStrings("2147483649", (try foldedFirst(a, lp_arena, "SELECT 2147483648 + 1")).?);
+    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT 9223372036854775807 + 1"));
+
+    // The left operand is read first, so its NULL (a TRY_CAST that is no date) answers before the right operand's refusal.
+    try std.testing.expectEqual(@as(?[]const u8, null), try foldedFirst(a, lp_arena, "SELECT CAST('x' AS zpq_try_DATE) + (1 / 2)"));
+    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT (1 / 2) + CAST('x' AS zpq_try_DATE)"));
 }

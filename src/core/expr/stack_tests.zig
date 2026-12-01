@@ -8,8 +8,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const stack_guard = @import("../stack_guard.zig");
 const sql_parser = @import("sql_parser.zig");
+const sql_cte = @import("sql_cte.zig");
+const sql_setops = @import("sql_setops.zig");
 
 const Kind = enum { chain, nesting };
+
+/// What reads a shape's text: the one-SELECT parse, the CTE planner or the set-operation splitter.
+const Via = enum { plan, cte, split };
 
 const Shape = struct {
     name: []const u8,
@@ -28,6 +33,11 @@ const Shape = struct {
     pending: bool = false,
     /// Levels of nesting a link opens.
     levels: usize = 1,
+    via: Via = .plan,
+    /// Refused as `QueryTooDeep` by a depth counter of its own, past 1,000 levels.
+    bounded: bool = false,
+    /// Writes the text of `n` links itself, where each link names the last.
+    gen: ?*const fn (std.mem.Allocator, usize) std.mem.Allocator.Error![]u8 = null,
 
     fn at(self: Shape) [2]usize {
         return self.sizes orelse switch (self.kind) {
@@ -53,6 +63,12 @@ const shapes = [_]Shape{
     // Within the lowering's 32-level caps, so the expression and filter lowering recurse at every level too.
     .{ .name = "lowered call", .kind = .nesting, .head = "SELECT ", .link = "abs(", .core = "i", .close = ")", .tail = " AS x FROM 't'", .sizes = .{ 8, 28 } },
     .{ .name = "lowered AND/OR", .kind = .nesting, .head = where, .link = "i = 1 OR (i > 0 AND (", .core = "i = 1", .close = "))", .sizes = .{ 4, 14 }, .levels = 2 },
+    // The text rewrites, the CTE planner and the set-operation splitter recurse on nesting, behind a counter.
+    .{ .name = "POSITION", .kind = .nesting, .bounded = true, .head = where, .link = "position('a' IN ", .core = "s", .close = ")", .tail = " > 0", .sizes = .{ 100, 200 } },
+    .{ .name = "TRY_CAST", .kind = .nesting, .bounded = true, .head = where, .link = "TRY_CAST(", .core = "i", .close = " AS BIGINT)", .tail = " > 0", .sizes = .{ 100, 200 } },
+    .{ .name = "derived tables", .kind = .nesting, .bounded = true, .via = .cte, .head = "SELECT i FROM ", .link = "(SELECT i FROM ", .core = "'t'", .close = ")" },
+    .{ .name = "CTE chain", .kind = .nesting, .bounded = true, .via = .cte, .gen = cteChain, .head = "", .link = "" },
+    .{ .name = "set operation groups", .kind = .nesting, .bounded = true, .via = .split, .head = "SELECT 3 UNION ", .link = "(", .core = "SELECT 1", .close = " UNION SELECT 3)" },
     // Until the chain walks loop (the C visitor, clone, equality and unparser; the constant fold).
     .{ .name = "OR chain", .kind = .chain, .head = where ++ "i = 1", .link = " OR i = 1" },
     .{ .name = "AND chain", .kind = .chain, .head = where ++ "i > 0", .link = " AND i > 0" },
@@ -68,7 +84,18 @@ const nesting_ceiling: usize = if (builtin.mode == .debug) 16 << 10 else 2 << 10
 /// A chain's stack may grow by this much from 1,000 links to 10,000: allocator and arena noise, not a frame a link.
 const chain_slack: usize = 4 << 10;
 
+/// `WITH c0 AS (...), c1 AS (SELECT i FROM c0), ... SELECT i FROM c<n-1>`: each CTE reads the last, so the planner
+/// reads the query's CTE from inside the one before it, `n` levels deep.
+fn cteChain(a: std.mem.Allocator, n: usize) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "WITH c0 AS (SELECT i FROM 't')");
+    for (1..n) |k| try out.print(a, ", c{d} AS (SELECT i FROM c{d})", .{ k, k - 1 });
+    try out.print(a, " SELECT i FROM c{d}", .{n - 1});
+    return out.toOwnedSlice(a);
+}
+
 fn text(a: std.mem.Allocator, shape: Shape, n: usize) ![]u8 {
+    if (shape.gen) |gen| return gen(a, n);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, shape.head);
     for (0..n) |_| try out.appendSlice(a, shape.link);
@@ -79,12 +106,14 @@ fn text(a: std.mem.Allocator, shape: Shape, n: usize) ![]u8 {
 }
 
 /// Reads one query as the CLI's planner does; a refusal by name is a read too.
-fn read(sql: []const u8, outcome: *?anyerror) void {
+fn read(via: Via, sql: []const u8, outcome: *?anyerror) void {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
-    outcome.* = null;
-    _ = sql_parser.parseSqlPlan(arena.allocator(), sql) catch |err| {
-        outcome.* = err;
+    const a = arena.allocator();
+    outcome.* = switch (via) {
+        .plan => if (sql_parser.parseSqlPlan(a, sql)) |_| null else |err| err,
+        .cte => if (sql_cte.plan(a, sql, "d")) |_| null else |err| err,
+        .split => if (sql_setops.split(a, sql)) |_| null else |err| err,
     };
 }
 
@@ -94,6 +123,19 @@ fn quiet(_: []const u8) void {}
 fn readPastParse(outcome: ?anyerror) bool {
     const err = outcome orelse return true;
     return err != error.QueryTooDeep and err != error.SqlParseError;
+}
+
+/// Whether two reads ended the same way. Not `==` on the optionals: Zig 0.17.1's self-hosted x86_64 backend compares a
+/// `?anyerror` pair by bytes it never wrote, in Debug builds.
+fn sameOutcome(a: ?anyerror, b: ?anyerror) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return x == y;
+}
+
+fn tooDeep(outcome: ?anyerror) bool {
+    const err = outcome orelse return false;
+    return err == error.QueryTooDeep;
 }
 
 const Marks = struct {
@@ -113,9 +155,9 @@ const Marks = struct {
         const large = text(arena.allocator(), self.shape, sizes[1]) catch |err| return self.fail(err);
         // Once first, so what a first read does once per thread is in neither mark.
         var warm: ?anyerror = null;
-        read(small, &warm);
-        self.marks[0] = stack_guard.highWater(read, .{ small, &self.outcomes[0] });
-        self.marks[1] = stack_guard.highWater(read, .{ large, &self.outcomes[1] });
+        read(self.shape.via, small, &warm);
+        self.marks[0] = stack_guard.highWater(read, .{ self.shape.via, small, &self.outcomes[0] });
+        self.marks[1] = stack_guard.highWater(read, .{ self.shape.via, large, &self.outcomes[1] });
     }
 
     fn fail(self: *Marks, err: anyerror) void {
@@ -139,7 +181,7 @@ test "the stack a query's read takes does not grow with its chains, and grows by
         const per = grew / ((sizes[1] - sizes[0]) * shape.levels);
         // Both sizes take one path, or the marks compare two different reads; and a refusal by the parse itself
         // reads nothing after it, so it measures nothing.
-        const same = m.outcomes[0] == m.outcomes[1] and readPastParse(m.outcomes[0]);
+        const same = sameOutcome(m.outcomes[0], m.outcomes[1]) and readPastParse(m.outcomes[0]);
         const ok = same and switch (shape.kind) {
             .chain => (grew < chain_slack) != shape.pending,
             .nesting => per < nesting_ceiling,
@@ -305,4 +347,57 @@ test "stack visitor preserves order, skip and abort" {
     state.mode = 2;
     try std.testing.expectEqual(@as(c_int, 0), c.lp_ast_walk(root, &visitor));
     try std.testing.expectEqualSlices(i64, &.{ select, result, binary }, state.events[0..state.len]);
+}
+
+test "a chain of 998 CTEs, DuckDB's own longest, plans on the stack the thread has, and a longer one is refused by name" {
+    if (!builtin.link_libc or builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A Debug build's frames are several times a release build's: it may refuse a long chain, by name.
+    if (sql_cte.plan(a, try cteChain(a, 998), "d")) |plan| {
+        try std.testing.expectEqual(@as(usize, 998), plan.?.stages.len);
+    } else |err| {
+        try std.testing.expect(builtin.mode == .debug);
+        try std.testing.expectEqual(error.QueryTooDeep, err);
+        std.debug.print("stack: the 998-link CTE chain is refused by name in this Debug build\n", .{});
+    }
+    try std.testing.expectError(error.QueryTooDeep, sql_cte.plan(a, try cteChain(a, 1_001), "d"));
+}
+
+test "nesting past the parser's depth is refused by name, whatever reads it" {
+    if (!builtin.link_libc or builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const Refuse = struct {
+        failed: ?[]const u8 = null,
+
+        fn run(self: *@This()) void {
+            const saved = sql_parser.diagnostic_fn;
+            sql_parser.diagnostic_fn = quiet;
+            defer sql_parser.diagnostic_fn = saved;
+            for (shapes) |shape| {
+                if (!shape.bounded) continue;
+                var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+                defer arena.deinit();
+                const small = text(arena.allocator(), shape, shape.at()[0]) catch return self.fail(shape);
+                const large = text(arena.allocator(), shape, 1_100) catch return self.fail(shape);
+                var shallow: ?anyerror = null;
+                var deep: ?anyerror = null;
+                read(shape.via, small, &shallow);
+                read(shape.via, large, &deep);
+                if (tooDeep(shallow) or !tooDeep(deep)) return self.fail(shape);
+            }
+        }
+
+        fn fail(self: *@This(), shape: Shape) void {
+            self.failed = shape.name;
+        }
+    };
+    // On a thread with room for the deepest of them, so the counter, not the stack, is what refuses.
+    var refuse: Refuse = .{};
+    const t = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, Refuse.run, .{&refuse});
+    t.join();
+    if (refuse.failed) |name| {
+        std.debug.print("stack: {s} is refused at its small size, or not refused at 1,100 levels\n", .{name});
+        return error.TestUnexpectedResult;
+    }
 }

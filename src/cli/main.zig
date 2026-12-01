@@ -697,6 +697,7 @@ fn planCte(arena: std.mem.Allocator, sql: []const u8, dir: []const u8) !?zpq.cor
             error.CteCircular => diagnosticPrint("sql: a CTE reads itself; only WITH RECURSIVE may, which is not supported\n", .{}),
             error.LateralNotSupported => diagnosticPrint("sql: LATERAL (a subquery in FROM that reads the tables beside it) is not supported\n", .{}),
             error.SqlParseError => diagnosticPrint("sql: a WITH list or a subquery's alias in FROM does not parse\n", .{}),
+            error.QueryTooDeep => diagnosticPrint("sql: CTEs, subqueries in FROM and parentheses nest deeper than zpq reads: {d} levels, or what this thread's stack holds\n", .{zpq.core.expr.sql_setops.max_nesting}),
             error.OutOfMemory => {},
         }
         return err;
@@ -868,6 +869,7 @@ fn runParsedOnce(
                 error.SetOperationByName => diagnosticPrint("sql: UNION BY NAME is not supported yet\n", .{}),
                 error.SetOperationOrder => diagnosticPrint("sql: an ORDER BY, LIMIT or OFFSET before a set operator needs the SELECT in parentheses\n", .{}),
                 error.SetOperationNesting => diagnosticPrint("sql: a parenthesized set operation with its own ORDER BY, LIMIT or OFFSET is not supported yet\n", .{}),
+                error.QueryTooDeep => diagnosticPrint("sql: parenthesized set operations nest deeper than zpq reads: more than {d} levels\n", .{zpq.core.expr.sql_setops.max_nesting}),
                 else => {},
             }
             return err;

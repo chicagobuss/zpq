@@ -7,6 +7,11 @@
 //! ORDER BY / LIMIT / OFFSET belongs to the whole result, and an earlier branch must be parenthesized to carry its own.
 const std = @import("std");
 
+/// How deep the text passes that recurse on nesting (parenthesized set operations, CTEs and derived tables, `position(` and
+/// `TRY_CAST(`) go before they refuse as `QueryTooDeep`: the parser's own stack (`LP_PARSER_STACK_LIMIT`), which no query
+/// that nests deeper than this reaches the walks after.
+pub const max_nesting: usize = 1000;
+
 pub const Op = enum { union_all, union_distinct, intersect, except };
 
 pub const Node = union(enum) {
@@ -35,12 +40,14 @@ pub const Error = error{
     SetOperationNesting,
     /// An operator with no SELECT on one side.
     SqlParseError,
+    /// Parenthesized combinations nested past `max_nesting`.
+    QueryTooDeep,
 };
 
 /// The combination `sql` writes, or null when it has no set operator outside parentheses.
 pub fn split(arena: std.mem.Allocator, sql: []const u8) Error!?Compound {
     var leaves: std.ArrayList([]const u8) = .empty;
-    const parsed = try parseLevel(arena, sql, &leaves, true) orelse return null;
+    const parsed = try parseLevel(arena, sql, &leaves, 0) orelse return null;
     return .{ .leaves = leaves.items, .root = parsed.root, .tail = parsed.tail };
 }
 
@@ -48,7 +55,10 @@ const Level = struct { root: *const Node, tail: []const u8 };
 
 const Piece = struct { text: []const u8, op_after: ?Op };
 
-fn parseLevel(arena: std.mem.Allocator, sql: []const u8, leaves: *std.ArrayList([]const u8), outermost: bool) Error!?Level {
+/// `level` counts the parenthesized combinations around `sql`: 0 is the query itself.
+fn parseLevel(arena: std.mem.Allocator, sql: []const u8, leaves: *std.ArrayList([]const u8), level: usize) Error!?Level {
+    if (level >= max_nesting) return error.QueryTooDeep;
+    const outermost = level == 0;
     var pieces: std.ArrayList(Piece) = .empty;
     var depth: usize = 0;
     var start: usize = 0;
@@ -94,7 +104,7 @@ fn parseLevel(arena: std.mem.Allocator, sql: []const u8, leaves: *std.ArrayList(
         if (text.len == 0) return error.SqlParseError;
         const node = try arena.create(Node);
         if (wrapped(text)) |inner| {
-            if (try parseLevel(arena, inner, leaves, false)) |sub| {
+            if (try parseLevel(arena, inner, leaves, level + 1)) |sub| {
                 node.* = sub.root.*;
             } else {
                 try leaves.append(arena, std.mem.trim(u8, inner, " \t\r\n"));

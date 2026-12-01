@@ -92,55 +92,72 @@ const Run = struct {
         return std.fmt.allocPrint(self.arena, "{s}/" ++ stem ++ "{d}.parquet", .{ self.dir, self.next_file });
     }
 
-    fn evalNode(self: *Run, node: *const sql_setops.Node) anyerror!Dataset {
-        switch (node.*) {
-            .leaf => |i| {
-                const out = try self.path("raw");
-                try self.stager.stage(self.stager.ptr, self.leaves[i], out, true);
-                const cols = try readColumns(self.arena, out);
-                if (i == 0) {
-                    const names = try self.arena.alloc([]const u8, cols.len);
-                    for (cols, names) |c, *n| n.* = c.name;
-                    self.names = names;
-                }
-                const files = try self.arena.alloc([]const u8, 1);
-                files[0] = out;
-                return .{ .files = files, .cols = cols, .prepared = false };
+    /// The combination `root` writes, branches left to right, each operator after its two sides. A post-order walk on an
+    /// explicit stack, so a chain of any length runs every branch's query at one call depth.
+    fn evalNode(self: *Run, root: *const sql_setops.Node) anyerror!Dataset {
+        const Todo = struct { node: *const sql_setops.Node, combine: bool };
+        var todo: std.ArrayList(Todo) = .empty;
+        var done: std.ArrayList(Dataset) = .empty;
+        try todo.append(self.arena, .{ .node = root, .combine = false });
+        while (todo.pop()) |item| switch (item.node.*) {
+            .leaf => |i| try done.append(self.arena, try self.evalLeaf(i)),
+            .bin => |b| if (item.combine) {
+                const right = done.pop().?;
+                const left = done.pop().?;
+                try done.append(self.arena, try self.evalBin(b.op, left, right));
+            } else {
+                try todo.append(self.arena, .{ .node = item.node, .combine = true });
+                try todo.append(self.arena, .{ .node = b.right, .combine = false });
+                try todo.append(self.arena, .{ .node = b.left, .combine = false });
             },
-            .bin => |b| {
-                const left = try self.evalNode(b.left);
-                const right = try self.evalNode(b.right);
-                if (left.cols.len != right.cols.len) {
-                    self.say("sql: the two sides of a set operation have {d} and {d} columns\n", .{ left.cols.len, right.cols.len });
-                    return error.SetOperationColumns;
-                }
-                const kinds = try self.unify(left.cols, right.cols);
-                switch (b.op) {
-                    .union_all => {
-                        const l = try self.prepare(left, kinds, null);
-                        const r = try self.prepare(right, kinds, null);
-                        const files = try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files });
-                        return .{ .files = files, .cols = l.cols, .prepared = true };
-                    },
-                    .union_distinct => {
-                        const l = try self.prepare(left, kinds, null);
-                        const r = try self.prepare(right, kinds, null);
-                        const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
-                        const out = try self.path("u");
-                        try self.stager.stage(self.stager.ptr, try self.format("SELECT DISTINCT {s} FROM '{s}'", .{ try self.columnList(kinds.len), source }), out, false);
-                        return self.single(out, l.cols);
-                    },
-                    .intersect, .except => {
-                        const l = try self.prepare(left, kinds, 0);
-                        const r = try self.prepare(right, kinds, 1);
-                        const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
-                        const keep = if (b.op == .intersect) "min(zpq_side) = 0 AND max(zpq_side) = 1" else "max(zpq_side) = 0";
-                        const list = try self.columnList(kinds.len);
-                        const out = try self.path("s");
-                        try self.stager.stage(self.stager.ptr, try self.format("SELECT {s} FROM '{s}' GROUP BY {s} HAVING {s}", .{ list, source, list, keep }), out, false);
-                        return self.single(out, l.cols);
-                    },
-                }
+        };
+        return done.items[0];
+    }
+
+    fn evalLeaf(self: *Run, i: usize) !Dataset {
+        const out = try self.path("raw");
+        try self.stager.stage(self.stager.ptr, self.leaves[i], out, true);
+        const cols = try readColumns(self.arena, out);
+        if (i == 0) {
+            const names = try self.arena.alloc([]const u8, cols.len);
+            for (cols, names) |c, *n| n.* = c.name;
+            self.names = names;
+        }
+        const files = try self.arena.alloc([]const u8, 1);
+        files[0] = out;
+        return .{ .files = files, .cols = cols, .prepared = false };
+    }
+
+    fn evalBin(self: *Run, op: sql_setops.Op, left: Dataset, right: Dataset) !Dataset {
+        if (left.cols.len != right.cols.len) {
+            self.say("sql: the two sides of a set operation have {d} and {d} columns\n", .{ left.cols.len, right.cols.len });
+            return error.SetOperationColumns;
+        }
+        const kinds = try self.unify(left.cols, right.cols);
+        switch (op) {
+            .union_all => {
+                const l = try self.prepare(left, kinds, null);
+                const r = try self.prepare(right, kinds, null);
+                const files = try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files });
+                return .{ .files = files, .cols = l.cols, .prepared = true };
+            },
+            .union_distinct => {
+                const l = try self.prepare(left, kinds, null);
+                const r = try self.prepare(right, kinds, null);
+                const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
+                const out = try self.path("u");
+                try self.stager.stage(self.stager.ptr, try self.format("SELECT DISTINCT {s} FROM '{s}'", .{ try self.columnList(kinds.len), source }), out, false);
+                return self.single(out, l.cols);
+            },
+            .intersect, .except => {
+                const l = try self.prepare(left, kinds, 0);
+                const r = try self.prepare(right, kinds, 1);
+                const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
+                const keep = if (op == .intersect) "min(zpq_side) = 0 AND max(zpq_side) = 1" else "max(zpq_side) = 0";
+                const list = try self.columnList(kinds.len);
+                const out = try self.path("s");
+                try self.stager.stage(self.stager.ptr, try self.format("SELECT {s} FROM '{s}' GROUP BY {s} HAVING {s}", .{ list, source, list, keep }), out, false);
+                return self.single(out, l.cols);
             },
         }
     }

@@ -27,6 +27,11 @@ fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
 /// it).
 pub const parse_stack: usize = 64 << 10;
 
+comptime {
+    // The text passes count nesting to the depth the parser's own stack reaches.
+    std.debug.assert(sql_setops.max_nesting == c.LP_PARSER_STACK_LIMIT);
+}
+
 /// The one way into the C parser. A query that nests past the parser's own stack, or a parse on a thread with too
 /// little stack left for it, is refused as `QueryTooDeep`, with a diagnostic that says which and what the limit is;
 /// any other failure is null, with the parser's message in `error_msg`.
@@ -675,9 +680,18 @@ fn aliasText(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, allocator, raw[1 .. raw.len - 1], "\"\"", "\"");
 }
 
+/// A text rewrite that recurses on the calls it rewrites (`what`) may go `sql_setops.max_nesting` levels deep, as far as the
+/// parser reads; past it the query is refused, by name.
+fn nested(level: usize, what: []const u8) error{QueryTooDeep}!void {
+    if (level < sql_setops.max_nesting) return;
+    diagnosticPrint("sql: {s} nest deeper than zpq reads: more than {d} levels\n", .{ what, sql_setops.max_nesting });
+    return error.QueryTooDeep;
+}
+
 /// `sql` with every `position(needle IN text)` written `strpos(text, needle)`, which it means. The `IN` that splits the call is
-/// the first outside nested parentheses and quotes; quoted text is left as it is.
-fn positionAsStrpos(allocator: std.mem.Allocator, sql: []const u8) ![:0]u8 {
+/// the first outside nested parentheses and quotes; quoted text is left as it is. `level` counts the calls around `sql`.
+fn positionAsStrpos(allocator: std.mem.Allocator, sql: []const u8, level: usize) ![:0]u8 {
+    try nested(level, "POSITION calls");
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
@@ -724,9 +738,9 @@ fn positionAsStrpos(allocator: std.mem.Allocator, sql: []const u8) ![:0]u8 {
                 }
                 const close_at = close orelse break :rewrite;
                 const split_at = split orelse break :rewrite;
-                const needle = try positionAsStrpos(allocator, sql[open + 1 .. split_at]);
+                const needle = try positionAsStrpos(allocator, sql[open + 1 .. split_at], level + 1);
                 defer allocator.free(needle);
-                const text = try positionAsStrpos(allocator, sql[split_at + 2 .. close_at]);
+                const text = try positionAsStrpos(allocator, sql[split_at + 2 .. close_at], level + 1);
                 defer allocator.free(text);
                 try out.print(allocator, "strpos({s}, {s})", .{ std.mem.trim(u8, text, " \t\r\n"), std.mem.trim(u8, needle, " \t\r\n") });
                 i = close_at + 1;
@@ -996,8 +1010,9 @@ fn rightOperandEnd(sql: []const u8, from: usize) ?usize {
 
 /// `sql` with `TRY_CAST(x AS type)` written as `CAST(x AS zpq_try_type)`: the grammar has no `TRY_CAST`, and the marker on the
 /// type name is how the lowering knows the cast is lenient. Quoted text is untouched; a `TRY_CAST` with no `AS` of its own
-/// stays in the text for the grammar to refuse.
-fn tryCasts(allocator: std.mem.Allocator, sql: []const u8) ![:0]u8 {
+/// stays in the text for the grammar to refuse. `level` counts the casts around `sql`.
+fn tryCasts(allocator: std.mem.Allocator, sql: []const u8, level: usize) ![:0]u8 {
+    try nested(level, "TRY_CAST calls");
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
@@ -1018,7 +1033,7 @@ fn tryCasts(allocator: std.mem.Allocator, sql: []const u8) ![:0]u8 {
                 if (castAs(sql, open)) |as_end| {
                     try out.appendSlice(allocator, "CAST");
                     // The operand is rewritten too: it may hold a `TRY_CAST` of its own.
-                    const operand = try tryCasts(allocator, sql[i + word.len .. as_end]);
+                    const operand = try tryCasts(allocator, sql[i + word.len .. as_end], level + 1);
                     defer allocator.free(operand);
                     try out.appendSlice(allocator, operand);
                     try out.appendSlice(allocator, " zpq_try_");
@@ -1075,7 +1090,7 @@ test "TRY_CAST is written as a CAST to a marked type" {
         .{ "SELECT my_try_cast(x AS INT)", "SELECT my_try_cast(x AS INT)" },
     };
     for (cases) |pair| {
-        const got = try tryCasts(T.allocator, pair[0]);
+        const got = try tryCasts(T.allocator, pair[0], 0);
         defer T.allocator.free(got);
         try T.expectEqualStrings(pair[1], got);
     }
@@ -1358,7 +1373,7 @@ pub fn parseSqlJoinPlanRoot(allocator: std.mem.Allocator, sql: []const u8, schem
     var report: literals.Report = .{};
     const folded = try fold(allocator, sql, &report);
     const markers = report.markers;
-    const positioned = try positionAsStrpos(allocator, folded);
+    const positioned = try positionAsStrpos(allocator, folded, 0);
     const extracted = try extractAsDatePart(allocator, positioned);
     const z = try substringKeywords(allocator, extracted);
     const paths = (try sql_join.tables(allocator, z)) orelse return null;
@@ -1722,13 +1737,13 @@ fn namableItems(allocator: std.mem.Allocator, root: *c.LpNode, folded_sql: []con
 /// `folded_sql` with the text rewrites the grammar needs applied (POSITION, EXTRACT, the keyword forms of SUBSTRING, TRY_CAST,
 /// integer division).
 fn rewriteChain(allocator: std.mem.Allocator, folded_sql: []const u8) ![:0]u8 {
-    const positioned = try positionAsStrpos(allocator, folded_sql);
+    const positioned = try positionAsStrpos(allocator, folded_sql, 0);
     defer allocator.free(positioned);
     const extracted = try extractAsDatePart(allocator, positioned);
     defer allocator.free(extracted);
     const keyworded = try substringKeywords(allocator, extracted);
     defer allocator.free(keyworded);
-    const casted = try tryCasts(allocator, keyworded);
+    const casted = try tryCasts(allocator, keyworded, 0);
     defer allocator.free(casted);
     return integerDivision(allocator, casted, 0);
 }
@@ -3558,10 +3573,58 @@ test "sql_parser reads position(a IN b) as strpos(b, a), quoted text and other c
         .{ "xposition('a' IN s)", "xposition('a' IN s)" },
     };
     for (cases) |c2| {
-        const got = try positionAsStrpos(a, c2[0]);
+        const got = try positionAsStrpos(a, c2[0], 0);
         defer a.free(got);
         try std.testing.expectEqualStrings(c2[1], got);
     }
+}
+
+test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting, and refuse past the counter" {
+    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "thread stack-size hints do not set distinct Windows reservation sizes");
+    if (!@import("builtin").link_libc) return error.SkipZigTest;
+    const Rewrite = struct {
+        const Kind = enum { position, cast };
+        fn text(a: std.mem.Allocator, kind: Kind, n: usize) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (0..n) |_| try out.appendSlice(a, if (kind == .position) "position('a' IN " else "TRY_CAST(");
+            try out.append(a, 'i');
+            for (0..n) |_| try out.appendSlice(a, if (kind == .position) ")" else " AS BIGINT)");
+            return out.toOwnedSlice(a);
+        }
+        fn once(kind: Kind, sql: []const u8) void {
+            const out = (if (kind == .position) positionAsStrpos(std.heap.page_allocator, sql, 0) else tryCasts(std.heap.page_allocator, sql, 0)) catch return;
+            std.heap.page_allocator.free(out);
+        }
+        fn quiet(_: []const u8) void {}
+        /// Both rewrites at 300 and 600 levels, from a stack painted from its measured bound: the difference is what
+        /// the 300 levels between cost, whatever the thread's size.
+        fn marks(out: *[2][2]?usize) void {
+            var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer arena.deinit();
+            for ([_]Kind{ .position, .cast }, 0..) |kind, k| {
+                const small = text(arena.allocator(), kind, 300) catch return;
+                const large = text(arena.allocator(), kind, 600) catch return;
+                once(kind, small);
+                out[k] = .{ stack_guard.highWater(once, .{ kind, small }), stack_guard.highWater(once, .{ kind, large }) };
+            }
+        }
+    };
+    var marks: [2][2]?usize = .{ .{ null, null }, .{ null, null } };
+    const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Rewrite.marks, .{&marks});
+    t.join();
+    // The ceiling `stack_tests.zig` holds every other level of nesting to.
+    const ceiling: usize = if (@import("builtin").mode == .debug) 16 << 10 else 2 << 10;
+    for (marks) |m| try std.testing.expect((m[1].? -| m[0].?) / 300 < ceiling);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const saved = diagnostic_fn;
+    diagnostic_fn = Rewrite.quiet;
+    defer diagnostic_fn = saved;
+    try std.testing.expectError(error.QueryTooDeep, positionAsStrpos(arena.allocator(), try Rewrite.text(arena.allocator(), .position, 1_001), 0));
+    try std.testing.expectError(error.QueryTooDeep, tryCasts(arena.allocator(), try Rewrite.text(arena.allocator(), .cast, 1_001), 0));
+    // One level under the counter is read.
+    try std.testing.expect((try positionAsStrpos(arena.allocator(), try Rewrite.text(arena.allocator(), .position, 999), 0)).len > 0);
 }
 
 test "sql_parser reads substring(x FROM a FOR b) as substring(x, a, b), and only that" {

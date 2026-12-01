@@ -12,6 +12,7 @@
 //! without case, quoted or not, as DuckDB's do; a quoted string in FROM is a file, never a CTE.
 const std = @import("std");
 const setops = @import("sql_setops.zig");
+const stack_guard = @import("../stack_guard.zig");
 
 pub const Stage = struct {
     /// A query that names no CTE and no derived table.
@@ -42,11 +43,13 @@ pub const Error = error{
     LateralNotSupported,
     /// A WITH list or a derived table's alias that does not parse.
     SqlParseError,
+    /// CTEs, derived tables and parentheses nested past `setops.max_nesting`, or past the stack this thread has left.
+    QueryTooDeep,
 };
 
 /// The stages `sql` needs, with their files in `dir`, or null when it names no CTE and no derived table.
 pub fn plan(arena: std.mem.Allocator, sql: []const u8, dir: []const u8) Error!?Plan {
-    var p: Planner = .{ .arena = arena, .dir = dir };
+    var p: Planner = .{ .arena = arena, .dir = dir, .guard = .start() };
     const text = try p.query(null, sql);
     if (!p.changed) return null;
     return .{ .stages = p.stages.items, .sql = text };
@@ -95,6 +98,10 @@ const Planner = struct {
     dir: []const u8,
     stages: std.ArrayList(Stage) = .empty,
     changed: bool = false,
+    /// A CTE's body is planned where the CTE is read, so a chain of CTEs each reading the last nests `body` calls: the
+    /// planner runs on the CLI's main thread, and what bounds that recursion is a count and the thread's stack.
+    guard: stack_guard.Guard,
+    depth: usize = 0,
 
     /// `text`, a whole query, with its WITH list taken off and every CTE and derived table it reads replaced by a file.
     fn query(self: *Planner, view: ?*const View, text_in: []const u8) Error![]const u8 {
@@ -187,6 +194,10 @@ const Planner = struct {
     /// `text` with its table references resolved. A FROM counts only at a level that is a query (it has a SELECT): the
     /// FROM of `EXTRACT(year FROM d)` or `substring(s FROM 2)` reads no table. `in_from` starts a parenthesized join.
     fn body(self: *Planner, view: ?*const View, text: []const u8, in_from_start: bool) Error![]const u8 {
+        // Every walk down a CTE, a derived table or a parenthesis comes through here.
+        if (self.depth >= setops.max_nesting or !self.guard.ok()) return error.QueryTooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
         var out: std.ArrayList(u8) = .empty;
         var is_query = in_from_start;
         var in_from = in_from_start;

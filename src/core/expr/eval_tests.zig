@@ -38,6 +38,73 @@ fn col_i64(values: []const i64) Batch.Column {
     return .{ .i64 = .{ .values = values } };
 }
 
+test "tree evaluation stack and allocation baseline at supported depths" {
+    const builtin = @import("builtin");
+    if (!builtin.link_libc or (builtin.os.tag != .linux and !builtin.os.tag.isDarwin())) return error.SkipZigTest;
+    const Probe = struct {
+        buf: []u8,
+        depth: usize = 0,
+        key: bool = false,
+        bytes: usize = 0,
+        value: i64 = 0,
+        failure: ?anyerror = null,
+        marks: [4]?usize = @splat(null),
+        allocations: [4]usize = @splat(0),
+
+        fn eval(self: *@This()) void {
+            var nodes: [32]ast.Expr = undefined;
+            nodes[0] = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+            for (1..self.depth) |i| nodes[i] = .{ .binop = .{
+                .op = .add,
+                .left = &nodes[i - 1],
+                .right = &nodes[0],
+                .result_type = .i64,
+                .depth = @intCast(i + 1),
+            } };
+            const values: [64]i64 = @splat(1);
+            const cols = [_]Batch.Column{col_i64(&values)};
+            const batch: Batch = .{ .cols = &cols, .num_rows = values.len };
+            var fixed = std.heap.FixedBufferAllocator.init(self.buf);
+            const result = (if (self.key)
+                evalGroupKeyExpr(fixed.allocator(), &batch, &.{0}, nodes[self.depth - 1])
+            else
+                evalExpr(fixed.allocator(), &batch, &.{0}, nodes[self.depth - 1])) catch |err| {
+                self.failure = err;
+                return;
+            };
+            self.bytes = fixed.end_index;
+            self.value = result.i64.values[0];
+        }
+
+        fn run(self: *@This()) void {
+            for ([_]bool{ false, true }, 0..) |key, k| {
+                self.key = key;
+                for ([_]usize{ 8, 32 }, 0..) |depth, i| {
+                    self.depth = depth;
+                    self.marks[2 * k + i] = @import("../stack_guard.zig").highWater(eval, .{self});
+                    self.allocations[2 * k + i] = self.bytes;
+                    if (self.value != @as(i64, @intCast(depth))) self.failure = error.TestUnexpectedResult;
+                }
+            }
+        }
+    };
+    const buf = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(buf);
+    var probe: Probe = .{ .buf = buf };
+    const thread = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Probe.run, .{&probe});
+    thread.join();
+    if (probe.failure) |err| return err;
+    for ([_][]const u8{ "value", "key" }, 0..) |name, i| {
+        const small = probe.marks[2 * i] orelse return error.TestUnexpectedResult;
+        const large = probe.marks[2 * i + 1] orelse return error.TestUnexpectedResult;
+        std.debug.print("tree {s} 8/32 terms: stack {d}/{d}, scratch {d}/{d} bytes\n", .{
+            name, small, large, probe.allocations[2 * i], probe.allocations[2 * i + 1],
+        });
+        try testing.expect(large > small);
+        try testing.expect(probe.allocations[2 * i + 1] > probe.allocations[2 * i]);
+    }
+}
+
 fn col_i32(values: []const i32) Batch.Column {
     return .{ .i32 = .{ .values = values } };
 }

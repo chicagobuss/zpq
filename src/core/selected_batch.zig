@@ -65,3 +65,27 @@ test "selected batch rejects malformed lengths and ordinal overflow before index
     try s.validate();
     try testing.expectError(error.BadColumn, s.ordinal(0));
 }
+
+test "baseline: a fault in compacted input retains its source ordinal" {
+    const expr = @import("expr/ast.zig");
+    const tree = @import("expr/eval.zig");
+    const cols = [_]eval.Batch.Column{
+        .{ .i64 = .{ .values = &.{ 8, 9, 10 } } },
+        .{ .i64 = .{ .values = &.{ 2, 0, 2 } } },
+    };
+    const batch: eval.Batch = .{ .cols = &cols, .num_rows = 3 };
+    const source: SelectedBatch = .{ .batch = &batch, .input_base = 400, .input_rows = &.{ 7, 13, 42 } };
+    var left: expr.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    var right: expr.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    const divide: expr.Expr = .{ .binop = .{
+        .op = .intdiv,
+        .left = &left,
+        .right = &right,
+        .result_type = .i64,
+        .depth = 2,
+    } };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.DivisionByZero, tree.evalExpr(arena.allocator(), &batch, &.{ 0, 1 }, divide));
+    try testing.expectEqual(@as(u64, 413), try source.ordinal(1));
+}

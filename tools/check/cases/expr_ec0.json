@@ -1,0 +1,417 @@
+{
+  "fixtures": [
+    {
+      "name": "ec",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i+1)::BIGINT AS a, (CASE WHEN i % 3 = 0 THEN NULL ELSE i+2 END)::BIGINT AS b, (CASE WHEN i % 2 = 0 THEN 0 ELSE 2 END)::BIGINT AS d FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "fault",
+      "copy": "COPY (SELECT 1::BIGINT AS a, (CASE WHEN i=1900 THEN 0 ELSE 1 END)::BIGINT AS d, (CASE WHEN i=2 THEN 9223372036854775807 ELSE 1 END)::BIGINT AS b FROM range(2048) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "script": "tools/check/prepare_expr_ec0.py",
+      "files": [
+        "coded",
+        "flat"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "ec0:depth:8",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec0:depth:31",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec0:depth:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec0:depth:33",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExpressionTooDeep",
+        "diag": "expression nests too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:depth:100",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExpressionTooDeep",
+        "diag": "expression nests too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:depth:900",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExpressionTooDeep",
+        "diag": "expression nests too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:nullable",
+      "fixture": "ec",
+      "sql": "SELECT id, b + a AS v FROM '{path}' ORDER BY id",
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, b + a AS v FROM '{path}' ORDER BY id"
+      },
+      "emit": "rows"
+    },
+    {
+      "id": "ec0:case-untaken",
+      "fixture": "ec",
+      "sql": "SELECT id, CASE WHEN d = 0 THEN a ELSE a // d END AS v FROM '{path}' ORDER BY id",
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, CASE WHEN d = 0 THEN a ELSE a // d END AS v FROM '{path}' ORDER BY id"
+      },
+      "emit": "rows"
+    },
+    {
+      "id": "ec0:case-selected",
+      "fixture": "ec",
+      "sql": "SELECT id, CASE WHEN d = 0 THEN a ELSE a // d END AS v FROM '{path}' WHERE id < 3 ORDER BY id",
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, CASE WHEN d = 0 THEN a ELSE a // d END AS v FROM '{path}' WHERE id < 3 ORDER BY id"
+      },
+      "emit": "rows"
+    },
+    {
+      "id": "ec0:downstream-null-fault",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, (a // d) + b AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec0:competing-faults",
+      "fixture": "fault",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec0:all-null",
+      "fixture": "ec",
+      "sql": "SELECT sum(b + a) AS v FROM '{path}' WHERE id = 0",
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(b + a) AS v FROM '{path}' WHERE id = 0"
+      }
+    },
+    {
+      "id": "ec0:coded-flat",
+      "fixture": "coded",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(v + 1) AS v FROM '{fixture:coded}'"
+      ],
+      "same_as": [
+        "query",
+        "--query",
+        "SELECT sum(v + 1) AS v FROM '{fixture:flat}'"
+      ],
+      "same": "The same values with and without dictionary encoding use different source representations."
+    },
+    {
+      "id": "ec0:unselected-fault",
+      "fixture": "ec",
+      "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1",
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1"
+      }
+    },
+    {
+      "id": "ec0:depth-projection:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v FROM '{path}' ORDER BY v",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v FROM '{path}' ORDER BY v"
+      }
+    },
+    {
+      "id": "ec0:depth-projection:33",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v FROM '{path}' ORDER BY v",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExpressionTooDeep",
+        "diag": "expression nests too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:depth-key:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v, count(*) AS n FROM '{path}' GROUP BY 1 ORDER BY 1",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v, count(*) AS n FROM '{path}' GROUP BY 1 ORDER BY 1"
+      }
+    },
+    {
+      "id": "ec0:depth-key:33",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v, count(*) AS n FROM '{path}' GROUP BY 1 ORDER BY 1",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExpressionTooDeep",
+        "diag": "expression nests too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:depth-filter:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' WHERE a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0"
+      }
+    },
+    {
+      "id": "ec0:depth-filter:33",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExpressionTooDeep",
+        "diag": "expression nests too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:depth-postagg:33",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec0:depth-postagg:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "FilterTooDeep",
+        "diag": "filter parentheses nest too deeply",
+        "exit": 2
+      }
+    },
+    {
+      "id": "ec0:projection-csv",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a * d AS v FROM '{path}' ORDER BY id",
+        "--format",
+        "csv"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "golden",
+        "golden": "expr-ec0/projection.csv"
+      }
+    },
+    {
+      "id": "ec0:projection-parquet",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a * d AS v FROM '{path}' ORDER BY id",
+        "-o",
+        "{out}"
+      ],
+      "axes": [
+        {
+          "jobs": 1
+        },
+        {
+          "jobs": 3
+        }
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT a + a * d AS v FROM '{path}' ORDER BY id"
+      }
+    }
+  ]
+}

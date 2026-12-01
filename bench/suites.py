@@ -325,6 +325,30 @@ def votes():
                  {"form": "sql", "sql": sql.replace("{T}", "t")})]
 
 
+def expressions():
+    """Expression consumers on the existing read-shape fixture."""
+    path = DATA / "reads-sf1" / READ_FILES["bench100"]
+    queries = [
+        ("projection", "SELECT float64 + float64 * int8 AS v FROM {T}", "parquet"),
+        ("float-tree", "SELECT sum((CAST(int8 AS DOUBLE) * CAST(int32 AS DOUBLE)) / "
+                       "(CAST(int8 AS DOUBLE) + 129.0)) AS v FROM {T}", "rows"),
+        ("nullable", "SELECT sum(float64_nullable + float64 * int8) AS v FROM {T}", "rows"),
+        ("postagg", "SELECT round(sum(int64_sorted) / sum(int32), 4) AS v FROM {T}", "rows"),
+        ("case-key", "SELECT CASE WHEN int8 < 0 THEN 0 ELSE 1 END AS k, count(*) AS n FROM {T} "
+                     "GROUP BY 1 ORDER BY 1", "rows"),
+    ]
+    for n in (8, 31):
+        queries.append((f"chain-{n}", "SELECT sum(" + " + ".join(["int64_sorted"] * n) + ") AS v FROM {T}",
+                        "rows"))
+    out = []
+    for name, sql, output in queries:
+        full = sql.replace("{T}", quote(path))
+        out.append(case("expressions", "bench100", name, [path], ["query", "--query", full], full,
+                        {"form": "sql", "sql": sql.replace("{T}", "t")}, output=output,
+                        codec="snappy" if output == "parquet" else None))
+    return out
+
+
 def joins():
     """A join's top 20 by a probe's integer key, over a composite string key: 3M facts in 25 row groups sorted by `id`,
     6,668 products, 1,000,200 of the facts matching. The inputs come from `joins_data.py`."""
@@ -353,7 +377,7 @@ def neighbours():
 
 
 BUILDERS = {"clickbench": clickbench, "study": study, "pdsh": pdsh, "reads-sf1": reads, "writes": writes,
-            "votes-local": votes, "csv": csv, "joins": joins, "neighbours": neighbours}
+            "votes-local": votes, "csv": csv, "joins": joins, "neighbours": neighbours, "expressions": expressions}
 
 
 def cases(suites=SUITES, only=None):

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `zpq query --format arrow` streams query results as Arrow IPC to stdout or a local output file.
+
 - **`--summary=json` names the fast paths a query's scan took**, in a new `paths` list (`coded_group_by`, `entry_keys`, `owner_groups`, `ordered_parts` and the others in docs/output-format.md), and `--explain` lists the ones its plan commits to before it reads a row group. The names are stable, so a script or a test can tell which path answered. Answers and timings are unchanged.
 
 **Changed:**

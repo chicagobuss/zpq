@@ -1,0 +1,251 @@
+//! Arrow IPC stream over the column buffers also exported by libzpq.
+const std = @import("std");
+const zpq = @import("zpq");
+const arrow = @import("arrow_data");
+const Col = zpq.core.expr.agg.OutputCol;
+const Allocator = std.mem.Allocator;
+
+// Build the small metadata FlatBuffer forwards. Store positions so growing
+// the buffer never invalidates a reference. Payload buffers bypass this copy.
+const Metadata = struct {
+    a: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn space(m: *Metadata, n: usize) !usize {
+        const at = m.bytes.items.len;
+        @memset(try m.bytes.addManyAsSlice(m.a, n), 0);
+        return at;
+    }
+    fn alignTo(m: *Metadata, alignment: usize, prefix: usize) !void {
+        const n = m.bytes.items.len + prefix;
+        _ = try m.space(std.mem.alignForward(usize, n, alignment) - n);
+    }
+    fn put(m: *Metadata, comptime T: type, at: usize, v: T) void {
+        std.mem.writeInt(T, m.bytes.items[at..][0..@sizeOf(T)], v, .little);
+    }
+    fn link(m: *Metadata, at: usize, target: usize) void {
+        m.put(u32, at, @intCast(target - at));
+    }
+    fn table(m: *Metadata, fields: []const u16, size: u16, alignment: usize) !usize {
+        try m.alignTo(2, 0);
+        const len = 4 + fields.len * 2;
+        const vt = try m.space(len);
+        m.put(u16, vt, @intCast(len));
+        m.put(u16, vt + 2, size);
+        for (fields, 0..) |field, i| m.put(u16, vt + 4 + i * 2, field);
+        try m.alignTo(alignment, 0);
+        const at = try m.space(size);
+        m.put(i32, at, @intCast(at - vt));
+        return at;
+    }
+    fn vector(m: *Metadata, n: usize, width: usize, alignment: usize) !usize {
+        try m.alignTo(@max(alignment, 4), 4);
+        const at = try m.space(4 + n * width);
+        m.put(u32, at, @intCast(n));
+        return at;
+    }
+    fn string(m: *Metadata, s: []const u8) !usize {
+        const at = try m.vector(s.len, 1, 1);
+        @memcpy(m.bytes.items[at + 4 ..][0..s.len], s);
+        _ = try m.space(1);
+        return at;
+    }
+    fn message(m: *Metadata, kind: u8) !usize {
+        _ = try m.space(4);
+        const at = try m.table(&.{ 4, 6, 8, 16 }, 24, 8);
+        m.link(0, at);
+        m.put(u16, at + 4, 4); // MetadataVersion V5
+        m.put(u8, at + 6, kind);
+        return at;
+    }
+    fn write(m: *Metadata, w: *zpq.engine.StdoutWriter) !void {
+        try m.alignTo(8, 0);
+        var prefix: [8]u8 = @splat(0xff);
+        std.mem.writeInt(u32, prefix[4..8], @intCast(m.bytes.items.len), .little);
+        try w.writeAll(&prefix);
+        try w.writeAll(m.bytes.items);
+    }
+};
+
+const Kind = enum(u8) { int = 2, float = 3, binary = 4, utf8 = 5, boolean = 6, decimal = 7, date = 8, time = 9, timestamp = 10 };
+
+const Type = struct {
+    kind: Kind,
+    bits: u16,
+    signed: bool = false,
+    unit: u16 = 0,
+    zone: []const u8 = "",
+    precision: i32 = 0,
+    scale: i32 = 0,
+
+    fn fromFormat(f: []const u8) !Type {
+        return switch (f[0]) {
+            'c', 'C', 's', 'S', 'i', 'I', 'l', 'L' => .{ .kind = .int, .bits = switch (std.ascii.toLower(f[0])) {
+                'c' => 8,
+                's' => 16,
+                'i' => 32,
+                else => 64,
+            }, .signed = std.ascii.isLower(f[0]) },
+            'f', 'g' => .{ .kind = .float, .bits = if (f[0] == 'f') 32 else 64 },
+            'u', 'z' => .{ .kind = if (f[0] == 'u') .utf8 else .binary, .bits = 0 },
+            'b' => .{ .kind = .boolean, .bits = 1 },
+            'd' => blk: {
+                const comma = std.mem.indexOfScalar(u8, f, ',') orelse return error.InvalidDecimal;
+                break :blk .{ .kind = .decimal, .bits = 128, .precision = try std.fmt.parseInt(i32, f[2..comma], 10), .scale = try std.fmt.parseInt(i32, f[comma + 1 ..], 10) };
+            },
+            't' => if (f[1] == 'd') .{ .kind = .date, .bits = 32 } else .{
+                .kind = if (f[1] == 's') .timestamp else .time,
+                .bits = if (std.mem.eql(u8, f, "ttm")) 32 else 64,
+                .unit = switch (f[2]) {
+                    'm' => 1,
+                    'u' => 2,
+                    'n' => 3,
+                    else => return error.ArrowTimeUnitNotSupported,
+                },
+                .zone = if (f[1] == 's') f[4..] else "",
+            },
+            else => error.ArrowTypeNotSupported,
+        };
+    }
+    fn encode(t: Type, m: *Metadata) !usize {
+        switch (t.kind) {
+            .boolean, .utf8, .binary => return m.table(&.{}, 4, 4),
+            .int, .decimal, .time => {
+                const at = try m.table(&.{ 4, 8 }, 12, 4);
+                switch (t.kind) {
+                    .int => {
+                        m.put(i32, at + 4, t.bits);
+                        m.put(u8, at + 8, @intFromBool(t.signed));
+                    },
+                    .decimal => {
+                        m.put(i32, at + 4, t.precision);
+                        m.put(i32, at + 8, t.scale);
+                    },
+                    .time => {
+                        m.put(u16, at + 4, t.unit);
+                        m.put(i32, at + 8, t.bits);
+                    },
+                    else => unreachable,
+                }
+                return at;
+            },
+            .timestamp, .date, .float => {
+                const at = try m.table(if (t.zone.len != 0) &.{ 4, 8 } else &.{4}, 12, 4);
+                m.put(u16, at + 4, if (t.kind == .float) (if (t.bits == 32) @as(u16, 1) else 2) else t.unit);
+                if (t.zone.len != 0) m.link(at + 8, try m.string(t.zone));
+                return at;
+            },
+        }
+    }
+};
+
+pub const Stream = struct {
+    arena: Allocator,
+    cap: usize,
+    diag: ?*zpq.core.diag.Diag,
+    writer: zpq.engine.StdoutWriter,
+    types: []Type = &.{},
+    rows: usize = 0,
+
+    pub fn sink(s: *Stream) zpq.engine.ColumnarSink {
+        return .{ .ctx = s, .schema_fn = schema, .batch_fn = batch };
+    }
+    fn schema(ptr: *anyopaque, cols: []const Col) !void {
+        const s: *Stream = @ptrCast(@alignCast(ptr));
+        var m: Metadata = .{ .a = s.arena };
+        const msg = try m.message(1);
+        const header = try m.table(&.{ 0, 4 }, 8, 4);
+        m.link(msg + 8, header);
+        const fields = try m.vector(cols.len, 4, 4);
+        m.link(header + 4, fields);
+        s.types = try s.arena.alloc(Type, cols.len);
+        for (cols, s.types, 0..) |col, *t, i| {
+            const fmt = arrow.format(s.arena, col) catch |err| {
+                zpq.core.diag.Diag.setColumn(s.diag, col.name);
+                if (err != error.OutOfMemory) @import("main.zig").diagnosticPrint("zpq query: Arrow output cannot represent column `{s}` ({s})\n", .{ col.name, if (col.logical_type) |lt| @tagName(lt) else if (col.converted_type) |ct| @tagName(ct) else @tagName(col.parquet_type) });
+                return err;
+            };
+            t.* = try Type.fromFormat(fmt);
+            const at = try m.table(&.{ 4, 8, 9, 12, 0, 16 }, 20, 4);
+            m.link(fields + 4 + 4 * i, at);
+            m.link(at + 4, try m.string(col.name));
+            m.put(u8, at + 8, @intFromBool(col.nullable));
+            m.put(u8, at + 9, @backingInt(t.kind));
+            m.link(at + 12, try t.encode(&m));
+            m.link(at + 16, try m.vector(0, 4, 4));
+        }
+        try m.write(&s.writer);
+    }
+    fn batch(ptr: *anyopaque, cols: []const Col, lo: usize, hi: usize) !void {
+        const s: *Stream = @ptrCast(@alignCast(ptr));
+        var at = lo;
+        while (at < hi) {
+            var end = @min(hi, at + arrow.batch_rows);
+            var arr = while (true) {
+                var charge: arrow.Charge = .{ .cap = s.cap };
+                break arrow.makeArray(cols, at, end, &charge) catch |err| {
+                    if (err != error.ResultTooLarge or end - at == 1) return err;
+                    end = at + (end - at) / 2;
+                    continue;
+                };
+            };
+            defer arr.release.?(&arr);
+            try s.record(arr);
+            s.rows += end - at;
+            at = end;
+        }
+    }
+    fn record(s: *Stream, arr: arrow.Array) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        var m: Metadata = .{ .a = arena.allocator() };
+        const msg = try m.message(3);
+        const header = try m.table(&.{ 8, 16, 20 }, 24, 8);
+        m.link(msg + 8, header);
+        m.put(i64, header + 8, arr.length);
+        const nodes = try m.vector(s.types.len, 16, 8);
+        m.link(header + 16, nodes);
+        var count: usize = 0;
+        for (0..s.types.len) |i| count += @intCast(arr.children.?[i].n_buffers);
+        const buffers = try m.vector(count, 16, 8);
+        m.link(header + 20, buffers);
+        const data = try m.a.alloc([]const u8, count);
+        var nbuf: usize = 0;
+        var body: usize = 0;
+        const n: usize = @intCast(arr.length);
+        for (s.types, 0..) |t, i| {
+            const child = arr.children.?[i];
+            const node = nodes + 4 + i * 16;
+            m.put(i64, node, arr.length);
+            m.put(i64, node + 8, child.null_count);
+            for (child.buffers.?[0..@intCast(child.n_buffers)], 0..) |p, j| {
+                const size: usize = switch (j) {
+                    0 => if (p == null) 0 else (n + 7) / 8,
+                    1 => if (t.bits == 0) (n + 1) * 4 else (n * t.bits + 7) / 8,
+                    2 => blk: {
+                        const offsets: [*]const i32 = @ptrCast(@alignCast(child.buffers.?[1].?));
+                        break :blk @intCast(offsets[n]);
+                    },
+                    else => unreachable,
+                };
+                data[nbuf] = if (p) |addr| @as([*]const u8, @ptrCast(addr))[0..size] else "";
+                const slot = buffers + 4 + nbuf * 16;
+                m.put(u64, slot, body);
+                m.put(u64, slot + 8, size);
+                body += std.mem.alignForward(usize, size, 8);
+                nbuf += 1;
+            }
+        }
+        m.put(u64, msg + 16, body);
+        try m.write(&s.writer);
+        const zeros: [8]u8 = @splat(0);
+        for (data) |buf| {
+            try s.writer.writeAll(buf);
+            try s.writer.writeAll(zeros[0 .. std.mem.alignForward(usize, buf.len, 8) - buf.len]);
+        }
+    }
+    pub fn finish(s: *Stream) !void {
+        try s.writer.writeAll("\xff\xff\xff\xff\x00\x00\x00\x00");
+        try s.writer.flush();
+    }
+};

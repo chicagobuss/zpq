@@ -13,6 +13,11 @@ The answer is the only thing on stdout. Diagnostics, and the summary that `--sum
 | `json` | one array of row objects on one line, then `\n`: `[{...},{...}]` | `[]` |
 | `csv` | RFC 4180: a header row, then one record per row | the header row only |
 | `parquet` | a Parquet file (needs `-o FILE`, `-o -`, or a stdout that is not a terminal) | a file with no rows |
+| `arrow` | an uncompressed Arrow IPC stream | schema and end-of-stream marker |
+
+Use `--format arrow -o result.arrows` to save a stream or pipe stdout to an IPC stream reader.
+It uses the same flat column types as the libzpq Arrow interface, including decimal128, temporal types,
+nullable integers, UTF-8 and binary. Each record batch holds up to 65,536 rows.
 
 The JSON output has no whitespace between tokens. Each row object has one key per output column, in column order:
 - for `--columns`, the order of the file's schema;

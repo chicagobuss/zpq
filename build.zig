@@ -226,6 +226,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     deps.version = cfg.version;
 
     const cli_zpq = addBinaryModules(b, deps, target, optimize, .cli, cfg.sql, cfg.strip);
+    cli_zpq.root.addImport("arrow_data", b.createModule(.{ .root_source_file = srcFile(b, "libzpq/arrow.zig"), .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }} }));
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
     const cpu_query = std.Target.Query.fromTarget(&target.result);

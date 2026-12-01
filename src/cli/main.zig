@@ -77,7 +77,7 @@ fn captureSqlDiagnostic(message_in: []const u8) void {
     diagnostic_len += n;
 }
 
-fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
+pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
     if (!machine_diagnostics) {
         std.debug.print(fmt, args);
         return;
@@ -231,6 +231,8 @@ fn runMain(init: std.process.Init) !void {
     std.process.exit(2);
 }
 
+const CliFormat = enum { csv, jsonl, json, parquet, arrow };
+
 const QueryOptions = struct {
     stage_timestamps: bool = false,
     inputs_raw: std.ArrayList([]const u8) = .empty,
@@ -251,7 +253,7 @@ const QueryOptions = struct {
     cache: bool = false,
     fast_levels: bool = false,
     unordered: bool = false,
-    format: ?engine.PrintFormat = null,
+    format: ?CliFormat = null,
     summary: bool = false,
     limit: ?usize = null,
     max_memory: ?usize = null,
@@ -436,7 +438,9 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: --format requires a value\n", .{});
                     return error.BadArgs;
                 };
-                if (std.ascii.eqlIgnoreCase(v, "csv")) {
+                if (std.ascii.eqlIgnoreCase(v, "arrow")) {
+                    self.format = .arrow;
+                } else if (std.ascii.eqlIgnoreCase(v, "csv")) {
                     self.format = .csv;
                 } else if (std.ascii.eqlIgnoreCase(v, "jsonl") or std.ascii.eqlIgnoreCase(v, "ndjson")) {
                     self.format = .jsonl;
@@ -1016,9 +1020,15 @@ fn runParsedOnce(
         }
     };
     const fmt = format orelse if (output != null and !std.mem.eql(u8, output.?, "-"))
-        engine.PrintFormat.parquet
+        CliFormat.parquet
     else
-        engine.PrintFormat.jsonl;
+        CliFormat.jsonl;
+    const print_format: engine.PrintFormat = switch (fmt) {
+        .arrow, .jsonl => .jsonl,
+        .csv => .csv,
+        .json => .json,
+        .parquet => .parquet,
+    };
     const to_stdout = output == null or std.mem.eql(u8, output.?, "-");
     if (bloom_filters.items.len > 0 and (fmt != .parquet or limit != null or result_order.offset != 0)) {
         diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
@@ -1082,7 +1092,7 @@ fn runParsedOnce(
             .remote_read_policies = if (remote_join and parsed_join != null) &memo.read_policies else null,
             .output = if (fmt == .parquet) engine_output orelse "-" else null,
             .typed_answer = fmt == .parquet,
-            .text_output = if (fmt != .parquet) .{ .format = fmt } else null,
+            .text_output = if (fmt != .parquet and fmt != .arrow) .{ .format = print_format } else null,
             .filter = filter,
             .aggregate = aggregate orelse "",
             .parallelism = parallelism,
@@ -1117,7 +1127,17 @@ fn runParsedOnce(
         return;
     }
 
+    // Reserve space for the converted batch while the scan still owns its source columns.
+    const ipc_budget = engine_max_mem / 8;
+    if (fmt == .arrow) engine_max_mem -= ipc_budget;
+    var ipc: @import("arrow_ipc.zig").Stream = .{
+        .arena = arena,
+        .cap = ipc_budget,
+        .diag = diag,
+        .writer = .{ .fd = if (fmt != .arrow or to_stdout) std.Io.File.stdout().handle else publication.fd orelse return error.BadOutputUrl },
+    };
     const query_args: engine.QueryArgs = .{
+        .columnar_sink = if (fmt == .arrow) ipc.sink() else null,
         .inputs = inputs,
         .plan_source = plan_source,
         .replicated_join_limit = if (remote_join) engine_max_mem else null,
@@ -1128,8 +1148,8 @@ fn runParsedOnce(
         .stage_timestamps = options.stage_timestamps,
         .output_restartable = fmt == .parquet and !to_stdout and publication.fd != null,
         .typed_answer = fmt == .parquet,
-        .text_output = if (fmt != .parquet) .{
-            .format = fmt,
+        .text_output = if (fmt != .parquet and fmt != .arrow) .{
+            .format = print_format,
             .fd = if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd orelse return error.BadOutputUrl,
         } else null,
         .quiet_diagnostics = machine_diagnostics,
@@ -1190,10 +1210,16 @@ fn runParsedOnce(
             return error.BadArgs;
         }
         const fd: local_fs.fd_t = if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd orelse return error.BadOutputUrl;
-        const printed = try engine.runPrintTo(ctx, query_args, fmt, limit, fd, @intCast(result_order.offset));
+        const printed = try engine.runPrintTo(ctx, query_args, print_format, limit, fd, @intCast(result_order.offset));
         rows = printed.rows;
         output_started_ns = printed.timings.output_started_ns;
         stats = .{ .rows_in = @intCast(printed.rows_in), .rows_scanned = @intCast(printed.rows_scanned), .rows_matched = @intCast(printed.rows_matched), .bytes_out = printed.bytes_out, .files_in = inputs.len, .row_groups_in = printed.row_groups_in, .row_groups_pruned = printed.row_groups_pruned, .membership = printed.membership, .timings = printed.timings };
+    }
+    if (fmt == .arrow) {
+        try ipc.finish();
+        rows = ipc.rows;
+        stats.bytes_out = ipc.writer.bytes_written;
+        output_started_ns = ipc.writer.output_started_ns;
     }
     if (output_started_ns == 0) output_started_ns = nowMonoNs();
     try publication.commit(io);

@@ -855,7 +855,10 @@ fn runPrintSinkOver(
 
     if (args.columnar_sink != null) for (output_specs) |spec| switch (spec) {
         .passthrough => |pt| if (metadata.leafSchemaElement(meta0, pt.ci)) |elem| {
-            if (decimal_mod.kindFromSchema(&elem)) |d| if (d.precision > 38) return error.UnsupportedDecimalPrecision;
+            if (decimal_mod.kindFromSchema(&elem)) |d| if (d.precision > 38) {
+                Diag.setColumn(args.diag, elem.name);
+                return error.UnsupportedDecimalPrecision;
+            };
         },
         .computed => {},
     };

@@ -92,7 +92,7 @@ fn logical(col: Col) ?zpq.core.schema.LogicalType {
     return elem.effectiveLogicalType();
 }
 
-fn format(alloc: std.mem.Allocator, col: Col) ![:0]const u8 {
+pub fn format(alloc: std.mem.Allocator, col: Col) ![:0]const u8 {
     switch (col.col) {
         inline else => |v| if (v.max_rep > 0) return error.ArrowNestedNotSupported,
     }
@@ -175,7 +175,9 @@ fn cloneSchema(src: Schema) !Schema {
     return out;
 }
 
-const Charge = struct {
+pub const batch_rows = 1 << 16;
+
+pub const Charge = struct {
     bytes: usize = 0,
     cap: usize,
     fn add(self: *Charge, n: usize) !void {
@@ -385,7 +387,7 @@ pub const State = struct {
         const self: *State = @ptrCast(@alignCast(ptr));
         var at = lo;
         while (at < hi) {
-            const end = @min(hi, at + (1 << 16));
+            const end = @min(hi, at + batch_rows);
             _ = c.pthread_mutex_lock(&self.lock);
             while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
             const cancelled = self.cancelled;

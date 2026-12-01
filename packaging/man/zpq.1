@@ -16,7 +16,7 @@ usage:
             [\-\-scan\-all] [\-\-trust\-stats] [\-\-fast\-levels] [\-\-unordered] [\-\-cache]
             [\-\-max\-memory SIZE] [\-\-bloom\-filter COL[:FPP] ...]
             [\-\-no\-bloom\-filters]
-            [\-\-format ndjson|json|csv|parquet] [\-\-limit N] [\-\-summary=json]
+          [\-\-format ndjson|json|csv|arrow|parquet] [\-\-limit N] [\-\-summary=json]
             [\-\-explain] [\-\-profile TRACE.json] [\-\-profile\-summary[=text|json]]
   zpq query \-\-query "<sql query>" [\-\-output <out.parquet>]
             [\-\-codec snappy|zstd|gzip|lz4|lz4_raw|uncompressed]
@@ -24,7 +24,7 @@ usage:
             [\-\-compress\-priority size|speed] [\-\-parquet\-version v1|v2]
             [\-\-scan\-all] [\-\-trust\-stats] [\-\-cache] [\-\-max\-memory SIZE]
             [\-\-explain] [\-\-profile TRACE.json] [\-\-profile\-summary[=text|json]]
-            [\-\-format ndjson|json|csv|parquet] [\-\-limit N] [\-\-summary=json]
+          [\-\-format ndjson|json|csv|arrow|parquet] [\-\-limit N] [\-\-summary=json]
   zpq query <input.csv> \-o <out.parquet> [\-\-input\-format csv]
             [\-\-csv\-delimiter C] [\-\-csv\-header | \-\-csv\-no\-header]
             [\-\-csv\-null STR ...] [\-\-csv\-types COL:TYPE,...] [\-\-csv\-strict]
@@ -51,6 +51,7 @@ usage:
   \-\-format       NDJSON rows by default (`jsonl` is an alias); `json`
                  is an array of row objects. `parquet` can stream to
                  stdout, but refuses a terminal. No extension inference.
+                 `arrow` writes an Arrow IPC stream to stdout or a local file.
                  `csv` is RFC 4180 with a header row: NULL an empty
                  field, "" an empty string, DATE/TIME/TIMESTAMP as ISO
                  text (`Z` when UTC), an avg_state as <name>__sum and

@@ -28,6 +28,7 @@ complete -c zpq -l help
 complete -c zpq -l input
 complete -c zpq -l input-format
 complete -c zpq -l limit
+complete -c zpq -l max-expression-depth
 complete -c zpq -l max-memory
 complete -c zpq -l no-bloom-filters
 complete -c zpq -l no-fsync

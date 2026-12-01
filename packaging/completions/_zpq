@@ -30,6 +30,7 @@ _arguments '*:file:_files' \
   '--input[zpq option]' \
   '--input-format[zpq option]' \
   '--limit[zpq option]' \
+  '--max-expression-depth[zpq option]' \
   '--max-memory[zpq option]' \
   '--no-bloom-filters[zpq option]' \
   '--no-fsync[zpq option]' \

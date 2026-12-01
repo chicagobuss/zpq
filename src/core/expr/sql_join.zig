@@ -13,6 +13,7 @@ const std = @import("std");
 const c = @import("liteparser_c");
 const spells = @import("syntax.zig").spells;
 const limits = @import("../limits.zig");
+const sql_parser = @import("sql_parser.zig");
 
 pub const Kind = enum { inner, semi, anti, left };
 
@@ -33,6 +34,7 @@ pub const Error = error{
     LeftJoinWhere,
     OutOfMemory,
     QueryTooDeep,
+    ExceededMemoryBudget,
 };
 
 pub const Plan = struct {
@@ -138,10 +140,15 @@ const Parsed = struct {
 };
 
 fn parse(sql: [:0]const u8) Error!Parsed {
+    return parseAdmit(sql, null);
+}
+
+/// `admit` is given for the text a user wrote and not for a piece the binder unparsed.
+fn parseAdmit(sql: [:0]const u8, admit: ?sql_parser.Admit) Error!Parsed {
     const arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     errdefer c.arena_destroy(arena);
     var msg: [*c]const u8 = null;
-    const stmts = try @import("sql_parser.zig").parseAll(sql.ptr, arena, &msg);
+    const stmts = try sql_parser.parseAll(sql.ptr, arena, &msg, admit);
     if (stmts == null or stmts.*.count != 1) return error.SqlParseError;
     const root = stmts.*.items[0] orelse return error.SqlParseError;
     if (root.*.kind != c.LP_STMT_SELECT) return error.SqlParseError;
@@ -217,9 +224,15 @@ fn fromTable(n: *c.LpNode) ?FromTable {
 /// The two tables' paths when `sql` is a join this binder may take, so the caller can read their footers; else null
 /// (an ordinary single-table query, left to the established parser).
 pub fn tables(a: std.mem.Allocator, sql: [:0]const u8) Error!?[]const []const u8 {
+    return tablesAdmit(a, sql, null);
+}
+
+/// `tables` for the text a user wrote: a query too deep or too big for `admit` is refused here, once, whatever it
+/// joins.
+pub fn tablesAdmit(a: std.mem.Allocator, sql: [:0]const u8, admit: ?sql_parser.Admit) Error!?[]const []const u8 {
     // A query too deep to read is refused here, once: the other parsers would only refuse it again.
-    const p = parse(sql) catch |err| switch (err) {
-        error.QueryTooDeep, error.OutOfMemory => return err,
+    const p = parseAdmit(sql, admit) catch |err| switch (err) {
+        error.QueryTooDeep, error.OutOfMemory, error.ExceededMemoryBudget => return err,
         else => return null,
     };
     defer p.deinit();

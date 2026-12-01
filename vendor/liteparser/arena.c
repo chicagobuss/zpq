@@ -27,6 +27,9 @@ struct arena_t {
     arena_block_t           *head;          // first block
     arena_block_t           *current;       // append here
     size_t                  default_cap;    // default block capacity
+    size_t                  limit;          // soft limit on bytes handed out since arena_set_limit; 0 is none
+    size_t                  charged;        // bytes handed out since then
+    int                     exceeded;       // charged passed limit
 };
 
 static int __attribute__((unused)) is_pow2(size_t x) {
@@ -106,6 +109,23 @@ void arena_stats(const arena_t *a, size_t *used, size_t *capacity, size_t *block
     if (blocks) *blocks = n;
 }
 
+void arena_set_limit(arena_t *a, size_t bytes) {
+    if (!a) return;
+    a->limit = bytes;
+    a->charged = 0;
+    a->exceeded = 0;
+}
+
+int arena_exceeded(const arena_t *a) {
+    return a && a->exceeded;
+}
+
+static void arena_charge(arena_t *a, size_t size) {
+    if (!a->limit) return;
+    a->charged += size;
+    if (a->charged > a->limit) a->exceeded = 1;
+}
+
 void arena_debug (const arena_t *a) {
     if (!a) {printf("Arena is NULL\n"); return;}
 
@@ -167,6 +187,7 @@ static void *arena_alloc_internal (arena_t *a, size_t size, size_t align) {
     if (size <= cur->capacity && offset <= cur->capacity && size <= cur->capacity - offset) {
         void* p = cur->data + offset;
         cur->used = offset + size;
+        arena_charge(a, size);
         return p;
     }
 
@@ -182,6 +203,7 @@ static void *arena_alloc_internal (arena_t *a, size_t size, size_t align) {
     // With a fresh block, aligned offset is 0.
     size_t aligned0 = align_up(0, align);
     nb->used = aligned0 + size;
+    arena_charge(a, size);
     return nb->data + aligned0;
 }
 

@@ -33,6 +33,13 @@ pub const Limits = struct {
     /// recursion.
     name_print_depth: u32 = 64,
 
+    /// How deep a query's expressions may nest, as DuckDB's `max_expression_depth` counts it (its default, 1000). A
+    /// query deeper than this is refused as `QueryTooDeep`, whatever shape makes it deep; a run of one AND or of one OR
+    /// counts once (`expression_depth_offset`). Class: product, and memory: a chain this long holds a tree this big. It
+    /// raises what loops (chains) and nothing that recurses: the parser's own stack, the CTE and subquery counters and
+    /// the expression caps above do not move with it, so raising it cannot move a crash point.
+    max_expression_depth: u32 = 1000,
+
     /// Tables one join reads. Class: storage: table sets are a `u64` bit set. DuckDB's own limit is 998.
     join_tables: u32 = 64,
 
@@ -54,6 +61,11 @@ pub const Limits = struct {
 
     /// Instructions a compiled regular expression may have; counted repetitions multiply their body. Class: size.
     regex_insts: u32 = 1 << 16,
+
+    /// What `lp_expr_depth` leaves out of DuckDB's number: the levels its binder adds around an expression. Measured on
+    /// DuckDB 2.0.1: a chain of 993 operators (994 levels of nodes) is its deepest at the default 1000, and 994 is
+    /// refused, in a select list, WHERE, GROUP BY, ORDER BY, ON and QUALIFY alike.
+    pub const expression_depth_offset: u32 = 6;
 
     /// A predicate tree binds to up to this many nodes (an AND, an OR and a NOT) per grouping level: the unit its depth
     /// is counted in, against the expression's one level per node.
@@ -77,9 +89,30 @@ pub const Limits = struct {
     }
 };
 
+/// A configured `max_expression_depth` as text: a whole number of levels, 1 or more. Null for anything else, so every
+/// entry point (the CLI flag, libzpq's option, the service's environment) refuses the same values.
+pub fn parseDepth(text: []const u8) ?u32 {
+    const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t"), 10) catch return null;
+    return if (n == 0) null else n;
+}
+
 /// The limits every entry point runs with today. A value passed from each entry point replaces this when a limit
 /// becomes configurable.
 pub const default: Limits = .{};
+
+test "the depth limit's default admits a chain of 993 operators and refuses 994" {
+    // A chain of k operators is k + 1 levels of nodes (the operators and the leaf).
+    try std.testing.expect(993 + 1 + Limits.expression_depth_offset <= default.max_expression_depth);
+    try std.testing.expect(994 + 1 + Limits.expression_depth_offset > default.max_expression_depth);
+}
+
+test "a configured depth is a whole number of levels from 1" {
+    try std.testing.expectEqual(@as(?u32, 1000), parseDepth("1000"));
+    try std.testing.expectEqual(@as(?u32, 1), parseDepth(" 1 "));
+    try std.testing.expectEqual(@as(?u32, 4_294_967_295), parseDepth("4294967295"));
+    for ([_][]const u8{ "", "0", "-1", "1.5", "1e3", "ten", "4294967296", "1000 levels" }) |text|
+        try std.testing.expectEqual(@as(?u32, null), parseDepth(text));
+}
 
 test "derived limits keep the values they replaced" {
     try std.testing.expectEqual(@as(u32, 96), default.predicateBindDepth());

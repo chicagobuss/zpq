@@ -162,6 +162,13 @@ Every output pointer given is cleared before anything else. On a non-OK status `
   (`"4GB"`). Default: the memory available, the CLI's default budget.
 - `"budget_wait_ms"`: how long a query waits for its memory budget when its request names no `budget_wait_ms`.
   Default: as long as it takes.
+- `"max_expression_depth"`: how deep a SQL query's expressions may nest, as DuckDB counts them (its
+  `max_expression_depth`; default 1000), a whole number from 1; anything else, a string or 0 or a negative number, is
+  `ZPQ_EINVAL`. It is the context's setting, never a request's: a request that names it is skipped like any unknown
+  field. A deeper query answers `{"error":"engine","reason":"QueryTooDeep","message":...}` with its own depth and this
+  option's name. It lengthens chains (`a + b + ...`, 993 operators at the default) and nothing that nests, so it
+  cannot move a crash point; a chain's tree is drawn from the request's memory budget as it is parsed. See
+  [capabilities.md](capabilities.md), "Expression depth".
 - `"preconnect"`: `true` opens connections to the S3 endpoint now, as the Lambda does during init, so the first
   queries find them ready: `ZPQ_S3_PRECONNECT` of them (default 4, at most 8), one thread each, after resolving the
   endpoint on the calling thread. Without S3 credentials in the environment it does nothing; failures are ignored
@@ -266,14 +273,16 @@ bounds declared budgets only, and does not count the context's caches (see Memor
 ## Python
 
 `python/zpq.py` loads `$ZPQ_LIB`, else `libzpq.so` (`libzpq.dylib` on macOS) next to it, in `../zig-out/lib`, or on
-the loader path. `zpq.Zpq(max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None)` opens a context.
+the loader path. `zpq.Zpq(max_memory=None, library=None, *, preconnect=False, budget_wait_ms=None, max_expression_depth=None)` opens a context.
 `run` returns the response as a dict and raises `zpq.ZpqError` on an `{"error": ...}` response, unless `check=False`;
 a refused call raises `ValueError`, `MemoryError`, `zpq.ZpqClosed` or `RuntimeError` with its reason. ctypes releases
 the GIL during the call, so threads run queries in parallel. `close` refuses new calls and ends those still waiting
 for their memory budget (both `zpq.ZpqClosed`), then waits for the running ones, so the C context is never freed
 under a running query.
 
-`python/zpq_service.py` is a stdlib HTTP service: one process and one context, with a thread per request.
+`python/zpq_service.py` is a stdlib HTTP service: one process and one context, with a thread per request. Its
+`--max-expression-depth N` is the operator's setting for how deep a SQL query's expressions may nest (the context's
+`max_expression_depth` option); a request cannot change it.
 
 ```sh
 ZPQ_LIB=zig-out/lib/libzpq.so python python/zpq_service.py --port 8099 --max-memory 4GB

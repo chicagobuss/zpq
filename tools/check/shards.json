@@ -10,7 +10,8 @@
     "canonical": {"stages": ["canonical"], "minutes": 1},
     "clickbench": {"stages": ["clickbench"], "minutes": 4, "needs": ["clickbench"]},
     "os": {"stages": ["contracts", "path-parity", "cross-macos", "wasm-compile"], "minutes": 5},
-    "cpu": {"stages": ["cpu-parity-1", "cpu-parity-2", "cpu-parity-3"], "minutes": 6},
+    "cpu": {"stages": ["cpu-parity-1", "cpu-parity-2", "cpu-parity-3", "depth-parity-1", "depth-parity-2", "depth-parity-3"], "minutes": 12},
+    "deep": {"stages": ["deep"], "minutes": 8},
     "libzpq": {"stages": ["libzpq"], "minutes": 8}
   },
   "case_parts": 3,
@@ -25,6 +26,7 @@
     "cli_smoke.json": 8,
     "csv.json": 28,
     "exact_tiles.json": 1,
+    "expr_depth.json": 15,
     "expr_predicates.json": 2,
     "filter_projection.json": 30,
     "filtered_records.json": 5,

@@ -51,6 +51,10 @@ pub const PersistentPool = struct {
     admission: ?Admission = null,
     /// Owned by an embedding context and joined only when that context closes.
     worker_io: ?std.Io = null,
+    /// How deep a SQL query's expressions may nest (`core/limits`), when the embedding context names it (libzpq's
+    /// `max_expression_depth` option). Null: the operator's `ZPQ_MAX_EXPRESSION_DEPTH`, else DuckDB's 1000. Never a
+    /// request field: a request that could raise its own admission limit would make the limit mean nothing here.
+    max_expression_depth: ?u32 = null,
 
     /// A sixteenth of the function's memory for warm Bloom filters (188 MB at 3008 MB), at most 256 MiB.
     pub fn sized(available: usize) PersistentPool {
@@ -666,6 +670,17 @@ fn executeSql(
     };
 }
 
+/// How a SQL request's text is admitted: the depth the context or the operator allows (and the one that names it, for
+/// the refusal), and the memory the request may hold.
+fn sqlAdmission(pool: *const PersistentPool, env: std.process.Environ, options: engine.QueryArgs) zpq.core.expr.sql_parser.Admit {
+    const operator = if (zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH")) |v| zpq.core.limits.parseDepth(v) else null;
+    return .{
+        .limits = .{ .max_expression_depth = pool.max_expression_depth orelse operator orelse zpq.core.limits.default.max_expression_depth },
+        .max_memory = options.max_memory,
+        .knob = if (pool.max_expression_depth != null) .option else .setting,
+    };
+}
+
 fn executeSqlOnce(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -682,8 +697,9 @@ fn executeSqlOnce(
     var schemas: zpq.frontend.JoinSchemas = .{ .arena = arena, .io = io, .env = env, .diag = diag, .local = .{ .arena = arena, .ctx = .{ .gpa = allocator, .io = io, .env = env, .diag = diag } } };
     defer schemas.deinit();
     const parser = zpq.core.expr.sql_parser;
-    const pq = (try parser.parseSqlJoinPlanRoot(arena, sql, .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer }, root)) orelse
-        try parser.parseSqlPlan(arena, sql);
+    const admit = sqlAdmission(pool, env, options);
+    const pq = (try parser.parseSqlJoinPlanRoot(arena, sql, .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer }, root, admit)) orelse
+        try parser.parseSqlPlanWith(arena, sql, admit);
     errdefer if (pq.syntax.?.join) |j| {
         retry.* = zpq.frontend.retryJoinRoot(j, diag.input);
     };
@@ -1365,6 +1381,33 @@ fn expectStringField(body: []const u8, key: []const u8, want: []const u8) !void 
     defer parsed.deinit();
     const got = parsed.value.object.get(key) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(want, got.string);
+}
+
+test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, and a context's own outranks it" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@hasDecl(zpq.core.expr.sql_parser, "Admit")) return error.SkipZigTest;
+    const Knob = zpq.core.expr.sql_parser.Admit.Knob;
+    var pool: PersistentPool = .{};
+    const options: engine.QueryArgs = .{ .inputs = &.{}, .max_memory = 123 << 20 };
+    // No setting: DuckDB's 1000, named as the operator's, and the request's memory budget for the parse.
+    const none = sqlAdmission(&pool, s3.testEnviron(&.{}), options);
+    try std.testing.expectEqual(@as(u32, 1000), none.limits.max_expression_depth);
+    try std.testing.expectEqual(Knob.setting, none.knob);
+    try std.testing.expectEqual(@as(?usize, 123 << 20), none.max_memory);
+    // The operator's setting.
+    const set = sqlAdmission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), options);
+    try std.testing.expectEqual(@as(u32, 20000), set.limits.max_expression_depth);
+    try std.testing.expectEqual(Knob.setting, set.knob);
+    // A setting that is no whole number from 1 is not one: the default holds, so a typo never admits more.
+    for ([_][*:0]const u8{ "ZPQ_MAX_EXPRESSION_DEPTH=0", "ZPQ_MAX_EXPRESSION_DEPTH=-1", "ZPQ_MAX_EXPRESSION_DEPTH=lots", "ZPQ_MAX_EXPRESSION_DEPTH=" }) |bad| {
+        const env: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{bad} } };
+        try std.testing.expectEqual(@as(u32, 1000), sqlAdmission(&pool, env, options).limits.max_expression_depth);
+    }
+    // An embedding context's own value is the limit, whatever the environment says, and its refusal names the option.
+    pool.max_expression_depth = 5000;
+    const own = sqlAdmission(&pool, s3.testEnviron(&.{"ZPQ_MAX_EXPRESSION_DEPTH=20000"}), options);
+    try std.testing.expectEqual(@as(u32, 5000), own.limits.max_expression_depth);
+    try std.testing.expectEqual(Knob.option, own.knob);
 }
 
 test "regression: a query's default memory budget leaves room for the warm Bloom filters" {

@@ -112,6 +112,37 @@ its number: DuckDB prints HUGEINT that way; zpq never may.
 
 Set `ZPQ_TEST_PARQUET_DIR` to put Parquet test scratch on another disk while keeping builds and compiler caches in their usual locations.
 
+## Past DuckDB's default expression depth
+
+DuckDB's default `max_expression_depth` refuses a chain of 994 operators, so past it the oracle cannot answer with its
+settings untouched. Two files cover the two sides of 1000.
+
+- `cases/expr_depth.json` (commit tier, default DuckDB): the boundary DuckDB shows in each clause (WHERE, ON, HAVING,
+  `IN (SELECT ...)`, select list, GROUP BY, ORDER BY, QUALIFY), found by asking DuckDB and written by
+  `tools/check/deep.py --write-cases`; a chain at the boundary answers where zpq answers constants past 32 levels, and
+  one past it is refused as `QueryTooDeep` where DuckDB refuses it with a Binder Error. It holds the flag lowered
+  (`--max-expression-depth 100`, `500`: at the limit, and one past it naming its depth and the flag), and the rules the
+  fold applies on chains of up to 900 terms: INTEGER, BIGINT and HUGEINT widths, overflow refusals, DECIMAL scale and
+  digit limit, `DATE - DATE` and a CAST of a constant.
+- `deep.py` (full tier, stage `deep`): chains of 2,000, 20,000 and 100,000 terms, each with its exact value computed by
+  Python's integers and `decimal`, held against every engine that can answer it. zpq runs with `--max-expression-depth`
+  (the CLI up to what an argument holds) or libzpq's `max_expression_depth` option (every size, 100,000 included); a
+  column of the value and its neighbours makes `x < chain`, `x = chain` and `x > chain` count one row each only when the
+  chain's value is the expected one. DuckDB 2.0 runs with its depth limit raised and its process stack raised by
+  `ulimit -s` (2,000 and 20,000 terms), and judges the types and the refusals: the widths it gives, the overflow it
+  refuses, the DECIMAL digit limit. PostgreSQL 16 judges the value at every size. If two engines disagree, the exact value
+  decides, and the disagreement is printed as a finding. It also pins admission (a chain at the limit answers and one past
+  it is refused naming the flag, for 1,000, 2,000 and 50,000) and the memory refusal (a chain whose tree exceeds a small
+  `max_memory`).
+
+PostgreSQL comes from `ZPQ_PG_BINDIR` (a PostgreSQL 16 `bin` directory), else the 16.2 binaries of the `pgserver` wheel,
+fetched once to `~/.cache/zpq-check/pg-16.2` with no sudo. `deep.py` starts a server of its own (`initdb`, then `pg_ctl`
+under a raised stack with `max_stack_depth=100MB`, TCP on a free port) in the tier's scratch directory and stops and
+deletes it when it ends, however it ends. Where the host has no PostgreSQL (`--no-pg`, or an OS it does not run on) that leg
+is reported absent, never as passed. An engine's answer is cached under a key that holds the engine binary's hash, the
+depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq-check/deep`); the full tier passes
+`--no-cache`.
+
 ## Release gates in the case files
 
 - **Neighbours (G3).** `cases/neighbours.json` holds, for each fast path a headline query takes, that query and its

@@ -830,6 +830,13 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
         advance_pos(&ctx->cur_pos, z, n);
         z += n;
 
+        /* The caller's memory limit (arena_set_limit) is checked once per token, so a parse holds at most what the
+        ** limit allows plus one token's nodes. */
+        if (arena_exceeded(arena)) {
+            lp_error(ctx, LP_ERR_MEMORY_LIMIT, ctx->cur_pos, "the query needs more memory to parse than its limit allows");
+            break;
+        }
+
         if (ctx->n_errors > 0) {
             if (!ctx->tolerant) break;
 recover:

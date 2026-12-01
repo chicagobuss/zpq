@@ -56,10 +56,10 @@ fn wantsJsonSummary(args: std.process.Args, gpa: std.mem.Allocator) if (@import(
         if (std.mem.eql(u8, a, "--summary=json")) return true;
         // Values are opaque, even when their text happens to spell a flag.
         const values = [_][]const u8{
-            "--output",         "-o",                "--filter",          "-f",             "--columns",       "-c",                  "--select",     "-s",
-            "--aggregate",      "-a",                "--query",           "-q",             "--codec",         "--compress-priority", "--threads",    "-j",
-            "-g",               "--bloom-filter",    "--format",          "--limit",        "--group-by",      "--column-order",      "--max-memory", "--profile",
-            "--row-group-size", "--row-group-bytes", "--parquet-version", "--input-format", "--csv-delimiter", "--csv-null",          "--csv-types",
+            "--output",    "-o",               "--filter",          "-f",                "--columns",      "-c",                  "--select",     "-s",
+            "--aggregate", "-a",               "--query",           "-q",                "--codec",        "--compress-priority", "--threads",    "-j",
+            "-g",          "--bloom-filter",   "--format",          "--limit",           "--group-by",     "--column-order",      "--max-memory", "--max-expression-depth",
+            "--profile",   "--row-group-size", "--row-group-bytes", "--parquet-version", "--input-format", "--csv-delimiter",     "--csv-null",   "--csv-types",
         };
         for (values) |flag| if (std.mem.eql(u8, a, flag)) {
             _ = it.next();
@@ -257,6 +257,11 @@ const QueryOptions = struct {
     summary: bool = false,
     limit: ?usize = null,
     max_memory: ?usize = null,
+    /// How deep the query's expressions may nest, as DuckDB counts them (`core/limits`); stage queries inherit it.
+    max_expression_depth: u32 = zpq.core.limits.default.max_expression_depth,
+    /// The query's text is zpq's own, written from queries already admitted (a set operation's combining query): it is
+    /// not held to the depth limit again.
+    internal_text: bool = false,
     row_group: engine.RowGroupTarget = .{},
     group_by: ?[]const u8 = null,
     select_cols: ?[]const zpq.core.expr.ast.SelectColumn = null,
@@ -486,6 +491,15 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: invalid max-memory value: {s} (examples: 500MB, 1.5GB, 1024)\n", .{v});
                     return error.BadArgs;
                 };
+            } else if (std.mem.eql(u8, tok, "--max-expression-depth")) {
+                const v = iter.next() orelse {
+                    diagnosticPrint("zpq query: --max-expression-depth requires a value\n", .{});
+                    return error.BadArgs;
+                };
+                self.max_expression_depth = zpq.core.limits.parseDepth(v) orelse {
+                    diagnosticPrint("zpq query: invalid --max-expression-depth: {s} (a whole number of levels, 1 or more; DuckDB's default is 1000)\n", .{v});
+                    return error.BadArgs;
+                };
             } else if (std.mem.eql(u8, tok, "--row-group-size")) {
                 const v = iter.next() orelse {
                     diagnosticPrint("zpq query: --row-group-size requires a value\n", .{});
@@ -563,6 +577,7 @@ const SetopStager = struct {
         const self: *SetopStager = @ptrCast(@alignCast(ptr));
         var o = self.options.*;
         o.query = sql;
+        o.internal_text = true;
         if (self.readsScratch(sql)) parquetInputs(&o);
         o.protect = self.collected.items;
         try runParsed(self.init, &o, self.diag, self.arena);
@@ -572,6 +587,17 @@ const SetopStager = struct {
         diagnosticPrint("{s}", .{message});
     }
 };
+
+/// How the query's text is admitted (`sql_parser.Admit`): the depth limit and the memory its parse may hold, which is
+/// the query's `--max-memory`. A query of zpq's own writing (a set operation's combining query) is held to neither.
+fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.core.expr.sql_parser.Admit {
+    if (options.internal_text) return .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
+    return .{
+        .limits = .{ .max_expression_depth = options.max_expression_depth },
+        .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env),
+        .knob = .flag,
+    };
+}
 
 /// The options a set operation runs one of its queries into the scratch file `out` with: the user's execution
 /// flags, none of their output. Only the user's own query ends the process; a branch's resources are released.
@@ -590,6 +616,7 @@ fn stageOptions(base: QueryOptions, sql: []const u8, out: []const u8, leaf: bool
     o.exit_after = false;
     o.protect = &.{};
     o.collect_inputs = null;
+    o.internal_text = !leaf;
     // A branch may not read the file the user's query will write.
     o.refuse_output = if (leaf) base.output else null;
     if (!leaf) parquetInputs(&o);
@@ -906,7 +933,7 @@ fn runParsedOnce(
                 return error.WindowNotSupported;
             };
             var why: zpq.core.expr.sql_windows.Refusal = .{};
-            const plan = zpq.core.expr.sql_windows.build(arena, text, &why, zpq.core.expr.sql_columns.tableColumns(arena, starred, .{ .ctx = &star_names, .names = ColumnNames.of })) catch |err| {
+            const plan = zpq.core.expr.sql_windows.buildWith(arena, text, &why, zpq.core.expr.sql_columns.tableColumns(arena, starred, .{ .ctx = &star_names, .names = ColumnNames.of }), admission(options, env)) catch |err| {
                 switch (err) {
                     error.WindowNotSupported => diagnosticPrint("sql: {s}\n", .{why.text()}),
                     error.SelectAliasRequired => diagnosticPrint("sql: a select item of a window query needs an alias (AS name)\n", .{}),
@@ -951,7 +978,7 @@ fn runParsedOnce(
         // Zig skips analysis of the untaken branch for a comptime-known
         // condition, which is what keeps the minimal build compiling.
         if (comptime build_options.enable_sql) {
-            if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str)) |up| {
+            if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str, admission(options, env))) |up| {
                 if (format != null or limit != null or explain or codec != null or bloom_filters.items.len > 0 or profile_out.wanted()) {
                     diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});
                     return error.BadArgs;
@@ -971,8 +998,8 @@ fn runParsedOnce(
             defer schemas.save(memo);
             defer schemas.deinit();
             const sql = zpq.core.expr.sql_parser;
-            const pq = (try sql.parseSqlJoinPlanRoot(arena, q_str, .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer, .prefetch = zpq.frontend.JoinSchemas.prefetch }, root)) orelse
-                try sql.parseSqlPlan(arena, q_str);
+            const pq = (try sql.parseSqlJoinPlanRoot(arena, q_str, .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer, .prefetch = zpq.frontend.JoinSchemas.prefetch }, root, admission(options, env))) orelse
+                try sql.parseSqlPlanWith(arena, q_str, admission(options, env));
             parsed_join = pq.syntax.?.join;
             remote_join = schemas.local.remote_seen;
             plan_source = engine.syntax_plan.source(pq.syntax.?);

@@ -711,7 +711,8 @@ typedef enum {
     LP_ERR_SYNTAX,          /* grammar-level syntax error */
     LP_ERR_ILLEGAL_TOKEN,   /* unrecognized token from lexer */
     LP_ERR_INCOMPLETE,      /* unexpected end of input */
-    LP_ERR_STACK_OVERFLOW   /* parser stack overflow */
+    LP_ERR_STACK_OVERFLOW,  /* parser stack overflow */
+    LP_ERR_MEMORY_LIMIT     /* the arena's soft limit (arena_set_limit) was passed */
 } LpErrorCode;
 
 /* A single parse error/diagnostic */
@@ -797,6 +798,16 @@ struct LpVisitor {
 
 /* Returns -1 if the traversal stack cannot be allocated. */
 int lp_ast_walk(LpNode *root, LpVisitor *visitor);
+
+/*
+** How deep the expressions under `root` nest, counted as DuckDB counts the depth `max_expression_depth` limits, minus
+** the fixed levels its binder adds around an expression (the caller adds those): each expression node on a path from
+** the root is a level, a run of one AND or of one OR along the left spine is one level, and a subquery held by an
+** expression (IN, EXISTS, a scalar subquery) adds five more beneath it. Derived tables, CTEs and compound branches
+** start at zero again. The parents of `root`'s nodes must be set (`lp_parse_all` does). One loop, no recursion.
+** Returns -1 if the traversal stack cannot be allocated, else 0 with the depth in *depth.
+*/
+int lp_expr_depth(LpNode *root, long *depth);
 
 /*
 ** Convert AST back to SQL text.

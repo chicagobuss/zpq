@@ -93,6 +93,9 @@ typedef enum zpq_status {
  *                     under `zpq query`. A request that names no "max_memory" takes the whole ceiling.
  *   "budget_wait_ms": how long a query waits for its memory budget when its request names no "budget_wait_ms".
  *                     Default: as long as it takes.
+ *   "max_expression_depth": how deep a SQL query's expressions may nest, as DuckDB counts them (its
+ *                     max_expression_depth, default 1000): a whole number from 1. A deeper query's response is a
+ *                     QueryTooDeep error. It lengthens chains only, and is the context's setting, not a request's.
  *   "preconnect":     true to open connections to the S3 endpoint now (ZPQ_S3_PRECONNECT of them, default 4, at most
  *                     8), as the Lambda does during init. It resolves the endpoint on the calling thread and starts
  *                     one thread per connection; without S3 credentials in the environment it does nothing. Failures

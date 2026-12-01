@@ -3265,12 +3265,56 @@ int lp_ast_walk(LpNode *root, LpVisitor *visitor) {
     return s.failed ? -1 : 0;
 }
 
+/*
+** How deep the expressions of a statement nest, counted as DuckDB's `max_expression_depth` counts them (see the header).
+** One walk: `enter` and `leave` pair in order, so a running level and its high-water mark need no stack of their own.
+*/
+typedef struct { long level, deepest; } ExprDepth;
+
+static int expr_level(const LpNode *n) {
+    const LpNode *p = n->parent;
+    /* count(*) has no argument in DuckDB's tree: the star under a call is no level. */
+    if (n->kind == LP_EXPR_STAR && p && p->kind == LP_EXPR_FUNCTION) return 0;
+    if (n->kind >= LP_EXPR_LITERAL_INT && n->kind <= LP_EXPR_VECTOR) {
+        /* A run of one AND or of one OR along the left spine is one level, as DuckDB flattens a conjunction. */
+        if (n->kind == LP_EXPR_BINARY_OP && (n->u.binary.op == LP_OP_AND || n->u.binary.op == LP_OP_OR)
+            && p && p->kind == LP_EXPR_BINARY_OP && p->u.binary.op == n->u.binary.op && p->u.binary.left == n) return 0;
+        return 1;
+    }
+    /* A subquery inside an expression binds with the depth of the expression that holds it, and DuckDB charges it six
+       levels in all: the expression (1) and what this adds. A derived table, a CTE and a compound branch start afresh. */
+    if ((n->kind == LP_STMT_SELECT || n->kind == LP_COMPOUND_SELECT) && p
+        && (p->kind == LP_EXPR_IN || p->kind == LP_EXPR_EXISTS || p->kind == LP_EXPR_SUBQUERY)) return 5;
+    return 0;
+}
+
+static int expr_depth_enter(LpVisitor *v, LpNode *node) {
+    ExprDepth *d = (ExprDepth *)v->user_data;
+    d->level += expr_level(node);
+    if (d->level > d->deepest) d->deepest = d->level;
+    return 0;
+}
+
+static int expr_depth_leave(LpVisitor *v, LpNode *node) {
+    ((ExprDepth *)v->user_data)->level -= expr_level(node);
+    return 0;
+}
+
+int lp_expr_depth(LpNode *root, long *depth) {
+    ExprDepth d = {0, 0};
+    LpVisitor v = { &d, expr_depth_enter, expr_depth_leave };
+    int rc = lp_ast_walk(root, &v);
+    *depth = d.deepest;
+    return rc;
+}
+
 const char *lp_error_code_name(LpErrorCode code) {
     switch (code) {
         case LP_ERR_SYNTAX:         return "syntax";
         case LP_ERR_ILLEGAL_TOKEN:  return "illegal_token";
         case LP_ERR_INCOMPLETE:     return "incomplete";
         case LP_ERR_STACK_OVERFLOW: return "stack_overflow";
+        case LP_ERR_MEMORY_LIMIT:   return "memory_limit";
     }
     return "unknown";
 }

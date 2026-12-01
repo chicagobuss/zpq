@@ -365,8 +365,8 @@
         "--summary=json"
       ],
       "refuse": {
-        "error": "FilterTooDeep",
-        "diag": "filter parentheses nest too deeply",
+        "error": "PostAggregateTooDeep",
+        "diag": "arithmetic over aggregates nests too deeply",
         "exit": 2
       }
     },

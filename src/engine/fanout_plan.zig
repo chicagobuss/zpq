@@ -6,6 +6,7 @@ const syntax_plan = @import("syntax_plan.zig");
 const syntax = @import("../core/expr/syntax.zig");
 const parser = @import("../core/expr/parser.zig");
 const filters = @import("../core/filter/parser.zig");
+const limits = @import("../core/limits.zig");
 const scan = @import("../core/scan.zig");
 const memory = @import("../core/memory.zig");
 const input = @import("input.zig");
@@ -166,7 +167,7 @@ pub fn decode(arena: std.mem.Allocator, value: std.json.Value) !syntax.Query {
 
 fn checkDepth(value: std.json.Value, depth: usize) error{PlanTooDeep}!void {
     // Tagged nodes add object/array wrappers around the bounded expression and predicate trees.
-    if (depth > 3 * filters.MAX_GROUP_DEPTH * 3 + 16) return error.PlanTooDeep;
+    if (depth > limits.default.planJsonDepth()) return error.PlanTooDeep;
     switch (value) {
         .array => |array| for (array.items) |v| try checkDepth(v, depth + 1),
         .object => |object| for (object.values()) |v| try checkDepth(v, depth + 1),

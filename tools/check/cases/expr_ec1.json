@@ -1,0 +1,68 @@
+{
+  "fixtures": [
+    {
+      "name": "ec",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i+1)::BIGINT AS a, (CASE WHEN i % 3 = 0 THEN NULL ELSE i+2 END)::BIGINT AS b, (CASE WHEN i % 2 = 0 THEN 0 ELSE 2 END)::BIGINT AS d FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
+    }
+  ],
+  "cases": [
+    {
+      "id": "ec1:join-tables:64",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' t0, '{path}' t1, '{path}' t2, '{path}' t3, '{path}' t4, '{path}' t5, '{path}' t6, '{path}' t7, '{path}' t8, '{path}' t9, '{path}' t10, '{path}' t11, '{path}' t12, '{path}' t13, '{path}' t14, '{path}' t15, '{path}' t16, '{path}' t17, '{path}' t18, '{path}' t19, '{path}' t20, '{path}' t21, '{path}' t22, '{path}' t23, '{path}' t24, '{path}' t25, '{path}' t26, '{path}' t27, '{path}' t28, '{path}' t29, '{path}' t30, '{path}' t31, '{path}' t32, '{path}' t33, '{path}' t34, '{path}' t35, '{path}' t36, '{path}' t37, '{path}' t38, '{path}' t39, '{path}' t40, '{path}' t41, '{path}' t42, '{path}' t43, '{path}' t44, '{path}' t45, '{path}' t46, '{path}' t47, '{path}' t48, '{path}' t49, '{path}' t50, '{path}' t51, '{path}' t52, '{path}' t53, '{path}' t54, '{path}' t55, '{path}' t56, '{path}' t57, '{path}' t58, '{path}' t59, '{path}' t60, '{path}' t61, '{path}' t62, '{path}' t63 WHERE t0.id = t1.id AND t1.id = t2.id AND t2.id = t3.id AND t3.id = t4.id AND t4.id = t5.id AND t5.id = t6.id AND t6.id = t7.id AND t7.id = t8.id AND t8.id = t9.id AND t9.id = t10.id AND t10.id = t11.id AND t11.id = t12.id AND t12.id = t13.id AND t13.id = t14.id AND t14.id = t15.id AND t15.id = t16.id AND t16.id = t17.id AND t17.id = t18.id AND t18.id = t19.id AND t19.id = t20.id AND t20.id = t21.id AND t21.id = t22.id AND t22.id = t23.id AND t23.id = t24.id AND t24.id = t25.id AND t25.id = t26.id AND t26.id = t27.id AND t27.id = t28.id AND t28.id = t29.id AND t29.id = t30.id AND t30.id = t31.id AND t31.id = t32.id AND t32.id = t33.id AND t33.id = t34.id AND t34.id = t35.id AND t35.id = t36.id AND t36.id = t37.id AND t37.id = t38.id AND t38.id = t39.id AND t39.id = t40.id AND t40.id = t41.id AND t41.id = t42.id AND t42.id = t43.id AND t43.id = t44.id AND t44.id = t45.id AND t45.id = t46.id AND t46.id = t47.id AND t47.id = t48.id AND t48.id = t49.id AND t49.id = t50.id AND t50.id = t51.id AND t51.id = t52.id AND t52.id = t53.id AND t53.id = t54.id AND t54.id = t55.id AND t55.id = t56.id AND t56.id = t57.id AND t57.id = t58.id AND t58.id = t59.id AND t59.id = t60.id AND t60.id = t61.id AND t61.id = t62.id AND t62.id = t63.id",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' t0, '{path}' t1, '{path}' t2, '{path}' t3, '{path}' t4, '{path}' t5, '{path}' t6, '{path}' t7, '{path}' t8, '{path}' t9, '{path}' t10, '{path}' t11, '{path}' t12, '{path}' t13, '{path}' t14, '{path}' t15, '{path}' t16, '{path}' t17, '{path}' t18, '{path}' t19, '{path}' t20, '{path}' t21, '{path}' t22, '{path}' t23, '{path}' t24, '{path}' t25, '{path}' t26, '{path}' t27, '{path}' t28, '{path}' t29, '{path}' t30, '{path}' t31, '{path}' t32, '{path}' t33, '{path}' t34, '{path}' t35, '{path}' t36, '{path}' t37, '{path}' t38, '{path}' t39, '{path}' t40, '{path}' t41, '{path}' t42, '{path}' t43, '{path}' t44, '{path}' t45, '{path}' t46, '{path}' t47, '{path}' t48, '{path}' t49, '{path}' t50, '{path}' t51, '{path}' t52, '{path}' t53, '{path}' t54, '{path}' t55, '{path}' t56, '{path}' t57, '{path}' t58, '{path}' t59, '{path}' t60, '{path}' t61, '{path}' t62, '{path}' t63 WHERE t0.id = t1.id AND t1.id = t2.id AND t2.id = t3.id AND t3.id = t4.id AND t4.id = t5.id AND t5.id = t6.id AND t6.id = t7.id AND t7.id = t8.id AND t8.id = t9.id AND t9.id = t10.id AND t10.id = t11.id AND t11.id = t12.id AND t12.id = t13.id AND t13.id = t14.id AND t14.id = t15.id AND t15.id = t16.id AND t16.id = t17.id AND t17.id = t18.id AND t18.id = t19.id AND t19.id = t20.id AND t20.id = t21.id AND t21.id = t22.id AND t22.id = t23.id AND t23.id = t24.id AND t24.id = t25.id AND t25.id = t26.id AND t26.id = t27.id AND t27.id = t28.id AND t28.id = t29.id AND t29.id = t30.id AND t30.id = t31.id AND t31.id = t32.id AND t32.id = t33.id AND t33.id = t34.id AND t34.id = t35.id AND t35.id = t36.id AND t36.id = t37.id AND t37.id = t38.id AND t38.id = t39.id AND t39.id = t40.id AND t40.id = t41.id AND t41.id = t42.id AND t42.id = t43.id AND t43.id = t44.id AND t44.id = t45.id AND t45.id = t46.id AND t46.id = t47.id AND t47.id = t48.id AND t48.id = t49.id AND t49.id = t50.id AND t50.id = t51.id AND t51.id = t52.id AND t52.id = t53.id AND t53.id = t54.id AND t54.id = t55.id AND t55.id = t56.id AND t56.id = t57.id AND t57.id = t58.id AND t58.id = t59.id AND t59.id = t60.id AND t60.id = t61.id AND t61.id = t62.id AND t62.id = t63.id"
+      }
+    },
+    {
+      "id": "ec1:join-tables:65",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' t0, '{path}' t1, '{path}' t2, '{path}' t3, '{path}' t4, '{path}' t5, '{path}' t6, '{path}' t7, '{path}' t8, '{path}' t9, '{path}' t10, '{path}' t11, '{path}' t12, '{path}' t13, '{path}' t14, '{path}' t15, '{path}' t16, '{path}' t17, '{path}' t18, '{path}' t19, '{path}' t20, '{path}' t21, '{path}' t22, '{path}' t23, '{path}' t24, '{path}' t25, '{path}' t26, '{path}' t27, '{path}' t28, '{path}' t29, '{path}' t30, '{path}' t31, '{path}' t32, '{path}' t33, '{path}' t34, '{path}' t35, '{path}' t36, '{path}' t37, '{path}' t38, '{path}' t39, '{path}' t40, '{path}' t41, '{path}' t42, '{path}' t43, '{path}' t44, '{path}' t45, '{path}' t46, '{path}' t47, '{path}' t48, '{path}' t49, '{path}' t50, '{path}' t51, '{path}' t52, '{path}' t53, '{path}' t54, '{path}' t55, '{path}' t56, '{path}' t57, '{path}' t58, '{path}' t59, '{path}' t60, '{path}' t61, '{path}' t62, '{path}' t63, '{path}' t64 WHERE t0.id = t1.id AND t1.id = t2.id AND t2.id = t3.id AND t3.id = t4.id AND t4.id = t5.id AND t5.id = t6.id AND t6.id = t7.id AND t7.id = t8.id AND t8.id = t9.id AND t9.id = t10.id AND t10.id = t11.id AND t11.id = t12.id AND t12.id = t13.id AND t13.id = t14.id AND t14.id = t15.id AND t15.id = t16.id AND t16.id = t17.id AND t17.id = t18.id AND t18.id = t19.id AND t19.id = t20.id AND t20.id = t21.id AND t21.id = t22.id AND t22.id = t23.id AND t23.id = t24.id AND t24.id = t25.id AND t25.id = t26.id AND t26.id = t27.id AND t27.id = t28.id AND t28.id = t29.id AND t29.id = t30.id AND t30.id = t31.id AND t31.id = t32.id AND t32.id = t33.id AND t33.id = t34.id AND t34.id = t35.id AND t35.id = t36.id AND t36.id = t37.id AND t37.id = t38.id AND t38.id = t39.id AND t39.id = t40.id AND t40.id = t41.id AND t41.id = t42.id AND t42.id = t43.id AND t43.id = t44.id AND t44.id = t45.id AND t45.id = t46.id AND t46.id = t47.id AND t47.id = t48.id AND t48.id = t49.id AND t49.id = t50.id AND t50.id = t51.id AND t51.id = t52.id AND t52.id = t53.id AND t53.id = t54.id AND t54.id = t55.id AND t55.id = t56.id AND t56.id = t57.id AND t57.id = t58.id AND t58.id = t59.id AND t59.id = t60.id AND t60.id = t61.id AND t61.id = t62.id AND t62.id = t63.id AND t63.id = t64.id",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "JoinTooManyTables",
+        "diag": "a join reads at most 64 tables",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec1:case-cond:within",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1)))))))))))))))))))))))))))))))))))))))))) THEN 1 ELSE 0 END)))))))))) AS v FROM '{path}' ORDER BY v",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1)))))))))))))))))))))))))))))))))))))))))) THEN 1 ELSE 0 END)))))))))) AS v FROM '{path}' ORDER BY v"
+      }
+    },
+    {
+      "id": "ec1:case-cond:over",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1)))))))))))))))))))))))))))))))))))))))))))) THEN 1 ELSE 0 END)))))))))) AS v FROM '{path}' ORDER BY v",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "FilterTooDeep",
+        "diag": "filter parentheses nest too deeply",
+        "exit": 2
+      }
+    }
+  ]
+}

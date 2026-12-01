@@ -5,6 +5,7 @@ const syntax = @import("syntax.zig");
 const Lower = @import("sql_lower.zig").Lower;
 const parser = @import("parser.zig");
 const stack_guard = @import("../stack_guard.zig");
+const limits = @import("../limits.zig");
 const literals = @import("sql_literals.zig");
 const sql_join = @import("sql_join.zig");
 const sql_setops = @import("sql_setops.zig");
@@ -2337,11 +2338,11 @@ const PostBuilder = struct {
     hidden: *std.ArrayList(ast.SelectColumn),
     lower: ?*Lower,
 
-    const Error = error{ OutOfMemory, UnparseError, PostAggNotSupported, FilterTooDeep };
-    const max_depth = @import("../filter/parser.zig").MAX_GROUP_DEPTH;
+    const Error = error{ OutOfMemory, UnparseError, PostAggNotSupported, PostAggregateTooDeep };
+    const max_depth = limits.default.post_aggregate_depth;
 
     fn build(self: *PostBuilder, node: *c.LpNode, depth: u32) Error!*const ast.PostExpr {
-        if (depth > max_depth) return error.FilterTooDeep;
+        if (depth > max_depth) return error.PostAggregateTooDeep;
         const out = try self.arena.create(ast.PostExpr);
         out.* = switch (node.kind) {
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => .{
@@ -2529,9 +2530,10 @@ fn HavingBuilder(comptime Sel: type) type {
         post: *PostArena,
 
         const Self = @This();
-        const max_depth = @import("../filter/parser.zig").MAX_GROUP_DEPTH;
+        const max_depth = limits.default.having_depth;
         const Error = error{
             FilterTooDeep,
+            PostAggregateTooDeep,
             HavingNotSupported,
             UnparseError,
             LimitNotSupported,
@@ -3051,6 +3053,33 @@ test "sql_parser: WHERE compares two expressions in the plan; FILTER and CASE co
         "SELECT CASE WHEN s = t THEN 1 ELSE 0 END AS k FROM 't'",
         "SELECT id FROM 't' WHERE s LIKE t",
     }) |sql| try std.testing.expectError(error.BadValue, parseSqlPlan(a, sql));
+}
+
+test "sql_parser: a CASE condition continues the depth of the expression it sits in" {
+    const a = std.testing.allocator;
+    const case_depth = 10;
+    // The condition is one level below its CASE, and each `AND (.. OR (..))` pair in it one more (a NOT chain does
+    // not count: NOTs are pushed to the leaves first). With the CASE ten levels down, 21 pairs fill the 32 an
+    // expression and its predicates share, and a 22nd is refused as nesting.
+    for ([_]struct { pairs: usize, ok: bool }{ .{ .pairs = 21, .ok = true }, .{ .pairs = 22, .ok = false } }) |t| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        try text.appendSlice(a, "SELECT ");
+        for (0..case_depth) |_| try text.appendSlice(a, "i + (");
+        try text.appendSlice(a, "CASE WHEN ");
+        for (0..t.pairs) |_| try text.appendSlice(a, "i > 1 AND (i > 2 OR (");
+        try text.appendSlice(a, "i > 1");
+        for (0..t.pairs) |_| try text.appendSlice(a, "))");
+        try text.appendSlice(a, " THEN 1 ELSE 0 END");
+        for (0..case_depth) |_| try text.append(a, ')');
+        try text.appendSlice(a, " AS k FROM 't'");
+        if (t.ok) {
+            var q = try parseSqlPlan(a, text.items);
+            q.deinit(a);
+        } else {
+            try std.testing.expectError(error.FilterTooDeep, parseSqlPlan(a, text.items));
+        }
+    }
 }
 
 test "regression: a HAVING literal operand is a value, not a SELECT position" {

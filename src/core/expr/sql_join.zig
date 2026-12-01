@@ -12,12 +12,15 @@
 const std = @import("std");
 const c = @import("liteparser_c");
 const spells = @import("syntax.zig").spells;
+const limits = @import("../limits.zig");
 
 pub const Kind = enum { inner, semi, anti, left };
 
 pub const Error = error{
     SqlParseError,
     UnsupportedJoin,
+    /// More tables than `limits.Limits.join_tables`.
+    JoinTooManyTables,
     SubqueryLimitNotSupported,
     CorrelatedSubqueryNotSupported,
     JoinKeyNotFound,
@@ -238,7 +241,8 @@ pub fn tables(a: std.mem.Allocator, sql: [:0]const u8) Error!?[]const []const u8
         } else if (lowered.len != 0) lowered[0].path else return null;
         try list.appendSlice(a, &.{ t0.path, sub });
     }
-    if (list.items.len < 2 or list.items.len > 64) return error.UnsupportedJoin;
+    if (list.items.len > limits.default.join_tables) return error.JoinTooManyTables;
+    if (list.items.len < 2) return error.UnsupportedJoin;
     // Paths outlive the C arena.
     const out = try a.alloc([]const u8, list.items.len);
     for (list.items, out) |path, *o| o.* = try a.dupe(u8, path);
@@ -835,7 +839,8 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     var nulls: std.ArrayList(NullSide) = .empty;
     try flattenFrom(from, &list, &conjuncts, &nulls, a);
     try flatten(sel.where, &conjuncts, a);
-    if (list.items.len != t.paths.len or list.items.len > 64) return error.UnsupportedJoin;
+    if (list.items.len > limits.default.join_tables) return error.JoinTooManyTables;
+    if (list.items.len != t.paths.len) return error.UnsupportedJoin;
     const aliases = try a.alloc([]const u8, list.items.len);
     for (list.items, aliases) |n, *al| al.* = fromTable(n).?.name();
     // The tables still in play, by original index; filter-only ones reduce to INs one at a time.

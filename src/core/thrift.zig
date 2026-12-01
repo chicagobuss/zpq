@@ -1,4 +1,5 @@
 const std = @import("std");
+const limits = @import("limits.zig");
 const readUleb128 = @import("bytes.zig").readUleb128;
 
 pub const Type = enum(u8) {
@@ -145,7 +146,7 @@ pub const Reader = struct {
     /// Cap on nested-container recursion. Parquet footers nest only a
     /// handful deep; this bounds a hostile, deeply-nested stream from
     /// blowing the stack.
-    const max_skip_depth: u16 = 100;
+    const max_skip_depth: u16 = limits.default.thrift_skip_depth;
 
     pub fn skip(self: *Reader, t: Type) !void {
         return self.skipDepth(t, 0);

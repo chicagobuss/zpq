@@ -22,6 +22,7 @@ const metadata = @import("../parquet/metadata.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const filter_ast = @import("../filter/ast.zig");
 const filter_parser = @import("../filter/parser.zig");
+const limits = @import("../limits.zig");
 const regex = @import("regex.zig");
 const calendar = @import("calendar.zig");
 const hll = @import("aggregate/hll.zig");
@@ -108,8 +109,9 @@ const Token = struct {
 /// Bounds AST height and the parser's own recursion alike: `lex.depth` catches paren/unary-minus/call nesting before
 /// any node exists, while the tree-height checks bound memory — the evaluator materializes a full intermediate column
 /// per AST node in each row group a worker holds in flight, so peak cost is O(workers x depth x rows_per_row_group).
-/// `max_memory` is unenforced on this path, so this cap is the only thing bounding the pathological case.
-pub const MAX_EXPR_DEPTH: u32 = 32;
+/// `max_memory` is unenforced on this path, so this cap is the only thing bounding the pathological case. The count
+/// continues across a CASE's condition and a comparison's sides (`limits.Limits.expression_depth`).
+pub const MAX_EXPR_DEPTH: u32 = limits.default.expression_depth;
 
 const Lexer = struct {
     src: []const u8,
@@ -323,6 +325,12 @@ pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Expr, file: *const sche
     return bindSyntaxAt(arena, node, file, diag, 0);
 }
 
+/// `bindSyntax` for an expression that hangs one level below a predicate `outer` grouping levels deep (a comparison's
+/// side): the budget carries across.
+pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, outer: u32) Error!ast.Expr {
+    return bindSyntaxAt(arena, node, file, diag, outer + 1);
+}
+
 fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Expr {
     if (depth > MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
     return switch (node) {
@@ -365,7 +373,7 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
         },
         .case_ => |c| blk: {
             const whens = try arena.alloc(ast.Case.When, c.whens.len);
-            for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntax(arena, w.cond, file, diag), .then = try bindNullableSyntax(arena, w.then, file, diag, depth + 1) };
+            for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntaxIn(arena, w.cond, file, diag, depth), .then = try bindNullableSyntax(arena, w.then, file, diag, depth + 1) };
             break :blk bindCase(arena, file, diag, whens, try bindNullableSyntax(arena, c.else_, file, diag, depth + 1));
         },
     };
@@ -732,7 +740,7 @@ fn parseCase(comptime bound: bool, arena: std.mem.Allocator, lex: *Lexer, file: 
     while (true) {
         const cond_start = lex.pos;
         const then_at = (try findThen(lex.src, cond_start)) orelse return error.UnsupportedCase;
-        const cond = if (bound) try filter_parser.parse(arena, lex.src[cond_start..then_at], file, lex.diag) else try filter_parser.parseSyntax(arena, lex.src[cond_start..then_at]);
+        const cond = try filter_parser.parseIn(bound, arena, lex.src[cond_start..then_at], file, lex.diag, lex.depth);
         lex.pos = then_at + "THEN".len;
         try whens.append(arena, .{ .cond = cond, .then = try caseValue(bound, arena, lex, file) });
         first = try lex.next();

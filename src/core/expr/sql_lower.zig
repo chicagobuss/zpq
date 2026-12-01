@@ -143,7 +143,7 @@ pub const Lower = struct {
                             .operand = self.operand(operand_node) catch return error.UnsupportedCase,
                             .op = .Eq,
                             .value = try self.literal(when),
-                        } } else try self.predicate(when, 0),
+                        } } else try self.predicate(when, depth + 1),
                         .then = try self.nullable(cs.when_exprs.items[i * 2 + 1], depth + 1),
                     };
                 }
@@ -162,7 +162,7 @@ pub const Lower = struct {
             if (f.args.count != 3) return error.WrongArity;
             if (f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0) return error.ExpectedRParen;
             const whens = try self.arena.alloc(syntax.Expr.When, 1);
-            whens[0] = .{ .cond = try self.predicate(f.args.items[0] orelse return error.SqlParseError, 0), .then = try self.nullable(f.args.items[1], depth + 1) };
+            whens[0] = .{ .cond = try self.predicate(f.args.items[0] orelse return error.SqlParseError, depth + 1), .then = try self.nullable(f.args.items[1], depth + 1) };
             return .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(f.args.items[2], depth + 1) } };
         }
         const is_concat = std.ascii.eqlIgnoreCase(func, "concat");

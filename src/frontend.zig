@@ -372,6 +372,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON), or [NOT] IN (SELECT ...)\n",
             .{},
         ),
+        error.JoinTooManyTables => diagnosticPrint(
+            "zpq query: a join reads at most {d} tables\n",
+            .{zpq.core.limits.default.join_tables},
+        ),
         error.JoinKeyNotFound => diagnosticPrint(
             "zpq query: a join needs one key equality between its tables; expression join keys are not supported\n",
             .{},
@@ -583,6 +587,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         error.FilterTooDeep => diagnosticPrint(
             "zpq query: filter parentheses nest too deeply (limit {d})\n",
             .{zpq.core.filter.parser.MAX_GROUP_DEPTH},
+        ),
+        error.PostAggregateTooDeep => diagnosticPrint(
+            "zpq query: arithmetic over aggregates nests too deeply (limit {d})\n",
+            .{zpq.core.limits.default.post_aggregate_depth},
         ),
         error.BadOperator => diagnosticPrint("zpq query: invalid operator in filter\n", .{}),
         error.BadValue => diagnosticPrint("zpq query: invalid value in filter\n", .{}),

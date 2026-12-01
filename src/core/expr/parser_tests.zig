@@ -927,3 +927,56 @@ test "syntax: structured binding keeps type and depth refusals" {
     for (0..MAX_EXPR_DEPTH + 1) |_| deep = try unaryNode(a, deep);
     try testing.expectError(error.ExpressionTooDeep, bindSyntax(a, deep, &file, null));
 }
+
+/// `CASE WHEN inner = 1 THEN 1 ELSE 0 END`, nested `levels` times around a column: each level is a CASE whose condition
+/// compares the next one, so the tree alternates expression, predicate and expression again.
+fn alternating(a: std.mem.Allocator, levels: usize) !syntax.Expr {
+    var node: syntax.Expr = .{ .column = "x" };
+    for (0..levels) |_| {
+        const inner = try a.create(syntax.Expr);
+        inner.* = node;
+        const one = try a.create(syntax.Expr);
+        one.* = .{ .number = .{ .token = "1", .floating = false } };
+        const zero = try a.create(syntax.Expr);
+        zero.* = .{ .number = .{ .token = "0", .floating = false } };
+        const whens = try a.alloc(syntax.Expr.When, 1);
+        whens[0] = .{ .cond = .{ .expr_compare = .{ .left = inner, .op = .Eq, .right = one } }, .then = one };
+        node = .{ .case_ = .{ .whens = whens, .else_ = zero } };
+    }
+    return node;
+}
+
+test "bind: one depth budget spans a CASE condition and the expressions it compares" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{"x"}, &.{.INT32});
+    // A crossing is one level on each side, so a level of the alternation costs two of the 32 an expression has: 16
+    // nested CASEs bind and the 17th, whose condition would sit past the budget, is refused. Before the budget
+    // carried, every condition restarted at zero and this nested as deep as the request's JSON allowed.
+    const within = MAX_EXPR_DEPTH / 2;
+    _ = try bindSyntax(a, try alternating(a, within), &file, null);
+    try testing.expectError(error.FilterTooDeep, bindSyntax(a, try alternating(a, within + 1), &file, null));
+    try testing.expectError(error.FilterTooDeep, bindSyntax(a, try alternating(a, 200), &file, null));
+}
+
+test "parse: a CASE condition's groups continue the expression's depth" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{"x"}, &.{.INT32});
+    // The CASE is one level, so its condition has the remaining 31 of the filter's 32 grouping levels.
+    for ([_]struct { groups: usize, ok: bool }{ .{ .groups = filter_parser.MAX_GROUP_DEPTH - 1, .ok = true }, .{ .groups = filter_parser.MAX_GROUP_DEPTH, .ok = false } }) |t| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, "CASE WHEN ");
+        for (0..t.groups) |_| try text.append(a, '(');
+        try text.appendSlice(a, "x > 1");
+        for (0..t.groups) |_| try text.append(a, ')');
+        try text.appendSlice(a, " THEN 1 ELSE 0 END");
+        if (t.ok) {
+            _ = try parseExprOnly(a, text.items, &file, null);
+        } else {
+            try testing.expectError(error.FilterTooDeep, parseExprOnly(a, text.items, &file, null));
+        }
+    }
+}

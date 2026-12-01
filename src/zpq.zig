@@ -17,6 +17,7 @@ pub const core = struct {
     pub const diag = @import("core/diag.zig");
     pub const spawn = @import("core/spawn.zig");
     pub const stack_guard = @import("core/stack_guard.zig");
+    pub const limits = @import("core/limits.zig");
     pub const huge_pages = @import("core/huge_pages.zig");
     pub const memory = @import("core/memory.zig");
     pub const join_lookup = @import("core/join/lookup.zig");

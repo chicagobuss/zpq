@@ -2,12 +2,13 @@
 //! parentheses (`(n + 1)`), a function's name lower-cased, and any name that is a keyword in double quotes
 //! (`"year"(d)`). Only the forms whose printing is known exactly are named; for the rest the caller asks for an alias.
 const std = @import("std");
+const limits = @import("../limits.zig");
 const c = @import("liteparser_c");
 const keywords = @import("duck_keywords.zig");
 
 pub const Error = error{ OutOfMemory, Unnameable };
 
-const max_depth = 64;
+const max_depth = limits.default.name_print_depth;
 
 /// The name of the select item `node`, or `error.Unnameable` where it is not printed exactly.
 pub fn of(allocator: std.mem.Allocator, node: *const c.LpNode) Error![]u8 {

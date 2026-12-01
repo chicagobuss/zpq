@@ -23,6 +23,8 @@ const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const Diag = @import("../diag.zig").Diag;
+const limits = @import("../limits.zig");
+const Limits = limits.Limits;
 
 pub const Error = error{
     EmptyExpr,
@@ -79,13 +81,14 @@ fn intoError(err: anyerror) Error {
 }
 
 /// `left op right`, each side bound as an expression: kinds that compare (`ast.ExprCompare`), and times only against
-/// times in the same unit.
-fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator, right: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag) Error!ast.Filter {
+/// times in the same unit. The sides hang below this predicate, `depth` bind levels deep, and continue its count.
+fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator, right: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Filter {
     const expr_parser = @import("../expr/parser.zig");
     const expr_ast = @import("../expr/ast.zig");
     const sides = try arena.alloc(expr_ast.Expr, 2);
-    sides[0] = expr_parser.bindSyntax(arena, left, file, diag) catch |err| return intoError(err);
-    sides[1] = expr_parser.bindSyntax(arena, right, file, diag) catch |err| return intoError(err);
+    const outer = Limits.groupLevel(depth);
+    sides[0] = expr_parser.bindSyntaxIn(arena, left, file, diag, outer) catch |err| return intoError(err);
+    sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, outer) catch |err| return intoError(err);
     if (expr_ast.Type.promote(sides[0].typeOf(), sides[1].typeOf()) == null)
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step; zpq's DOUBLE lane would compare other values.
@@ -106,8 +109,8 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
 
 /// How deep grouping parentheses may nest. Each level adds at most an OR and an AND node, and evaluation clones the
 /// row selection once per OR level, so this caps the tree height every walker (evaluation, pruning, negation,
-/// membership) recurses through and the selections live at once.
-pub const MAX_GROUP_DEPTH: u32 = 32;
+/// membership) recurses through and the selections live at once. `limits.Limits.filter_group_depth` has the reason.
+pub const MAX_GROUP_DEPTH: u32 = limits.default.filter_group_depth;
 
 /// Parse a filter expression against the file's schema.
 ///
@@ -121,9 +124,22 @@ pub fn parse(
     file: *const schema.FileMetaData,
     diag: ?*Diag,
 ) Error!ast.Filter {
+    return parseIn(true, arena, expr, file, diag, 0);
+}
+
+/// `parse`, or `parseSyntax` when `bound` is false, for a condition that sits inside an expression `depth` levels
+/// deep (a CASE's WHEN): its groups continue that expression's count, so one budget spans the crossing.
+pub fn parseIn(
+    comptime bound: bool,
+    arena: std.mem.Allocator,
+    expr: []const u8,
+    file: *const schema.FileMetaData,
+    diag: ?*Diag,
+    depth: u32,
+) Error!FilterNode(bound) {
     const trimmed = trimSpace(expr);
     if (trimmed.len == 0) return error.EmptyExpr;
-    return try parseDisjunction(true, arena, trimmed, file, diag, 0);
+    return parseDisjunction(bound, arena, trimmed, file, diag, depth);
 }
 
 fn FilterNode(comptime bound: bool) type {
@@ -150,18 +166,22 @@ fn parseOperandSyntax(text: []const u8) Error!syntax.Operand {
 }
 
 pub fn parseSyntax(arena: std.mem.Allocator, expr: []const u8) Error!syntax.Predicate {
-    const trimmed = trimSpace(expr);
-    if (trimmed.len == 0) return error.EmptyExpr;
-    return parseDisjunction(false, arena, trimmed, undefined, null, 0);
+    return parseIn(false, arena, expr, undefined, null, 0);
 }
 
 pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, diag: ?*Diag) Error!ast.Filter {
     return bindSyntaxAt(arena, node, file, diag, 0);
 }
 
+/// `bindSyntax` for a predicate that hangs one level below an expression `outer` levels deep (a CASE's WHEN): the
+/// budget carries across, in this tree's units (`Limits.bind_levels_per_group` per level).
+pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, diag: ?*Diag, outer: u32) Error!ast.Filter {
+    return bindSyntaxAt(arena, node, file, diag, (outer + 1) * Limits.bind_levels_per_group);
+}
+
 fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Filter {
     // Each source grouping level can produce AND, OR and NOT wrappers.
-    if (depth > MAX_GROUP_DEPTH * 3) return error.FilterTooDeep;
+    if (depth > limits.default.predicateBindDepth()) return error.FilterTooDeep;
     return switch (node) {
         .and_, .or_ => |terms| blk: {
             if (terms.len == 0) return error.BadOperator;
@@ -188,7 +208,7 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Predicate, file: *const s
             }
             break :blk bindIn(arena, operand.col_idx, list.negate, leaves.items, has_null);
         },
-        .expr_compare => |x| bindExprCompare(arena, x.left.*, x.op, x.right.*, file, diag),
+        .expr_compare => |x| bindExprCompare(arena, x.left.*, x.op, x.right.*, file, diag, depth),
         .between => |b| blk: {
             const operand = try bindOperand(file, b.operand.column, b.operand.make_date, diag);
             const inner = try ast.join(arena, true, &.{

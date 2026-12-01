@@ -1,5 +1,6 @@
 const std = @import("std");
 const thrift = @import("thrift.zig");
+const limits = @import("limits.zig");
 
 /// Capacity worth reserving before a thrift list has been validated.
 ///
@@ -1856,7 +1857,7 @@ pub const LeafIndex = struct {
 
 /// Deepest group nesting a schema walk accepts. `LeafIterator` keeps the open groups in fixed arrays and counts levels
 /// in a u8, so footer open rejects anything deeper (`metadata.checkFooterFields`). Real schemas stay far below.
-pub const max_schema_depth = 200;
+pub const max_schema_depth = limits.default.schema_depth;
 
 /// The primitive leaves of a flat schema list in column-chunk order, so leaf `index` is every row group's
 /// `columns[index]`. The one schema walk behind leaf counting, path lookup, name resolution and labelling: each

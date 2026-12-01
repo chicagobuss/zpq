@@ -11,6 +11,7 @@
 //!
 //! A set that is empty is a scalar aggregate, which gives its one row over no input as DuckDB's grand total does.
 const std = @import("std");
+const limits = @import("../limits.zig");
 const setops = @import("sql_setops.zig");
 
 pub const Error = error{
@@ -30,7 +31,7 @@ pub const Error = error{
     GroupingSetsQualify,
 };
 
-pub const max_sets = 64;
+pub const max_sets = limits.default.grouping_sets;
 
 const Key = struct {
     /// As written.

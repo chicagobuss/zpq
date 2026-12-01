@@ -6,6 +6,7 @@
 
 **Changed:**
 
+- **Building from source needs Zig 0.17.1 or a later 0.17 release.** `build.zig` used to accept 0.17.0, though CI and releases build with 0.17.1. It now refuses older versions by name.
 - **A query nested deeper than zpq reads is refused by name, as `QueryTooDeep` (exit 2).** A query nested past the SQL parser's 1000-entry stack was refused as `SqlParseError` ("parser stack overflow"); the refusal now names what was too deep and the parser's limit. A parse that would leave the thread too little stack is refused the same way, naming the stack it had. Every query that answered before answers the same.
 
 - **libzpq runs a request on the caller's thread on macOS and Windows too**, as on Linux, when the thread has at least 4 MiB of stack left. A thread with less, or a stack the host switched to (a fiber), hands the request to a thread of zpq's own, as before.

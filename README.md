@@ -44,7 +44,7 @@ sudo apt install ./zpq_0.6.3_amd64.deb      # or: sudo dnf install ./zpq-0.6.3-1
 
 The default Linux x86_64 build needs AVX2. On older CPUs, use the `-compat` build.
 
-**Build it yourself.** All you need is a Zig 0.17.x release. Zig's bundled clang builds the C codecs, and the first
+**Build it yourself.** All you need is a Zig 0.17 release, 0.17.1 or later. Zig's bundled clang builds the C codecs, and the first
 build fetches checksum-pinned BoringSSL prebuilts. Cross-compiling takes one flag.
 
 ```bash

@@ -1,7 +1,9 @@
 """CLI Arrow IPC read-back, with an optional large-offset regression."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import pyarrow as pa
@@ -59,12 +61,18 @@ def main():
     parser.add_argument("--cli", required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--wide", action="store_true")
+    parser.add_argument("--lib", help="Run the mixed-type matrix against this libzpq build")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         smoke(args.cli, Path(tmp))
         if args.wide:
             wide_batch(args.cli, Path(tmp))
+        if args.lib:
+            subprocess.run(
+                [sys.executable, "python/check_arrow_ipc.py", "--cli", args.cli, "--out", tmp],
+                env={**os.environ, "ZPQ_LIB": args.lib}, check=True,
+            )
 
 
 if __name__ == "__main__":

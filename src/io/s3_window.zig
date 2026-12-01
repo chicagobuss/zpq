@@ -555,3 +555,215 @@ test "dispatch fetches the admitted spans and does not allocate a second buffer"
     for (planned) |j| charged += j.target.len;
     try std.testing.expectEqual(@as(u64, 16), charged);
 }
+
+const fake_s3 = @import("fake_s3.zig");
+const clock = @import("../clock.zig");
+
+fn overlapExecutor(gpa: std.mem.Allocator) std.Io.Threaded {
+    return std.Io.Threaded.init(gpa, .{ .concurrent_limit = .limited(16) });
+}
+
+/// What `runOverlap` saw once the fetcher stopped.
+const OverlapOutcome = struct {
+    err: ?anyerror,
+    /// The key of the S3 failure the window's diagnostic names, empty when it names none.
+    key: [64]u8 = undefined,
+    key_len: usize = 0,
+    first: u32,
+    second: u32,
+    /// Data GETs the server was still holding after `stop`.
+    held: u32,
+    /// Data GETs that reached the server.
+    arrived: u32,
+    /// Server refusals sent.
+    refused: u32,
+
+    fn keyName(self: *const OverlapOutcome) []const u8 {
+        return self.key[0..self.key_len];
+    }
+};
+
+const OverlapCase = struct {
+    /// Keys the first batch's row group fetches, one request each, in order.
+    first_keys: []const []const u8,
+    /// The second batch's single key.
+    second_key: []const u8,
+    /// Substring that makes the server refuse the second batch's request.
+    refuse_second: ?[]const u8 = null,
+    /// Substring armed once the second batch's request has been seen (or at once when the batches do not overlap), so
+    /// the first batch's later request is refused after the second batch's outcome is already known.
+    refuse_first_later: ?[]const u8 = null,
+};
+
+/// Two one-row-group batches against the fake server: the first batch's first GET is held until the second batch's GET
+/// has reached the server, so with `lookahead` the two really are in flight together. Returns what the window
+/// reported, after `stop` has joined everything.
+fn runOverlap(gpa: std.mem.Allocator, lookahead: bool, c: OverlapCase) !OverlapOutcome {
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    const good = "PAR1" ++ "0123456789ab";
+    const bad = "XXXX" ++ "0123456789ab";
+    for (c.first_keys) |k| try fake.serveBytes(k, good);
+    try fake.serveBytes(c.second_key, if (std.mem.indexOf(u8, c.second_key, "badhead") != null) bad else good);
+    fake.hold_gets = true;
+    fake.fail_status = 403;
+    fake.fail_code = "AccessDenied";
+    fake.fails_left = 1000;
+    fake.fail = c.refuse_second;
+
+    var bufs: [2][]align(page) u8 = undefined;
+    for (&bufs) |*b| b.* = try mapBuffer(page);
+    defer for (bufs) |b| unmapBuffer(b);
+    var first_jobs: [3]s3.FetchJob = undefined;
+    for (c.first_keys, 0..) |k, i| first_jobs[i] = .{
+        .bucket = "bkt",
+        .key = k,
+        .range = .{ .start = 0, .end = good.len },
+        .target = bufs[0][i * good.len ..][0..good.len],
+    };
+    var second_job = [_]s3.FetchJob{.{
+        .bucket = "bkt",
+        .key = c.second_key,
+        .range = .{ .start = 0, .end = good.len },
+        .target = bufs[1][0..good.len],
+    }};
+    var rgs = [2]RowGroup{
+        .{ .jobs = first_jobs[0..c.first_keys.len], .bytes = page, .seg = bufs[0] },
+        .{ .jobs = &second_job, .bytes = page, .seg = bufs[1] },
+    };
+    var order = [_]*RowGroup{ &rgs[0], &rgs[1] };
+
+    const P = s3.Pool(4);
+    const pool = try gpa.create(P);
+    defer gpa.destroy(pool);
+    try pool.init(gpa);
+    defer pool.deinit();
+    var endpoint_buf: [64]u8 = undefined;
+    var diag: Diag = .{};
+    var fetcher: Fetcher(P) = .{
+        // Room for both row groups at once; each batch takes one.
+        .window = .{ .gpa = gpa, .order = &order, .limit = 2 * page, .batch = page, .slow_start = false, .diag = &diag },
+        .pool = pool,
+        .creds = .{
+            .access_key = "ak",
+            .secret_key = "sk",
+            .region = "us-east-1",
+            .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}),
+            .timeouts = .{ .connect_ms = 2_000, .handshake_ms = 2_000, .first_byte_ms = 5_000, .idle_ms = 5_000 },
+        },
+        // One request at a time per batch, so the first batch's second request follows its first.
+        .workers = 1,
+        .profiler = null,
+        .executor = overlapExecutor,
+        .lookahead = lookahead,
+        .wave = .{ .cap = .init(16), .full = 16 },
+    };
+    try fetcher.start();
+    var started = true;
+    defer if (started) {
+        fake.release_gets.store(true, .release);
+        fetcher.stop();
+    };
+
+    // The first batch's GET is held. With lookahead the second batch's GET reaches the server meanwhile, which is
+    // the overlap; serially it is never sent.
+    var spins: usize = 0;
+    while (fake.gets_waiting.load(.acquire) < 1) : (spins += 1) {
+        if (spins > 1000) return error.TestUnexpectedResult;
+        clock.sleepNs(5 * std.time.ns_per_ms);
+    }
+    if (lookahead) {
+        spins = 0;
+        const want: u32 = if (c.refuse_second != null) 0 else 2;
+        while (if (c.refuse_second != null) @atomicLoad(u32, &fake.failed, .acquire) < 1 else fake.gets_waiting.load(.acquire) < want) : (spins += 1) {
+            if (spins > 1000) return error.TestUnexpectedResult;
+            clock.sleepNs(5 * std.time.ns_per_ms);
+        }
+    }
+    if (c.refuse_first_later) |pat| {
+        fake.lock();
+        fake.fail = pat;
+        fake.fails_left = 1000;
+        fake.unlock();
+    }
+    fake.release_gets.store(true, .release);
+    // Run to the end: `stop` cancels before the next batch starts, which a serial run would never reach.
+    spins = 0;
+    while (rgs[0].state.load(.acquire) == State.waiting or rgs[1].state.load(.acquire) == State.waiting) : (spins += 1) {
+        if (spins > 1000) return error.TestUnexpectedResult;
+        clock.sleepNs(5 * std.time.ns_per_ms);
+    }
+    fetcher.stop();
+    started = false;
+
+    var out: OverlapOutcome = .{
+        .err = fetcher.window.err,
+        .first = rgs[0].state.load(.acquire),
+        .second = rgs[1].state.load(.acquire),
+        .held = fake.gets_waiting.load(.acquire),
+        .arrived = fake.gets_arrived.load(.acquire),
+        .refused = fake.failed,
+    };
+    if (diag.detail == .s3_request) {
+        const key = diag.detail.s3_request.key.get();
+        out.key_len = @min(key.len, out.key.len);
+        @memcpy(out.key[0..out.key_len], key[0..out.key_len]);
+    }
+    return out;
+}
+
+test "an error in the later of two overlapping batches is the one reported, as when they run one after the other" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
+    const gpa = std.testing.allocator;
+    const c: OverlapCase = .{ .first_keys = &.{"t/a1"}, .second_key = "t/b1", .refuse_second = "t/b1" };
+    const serial = try runOverlap(gpa, false, c);
+    const overlapped = try runOverlap(gpa, true, c);
+    try std.testing.expect(serial.err != null);
+    try std.testing.expectEqual(serial.err, overlapped.err);
+    try std.testing.expectEqualStrings("t/b1", serial.keyName());
+    try std.testing.expectEqualStrings("t/b1", overlapped.keyName());
+    // The first batch finished while the second one failed, and nothing is left in flight.
+    try std.testing.expectEqual(State.ready, overlapped.first);
+    try std.testing.expectEqual(State.failed, overlapped.second);
+    try std.testing.expectEqual(@as(u32, 0), overlapped.held);
+    try std.testing.expectEqual(@as(u32, 1), overlapped.arrived);
+    try std.testing.expectEqual(@as(u32, 1), overlapped.refused);
+}
+
+test "errors in both overlapping batches report the first batch's, whichever failed first" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
+    const gpa = std.testing.allocator;
+    // The second batch is refused while the first batch's GET is held; the first batch's next request is refused
+    // after that, so in time the second batch failed first.
+    const c: OverlapCase = .{
+        .first_keys = &.{ "t/a1", "t/a2" },
+        .second_key = "t/b1",
+        .refuse_second = "t/b1",
+        .refuse_first_later = "t/a2",
+    };
+    const serial = try runOverlap(gpa, false, c);
+    const overlapped = try runOverlap(gpa, true, c);
+    try std.testing.expect(serial.err != null);
+    try std.testing.expectEqual(serial.err, overlapped.err);
+    try std.testing.expectEqualStrings("t/a2", serial.keyName());
+    try std.testing.expectEqualStrings("t/a2", overlapped.keyName());
+    try std.testing.expectEqual(State.failed, overlapped.first);
+    try std.testing.expectEqual(@as(u32, 0), overlapped.held);
+    try std.testing.expectEqual(@as(u32, 2), overlapped.refused);
+}
+
+test "a bad leading magic in the later of two overlapping batches fails the scan with NotParquet" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
+    const gpa = std.testing.allocator;
+    const c: OverlapCase = .{ .first_keys = &.{"t/a1"}, .second_key = "t/badhead" };
+    const serial = try runOverlap(gpa, false, c);
+    const overlapped = try runOverlap(gpa, true, c);
+    try std.testing.expectEqual(@as(?anyerror, error.NotParquet), serial.err);
+    try std.testing.expectEqual(@as(?anyerror, error.NotParquet), overlapped.err);
+    // The group with the bad head never becomes ready, so no scan worker can decode it.
+    try std.testing.expectEqual(State.ready, overlapped.first);
+    try std.testing.expectEqual(State.failed, overlapped.second);
+    try std.testing.expectEqual(@as(u32, 0), overlapped.held);
+    try std.testing.expectEqual(@as(u32, 2), overlapped.arrived);
+}

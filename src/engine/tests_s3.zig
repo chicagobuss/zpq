@@ -317,6 +317,64 @@ test "bulk S3 footer probes preserve answers and error order across retries" {
     try std.testing.expectError(error.NotParquet, fakeS3AggregateJsonEnv(gpa, &fake, &keys, parallel, null, &.{}));
 }
 
+test "bulk S3 footer probes read 16 KiB of a large file, and its row data still answers as the normal probe does" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
+    const gpa = std.testing.allocator;
+    const bytes = metadata.readFileSlice("ci/fixtures/parquet/group_order.parquet", gpa) catch return error.SkipZigTest;
+    defer gpa.free(bytes);
+    const footer_len: usize = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    const split = bytes.len - 8 - footer_len;
+    // Padding between the pages and the footer puts the object past the normal probe, so the 16 KiB suffix is the
+    // footer and nothing else, and the pages sit outside it and are fetched by range.
+    const pad: usize = FOOTER_PROBE_DEFAULT;
+    const padded = try gpa.alloc(u8, bytes.len + pad);
+    defer gpa.free(padded);
+    @memcpy(padded[0..split], bytes[0..split]);
+    @memset(padded[split .. split + pad], 0);
+    @memcpy(padded[split + pad ..], bytes[split..]);
+    try std.testing.expect(padded.len > FOOTER_PROBE_DEFAULT and footer_len + 8 < 16 << 10);
+
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    try fake.serveBytes("t/big.parquet", padded);
+    // Enough files to fill the pool's request width, which is what turns the narrow probe on.
+    var keys: [POOL_SIZE][]const u8 = @splat("t/big.parquet");
+    const n: u32 = keys.len;
+    try std.testing.expect(n > READ_CONCURRENCY and n >= s3.inFlight(null));
+
+    // Footer only: one 16 KiB suffix per file, with no second GET for a footer that did not fit.
+    const count: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n", .parallelism = 4 };
+    var before_gets = fake.gets;
+    var before_bytes = fake.get_bytes;
+    const narrow = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, count, null, &.{});
+    defer gpa.free(narrow);
+    try std.testing.expectEqual(n, fake.gets - before_gets);
+    try std.testing.expect(fake.get_bytes - before_bytes <= @as(u64, n) * (16 << 10));
+    // ZPQ_S3_FOOTER_PROBE turns the narrow probe off: the same files cost the normal probe each.
+    before_gets = fake.gets;
+    before_bytes = fake.get_bytes;
+    const normal = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, count, null, &.{"ZPQ_S3_FOOTER_PROBE=1048576"});
+    defer gpa.free(normal);
+    try std.testing.expectEqual(n, fake.gets - before_gets);
+    try std.testing.expect(fake.get_bytes - before_bytes >= @as(u64, n) * (512 << 10));
+    try std.testing.expectEqualStrings(normal, narrow);
+
+    // Row data: the pages are fetched through the window after the narrow open, and answer as with the normal probe.
+    const rows: QueryArgs = .{ .inputs = &.{}, .aggregate = "sum(i * 2) AS s, count(*) AS n", .parallelism = 4 };
+    const want = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, rows, null, &.{"ZPQ_S3_FOOTER_PROBE=1048576"});
+    defer gpa.free(want);
+    before_gets = fake.gets;
+    before_bytes = fake.get_bytes;
+    const got = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, rows, 64, &.{});
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(want, got);
+    // The suffixes plus the pages' ranges, and far less than the normal probes would have read.
+    try std.testing.expect(fake.gets - before_gets > n);
+    try std.testing.expect(fake.get_bytes - before_bytes < @as(u64, n) * (512 << 10));
+}
+
 test "many files keep a count under the memory budget" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const gpa = std.testing.allocator;

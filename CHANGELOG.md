@@ -6,6 +6,10 @@
 
 - **`--summary=json` names the fast paths a query's scan took**, in a new `paths` list (`coded_group_by`, `entry_keys`, `owner_groups`, `ordered_parts` and the others in docs/output-format.md), and `--explain` lists the ones its plan commits to before it reads a row group. The names are stable, so a script or a test can tell which path answered. Answers and timings are unchanged.
 
+**Faster:**
+
+- **Opening many S3 files no longer reads 1 MiB per footer, and a scan over many S3 files overlaps its fetch batches.** Answers and error messages are unchanged.
+
 **Changed:**
 
 - **`avg()` of a DECIMAL is one DECIMAL everywhere.** `avg(x)` over DECIMAL(p, s) answers DECIMAL(q, s + q - p) with q = min(38, p + 4), the exact sum over the count rounded once, half away from zero, and every consumer reads that value: a bare column, an expression (`round(avg(x), 2)`, `avg(x) * 3`), HAVING, ORDER BY, the LIMIT cut, a window's keys and its argument, QUALIFY, a join key, a CTE, a `-o` file, a window `avg()` over a DECIMAL and an S3 fan-out. 0.6 answered a bare column as that DECIMAL but read an average inside an expression, a comparison or a window as a DOUBLE computed as DuckDB's plan does, so the same data could answer differently with a redundant FILTER, between a query and its CTE, or on arm64. A bare average's type and printed digits are unchanged, and so are `avg_state` (its exact sum and count, now ranked and compared by the same mean) and an AVG of integers or DOUBLEs, which stays DOUBLE.

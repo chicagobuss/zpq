@@ -281,6 +281,42 @@ test "a footer prefix that starts at offset 0 is checked for the leading magic" 
     try std.testing.expectError(error.NotParquet, fakeS3AggregateJsonEnv(gpa, &fake, &.{"t/footer.parquet"}, q, null, &.{"ZPQ_S3_FOOTER_PROBE=8"}));
 }
 
+test "bulk S3 footer probes preserve answers and error order across retries" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    const bytes = metadata.readFileSlice("ci/fixtures/parquet/group_order.parquet", gpa) catch return error.SkipZigTest;
+    defer gpa.free(bytes);
+    try std.testing.expect(bytes.len > 64 << 10 and bytes.len < FOOTER_PROBE_DEFAULT);
+    const corrupt = try gpa.dupe(u8, bytes);
+    defer gpa.free(corrupt);
+    corrupt[0] = 'X';
+    const encrypted = try gpa.dupe(u8, bytes);
+    defer gpa.free(encrypted);
+    @memcpy(encrypted[encrypted.len - 4 ..], "PARE");
+
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    try fake.serveBytes("t/ok.parquet", bytes);
+    try fake.serveBytes("t/bad-head.parquet", corrupt);
+    try fake.serveBytes("t/encrypted.parquet", encrypted);
+    var keys: [POOL_SIZE][]const u8 = @splat("t/ok.parquet");
+    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n", .parallelism = 1 };
+    const expected = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, q, null, &.{"ZPQ_S3_FOOTER_PROBE=1048576"});
+    defer gpa.free(expected);
+    var parallel = q;
+    parallel.parallelism = 4;
+    const got = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, parallel, null, &.{});
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(expected, got);
+
+    // The earlier bad head is found on the retry, after the later bad trailer has already been detected.
+    keys[keys.len - 2] = "t/bad-head.parquet";
+    keys[keys.len - 1] = "t/encrypted.parquet";
+    try std.testing.expectError(error.NotParquet, fakeS3AggregateJsonEnv(gpa, &fake, &keys, q, null, &.{"ZPQ_S3_FOOTER_PROBE=1048576"}));
+    try std.testing.expectError(error.NotParquet, fakeS3AggregateJsonEnv(gpa, &fake, &keys, parallel, null, &.{}));
+}
+
 test "many files keep a count under the memory budget" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const gpa = std.testing.allocator;

@@ -48,6 +48,7 @@ test "S3 fetch window caps only the Lambda default and preserves explicit overri
 /// not fit is one more GET for the missing prefix, and never a third.
 pub const FOOTER_PROBE_DEFAULT: u64 = 1 << 20;
 pub const FOOTER_PROBE_MIN: u64 = 64 << 10;
+const BULK_FOOTER_PROBE: u64 = 16 << 10;
 const FOOTER_PROBE_MAX: u64 = 16 << 20;
 
 pub fn footerProbeBytes(env: std.process.Environ) u64 {
@@ -816,8 +817,17 @@ pub fn fetchMetaBatch(
     profiler: ?*profile.Profiler,
     account: *ByteAccount,
 ) !void {
-    const permits = @min(READ_CONCURRENCY, @max(specs.len, 1));
-    const probe = if (specs.len > 0 and specs[0].footer_only) specs[0].footer_probe else footerProbeFor(ctx.env, account.limit, permits);
+    const footer_only = specs.len > 0 and specs[0].footer_only;
+    const normal_permits = @min(READ_CONCURRENCY, @max(specs.len, 1));
+    const normal_probe = if (footer_only) specs[0].footer_probe else footerProbeFor(ctx.env, account.limit, normal_permits);
+    // A scan with enough objects to fill the pool should spend its open phase on metadata. Leave most row data
+    // to range planning and the fetch window, which can move it at full concurrency alongside decoding.
+    const in_flight = s3.inFlight(ctx.env);
+    const bulk = specs.len > READ_CONCURRENCY and specs.len >= in_flight and !footer_only and
+        ctx.meta_cache == null and ctx.worker_io == null and !system.onLambda(ctx.env) and
+        winEnvValue(ctx.env, "ZPQ_S3_FOOTER_PROBE") == null and account.limit >= 2 * in_flight * BULK_FOOTER_PROBE;
+    const permits = if (bulk) in_flight else normal_permits;
+    const probe = if (bulk) BULK_FOOTER_PROBE else normal_probe;
     var arena_mutex: std.Io.Mutex = .init;
     const TaskCtx = struct {
         ctx: Context,
@@ -829,6 +839,8 @@ pub fn fetchMetaBatch(
         profiler: ?*profile.Profiler,
         account: *ByteAccount,
         probe: u64,
+        normal_probe: u64,
+        retry: bool = false,
         /// The fetching thread's profile buffer, set when the task runs.
         prof: ?*profile.Thread = null,
         /// 0 cold, 1 cached footer revalidated, 2 cached footer stale.
@@ -851,7 +863,11 @@ pub fn fetchMetaBatch(
             const span = profile.Span.begin(t.prof);
             defer span.end(.footer_fetch, profile.args(.{ t.sp.file_index, t.cache }));
             doFetchMeta(t, scratch_state.allocator()) catch |err| {
-                t.sp.err = err;
+                if (err == error.RetryWithNormalProbe) {
+                    t.sp.etag = "";
+                    t.sp.rtt_ns = 0;
+                    t.retry = true;
+                } else t.sp.err = err;
             };
         }
     };
@@ -866,10 +882,11 @@ pub fn fetchMetaBatch(
         .profiler = profiler,
         .account = account,
         .probe = probe,
+        .normal_probe = normal_probe,
     };
     // One worker loop per permit rather than one task per file: `Io.Group.concurrent` grows the thread pool on every
     // submission that finds all workers busy, so a thousand-file glob spawned a thousand.
-    {
+    for ([_]usize{ permits, normal_permits }) |workers| {
         var shared: AtomicWorkCursor(TaskCtx) = .{ .items = task_ctxs };
         const Item = struct {
             fn run(_: void, tc: *TaskCtx) std.Io.Cancelable!void {
@@ -878,8 +895,21 @@ pub fn fetchMetaBatch(
         };
         var group: std.Io.Group = .init;
         defer group.cancel(ctx.io);
-        try work_cursor.startWorkers(TaskCtx, &group, ctx.io, &shared, @min(READ_CONCURRENCY, task_ctxs.len), {}, Item.run);
+        try work_cursor.startWorkers(TaskCtx, &group, ctx.io, &shared, @min(workers, task_ctxs.len), {}, Item.run);
         try group.await(ctx.io);
+        if (!bulk) break;
+        // Keep large footers on the normal worker bound. The retry also preserves the leading magic check
+        // for objects the normal suffix would cover in full.
+        var retries: usize = 0;
+        for (task_ctxs) |tc| {
+            if (!tc.retry) continue;
+            task_ctxs[retries] = tc;
+            task_ctxs[retries].probe = normal_probe;
+            task_ctxs[retries].retry = false;
+            retries += 1;
+        }
+        if (retries == 0) break;
+        task_ctxs = task_ctxs[0..retries];
     }
     for (specs) |sp| if (sp.err) |err| {
         if (err == error.AlignedJoinSnapshotChanged or err == error.InputChanged)
@@ -1039,6 +1069,11 @@ fn populateFromTailResponse(t: anytype, scratch: std.mem.Allocator, tail_resp: h
     const footer_len: u64 = std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little);
     if (footer_len + 8 > sp.total_size) return error.NotParquet;
     const footer_actual_start = sp.total_size - 8 - footer_len;
+    if (t.probe < t.normal_probe and
+        (footer_actual_start < sp.tail_start or (sp.tail_start > 0 and sp.total_size <= t.normal_probe)))
+    {
+        return error.RetryWithNormalProbe;
+    }
     // The suffix included offset 0, so the leading magic is in hand.
     if (sp.tail_start == 0) try ensureHeadMagic(0, tail);
 
@@ -1050,7 +1085,7 @@ fn populateFromTailResponse(t: anytype, scratch: std.mem.Allocator, tail_resp: h
     sp.footer_region = footer_region;
     sp.footer_offset = footer_actual_start;
 
-    // One more GET, and only this one, when the footer did not fit in the suffix; charged before it is asked for.
+    // One more GET when the footer did not fit in the suffix; charged before it is asked for.
     if (footer_actual_start < sp.tail_start) {
         const need_len: usize = @intCast(sp.tail_start - footer_actual_start);
         t.account.add(need_len);

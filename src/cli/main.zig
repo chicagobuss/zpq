@@ -1038,8 +1038,8 @@ fn runParsedOnce(
         diagnosticPrint("zpq query: text output does not support S3 destinations\n", .{});
         return error.BadArgs;
     }
-    if (!explain and fmt == .parquet and to_stdout and try std.Io.File.stdout().isTty(io)) {
-        diagnosticPrint("zpq query: refusing to write Parquet to a terminal\n", .{});
+    if (!explain and (fmt == .parquet or fmt == .arrow) and to_stdout and try std.Io.File.stdout().isTty(io)) {
+        diagnosticPrint("zpq query: refusing to write {s} to a terminal\n", .{if (fmt == .arrow) "Arrow" else "Parquet"});
         return error.BadArgs;
     }
     if (summary and profile_out.summary == .text) {
@@ -1136,6 +1136,7 @@ fn runParsedOnce(
         .diag = diag,
         .writer = .{ .fd = if (fmt != .arrow or to_stdout) std.Io.File.stdout().handle else publication.fd orelse return error.BadOutputUrl },
     };
+    errdefer if (fmt == .arrow and to_stdout) ipc.abort();
     const query_args: engine.QueryArgs = .{
         .columnar_sink = if (fmt == .arrow) ipc.sink() else null,
         .inputs = inputs,

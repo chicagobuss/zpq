@@ -18,6 +18,9 @@ The answer is the only thing on stdout. Diagnostics, and the summary that `--sum
 Use `--format arrow -o result.arrows` to save a stream or pipe stdout to an IPC stream reader.
 It uses the same flat column types as the libzpq Arrow interface, including decimal128, temporal types,
 nullable integers, UTF-8 and binary. Each record batch holds up to 65,536 rows.
+Arrow refuses repeated leaves (including LIST and MAP), decimal precision above 38, unsupported integer widths,
+and logical annotations without a libzpq Arrow representation. The schema is checked before output begins.
+If a query fails after starting an Arrow stream on stdout, its incomplete final message signals truncation to the reader.
 
 The JSON output has no whitespace between tokens. Each row object has one key per output column, in column order:
 - for `--columns`, the order of the file's schema;

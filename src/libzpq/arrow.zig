@@ -267,7 +267,7 @@ fn presentBits(rows: []const u32, k: usize, max_def: u32) u64 {
     return bits;
 }
 
-pub fn makeArray(cols: []const Col, lo: usize, hi: usize, charge: *Charge) !Array {
+pub fn makeArray(cols: []const Col, lo: usize, hi: usize, charge: *Charge, diag: ?*zpq.core.diag.Diag) !Array {
     const own = try Storage.create();
     var out: Array = .{ .length = @intCast(hi - lo), .n_buffers = 1, .release = releaseArray, .private_data = own };
     errdefer releaseArray(&out);
@@ -302,7 +302,10 @@ pub fn makeArray(cols: []const Col, lo: usize, hi: usize, charge: *Charge) !Arra
             var len: usize = 0;
             for (lo..hi) |row| if (!zpq.core.expr.agg.isRowNull(col.col, row)) {
                 const str = value(v, row);
-                if (f[0] == 'u' and !std.unicode.utf8ValidateSlice(str)) return error.InvalidUtf8;
+                if (f[0] == 'u' and !std.unicode.utf8ValidateSlice(str)) {
+                    zpq.core.diag.Diag.setColumn(diag, col.name);
+                    return error.InvalidUtf8;
+                }
                 len = std.math.add(usize, len, str.len) catch return error.ResultTooLarge;
             };
             if (len > std.math.maxInt(i32)) return error.ArrowBinaryBatchTooLarge;
@@ -393,7 +396,7 @@ pub const State = struct {
             const cancelled = self.cancelled;
             _ = c.pthread_mutex_unlock(&self.lock);
             if (cancelled) return error.Cancelled;
-            var array = try makeArray(cols, at, end, &self.charge);
+            var array = try makeArray(cols, at, end, &self.charge, null);
             _ = c.pthread_mutex_lock(&self.lock);
             defer _ = c.pthread_mutex_unlock(&self.lock);
             if (self.cancelled) {

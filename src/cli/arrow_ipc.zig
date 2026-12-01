@@ -146,6 +146,7 @@ pub const Stream = struct {
     writer: zpq.engine.StdoutWriter,
     types: []Type = &.{},
     rows: usize = 0,
+    open: bool = false,
 
     pub fn sink(s: *Stream) zpq.engine.ColumnarSink {
         return .{ .ctx = s, .schema_fn = schema, .batch_fn = batch };
@@ -175,6 +176,7 @@ pub const Stream = struct {
             m.link(at + 16, try m.vector(0, 4, 4));
         }
         try m.write(&s.writer);
+        s.open = true;
     }
     fn batch(ptr: *anyopaque, cols: []const Col, lo: usize, hi: usize) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
@@ -183,8 +185,8 @@ pub const Stream = struct {
             var end = @min(hi, at + arrow.batch_rows);
             var arr = while (true) {
                 var charge: arrow.Charge = .{ .cap = s.cap };
-                break arrow.makeArray(cols, at, end, &charge) catch |err| {
-                    if (err != error.ResultTooLarge or end - at == 1) return err;
+                break arrow.makeArray(cols, at, end, &charge, s.diag) catch |err| {
+                    if ((err != error.ResultTooLarge and err != error.ArrowBinaryBatchTooLarge) or end - at == 1) return err;
                     end = at + (end - at) / 2;
                     continue;
                 };
@@ -244,8 +246,54 @@ pub const Stream = struct {
             try s.writer.writeAll(zeros[0 .. std.mem.alignForward(usize, buf.len, 8) - buf.len]);
         }
     }
+    pub fn abort(s: *Stream) void {
+        if (!s.open) return;
+        // EOF at a message boundary is valid IPC. Advertise metadata that never arrives.
+        s.writer.writeAll("\xff\xff\xff\xff\x08\x00\x00\x00") catch return;
+        s.writer.flush() catch {};
+    }
     pub fn finish(s: *Stream) !void {
         try s.writer.writeAll("\xff\xff\xff\xff\x00\x00\x00\x00");
         try s.writer.flush();
+        s.open = false;
     }
 };
+
+test "Arrow IPC framing and eight-byte record buffer padding" {
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var types = [_]Type{.{ .kind = .int, .bits = 8 }};
+    var s: Stream = .{ .arena = std.testing.allocator, .cap = 1024, .diag = null, .writer = .{ .sink = &sink.writer }, .types = &types };
+    const values = [_]u8{ 10, 0, 30 };
+    var buffers = [_]?*const anyopaque{ &@as(u8, 5), &values };
+    var child: arrow.Array = .{ .length = 3, .null_count = 1, .buffers = &buffers, .n_buffers = 2 };
+    var children = [_]*arrow.Array{&child};
+    try s.record(.{ .length = 3, .n_children = 1, .children = &children });
+    try s.finish();
+    const bytes = sink.written();
+    try std.testing.expectEqualSlices(u8, "\xff\xff\xff\xff", bytes[0..4]);
+    const meta_len = std.mem.readInt(u32, bytes[4..8], .little);
+    try std.testing.expectEqual(0, meta_len % 8);
+    const body = bytes[8 + meta_len ..];
+    try std.testing.expectEqualSlices(u8, &.{ 5, 0, 0, 0, 0, 0, 0, 0, 10, 0, 30, 0, 0, 0, 0, 0 }, body[0..16]);
+    try std.testing.expectEqualSlices(u8, "\xff\xff\xff\xff\x00\x00\x00\x00", body[16..]);
+}
+
+test "Arrow IPC empty schema stream has one schema and an end marker" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var s: Stream = .{ .arena = arena.allocator(), .cap = 1024, .diag = null, .writer = .{ .sink = &sink.writer } };
+    try Stream.schema(&s, &.{});
+    try s.finish();
+    const bytes = sink.written();
+    const len = std.mem.readInt(u32, bytes[4..8], .little);
+    const meta = bytes[8..][0..len];
+    const msg = std.mem.readInt(u32, meta[0..4], .little);
+    try std.testing.expectEqual(1, meta[msg + 6]); // MessageHeader.Schema
+    const header = msg + 8 + std.mem.readInt(u32, meta[msg + 8 ..][0..4], .little);
+    const fields = header + 4 + std.mem.readInt(u32, meta[header + 4 ..][0..4], .little);
+    try std.testing.expectEqual(0, std.mem.readInt(u32, meta[fields..][0..4], .little));
+    try std.testing.expectEqualSlices(u8, "\xff\xff\xff\xff\x00\x00\x00\x00", bytes[8 + len ..]);
+}

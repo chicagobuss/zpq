@@ -479,6 +479,10 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         r.addArg("--");
         r.addArtifactArg(safe.fanout_tests);
     };
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "arrow-ipc", "plain", 120)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/arrow_ipc.py", "--work", parquet_dir, "--cli" });
+        r.addArtifactArg(fast.cli);
+    };
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "check-self", "plain", 900)) |r| {
         r.addArg("--");
         r.addArtifactArg(runner);

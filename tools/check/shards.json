@@ -3,7 +3,7 @@
   "shards": {
     "units-core": {"stages": ["units-core"], "minutes": 25},
     "units": {"stages": ["units-lambda", "units-cli", "units-service", "units-libzpq"], "minutes": 3},
-    "cases": {"stages": ["integration", "check-self", "bench-self", "release-checks", "fanout-self", "cases-fresh-1"], "minutes": 4},
+    "cases": {"stages": ["integration", "arrow-ipc", "check-self", "bench-self", "release-checks", "fanout-self", "cases-fresh-1"], "minutes": 4},
     "cases-2": {"stages": ["cases-fresh-2"], "minutes": 3},
     "cases-3": {"stages": ["cases-fresh-3"], "minutes": 3},
     "corpus": {"stages": ["corpus", "corpus-odd", "canonical"], "minutes": 4},

@@ -1,4 +1,7 @@
 {
+ "setups": {
+  "avg_exact": "CREATE MACRO p10(k) AS ('1' || repeat('0', k))::HUGEINT;\nCREATE MACRO avg_u(s, n, k) AS CASE WHEN n = 0 THEN NULL ELSE sign(s)::HUGEINT * ((abs(s)::HUGEINT * p10(k)) // n::HUGEINT + CASE WHEN 2 * ((abs(s)::HUGEINT * p10(k)) % n::HUGEINT) >= n::HUGEINT THEN 1 ELSE 0 END) END;\nCREATE MACRO un(x) AS replace(x::VARCHAR, '.', '')::HUGEINT;\nCREATE MACRO pad(u, sc) AS repeat('0', greatest(sc + 1 - length(abs(u)::VARCHAR), 0)) || abs(u)::VARCHAR;\nCREATE MACRO ds(u, sc) AS CASE WHEN u IS NULL THEN NULL ELSE (CASE WHEN u < 0 THEN '-' ELSE '' END) || (CASE WHEN sc = 0 THEN abs(u)::VARCHAR ELSE left(pad(u, sc), length(pad(u, sc)) - sc) || '.' || right(pad(u, sc), sc) END) END;"
+ },
  "fixtures": [
   {
    "name": "wn",
@@ -288,7 +291,8 @@
    ],
    "oracle": {
     "compare": "written_sql",
-    "sql": "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING) AS a, count(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS b, avg(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c, avg(m) OVER (PARTITION BY h ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS d FROM '{fixture:wn}'"
+    "sql": "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING) AS a, count(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS b, avg(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS c, CAST(ds(avg_u(sum(un(m)) OVER (PARTITION BY h ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), count(m) OVER (PARTITION BY h ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 4), 7) AS DECIMAL(16,7)) AS d FROM '{fixture:wn}'",
+    "setup": "avg_exact"
    }
   },
   {
@@ -334,7 +338,8 @@
    ],
    "oracle": {
     "compare": "written_sql",
-    "sql": "SELECT id, sum(m) OVER (PARTITION BY g ORDER BY id) AS s, avg(m) OVER (PARTITION BY g ORDER BY id) AS a, sum(dc4) OVER (PARTITION BY h) AS s4, avg(dc4) OVER (PARTITION BY h) AS a4, sum(wide) OVER (ORDER BY id) AS sw, avg(wide) OVER (PARTITION BY g) AS aw, min(m) OVER (PARTITION BY g) AS lo, max(dc4) OVER (ORDER BY id) AS hi FROM '{fixture:wn}'"
+    "sql": "SELECT id, sum(m) OVER (PARTITION BY g ORDER BY id) AS s, CAST(ds(avg_u(sum(un(m)) OVER (PARTITION BY g ORDER BY id), count(m) OVER (PARTITION BY g ORDER BY id), 4), 7) AS DECIMAL(16,7)) AS a, sum(dc4) OVER (PARTITION BY h) AS s4, CAST(ds(avg_u(sum(un(dc4)) OVER (PARTITION BY h), count(dc4) OVER (PARTITION BY h), 4), 5) AS DECIMAL(8,5)) AS a4, sum(wide) OVER (ORDER BY id) AS sw, CAST(ds(avg_u(sum(un(wide)) OVER (PARTITION BY g), count(wide) OVER (PARTITION BY g), 4), 8) AS DECIMAL(29,8)) AS aw, min(m) OVER (PARTITION BY g) AS lo, max(dc4) OVER (ORDER BY id) AS hi FROM '{fixture:wn}'",
+    "setup": "avg_exact"
    }
   },
   {
@@ -1056,7 +1061,8 @@
    ],
    "oracle": {
     "compare": "written_sql",
-    "sql": "SELECT id, sum(d) OVER (PARTITION BY id) AS s, sum(d) OVER (PARTITION BY id ORDER BY id) AS t, avg(d) OVER (PARTITION BY id) AS a FROM '{fixture:ww}'"
+    "sql": "SELECT id, sum(d) OVER (PARTITION BY id) AS s, sum(d) OVER (PARTITION BY id ORDER BY id) AS t, CAST(ds(avg_u(sum(un(d)) OVER (PARTITION BY id), count(d) OVER (PARTITION BY id), 0), 0) AS DECIMAL(38,0)) AS a FROM '{fixture:ww}'",
+    "setup": "avg_exact"
    }
   },
   {

@@ -16,6 +16,7 @@
   "case_parts": 3,
   "case_seconds": {
     "agg.json": 7,
+    "avg_decimal.json": 3,
     "bloom.json": 27,
     "cli_avg.json": 1,
     "cli_conform.json": 1,

@@ -15,7 +15,8 @@ const coalescer = @import("coalescer.zig");
 const profile = @import("../profile.zig");
 const scan = @import("../core/scan.zig");
 const metadata = @import("../core/parquet/metadata.zig");
-const Diag = @import("../core/diag.zig").Diag;
+const diag_mod = @import("../core/diag.zig");
+const Diag = diag_mod.Diag;
 
 pub const Gate = scan.RowGroupGate;
 
@@ -59,10 +60,16 @@ pub const RowGroup = struct {
     pending: std.atomic.Value(u64) = .init(0),
     state: std.atomic.Value(u32) = .init(State.waiting),
     items_done: std.atomic.Value(u32) = .init(0),
+    bad_head: bool = false,
 
     fn landed(ctx: *anyopaque, bytes: usize) void {
         const rg: *RowGroup = @ptrCast(@alignCast(ctx));
         if (rg.pending.fetchSub(bytes, .acq_rel) != bytes) return;
+        // Check before the scan can consume this group and give back its pages.
+        for (rg.jobs) |job| if (job.range.start == 0 and job.target.len >= 4 and !metadata.hasLeadingMagic(job.target)) {
+            rg.bad_head = true;
+            return;
+        };
         const prev = rg.state.cmpxchgStrong(State.waiting, State.ready, .acq_rel, .acquire);
         if (prev) |p| {
             // Finished by the scan while in flight: nobody will release it but us.
@@ -129,6 +136,8 @@ pub fn Fetcher(comptime Pool: type) type {
         profiler: ?*profile.Profiler,
         /// The fetch thread's executor, as the up-front fetch builds its own.
         executor: *const fn (std.mem.Allocator) std.Io.Threaded,
+        /// Keep one admitted batch ready to use the pool as the preceding batch's requests finish.
+        lookahead: bool = false,
         /// This query's data wave, shared by every batch. Footer and Bloom fetches do not use it.
         wave: s3.DataWave = .{},
         thread: ?std.Thread = null,
@@ -163,6 +172,11 @@ pub fn Fetcher(comptime Pool: type) type {
             const w = &self.window;
             var exec = self.executor(w.gpa);
             defer exec.deinit();
+            const io = exec.io();
+            var pending: ?std.Io.Future(BatchResult) = null;
+            defer if (pending) |*batch| {
+                _ = batch.cancel(io);
+            };
             var next: usize = 0;
             // Slow start, for a reader that may stop early (a print's `--limit`): the first batch is one row group, so
             // the first rows are ready soon and little is fetched for nothing; each batch may then take twice the last,
@@ -192,93 +206,110 @@ pub fn Fetcher(comptime Pool: type) type {
                     next += 1;
                 }
                 if (bytes == 0) {
-                    if (next == first) w.waitRelease();
+                    if (next == first) {
+                        // Report a failed request before waiting for a consumer it may have left blocked.
+                        if (pending != null) try self.finishBatch(io, &pending) else w.waitRelease();
+                    }
                     continue;
                 }
                 cap = @min(w.batch, @max(cap, bytes) * 2);
-                var arena_state = std.heap.ArenaAllocator.init(w.gpa);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
-                var jobs: std.ArrayList(s3.FetchJob) = .empty;
-                for (w.order[first..next]) |rg| {
-                    if (rg.state.load(.acquire) == State.dropped) {
-                        // Only a group this batch charged. One the admission loop skipped was never added to
-                        // `submitted`, and releasing it lets the next group in on a charge that is still held.
-                        if (rg.admitted and rg.jobs.len == 0) w.release(rg);
+                const groups = w.order[first..next];
+                if (self.lookahead) {
+                    if (io.concurrent(runBatch, .{ self, io, groups })) |batch| {
+                        var started = batch;
+                        errdefer _ = started.cancel(io);
+                        try self.finishBatch(io, &pending);
+                        pending = started;
                         continue;
-                    }
-                    for (rg.copied) |c| @memcpy(c.dst, c.src);
-                    if (rg.jobs.len == 0) {
-                        const prev = rg.state.cmpxchgStrong(State.waiting, State.ready, .acq_rel, .acquire);
-                        if (prev) |p| {
-                            if (p == State.dropped) w.release(rg);
-                        } else wakeAll(&rg.state);
-                        continue;
-                    }
-                    try jobs.appendSlice(arena, rg.jobs);
+                    } else |_| {}
                 }
-                // The spans were chosen before admission and already sit in each row group's buffer. Merging here
-                // would allocate a scratch the window never charged.
-                const planned = try planDispatch(arena, jobs.items);
-                w.stats.bytes += try s3.fetchJobs(
-                    exec.io(),
-                    self.pool,
-                    w.gpa,
-                    arena,
-                    self.creds,
-                    planned.fetches,
-                    self.workers,
-                    self.profiler,
-                    &self.wave,
-                    w.diag,
-                );
-                for (planned.held) |h| {
-                    @memcpy(h.dst, h.src);
-                    if (h.landed) |l| l.f(l.ctx, h.dst.len);
-                }
-                for (planned.fetches) |j| {
-                    if (j.range.start == 0 and j.target.len >= 4 and !metadata.hasLeadingMagic(j.target)) {
-                        return error.NotParquet;
-                    }
-                }
+                try self.finishBatch(io, &pending);
+                w.stats.bytes += try self.fetchBatch(io, groups, w.diag);
                 w.stats.batches += 1;
             }
+            try self.finishBatch(io, &pending);
+        }
+
+        const BatchResult = struct { bytes: anyerror!u64, diag: Diag };
+
+        fn runBatch(self: *Self, io: std.Io, groups: []*RowGroup) BatchResult {
+            var diag: Diag = .{};
+            const bytes = self.fetchBatch(io, groups, &diag);
+            return .{ .bytes = bytes, .diag = diag };
+        }
+
+        fn finishBatch(self: *Self, io: std.Io, pending: *?std.Io.Future(BatchResult)) !void {
+            const batch = if (pending.*) |*p| p else return;
+            const result = batch.await(io);
+            pending.* = null;
+            self.window.stats.bytes += result.bytes catch |err| {
+                // Report in admission order even when a later batch finishes first.
+                const diag = self.window.diag;
+                if (result.diag.input) |name| Diag.setInput(diag, name, result.diag.cause);
+                if (result.diag.detail == .s3_request) diag_mod.setS3Failure(diag, result.diag.detail.s3_request);
+                return err;
+            };
+            self.window.stats.batches += 1;
+        }
+
+        fn fetchBatch(self: *Self, io: std.Io, groups: []*RowGroup, diag: ?*Diag) !u64 {
+            const w = &self.window;
+            var arena_state = std.heap.ArenaAllocator.init(w.gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var jobs: std.ArrayList(s3.FetchJob) = .empty;
+            for (groups) |rg| {
+                if (rg.state.load(.acquire) == State.dropped) {
+                    // An admitted group skipped before dispatch has no completion callback to release it.
+                    if (rg.admitted) w.release(rg);
+                    continue;
+                }
+                for (rg.copied) |c| @memcpy(c.dst, c.src);
+                if (rg.jobs.len == 0) {
+                    const prev = rg.state.cmpxchgStrong(State.waiting, State.ready, .acq_rel, .acquire);
+                    if (prev) |p| {
+                        if (p == State.dropped) w.release(rg);
+                    } else wakeAll(&rg.state);
+                    continue;
+                }
+                try jobs.appendSlice(arena, rg.jobs);
+            }
+            const planned = try planDispatch(arena, jobs.items);
+            const fetched = try s3.fetchJobs(
+                io,
+                self.pool,
+                w.gpa,
+                arena,
+                self.creds,
+                planned,
+                self.workers,
+                self.profiler,
+                &self.wave,
+                diag,
+            );
+            for (groups) |rg| if (rg.bad_head) return error.NotParquet;
+            return fetched;
         }
     };
 }
 
-const Held = struct {
-    dst: []u8,
-    src: []const u8,
-    landed: ?s3.Landed,
-};
-
-/// The requests for one admitted window, in fetch order. The bytes are already the planned spans; this does not
-/// merge or allocate.
+/// Stable filter-first order for the requests whose targets already sit in the admitted buffers.
 fn planDispatch(
     arena: std.mem.Allocator,
     jobs: []const s3.FetchJob,
-) !struct { fetches: []s3.FetchJob, held: []Held } {
-    if (jobs.len == 0) return .{ .fetches = &.{}, .held = &.{} };
-    var fetches: std.ArrayList(s3.FetchJob) = .empty;
-    try fetches.appendSlice(arena, jobs);
-    if (fetches.items.len > 1) {
-        var front: std.ArrayList(s3.FetchJob) = .empty;
-        var back: std.ArrayList(s3.FetchJob) = .empty;
-        for (fetches.items) |j| {
-            if (j.urgent) try front.append(arena, j) else try back.append(arena, j);
-        }
-        var n: usize = 0;
-        for (front.items) |j| {
-            fetches.items[n] = j;
-            n += 1;
-        }
-        for (back.items) |j| {
-            fetches.items[n] = j;
-            n += 1;
-        }
+) ![]const s3.FetchJob {
+    var urgent: usize = 0;
+    for (jobs) |job| urgent += @intFromBool(job.urgent);
+    if (urgent == 0 or urgent == jobs.len) return jobs;
+    const ordered = try arena.alloc(s3.FetchJob, jobs.len);
+    var front: usize = 0;
+    var back: usize = urgent;
+    for (jobs) |job| {
+        const at = if (job.urgent) &front else &back;
+        ordered[at.*] = job;
+        at.* += 1;
     }
-    return .{ .fetches = fetches.items, .held = &.{} };
+    return ordered;
 }
 
 /// The window's accounting, shared by the fetcher and the scan workers' gates.
@@ -473,7 +504,8 @@ test "a copied-only group dropped after it is admitted releases its charge" {
 test "only a reader that may stop early starts its fetch at one row group" {
     if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
     const gpa = std.testing.allocator;
-    for ([_]bool{ false, true }) |slow| {
+    const Mode = enum { plain, slow, lookahead };
+    for ([_]Mode{ .plain, .slow, .lookahead }) |mode| {
         var bufs: [4][]align(page) u8 = undefined;
         for (&bufs) |*b| b.* = try mapBuffer(page);
         defer for (bufs) |b| unmapBuffer(b);
@@ -487,8 +519,9 @@ test "only a reader that may stop early starts its fetch at one row group" {
         }
         var fetcher = try startCopied(gpa, &order);
         fetcher.window.limit = 4 * page;
-        fetcher.window.batch = 4 * page;
-        fetcher.window.slow_start = slow;
+        fetcher.window.batch = if (mode == .lookahead) page else 4 * page;
+        fetcher.window.slow_start = mode == .slow;
+        fetcher.lookahead = mode == .lookahead;
         // On this thread, so the batches are counted when it returns.
         fetcher.runErr() catch |err| {
             stopCopied(gpa, &fetcher);
@@ -496,8 +529,12 @@ test "only a reader that may stop early starts its fetch at one row group" {
         };
         stopCopied(gpa, &fetcher);
         for (&groups) |*g| try std.testing.expectEqual(State.ready, g.state.load(.acquire));
-        // One row group, then two, then the last; or, taking every row group, all four in one batch.
-        try std.testing.expectEqual(@as(u64, if (slow) 3 else 1), fetcher.window.stats.batches);
+        // Slow start grows 1, 2, 1. Lookahead keeps its one-page batch cap.
+        try std.testing.expectEqual(@as(u64, switch (mode) {
+            .plain => 1,
+            .slow => 3,
+            .lookahead => 4,
+        }), fetcher.window.stats.batches);
     }
 }
 
@@ -512,10 +549,9 @@ test "dispatch fetches the admitted spans and does not allocate a second buffer"
         .{ .bucket = "b", .key = "k", .range = .{ .start = 100, .end = 108 }, .target = &storage[1], .urgent = true },
     };
     const planned = try planDispatch(arena, &jobs);
-    try std.testing.expectEqual(@as(usize, 2), planned.fetches.len);
-    try std.testing.expectEqual(@as(usize, 0), planned.held.len);
-    try std.testing.expect(planned.fetches[0].urgent);
+    try std.testing.expectEqual(@as(usize, 2), planned.len);
+    try std.testing.expect(planned[0].urgent);
     var charged: u64 = 0;
-    for (planned.fetches) |j| charged += j.target.len;
+    for (planned) |j| charged += j.target.len;
     try std.testing.expectEqual(@as(u64, 16), charged);
 }

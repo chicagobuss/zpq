@@ -787,6 +787,8 @@ const RemoteInputs = struct {
                 .workers = s3.inFlight(self.ctx.env),
                 .profiler = self.args.profiler,
                 .executor = readExecutor,
+                .lookahead = !self.fetch_window.always and specs.len >= s3.inFlight(self.ctx.env) and
+                    self.ctx.meta_cache == null and self.ctx.worker_io == null and !system.onLambda(self.ctx.env),
                 .wave = .{ .cap = .init(s3.firstWaveCap(self.ctx.env)), .full = s3.inFlight(self.ctx.env) },
             };
             self.s3_fetcher.* = f;

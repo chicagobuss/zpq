@@ -13,7 +13,9 @@ pub const Limits = struct {
     /// How deep a computed expression nests. Class: recursion, and memory: the evaluator materializes a full column per
     /// node, and `max_memory` is not enforced on that path, so this is the only bound on it. One budget covers the
     /// expression and predicate trees together (a CASE condition is a predicate whose comparisons hold expressions), so a
-    /// crossing continues the count where it was and never restarts it. The expression core lifts it (EC5).
+    /// crossing continues the count where it was and never restarts it: a condition starts at the level of the CASE that
+    /// holds it, and the expressions a comparison holds start one level below the group the comparison is in. Lowering
+    /// counts the same way, and what it admits binding must too. The expression core lifts the cap (EC5).
     expression_depth: u32 = 32,
 
     /// How deep grouping parentheses nest in a filter. Class: recursion; evaluation also keeps one selection copy per OR
@@ -53,7 +55,8 @@ pub const Limits = struct {
     /// Instructions a compiled regular expression may have; counted repetitions multiply their body. Class: size.
     regex_insts: u32 = 1 << 16,
 
-    /// A predicate tree binds to up to this many nodes (an AND, an OR and a NOT) per grouping level.
+    /// A predicate tree binds to up to this many nodes (an AND, an OR and a NOT) per grouping level: the unit its depth
+    /// is counted in, against the expression's one level per node.
     pub const bind_levels_per_group: u32 = 3;
 
     /// How deep a bound predicate tree may be: every grouping level binds to up to `bind_levels_per_group` nodes.
@@ -67,9 +70,10 @@ pub const Limits = struct {
         return 3 * self.predicateBindDepth() + 16;
     }
 
-    /// The grouping level a predicate bound `bind_depth` levels deep is at, rounded up.
+    /// The grouping level a predicate bound `bind_depth` levels deep is at, rounded down: a flat AND, OR or NOT is not a
+    /// grouping parenthesis and stays on the level it started on, as it does in lowering.
     pub fn groupLevel(bind_depth: u32) u32 {
-        return std.math.divCeil(u32, bind_depth, bind_levels_per_group) catch unreachable;
+        return bind_depth / bind_levels_per_group;
     }
 };
 
@@ -81,7 +85,8 @@ test "derived limits keep the values they replaced" {
     try std.testing.expectEqual(@as(u32, 96), default.predicateBindDepth());
     try std.testing.expectEqual(@as(u32, 304), default.planJsonDepth());
     try std.testing.expectEqual(@as(u32, 0), Limits.groupLevel(0));
-    try std.testing.expectEqual(@as(u32, 1), Limits.groupLevel(1));
+    try std.testing.expectEqual(@as(u32, 0), Limits.groupLevel(2));
     try std.testing.expectEqual(@as(u32, 1), Limits.groupLevel(3));
-    try std.testing.expectEqual(@as(u32, 2), Limits.groupLevel(4));
+    try std.testing.expectEqual(@as(u32, 1), Limits.groupLevel(5));
+    try std.testing.expectEqual(@as(u32, 2), Limits.groupLevel(6));
 }

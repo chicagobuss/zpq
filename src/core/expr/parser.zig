@@ -325,10 +325,10 @@ pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Expr, file: *const sche
     return bindSyntaxAt(arena, node, file, diag, 0);
 }
 
-/// `bindSyntax` for an expression that hangs one level below a predicate `outer` grouping levels deep (a comparison's
+/// `bindSyntax` for an expression that starts at `level`, counted from the top of the tree it hangs in (a comparison's
 /// side): the budget carries across.
-pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, outer: u32) Error!ast.Expr {
-    return bindSyntaxAt(arena, node, file, diag, outer + 1);
+pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, level: u32) Error!ast.Expr {
+    return bindSyntaxAt(arena, node, file, diag, level);
 }
 
 fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Expr {

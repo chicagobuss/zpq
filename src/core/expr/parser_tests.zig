@@ -41,7 +41,7 @@ test "bool_or and bool_and are max and min, of a BOOLEAN only" {
     try testing.expectError(error.TypeMismatch, bindAggregate(.max, null, null, null, "bool_or", null, false, true));
 }
 
-fn fakeFile(arena: std.mem.Allocator, names: []const []const u8, types: []const schema.Type) !schema.FileMetaData {
+pub fn fakeFile(arena: std.mem.Allocator, names: []const []const u8, types: []const schema.Type) !schema.FileMetaData {
     // Build a minimal FileMetaData with a flat schema: one root group +
     // one leaf per name. Enough for findColumnIndex / getColumnSchema.
     var elems: std.ArrayList(schema.SchemaElement) = .empty;
@@ -951,13 +951,12 @@ test "bind: one depth budget spans a CASE condition and the expressions it compa
     defer arena.deinit();
     const a = arena.allocator();
     const file = try fakeFile(a, &.{"x"}, &.{.INT32});
-    // A crossing is one level on each side, so a level of the alternation costs two of the 32 an expression has: 16
-    // nested CASEs bind and the 17th, whose condition would sit past the budget, is refused. Before the budget
-    // carried, every condition restarted at zero and this nested as deep as the request's JSON allowed.
-    const within = MAX_EXPR_DEPTH / 2;
-    _ = try bindSyntax(a, try alternating(a, within), &file, null);
-    try testing.expectError(error.FilterTooDeep, bindSyntax(a, try alternating(a, within + 1), &file, null));
-    try testing.expectError(error.FilterTooDeep, bindSyntax(a, try alternating(a, 200), &file, null));
+    // A condition starts at its CASE's level and what its comparison holds one level below, so each CASE sits one
+    // level below the last: 32 nested CASEs bind and the 33rd, whose comparison would hold a 33rd level, is refused.
+    // Before the budget carried, every condition restarted at zero and this nested as deep as the plan's JSON allowed.
+    _ = try bindSyntax(a, try alternating(a, MAX_EXPR_DEPTH), &file, null);
+    try testing.expectError(error.ExpressionTooDeep, bindSyntax(a, try alternating(a, MAX_EXPR_DEPTH + 1), &file, null));
+    try testing.expectError(error.ExpressionTooDeep, bindSyntax(a, try alternating(a, 200), &file, null));
 }
 
 test "parse: a CASE condition's groups continue the expression's depth" {
@@ -977,6 +976,33 @@ test "parse: a CASE condition's groups continue the expression's depth" {
             _ = try parseExprOnly(a, text.items, &file, null);
         } else {
             try testing.expectError(error.FilterTooDeep, parseExprOnly(a, text.items, &file, null));
+        }
+    }
+}
+
+test "parse and bind: a flat condition in a CASE at the depth limit takes the fragment and structured routes alike" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{"a"}, &.{.INT64});
+    // The CASE is two levels (itself and its values), so the 30th wrapper is the last it fits under; a 31st is refused
+    // on both routes by the height of the tree. The structured route binds the condition a level lower, which a flat
+    // AND, OR or NOT must survive.
+    for ([_]usize{ 29, 30, 31 }) |wrappers| {
+        for ([_][]const u8{
+            "CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END",
+            "CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END",
+            "CASE WHEN NOT a > 1 THEN 1 ELSE 0 END",
+        }) |value| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..wrappers) |_| try text.appendSlice(a, "a + (");
+            try text.appendSlice(a, value);
+            for (0..wrappers) |_| try text.append(a, ')');
+            const fragment: ?anyerror = if (parseExprOnly(a, text.items, &file, null)) |_| null else |err| err;
+            const items = try parseSelectSyntax(a, text.items);
+            const structured: ?anyerror = if (bindSyntax(a, items[0].expr, &file, null)) |_| null else |err| err;
+            try testing.expectEqual(fragment, structured);
+            try testing.expectEqual(@as(?anyerror, if (wrappers == 31) error.ExpressionTooDeep else null), structured);
         }
     }
 }

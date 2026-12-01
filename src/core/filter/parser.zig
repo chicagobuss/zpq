@@ -81,14 +81,14 @@ fn intoError(err: anyerror) Error {
 }
 
 /// `left op right`, each side bound as an expression: kinds that compare (`ast.ExprCompare`), and times only against
-/// times in the same unit. The sides hang below this predicate, `depth` bind levels deep, and continue its count.
+/// times in the same unit. The sides hang one level below the group this predicate, `depth` bind levels deep, is in.
 fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator, right: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Filter {
     const expr_parser = @import("../expr/parser.zig");
     const expr_ast = @import("../expr/ast.zig");
     const sides = try arena.alloc(expr_ast.Expr, 2);
-    const outer = Limits.groupLevel(depth);
-    sides[0] = expr_parser.bindSyntaxIn(arena, left, file, diag, outer) catch |err| return intoError(err);
-    sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, outer) catch |err| return intoError(err);
+    const level = Limits.groupLevel(depth) + 1;
+    sides[0] = expr_parser.bindSyntaxIn(arena, left, file, diag, level) catch |err| return intoError(err);
+    sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, level) catch |err| return intoError(err);
     if (expr_ast.Type.promote(sides[0].typeOf(), sides[1].typeOf()) == null)
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step; zpq's DOUBLE lane would compare other values.
@@ -173,10 +173,12 @@ pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Predicate, file: *const
     return bindSyntaxAt(arena, node, file, diag, 0);
 }
 
-/// `bindSyntax` for a predicate that hangs one level below an expression `outer` levels deep (a CASE's WHEN): the
-/// budget carries across, in this tree's units (`Limits.bind_levels_per_group` per level).
+/// `bindSyntax` for a predicate in an expression `outer` levels deep (a CASE's WHEN): the budget carries across, in
+/// this tree's units (`Limits.bind_levels_per_group` per level). The condition starts at its CASE's own level, so a
+/// flat AND, OR or NOT in a CASE at the limit still has the levels of its group, as in lowering; what its comparisons
+/// hold starts a level below that (`bindExprCompare`), which is what makes a CASE nested in its own condition deeper.
 pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, diag: ?*Diag, outer: u32) Error!ast.Filter {
-    return bindSyntaxAt(arena, node, file, diag, (outer + 1) * Limits.bind_levels_per_group);
+    return bindSyntaxAt(arena, node, file, diag, outer * Limits.bind_levels_per_group);
 }
 
 fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Filter {

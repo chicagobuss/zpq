@@ -143,7 +143,7 @@ pub const Lower = struct {
                             .operand = self.operand(operand_node) catch return error.UnsupportedCase,
                             .op = .Eq,
                             .value = try self.literal(when),
-                        } } else try self.predicate(when, depth + 1),
+                        } } else try self.caseCondition(when, depth),
                         .then = try self.nullable(cs.when_exprs.items[i * 2 + 1], depth + 1),
                     };
                 }
@@ -154,6 +154,13 @@ pub const Lower = struct {
         };
     }
 
+    /// The condition of a CASE at `depth`: a predicate one level below it, so the two trees share one count. A CASE with
+    /// no level left below it is nested too deep as an expression, not as a filter.
+    fn caseCondition(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Predicate {
+        if (depth + 1 > parser.MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+        return self.predicate(node, depth + 1);
+    }
+
     /// A function that is a spelling of a CASE, which the binder, the batch evaluator and every strategy already run:
     /// `nullif(x, v)` is `CASE WHEN x = v THEN NULL ELSE x END`. Its first argument is a column (the CASE's condition
     /// compares a column with a literal) and its second a literal; any other form is no function zpq has, and refuses.
@@ -162,7 +169,7 @@ pub const Lower = struct {
             if (f.args.count != 3) return error.WrongArity;
             if (f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0) return error.ExpectedRParen;
             const whens = try self.arena.alloc(syntax.Expr.When, 1);
-            whens[0] = .{ .cond = try self.predicate(f.args.items[0] orelse return error.SqlParseError, depth + 1), .then = try self.nullable(f.args.items[1], depth + 1) };
+            whens[0] = .{ .cond = try self.caseCondition(f.args.items[0] orelse return error.SqlParseError, depth), .then = try self.nullable(f.args.items[1], depth + 1) };
             return .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(f.args.items[2], depth + 1) } };
         }
         const is_concat = std.ascii.eqlIgnoreCase(func, "concat");

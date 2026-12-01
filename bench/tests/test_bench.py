@@ -247,6 +247,22 @@ class CsvSuite(unittest.TestCase):
         self.assertNotIn("csv", suites.SUITES)  # 21 GB of inputs: asked for by name, never a default
 
 
+class ExpressionSuite(unittest.TestCase):
+    def test_default_only_plans_every_expression_case(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "reads-sf1" / "bench100.parquet"
+            source.parent.mkdir()
+            source.touch()
+            old, suites.DATA = suites.DATA, Path(d)
+            try:
+                ids = {c["id"] for c in suites.expressions()}
+                planned = suites.cases(only=sorted(ids))
+            finally:
+                suites.DATA = old
+        self.assertEqual(len(ids), 7)
+        self.assertEqual({c["id"] for c in planned}, ids)
+
+
 @unittest.skipUnless(engines.POLARS.is_file(), "no Polars 2 interpreter")
 class PolarsAnswer(unittest.TestCase):
     def test_a_scalar_returning_plan_is_one_positional_cell(self):

@@ -14,7 +14,7 @@ FAIR = HOME / "bench/zpq-fair"
 GENERAL = HOME / "bench/zpq-general"
 DATA = HOME / "bench/data"
 CLICKBENCH = FAIR / "repos/ClickBench"
-SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins", "neighbours")
+SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins", "neighbours", "expressions")
 # Release gate G3: each fast path's headline query and its neighbours, from the check cases that assert the path ran.
 NEIGHBOURS = Path(__file__).resolve().parents[1] / "tools/check/cases/neighbours.json"
 STUDY = ("card10 card100k card10m card1k carduniq clust100k clustzipf comp100k compzipf files50_100k heavy i32_100k "
@@ -330,9 +330,11 @@ def expressions():
     path = DATA / "reads-sf1" / READ_FILES["bench100"]
     queries = [
         ("projection", "SELECT float64 + float64 * int8 AS v FROM {T}", "parquet"),
-        ("float-tree", "SELECT sum((CAST(int8 AS DOUBLE) * CAST(int32 AS DOUBLE)) / "
-                       "(CAST(int8 AS DOUBLE) + 129.0)) AS v FROM {T}", "rows"),
-        ("nullable", "SELECT sum(float64_nullable + float64 * int8) AS v FROM {T}", "rows"),
+        # Each row is a half-integer of magnitude <= 16384; even their total is exactly representable as DOUBLE.
+        ("float-tree", "SELECT sum((CAST(int8 AS DOUBLE) * CAST(int8 AS DOUBLE)) / "
+                       "(CAST(int8 % 2 AS DOUBLE) * CAST(int8 % 2 AS DOUBLE) + 1.0)) AS v FROM {T}", "rows"),
+        ("nullable", "SELECT sum((CASE WHEN float64_nullable IS NULL THEN NULL ELSE CAST(int8 AS DOUBLE) END) * "
+                     "CAST(int8 AS DOUBLE)) AS v FROM {T}", "rows"),
         ("postagg", "SELECT round(sum(int64_sorted) / sum(int32), 4) AS v FROM {T}", "rows"),
         ("case-key", "SELECT CASE WHEN int8 < 0 THEN 0 ELSE 1 END AS k, count(*) AS n FROM {T} "
                      "GROUP BY 1 ORDER BY 1", "rows"),

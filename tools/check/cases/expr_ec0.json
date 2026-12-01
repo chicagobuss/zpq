@@ -232,7 +232,10 @@
         "--query",
         "SELECT sum(v + 1) AS v FROM '{fixture:flat}'"
       ],
-      "same": "The same values with and without dictionary encoding use different source representations."
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(v + 1) AS v FROM '{fixture:coded}'"
+      }
     },
     {
       "id": "ec0:unselected-fault",
@@ -411,6 +414,65 @@
       "oracle": {
         "compare": "written_sql",
         "sql": "SELECT a + a * d AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec0:downstream-null-masked:projection",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, (a // d) + b AS v FROM '{path}' WHERE id IN (0, 6)",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec0:downstream-null-masked:aggregate",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id IN (0, 6)",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec0:competing-faults-swapped",
+      "fixture": "fault",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((b * b) + (a // d)) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        }
+      ],
+      "refuse": {
+        "error": "IntegerOverflowMul",
+        "diag": "integer overflow",
+        "exit": 1
       }
     }
   ]

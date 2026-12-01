@@ -66,7 +66,7 @@ test "selected batch rejects malformed lengths and ordinal overflow before index
     try testing.expectError(error.BadColumn, s.ordinal(0));
 }
 
-test "baseline: a fault in compacted input retains its source ordinal" {
+test "baseline: compacted input fault and ordinal mapping" {
     const expr = @import("expr/ast.zig");
     const tree = @import("expr/eval.zig");
     const cols = [_]eval.Batch.Column{

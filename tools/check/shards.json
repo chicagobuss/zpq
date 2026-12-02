@@ -50,6 +50,8 @@
     "private_decode.json": 9,
     "product.json": 3,
     "release.json": 1,
+    "rows_reads.json": 15,
+    "rows_types.json": 30,
     "sql_aggs.json": 25,
     "sql_arith.json": 8,
     "sql_casts.json": 12,

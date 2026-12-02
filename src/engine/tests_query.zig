@@ -328,13 +328,17 @@ const TopnCase = struct {
     select: ?[]const u8,
     filter: ?[]const u8 = null,
     keys: []const expr_ast.RowKey,
-    limit: usize,
+    /// Null sorts every row.
+    limit: ?usize,
     offset: usize = 0,
 };
 
-/// Run a plain-row Top-N over the gather fixtures and return what it printed, on `gpa`.
-fn topnPrint(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: usize, path: []const u8) ![]u8 {
+const TopnRun = struct { out: []u8, paths: @import("../core/path_registry.zig").Taken };
+
+/// Run a plain-row Top-N over the gather fixtures and return what it printed, on `gpa`, and the paths it took.
+fn topnRun(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: usize, path: []const u8) !TopnRun {
     const fd = try local_fs.createFile(path);
+    var paths: @import("../core/path_registry.zig").Taken = .{};
     {
         defer local_fs.close(fd);
         var args: QueryArgs = .{
@@ -345,9 +349,14 @@ fn topnPrint(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: u
             .parallelism = j,
         };
         if (c.max_memory) |m| args.max_memory = m;
-        _ = try runPrintTo(.{ .gpa = gpa, .env = env, .io = std.testing.io }, args, .jsonl, c.limit, fd, c.offset);
+        const done = try runPrintTo(.{ .gpa = gpa, .env = env, .io = std.testing.io }, args, .jsonl, c.limit, fd, c.offset);
+        paths = done.timings.core.paths;
     }
-    return metadata.readFileSlice(path, gpa);
+    return .{ .out = try metadata.readFileSlice(path, gpa), .paths = paths };
+}
+
+fn topnPrint(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: usize, path: []const u8) ![]u8 {
+    return (try topnRun(gpa, env, c, j, path)).out;
 }
 
 test "the parallel plain-row Top-N prints what reading every row group in order prints, at every -j" {
@@ -399,17 +408,48 @@ test "the parallel plain-row Top-N prints what reading every row group in order 
         .{ .select = "id, c", .filter = "c IS NULL OR c > 'c55'", .keys = &.{.{ .expr = "c", .descending = false }}, .limit = 30 },
         // No row survives the filter.
         .{ .select = "id", .filter = "id < 0", .keys = &.{.{ .expr = "id", .descending = false }}, .limit = 3 },
+        // Every row sorted (the full run), over the same types: NaN and NULL floats both ways, unsigned, DECIMAL with a
+        // second key, a timestamp, a string with NULLs, and one coded by its dictionary.
+        .{ .select = "id, f", .keys = &.{.{ .expr = "f", .descending = false }}, .limit = null },
+        .{ .select = "id, f", .keys = &.{.{ .expr = "f", .descending = true }}, .limit = null },
+        .{ .select = "id, u", .keys = &.{.{ .expr = "u", .descending = true }}, .limit = null },
+        .{ .select = "dec, id", .keys = &.{ .{ .expr = "dec", .descending = true }, .{ .expr = "id", .descending = false } }, .limit = null },
+        .{ .select = "id, ts", .keys = &.{.{ .expr = "ts", .descending = false }}, .limit = null },
+        .{ .select = "id, s", .keys = &.{.{ .expr = "s", .descending = true }}, .limit = null },
+        .{ .select = "id, c", .keys = &.{.{ .expr = "c", .descending = false }}, .limit = null },
+        // More rows than one row group and a high OFFSET that still returns rows.
+        .{ .select = "id, f", .keys = &.{.{ .expr = "f", .descending = false }}, .limit = 20, .offset = 5800 },
     };
     for (cases) |c| {
         const want = try topnPrint(gpa, serial, c, 1, path);
         defer gpa.free(want);
-        for ([_]std.process.Environ{ .empty, forced_run }) |env| for ([_]usize{ 1, 2, 16 }) |j| {
-            const got = try topnPrint(gpa, env, c, j, path);
-            defer gpa.free(got);
-            std.testing.expectEqualStrings(want, got) catch |err| {
-                std.debug.print("case: select {?s} where {?s} limit {d} offset {d} -j{d}\n", .{ c.select, c.filter, c.limit, c.offset, j });
+        for ([_]bool{ false, true }) |forced| for ([_]usize{ 1, 2, 16 }) |j| {
+            const env: std.process.Environ = if (forced) forced_run else .empty;
+            const got = try topnRun(gpa, env, c, j, path);
+            defer gpa.free(got.out);
+            std.testing.expectEqualStrings(want, got.out) catch |err| {
+                std.debug.print("case: select {?s} where {?s} limit {?d} offset {d} -j{d}\n", .{ c.select, c.filter, c.limit, c.offset, j });
                 return err;
             };
+            // The bytes only count if the route asked for is the one that ran: a run that declined or was refused
+            // is the serial heap's answer, and agrees with itself.
+            const P = @import("../core/path_registry.zig").Path;
+            const ran = got.paths.has(.row_run) or got.paths.has(.row_run_trivial);
+            std.testing.expectEqual(forced, ran) catch |err| {
+                std.debug.print("route: select {?s} limit {?d} -j{d} forced {}\n", .{ c.select, c.limit, j, forced });
+                return err;
+            };
+            if (forced) {
+                // At least two rows were ordered unless nothing was printed (an empty answer may be trivial).
+                if (want.len > 0) try std.testing.expect(got.paths.has(.row_run));
+                try std.testing.expect(!got.paths.has(.row_run_fallback) and !got.paths.has(.row_run_unsupported));
+                // The storage mode is the one the keep asks for: the full run for no LIMIT, else a heap or a selection.
+                const full = got.paths.has(P.row_run_full);
+                try std.testing.expectEqual(c.limit == null, full and got.paths.has(.row_run));
+                if (got.paths.has(.row_run)) try std.testing.expect(full or got.paths.has(P.row_run_heap) or got.paths.has(P.row_run_select));
+            } else {
+                try std.testing.expect(!got.paths.has(.row_run_heap) and !got.paths.has(.row_run_select) and !got.paths.has(.row_run_full));
+            }
         };
     }
 }
@@ -446,7 +486,7 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
     const expected_ids = try sa.dupe(i64, baseline.out.cols[0].i64.values.items);
     baseline.deinit();
     const Run = struct {
-        fn run(a: std.mem.Allocator, x: QueryArgs, ins: []const scan.Input, ms: []const schema.FileMetaData, p: ProjectionPlan, its: []RankedRG, expected: []const i64, mode: u8) !void {
+        fn run(a: std.mem.Allocator, x: QueryArgs, ins: []const scan.Input, ms: []const schema.FileMetaData, p: ProjectionPlan, its: []RankedRG, expected: []const i64, mode: u8, h: usize) !void {
             // An arena that may grow a block in place allocates a varying number of times, by where the heap left
             // room; refusing every resize keeps the count fixed from run to run.
             var fixed: NoResizeAllocator = .{ .child = a };
@@ -462,14 +502,29 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
                 else => .empty,
             };
             const ctx: Context = .{ .gpa = fa, .env = env, .io = std.testing.io };
-            var g = (try rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, 4, its, &t)) orelse return error.OutOfMemory;
+            var g = (try rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, h, its, &t)) orelse return error.OutOfMemory;
             defer g.deinit();
-            try std.testing.expectEqual(@as(usize, 4), g.out.num_rows);
+            try std.testing.expectEqual(expected.len, g.out.num_rows);
             try std.testing.expectEqualSlices(i64, expected, g.out.cols[0].i64.values.items);
         }
     };
     for ([_]u8{ 0, 1, 2 }) |mode| try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
-        args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items, expected_ids, mode,
+        args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items, expected_ids, mode, @as(usize, 4),
+    });
+    // Every row sorted, on the run: it keeps all of them, and each allocation of its whole route may fail.
+    var every = args;
+    every.result_order = .{ .rows = args.result_order.rows, .limit = null };
+    const every_proj = try planProjection(sa, every, &metas[0]);
+    const every_items = try rankRowGroups(sa, &inputs, &metas, every_proj.row_keys[0], false);
+    const run_lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
+    const every_ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &run_lines } }, .io = std.testing.io };
+    var every_t: Timings = .{};
+    var every_run = (try rankAndGather(every_ctx, sa, every, &inputs, &metas, every_proj.filter, every_proj.fetch, every_proj.output_specs, every_proj.row_keys, std.math.maxInt(usize), every_items, &every_t)).?;
+    const every_ids = try sa.dupe(i64, every_run.out.cols[0].i64.values.items);
+    every_run.deinit();
+    try std.testing.expect(every_ids.len > 100);
+    try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
+        every, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), every_proj, every_items, every_ids, @as(u8, 2), std.math.maxInt(usize),
     });
 }
 
@@ -704,6 +759,57 @@ test "the parallel plain-row Top-N answers within the memory budget wherever rea
         // Its own reservations stay within half the budget; decoding the row group and the printed answer are the rest.
         try std.testing.expect(peak.peak < 8 << 20);
     }
+}
+
+test "the run route answers within the budget wherever reading in order does, sorted or limited, and declines to it cleanly" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const small = "ci/fixtures/parquet/topn_budget_80.parquet";
+    const wide = "ci/fixtures/parquet/topn_budget_12k.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, wide, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/out.jsonl", .{tmp.path});
+    const serial_block = [_:null]?[*:0]const u8{"ZPQ_TOPN_GATHER=0"};
+    const serial: std.process.Environ = .{ .block = .{ .slice = &serial_block } };
+    const run_block = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
+    const forced: std.process.Environ = .{ .block = .{ .slice = &run_block } };
+    const by_s: []const expr_ast.RowKey = &.{.{ .expr = "s", .descending = false }};
+    // The run draws its keys, entries, copies and gather from the query's account before it allocates them. Where the
+    // serial heap answers within a budget the run must answer the same, directly or by declining to the heap; where
+    // it declines it gives everything back first (`rankAndGather` asserts the account is empty).
+    var declined: usize = 0;
+    for ([_]?usize{ null, 10, 40, 80 }) |limit| for ([_]usize{ 8192, 16384, 32768, 65536, 131072, 1 << 20 }) |budget| {
+        const c: TopnCase = .{ .inputs = &.{small}, .max_memory = budget, .select = null, .keys = by_s, .limit = limit };
+        const want = topnPrint(gpa, serial, c, 1, path) catch |err| switch (err) {
+            error.ExceededMemoryBudget => continue,
+            else => return err,
+        };
+        defer gpa.free(want);
+        for ([_]usize{ 1, 3, 16 }) |j| {
+            const got = try topnRun(gpa, forced, c, j, path);
+            defer gpa.free(got.out);
+            try std.testing.expectEqualStrings(want, got.out);
+            if (got.paths.has(.row_run_fallback)) declined += 1;
+        }
+    };
+    for ([_]?usize{ null, 100, 2000 }) |limit| for ([_]usize{ 512 << 10, 1 << 20, 2 << 20, 8 << 20 }) |budget| {
+        const c: TopnCase = .{ .inputs = &.{wide}, .max_memory = budget, .select = null, .keys = by_s, .limit = limit };
+        const want = topnPrint(gpa, serial, c, 1, path) catch |err| switch (err) {
+            error.ExceededMemoryBudget => continue,
+            else => return err,
+        };
+        defer gpa.free(want);
+        for ([_]usize{ 1, 16 }) |j| {
+            const got = try topnRun(gpa, forced, c, j, path);
+            defer gpa.free(got.out);
+            try std.testing.expectEqualStrings(want, got.out);
+            if (got.paths.has(.row_run_fallback)) declined += 1;
+        }
+    };
+    // Some budget lets the heap answer and refuses the run, or the check above compared nothing about declining.
+    try std.testing.expect(declined > 0);
 }
 
 test "row output and writes report the row groups pruning skipped, as aggregates do" {

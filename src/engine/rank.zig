@@ -1287,6 +1287,9 @@ const RankShared = struct {
     cursor: work_cursor.AtomicWorkCursor(RankedRG),
     res: *Reservation,
     run_bound: ?[]const BoundKey = null,
+    /// The run route only: per item, whether its key columns were read and a row survived the filter. Each is written
+    /// by the one worker that took the item and read after the join: what the output pass must cover (`needsReading`).
+    touched: []bool = &.{},
     /// A worker failed: the others stop taking row groups.
     failed: std.atomic.Value(bool) = .init(false),
     /// Bumped with every new cutoff, so a worker copies it only when it changed.
@@ -1294,6 +1297,8 @@ const RankShared = struct {
     cut_mutex: std.Io.Mutex = .init,
     /// The first key of some full heap's last row, its string on `gpa`. Guarded by `cut_mutex`.
     cut: ?SortCell = null,
+    /// The last item whose rows made up `cut`: every one of them sits in an item at or before it. Guarded by `cut_mutex`.
+    cut_src: usize = 0,
 
     fn deinit(self: *RankShared) void {
         if (self.cut) |c| if (c == .str) {
@@ -1474,10 +1479,13 @@ const RankWorker = struct {
     /// Its capacity, `h`, reserved and allocated up front: a push never grows it.
     heap: std.PriorityQueue(RankEntry, []const RowSortKey, RankEntry.later),
     normalized: ?row_run.Run = null,
-    /// This worker's copy of the shared cutoff, as of `cut_seen`; its string on `cut_buf`.
+    /// This worker's copy of the shared cutoff, as of `cut_seen`; its string on `cut_buf`, its source item `cut_src`.
     cut: ?SortCell = null,
     cut_buf: std.ArrayList(u8) = .empty,
     cut_seen: u64 = 0,
+    cut_src: usize = 0,
+    /// The item being ranked.
+    at: usize = 0,
     timings: consumer.Timings = .{},
     err: ?anyerror = null,
     /// Where `err` was raised when it is a decode error (`consumer.decodeFailure`).
@@ -1553,7 +1561,13 @@ const RankWorker = struct {
         const rg = &meta.row_groups.items[item.rg];
         if (s.prune) if (s.filter) |f| if (filter_prune.pruneRowGroup(rg, f, meta) == .skip) return;
         try w.refreshCut();
-        if (item.best) |best| if (w.cut) |c| if (sortsAfter(s.keys[0], best, c)) return;
+        w.at = item - s.cursor.items.ptr;
+        if (w.normalized) |*local_run| local_run.item = w.at;
+        // The serial heap passes over a row group on its statistics only against rows of row groups before it. A cut
+        // made of rows from later ones, or from a worker that has not finished them, can rule out a row group that
+        // heap reads, and so hide an error it would raise: the run route uses only a cut from items before this one.
+        const earlier = s.run_bound == null or w.cut_src < w.at;
+        if (earlier) if (item.best) |best| if (w.cut) |c| if (sortsAfter(s.keys[0], best, c)) return;
         if (s.dict_key != null) if (w.cut) |c| {
             defer w.decode.rewind();
             var dict_mem = std.heap.ArenaAllocator.init(w.decode.allocator());
@@ -1583,6 +1597,7 @@ const RankWorker = struct {
         w.timings.rows_scanned += @intCast(rg.num_rows);
         w.timings.rows_matched += p.surviving;
         if (p.surviving == 0) return;
+        if (s.touched.len != 0) s.touched[w.at] = true;
         for (0..s.key_specs.len) |i| try p.projectColumn(&keyed, i, da, &w.timings);
         keyed.num_rows += p.surviving;
 
@@ -1696,10 +1711,12 @@ const RankWorker = struct {
             w.cut_buf.appendSliceAssumeCapacity(c.str);
             break :blk w.cut_buf.items;
         } } else c;
+        w.cut_src = s.cut_src;
         w.cut_seen = s.cut_version.load(.monotonic);
     }
 
-    /// Share this worker's cutoff when its heap is full and its last row's first key beats the shared one.
+    /// Share this worker's cutoff when its heap is full and its last row's first key beats the shared one. Its rows
+    /// come from this worker's items so far, none after the one just ranked.
     fn publishCut(w: *RankWorker) !void {
         const s = w.shared;
         const mine = if (w.normalized) |*local_run|
@@ -1724,6 +1741,7 @@ const RankWorker = struct {
             s.gpa.free(c.str);
         };
         s.cut = owned;
+        s.cut_src = w.at;
         _ = s.cut_version.fetchAdd(1, .release);
     }
 };
@@ -1771,6 +1789,9 @@ const GatherTask = struct {
     mem: ReservedMem,
     bytes: std.ArrayList(u8) = .empty,
     err: ?anyerror = null,
+    /// Decode every page of the chunk, the winners' or not, as the serial heap does for a row group it admits from,
+    /// where otherwise a page without a winner is passed over by its header and a fault in it goes unseen.
+    decode_all: bool = false,
 
     fn deinit(t: *GatherTask) void {
         t.mem.res.give(t.bytes.capacity);
@@ -1825,6 +1846,7 @@ const GatherTask = struct {
         var r = (try consumer.SliceReader.init(held.allocator(), dg, rg, meta, src, t.ci, t.options)) orelse
             return error.NestedRowOutputNotSupported;
         defer r.deinit();
+        r.decode_all = t.decode_all;
         r.chargePages(t.mem.gpa, &t.mem.res.ledger);
         var at: usize = 0;
         var i: usize = 0;
@@ -1860,6 +1882,11 @@ const GatherTask = struct {
             }
             at = g.rows[j - 1] + 1;
             i = j;
+        }
+        if (t.decode_all) {
+            var rest = std.heap.ArenaAllocator.init(dg);
+            defer rest.deinit();
+            try r.skip(rest.allocator(), std.math.maxInt(usize));
         }
         if (t.buf == .string) for (t.buf.string.values.items, ends, 0..) |*v, end, k| {
             v.* = t.bytes.items[if (k == 0) 0 else ends[k - 1]..end];
@@ -2013,8 +2040,14 @@ const RankRun = struct {
     shared: RankShared,
     workers: []RankWorker = &.{},
     live: usize = 0,
-    /// Every worker's heap, sorted: the first `h` are the pass's best rows. Their blocks go with the workers.
+    /// Every worker's heap, sorted: the first `h` are the pass's best rows. Their blocks go with the workers. The run
+    /// route holds the winners alone.
     entries: []RankEntry = &.{},
+    /// The rows the workers kept in all, before the cut to `h`.
+    retained: usize = 0,
+    /// The run route: per item, whether a winner sits in it, and the last item that holds one.
+    has_winner: []bool = &.{},
+    last_winner: usize = 0,
 
     /// `seed`: the best first key a full heap elsewhere already reached, from which rows are passed over at once.
     fn init(
@@ -2102,6 +2135,11 @@ const RankRun = struct {
                 }
             }
             s.run_bound = bound;
+            // The serial heap has no dictionary cut: it decodes the data pages of every row group it does not rule out
+            // by statistics, so the run route, whose reads must cover those, takes none either.
+            s.dict_key = null;
+            s.touched = try mem.alloc(bool, s.cursor.items.len);
+            @memset(s.touched, false);
         }
         // Every worker holds a heap of h: fewer workers rather than heaps taking more than an eighth of the budget.
         var n_workers = std.math.clamp(threads, 1, s.cursor.items.len);
@@ -2134,11 +2172,12 @@ const RankRun = struct {
 
         if (forced_run) {
             try r.orderNormalized(mem, n_workers);
-            profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ r.entries.len, @min(s.h, r.entries.len) }));
+            profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ r.retained, r.entries.len }));
             return;
         }
         var n_entries: usize = 0;
         for (r.workers) |w| n_entries += w.heap.count();
+        r.retained = n_entries;
         r.entries = try mem.alloc(RankEntry, n_entries);
         var at: usize = 0;
         for (r.workers) |w| {
@@ -2153,7 +2192,12 @@ const RankRun = struct {
         profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ n_entries, @min(s.h, n_entries) }));
     }
 
+    /// The run route's merge: every worker's kept rows ordered by one sample sort, and the first `h` of them read out
+    /// as `entries`, with the items they sit in. The workers' entry arrays go back once copied (their key tails stay:
+    /// the sort reads them), so the merge holds the copy and the sort's target, not a third array, and nothing past
+    /// the winners reaches the gather.
     fn orderNormalized(r: *RankRun, mem: *ReservedMem, workers: usize) !void {
+        const s = &r.shared;
         var scratch: ReservedMem = .{ .gpa = mem.gpa, .res = mem.res };
         defer scratch.deinit();
         var count: usize = 0;
@@ -2171,11 +2215,16 @@ const RankRun = struct {
             arenas[i] = run.tails.bytes.items;
             @memcpy(entries[at..][0..run.entries.items.len], run.entries.items);
             at += run.entries.items.len;
+            run.dropEntries();
         }
         var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
         row_sample_sort.sort(charged.allocator(), entries, arenas, workers) catch return error.SortDeclined;
-        r.entries = try mem.alloc(RankEntry, count);
-        for (entries, r.entries) |entry, *dst| {
+        r.retained = count;
+        const winners = @min(s.h, count);
+        r.entries = try mem.alloc(RankEntry, winners);
+        r.has_winner = try mem.alloc(bool, s.cursor.items.len);
+        @memset(r.has_winner, false);
+        for (entries[0..winners], r.entries) |entry, *dst| {
             const pos = entry.key.position;
             dst.* = .{
                 .pos = .{
@@ -2186,9 +2235,37 @@ const RankRun = struct {
                 .cells = &.{},
                 .block = &.{},
             };
+            r.has_winner[entry.index] = true;
+            r.last_winner = @max(r.last_winner, entry.index);
         }
     }
+
+    /// Whether the run route reads item `i`'s output columns though no winner sits in it. The serial heap reads them
+    /// for every row group it admits a row from, winners or not, so a fault there is one it raises. It admits from a
+    /// row group that was read and held rows, unless the `h` winners all sit in earlier row groups: those rows then
+    /// stand before every row of this one, and none is admitted. A row group after the last winner's, or with no rows
+    /// read, is therefore left alone.
+    fn needsReading(r: *const RankRun, i: usize) bool {
+        return r.shared.touched[i] and !r.has_winner[i] and i < r.last_winner;
+    }
 };
+
+test "the run route reads a row group without winners only where the serial heap could have admitted from it" {
+    // Items 0..5: 0 read, no winner, before the last winner; 1 a winner; 2 not read (skipped); 3 the last winner;
+    // 4 read, no winner, after the last winner; 5 read with no rows surviving.
+    var touched = [_]bool{ true, true, false, true, true, false };
+    var has_winner = [_]bool{ false, true, false, true, false, false };
+    var r: RankRun = undefined;
+    r.shared.touched = &touched;
+    r.has_winner = &has_winner;
+    r.last_winner = 3;
+    const want = [_]bool{ true, false, false, false, false, false };
+    for (want, 0..) |w, i| try std.testing.expectEqual(w, r.needsReading(i));
+    // With the winners all in item 0, every later item is past them.
+    has_winner = .{ true, false, false, false, false, false };
+    r.last_winner = 0;
+    for (0..6) |i| try std.testing.expect(!r.needsReading(i));
+}
 
 /// Whether the cut pays when `left` of `total` row groups stay to be read: it reads them a second time, under its
 /// bound, to save grouping the rows that match. Measured against the scan, that second read costs about three times
@@ -2316,8 +2393,15 @@ pub fn rankAndGather(
     };
     gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run) catch |e| {
         g.deinit();
-        return if (e == error.ExceededMemoryBudget or e == error.SortDeclined or
-            (forced_run and e == error.OutOfMemory)) null else e;
+        if (forced_run) {
+            // Whatever the run met (a fault in a chunk it read, a refused reservation, a failed allocation), the serial
+            // heap answers, or raises its own first error in the order it reads: the run's reads cover that heap's, so
+            // a fault it would raise is one the run met. Nothing is printed, and nothing it drew is still held.
+            consumer.setDecodeFailure(null);
+            std.debug.assert(res.ledger.used.load(.monotonic) == 0);
+            return null;
+        }
+        return if (e == error.ExceededMemoryBudget or e == error.SortDeclined) null else e;
     };
     return g;
 }
@@ -2344,18 +2428,25 @@ fn gatherInto(
     const prof = profile.threadOf(args.profiler, .main);
     if (items.len == 0) return;
     const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
+    // What ordering and planning the gather need, held here and given back when this returns, before the answer is
+    // printed. On the other routes it is the answer's own account, as it always was.
+    var plan: ReservedMem = .{ .gpa = gpa, .res = res };
+    defer plan.deinit();
+    var order: ReservedMem = .{ .gpa = gpa, .res = res };
+    defer order.deinit();
+    const pm: *ReservedMem = if (forced_run) &plan else &g.mem;
     var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, items, res, null);
     defer run.deinit();
-    try run.go(&g.mem, args, threads, t, forced_sort, forced_run);
+    try run.go(pm, args, threads, t, forced_sort, forced_run);
     const entries = run.entries;
-    g.sort_did_work = (forced_sort or forced_run) and entries.len > 1;
+    g.sort_did_work = (forced_sort or forced_run) and run.retained > 1;
     if (forced_run and g.sort_did_work) g.run_mode = run.workers[0].normalized.?.mode;
     const winners = entries[0..@min(h, entries.len)];
     if (winners.len == 0) return;
 
     // Winners by place in the input, grouped by row group; `slots[k]` is winner k's group and row within it.
     const t_gather = nowMonoNs();
-    const by_pos = try g.mem.alloc(u32, winners.len);
+    const by_pos = try (if (forced_run) &order else &g.mem).alloc(u32, winners.len);
     for (by_pos, 0..) |*b, k| b.* = @intCast(k);
     std.mem.sortUnstable(u32, by_pos, winners, struct {
         fn lt(ws: []const RankEntry, a: u32, b: u32) bool {
@@ -2363,14 +2454,19 @@ fn gatherInto(
         }
     }.lt);
     const WinnerSlot = struct { group: u32, row: u32 };
-    const slots = try g.mem.alloc(WinnerSlot, winners.len);
-    const rows = try g.mem.alloc(u32, winners.len);
+    const slots = try pm.alloc(WinnerSlot, winners.len);
+    const rows = try pm.alloc(u32, winners.len);
     var n_groups: usize = 0;
     for (by_pos, 0..) |k, n| {
         if (n == 0 or winners[k].pos.file != winners[by_pos[n - 1]].pos.file or
             winners[k].pos.rg != winners[by_pos[n - 1]].pos.rg) n_groups += 1;
     }
-    const groups = try g.mem.alloc(GatherGroup, n_groups);
+    // The run route also reads the output columns of row groups the serial heap would (`needsReading`).
+    var n_read: usize = 0;
+    if (forced_run) for (0..items.len) |i| {
+        if (run.needsReading(i)) n_read += 1;
+    };
+    const groups = try pm.alloc(GatherGroup, n_groups + n_read);
     var gi: usize = 0;
     var start: usize = 0;
     for (by_pos, 0..) |k, n| {
@@ -2385,8 +2481,16 @@ fn gatherInto(
             start = n + 1;
         }
     }
+    if (forced_run) for (items, 0..) |item, i| if (run.needsReading(i)) {
+        groups[gi] = .{ .file = item.file, .rg = item.rg, .rows = &.{} };
+        gi += 1;
+    };
     // Only positions are needed from here: the heaps go before the winners' columns are read.
     run.release();
+    if (forced_run) {
+        order.deinit();
+        order = .{ .gpa = gpa, .res = res };
+    }
 
     const tasks = try g.mem.alloc(GatherTask, groups.len * specs.len);
     for (groups, 0..) |*grp, k| for (specs, g.out.cols, 0..) |spec, col, ci| {
@@ -2400,6 +2504,7 @@ fn gatherInto(
                 inline else => |_, tag| @unionInit(consumer.OutputAggregator.ColumnBuf, @tagName(tag), .{}),
             },
             .mem = .{ .gpa = gpa, .res = res },
+            .decode_all = forced_run,
         };
     };
     g.tasks = tasks;
@@ -2437,6 +2542,12 @@ fn gatherInto(
         },
     };
     g.out.num_rows = winners.len;
+    // The answer holds copies of the values and points at the strings' bytes, so the tasks' own value arrays go back:
+    // on the run route they are as long as the winners, held through the output otherwise.
+    if (forced_run) for (tasks) |*task| {
+        task.mem.deinit();
+        task.mem = .{ .gpa = gpa, .res = res };
+    };
     profile.record(prof, .project, t_gather, nowMonoNs(), profile.args(.{ winners.len, specs.len }));
 }
 

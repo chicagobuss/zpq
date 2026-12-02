@@ -14,6 +14,9 @@ pub const Run = struct {
     cache: usize,
     mode: Mode,
     live_tail: usize = 0,
+    /// The item (row group, in scan order) whose rows are being offered: kept with each row, so the winners' row
+    /// groups are known after the sort without a lookup.
+    item: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, budget: *memory.SharedBudget, id: u16, keep: usize, cache: usize) Run {
         return .{
@@ -27,6 +30,12 @@ pub const Run = struct {
             else
                 .select,
         };
+    }
+
+    /// Give the entries back, once copied out; their key tails stay.
+    pub fn dropEntries(self: *Run) void {
+        self.entries.deinit(self.tails.charged.allocator());
+        self.entries = .empty;
     }
 
     pub fn deinit(self: *Run) void {
@@ -149,11 +158,11 @@ pub const Run = struct {
             const worst = self.entries.items[0].key;
             if (candidate.order(bytes[@min(16, bytes.len)..], worst, self.tails.bytes.items) != .lt) return;
             self.live_tail -= worst.tail_len;
-            self.entries.items[0] = .{ .key = try self.tails.append(bytes, pos), .index = 0 };
+            self.entries.items[0] = .{ .key = try self.tails.append(bytes, pos), .index = self.item };
             self.live_tail += candidate.tail_len;
             self.siftDown();
         } else {
-            const entry: sample.Entry = .{ .key = try self.tails.append(bytes, pos), .index = 0 };
+            const entry: sample.Entry = .{ .key = try self.tails.append(bytes, pos), .index = self.item };
             try self.entries.append(self.tails.charged.allocator(), entry);
             self.live_tail += entry.key.tail_len;
             if (self.mode == .heap) self.siftUp(self.entries.items.len - 1);
@@ -246,6 +255,32 @@ test "worker runs retain stable best rows and release the ledger" {
         }
         run.deinit();
         try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    }
+}
+
+test "worker entries remember their item, and giving the entries back keeps the tails" {
+    const t = std.testing;
+    for ([_]usize{ 2, 9, std.math.maxInt(usize) }) |keep| {
+        var budget: memory.SharedBudget = .{ .limit = 1 << 20 };
+        var run = Run.init(t.allocator, &budget, 0, keep, 128);
+        defer run.deinit();
+        for (0..60) |i| {
+            run.item = i / 20;
+            var bytes: [24]u8 = @splat('a');
+            std.mem.writeInt(u64, bytes[16..24], @intCast(i % 7), .big);
+            try run.offer(&bytes, .{ .file = 0, .rg = @intCast(i / 20), .ord = @intCast(i) });
+        }
+        run.finish();
+        for (run.entries.items) |entry| {
+            const ord = std.mem.readInt(u32, entry.key.position[8..12], .big);
+            try t.expectEqual(@as(usize, ord / 20), entry.index);
+        }
+        const held = budget.used.load(.monotonic);
+        const tails = run.tails.bytes.capacity;
+        run.dropEntries();
+        try t.expectEqual(@as(usize, 0), run.entries.items.len);
+        try t.expect(budget.used.load(.monotonic) < held);
+        try t.expect(budget.used.load(.monotonic) >= tails);
     }
 }
 

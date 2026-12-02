@@ -56,6 +56,31 @@ pub fn floatTreeSafe(e: Expr) bool {
     return tree.floatTreeSafe(e);
 }
 
+/// An arithmetic tree of DECIMAL columns and literals the exact tiles can fold: `+ - *` whose operand and result types
+/// the tiles' proof follows (`exact_tiles.admits`).
+pub fn tilesTree(e: Expr) bool {
+    if (e.ref()) |r| {
+        if (r.program.tree_plans) return tree.tilesTree(e);
+        check.answered(.tiles_tree);
+        return r.program.prop(.tiles, r.node);
+    }
+    check.fallback(e, .tiles_tree);
+    return tree.tilesTree(e);
+}
+
+/// The program a plan of kind `walker` (`float_plan`, `exact_plan`, `exact_tiles`) is made from: the one `e` is tied
+/// to. Null where the plan flattens the tree: `e` has no program, which is a gap the check counts, or the reference is
+/// asked for (`Program.tree_plans`), which is not. A leaf is tied to nothing and a plan of one reads its tree.
+pub fn planFrom(e: Expr, walker: check.Walker) ?*const ast.Ref {
+    if (e.ref()) |r| {
+        if (r.program.tree_plans) return null;
+        check.answered(walker);
+        return r;
+    }
+    check.fallback(e, walker);
+    return null;
+}
+
 /// The interval `e` spans if it is a fault-free integer tree each of whose columns is a bare key of `keys`.
 pub fn range(e: Expr, keys: []const Expr) ?program.Range {
     if (e.ref()) |r| {
@@ -148,6 +173,39 @@ pub const tree = struct {
             .binop => |b| b.result_type == .f64 and b.op != .concat and
                 tree.floatTreeSafe(b.left.*) and tree.floatTreeSafe(b.right.*),
             .call, .case_ => false,
+        };
+    }
+
+    pub fn tilesTree(e: Expr) bool {
+        return switch (e) {
+            .literal => |l| (l == .dec or l == .i64) and tilesLiteral(l),
+            .col_ref => |c| c.expr_type == .dec and (c.physical_type == .INT32 or c.physical_type == .INT64) and
+                !c.unsigned_32 and !c.unsigned_64,
+            .binop => |b| blk: {
+                if (b.result_type != .dec or b.dec == null) break :blk false;
+                const spec = b.dec.?;
+                const ls = b.left.decSpec() orelse break :blk false;
+                const rs = b.right.decSpec() orelse break :blk false;
+                switch (b.op) {
+                    // Past 38 digits the common type caps and checks each operand on its own.
+                    .add, .sub => if (@as(u16, @max(ls.precision - ls.scale, rs.precision - rs.scale)) +
+                        @max(ls.scale, rs.scale) > ast.Dec.max_precision or
+                        spec.scale < ls.scale or spec.scale < rs.scale or spec.scale - @min(ls.scale, rs.scale) > 18)
+                        break :blk false,
+                    .mul => if (@as(u16, ls.scale) + rs.scale != spec.scale) break :blk false,
+                    else => break :blk false,
+                }
+                break :blk tree.tilesTree(b.left.*) and tree.tilesTree(b.right.*);
+            },
+            else => false,
+        };
+    }
+
+    fn tilesLiteral(l: ast.Literal) bool {
+        return switch (l) {
+            .i64 => true,
+            .dec => |d| std.math.cast(i64, d.unscaled) != null,
+            else => false,
         };
     }
 

@@ -73,8 +73,8 @@ fn testFloatBatches(a: std.mem.Allocator) !void {
         .{ .func = .count, .arg = null, .result = .i64, .where = null, .alias = "n" },
     };
     var plan: expr_eval.FloatPlan = .{};
-    _ = try plan.add(ra, &batch, &lookup, sum);
-    _ = try plan.add(ra, &batch, &lookup, product);
+    _ = try plan.add(ra, &batch, &lookup, &sum);
+    _ = try plan.add(ra, &batch, &lookup, &product);
     try std.testing.expectEqual(@as(usize, 4), plan.nodes.items.len);
     var sel = try Sel.init(ra, n);
     for (0..n) |r| if (r % 7 == 0 or r / 64 == 80) sel.set(r, false);
@@ -238,8 +238,8 @@ fn testExactBatches(a: std.mem.Allocator, space: usize) !void {
     if (expr_eval.forced_batch_rows != 0) {
         var plan: expr_eval.ExactPlan = .{};
         const roots = try ra.alloc(?usize, calls.len);
-        for (calls, roots) |call, *root| {
-            root.* = if (call.arg) |arg| (try plan.add(ra, &batch, &lookup, arg)).? else null;
+        for (&calls, roots) |*call, *root| {
+            root.* = if (call.arg) |*arg| (try plan.add(ra, &batch, &lookup, arg)).? else null;
         }
         const partials = try ra.alloc(?[]agg.DecSum, plan.nodes.items.len);
         @memset(partials, null);
@@ -446,7 +446,7 @@ test "a failed windowed pass gives its scratch back to a worker's region before 
     const ra = worker.allocator();
     var plan: expr_eval.ExactPlan = .{};
     var roots: [calls.len]?usize = undefined;
-    for (calls, &roots) |call, *root| root.* = (try plan.add(ra, &batch, &lookup, call.arg.?)).?;
+    for (&calls, &roots) |*call, *root| root.* = (try plan.add(ra, &batch, &lookup, &call.arg.?)).?;
     const partials = try ra.alloc(?[]agg.DecSum, plan.nodes.items.len);
     @memset(partials, null);
     const sel = try Sel.init(ra, n);

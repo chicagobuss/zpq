@@ -1090,8 +1090,8 @@ pub fn foldExactBatch(
     if (!computed) return false;
     var plan: expr_eval.ExactPlan = .{};
     const roots = try ra.alloc(?usize, calls.len);
-    for (calls, roots) |call, *root| {
-        root.* = if (call.arg) |arg| (try plan.add(ra, batch, lookup, arg)) orelse return false else null;
+    for (calls, roots) |*call, *root| {
+        root.* = if (call.arg) |*arg| (try plan.add(ra, batch, lookup, arg)) orelse return false else null;
     }
     const partials = try ra.alloc(?[]agg.DecSum, plan.nodes.items.len);
     @memset(partials, null);
@@ -1186,10 +1186,10 @@ pub fn foldFloatBatches(
     const roots = try pa.alloc(?usize, calls.len);
     @memset(roots, null);
     var computed = false;
-    for (calls, roots) |call, *root| {
+    for (calls, roots) |*call, *root| {
         if (call.where != null or call.func == .count_distinct or call.result == .bytes) return false;
-        if (call.arg) |arg| {
-            if (arg == .col_ref) {
+        if (call.arg) |*arg| {
+            if (arg.* == .col_ref) {
                 const c = arg.col_ref;
                 const p = lookup[c.col_idx] orelse return false;
                 if (c.unsigned_64 or c.expr_type == .dec or batch.cols[p].nullInfo().max_rep != 0) return false;
@@ -1917,7 +1917,7 @@ pub fn foldExactWindows(
     };
     const fixed = (plan.nodes.items.len + batch.cols.len) * @sizeOf(Column) +
         (distinct + 1) *| space *| NarrowAcc.bytesPerComposite(space, batch.num_rows);
-    const rows = expr_eval.floatBatchRows(exactLiveBytesPerRow(plan), fixed, batch.expr_batch_rows);
+    const rows = expr_eval.floatBatchRows(plan.liveBytesPerRow(), fixed, batch.expr_batch_rows);
     if (rows == 0 or rows >= batch.num_rows) return;
     // The finished sums, taken before anything speculative so the windows' own storage stays the newest in `ra`
     // and goes with them: a failed pass leaves the whole-batch fold no more than this block.
@@ -1999,18 +1999,6 @@ pub fn exactRootSums(
     var present: ?[]u64 = null;
     try acc.finish(ra, &present, comp, sel);
     return acc.delta;
-}
-
-/// An exact plan's bytes in flight per row: the composite and selection, then each node's lane and levels, at i128
-/// for an expression whose product may not fit 64 bits.
-fn exactLiveBytesPerRow(plan: *const expr_eval.ExactPlan) usize {
-    var bytes: usize = 8;
-    for (plan.nodes.items) |node| bytes += switch (node.expr) {
-        .literal => 8,
-        .col_ref => 12,
-        else => 20,
-    };
-    return bytes;
 }
 
 /// Interleaved partials per composite in `NarrowAcc`: a run of rows in one composite adds into as many independent

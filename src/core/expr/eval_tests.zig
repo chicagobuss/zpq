@@ -1120,8 +1120,8 @@ test "float DAG batches propagate independent FLOAT and DOUBLE nulls through sha
     const batch: Batch = .{ .cols = &cols, .num_rows = n, .sel = &sel };
     var plan: FloatPlan = .{};
     const roots = [_]usize{
-        (try plan.add(a, &batch, &lookup, product)).?,
-        (try plan.add(a, &batch, &lookup, quotient)).?,
+        (try plan.add(a, &batch, &lookup, &product)).?,
+        (try plan.add(a, &batch, &lookup, &quotient)).?,
     };
     const want = [_]Batch.Column{
         try evalGroupKeyExpr(a, &batch, &lookup, product),
@@ -1199,8 +1199,8 @@ fn exactDagTrial(gpa: std.mem.Allocator) !void {
         .depth = 3,
     } };
     var plan: ExactPlan = .{};
-    const root = (try plan.add(a, &batch, &lookup, product)).?;
-    const top = (try plan.add(a, &batch, &lookup, twice)).?;
+    const root = (try plan.add(a, &batch, &lookup, &product)).?;
+    const top = (try plan.add(a, &batch, &lookup, &twice)).?;
     try std.testing.expectEqual(@as(usize, 4), plan.nodes.items.len);
     const narrow = try plan.evaluate(a, &batch, &lookup, root);
     try std.testing.expect(narrow == .i64);

@@ -62,7 +62,21 @@ pub const counters = struct {
     pub var fallbacks: Atomic(u64) = .init(0);
 };
 
-pub const Walker = enum { mentions, mark_set, exact_tree, float_safe, range, collect_columns, append_columns };
+pub const Walker = enum {
+    mentions,
+    mark_set,
+    exact_tree,
+    float_safe,
+    range,
+    collect_columns,
+    append_columns,
+    tiles_tree,
+    /// The plans `FloatPlan`, `ExactPlan` and the exact tiles make of an aggregate argument: from its program, or,
+    /// where the argument has none, by flattening its tree.
+    float_plan,
+    exact_plan,
+    exact_tiles,
+};
 const walkers = @typeInfo(Walker).@"enum".field_names.len;
 
 /// Routes that answer from the tree on purpose, for now, with the reason each is deferred and who owns the change:
@@ -169,7 +183,7 @@ pub fn flush() void {
     if (!engaged()) return;
     if (injected("unclosed")) return;
     if (account.fetchMax(2, .monotonic) != 1) return;
-    var buf: [384]u8 = undefined;
+    var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     w.writeAll("questions") catch return;
     var any = false;
@@ -322,6 +336,7 @@ const Checker = struct {
         }
         self.expectEqual("exact", node, plan_facts.tree.exactTree(e.*), p.exact);
         self.expectEqual("float_safe", node, plan_facts.tree.floatTreeSafe(e.*), p.float_safe);
+        self.expectEqual("tiles", node, plan_facts.tree.tilesTree(e.*), p.tiles);
 
         // The shape and the attribute the binder chose.
         const ops = prog.operands(node);
@@ -684,6 +699,9 @@ pub const Options = struct {
     /// Force the register evaluator on the program's aggregate arguments (`Program.registers`). Null: whatever the
     /// environment says (`registersRequested`).
     registers: ?bool = null,
+    /// Make the specialized plans flatten the trees, the reference, instead of planning from the program
+    /// (`Program.tree_plans`). Null: whatever the environment says (`treePlansRequested`).
+    tree_plans: ?bool = null,
 };
 
 /// Whether the environment forces the register evaluator: `ZPQ_EXPR_REGISTERS` set to anything but `0`. Read where a
@@ -691,6 +709,13 @@ pub const Options = struct {
 pub fn registersRequested() bool {
     const v = getenv("ZPQ_EXPR_REGISTERS") orelse return false;
     return v.len > 0 and !std.mem.eql(u8, v, "0");
+}
+
+/// Whether the environment asks for the reference plans: `ZPQ_EXPR_PROGRAM_PLANS=0`. Read where a program is made, as
+/// `registersRequested` is, so each bind records what it was made under.
+pub fn treePlansRequested() bool {
+    const v = getenv("ZPQ_EXPR_PROGRAM_PLANS") orelse return false;
+    return std.mem.eql(u8, v, "0");
 }
 
 /// Why a bind did not end with its trees tied to a program.
@@ -735,6 +760,7 @@ pub fn attach(
     var b = program.Builder.init(arena, scratch.allocator(), file, check);
     b.budget = budget;
     b.registers = opts.registers orelse registersRequested();
+    b.tree_plans = opts.tree_plans orelse treePlansRequested();
     if (check) b.check_tmp = verify.allocator();
     roots.add(&b) catch |err| return stop(err, &charged, &b);
     if (b.nodes.items.len == 0) {

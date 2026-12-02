@@ -54,6 +54,15 @@ pub const Path = enum(u5) {
     row_run_select,
     /// Normalized workers retained complete runs.
     row_run_full,
+    /// A computed DOUBLE argument evaluated through `FloatPlan`, made from the query's program (`expr/program.zig`) and
+    /// not by flattening its tree. Absent from a query that should have taken it means the tree answered
+    /// (`ZPQ_EXPR_PROGRAM_PLANS=0`, or no program).
+    float_plan_program,
+    /// A computed DECIMAL argument evaluated through `ExactPlan`, made from the query's program.
+    exact_plan_program,
+    /// A decode tile folded by the exact tiles (`expr/exact_tiles.zig`), whose nodes were read from the query's
+    /// program.
+    exact_tiles_program,
 };
 
 pub const Taken = struct {

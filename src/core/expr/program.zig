@@ -140,6 +140,9 @@ pub const Props = struct {
     exact: bool,
     /// `consumer.scan.floatTreeSafe`: FLOAT and DOUBLE leaves under DOUBLE arithmetic only.
     float_safe: bool,
+    /// `exact_tiles.treeAdmits`: DECIMAL columns of 32 or 64 bits and literals under `+ - *` whose types the tiles'
+    /// proof can follow.
+    tiles: bool,
     range: ?Range,
     /// The first column leaf in left-to-right order of an arithmetic tree, or `none`.
     first_col: u32,
@@ -171,6 +174,9 @@ pub const Program = struct {
     /// Forced: the register evaluator (`regs.zig`) answers the aggregate arguments it admits, and the tree answers the
     /// rest. Off by default, so automatic routing stays on the tree. It is read where the program is made (`attach`).
     registers: bool = false,
+    /// The reference: `FloatPlan`, `ExactPlan` and the exact tiles flatten the bound tree, as a tree with no program
+    /// does, instead of planning from this program (`ZPQ_EXPR_PROGRAM_PLANS=0`). Read where the program is made.
+    tree_plans: bool = false,
 
     pub fn operands(self: *const Program, node: u32) []const u32 {
         const n = self.nodes[node];
@@ -255,6 +261,61 @@ pub const Program = struct {
         node: u32,
     ) @FieldType(Props, @tagName(field)) {
         return self.props.items(field)[node];
+    }
+};
+
+/// A node on a walk's stack, and how many of its operands have been visited.
+const WalkFrame = struct { node: u32, step: u8 };
+
+/// The nodes under a root in the order the tree they stand for evaluates them: first visit, a node after its operands,
+/// the left operand before the right, each node once. Only a binary node has operands to follow; a call, a CASE or a
+/// predicate is reached as a leaf, for the caller to take or decline. The array's own order is only a topological one:
+/// a node another root registered first sits below nodes this root evaluates before it, and which of two failing
+/// nodes is reported follows the order they run in. An explicit stack walks it, so the depth of an expression costs a
+/// frame and no call.
+///
+/// The caller owns what is done: `next` asks `done` before it steps onto a node and skips one that is, and the caller
+/// records each node `next` returns before it asks for another. The stack holds the path from the root to the node
+/// being visited, which is at most the root's height.
+pub const Walk = struct {
+    prog: *const Program,
+    stack: []WalkFrame,
+    top: usize,
+
+    pub const Frame = WalkFrame;
+
+    /// Frames a walk from `root` needs.
+    pub fn frames(prog: *const Program, root: u32) usize {
+        return prog.prop(.height, root);
+    }
+
+    pub fn init(prog: *const Program, stack: []Frame, root: u32) Walk {
+        std.debug.assert(root < prog.nodes.len and stack.len >= frames(prog, root));
+        stack[0] = .{ .node = root, .step = 0 };
+        return .{ .prog = prog, .stack = stack, .top = 1 };
+    }
+
+    pub fn next(self: *Walk, ctx: anytype, comptime done: anytype) ?u32 {
+        while (self.top > 0) {
+            const f = &self.stack[self.top - 1];
+            if (done(ctx, f.node)) {
+                self.top -= 1;
+                continue;
+            }
+            const n = self.prog.nodes[f.node];
+            if (n.tag == .binop and f.step < 2) {
+                const child = if (f.step == 0) n.a else n.b;
+                f.step += 1;
+                if (!done(ctx, child)) {
+                    self.stack[self.top] = .{ .node = child, .step = 0 };
+                    self.top += 1;
+                }
+                continue;
+            }
+            self.top -= 1;
+            return f.node;
+        }
+        return null;
     }
 };
 
@@ -514,8 +575,9 @@ pub const Builder = struct {
     stats: Stats = .{},
     /// Set when the build stopped at a tree another program already owns.
     tied: bool = false,
-    /// What the program made records as `Program.registers`.
+    /// What the program made records as `Program.registers`, and as `Program.tree_plans`.
     registers: bool = false,
+    tree_plans: bool = false,
     // Scratch of one lowering: the frames, and the node indices of finished operands.
     frames: std.ArrayList(Frame) = .empty,
     results: std.ArrayList(u32) = .empty,
@@ -866,6 +928,7 @@ pub const Builder = struct {
             .height = 1,
             .exact = false,
             .float_safe = false,
+            .tiles = false,
             .range = null,
             .first_col = none,
             .cols = 0,
@@ -883,6 +946,11 @@ pub const Builder = struct {
                 }
                 p.exact = l == .dec or l == .i64;
                 p.float_safe = l != .str;
+                p.tiles = switch (l) {
+                    .i64 => true,
+                    .dec => |d| std.math.cast(i64, d.unscaled) != null,
+                    else => false,
+                };
                 p.cols = try self.internSet(&.{});
             },
             .col => |col| {
@@ -902,6 +970,8 @@ pub const Builder = struct {
                 p.involves_float = col.physical_type == .FLOAT;
                 p.exact = col.expr_type == .dec or col.expr_type == .i64;
                 p.float_safe = col.expr_type == .f64 and (col.physical_type == .FLOAT or col.physical_type == .DOUBLE);
+                p.tiles = col.expr_type == .dec and (col.physical_type == .INT32 or col.physical_type == .INT64) and
+                    !col.unsigned_32 and !col.unsigned_64;
                 p.first_col = std.math.cast(u32, col.col_idx) orelse none;
                 if (col.expr_type == .i64 and !col.unsigned_64) p.range = switch (col.physical_type) {
                     .BOOLEAN => .{ .lo = 0, .hi = 1, .column = true },
@@ -930,6 +1000,7 @@ pub const Builder = struct {
                 };
                 p.exact = node.kind == .dec and l.exact and r.exact;
                 p.float_safe = node.kind == .f64 and b.op != .concat and l.float_safe and r.float_safe;
+                p.tiles = node.kind == .dec and l.tiles and r.tiles and tilesBin(b, l.dec, r.dec);
                 p.int = if (b.op == .div or b.op == .concat) null else self.arithInt(c.a, c.b);
                 p.first_col = if (l.first_col != none) l.first_col else r.first_col;
                 p.range = binRange(b.op, node.kind, l.range, r.range);
@@ -1480,6 +1551,7 @@ pub const Builder = struct {
             .refs = refs,
             .charged = if (self.budget != null) bytes else 0,
             .registers = self.registers,
+            .tree_plans = self.tree_plans,
         };
         return prog;
     }
@@ -1507,6 +1579,24 @@ fn callAttr(c: ast.Call) CallAttr {
         .compiled = @as(u4, @intFromBool(c.replace != null)) | @as(u4, @intFromBool(c.extract != null)) << 1 |
             @as(u4, @intFromBool(c.format != null)) << 2 | @as(u4, @intFromBool(c.match != null)) << 3,
     };
+}
+
+/// Whether a DECIMAL `+ - *` of operands typed `l` and `r` is one the exact tiles' proof follows: its operands' scales
+/// reach the result's by factors that fit i64 (a sum past 38 digits caps its common type and checks each operand on
+/// its own, which the tiles do not), and a product's scale is the sum of theirs.
+fn tilesBin(b: BinAttr, l: ?ast.Dec, r: ?ast.Dec) bool {
+    const spec = b.dec orelse return false;
+    const ls = l orelse return false;
+    const rs = r orelse return false;
+    switch (b.op) {
+        .add, .sub => {
+            const digits = @as(u16, @max(ls.precision - ls.scale, rs.precision - rs.scale)) + @max(ls.scale, rs.scale);
+            return digits <= ast.Dec.max_precision and spec.scale >= ls.scale and spec.scale >= rs.scale and
+                spec.scale - @min(ls.scale, rs.scale) <= 18;
+        },
+        .mul => return @as(u16, ls.scale) + rs.scale == spec.scale,
+        else => return false,
+    }
 }
 
 /// The interval of `l op r` where both operands have one and the result stays in i64 (`group_dependencies.range`).

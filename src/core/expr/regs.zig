@@ -314,34 +314,22 @@ const Compiler = struct {
         };
     }
 
-    /// The instructions of `root` in the order the tree evaluates them: each operand in first-visit, left-before-right
-    /// postorder, a node shared with an earlier visit read where it is. The array's order is only a topological one,
-    /// and a root's own order is not the array's: another root that registered a shared node first puts it below nodes
-    /// this root evaluates before it, and which of two failing nodes is reported follows the order they run in. An
-    /// explicit stack walks it, so the depth of an expression costs a frame and no call.
+    /// The instructions of `root` in the order the tree evaluates them (`program.Walk`): each operand in first-visit,
+    /// left-before-right postorder, a node shared with an earlier visit read where it is. The array's order is only a
+    /// topological one, and a root's own order is not the array's: another root that registered a shared node first
+    /// puts it below nodes this root evaluates before it, and which of two failing nodes is reported follows the order
+    /// they run in.
     fn emit(self: *Compiler, root: u32, stack: []Frame) Declined!void {
-        stack[0] = .{ .node = root, .step = 0 };
-        var top: usize = 1;
-        while (top > 0) {
-            const f = &stack[top - 1];
-            if (self.nat[f.node] != none) {
-                top -= 1;
-                continue;
-            }
-            const n = self.prog.nodes[f.node];
-            if (f.step < 2) {
-                const child = if (f.step == 0) n.a else n.b;
-                f.step += 1;
-                if (self.prog.nodes[child].tag == .binop and self.nat[child] == none) {
-                    stack[top] = .{ .node = child, .step = 0 };
-                    top += 1;
-                }
-                continue;
-            }
-            try self.emitBin(f.node);
-            top -= 1;
+        var walk = program_mod.Walk.init(self.prog, stack, root);
+        while (walk.next(self, emitted)) |k| {
+            // A leaf is loaded where a binary node reads it, in the lane that node needs.
+            if (self.prog.nodes[k].tag == .binop) try self.emitBin(k);
         }
         if (self.nat[root] == none) return self.decline(.shape);
+    }
+
+    fn emitted(self: *const Compiler, k: u32) bool {
+        return self.nat[k] != none;
     }
 
     /// The instruction of binop `k`, after its operands' own.
@@ -374,8 +362,7 @@ const Compiler = struct {
     }
 };
 
-/// A node on the walk's stack, and how many of its operands have been visited.
-const Frame = struct { node: u32, step: u8 };
+const Frame = program_mod.Walk.Frame;
 
 /// The instructions of `root`, or why it stays on the tree. Allocates from `arena`; the plan's arrays are the caller's
 /// to give back (`Plan.release`).
@@ -420,7 +407,7 @@ fn compile(
     const maps = try arena.alloc(u32, 2 * total);
     defer arena.free(maps);
     @memset(maps, none);
-    // The walk's stack: a path of distinct binops, at most as many as the root reads.
+    // The walk's stack: the path from the root to the node it is at, at most as many nodes as the root reads.
     const stack = try arena.alloc(Frame, marked);
     defer arena.free(stack);
     const instr_mem = try arena.alloc(Instr, cap);

@@ -628,8 +628,8 @@ fn foldExactNumeric(
     }
     var plan: expr_eval.ExactPlan = .{};
     const roots = try ra.alloc(?usize, calls.len);
-    for (calls, roots) |call, *root| {
-        root.* = if (call.arg) |arg| (try plan.add(ra, batch, lookup, arg)) orelse return false else null;
+    for (calls, roots) |*call, *root| {
+        root.* = if (call.arg) |*arg| (try plan.add(ra, batch, lookup, arg)) orelse return false else null;
     }
     const deltas = try ra.alloc(?[]agg.DecSum, plan.nodes.items.len);
     @memset(deltas, null);

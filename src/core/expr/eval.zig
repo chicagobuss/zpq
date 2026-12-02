@@ -33,6 +33,9 @@ const text_cast = @import("text_cast.zig");
 const text_format = @import("text_format.zig");
 const regex = @import("regex.zig");
 const case_map = @import("case_map.zig");
+const program = @import("program.zig");
+const plan_facts = @import("plan_facts.zig");
+const path_registry = @import("../path_registry.zig");
 
 pub const Error = error{
     BadColumn,
@@ -87,25 +90,54 @@ const ColumnT = filter_eval.ColumnT;
 
 /// Batch-local DAG for fault-free DOUBLE arithmetic. Checked integer/DECIMAL operations, CASE and functions keep
 /// their established expression-major error precedence in the general evaluator. No reassociation occurs here.
+///
+/// A root tied to the query's program is read from it (`program.Walk`): its nodes in the order the tree flattens them,
+/// a node two roots share found by its program index. A root with no program, or asked for as the reference
+/// (`Program.tree_plans`), is flattened from its tree and its common subtrees found by `Expr.eql`. Both make the same
+/// nodes in the same order, so a plan, its size estimates and its results do not depend on which it came from.
 pub const FloatPlan = struct {
     nodes: std.ArrayList(Node) = .empty,
+    /// Where each node of the program the roots are tied to sits in `nodes`, and the walk's stack: they grow with the
+    /// plan, not with the program.
+    at: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    frames: std.ArrayList(program.Walk.Frame) = .empty,
+    /// The program the nodes of `at` belong to.
+    prog: ?*const program.Program = null,
+    /// A node came from a program, which the route mark says.
+    from_program: bool = false,
 
-    const Node = struct { expr: ast.Expr, children: ?[2]usize };
+    const Node = struct { src: Src, children: ?[2]usize };
+
+    /// What a node is: a tree node, compared with a later tree by `Expr.eql`, or the parts of a program node the
+    /// evaluation reads: a literal's value in DOUBLE arithmetic, a column, an operator.
+    const Src = union(enum) {
+        tree: *const ast.Expr,
+        lit: f64,
+        col: *const ast.ColRef,
+        op: ast.Op,
+    };
 
     pub fn liveBytesPerRow(self: *const FloatPlan) usize {
         // Group IDs and selection included. A nullable result needs levels; FLOAT inputs need both their narrow
         // source and widened lane. Counting borrowed inputs too leaves headroom for the whole expression tree.
         var bytes: usize = 8;
-        for (self.nodes.items) |node| bytes += switch (node.expr) {
-            .literal => 8,
-            .col_ref => |c| if (c.physical_type == .FLOAT) 16 else 12,
-            else => 12,
+        for (self.nodes.items) |node| bytes += switch (node.src) {
+            .lit => 8,
+            .col => |c| if (c.physical_type == .FLOAT) 16 else 12,
+            .op => 12,
+            .tree => |e| switch (e.*) {
+                .literal => 8,
+                .col_ref => |c| if (c.physical_type == .FLOAT) 16 else 12,
+                else => 12,
+            },
         };
         return bytes;
     }
 
     pub fn deinit(self: *FloatPlan, a: std.mem.Allocator) void {
         self.nodes.deinit(a);
+        self.at.deinit(a);
+        self.frames.deinit(a);
     }
 
     /// Null declines the whole fused path before any accumulator is touched. Bound expressions are compared, so
@@ -115,28 +147,111 @@ pub const FloatPlan = struct {
         a: std.mem.Allocator,
         batch: *const Batch,
         lookup: []const ?usize,
-        e: ast.Expr,
+        e: *const ast.Expr,
     ) std.mem.Allocator.Error!?usize {
-        for (self.nodes.items, 0..) |node, i| if (node.expr.eql(e)) return i;
-        const children: ?[2]usize = switch (e) {
+        if (plan_facts.planFrom(e.*, .float_plan)) |r| if (self.prog == null or self.prog == r.program)
+            return self.addProgram(a, batch, lookup, r);
+        return self.addTree(a, batch, lookup, e);
+    }
+
+    fn isAt(self: *const FloatPlan, node: u32) bool {
+        return self.at.contains(node);
+    }
+
+    /// The node that reads column `idx`, from whichever source: a bare column root and a tree that reads the same
+    /// column share one, as the tree's flattener shares them.
+    fn leafColumn(self: *const FloatPlan, idx: usize) ?usize {
+        for (self.nodes.items, 0..) |node, i| switch (node.src) {
+            .col => |c| if (c.col_idx == idx) return i,
+            .tree => |t| if (t.* == .col_ref and t.col_ref.col_idx == idx) return i,
+            else => {},
+        };
+        return null;
+    }
+
+    /// `r`'s tree, read from its program. Each node is checked as the tree's flattener checks it, before anything
+    /// after it is looked at, and a node that fails declines the plan.
+    fn addProgram(
+        self: *FloatPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        r: *const ast.Ref,
+    ) std.mem.Allocator.Error!?usize {
+        const prog = r.program;
+        self.prog = prog;
+        try self.frames.ensureTotalCapacity(a, program.Walk.frames(prog, r.node));
+        var walk = program.Walk.init(prog, self.frames.allocatedSlice(), r.node);
+        while (walk.next(self, isAt)) |k| {
+            const n = prog.nodes[k];
+            var children: ?[2]usize = null;
+            const src: Src = switch (n.tag) {
+                .lit => .{ .lit = switch (prog.attrs[n.aux].lit) {
+                    .str => return null,
+                    .i64 => |x| @floatFromInt(x),
+                    .f64 => |x| x,
+                    .dec => |x| x.f,
+                } },
+                .col => blk: {
+                    const c = &prog.attrs[n.aux].col;
+                    if (self.leafColumn(c.col_idx)) |i| {
+                        try self.at.put(a, k, @intCast(i));
+                        continue;
+                    }
+                    if (!self.leafAdmits(batch, lookup, c)) return null;
+                    break :blk .{ .col = c };
+                },
+                .binop => blk: {
+                    const op = prog.attrs[n.aux].bin.op;
+                    if (n.kind != .f64 or op == .concat) return null;
+                    children = .{ self.at.get(n.a).?, self.at.get(n.b).? };
+                    break :blk .{ .op = op };
+                },
+                else => return null,
+            };
+            try self.nodes.append(a, .{ .src = src, .children = children });
+            try self.at.put(a, k, @intCast(self.nodes.items.len - 1));
+        }
+        self.from_program = true;
+        return self.at.get(r.node).?;
+    }
+
+    /// A DOUBLE column this batch holds flat and unnested, in the lane its values were decoded to.
+    fn leafAdmits(_: *const FloatPlan, batch: *const Batch, lookup: []const ?usize, c: *const ast.ColRef) bool {
+        if (c.expr_type != .f64) return false;
+        const p = lookup[c.col_idx] orelse return false;
+        const col = batch.cols[p];
+        if (col.nullInfo().max_rep != 0 or col.codes() != null or col.levelsOnly()) return false;
+        return col == .f64 or col == .f32;
+    }
+
+    fn addTree(
+        self: *FloatPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        e: *const ast.Expr,
+    ) std.mem.Allocator.Error!?usize {
+        for (self.nodes.items, 0..) |node, i| switch (node.src) {
+            .tree => |t| if (t.eql(e.*)) return i,
+            else => {},
+        };
+        if (e.* == .col_ref) if (self.leafColumn(e.col_ref.col_idx)) |i| return i;
+        const children: ?[2]usize = switch (e.*) {
             .literal => |l| if (l == .str) return null else null,
-            .col_ref => |c| blk: {
-                if (c.expr_type != .f64) return null;
-                const p = lookup[c.col_idx] orelse return null;
-                const col = batch.cols[p];
-                if (col.nullInfo().max_rep != 0 or col.codes() != null or col.levelsOnly()) return null;
-                if (col != .f64 and col != .f32) return null;
+            .col_ref => |*c| blk: {
+                if (!self.leafAdmits(batch, lookup, c)) return null;
                 break :blk null;
             },
             .binop => |b| blk: {
                 if (b.result_type != .f64 or b.op == .concat) return null;
-                const left = (try self.add(a, batch, lookup, b.left.*)) orelse return null;
-                const right = (try self.add(a, batch, lookup, b.right.*)) orelse return null;
+                const left = (try self.addTree(a, batch, lookup, b.left)) orelse return null;
+                const right = (try self.addTree(a, batch, lookup, b.right)) orelse return null;
                 break :blk .{ left, right };
             },
             .call, .case_ => return null,
         };
-        try self.nodes.append(a, .{ .expr = e, .children = children });
+        try self.nodes.append(a, .{ .src = .{ .tree = e }, .children = children });
         return self.nodes.items.len - 1;
     }
 
@@ -148,32 +263,43 @@ pub const FloatPlan = struct {
         batch: *const Batch,
         lookup: []const ?usize,
     ) Error![]Batch.Column {
+        if (self.from_program) path_registry.note(.float_plan_program);
         const values = try a.alloc(Batch.Column, self.nodes.items.len);
         for (self.nodes.items, values) |node, *out| {
             if (node.children) |ch| {
+                const op: ast.Op = switch (node.src) {
+                    .op => |o| o,
+                    .tree => |e| e.binop.op,
+                    else => unreachable,
+                };
                 const l = values[ch[0]];
                 const r = values[ch[1]];
                 out.* = if (columnHasNullRows(l) or columnHasNullRows(r))
-                    try evalGroupKeyNumericBinOp(f64, a, node.expr.binop.op, l, r, .{ .sel = batch.sel })
+                    try evalGroupKeyNumericBinOp(f64, a, op, l, r, .{ .sel = batch.sel })
                 else
                     .{ .f64 = .{ .values = try applyKernel(
                         f64,
                         a,
-                        node.expr.binop.op,
+                        op,
                         l.f64.values,
                         r.f64.values,
                         .{ .sel = batch.sel },
                     ) } };
-            } else if (node.expr == .literal) {
-                const v: f64 = switch (node.expr.literal) {
-                    .i64 => |x| @floatFromInt(x),
-                    .f64 => |x| x,
-                    .dec => |x| x.f,
-                    .str => unreachable,
-                };
-                out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows);
-            } else {
-                out.* = try evalAs(a, batch, lookup, node.expr, .f64);
+            } else switch (node.src) {
+                .lit => |v| out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows),
+                .col => |c| out.* = try evalAs(a, batch, lookup, .{ .col_ref = c.* }, .f64),
+                .tree => |e| if (e.* == .literal) {
+                    const v: f64 = switch (e.literal) {
+                        .i64 => |x| @floatFromInt(x),
+                        .f64 => |x| x,
+                        .dec => |x| x.f,
+                        .str => unreachable,
+                    };
+                    out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows);
+                } else {
+                    out.* = try evalAs(a, batch, lookup, e.*, .f64);
+                },
+                .op => unreachable,
             }
         }
         return values;
@@ -881,19 +1007,142 @@ pub fn narrowMinOverflowRows(
 
 /// Whole-batch exact CSE. Evaluate roots on demand in aggregate order: fallible expression trees cannot be
 /// evaluated window-first without changing which error wins. Operand normalization stays left-before-right.
+///
+/// As `FloatPlan`, a root tied to the query's program is read from it and any other from its tree. A program node is
+/// evaluated by a loop with an explicit stack that takes the steps the recursion over the tree takes, in its order: a
+/// root's left operand and its rescale, then the right's, then the node. A node an earlier root evaluated is read where
+/// it is, so which of two failing roots is reported does not depend on which root interned a shared node first.
 pub const ExactPlan = struct {
     nodes: std.ArrayList(Node) = .empty,
-    const Node = struct { expr: ast.Expr, value: ?Batch.Column = null };
+    /// Where each node of the program the roots are tied to sits in `nodes`, and the walk's stack.
+    at: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    frames: std.ArrayList(program.Walk.Frame) = .empty,
+    prog: ?*const program.Program = null,
+    /// A node came from a program, which the route mark says.
+    from_program: bool = false,
+
+    const Node = struct { src: Src, value: ?Batch.Column = null };
+
+    /// A tree node, compared with a later tree by `Expr.eql`; or a program node and the plan nodes of its operands
+    /// (`no_kid` for a leaf).
+    const Src = union(enum) {
+        tree: *const ast.Expr,
+        prog: struct { node: u32, kids: [2]u32 },
+    };
+    const no_kid = std.math.maxInt(u32);
+
+    /// What a node weighs in an estimate of the bytes in flight per row: the composite and selection, then each node's
+    /// lane and levels, at i128 for an expression whose product may not fit 64 bits.
+    pub fn liveBytesPerRow(self: *const ExactPlan) usize {
+        var bytes: usize = 8;
+        for (self.nodes.items) |node| bytes += switch (node.src) {
+            .tree => |e| switch (e.*) {
+                .literal => 8,
+                .col_ref => 12,
+                else => 20,
+            },
+            .prog => |p| switch (self.prog.?.nodes[p.node].tag) {
+                .lit => 8,
+                .col => 12,
+                else => 20,
+            },
+        };
+        return bytes;
+    }
+
+    pub fn deinit(self: *ExactPlan, a: std.mem.Allocator) void {
+        self.nodes.deinit(a);
+        self.at.deinit(a);
+        self.frames.deinit(a);
+    }
 
     pub fn add(
         self: *ExactPlan,
         a: std.mem.Allocator,
         batch: *const Batch,
         lookup: []const ?usize,
-        e: ast.Expr,
+        e: *const ast.Expr,
     ) std.mem.Allocator.Error!?usize {
-        for (self.nodes.items, 0..) |node, i| if (node.expr.eql(e)) return i;
-        switch (e) {
+        if (plan_facts.planFrom(e.*, .exact_plan)) |r| if (self.prog == null or self.prog == r.program)
+            return self.addProgram(a, batch, lookup, r);
+        return self.addTree(a, batch, lookup, e);
+    }
+
+    fn isAt(self: *const ExactPlan, node: u32) bool {
+        return self.at.contains(node);
+    }
+
+    /// The node that reads column `idx`, from whichever source: a bare column root and a tree that reads the same
+    /// column share one, as the tree's flattener shares them.
+    fn leafColumn(self: *const ExactPlan, idx: usize) ?usize {
+        for (self.nodes.items, 0..) |node, i| switch (node.src) {
+            .tree => |t| if (t.* == .col_ref and t.col_ref.col_idx == idx) return i,
+            .prog => |p| {
+                const n = self.prog.?.nodes[p.node];
+                if (n.tag == .col and self.prog.?.attrs[n.aux].col.col_idx == idx) return i;
+            },
+        };
+        return null;
+    }
+
+    /// `r`'s tree, read from its program, each node checked as the tree's flattener checks it.
+    fn addProgram(
+        self: *ExactPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        r: *const ast.Ref,
+    ) std.mem.Allocator.Error!?usize {
+        const prog = r.program;
+        self.prog = prog;
+        try self.frames.ensureTotalCapacity(a, program.Walk.frames(prog, r.node));
+        var walk = program.Walk.init(prog, self.frames.allocatedSlice(), r.node);
+        while (walk.next(self, isAt)) |k| {
+            const n = prog.nodes[k];
+            var kids: [2]u32 = .{ no_kid, no_kid };
+            switch (n.tag) {
+                .lit => switch (prog.attrs[n.aux].lit) {
+                    .str, .f64 => return null,
+                    else => {},
+                },
+                .col => {
+                    const c = &prog.attrs[n.aux].col;
+                    if (self.leafColumn(c.col_idx)) |i| {
+                        try self.at.put(a, k, @intCast(i));
+                        continue;
+                    }
+                    if (c.expr_type != .dec and c.expr_type != .i64) return null;
+                    if (c.unsigned_64 or c.unsigned_32) return null;
+                    const col = batch.cols[lookup[c.col_idx] orelse return null];
+                    if (col.codes() != null or col.levelsOnly() or col.nullInfo().max_rep != 0) return null;
+                },
+                .binop => {
+                    const op = prog.attrs[n.aux].bin.op;
+                    if (n.kind != .dec or op == .div or op == .mod or op == .concat) return null;
+                    kids = .{ self.at.get(n.a).?, self.at.get(n.b).? };
+                },
+                else => return null,
+            }
+            try self.nodes.append(a, .{ .src = .{ .prog = .{ .node = k, .kids = kids } } });
+            try self.at.put(a, k, @intCast(self.nodes.items.len - 1));
+        }
+        self.from_program = true;
+        return self.at.get(r.node).?;
+    }
+
+    fn addTree(
+        self: *ExactPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        e: *const ast.Expr,
+    ) std.mem.Allocator.Error!?usize {
+        for (self.nodes.items, 0..) |node, i| switch (node.src) {
+            .tree => |t| if (t.eql(e.*)) return i,
+            else => {},
+        };
+        if (e.* == .col_ref) if (self.leafColumn(e.col_ref.col_idx)) |i| return i;
+        switch (e.*) {
             .literal => |l| if (l == .str or l == .f64) return null,
             .col_ref => |c| {
                 if (c.expr_type != .dec and c.expr_type != .i64) return null;
@@ -903,12 +1152,12 @@ pub const ExactPlan = struct {
             },
             .binop => |b| {
                 if (b.result_type != .dec or b.op == .div or b.op == .mod or b.op == .concat) return null;
-                _ = (try self.add(a, batch, lookup, b.left.*)) orelse return null;
-                _ = (try self.add(a, batch, lookup, b.right.*)) orelse return null;
+                _ = (try self.addTree(a, batch, lookup, b.left)) orelse return null;
+                _ = (try self.addTree(a, batch, lookup, b.right)) orelse return null;
             },
             else => return null,
         }
-        try self.nodes.append(a, .{ .expr = e });
+        try self.nodes.append(a, .{ .src = .{ .tree = e } });
         return self.nodes.items.len - 1;
     }
 
@@ -920,13 +1169,16 @@ pub const ExactPlan = struct {
         root: usize,
     ) Error!Batch.Column {
         if (self.nodes.items[root].value) |v| return v;
-        const e = self.nodes.items[root].expr;
-        const v = if (e == .binop)
+        const e = switch (self.nodes.items[root].src) {
+            .tree => |t| t,
+            .prog => return self.evaluateProgram(a, batch, lookup, root),
+        };
+        const v = if (e.* == .binop)
             try decBinOpLaneCached(a, batch, lookup, e.binop, self)
-        else if (e == .col_ref and e.typeOf() == .dec)
+        else if (e.* == .col_ref and e.typeOf() == .dec)
             try exactColumn(batch.cols[lookup[e.col_ref.col_idx] orelse return error.BadColumn])
         else
-            try evalGroupKeyExpr(a, batch, lookup, e);
+            try evalGroupKeyExpr(a, batch, lookup, e.*);
         self.nodes.items[root].value = v;
         return v;
     }
@@ -938,8 +1190,149 @@ pub const ExactPlan = struct {
         lookup: []const ?usize,
         e: ast.Expr,
     ) Error!Batch.Column {
-        for (self.nodes.items, 0..) |node, i| if (node.expr.eql(e)) return self.evaluate(a, batch, lookup, i);
+        for (self.nodes.items, 0..) |node, i| switch (node.src) {
+            .tree => |t| if (t.eql(e)) return self.evaluate(a, batch, lookup, i),
+            else => {},
+        };
         unreachable;
+    }
+
+    const Frame = struct { node: u32, step: u8, left: DecSide = undefined };
+
+    /// A program node's column. Walks the nodes under it that no earlier call evaluated, a loop in place of the tree's
+    /// recursion, and nothing allocated per node but the columns the tree allocates.
+    fn evaluateProgram(
+        self: *ExactPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        root: usize,
+    ) Error!Batch.Column {
+        path_registry.note(.exact_plan_program);
+        const prog = self.prog.?;
+        if (self.leafOf(root) != null) return self.leaf(a, batch, lookup, root);
+        const stack = try a.alloc(Frame, program.Walk.frames(prog, self.nodes.items[root].src.prog.node));
+        defer a.free(stack);
+        stack[0] = .{ .node = @intCast(root), .step = 0 };
+        var top: usize = 1;
+        while (top > 0) {
+            const f = &stack[top - 1];
+            const p = self.nodes.items[f.node].src.prog;
+            const n = prog.nodes[p.node];
+            const attr = prog.attrs[n.aux].bin;
+            const spec = attr.dec.?;
+            const ls = prog.prop(.dec, prog.nodes[p.node].a).?;
+            const rs = prog.prop(.dec, prog.nodes[p.node].b).?;
+            const lhs_scale, const rhs_scale = switch (attr.op) {
+                .add, .sub => .{ spec.scale, spec.scale },
+                .mul => .{ ls.scale, rs.scale },
+                .div, .mod, .intdiv, .concat, .neg => unreachable,
+            };
+            switch (f.step) {
+                0 => {
+                    f.step = 1;
+                    if (try self.pending(a, batch, lookup, p.kids[0])) {
+                        stack[top] = .{ .node = p.kids[0], .step = 0 };
+                        top += 1;
+                    }
+                },
+                1 => {
+                    f.left = try self.side(a, batch, lookup, p.kids[0], ls, lhs_scale);
+                    f.step = 2;
+                    if (try self.pending(a, batch, lookup, p.kids[1])) {
+                        stack[top] = .{ .node = p.kids[1], .step = 0 };
+                        top += 1;
+                    }
+                },
+                else => {
+                    const right = try self.side(a, batch, lookup, p.kids[1], rs, rhs_scale);
+                    const v = try decCombine(a, batch, attr.op, spec, ls, rs, f.left, right, true);
+                    self.nodes.items[f.node].value = v;
+                    top -= 1;
+                },
+            }
+        }
+        return self.nodes.items[root].value.?;
+    }
+
+    /// A leaf plan node, from whichever source: a bare column root's tree, or a program node. Null for a binary node.
+    const Leaf = union(enum) { col: ast.ColRef, lit: ast.Literal };
+
+    fn leafOf(self: *const ExactPlan, i: usize) ?Leaf {
+        switch (self.nodes.items[i].src) {
+            .tree => |t| return switch (t.*) {
+                .col_ref => |c| .{ .col = c },
+                .literal => |l| .{ .lit = l },
+                else => null,
+            },
+            .prog => |p| {
+                const prog = self.prog.?;
+                const n = prog.nodes[p.node];
+                return switch (n.tag) {
+                    .col => .{ .col = prog.attrs[n.aux].col },
+                    .lit => .{ .lit = prog.attrs[n.aux].lit },
+                    else => null,
+                };
+            },
+        }
+    }
+
+    /// Whether operand `i` is a binary node whose subtree is still to be evaluated. A column it is is evaluated here,
+    /// where the tree evaluates it, and a literal is read as a scalar and is no column at all.
+    fn pending(
+        self: *ExactPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        i: u32,
+    ) Error!bool {
+        if (self.nodes.items[i].value != null) return false;
+        const l = self.leafOf(i) orelse return true;
+        if (l == .col) _ = try self.leaf(a, batch, lookup, i);
+        return false;
+    }
+
+    /// The column of leaf `i`, as the tree evaluates a root that is one.
+    fn leaf(
+        self: *ExactPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        i: usize,
+    ) Error!Batch.Column {
+        if (self.nodes.items[i].value) |v| return v;
+        const v = switch (self.leafOf(i).?) {
+            .col => |c| blk: {
+                if (c.expr_type == .dec)
+                    break :blk try exactColumn(batch.cols[lookup[c.col_idx] orelse return error.BadColumn]);
+                break :blk try evalGroupKeyExpr(a, batch, lookup, .{ .col_ref = c });
+            },
+            .lit => |l| try evalGroupKeyExpr(a, batch, lookup, .{ .literal = l }),
+        };
+        self.nodes.items[i].value = v;
+        return v;
+    }
+
+    /// Operand `i` of a node, read as an exact operand at `scale`: a literal as a scalar, anything else from the column
+    /// already evaluated, with its rescale. `own` is the operand's own DECIMAL type.
+    fn side(
+        self: *ExactPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        i: u32,
+        own: ast.Dec,
+        scale: u8,
+    ) Error!DecSide {
+        _ = lookup;
+        const l = self.leafOf(i);
+        if (l != null and l.? == .lit) {
+            const lit: ast.Expr = .{ .literal = l.?.lit };
+            const one = try decColumnAt(a, try literalAsColumn(a, lit.literal, 1), lit, scale, null);
+            return .{ .op = .{ .scalar = one.values[0] }, .nulls = null };
+        }
+        const unsigned_32 = l != null and l.? == .col and l.?.col.unsigned_32;
+        return decOperandOf(a, self.nodes.items[i].value.?, own, unsigned_32, scale, batch.sel);
     }
 };
 
@@ -990,6 +1383,19 @@ fn decColumnAt(
     sel: ?*const selection.SelectionVector,
 ) Error!ColumnT(i128) {
     const own = e.decSpec() orelse return error.TypeMismatch;
+    return decColumnOf(arena, col, own, e == .col_ref and e.col_ref.unsigned_32, scale, sel);
+}
+
+/// `decColumnAt` of a column whose expression has the DECIMAL type `own`; `unsigned_32` is a 32-bit column annotated
+/// unsigned, which widens by zero extension.
+fn decColumnOf(
+    arena: std.mem.Allocator,
+    col: Batch.Column,
+    own: ast.Dec,
+    unsigned_32: bool,
+    scale: u8,
+    sel: ?*const selection.SelectionVector,
+) Error!ColumnT(i128) {
     std.debug.assert(scale >= own.scale);
     const factor = ast.pow10(scale - own.scale);
     switch (col) {
@@ -1011,7 +1417,6 @@ fn decColumnAt(
             return .{ .values = out, .def_levels = c.def_levels, .max_def = c.max_def, .has_nulls = c.has_nulls };
         },
         inline .i32, .i64, .boolean => |c| {
-            const unsigned_32 = e == .col_ref and e.col_ref.unsigned_32;
             const out = try arena.alloc(i128, c.values.len);
             if (factor > ast.pow10(19)) {
                 // Only a target scale past 19 gets here, where a 64-bit value times the factor can leave i128.
@@ -1051,6 +1456,9 @@ const DecOperand = union(enum) {
     i128: []const i128,
 };
 
+/// An exact operand and its null layout.
+const DecSide = struct { op: DecOperand, nulls: ?Batch.Column };
+
 /// `e` as an exact operand at `scale`, and its null layout.
 fn decOperandCached(
     arena: std.mem.Allocator,
@@ -1059,7 +1467,7 @@ fn decOperandCached(
     e: ast.Expr,
     scale: u8,
     plan: ?*ExactPlan,
-) Error!struct { op: DecOperand, nulls: ?Batch.Column } {
+) Error!DecSide {
     if (e == .literal) {
         const one = try decColumnAt(arena, try literalAsColumn(arena, e.literal, 1), e, scale, null);
         return .{ .op = .{ .scalar = one.values[0] }, .nulls = null };
@@ -1077,15 +1485,27 @@ fn decOperandCached(
     } else {
         raw = try evalGroupKeyExpr(arena, batch, column_lookup, e);
     }
+    return decOperandOf(arena, raw, e.decSpec().?, e == .col_ref and e.col_ref.unsigned_32, scale, batch.sel);
+}
+
+/// The exact operand of the column `raw` an expression of DECIMAL type `own` evaluated to, at `scale`.
+fn decOperandOf(
+    arena: std.mem.Allocator,
+    raw: Batch.Column,
+    own: ast.Dec,
+    unsigned_32: bool,
+    scale: u8,
+    sel: ?*const selection.SelectionVector,
+) Error!DecSide {
     const nulls: ?Batch.Column = if (columnHasNullRows(raw)) raw else null;
-    const factor = ast.pow10(scale - e.decSpec().?.scale);
-    if (raw == .i64 and !(e == .col_ref and e.col_ref.unsigned_32)) {
+    const factor = ast.pow10(scale - own.scale);
+    if (raw == .i64 and !unsigned_32) {
         if (factor == 1) return .{ .op = .{ .i64 = raw.i64.values }, .nulls = nulls };
         if (factor <= ast.pow10(19)) {
             return .{ .op = .{ .i64s = .{ .v = raw.i64.values, .factor = factor } }, .nulls = nulls };
         }
     }
-    return .{ .op = .{ .i128 = (try decColumnAt(arena, raw, e, scale, batch.sel)).values }, .nulls = nulls };
+    return .{ .op = .{ .i128 = (try decColumnOf(arena, raw, own, unsigned_32, scale, sel)).values }, .nulls = nulls };
 }
 
 /// Whether some row of `col` is null. An OPTIONAL column with no nulls has levels but none below max, and not every
@@ -1146,21 +1566,37 @@ fn decBinOpLaneCached(
     };
     const l = try decOperandCached(arena, batch, column_lookup, b.left.*, lhs_scale, plan);
     const r = try decOperandCached(arena, batch, column_lookup, b.right.*, rhs_scale, plan);
+    return decCombine(arena, batch, b.op, spec, b.left.decSpec().?, b.right.decSpec().?, l, r, plan != null);
+}
+
+/// A DECIMAL `+`, `-` or `*` of exact operands `l` and `r` of types `ls` and `rs`, at its result type `spec`: the lane
+/// kernels, with the operand and result bounds. `planned` is a plan's evaluation, which retries a failed checked 64-bit
+/// lane on the wide kernel.
+fn decCombine(
+    arena: std.mem.Allocator,
+    batch: *const Batch,
+    op_kind: ast.Op,
+    spec: ast.Dec,
+    lspec: ast.Dec,
+    rspec: ast.Dec,
+    l: DecSide,
+    r: DecSide,
+    planned: bool,
+) Error!Batch.Column {
     const n = batch.num_rows;
     const bound: u128 = @intCast(spec.bound());
     // `+` and `-` first bring both sides to their common type, as the SQL engines cast them: a value that does not
     // fit it (an integer 1 against DECIMAL(38,38), 10^37 against a scale-1 operand) is an error there, so here too.
     // A product takes its operands as they are.
     // Below the 38-digit cap the common type holds every value either side's type can, so only a capped one checks.
-    const operand_bound: u128 = switch (b.op) {
+    const operand_bound: u128 = switch (op_kind) {
         .add, .sub => blk: {
-            const ls = b.left.decSpec().?;
-            const rs = b.right.decSpec().?;
-            const digits = @as(u16, @max(ls.precision - ls.scale, rs.precision - rs.scale)) + @max(ls.scale, rs.scale);
+            const digits = @as(u16, @max(lspec.precision - lspec.scale, rspec.precision - rspec.scale)) +
+                @max(lspec.scale, rspec.scale);
             break :blk if (digits <= ast.Dec.max_precision)
                 std.math.maxInt(u128)
             else
-                @intCast(ast.Dec.common(ls, rs).bound());
+                @intCast(ast.Dec.common(lspec, rspec).bound());
         },
         else => std.math.maxInt(u128),
     };
@@ -1171,8 +1607,8 @@ fn decBinOpLaneCached(
     };
     // A physical int64 result also fits every logical precision above 18. A failed checked lane retries the
     // canonical wide kernel before any root reaches an aggregate; NULL and inactive overflow remain non-errors.
-    if (plan != null and spec.precision > 18) {
-        switch (b.op) {
+    if (planned and spec.precision > 18) {
+        switch (op_kind) {
             inline .add, .sub, .mul => |op| switch (l.op) {
                 inline .scalar, .i64 => |lv, lt| switch (r.op) {
                     inline .scalar, .i64 => |rv, rt| {
@@ -1200,7 +1636,7 @@ fn decBinOpLaneCached(
     }
     // Under 10^18 every value fits i64, which the bound check enforces.
     const narrow = spec.precision <= 18;
-    switch (b.op) {
+    switch (op_kind) {
         inline .add, .sub, .mul => |op| switch (l.op) {
             inline else => |lv, lt| switch (r.op) {
                 inline else => |rv, rt| inline for (.{ i64, i128 }) |Out| if ((Out == i64) == narrow) {

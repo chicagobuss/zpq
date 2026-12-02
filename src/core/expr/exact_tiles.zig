@@ -19,6 +19,9 @@ const expr_ast = @import("ast.zig");
 const expr_eval = @import("eval.zig");
 const agg = @import("agg.zig");
 const agg_coded = @import("agg_coded.zig");
+const plan_facts = @import("plan_facts.zig");
+const program = @import("program.zig");
+const path_registry = @import("../path_registry.zig");
 
 const Column = filter_eval.Batch.Column;
 const Sel = filter_selection.SelectionVector;
@@ -46,7 +49,9 @@ const no_row = agg_coded.no_row;
 const i64_max: u128 = std.math.maxInt(i64);
 
 const Node = struct {
-    expr: expr_ast.Expr,
+    /// The tree node this was flattened from, which a later tree is compared with by `Expr.eql`; null for a node read
+    /// from a program, which a later root finds by its program index.
+    tree: ?*const expr_ast.Expr,
     kind: union(enum) {
         literal: i64,
         /// A column's own unscaled values, by leaf index.
@@ -105,7 +110,7 @@ pub fn admits(calls: []const AggCall, keys: []const expr_ast.Expr) bool {
         switch (call.func) {
             .sum, .avg => {
                 const arg = call.arg orelse return false;
-                if (arg.typeOf() != .dec or !treeAdmits(arg)) return false;
+                if (arg.typeOf() != .dec or !plan_facts.tilesTree(arg)) return false;
                 any = true;
             },
             .count => if (call.arg != null) return false,
@@ -116,31 +121,6 @@ pub fn admits(calls: []const AggCall, keys: []const expr_ast.Expr) bool {
         if (k != .col_ref or k.col_ref.expr_type == .dec or k.col_ref.unsigned_64) return false;
     }
     return any;
-}
-
-fn treeAdmits(e: expr_ast.Expr) bool {
-    return switch (e) {
-        .literal => |l| (l == .dec or l == .i64) and literalValue(e) != null,
-        .col_ref => |c| c.expr_type == .dec and (c.physical_type == .INT32 or c.physical_type == .INT64) and
-            !c.unsigned_32 and !c.unsigned_64,
-        .binop => |b| blk: {
-            if (b.result_type != .dec or b.dec == null) break :blk false;
-            const spec = b.dec.?;
-            const ls = b.left.decSpec() orelse break :blk false;
-            const rs = b.right.decSpec() orelse break :blk false;
-            switch (b.op) {
-                // Past 38 digits the common type caps and checks each operand on its own (`decBinOpLaneCached`).
-                .add, .sub => if (@as(u16, @max(ls.precision - ls.scale, rs.precision - rs.scale)) +
-                    @max(ls.scale, rs.scale) > expr_ast.Dec.max_precision or
-                    spec.scale < ls.scale or spec.scale < rs.scale or spec.scale - @min(ls.scale, rs.scale) > 18)
-                    break :blk false,
-                .mul => if (@as(u16, ls.scale) + rs.scale != spec.scale) break :blk false,
-                else => break :blk false,
-            }
-            break :blk treeAdmits(b.left.*) and treeAdmits(b.right.*);
-        },
-        else => false,
-    };
 }
 
 /// A literal's unscaled value at its own scale, when it fits i64.
@@ -160,12 +140,16 @@ pub const ExactTiles = struct {
     roots: []?usize,
     /// Distinct roots, in first-call order: the order the wide path evaluates them in.
     root_list: []usize,
+    /// Per distinct root: the argument of the first call that has it, which the wide path plans from.
+    root_args: []const *const expr_ast.Expr,
     /// Per call: its index in `root_list`.
     root_slot: []?usize,
     tables: []DictTable,
     lookup_len: usize,
     /// The row group's arena: the state below and the dictionary tables.
     arena: std.mem.Allocator,
+    /// Some node was read from the query's program, which the route mark says.
+    from_program: bool = false,
 
     // Row-group state, set by the first tile.
     space: usize = 0,
@@ -180,21 +164,31 @@ pub const ExactTiles = struct {
     counts: []u64 = &.{},
     first_row: []u32 = &.{},
 
-    /// Null when the calls' trees do not fit this path. `a` holds the row group's state.
+    /// Null when the calls' trees do not fit this path. `a` holds the row group's state. An argument tied to the
+    /// query's program is read from it (`program.Walk`), any other flattened from its tree; both make the same nodes in the
+    /// same order.
     pub fn init(a: std.mem.Allocator, calls: []const AggCall, keys: []const expr_ast.Expr, lookup_len: usize) !?ExactTiles {
         if (!admits(calls, keys)) return null;
         var nodes: std.ArrayList(Node) = .empty;
+        var from: ProgramNodes = .{};
         const roots = try a.alloc(?usize, calls.len);
         var root_list: std.ArrayList(usize) = .empty;
+        var root_args: std.ArrayList(*const expr_ast.Expr) = .empty;
         const root_slot = try a.alloc(?usize, calls.len);
-        for (calls, roots, root_slot) |call, *root, *slot| {
+        for (calls, roots, root_slot) |*call, *root, *slot| {
             root.* = null;
             slot.* = null;
-            const arg = call.arg orelse continue;
-            const r = (try addNode(a, &nodes, arg)) orelse return null;
+            if (call.arg == null) continue;
+            const arg = &call.arg.?;
+            const r = (blk: {
+                if (plan_facts.planFrom(arg.*, .exact_tiles)) |ref| if (from.prog == null or from.prog == ref.program)
+                    break :blk try from.add(a, &nodes, ref);
+                break :blk try addNode(a, &nodes, arg);
+            }) orelse return null;
             root.* = r;
             slot.* = std.mem.indexOfScalar(usize, root_list.items, r) orelse blk: {
                 try root_list.append(a, r);
+                try root_args.append(a, arg);
                 break :blk root_list.items.len - 1;
             };
         }
@@ -206,10 +200,12 @@ pub const ExactTiles = struct {
             .nodes = nodes.items,
             .roots = roots,
             .root_list = root_list.items,
+            .root_args = root_args.items,
             .root_slot = root_slot,
             .tables = tables,
             .lookup_len = lookup_len,
             .arena = a,
+            .from_program = from.used,
         };
     }
 
@@ -219,18 +215,19 @@ pub const ExactTiles = struct {
         return false;
     }
 
-    fn addNode(a: std.mem.Allocator, nodes: *std.ArrayList(Node), e: expr_ast.Expr) !?usize {
-        for (nodes.items, 0..) |n, i| if (n.expr.eql(e)) return i;
-        var node: Node = .{ .expr = e, .kind = undefined, .limit = i64_max + 1, .source = .none };
-        switch (e) {
-            .literal => node.kind = .{ .literal = literalValue(e) orelse return null },
+    fn addNode(a: std.mem.Allocator, nodes: *std.ArrayList(Node), e: *const expr_ast.Expr) !?usize {
+        for (nodes.items, 0..) |n, i| if (n.tree) |t| if (t.eql(e.*)) return i;
+        if (e.* == .col_ref) if (columnNode(nodes.items, e.col_ref.col_idx)) |i| return i;
+        var node: Node = .{ .tree = e, .kind = undefined, .limit = i64_max + 1, .source = .none };
+        switch (e.*) {
+            .literal => node.kind = .{ .literal = literalValue(e.*) orelse return null },
             .col_ref => |c| {
                 node.kind = .{ .col = c.col_idx };
                 node.source = .{ .one = c.col_idx };
             },
             .binop => |b| {
-                const l = (try addNode(a, nodes, b.left.*)) orelse return null;
-                const r = (try addNode(a, nodes, b.right.*)) orelse return null;
+                const l = (try addNode(a, nodes, b.left)) orelse return null;
+                const r = (try addNode(a, nodes, b.right)) orelse return null;
                 const spec = b.dec.?;
                 const lf: i64, const rf: i64 = switch (b.op) {
                     .add, .sub => .{
@@ -252,6 +249,81 @@ pub const ExactTiles = struct {
         return nodes.items.len - 1;
     }
 
+    /// The node that reads column `ci`, from whichever source: a bare column root and a tree that reads the same
+    /// column share one, as the tree's flattener shares them.
+    fn columnNode(nodes: []const Node, ci: usize) ?usize {
+        for (nodes, 0..) |n, i| if (n.kind == .col and n.kind.col == ci) return i;
+        return null;
+    }
+
+    /// The nodes read from one program so far, and where each sits in `nodes`: they grow with the plan, not with the
+    /// program, and are dropped with the row group's state.
+    const ProgramNodes = struct {
+        at: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+        frames: std.ArrayList(program.Walk.Frame) = .empty,
+        prog: ?*const program.Program = null,
+        used: bool = false,
+
+        fn isAt(self: *const ProgramNodes, node: u32) bool {
+            return self.at.contains(node);
+        }
+
+        /// `r`'s tree, each node in the tree's order, as `addNode` makes it. Null where the tree does not fit the
+        /// tiles, which the caller declines on whole: nodes it added are not to be used.
+        fn add(self: *ProgramNodes, a: std.mem.Allocator, nodes: *std.ArrayList(Node), r: *const expr_ast.Ref) !?usize {
+            const prog = r.program;
+            self.prog = prog;
+            try self.frames.ensureTotalCapacity(a, program.Walk.frames(prog, r.node));
+            var walk = program.Walk.init(prog, self.frames.allocatedSlice(), r.node);
+            while (walk.next(self, isAt)) |k| {
+                const n = prog.nodes[k];
+                var node: Node = .{ .tree = null, .kind = undefined, .limit = i64_max + 1, .source = .none };
+                switch (n.tag) {
+                    .lit => node.kind = .{ .literal = switch (prog.attrs[n.aux].lit) {
+                        .i64 => |v| v,
+                        .dec => |d| std.math.cast(i64, d.unscaled) orelse return null,
+                        else => return null,
+                    } },
+                    .col => {
+                        const c = prog.attrs[n.aux].col;
+                        if (columnNode(nodes.items, c.col_idx)) |i| {
+                            try self.at.put(a, k, @intCast(i));
+                            continue;
+                        }
+                        node.kind = .{ .col = c.col_idx };
+                        node.source = .{ .one = c.col_idx };
+                    },
+                    .binop => {
+                        const attr = prog.attrs[n.aux].bin;
+                        const l = self.at.get(n.a).?;
+                        const r2 = self.at.get(n.b).?;
+                        const spec = attr.dec orelse return null;
+                        const ls = prog.prop(.dec, n.a) orelse return null;
+                        const rs = prog.prop(.dec, n.b) orelse return null;
+                        const lf: i64, const rf: i64 = switch (attr.op) {
+                            .add, .sub => .{
+                                @intCast(expr_ast.pow10(spec.scale - ls.scale)),
+                                @intCast(expr_ast.pow10(spec.scale - rs.scale)),
+                            },
+                            else => .{ 1, 1 },
+                        };
+                        node.kind = .{ .bin = .{ .op = attr.op, .l = l, .r = r2, .lf = lf, .rf = rf } };
+                        node.limit = @min(node.limit, @as(u128, @intCast(spec.bound())));
+                        const lsrc = nodes.items[l].source;
+                        const rsrc = nodes.items[r2].source;
+                        node.source = if (lsrc == .none) rsrc else if (rsrc == .none) lsrc else if (lsrc == .one and
+                            rsrc == .one and lsrc.one == rsrc.one) lsrc else .many;
+                    },
+                    else => return null,
+                }
+                try nodes.append(a, node);
+                try self.at.put(a, k, @intCast(nodes.items.len - 1));
+            }
+            self.used = true;
+            return self.at.get(r.node).?;
+        }
+    };
+
     pub const Outcome = enum { folded, abandon };
 
     /// Fold one tile: `cols` by `lookup`, rows `sel` keeps, starting at row `base` of the row group. `ra` holds the
@@ -269,6 +341,7 @@ pub const ExactTiles = struct {
     ) !Outcome {
         const n = sel.len;
         if (n == 0) return .folded;
+        if (self.from_program) path_registry.note(.exact_tiles_program);
         if (!try self.bindKeys(ra, cols, lookup, pulls)) return .abandon;
         // Every column a tree reads: coded with its exact dictionary, or exact values; flat either way. A pull is a
         // coded column whose codes are not buffered yet.
@@ -792,7 +865,7 @@ pub const ExactTiles = struct {
         const batch: filter_eval.Batch = .{ .cols = mat, .num_rows = sel.len };
         var plan: expr_eval.ExactPlan = .{};
         const ids = try ta.alloc(usize, self.root_list.len);
-        for (self.root_list, ids) |r, *id| id.* = (try plan.add(ta, &batch, lookup, self.nodes[r].expr)) orelse return false;
+        for (self.root_args, ids) |arg, *id| id.* = (try plan.add(ta, &batch, lookup, arg)) orelse return false;
         const deltas = try ta.alloc([]agg.DecSum, self.root_list.len);
         for (ids, deltas) |id, *d| {
             d.* = agg_coded.exactRootSums(ta, &plan, id, self.space, comp, &batch, lookup, sel) catch |err| switch (err) {
@@ -1132,8 +1205,8 @@ const Fx = struct {
         const batch: filter_eval.Batch = .{ .cols = mat, .num_rows = sel.len };
         var plan: expr_eval.ExactPlan = .{};
         const out = try a.alloc([]agg.DecSum, x.root_list.len);
-        for (x.root_list, out) |r, *o| {
-            const id = (try plan.add(a, &batch, lookup, x.nodes[r].expr)).?;
+        for (x.root_args, out) |arg, *o| {
+            const id = (try plan.add(a, &batch, lookup, arg)).?;
             o.* = try agg_coded.exactRootSums(a, &plan, id, x.space, comp, &batch, lookup, sel);
         }
         return out;

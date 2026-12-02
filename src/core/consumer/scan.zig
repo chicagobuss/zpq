@@ -672,7 +672,7 @@ pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !u
     }
     const batch: filter_eval.Batch = .{ .cols = cols.items, .num_rows = 0 };
     var plan: expr_eval.FloatPlan = .{};
-    for (target.calls()) |call| if (call.arg) |arg| if (arg != .col_ref) {
+    for (target.calls()) |*call| if (call.arg) |*arg| if (arg.* != .col_ref) {
         _ = (try plan.add(a, &batch, lookup, arg)) orelse return 0;
     };
     const rows: usize = @intCast(@max(0, in.rg.num_rows));
@@ -781,10 +781,10 @@ fn foldScalarCache(
     var plan: expr_eval.FloatPlan = .{};
     const roots = try a.alloc(?usize, calls.len);
     @memset(roots, null);
-    for (calls, handled, roots) |call, h, *root| {
+    for (calls, handled, roots) |*call, h, *root| {
         if (h) continue;
         if (call.where != null or call.func == .count_distinct or call.result == .bytes) return false;
-        if (call.arg) |arg| if (arg != .col_ref) {
+        if (call.arg) |*arg| if (arg.* != .col_ref) {
             root.* = (try plan.add(a, batch, lookup, arg)) orelse return false;
         };
     }

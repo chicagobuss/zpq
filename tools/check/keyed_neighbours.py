@@ -5,7 +5,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from keyed_k0 import explain, run
+from keyed_k0 import explain, forced_pass, run, total_rows
 
 
 def main():
@@ -63,7 +63,23 @@ def main():
                 if "ordered_parts" in one_part[2][1]["paths"] or current[:2] != one_part[:2]:
                     raise AssertionError(f"{case['id']} j{jobs}: one-part route or answer differs")
                 distinct_parts = True
+            # The forced record pass runs live on this shape, or declines it; either way the answer and route are
+            # the established executor's. Events are the only evidence the pass ran.
+            forced = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                         {"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
+            if forced[:2] != current[:2] or forced[2][1]["paths"] != current[2][1]["paths"]:
+                raise AssertionError(f"{case['id']} j{jobs}: forced record pass changed the answer or route")
+            printed, events = forced_pass(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                                          sql)
+            if printed != current[0]:
+                raise AssertionError(f"{case['id']} j{jobs}: forced record pass changed the printed answer")
+            if events:
+                rows = total_rows(args.fixture)
+                got = events["keyed_scatter"]["records"]
+                if got != events["keyed_verify"]["records"] or got > rows or ("WHERE" not in sql and got != rows):
+                    raise AssertionError(f"{case['id']} j{jobs}: forced record pass saw {got} of {rows} rows")
             print(json.dumps({"case": case["id"], "jobs": jobs, "rows": len(current[1]),
+                              "forced_pass": events or None,
                               "auto_paths": sorted(automatic), "forced_paths": sorted(fallback),
                               "distinct_hash_comparison": distinct, "distinct_one_part_comparison": distinct_parts,
                               "dispatch": (explain(args.binary.resolve(), args.fixture.resolve(), jobs, sql)

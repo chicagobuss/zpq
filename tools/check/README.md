@@ -234,6 +234,50 @@ check engaged a bind with no query ledger builds its program under a ledger of i
 trees; without it, such a bind builds none and the tree answers. The check's own memory (visits, expected roots,
 comparison maps) never comes from a query's ledger, so a checked bind refuses where an unchecked one does.
 
+## Grouped-answer comparisons
+
+Ordered GROUP BY gives the same bits at every `-j`: a group's rows are added block by block in input order, over blocks
+cut from the work list alone (`plan.blockCount`, `plan.blockStart`). Three layers hold that, from cheapest to most
+independent.
+
+**In the commit tier (`keyed-k0`, `keyed_k0.py`).** Generates its own inputs and runs the CLI at `-j` 1, 2, 16 and 64:
+printed and typed answers (floating-point raw bits and validity, read back by PyArrow and DuckDB) equal across worker
+counts, encodings and disabled families; the routes the summary reports; competing faults across files, row groups,
+calls and subtrees; budgets and the terminal refusal; and a 72-row-group fixture whose cancellation keys sit on block
+boundaries, with raw-bit goldens computed independently of zpq (`keyed_special.py`), so 48, 63, 65 or 72 blocks or
+ceiling bounds fail. Each comparator has a self-test that it rejects a missing route, a one-bit change, a later error,
+an absent record pass and a lost row. The stage owns `wide-*`, `special-*` and `fault-*` in its workdir and deletes
+earlier copies before generating.
+
+**The forced record pass.** `ZPQ_KEYED_RECORDS=1` scatters a grouped query's rows live, through the real workers, into
+funded, block-tagged owned records (`src/core/owner_keyed.zig`, `src/core/scan/keyed_scatter.zig`), reads them back,
+checks them, and rolls the attempt back before the established executor answers. It adds no path mark and changes no
+answer; a profile trace carries one `keyed_scatter` event (records, segments, partitions, blocks, workers) and one
+`keyed_verify` event (records, keys) when it ran, and none when the shape has no record (computed or non-numeric
+arguments, FILTER, DISTINCT, computed keys, streamed inputs). `require_pass` in `keyed_k0.py` asserts every row was seen
+and that the blocks are the scan's.
+
+**Against the release and the reviewed pin (`keyed_reference.py`).** The v0.6.3 release answers every ordered FLOAT and
+DOUBLE cell the way the block order defines it; the reviewed pin is the reference where DECIMAL semantics changed.
+`keyed_reference.json` records each reference's commit, the pinned compiler and flags, and the SHA-256 of the binary
+they produce; `compare` refuses a binary that is not that one. Reference binaries are built as recorded:
+
+    flock /mnt/fast/.zpq-build.lock systemd-run --user --scope -p MemoryMax=16G taskset -c 8-15,24-31 \
+        python tools/check/keyed_reference.py build release --worktree /path/to/release-tree --prefix /path/to/release-out
+
+(and `pin`), and a candidate is built with the same flags (`zig build cli -Doptimize=ReleaseFast
+-Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 -Dstrip=true`, compiler `~/.zvm/0.17.1/zig`). The comparison runs the matrix
+(`float_blocks.json` cases, 4 worker counts), the neighbours (`neighbours:owner:*` and `neighbours:parts:*`), the census
+cells (`bench/suites.py` `KEYED_CENSUS_QUERIES`, whose ten-aggregate query is compared to the release with its DECIMAL
+lane removed, so every FLOAT and DOUBLE lane is judged without DECIMAL semantics, and in full to the pin) and
+`keyed_k0.py` against the release, and keeps each log and `summary.json` (hashes, cell counts) in the evidence directory:
+
+    python tools/check/keyed_reference.py compare --binary CANDIDATE --release release-out/bin/zpq \
+        --pin pin-out/bin/zpq --check zig-out/bin/zpq-check --workdir WORK --evidence EVIDENCE
+
+It exits non-zero unless every comparison passed and every expected cell ran. A change that alters how a floating
+accumulator is added, merged or flushed is accepted only with a `compare` run on the exact candidate, its evidence kept.
+
 ## Tiers
 
 The gates are build.zig steps; CI and the justfile call them.
@@ -241,7 +285,7 @@ The gates are build.zig steps; CI and the justfile call them.
 | Tier | Command | Stages |
 |---|---|---|
 | edit | `zig build check -Dtier=edit [-Dtest-filter=X]` | core unit tests (ReleaseSafe) |
-| commit | `zig build check -Dtier=commit` | fixtures, core unit tests, the runner's self-test, the bench's rules, `release-checks` (the packaging checks release.yml and Verify run that need no build or network: `tools/generate_cli_docs.py --check`, which includes the manual's pin (the page's digest; the gzip digest depends on the zlib build and is checked only when packaging), `tools/package_release.py --check-docs`, which includes the CHANGELOG section a release publishes, and `tools/check/test_runner_paths.py`), `cross-macos` (the CLI, the runner and the core tests type-checked for the shipped Macs, nothing run: `zig build cross-macos`), `wasm-compile` (the serial and threaded browser reactors type-checked for wasm32-wasi, where `usize` is 32 bits: `zig build wasm-compile`), every commit-tier case file against the cached oracle |
+| commit | `zig build check -Dtier=commit` | fixtures, core unit tests, the runner's self-test, the bench's rules, `release-checks` (the packaging checks release.yml and Verify run that need no build or network: `tools/generate_cli_docs.py --check`, which includes the manual's pin (the page's digest; the gzip digest depends on the zlib build and is checked only when packaging), `tools/package_release.py --check-docs`, which includes the CHANGELOG section a release publishes, and `tools/check/test_runner_paths.py`), `cross-macos` (the CLI, the runner and the core tests type-checked for the shipped Macs, nothing run: `zig build cross-macos`), `wasm-compile` (the serial and threaded browser reactors type-checked for wasm32-wasi, where `usize` is 32 bits: `zig build wasm-compile`), every commit-tier case file against the cached oracle, `keyed-k0` (grouped-answer comparisons, below) |
 | full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
 

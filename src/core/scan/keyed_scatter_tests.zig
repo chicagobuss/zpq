@@ -75,6 +75,10 @@ const FileData = struct {
     }
 };
 
+fn outCol(name: []const u8, col: eval.Batch.Column, parquet_type: schema.Type) expr_agg.OutputCol {
+    return .{ .name = name, .col = col, .parquet_type = parquet_type, .nullable = true };
+}
+
 const Fixture = struct {
     inputs: []Input,
     metas: []schema.FileMetaData,
@@ -94,10 +98,18 @@ const Fixture = struct {
             fx.data[file] = try FileData.init(a, file, rows, long, special);
             const d = fx.data[file];
             const cols = [_]expr_agg.OutputCol{
-                .{ .name = "k", .col = .{ .i32 = .{ .values = d.k, .def_levels = d.kd, .max_def = 1 } }, .parquet_type = .INT32, .nullable = true },
-                .{ .name = "s", .col = .{ .string = .{ .values = d.s, .def_levels = d.sd, .max_def = 1 } }, .parquet_type = .BYTE_ARRAY, .nullable = true },
-                .{ .name = "v", .col = .{ .i64 = .{ .values = d.v, .def_levels = d.vd, .max_def = 1 } }, .parquet_type = .INT64, .nullable = true },
-                .{ .name = "d", .col = .{ .f64 = .{ .values = d.d, .def_levels = d.dd, .max_def = 1 } }, .parquet_type = .DOUBLE, .nullable = true },
+                outCol(
+                    "k",
+                    .{ .i32 = .{ .values = d.k, .def_levels = d.kd, .max_def = 1 } },
+                    .INT32,
+                ),
+                outCol(
+                    "s",
+                    .{ .string = .{ .values = d.s, .def_levels = d.sd, .max_def = 1 } },
+                    .BYTE_ARRAY,
+                ),
+                outCol("v", .{ .i64 = .{ .values = d.v, .def_levels = d.vd, .max_def = 1 } }, .INT64),
+                outCol("d", .{ .f64 = .{ .values = d.d, .def_levels = d.dd, .max_def = 1 } }, .DOUBLE),
                 .{ .name = "f", .col = .{ .i32 = .{ .values = d.f } }, .parquet_type = .INT32, .nullable = false },
             };
             const sink = try a.create(@import("../writer/streaming.zig").MemorySink);
@@ -133,7 +145,13 @@ const queries = [_]Query{
         .slots = "dv",
         .ordered = true,
     },
-    .{ .aggregate = "count(*) AS c,sum(v) AS sv,min(v) AS lo", .group_by = "s", .keys = "s", .slots = "v", .ordered = false },
+    .{
+        .aggregate = "count(*) AS c,sum(v) AS sv,min(v) AS lo",
+        .group_by = "s",
+        .keys = "s",
+        .slots = "v",
+        .ordered = false,
+    },
     .{ .aggregate = "sum(d) AS sd,count(d) AS n", .group_by = "k", .keys = "k", .slots = "d", .ordered = true },
     .{
         .aggregate = "count(*) AS c,sum(d) AS sd,max(v) AS hi",
@@ -260,11 +278,16 @@ test "keyed scatter: live forced pass reads back every selected row once, in ord
     // 75 work items cut into 64 blocks; and 5 items, fewer than the blocks it could have.
     for ([_][2]usize{ .{ 3, 25 }, .{ 1, 5 } }) |shape| {
         const fx = try Fixture.build(a, shape[0], shape[1], 512, null, false);
-        for (queries, 0..) |q, qi| for ([_]usize{ 1, 2, 4, 16 }) |jobs| for ([_]usize{ 2, 64, 1024 }) |parts| for ([_]usize{ 0, 100 }) |window| {
-            oneRun(gpa, fx, q, jobs, parts, window) catch |e| {
-                std.debug.print("files={d} rgs={d} query={d} jobs={d} parts={d} window={d}: {s}\n", .{ shape[0], shape[1], qi, jobs, parts, window, @errorName(e) });
-                return e;
-            };
+        for (queries, 0..) |q, qi| for ([_]usize{ 1, 2, 4, 16 }) |jobs| for ([_]usize{ 2, 64, 1024 }) |parts| {
+            for ([_]usize{ 0, 100 }) |window| {
+                oneRun(gpa, fx, q, jobs, parts, window) catch |e| {
+                    std.debug.print(
+                        "files={d} rgs={d} query={d} jobs={d} parts={d} window={d}: {s}\n",
+                        .{ shape[0], shape[1], qi, jobs, parts, window, @errorName(e) },
+                    );
+                    return e;
+                };
+            }
         };
     }
 }
@@ -346,7 +369,8 @@ test "keyed scatter: shapes without a record decline and leave the established a
         var got = try execute.prepareAggregate(gpa, a, args, false);
         defer got.deinit(gpa);
         testing.expectEqual(keyed.Probe.Outcome.declined, probe.outcome) catch |e| {
-            std.debug.print("case {d} outcome {s} reason {s}\n", .{ ci, @tagName(probe.outcome), @tagName(probe.reason) });
+            const tags = .{ ci, @tagName(probe.outcome), @tagName(probe.reason) };
+            std.debug.print("case {d} outcome {s} reason {s}\n", tags);
             return e;
         };
         testing.expectEqual(c.reason, probe.reason) catch |e| {
@@ -468,7 +492,8 @@ test "keyed scatter: key images match the established serializer over flat and c
     defer list.deinit(a);
     var flat: std.ArrayList(u8) = .empty;
     defer flat.deinit(a);
-    const f64s = [_]f64{ 1.5, -0.0, 0.0, std.math.nan(f64), @bitCast(@as(u64, 0x7ff8_0000_0000_0042)), -std.math.inf(f64) };
+    const payload_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0042));
+    const f64s = [_]f64{ 1.5, -0.0, 0.0, std.math.nan(f64), payload_nan, -std.math.inf(f64) };
     const f32s = [_]f32{ 1.5, -0.0, 0.0, std.math.nan(f32), 3, -4 };
     const strs = [_][]const u8{ "", "a", "ab", "\x00\x01", "longer string", "" };
     const bools = [_]bool{ true, false, true, false, true, false };
@@ -500,8 +525,15 @@ test "keyed scatter: key images match the established serializer over flat and c
     };
     // The same strings through a dictionary give the same bytes.
     const dict = [_][]const u8{ "", "a", "longer string", "ab" };
-    const coded: eval.Batch.Column = .{ .string = .{ .values = &.{}, .codes = &codes, .dict = &dict, .def_levels = &levels, .max_def = 1 } };
-    const plain: eval.Batch.Column = .{ .string = .{ .values = &.{ "", "", "a", "longer string", "", "ab" }, .def_levels = &levels, .max_def = 1 } };
+    const coded: eval.Batch.Column = .{ .string = .{
+        .values = &.{},
+        .codes = &codes,
+        .dict = &dict,
+        .def_levels = &levels,
+        .max_def = 1,
+    } };
+    const flat_text = [_][]const u8{ "", "", "a", "longer string", "", "ab" };
+    const plain: eval.Batch.Column = .{ .string = .{ .values = &flat_text, .def_levels = &levels, .max_def = 1 } };
     for (0..6) |row| {
         try expr_agg.serializeRowKey(&flat, a, &.{plain}, row);
         list.clearRetainingCapacity();

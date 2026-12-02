@@ -53,7 +53,7 @@ def run(binary, fixture, directory, jobs, force=None, require_paths=True, sql=No
         base.extend(["--max-memory", max_memory])
     env = os.environ.copy()
     for name in ("ZPQ_INTEGER_RECORDS", "ZPQ_BYTE_RECORDS", "ZPQ_MSD_RECORDS", "ZPQ_ENCODED", "ZPQ_DENSE",
-                 "ZPQ_DISTINCT_PAIRS", "ZPQ_NDV_UNION", "ZPQ_ORDERED_PARTS"):
+                 "ZPQ_DISTINCT_PAIRS", "ZPQ_NDV_UNION", "ZPQ_ORDERED_PARTS", "ZPQ_KEYED_RECORDS"):
         env.pop(name, None)
     env.update(force or {})
     printed = subprocess.run(base, capture_output=True, check=True, env=env)
@@ -128,6 +128,48 @@ def explain(binary, fixture, jobs, sql=None):
         raise AssertionError("missing dispatch explanation")
     return {"planned_workers": plan["workers"], "work_items": plan["work_items"], "merge": plan["merge"],
             "derived_ordered_blocks": min(64, plan["work_items"]) if plan["merge"] == "ordered_blocks" else None}
+
+
+def forced_pass(binary, fixture, directory, jobs, sql, forced=True):
+    """The printed answer and the forced record pass's two trace events (empty without the knob)."""
+    sql = sql.replace("{path}", str(fixture))
+    trace = directory / f"forced-pass-{jobs}.json"
+    env = os.environ.copy()
+    env.pop("ZPQ_KEYED_RECORDS", None)
+    if forced:
+        env["ZPQ_KEYED_RECORDS"] = "1"
+    process = subprocess.run([str(binary), "query", "--query", sql, "-j", str(jobs), "--profile", str(trace)],
+                             capture_output=True, check=True, env=env)
+    profile = json.loads(trace.read_text())
+    if profile["zpq"]["dropped_events"] or profile["zpq"]["omitted_events"]:
+        raise AssertionError("forced pass trace dropped events")
+    events = {}
+    for event in profile["traceEvents"]:
+        if event.get("name") in ("keyed_scatter", "keyed_verify"):
+            if event["name"] in events:
+                raise AssertionError(f"{event['name']} ran twice")
+            events[event["name"]] = event["args"]
+    return process.stdout, events
+
+
+def require_pass(events, rows, blocks):
+    """The pass ran once and read back every row, cut the work list into the blocks the scan cuts."""
+    scatter, verify = events.get("keyed_scatter"), events.get("keyed_verify")
+    if scatter is None or verify is None:
+        raise AssertionError("forced record pass did not run")
+    if scatter["records"] != rows or verify["records"] != rows:
+        raise AssertionError(f"forced record pass saw {scatter['records']}/{verify['records']} of {rows} rows")
+    if scatter["blocks"] != blocks:
+        raise AssertionError(f"forced record pass cut {scatter['blocks']} blocks, the scan cuts {blocks}")
+    if not scatter["partitions"] <= scatter["segments"] <= max(blocks, scatter["workers"]) * scatter["partitions"]:
+        raise AssertionError("forced record pass segments outside one per partition .. one per block and partition")
+    if not 1 <= verify["keys"] <= rows:
+        raise AssertionError("forced record pass key count outside 1..rows")
+
+
+def total_rows(fixture):
+    import glob
+    return sum(pq.ParquetFile(path).metadata.num_rows for path in glob.glob(str(fixture)))
 
 
 def observe_workers(binary, fixture, directory):
@@ -211,6 +253,24 @@ def main():
         if "ordered_parts" in one_part[2][1]["paths"]:
             raise AssertionError("one-part control reported ordered_parts")
         require_distinct_paths(current, generic)
+        # The forced record pass runs live, then the established executor answers: same bytes, same reported route.
+        forced = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                     {"ZPQ_KEYED_RECORDS": "1"})
+        compare_success(reference, forced, "coded_group_by")
+        if forced[2][1]["paths"] != current[2][1]["paths"] or forced[2][0]["paths"] != current[2][0]["paths"]:
+            raise AssertionError("forced record pass changed the reported route")
+        blocks = explain(args.binary.resolve(), args.fixture.resolve(), jobs)["derived_ordered_blocks"]
+        printed, events = forced_pass(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                                      "SELECT g, sum(u) AS su, avg(u) AS au, sum(v) AS sv, avg(v) AS av "
+                                      "FROM '{path}' GROUP BY g")
+        if printed != answer:
+            raise AssertionError("forced record pass changed the printed answer")
+        require_pass(events, total_rows(args.fixture), blocks)
+        if forced_pass(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                       "SELECT g, sum(u) AS su, avg(u) AS au, sum(v) AS sv, avg(v) AS av FROM '{path}' GROUP BY g",
+                       forced=False)[1]:
+            raise AssertionError("record pass events present without the knob")
+        print(json.dumps({"jobs": jobs, "forced_pass": events}), flush=True)
         if args.reference_binary:
             previous = run(args.reference_binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                            require_paths=False)
@@ -235,6 +295,12 @@ def main():
     must_reject("empty-answer", lambda: compare_answer(reference, (reference[0], [], reference[2])))
     must_reject("same-path", lambda: require_distinct_paths(reference, reference))
     must_reject("same-binary", lambda: require_distinct_binaries(args.binary, args.binary))
+    ran = {"keyed_scatter": {"records": 10, "blocks": 4, "partitions": 2, "segments": 6, "workers": 2},
+           "keyed_verify": {"records": 10, "keys": 3}}
+    require_pass(ran, 10, 4)
+    must_reject("pass-absent", lambda: require_pass({}, 10, 4))
+    must_reject("pass-lost-row", lambda: require_pass(ran, 11, 4))
+    must_reject("pass-wrong-blocks", lambda: require_pass(ran, 10, 5))
     missing = (reference[0], reference[1], [reference[2][0], dict(reference[2][1], paths=[])])
     must_reject("missing-route", lambda: compare_success(reference, missing, "coded_group_by"))
     changed = list(reference[1])

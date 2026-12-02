@@ -1,8 +1,8 @@
 //! The forced generalized-record pass. With `MultiAggArgs.keyed_records` a grouped query's rows are scattered by the
 //! real scan workers into the funded, block-tagged chains of `owner_keyed`, read back and checked, and the whole
 //! attempt is rolled back before anything is published: the established executor then answers, on its own marks. The
-//! pass proves the record layer on live inputs (every key's rows in input order at any worker count, whole-block claims,
-//! the ledger returning to where it began); it computes no group, and no mark or output depends on it.
+//! pass proves the record layer on live inputs (every key's rows in input order at any worker count, whole-block
+//! claims, the ledger returning to where it began); it computes no group, and no mark or output depends on it.
 const std = @import("std");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 const profile = @import("../../profile.zig");
@@ -107,8 +107,8 @@ fn admit(
 
 const Source = struct { pos_base: u64, block: u32 };
 
-/// One worker's seam into its writer. The scan hands it borrowed decoded batches; everything it keeps is copied into the
-/// writer's chains before the callback returns.
+/// One worker's seam into its writer. The scan hands it borrowed decoded batches; everything it keeps is copied into
+/// the writer's chains before the callback returns.
 const Sink = struct {
     writer: *keyed.Writer,
     layout: *const Layout,
@@ -152,7 +152,9 @@ const Sink = struct {
         try source.validate();
         const view = source.batch;
         for (s.layout.keys, s.key_cols) |ref, *dst| dst.* = try column(view, lookup, ref.col_idx, true);
-        for (s.layout.slots, s.slot_cols) |spec, *dst| dst.* = try column(view, lookup, spec.col.col_idx, spec.needs_value);
+        for (s.layout.slots, s.slot_cols) |spec, *dst| {
+            dst.* = try column(view, lookup, spec.col.col_idx, spec.needs_value);
+        }
         var row: usize = 0;
         while (row < view.num_rows) : (row += 1) {
             if (source.selected) |sel| if (!sel.isActive(row)) continue;
@@ -410,7 +412,8 @@ pub fn run(
     if (checked.records != written or checked.digest != digest) return error.BadRecord;
     const t2 = nowMonoNs();
 
-    profile.record(prof, .keyed_scatter, t0, t1, profile.args(.{ written, checked.segments, parts, n_blocks, workers }));
+    const scatter_args = profile.args(.{ written, checked.segments, parts, n_blocks, workers });
+    profile.record(prof, .keyed_scatter, t0, t1, scatter_args);
     profile.record(prof, .keyed_verify, t1, t2, profile.args(.{ checked.records, checked.keys }));
     if (probe) |p| p.* = .{
         .parts = forced_parts,
@@ -431,7 +434,8 @@ const Checked = struct { records: u64 = 0, segments: u64 = 0, keys: u64 = 0, dig
 
 /// Read every partition back in segment order and check what a fold would rely on: each record sits in the partition
 /// its key hashes to, blocks never go backwards, and, for an ordered scan, each key's positions strictly increase (its
-/// rows are in input order, whichever workers wrote them). Draws its per-partition tables from the ledger; a refusal is the pass's.
+/// rows are in input order, whichever workers wrote them). Draws its per-partition tables from the ledger; a refusal
+/// is the pass's.
 fn verify(
     gpa: std.mem.Allocator,
     state: *keyed.State,

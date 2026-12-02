@@ -177,7 +177,13 @@ pub const Writer = struct {
     /// changed in storage.
     digest: u64 = 0,
 
-    pub fn init(w: *Writer, gpa: std.mem.Allocator, ledger: *memory.SharedBudget, shape: Shape, parts: usize) Error!void {
+    pub fn init(
+        w: *Writer,
+        gpa: std.mem.Allocator,
+        ledger: *memory.SharedBudget,
+        shape: Shape,
+        parts: usize,
+    ) Error!void {
         w.* = .{
             .shape = shape,
             .shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, parts)),
@@ -453,7 +459,8 @@ fn hashOf(key: []const u8) u64 {
 test "keyed records: roundtrip every shape, extreme position, NULL slot and non-finite bit pattern" {
     const slots = [_]Slot{ .i64, .f64, .i128 };
     const nan: u64 = 0x7ff8_0000_0000_0042;
-    const values = [_]u128{ @as(u64, @bitCast(@as(i64, std.math.minInt(i64)))), nan, @bitCast(@as(i128, std.math.minInt(i128))) };
+    const min64: u64 = @bitCast(@as(i64, std.math.minInt(i64)));
+    const values = [_]u128{ min64, nan, @bitCast(@as(i128, std.math.minInt(i128))) };
     const shapes = [_]Shape{
         .{},
         .{ .key_stride = 9 },
@@ -482,7 +489,12 @@ test "keyed records: roundtrip every shape, extreme position, NULL slot and non-
             try testing.expectEqual(nulls, r.nulls);
             try testing.expectEqualSlices(u8, key[0..stride], r.key);
             for (shape.slots, 0..) |slot, i| {
-                const want: u128 = if (nulls >> @intCast(i) & 1 != 0) 0 else if (slot == .i128) values[2] else if (slot == .i64) values[0] else values[1];
+                const present = nulls >> @intCast(i) & 1 == 0;
+                const want: u128 = if (!present) 0 else switch (slot) {
+                    .i64 => values[0],
+                    .f64 => values[1],
+                    .i128 => values[2],
+                };
                 try testing.expectEqual(want, r.bits(shape, i));
                 try testing.expectEqual(nulls >> @intCast(i) & 1 != 0, r.isNull(i));
             }
@@ -558,7 +570,9 @@ fn scatterBlocks(state: *State, w: usize, workers: usize, blocks: usize, per: us
             const id = row % ids;
             const klen = if (state.shape.key_stride != 0) state.shape.key_stride else key_len + id % 3;
             const key = writeKey(buf[0..klen], id, klen);
-            const values = [_]u128{ @as(u64, @bitCast(@as(i64, @intCast(row)))), @as(u64, @bitCast(@as(f64, @floatFromInt(row)))) };
+            const as_int: u64 = @bitCast(@as(i64, @intCast(row)));
+            const as_float: u64 = @bitCast(@as(f64, @floatFromInt(row)));
+            const values = [_]u128{ as_int, as_float };
             try state.writers()[w].append(hashOf(key), row, @intCast(row % 4), key, &values);
         }
     }

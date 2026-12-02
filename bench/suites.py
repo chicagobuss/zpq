@@ -2,11 +2,14 @@
 
 A missing dataset fails planning: coverage never shrinks silently. Every ClickBench query is in scope. A case is
 {id, suite, dataset, query_id, inputs, output ("rows" | "parquet"), codec, level, zpq (argv after the binary),
-duckdb {setup, sql}, polars {form, ...}, truth {setup, sql, mode, ranks}}.
+duckdb {setup, sql}, polars {form, ...}, truth {setup, sql, mode, ranks}}, plus pin {rows, why} where bench/pins.json
+gives zpq's own arms the exact result no rival reader computes.
 """
 
+import hashlib
 import json
 import re
+from decimal import Decimal
 from pathlib import Path
 
 HOME = Path.home()
@@ -14,6 +17,7 @@ FAIR = HOME / "bench/zpq-fair"
 GENERAL = HOME / "bench/zpq-general"
 DATA = HOME / "bench/data"
 CLICKBENCH = FAIR / "repos/ClickBench"
+PINS = Path(__file__).with_name("pins.json")
 SUITES = ("clickbench", "study", "pdsh", "reads-sf1", "writes", "votes-local", "joins", "neighbours", "expressions")
 # Release gate G3: each fast path's headline query and its neighbours, from the check cases that assert the path ran.
 NEIGHBOURS = Path(__file__).resolve().parents[1] / "tools/check/cases/neighbours.json"
@@ -409,6 +413,55 @@ BUILDERS = {"clickbench": clickbench, "study": study, "pdsh": pdsh, "reads-sf1":
             "keyed-ndv": keyed_ndv, "keyed-census": keyed_census}
 
 
+class Raw(str):
+    """JSON text to embed as it is: a pinned DECIMAL keeps every digit, which a float would round."""
+
+
+def dumps(value):
+    """`json.dumps` where a Decimal or Raw prints as the number text it holds."""
+    if isinstance(value, (Decimal, Raw)):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{json.dumps(k)}:{dumps(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(dumps, value)) + "]"
+    return json.dumps(value)
+
+
+def footer_sha256(path):
+    """The Parquet footer's digest (schema, row groups, chunk sizes, statistics): a file's identity without a scan."""
+    with open(path, "rb") as f:
+        f.seek(-8, 2)
+        size, magic = int.from_bytes(f.read(4), "little"), f.read(4)
+        if magic != b"PAR1":
+            raise ValueError(f"{path} is not a Parquet file")
+        f.seek(-8 - size, 2)
+        return hashlib.sha256(f.read(size)).hexdigest()
+
+
+def query_sha256(case):
+    """The zpq query a pin judges, with its input's path as {input} so the digest is the same on every host."""
+    argv = [a.replace(case["inputs"][0], "{input}") for a in case["zpq"]]
+    return hashlib.sha256(json.dumps(argv).encode()).hexdigest()
+
+
+def pin(planned):
+    """A pin is the exact typed result of one query over one file, derived independently of every engine, for a cell
+    whose rivals' answer is a different type or a different order's bits. It holds only for the footer and query it
+    was derived from: a case that drifted from either fails planning instead of being judged by a stale pin."""
+    pins = json.loads(PINS.read_text(), parse_float=Decimal)
+    for c in planned:
+        p = pins.get(c["id"])
+        if p is None:
+            continue
+        path = DATA / p["input"]["path"]
+        if c["inputs"] != [str(path)] or (path.stat().st_size, footer_sha256(path), query_sha256(c)) != (
+                p["input"]["bytes"], p["input"]["footer_sha256"], p["query_sha256"]):
+            raise SystemExit(f"bench: the pin for {c['id']} no longer describes its input file or query")
+        c["pin"] = {"rows": dumps(p["rows"]), "why": p["why"]}
+    return planned
+
+
 def cases(suites=SUITES, only=None):
     if only:
         suites = [s for s in suites if any(o.split("/")[0] == s for o in only)]
@@ -421,4 +474,4 @@ def cases(suites=SUITES, only=None):
     missing = sorted({p for c in out for p in c["inputs"] if not Path(p).is_file()})
     if missing:
         raise SystemExit("bench: missing inputs (coverage never shrinks silently):\n  " + "\n  ".join(missing))
-    return out
+    return pin(out)

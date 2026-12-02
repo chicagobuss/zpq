@@ -21,7 +21,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bench import engines, env, stalls
+from bench import engines, env, stalls, suites
 
 ROOT = engines.ROOT
 FINAL = ("ok", "failed", "wrong", "timeout")
@@ -43,6 +43,18 @@ def canonical_hash(path, ordered):
     return hashlib.sha256("\n".join(rows).encode()).hexdigest(), len(rows)
 
 
+def spec(case, kind):
+    """What `zpq-check compare` is asked of one engine's answer. A zpq arm of a pinned case answers to the pinned rows,
+    which no rival reader is the oracle for; every other arm, the rivals included, answers to the case's truth."""
+    pin = case.get("pin")
+    if pin and kind == "zpq":
+        return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"]}
+    truth = case["truth"]
+    # DuckDB's JSON prints HUGEINT as a string; nothing else may.
+    return {"compare": truth["mode"], "sql": truth["sql"], "setup": truth["setup"], "ranks": truth["ranks"],
+            "text_numbers": kind == "duckdb"}
+
+
 class Judge:
     """A long-lived `zpq-check compare` on the housekeeping CPUs: its oracle hashes each input once."""
 
@@ -52,12 +64,9 @@ class Judge:
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT,
                                      preexec_fn=lambda: os.sched_setaffinity(0, set(cpus)))
 
-    def __call__(self, case, answer, parquet, text_numbers=False):
-        truth = case["truth"]
-        spec = {"compare": truth["mode"], "sql": truth["sql"], "setup": truth["setup"], "ranks": truth["ranks"],
-                "text_numbers": text_numbers}
-        req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet, "spec": spec}
-        self.proc.stdin.write(json.dumps(req) + "\n")
+    def __call__(self, case, answer, parquet, kind="zpq"):
+        req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet, "spec": spec(case, kind)}
+        self.proc.stdin.write(suites.dumps(req) + "\n")
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
         if not line:
@@ -157,8 +166,7 @@ class Lane:
         known = self.verdicts.get((case["id"], engine), {})
         if digest in known:
             return known[digest][0], "hash", known[digest][1], digest, rows
-        # DuckDB's JSON prints HUGEINT as a string; nothing else may.
-        ok, reason = self.judge(case, answer, parquet, self.header["engines"][engine]["kind"] == "duckdb")
+        ok, reason = self.judge(case, answer, parquet, self.header["engines"][engine]["kind"])
         return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
 
     def record(self, case, engine, rep, rnd, **fields):

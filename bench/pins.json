@@ -1,0 +1,104 @@
+{
+  "pdsh/publisher-sf1/1": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-1/lineitem.parquet", "bytes": 172850021, "sha256": "fa81a32b83bca3172f3d217fd6fb4f90313b65dcf536cc1de19b321637e38385",
+              "footer_sha256": "1489d59d9b0c507e3ee27d3404e1cf17f363666db48189acf6f4c00fa0a30244",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "BIGINT", "sum_base_price": "DOUBLE", "sum_disc_price": "DOUBLE", "sum_charge": "DOUBLE", "avg_qty": "DOUBLE", "avg_price": "DOUBLE", "avg_disc": "DOUBLE", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 37734107, "sum_base_price": 56586554400.72993, "sum_disc_price": 53758257134.86998, "sum_charge": 55909065222.82766, "avg_qty": 25.522005853257337, "avg_price": 38273.12973462162, "avg_disc": 0.04998529583838098, "count_order": 1478493},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 991417, "sum_base_price": 1487504710.3799999, "sum_disc_price": 1413082168.0541003, "sum_charge": 1469649223.1943753, "avg_qty": 25.516471920522985, "avg_price": 38284.4677608483, "avg_disc": 0.05009342667421635, "count_order": 38854},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 74476040, "sum_base_price": 111701729697.73993, "sum_disc_price": 106118230307.60559, "sum_charge": 110367043872.497, "avg_qty": 25.50222676958499, "avg_price": 38249.11798890825, "avg_disc": 0.04999658605370548, "count_order": 2920374},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 37719753, "sum_base_price": 56568041380.90002, "sum_disc_price": 53741292684.60397, "sum_charge": 55889619119.831955, "avg_qty": 25.50579361269077, "avg_price": 38250.854626099666, "avg_disc": 0.05000940583011042, "count_order": 1478870}],
+    "why": "Q1 over DOUBLE l_extendedprice, l_discount and l_tax and BIGINT l_quantity, in zpq's fixed binary64 order. sum_disc_price adds p * (1 - d) and sum_charge (p * (1 - d)) * (1 + t), every operation one IEEE operation rounded before the next. The file's 49 row groups, in file order, are split into one block per row group (49 blocks); inside a block a group's selected rows are added in input order, and the block partials are added in block order. avg_price and avg_disc are those folded sums divided by count_order; sum_qty and count_order are exact integers and avg_qty their quotient, correctly rounded once (both are below 2^53). DuckDB, adding in its own thread order, differs in the last digits: the order is the contract, the digits follow from it. Derived from the Parquet file with PyArrow and NumPy, without zpq, and reproduced by DuckDB 2.0.1 SQL that follows the same fold (the order tools/check/README.md documents under Ordered DOUBLE sums)."
+  },
+  "pdsh/publisher-sf1/6": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-1/lineitem.parquet", "bytes": 172850021, "sha256": "fa81a32b83bca3172f3d217fd6fb4f90313b65dcf536cc1de19b321637e38385",
+              "footer_sha256": "1489d59d9b0c507e3ee27d3404e1cf17f363666db48189acf6f4c00fa0a30244",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "17a84e36f16c9b3adf7e77f7527a8f416cd58e824a4f5abb541b4e0fa41c1306",
+    "types": {"revenue": "DOUBLE"},
+    "rows": [
+      {"revenue": 123141078.22829999}],
+    "why": "revenue is sum(l_extendedprice * l_discount) over DOUBLE inputs for the 114160 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24, in zpq's fixed binary64 order. Each product is one IEEE multiply. A row group's rows form 64-row blocks aligned to its first row: a block with all 64 rows selected adds 16 lanes ((x[i] + x[i+16]) + x[i+32]) + x[i+48], then pairs lane i with lane i+8, i+4 and i+2 and adds the last two; any other block (a partly selected one, or a row group's short tail) adds its selected rows in row order. A row group's total adds its blocks in order, and the 49 row groups' totals add in file order. DuckDB, adding in its own thread order, differs in the last digits: the order is the contract, the digits follow from it. Derived from the Parquet file with PyArrow and NumPy, without zpq, and reproduced by DuckDB 2.0.1 SQL that follows the same fold (the order tools/check/README.md documents under Ordered DOUBLE sums)."
+  },
+  "pdsh/publisher-sf10/1": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-10/lineitem.parquet", "bytes": 1801546483, "sha256": "acb75a3735fedb8ea7730a70098182191e2f3351cf3ec964072141679ad04fd0",
+              "footer_sha256": "3b8e4b0b429b7d77df8a79c7929ea89d15915208d9db8d387010d8de5b74cb25",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "BIGINT", "sum_base_price": "DOUBLE", "sum_disc_price": "DOUBLE", "sum_charge": "DOUBLE", "avg_qty": "DOUBLE", "avg_price": "DOUBLE", "avg_disc": "DOUBLE", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 377518399, "sum_base_price": 566065727797.2504, "sum_disc_price": 537759104278.0663, "sum_charge": 559276670892.1163, "avg_qty": 25.500975103007097, "avg_price": 38237.15100895857, "avg_disc": 0.05000657454031332, "count_order": 14804077},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 9851614, "sum_base_price": 14767438399.16999, "sum_disc_price": 14028805792.211397, "sum_charge": 14590490998.366741, "avg_qty": 25.522448302840946, "avg_price": 38257.810660081115, "avg_disc": 0.04997336773765649, "count_order": 385998},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 743124873, "sum_base_price": 1114302286901.8806, "sum_disc_price": 1058580922144.9656, "sum_charge": 1100937000170.594, "avg_qty": 25.498075870689316, "avg_price": 38233.90292348183, "avg_disc": 0.05000081182116945, "count_order": 29144351},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 377732830, "sum_base_price": 566431054976.0007, "sum_disc_price": 538110922664.7667, "sum_charge": 559634780885.0853, "avg_qty": 25.50838478968014, "avg_price": 38251.21927355981, "avg_disc": 0.049996792314157434, "count_order": 14808183}],
+    "why": "Q1 over DOUBLE l_extendedprice, l_discount and l_tax and BIGINT l_quantity, in zpq's fixed binary64 order. sum_disc_price adds p * (1 - d) and sum_charge (p * (1 - d)) * (1 + t), every operation one IEEE operation rounded before the next. The file's 489 row groups, in file order, are split into 64 contiguous blocks (block b holds row groups from b * 489 / 64 to (b + 1) * 489 / 64, rounded down); inside a block a group's selected rows are added in input order, and the block partials are added in block order. avg_price and avg_disc are those folded sums divided by count_order; sum_qty and count_order are exact integers and avg_qty their quotient, correctly rounded once (both are below 2^53). DuckDB, adding in its own thread order, differs in the last digits: the order is the contract, the digits follow from it. Derived from the Parquet file with PyArrow and NumPy, without zpq, and reproduced by DuckDB 2.0.1 SQL that follows the same fold (the order tools/check/README.md documents under Ordered DOUBLE sums)."
+  },
+  "pdsh/publisher-sf10/6": {
+    "input": {"path": "pdsh-publisher/source/data/tables/scale-10/lineitem.parquet", "bytes": 1801546483, "sha256": "acb75a3735fedb8ea7730a70098182191e2f3351cf3ec964072141679ad04fd0",
+              "footer_sha256": "3b8e4b0b429b7d77df8a79c7929ea89d15915208d9db8d387010d8de5b74cb25",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "17a84e36f16c9b3adf7e77f7527a8f416cd58e824a4f5abb541b4e0fa41c1306",
+    "types": {"revenue": "DOUBLE"},
+    "rows": [
+      {"revenue": 1230113636.0101004}],
+    "why": "revenue is sum(l_extendedprice * l_discount) over DOUBLE inputs for the 1139264 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24, in zpq's fixed binary64 order. Each product is one IEEE multiply. A row group's rows form 64-row blocks aligned to its first row: a block with all 64 rows selected adds 16 lanes ((x[i] + x[i+16]) + x[i+32]) + x[i+48], then pairs lane i with lane i+8, i+4 and i+2 and adds the last two; any other block (a partly selected one, or a row group's short tail) adds its selected rows in row order. A row group's total adds its blocks in order, and the 489 row groups' totals add in file order. DuckDB, adding in its own thread order, differs in the last digits: the order is the contract, the digits follow from it. Derived from the Parquet file with PyArrow and NumPy, without zpq, and reproduced by DuckDB 2.0.1 SQL that follows the same fold (the order tools/check/README.md documents under Ordered DOUBLE sums)."
+  },
+  "pdsh/ours-snappy-sf10/1": {
+    "input": {"path": "pdsh/lineitem_sf10_snappy.parquet", "bytes": 2223320375, "sha256": "d87b361b9388c0d5b8b01e02509dba42d6bc291c4e926293ef30bb36d57e8349",
+              "footer_sha256": "313b59b1ba1c468aab923ebc9ca2a4100be5ef4011fe01ecdf5082f1a38d7722",
+              "columns": {"l_quantity": "DECIMAL(15,2)", "l_extendedprice": "DECIMAL(15,2)", "l_discount": "DECIMAL(15,2)", "l_tax": "DECIMAL(15,2)", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "DECIMAL(38,2)", "sum_base_price": "DECIMAL(38,2)", "sum_disc_price": "DECIMAL(38,4)", "sum_charge": "DECIMAL(38,6)", "avg_qty": "DECIMAL(19,6)", "avg_price": "DECIMAL(19,6)", "avg_disc": "DECIMAL(19,6)", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 377518399.00, "sum_base_price": 566065727797.25, "sum_disc_price": 537759104278.0656, "sum_charge": 559276670892.116819, "avg_qty": 25.500975, "avg_price": 38237.151009, "avg_disc": 0.050007, "count_order": 14804077},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 9851614.00, "sum_base_price": 14767438399.17, "sum_disc_price": 14028805792.2114, "sum_charge": 14590490998.366737, "avg_qty": 25.522448, "avg_price": 38257.810660, "avg_disc": 0.049973, "count_order": 385998},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 743124873.00, "sum_base_price": 1114302286901.88, "sum_disc_price": 1058580922144.9638, "sum_charge": 1100937000170.591854, "avg_qty": 25.498076, "avg_price": 38233.902923, "avg_disc": 0.050001, "count_order": 29144351},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 377732830.00, "sum_base_price": 566431054976.00, "sum_disc_price": 538110922664.7677, "sum_charge": 559634780885.086257, "avg_qty": 25.508385, "avg_price": 38251.219274, "avg_disc": 0.049997, "count_order": 14808183}],
+    "why": "Over DECIMAL(15,2) inputs every column of Q1 is exact, in integer arithmetic on the unscaled values. sum_qty and sum_base_price are DECIMAL(38,2); sum_disc_price adds p * (1 - d) as a DECIMAL(38,4) and sum_charge p * (1 - d) * (1 + t) as a DECIMAL(38,6); count_order is exact. avg(DECIMAL(15,2)) is DECIMAL(19,6) (DECIMAL(q, s + q - p) with q = min(38, p + 4)): the exact scaled sum over count_order, rounded once half away from zero at scale 6. The twelve means lie at least 0.018 of a millionth from a rounding tie, so the rounding rule cannot change a digit. DuckDB's AVG is the DOUBLE quotient, another type; its four DECIMAL sums equal these. Derived from the Parquet file with PyArrow and Python integers, without zpq, and reproduced by DuckDB 2.0.1's exact DECIMAL arithmetic with the rounding done in integer SQL."
+  },
+  "pdsh/ours-snappy-sf30/1": {
+    "input": {"path": "pdsh/lineitem_sf30_snappy.parquet", "bytes": 6851324296, "sha256": "e123071aff2b3308435e90bc95c3cd4daf16477a967e91b73bc0e3a4a086a7c7",
+              "footer_sha256": "47b2c3bfd8f4e54b38d76b8fb9051b029b7461ed5401cacaeb7f22acea99c763",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "b1fd42c13137e0db4a329a2bd96f4f713cbecf6f53fbd67d0e3b578836bc3769",
+    "types": {"l_returnflag": "VARCHAR", "l_linestatus": "VARCHAR", "sum_qty": "BIGINT", "sum_base_price": "DOUBLE", "sum_disc_price": "DOUBLE", "sum_charge": "DOUBLE", "avg_qty": "DOUBLE", "avg_price": "DOUBLE", "avg_disc": "DOUBLE", "count_order": "BIGINT"},
+    "rows": [
+      {"l_returnflag": "A", "l_linestatus": "F", "sum_qty": 1132676958, "sum_base_price": 1698421699729.991, "sum_disc_price": 1613502554023.123, "sum_charge": 1678049479313.0244, "avg_qty": 25.49982791149482, "avg_price": 38236.37512741148, "avg_disc": 0.050001024786581964, "count_order": 44419004},
+      {"l_returnflag": "N", "l_linestatus": "F", "sum_qty": 29581022, "sum_base_price": 44353456023.610016, "sum_disc_price": 42135855268.95892, "sum_charge": 43821835543.370384, "avg_qty": 25.524050711551087, "avg_price": 38270.47830798994, "avg_disc": 0.049988092639263695, "count_order": 1158947},
+      {"l_returnflag": "N", "l_linestatus": "O", "sum_qty": 2230403478, "sum_base_price": 3344516955134.6816, "sum_disc_price": 3177286529933.928, "sum_charge": 3304387310370.3564, "avg_qty": 25.498785231260154, "avg_price": 38235.73644072635, "avg_disc": 0.04999731476608263, "count_order": 87470970},
+      {"l_returnflag": "R", "l_linestatus": "F", "sum_qty": 1132872903, "sum_base_price": 1698719719123.6658, "sum_disc_price": 1613789096673.0542, "sum_charge": 1678345906004.1519, "avg_qty": 25.50446427727188, "avg_price": 38243.421904395975, "avg_disc": 0.04999814131966304, "count_order": 44418612}],
+    "why": "Q1 over DOUBLE l_extendedprice, l_discount and l_tax and BIGINT l_quantity, in zpq's fixed binary64 order. sum_disc_price adds p * (1 - d) and sum_charge (p * (1 - d)) * (1 + t), every operation one IEEE operation rounded before the next. The file's 1465 row groups, in file order, are split into 64 contiguous blocks (block b holds row groups from b * 1465 / 64 to (b + 1) * 1465 / 64, rounded down); inside a block a group's selected rows are added in input order, and the block partials are added in block order. avg_price and avg_disc are those folded sums divided by count_order; sum_qty and count_order are exact integers and avg_qty their quotient, correctly rounded once (both are below 2^53). DuckDB, adding in its own thread order, differs in the last digits: the order is the contract, the digits follow from it. Derived from the Parquet file with PyArrow and NumPy, without zpq, and reproduced by DuckDB 2.0.1 SQL that follows the same fold (the order tools/check/README.md documents under Ordered DOUBLE sums)."
+  },
+  "pdsh/ours-snappy-sf30/6": {
+    "input": {"path": "pdsh/lineitem_sf30_snappy.parquet", "bytes": 6851324296, "sha256": "e123071aff2b3308435e90bc95c3cd4daf16477a967e91b73bc0e3a4a086a7c7",
+              "footer_sha256": "47b2c3bfd8f4e54b38d76b8fb9051b029b7461ed5401cacaeb7f22acea99c763",
+              "columns": {"l_quantity": "BIGINT", "l_extendedprice": "DOUBLE", "l_discount": "DOUBLE", "l_tax": "DOUBLE", "l_shipdate": "DATE"}},
+    "query_sha256": "17a84e36f16c9b3adf7e77f7527a8f416cd58e824a4f5abb541b4e0fa41c1306",
+    "types": {"revenue": "DOUBLE"},
+    "rows": [
+      {"revenue": 3695273210.3963985}],
+    "why": "revenue is sum(l_extendedprice * l_discount) over DOUBLE inputs for the 3423171 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24, in zpq's fixed binary64 order. Each product is one IEEE multiply. A row group's rows form 64-row blocks aligned to its first row: a block with all 64 rows selected adds 16 lanes ((x[i] + x[i+16]) + x[i+32]) + x[i+48], then pairs lane i with lane i+8, i+4 and i+2 and adds the last two; any other block (a partly selected one, or a row group's short tail) adds its selected rows in row order. A row group's total adds its blocks in order, and the 1465 row groups' totals add in file order. DuckDB, adding in its own thread order, differs in the last digits: the order is the contract, the digits follow from it. Derived from the Parquet file with PyArrow and NumPy, without zpq, and reproduced by DuckDB 2.0.1 SQL that follows the same fold (the order tools/check/README.md documents under Ordered DOUBLE sums)."
+  },
+  "reads-sf1/li_snappy/LS2_q6": {
+    "input": {"path": "reads-sf1/lineitem_snappy.parquet", "bytes": 207130015, "sha256": "a01e2679cf82c1f6ff5f44040f0403a769e08b6036f3a525558b9c42ce1353a6",
+              "footer_sha256": "75df85cd73778160091b7b912c9dc407eeed71fa0c1badad1fa98fc191a10b86",
+              "columns": {"l_quantity": "DECIMAL(15,2)", "l_extendedprice": "DECIMAL(15,2)", "l_discount": "DECIMAL(15,2)", "l_tax": "DECIMAL(15,2)", "l_shipdate": "DATE"}},
+    "query_sha256": "c896edff6647c68049b48c18f887cc0a3baa3aa06115d8e39edd6a21581f41c4",
+    "types": {"a0": "BIGINT", "a1": "DECIMAL(38,4)"},
+    "rows": [
+      {"a0": 114160, "a1": 123141078.2283}],
+    "why": "Over DECIMAL(15,2) l_extendedprice and l_discount, sum(l_extendedprice * l_discount) is exact: each product is a DECIMAL(30,4) and the sum a DECIMAL(38,4), the integer sum of the unscaled products, with no rounding and no order. a0 counts the 114160 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24. The judge's DuckDB query casts both factors to DOUBLE and adds binary64 products, an order-dependent value of another type, so it is not the reference for this cell. Derived from the Parquet file with PyArrow and Python integers, without zpq, and reproduced by DuckDB 2.0.1's exact DECIMAL sum."
+  },
+  "reads-sf1/li_zstd/LZ2_q6": {
+    "input": {"path": "reads-sf1/lineitem_zstd.parquet", "bytes": 149342304, "sha256": "175165954cc45fc1fedd56ee1da5856c20098a9ada7da4f86d9f881809e3a6fc",
+              "footer_sha256": "5ebe8ee5b8c2ba651753ec766339e061e12cdf3983373f1c1a6a5a2021d4f3d2",
+              "columns": {"l_quantity": "DECIMAL(15,2)", "l_extendedprice": "DECIMAL(15,2)", "l_discount": "DECIMAL(15,2)", "l_tax": "DECIMAL(15,2)", "l_shipdate": "DATE"}},
+    "query_sha256": "c896edff6647c68049b48c18f887cc0a3baa3aa06115d8e39edd6a21581f41c4",
+    "types": {"a0": "BIGINT", "a1": "DECIMAL(38,4)"},
+    "rows": [
+      {"a0": 114160, "a1": 123141078.2283}],
+    "why": "Over DECIMAL(15,2) l_extendedprice and l_discount, sum(l_extendedprice * l_discount) is exact: each product is a DECIMAL(30,4) and the sum a DECIMAL(38,4), the integer sum of the unscaled products, with no rounding and no order. a0 counts the 114160 rows with l_shipdate in 1994, l_discount from 0.05 to 0.07 and l_quantity below 24. The judge's DuckDB query casts both factors to DOUBLE and adds binary64 products, an order-dependent value of another type, so it is not the reference for this cell. Derived from the Parquet file with PyArrow and Python integers, without zpq, and reproduced by DuckDB 2.0.1's exact DECIMAL sum."
+  }
+}

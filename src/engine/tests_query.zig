@@ -502,7 +502,16 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
                 else => .empty,
             };
             const ctx: Context = .{ .gpa = fa, .env = env, .io = std.testing.io };
-            var g = (try rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, h, its, &t)) orelse return error.OutOfMemory;
+            // The run route answers or declines, whatever allocation fails, setup included: an error out of it would
+            // reach the user in place of the serial heap's answer.
+            const got = rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, h, its, &t) catch |e| {
+                if (mode == 2) {
+                    std.debug.print("the forced run raised {s}\n", .{@errorName(e)});
+                    return error.RunRaised;
+                }
+                return e;
+            };
+            var g = got orelse return error.OutOfMemory;
             defer g.deinit();
             try std.testing.expectEqual(expected.len, g.out.num_rows);
             try std.testing.expectEqualSlices(i64, expected, g.out.cols[0].i64.values.items);
@@ -759,6 +768,238 @@ test "the parallel plain-row Top-N answers within the memory budget wherever rea
         // Its own reservations stay within half the budget; decoding the row group and the printed answer are the rest.
         try std.testing.expect(peak.peak < 8 << 20);
     }
+}
+
+/// `PeakAllocator` for runs with workers: the bytes held through it and the most held at once, across threads.
+const SharedPeakAllocator = struct {
+    child: std.mem.Allocator,
+    held: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *SharedPeakAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grow(self: *SharedPeakAllocator, old: usize, new: usize) void {
+        if (new >= old) {
+            const now = self.held.fetchAdd(new - old, .monotonic) + (new - old);
+            _ = self.peak.fetchMax(now, .monotonic);
+        } else _ = self.held.fetchSub(old - new, .monotonic);
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *SharedPeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(n, a, ra) orelse return null;
+        self.grow(0, n);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *SharedPeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, a, n, ra)) return false;
+        self.grow(m.len, n);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *SharedPeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, a, n, ra) orelse return null;
+        self.grow(m.len, n);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *SharedPeakAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+        self.grow(m.len, 0);
+    }
+};
+
+/// One plain-row Top-N run measured three ways: what it printed or why it was refused, the route marks, the most the
+/// allocator held while it ran (every working buffer, charged or not) and the most the ledgers held beside their limit.
+const Measured = struct {
+    out: ?[]u8,
+    err: ?anyerror,
+    paths: @import("../core/path_registry.zig").Taken,
+    alloc_peak: usize,
+    ledger_peak: u64,
+    ledger_limit: u64,
+    /// Bytes the allocator still held when the run returned, answer printed: nothing may outlive it.
+    leaked: usize,
+};
+
+fn topnMeasured(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: usize, path: []const u8) !Measured {
+    const fd = try local_fs.createFile(path);
+    defer local_fs.close(fd);
+    const limit = c.max_memory orelse (1 << 30);
+    const p = try profile.Profiler.create(gpa, profile.Options.forBudget(limit), .{});
+    defer p.destroy();
+    var shared: SharedPeakAllocator = .{ .child = gpa };
+    var args: QueryArgs = .{
+        .inputs = c.inputs,
+        .select = c.select,
+        .filter = c.filter,
+        .result_order = .{ .rows = c.keys, .limit = c.limit, .offset = c.offset },
+        .parallelism = j,
+        .profiler = p,
+    };
+    if (c.max_memory) |m| args.max_memory = m;
+    var m: Measured = .{ .out = null, .err = null, .paths = .{}, .alloc_peak = 0, .ledger_peak = 0, .ledger_limit = 0, .leaked = 0 };
+    if (runPrintTo(.{ .gpa = shared.allocator(), .env = env, .io = std.testing.io }, args, .jsonl, c.limit, fd, c.offset)) |done| {
+        m.paths = done.timings.core.paths;
+    } else |e| m.err = e;
+    m.alloc_peak = shared.peak.load(.monotonic);
+    m.leaked = shared.held.load(.monotonic);
+    m.ledger_peak = p.ledger_peak;
+    m.ledger_limit = p.ledger_limit;
+    if (m.err == null) m.out = try metadata.readFileSlice(path, gpa);
+    return m;
+}
+
+/// Fails the `at`-th allocation and no other, counting them all.
+const OneShotFailingAllocator = struct {
+    child: std.mem.Allocator,
+    at: usize,
+    count: usize = 0,
+    failed: bool = false,
+
+    fn allocator(self: *OneShotFailingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OneShotFailingAllocator = @ptrCast(@alignCast(ctx));
+        defer self.count += 1;
+        if (self.count == self.at) {
+            self.failed = true;
+            return null;
+        }
+        return self.child.rawAlloc(n, a, ra);
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *OneShotFailingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+    }
+};
+
+test "a full sort whose run fails at any one allocation answers as the serial heap does, or fails as the heap would" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const wide = "ci/fixtures/parquet/topn_budget_80.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, wide, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/out.jsonl", .{tmp.path});
+    const legacy_block = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=0"};
+    const legacy: std.process.Environ = .{ .block = .{ .slice = &legacy_block } };
+    const run_block = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
+    const forced: std.process.Environ = .{ .block = .{ .slice = &run_block } };
+    const by_s: []const expr_ast.RowKey = &.{.{ .expr = "s", .descending = false }};
+    for ([_]?usize{ null, 40 }) |limit| {
+        const c: TopnCase = .{ .inputs = &.{wide}, .select = null, .keys = by_s, .limit = limit };
+        const want = try topnPrint(gpa, legacy, c, 1, path);
+        defer gpa.free(want);
+        // Count the allocations of one whole run, then fail each in turn once. The run's own work is among them, and
+        // so is its setup before the first thing it can decline from; the serial heap that replays it is not failed.
+        var counted: OneShotFailingAllocator = .{ .child = gpa, .at = std.math.maxInt(usize) };
+        var total: usize = 0;
+        {
+            const fd = try local_fs.createFile(path);
+            defer local_fs.close(fd);
+            const args: QueryArgs = .{ .inputs = c.inputs, .result_order = .{ .rows = c.keys, .limit = c.limit }, .parallelism = 1 };
+            _ = try runPrintTo(.{ .gpa = counted.allocator(), .env = forced, .io = std.testing.io }, args, .jsonl, c.limit, fd, 0);
+            total = counted.count;
+        }
+        try std.testing.expect(total > 50);
+        var replayed: usize = 0;
+        var at: usize = 0;
+        while (at < total) : (at += 1) {
+            var once: OneShotFailingAllocator = .{ .child = gpa, .at = at };
+            const fd = try local_fs.createFile(path);
+            var args: QueryArgs = .{ .inputs = c.inputs, .result_order = .{ .rows = c.keys, .limit = c.limit }, .parallelism = 1 };
+            args.max_memory = 1 << 28;
+            const done = runPrintTo(.{ .gpa = once.allocator(), .env = forced, .io = std.testing.io }, args, .jsonl, c.limit, fd, 0);
+            local_fs.close(fd);
+            if (done) |r| {
+                // It answered: the heap's bytes, whether the run did or declined to the heap.
+                const got = try metadata.readFileSlice(path, gpa);
+                defer gpa.free(got);
+                try std.testing.expectEqualStrings(want, got);
+                if (r.timings.core.paths.has(.row_run_fallback)) replayed += 1;
+            } else |e| try std.testing.expectEqual(error.OutOfMemory, e);
+        }
+        // Failures inside the run were answered by the heap, not raised.
+        try std.testing.expect(replayed > 0);
+        std.debug.print("one-shot failures over {d} allocations, limit {?d}: {d} replayed to the serial heap\n", .{ total, limit, replayed });
+    }
+}
+
+test "a full sort the serial heap refuses answers on the run within the same budget, every byte of working memory counted" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const wide = "ci/fixtures/parquet/topn_budget_12k.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, wide, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/out.jsonl", .{tmp.path});
+    const legacy_block = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=0"};
+    const legacy: std.process.Environ = .{ .block = .{ .slice = &legacy_block } };
+    const run_block = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
+    const forced: std.process.Environ = .{ .block = .{ .slice = &run_block } };
+    const by_s: []const expr_ast.RowKey = &.{.{ .expr = "s", .descending = false }};
+    const base: TopnCase = .{ .inputs = &.{wide}, .select = null, .keys = by_s, .limit = null };
+
+    // The legacy answer with all the memory it wants: the bytes any answer, at any budget, must equal.
+    var rich = base;
+    rich.max_memory = 1 << 30;
+    const want = try topnPrint(gpa, legacy, rich, 1, path);
+    defer gpa.free(want);
+
+    var crossed: usize = 0;
+    var replayed: usize = 0;
+    for ([_]usize{ 1 << 20, 2 << 20, 3 << 20, 4 << 20, 6 << 20, 8 << 20, 12 << 20, 16 << 20, 32 << 20 }) |budget| {
+        var c = base;
+        c.max_memory = budget;
+        for ([_]usize{ 1, 3, 16 }) |j| {
+            // Run one: the legacy route at this budget.
+            const old = try topnMeasured(gpa, legacy, c, j, path);
+            defer if (old.out) |o| gpa.free(o);
+            // Run two: the candidate at the identical budget.
+            const new = try topnMeasured(gpa, forced, c, j, path);
+            defer if (new.out) |o| gpa.free(o);
+            errdefer std.debug.print("budget {d} -j{d}: legacy {s} candidate {s}\n", .{ budget, j, if (old.err) |e| @errorName(e) else "answer", if (new.err) |e| @errorName(e) else "answer" });
+            // A legacy answer never becomes a refusal, and is the same bytes.
+            if (old.out) |o| {
+                try std.testing.expect(new.out != null);
+                try std.testing.expectEqualStrings(o, new.out.?);
+                try std.testing.expectEqualStrings(want, o);
+            } else try std.testing.expectEqual(error.ExceededMemoryBudget, old.err.?);
+            // The sole other change of outcome: a refusal answered at the same budget, with the legacy bytes at sufficient
+            // memory, every working buffer counted: the ledgers stay under their limit, and so does the allocator.
+            if (new.out) |o| {
+                try std.testing.expectEqualStrings(want, o);
+                if (old.err != null) crossed += 1;
+                try std.testing.expect(new.ledger_limit > 0 and new.ledger_peak > 0);
+                try std.testing.expect(new.ledger_peak <= new.ledger_limit);
+                try std.testing.expect(new.alloc_peak <= budget);
+                try std.testing.expect(new.paths.has(.row_run) or new.paths.has(.row_run_fallback));
+                if (new.paths.has(.row_run_fallback)) replayed += 1;
+            } else try std.testing.expectEqual(error.ExceededMemoryBudget, new.err.?);
+            // Answered or refused, declined or not, nothing a run took outlives it.
+            try std.testing.expectEqual(@as(usize, 0), new.leaked);
+        }
+    }
+    // The budgets above include some where the heap is refused and the run answers (the 32 MB case's analogue).
+    try std.testing.expect(crossed > 0);
+    std.debug.print("full-sort budgets: {d} refusals answered, {d} replays\n", .{ crossed, replayed });
 }
 
 test "the run route answers within the budget wherever reading in order does, sorted or limited, and declines to it cleanly" {

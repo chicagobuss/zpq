@@ -66,7 +66,11 @@ sets the cache that chooses between the first two), or `row_run_unsupported` for
 `row_run_fallback` when it declined while running. The run reads at least the chunks the serial heap reads, so a fault the
 heap raises is one the run meets, and on any fault the run replays the heap, which answers or raises its own first error:
 `cases/rows_reads.json` damages chunks the heap reads and the run's reads might miss, `cases/rows_types.json` runs every
-key type in each storage mode against DuckDB.
+key type in each storage mode against DuckDB. `ZPQ_ROWS_RUN=0` is the legacy default (what the default selects with the
+run route off, whichever way the switch is set); `rows_switch.py`, a tier stage, runs the legacy route and the candidate
+side by side over a budget sweep and the 32 MB full sort (legacy refused, the candidate answering at the identical budget
+with its ledger within the limit, legacy at 512 MB for the bytes): a legacy answer is never a refusal, and an answer is
+the legacy bytes.
 
 Then exactly one expectation, checked at the first point (a case with none, two, or an empty one is rejected
 when the file loads, as is a file with no cases):

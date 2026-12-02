@@ -505,6 +505,14 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
+    // The plain-row ORDER BY routes: a legacy answer is never a refusal and every answer is its bytes; the one change of
+    // outcome allowed is a memory refusal answered at the identical budget (ROWS-070 section 9).
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "rows-switch", "plain", 600)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/rows_switch.py", "--workdir" });
+        r.addArg(b.pathJoin(&.{ parquet_dir, "rows-switch" }));
+        r.addArg("--binary");
+        r.addArtifactArg(fast.cli);
+    };
     // The scorecard's rules decide what a timing counts for (stalls, quarantine, the denominator): a gate too.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "bench-self", "plain", 300)) |r| {
         r.addArgs(&.{ "--", python, "-m", "unittest", "discover", "-s", "bench/tests" });

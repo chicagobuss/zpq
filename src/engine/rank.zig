@@ -1789,9 +1789,9 @@ const GatherTask = struct {
     mem: ReservedMem,
     bytes: std.ArrayList(u8) = .empty,
     err: ?anyerror = null,
-    /// Decode every page of the chunk, the winners' or not, as the serial heap does for a row group it admits from,
-    /// where otherwise a page without a winner is passed over by its header and a fault in it goes unseen.
-    decode_all: bool = false,
+    /// The run route's read (`readWhole`): the chunk decoded whole by the serial heap's own function, the winners' values
+    /// taken from it. Otherwise a page without a winner is passed over by its header and a fault in it goes unseen.
+    whole: bool = false,
 
     fn deinit(t: *GatherTask) void {
         t.mem.res.give(t.bytes.capacity);
@@ -1816,9 +1816,58 @@ const GatherTask = struct {
         // reservation before it is allocated, as the heaps and the gathered values do: runners decoding at once
         // held a page or a dictionary each past it. Refused, the gather fails, and the query ranks serially.
         var decode: core_memory.Charged = .{ .child = t.mem.gpa, .budget = &t.mem.res.ledger };
-        t.read(decode.allocator()) catch |e| {
+        (if (t.whole) t.readWhole(decode.allocator()) else t.read(decode.allocator())) catch |e| {
             t.err = decode.refusal(e);
         };
+    }
+
+    /// The winners' values of this chunk, read as the serial heap reads a row group it admits from: the whole chunk
+    /// decoded by the function the heap decodes it with (`consumer.decodeOutputChunk`), so every value of it, a winner's
+    /// or not, passes the same page checks and logical conversions, then the winners' rows taken by physical row. A
+    /// group without winners is decoded and dropped.
+    fn readWhole(t: *GatherTask, dg: std.mem.Allocator) !void {
+        const g = t.group;
+        const n = g.rows.len;
+        const meta = &t.metas[g.file];
+        const rg = &meta.row_groups.items[g.rg];
+        const src: consumer.RGSrc = .{ .bytes = t.inputs[g.file].bytes, .byte_origin = 0 };
+        const cm = rg.columns.items[t.ci].meta_data orelse return error.ColumnMetaMissing;
+        const max_def = meta.getColumnLevels(cm.path_in_schema.items).max_def;
+        var late = std.heap.ArenaAllocator.init(dg);
+        defer late.deinit();
+        const col = try consumer.decodeOutputChunk(late.allocator(), rg, meta, src, t.ci, t.buf, t.options);
+        switch (col) {
+            inline else => |c, tag| {
+                if (!std.mem.eql(u8, @tagName(std.meta.activeTag(t.buf)), @tagName(tag))) return error.TypeMismatch;
+                const tb = &@field(t.buf, @tagName(tag));
+                const T = @typeInfo(@TypeOf(tb.values.items)).pointer.child;
+                for (g.rows) |ord| if (ord >= c.values.len) return error.ShortDecode;
+                tb.values = .initBuffer(try t.mem.alloc(T, n));
+                if (max_def > 0) tb.def_levels = .initBuffer(try t.mem.alloc(u32, n));
+                if (T == []const u8) {
+                    var bytes: usize = 0;
+                    for (g.rows) |ord| bytes += c.values[ord].len;
+                    try t.growBytes(bytes);
+                    for (g.rows) |ord| {
+                        t.bytes.appendSliceAssumeCapacity(c.values[ord]);
+                        tb.values.appendAssumeCapacity(&.{});
+                    }
+                } else for (g.rows) |ord| tb.values.appendAssumeCapacity(c.values[ord]);
+                if (max_def > 0) {
+                    for (g.rows) |ord| tb.def_levels.appendAssumeCapacity(if (c.def_levels) |dl| dl[ord] else c.max_def);
+                    tb.max_def = c.max_def;
+                }
+            },
+        }
+        // A string's values point into `bytes`, which does not move again.
+        if (t.buf == .string) {
+            var at: usize = 0;
+            for (t.buf.string.values.items, g.rows) |*v, ord| {
+                const len = col.string.values[ord].len;
+                v.* = t.bytes.items[at..][0..len];
+                at += len;
+            }
+        }
     }
 
     fn read(t: *GatherTask, dg: std.mem.Allocator) !void {
@@ -1846,7 +1895,6 @@ const GatherTask = struct {
         var r = (try consumer.SliceReader.init(held.allocator(), dg, rg, meta, src, t.ci, t.options)) orelse
             return error.NestedRowOutputNotSupported;
         defer r.deinit();
-        r.decode_all = t.decode_all;
         r.chargePages(t.mem.gpa, &t.mem.res.ledger);
         var at: usize = 0;
         var i: usize = 0;
@@ -1882,11 +1930,6 @@ const GatherTask = struct {
             }
             at = g.rows[j - 1] + 1;
             i = j;
-        }
-        if (t.decode_all) {
-            var rest = std.heap.ArenaAllocator.init(dg);
-            defer rest.deinit();
-            try r.skip(rest.allocator(), std.math.maxInt(usize));
         }
         if (t.buf == .string) for (t.buf.string.values.items, ends, 0..) |*v, end, k| {
             v.* = t.bytes.items[if (k == 0) 0 else ends[k - 1]..end];
@@ -2384,11 +2427,15 @@ pub fn rankAndGather(
 ) !?Gathered {
     const forced_sort = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_SORT");
     const forced_run = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_RUN");
-    const res = try arena.create(Reservation);
+    // Setup that fails answers as the run does when it fails later: the run route declines, and the serial heap meets
+    // the same failure, or none, itself.
+    const res = arena.create(Reservation) catch |e| return if (forced_run) null else e;
     // Heaps, gather and the workers' decode together: the query's budget.
     res.* = .{ .ledger = .{ .limit = topnLimit(ctx, args, inputs) } };
+    // What it held at most, answered or declined: a declined run's draw is as much the query's as the answer's.
+    defer if (args.profiler) |p| p.noteLedger(res.ledger.peak.load(.monotonic), res.ledger.limit);
     var g: Gathered = .{
-        .out = try consumer.initOutputAggregator(arena, &metas[0], specs),
+        .out = consumer.initOutputAggregator(arena, &metas[0], specs) catch |e| return if (forced_run) null else e,
         .mem = .{ .gpa = ctx.gpa, .res = res },
     };
     gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run) catch |e| {
@@ -2504,7 +2551,7 @@ fn gatherInto(
                 inline else => |_, tag| @unionInit(consumer.OutputAggregator.ColumnBuf, @tagName(tag), .{}),
             },
             .mem = .{ .gpa = gpa, .res = res },
-            .decode_all = forced_run,
+            .whole = forced_run,
         };
     };
     g.tasks = tasks;

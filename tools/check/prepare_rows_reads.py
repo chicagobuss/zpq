@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from datagen import corrupt as damage  # noqa: E402
+from datagen import parquet as footer  # noqa: E402
 
 ROWS = 1000
 PAGES = dict(data_page_size=400, write_batch_size=100, compression=None, data_page_version="1.0")
@@ -44,7 +45,32 @@ def write(path, firsts, faults, rows=ROWS, stats=False, sk=None, dictionary=Fals
     pathlib.Path(path).write_bytes(data)
 
 
-NAMES = ["evicted", "discarded", "fullsort", "sparse", "dict", "outkey", "keyout", "same", "multi0", "multi1", "stats", "narrow"]
+def decimal_file(path, bad_row=None, precision=18, scale=2):
+    """`d` is a BYTE_ARRAY annotated DECIMAL, which no writer here makes: its rows are four-byte two's-complement
+    integers, and `bad_row` holds seventeen bytes, wider than any DECIMAL value, which converting the column raises
+    DecimalByteWidthTooLarge on. The keys rise with the row, so the ten winners are the first ten rows."""
+    values = [(i * 7 - 1000).to_bytes(4, "big", signed=True) for i in range(ROWS)]
+    if bad_row is not None:
+        values[bad_row] = b"\x01" * 17
+    ids = range(ROWS)
+    table = pa.table({"id": pa.array(ids, type=pa.int64()), "k": pa.array(ids, type=pa.int64()),
+                      "v": pa.array([i * 3 for i in ids], type=pa.int64()), "d": pa.array(values, type=pa.binary()),
+                      "sk": pa.array([f"s{i:04d}" for i in ids])})
+    pq.write_table(table, path, row_group_size=ROWS, write_statistics=False, use_dictionary=False, **PAGES)
+
+    def annotate(meta, _body):
+        for leaf in footer.field(meta, 2)[2][1]:
+            name = footer.field(leaf, 4)
+            if name and name[2] == b"d":
+                leaf += [[6, footer.T_I32, 5], [7, footer.T_I32, scale], [8, footer.T_I32, precision],
+                         [10, footer.T_STRUCT, [[5, footer.T_STRUCT, [[1, footer.T_I32, scale],
+                                                                      [2, footer.T_I32, precision]]]]]]
+
+    footer.rewrite_footer(pathlib.Path(path), annotate)
+
+
+NAMES = ["evicted", "discarded", "fullsort", "sparse", "dict", "outkey", "keyout", "same", "multi0", "multi1", "stats",
+         "narrow", "decimal", "baddecimal"]
 
 
 def make(name, path):
@@ -90,6 +116,12 @@ def make(name, path):
         data = bytearray(pathlib.Path(path).read_bytes())
         damage.corrupt(data, meta, "1.0", 0, meta.schema.names.index("a"), 0, mode="value")
         pathlib.Path(path).write_bytes(data)
+    elif name == "decimal":
+        decimal_file(path)
+    elif name == "baddecimal":
+        # Row 400 is no winner and is not kept by the WHERE of the cases that have one, and its chunk is still the
+        # serial heap's to decode whole.
+        decimal_file(path, bad_row=400)
     else:
         raise SystemExit(f"unknown fixture {name}")
 

@@ -844,6 +844,23 @@ pub fn computedLane(scratch: std.mem.Allocator, buf: OutputAggregator.ColumnBuf,
     }
 }
 
+/// A passthrough output column of one row group decoded whole, by the function `ProjectedRG.projectColumn` decodes it
+/// with when no filter or computed output reads it: a DECIMAL written losslessly (`buf` is the `i128` lane) through
+/// `decodeDecimalI128`, anything else through `decodeWriteColumn`. A caller that keeps only some rows of it still runs
+/// every value of the chunk through the checks and conversions the serial heap runs on a row group it admits from.
+pub fn decodeOutputChunk(
+    ra: std.mem.Allocator,
+    rg: *const schema.RowGroup,
+    meta: *const schema.FileMetaData,
+    src: RGSrc,
+    ci: usize,
+    buf: OutputAggregator.ColumnBuf,
+    options: DecodeOptions,
+) !filter_eval.Batch.Column {
+    if (buf == .i128) return .{ .i128 = try decodeDecimalI128(ra, rg, meta, src, ci, options) };
+    return decodeWriteColumn(ra, rg, meta, src, ci, options, null);
+}
+
 /// `col`, a passthrough output's rows as `SliceReader.next` reads them, in the lane of the output buffer `buf`, as
 /// `appendSliceRows` would write it: a DECIMAL written losslessly as its exact integers.
 pub fn outputLane(

@@ -91,6 +91,7 @@ pub const renameLeaf = types.renameLeaf;
 
 const computedLane = output.computedLane;
 pub const outputLane = output.outputLane;
+pub const decodeOutputChunk = output.decodeOutputChunk;
 
 pub const chunkDictionary = consumer_column.chunkDictionary;
 

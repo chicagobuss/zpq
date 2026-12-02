@@ -86,9 +86,6 @@ pub const SliceReader = struct {
     left: usize,
     /// Data pages `skip` passed over without decompressing them.
     pages_passed: usize = 0,
-    /// `skip` decodes every page it crosses instead of passing it over by its header: for a reader whose chunk must be
-    /// read whole whatever rows it keeps.
-    decode_all: bool = false,
     /// Only the levels are read (see `levelsOnly`): a count(col)'s column, read as its whole-chunk path reads it.
     levels_only: bool = false,
     /// The chunk it reads, re-marked as each slice starts (`enterChunk`).
@@ -777,8 +774,7 @@ pub const SliceReader = struct {
                             r.releaseExpansion();
                             self.armBytePage(r);
                         }
-                        // No page fits in zero rows, so none is passed.
-                        const passed = try r.passPageWithin(if (self.decode_all) 0 else left);
+                        const passed = try r.passPageWithin(left);
                         if (T == []const u8) try self.holdDictionary(r);
                         if (passed) |rows| {
                             left -= rows;

@@ -1172,6 +1172,7 @@ fn printRows(
             const top_limit = topnLimit(ctx, args, opened.inputs);
             var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);
             defer top.deinit();
+            defer if (args.profiler) |p| p.noteLedger(top.mem.ledger.peak.load(.monotonic), top.mem.ledger.limit);
             for (items) |item| {
                 const in = opened.inputs[item.file];
                 const meta_i = &metas[item.file];

@@ -59,7 +59,7 @@ For CLI cases with `--summary=json`, a point may add `took: ["path"]` to assert 
 of the first point's oracle. `row_route: "old"` forces the serial heap and requires such an assertion; `"gather"`
 requires an assertion and checks the observed route, while `"new"` forces the sample-sort candidate and requires
 `row_sample_sort`. The forced candidate declines unsupported shapes explicitly and reports budget fallback separately.
-`ZPQ_ROWS_SORT_DECLINE=1` makes a forced candidate decline after ranking so a case can check the old-route replay.
+The budget cases check that a forced candidate which cannot reserve its storage replays the old route.
 
 Then exactly one expectation, checked at the first point (a case with none, two, or an empty one is rejected
 when the file loads, as is a file with no cases):

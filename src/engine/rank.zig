@@ -12,6 +12,7 @@ const work_cursor = @import("../io/work_cursor.zig");
 const filter_parser = @import("../core/filter/parser.zig");
 const filter_eval = @import("../core/filter/eval.zig");
 const row_sample_sort = @import("row_sample_sort.zig");
+const row_run = @import("row_run.zig");
 const engine_types = @import("types.zig");
 const Context = engine_types.Context;
 const QueryArgs = engine_types.QueryArgs;
@@ -28,6 +29,10 @@ const core_memory = @import("../core/memory.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 
 pub const RowSortKey = engine_types.RowSortKey;
+
+test {
+    _ = row_run;
+}
 
 /// One sort key value of a row. NULL sorts last in either direction.
 pub const SortCell = union(enum) {
@@ -1259,8 +1264,8 @@ const ReservedMem = struct {
     }
 };
 
-/// The plain-row Top-N over inputs whose bytes are all in, in two passes. Workers rank row groups by their filter and
-/// key columns alone, each into a heap of its best `h` (keys, physical row position): a row outside a worker's best h
+/// The plain-row ordering over inputs whose bytes are all in, in two passes. Workers rank row groups by their filter
+/// and key columns alone, each keeping its best `h` (keys, physical row position): a row outside a worker's best h
 /// has h rows ahead of it overall, so the heaps together hold the answer. They share the best cutoff any full heap has
 /// reached, and pass over a row group or row whose first key sorts strictly after it; a stale cutoff is only weaker.
 /// Once the heaps merge to the final h rows, the output columns are read for those rows alone (`GatherTask`).
@@ -1281,8 +1286,7 @@ const RankShared = struct {
     profiler: ?*profile.Profiler,
     cursor: work_cursor.AtomicWorkCursor(RankedRG),
     res: *Reservation,
-    /// Test the real retry after ranking, before any sort storage or output is committed.
-    force_sort_decline: bool,
+    run_bound: ?[]const BoundKey = null,
     /// A worker failed: the others stop taking row groups.
     failed: std.atomic.Value(bool) = .init(false),
     /// Bumped with every new cutoff, so a worker copies it only when it changed.
@@ -1469,6 +1473,7 @@ const RankWorker = struct {
     index: usize,
     /// Its capacity, `h`, reserved and allocated up front: a push never grows it.
     heap: std.PriorityQueue(RankEntry, []const RowSortKey, RankEntry.later),
+    normalized: ?row_run.Run = null,
     /// This worker's copy of the shared cutoff, as of `cut_seen`; its string on `cut_buf`.
     cut: ?SortCell = null,
     cut_buf: std.ArrayList(u8) = .empty,
@@ -1488,6 +1493,20 @@ const RankWorker = struct {
     decode: huge_pages.Region,
 
     fn init(shared: *RankShared, index: usize) !RankWorker {
+        if (shared.run_bound != null) {
+            const id = std.math.cast(u16, index) orelse return error.SortDeclined;
+            const hw = @import("../core/hw.zig");
+            const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+            var decode: huge_pages.Region = .init(shared.gpa, ENCODE_REGION_RESERVE);
+            decode.budget = &shared.res.ledger;
+            return .{
+                .shared = shared,
+                .index = index,
+                .heap = .initContext(shared.keys),
+                .normalized = row_run.Run.init(shared.gpa, &shared.res.ledger, id, shared.h, cache),
+                .decode = decode,
+            };
+        }
         const size = std.math.mul(usize, shared.h, @sizeOf(RankEntry)) catch return error.ExceededMemoryBudget;
         try shared.res.take(size);
         errdefer shared.res.give(size);
@@ -1500,6 +1519,7 @@ const RankWorker = struct {
 
     fn deinit(w: *RankWorker) void {
         const s = w.shared;
+        if (w.normalized) |*local_run| local_run.deinit();
         for (w.heap.items) |e| w.free(e);
         s.res.give(w.heap.capacity() * @sizeOf(RankEntry));
         w.heap.deinit(s.gpa);
@@ -1576,6 +1596,10 @@ const RankWorker = struct {
                 for (s.keys, keyed.cols, scratch) |k, buf, *cell| cell.* = sortCell(buf, at, k.unsigned);
                 if (w.cut) |c| if (sortsAfter(s.keys[0], scratch[0], c)) continue;
                 const pos: RowPos = .{ .file = item.file, .rg = item.rg, .ord = @intCast(wi * 64 + @ctz(bits)) };
+                if (w.normalized) |*local_run| {
+                    local_run.offerCells(s.run_bound.?, scratch, pos) catch return error.SortDeclined;
+                    continue;
+                }
                 const relation: std.math.Order = if (s.h != 0 and w.heap.count() == s.h and
                     TopRows.before(s.keys, scratch, pos, w.heap.peek().?.cells, w.heap.peek().?.pos)) .gt else .eq;
                 switch (top_n.admission(s.h, w.heap.count(), relation)) {
@@ -1678,8 +1702,12 @@ const RankWorker = struct {
     /// Share this worker's cutoff when its heap is full and its last row's first key beats the shared one.
     fn publishCut(w: *RankWorker) !void {
         const s = w.shared;
-        if (w.heap.count() < s.h) return;
-        const mine = w.heap.peek().?.cells[0];
+        const mine = if (w.normalized) |*local_run|
+            (local_run.cutoff(s.run_bound.?[0]) catch return error.SortDeclined) orelse return
+        else blk: {
+            if (w.heap.count() < s.h) return;
+            break :blk w.heap.peek().?.cells[0];
+        };
         if (w.cut) |c| if (!sortsAfter(s.keys[0], c, mine)) return;
         s.cut_mutex.lockUncancelable(s.io);
         defer s.cut_mutex.unlock(s.io);
@@ -1903,9 +1931,19 @@ pub fn gatherEligible(
     specs: []const consumer.OutputCol,
     keys: []const RowSortKey,
 ) bool {
-    if (envDisables(env, "ZPQ_TOPN_GATHER")) return false;
     const l = limit orelse return false;
     if (l == 0 or keep > max_gather_rows) return false;
+    return runEligible(env, inputs, meta, specs, keys);
+}
+
+pub fn runEligible(
+    env: std.process.Environ,
+    inputs: []const scan.Input,
+    meta: *const schema.FileMetaData,
+    specs: []const consumer.OutputCol,
+    keys: []const RowSortKey,
+) bool {
+    if (envDisables(env, "ZPQ_TOPN_GATHER")) return false;
     if (!allPassthrough(specs, keys)) return false;
     for (inputs) |in| if (in.gate != null) return false;
     var walk: schema.LeafIterator = undefined;
@@ -1934,11 +1972,14 @@ test "row gather rejects gated inputs and repeated outputs" {
     const specs = [_]consumer.OutputCol{.{ .passthrough = .{ .ci = 0 } }};
     const keys = [_]RowSortKey{.{ .spec = specs[0], .descending = false, .unsigned = false }};
     try t.expect(gatherEligible(.empty, &inputs, &meta, 10, 10, &specs, &keys));
+    try t.expect(runEligible(.empty, &inputs, &meta, &specs, &keys));
     inputs[0].gate = .{ .ctx = &dummy, .wait = Gate.wait, .done = Gate.done };
     try t.expect(!gatherEligible(.empty, &inputs, &meta, 10, 10, &specs, &keys));
+    try t.expect(!runEligible(.empty, &inputs, &meta, &specs, &keys));
     inputs[0].gate = null;
     elems[1].repetition_type = .REPEATED;
     try t.expect(!gatherEligible(.empty, &inputs, &meta, 10, 10, &specs, &keys));
+    try t.expect(!runEligible(.empty, &inputs, &meta, &specs, &keys));
 }
 
 /// The parallel plain-row Top-N's answer: the first `h` rows in order (`TopRows.ranked`'s), held in reserved memory
@@ -1946,6 +1987,7 @@ test "row gather rejects gated inputs and repeated outputs" {
 const Gathered = struct {
     out: consumer.OutputAggregator,
     sort_did_work: bool = false,
+    run_mode: ?row_run.Mode = null,
     /// The answer's columns and the merge's arrays.
     mem: ReservedMem,
     /// The winners' columns per row group; the answer's strings point into them.
@@ -2007,7 +2049,6 @@ const RankRun = struct {
             .profiler = args.profiler,
             .cursor = .{ .items = items },
             .res = res,
-            .force_sort_decline = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_SORT_DECLINE"),
             .cut = seed,
             .cut_version = .init(@intFromBool(seed != null)),
         } };
@@ -2024,12 +2065,49 @@ const RankRun = struct {
         r.live = 0;
     }
 
-    fn go(r: *RankRun, mem: *ReservedMem, args: QueryArgs, threads: usize, t: *Timings, forced_sort: bool) !void {
+    fn go(
+        r: *RankRun,
+        mem: *ReservedMem,
+        args: QueryArgs,
+        threads: usize,
+        t: *Timings,
+        forced_sort: bool,
+        forced_run: bool,
+    ) !void {
         const s = &r.shared;
         const prof = profile.threadOf(args.profiler, .main);
+        if (forced_run) {
+            const bound = try mem.alloc(BoundKey, s.keys.len);
+            var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
+            var temporary = std.heap.ArenaAllocator.init(charged.allocator());
+            defer temporary.deinit();
+            for (s.metas, 0..) |*meta, file| {
+                const cols = consumer.initOutputAggregator(temporary.allocator(), meta, s.key_specs) catch
+                    return error.SortDeclined;
+                for (cols.cols, s.keys, 0..) |col, key, i| {
+                    const kind = boundKind(col, key.unsigned);
+                    if (kind == .i32 or kind == .i64 or kind == .u32 or kind == .u64) {
+                        var walk: schema.LeafIterator = undefined;
+                        const leaf = meta.leafAt(key.spec.passthrough.ci, &walk) orelse return error.SortDeclined;
+                        if (schema.isUnsignedInt(leaf.element.*) != key.unsigned) return error.SortDeclined;
+                    }
+                    if (file == 0) {
+                        bound[i] = .{
+                            .kind = kind,
+                            .nullable = true,
+                            .descending = key.descending,
+                            .nulls_first = key.nulls_first,
+                        };
+                    } else if (bound[i].kind != kind) return error.SortDeclined;
+                }
+            }
+            s.run_bound = bound;
+        }
         // Every worker holds a heap of h: fewer workers rather than heaps taking more than an eighth of the budget.
         var n_workers = std.math.clamp(threads, 1, s.cursor.items.len);
-        while (n_workers > 1 and n_workers *| s.h *| @sizeOf(RankEntry) > s.res.ledger.limit / 8) n_workers -= 1;
+        if (!forced_run) while (n_workers > 1 and n_workers *| s.h *| @sizeOf(RankEntry) > s.res.ledger.limit / 8) {
+            n_workers -= 1;
+        };
 
         const t_rank = nowMonoNs();
         r.workers = try mem.alloc(RankWorker, n_workers);
@@ -2054,6 +2132,11 @@ const RankRun = struct {
             return w.err.?;
         }
 
+        if (forced_run) {
+            try r.orderNormalized(mem, n_workers);
+            profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ r.entries.len, @min(s.h, r.entries.len) }));
+            return;
+        }
         var n_entries: usize = 0;
         for (r.workers) |w| n_entries += w.heap.count();
         r.entries = try mem.alloc(RankEntry, n_entries);
@@ -2063,12 +2146,47 @@ const RankRun = struct {
             at += w.heap.count();
         }
         if (forced_sort) {
-            if (s.force_sort_decline) return error.SortDeclined;
             r.entries = sortRankEntries(mem, r.entries, s.keys, s.metas, n_workers) catch return error.SortDeclined;
         } else {
             std.mem.sortUnstable(RankEntry, r.entries, s.keys, RankEntry.lessThan);
         }
         profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ n_entries, @min(s.h, n_entries) }));
+    }
+
+    fn orderNormalized(r: *RankRun, mem: *ReservedMem, workers: usize) !void {
+        var scratch: ReservedMem = .{ .gpa = mem.gpa, .res = mem.res };
+        defer scratch.deinit();
+        var count: usize = 0;
+        for (r.workers) |*w| {
+            const run = &w.normalized.?;
+            run.finish();
+            count = std.math.add(usize, count, run.entries.items.len) catch return error.SortDeclined;
+        }
+        if (count > std.math.maxInt(u32)) return error.SortDeclined;
+        const entries = try scratch.alloc(row_sample_sort.Entry, count);
+        const arenas = try scratch.alloc([]const u8, workers);
+        var at: usize = 0;
+        for (r.workers, 0..) |*w, i| {
+            const run = &w.normalized.?;
+            arenas[i] = run.tails.bytes.items;
+            @memcpy(entries[at..][0..run.entries.items.len], run.entries.items);
+            at += run.entries.items.len;
+        }
+        var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
+        row_sample_sort.sort(charged.allocator(), entries, arenas, workers) catch return error.SortDeclined;
+        r.entries = try mem.alloc(RankEntry, count);
+        for (entries, r.entries) |entry, *dst| {
+            const pos = entry.key.position;
+            dst.* = .{
+                .pos = .{
+                    .file = std.mem.readInt(u32, pos[0..4], .big),
+                    .rg = std.mem.readInt(u32, pos[4..8], .big),
+                    .ord = std.mem.readInt(u32, pos[8..12], .big),
+                },
+                .cells = &.{},
+                .block = &.{},
+            };
+        }
     }
 };
 
@@ -2147,7 +2265,7 @@ pub fn kthKey(
         const pass_items = rest[0..if (pass == 0) 1 else rest.len];
         var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, pass_items, res, seed);
         defer run.deinit();
-        try run.go(&mem, args, threads, t, false);
+        try run.go(&mem, args, threads, t, false, false);
         for (run.entries[0..@min(h, run.entries.len)]) |e| try best.append(arena, e.cells[0]);
         std.mem.sort(SortCell, best.items, key, struct {
             fn lt(k: RowSortKey, a: SortCell, b: SortCell) bool {
@@ -2188,6 +2306,7 @@ pub fn rankAndGather(
     t: *Timings,
 ) !?Gathered {
     const forced_sort = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_SORT");
+    const forced_run = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_RUN");
     const res = try arena.create(Reservation);
     // Heaps, gather and the workers' decode together: the query's budget.
     res.* = .{ .ledger = .{ .limit = topnLimit(ctx, args, inputs) } };
@@ -2195,9 +2314,10 @@ pub fn rankAndGather(
         .out = try consumer.initOutputAggregator(arena, &metas[0], specs),
         .mem = .{ .gpa = ctx.gpa, .res = res },
     };
-    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort) catch |e| {
+    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run) catch |e| {
         g.deinit();
-        return if (e == error.ExceededMemoryBudget or e == error.SortDeclined) null else e;
+        return if (e == error.ExceededMemoryBudget or e == error.SortDeclined or
+            (forced_run and e == error.OutOfMemory)) null else e;
     };
     return g;
 }
@@ -2217,6 +2337,7 @@ fn gatherInto(
     items: []RankedRG,
     t: *Timings,
     forced_sort: bool,
+    forced_run: bool,
 ) !void {
     const gpa = ctx.gpa;
     const res = g.mem.res;
@@ -2225,9 +2346,10 @@ fn gatherInto(
     const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
     var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, items, res, null);
     defer run.deinit();
-    try run.go(&g.mem, args, threads, t, forced_sort);
+    try run.go(&g.mem, args, threads, t, forced_sort, forced_run);
     const entries = run.entries;
-    g.sort_did_work = forced_sort and entries.len > 1;
+    g.sort_did_work = (forced_sort or forced_run) and entries.len > 1;
+    if (forced_run and g.sort_did_work) g.run_mode = run.workers[0].normalized.?.mode;
     const winners = entries[0..@min(h, entries.len)];
     if (winners.len == 0) return;
 

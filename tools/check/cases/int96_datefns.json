@@ -2,7 +2,7 @@
   "fixtures": [{"script": "tools/check/prepare_int96_datefns.py", "files": ["main", "wide", "outside", "stats", "limits", "nsd", "nested", "plain"]}],
   "jobs": [1, 3],
   "cases": [
-    {"id":"int96:rows:stable-order","fixture":"nsd","cli":["query","--query","SELECT id FROM '{path}' ORDER BY t DESC NULLS FIRST LIMIT 4 OFFSET 1","--summary=json"],"axes":[{"jobs":1,"row_route":"old","took":["row_heap"]},{"jobs":2,"row_route":"old","took":["row_heap"]},{"jobs":16,"row_route":"old","took":["row_heap"]}],"oracle":{"compare":"ordered","sql":"SELECT id FROM read_parquet('{path}', int96_as='TIMESTAMP_NS', file_row_number=true) ORDER BY t DESC NULLS FIRST, file_row_number LIMIT 4 OFFSET 1"}},
+    {"id":"int96:rows:stable-order","fixture":"nsd","cli":["query","--query","SELECT id FROM '{path}' ORDER BY t DESC NULLS FIRST LIMIT 4 OFFSET 1","--summary=json"],"axes":[{"jobs":1,"row_route":"old","took":["row_heap"]},{"jobs":1,"force":{"ZPQ_ROWS_RUN":"1"},"took":["row_run"]},{"jobs":2,"row_route":"old","took":["row_heap"]},{"jobs":2,"force":{"ZPQ_ROWS_RUN":"1"},"took":["row_run"]},{"jobs":16,"row_route":"old","took":["row_heap"]},{"jobs":16,"force":{"ZPQ_ROWS_RUN":"1"},"took":["row_run"]}],"oracle":{"compare":"ordered","sql":"SELECT id FROM read_parquet('{path}', int96_as='TIMESTAMP_NS', file_row_number=true) ORDER BY t DESC NULLS FIRST, file_row_number LIMIT 4 OFFSET 1"}},
     {"id": "int96:conditional:csv", "fixture": "limits", "cli": ["query", "--format", "csv", "--query", "SELECT coalesce(t,t) AS c, ifnull(t,t) AS f FROM '{path}' ORDER BY id"],
       "same_as": ["query", "--format", "csv", "--query", "SELECT t AS c, t AS f FROM '{path}' ORDER BY id"],
       "same": "Computed and raw values print identical nanoseconds, including both finite limits."},

@@ -362,6 +362,8 @@ test "the parallel plain-row Top-N prints what reading every row group in order 
     defer gpa.free(serial_block);
     serial_block[0] = "ZPQ_TOPN_GATHER=0";
     const serial: std.process.Environ = .{ .block = .{ .slice = serial_block } };
+    const run_block = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
+    const forced_run: std.process.Environ = .{ .block = .{ .slice = &run_block } };
 
     const cases = [_]TopnCase{
         // Ties within and across row groups and files; NULL keys last either way.
@@ -401,14 +403,14 @@ test "the parallel plain-row Top-N prints what reading every row group in order 
     for (cases) |c| {
         const want = try topnPrint(gpa, serial, c, 1, path);
         defer gpa.free(want);
-        for ([_]usize{ 1, 3, 16 }) |j| {
-            const got = try topnPrint(gpa, .empty, c, j, path);
+        for ([_]std.process.Environ{ .empty, forced_run }) |env| for ([_]usize{ 1, 2, 16 }) |j| {
+            const got = try topnPrint(gpa, env, c, j, path);
             defer gpa.free(got);
             std.testing.expectEqualStrings(want, got) catch |err| {
                 std.debug.print("case: select {?s} where {?s} limit {d} offset {d} -j{d}\n", .{ c.select, c.filter, c.limit, c.offset, j });
                 return err;
             };
-        }
+        };
     }
 }
 
@@ -444,7 +446,7 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
     const expected_ids = try sa.dupe(i64, baseline.out.cols[0].i64.values.items);
     baseline.deinit();
     const Run = struct {
-        fn run(a: std.mem.Allocator, x: QueryArgs, ins: []const scan.Input, ms: []const schema.FileMetaData, p: ProjectionPlan, its: []RankedRG, expected: []const i64, forced: bool) !void {
+        fn run(a: std.mem.Allocator, x: QueryArgs, ins: []const scan.Input, ms: []const schema.FileMetaData, p: ProjectionPlan, its: []RankedRG, expected: []const i64, mode: u8) !void {
             // An arena that may grow a block in place allocates a varying number of times, by where the heap left
             // room; refusing every resize keeps the count fixed from run to run.
             var fixed: NoResizeAllocator = .{ .child = a };
@@ -452,8 +454,13 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
             var arena = std.heap.ArenaAllocator.init(fa);
             defer arena.deinit();
             var t: Timings = .{};
-            const lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_SORT=1"};
-            const env: std.process.Environ = if (forced) .{ .block = .{ .slice = &lines } } else .empty;
+            const sort_lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_SORT=1"};
+            const run_lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
+            const env: std.process.Environ = switch (mode) {
+                1 => .{ .block = .{ .slice = &sort_lines } },
+                2 => .{ .block = .{ .slice = &run_lines } },
+                else => .empty,
+            };
             const ctx: Context = .{ .gpa = fa, .env = env, .io = std.testing.io };
             var g = (try rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, 4, its, &t)) orelse return error.OutOfMemory;
             defer g.deinit();
@@ -461,8 +468,8 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
             try std.testing.expectEqualSlices(i64, expected, g.out.cols[0].i64.values.items);
         }
     };
-    for ([_]bool{ false, true }) |forced| try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
-        args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items, expected_ids, forced,
+    for ([_]u8{ 0, 1, 2 }) |mode| try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
+        args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items, expected_ids, mode,
     });
 }
 

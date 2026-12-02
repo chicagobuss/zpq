@@ -1112,7 +1112,9 @@ fn printRows(
     var total_printed: usize = 0;
     var rgs_in: usize = 0;
     var rgs_pruned: usize = 0;
-    if (envFlag(ctx.env, "ZPQ_ROWS_SORT") and proj.row_keys.len == 0) return error.ForcedRowSortUnsupported;
+    const forced_run = envFlag(ctx.env, "ZPQ_ROWS_RUN");
+    if ((envFlag(ctx.env, "ZPQ_ROWS_SORT") or forced_run) and proj.row_keys.len == 0) return error.ForcedRowSortUnsupported;
+    if (forced_run and envFlag(ctx.env, "ZPQ_ROWS_SORT")) return error.ForcedRowSortUnsupported;
     if (proj.row_keys.len > 0) {
         // Without a LIMIT every row is kept and sorted, within half the memory budget (as decoded rows are).
         const keep = if (limit) |l| offset +| l else std.math.maxInt(usize);
@@ -1132,7 +1134,10 @@ fn printRows(
                 if (filter_prune.pruneRowGroup(rg, f, meta_i) == .skip) rgs_pruned += 1;
             };
         }
-        const eligible = gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
+        const eligible = if (forced_run)
+            limit != 0 and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys)
+        else
+            gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
         const forced_sort = envFlag(ctx.env, "ZPQ_ROWS_SORT");
         if (forced_sort and !eligible) return error.ForcedRowSortUnsupported;
         var gathered = if (eligible)
@@ -1140,7 +1145,29 @@ fn printRows(
         else
             null;
         defer if (gathered) |*g| g.deinit();
-        t.core.paths.mark(if (forced_sort) (if (gathered) |g| (if (g.sort_did_work) .row_sample_sort else .row_sort_trivial) else .row_sort_fallback) else if (gathered != null) .row_gather else if (eligible) .row_heap_fallback else if (limit == null) .row_full else .row_heap);
+        const path: @import("../core/path_registry.zig").Path = if (forced_run)
+            if (!eligible) .row_run_unsupported else if (gathered) |g|
+                (if (g.sort_did_work) .row_run else .row_run_trivial)
+            else
+                .row_run_fallback
+        else if (forced_sort)
+            if (gathered) |g| (if (g.sort_did_work) .row_sample_sort else .row_sort_trivial) else .row_sort_fallback
+        else if (gathered != null)
+            .row_gather
+        else if (eligible)
+            .row_heap_fallback
+        else if (limit == null)
+            .row_full
+        else
+            .row_heap;
+        t.core.paths.mark(path);
+        if (forced_run) if (gathered) |g| if (g.run_mode) |mode| {
+            t.core.paths.mark(switch (mode) {
+                .heap => .row_run_heap,
+                .select => .row_run_select,
+                .full => .row_run_full,
+            });
+        };
         var ranked = if (gathered) |g| g.out else ranked: {
             const top_limit = topnLimit(ctx, args, opened.inputs);
             var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);

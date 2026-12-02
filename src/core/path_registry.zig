@@ -40,6 +40,20 @@ pub const Path = enum(u5) {
     row_sort_fallback,
     /// Forced sorting had fewer than two survivors and needed no sort.
     row_sort_trivial,
+    /// A forced normalized worker run produced the ordered answer.
+    row_run,
+    /// A forced normalized worker run declined and the serial heap answered.
+    row_run_fallback,
+    /// A forced normalized worker run cannot serve this shape and the existing path answered.
+    row_run_unsupported,
+    /// The forced normalized route found fewer than two rows to order.
+    row_run_trivial,
+    /// Normalized workers retained rows in bounded heaps.
+    row_run_heap,
+    /// Normalized workers retained rows in selection buffers.
+    row_run_select,
+    /// Normalized workers retained complete runs.
+    row_run_full,
 };
 
 pub const Taken = struct {

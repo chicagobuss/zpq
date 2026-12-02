@@ -395,6 +395,46 @@ test "syntax: deeply nested worker JSON refuses before typed recursive decoding"
     try std.testing.expectError(error.PlanTooDeep, @import("fanout_plan.zig").decode(state.allocator(), value.value, 1));
 }
 
+test "syntax: a version 1 plan is read to the depth it always was: 304 counting scalars, one more for an empty container" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const fanout = @import("fanout_plan.zig");
+    // The plan, `calls` and the call are three containers; the argument starts at depth 3, a negation adds one, and the leaf
+    // is either a column (an object holding a string, one level below it) or a call with no arguments (a payload object
+    // holding a name and an empty array: nothing below the array). The receiver refuses a value deeper than 304, scalars
+    // counted, so the leaf string of 300 negations is at 304 and of 301 at 305; the empty array of 299 is at 304 and of 300
+    // at 305, though its container nests 305 deep: container counts alone are off by one there.
+    const open = "{\"join\":null,\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":";
+    const close = ",\"where\":null,\"alias\":\"_a0\",\"default_name\":null,\"state\":false,\"boolean_only\":false,\"sql_temporals\":false,\"arg2\":null}],\"keys\":null,\"filter\":null,\"select\":null,\"columns\":[],\"hidden\":[],\"row_keys\":[]}";
+    const Leaf = enum { string, empty };
+    for ([_]struct { negations: usize, leaf: Leaf, reads: bool }{
+        .{ .negations = 299, .leaf = .string, .reads = true },
+        .{ .negations = 300, .leaf = .string, .reads = true },
+        .{ .negations = 301, .leaf = .string, .reads = false },
+        .{ .negations = 302, .leaf = .string, .reads = false },
+        .{ .negations = 298, .leaf = .empty, .reads = true },
+        .{ .negations = 299, .leaf = .empty, .reads = true },
+        .{ .negations = 300, .leaf = .empty, .reads = false },
+        .{ .negations = 301, .leaf = .empty, .reads = false },
+    }) |t| {
+        var text: std.Io.Writer.Allocating = .init(a);
+        try text.writer.writeAll(open);
+        for (0..t.negations) |_| try text.writer.writeAll("{\"negate\":");
+        try text.writer.writeAll(switch (t.leaf) {
+            .string => "{\"column\":\"n\"}",
+            .empty => "{\"call\":{\"name\":\"f\",\"args\":[]}}",
+        });
+        for (0..t.negations) |_| try text.writer.writeAll("}");
+        try text.writer.writeAll(close);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, text.written(), .{});
+        if (t.reads) {
+            const query = try fanout.decode(a, value, 1);
+            try std.testing.expect(query.calls[0].arg.? == .negate);
+        } else try std.testing.expectError(error.PlanTooDeep, fanout.decode(a, value, 1));
+    }
+}
+
 test "syntax: unsupported SQL modifiers and casts retain refusal instead of dropping clauses" {
     const sql = @import("../core/expr/sql_parser.zig");
     if (comptime !@hasDecl(sql, "parseSqlPlan")) return;

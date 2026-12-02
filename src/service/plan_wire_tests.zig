@@ -161,6 +161,39 @@ fn same(l: V, r: V) bool {
     return false;
 }
 
+/// What a worker built at the integration base (`b9ea0f6b`) wrote for these fragments, captured from its own
+/// `prepare_aggregate` answer and `partial_aggregate` digest: the plan's bytes and the first 16 bytes of their SHA-256.
+/// Nothing here is computed by the code under test.
+const historical = [_]struct { aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8, digest: []const u8, plan: []const u8 }{
+    .{
+        .aggregate = "count(*) AS c, sum(n) AS sn",
+        .group_by = null,
+        .filter = null,
+        .digest = "8484699cabae261d13f96bcdcd6ef353",
+        .plan =
+        \\{"join":null,"aggregate":true,"calls":[{"func":"count","arg":null,"where":null,"alias":"_a0","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null},{"func":"sum","arg":{"column":"n"},"where":null,"alias":"_a1","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null}],"keys":null,"filter":null,"select":null,"columns":[],"hidden":[],"row_keys":[]}
+        ,
+    },
+    .{
+        .aggregate = "sum(CASE WHEN n IS NULL THEN 0 WHEN b IN (1, 2, 3) THEN n * 2 ELSE n + 1 END) AS s, max(CASE WHEN s LIKE 'k00%' THEN ts END) AS m, count(*) AS c",
+        .group_by = "b AS g",
+        .filter = null,
+        .digest = "23362a980f1f9251d23a2aaee44e1b05",
+        .plan =
+        \\{"join":null,"aggregate":true,"calls":[{"func":"sum","arg":{"case_":{"whens":[{"cond":{"null_check":{"column":"n","is_not":false}},"then":{"number":{"token":"0","floating":false}}},{"cond":{"in_list":{"operand":{"column":"b","make_date":false},"values":["1","2","3"],"negate":false}},"then":{"binary":{"op":"mul","left":{"column":"n"},"right":{"number":{"token":"2","floating":false}}}}}],"else_":{"binary":{"op":"add","left":{"column":"n"},"right":{"number":{"token":"1","floating":false}}}}}},"where":null,"alias":"_a0","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null},{"func":"max","arg":{"case_":{"whens":[{"cond":{"like":{"column":"s","pattern":"'k00%'","negate":false,"fold":false}},"then":{"column":"ts"}}],"else_":null}},"where":null,"alias":"_a1","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null},{"func":"count","arg":null,"where":null,"alias":"_a2","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null}],"keys":[{"expr":{"column":"b"},"alias":"_g0","display":"b"}],"filter":null,"select":null,"columns":[],"hidden":[],"row_keys":[]}
+        ,
+    },
+    .{
+        .aggregate = "sum(n) AS sn, avg(n) AS an, min(s) AS ms",
+        .group_by = null,
+        .filter = "n IS NOT NULL AND ts NOT BETWEEN 100 AND 200 AND b NOT IN (4, 5)",
+        .digest = "3a6acef3a4fcc9a59e69aff8f3cd374a",
+        .plan =
+        \\{"join":null,"aggregate":true,"calls":[{"func":"sum","arg":{"column":"n"},"where":null,"alias":"_a0","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null},{"func":"avg","arg":{"column":"n"},"where":null,"alias":"_a1","default_name":null,"state":true,"boolean_only":false,"sql_temporals":false,"arg2":null},{"func":"min","arg":{"column":"s"},"where":null,"alias":"_a2","default_name":null,"state":false,"boolean_only":false,"sql_temporals":false,"arg2":null}],"keys":null,"filter":{"and_":[{"null_check":{"column":"n","is_not":true}},{"not_":{"between":{"operand":{"column":"ts","make_date":false},"low":"100","high":"200","negate":false}}},{"in_list":{"operand":{"column":"b","make_date":false},"values":["4","5"],"negate":true}}]},"select":null,"columns":[],"hidden":[],"row_keys":[]}
+        ,
+    },
+};
+
 test "plan wire: every mix of old and new workers negotiates, and answers as one process does" {
     const Fleet = struct { kinds: []const Kind, version: u32 };
     const fleets = [_]Fleet{
@@ -336,7 +369,7 @@ test "plan wire: version 1 is what it was: the plan's bytes, its digest and its 
         try std.testing.expectEqualStrings(bytes, try std.json.Stringify.valueAlloc(a, prepared.object.get("plan").?, .{}));
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
-        const members = try fanout_plan.partialMembers(a, merged);
+        const members = try fanout_plan.partialMembers(a, a, merged);
         try std.testing.expect(std.mem.indexOf(u8, members, &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
         // Version 2 of the same preparation is the same plan: decoded, they are one query.
         try body.object.put(a, "plan_version", .{ .integer = 2 });
@@ -367,4 +400,211 @@ test "plan wire: version 1 is what it was: the plan's bytes, its digest and its 
     try std.testing.expectEqual(@as(i64, 2), parsed.object.get("structured_plan_versions").?.array.items[1].integer);
     try std.testing.expectEqual(@as(i64, 1), parsed.object.get("prepare_aggregate_version").?.integer);
     try std.testing.expectEqual(@as(i64, 2), parsed.object.get("partial_aggregate_version").?.integer);
+}
+
+test "plan wire: version 1 is what the integration base wrote: the plan's bytes and its digest, from a captured worker" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    for (historical) |h| {
+        const merged = try fanout_plan.mergeable(a, h.aggregate, h.group_by, h.filter);
+        // The typed writer's bytes, the digest this build computes, and what its worker answers on the wire.
+        try std.testing.expectEqualStrings(h.plan, try std.json.Stringify.valueAlloc(a, merged.query, .{}));
+        const members = try fanout_plan.partialMembers(a, a, merged);
+        try std.testing.expect(std.mem.indexOf(u8, members, h.digest) != null);
+        const Wire = struct { operation: []const u8, plan_version: u32, inputs: []const []const u8, aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8 };
+        const prepare = try std.json.Stringify.valueAlloc(a, Wire{ .operation = "prepare_aggregate", .plan_version = 1, .inputs = &.{pattern}, .aggregate = h.aggregate, .group_by = h.group_by, .filter = h.filter }, .{ .emit_null_optional_fields = false });
+        const answer = try handler.handle(std.testing.io, gpa, .empty, prepare, &pool, null);
+        defer gpa.free(answer);
+        const at = std.mem.indexOf(u8, answer, "\"plan\":").? + "\"plan\":".len;
+        try std.testing.expect(std.mem.startsWith(u8, answer[at..], h.plan));
+        const partial = try std.fmt.allocPrint(a, "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[\"{s}\"],\"row_groups\":[[0,1,1]],\"aggregate\":{f}{s}{s}}}}}", .{
+            fixture,
+            std.json.fmt(h.aggregate, .{}),
+            if (h.group_by) |g| try std.fmt.allocPrint(a, ",\"group_by\":{f}", .{std.json.fmt(g, .{})}) else "",
+            if (h.filter) |f| try std.fmt.allocPrint(a, ",\"filter\":{f}", .{std.json.fmt(f, .{})}) else "",
+        });
+        const answered = try handler.handle(std.testing.io, gpa, .empty, partial, &pool, null);
+        defer gpa.free(answered);
+        const parsed = try std.json.parseFromSliceLeaky(V, a, answered, .{});
+        try std.testing.expectEqualStrings(h.digest, parsed.object.get("plan_digest").?.string);
+    }
+}
+
+fn plainBody(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.allocPrint(a, fmt, args);
+}
+
+/// The whole of the worker's answer to `body` when it refuses it, so a test pins the bytes a coordinator would read.
+fn refusalText(a: std.mem.Allocator, pool: *handler.PersistentPool, body: []const u8) ![]const u8 {
+    const answer = try handler.handle(std.testing.io, gpa, .empty, body, pool, null);
+    defer gpa.free(answer);
+    return a.dupe(u8, answer);
+}
+
+const decimals = "ci/fixtures/parquet/decimal_exact.parquet";
+const wire_plan_error = "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"plan\"}";
+
+test "plan wire: a binary node with the binder's own negation is refused by name in both versions, and unary minus still answers" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const v1_open = "{\"join\":null,\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":";
+    const v1_close = ",\"where\":null,\"alias\":\"_a0\",\"default_name\":null,\"state\":false,\"boolean_only\":false,\"sql_temporals\":false,\"arg2\":null}],\"keys\":null,\"filter\":null,\"select\":null,\"columns\":[],\"hidden\":[],\"row_keys\":[]}";
+    // The DECIMAL column is the one that reached `unreachable`; a BIGINT and a DOUBLE answered the negation of the right operand.
+    for ([_]struct { input: []const u8, column: []const u8 }{
+        .{ .input = decimals, .column = "d9" },
+        .{ .input = decimals, .column = "d38" },
+        .{ .input = fixture, .column = "n" },
+        .{ .input = fixture, .column = "x" },
+    }) |t| {
+        const left = try plainBody(a, "{{\"column\":\"{s}\"}}", .{t.column});
+        const v1 = try plainBody(a, "{{\"inputs\":[\"{s}\"],\"plan_version\":1,\"plan\":{s}{{\"binary\":{{\"op\":\"neg\",\"left\":{s},\"right\":{s}}}}}{s}}}", .{ t.input, v1_open, left, left, v1_close });
+        try std.testing.expectEqualStrings("BadOperator", try reason(a, &pool, v1));
+        const v2 = try plainBody(a, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"plan\":{{\"aggregate\":true,\"nodes\":[[\"col\",\"{s}\"],[\"col\",\"{s}\"],[\"bin\",\"neg\",0,1]],\"calls\":[{{\"func\":\"sum\",\"arg\":2,\"alias\":\"a\"}}]}}}}", .{ t.input, t.column, t.column });
+        try std.testing.expectEqualStrings(wire_plan_error, try refusalText(a, &pool, v2));
+        // Unary minus, through its own node in each version.
+        const unary1 = try plainBody(a, "{{\"inputs\":[\"{s}\"],\"plan_version\":1,\"plan\":{s}{{\"negate\":{s}}}{s}}}", .{ t.input, v1_open, left, v1_close });
+        try std.testing.expectEqualStrings("ok", try reason(a, &pool, unary1));
+        const unary2 = try plainBody(a, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"plan\":{{\"aggregate\":true,\"nodes\":[[\"col\",\"{s}\"],[\"neg\",0]],\"calls\":[{{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}}]}}}}", .{ t.input, t.column });
+        try std.testing.expectEqualStrings("ok", try reason(a, &pool, unary2));
+    }
+}
+
+test "plan wire: a node used more than once, or by nothing, is one wire error, and the worker says which field" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    // The released contract is a forest: exactly one reference to each node, from an operand or a root, checked before
+    // anything binds. Every defect answers `BadFieldType` naming `plan` (`InvalidBoundPlan` inside), the wire's only word
+    // for a plan that is wrong in structure: a coordinator cannot tell the kinds apart and does not need to.
+    for ([_][]const u8{
+        // Used by two operands.
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"bin\",\"add\",0,0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}]}",
+        // An operand and a root.
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"neg\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"arg2\":0,\"alias\":\"a\"}]}",
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"neg\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}],\"keys\":[{\"expr\":0}]}",
+        "{\"aggregate\":true,\"nodes\":[[\"bool\",\"true\"],[\"not\",0]],\"calls\":[{\"func\":\"count\",\"where\":1,\"alias\":\"a\"}],\"filter\":0}",
+        // Two roots.
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"arg2\":0,\"alias\":\"a\"}]}",
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"alias\":\"a\"},{\"func\":\"max\",\"arg\":0,\"alias\":\"b\"}]}",
+        "{\"aggregate\":true,\"nodes\":[[\"bool\",\"true\"]],\"calls\":[{\"func\":\"count\",\"where\":0,\"alias\":\"a\"}],\"filter\":0}",
+        // Used by nothing.
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"col\",\"b\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"alias\":\"a\"}]}",
+        "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"]],\"calls\":[]}",
+    }) |plan| try std.testing.expectEqualStrings(wire_plan_error, try refusalText(a, &pool, try planBody(a, "2", plan)));
+    // One reference each answers.
+    try std.testing.expectEqualStrings("ok", try reason(a, &pool, try planBody(a, "2", "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"neg\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}]}")));
+}
+
+test "plan wire: an aligned preparation is version 1: version 2 is refused for it before an input is touched" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const join = "\"join\":{\"kind\":\"inner\",\"fk\":\"k\",\"build\":{\"path\":\"no-such-build.parquet\",\"key\":\"k\"}},\"workers\":2";
+    const open = "{\"operation\":\"prepare_aggregate\",\"inputs\":[\"no-such-dir/none*.parquet\"],\"aggregate\":\"count(*) AS n\",";
+    const v2 = try plainBody(a, "{s}\"plan_version\":2,{s}}}", .{ open, join });
+    try std.testing.expectEqualStrings("UnsupportedPlanVersion", try reason(a, &pool, v2));
+    // Version 1 is the aligned preparation, and reaches its inputs (the glob matches nothing, whatever it then says).
+    const v1 = try plainBody(a, "{s}\"plan_version\":1,{s}}}", .{ open, join });
+    try std.testing.expect(!std.mem.eql(u8, "UnsupportedPlanVersion", try reason(a, &pool, v1)));
+    // Without a join the same operation names an encoding, and version 2 is accepted.
+    const plain = try plainBody(a, "{s}\"plan_version\":2}}", .{open});
+    try std.testing.expect(!std.mem.eql(u8, "UnsupportedPlanVersion", try reason(a, &pool, plain)));
+}
+
+test "plan wire: a plan version 1 cannot carry is refused by the worker before a glob is expanded or an input opened" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var long: std.Io.Writer.Allocating = .init(a);
+    try long.writer.writeAll("sum(n");
+    for (0..400) |_| try long.writer.writeAll(" + 1");
+    try long.writer.writeAll(") AS s");
+    const nowhere = "no-such-dir/none*.parquet";
+    const body = struct {
+        fn make(alloc: std.mem.Allocator, version: u32, input: []const u8, aggregate: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(alloc, "{{\"operation\":\"prepare_aggregate\",\"plan_version\":{d},\"inputs\":[\"{s}\"],\"aggregate\":\"{s}\"}}", .{ version, input, aggregate });
+        }
+    }.make;
+    // Version 1: the refusal names the plan, with nothing to read. The glob matches nothing, so an expansion would have said so.
+    try std.testing.expectEqualStrings("PlanTooDeep", try reason(a, &pool, try body(a, 1, nowhere, long.written())));
+    try std.testing.expectEqualStrings("PlanTooDeep", try reason(a, &pool, try body(a, 1, pattern, long.written())));
+    // Version 2 carries it: the worker goes on to its inputs, and the binder's own depth limit refuses it there.
+    try std.testing.expect(!std.mem.eql(u8, "PlanTooDeep", try reason(a, &pool, try body(a, 2, nowhere, long.written()))));
+    try std.testing.expectEqualStrings("ExpressionTooDeep", try reason(a, &pool, try body(a, 2, pattern, long.written())));
+    // A plan version 1 carries goes on to its inputs.
+    try std.testing.expect(!std.mem.eql(u8, "PlanTooDeep", try reason(a, &pool, try body(a, 1, nowhere, "sum(n + 1) AS s"))));
+}
+
+const Gate = struct {
+    acquired: usize = 0,
+    released: usize = 0,
+    bytes: usize = 0,
+    fn acquire(ctx: *anyopaque, bytes: usize, _: ?u64) handler.Admission.Refusal!void {
+        const self: *Gate = @ptrCast(@alignCast(ctx));
+        self.acquired += 1;
+        self.bytes = bytes;
+    }
+    fn release(ctx: *anyopaque, _: usize) void {
+        const self: *Gate = @ptrCast(@alignCast(ctx));
+        self.released += 1;
+    }
+};
+
+test "plan wire: a structured aggregate is admitted like a text one, and what its plan holds comes out of its budget" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var gate: Gate = .{};
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    pool.admission = .{ .ctx = &gate, .acquireFn = Gate.acquire, .releaseFn = Gate.release, .ceiling = 1 << 30 };
+    const count_plan = "{\"aggregate\":true,\"nodes\":[],\"calls\":[{\"func\":\"count\",\"alias\":\"a\"}]}";
+    // A plan-only request carries no text aggregate, which is what admission looked at: it takes the budget the request
+    // names, as a text aggregate does, and gives it back.
+    try std.testing.expectEqualStrings("ok", try reason(a, &pool, try plainBody(a, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"max_memory\":123456789,\"plan\":{s}}}", .{ fixture, count_plan })));
+    try std.testing.expectEqual(@as(usize, 1), gate.acquired);
+    try std.testing.expectEqual(@as(usize, 1), gate.released);
+    try std.testing.expectEqual(@as(usize, 123456789), gate.bytes);
+    try std.testing.expectEqualStrings("ok", try reason(a, &pool, "{\"inputs\":[\"" ++ fixture ++ "\"],\"aggregate\":\"count(*) AS n\",\"max_memory\":123456789}"));
+    try std.testing.expectEqual(@as(usize, 2), gate.acquired);
+    // Neither a capabilities request nor a plan that is refused as malformed spends the gate.
+    _ = try reason(a, &pool, "{\"operation\":\"capabilities\"}");
+    try std.testing.expectEqualStrings(wire_plan_error, try refusalText(a, &pool, try planBody(a, "2", "{\"aggregate\":true,\"nodes\":[[\"neg\",0]],\"calls\":[]}")));
+    try std.testing.expectEqual(@as(usize, 2), gate.acquired);
+
+    // The plan is drawn from the budget as it is decoded: a plan of 10,001 nodes cannot be held in 100 KB, and is refused
+    // by the budget's name before an input is looked at; in a budget that holds it, the binder is what refuses it.
+    var chain_plan: std.Io.Writer.Allocating = .init(a);
+    try chain_plan.writer.writeAll("{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"]");
+    for (0..5000) |k| try chain_plan.writer.print(",[\"num\",\"1\",false],[\"bin\",\"add\",{d},{d}]", .{ if (k == 0) 0 else 2 * k, 1 + 2 * k });
+    try chain_plan.writer.print("],\"calls\":[{{\"func\":\"sum\",\"arg\":{d},\"alias\":\"a\"}}]}}", .{2 * 5000});
+    const small = try plainBody(a, "{{\"inputs\":[\"no-such-input.parquet\"],\"plan_version\":2,\"max_memory\":100000,\"plan\":{s}}}", .{chain_plan.written()});
+    try std.testing.expectEqualStrings("ExceededMemoryBudget", try reason(a, &pool, small));
+    const roomy = try plainBody(a, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"max_memory\":1073741824,\"plan\":{s}}}", .{ fixture, chain_plan.written() });
+    try std.testing.expectEqualStrings("ExpressionTooDeep", try reason(a, &pool, roomy));
+    // The same for the fragments a partial parses and digests: held against the budget, refused by its name.
+    var long: std.Io.Writer.Allocating = .init(a);
+    try long.writer.writeAll("sum(n");
+    for (0..400) |_| try long.writer.writeAll(" + 1");
+    try long.writer.writeAll(") AS s");
+    const partial = struct {
+        fn make(alloc: std.mem.Allocator, aggregate: []const u8, max_memory: usize) ![]const u8 {
+            return std.fmt.allocPrint(alloc, "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"max_memory\":{d},\"partial\":{{\"inputs\":[\"{s}\"],\"row_groups\":[[0,1,1]],\"aggregate\":\"{s}\"}}}}", .{ max_memory, fixture, aggregate });
+        }
+    }.make;
+    try std.testing.expectEqualStrings("ExceededMemoryBudget", try reason(a, &pool, try partial(a, long.written(), 2000)));
+    try std.testing.expectEqualStrings("ExpressionTooDeep", try reason(a, &pool, try partial(a, long.written(), 1 << 30)));
+    try std.testing.expectEqualStrings("ok", try reason(a, &pool, try partial(a, "sum(n + 1) AS s", 1 << 30)));
 }

@@ -241,9 +241,22 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 .aligned_join_version = 1,
             }, .{});
 
+        // A budget of 0 is refused below, as libzpq's context ceiling of 0 is: it can run nothing.
+        const max_memory: ?usize = if (req.max_memory) |m| switch (m) {
+            .bytes => |n| n,
+            .text => |t| zpq.core.system.parseSizeString(t) catch 0,
+        } else null;
+        const budget = max_memory orelse pool.query_memory orelse
+            pool.queryMemory(zpq.core.system.discoverAvailableMemory(env));
+
+        // What this request builds beside the query (a decoded plan, a partial's parsed fragments and the walk of its
+        // digest) draws from the query's budget as it is built, and the engine runs on what is left of it. The request's
+        // own JSON is parsed before there is a budget and is bounded by the transport.
+        var plan_ledger: zpq.core.memory.SharedBudget = .{ .limit = if (max_memory == 0) std.math.maxInt(usize) else budget };
+        var plan_charged: zpq.core.memory.Charged = .{ .child = req.parsed.arena.allocator(), .budget = &plan_ledger, .grow_in_place = false };
         const decoded_plan: ?engine.fanout_plan.Query = if (req.plan) |value|
-            engine.fanout_plan.decode(req.parsed.arena.allocator(), value, req.plan_version) catch |err| {
-                if (err == error.OutOfMemory) return err;
+            engine.fanout_plan.decode(plan_charged.allocator(), value, req.plan_version) catch |err| {
+                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_charged, err);
                 return rejectResponse(allocator, "bad_json", if (err == error.PlanTooDeep) "PlanTooDeep" else "BadFieldType", "field", "plan");
             }
         else
@@ -276,11 +289,6 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         else
             .size;
 
-        // A budget of 0 is refused, as libzpq's context ceiling of 0 is: it can run nothing.
-        const max_memory: ?usize = if (req.max_memory) |m| switch (m) {
-            .bytes => |n| n,
-            .text => |t| zpq.core.system.parseSizeString(t) catch 0,
-        } else null;
         if (max_memory == 0) return std.fmt.allocPrint(
             allocator,
             "{{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"max_memory\"}}",
@@ -310,12 +318,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         // A new option is one field on QueryArgs + one parse line on each
         // surface — the handlers below pass `qa` straight through to the
         // engine, so options like `scan_all` flow without touching them.
-        const budget = max_memory orelse pool.query_memory orelse
-            pool.queryMemory(zpq.core.system.discoverAvailableMemory(env));
         // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
         const prof_opts = zpq.profile.Options.forBudget(budget);
         // A query that aggregates or writes holds its whole budget while it runs, where a gate is set.
-        const runs = columns != null or req.sql != null or req.aggregate != null or req.group_by != null or req.output_url != null;
+        const runs = columns != null or req.sql != null or req.aggregate != null or req.group_by != null or req.output_url != null or
+            req.plan != null;
         const gate: ?Admission = if (runs) pool.admission else null;
         if (gate) |g| g.acquireFn(g.ctx, budget, req.budget_wait_ms) catch |err| switch (err) {
             // The caller's handle is going away: no response, the ABI reports it.
@@ -352,6 +359,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }
         else
             null;
+        const query_memory = engineShare(budget, if (profiler != null) prof_opts.reservedBytes() else 0, plan_ledger.used.load(.monotonic)) orelse
+            return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
         var qa: engine.QueryArgs = .{
             .inputs = req.inputs,
             .plan_source = if (decoded_plan) |*plan| engine.syntax_plan.source(plan) else null,
@@ -369,7 +378,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .trust_stats = req.trust_stats,
             .cache = req.cache,
             .unordered = req.unordered,
-            .max_memory = if (profiler != null) budget -| prof_opts.reservedBytes() else budget,
+            .max_memory = query_memory,
             .max_memory_explicit = max_memory,
             .row_group = row_group,
             .group_by = req.group_by,
@@ -394,6 +403,15 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
+            // A plan the version asked for cannot carry is refused before a glob is expanded or a footer read. The parse it
+            // needs is held against the budget and freed at once.
+            if (req.join == null) if (req.aggregate) |text| {
+                var gate_charged: zpq.core.memory.Charged = .{ .child = allocator, .budget = &plan_ledger, .grow_in_place = false };
+                var gate_arena = std.heap.ArenaAllocator.init(gate_charged.allocator());
+                defer gate_arena.deinit();
+                engine.fanout_plan.refuseUnwritable(gate_arena.allocator(), text, req.group_by, req.filter, req.plan_version) catch |err|
+                    return budgetRefusal(allocator, &gate_charged, err);
+            };
             var diag: Diag = .{};
             var inputs: std.ArrayList([]const u8) = .empty;
             for (qa.inputs) |pattern| {
@@ -424,18 +442,25 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         }
         if (req.operation.isPartial()) {
             // Aligned partials use coordinator pins; named partials report their own versions.
-            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            var held: zpq.core.memory.Charged = .{ .child = allocator, .budget = &plan_ledger, .grow_in_place = false };
+            var arena_state = std.heap.ArenaAllocator.init(held.allocator());
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            var merged = engine.fanout_plan.mergeable(arena, req.aggregate.?, req.group_by, req.filter) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                return engineError(allocator, err, &Diag{});
-            };
+            var merged = engine.fanout_plan.mergeable(arena, req.aggregate.?, req.group_by, req.filter) catch |err|
+                return budgetRefusal(allocator, &held, err);
             if (req.join) |value| {
-                merged.query.join = engine.fanout_plan.decodeJoin(arena, value) catch |err| return engineError(allocator, err, &Diag{});
+                merged.query.join = engine.fanout_plan.decodeJoin(arena, value) catch |err| return budgetRefusal(allocator, &held, err);
             }
-            const common_members = try engine.fanout_plan.partialMembers(arena, merged);
+            // The digest hashes the plan as it writes it; only the walk of the plan is held, and it is freed before the run.
+            const common_members = blk: {
+                var scratch_state = std.heap.ArenaAllocator.init(held.allocator());
+                defer scratch_state.deinit();
+                break :blk engine.fanout_plan.partialMembers(arena, scratch_state.allocator(), merged) catch |err|
+                    return budgetRefusal(allocator, &held, err);
+            };
             var pa = qa;
+            pa.max_memory = engineShare(qa.max_memory, 0, plan_ledger.used.load(.monotonic)) orelse
+                return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
             if (req.join != null) pa.replicated_join_limit = @min(64 << 20, pa.max_memory / 8);
             if (req.alignment) |value| {
                 const selection = engine.fanout_plan.decodeAlignment(arena, value) catch |err| return engineError(allocator, err, &Diag{});
@@ -951,6 +976,33 @@ fn uploadTrace(
 /// The response for a failed query: the error, and the column or input file it is about when `diag` names one.
 pub fn publicationError(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
     return engineError(allocator, err, &.{});
+}
+
+/// What the engine may spend of a query's budget: the budget less the profiler's buffers and less what the request holds
+/// beside the query (a decoded plan, a partial's parsed fragments), or null when the request holds something and nothing
+/// is left for the query.
+fn engineShare(budget: usize, reserved: usize, held: usize) ?usize {
+    const left = budget -| reserved -| held;
+    return if (held > 0 and left == 0) null else left;
+}
+
+test "the engine runs on the budget less the profiler's buffers and what the request holds beside it" {
+    try std.testing.expectEqual(@as(?usize, 90), engineShare(100, 10, 0));
+    try std.testing.expectEqual(@as(?usize, 60), engineShare(100, 10, 30));
+    try std.testing.expectEqual(@as(?usize, 100), engineShare(100, 0, 0));
+    // Nothing left after what the request holds: refused, not run on a budget of nothing.
+    try std.testing.expectEqual(@as(?usize, null), engineShare(100, 10, 90));
+    try std.testing.expectEqual(@as(?usize, null), engineShare(100, 0, 100));
+    try std.testing.expectEqual(@as(?usize, null), engineShare(100, 0, 101));
+    // A request that holds nothing keeps the answer it always had, a profiler reservation past the budget included.
+    try std.testing.expectEqual(@as(?usize, 0), engineShare(100, 200, 0));
+}
+
+/// A refusal from an allocator that draws on a query's budget: its out-of-memory is the budget's, named, and any other
+/// error is named as it is. An out-of-memory the process itself raised is returned as such.
+fn budgetRefusal(allocator: std.mem.Allocator, charged: *const zpq.core.memory.Charged, err: anyerror) ![]u8 {
+    if (err == error.OutOfMemory and !charged.refused.load(.monotonic)) return err;
+    return engineError(allocator, if (err == error.OutOfMemory) error.ExceededMemoryBudget else err, &Diag{});
 }
 
 fn engineError(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) ![]u8 {

@@ -159,7 +159,10 @@ pub const Request = struct {
         const version = if (parsed.value.plan_version) |v| (if (v == .null) null else v) else null;
         if (version) |v| {
             // Version 2 names a plan's encoding, so only a request that holds a plan or asks for one has it.
-            const structured = req.operation == .prepare_aggregate or (req.operation == .query and has_plan);
+            // An aligned preparation (one that carries a `join`) answers footer selections and no plan, so it has no encoding
+            // to name: it is version 1, and asking for 2 is refused, not run as something else.
+            const joined = if (parsed.value.join) |j| j != .null else false;
+            const structured = (req.operation == .prepare_aggregate and !joined) or (req.operation == .query and has_plan);
             if (v != .integer) return error.UnsupportedPlanVersion;
             if (v.integer == 2 and structured) {
                 req.plan_version = 2;
@@ -746,6 +749,9 @@ test "syntax: worker negotiation and plan version fail closed" {
         .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}", .version = 2 },
         .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}", .version = 1 },
         .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":1,\"aggregate\":\"count(*)\"}", .version = 1 },
+        // An aligned preparation (it carries a join) is version 1; a null join is none.
+        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}", .version = 1 },
+        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":null}", .version = 2 },
     }) |t| {
         var r = try Request.parse(a, t.body, &field);
         defer r.deinit();
@@ -754,6 +760,9 @@ test "syntax: worker negotiation and plan version fail closed" {
     for ([_][]const u8{
         "{\"inputs\":[\"x\"],\"plan_version\":2,\"aggregate\":\"count(*)\"}",
         "{\"inputs\":[\"x\"],\"plan_version\":2}",
+        // Version 2 names a plan's encoding, which an aligned preparation (it answers footer selections) has none of.
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{\"kind\":\"inner\"},\"workers\":1}",
         "{\"inputs\":[\"x\"],\"plan_version\":0,\"plan\":{}}",
         "{\"inputs\":[\"x\"],\"plan_version\":-1,\"plan\":{}}",
         "{\"inputs\":[\"x\"],\"plan_version\":2.0,\"plan\":{}}",

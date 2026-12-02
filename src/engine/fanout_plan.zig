@@ -36,16 +36,32 @@ pub const PlanJson = union(enum) {
     }
 };
 
-/// `query` as version `version` carries it. Version 1 refuses a plan it cannot carry, one that nests past what its
-/// receivers take, as `PlanTooDeep`: the same refusal a receiver of that plan would give, where it can be given before
-/// any worker is asked.
+/// `query` as version `version` carries it, inside a response. A plan the version cannot carry is refused as
+/// `PlanTooDeep`, before any record is built: version 1 where it nests past what its receivers read or a writer holds
+/// (`plan_flat.fitsV1`, the `join` included), version 2 only where its `join` does. The refusal is the one a receiver of
+/// that plan would give, where it can be given before a worker is asked.
 pub fn encode(a: std.mem.Allocator, query: *const syntax.Query, version: u32) !PlanJson {
-    const flat = try plan_flat.flatten(a, query);
-    return switch (version) {
-        plan_v1 => if (flat.fitsV1()) .{ .v1 = query } else error.PlanTooDeep,
-        plan_v2 => .{ .v2 = flat },
-        else => error.UnsupportedPlanVersion,
-    };
+    switch (version) {
+        plan_v1 => {
+            if (!plan_flat.fitsV1(try plan_flat.v1Nesting(a, query), plan_flat.envelope)) return error.PlanTooDeep;
+            return .{ .v1 = query };
+        },
+        plan_v2 => {
+            if (!try plan_flat.fitsV2(a, query, plan_flat.envelope)) return error.PlanTooDeep;
+            return .{ .v2 = try plan_flat.flatten(a, query) };
+        },
+        else => return error.UnsupportedPlanVersion,
+    }
+}
+
+/// Refuse, as `PlanTooDeep`, a preparation in version 1 whose plan version 1 cannot carry, before anything is read: the
+/// fragments parse as a worker parses them and no input is opened. A fragment that does not parse is not this function's
+/// to name: it returns, and the worker reports it as it always has. For a coordinator that has settled on version 1 and
+/// for a worker asked for it directly; the preparation's own `encode` still decides what it writes.
+pub fn refuseUnwritable(a: std.mem.Allocator, aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8, version: u32) !void {
+    if (version != plan_v1) return;
+    const m = mergeable(a, aggregate, group_by, filter) catch |err| return if (err == error.OutOfMemory) err else {};
+    if (!plan_flat.fitsV1(try plan_flat.v1Nesting(a, &m.query), plan_flat.envelope)) return error.PlanTooDeep;
 }
 
 pub const MergeColumn = struct { function: []const u8, name: []const u8 };
@@ -103,15 +119,22 @@ pub fn mergeable(a: std.mem.Allocator, aggregate: []const u8, group_by: ?[]const
 
 /// The members a `partial_aggregate` answer adds, without braces: `plan_digest` (the first 16 bytes of SHA-256 over
 /// the plan's JSON, in hex; workers that planned the query apart answer different digests), then `aggregates` and
-/// `groups` as `Mergeable` holds them.
-pub fn partialMembers(a: std.mem.Allocator, m: Mergeable) ![]const u8 {
-    // Version 1's JSON wherever version 1 can carry the plan, so a digest that exists stays what it was, and version 2's
-    // otherwise: a plan too deep for version 1 is also too deep to write recursively.
-    const flat = try plan_flat.flatten(a, &m.query);
-    const written: PlanJson = if (flat.fitsV1()) .{ .v1 = &m.query } else .{ .v2 = flat };
-    const plan = try std.json.Stringify.valueAlloc(a, written, .{});
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(plan, &digest, .{});
+/// `groups` as `Mergeable` holds them. The JSON is hashed as it is written, so no copy of it is held. It is version 1's
+/// wherever version 1 can carry the plan (so a digest that exists stays what it was) and version 2's otherwise; a plan
+/// neither can carry, a `join` nested past what a writer holds included, is `PlanTooDeep`. `scratch` holds only the walk
+/// of the plan and is the caller's to free.
+pub fn partialMembers(a: std.mem.Allocator, scratch: std.mem.Allocator, m: Mergeable) ![]const u8 {
+    var buffer: [512]u8 = undefined;
+    var hashing = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&buffer);
+    if (plan_flat.fitsV1(try plan_flat.v1Nesting(scratch, &m.query), plan_flat.standalone)) {
+        try std.json.Stringify.value(m.query, .{}, &hashing.writer);
+    } else {
+        if (!try plan_flat.fitsV2(scratch, &m.query, plan_flat.standalone)) return error.PlanTooDeep;
+        var jw: std.json.Stringify = .{ .writer = &hashing.writer };
+        try (try plan_flat.flatten(scratch, &m.query)).write(&jw);
+    }
+    try hashing.writer.flush();
+    const digest = hashing.hasher.finalResult();
     const json = try std.json.Stringify.valueAlloc(a, .{
         .plan_digest = std.fmt.bytesToHex(digest[0..16].*, .lower),
         .aggregates = m.aggregates,
@@ -376,6 +399,120 @@ pub fn intervalFilter(a: std.mem.Allocator, base: ?syntax.Predicate, key: []cons
     if (low) |n| try items.append(a, .{ .comparison = .{ .operand = .{ .column = key }, .op = .GtEq, .value = try std.fmt.allocPrint(a, "{d}", .{n}) } });
     if (high) |n| try items.append(a, .{ .comparison = .{ .operand = .{ .column = key }, .op = .LtEq, .value = try std.fmt.allocPrint(a, "{d}", .{n}) } });
     return if (items.items.len == 0) null else .{ .and_ = try items.toOwnedSlice(a) };
+}
+
+/// `sum(n + 1 + ... + 1)` with `links` additions, built by a loop.
+fn chainQuery(a: std.mem.Allocator, links: usize) !syntax.Query {
+    const one = try a.create(syntax.Expr);
+    one.* = .{ .number = .{ .token = "1", .floating = false } };
+    var at = try a.create(syntax.Expr);
+    at.* = .{ .column = "n" };
+    for (0..links) |_| {
+        const next = try a.create(syntax.Expr);
+        next.* = .{ .binary = .{ .op = .add, .left = at, .right = one } };
+        at = next;
+    }
+    const calls = try a.alloc(syntax.Aggregate, 1);
+    calls[0] = .{ .func = .sum, .arg = at.*, .where = null, .alias = "_a0", .default_name = null };
+    return .{ .aggregate = true, .calls = calls };
+}
+
+/// A join whose one build filters through `nots` NOTs: a join as deep as a request can make one.
+fn nestedJoin(a: std.mem.Allocator, nots: usize) !syntax.Join {
+    var at = try a.create(syntax.Predicate);
+    at.* = .{ .boolean = "true" };
+    for (0..nots) |_| {
+        const next = try a.create(syntax.Predicate);
+        next.* = .{ .not_ = at };
+        at = next;
+    }
+    return .{ .kind = .inner, .fk = "fk", .build = .{ .path = "o.parquet", .key = "k", .filter = at.* } };
+}
+
+test "fanout plan: a plan is written in a version that can carry it, and refused as PlanTooDeep before a record is built" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shallow = try chainQuery(a, 20);
+    const deep = try chainQuery(a, 400);
+    try std.testing.expect((try encode(a, &shallow, plan_v1)) == .v1);
+    try std.testing.expect((try encode(a, &shallow, plan_v2)) == .v2);
+    try std.testing.expectError(error.UnsupportedPlanVersion, encode(a, &shallow, 3));
+    try std.testing.expectError(error.UnsupportedPlanVersion, encode(a, &shallow, 0));
+    // A chain version 1 cannot carry is version 2's whole: it is written and read back, link for link.
+    try std.testing.expectError(error.PlanTooDeep, encode(a, &deep, plan_v1));
+    const text = try std.json.Stringify.valueAlloc(a, try encode(a, &deep, plan_v2), .{});
+    const back = try decode(a, try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}), plan_v2);
+    var at: *const syntax.Expr = &back.calls[0].arg.?;
+    var links: usize = 0;
+    while (at.* == .binary) : (at = at.binary.left) links += 1;
+    try std.testing.expectEqual(@as(usize, 400), links);
+    // The join counts, in either version: expressions that are shallow do not make the plan so.
+    var joined = shallow;
+    joined.join = try nestedJoin(a, 20);
+    try std.testing.expect((try encode(a, &joined, plan_v1)) == .v1);
+    try std.testing.expect((try encode(a, &joined, plan_v2)) == .v2);
+    joined.join = try nestedJoin(a, 300);
+    try std.testing.expectError(error.PlanTooDeep, encode(a, &joined, plan_v1));
+    try std.testing.expectError(error.PlanTooDeep, encode(a, &joined, plan_v2));
+}
+
+test "fanout plan: a preparation version 1 cannot carry is refused from its fragments, before any input, and only for version 1" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var long: std.Io.Writer.Allocating = .init(a);
+    try long.writer.writeAll("sum(n");
+    for (0..400) |_| try long.writer.writeAll(" + 1");
+    try long.writer.writeAll(") AS s");
+    try std.testing.expectError(error.PlanTooDeep, refuseUnwritable(a, long.written(), null, null, plan_v1));
+    try refuseUnwritable(a, long.written(), null, null, plan_v2);
+    try refuseUnwritable(a, "sum(n + 1) AS s", "b AS g", "n > 1", plan_v1);
+    // A fragment that does not parse, or is no merge, is the worker's to name, as it always was.
+    for ([_][]const u8{ "sum(", "median(n) AS m", "", "nonesuch(n)" }) |text| try refuseUnwritable(a, text, null, null, plan_v1);
+}
+
+test "fanout plan: a digest is over the JSON the plan has always had, hashed as it is written" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Sha = std.crypto.hash.sha2.Sha256;
+    const Case = struct { aggregate: []const u8, group_by: ?[]const u8 = null, filter: ?[]const u8 = null, join: bool = false };
+    for ([_]Case{
+        .{ .aggregate = "count(*) AS c" },
+        .{ .aggregate = "sum(CASE WHEN n IS NULL THEN 0 ELSE n + 1 END) AS s, avg(x) AS a", .group_by = "b AS g", .filter = "n > 1 AND s LIKE 'k%'" },
+        .{ .aggregate = "sum(n) AS s", .join = true },
+    }) |c| {
+        var m = try mergeable(a, c.aggregate, c.group_by, c.filter);
+        if (c.join) m.query.join = try nestedJoin(a, 20);
+        // What the plan's digest was before it was streamed: the typed writer's text, hashed whole.
+        const text = try std.json.Stringify.valueAlloc(a, m.query, .{});
+        var hash: [32]u8 = undefined;
+        Sha.hash(text, &hash, .{});
+        const members = try partialMembers(a, a, m);
+        try std.testing.expect(std.mem.startsWith(u8, members, "\"plan_digest\":\"" ++ ""));
+        try std.testing.expect(std.mem.indexOf(u8, members, &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
+    }
+    // Past what version 1 carries, the digest is over version 2's JSON; and a join past what a writer holds is refused, as
+    // it is where a plan is prepared.
+    var deep = try mergeable(a, "sum(n) AS s", null, null);
+    deep.query = try chainQuery(a, 400);
+    const v2_text = try std.json.Stringify.valueAlloc(a, try encode(a, &deep.query, plan_v2), .{});
+    var hash: [32]u8 = undefined;
+    Sha.hash(v2_text, &hash, .{});
+    try std.testing.expect(std.mem.indexOf(u8, try partialMembers(a, a, deep), &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
+    var wide = try mergeable(a, "sum(n) AS s", null, null);
+    wide.query.join = try nestedJoin(a, 300);
+    try std.testing.expectError(error.PlanTooDeep, partialMembers(a, a, wide));
+    // A digest is not enveloped: a plan of 256 containers is hashed in version 1's JSON, where a response would refuse it.
+    var edge = try mergeable(a, "sum(n) AS s", null, null);
+    edge.query.join = try nestedJoin(a, 252);
+    const nesting = try plan_flat.v1Nesting(a, &edge.query);
+    try std.testing.expectEqual(@as(u32, 256), nesting);
+    try std.testing.expectError(error.PlanTooDeep, encode(a, &edge.query, plan_v1));
+    const edge_text = try std.json.Stringify.valueAlloc(a, edge.query, .{});
+    Sha.hash(edge_text, &hash, .{});
+    try std.testing.expect(std.mem.indexOf(u8, try partialMembers(a, a, edge), &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
 }
 
 test "fanout aligned: equal-key boundaries have one owner; overlap refuses; INT64 edge does not wrap" {

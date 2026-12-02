@@ -105,45 +105,147 @@ fn slotAt(s: Src, i: usize) ?Src {
     }
 }
 
-/// The containers a node's version-1 JSON nests, given its operands' (`depths[kid]`; `none` is absent). std.json
-/// writes a union as `{"tag": payload}`, a struct as an object and a slice as an array, so each level costs what its
-/// shape does: the number is checked against the real text by a test, not argued from here.
-fn v1Levels(s: Src, kids: []const u32, depths: []const u32) u32 {
-    var deepest: u32 = 0;
-    switch (s) {
+// ---------------------------------------------------------------------------------------------------------------------
+// How deep version 1 writes a plan, and whether a writer and a receiver can take it
+
+/// `std.json.Stringify`'s checked depth in a safety build (`safety_checks_hint`): a deeper document asserts. The rule
+/// below is the same in every build, so a plan is written or refused the same way wherever it runs.
+pub const stringify_depth: u32 = 256;
+
+/// The containers an envelope puts around a plan (`{"plan_version":..,"plan":..}`), and none for a digest's own input.
+pub const envelope: u32 = 1;
+pub const standalone: u32 = 0;
+
+/// Containers a node's JSON puts between its own top one and its operand in slot `slot`: std.json writes a union as
+/// `{"tag": payload}`, a struct as an object and a slice as an array, so each level costs what its shape does. The
+/// numbers are checked against the real text by a test, not argued from here.
+fn wrapOf(s: Src, slot: usize) u32 {
+    return switch (s) {
         .expr => |e| switch (e.*) {
-            .number => return 2,
-            .string, .column => return 1,
-            .negate, .cast_text => return 1 + depths[kids[0]],
-            .binary => return 2 + @max(depths[kids[0]], depths[kids[1]]),
-            .call => {
-                for (kids) |k| deepest = @max(deepest, depths[k]);
-                return 3 + deepest;
-            },
-            .case_ => |c| {
-                // `{"case_":{"whens":[{"cond":..,"then":..}],"else_":..}}`: an arm's operands are four containers down,
-                // the ELSE two.
-                var arms: u32 = 3;
-                for (0..c.whens.len) |k| {
-                    arms = @max(arms, 4 + depths[kids[2 * k]]);
-                    if (kids[2 * k + 1] != none) arms = @max(arms, 4 + depths[kids[2 * k + 1]]);
-                }
-                if (kids[2 * c.whens.len] != none) arms = @max(arms, 2 + depths[kids[2 * c.whens.len]]);
-                return arms;
-            },
+            .negate, .cast_text => 1,
+            .binary => 2,
+            .call => 3,
+            // `{"case_":{"whens":[{"cond":..,"then":..}],"else_":..}}`: an arm's operands are four containers down, the
+            // ELSE two.
+            .case_ => |c| if (slot == 2 * c.whens.len) 2 else 4,
+            .number, .string, .column => unreachable,
         },
         .pred => |p| switch (p.*) {
-            .and_, .or_ => {
-                for (kids) |k| deepest = @max(deepest, depths[k]);
-                return 2 + deepest;
-            },
-            .not_ => return 1 + depths[kids[0]],
-            .comparison, .in_list, .between => return 3,
-            .null_check, .like => return 2,
-            .boolean => return 1,
-            .expr_compare => return 2 + @max(depths[kids[0]], depths[kids[1]]),
+            .and_, .or_, .expr_compare => 2,
+            .not_ => 1,
+            .comparison, .null_check, .like, .in_list, .between, .boolean => unreachable,
         },
+    };
+}
+
+/// Containers a node's JSON nests with no operand under it.
+fn floorOf(s: Src) u32 {
+    return switch (s) {
+        .expr => |e| switch (e.*) {
+            .string, .column, .negate, .cast_text => 1,
+            .number, .binary => 2,
+            .call, .case_ => 3,
+        },
+        .pred => |p| switch (p.*) {
+            .not_, .boolean => 1,
+            .and_, .or_, .expr_compare, .null_check, .like => 2,
+            .comparison, .in_list, .between => 3,
+        },
+    };
+}
+
+const Walk = struct { src: Src, next: usize, levels: u32 };
+
+/// The containers the version 1 JSON of the tree under `root` nests, its own top one included. An explicit stack holds
+/// the path to the node being finished, so memory is the tree's depth, nothing is built beside it, and nothing recurses.
+fn treeLevels(a: A, root: Src) A.Error!u32 {
+    var stack: std.ArrayList(Walk) = .empty;
+    defer stack.deinit(a);
+    try stack.append(a, .{ .src = root, .next = 0, .levels = floorOf(root) });
+    while (true) {
+        const top = &stack.items[stack.items.len - 1];
+        if (top.next < slotCount(top.src)) {
+            const child = slotAt(top.src, top.next);
+            top.next += 1;
+            if (child) |c| try stack.append(a, .{ .src = c, .next = 0, .levels = floorOf(c) });
+            continue;
+        }
+        const done = stack.pop().?;
+        if (stack.items.len == 0) return done.levels;
+        const parent = &stack.items[stack.items.len - 1];
+        parent.levels = @max(parent.levels, wrapOf(parent.src, parent.next - 1) + done.levels);
     }
+}
+
+/// What a join that nests past anything a frontend or a request can write counts as: a number no document fits.
+const unwritable: u32 = std.math.maxInt(u32) / 2;
+
+/// How many builds deep a join is followed. A frontend joins at most 64 tables and a request's join passes version 1's
+/// own depth check (a build costs it three containers), so this is past both; deeper is `unwritable`.
+const max_builds: u32 = 128;
+
+/// Containers the version 1 JSON of a build nests, its own top one included: its arrays are one deep and a build under
+/// `semis` or `dims` sits an array and an object further in. It recurses over builds, never over expressions.
+fn buildLevels(a: A, b: *const syntax.Build, remaining: u32) A.Error!u32 {
+    if (remaining == 0) return unwritable;
+    var deepest: u32 = 1;
+    if (b.filter) |*p| deepest = @max(deepest, try treeLevels(a, .{ .pred = p }));
+    for (b.semis) |*semi| deepest = @max(deepest, 2 + try buildLevels(a, &semi.build, remaining - 1));
+    for (b.dims) |*dim| deepest = @max(deepest, 2 + try buildLevels(a, &dim.build, remaining - 1));
+    return 1 + deepest;
+}
+
+/// Containers the version 1 JSON of a join nests, its own top one included.
+pub fn joinLevels(a: A, join: *const syntax.Join) A.Error!u32 {
+    var deepest = try buildLevels(a, &join.build, max_builds);
+    for (join.semis) |*semi| deepest = @max(deepest, 2 + try buildLevels(a, &semi.build, max_builds));
+    for (join.dims) |*dim| deepest = @max(deepest, 2 + try buildLevels(a, &dim.build, max_builds));
+    return 1 + deepest;
+}
+
+/// The containers the version 1 JSON of the whole query nests at its deepest, `join` included, the query's own object
+/// being one: what a writer must have room for. `std.json` writes the query as an object whose arrays are one deep.
+pub fn v1Nesting(a: A, query: *const syntax.Query) A.Error!u32 {
+    var deepest: u32 = 2;
+    for (query.calls) |*call| {
+        if (call.arg) |*e| deepest = @max(deepest, 3 + try treeLevels(a, .{ .expr = e }));
+        if (call.where) |*p| deepest = @max(deepest, 3 + try treeLevels(a, .{ .pred = p }));
+        if (call.arg2) |*e| deepest = @max(deepest, 3 + try treeLevels(a, .{ .expr = e }));
+    }
+    if (query.keys) |keys| for (keys) |*key| {
+        deepest = @max(deepest, 3 + try treeLevels(a, .{ .expr = &key.expr }));
+    };
+    if (query.filter) |*p| deepest = @max(deepest, 1 + try treeLevels(a, .{ .pred = p }));
+    if (query.join) |*join| deepest = @max(deepest, 1 + try joinLevels(a, join));
+    return deepest;
+}
+
+/// The containers a version 2 plan nests: the constant outside `join`, and the join's own (version 1's JSON) in it.
+pub fn v2Nesting(a: A, query: *const syntax.Query) A.Error!u32 {
+    var deepest: u32 = limits.Limits.flat_plan_json_depth;
+    if (query.join) |*join| deepest = @max(deepest, 1 + try joinLevels(a, join));
+    return deepest;
+}
+
+/// Whether a document that nests `nesting` containers inside `enclosing` more can be written: a checked serializer
+/// holds `stringify_depth` containers in all.
+pub fn writable(nesting: u32, enclosing: u32) bool {
+    return nesting +| enclosing <= stringify_depth;
+}
+
+/// Whether version 1 can carry a plan nesting `nesting` containers: it can be written, and a receiver reads it. A receiver
+/// refuses a value deeper than `Limits.planJsonDepth`, counting from the plan at depth 0 and counting scalars, so a deepest
+/// container that holds anything may nest `planJsonDepth` containers (an empty one at one more would be read; it is
+/// never written, which is the conservative side).
+pub fn fitsV1(nesting: u32, enclosing: u32) bool {
+    return nesting <= limits.default.planJsonDepth() and writable(nesting, enclosing);
+}
+
+/// Whether version 2 can carry the query: its join, the one part that nests with the query, is written and read as a
+/// version 1 join is.
+pub fn fitsV2(a: A, query: *const syntax.Query, enclosing: u32) A.Error!bool {
+    if (query.join) |*join| if ((try joinLevels(a, join)) > limits.default.planJsonDepth()) return false;
+    return writable(try v2Nesting(a, query), enclosing);
 }
 
 pub const Rec = struct { src: Src, kids: u32, n: u32 };
@@ -158,15 +260,6 @@ pub const Flat = struct {
     call_roots: []const [3]u32,
     key_roots: []const u32,
     filter_root: u32,
-    /// The containers the query's version-1 JSON nests at its deepest (`Query` itself is one).
-    v1_depth: u32,
-
-    /// Whether version 1 can carry the plan: its receivers refuse a deeper plan (`Limits.planJsonDepth`), and the
-    /// serializer asserts at 256 containers in a safety build, with the envelope's one around the plan.
-    pub fn fitsV1(self: Flat) bool {
-        return self.v1_depth <= @min(limits.default.planJsonDepth() + 1, stringify_depth - 1);
-    }
-
     pub fn write(self: Flat, jw: anytype) !void {
         try jw.beginObject();
         try jw.objectField("aggregate");
@@ -342,15 +435,10 @@ pub const Flat = struct {
     }
 };
 
-/// `std.json.Stringify`'s checked depth in a safety build (`safety_checks_hint`): a deeper document asserts.
-const stringify_depth: u32 = 256;
-
 const Builder = struct {
     a: A,
     recs: std.ArrayList(Rec) = .empty,
     kids: std.ArrayList(u32) = .empty,
-    /// The version-1 depth of each record.
-    depths: std.ArrayList(u32) = .empty,
     stack: std.ArrayList(Frame) = .empty,
     /// The finished operands of the nodes on the stack, innermost last: a frame owns `pending[base..]`.
     pending: std.ArrayList(u32) = .empty,
@@ -386,7 +474,6 @@ const Builder = struct {
         if (id == none - 1) return error.OutOfMemory;
         const at = std.math.cast(u32, b.kids.items.len) orelse return error.OutOfMemory;
         try b.kids.appendSlice(b.a, operands);
-        try b.depths.append(b.a, v1Levels(f.src, operands, b.depths.items));
         try b.recs.append(b.a, .{ .src = f.src, .kids = at, .n = @intCast(operands.len) });
         b.pending.shrinkRetainingCapacity(f.base);
         return id;
@@ -398,25 +485,16 @@ const Builder = struct {
 pub fn flatten(a: A, query: *const syntax.Query) A.Error!Flat {
     var b: Builder = .{ .a = a };
     const call_roots = try a.alloc([3]u32, query.calls.len);
-    var deepest: u32 = 2; // `"calls":[]` and the other empty members are arrays one level down.
     for (query.calls, call_roots) |*call, *roots| {
         roots[0] = if (call.arg) |*e| try b.root(.{ .expr = e }) else none;
         roots[1] = if (call.where) |*p| try b.root(.{ .pred = p }) else none;
         roots[2] = if (call.arg2) |*e| try b.root(.{ .expr = e }) else none;
-        for (roots.*) |r| if (r != none) {
-            deepest = @max(deepest, 3 + b.depths.items[r]);
-        };
     }
     const key_roots = try a.alloc(u32, if (query.keys) |k| k.len else 0);
     if (query.keys) |keys| for (keys, key_roots) |*key, *r| {
         r.* = try b.root(.{ .expr = &key.expr });
-        deepest = @max(deepest, 3 + b.depths.items[r.*]);
     };
-    var filter_root: u32 = none;
-    if (query.filter) |*p| {
-        filter_root = try b.root(.{ .pred = p });
-        deepest = @max(deepest, 1 + b.depths.items[filter_root]);
-    }
+    const filter_root = if (query.filter) |*p| try b.root(.{ .pred = p }) else none;
     return .{
         .query = query,
         .recs = b.recs.items,
@@ -424,7 +502,6 @@ pub fn flatten(a: A, query: *const syntax.Query) A.Error!Flat {
         .call_roots = call_roots,
         .key_roots = key_roots,
         .filter_root = filter_root,
-        .v1_depth = deepest,
     };
 }
 
@@ -449,6 +526,13 @@ const key_members = [_][]const u8{ "expr", "alias", "display" };
 
 fn invalid() error{InvalidBoundPlan} {
     return error.InvalidBoundPlan;
+}
+
+/// The operators a binary node has: the seven a frontend writes. `ast.Op` also holds `neg`, the binder's own form of
+/// unary negation (`bindNegate`), which the wire says with its `neg` tag and a binary node must not.
+fn binaryOp(name: []const u8) ?ast.Op {
+    const op = std.meta.stringToEnum(ast.Op, name) orelse return null;
+    return if (op == .neg) null else op;
 }
 
 /// Whether `v`, a container at nesting `level` (the plan object is 1), keeps every container below within `max`.
@@ -528,7 +612,7 @@ const Decoder = struct {
         const fields = try listOf(v);
         if (fields.len == 0) return invalid();
         const tag = std.meta.stringToEnum(Tag, try str(fields[0])) orelse return invalid();
-        var c: Cursor = .{ .d = d, .fields = fields[1..], .at = at };
+        var c: Cursor = .{ .fields = fields[1..] };
         const slot: Slot = switch (tag) {
             .num => blk: {
                 const token = try str(try c.next());
@@ -538,7 +622,7 @@ const Decoder = struct {
             .col => .{ .expr = .{ .column = try str(try c.next()) } },
             .neg => .{ .expr = .{ .negate = try d.expr(try c.next(), at) } },
             .bin => blk: {
-                const op = std.meta.stringToEnum(ast.Op, try str(try c.next())) orelse return invalid();
+                const op = binaryOp(try str(try c.next())) orelse return invalid();
                 const left = try d.expr(try c.next(), at);
                 const right = try d.expr(try c.next(), at);
                 break :blk .{ .expr = .{ .binary = .{ .op = op, .left = left, .right = right } } };
@@ -634,9 +718,7 @@ const Decoder = struct {
 
 /// The fields of one node, read in order.
 const Cursor = struct {
-    d: *Decoder,
     fields: []const V,
-    at: usize,
     i: usize = 0,
 
     fn next(c: *Cursor) Error!V {
@@ -839,11 +921,50 @@ test "plan_flat: a chain longer than any stack encodes and decodes with no recur
     try testing.expectEqual(links, n);
     try testing.expectEqualStrings("x", at.column);
     const flat = try flatten(a, &query);
-    try testing.expect(!flat.fitsV1());
+    try testing.expect(!fitsV1(try v1Nesting(a, &query), envelope));
     try testing.expectEqual(@as(usize, 2 * links + 1), flat.recs.len);
 }
 
-test "plan_flat: the version 1 depth is what std.json writes" {
+/// The containers the text nests, by a scan that is not the model.
+fn containerDepth(text: []const u8) u32 {
+    var depth: u32 = 0;
+    var deepest: u32 = 0;
+    var quoted = false;
+    var escaped = false;
+    for (text) |ch| {
+        if (quoted) {
+            if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') quoted = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => quoted = true,
+            '{', '[' => {
+                depth += 1;
+                deepest = @max(deepest, depth);
+            },
+            '}', ']' => depth -= 1,
+            else => {},
+        }
+    }
+    return deepest;
+}
+
+/// How deep a version 1 receiver reads the value: the plan at depth 0, scalars counted (`fanout_plan.checkDepth`).
+fn valueDepth(v: V, depth: u32) u32 {
+    var deepest = depth;
+    switch (v) {
+        .array => |array| for (array.items) |item| {
+            deepest = @max(deepest, valueDepth(item, depth + 1));
+        },
+        .object => |object| for (object.values()) |item| {
+            deepest = @max(deepest, valueDepth(item, depth + 1));
+        },
+        else => {},
+    }
+    return deepest;
+}
+
+test "plan_flat: the version 1 depth is what std.json writes, the join included" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -859,6 +980,18 @@ test "plan_flat: the version 1 depth is what std.json writes" {
     const inner: syntax.Predicate = .{ .expr_compare = .{ .left = &case, .op = .Lt, .right = &case_else } };
     const pn: syntax.Predicate = .{ .not_ = &inner };
     const list: syntax.Predicate = .{ .and_ = &.{ pn, p, .{ .or_ = &.{pn} } } };
+    // A join whose builds nest through `semis` and `dims`, with predicates inside them.
+    const customer: syntax.Build = .{ .path = "c.parquet", .key = "k", .filter = list };
+    const leaf: syntax.Build = .{ .path = "d.parquet", .key = "k", .filter = p };
+    const mid: syntax.Build = .{ .path = "m.parquet", .key = "k", .semis = &.{.{ .fk = "a", .build = customer }}, .dims = &.{.{ .fk = "b", .build = leaf }} };
+    const join: syntax.Join = .{
+        .kind = .inner,
+        .fk = "fk",
+        .build = .{ .path = "o.parquet", .key = "k", .semis = &.{.{ .fk = "c", .build = mid }}, .dims = &.{.{ .fk = "d", .build = leaf }} },
+        .semis = &.{.{ .fk = "e", .build = customer }},
+        .dims = &.{.{ .fk = "f", .build = mid }},
+    };
+    const bare_join: syntax.Join = .{ .kind = .semi, .fk = "fk", .build = .{ .path = "o.parquet", .key = "k" } };
     const shapes = [_]syntax.Query{
         .{ .aggregate = true },
         .{ .aggregate = true, .calls = &.{.{ .func = .sum, .arg = x, .where = null, .alias = "a", .default_name = null }} },
@@ -868,46 +1001,66 @@ test "plan_flat: the version 1 depth is what std.json writes" {
         .{ .aggregate = true, .keys = &.{.{ .expr = case_else }} },
         .{ .aggregate = true, .filter = list },
         .{ .aggregate = true, .filter = .{ .in_list = .{ .operand = .{ .column = "x" }, .values = &.{"1"}, .negate = false } } },
+        .{ .aggregate = true, .join = bare_join },
+        .{ .aggregate = true, .join = join },
+        .{ .aggregate = true, .join = join, .filter = list, .calls = &.{.{ .func = .sum, .arg = call, .where = null, .alias = "a", .default_name = null }} },
     };
     for (&shapes) |*q| {
-        const flat = try flatten(a, q);
         const text = try std.json.Stringify.valueAlloc(a, q.*, .{});
-        // Container depth of the real text, by a scan that is not the model.
-        var depth: u32 = 0;
-        var deepest: u32 = 0;
-        var quoted = false;
-        var escaped = false;
-        for (text) |ch| {
-            if (quoted) {
-                if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') quoted = false;
-                continue;
-            }
-            switch (ch) {
-                '"' => quoted = true,
-                '{', '[' => {
-                    depth += 1;
-                    deepest = @max(deepest, depth);
-                },
-                '}', ']' => depth -= 1,
-                else => {},
-            }
-        }
-        try testing.expectEqual(deepest, flat.v1_depth);
+        const n = try v1Nesting(a, q);
+        try testing.expectEqual(containerDepth(text), n);
+        // A receiver counts scalars: the deepest value is the container nesting, or one less where the deepest container is
+        // empty (`[]`), which holds nothing a level below it.
+        const depth = valueDepth(try std.json.parseFromSliceLeaky(V, a, text, .{}), 0);
+        try testing.expect(depth == n or depth + 1 == n);
     }
+    // The join is counted, not only the expressions: it is the deepest part of the last shape, and of the one before.
+    try testing.expect((try v1Nesting(a, &shapes[9])) > (try v1Nesting(a, &shapes[0])) + 4);
+    try testing.expectEqual(1 + try joinLevels(a, &join), try v1Nesting(a, &shapes[9]));
 }
 
-test "plan_flat: the version 1 gate follows what receivers and the serializer take" {
+test "plan_flat: version 1 is carried where a receiver reads it and a writer holds it, a join counted, a digest not enveloped" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A binary adds two containers a level, so a chain of `links` is `2 * links + 5` deep; receivers take 305 and the
-    // serializer 255 under its envelope.
-    for ([_]struct { links: usize, fits: bool }{ .{ .links = 20, .fits = true }, .{ .links = 125, .fits = true }, .{ .links = 126, .fits = false } }) |t| {
+    // A binary adds two containers a level, so a chain of `links` is `2 * links + 5` deep.
+    for ([_]struct { links: usize, nesting: u32, enveloped: bool, standalone: bool }{
+        .{ .links = 20, .nesting = 45, .enveloped = true, .standalone = true },
+        .{ .links = 125, .nesting = 255, .enveloped = true, .standalone = true },
+        .{ .links = 126, .nesting = 257, .enveloped = false, .standalone = false },
+    }) |t| {
         const query: syntax.Query = .{ .aggregate = true, .calls = &.{.{ .func = .sum, .arg = (try chain(a, t.links)).*, .where = null, .alias = "a", .default_name = null }} };
-        const flat = try flatten(a, &query);
-        try testing.expectEqual(2 * @as(u32, @intCast(t.links)) + 5, flat.v1_depth);
-        try testing.expectEqual(t.fits, flat.fitsV1());
+        try testing.expectEqual(t.nesting, try v1Nesting(a, &query));
+        try testing.expectEqual(t.enveloped, fitsV1(t.nesting, envelope));
+        try testing.expectEqual(t.standalone, fitsV1(t.nesting, standalone));
     }
+    // The immediate boundaries: a response holds the plan in an envelope, so 255; a digest hashes the plan alone, so 256.
+    try testing.expect(fitsV1(255, envelope) and !fitsV1(256, envelope));
+    try testing.expect(fitsV1(256, standalone) and !fitsV1(257, standalone));
+    try testing.expect(fitsV1(1, envelope) and fitsV1(1, standalone));
+    // The writer's room is the tighter bound, so the receiver's (304) never decides: were that to change, the receiver's
+    // own bound is what `fitsV1` applies first, and it is the plan's containers, not one more.
+    comptime std.debug.assert(stringify_depth <= limits.default.planJsonDepth());
+    try testing.expect(!fitsV1(limits.default.planJsonDepth() + 1, standalone) and !fitsV1(limits.default.planJsonDepth(), standalone));
+    // Version 2 is the constant outside its join, and a join is written and read as version 1 writes and reads one.
+    const x = col("x");
+    const plain: syntax.Query = .{ .aggregate = true, .calls = &.{.{ .func = .sum, .arg = x, .where = null, .alias = "a", .default_name = null }} };
+    try testing.expectEqual(limits.Limits.flat_plan_json_depth, try v2Nesting(a, &plain));
+    try testing.expect(try fitsV2(a, &plain, envelope));
+    // A join nested past the writer, through filters that nest: neither version carries it, and a version 1 plan whose
+    // expressions are shallow is counted by its join.
+    // 300 NOTs nested in a build's filter: the join alone nests past what a writer holds.
+    var chain_nots: [301]syntax.Predicate = undefined;
+    chain_nots[0] = .{ .boolean = "true" };
+    for (chain_nots[1..], 0..) |*n, i| n.* = .{ .not_ = &chain_nots[i] };
+    const wide: syntax.Join = .{ .kind = .inner, .fk = "fk", .build = .{ .path = "o.parquet", .key = "k", .filter = chain_nots[300] } };
+    const joined: syntax.Query = .{ .aggregate = true, .join = wide };
+    try testing.expect((try v1Nesting(a, &joined)) > 300);
+    try testing.expect(fitsV1(try v1Nesting(a, &joined), envelope) == false);
+    try testing.expect(!(try fitsV2(a, &joined, envelope)));
+    const narrow: syntax.Join = .{ .kind = .inner, .fk = "fk", .build = .{ .path = "o.parquet", .key = "k", .filter = chain_nots[20] } };
+    const shallow: syntax.Query = .{ .aggregate = true, .join = narrow };
+    try testing.expect(fitsV1(try v1Nesting(a, &shallow), envelope) and try fitsV2(a, &shallow, envelope));
 }
 
 fn parse(a: A, text: []const u8) !V {
@@ -948,6 +1101,13 @@ test "plan_flat: operands must be earlier nodes of the right lane, used once" {
         head ++ "\"nodes\":[[\"col\",\"x\"],[\"num\",\"1\",false],[\"bin\",\"add\",0,1]],\"calls\":[{\"func\":\"sum\",\"arg\":2,\"where\":2,\"alias\":\"a\"}]}",
         // A root that names a node twice, or a missing one.
         head ++ "\"nodes\":[[\"col\",\"x\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"arg2\":0,\"alias\":\"a\"}]}",
+        // A node an operand uses and a root names too, in each pairing of operand and root, and two roots of different kinds.
+        head ++ "\"nodes\":[[\"col\",\"x\"],[\"neg\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"arg2\":0,\"alias\":\"a\"}]}",
+        head ++ "\"nodes\":[[\"col\",\"x\"],[\"neg\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}],\"keys\":[{\"expr\":0}]}",
+        head ++ "\"nodes\":[[\"bool\",\"t\"],[\"not\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":null,\"where\":1,\"alias\":\"a\"}],\"filter\":0}",
+        head ++ "\"nodes\":[[\"bool\",\"t\"]],\"calls\":[{\"func\":\"sum\",\"where\":0,\"alias\":\"a\"}],\"filter\":0}",
+        head ++ "\"nodes\":[[\"col\",\"x\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"alias\":\"a\"}],\"keys\":[{\"expr\":0}]}",
+        head ++ "\"nodes\":[[\"col\",\"x\"],[\"col\",\"y\"],[\"call\",\"f\",[0,1]]],\"calls\":[{\"func\":\"sum\",\"arg\":2,\"arg2\":1,\"alias\":\"a\"}]}",
         head ++ "\"nodes\":[[\"col\",\"x\"]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}]}",
         head ++ "\"nodes\":[],\"calls\":[],\"filter\":0}",
         head ++ "\"nodes\":[[\"col\",\"x\"]],\"calls\":[],\"keys\":[{\"expr\":0},{\"expr\":0}]}",
@@ -1018,6 +1178,23 @@ test "plan_flat: each node kind is refused for each way its fields can be wrong"
         .{ "[" ++ x ++ ",[\"xcmp\",0,\"Eq\"]]", 1 },
     };
     for (pred_defects) |d| try expectDefect(.pred, d[0], d[1], error.InvalidBoundPlan);
+}
+
+test "plan_flat: a binary node has the seven operators a frontend writes, and not the binder's own `neg`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "add", "sub", "mul", "div", "mod", "intdiv", "concat" }) |op| {
+        const q = try decode(a, try parse(a, head ++ "\"nodes\":[[\"col\",\"x\"],[\"col\",\"y\"],[\"bin\",\"" ++ op ++ "\",0,1]],\"calls\":[{\"func\":\"sum\",\"arg\":2,\"alias\":\"a\"}]}"));
+        try testing.expectEqualStrings(op, @tagName(q.calls[0].arg.?.binary.op));
+    }
+    // `neg` is a unary operator, and has its own tag; every spelling that is not one of the seven is refused.
+    for ([_][]const u8{ "neg", "Neg", "ADD", "plus", "", "+", " add" }) |op| {
+        const text = try std.fmt.allocPrint(a, "{s}\"nodes\":[[\"col\",\"x\"],[\"col\",\"y\"],[\"bin\",\"{s}\",0,1]],\"calls\":[{{\"func\":\"sum\",\"arg\":2,\"alias\":\"a\"}}]}}", .{ head, op });
+        try testing.expectError(error.InvalidBoundPlan, decode(a, try parse(a, text)));
+    }
+    const unary = try decode(a, try parse(a, head ++ "\"nodes\":[[\"col\",\"x\"],[\"neg\",0]],\"calls\":[{\"func\":\"sum\",\"arg\":1,\"alias\":\"a\"}]}"));
+    try testing.expect(unary.calls[0].arg.? == .negate);
 }
 
 test "plan_flat: frames missing members, with unknown ones or with members of the wrong type are refused" {

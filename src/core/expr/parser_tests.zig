@@ -1006,3 +1006,25 @@ test "parse and bind: a flat condition in a CASE at the depth limit takes the fr
         }
     }
 }
+
+test "bind: a binary node never carries `neg`, the binder's own unary negation, whatever its operands' types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `neg` reached `unreachable` in the DECIMAL result of a binary node, and for other operands answered the negation of
+    // the right one: a plan that carries it as a binary operator is not one a frontend writes.
+    var file = try fakeFile(a, &.{ "i", "x", "dd", "s" }, &.{ .INT32, .DOUBLE, .INT64, .BYTE_ARRAY });
+    file.schema.items[3].logical_type = .{ .DECIMAL = .{ .precision = 15, .scale = 2 } };
+    for ([_][]const u8{ "i", "x", "dd", "s" }) |name| {
+        const operand: syntax.Expr = .{ .column = name };
+        try testing.expectError(error.BadOperator, bindSyntax(a, .{ .binary = .{ .op = .neg, .left = &operand, .right = &operand } }, &file, null));
+    }
+    // The seven operators a frontend writes still bind, and unary minus still binds through its own node.
+    const left: syntax.Expr = .{ .column = "x" };
+    const right: syntax.Expr = .{ .number = .{ .token = "2.5", .floating = true } };
+    inline for (.{ .add, .sub, .mul, .div, .mod }) |op| _ = try bindSyntax(a, .{ .binary = .{ .op = op, .left = &left, .right = &right } }, &file, null);
+    for ([_][]const u8{ "i", "x", "dd" }) |name| {
+        const operand: syntax.Expr = .{ .column = name };
+        _ = try bindSyntax(a, .{ .negate = &operand }, &file, null);
+    }
+}

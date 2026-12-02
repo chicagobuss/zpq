@@ -338,7 +338,12 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
         .number => |n| bindSyntaxNumber(n.token, n.floating),
         .string => |value| .{ .literal = .{ .str = value } },
         .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
-        .binary => |b| bindBinop(arena, file, diag, b.op, try bindSyntaxAt(arena, b.left.*, file, diag, depth + 1), try bindSyntaxAt(arena, b.right.*, file, diag, depth + 1)),
+        // `.neg` is the binder's own form of unary negation (`bindNegate`), not an operator a frontend writes; a plan that
+        // carries it as a binary one is refused here, whichever wire version brought it.
+        .binary => |b| blk: {
+            if (b.op == .neg) return error.BadOperator;
+            break :blk bindBinop(arena, file, diag, b.op, try bindSyntaxAt(arena, b.left.*, file, diag, depth + 1), try bindSyntaxAt(arena, b.right.*, file, diag, depth + 1));
+        },
         .call => |c| blk: {
             const func = resolveFunc(c.name) orelse {
                 if (diag != null) for (c.args) |arg| {

@@ -12,8 +12,10 @@ zpq-check --cases tools/check/cases/agg.json [--cases ...] [--only ID] [--no-cac
 
 DuckDB runs with `-no-init`, `threads=1`, and only `TZ` (UTC unless set), `LC_ALL=C` and `PATH` in its
 environment. Answers are cached under `~/.cache/zpq-check/oracle`, keyed by that configuration, the DuckDB
-binary's hash, the SQL verbatim, and the hash of every file a quoted literal names; a named file that cannot be
-hashed leaves the question uncached. An entry is used only when its stored key and its answer's digest match and
+binary's hash, and the SQL with every quoted literal that names a file replaced by that file's hash (a glob: by the
+hash of its sorted names and contents), so the same bytes hit from any worktree. A path an answer echoes
+(`filename=true`, an error) is stored as its placeholder and restored to the asking run's path. A named file that
+cannot be hashed leaves the question uncached. `-Doracle-cache=DIR` points a run at another cache directory. An entry is used only when its stored key and its answer's digest match and
 the answer decodes; anything else asks DuckDB again. `--no-cache` asks DuckDB every time.
 
 ## Case files

@@ -1,11 +1,14 @@
 //! The one oracle: the DuckDB 2.0 CLI, one process per question, with an optional answer cache.
 //!
 //! DuckDB runs with no init file (`-no-init`: ~/.duckdbrc could change any default) and only TZ, LC_ALL=C and PATH
-//! in its environment. A cache key is that configuration, the DuckDB binary's sha256, the SQL verbatim, and the
-//! sha256 of every file a quoted literal in it names (a glob by its sorted matches). A named file that cannot be
-//! hashed makes the question uncacheable. An entry is used only when its stored key matches exactly, its answer
-//! matches its stored digest, and the answer decodes; anything else is a miss that asks DuckDB again. Commit runs
-//! use the cache; full runs pass no cache directory.
+//! in its environment. A cache key is that configuration, the DuckDB binary's sha256, and the SQL with every quoted
+//! literal that names a file replaced by a placeholder bound to the file's sha256 (a glob: to the sha256 of its sorted
+//! basenames and their hashes). The key never holds a path, so the same bytes hit from any worktree. A path DuckDB
+//! echoes into an answer (`filename=true`, an error naming the file) is stored as its placeholder and restored to
+//! the asking run's own path on a hit. A named file that cannot be hashed, or whose path JSON would escape, makes
+//! the question uncacheable. An entry is used only when its stored key matches exactly, its answer matches its
+//! stored digest, and the answer decodes; anything else is a miss that asks DuckDB again. Commit runs use the cache;
+//! full runs pass no cache directory.
 
 const std = @import("std");
 const compare = @import("compare.zig");
@@ -94,15 +97,15 @@ pub const Oracle = struct {
 
     fn rawAnswer(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) ![]const u8 {
         // Hashing every named file is the cost of a key: an uncached run never pays it.
-        const material = if (self.cache_dir == null) null else try self.keyMaterialAfter(arena, setup, sql);
+        const key = if (self.cache_dir == null) null else try self.keyMaterialAfter(arena, setup, sql);
         var path: ?[]const u8 = null;
-        if (self.cache_dir) |dir| if (material) |m| {
+        if (self.cache_dir) |dir| if (key) |k| {
             var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(m, &digest, .{});
+            std.crypto.hash.sha2.Sha256.hash(k.text, &digest, .{});
             path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, &std.fmt.bytesToHex(digest, .lower) });
-            if (self.lookup(arena, path.?, m)) |hit| {
+            if (self.lookup(arena, path.?, k.text)) |hit| {
                 self.hits += 1;
-                return hit;
+                return try substitute(arena, hit, k.bound, .restore);
             }
         };
         self.misses += 1;
@@ -119,7 +122,7 @@ pub const Oracle = struct {
             try std.fmt.allocPrint(arena, "O{s}", .{out.stdout})
         else
             try std.fmt.allocPrint(arena, "E{s}", .{std.mem.trim(u8, out.stderr, " \t\r\n")});
-        if (path) |p| self.store(arena, p, material.?, raw) catch |err|
+        if (path) |p| self.store(arena, p, key.?.text, try substitute(arena, raw, key.?.bound, .hide)) catch |err|
             std.debug.print("oracle cache: {s}\n", .{@errorName(err)});
         return raw;
     }
@@ -153,31 +156,76 @@ pub const Oracle = struct {
 
     /// The bytes that decide an answer, or null when a file the SQL names cannot be hashed (no cache then).
     pub fn keyMaterial(self: *Oracle, arena: std.mem.Allocator, sql: []const u8) !?[]const u8 {
-        return self.keyMaterialAfter(arena, "", sql);
+        return if (try self.keyMaterialAfter(arena, "", sql)) |k| k.text else null;
     }
 
-    fn keyMaterialAfter(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) !?[]const u8 {
+    /// A key and the file literals it replaced, which a stored answer needs.
+    const Key = struct { text: []const u8, bound: []const Bound };
+
+    /// A quoted literal naming a file, as `from` (the text of it DuckDB may echo into an answer; empty when none can
+    /// be) and the placeholder `to` that stands for it in the key and in stored answers.
+    const Bound = struct { literal: []const u8, from: []const u8, to: []const u8 };
+
+    fn keyMaterialAfter(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) !?Key {
+        var bound: std.ArrayList(Bound) = .empty;
+        const setup_text = try self.normalize(arena, setup, &bound) orelse return null;
+        const sql_text = try self.normalize(arena, sql, &bound) orelse return null;
+        return .{
+            .text = try std.fmt.allocPrint(
+                arena,
+                "zpq-oracle v4\nduckdb {s} -no-agent -no-init threads={d}\nTZ={s} LC_ALL=C\nsetup {d}:{s}\nsql {d}:{s}\n",
+                .{ &self.duckdb_sha, self.threads, self.tz, setup_text.len, setup_text, sql_text.len, sql_text },
+            ),
+            .bound = bound.items,
+        };
+    }
+
+    /// `text` with each quoted literal that names a file replaced by its placeholder; null when one cannot be keyed.
+    /// `bound` is shared across the setup and the SQL, so one path keeps one placeholder.
+    fn normalize(self: *Oracle, arena: std.mem.Allocator, text: []const u8, bound: *std.ArrayList(Bound)) !?[]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        try out.print(arena, "zpq-oracle v3\nduckdb {s} -no-agent -no-init threads={d}\nTZ={s} LC_ALL=C\nsetup " ++
-            "{d}:{s}\nsql {d}:{s}\n", .{
-            &self.duckdb_sha, self.threads, self.tz, setup.len, setup, sql.len, sql,
-        });
-        const both = try std.mem.concat(arena, u8, &.{ setup, "\n", sql });
+        var copied: usize = 0;
         var i: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, both, i, '\'')) |start| {
-            const end = std.mem.indexOfScalarPos(u8, both, start + 1, '\'') orelse break;
-            const literal = both[start + 1 .. end];
+        while (std.mem.indexOfScalarPos(u8, text, i, '\'')) |start| {
+            const end = std.mem.indexOfScalarPos(u8, text, start + 1, '\'') orelse break;
+            const literal = text[start + 1 .. end];
             i = end + 1;
-            switch (try self.contentOf(arena, literal)) {
-                .not_a_file => {},
-                .unhashable => return null,
-                .hashed => |h| try out.print(arena, "file {d}:{s} {s}\n", .{ literal.len, literal, h }),
-            }
+            const found = try self.contentOf(arena, literal);
+            if (found == .unhashable) return null;
+            if (found == .not_a_file) continue;
+            // DuckDB writes a path into its JSON as is only when no escape applies; otherwise a hit could not restore it.
+            for (literal) |c| if (c < 0x20 or c == '"' or c == '\\') return null;
+            const to = for (bound.items) |b| {
+                if (std.mem.eql(u8, b.literal, literal)) break b.to;
+            } else blk: {
+                const n = bound.items.len;
+                const to = switch (found) {
+                    .file => |h| try std.fmt.allocPrint(arena, "<file#{d}:{s}>", .{ n, &h }),
+                    .glob => |g| try std.fmt.allocPrint(arena, "<glob#{d}:{s}>", .{ n, &g.sha }),
+                    else => unreachable,
+                };
+                const dir = switch (found) {
+                    .glob => |g| g.dir,
+                    else => literal,
+                };
+                try bound.append(arena, .{ .literal = literal, .from = dir, .to = to });
+                break :blk to;
+            };
+            try out.appendSlice(arena, text[copied .. start + 1]);
+            try out.appendSlice(arena, to);
+            copied = end;
         }
+        try out.appendSlice(arena, text[copied..]);
         return out.items;
     }
 
-    const Content = union(enum) { not_a_file, unhashable, hashed: []const u8 };
+    const Content = union(enum) {
+        not_a_file,
+        unhashable,
+        file: [64]u8,
+        /// The directory the matches live in, and the sha256 of their sorted basenames with their hashes.
+        glob: struct { dir: []const u8, sha: [64]u8 },
+    };
 
     fn hashOf(self: *Oracle, path: []const u8) ![64]u8 {
         const memo = self.memo orelse return fileSha(self.gpa, self.io, path);
@@ -196,18 +244,53 @@ pub const Oracle = struct {
                 error.FileNotFound, error.IsDir, error.NotDir, error.NameTooLong, error.BadPathName => .not_a_file,
                 else => .unhashable,
             };
-            return .{ .hashed = try arena.dupe(u8, &h) };
+            return .{ .file = h };
         }
         const matches = globFiles(arena, self.io, literal) catch return .unhashable;
         if (matches.len == 0) return .not_a_file;
-        var out: std.ArrayList(u8) = .empty;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         for (matches) |m| {
             const h = self.hashOf(m) catch return .unhashable;
-            try out.print(arena, "{s}={s} ", .{ m, &h });
+            hasher.update(m[std.mem.lastIndexOfScalar(u8, m, '/').? + 1 ..]);
+            hasher.update("=");
+            hasher.update(&h);
+            hasher.update("\n");
         }
-        return .{ .hashed = out.items };
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const slash = std.mem.lastIndexOfScalar(u8, literal, '/');
+        return .{ .glob = .{
+            .dir = if (slash) |s| literal[0..s] else "",
+            .sha = std.fmt.bytesToHex(digest, .lower),
+        } };
     }
 };
+
+const Direction = enum { hide, restore };
+
+/// `text` with every path DuckDB may have echoed replaced by its placeholder (`hide`, for storing) or every
+/// placeholder by this run's path (`restore`, for a hit). One pass, so a replacement is never matched again.
+fn substitute(arena: std.mem.Allocator, text: []const u8, bound: []const Oracle.Bound, dir: Direction) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    scan: while (i < text.len) {
+        var best: ?struct { len: usize, to: []const u8 } = null;
+        for (bound) |b| {
+            const from = if (dir == .hide) b.from else b.to;
+            const to = if (dir == .hide) b.to else b.from;
+            if (from.len == 0 or from[0] != text[i] or !std.mem.startsWith(u8, text[i..], from)) continue;
+            if (best == null or from.len > best.?.len) best = .{ .len = from.len, .to = to };
+        }
+        if (best) |b| {
+            try out.appendSlice(arena, b.to);
+            i += b.len;
+            continue :scan;
+        }
+        try out.append(arena, text[i]);
+        i += 1;
+    }
+    return out.items;
+}
 
 /// A file is hashed again when its inode, size or mtime moves; the caller keeps inputs immutable otherwise.
 pub const Memo = struct {
@@ -535,25 +618,67 @@ test "a truncated, foreign, corrupted or undecodable entry is a miss that asks D
     }
 }
 
-test "paths stay in the key: the same bytes under two names are two questions" {
+test "the key holds the file's hash, never its path: the same bytes under any path are one question" {
     const io = testing.io;
     var box = try Sandbox.init();
     defer box.deinit();
+    var box2 = try Sandbox.init();
+    defer box2.deinit();
     const a = box.arena_state.allocator();
     const duck = try fakeDuck(io, box.root, "1");
     defer testing.allocator.free(duck);
     var o = try Oracle.init(testing.allocator, io, duck, null, "");
     const one = try box.file("one.parquet", "same");
-    const two = try box.file("two.parquet", "same");
+    const two = try box2.file("elsewhere.parquet", "same");
     const k1 = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}' AS p", .{one}))).?;
     const k2 = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}' AS p", .{two}))).?;
-    try testing.expect(!std.mem.eql(u8, k1, k2));
-    try testing.expect(std.mem.indexOf(u8, k1, one) != null);
-    // A glob is keyed by every file it matches.
+    try testing.expectEqualStrings(k1, k2);
+    try testing.expect(std.mem.indexOf(u8, k1, box.root) == null and std.mem.indexOf(u8, k1, "one.parquet") == null);
+    try testing.expect(std.mem.indexOf(u8, k1, &sha("same")) != null);
+    try testing.expect(std.mem.startsWith(u8, k1, "zpq-oracle v4\n"));
+    // Other bytes are another question, and so are two different files where one repeated.
+    const three = try box2.file("three.parquet", "other");
+    const k3 = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}' AS p", .{three}))).?;
+    try testing.expect(!std.mem.eql(u8, k1, k3));
+    const twice = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}', '{s}'", .{ one, one }))).?;
+    const pair = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT '{s}', '{s}'", .{ one, two }))).?;
+    try testing.expect(!std.mem.eql(u8, twice, pair));
+    // A glob is keyed by its matches' names and bytes, not by where they live.
     const glob = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{box.root});
     const g1 = (try o.keyMaterial(a, glob)).?;
+    _ = try box2.file("one.parquet", "same");
+    _ = try box2.file("elsewhere.parquet", "");
+    try std.Io.Dir.cwd().deleteFile(io, two);
+    try std.Io.Dir.cwd().deleteFile(io, three);
+    const g2 = (try o.keyMaterial(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{box2.root}))).?;
+    try testing.expectEqualStrings(g1, g2);
     _ = try box.file("two.parquet", "changed");
     try testing.expect(!std.mem.eql(u8, g1, (try o.keyMaterial(a, glob)).?));
+}
+
+test "an answer that names the path is stored without it and restored to the asking run's own path" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    var box2 = try Sandbox.init();
+    defer box2.deinit();
+    const a = box.arena_state.allocator();
+    const cache = try std.fmt.allocPrint(a, "{s}/cache", .{box.root});
+    const one = try box.file("f.parquet", "same");
+    const two = try box2.file("f.parquet", "same");
+    const duck = try fakeDuck(io, box.root, try std.fmt.allocPrint(a, "\"{s}\"", .{one}));
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, cache, "");
+    const first = try o.ask(a, try std.fmt.allocPrint(a, "SELECT filename AS a FROM read_parquet('{s}', filename=true)", .{one}));
+    try testing.expectEqualStrings(one, first.rows[0].get("a").?.string);
+    const entry = try entryPath(&o, a, try std.fmt.allocPrint(a, "SELECT filename AS a FROM read_parquet('{s}', filename=true)", .{one}));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(io, entry, a, .limited(1 << 20));
+    try testing.expect(std.mem.indexOf(u8, stored, box.root) == null);
+    // The same bytes from another directory hit, and get that directory's path back.
+    const second = try o.ask(a, try std.fmt.allocPrint(a, "SELECT filename AS a FROM read_parquet('{s}', filename=true)", .{two}));
+    try testing.expectEqual(@as(usize, 1), try calls(io, a, box.root));
+    try testing.expectEqual(@as(usize, 1), o.hits);
+    try testing.expectEqualStrings(two, second.rows[0].get("a").?.string);
 }
 
 test "a named file that cannot be hashed makes the question uncacheable" {

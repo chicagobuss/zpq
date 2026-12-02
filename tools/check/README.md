@@ -139,7 +139,25 @@ PostgreSQL comes from `ZPQ_PG_BINDIR` (a PostgreSQL 16 `bin` directory), else th
 fetched once to `~/.cache/zpq-check/pg-16.2` with no sudo. `deep.py` starts a server of its own (`initdb`, then `pg_ctl`
 under a raised stack with `max_stack_depth=100MB`, TCP on a free port) in the tier's scratch directory and stops and
 deletes it when it ends, however it ends. Where the host has no PostgreSQL (`--no-pg`, or an OS it does not run on) that leg
-is reported absent, never as passed. An engine's answer is cached under a key that holds the engine binary's hash, the
+is reported absent, never as passed.
+
+Each host runs the legs its limits allow, and `deep.py` prints its plan first (`--show-plan` prints it alone):
+
+| host | zpq | DuckDB 2.0 | PostgreSQL 16 | sizes |
+|---|---|---|---|---|
+| Linux | CLI and libzpq | `ulimit -s` 256 MiB, up to 20,000 terms | `max_stack_depth` 100MB, every size | 2,000, 20,000, 100,000 |
+| macOS (64 MiB hard stack limit) | CLI and libzpq | its stack raised to the 64 MiB the OS allows (a stack of 32 MiB holds 20,000 terms) | `max_stack_depth` 60 MB, which just holds 100,000 | the same |
+| Windows | CLI only, against the exact value | absent (no `ulimit`; the CLI's stack is fixed in its executable) | absent | 2,000 and 4,000 (a command line holds 32,767 characters) |
+
+The macOS row is the design's [I] figure, checked on Linux under `ulimit -Hs 65536`; a run on a Mac confirms it for arm64's
+frames. A size or a check a host cannot reach (50,000-term admission and the flat runs need libzpq) is listed under
+`cases_absent` in the receipt with the reason, and the Linux run has already held the same chains to both engines.
+
+`stage depth-parity-N` (full tier, shard `cpu`) is the other half of `zpq-check`'s check on the limit: the commit cases of
+part N run through the CLI as they are and with `--max-expression-depth 100000` (`zpq-check --answers-only --manifest`),
+and the two manifests must be identical (`manifest-diff`). A case that declares a depth refusal (its `refuse.diag` names
+the flag) is left out of both, since a raised limit removes it; the runner prints how many cases each manifest holds and how
+many it left out, host-dependent ones (an explanation or a profile) and depth refusals separately. An engine's answer is cached under a key that holds the engine binary's hash, the
 depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq-check/deep`); the full tier passes
 `--no-cache`.
 

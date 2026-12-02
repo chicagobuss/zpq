@@ -19,7 +19,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Every CTE inlined: nothing to stage.
-    if (plan.stages.len == 0) return stager.finish(stager.ptr, plan.sql);
+    if (plan.stages.len == 0) return stager.finish(stager.ptr, plan.sql, .user);
     // The directory's name goes into queries as a quoted path.
     if (std.mem.indexOfAny(u8, dir, "'*\"") != null) {
         stager.say("sql: CTEs and subqueries in FROM keep their scratch files beside the output; its directory name may not contain a quote or a *\n");
@@ -45,5 +45,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
         }
         try stager.stage(stager.ptr, try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}'", .{ select.items, raw }), s.out, false);
     }
-    try stager.finish(stager.ptr, plan.sql);
+    // The outer query is the user's, over the scratch files their CTEs and derived tables were written to.
+    try stager.finish(stager.ptr, plan.sql, .user);
 }

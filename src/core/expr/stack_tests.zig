@@ -1,12 +1,14 @@
-// ! The differential stack test: how much stack a query's read takes as its chain grows longer or its nesting deeper, !
-// measured on the stack the thread actually has. Each shape is read at two sizes on one thread, from a stack painted !
-// from its measured low bound, and the two high-water marks are compared: a chain must cost no more stack at 10,000 !
-// links than at 1,000, and a level of nesting no more than a ceiling for the build mode. Neither number depends on !
-// the thread's size, its TLS, the frames above the read or what else is linked, so a cached thread stack or an !
-// unrelated change cannot move it; and it never asserts what a stack of some size admits. ! ! Every read goes through
-// the entry points with the depth limit raised as far as it goes (`raised`), so what is measured ! is the walks, not
-// the limit's refusal; a second test reads the chains that the limit counts at 10,000 and 100,000 ! links, where
-// `--max-expression-depth` lets a query go, and holds the stack they take to the same bound.
+//! The differential stack test: how much stack a query's read takes as its chain grows longer or its nesting deeper,
+//! measured on the stack the thread actually has. Each shape is read at two sizes on one thread, from a stack painted
+//! from its measured low bound, and the two high-water marks are compared: a chain must cost no more stack at 10,000
+//! links than at 1,000, and a level of nesting no more than a ceiling for the build mode. Neither number depends on the
+//! thread's size, its TLS, the frames above the read or what else is linked, so a cached thread stack or an unrelated
+//! change cannot move it; and it never asserts what a stack of some size admits.
+//!
+//! Every read goes through the entry points with the depth limit raised as far as it goes (`raised`), so what is
+//! measured is the walks, not the limit's refusal; a second test reads the chains that the limit counts at 10,000 and
+//! 100,000 links, where `--max-expression-depth` lets a query go, and holds the stack they take to the same bound.
+//! `ZPQ_STACK_REPORT=1` prints every shape's numbers, so a receipt can be taken from a clean tree.
 const std = @import("std");
 const builtin = @import("builtin");
 const stack_guard = @import("../stack_guard.zig");
@@ -84,24 +86,106 @@ const shapes = [_]Shape{
     .{ .name = "set operation groups", .kind = .nesting, .bounded = true, .via = .split, .head = "SELECT 3 UNION ", .link = "(", .core = "SELECT 1", .close = " UNION SELECT 3)" },
     .{ .name = "OR chain", .kind = .chain, .deep = true, .head = where ++ "i = 1", .link = " OR i = 1" },
     .{ .name = "AND chain", .kind = .chain, .deep = true, .head = where ++ "i > 0", .link = " AND i > 0" },
-    .{ .name = "constant sum", .kind = .chain, .deep = true, .head = where ++ "i < 1", .link = " + 1", .answers = true },
-    .{ .name = "constant sum before GROUP BY ALL keys", .kind = .chain, .deep = true, .head = "SELECT 1", .link = " + 1", .tail = " AS k, i, count(*) AS n FROM 't' GROUP BY ALL" },
+    .{
+        .name = "constant sum",
+        .kind = .chain,
+        .deep = true,
+        .head = where ++ "i < 1",
+        .link = " + 1",
+        .answers = true,
+    },
+    .{
+        .name = "constant sum before GROUP BY ALL keys",
+        .kind = .chain,
+        .deep = true,
+        .head = "SELECT 1",
+        .link = " + 1",
+        .tail = " AS k, i, count(*) AS n FROM 't' GROUP BY ALL",
+    },
     .{ .name = "column sum", .kind = .chain, .deep = true, .head = where ++ "i < 1", .link = " + i" },
-    .{ .name = "COLLATE chain", .kind = .chain, .deep = true, .head = where ++ "s", .link = " COLLATE nocase", .tail = " = 'a'" },
+    .{ .name = "IS NOT NULL chain", .kind = .chain, .deep = true, .head = where ++ "i", .link = " IS NOT NULL" },
+    .{
+        .name = "COLLATE chain",
+        .kind = .chain,
+        .deep = true,
+        .head = where ++ "s",
+        .link = " COLLATE nocase",
+        .tail = " = 'a'",
+    },
     .{ .name = "concat chain", .kind = .chain, .deep = true, .head = where ++ "s = 'a'", .link = " || 'a'" },
     // Operands that nest off the chain, through analysis and lowering.
     .{ .name = "sum operand", .kind = .nesting, .head = "SELECT ", .link = "i + (", .core = "i", .close = ")", .tail = " AS x FROM 't'", .sizes = .{ 150, 300 } },
     // The window planner: a chain of one operator is written as a chain, and what is nested is bounded.
-    .{ .name = "QUALIFY OR chain", .kind = .chain, .deep = true, .via = .window, .answers = true, .head = qualify ++ "r = 1", .link = " OR r = 1" },
-    .{ .name = "QUALIFY AND chain", .kind = .chain, .deep = true, .via = .window, .answers = true, .head = qualify ++ "r > 0", .link = " AND r > 0" },
-    .{ .name = "window sum chain", .kind = .chain, .deep = true, .via = .window, .answers = true, .head = "SELECT sum(i) OVER ()", .link = " + 1", .tail = " AS s FROM 't'" },
-    .{ .name = "window concat chain", .kind = .chain, .deep = true, .via = .window, .answers = true, .head = "SELECT min(s) OVER ()", .link = " || 'a'", .tail = " AS s FROM 't'" },
+    .{
+        .name = "QUALIFY OR chain",
+        .kind = .chain,
+        .deep = true,
+        .via = .window,
+        .answers = true,
+        .head = qualify ++ "r = 1",
+        .link = " OR r = 1",
+    },
+    .{
+        .name = "QUALIFY AND chain",
+        .kind = .chain,
+        .deep = true,
+        .via = .window,
+        .answers = true,
+        .head = qualify ++ "r > 0",
+        .link = " AND r > 0",
+    },
+    .{
+        .name = "window sum chain",
+        .kind = .chain,
+        .deep = true,
+        .via = .window,
+        .answers = true,
+        .head = "SELECT sum(i) OVER ()",
+        .link = " + 1",
+        .tail = " AS s FROM 't'",
+    },
+    .{
+        .name = "window concat chain",
+        .kind = .chain,
+        .deep = true,
+        .via = .window,
+        .answers = true,
+        .head = "SELECT min(s) OVER ()",
+        .link = " || 'a'",
+        .tail = " AS s FROM 't'",
+    },
     .{ .name = "window sum operands", .kind = .nesting, .via = .window, .answers = true, .head = "SELECT ", .link = "sum(i) OVER () + (", .core = "sum(i) OVER ()", .close = ")", .tail = " AS s FROM 't'", .sizes = .{ 100, 200 } },
     // The join binder: a FROM list refused past 64 tables, a long ON, and an IN deep in a long WHERE.
     .{ .name = "JOIN list", .kind = .chain, .via = .tables, .head = "SELECT count(*) AS n FROM 'f.parquet' f", .link = " JOIN 'd.parquet' d ON f.fk = d.pk" },
-    .{ .name = "ON conjuncts", .kind = .chain, .via = .join, .answers = true, .head = "SELECT count(*) AS n FROM 'f.parquet' f JOIN 'd.parquet' d ON f.fk = d.pk", .link = " AND d.w > 1" },
-    .{ .name = "WHERE conjuncts before an IN", .kind = .chain, .via = .join, .answers = true, .head = "SELECT count(*) AS n FROM 'f.parquet' f WHERE ", .link = "f.amt > 1 AND ", .tail = "f.fk IN (SELECT pk FROM 'd.parquet')" },
-    .{ .name = "OR branches", .kind = .chain, .via = .join, .answers = true, .head = "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.fk = d.pk AND (d.w > 1", .link = " OR d.w > 1", .tail = ")" },
+    .{
+        .name = "ON conjuncts",
+        .kind = .chain,
+        .deep = true,
+        .via = .join,
+        .answers = true,
+        .head = "SELECT count(*) AS n FROM 'f.parquet' f JOIN 'd.parquet' d ON f.fk = d.pk",
+        .link = " AND d.w > 1",
+    },
+    .{
+        .name = "WHERE conjuncts before an IN",
+        .kind = .chain,
+        .deep = true,
+        .via = .join,
+        .answers = true,
+        .head = "SELECT count(*) AS n FROM 'f.parquet' f WHERE ",
+        .link = "f.amt > 1 AND ",
+        .tail = "f.fk IN (SELECT pk FROM 'd.parquet')",
+    },
+    .{
+        .name = "OR branches",
+        .kind = .chain,
+        .deep = true,
+        .via = .join,
+        .answers = true,
+        .head = "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.fk = d.pk AND (d.w > 1",
+        .link = " OR d.w > 1",
+        .tail = ")",
+    },
 };
 
 const qualify = "SELECT i, rank() OVER (ORDER BY i) AS r FROM 't' QUALIFY ";
@@ -231,12 +315,14 @@ fn measured(shape: Shape, sizes: [2]usize) !bool {
     const per = grew / ((sizes[1] - sizes[0]) * shape.levels);
     // Both sizes take one path, or the marks compare two different reads; and a refusal by the parse itself
     // reads nothing after it, so it measures nothing.
-    const same = sameOutcome(m.outcomes[0], m.outcomes[1]) and readPastParse(m.outcomes[0]) and (!shape.answers or m.outcomes[0] == null);
+    const same = sameOutcome(m.outcomes[0], m.outcomes[1]) and readPastParse(m.outcomes[0]) and
+        (!shape.answers or m.outcomes[0] == null);
     const ok = same and switch (shape.kind) {
         .chain => grew < chain_slack,
         .nesting => per < nesting_ceiling,
     };
-    if (!ok or stack_report) std.debug.print("stack: {s} {s} at {d} and {d}: {d} and {d} bytes, {d} a {s}{s}; {s}, {s}\n", .{
+    const report = std.c.getenv("ZPQ_STACK_REPORT") != null;
+    if (!ok or report) std.debug.print("stack: {s} {s} at {d} and {d}: {d} and {d} bytes, {d} a {s}{s}; {s}, {s}\n", .{
         shape.name,                                           @tagName(shape.kind),
         sizes[0],                                             sizes[1],
         lo,                                                   hi,
@@ -266,12 +352,9 @@ test "at the raised limit, the stack a chain takes at 100,000 links is the stack
         if (!try measured(shape, deep_sizes)) failed = true;
     }
     // Every shape flagged is read: a rename that dropped one from the list would otherwise pass for nothing.
-    try std.testing.expectEqual(@as(usize, 11), counted);
+    try std.testing.expectEqual(@as(usize, 15), counted);
     if (failed) return error.TestUnexpectedResult;
 }
-
-/// Prints every shape's numbers, not only a failing one's.
-const stack_report = false;
 
 test "a parse needs a fixed stack whatever the query, within what the wrapper keeps" {
     if (!builtin.link_libc or builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;

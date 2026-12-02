@@ -672,10 +672,18 @@ fn executeSql(
 
 /// How a SQL request's text is admitted: the depth the context or the operator allows (and the one that names it, for
 /// the refusal), and the memory the request may hold.
-fn sqlAdmission(pool: *const PersistentPool, env: std.process.Environ, options: engine.QueryArgs) zpq.core.expr.sql_parser.Admit {
-    const operator = if (zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH")) |v| zpq.core.limits.parseDepth(v) else null;
+fn sqlAdmission(
+    pool: *const PersistentPool,
+    env: std.process.Environ,
+    options: engine.QueryArgs,
+) zpq.core.expr.sql_parser.Admit {
+    const setting = zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH");
+    const operator = if (setting) |v| zpq.core.limits.parseDepth(v) else null;
     return .{
-        .limits = .{ .max_expression_depth = pool.max_expression_depth orelse operator orelse zpq.core.limits.default.max_expression_depth },
+        .limits = .{
+            .max_expression_depth = pool.max_expression_depth orelse operator orelse
+                zpq.core.limits.default.max_expression_depth,
+        },
         .max_memory = options.max_memory,
         .knob = if (pool.max_expression_depth != null) .option else .setting,
     };
@@ -698,7 +706,8 @@ fn executeSqlOnce(
     defer schemas.deinit();
     const parser = zpq.core.expr.sql_parser;
     const admit = sqlAdmission(pool, env, options);
-    const pq = (try parser.parseSqlJoinPlanRoot(arena, sql, .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer }, root, admit)) orelse
+    const join_schemas: parser.Schemas = .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer };
+    const pq = (try parser.parseSqlJoinPlanRoot(arena, sql, join_schemas, root, admit)) orelse
         try parser.parseSqlPlanWith(arena, sql, admit);
     errdefer if (pq.syntax.?.join) |j| {
         retry.* = zpq.frontend.retryJoinRoot(j, diag.input);
@@ -1399,7 +1408,13 @@ test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, 
     try std.testing.expectEqual(@as(u32, 20000), set.limits.max_expression_depth);
     try std.testing.expectEqual(Knob.setting, set.knob);
     // A setting that is no whole number from 1 is not one: the default holds, so a typo never admits more.
-    for ([_][*:0]const u8{ "ZPQ_MAX_EXPRESSION_DEPTH=0", "ZPQ_MAX_EXPRESSION_DEPTH=-1", "ZPQ_MAX_EXPRESSION_DEPTH=lots", "ZPQ_MAX_EXPRESSION_DEPTH=" }) |bad| {
+    const malformed = [_][*:0]const u8{
+        "ZPQ_MAX_EXPRESSION_DEPTH=0",
+        "ZPQ_MAX_EXPRESSION_DEPTH=-1",
+        "ZPQ_MAX_EXPRESSION_DEPTH=lots",
+        "ZPQ_MAX_EXPRESSION_DEPTH=",
+    };
+    for (malformed) |bad| {
         const env: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{bad} } };
         try std.testing.expectEqual(@as(u32, 1000), sqlAdmission(&pool, env, options).limits.max_expression_depth);
     }

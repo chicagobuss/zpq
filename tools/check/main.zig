@@ -26,7 +26,8 @@ const usage =
     \\          [--timeout S] [--artifact NAME=PATH]... -- ARGV...
     \\                           run one tier stage; leave its log and receipt in D
     \\zpq-check --cases ... --contracts-only   check every case's asserted verdicts against the type contracts, run nothing
-    \\zpq-check --cases ... --manifest PATH [--answers-only --reuse-fixtures] [--max-expression-depth N]
+    \\zpq-check --cases ... --manifest PATH [--answers-only --reuse-fixtures]
+    \\          [--max-expression-depth N --leave-out-depth-limited]
     \\                           hash each case's answer; manifest-diff compares hosts, or a limit raised to N
     \\zpq-check manifest-diff REF OTHER
     \\zpq-check verdict --dir D --expect STAGE,... [--sha SHA]
@@ -163,6 +164,10 @@ const Case = struct {
     /// Why hosts may answer differently, such as answer or refusal at a budget edge that page size and allocator
     /// granularity decide: the case keeps its own checks but stays out of the cross-host answers manifest.
     host_dependent: ?[]const u8 = null,
+    /// Why the default expression depth limit decides this case: it is refused as `QueryTooDeep` at the default and
+    /// answers (or is refused otherwise) with the limit raised. A run that compares the default with a raised limit
+    /// (`--leave-out-depth-limited`) leaves it out of both manifests; every other manifest keeps it.
+    depth_limited: ?[]const u8 = null,
     /// Refusals of these kinds are acceptable answers (identical at every point).
     safe: ?[]const []const u8 = null,
     /// Also write the typed answer at the first point (at `jobs` if given, with no point forcing) and check it with
@@ -231,13 +236,22 @@ const Run = struct {
     keep: std.mem.Allocator = undefined,
     /// Per case, the hash of what zpq produced: diffed across hosts (`manifest-diff`), the architecture check.
     manifest: ?*std.ArrayList([]const u8) = null,
+    /// Cases the manifest leaves out, and why: a host shapes their output (`hostDependent`), or the default depth limit
+    /// decides them and the run compares it with a raised one (`depth_limited`). Printed beside its size, so a run's
+    /// coverage is never only a line count.
+    left_out_host: usize = 0,
+    left_out_depth: usize = 0,
     /// Record outcomes without judging them: a host with no oracle or PyArrow hashes answers for the manifest.
     answers_only: bool = false,
     /// Keep fixtures already in the work directory (shipped from the reference host) instead of making them.
     reuse_fixtures: bool = false,
     /// Every query runs with the expression depth limit raised to this (`zpq query --max-expression-depth`, and the
-    /// in-process parse). Raising it changes no answer: its manifest is the default's (`depthRefusal` cases aside).
+    /// in-process parse). Raising it changes no answer: its manifest is the default's, but for `depth_limited` cases.
     max_expression_depth: ?u32 = null,
+    /// Leave the `depth_limited` cases out of the manifest: both runs of a default-against-raised comparison say so,
+    /// and no other manifest (the CPU parity, the cross-host check) does, so an explicit-flag case and a depth refusal
+    /// stay in them.
+    leave_out_depth_limited: bool = false,
     /// The type contracts' rows, loaded before any case runs (`verdicts.zig`).
     contracts: verdicts.Table = undefined,
     /// Check cases' asserted verdicts against the contracts and run no query.
@@ -282,6 +296,7 @@ pub fn main(init: std.process.Init) !void {
     var answers_only = false;
     var reuse_fixtures = false;
     var max_expression_depth: ?u32 = null;
+    var leave_out_depth_limited = false;
     var contracts_only = false;
 
     var iter = std.process.Args.Iterator.init(init.minimal.args);
@@ -336,8 +351,11 @@ pub fn main(init: std.process.Init) !void {
             contracts_only = true;
         } else if (eq(u8, arg, "--reuse-fixtures")) {
             reuse_fixtures = true;
+        } else if (eq(u8, arg, "--leave-out-depth-limited")) {
+            leave_out_depth_limited = true;
         } else if (eq(u8, arg, "--max-expression-depth")) {
-            max_expression_depth = zpq.core.limits.parseDepth(iter.next() orelse return error.BadArgs) orelse return error.BadArgs;
+            const text = iter.next() orelse return error.BadArgs;
+            max_expression_depth = zpq.core.limits.parseDepth(text) orelse return error.BadArgs;
         } else if (eq(u8, arg, "--limit")) {
             limit = try std.fmt.parseInt(usize, iter.next() orelse return error.BadArgs, 10);
         } else return error.BadArgs;
@@ -393,6 +411,7 @@ pub fn main(init: std.process.Init) !void {
         .answers_only = answers_only,
         .reuse_fixtures = reuse_fixtures,
         .max_expression_depth = max_expression_depth,
+        .leave_out_depth_limited = leave_out_depth_limited,
         .contracts = verdicts.Table.init(arena),
         .contracts_only = contracts_only,
     };
@@ -450,7 +469,9 @@ pub fn main(init: std.process.Init) !void {
     if (manifest_path) |path| {
         std.mem.sort([]const u8, manifest.items, {}, compare.lessText);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.join(arena, "", manifest.items) });
-        std.debug.print("check: answers manifest {s} ({d} cases)\n", .{ path, manifest.items.len });
+        std.debug.print("check: answers manifest {s} ({d} cases; left out: {d} host-dependent, {d} depth-limited)\n", .{
+            path, manifest.items.len, run.left_out_host, run.left_out_depth,
+        });
     }
     std.debug.print("check: {d}/{d} checks match\n", .{ run.matched, run.total });
     std.debug.print("check: expected {d}\n", .{run.expected});
@@ -869,9 +890,22 @@ fn checkCase(
         } else first = got;
     }
     const base = first.?;
-    if (run.manifest) |m| if (!hostDependent(c) and !depthRefusal(c)) {
-        try m.append(run.gpa, try std.fmt.allocPrint(run.keep, "{s}\t{s}\n", .{ c.id, &(try outcomeDigest(arena, base, fixture, out_path)) }));
-    };
+    if (run.manifest) |m| {
+        if (hostDependent(c)) {
+            run.left_out_host += 1;
+        } else if (run.leave_out_depth_limited and c.depth_limited != null) {
+            run.left_out_depth += 1;
+        } else {
+            try m.append(
+                run.gpa,
+                try std.fmt.allocPrint(
+                    run.keep,
+                    "{s}\t{s}\n",
+                    .{ c.id, &(try outcomeDigest(arena, base, fixture, out_path)) },
+                ),
+            );
+        }
+    }
     if (run.answers_only) return null;
     if (base == .refused and (std.mem.eql(u8, base.refused.kind, "signal") or
         std.mem.eql(u8, base.refused.kind, "timeout")))
@@ -1097,14 +1131,6 @@ fn writesOut(c: Case) bool {
     return false;
 }
 
-/// The case declares the refusal a raised depth limit removes (its diagnostic names the flag that raises it), so it is left
-/// out of the answers manifest: a run with the limit raised is held to the default's manifest, and these are what differs.
-fn depthRefusal(c: Case) bool {
-    const r = c.refuse orelse return false;
-    const diag = r.diag orelse return false;
-    return std.mem.indexOf(u8, diag, "--max-expression-depth") != null;
-}
-
 /// Outputs a host shapes by design, left out of the answers manifest: an explanation sizes the plan from the host's
 /// caches and cores, and a profile trace records time.
 fn hostDependent(c: Case) bool {
@@ -1209,7 +1235,16 @@ fn runCli(
     std.Io.Dir.cwd().deleteFile(run.io, target) catch {};
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(arena, run.zpq);
-    for (args) |a| {
+    // A raised limit follows the subcommand, ahead of anything else (a case's own `--max-expression-depth` wins by
+    // coming later).
+    if (run.max_expression_depth) |n| if (args.len > 0 and std.mem.eql(u8, args[0], "query")) {
+        try argv.appendSlice(
+            arena,
+            &.{ "query", "--max-expression-depth", try std.fmt.allocPrint(arena, "{d}", .{n}) },
+        );
+    };
+    for (args, 0..) |a, index| {
+        if (index == 0 and run.max_expression_depth != null and std.mem.eql(u8, a, "query")) continue;
         var arg = try replace(arena, a, "{path}", fixture);
         if (std.mem.indexOf(u8, arg, "{out")) |at| {
             const end = std.mem.indexOfScalarPos(u8, arg, at, '}').?;
@@ -1219,12 +1254,6 @@ fn runCli(
     }
     if (c.jobs) |j| try argv.appendSlice(arena, &.{ "-j", try std.fmt.allocPrint(arena, "{d}", .{j}) });
     if (c.max_memory) |m| try argv.appendSlice(arena, &.{ "--max-memory", m });
-    if (run.max_expression_depth) |n| if (args.len > 0 and std.mem.eql(u8, args[0], "query")) {
-        const named = for (args) |a| {
-            if (std.mem.eql(u8, a, "--max-expression-depth")) break true;
-        } else false;
-        if (!named) try argv.appendSlice(arena, &.{ "--max-expression-depth", try std.fmt.allocPrint(arena, "{d}", .{n}) });
-    };
     // The child reads overrides from its environment, not from this process's bindings; `--force` wins.
     var env = try run.ctx.env.createMap(arena);
     for ([_]?std.json.ArrayHashMap([]const u8){ c.force, point.force }) |maybe| if (maybe) |forced| {
@@ -1487,12 +1516,18 @@ fn expandInputs(arena: std.mem.Allocator, ctx: engine.Context, pattern: []const 
     return zpq.frontend.expandGlob(arena, ctx.io, pattern, ctx.env, null);
 }
 
-fn parseCaseSql(arena: std.mem.Allocator, sql: []const u8, max_expression_depth: ?u32) !zpq.core.expr.sql_parser.ParsedQuery {
+fn parseCaseSql(
+    arena: std.mem.Allocator,
+    sql: []const u8,
+    max_expression_depth: ?u32,
+) !zpq.core.expr.sql_parser.ParsedQuery {
     var schemas: engine.join.LocalSchemas = .{ .arena = arena };
     defer schemas.deinit();
-    const admit: zpq.core.expr.sql_parser.Admit = .{ .limits = .{
-        .max_expression_depth = max_expression_depth orelse zpq.core.limits.default.max_expression_depth,
-    } };
+    // The CLI's own refusal, flag and all: what the user of the CLI reads.
+    const admit: zpq.core.expr.sql_parser.Admit = .{
+        .limits = .{ .max_expression_depth = max_expression_depth orelse zpq.core.limits.default.max_expression_depth },
+        .knob = .flag,
+    };
     return (try zpq.core.expr.sql_parser.parseSqlJoinPlanRoot(arena, sql, .{
         .ctx = &schemas,
         .footer = engine.join.LocalSchemas.footer,

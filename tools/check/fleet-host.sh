@@ -3,6 +3,7 @@
 #
 #   fleet-host.sh timing HOST LOCK... why HOST must not be used now, or nothing
 #   fleet-host.sh check PAR NICE MEM  in a shipped check directory: every case file answers-only into out/
+#   fleet-host.sh deep MEM            in a shipped check directory: tools/check/deep.py with this host's legs, into out/
 set -u
 case $1 in
 timing)
@@ -55,5 +56,30 @@ check)
     "$2/zig-out/bin/zpq-check" --cases "$1" --zpq "$2/zig-out/bin/zpq" --work "zig-out/fleet-work/$n" --answers-only \
       --reuse-fixtures --manifest "$2/out/$n.txt" > "$2/out/$n.log" 2>&1 || echo "$n" >> "$2/out/failed"' sh {} "$top"
   ;;
-*) echo "usage: fleet-host.sh timing HOST | check PAR NICE MEM" >&2; exit 2 ;;
+deep)
+  # Chains past DuckDB's default depth, held to their exact value by the engines this host can run (deep.py prints which):
+  # Linux and macOS DuckDB under the stack their limits allow, Windows zpq alone. It needs python3 and the DuckDB 2.0 CLI
+  # (ZPQ_DUCKDB, else ~/.cache/zpq-duckdb2/bin-2.0.1/duckdb): a host without either fails here, by name, never skips.
+  mem=${2:-}
+  top=$(pwd)
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "/run/user/$(id -u)" ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  cap=""
+  if [ -n "$mem" ] && command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 2>/dev/null; then
+    cap="systemd-run --user --scope --quiet -p MemoryMax=$mem -p MemorySwapMax=0"
+  fi
+  duck=${ZPQ_DUCKDB:-$HOME/.cache/zpq-duckdb2/bin-2.0.1/duckdb}
+  py=${PYTHON:-python3}
+  mkdir -p out
+  if ! command -v "$py" >/dev/null || [ ! -x "$duck" ]; then
+    echo "deep needs python3 ($py) and the DuckDB 2.0 CLI ($duck) on this host" > out/deep.log
+    echo deep >> out/failed
+    exit 0
+  fi
+  lib=""
+  for f in "$top/zig-out/lib/libzpq.so" "$top/zig-out/lib/libzpq.dylib"; do [ -f "$f" ] && lib="--lib $f"; done
+  # shellcheck disable=SC2086
+  $cap "$py" common/tools/check/deep.py --no-cache --duckdb "$duck" --zpq "$top/zig-out/bin/zpq" $lib \
+    --scratch "$top/out/deep-scratch" --out "$top/out/deep.json" > out/deep.log 2>&1 || echo deep >> out/failed
+  ;;
+*) echo "usage: fleet-host.sh timing HOST | check PAR NICE MEM | deep MEM" >&2; exit 2 ;;
 esac

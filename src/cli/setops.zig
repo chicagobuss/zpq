@@ -15,14 +15,24 @@ const schema = zpq.core.schema;
 const schema_tree = zpq.core.parquet.schema_tree;
 const local_fs = zpq.local_fs;
 
+/// Whose text a query is: what admits it (`sql_parser.Admit`) follows.
+pub const Origin = enum {
+    /// Written by the user, or the user's beside zpq's own (their outer query over scratch files).
+    user,
+    /// Written by zpq from text already admitted.
+    generated,
+};
+
 /// How the combination runs one query. The CLI supplies both; this file knows nothing of its options.
 pub const Stager = struct {
     ptr: *anyopaque,
     /// Run `sql` and write its rows to the Parquet file `out`. `leaf` is true for a branch of the user's query, whose
     /// inputs and CSV options are theirs, and false for a query over the scratch files.
     stage: *const fn (ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void,
-    /// Run `sql` as the user's query: their output, format and flags.
-    finish: *const fn (ptr: *anyopaque, sql: []const u8) anyerror!void,
+    /// Run `sql` as the user's query: their output, format and flags. `origin` says whose expressions it holds: the
+    /// user's (a CTE's outer query, a set operation's trailing ORDER BY and LIMIT), which the query's depth and memory
+    /// limits still govern, or zpq's own from queries it already admitted (a window query's final stage).
+    finish: *const fn (ptr: *anyopaque, sql: []const u8, origin: Origin) anyerror!void,
     /// A diagnostic for the user, as the SQL frontend prints its own.
     say: *const fn (message: []const u8) void,
 };
@@ -437,7 +447,8 @@ pub fn run(
         try select.print(arena, "c{d} AS {s}", .{ i, try quoted(arena, n) });
     }
     const sql = try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}' {s}", .{ select.items, source, compound.tail });
-    try stager.finish(stager.ptr, sql);
+    // The tail is the user's own ORDER BY, LIMIT and OFFSET, which no earlier parse has read.
+    try stager.finish(stager.ptr, sql, .user);
 }
 
 fn silent(_: []const u8) void {}

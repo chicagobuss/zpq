@@ -72,7 +72,7 @@ fi
 # A target build compiles its steps at once, each capped at compile_gb: an aarch64 ReleaseSafe zpq-check peaks at
 # 6.8 GB and its ReleaseFast zpq at 6.0. So a builder holds a target build to compile_gb once per step.
 steps="check-runner:ReleaseSafe cli:ReleaseFast"
-[[ $full == 0 ]] || steps="$steps test-bin:Debug"
+[[ $full == 0 ]] || steps="$steps test-bin:Debug libzpq:ReleaseFast"
 compile_gb=10
 target_gb=$((compile_gb * $(wc -w <<< "$steps")))
 # Liveness and load from the o11y feed; a builder must be idle (live, half its cores free, a quarter of its memory).
@@ -211,6 +211,14 @@ check() {  # host: ship its bundle, run, fetch its manifest, compare it with the
     rsync -a "$h:$d/out/" "$W/hosts/$h/"
     [[ ! -e $W/hosts/$h/failed ]] || echo "runs failed on $h: $(tr '\n' ' ' < "$W/hosts/$h/failed")"
     LC_ALL=C sort "$W/hosts/$h"/*.txt > "$R/answers-$h.txt"
+    # Chains past DuckDB's default depth, on this host's own engines (STACK-SAFETY-070 section 3.3): macOS DuckDB under its
+    # 64 MiB stack limit, Windows zpq against the exact value. The receipt says which legs ran and which were absent.
+    if [[ $full == 1 ]]; then
+      ssh "$h" "cd $d && rm -f out/deep.json out/deep.log && sh common/tools/check/fleet-host.sh deep '$(field "$h" memory_max "")'" || true
+      rsync -a "$h:$d/out/deep.json" "$h:$d/out/deep.log" "$W/hosts/$h/" 2>/dev/null || true
+      "$chk" stage --name "deep-$h" --dir "$R" --kind plain --tier full -- \
+        "$py" tools/check/deep.py --verify "$W/hosts/$h/deep.json"
+    fi
   fi
   "$chk" stage --name "arch-$h" --dir "$R" --kind plain --tier full -- \
     "$chk" manifest-diff "$R/answers-reference.txt" "$R/answers-$h.txt"
@@ -222,7 +230,7 @@ for h in "${free[@]}"; do
 done
 for p in "${pids[@]}"; do wait "$p" || true; done
 wait  # the repeated builds
-expect=(); for h in "${free[@]}"; do expect+=("arch-$h"); done
+expect=(); for h in "${free[@]}"; do expect+=("arch-$h"); [[ $full == 0 || $h == "$me" ]] || expect+=("deep-$h"); done
 
 shard_stages() {
   "$py" -c 'import json, sys
@@ -247,7 +255,7 @@ if [[ $full == 1 ]]; then
     rsync -a "$h:.cache/zpq-fleet/check/receipts/" "$R/" || true
     phase "$s on $h"
   done
-  for s in cases cases-2 cases-3 corpus clickbench os cpu libzpq; do
+  for s in cases cases-2 cases-3 corpus clickbench os cpu deep libzpq; do
     zig build check -Dtier=full -Dshard="$s" -j8 > "$W/log/shard-$s" 2>&1 || true
     expect+=($(shard_stages "$s"))
     phase "shard $s here"

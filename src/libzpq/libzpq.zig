@@ -183,7 +183,12 @@ fn parseOptions(text: []const u8) !Parsed {
         .integer => |n| if (n >= 1 and n <= std.math.maxInt(u32)) @intCast(n) else return error.BadMaxExpressionDepth,
         else => return error.BadMaxExpressionDepth,
     } else null;
-    return .{ .ceiling = ceiling, .budget_wait_ms = wait, .max_expression_depth = depth, .preconnect = parsed.value.preconnect };
+    return .{
+        .ceiling = ceiling,
+        .budget_wait_ms = wait,
+        .max_expression_depth = depth,
+        .preconnect = parsed.value.preconnect,
+    };
 }
 
 export fn zpq_open(options_json: ?[*:0]const u8, out_ctx: ?*?*Ctx, out_error: ?*?[*:0]u8) c_int {
@@ -524,10 +529,19 @@ test "options: a ceiling, a wait, nothing, or an error" {
 
 test "options: max_expression_depth is a whole number of levels from 1, and nothing else" {
     try testing.expectEqual(@as(?u32, null), (try parseOptions("{}")).max_expression_depth);
-    try testing.expectEqual(@as(?u32, null), (try parseOptions("{\"max_expression_depth\": null}")).max_expression_depth);
+    try testing.expectEqual(
+        @as(?u32, null),
+        (try parseOptions("{\"max_expression_depth\": null}")).max_expression_depth,
+    );
     try testing.expectEqual(@as(?u32, 1), (try parseOptions("{\"max_expression_depth\": 1}")).max_expression_depth);
-    try testing.expectEqual(@as(?u32, 20_000), (try parseOptions("{\"max_expression_depth\": 20000}")).max_expression_depth);
-    try testing.expectEqual(@as(?u32, 4_294_967_295), (try parseOptions("{\"max_expression_depth\": 4294967295}")).max_expression_depth);
+    try testing.expectEqual(
+        @as(?u32, 20_000),
+        (try parseOptions("{\"max_expression_depth\": 20000}")).max_expression_depth,
+    );
+    try testing.expectEqual(
+        @as(?u32, 4_294_967_295),
+        (try parseOptions("{\"max_expression_depth\": 4294967295}")).max_expression_depth,
+    );
     // Zero, negative, too big, fractional, text and a boolean are refused, as a misspelt `max_memory` is.
     for ([_][]const u8{ "0", "-1", "4294967296", "1.5", "\"20000\"", "true", "[]" }) |bad| {
         var buf: [96]u8 = undefined;
@@ -542,13 +556,19 @@ test "options: max_expression_depth is a whole number of levels from 1, and noth
     try testing.expectEqual(@as(c_int, -1), zpq_open("{\"max_expression_depth\": 0}", &ctx, &err));
     defer zpq_free(err);
     try testing.expectEqual(@as(?*Ctx, null), ctx);
-    try testing.expectEqualStrings("{\"error\":\"invalid_argument\",\"reason\":\"BadMaxExpressionDepth\"}", std.mem.span(err.?));
+    try testing.expectEqualStrings(
+        "{\"error\":\"invalid_argument\",\"reason\":\"BadMaxExpressionDepth\"}",
+        std.mem.span(err.?),
+    );
 }
 
 /// `SELECT count(*) AS n FROM 'mixed_codec.parquet' WHERE a < 1 + 1 + ...`, `terms` of them.
 fn chainRequest(a: std.mem.Allocator, terms: usize, extra: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "{\"sql\":\"SELECT count(*) AS n FROM 'ci/fixtures/parquet/mixed_codec.parquet' WHERE a < 1");
+    try out.appendSlice(
+        a,
+        "{\"sql\":\"SELECT count(*) AS n FROM 'ci/fixtures/parquet/mixed_codec.parquet' WHERE a < 1",
+    );
     for (1..terms) |_| try out.appendSlice(a, " + 1");
     try out.appendSlice(a, "\"");
     try out.appendSlice(a, extra);
@@ -578,7 +598,14 @@ test "a context's max_expression_depth admits longer chains, and a request canno
     defer testing.allocator.free(refused);
     errdefer std.debug.print("refused: {s}\n", .{refused[0..@min(refused.len, 400)]});
     try testing.expect(std.mem.indexOf(u8, refused, "\"reason\":\"QueryTooDeep\"") != null);
-    try testing.expect(std.mem.indexOf(u8, refused, "the query's expressions are 1507 levels deep and the limit is 1000, as DuckDB's is; the max_expression_depth option of zpq_open raises it") != null);
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            refused,
+            "the query's expressions are 1507 levels deep and the limit is 1000, as DuckDB's is; " ++
+                "the max_expression_depth option of zpq_open raises it",
+        ) != null,
+    );
     // A request that names the setting changes nothing: the service skips fields it does not know.
     const named = try chainRequest(a, 1_500, ",\"max_expression_depth\":100000");
     const still = try runSql(default_ctx.?, named);
@@ -587,7 +614,10 @@ test "a context's max_expression_depth admits longer chains, and a request canno
     try testing.expect(std.mem.indexOf(u8, still, "\"reason\":\"QueryTooDeep\"") != null);
     // The context that was opened with it answers: `a` is 0, 1, 2, ... so 1,500 rows are below 1,500.
     var raised: ?*Ctx = null;
-    try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 1507}", &raised, null));
+    try testing.expectEqual(
+        @as(c_int, 0),
+        zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 1507}", &raised, null),
+    );
     defer zpq_close(raised);
     const answered = try runSql(raised.?, chain);
     defer testing.allocator.free(answered);
@@ -595,12 +625,21 @@ test "a context's max_expression_depth admits longer chains, and a request canno
     try testing.expect(std.mem.indexOf(u8, answered, "{\\\"n\\\":1500}") != null);
     // One level less is the limit one past it: refused, naming the depth and the limit.
     var tight: ?*Ctx = null;
-    try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 1506}", &tight, null));
+    try testing.expectEqual(
+        @as(c_int, 0),
+        zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 1506}", &tight, null),
+    );
     defer zpq_close(tight);
     const past = try runSql(tight.?, chain);
     defer testing.allocator.free(past);
     errdefer std.debug.print("past: {s}\n", .{past[0..@min(past.len, 400)]});
-    try testing.expect(std.mem.indexOf(u8, past, "the query's expressions are 1507 levels deep and the limit is 1506; the max_expression_depth option") != null);
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            past,
+            "the query's expressions are 1507 levels deep and the limit is 1506; the max_expression_depth option",
+        ) != null,
+    );
 }
 
 test "a chain whose tree exceeds the request's max_memory is refused by the memory diagnostic" {
@@ -610,7 +649,10 @@ test "a chain whose tree exceeds the request's max_memory is refused by the memo
     defer arena.deinit();
     const a = arena.allocator();
     var ctx: ?*Ctx = null;
-    try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 100000}", &ctx, null));
+    try testing.expectEqual(
+        @as(c_int, 0),
+        zpq_open("{\"max_memory\": \"256MB\", \"max_expression_depth\": 100000}", &ctx, null),
+    );
     defer zpq_close(ctx);
     // 20,000 terms: a tree of several MB, over a budget of 1 MB; the same query answers on a budget that holds it.
     const small = try runSql(ctx.?, try chainRequest(a, 20_000, ",\"max_memory\":\"1MB\""));

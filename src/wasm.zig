@@ -43,7 +43,12 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
     if (req.value.max_memory == 0 or req.value.max_memory > 512 << 20) return error.BadMaxMemory;
     if (req.value.threads == 0 or req.value.threads > 8) return error.BadThreadCount;
     if (!@import("builtin").cpu.has(.wasm, .atomics) and req.value.threads != 1) return error.ThreadsUnavailable;
-    const query = try zpq.core.expr.sql_parser.parseSqlQuery(gpa, req.value.sql);
+    // The parse draws on the request's own budget, as every entry's does.
+    const query = try zpq.core.expr.sql_parser.parseSqlQueryWith(
+        gpa,
+        req.value.sql,
+        .{ .max_memory = req.value.max_memory },
+    );
     defer query.deinit(gpa);
     if (!std.mem.eql(u8, query.table_name, "input")) return error.ExpectedInputTable;
     if (!query.is_aggregate) return error.AggregateSqlOnly;

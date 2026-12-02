@@ -16,7 +16,14 @@ const stack_guard = @import("../stack_guard.zig");
 
 const interval_marker = sql_literals.frame_interval;
 
-pub const Error = error{ OutOfMemory, SqlParseError, WindowNotSupported, SelectAliasRequired, QueryTooDeep, ExceededMemoryBudget };
+pub const Error = error{
+    OutOfMemory,
+    SqlParseError,
+    WindowNotSupported,
+    SelectAliasRequired,
+    QueryTooDeep,
+    ExceededMemoryBudget,
+};
 
 /// Why a window query is refused, for the message.
 pub const Refusal = struct {
@@ -720,7 +727,13 @@ pub fn build(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, c
 /// Plan the query `text` (a NUL-terminated SELECT as the parser reads it). Strings of the plan are allocated from
 /// `arena`. The text is the user's, so both of its parses (the query, and its QUALIFY predicate read apart) are
 /// admitted by `admit`; the text the planner writes for its stages is not.
-pub fn buildWith(arena: std.mem.Allocator, full_text: [:0]const u8, why: *Refusal, columns: ?[]const []const u8, admit: sql_parser.Admit) Error!wp.Plan {
+pub fn buildWith(
+    arena: std.mem.Allocator,
+    full_text: [:0]const u8,
+    why: *Refusal,
+    columns: ?[]const []const u8,
+    admit: sql_parser.Admit,
+) Error!wp.Plan {
     const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp);
     var error_msg: [*c]const u8 = null;
@@ -1026,7 +1039,12 @@ test "windows: a RANGE offset is refused where no key or offset of the query rea
 /// The one select item of `text`'s final query, as the parser reads it back.
 fn finalItem(a: std.mem.Allocator, lp: *c.arena_t, items: []const u8) !*c.LpNode {
     var msg: [*c]const u8 = null;
-    const stmts = try sql_parser.parseAll(try std.fmt.allocPrintSentinel(a, "SELECT {s} FROM t", .{items}, 0), lp, &msg, null);
+    const stmts = try sql_parser.parseAll(
+        try std.fmt.allocPrintSentinel(a, "SELECT {s} FROM t", .{items}, 0),
+        lp,
+        &msg,
+        null,
+    );
     const rc: *c.LpNode = stmts.*.items[0].*.u.select.result_columns.items[0];
     return rc.u.result_column.expr;
 }
@@ -1140,6 +1158,30 @@ test "any arithmetic over window calls keeps its structure through the flat text
     try std.testing.expect(checked > 100);
 }
 
+test "a QUALIFY of 992 constant operators is admitted and 993 are refused, as DuckDB 2.0.1 holds them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: Refusal = .{};
+    const saved = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = muted;
+    defer sql_parser.diagnostic_fn = saved;
+    const Case = struct { terms: usize, admitted: bool };
+    for ([_]Case{ .{ .terms = 992, .admitted = true }, .{ .terms = 993, .admitted = false } }) |case| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, "SELECT id, rank() OVER (ORDER BY id) AS r FROM t QUALIFY r <= 1");
+        for (0..case.terms) |_| try text.appendSlice(a, " + 1");
+        const got = build(a, try a.dupeSentinel(u8, text.items, 0), &why, &.{"id"});
+        if (case.admitted) {
+            // Past the depth check the plan is built: the chain reaches the last stage flat.
+            const plan = try got;
+            try std.testing.expect(plan.final_where.len > 0);
+        } else try std.testing.expectError(error.QueryTooDeep, got);
+    }
+}
+
+fn muted(_: []const u8) void {}
+
 /// The limit raised past these tests' chains, as `--max-expression-depth` does: they are about how a chain is written.
 const long_chains: sql_parser.Admit = .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
 
@@ -1161,7 +1203,12 @@ test "a long chain over a window call reaches the final stage as a chain, and it
         const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer c.arena_destroy(lp);
         var msg: [*c]const u8 = null;
-        const reread = try sql_parser.parseAll(try std.fmt.allocPrintSentinel(a, "SELECT 1 FROM t WHERE {s}", .{plan.final_where}, 0), lp, &msg, null);
+        const reread = try sql_parser.parseAll(
+            try std.fmt.allocPrintSentinel(a, "SELECT 1 FROM t WHERE {s}", .{plan.final_where}, 0),
+            lp,
+            &msg,
+            null,
+        );
         try std.testing.expect(reread != null and reread.*.count == 1);
     }
     var sum: std.ArrayList(u8) = .empty;

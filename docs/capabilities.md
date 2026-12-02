@@ -110,8 +110,8 @@ yet, a refusal of the query after its CTEs ran exits 1 (as does any refusal afte
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a
 run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions do. A chain of 993 operators (`a + b + ...`) answers
-and 994 is refused as `QueryTooDeep` (exit 2), as DuckDB refuses it, in a select list, GROUP BY and ORDER BY; a WHERE, ON or QUALIFY
-comparison over the chain is a level of its own, so it holds 992, 991 and 991. A subquery held by an expression (`IN (SELECT ...)`,
+and 994 is refused as `QueryTooDeep` (exit 2), as DuckDB refuses it, in a select list, GROUP BY and ORDER BY; a WHERE or QUALIFY
+comparison over the chain is a level of its own, so it holds 992, and a join's `ON a.id = b.id AND b.id < chain` holds 991. A subquery held by an expression (`IN (SELECT ...)`,
 `EXISTS`, a scalar subquery) costs six levels, as it does DuckDB; a derived table, a CTE and the branch of a set operation start
 afresh. The refusal gives the query's own depth. `--max-expression-depth N` raises the limit to N, any whole number from 1; libzpq takes
 it as the `max_expression_depth` option of `zpq_open`, and the service and the Lambda as the operator's `ZPQ_MAX_EXPRESSION_DEPTH`,
@@ -119,7 +119,10 @@ never as a request field (a request that named it could raise its own admission 
 chains only. Parentheses, calls, CASE, subqueries and CTEs are held to what the parser reads (1000 levels) and to the thread's stack
 whatever N is, so raising it cannot overflow a stack, where DuckDB's setting can; the refusal of a nesting says so and names no flag.
 A long chain is bounded by memory: its text and its tree are drawn from the query's `--max-memory` as it is parsed, and past that it is
-refused with the memory diagnostic before the tree is built. A computed expression is still held to 32 levels until the expression
+refused with the memory diagnostic before the tree is built. Every entry names that budget: the CLI's `--max-memory` (the available memory when it names none), the request's
+`max_memory` in libzpq and the service, and the request's `max_memory` in the browser build; the unit tests' own two-argument entries alone
+name none, and a parse there is unbounded. A CTE's or a derived table's outer query and a set operation's trailing clauses are the user's own
+text, and are held to both the limit and the budget before the first stage runs. A computed expression is still held to 32 levels until the expression
 core lifts that (`ExpressionTooDeep`), so past 32 only a chain of constants answers. `a // b // c` is written as nested calls and so is
 refused as nesting, well below the limit. Past 1000, results are checked against DuckDB with its limit and stack raised, against
 PostgreSQL 16 and against exact arithmetic.

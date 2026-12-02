@@ -497,7 +497,11 @@ const QueryOptions = struct {
                     return error.BadArgs;
                 };
                 self.max_expression_depth = zpq.core.limits.parseDepth(v) orelse {
-                    diagnosticPrint("zpq query: invalid --max-expression-depth: {s} (a whole number of levels, 1 or more; DuckDB's default is 1000)\n", .{v});
+                    diagnosticPrint(
+                        "zpq query: invalid --max-expression-depth: {s} (a whole number of levels, 1 or more; " ++
+                        "DuckDB's default is 1000)\n",
+                        .{v},
+                    );
                     return error.BadArgs;
                 };
             } else if (std.mem.eql(u8, tok, "--row-group-size")) {
@@ -573,11 +577,11 @@ const SetopStager = struct {
         try runParsed(self.init, &o, self.diag, self.arena);
     }
 
-    fn finish(ptr: *anyopaque, sql: []const u8) anyerror!void {
+    fn finish(ptr: *anyopaque, sql: []const u8, origin: setops.Origin) anyerror!void {
         const self: *SetopStager = @ptrCast(@alignCast(ptr));
         var o = self.options.*;
         o.query = sql;
-        o.internal_text = true;
+        o.internal_text = origin == .generated;
         if (self.readsScratch(sql)) parquetInputs(&o);
         o.protect = self.collected.items;
         try runParsed(self.init, &o, self.diag, self.arena);
@@ -597,6 +601,19 @@ fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.core.ex
         .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env),
         .knob = .flag,
     };
+}
+
+/// The text of a staged query that the user wrote (every CTE and derived table, the outer query, a set operation's
+/// branches and its trailing clauses), admitted before the first stage runs: a refusal then costs no stage's work, and
+/// exits as every refusal before execution does. Each is admitted again as it runs, for what a rewrite changes.
+fn preflight(
+    arena: std.mem.Allocator,
+    options: *const QueryOptions,
+    env: std.process.Environ,
+    texts: []const []const u8,
+) !void {
+    const admit = admission(options, env);
+    for (texts) |text| try zpq.core.expr.sql_parser.admitText(arena, text, admit);
 }
 
 /// The options a set operation runs one of its queries into the scratch file `out` with: the user's execution
@@ -814,6 +831,10 @@ fn runParsedOnce(
             } else null;
             const dir = try cte.scratchDir(arena, clean, out_dir);
             const plan: sql_cte.Plan = (try planCte(arena, clean, dir)).?;
+            var texts: std.ArrayList([]const u8) = .empty;
+            for (plan.stages) |stage| try texts.append(arena, stage.sql);
+            try texts.append(arena, plan.sql);
+            try preflight(arena, options, env, texts.items);
             var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena, .cte_dir = dir };
             return cte.run(gpa, io, plan, dir, stager.interface());
         }
@@ -933,7 +954,16 @@ fn runParsedOnce(
                 return error.WindowNotSupported;
             };
             var why: zpq.core.expr.sql_windows.Refusal = .{};
-            const plan = zpq.core.expr.sql_windows.buildWith(arena, text, &why, zpq.core.expr.sql_columns.tableColumns(arena, starred, .{ .ctx = &star_names, .names = ColumnNames.of }), admission(options, env)) catch |err| {
+            const plan = zpq.core.expr.sql_windows.buildWith(
+                arena,
+                text,
+                &why,
+                zpq.core.expr.sql_columns.tableColumns(arena, starred, .{
+                    .ctx = &star_names,
+                    .names = ColumnNames.of,
+                }),
+                admission(options, env),
+            ) catch |err| {
                 switch (err) {
                     error.WindowNotSupported => diagnosticPrint("sql: {s}\n", .{why.text()}),
                     error.SelectAliasRequired => diagnosticPrint("sql: a select item of a window query needs an alias (AS name)\n", .{}),
@@ -953,6 +983,13 @@ fn runParsedOnce(
                 diagnosticPrint("zpq query: --explain is not supported for a set operation\n", .{});
                 return error.BadArgs;
             }
+            var texts: std.ArrayList([]const u8) = .empty;
+            try texts.appendSlice(arena, compound.leaves);
+            if (compound.tail.len > 0) try texts.append(
+                arena,
+                try std.fmt.allocPrint(arena, "SELECT 1 FROM 't' {s}", .{compound.tail}),
+            );
+            try preflight(arena, options, env, texts.items);
             var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena };
             const out_dir: ?[]const u8 = if (output) |o| blk: {
                 if (std.mem.eql(u8, o, "-") or std.mem.startsWith(u8, o, "s3://")) break :blk null;
@@ -998,7 +1035,12 @@ fn runParsedOnce(
             defer schemas.save(memo);
             defer schemas.deinit();
             const sql = zpq.core.expr.sql_parser;
-            const pq = (try sql.parseSqlJoinPlanRoot(arena, q_str, .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer, .prefetch = zpq.frontend.JoinSchemas.prefetch }, root, admission(options, env))) orelse
+            const join_schemas: zpq.core.expr.sql_parser.Schemas = .{
+                .ctx = &schemas,
+                .footer = zpq.frontend.JoinSchemas.footer,
+                .prefetch = zpq.frontend.JoinSchemas.prefetch,
+            };
+            const pq = (try sql.parseSqlJoinPlanRoot(arena, q_str, join_schemas, root, admission(options, env))) orelse
                 try sql.parseSqlPlanWith(arena, q_str, admission(options, env));
             parsed_join = pq.syntax.?.join;
             remote_join = schemas.local.remote_seen;

@@ -595,20 +595,24 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         // A raised depth limit changes no answer (STACK-SAFETY-070 section 3.3, test 5): the same cases through the
         // same CLI, as it is and with `--max-expression-depth` raised past anything a case holds, hash alike case for
         // case, but for the cases that declare a depth refusal, which the raised limit removes.
-        for (parts, 1..) |files, i| if (add(b, &stages, wanted, runner, dir, tier_name, b.fmt("depth-parity-{d}", .{i}), "plain", 2400)) |r| {
+        for (parts, 1..) |files, i| {
+            const name = b.fmt("depth-parity-{d}", .{i});
+            const r = add(b, &stages, wanted, runner, dir, tier_name, name, "plain", 2400) orelse continue;
             var script: std.ArrayList(u8) = .empty;
             script.appendSlice(b.allocator, "set -e; c=\"") catch @panic("OOM");
             for (files) |f| script.print(b.allocator, " --cases {s}", .{f}) catch @panic("OOM");
             script.appendSlice(b.allocator, "\"; w=\"$4\"; " ++
-                "\"$1\" $c --zpq \"$2\" --work \"$w\" --python \"$3\" --answers-only --manifest \"$w-default.txt\" >/dev/null; " ++
-                "\"$1\" $c --zpq \"$2\" --work \"$w\" --answers-only --reuse-fixtures --max-expression-depth 100000 " ++
-                "--manifest \"$w-raised.txt\" >/dev/null; \"$1\" manifest-diff \"$w-default.txt\" \"$w-raised.txt\"") catch @panic("OOM");
+                "\"$1\" $c --zpq \"$2\" --work \"$w\" --python \"$3\" --answers-only --leave-out-depth-limited " ++
+                "--manifest \"$w-default.txt\" >/dev/null; " ++
+                "\"$1\" $c --zpq \"$2\" --work \"$w\" --answers-only --reuse-fixtures --leave-out-depth-limited " ++
+                "--max-expression-depth 100000 --manifest \"$w-raised.txt\" >/dev/null; " ++
+                "\"$1\" manifest-diff \"$w-default.txt\" \"$w-raised.txt\"") catch @panic("OOM");
             r.addArgs(&.{ "--", "sh", "-c", script.items, "depth-parity" });
             r.addArtifactArg(runner);
             r.addArtifactArg(fast.cli);
             r.addArg(python);
             r.addArg(b.pathJoin(&.{ parquet_dir, b.fmt("check-work-depth-{d}", .{i}) }));
-        };
+        }
         if (add(b, &stages, wanted, runner, dir, tier_name, "contracts", "contracts", 1200)) |r| {
             r.addArgs(&.{ "--", python, "tools/check/contracts.py" });
             r.addArtifactArg(fast.cli);
@@ -618,14 +622,19 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         // Past DuckDB's default expression depth (STACK-SAFETY-070 section 3.3): zpq with its limit raised, DuckDB with
         // its limit and stack raised, PostgreSQL 16 and exact arithmetic (tools/check/deep.py). It starts a PostgreSQL
         // server of its own in the tier's scratch and stops it again; an engine's answer is never cached in a full run.
-        // Linux only: neither engine's stack can be raised elsewhere, where the exact value, checked here, is what zpq
-        // answers.
-        if (b.graph.host.result.os.tag == .linux) if (add(b, &stages, wanted, runner, dir, tier_name, "deep", "plain", 3600)) |r| {
-            r.addArgs(&.{ "--", python, "tools/check/deep.py", "--no-cache", "--duckdb", duckdb, "--scratch", b.pathJoin(&.{ parquet_dir, "check-work-deep" }), "--zpq" });
+        // Every host runs it and each runs the legs its limits allow: Linux both engines, macOS both within its 64 MiB
+        // stack limit, Windows zpq against the exact value alone (it has no `ulimit` to raise an engine's stack, and no
+        // libzpq). A leg a host cannot run is reported absent in the receipt, never as passed.
+        if (add(b, &stages, wanted, runner, dir, tier_name, "deep", "plain", 3600)) |r| {
+            const scratch = b.pathJoin(&.{ parquet_dir, "check-work-deep" });
+            r.addArgs(&.{ "--", python, "tools/check/deep.py", "--no-cache", "--duckdb", duckdb });
+            r.addArgs(&.{ "--scratch", scratch, "--zpq" });
             r.addArtifactArg(fast.cli);
-            r.addArg("--lib");
-            r.addArtifactArg(fast.libzpq_shared);
-        };
+            if (b.graph.host.result.os.tag != .windows) {
+                r.addArg("--lib");
+                r.addArtifactArg(fast.libzpq_shared);
+            }
+        }
         // The C ABI plain and under ASan, the Python binding and the CLI/libzpq/Lambda byte parity; it builds its own.
         if (add(b, &stages, wanted, runner, dir, tier_name, "libzpq", "plain", 3600)) |r| {
             r.addArgs(&.{ "--", "bash", "tests/libzpq/run.sh" });

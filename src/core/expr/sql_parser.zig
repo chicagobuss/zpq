@@ -39,7 +39,10 @@ comptime {
 /// already admitted, takes none.
 pub const Admit = struct {
     limits: limits.Limits = limits.default,
-    /// The query's `max_memory`: what its text and its parse hold together. Null: unbounded.
+    /// The query's `max_memory`: what its text and its parse hold together. Null: the parse is not bounded, which only
+    /// the two-argument convenience entries (`parseSqlPlan`, `parseSqlQuery`, `sql_windows.build`: tests) do. The CLI
+    /// passes the query's `--max-memory`, or the available memory when it names none; the service and libzpq pass the
+    /// request's budget; WASM passes the request's `max_memory`.
     max_memory: ?usize = null,
     /// What raises the depth limit where the query came from, which the refusal names.
     knob: Knob = .none,
@@ -82,10 +85,14 @@ pub fn parseAll(
     }
     if (admit) |a| if (a.max_memory) |budget| {
         // The parse draws from the budget as it builds the tree: the C arena counts the bytes it hands out and the
-        // parser stops, between tokens, once they pass what is left.
+        // parser stops, between tokens, once they pass what is left. What the arena already holds counts first: a
+        // second parse into one arena (a window query's QUALIFY, read after the query itself) draws on what the first
+        // left, so two trees never hold twice the budget.
         const text = std.mem.len(sql);
-        if (text >= budget) return error.ExceededMemoryBudget;
-        c.arena_set_limit(lp_arena, budget - text);
+        var held: usize = 0;
+        c.arena_stats(lp_arena, &held, null, null);
+        if (text + held >= budget) return error.ExceededMemoryBudget;
+        c.arena_set_limit(lp_arena, budget - text - held);
     };
     var code: c_int = -1;
     const stmts = c.lp_parse_all_code(sql, lp_arena, error_msg, &code);
@@ -120,7 +127,10 @@ fn admitDepth(stmts: [*c]c.LpNodeList, admit: Admit) error{ QueryTooDeep, OutOfM
     };
     // DuckDB's own limit is the default's, and says so where it is still the one in force.
     const same = if (limit == limits.default.max_expression_depth) ", as DuckDB's is" else "";
-    diagnosticPrint("sql: the query's expressions are {d} levels deep and the limit is {d}{s}{s}\n", .{ depth, limit, same, raise });
+    diagnosticPrint(
+        "sql: the query's expressions are {d} levels deep and the limit is {d}{s}{s}\n",
+        .{ depth, limit, same, raise },
+    );
     return error.QueryTooDeep;
 }
 
@@ -1441,6 +1451,11 @@ pub fn parseSqlQuery(allocator: std.mem.Allocator, sql: []const u8) !ParsedQuery
     return parseSql(false, allocator, sql, .{});
 }
 
+/// `parseSqlQuery` with the text admitted by `admit`: the browser build's entry, which knows its request's budget.
+pub fn parseSqlQueryWith(allocator: std.mem.Allocator, sql: []const u8, admit: Admit) !ParsedQuery {
+    return parseSql(false, allocator, sql, admit);
+}
+
 /// Production SQL carries owned syntax to the schema binder; legacy fragment strings remain a compatibility API.
 /// What the frontend asks of the files a join names: their footers, read however the caller reads files.
 pub const Schemas = struct {
@@ -1462,7 +1477,13 @@ pub fn parseSqlJoinPlan(allocator: std.mem.Allocator, sql: []const u8, schemas: 
 }
 
 /// The text is the user's, so its one parse is admitted by `admit`; the pieces the binder unparses from it are not.
-pub fn parseSqlJoinPlanRoot(allocator: std.mem.Allocator, sql: []const u8, schemas: Schemas, root_path: ?[]const u8, admit: Admit) !?ParsedQuery {
+pub fn parseSqlJoinPlanRoot(
+    allocator: std.mem.Allocator,
+    sql: []const u8,
+    schemas: Schemas,
+    root_path: ?[]const u8,
+    admit: Admit,
+) !?ParsedQuery {
     // The binder reads the query as the single-table parser does, once folded; its pieces parse with the same markers.
     var report: literals.Report = .{};
     const folded = try fold(allocator, sql, &report);
@@ -1693,6 +1714,40 @@ fn updatePredicate(allocator: std.mem.Allocator, predicate: []const u8, markers:
     return pq.syntax.?.filter orelse error.SqlParseError;
 }
 
+/// Reads `sql` as `parseSqlPlanWith` would, only to admit it: a query too deep or too big for `admit` is refused, and
+/// anything else (a syntax error, a shape the planners refuse) is left for the real parse to report. A staged query
+/// calls it on the text it will run before its first stage does, so a refusal costs no stage's work.
+pub fn admitText(
+    allocator: std.mem.Allocator,
+    sql: []const u8,
+    admit: Admit,
+) error{ QueryTooDeep, ExceededMemoryBudget, OutOfMemory }!void {
+    var report: literals.Report = .{};
+    // The folds report their own failures when the query is read for real; here they only decide what the parser sees.
+    const saved = diagnostic_fn;
+    diagnostic_fn = muteDiagnostics;
+    defer diagnostic_fn = saved;
+    const folded = fold(
+        allocator,
+        sql,
+        &report,
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+    defer allocator.free(folded);
+    const text = rewriteChain(
+        allocator,
+        folded,
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+    defer allocator.free(text);
+    // The admission's own refusal is what is to be heard.
+    diagnostic_fn = saved;
+    const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp_arena);
+    var message: [*c]const u8 = null;
+    _ = try parseAll(text, lp_arena, &message, admit);
+}
+
+fn muteDiagnostics(_: []const u8) void {}
+
 /// `parseSqlPlanWith` under the default limits.
 pub fn parseSqlPlan(allocator: std.mem.Allocator, sql: []const u8) !ParsedQuery {
     return parseSql(true, allocator, sql, .{});
@@ -1877,7 +1932,14 @@ pub fn parserText(allocator: std.mem.Allocator, sql: []const u8) !?[:0]u8 {
 
 /// A query `fold` rewrote, read with the markers it chose: a join's probe and build queries are its pieces.
 /// `join_rows`: the query is a join's probe, whose plain rows run as groups (`rowsAsGroups`).
-fn parseFolded(comptime structured: bool, allocator: std.mem.Allocator, folded_sql: []const u8, markers: literals.Markers, admit: ?Admit, join_rows: bool) !ParsedQuery {
+fn parseFolded(
+    comptime structured: bool,
+    allocator: std.mem.Allocator,
+    folded_sql: []const u8,
+    markers: literals.Markers,
+    admit: ?Admit,
+    join_rows: bool,
+) !ParsedQuery {
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
 
@@ -3820,7 +3882,14 @@ test "a join's plain rows parse as their groups, with a hidden count to repeat b
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const markers: literals.Markers = .{};
-    const q = try parseFolded(true, a, "SELECT q, kind AS k FROM 't' WHERE q > 1 ORDER BY id DESC, k LIMIT 5 OFFSET 2", markers, null, true);
+    const q = try parseFolded(
+        true,
+        a,
+        "SELECT q, kind AS k FROM 't' WHERE q > 1 ORDER BY id DESC, k LIMIT 5 OFFSET 2",
+        markers,
+        null,
+        true,
+    );
     try std.testing.expect(q.is_aggregate);
     // Keys: the two items and the ORDER BY term no item gives. Hidden: that term, then the count.
     try std.testing.expectEqual(@as(usize, 3), q.syntax.?.keys.?.len);
@@ -3841,12 +3910,18 @@ test "a join's plain rows parse as their groups, with a hidden count to repeat b
     try std.testing.expectEqual(@as(usize, 0), plain.result_order.keys.len);
     // A query that groups, aggregates or is DISTINCT already is as it was; so is any query that is no join's.
     for ([_][]const u8{ "SELECT q, count(*) AS n FROM 't' GROUP BY q", "SELECT count(*) AS n FROM 't'", "SELECT DISTINCT q FROM 't'" }) |sql| {
-        try std.testing.expectEqual(@as(?usize, null), (try parseFolded(true, a, sql, markers, null, true)).result_order.repeat);
+        try std.testing.expectEqual(
+            @as(?usize, null),
+            (try parseFolded(true, a, sql, markers, null, true)).result_order.repeat,
+        );
     }
     const single = try parseFolded(true, a, "SELECT q FROM 't'", markers, null, false);
     try std.testing.expect(!single.is_aggregate);
     try std.testing.expectError(error.JoinRowsShape, parseFolded(true, a, "SELECT * FROM 't'", markers, null, true));
-    try std.testing.expectError(error.JoinRowsShape, parseFolded(true, a, "SELECT q + 1 FROM 't'", markers, null, true));
+    try std.testing.expectError(
+        error.JoinRowsShape,
+        parseFolded(true, a, "SELECT q + 1 FROM 't'", markers, null, true),
+    );
 }
 
 test "an ORDER BY name that is a select alias is that item, quoted or not, whatever a column is called" {
@@ -3920,7 +3995,11 @@ const DeepRead = struct {
             return;
         };
         // Read through the raised limit: what is measured is the walks, not the refusal of a chain this long.
-        _ = parseSqlPlanWith(arena.allocator(), text, .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } }) catch |err| switch (err) {
+        _ = parseSqlPlanWith(
+            arena.allocator(),
+            text,
+            .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } },
+        ) catch |err| switch (err) {
             // The refusal the lowering makes, by name, of a tree that deep: `MAX_EXPR_DEPTH`.
             error.ExpressionTooDeep => {},
             error.UnexpectedChar => if (self.shape != 4) {
@@ -4063,7 +4142,7 @@ fn chainSql(a: std.mem.Allocator, head: []const u8, link: []const u8, links: usi
     return out.toOwnedSliceSentinel(a, 0);
 }
 
-test "a query's depth counts expression nodes, one level for a run of one AND or OR, and six for a subquery in an expression" {
+test "a query's depth counts expression nodes: a run of AND or OR once, a subquery six" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4075,23 +4154,47 @@ test "a query's depth counts expression nodes, one level for a run of one AND or
     // Parentheses are no level: the grammar keeps no node for them.
     try std.testing.expectEqual(@as(c_long, 3), try levelsOf("SELECT ((1 + 1) + 1)"));
     // A chain of k operators is k + 1 levels; a comparison over it is one more.
-    try std.testing.expectEqual(@as(c_long, 994), try levelsOf(try chainSql(a, "SELECT 1", " + 1", 993, " AS x FROM t")));
-    try std.testing.expectEqual(@as(c_long, 994), try levelsOf(try chainSql(a, "SELECT 1 FROM t WHERE i < 1", " + 1", 992, "")));
+    try std.testing.expectEqual(
+        @as(c_long, 994),
+        try levelsOf(try chainSql(a, "SELECT 1", " + 1", 993, " AS x FROM t")),
+    );
+    try std.testing.expectEqual(
+        @as(c_long, 994),
+        try levelsOf(try chainSql(a, "SELECT 1 FROM t WHERE i < 1", " + 1", 992, "")),
+    );
     // A run of one AND is one level, 5,000 terms or three, and so is a run of OR; the terms are one level each below
     // it.
     const terms = try levelsOf(try chainSql(a, "SELECT 1 FROM t WHERE i = 1", " AND i = 1", 5_000, ""));
     try std.testing.expectEqual(@as(c_long, 3), terms);
-    try std.testing.expectEqual(@as(c_long, 3), try levelsOf(try chainSql(a, "SELECT 1 FROM t WHERE i = 1", " OR i = 1", 5_000, "")));
+    try std.testing.expectEqual(
+        @as(c_long, 3),
+        try levelsOf(try chainSql(a, "SELECT 1 FROM t WHERE i = 1", " OR i = 1", 5_000, "")),
+    );
     // A different operator between them is a level of its own, and so is a nested group on the right.
-    try std.testing.expectEqual(@as(c_long, 4), try levelsOf("SELECT 1 FROM t WHERE i = 1 AND (i = 1 OR i = 2 OR i = 3)"));
-    try std.testing.expectEqual(@as(c_long, 5), try levelsOf("SELECT 1 FROM t WHERE i = 1 AND (i = 1 AND (i = 2 AND i = 3))"));
+    try std.testing.expectEqual(
+        @as(c_long, 4),
+        try levelsOf("SELECT 1 FROM t WHERE i = 1 AND (i = 1 OR i = 2 OR i = 3)"),
+    );
+    try std.testing.expectEqual(
+        @as(c_long, 5),
+        try levelsOf("SELECT 1 FROM t WHERE i = 1 AND (i = 1 AND (i = 2 AND i = 3))"),
+    );
     // A subquery an expression holds binds with that expression's depth, and costs DuckDB six levels: the `IN` and
     // five.
     const plain = try levelsOf("SELECT 1 FROM t WHERE i < 1 + 1");
     try std.testing.expectEqual(@as(c_long, 3), plain);
-    try std.testing.expectEqual(plain + 6, try levelsOf("SELECT 1 FROM t WHERE i IN (SELECT i FROM u WHERE i < 1 + 1)"));
-    try std.testing.expectEqual(plain + 6, try levelsOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE i < 1 + 1)"));
-    try std.testing.expectEqual(plain + 12, try levelsOf("SELECT 1 FROM t WHERE i IN (SELECT i FROM u WHERE i IN (SELECT i FROM v WHERE i < 1 + 1))"));
+    try std.testing.expectEqual(
+        plain + 6,
+        try levelsOf("SELECT 1 FROM t WHERE i IN (SELECT i FROM u WHERE i < 1 + 1)"),
+    );
+    try std.testing.expectEqual(
+        plain + 6,
+        try levelsOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE i < 1 + 1)"),
+    );
+    try std.testing.expectEqual(
+        plain + 12,
+        try levelsOf("SELECT 1 FROM t WHERE i IN (SELECT i FROM u WHERE i IN (SELECT i FROM v WHERE i < 1 + 1))"),
+    );
     // A derived table, a CTE and a compound branch start afresh.
     try std.testing.expectEqual(plain, try levelsOf("SELECT i FROM (SELECT i FROM t WHERE i < 1 + 1) d"));
     try std.testing.expectEqual(plain, try levelsOf("WITH c AS (SELECT i FROM t WHERE i < 1 + 1) SELECT i FROM c"));
@@ -4134,14 +4237,29 @@ test "the default limit admits a chain of 993 operators and refuses 994, in each
         .{ .name = "WHERE", .head = "SELECT 1 FROM t WHERE i < i", .link = " + i", .tail = "", .most = 992 },
         .{ .name = "GROUP BY", .head = "SELECT count(*) FROM t GROUP BY i", .link = " + i", .tail = "", .most = 993 },
         .{ .name = "ORDER BY", .head = "SELECT i FROM t ORDER BY i", .link = " + i", .tail = "", .most = 993 },
-        .{ .name = "ON", .head = "SELECT 1 FROM t a JOIN t b ON a.i = b.i + 1", .link = " + 1", .tail = "", .most = 991 },
-        .{ .name = "HAVING", .head = "SELECT i, count(*) FROM t GROUP BY i HAVING count(*) + 1", .link = " + 1", .tail = " > 0", .most = 991 },
+        .{
+            .name = "ON",
+            .head = "SELECT 1 FROM t a JOIN t b ON a.i = b.i + 1",
+            .link = " + 1",
+            .tail = "",
+            .most = 991,
+        },
+        .{
+            .name = "HAVING",
+            .head = "SELECT i, count(*) FROM t GROUP BY i HAVING count(*) + 1",
+            .link = " + 1",
+            .tail = " > 0",
+            .most = 991,
+        },
     };
     for (clauses) |cl| {
         errdefer std.debug.print("clause {s}: its boundary is not {d} operators\n", .{ cl.name, cl.most });
         said.clearRetainingCapacity();
         try admitted(try chainSql(a, cl.head, cl.link, cl.most, cl.tail), .{}, &said);
-        try std.testing.expectError(error.QueryTooDeep, admitted(try chainSql(a, cl.head, cl.link, cl.most + 1, cl.tail), .{}, &said));
+        try std.testing.expectError(
+            error.QueryTooDeep,
+            admitted(try chainSql(a, cl.head, cl.link, cl.most + 1, cl.tail), .{}, &said),
+        );
     }
 }
 
@@ -4154,26 +4272,62 @@ test "the refusal names the query's depth, the limit and what raises it" {
     const sql = try chainSql(a, "SELECT 1", " + 1", 20_000, " AS x");
     const Case = struct { knob: Admit.Knob, limit: u32, text: []const u8 };
     const cases = [_]Case{
-        .{ .knob = .flag, .limit = 1000, .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is; --max-expression-depth raises it\n" },
-        .{ .knob = .option, .limit = 1000, .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is; the max_expression_depth option of zpq_open raises it\n" },
-        .{ .knob = .setting, .limit = 1000, .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is; the operator's ZPQ_MAX_EXPRESSION_DEPTH setting raises it\n" },
-        .{ .knob = .none, .limit = 1000, .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is\n" },
+        .{
+            .knob = .flag,
+            .limit = 1000,
+            .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is; " ++
+                "--max-expression-depth raises it\n",
+        },
+        .{
+            .knob = .option,
+            .limit = 1000,
+            .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is; the " ++
+                "max_expression_depth option of zpq_open raises it\n",
+        },
+        .{
+            .knob = .setting,
+            .limit = 1000,
+            .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is; the " ++
+                "operator's ZPQ_MAX_EXPRESSION_DEPTH setting raises it\n",
+        },
+        .{
+            .knob = .none,
+            .limit = 1000,
+            .text = "sql: the query's expressions are 20007 levels deep and the limit is 1000, as DuckDB's is\n",
+        },
         // A limit that is not DuckDB's default is not described as DuckDB's.
-        .{ .knob = .flag, .limit = 5000, .text = "sql: the query's expressions are 20007 levels deep and the limit is 5000; --max-expression-depth raises it\n" },
+        .{
+            .knob = .flag,
+            .limit = 5000,
+            .text = "sql: the query's expressions are 20007 levels deep and the limit is 5000; " ++
+                "--max-expression-depth raises it\n",
+        },
     };
     for (cases) |case| {
         said.clearRetainingCapacity();
-        try std.testing.expectError(error.QueryTooDeep, admitted(sql, .{ .limits = .{ .max_expression_depth = case.limit }, .knob = case.knob }, &said));
+        try std.testing.expectError(
+            error.QueryTooDeep,
+            admitted(sql, .{ .limits = .{ .max_expression_depth = case.limit }, .knob = case.knob }, &said),
+        );
         try std.testing.expectEqualStrings(case.text, said.items);
     }
     // The limit is the query's own depth and no lower: 20,007 levels fit exactly.
     said.clearRetainingCapacity();
     try admitted(sql, .{ .limits = .{ .max_expression_depth = 20_007 } }, &said);
-    try std.testing.expectError(error.QueryTooDeep, admitted(sql, .{ .limits = .{ .max_expression_depth = 20_006 } }, &said));
+    try std.testing.expectError(
+        error.QueryTooDeep,
+        admitted(sql, .{ .limits = .{ .max_expression_depth = 20_006 } }, &said),
+    );
     // Any whole number from 1 is a limit: `SELECT 1` is 1 + 6 levels, and the least limit that admits it is 7.
     try admitted("SELECT 1", .{ .limits = .{ .max_expression_depth = 7 } }, &said);
-    try std.testing.expectError(error.QueryTooDeep, admitted("SELECT 1", .{ .limits = .{ .max_expression_depth = 6 } }, &said));
-    try std.testing.expectError(error.QueryTooDeep, admitted("SELECT 1", .{ .limits = .{ .max_expression_depth = 1 } }, &said));
+    try std.testing.expectError(
+        error.QueryTooDeep,
+        admitted("SELECT 1", .{ .limits = .{ .max_expression_depth = 6 } }, &said),
+    );
+    try std.testing.expectError(
+        error.QueryTooDeep,
+        admitted("SELECT 1", .{ .limits = .{ .max_expression_depth = 1 } }, &said),
+    );
 }
 
 test "a text zpq wrote itself is not held to the limit, and a user's parse draws on the query's memory" {
@@ -4193,10 +4347,19 @@ test "a text zpq wrote itself is not held to the limit, and a user's parse draws
     errdefer std.debug.print("budget {d} of a text of {d}\n", .{ 64 << 20, sql.len });
     const deep: limits.Limits = .{ .max_expression_depth = 100_000 };
     try admitted(sql, .{ .limits = deep, .max_memory = 64 << 20 }, &said);
-    try std.testing.expectError(error.ExceededMemoryBudget, admitted(sql, .{ .limits = deep, .max_memory = 64 << 10 }, &said));
+    try std.testing.expectError(
+        error.ExceededMemoryBudget,
+        admitted(sql, .{ .limits = deep, .max_memory = 64 << 10 }, &said),
+    );
     // The text alone may be as much as the budget, or more.
-    try std.testing.expectError(error.ExceededMemoryBudget, admitted(sql, .{ .limits = deep, .max_memory = sql.len }, &said));
-    try std.testing.expectError(error.ExceededMemoryBudget, admitted(sql, .{ .limits = deep, .max_memory = sql.len - 1 }, &said));
+    try std.testing.expectError(
+        error.ExceededMemoryBudget,
+        admitted(sql, .{ .limits = deep, .max_memory = sql.len }, &said),
+    );
+    try std.testing.expectError(
+        error.ExceededMemoryBudget,
+        admitted(sql, .{ .limits = deep, .max_memory = sql.len - 1 }, &said),
+    );
     // A tree 100 times the budget is not built: the parse stops within a token of the limit.
     var long: std.ArrayList(u8) = .empty;
     try long.appendSlice(a, "SELECT 1");
@@ -4205,9 +4368,46 @@ test "a text zpq wrote itself is not held to the limit, and a user's parse draws
     const big = try a.dupeSentinel(u8, long.items, 0);
     const lp_small = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_small);
-    try std.testing.expectError(error.ExceededMemoryBudget, parseAll(big, lp_small, &message, .{ .limits = deep, .max_memory = big.len + (1 << 20) }));
+    try std.testing.expectError(
+        error.ExceededMemoryBudget,
+        parseAll(big, lp_small, &message, .{ .limits = deep, .max_memory = big.len + (1 << 20) }),
+    );
     var held: usize = 0;
     c.arena_stats(lp_small, &held, null, null);
     errdefer std.debug.print("the parse held {d} bytes under a limit of 1 MiB\n", .{held});
     try std.testing.expect(held < 4 << 20);
+}
+
+test "a staged query's user text is admitted before a stage runs, and a syntax error is left to the real parse" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var said: std.ArrayList(u8) = .empty;
+    defer said.deinit(std.testing.allocator);
+    const Capture = struct {
+        var out: ?*std.ArrayList(u8) = null;
+        fn take(text: []const u8) void {
+            out.?.appendSlice(std.testing.allocator, text) catch {};
+        }
+    };
+    const saved = diagnostic_fn;
+    diagnostic_fn = Capture.take;
+    Capture.out = &said;
+    defer diagnostic_fn = saved;
+    // The outer query of a CTE or a derived table, over the scratch files its stages wrote, is the user's own text.
+    const outer = try chainSql(a, "SELECT count(*) AS n FROM '.zpq-cte-1/c0.parquet' WHERE id < 1", " + 1", 1_000, "");
+    try std.testing.expectError(error.QueryTooDeep, admitText(a, outer, .{ .knob = .flag }));
+    try std.testing.expect(std.mem.indexOf(u8, said.items, "--max-expression-depth raises it") != null);
+    // Raised, or short enough, it is admitted; so is the budget's refusal.
+    try admitText(a, outer, .{ .limits = .{ .max_expression_depth = 2_000 } });
+    try admitText(a, "SELECT count(*) AS n FROM 't' WHERE id < 1 + 1", .{});
+    try std.testing.expectError(
+        error.ExceededMemoryBudget,
+        admitText(a, outer, .{ .limits = .{ .max_expression_depth = 2_000 }, .max_memory = 64 << 10 }),
+    );
+    // A text the grammar does not take, or a rewrite refuses, is the real parse's to report, with its own message.
+    said.clearRetainingCapacity();
+    try admitText(a, "SELEKT 1", .{});
+    try admitText(a, "SELECT count(*) AS n FROM 't' WHERE", .{});
+    try std.testing.expectEqual(@as(usize, 0), said.items.len);
 }

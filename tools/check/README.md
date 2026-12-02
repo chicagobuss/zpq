@@ -70,7 +70,12 @@ key type in each storage mode against DuckDB. `ZPQ_ROWS_RUN=0` is the legacy def
 run route off, whichever way the switch is set); `rows_switch.py`, a tier stage, runs the legacy route and the candidate
 side by side over a budget sweep and the 32 MB full sort (legacy refused, the candidate answering at the identical budget
 with its ledger within the limit, legacy at 512 MB for the bytes): a legacy answer is never a refusal, and an answer is
-the legacy bytes.
+the legacy bytes. It also checks the executor's own choice of the run (`src/engine/row_auto.zig`), with no knob set: the
+route each keep takes on both sides of every bound of its region (65,536 / 65,537, 99,999 / 100,000, the ten-times-the-keep
+rows bound, one worker and two), that the gather the default selects is left as it is, divergences and the DECIMAL case
+included, with undamaged twins that assert `row_gather`, that the first error over the region is the serial heap's, and
+the refused heap's replacement at the identical budget (`row_run_recovered`). `--reference-binary` compares the default's
+bytes with an older release's for the control selectors.
 
 Then exactly one expectation, checked at the first point (a case with none, two, or an empty one is rejected
 when the file loads, as is a file with no cases):

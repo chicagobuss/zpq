@@ -3,6 +3,7 @@ const engine_types = @import("types.zig");
 const engine_s3_rebase = @import("s3_rebase.zig");
 const engine_s3_fetch = @import("s3_fetch.zig");
 const engine_rank = @import("rank.zig");
+const row_auto = @import("row_auto.zig");
 const engine_write_window = @import("write_window.zig");
 const engine_projection = @import("projection.zig");
 const engine_input = @import("input.zig");
@@ -887,6 +888,54 @@ const OneShotFailingAllocator = struct {
         self.child.rawFree(m, a, ra);
     }
 };
+
+test "the run's funded estimate is never below what its ledger held, whatever the shape, keep and workers" {
+    std.Io.Dir.cwd().access(std.testing.io, topn_gather_inputs[1], .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var setup = std.heap.ArenaAllocator.init(gpa);
+    defer setup.deinit();
+    const sa = setup.allocator();
+    var inputs: [topn_gather_inputs.len]scan.Input = undefined;
+    var metas: [topn_gather_inputs.len]schema.FileMetaData = undefined;
+    for (topn_gather_inputs, &inputs, &metas) |path, *in, *m| {
+        const bytes = try metadata.readFileSlice(path, sa);
+        in.* = .{ .name = path, .bytes = bytes };
+        m.* = try metadata.open(sa, bytes);
+    }
+    const Shape = struct { select: ?[]const u8, filter: ?[]const u8 = null, key: []const u8, descending: bool = false, limit: ?usize };
+    const shapes = [_]Shape{
+        .{ .select = "id, s, dec", .key = "s", .limit = 40 },
+        .{ .select = "id, f", .key = "f", .descending = true, .limit = 2000 },
+        .{ .select = null, .key = "k", .limit = null },
+        .{ .select = "id, c, ts", .filter = "k > 3", .key = "c", .limit = 500 },
+        .{ .select = "id, u, dec", .key = "dec", .limit = 3 },
+    };
+    for (shapes) |shape| for ([_]usize{ 1, 2, 3, 6 }) |workers| {
+        const keys = [_]expr_ast.RowKey{.{ .expr = shape.key, .descending = shape.descending }};
+        const args: QueryArgs = .{
+            .inputs = &topn_gather_inputs,
+            .select = shape.select,
+            .filter = shape.filter,
+            .result_order = .{ .rows = &keys, .limit = shape.limit },
+            .parallelism = workers,
+        };
+        const keep = shape.limit orelse std.math.maxInt(usize);
+        const proj = try planProjection(sa, args, &metas[0]);
+        const items = try rankRowGroups(sa, &inputs, &metas, proj.row_keys[0], shape.limit != null);
+        const geo = row_auto.geometry(items, &metas, proj.filter, true, proj.fetch, proj.output_specs, proj.row_keys, keep);
+        const p = try profile.Profiler.create(gpa, profile.Options.forBudget(1 << 30), .{});
+        defer p.destroy();
+        var run_args = args;
+        run_args.profiler = p;
+        var t: Timings = .{};
+        const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
+        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, keep, items, &t, false, true, workers)) orelse return error.RunDeclined;
+        defer g.deinit();
+        const estimate = row_auto.runBytes(geo, keep, workers, workers);
+        errdefer std.debug.print("{s} limit {?d} workers {d}: held {d}, estimate {d}\n", .{ shape.key, shape.limit, workers, p.ledger_peak, estimate });
+        try std.testing.expect(p.ledger_peak > 0 and p.ledger_peak <= estimate);
+    };
+}
 
 test "a full sort whose run fails at any one allocation answers as the serial heap does, or fails as the heap would" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");

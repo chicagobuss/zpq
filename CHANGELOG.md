@@ -8,6 +8,10 @@
 
 **Faster:**
 
+- **A plain-row `ORDER BY ... LIMIT` that keeps 100,000 to 1,000,000 rows (OFFSET included) over an input of at least ten times that many rows now sorts on several workers,** where one thread kept the rows in a heap. It runs on at least two workers that the query's `--max-memory` funds, and answers, row order and error messages are unchanged. A keep through 65,536 still takes the parallel gather it always took, and the sizes in between are unchanged. `ZPQ_ROWS_RUN=0` keeps every query on the previous route (`--summary=json` names the new one `row_run`).
+
+- **Some sorts that were refused for memory now answer within the same budget.** A plain-row `ORDER BY` with no LIMIT, or a LIMIT the serial heap cannot hold, that stopped with `ExceededMemoryBudget` under `--max-memory` is retried on the worker-run route at the identical budget and answers when its working memory fits (`--summary=json` marks it `row_run_recovered`). The rows and their order are the ones a run with enough memory prints. A sort the previous route answered is not retried and runs as before; one that still does not fit is refused as before.
+
 - **Opening many S3 files no longer reads 1 MiB per footer, and a scan over many S3 files overlaps its fetch batches.** Answers and error messages are unchanged.
 
 **Changed:**

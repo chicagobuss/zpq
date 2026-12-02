@@ -63,7 +63,8 @@ pub const Path = enum(u6) {
     /// A decode tile folded by the exact tiles (`expr/exact_tiles.zig`), whose nodes were read from the query's
     /// program.
     exact_tiles_program,
-    // 26 is reserved for `row_run_recovered`.
+    /// The serial heap was refused for memory and the worker-run route answered at the identical budget.
+    row_run_recovered = 26,
     /// The forced keyed partition fold answered over framework-owned byte records.
     keyed_fold = 27,
 };
@@ -134,17 +135,35 @@ test "taken paths print by name in declaration order, once each" {
     try std.testing.expect(drain().bits == 0);
 }
 
-test "taken paths pin u6/u64 mask and explicit keyed_fold ordinal 27" {
+test "taken paths pin u6/u64 mask, row_run_recovered at ordinal 26 and keyed_fold at 27" {
     try std.testing.expect(@typeInfo(Path).@"enum".tag_type == u6);
     try std.testing.expectEqual(@as(u6, 0), @backingInt(Path.hash_group_by));
     try std.testing.expectEqual(@as(u6, 22), @backingInt(Path.row_run_full));
     try std.testing.expectEqual(@as(u6, 23), @backingInt(Path.float_plan_program));
     try std.testing.expectEqual(@as(u6, 25), @backingInt(Path.exact_tiles_program));
+    try std.testing.expectEqual(@as(u6, 26), @backingInt(Path.row_run_recovered));
     try std.testing.expectEqual(@as(u6, 27), @backingInt(Path.keyed_fold));
 
-    var t: Taken = .{ .bits = Taken.bit(26) | Taken.bit(32) | Taken.bit(63) };
+    // Past the last registered ordinal the mask has room that no path owns: bits 32 and 63 survive a merge unnamed.
+    var t: Taken = .{ .bits = Taken.bit(32) | Taken.bit(63) };
     try std.testing.expect(@TypeOf(t.bits) == u64);
     for (std.enums.values(Path)) |p| try std.testing.expect(!t.has(p));
+    t.merge(.{ .bits = Taken.bit(26) });
+    try std.testing.expect(t.has(.row_run_recovered) and !t.has(.keyed_fold));
+    t.merge(.{ .bits = Taken.bit(27) });
+    try std.testing.expect(t.has(.row_run_recovered) and t.has(.keyed_fold));
+
+    // Both marks are positive, each its own bit, and print in declaration order whatever the order they were taken in.
+    var both: Taken = .{};
+    both.mark(.keyed_fold);
+    both.mark(.row_run_recovered);
+    both.mark(.row_run);
+    var both_buf: [128]u8 = undefined;
+    var both_w: std.Io.Writer = .fixed(&both_buf);
+    try both.writeJson(&both_w);
+    try std.testing.expectEqualStrings("[\"row_run\",\"row_run_recovered\",\"keyed_fold\"]", both_w.buffered());
+    both.unmark(.row_run_recovered);
+    try std.testing.expect(!both.has(.row_run_recovered) and both.has(.keyed_fold) and both.has(.row_run));
 
     var ord: Taken = .{};
     ord.mark(.keyed_fold);

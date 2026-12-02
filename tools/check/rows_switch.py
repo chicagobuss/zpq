@@ -6,8 +6,15 @@ once the switch is on (`--candidate-env none`). It may change one outcome only: 
 at the identical budget. A legacy answer never becomes a refusal, and every answer is the legacy bytes.
 
     python tools/check/rows_switch.py --binary zpq --workdir DIR [--candidate-env ZPQ_ROWS_RUN=1|none]
+
+Two parts. The forced candidate (`ZPQ_ROWS_RUN=1`) against the legacy route over budgets. Then the executor's own choice
+with no knob set (`row_auto.zig`): which route each keep takes, both sides of each bound of its measured region; that
+the gather the default selects through keep 65,536 is left alone, divergences included, with a twin that asserts
+`row_gather`; that over the region the answer and the first error are the serial heap's; and that a budget turns a
+legacy refusal into an answer at most, never an answer into a refusal.
 """
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -16,6 +23,9 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import prepare_rows_reads as reads  # noqa: E402
 
 ROWS = 120_000
 FULL = "SELECT id, k, s FROM '{path}' ORDER BY k"
@@ -89,11 +99,204 @@ def within_ledger(outcome, what):
     need(0 < peak <= limit, f"{what}: ledger peak {peak} is not within its limit {limit}")
 
 
+def fingerprint(outcome):
+    """What the user sees of a run: the exit, the printed bytes, and the error's kind and message."""
+    return outcome.rc, outcome.out, outcome.error and (outcome.error["code"], outcome.error["message"])
+
+
+def made(workdir, name, big=False):
+    # Named by the recipe's own hash, so a fixture an edit to the recipe changed is made again, not reused.
+    stamp = hashlib.sha256(Path(reads.__file__).read_bytes()).hexdigest()[:8]
+    path = workdir / f"{name}-{stamp}.parquet"
+    if not path.exists():
+        (reads.make_big if big else reads.make)(name, path)
+    return path
+
+
+def gather_pins(binary, workdir):
+    """The gather the default selects through keep 65,536 differs from the serial heap on damaged input, and 0.7.0
+    keeps it as it is: these are its outcomes on the unset default and on the legacy switch, with an undamaged twin that
+    asserts the route, since a refusal prints none."""
+    sql = "SELECT id, v FROM '{path}' ORDER BY k LIMIT 10"
+    decimal = "SELECT id, d FROM '{path}' ORDER BY k LIMIT 3"
+    checks = 0
+    for arm in ({}, {"ZPQ_ROWS_RUN": "0"}):
+        for j in (1, 2, 16):
+            where = f"{arm or 'unset'} -j{j}"
+            # An evicted row group's damaged output: the gather answers, the heap raises.
+            evicted = run(binary, made(workdir, "evicted"), sql, j, arm)
+            need(evicted.answered and "row_gather" in evicted.paths and evicted.out.startswith(b'{"id":1000,'),
+                 f"{where}: the gather did not answer an evicted row group's damaged output")
+            twin = run(binary, made(workdir, "evicted-clean"), sql, j, arm)
+            need(twin.answered and "row_gather" in twin.paths and twin.out == evicted.out, f"{where}: evicted twin")
+            # A damaged key chunk in a row group statistics rule out: answered at one worker, read and raised above.
+            stats = run(binary, made(workdir, "stats"), sql, j, arm)
+            twin = run(binary, made(workdir, "stats-clean"), sql, j, arm)
+            need(twin.answered and "row_gather" in twin.paths, f"{where}: statistics twin")
+            if j == 1:
+                need(stats.answered and stats.out == twin.out and "row_gather" in stats.paths, f"{where}: statistics")
+            else:
+                # Which it is depends on whether a worker reads the second row group before the first has published
+                # its cut; the heap always answers. Either way it is the gather's: never the run's, never a replay.
+                need(stats.answered and stats.out == twin.out and "row_gather" in stats.paths
+                     or stats.error and stats.error["code"] == "UnexpectedPage"
+                     and "row group 1, column `k`" in stats.error["message"], f"{where}: statistics: {stats.error}")
+            # Competing damage: the gather's first pass reads every key chunk first, so the key error is the first.
+            outkey = run(binary, made(workdir, "outkey"), sql, j, arm)
+            twin = run(binary, made(workdir, "outkey-clean"), sql, j, arm)
+            need(twin.answered and "row_gather" in twin.paths, f"{where}: competing twin")
+            need(outkey.error and "row group 3, column `k`" in outkey.error["message"], f"{where}: competing: {outkey.error}")
+            # A BYTE_ARRAY DECIMAL wider than any value, in a row no winner is: only the winners are converted.
+            wide = run(binary, made(workdir, "baddecimal"), decimal, j, arm)
+            twin = run(binary, made(workdir, "decimal"), decimal, j, arm)
+            need(wide.answered and "row_gather" in wide.paths and twin.answered and "row_gather" in twin.paths,
+                 f"{where}: DECIMAL")
+            need(wide.out == twin.out, f"{where}: DECIMAL bytes")
+            checks += 8
+    # The serial heap, for the record: it raises on every one the gather answers.
+    heap = run(binary, made(workdir, "evicted"), sql, 2, {"ZPQ_TOPN_GATHER": "0"})
+    need(heap.error and heap.error["code"] == "UnexpectedPage", "the serial heap answered a damaged evicted row group")
+    return checks + 1
+
+
+def route_of(outcome):
+    names = [n for n in ("row_gather", "row_heap", "row_full", "row_heap_fallback") if n in outcome.paths]
+    return names + (["row_run"] if "row_run" in outcome.paths else [])
+
+
+def auto_checks(binary, workdir, rows_path):
+    legacy = {"ZPQ_ROWS_RUN": "0"}
+    checks = gather_pins(binary, workdir)
+    big = made(workdir, "bigclean", big=True)
+    query = "SELECT id, k, v FROM '{path}' ORDER BY k LIMIT {limit} OFFSET {offset}"
+
+    # Which route each keep takes, both sides of every bound, on 1.1 million rows over eleven row groups. The default
+    # keeps the gather through 65,536 and the heap from there; the executor takes the run from 100,000 on two workers
+    # or more, through the largest keep that leaves ten times as many rows (110,000), and never past that.
+    shapes = [(65_535, 0), (65_536, 0), (65_537, 0), (99_999, 0), (100_000, 0), (50_000, 50_000), (50_000, 49_999),
+              (110_000, 0), (110_001, 0), (55_000, 55_000)]
+    for limit, offset in shapes:
+        keep = limit + offset
+        for jobs in ((1, 2, 16) if keep == 100_000 else (2, 16)):
+            sql = query.replace("{limit}", str(limit)).replace("{offset}", str(offset))
+            first = run(binary, big, sql, jobs, legacy)
+            second = run(binary, big, sql, jobs, {})
+            where = f"keep {keep} (offset {offset}) -j{jobs}"
+            need(first.answered and second.answered and first.out == second.out, f"{where}: bytes")
+            if keep <= 65_536:
+                need(route_of(first) == route_of(second) == ["row_gather"], f"{where}: {route_of(second)}")
+            elif keep < 100_000 or keep > 110_000 or jobs < 2:
+                need(route_of(first) == route_of(second) == ["row_heap"], f"{where}: {route_of(second)}")
+            else:
+                need(route_of(first) == ["row_heap"] and "row_run" in second.paths and "row_heap" not in second.paths,
+                     f"{where}: legacy {route_of(first)} auto {route_of(second)}")
+                within_ledger(second, where)
+            checks += 1
+    # A force knob and the switch off are never overridden: the run on request, the heap when asked for it.
+    sql = query.replace("{limit}", "100000").replace("{offset}", "0")
+    for force, mark in (({"ZPQ_ROWS_RUN": "1"}, "row_run"), ({"ZPQ_TOPN_GATHER": "0"}, "row_heap"), (legacy, "row_heap")):
+        outcome = run(binary, big, sql, 2, force)
+        need(outcome.answered and mark in outcome.paths, f"{force}: {sorted(outcome.paths)}")
+        checks += 1
+    forced = run(binary, big, query.replace("{limit}", "10").replace("{offset}", "0"), 2, {"ZPQ_ROWS_RUN": "1"})
+    need(forced.answered and "row_run" in forced.paths, "a forced run below the region")
+
+    # The region counts what the serial heap would read: the row groups the filter's statistics leave, less those its own
+    # cut passes over, which the footers prove. Overlapping row groups leave it all of them; a WHERE that rules out ten of
+    # eleven, or input sorted in file order, leaves it one, and the run (which starts every worker before a cut exists)
+    # would read many: the heap stays.
+    sql = "SELECT id, k, v FROM '{path}'{where} ORDER BY k LIMIT 100000"
+    for name, where, expected in (("bigstats", "", "row_run"), ("bigstats", " WHERE id < 100000", "row_heap"),
+                                  ("bigsorted", "", "row_heap")):
+        statistics = made(workdir, name, big=True)
+        for jobs in (2, 16):
+            first = run(binary, statistics, sql.replace("{where}", where), jobs, legacy)
+            second = run(binary, statistics, sql.replace("{where}", where), jobs, {})
+            need(first.answered and second.answered and first.out == second.out, f"{name}{where}: bytes")
+            need(expected in second.paths and "row_heap" in first.paths, f"{name}{where} -j{jobs}: {route_of(second)}")
+            checks += 1
+
+    # Over the region the answer is the serial heap's, and so is the first error, whatever the run read.
+    for name, column in (("bigevicted", "v"), ("bigdecimal", "d")):
+        sql = f"SELECT id, {column} FROM '{{path}}' ORDER BY k LIMIT 100000"
+        damaged = made(workdir, name, big=True)
+        for jobs in (2, 16):
+            first = run(binary, damaged, sql, jobs, legacy)
+            second = run(binary, damaged, sql, jobs, {})
+            need(first.error is not None and not first.out, f"{name}: the serial heap did not raise")
+            need(fingerprint(first) == fingerprint(second), f"{name} -j{jobs}: {first.error} against {second.error}")
+            checks += 1
+    twin = run(binary, big, "SELECT id, v FROM '{path}' ORDER BY k LIMIT 100000", 2, {})
+    need(twin.answered and "row_run" in twin.paths, "the undamaged twin of the damaged inputs did not take the run")
+
+    # A tight budget turns a legacy refusal into an answer at most. The serial heap needs about 250 MB for this keep.
+    sql = query.replace("{limit}", "100000").replace("{offset}", "0")
+    rich = run(binary, big, sql, 2, legacy, "4GB")
+    need(rich.answered and "row_heap" in rich.paths, "legacy at 4 GB")
+    for budget in ("8MB", "16MB", "32MB", "64MB", "128MB", "256MB", "512MB"):
+        for jobs in (2, 16):
+            first = run(binary, big, sql, jobs, legacy, budget)
+            second = run(binary, big, sql, jobs, {}, budget)
+            where = f"auto at {budget} -j{jobs}"
+            if first.answered:
+                need(second.answered and second.out == first.out == rich.out, f"{where}: a legacy answer became {second.error}")
+            else:
+                need(refused(first), f"{where}: legacy failed for another reason: {first.error}")
+                need(refused(second) or (second.answered and second.out == rich.out), f"{where}: {second.error}")
+            if second.answered:
+                within_ledger(second, where)
+            checks += 1
+
+    # The full sort has no region of its own, only the refused heap's replacement: the 32 MB case, three runs, on the
+    # executor's own choice. Legacy is refused; the run answers at the identical budget with its ledger within the
+    # limit; legacy with memory enough prints the same bytes. Where the heap answers, nothing changes.
+    rich = {j: run(binary, rows_path, FULL, j, legacy, "512MB") for j in (1, 2, 16)}
+    for j in (1, 2, 16):
+        first = run(binary, rows_path, FULL, j, legacy, "32MB")
+        second = run(binary, rows_path, FULL, j, {}, "32MB")
+        need(refused(first), f"legacy at 32 MB -j{j}")
+        if j < 16:
+            need(second.answered and {"row_run", "row_run_full", "row_run_recovered"} <= second.paths
+                 and "row_full" not in second.paths, f"auto at 32 MB -j{j}: {second.error} {sorted(second.paths)}")
+            need(second.out == rich[j].out, f"auto at 32 MB -j{j}: bytes")
+            within_ledger(second, f"auto at 32 MB -j{j}")
+        else:
+            # No guarantee at sixteen workers: the refusal is the legacy outcome, an answer must be its bytes.
+            need(refused(second) or (second.answered and second.out == rich[j].out), f"auto at 32 MB -j16: {second.error}")
+        first = run(binary, rows_path, FULL, j, legacy, "128MB")
+        second = run(binary, rows_path, FULL, j, {}, "128MB")
+        need(first.answered and second.answered and first.out == second.out == rich[j].out, f"-j{j}: 128 MB control")
+        need(route_of(first) == route_of(second) == ["row_full"] and "row_run" not in second.paths,
+             f"-j{j}: a full sort the heap answers changed route: {sorted(second.paths)}")
+        checks += 3
+    return checks
+
+
+def controls(binary, reference, workdir, rows_path):
+    """The selectors the earlier release (0.6.3) answers: the unset default prints its bytes, small keeps and the
+    region's own included, and never a refusal where it answered."""
+    big = made(workdir, "bigclean", big=True)
+    checks = 0
+    queries = [(rows_path, "SELECT id, k, s FROM '{path}' ORDER BY k LIMIT 10"),
+               (rows_path, "SELECT id, k, s FROM '{path}' ORDER BY k LIMIT 1000"),
+               (rows_path, "SELECT id, k, s FROM '{path}' ORDER BY k"),
+               (big, "SELECT id, k, v FROM '{path}' ORDER BY k LIMIT 100000"),
+               (big, "SELECT id, k, v FROM '{path}' ORDER BY k LIMIT 50000 OFFSET 50000")]
+    for path, sql in queries:
+        for jobs in (2, 16):
+            earlier = run(reference, path, sql, jobs, {})
+            current = run(binary, path, sql, jobs, {})
+            need(earlier.answered and current.answered and earlier.out == current.out, f"control -j{jobs}: {sql}")
+            checks += 1
+    return checks
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--candidate-env", default="ZPQ_ROWS_RUN=1")
+    parser.add_argument("--reference-binary", type=Path)
     args = parser.parse_args()
     args.workdir.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve()
@@ -162,6 +365,9 @@ def main():
                 if second.answered:
                     within_ledger(second, where)
                 checks += 1
+    checks += auto_checks(binary, args.workdir, path)
+    if args.reference_binary:
+        checks += controls(binary, args.reference_binary.resolve(), args.workdir, path)
     print(f"rows-switch: {checks} checks passed")
 
 

@@ -32,6 +32,7 @@ pub const RowSortKey = engine_types.RowSortKey;
 
 test {
     _ = row_run;
+    _ = @import("row_auto.zig");
 }
 
 /// One sort key value of a row. NULL sorts last in either direction.
@@ -925,7 +926,7 @@ fn rowGroupBest(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ke
 
 /// The worst first key any row of a row group can have: the value end of its bounds, the best key of the opposite
 /// order, whatever its NULLs (`rowGroupBest` of the key turned around, NULLs last). A group of NULLs only is NULL.
-fn rowGroupWorst(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, key: RowSortKey) ?SortCell {
+pub fn rowGroupWorst(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, key: RowSortKey) ?SortCell {
     var opposite = key;
     opposite.descending = !key.descending;
     opposite.nulls_first = false;
@@ -2427,6 +2428,29 @@ pub fn rankAndGather(
 ) !?Gathered {
     const forced_sort = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_SORT");
     const forced_run = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_RUN");
+    return rankAndGatherWith(ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run, null);
+}
+
+/// `rankAndGather` with its route given: `forced_run` runs the worker-run route whoever chose it, on `cap` workers
+/// when the executor chose it (funded, `row_auto`) and on every one it would have taken when a knob forced it. A run
+/// declines to the caller's serial heap on any failure.
+pub fn rankAndGatherWith(
+    ctx: Context,
+    arena: std.mem.Allocator,
+    args: QueryArgs,
+    inputs: []const scan.Input,
+    metas: []const schema.FileMetaData,
+    filter: ?filter_ast.Filter,
+    fetch: []const bool,
+    specs: []const consumer.OutputCol,
+    keys: []const RowSortKey,
+    h: usize,
+    items: []RankedRG,
+    t: *Timings,
+    forced_sort: bool,
+    forced_run: bool,
+    cap: ?usize,
+) !?Gathered {
     // Setup that fails answers as the run does when it fails later: the run route declines, and the serial heap meets
     // the same failure, or none, itself.
     const res = arena.create(Reservation) catch |e| return if (forced_run) null else e;
@@ -2438,7 +2462,7 @@ pub fn rankAndGather(
         .out = consumer.initOutputAggregator(arena, &metas[0], specs) catch |e| return if (forced_run) null else e,
         .mem = .{ .gpa = ctx.gpa, .res = res },
     };
-    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run) catch |e| {
+    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run, cap) catch |e| {
         g.deinit();
         if (forced_run) {
             // Whatever the run met (a fault in a chunk it read, a refused reservation, a failed allocation), the serial
@@ -2469,12 +2493,15 @@ fn gatherInto(
     t: *Timings,
     forced_sort: bool,
     forced_run: bool,
+    cap: ?usize,
 ) !void {
     const gpa = ctx.gpa;
     const res = g.mem.res;
     const prof = profile.threadOf(args.profiler, .main);
     if (items.len == 0) return;
-    const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
+    const asked = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
+    // Workers the ledger funds, where the executor chose the run: the scan's and the gather's alike.
+    const threads = if (cap) |c| @max(@min(asked, c), 1) else asked;
     // What ordering and planning the gather need, held here and given back when this returns, before the answer is
     // printed. On the other routes it is the answer's own account, as it always was.
     var plan: ReservedMem = .{ .gpa = gpa, .res = res };

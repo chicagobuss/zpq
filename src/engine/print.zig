@@ -179,6 +179,8 @@ const sortsAfter = engine_rank.sortsAfter;
 const gatherEligible = engine_rank.gatherEligible;
 const topnLimit = engine_rank.topnLimit;
 const rankAndGather = engine_rank.rankAndGather;
+const rankAndGatherWith = engine_rank.rankAndGatherWith;
+const row_auto = @import("row_auto.zig");
 const topn_gather_inputs = engine_rank.topn_gather_inputs;
 const pageIndexTestChunk = engine_s3_rebase.pageIndexTestChunk;
 const profile_summary = @import("../profile_summary.zig");
@@ -1134,19 +1136,37 @@ fn printRows(
                 if (filter_prune.pruneRowGroup(rg, f, meta_i) == .skip) rgs_pruned += 1;
             };
         }
-        const eligible = if (forced_run)
-            limit != 0 and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys)
-        else
-            gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
+        // What the default decides, whatever the executor then chooses: the gather through keep 65,536, else the serial heap
+        // (or `row_full`). The run replaces only the serial routes, where `row_auto` finds it measured to win.
+        const legacy_gather = gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
+        const run_eligible = limit != 0 and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys);
+        const eligible = if (forced_run) run_eligible else legacy_gather;
         const forced_sort = envFlag(ctx.env, "ZPQ_ROWS_SORT");
         if (forced_sort and !eligible) return error.ForcedRowSortUnsupported;
-        var gathered = if (eligible)
+        // A knob that names a route, or the switch off (`ZPQ_ROWS_RUN=0`), leaves the default's choice alone.
+        const auto_off = forced_run or forced_sort or envDisables(ctx.env, "ZPQ_ROWS_RUN") or envDisables(ctx.env, "ZPQ_TOPN_GATHER");
+        const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
+        const auto_in: row_auto.Input = .{
+            .disabled = auto_off,
+            .legacy_gather = legacy_gather,
+            .eligible = run_eligible,
+            .keep = keep,
+            .limited = limit != null,
+            .threads = threads,
+            .budget = topnLimit(ctx, args, opened.inputs),
+            .geo = if (auto_off or legacy_gather or !run_eligible) .{} else row_auto.geometry(items, metas, filter_opt, !args.scan_all, fetch_arr, output_specs, proj.row_keys, keep),
+        };
+        const auto_workers: ?usize = row_auto.choose(auto_in);
+        const ran_run = forced_run or auto_workers != null;
+        var gathered = if (auto_workers) |w|
+            try rankAndGatherWith(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t, false, true, w)
+        else if (eligible)
             try rankAndGather(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t)
         else
             null;
         defer if (gathered) |*g| g.deinit();
-        const path: @import("../core/path_registry.zig").Path = if (forced_run)
-            if (!eligible) .row_run_unsupported else if (gathered) |g|
+        const path: @import("../core/path_registry.zig").Path = if (ran_run)
+            if (!eligible and forced_run) .row_run_unsupported else if (gathered) |g|
                 (if (g.sort_did_work) .row_run else .row_run_trivial)
             else
                 .row_run_fallback
@@ -1160,43 +1180,71 @@ fn printRows(
             .row_full
         else
             .row_heap;
-        t.core.paths.mark(path);
-        if (forced_run) if (gathered) |g| if (g.run_mode) |mode| {
+        // The serial heap's own marks wait for it to answer: a heap refused for memory may be answered by the run instead.
+        const serial_mark = path == .row_full or path == .row_heap;
+        if (!serial_mark) t.core.paths.mark(path);
+        if (ran_run) if (gathered) |g| if (g.run_mode) |mode| {
             t.core.paths.mark(switch (mode) {
                 .heap => .row_run_heap,
                 .select => .row_run_select,
                 .full => .row_run_full,
             });
         };
-        var ranked = if (gathered) |g| g.out else ranked: {
-            const top_limit = topnLimit(ctx, args, opened.inputs);
-            var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);
-            defer top.deinit();
-            defer if (args.profiler) |p| p.noteLedger(top.mem.ledger.peak.load(.monotonic), top.mem.ledger.limit);
-            for (items) |item| {
-                const in = opened.inputs[item.file];
-                const meta_i = &metas[item.file];
-                const rg_i: usize = item.rg;
-                const src_rg = &meta_i.row_groups.items[rg_i];
-                if (filter_opt) |f| if (!args.scan_all) {
-                    if (filter_prune.pruneRowGroup(src_rg, f, meta_i) == .skip) {
+        // Over the whole of a refused heap's memory the run may still answer, at the identical budget, in the routes
+        // where the run is the serial heap's replacement: not where the default ran the gather, not under a knob.
+        const may_recover = serial_mark and !auto_off and run_eligible and !legacy_gather;
+        var serial: ?consumer.OutputAggregator = null;
+        if (gathered == null) {
+            const saved = t.core;
+            serial = serial: {
+                const top_limit = topnLimit(ctx, args, opened.inputs);
+                var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);
+                defer top.deinit();
+                defer if (args.profiler) |p| p.noteLedger(top.mem.ledger.peak.load(.monotonic), top.mem.ledger.limit);
+                for (items) |item| {
+                    const in = opened.inputs[item.file];
+                    const meta_i = &metas[item.file];
+                    const rg_i: usize = item.rg;
+                    const src_rg = &meta_i.row_groups.items[rg_i];
+                    if (filter_opt) |f| if (!args.scan_all) {
+                        if (filter_prune.pruneRowGroup(src_rg, f, meta_i) == .skip) {
+                            skipRowGroup(in, rg_i);
+                            continue;
+                        }
+                    };
+                    if (item.best) |best| if (top.cutsOff(best)) {
                         skipRowGroup(in, rg_i);
                         continue;
-                    }
-                };
-                if (item.best) |best| if (top.cutsOff(best)) {
-                    skipRowGroup(in, rg_i);
-                    continue;
-                };
-                if (in.gate) |g| try g.wait(g.ctx, rg_i);
-                defer skipRowGroup(in, rg_i);
-                try top.offer(src_rg, meta_i, .{ .bytes = in.bytes, .byte_origin = 0 }, filter_opt, fetch_arr, .{
-                    .file = item.file,
-                    .rg = item.rg,
-                }, &t.core, .{ .fast_levels = args.fast_levels, .expand_limit = args.max_memory });
-            }
-            break :ranked try top.ranked(arena);
-        };
+                    };
+                    if (in.gate) |g| try g.wait(g.ctx, rg_i);
+                    defer skipRowGroup(in, rg_i);
+                    top.offer(src_rg, meta_i, .{ .bytes = in.bytes, .byte_origin = 0 }, filter_opt, fetch_arr, .{
+                        .file = item.file,
+                        .rg = item.rg,
+                    }, &t.core, .{ .fast_levels = args.fast_levels, .expand_limit = args.max_memory }) catch |e| {
+                        // The heap's memory is given back when this block ends, before the run asks for any.
+                        if (e == error.ExceededMemoryBudget and may_recover) break :serial null;
+                        return e;
+                    };
+                }
+                break :serial try top.ranked(arena);
+            };
+            if (serial == null) {
+                // The same budget, the same rows: counted once, and every route mark the run's.
+                t.core = saved;
+                gathered = try rankAndGatherWith(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t, false, true, row_auto.recoveryWorkers(auto_in));
+                // Whatever the run met, the answer is the one the heap gave.
+                if (gathered == null) return error.ExceededMemoryBudget;
+                t.core.paths.mark(if (gathered.?.sort_did_work) .row_run else .row_run_trivial);
+                if (gathered.?.run_mode) |mode| t.core.paths.mark(switch (mode) {
+                    .heap => .row_run_heap,
+                    .select => .row_run_select,
+                    .full => .row_run_full,
+                });
+                t.core.paths.mark(.row_run_recovered);
+            } else if (serial_mark) t.core.paths.mark(path);
+        }
+        var ranked = if (gathered) |g| g.out else serial.?;
         const print_span = profile.Span.begin(prof);
         try flushAggregator(&ranked, names, stdout_writer, is_jsonl, limit, &total_printed);
         print_span.end(.sink_write, profile.args(.{ranked.num_rows}));

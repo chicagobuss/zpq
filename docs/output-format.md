@@ -221,10 +221,15 @@ produced its answer: `row_gather` for parallel ranking and gather, `row_heap` fo
 `row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
 The forced sample-sort candidate records `row_sample_sort` when it orders at least two survivors, `row_sort_trivial`
 when fewer survive, and `row_sort_fallback` when its ranking, sort or gather declines and the serial heap answers.
-The forced normalized worker-run path records `row_run` when it orders at least two rows, `row_run_trivial` when fewer
+The normalized worker-run path records `row_run` when it orders at least two rows, `row_run_trivial` when fewer
 survive, `row_run_fallback` when its reservation or sort declines and the serial path answers, and
-`row_run_unsupported` when the query shape uses the existing path.
+`row_run_unsupported` when a forced query's shape uses the existing path.
 When `row_run` answers, `row_run_heap`, `row_run_select` or `row_run_full` identifies its workers' storage mode.
+`ZPQ_ROWS_RUN=1` forces the worker-run path and `ZPQ_ROWS_RUN=0` keeps every query on the route the default picks.
+With neither set, the executor runs it in place of the serial heap (`row_heap`) for a LIMIT whose keep (OFFSET + LIMIT)
+is 100,000 to 1,000,000 over an input of at least ten times the keep, on at least two workers the query's memory budget
+funds. It never replaces `row_gather`, which a keep through 65,536 takes. `row_run_recovered` marks a sort the serial
+heap was refused memory for, which the worker-run path answered under the identical `--max-memory`.
 When `ZPQ_KEYED_RECORDS=1` runs, `keyed_fold` (the forced keyed partition fold over framework-owned byte records) appears
 after all earlier paths in declaration order. The list is empty when no registered path serves a query. Names are
 registered in `src/core/path_registry.zig`; `--explain` lists paths a plan commits to before it reads a row group.

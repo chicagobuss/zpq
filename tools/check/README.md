@@ -46,6 +46,9 @@ and `force` (environment overrides) apply at every point.
 
 `axes` is a list of points (`jobs`, `max_memory` with `""` for none, `force`), or the name of a file preset; with
 none, the file's `jobs` are the points. Every point must produce identical bytes, or the same refusal and message.
+For CLI cases with `--summary=json`, a point may add `took: ["path"]` to assert the route at that point, independent
+of the first point's oracle. `row_route: "old"` forces the serial heap and requires such an assertion; `"gather"`
+requires an assertion and checks the observed route, while `"new"` fails explicitly until that route exists.
 
 Then exactly one expectation, checked at the first point (a case with none, two, or an empty one is rejected
 when the file loads, as is a file with no cases):

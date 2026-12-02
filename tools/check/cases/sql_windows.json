@@ -79,7 +79,10 @@
      "jobs": 1
     },
     {
-     "jobs": 3
+     "jobs": 2
+    },
+    {
+     "jobs": 16
     }
    ],
    "oracle": {

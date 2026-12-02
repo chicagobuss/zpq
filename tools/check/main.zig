@@ -61,6 +61,9 @@ const Point = struct {
     /// (read through, verified) before this point runs: a query must answer or refuse alike either way. Linux only;
     /// elsewhere the point runs as it finds the file.
     page_cache: ?PageCache = null,
+    /// A row route is checked at this point, independently of byte/error parity with the other points.
+    row_route: ?enum { old, gather, new } = null,
+    took: ?[]const []const u8 = null,
 };
 
 const PageCache = enum { evicted, resident };
@@ -921,6 +924,19 @@ fn checkCase(
     var first: ?Outcome = null;
     for (points, 0..) |point, i| {
         const got = try executeAt(run, arena, fixture, c, point, out_path);
+        if (point.took) |want| {
+            const stderr = if (got == .ok_cli) got.ok_cli.stderr else return try std.fmt.allocPrint(
+                arena,
+                "point {d}: path assertion requires a successful CLI summary",
+                .{i},
+            );
+            const input: verdict.Inputs = .{ .arena = arena, .io = run.io, .gpa = run.gpa, .oracle = run.oracle, .python = run.python, .work = run.work, .fixture = fixture, .stderr = stderr };
+            if (try verdict.missingPath(input, want)) |why| return try std.fmt.allocPrint(
+                arena,
+                "point {d}: {s}",
+                .{ i, why },
+            );
+        }
         if (first) |base| {
             if (!sameOutcome(base, got)) return try std.fmt.allocPrint(arena, "point {d} differs from point 0 ({s})", .{
                 i,
@@ -1223,6 +1239,8 @@ fn executeAt(
     point: Point,
     out_path: []const u8,
 ) !Outcome {
+    try requireRowRoute(point);
+    if (point.row_route != null and c.cli == null) return error.RowRouteRequiresCli;
     var bound: std.ArrayList(forcing.Binding) = .empty;
     defer while (bound.pop()) |binding| {
         var b = binding;
@@ -1303,6 +1321,7 @@ fn runCli(
         const at = std.mem.indexOfScalar(u8, entry, '=').?;
         try env.put(entry[0..at], entry[at + 1 ..]);
     }
+    if (point.row_route == .old) try env.put("ZPQ_TOPN_GATHER", "0");
     run.spawned += 1;
     const out = try oracle_mod.captureTimed(run.gpa, run.io, argv.items, &env, c.timeout_s);
     defer run.gpa.free(out.stdout);
@@ -1341,6 +1360,22 @@ fn runCli(
         .wrote = wrote,
         .code = out.code,
     } };
+}
+
+fn requireRowRoute(point: Point) !void {
+    if (point.row_route == .new) return error.ForcedRowRouteUnavailable;
+    if (point.row_route) |route| {
+        const want = if (route == .old) "row_heap" else "row_gather";
+        const paths = point.took orelse return error.RowRouteNeedsPathAssertion;
+        for (paths) |path| if (std.mem.eql(u8, path, want)) return;
+        return error.RowRouteNeedsPathAssertion;
+    }
+}
+
+test "unavailable forced row route is refused before execution" {
+    try std.testing.expectError(error.ForcedRowRouteUnavailable, requireRowRoute(.{ .row_route = .new }));
+    try std.testing.expectError(error.RowRouteNeedsPathAssertion, requireRowRoute(.{ .row_route = .old }));
+    try requireRowRoute(.{ .row_route = .old, .took = &.{"row_heap"} });
 }
 
 /// The `code` of a `--summary=json` error record on stderr, when there is one.
@@ -1721,6 +1756,11 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
             }
         }
     }.ok;
+    expect((try selfCase(run, arena, "", "{\"id\":\"row-new\",\"cli\":[\"query\",\"--query\",\"SELECT id FROM '{path}' ORDER BY id LIMIT 1\",\"--summary=json\"]," ++
+        "\"axes\":[{\"row_route\":\"new\",\"took\":[\"row_gather\"]}],\"same\":\"unavailable route\"}")).failed == 1, "a forced unavailable row route fails", &problems);
+    expect((try selfCase(run, arena, "", "{\"id\":\"row-path\",\"cli\":[\"query\",\"--query\",\"SELECT id FROM '{path}' ORDER BY id LIMIT 1\",\"--summary=json\"]," ++
+            "\"axes\":[{\"row_route\":\"old\",\"took\":[\"row_heap\"]},{\"took\":[\"row_full\"]}]," ++
+        "\"same\":\"per-point path check\"}")).failed == 2, "each comparison point asserts its own path", &problems);
     // Extra, missing, changed, duplicate and NULL rows fail; equal rows pass.
     for ([_][]const u8{ "id = 1", "id IS NOT NULL", "id <> 2", "id IS NULL" }) |where| {
         const c =

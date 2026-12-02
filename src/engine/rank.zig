@@ -439,6 +439,275 @@ pub fn encodeSortCell(w: *std.Io.Writer, key: RowSortKey, cell: SortCell) !void 
     }
 }
 
+pub const KeyKind = enum { boolean, i32, i64, i128, u32, u64, float, string };
+pub const BoundKey = struct {
+    kind: KeyKind,
+    nullable: bool,
+    descending: bool,
+    nulls_first: bool,
+
+    pub fn valueWidth(self: BoundKey) ?usize {
+        return switch (self.kind) {
+            .boolean => 1,
+            .i32, .u32 => 4,
+            .i64, .u64, .float => 8,
+            .i128 => 16,
+            .string => null,
+        };
+    }
+
+    pub fn fixedWidth(self: BoundKey) ?usize {
+        return (self.valueWidth() orelse return null) + @intFromBool(self.nullable);
+    }
+};
+
+/// Bound widths are checked before encoding; a null fixed-width cell occupies the same space as a value.
+pub fn encodeBoundCell(w: *std.Io.Writer, bound: BoundKey, cell: SortCell) !void {
+    if (cell == .null) {
+        if (!bound.nullable) return error.UnexpectedNull;
+        try w.writeByte(if (bound.nulls_first) 0 else 1);
+        if (bound.valueWidth()) |width| for (0..width) |_| try w.writeByte(0);
+        return;
+    }
+    const mask: u8 = if (bound.descending) 0xff else 0;
+    var bytes: [16]u8 = undefined;
+    const width = bound.valueWidth();
+    switch (bound.kind) {
+        .boolean, .i32, .i64, .i128, .u32, .u64 => {
+            if (cell != .int) return error.KeyTypeMismatch;
+            const v = cell.int;
+            const valid = switch (bound.kind) {
+                .boolean => v >= 0 and v <= 1,
+                .i32 => std.math.cast(i32, v) != null,
+                .i64 => std.math.cast(i64, v) != null,
+                .i128 => true,
+                .u32 => std.math.cast(u32, v) != null,
+                .u64 => std.math.cast(u64, v) != null,
+                else => unreachable,
+            };
+            if (!valid) return error.KeyOutOfRange;
+            std.mem.writeInt(u128, &bytes, @bitCast(v), .big);
+            const start = 16 - width.?;
+            if (bound.kind == .i32 or bound.kind == .i64 or bound.kind == .i128) bytes[start] ^= 0x80;
+        },
+        .float => {
+            if (cell != .float) return error.KeyTypeMismatch;
+            const v = cell.float;
+            const canonical: f64 = if (std.math.isNan(v)) std.math.nan(f64) else if (v == 0) 0 else v;
+            const bits: u64 = @bitCast(canonical);
+            const ordered = if (bits >> 63 != 0) ~bits else bits ^ (@as(u64, 1) << 63);
+            std.mem.writeInt(u64, bytes[8..16], ordered, .big);
+        },
+        .string => if (cell != .str) return error.KeyTypeMismatch,
+    }
+    if (bound.nullable) try w.writeByte(if (bound.nulls_first) 1 else 0);
+    if (width) |n| {
+        for (bytes[16 - n ..]) |b| try w.writeByte(b ^ mask);
+    } else {
+        for (cell.str) |b| {
+            try w.writeByte(b ^ mask);
+            if (b == 0) try w.writeByte(0xff ^ mask);
+        }
+        try w.writeByte(mask);
+        try w.writeByte(mask);
+    }
+}
+
+pub fn encodeRowPos(pos: RowPos) [12]u8 {
+    var bytes: [12]u8 = undefined;
+    std.mem.writeInt(u32, bytes[0..4], pos.file, .big);
+    std.mem.writeInt(u32, bytes[4..8], pos.rg, .big);
+    std.mem.writeInt(u32, bytes[8..12], pos.ord, .big);
+    return bytes;
+}
+
+/// Fixed-width entries keep key bytes immediately followed by the serialized input position.
+pub fn appendRowPos(w: *std.Io.Writer, pos: RowPos) !void {
+    const bytes = encodeRowPos(pos);
+    try w.writeAll(&bytes);
+}
+
+/// A run owns the arena; entry offsets survive its reallocation and every allocation draws from the query ledger.
+pub const KeyTails = struct {
+    charged: core_memory.Charged,
+    bytes: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *KeyTails) void {
+        self.bytes.deinit(self.charged.allocator());
+    }
+
+    pub fn append(self: *KeyTails, key: []const u8, pos: RowPos) !InlineEntry {
+        const tail = key[@min(key.len, 16)..];
+        const offset, const len = try tailBounds(self.bytes.items.len, tail.len);
+        self.bytes.appendSlice(self.charged.allocator(), tail) catch |err| return self.charged.refusal(err);
+        var entry: InlineEntry = .{ .prefix = @splat(0), .prefix_len = @intCast(@min(key.len, 16)), .tail_offset = offset, .tail_len = len, .position = encodeRowPos(pos) };
+        @memcpy(entry.prefix[0..entry.prefix_len], key[0..entry.prefix_len]);
+        return entry;
+    }
+};
+
+fn tailBounds(offset_in: usize, len_in: usize) !struct { u32, u32 } {
+    const offset = std.math.cast(u32, offset_in) orelse return error.KeyArenaTooLarge;
+    const len = std.math.cast(u32, len_in) orelse return error.KeyArenaTooLarge;
+    if (len > std.math.maxInt(u32) - offset) return error.KeyArenaTooLarge;
+    return .{ offset, len };
+}
+
+pub const InlineEntry = struct {
+    prefix: [16]u8,
+    prefix_len: u8,
+    tail_offset: u32,
+    tail_len: u32,
+    position: [12]u8,
+
+    fn byteAt(self: InlineEntry, arena: []const u8, i: usize) u8 {
+        return if (i < self.prefix_len) self.prefix[i] else arena[self.tail_offset + i - self.prefix_len];
+    }
+
+    pub fn keyOrder(a: InlineEntry, aa: []const u8, b: InlineEntry, ba: []const u8) std.math.Order {
+        const alen = @as(usize, a.prefix_len) + a.tail_len;
+        const blen = @as(usize, b.prefix_len) + b.tail_len;
+        for (0..@min(alen, blen)) |i| {
+            const ord = std.math.order(a.byteAt(aa, i), b.byteAt(ba, i));
+            if (ord != .eq) return ord;
+        }
+        return std.math.order(alen, blen);
+    }
+
+    pub fn order(a: InlineEntry, aa: []const u8, b: InlineEntry, ba: []const u8) std.math.Order {
+        const k = a.keyOrder(aa, b, ba);
+        return if (k != .eq) k else std.mem.order(u8, &a.position, &b.position);
+    }
+};
+
+test "bound keys pin widths, range and null placement" {
+    const t = std.testing;
+    const kinds = [_]KeyKind{ .boolean, .i32, .i64, .i128, .u32, .u64, .float };
+    const widths = [_]usize{ 1, 4, 8, 16, 4, 8, 8 };
+    for (kinds, widths) |kind, width| for ([_]bool{ false, true }) |nullable| {
+        const bound: BoundKey = .{ .kind = kind, .nullable = nullable, .descending = false, .nulls_first = false };
+        try t.expectEqual(width + @intFromBool(nullable), bound.fixedWidth().?);
+        var buf: [32]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try encodeBoundCell(&w, bound, if (kind == .float) .{ .float = 0 } else .{ .int = 0 });
+        try t.expectEqual(bound.fixedWidth().?, w.buffered().len);
+        if (nullable) {
+            var nbuf: [32]u8 = undefined;
+            var nw: std.Io.Writer = .fixed(&nbuf);
+            try encodeBoundCell(&nw, bound, .null);
+            try t.expectEqual(bound.fixedWidth().?, nw.buffered().len);
+            try t.expectEqual(std.math.Order.lt, std.mem.order(u8, w.buffered(), nw.buffered()));
+        }
+    };
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const b: BoundKey = .{ .kind = .i32, .nullable = false, .descending = false, .nulls_first = false };
+    try t.expectError(error.KeyOutOfRange, encodeBoundCell(&w, b, .{ .int = @as(i128, std.math.maxInt(i32)) + 1 }));
+    try t.expectError(error.UnexpectedNull, encodeBoundCell(&w, b, .null));
+    try t.expectError(error.KeyTypeMismatch, encodeBoundCell(&w, b, .{ .str = "x" }));
+    try t.expectEqual(@as(usize, 0), w.buffered().len);
+    var short: [2]u8 = undefined;
+    var sw: std.Io.Writer = .fixed(&short);
+    try t.expectError(error.WriteFailed, encodeBoundCell(&sw, b, .{ .int = 1 }));
+}
+
+test "bound keys agree with cellOrder for numeric widths" {
+    const t = std.testing;
+    const kinds = [_]KeyKind{ .boolean, .i32, .i64, .i128, .u32, .u64, .float };
+    for (kinds) |kind| for ([_]bool{ false, true }) |descending| for ([_]bool{ false, true }) |first| {
+        const bound: BoundKey = .{ .kind = kind, .nullable = true, .descending = descending, .nulls_first = first };
+        const key: RowSortKey = .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = descending, .unsigned = false, .nulls_first = first };
+        const values: [4]SortCell = switch (kind) {
+            .boolean => .{ .null, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 1 } },
+            .i32 => .{ .null, .{ .int = std.math.minInt(i32) }, .{ .int = 0 }, .{ .int = std.math.maxInt(i32) } },
+            .i64 => .{ .null, .{ .int = std.math.minInt(i64) }, .{ .int = 0 }, .{ .int = std.math.maxInt(i64) } },
+            .i128 => .{ .null, .{ .int = std.math.minInt(i128) }, .{ .int = 0 }, .{ .int = std.math.maxInt(i128) } },
+            .u32 => .{ .null, .{ .int = 0 }, .{ .int = 1 }, .{ .int = std.math.maxInt(u32) } },
+            .u64 => .{ .null, .{ .int = 0 }, .{ .int = 1 }, .{ .int = std.math.maxInt(u64) } },
+            .float => .{ .null, .{ .float = -std.math.inf(f64) }, .{ .float = -0.0 }, .{ .float = std.math.nan(f64) } },
+            .string => unreachable,
+        };
+        for (values) |a| for (values) |b| {
+            var ab: [32]u8 = undefined;
+            var bb: [32]u8 = undefined;
+            var aw: std.Io.Writer = .fixed(&ab);
+            var bw: std.Io.Writer = .fixed(&bb);
+            try encodeBoundCell(&aw, bound, a);
+            try encodeBoundCell(&bw, bound, b);
+            try t.expectEqual(cellOrder(key, a, b), std.mem.order(u8, aw.buffered(), bw.buffered()));
+        };
+    };
+}
+
+test "inline entries compare tails before positions and charge their arena" {
+    const t = std.testing;
+    var budget: core_memory.SharedBudget = .{ .limit = 4096 };
+    var arena: KeyTails = .{ .charged = .{ .child = t.allocator, .budget = &budget } };
+    defer arena.deinit();
+    const a = try arena.append("abcdefghijklmnop0", .{ .file = 256, .rg = 0, .ord = 0 });
+    const b = try arena.append("abcdefghijklmnop1", .{ .file = 1, .rg = 0, .ord = 0 });
+    try t.expectEqual(std.math.Order.lt, a.order(arena.bytes.items, b, arena.bytes.items));
+    const peer = try arena.append("abcdefghijklmnop0", .{ .file = 255, .rg = 256, .ord = 65536 });
+    try t.expectEqual(std.math.Order.eq, a.keyOrder(arena.bytes.items, peer, arena.bytes.items));
+    try t.expectEqual(std.math.Order.gt, a.order(arena.bytes.items, peer, arena.bytes.items));
+    var abuf: [128]u8 = undefined;
+    var bbuf: [128]u8 = undefined;
+    var aw: std.Io.Writer = .fixed(&abuf);
+    var bw: std.Io.Writer = .fixed(&bbuf);
+    const str: BoundKey = .{ .kind = .string, .nullable = true, .descending = false, .nulls_first = false };
+    const int: BoundKey = .{ .kind = .i32, .nullable = false, .descending = true, .nulls_first = false };
+    try encodeBoundCell(&aw, str, .{ .str = "abcdefghijklmnop0" });
+    try encodeBoundCell(&bw, str, .{ .str = "abcdefghijklmnop1" });
+    try encodeBoundCell(&aw, int, .{ .int = -1 });
+    try encodeBoundCell(&bw, int, .{ .int = 1 });
+    const multi_a = try arena.append(aw.buffered(), .{ .file = 256, .rg = 0 });
+    const multi_b = try arena.append(bw.buffered(), .{ .file = 0, .rg = 0 });
+    try t.expectEqual(std.math.Order.lt, multi_a.order(arena.bytes.items, multi_b, arena.bytes.items));
+    try t.expect(budget.used.load(.monotonic) > 0);
+    var small: core_memory.SharedBudget = .{ .limit = 0 };
+    var refused: KeyTails = .{ .charged = .{ .child = t.allocator, .budget = &small } };
+    defer refused.deinit();
+    try t.expectError(error.ExceededMemoryBudget, refused.append("abcdefghijklmnop0", .{ .file = 0, .rg = 0 }));
+    try t.expectEqual(@as(usize, 0), small.used.load(.monotonic));
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var budget2: core_memory.SharedBudget = .{ .limit = 4096 };
+    var oom: KeyTails = .{ .charged = .{ .child = failing.allocator(), .budget = &budget2 } };
+    defer oom.deinit();
+    try t.expectError(error.OutOfMemory, oom.append("abcdefghijklmnop0", .{ .file = 0, .rg = 0 }));
+    try t.expectEqual(@as(usize, 0), budget2.used.load(.monotonic));
+    _ = try tailBounds(std.math.maxInt(u32), 0);
+    try t.expectError(error.KeyArenaTooLarge, tailBounds(std.math.maxInt(u32), 1));
+}
+
+test "bound strings and serialized positions preserve ordering" {
+    const t = std.testing;
+    const strings = [_]SortCell{ .null, .{ .str = "" }, .{ .str = "\x00" }, .{ .str = "a" }, .{ .str = "a\x00" }, .{ .str = "abcdefghijklmnop0" }, .{ .str = "abcdefghijklmnop1" } };
+    for ([_]bool{ false, true }) |desc| for ([_]bool{ false, true }) |first| {
+        const bound: BoundKey = .{ .kind = .string, .nullable = true, .descending = desc, .nulls_first = first };
+        const key: RowSortKey = .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = desc, .unsigned = false, .nulls_first = first };
+        for (strings) |a| for (strings) |b| {
+            var ab: [128]u8 = undefined;
+            var bb: [128]u8 = undefined;
+            var aw: std.Io.Writer = .fixed(&ab);
+            var bw: std.Io.Writer = .fixed(&bb);
+            try encodeBoundCell(&aw, bound, a);
+            try encodeBoundCell(&bw, bound, b);
+            try t.expectEqual(cellOrder(key, a, b), std.mem.order(u8, aw.buffered(), bw.buffered()));
+        };
+    };
+    const positions = [_]RowPos{
+        .{ .file = 0, .rg = 0, .ord = 255 },                  .{ .file = 0, .rg = 0, .ord = 256 },
+        .{ .file = 0, .rg = 255, .ord = 0 },                  .{ .file = 0, .rg = 256, .ord = 0 },
+        .{ .file = 255, .rg = 0, .ord = 0 },                  .{ .file = 256, .rg = 0, .ord = 0 },
+        .{ .file = std.math.maxInt(u32), .rg = 0, .ord = 0 },
+    };
+    for (positions) |a| for (positions) |b| {
+        const ab = encodeRowPos(a);
+        const bb = encodeRowPos(b);
+        try t.expectEqual(RowPos.order(a, b), std.mem.order(u8, &ab, &bb));
+    };
+}
+
 /// The complete key precedes position, including string tails. Peer equality ignores the position.
 pub const NormalizedEntry = struct {
     key: []const u8,
@@ -1415,6 +1684,31 @@ pub fn gatherEligible(
         if (leaf.max_rep > 0) return false;
     }
     return true;
+}
+
+test "row gather rejects gated inputs and repeated outputs" {
+    const t = std.testing;
+    const Gate = struct {
+        fn wait(_: *anyopaque, _: usize) anyerror!void {}
+        fn done(_: *anyopaque, _: usize, _: usize) void {}
+    };
+    var elems = [_]schema.SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "root", .num_children = 1, .scale = null, .precision = null, .field_id = null },
+        .{ .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "v", .num_children = null, .scale = null, .precision = null, .field_id = null },
+    };
+    var schema_list: std.ArrayList(schema.SchemaElement) = .initBuffer(&elems);
+    schema_list.items.len = elems.len;
+    const meta: schema.FileMetaData = .{ .version = 1, .schema = schema_list, .num_rows = 0, .created_by = null, .row_groups = .empty };
+    var dummy: u8 = 0;
+    var inputs = [_]scan.Input{.{ .name = "x", .bytes = "" }};
+    const specs = [_]consumer.OutputCol{.{ .passthrough = .{ .ci = 0 } }};
+    const keys = [_]RowSortKey{.{ .spec = specs[0], .descending = false, .unsigned = false }};
+    try t.expect(gatherEligible(.empty, &inputs, &meta, 10, 10, &specs, &keys));
+    inputs[0].gate = .{ .ctx = &dummy, .wait = Gate.wait, .done = Gate.done };
+    try t.expect(!gatherEligible(.empty, &inputs, &meta, 10, 10, &specs, &keys));
+    inputs[0].gate = null;
+    elems[1].repetition_type = .REPEATED;
+    try t.expect(!gatherEligible(.empty, &inputs, &meta, 10, 10, &specs, &keys));
 }
 
 /// The parallel plain-row Top-N's answer: the first `h` rows in order (`TopRows.ranked`'s), held in reserved memory

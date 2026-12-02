@@ -63,6 +63,8 @@ pub const Path = enum(u5) {
     /// A decode tile folded by the exact tiles (`expr/exact_tiles.zig`), whose nodes were read from the query's
     /// program.
     exact_tiles_program,
+    /// The forced keyed partition fold answered over framework-owned byte records.
+    keyed_fold,
 };
 
 pub const Taken = struct {
@@ -70,6 +72,10 @@ pub const Taken = struct {
 
     pub fn mark(t: *Taken, p: Path) void {
         t.bits |= bit(p);
+    }
+
+    pub fn unmark(t: *Taken, p: Path) void {
+        t.bits &= ~bit(p);
     }
 
     pub fn merge(t: *Taken, o: Taken) void {

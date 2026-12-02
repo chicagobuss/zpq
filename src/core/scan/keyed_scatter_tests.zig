@@ -239,9 +239,49 @@ fn argsFor(fx: Fixture, q: Query, jobs: usize, window: usize) MultiAggArgs {
     };
 }
 
-fn expectVerified(probe: keyed.Probe, m: *const Model, q: Query, items: usize, jobs: usize) !void {
-    try testing.expectEqual(keyed.Probe.Outcome.verified, probe.outcome);
+fn expectRowsBitEqual(
+    want_opt: ?[]const []const @import("output_values.zig").AggValue,
+    got_opt: ?[]const []const @import("output_values.zig").AggValue,
+) !void {
+    const want = want_opt orelse return testing.expect(got_opt == null);
+    const got = got_opt orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |wrow, grow| {
+        try testing.expectEqual(wrow.len, grow.len);
+        for (wrow, grow) |wcell, gcell| {
+            try testing.expectEqual(@backingInt(wcell), @backingInt(gcell));
+            switch (wcell) {
+                .i => |v| try testing.expectEqual(v, gcell.i),
+                .f => |v| try testing.expectEqual(@as(u64, @bitCast(v)), @as(u64, @bitCast(gcell.f))),
+                .s => |v| try testing.expectEqualStrings(v, gcell.s),
+                .dec => |v| try testing.expectEqual(v, gcell.dec),
+                .avg => |v| {
+                    try testing.expectEqual(v.count, gcell.avg.count);
+                    if (v.sum) |ws| {
+                        try testing.expectEqual(@as(u64, @bitCast(ws)), @as(u64, @bitCast(gcell.avg.sum.?)));
+                    } else try testing.expect(gcell.avg.sum == null);
+                },
+                .avg_dec => |v| try testing.expectEqual(v, gcell.avg_dec),
+                .null_val => {},
+            }
+        }
+    }
+}
+
+fn expectFolded(
+    probe: keyed.Probe,
+    result: MultiAggResult,
+    m: *const Model,
+    q: Query,
+    items: usize,
+    jobs: usize,
+) !void {
+    try testing.expectEqual(keyed.Probe.Outcome.folded, probe.outcome);
     try testing.expectEqual(keyed.Probe.Reason.none, probe.reason);
+    try testing.expect(result.timings.core.paths.has(.keyed_fold));
+    try testing.expect(!result.timings.core.paths.has(.owner_groups));
+    try testing.expect(!result.timings.core.paths.has(.hash_group_by));
+    try testing.expect(!result.timings.core.paths.has(.coded_group_by));
     try testing.expectEqual(m.total, probe.records);
     // Every row the model expects was read back exactly once, with exactly its fields.
     try testing.expectEqual(@as(u32, 0), m.expected.count());
@@ -262,12 +302,13 @@ fn oneRun(gpa: std.mem.Allocator, fx: Fixture, q: Query, jobs: usize, parts: usi
     var args = argsFor(fx, q, jobs, window);
     var want = try execute.prepareAggregate(gpa, ta, args, false);
     defer want.deinit(gpa);
+    try testing.expect(!want.timings.core.paths.has(.keyed_fold));
     args.keyed_records = true;
     args.keyed_probe = &probe;
     var got = try execute.prepareAggregate(gpa, ta, args, false);
     defer got.deinit(gpa);
-    try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
-    try expectVerified(probe, &m, q, fx.data.len * fx.rgs, jobs);
+    try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
+    try expectFolded(probe, got, &m, q, fx.data.len * fx.rgs, jobs);
     if (jobs == 1) try testing.expectEqual(@as(usize, 1), probe.writers);
 }
 
@@ -306,11 +347,14 @@ test "keyed scatter: NaN payloads, signed zeros and infinities survive the recor
         var m = try Model.build(ta, fx, queries[0]);
         var probe: keyed.Probe = .{ .visit = .{ .ctx = &m, .call = Model.visit } };
         var args = argsFor(fx, queries[0], jobs, 0);
+        var want = try execute.prepareAggregate(gpa, ta, args, false);
+        defer want.deinit(gpa);
         args.keyed_records = true;
         args.keyed_probe = &probe;
         var got = try execute.prepareAggregate(gpa, ta, args, false);
         defer got.deinit(gpa);
-        try expectVerified(probe, &m, queries[0], 16, jobs);
+        try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
+        try expectFolded(probe, got, &m, queries[0], 16, jobs);
     }
 }
 
@@ -332,11 +376,15 @@ test "keyed scatter: keys past a chunk and past a slab keep every byte, and posi
             var m = try Model.build(ta, fx, q);
             var probe: keyed.Probe = .{ .parts = 64, .visit = .{ .ctx = &m, .call = Model.visit } };
             var args = argsFor(fx, q, jobs, 0);
+            var want = try execute.prepareAggregate(gpa, ta, args, false);
+            defer want.deinit(gpa);
             args.keyed_records = true;
             args.keyed_probe = &probe;
             var got = try execute.prepareAggregate(gpa, ta, args, false);
             defer got.deinit(gpa);
-            try expectVerified(probe, &m, q, 40, jobs);
+            try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
+            try expectFolded(probe, got, &m, q, 40, jobs);
+            try testing.expect(probe.arena_bytes > 0);
             try testing.expect(probe.max_record_bytes > len);
         }
     }
@@ -379,7 +427,8 @@ test "keyed scatter: shapes without a record decline and leave the established a
             return e;
         };
         try testing.expectEqual(@as(u64, 0), probe.records);
-        try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+        try testing.expect(!got.timings.core.paths.has(.keyed_fold));
+        try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
     }
 }
 
@@ -390,7 +439,7 @@ test "keyed scatter: every budget answers as the unforced scan does and returns 
     const a = arena.allocator();
     const fx = try Fixture.build(a, 3, 25, 512, null, false);
     const q = queries[0];
-    var verified: usize = 0;
+    var folded: usize = 0;
     var refused: usize = 0;
     var limit: usize = 256 << 10;
     while (limit <= 256 << 20) : (limit += limit / 3) {
@@ -414,20 +463,25 @@ test "keyed scatter: every budget answers as the unforced scan does and returns 
                 var got = r;
                 defer got.deinit(gpa);
                 try testing.expect(want_error == null);
-                try testing.expectEqualDeep(want.?.output.group_rows, got.output.group_rows);
+                try expectRowsBitEqual(want.?.output.group_rows, got.output.group_rows);
+                if (probe.outcome == .folded) {
+                    try testing.expect(got.timings.core.paths.has(.keyed_fold));
+                } else {
+                    try testing.expect(!got.timings.core.paths.has(.keyed_fold));
+                }
             } else |e| {
                 try testing.expectEqual(want_error.?, e);
                 // A refusal returns every byte, the pass's and the scan's.
                 try testing.expectEqual(@as(usize, 0), forced.used.load(.monotonic));
             }
             switch (probe.outcome) {
-                .verified => verified += 1,
+                .folded => folded += 1,
                 .refused => refused += 1,
                 else => {},
             }
         }
     }
-    try testing.expect(verified > 0);
+    try testing.expect(folded > 0);
     try testing.expect(refused > 0);
 }
 
@@ -747,4 +801,273 @@ test "keyed scatter: the pass's scan decodes against the effective ledger, suppl
         try testing.expectEqual(own, args.ledger);
         try testing.expect(args.taken != null and args.keyed_probe != null and args.keyed_records);
     }
+}
+
+fn foldBounds(positions: []const usize, blocks: usize, ceil: bool) u64 {
+    const vals = [_]f64{ 1e16, -1e16, 1.0 };
+    var total: f64 = 0.0;
+    const bias: usize = if (ceil) blocks - 1 else 0;
+    for (0..blocks) |block| {
+        const lo = (block * 72 + bias) / blocks;
+        const hi = ((block + 1) * 72 + bias) / blocks;
+        var partial: f64 = 0.0;
+        var any = false;
+        for (positions, vals) |p, v| {
+            if (p >= lo and p < hi) {
+                partial += v;
+                any = true;
+            }
+        }
+        if (any) total += partial;
+    }
+    return @bitCast(total);
+}
+
+test "keyed fold: 72-row-group cancellation fixture discriminates 64-block bounds at any worker count" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Three keys whose cancellation triples straddle the 64-block boundaries of 72 row groups.
+    const ProbeKey = struct { name: []const u8, pos: [3]usize, golden: f64 };
+    const probes = [_]ProbeKey{
+        .{ .name = "a", .pos = .{ 0, 1, 2 }, .golden = 1.0 },
+        .{ .name = "b", .pos = .{ 0, 6, 7 }, .golden = 1.0 },
+        .{ .name = "c", .pos = .{ 0, 7, 8 }, .golden = 0.0 },
+    };
+    const vals = [_]f64{ 1e16, -1e16, 1.0 };
+    for (probes) |p| {
+        try testing.expectEqual(@as(u64, @bitCast(p.golden)), foldBounds(&p.pos, 64, false));
+    }
+    for ([_]struct { blocks: usize, ceil: bool }{
+        .{ .blocks = 48, .ceil = false },
+        .{ .blocks = 63, .ceil = false },
+        .{ .blocks = 65, .ceil = false },
+        .{ .blocks = 72, .ceil = false },
+        .{ .blocks = 64, .ceil = true },
+    }) |alt| {
+        const all_match = for (probes) |p| {
+            if (foldBounds(&p.pos, alt.blocks, alt.ceil) != @as(u64, @bitCast(p.golden))) break false;
+        } else true;
+        try testing.expect(!all_match);
+    }
+
+    // Build 72 single-RG Parquet inputs so work.len == 72 and each RG carries one row per probe key.
+    const inputs = try a.alloc(Input, 72);
+    const metas = try a.alloc(schema.FileMetaData, 72);
+    const streaming = @import("../writer/streaming.zig");
+    for (0..72) |rg| {
+        var names_buf: [3][]const u8 = undefined;
+        var v_buf: [3]f64 = undefined;
+        var def_buf: [3]u32 = undefined;
+        for (probes, 0..) |p, pi| {
+            names_buf[pi] = p.name;
+            var found: ?f64 = null;
+            for (p.pos, vals) |pos, val| if (pos == rg) {
+                found = val;
+                break;
+            };
+            v_buf[pi] = found orelse 0.0;
+            def_buf[pi] = @intFromBool(found != null);
+        }
+        const cols = [_]expr_agg.OutputCol{
+            outCol("k", .{ .string = .{ .values = &names_buf } }, .BYTE_ARRAY),
+            outCol("v", .{ .f64 = .{ .values = &v_buf, .def_levels = &def_buf, .max_def = 1 } }, .DOUBLE),
+        };
+        const sink = try a.create(streaming.MemorySink);
+        sink.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, 3, .SNAPPY, .{}, .{});
+        metas[rg] = try metadata.open(a, sink.buffer.items);
+        inputs[rg] = .{ .name = "bounds.parquet", .bytes = sink.buffer.items };
+    }
+
+    for ([_]usize{ 1, 2, 4, 16 }) |jobs| {
+        var trial = std.heap.ArenaAllocator.init(gpa);
+        defer trial.deinit();
+        const ta = trial.allocator();
+        var probe: keyed.Probe = .{};
+        const args: MultiAggArgs = .{
+            .inputs = inputs,
+            .metas = metas,
+            .aggregate = "sum(v) AS s",
+            .group_by = "k",
+            .max_memory = 128 << 20,
+            .parallelism = jobs,
+            .min_bytes_per_worker = 1,
+            .keyed_records = true,
+            .keyed_probe = &probe,
+        };
+        var res = try execute.prepareAggregate(gpa, ta, args, false);
+        defer res.deinit(gpa);
+        try testing.expectEqual(keyed.Probe.Outcome.folded, probe.outcome);
+        try testing.expectEqual(@as(usize, 64), probe.blocks);
+        try testing.expect(probe.flushes > 0);
+        try testing.expect(res.timings.core.paths.has(.keyed_fold));
+        try testing.expect(!res.timings.core.paths.has(.hash_group_by));
+        try testing.expect(!res.timings.core.paths.has(.coded_group_by));
+        try testing.expect(!res.timings.core.paths.has(.ordered_parts));
+        try testing.expect(!res.timings.core.paths.has(.owner_groups));
+
+        const rows = res.output.group_rows.?;
+        try testing.expectEqual(@as(usize, 3), rows.len);
+        var matched: [3]bool = @splat(false);
+        for (rows) |row| {
+            const k = row[0].s;
+            const s = row[1].f;
+            for (probes, 0..) |p, pi| if (std.mem.eql(u8, k, p.name)) {
+                try testing.expectEqual(@as(u64, @bitCast(p.golden)), @as(u64, @bitCast(s)));
+                matched[pi] = true;
+            };
+        }
+        for (matched) |ok| try testing.expect(ok);
+    }
+}
+
+test "keyed fold: typed answers, DECIMAL, unsigned keys/args, offset sum and empty filtered inputs match unforced" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n = 256;
+    const u32_k = try a.alloc(i32, n);
+    const u64_a = try a.alloc(i64, n);
+    const i32_a = try a.alloc(i32, n);
+    const dec_a = try a.alloc(i128, n);
+    const def_a = try a.alloc(u32, n);
+    for (0..n) |i| {
+        u32_k[i] = @bitCast(@as(u32, @intCast(0x8000_0000 + (i % 13))));
+        u64_a[i] = @bitCast(@as(u64, 0xffff_ffff_ffff_ff00 + i));
+        i32_a[i] = @intCast(@as(i64, @intCast(i % 29)) - 14);
+        dec_a[i] = @as(i128, @intCast(i)) * 125 - 5000;
+        def_a[i] = @intFromBool(i % 7 != 0);
+    }
+    const dec_spec: expr_ast.Dec = .{ .precision = 18, .scale = 2 };
+    const cols = [_]expr_agg.OutputCol{
+        .{
+            .name = "uk",
+            .col = .{ .i32 = .{ .values = u32_k } },
+            .parquet_type = .INT32,
+            .nullable = false,
+            .converted_type = .UINT_32,
+        },
+        .{
+            .name = "ua",
+            .col = .{ .i64 = .{ .values = u64_a, .def_levels = def_a, .max_def = 1 } },
+            .parquet_type = .INT64,
+            .nullable = true,
+            .converted_type = .UINT_64,
+        },
+        outCol("ia", .{ .i32 = .{ .values = i32_a, .def_levels = def_a, .max_def = 1 } }, .INT32),
+        .{
+            .name = "dc",
+            .col = .{ .i128 = .{ .values = dec_a, .def_levels = def_a, .max_def = 1 } },
+            .parquet_type = .FIXED_LEN_BYTE_ARRAY,
+            .type_length = 16,
+            .nullable = true,
+            .dec = dec_spec,
+        },
+    };
+    const sink = try a.create(streaming.MemorySink);
+    sink.* = .{ .arena = a };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, n, .SNAPPY, .{}, .{});
+    var meta = try metadata.open(a, sink.buffer.items);
+    const clones = try a.alloc(schema.RowGroup, 8);
+    @memset(clones, meta.row_groups.items[0]);
+    meta.row_groups.items = clones;
+    meta.num_rows *= 8;
+    const inputs = [_]Input{.{ .name = "dec-unsigned.parquet", .bytes = sink.buffer.items }};
+
+    const spec_queries = [_]struct { agg: []const u8, filter: ?[]const u8, typed: bool }{
+        .{
+            .agg = "count(*) AS c, sum(dc) AS sd, avg(dc) AS ad, min(dc) AS mind, max(dc) AS maxd, " ++
+                "max(ua) AS mu, sum(ia + 7) AS si, avg(ia) AS ai",
+            .filter = null,
+            .typed = false,
+        },
+        .{
+            .agg = "count(*) AS c, sum(dc) AS sd, avg(dc) AS ad, min(ia) AS mi",
+            .filter = null,
+            .typed = true,
+        },
+        .{
+            .agg = "count(*) AS c, sum(dc) AS sd",
+            .filter = "ia > 9999",
+            .typed = false,
+        },
+    };
+    for (spec_queries) |sq| {
+        var probe: keyed.Probe = .{};
+        var args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .metas = &.{meta},
+            .aggregate = sq.agg,
+            .group_by = "uk",
+            .filter = sq.filter,
+            .typed_answer = sq.typed,
+            .max_memory = 128 << 20,
+            .parallelism = 4,
+            .min_bytes_per_worker = 1,
+        };
+        var want = try execute.prepareAggregate(gpa, a, args, false);
+        defer want.deinit(gpa);
+        args.keyed_records = true;
+        args.keyed_probe = &probe;
+        var got = try execute.prepareAggregate(gpa, a, args, false);
+        defer got.deinit(gpa);
+        try testing.expectEqual(keyed.Probe.Outcome.folded, probe.outcome);
+        try testing.expect(got.timings.core.paths.has(.keyed_fold));
+        if (sq.typed) {
+            const wt = want.output.typed.?;
+            const gt = got.output.typed.?;
+            try testing.expectEqual(wt.rows, gt.rows);
+            try testing.expectEqual(wt.columns.len, gt.columns.len);
+        } else {
+            try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
+        }
+    }
+}
+
+test "keyed fold: refusal during fold or answer build returns every byte and falls back cleanly" {
+    const gpa = testing.allocator;
+    var tracking: Tracking = .{ .child = gpa };
+    const tgpa = tracking.allocator();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Many distinct long keys so scatter succeeds cheaply while fold/KeyArena/answer pushes past a tight cap.
+    const long = try a.alloc(u8, 64);
+    @memset(long, 'x');
+    const fx = try Fixture.build(a, 1, 8, 256, long, false);
+    const q = queries[1];
+    var want = try execute.prepareAggregate(gpa, a, argsFor(fx, q, 2, 0), false);
+    defer want.deinit(gpa);
+
+    var refused: usize = 0;
+    var credit: usize = 128 << 10;
+    while (credit <= 16 << 20) : (credit += credit / 2) {
+        var ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+        var squeeze: Squeeze = .{ .track = &tracking, .credit = credit };
+        var probe: keyed.Probe = .{ .parts = 64, .tap = squeeze.tap() };
+        var args = argsFor(fx, q, 2, 0);
+        args.ledger = &ledger;
+        args.keyed_records = true;
+        args.keyed_probe = &probe;
+        var got = try execute.prepareAggregate(tgpa, a, args, false);
+        defer got.deinit(tgpa);
+        try testing.expect(squeeze.entered and squeeze.exited);
+        if (probe.outcome == .refused) {
+            refused += 1;
+            try testing.expectEqual(keyed.Probe.Reason.funding, probe.reason);
+            try testing.expectEqual(squeeze.used_enter, squeeze.used_exit);
+            try testing.expect(!got.timings.core.paths.has(.keyed_fold));
+        } else {
+            try testing.expectEqual(keyed.Probe.Outcome.folded, probe.outcome);
+            try testing.expect(got.timings.core.paths.has(.keyed_fold));
+        }
+        try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
+    }
+    try testing.expect(refused > 0);
 }

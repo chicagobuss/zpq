@@ -13,12 +13,12 @@ budget gives 2048 records and 640 KiB gives 4096. `0` selects a fixed 4096. A po
 16–16384 and rounded down to a power of two; a malformed value uses the default. The size chosen is reserved from the
 memory budget and reported as `cache_rows` on the `msd_fold` profile event.
 
-`ZPQ_KEYED_RECORDS=1` runs one extra pass before a grouped query is answered: its rows are scattered through the real
-workers into memory-funded, owned records (a key of any length, one slot per aggregate argument, a 64-bit source
-position, tagged with the ordered block that produced them), read back and checked, and the pass is rolled back. The
-established executor then answers, so the answer, the reported paths and the output are the same as without it; a
-`--profile` trace carries a `keyed_scatter` and a `keyed_verify` event when the pass ran. Shapes it has no record for
-(computed or non-numeric arguments, FILTER, DISTINCT, computed keys, streamed inputs) skip it.
+`ZPQ_KEYED_RECORDS=1` scatters a grouped query's rows through the real workers into memory-funded, owned records
+(a key of any length, one slot per aggregate argument, a 64-bit source position, tagged with the ordered block that
+produced them) and folds each partition in parallel into typed state rows with per-partition key arenas and
+block-ordered DOUBLE partials (`keyed_fold` in `--summary=json` `paths`). Shapes it does not admit (computed or
+non-numeric keys/arguments, FILTER, DISTINCT, string or extended aggregates, streamed inputs) decline and fall back
+to the established executor. A `--profile` trace carries a `keyed_scatter` and a `keyed_fold` event when it ran.
 
 The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
 its overrides are in the catalog too.

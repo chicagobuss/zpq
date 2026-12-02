@@ -5,6 +5,7 @@
 //! so sees every key's rows in input order, at any worker count. Every byte of storage is drawn from the query's
 //! ledger before it is allocated. No fold, state row or result lives here.
 const std = @import("std");
+const builtin = @import("builtin");
 const memory = @import("memory.zig");
 
 /// The width and meaning of one value slot. A NULL argument is the slot's bit in `Fields.nulls`, never a payload.
@@ -179,9 +180,9 @@ pub const Writer = struct {
     slab: []u8 = &.{},
     slabs: std.ArrayList([]align(8) u8) = .empty,
     records: u64 = 0,
-    /// A wrapping sum of a hash of every record's bytes: equal to a reader's sum only if nothing was lost, repeated or
-    /// changed in storage.
-    digest: u64 = 0,
+    /// A wrapping sum of a hash of every record's bytes in tests: equal to a reader's sum only if nothing was lost,
+    /// repeated or changed in storage. Test-only once K2 folds the records directly.
+    digest: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     pub fn init(
         w: *Writer,
@@ -251,7 +252,7 @@ pub const Writer = struct {
         segments.items[segments.items.len - 1].count += 1;
         chain.records += 1;
         w.records += 1;
-        w.digest +%= std.hash.Wyhash.hash(0, encoded);
+        if (comptime builtin.is_test) w.digest +%= std.hash.Wyhash.hash(0, encoded);
     }
 
     fn chunk(w: *Writer, len: usize) !*Chunk {
@@ -373,7 +374,7 @@ pub const Cursor = struct {
 
 /// What a forced scatter pass saw. `parts` is also an input: a test forces the partition count with it.
 pub const Probe = struct {
-    pub const Outcome = enum { none, declined, refused, verified };
+    pub const Outcome = enum { none, declined, refused, folded };
     pub const Reason = enum {
         none,
         explain,
@@ -403,7 +404,7 @@ pub const Probe = struct {
     };
 
     parts: usize = 0,
-    visit: ?Visit = null,
+    visit: if (builtin.is_test) ?Visit else void = if (builtin.is_test) null else {},
     tap: ?Tap = null,
     outcome: Outcome = .none,
     reason: Reason = .none,
@@ -415,6 +416,8 @@ pub const Probe = struct {
     /// Workers that wrote at least one record.
     writers: usize = 0,
     keys: u64 = 0,
+    flushes: u64 = 0,
+    arena_bytes: usize = 0,
     max_record_bytes: usize = 0,
 };
 

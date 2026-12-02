@@ -63,24 +63,40 @@ def main():
                 if "ordered_parts" in one_part[2][1]["paths"] or current[:2] != one_part[:2]:
                     raise AssertionError(f"{case['id']} j{jobs}: one-part route or answer differs")
                 distinct_parts = True
-            # The forced record pass runs live on this shape, or declines it; either way the answer and route are
-            # the established executor's. Events are the only evidence the pass ran.
+            if "keyed_fold" in automatic:
+                raise AssertionError(f"{case['id']} j{jobs}: unforced scan reported keyed_fold")
+            # The forced K2 fold runs on admitted shapes (and declines unsupported ones, falling back cleanly).
             forced = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                          {"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
-            if forced[:2] != current[:2] or forced[2][1]["paths"] != current[2][1]["paths"]:
-                raise AssertionError(f"{case['id']} j{jobs}: forced record pass changed the answer or route")
+            if forced[:2] != current[:2] or forced[:2] != previous[:2]:
+                raise AssertionError(f"{case['id']} j{jobs}: forced keyed_fold changed the answer vs current or release")
+            forced_paths = set(forced[2][1]["paths"])
+            participated = case["id"] not in {
+                "neighbours:owner:count_distinct",
+                "neighbours:owner:sum_expr",
+                "neighbours:owner:distinct",
+            }
             printed, events = forced_pass(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                                           sql)
             if printed != current[0]:
                 raise AssertionError(f"{case['id']} j{jobs}: forced record pass changed the printed answer")
-            if events:
+            if participated:
+                if "keyed_fold" not in forced_paths:
+                    raise AssertionError(f"{case['id']} j{jobs}: missing keyed_fold route: {sorted(forced_paths)}")
+                if not events or "keyed_scatter" not in events or "keyed_fold" not in events:
+                    raise AssertionError(f"{case['id']} j{jobs}: missing keyed_scatter/keyed_fold profile events")
                 rows = total_rows(args.fixture)
                 got = events["keyed_scatter"]["records"]
-                if got != events["keyed_verify"]["records"] or got > rows or ("WHERE" not in sql and got != rows):
-                    raise AssertionError(f"{case['id']} j{jobs}: forced record pass saw {got} of {rows} rows")
+                if (got != events["keyed_fold"]["records"] or got > rows or ("WHERE" not in sql and got != rows)
+                        or events["keyed_fold"]["groups"] < 1):
+                    raise AssertionError(f"{case['id']} j{jobs}: forced K2 fold saw {got} of {rows} rows")
+            else:
+                if "keyed_fold" in forced_paths or events:
+                    raise AssertionError(f"{case['id']} j{jobs}: declined shape unexpectedly took keyed_fold")
             print(json.dumps({"case": case["id"], "jobs": jobs, "rows": len(current[1]),
                               "forced_pass": events or None,
                               "auto_paths": sorted(automatic), "forced_paths": sorted(fallback),
+                              "keyed_paths": sorted(forced_paths), "keyed_fold_participated": participated,
                               "distinct_hash_comparison": distinct, "distinct_one_part_comparison": distinct_parts,
                               "dispatch": (explain(args.binary.resolve(), args.fixture.resolve(), jobs, sql)
                                            if "sum(d)" in sql or "avg(d)" in sql or "avg(v)" in sql else None),

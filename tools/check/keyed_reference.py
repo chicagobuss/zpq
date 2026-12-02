@@ -91,11 +91,14 @@ def build(args):
 def count_cells(log):
     """Cells a comparison script logged: its JSON lines that name a case and a worker count."""
     cells = 0
+    keyed_fold_cells = 0
     for line in log.read_text().splitlines():
         if line.startswith("{"):
             row = json.loads(line)
-            cells += "case" in row and "jobs" in row
-    return cells
+            if "case" in row and "jobs" in row:
+                cells += 1
+                keyed_fold_cells += int(bool(row.get("keyed_fold_participated")))
+    return cells, keyed_fold_cells
 
 
 def run_logged(name, argv, evidence, expected):
@@ -106,10 +109,15 @@ def run_logged(name, argv, evidence, expected):
         process = subprocess.run([sys.executable, *argv], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
     if process.returncode != 0:
         raise AssertionError(f"{name} failed (exit {process.returncode}); see {log}")
-    cells = count_cells(log) if expected is not None else None
+    cells, keyed_fold_cells = count_cells(log) if expected is not None else (None, None)
     if cells != expected:
         raise AssertionError(f"{name}: {cells} cells ran, {expected} expected; see {log}")
-    return {"log": log.name, "log_sha256": sha256(log), "cells": cells, "seconds": round(time.time() - started, 1)}
+    if expected is not None and keyed_fold_cells < 1:
+        raise AssertionError(f"{name}: zero keyed_fold participating cells logged; see {log}")
+    out = {"log": log.name, "log_sha256": sha256(log), "cells": cells, "seconds": round(time.time() - started, 1)}
+    if keyed_fold_cells is not None:
+        out["keyed_fold_cells"] = keyed_fold_cells
+    return out
 
 
 def expected_cells():

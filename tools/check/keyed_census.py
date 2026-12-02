@@ -60,6 +60,19 @@ def main():
                                            "ZPQ_ENCODED", "ZPQ_DENSE", "ZPQ_DISTINCT_PAIRS", "ZPQ_NDV_UNION")}
             generic = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs, force, sql=sql)
             auto_paths, forced_paths = set(current[2][1]["paths"]), set(generic[2][1]["paths"])
+            if "keyed_fold" in auto_paths:
+                raise AssertionError(f"{name} j{jobs}: unforced scan reported keyed_fold")
+            keyed = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                        {"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
+            keyed_paths = set(keyed[2][1]["paths"])
+            if keyed[:2] != current[:2] or keyed[:2] != pinned[:2]:
+                raise AssertionError(f"{name} j{jobs}: forced keyed_fold differs from current or pin")
+            if "keyed_fold" not in keyed_paths:
+                raise AssertionError(f"{name} j{jobs}: forced keyed_fold missing route: {sorted(keyed_paths)}")
+            keyed_release = (run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                                 {"ZPQ_KEYED_RECORDS": "1"}, sql=release_sql) if name == "mid_10aggs" else keyed)
+            if keyed_release[:2] != released[:2] or "keyed_fold" not in keyed_release[2][1]["paths"]:
+                raise AssertionError(f"{name} j{jobs}: forced keyed_fold release comparison or route differs")
             distinct = "hash_group_by" in forced_paths and bool(
                 auto_paths.intersection({"coded_group_by", "dense_fold", "owner_groups"}))
             if distinct and current[:2] != generic[:2]:
@@ -73,6 +86,7 @@ def main():
                 distinct_parts = True
             print(json.dumps({"case": name, "jobs": jobs, "rows": len(current[1]),
                               "auto_paths": sorted(auto_paths), "forced_paths": sorted(forced_paths),
+                              "keyed_paths": sorted(keyed_paths), "keyed_fold_participated": True,
                               "distinct_hash_comparison": distinct, "distinct_one_part_comparison": distinct_parts,
                               "dispatch": explain(args.binary.resolve(), args.fixture.resolve(), jobs, sql),
                               "reference_dispatch": explain(args.reference_binary.resolve(), args.fixture.resolve(),

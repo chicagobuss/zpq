@@ -41,6 +41,18 @@ def main():
                          {"ZPQ_ENCODED": "0", "ZPQ_DENSE": "0", "ZPQ_INTEGER_RECORDS": "0"}, sql=sql)
             auto_paths = set(current[2][1]["paths"])
             forced_paths = set(forced[2][1]["paths"])
+            if "keyed_fold" in auto_paths:
+                raise AssertionError(f"{name} j{jobs}: unforced scan reported keyed_fold")
+            keyed = run(args.binary.resolve(), fixture.resolve(), args.workdir.resolve(), jobs,
+                        {"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
+            if keyed[:2] != old[:2] or keyed[:2] != current[:2]:
+                raise AssertionError(f"{name} j{jobs}: forced keyed_fold answer differs from release or unforced")
+            keyed_paths = set(keyed[2][1]["paths"])
+            participated = name != "float-blocks:two-keys"
+            if participated and "keyed_fold" not in keyed_paths:
+                raise AssertionError(f"{name} j{jobs}: forced keyed_fold missing route: {sorted(keyed_paths)}")
+            if not participated and "keyed_fold" in keyed_paths:
+                raise AssertionError(f"{name} j{jobs}: unexpected keyed_fold route for computed key")
             distinct = "hash_group_by" in forced_paths and bool(
                 auto_paths.intersection({"coded_group_by", "dense_fold", "owner_groups"}))
             if distinct and current[:2] != forced[:2]:
@@ -56,6 +68,7 @@ def main():
                 distinct_parts = True
             print(json.dumps({"case": name, "jobs": jobs, "rows": len(current[1]),
                               "auto_paths": sorted(auto_paths), "forced_paths": sorted(forced_paths),
+                              "keyed_paths": sorted(keyed_paths), "keyed_fold_participated": participated,
                               "distinct_hash_comparison": distinct, "distinct_one_part_comparison": distinct_parts,
                               "dispatch": explain(args.binary.resolve(), fixture.resolve(), jobs, sql),
                               "reference_dispatch": explain(args.reference_binary.resolve(), fixture.resolve(),

@@ -1138,19 +1138,22 @@ fn prepareAggregateWithMetas(
     var n_workers = work_phase.workers;
     plan_span.end(.plan, profile.args(.{ work_items.items.len, n_workers, total_rgs }));
 
-    // Forced for tests: the generalized record layer runs live over these inputs, then rolls back before this scan answers.
-    if (!explain and args.keyed_records) try keyed_scatter.run(
+    // Forced for tests: scatter into framework-owned byte records and answer through K2's typed partition fold.
+    if (!explain and args.keyed_records) if (try keyed_scatter.run(
         gpa,
+        arena,
         args,
         metas,
         &plan,
         work_items.items,
         agg_calls,
+        agg_sources,
         group_by_keys,
         group_outputs,
         n_workers,
+        membership_stats,
         t,
-    );
+    )) |result| return result;
     const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t);
     if (!explain) if (early.answer) |result| return result;
     const string_record_path = early.string_path;

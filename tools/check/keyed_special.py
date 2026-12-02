@@ -47,7 +47,18 @@ def check_bounds(binary, directory, run):
         answer = run(binary, path, directory, jobs, sql=sql)
         if dict(answer[1]) != golden:
             raise AssertionError(f"j{jobs}: incorrect 64-block raw bits: {answer[1]}")
-        print(f"bounds: jobs={jobs} raw goldens matched", flush=True)
+        if "keyed_fold" in answer[2][1]["paths"]:
+            raise AssertionError(f"j{jobs}: unforced bounds run reported keyed_fold")
+        forced = run(binary, path, directory, jobs, force={"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
+        if dict(forced[1]) != golden:
+            raise AssertionError(f"j{jobs}: forced K2 fold incorrect 64-block raw bits: {forced[1]}")
+        forced_paths = set(forced[2][1]["paths"])
+        if "keyed_fold" not in forced_paths:
+            raise AssertionError(f"j{jobs}: forced bounds run missing keyed_fold: {sorted(forced_paths)}")
+        for unexpected in ("hash_group_by", "coded_group_by", "ordered_parts", "owner_groups"):
+            if unexpected in forced_paths:
+                raise AssertionError(f"j{jobs}: forced bounds run reported legacy {unexpected}")
+        print(f"bounds: jobs={jobs} raw goldens matched (unforced + keyed_fold)", flush=True)
 
 
 def check(binary, directory, run):
@@ -100,22 +111,65 @@ def check(binary, directory, run):
             values = {(row[0], row[1]): (row[2], row[3]) for row in result[1]}
             if values != expected:
                 raise AssertionError(f"{encoding} j{jobs}: ordered-block result differs")
+            if "keyed_fold" in result[2][1]["paths"]:
+                raise AssertionError(f"{encoding} j{jobs}: unforced special reported keyed_fold")
             if reference is None:
                 reference = result[:2]
             elif result[:2] != reference:
                 raise AssertionError(f"{encoding} j{jobs}: ordered result differs")
+            forced = run(binary, fixture, directory, jobs, force={"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
+            if forced[:2] != reference or "keyed_fold" not in forced[2][1]["paths"]:
+                raise AssertionError(f"{encoding} j{jobs}: forced K2 fold special result or route differs")
+            for unexpected in ("hash_group_by", "coded_group_by", "ordered_parts", "owner_groups"):
+                if unexpected in forced[2][1]["paths"]:
+                    raise AssertionError(f"{encoding} j{jobs}: forced K2 special reported legacy {unexpected}")
             print(f"special: encoding={encoding} jobs={jobs} groups={len(values)} "
-                  f"paths={','.join(result[2][1]['paths'])}", flush=True)
+                  f"paths={','.join(result[2][1]['paths'])} keyed={','.join(forced[2][1]['paths'])}", flush=True)
     special_sql = ("SELECT s, k, sum(u) AS su, min(u) AS lo, max(u) AS hi, avg(v) AS av "
                    "FROM '{path}' GROUP BY s, k")
+    def _nonfinite_sum_avg_match(ref_rows, got_rows):
+        if len(ref_rows) != len(got_rows):
+            return False
+        for ref_row, got_row in zip(ref_rows, got_rows):
+            if ref_row[:2] != got_row[:2] or ref_row[3] != got_row[3] or ref_row[4] != got_row[4]:
+                return False
+            for idx in (2, 5):
+                rb, gb = ref_row[idx], got_row[idx]
+                if rb == gb:
+                    continue
+                if rb is None or gb is None:
+                    return False
+                # x86_64 vaddsd memory-operand commutation preserves non-NaNs bit-for-bit,
+                # so only NaN+NaN payload/sign bits may differ between codegen paths.
+                rf = struct.unpack("<d", rb)[0]
+                gf = struct.unpack("<d", gb)[0]
+                if not (math.isnan(rf) and math.isnan(gf)):
+                    return False
+        return True
+
     reference = None
+    forced_reference = None
     for encoding in ("coded", "plain"):
         fixture = directory / f"special-{encoding}-*.parquet"
         for jobs in (1, 2, 16, 64):
             result = run(binary, fixture, directory, jobs, sql=special_sql)
+            if "keyed_fold" in result[2][1]["paths"]:
+                raise AssertionError(f"{encoding} j{jobs}: unforced nonfinite reported keyed_fold")
             if reference is None:
                 reference = result[:2]
             elif result[:2] != reference:
                 raise AssertionError(f"{encoding} j{jobs}: non-finite bits or validity differ")
+            forced = run(binary, fixture, directory, jobs, force={"ZPQ_KEYED_RECORDS": "1"}, sql=special_sql)
+            if forced_reference is None:
+                forced_reference = forced[:2]
+            elif forced[:2] != forced_reference:
+                raise AssertionError(f"{encoding} j{jobs}: forced K2 fold nonfinite result not worker-invariant")
+            if (forced[0] != reference[0]
+                    or not _nonfinite_sum_avg_match(reference[1], forced[1])
+                    or "keyed_fold" not in forced[2][1]["paths"]):
+                raise AssertionError(f"{encoding} j{jobs}: forced K2 fold non-finite bits or route differ")
+            for unexpected in ("hash_group_by", "coded_group_by", "ordered_parts", "owner_groups"):
+                if unexpected in forced[2][1]["paths"]:
+                    raise AssertionError(f"{encoding} j{jobs}: forced K2 nonfinite reported legacy {unexpected}")
             print(f"nonfinite: encoding={encoding} jobs={jobs} groups={len(result[1])} "
-                  f"paths={','.join(result[2][1]['paths'])}", flush=True)
+                  f"paths={','.join(result[2][1]['paths'])} keyed={','.join(forced[2][1]['paths'])}", flush=True)

@@ -104,13 +104,17 @@ def compare_failure(reference, candidate):
         raise AssertionError("error, exit, diagnostic, or partial output differs")
 
 
-def run_failure(binary, fixture, jobs, expression, grouped=False):
+def run_failure(binary, fixture, jobs, expression, grouped=False, force=None):
     sql = f"SELECT sum({expression}) AS v FROM '{fixture}'"
     if grouped:
         sql = (f"SELECT k, count(*) AS c, sum({expression}) AS v FROM '{fixture}' WHERE selected "
                "GROUP BY k ORDER BY c DESC LIMIT 1")
+    env = os.environ.copy()
+    env.pop("ZPQ_KEYED_RECORDS", None)
+    if force:
+        env.update(force)
     process = subprocess.run([str(binary), "query", "--query", sql, "-j", str(jobs), "--summary=json"],
-                             capture_output=True)
+                             capture_output=True, env=env)
     messages = [json.loads(line) for line in process.stderr.splitlines() if line.startswith(b"{")]
     errors = [message for message in messages if message.get("type") == "error"]
     if len(errors) != 1 or not errors[0].get("code") or not errors[0].get("message"):
@@ -145,26 +149,30 @@ def forced_pass(binary, fixture, directory, jobs, sql, forced=True):
         raise AssertionError("forced pass trace dropped events")
     events = {}
     for event in profile["traceEvents"]:
-        if event.get("name") in ("keyed_scatter", "keyed_verify"):
+        if event.get("name") == "keyed_verify":
+            raise AssertionError("obsolete keyed_verify event emitted")
+        if event.get("name") in ("keyed_scatter", "keyed_fold"):
             if event["name"] in events:
                 raise AssertionError(f"{event['name']} ran twice")
             events[event["name"]] = event["args"]
     return process.stdout, events
 
 
-def require_pass(events, rows, blocks):
-    """The pass ran once and read back every row, cut the work list into the blocks the scan cuts."""
-    scatter, verify = events.get("keyed_scatter"), events.get("keyed_verify")
-    if scatter is None or verify is None:
-        raise AssertionError("forced record pass did not run")
-    if scatter["records"] != rows or verify["records"] != rows:
-        raise AssertionError(f"forced record pass saw {scatter['records']}/{verify['records']} of {rows} rows")
+def require_pass(events, rows, blocks, ordered=True):
+    """The forced scatter and K2 fold ran once over every row, cut the work list into the scan's blocks."""
+    scatter, fold = events.get("keyed_scatter"), events.get("keyed_fold")
+    if scatter is None or fold is None:
+        raise AssertionError("forced record pass or K2 fold did not run")
+    if scatter["records"] != rows or fold["records"] != rows:
+        raise AssertionError(f"forced record pass saw {scatter['records']}/{fold['records']} of {rows} rows")
     if scatter["blocks"] != blocks:
         raise AssertionError(f"forced record pass cut {scatter['blocks']} blocks, the scan cuts {blocks}")
     if not scatter["partitions"] <= scatter["segments"] <= max(blocks, scatter["workers"]) * scatter["partitions"]:
         raise AssertionError("forced record pass segments outside one per partition .. one per block and partition")
-    if not 1 <= verify["keys"] <= rows:
-        raise AssertionError("forced record pass key count outside 1..rows")
+    if not 1 <= fold["groups"] <= rows:
+        raise AssertionError("forced K2 fold group count outside 1..rows")
+    if ordered and fold["flushes"] < 1:
+        raise AssertionError("ordered K2 fold reported zero partial flushes")
 
 
 def total_rows(fixture):
@@ -253,12 +261,16 @@ def main():
         if "ordered_parts" in one_part[2][1]["paths"]:
             raise AssertionError("one-part control reported ordered_parts")
         require_distinct_paths(current, generic)
-        # The forced record pass runs live, then the established executor answers: same bytes, same reported route.
+        if "keyed_fold" in current[2][1]["paths"] or "keyed_fold" in current[2][0]["paths"]:
+            raise AssertionError("unforced scan reported keyed_fold")
+        # The forced K2 fold runs live over the scattered records and produces identical printed and typed answers.
         forced = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                      {"ZPQ_KEYED_RECORDS": "1"})
-        compare_success(reference, forced, "coded_group_by")
-        if forced[2][1]["paths"] != current[2][1]["paths"] or forced[2][0]["paths"] != current[2][0]["paths"]:
-            raise AssertionError("forced record pass changed the reported route")
+        compare_success(reference, forced, "keyed_fold")
+        forced_paths = set(forced[2][1]["paths"])
+        for unexpected in ("coded_group_by", "hash_group_by", "ordered_parts", "owner_groups"):
+            if unexpected in forced_paths:
+                raise AssertionError(f"forced K2 fold reported legacy path {unexpected}: {sorted(forced_paths)}")
         blocks = explain(args.binary.resolve(), args.fixture.resolve(), jobs)["derived_ordered_blocks"]
         printed, events = forced_pass(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                                       "SELECT g, sum(u) AS su, avg(u) AS au, sum(v) AS sv, avg(v) AS av "
@@ -296,13 +308,16 @@ def main():
     must_reject("same-path", lambda: require_distinct_paths(reference, reference))
     must_reject("same-binary", lambda: require_distinct_binaries(args.binary, args.binary))
     ran = {"keyed_scatter": {"records": 10, "blocks": 4, "partitions": 2, "segments": 6, "workers": 2},
-           "keyed_verify": {"records": 10, "keys": 3}}
+           "keyed_fold": {"records": 10, "groups": 3, "flushes": 2, "arena_bytes": 0, "partitions": 2}}
     require_pass(ran, 10, 4)
     must_reject("pass-absent", lambda: require_pass({}, 10, 4))
     must_reject("pass-lost-row", lambda: require_pass(ran, 11, 4))
     must_reject("pass-wrong-blocks", lambda: require_pass(ran, 10, 5))
+    must_reject("pass-zero-flushes", lambda: require_pass(
+        {**ran, "keyed_fold": {**ran["keyed_fold"], "flushes": 0}}, 10, 4))
     missing = (reference[0], reference[1], [reference[2][0], dict(reference[2][1], paths=[])])
     must_reject("missing-route", lambda: compare_success(reference, missing, "coded_group_by"))
+    must_reject("missing-keyed-fold-route", lambda: compare_success(reference, missing, "keyed_fold"))
     changed = list(reference[1])
     first = list(changed[0])
     first[1] = bytes([first[1][0] ^ 1]) + first[1][1:]
@@ -348,6 +363,9 @@ def main():
             raise AssertionError(f"unexpected grouped worker error: {failure}")
         grouped_reference = grouped_reference or failure
         compare_failure(grouped_reference, failure)
+        forced_failure = run_failure(args.binary.resolve(), grouped_fixture, jobs, "(a // d) + (b * b)",
+                                     grouped=True, force={"ZPQ_KEYED_RECORDS": "1"})
+        compare_failure(grouped_reference, forced_failure)
         sql = (f"SELECT k, count(*) AS c, sum((a // d) + (b * b)) AS v FROM '{grouped_fixture}' "
                "WHERE selected GROUP BY k ORDER BY c DESC LIMIT 1")
         plan = subprocess.run([str(args.binary.resolve()), "query", "--query", sql, "-j", str(jobs), "--explain"],

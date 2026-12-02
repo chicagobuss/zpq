@@ -120,17 +120,25 @@ without a `join` and by a query that carries a `plan`, and refused (`Unsupported
 touched) anywhere else: an aligned preparation answers footer selections and no plan, so it is version 1, and a
 partial aggregate's envelope stays version 1.
 
-**Memory.** A decoded plan stays live beside the query, so it is drawn from the query's `max_memory` as it is built and
-the engine runs on what is left (a plan too big for the budget is `ExceededMemoryBudget`, before an input is looked
-at); a structured aggregate takes the same admission as a text one. A partial's parsed fragments are held the same way
-and the walk its digest needs is freed before the run. The request's own JSON is parsed before a budget exists and is
-bounded by the transport.
+**Memory.** What a request builds from its JSON beside the query (a decoded plan, the source snapshots, a partial's parsed
+fragments, an alignment's snapshots and the interval filter on its key, the walk of a digest) is typed working storage of
+the query. It is built only once the request is admitted, drawn from the query's `max_memory` (less what the profiler
+holds) as it is built, and destroyed before the admission is given back, whichever way the request ends. The engine and
+a replicated join run on what is left once the last of it is built (a plan too big for the budget is
+`ExceededMemoryBudget`, before an input is looked at). A structured aggregate takes the same admission as a text one: for
+an embedding caller a plan-only request waits or is refused (`OverCeiling`, `WaitTimeout`) with nothing built for it, and
+a malformed plan is reported once the request is admitted. The request's own JSON is parsed before there is a budget and
+is not part of this: an Invoke request is at most 6 MiB (the coordinator refuses a larger body, and Lambda a larger
+event), while libzpq bounds it only by the length its caller passes (up to what it can address), so an embedding that
+takes untrusted bodies bounds them itself.
 
-**Digests.** `plan_digest` of a partial is over version 1's JSON wherever version 1 can carry the plan (up to 256
-containers: the digest is hashed as it is written and has no envelope), so a digest that existed is the digest, and over
-version 2's JSON for a plan too deep for version 1. A `join` nested past what a writer holds is `PlanTooDeep`, as it is
-when a plan is prepared; a worker of an earlier build wrote such a digest in release builds, so a partial whose join
-nests past 256 containers has no digest in common with it.
+**Digests.** `plan_digest` of a partial is over version 1's JSON, byte for byte what the integration base hashed, for
+every plan that nests up to 306 containers: a request's join is bounded at 304 levels by its own depth check and the
+query's object is one more, so every digest a worker of that base ever answered is in this range, joins included. The
+digest is written by a writer with no limit of its own (`std.json`'s checked writer asserts at 256 containers) whose
+leaves are `std.json`'s, so it does not depend on the build. A plan that nests deeper has no such digest, its expression
+tree being one that worker's binder refuses, and is hashed as version 2's JSON; a join past what a writer holds there is
+`PlanTooDeep`. A response's plan, which never carries a join, is written up to 255 containers.
 
 **Compatibility.**
 

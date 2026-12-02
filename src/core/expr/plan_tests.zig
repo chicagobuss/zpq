@@ -940,6 +940,7 @@ fn randomTiles(a: std.mem.Allocator, rnd: std.Random, depth: u8) !*ast.Expr {
     };
     // Sometimes a type the binder would not give: the property must say what the tree says of it.
     if (rnd.uintLessThan(u8, 8) == 0 and spec.scale < spec.precision) spec.scale += 1;
+    if (rnd.uintLessThan(u8, 8) == 0 and spec.scale > 0) spec.scale -= 1;
     return node(a, .{ .binop = .{
         .op = op,
         .left = l,

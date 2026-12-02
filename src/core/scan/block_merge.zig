@@ -15,6 +15,11 @@ const mergeOwnedAccumulator = @import("owned_merge.zig").mergeOwnedAccumulator;
 /// millions of groups. A worker leaves a part another is merging to it, and goes back to its rows: waiting on a part
 /// lock queued the workers behind whichever had the longest run of blocks to merge.
 ///
+/// With one merged table, a block past the first unmerged one starts only when the ledger can hold it beside the
+/// blocks before it and the merge's next growth (`roomFor`): a scan that cannot be read again after a refusal (a
+/// windowed S3 read) must not need more than the loaded host's `ahead` blocks alive at once would. The first unmerged
+/// block always starts, so a tight budget narrows the scan toward one block at a time and never stalls it.
+///
 /// A worker ahead of the window sleeps on `moved` rather than spinning: with more workers than free CPUs (an
 /// oversubscribed or virtualised host) a yielding waiter takes the CPU the merging worker needs to let it go.
 pub const BlockMerge = struct {
@@ -49,6 +54,10 @@ pub const BlockMerge = struct {
     merge_failed: std.atomic.Value(bool) = .init(false),
     /// Bumped whenever `next` advances or a worker fails: the word `awaitTurn` sleeps on.
     moved: std.atomic.Value(u32) = .init(0),
+    /// What the ledger gave the biggest finished block's table, and the one merged table after the last block merged
+    /// into it: the sizes `roomFor` plans the next block and the merge's growth by.
+    block_charge: std.atomic.Value(usize) = .init(0),
+    merged_charge: std.atomic.Value(usize) = .init(0),
 
     const Split = struct {
         /// The block's groups, by part; empty with one part, or when the budget refused it.
@@ -119,13 +128,25 @@ pub const BlockMerge = struct {
             // Read `moved` before the condition: a merge or failure between the two changes it, and the wait returns.
             const seen = self.moved.load(.acquire);
             if (self.failed.load(.acquire) and b >= self.failed_from.load(.acquire)) return false;
-            if (b < self.next.load(.acquire) + self.ahead) return true;
+            if (b < self.next.load(.acquire) + self.ahead and self.roomFor(b)) return true;
             blocking.io.futexWaitUncancelable(u32, &self.moved.raw, seen);
         }
     }
 
+    /// Whether block `b` may start. A block past the first unmerged one needs the ledger's room for itself and each
+    /// block between, as big as the biggest finished so far, and for the merged table to grow by about its own size
+    /// (the old and new arrays it holds together while it does). One part only: a scan with parts can run again.
+    fn roomFor(self: *const BlockMerge, b: usize) bool {
+        const budget = self.budget orelse return true;
+        const first = self.next.load(.acquire);
+        if (self.parts.len != 1 or b <= first) return true;
+        const need = (b - first + 1) * self.block_charge.load(.monotonic) + self.merged_charge.load(.monotonic);
+        return budget.used.load(.monotonic) +| need <= budget.limit;
+    }
+
     /// Block `b` is complete: split it by part, then ask every part to merge each block ready for it.
     pub fn finish(self: *BlockMerge, b: usize) !void {
+        _ = self.block_charge.fetchMax(self.tables[b].max_memory_bytes, .monotonic);
         self.split(b);
         self.done[b].store(true, .release);
         for (0..self.parts.len) |i| try self.request((b + i) & (self.parts.len - 1));
@@ -201,6 +222,7 @@ pub const BlockMerge = struct {
             if (self.merge_failed.load(.acquire)) return;
             errdefer self.merge_failed.store(true, .release);
             try self.mergePart(n, p);
+            if (self.parts.len == 1) self.merged_charge.store(self.parts[0].max_memory_bytes, .monotonic);
             self.part_next[p] = n + 1;
             // acq_rel: every part's reads of block `n` happen before the last part's free of it.
             if (self.left[n].fetchSub(1, .acq_rel) == 1) self.retire(n);
@@ -321,6 +343,42 @@ test "a later failed ordered block cannot cancel an earlier block before it star
     m.failFrom(2);
     try testing.expect(!m.awaitTurn(1));
     try testing.expect(m.awaitTurn(0));
+}
+
+test "with one merged table, a block past the first unmerged starts only where the ledger holds it and the merge's growth" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tables: [4]expr_agg.GroupTable = @splat(.init(gpa, 0));
+    defer for (&tables) |*t| t.deinit();
+    var merged = [_]expr_agg.GroupTable{.init(gpa, 0)};
+    defer merged[0].deinit();
+    var budget: expr_agg.SharedBudget = .{ .limit = 1000 };
+    var m: BlockMerge = try .init(arena.allocator(), gpa, &tables, &merged, &.{}, tables.len, &budget);
+    defer m.deinit();
+    // Nothing finished yet: no sizes to plan by.
+    try testing.expect(m.roomFor(3));
+    m.block_charge.store(100, .monotonic);
+    m.merged_charge.store(300, .monotonic);
+    // Block 1 needs itself and block 0 (200 bytes) beside the merged table's growth (300); block 2 one block more.
+    budget.used.store(500, .monotonic);
+    try testing.expect(m.roomFor(1));
+    budget.used.store(501, .monotonic);
+    try testing.expect(!m.roomFor(1));
+    budget.used.store(400, .monotonic);
+    try testing.expect(m.roomFor(2));
+    budget.used.store(401, .monotonic);
+    try testing.expect(!m.roomFor(2));
+    // The first unmerged block always starts, however full the ledger is.
+    budget.used.store(5000, .monotonic);
+    try testing.expect(m.awaitTurn(0));
+    // And a scan of parts, which can run again after a refusal, is not held back.
+    var parts = [_]expr_agg.GroupTable{ .init(gpa, 0), .init(gpa, 0) };
+    defer for (&parts) |*t| t.deinit();
+    var many: BlockMerge = try .init(arena.allocator(), gpa, &tables, &parts, &.{}, tables.len, &budget);
+    defer many.deinit();
+    many.block_charge.store(100, .monotonic);
+    try testing.expect(many.roomFor(3));
 }
 
 /// Merges `blocks` blocks of float sums over overlapping keys into `n_parts` parts, finishing the blocks in reverse,

@@ -200,8 +200,7 @@ pub const Oracle = struct {
                 const name = if (std.mem.indexOf(u8, raw, "\"\"") == null) raw else try std.mem.replaceOwned(u8, arena, raw, "\"\"", "\"");
                 if (!try self.keyFile(arena, name, files)) return false;
                 i = end + 1;
-                var k = i;
-                while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
+                const k = skipTrivia(text, i);
                 if (k < text.len and text[k] == '(') return false;
             } else if (c == '\'') {
                 // E'..' and U&'..' have escapes this scanner does not undo.
@@ -230,8 +229,7 @@ pub const Oracle = struct {
                 // A file reader's arguments must be plain: a computed path (`'dir/' || 'f'`, `concat(..)`, a column)
                 // names a file this scanner never sees.
                 if (isFileReader(word)) {
-                    var k = j;
-                    while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
+                    const k = skipTrivia(text, j);
                     if (k < text.len and text[k] == '(' and !plainArgs(text, k)) return false;
                 }
                 i = j;
@@ -290,6 +288,32 @@ pub const Oracle = struct {
 
 fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// The index of the first byte at or after `i` that is not whitespace or inside a comment: DuckDB allows both between
+/// a function's name and its `(`.
+fn skipTrivia(text: []const u8, start: usize) usize {
+    var i = start;
+    while (i < text.len) {
+        if (std.ascii.isWhitespace(text[i])) {
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], "--")) {
+            i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        } else if (std.mem.startsWith(u8, text[i..], "/*")) {
+            var depth: usize = 0;
+            while (i < text.len) {
+                if (std.mem.startsWith(u8, text[i..], "/*")) {
+                    depth += 1;
+                    i += 2;
+                } else if (std.mem.startsWith(u8, text[i..], "*/")) {
+                    depth -= 1;
+                    i += 2;
+                    if (depth == 0) break;
+                } else i += 1;
+            }
+        } else break;
+    }
+    return i;
 }
 
 /// A table function that opens the files its arguments name.
@@ -819,6 +843,11 @@ test "Verify 2: a file named in a way this scanner cannot follow, or a view of i
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/' || 'tiny.parquet')", .{box.root})) == null);
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(concat('{s}', '/tiny.parquet'))", .{box.root})) == null);
     try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM read_csv(p) t, (SELECT 'x' AS p)")) == null);
+    // Verify 3: a comment between the reader's name and its `(` does not hide its arguments.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet /* fixture */ ('{s}/' || 'tiny.parquet')", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet -- note\n ('{s}/' || 'tiny.parquet')", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet /* a */ /* b */ ('{s}')", .{f})) != null);
+    try testing.expect((try keyOf(&o, a, "SELECT \"read_parquet\" /* c */ ('{s}')", .{f})) == null);
     // Plain arguments stay cacheable: literals, lists, options.
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(['{s}'], filename=true, union_by_name = true)", .{f})) != null);
     // 4. Anything that can show a file's modification time or size.

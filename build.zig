@@ -499,6 +499,12 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         r.addArgs(&.{ "--self-test", "--no-cache", "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ parquet_dir, "check-self" }), "--zpq" });
         r.addArtifactArg(fast.cli);
     };
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "keyed-k0", "plain", 900)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/keyed_k0.py", "--workdir" });
+        r.addArg(b.pathJoin(&.{ parquet_dir, "keyed-k0" }));
+        r.addArg("--binary");
+        r.addArtifactArg(fast.cli);
+    };
     // The scorecard's rules decide what a timing counts for (stalls, quarantine, the denominator): a gate too.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "bench-self", "plain", 300)) |r| {
         r.addArgs(&.{ "--", python, "-m", "unittest", "discover", "-s", "bench/tests" });

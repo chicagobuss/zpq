@@ -1,0 +1,15 @@
+{
+  "fixtures": [
+    {"script": "tools/check/prepare_keyed_k0.py", "files": ["kcoded-0", "kcoded-1", "kplain-0", "kplain-1"]},
+    {"name": "coded", "glob": "kcoded-*.parquet"},
+    {"name": "plain", "glob": "kplain-*.parquet"}
+  ],
+  "jobs": [1, 2, 16, 64],
+  "cases": [
+    {"id": "keyed-k0:coded-ten", "fixture": "coded", "cli": ["query", "--query", "SELECT s, k, count(*) AS c, sum(u) AS su, avg(u) AS au, min(u) AS lo, max(u) AS hi, sum(n) AS sn, min(n) AS mn, max(n) AS mx, sum(d) AS sd, avg(v) AS av FROM '{path}' WHERE selected AND r % 101 != 0 AND r % 103 != 0 AND r % 107 != 0 GROUP BY s, k ORDER BY s, k"], "same": "Floating partials fold in the same ordered blocks at every worker count."},
+    {"id": "keyed-k0:plain-ten", "fixture": "plain", "cli": ["query", "--query", "SELECT s, k, count(*) AS c, sum(u) AS su, avg(u) AS au, min(u) AS lo, max(u) AS hi, sum(n) AS sn, min(n) AS mn, max(n) AS mx, sum(d) AS sd, avg(v) AS av FROM '{path}' WHERE selected AND r % 101 != 0 AND r % 103 != 0 AND r % 107 != 0 GROUP BY s, k ORDER BY s, k"], "same": "Floating partials fold in the same ordered blocks at every worker count."},
+    {"id": "keyed-k0:exact-lanes", "fixture": "plain", "sql": "SELECT s, k, count(*) AS c, sum(n) AS sn, min(n) AS mn, max(n) AS mx, sum(d) AS sd FROM '{path}' WHERE selected GROUP BY s, k ORDER BY s, k", "oracle": {"compare": "tied_rows", "sql": "SELECT s, k, count(*) AS c, sum(n) AS sn, min(n) AS mn, max(n) AS mx, sum(d) AS sd FROM '{path}' WHERE selected GROUP BY s, k ORDER BY s, k"}, "typed": {"compare": "parquet", "jobs": 2}},
+    {"id": "keyed-k0:having-offset", "fixture": "plain", "cli": ["query", "--query", "SELECT s, k, count(*) AS c, sum(n) AS sn FROM '{path}' WHERE selected GROUP BY s, k HAVING count(*) > 500 ORDER BY c DESC, s, k LIMIT 10 OFFSET 3"], "oracle": {"compare": "tied_rows", "sql": "SELECT s, k, count(*) AS c, sum(n) AS sn FROM '{path}' WHERE selected GROUP BY s, k HAVING count(*) > 500 ORDER BY c DESC, s, k LIMIT 10 OFFSET 3"}},
+    {"id": "keyed-k0:distinct-null", "fixture": "coded", "cli": ["query", "--query", "SELECT DISTINCT s, k FROM '{path}' ORDER BY s, k"], "oracle": {"compare": "tied_rows", "sql": "SELECT DISTINCT s, k FROM '{path}' ORDER BY s, k"}}
+  ]
+}

@@ -8,6 +8,7 @@
 //! expectation is then checked once, at the first point. Case files are documented in tools/check/README.md.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zpq = @import("zpq");
 const engine = zpq.engine;
 const forcing = @import("forcing.zig");
@@ -306,12 +307,7 @@ pub fn main(init: std.process.Init) !void {
     var case_files: std.ArrayList([]const u8) = .empty;
     var duckdb: []const u8 = "";
     var python: []const u8 = ".venv/bin/python";
-    var work: []const u8 = try defaultWork(
-        arena,
-        init.minimal.environ.getAlloc(arena, "ZPQ_CHECK_WORK") catch null,
-        init.minimal.environ.getAlloc(arena, "XDG_CACHE_HOME") catch null,
-        std.mem.span(std.c.getenv("HOME") orelse return error.BadArgs),
-    );
+    var work: []const u8 = ""; // resolved after the arguments: the default needs HOME, and subcommands do not
     var zpq_bin: []const u8 = "zig-out/bin/zpq";
     var data_root: ?[]const u8 = null;
     var bless = false;
@@ -396,13 +392,19 @@ pub fn main(init: std.process.Init) !void {
         zpq_bin = try std.fs.path.join(arena, &.{ try std.process.currentPathAlloc(io, arena), zpq_bin });
     }
     const home = std.mem.span(std.c.getenv("HOME") orelse return error.BadArgs);
+    if (work.len == 0) work = try defaultWork(
+        arena,
+        init.minimal.environ.getAlloc(arena, "ZPQ_CHECK_WORK") catch null,
+        init.minimal.environ.getAlloc(arena, "XDG_CACHE_HOME") catch null,
+        home,
+    );
     if (duckdb.len == 0) duckdb = try std.fmt.allocPrint(arena, "{s}/.cache/zpq-duckdb2/bin-2.0.1/duckdb", .{home});
     if (no_cache) cache = null else if (cache == null) cache =
         try std.fmt.allocPrint(arena, "{s}/.cache/zpq-check/oracle", .{home});
     const tz = if (std.c.getenv("TZ")) |t| std.mem.span(t) else "";
 
     try std.Io.Dir.cwd().createDirPath(io, work);
-    try holdWorkDir(arena, io, work);
+    _ = try holdWorkDir(arena, io, work);
     // The expression program's parity check (`core/expr/program_check.zig`) logs to this file from every process of the
     // run, this one and the CLI children; it starts empty so the summary below is this run's alone.
     const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
@@ -717,19 +719,22 @@ fn defaultWork(arena: std.mem.Allocator, override: ?[]const u8, xdg_cache: ?[]co
     return std.fs.path.join(arena, &.{ home, ".cache", "zpq-check", "work" });
 }
 
-/// Hold an exclusive lock on the work directory until this process exits, so two runs sharing it take turns: fixtures
-/// are written in place (DuckDB, zpq and the prepare scripts), and a second run would otherwise read half-written
-/// ones. The kernel drops the lock when the process dies, however it dies.
-fn holdWorkDir(arena: std.mem.Allocator, io: std.Io, work: []const u8) !void {
+/// Hold an exclusive lock on the work directory until this process and every child it started have exited, so two
+/// runs sharing it take turns: fixtures are written in place (DuckDB, zpq and the prepare scripts), and a second run
+/// would otherwise read half-written ones. The descriptor is inherited by children (not close-on-exec), so killing
+/// only the runner cannot release the lock while a fixture writer it started is still running; the kernel drops it
+/// when the last holder exits, however it exits.
+fn holdWorkDir(arena: std.mem.Allocator, io: std.Io, work: []const u8) !std.Io.File {
     const path = try std.fs.path.join(arena, &.{ work, ".lock" });
-    _ = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
-        error.WouldBlock => {
+    const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => blk: {
             std.debug.print("check: work directory {s} is in use by another run; waiting\n", .{work});
-            _ = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive });
-            return;
+            break :blk try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive });
         },
         else => return err,
     };
+    if (builtin.os.tag != .windows) _ = std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, 0));
+    return file;
 }
 
 // ---- fixtures
@@ -2003,7 +2008,8 @@ test "the default work directory is the same from every worktree and scratch dir
     try std.testing.expectEqualStrings("/t/w", try defaultWork(a, "/t/w", "/x", "/home/u"));
 }
 
-test "two runs on one work directory take turns" {
+test "two runs on one work directory take turns, and killing the runner alone does not release the lock" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const zt = @import("zpq").test_scratch;
     var tmp = zt.tmpDir(.{});
     defer tmp.cleanup();
@@ -2011,14 +2017,32 @@ test "two runs on one work directory take turns" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const io = std.testing.io;
-    try holdWorkDir(a, io, tmp.path);
-    // A second holder in the same process is refused without blocking, which shows the first still holds the lock.
     const path = try std.fs.path.join(a, &.{ tmp.path, ".lock" });
+    const held = try holdWorkDir(a, io, tmp.path);
+    // A second holder is refused without blocking: the first holds the lock.
     try std.testing.expectError(error.WouldBlock, std.Io.Dir.cwd().createFile(io, path, .{
         .truncate = false,
         .lock = .exclusive,
         .lock_nonblocking = true,
     }));
+    // A fixture writer the runner started, then the runner dies (its descriptor closes, as the kernel does on a kill).
+    var writer = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    held.close(io);
+    try std.testing.expectError(error.WouldBlock, std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }));
+    // The last writer exits: the next run may go.
+    std.posix.kill(writer.id.?, .KILL) catch {};
+    _ = try writer.wait(io);
+    const next = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
+    next.close(io);
 }
 
 test {

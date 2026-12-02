@@ -12,11 +12,18 @@ zpq-check --cases tools/check/cases/agg.json [--cases ...] [--only ID] [--no-cac
 
 DuckDB runs with `-no-init`, `threads=1`, and only `TZ` (UTC unless set), `LC_ALL=C` and `PATH` in its
 environment. Answers are cached under `~/.cache/zpq-check/oracle`, keyed by that configuration, the DuckDB
-binary's hash, and the SQL with every quoted literal that names a file replaced by that file's hash (a glob: by the
-hash of its sorted names and contents), so the same bytes hit from any worktree. A path an answer echoes
-(`filename=true`, an error) is stored as its placeholder and restored to the asking run's path. A named file that
-cannot be hashed leaves the question uncached. `-Doracle-cache=DIR` points a run at another cache directory. An entry is used only when its stored key and its answer's digest match and
-the answer decodes; anything else asks DuckDB again. `--no-cache` asks DuckDB every time.
+binary's hash, the SQL verbatim, and the absolute path and hash of every file a quoted literal (or quoted name) in it
+names (a glob: each match's path and hash). Nothing in a key or an answer is rewritten, so an answer is only ever
+returned for the same SQL over the same files at the same paths. A question is not cached when a file it names cannot
+be hashed or is a symlink, when a glob uses `?` or `[`, when a file reader's arguments are not plain literals (a
+computed path), when it calls `glob`, `read_blob`, `read_text` or `last_modified`, or when the SQL holds a carriage
+return, an `E'..'` string or dollar quoting. An entry is used only when its stored key and its answer's digest match
+and the answer decodes; anything else asks DuckDB again. `--no-cache` asks DuckDB every time.
+`-Doracle-cache=DIR` points a run at another cache directory.
+
+Fixtures go in one directory per host, `${XDG_CACHE_HOME:-~/.cache}/zpq-check/work` (`--work`, `ZPQ_CHECK_WORK` or
+`-Dcheck-work` override it), so byte-identical fixtures sit at the same path from every worktree and hit the cache.
+A run holds an exclusive lock on `<work>/.lock` until it and its children exit; a second run on the directory waits.
 
 ## Case files
 

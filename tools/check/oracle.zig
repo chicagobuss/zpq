@@ -171,6 +171,8 @@ pub const Oracle = struct {
 
     /// One `file` line in `files` for every quoted literal in `text` that names a file. False: unkeyable.
     fn scan(self: *Oracle, arena: std.mem.Allocator, text: []const u8, files: *std.ArrayList(u8)) !bool {
+        // DuckDB ends a `--` comment at a lone carriage return, this scanner only at a newline: refuse the question.
+        if (std.mem.indexOfScalar(u8, text, '\r') != null) return false;
         var i: usize = 0;
         while (i < text.len) {
             const c = text[i];
@@ -191,7 +193,16 @@ pub const Oracle = struct {
                 }
                 if (depth != 0) return false;
             } else if (c == '"') {
-                i = (closing(text, i, '"') orelse return false) + 1;
+                // A quoted identifier can name a file (`FROM "dir/f.parquet"`): hash it as a literal would be. One
+                // used as a function name is not scanned.
+                const end = closing(text, i, '"') orelse return false;
+                const raw = text[i + 1 .. end];
+                const name = if (std.mem.indexOf(u8, raw, "\"\"") == null) raw else try std.mem.replaceOwned(u8, arena, raw, "\"\"", "\"");
+                if (!try self.keyFile(arena, name, files)) return false;
+                i = end + 1;
+                var k = i;
+                while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
+                if (k < text.len and text[k] == '(') return false;
             } else if (c == '\'') {
                 // E'..' and U&'..' have escapes this scanner does not undo.
                 if (i > 0 and (text[i - 1] == '&' or (std.ascii.toLower(text[i - 1]) == 'e' and
@@ -199,11 +210,7 @@ pub const Oracle = struct {
                 const end = closing(text, i, '\'') orelse return false;
                 const raw = text[i + 1 .. end];
                 const literal = if (std.mem.indexOf(u8, raw, "''") == null) raw else try std.mem.replaceOwned(u8, arena, raw, "''", "'");
-                switch (try self.contentOf(arena, literal)) {
-                    .not_a_file => {},
-                    .unhashable => return false,
-                    .hashed => |h| try files.print(arena, "file {d}:{s} {s}\n", .{ literal.len, literal, h }),
-                }
+                if (!try self.keyFile(arena, literal, files)) return false;
                 i = end + 1;
             } else if (c == '$') {
                 // Dollar quoting (`$$..$$`, `$tag$..$tag$`) is not scanned; a `$1` parameter is fine.
@@ -212,7 +219,33 @@ pub const Oracle = struct {
                 while (j < text.len and isWordChar(text[j])) j += 1;
                 if (j > i + 1 and !std.ascii.isDigit(text[i + 1]) and j < text.len and text[j] == '$') return false;
                 i += 1;
+            } else if (isWordChar(c)) {
+                var j = i;
+                while (j < text.len and isWordChar(text[j])) j += 1;
+                const word = text[i..j];
+                // Functions that can show a file's modification time or size, which the key does not hold.
+                inline for (.{ "glob", "read_blob", "read_text", "last_modified" }) |w| {
+                    if (std.ascii.eqlIgnoreCase(word, w)) return false;
+                }
+                // A file reader's arguments must be plain: a computed path (`'dir/' || 'f'`, `concat(..)`, a column)
+                // names a file this scanner never sees.
+                if (isFileReader(word)) {
+                    var k = j;
+                    while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
+                    if (k < text.len and text[k] == '(' and !plainArgs(text, k)) return false;
+                }
+                i = j;
             } else i += 1;
+        }
+        return true;
+    }
+
+    /// One `file` line for `name` when it names a file. False: unkeyable.
+    fn keyFile(self: *Oracle, arena: std.mem.Allocator, name: []const u8, files: *std.ArrayList(u8)) !bool {
+        switch (try self.contentOf(arena, name)) {
+            .not_a_file => {},
+            .unhashable => return false,
+            .hashed => |h| try files.print(arena, "file {d}:{s} {s}\n", .{ name.len, name, h }),
         }
         return true;
     }
@@ -234,6 +267,10 @@ pub const Oracle = struct {
         // Only a last-component `*` is expanded here; `?` and `[..]` would match files this key never lists.
         if (std.mem.indexOfAny(u8, literal, "?[") != null) return .unhashable;
         if (std.mem.indexOfScalar(u8, literal, '*') == null) {
+            // A symlink's target can change under an unchanged path; the key holds the target's bytes only now.
+            if (std.Io.Dir.cwd().statFile(self.io, literal, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return .unhashable;
+            } else |_| {}
             const h = self.hashOf(literal) catch |err| return switch (err) {
                 error.FileNotFound, error.IsDir, error.NotDir, error.NameTooLong, error.BadPathName => .not_a_file,
                 else => .unhashable,
@@ -253,6 +290,44 @@ pub const Oracle = struct {
 
 fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// A table function that opens the files its arguments name.
+fn isFileReader(w: []const u8) bool {
+    const lower = std.ascii.startsWithIgnoreCase;
+    return lower(w, "read_") or lower(w, "parquet_") or std.ascii.endsWithIgnoreCase(w, "_scan") or
+        std.ascii.eqlIgnoreCase(w, "sniff_csv");
+}
+
+/// Whether the argument list opening at `text[open]` holds only string literals, numbers, `true`/`false`/`null`,
+/// option names (`name = value`, `name := value`), lists and struct braces: no operator, call, column or quoted name.
+fn plainArgs(text: []const u8, open: usize) bool {
+    var i = open + 1;
+    while (i < text.len) {
+        const c = text[i];
+        if (std.ascii.isWhitespace(c) or c == ',' or c == '[' or c == ']' or c == '{' or c == '}' or c == ':' or c == '=') {
+            i += 1;
+        } else if (c == ')') {
+            return true;
+        } else if (c == '\'') {
+            if (i > 0 and (isWordChar(text[i - 1]) or text[i - 1] == '&')) return false;
+            i = (closing(text, i, '\'') orelse return false) + 1;
+        } else if (std.ascii.isDigit(c)) {
+            while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == '.')) i += 1;
+        } else if (isWordChar(c)) {
+            var j = i;
+            while (j < text.len and isWordChar(text[j])) j += 1;
+            const word = text[i..j];
+            var k = j;
+            while (k < text.len and std.ascii.isWhitespace(text[k])) k += 1;
+            const named = k < text.len and (text[k] == '=' or (text[k] == ':' and k + 1 < text.len and text[k + 1] == '='));
+            const constant = std.ascii.eqlIgnoreCase(word, "true") or std.ascii.eqlIgnoreCase(word, "false") or
+                std.ascii.eqlIgnoreCase(word, "null");
+            if (!named and !constant) return false;
+            i = j;
+        } else return false;
+    }
+    return false;
 }
 
 /// Index of the quote closing the one at `open`, undoing a doubled quote; null when unterminated.
@@ -289,8 +364,10 @@ pub fn globFiles(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) ![]c
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
         if (!wildMatch(base, entry.name)) continue;
+        // DuckDB lists a symlink among the matches; its target is not hashed here.
+        if (entry.kind == .sym_link) return error.UnsupportedGlob;
+        if (entry.kind != .file) continue;
         try names.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name }));
     }
     std.mem.sort([]const u8, names.items, {}, compare.lessText);
@@ -721,6 +798,52 @@ test "a literal with ? or [..] is uncacheable: its matches are not listed, with 
     try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM read_parquet('f[12]')")) == null);
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f*.parquet'", .{box.root})) != null);
     try testing.expect((try o.keyMaterial(a, "SELECT 1 AS q")) != null);
+}
+
+test "Verify 2: a file named in a way this scanner cannot follow, or a view of its metadata, is uncacheable" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    const a = box.arena_state.allocator();
+    const duck = try fakeDuck(io, box.root, "1");
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    const f = try box.file("tiny.parquet", "one");
+    const h = &sha("one");
+    // 1. A double-quoted table name is hashed like a literal; a CR ends a comment in DuckDB but not here.
+    const q = (try keyOf(&o, a, "SELECT count(*) FROM \"{s}\"", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, q, h) != null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) -- comment\rFROM '{s}'", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT \"read_parquet\"('{s}')", .{f})) == null);
+    // 2. A computed path: the file DuckDB opens is never a literal.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/' || 'tiny.parquet')", .{box.root})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(concat('{s}', '/tiny.parquet'))", .{box.root})) == null);
+    try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM read_csv(p) t, (SELECT 'x' AS p)")) == null);
+    // Plain arguments stay cacheable: literals, lists, options.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(['{s}'], filename=true, union_by_name = true)", .{f})) != null);
+    // 4. Anything that can show a file's modification time or size.
+    try testing.expect((try keyOf(&o, a, "SELECT last_modified FROM read_blob('{s}')", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT size FROM read_text('{s}')", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT * FROM GLOB('{s}')", .{f})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT last_modified FROM x", .{})) == null);
+}
+
+test "Verify 2: a symlink, named or matched by a glob, is uncacheable" {
+    const io = testing.io;
+    var box = try Sandbox.init();
+    defer box.deinit();
+    const a = box.arena_state.allocator();
+    const duck = try fakeDuck(io, box.root, "1");
+    defer testing.allocator.free(duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    const target = try box.file("target.parquet", "one");
+    const link = try std.fmt.allocPrint(a, "{s}/link.parquet", .{box.root});
+    try std.Io.Dir.cwd().symLink(io, target, link, .{});
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{target})) != null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{link})) == null);
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/li*.parquet'", .{box.root})) == null);
+    // A glob that matches only regular files is still keyed.
+    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/ta*.parquet'", .{box.root})) != null);
 }
 
 test "a named file that cannot be hashed makes the question uncacheable" {

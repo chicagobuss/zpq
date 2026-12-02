@@ -1,6 +1,7 @@
 {
   "fixtures": [{"recipe": "contract", "files": ["input", "parallel", "poisoned", "typed", "nested", "int96", "contracts"]}],
   "cases": [
+    {"id":"rows:sort:decode-error","input":"ci/fixtures/parquet/dict_index_oob.parquet","cli":["query","--query","SELECT z FROM '{path}' ORDER BY z LIMIT 1","--scan-all","--summary=json"],"axes":[{"jobs":1,"force":{"ZPQ_TOPN_GATHER":"0"}},{"jobs":1,"force":{"ZPQ_ROWS_SORT":"1"}},{"jobs":2,"force":{"ZPQ_TOPN_GATHER":"0"}},{"jobs":2,"force":{"ZPQ_ROWS_SORT":"1"}},{"jobs":16,"force":{"ZPQ_TOPN_GATHER":"0"}},{"jobs":16,"force":{"ZPQ_ROWS_SORT":"1"}}],"refuse":{"error":"UnexpectedPage","diag":"row group 0","no_output":true}},
     {"id": "cli:contract:usage", "fixture": "input", "cli": [], "oracle": {"compare": "golden", "golden": "contract/usage.txt"}},
     {"id": "cli:contract:unknown-flag", "fixture": "input", "cli": ["query", "--not-a-flag"], "refuse": {"error": "exit 2"}},
     {"id": "cli:contract:missing-format-value", "fixture": "input", "cli": ["query", "nope.parquet", "--format"], "refuse": {"error": "exit 2"}},

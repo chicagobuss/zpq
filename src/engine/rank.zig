@@ -11,6 +11,7 @@ const profile = @import("../profile.zig");
 const work_cursor = @import("../io/work_cursor.zig");
 const filter_parser = @import("../core/filter/parser.zig");
 const filter_eval = @import("../core/filter/eval.zig");
+const row_sample_sort = @import("row_sample_sort.zig");
 const engine_types = @import("types.zig");
 const Context = engine_types.Context;
 const QueryArgs = engine_types.QueryArgs;
@@ -531,6 +532,7 @@ pub fn appendRowPos(w: *std.Io.Writer, pos: RowPos) !void {
 pub const KeyTails = struct {
     charged: core_memory.Charged,
     bytes: std.ArrayList(u8) = .empty,
+    run_id: u16 = 0,
 
     pub fn deinit(self: *KeyTails) void {
         self.bytes.deinit(self.charged.allocator());
@@ -540,7 +542,7 @@ pub const KeyTails = struct {
         const tail = key[@min(key.len, 16)..];
         const offset, const len = try tailBounds(self.bytes.items.len, tail.len);
         self.bytes.appendSlice(self.charged.allocator(), tail) catch |err| return self.charged.refusal(err);
-        var entry: InlineEntry = .{ .prefix = @splat(0), .prefix_len = @intCast(@min(key.len, 16)), .tail_offset = offset, .tail_len = len, .position = encodeRowPos(pos) };
+        var entry: InlineEntry = .{ .prefix = @splat(0), .prefix_len = @intCast(@min(key.len, 16)), .tail_offset = offset, .tail_len = len, .position = encodeRowPos(pos), .run_id = self.run_id };
         @memcpy(entry.prefix[0..entry.prefix_len], key[0..entry.prefix_len]);
         return entry;
     }
@@ -559,6 +561,7 @@ pub const InlineEntry = struct {
     tail_offset: u32,
     tail_len: u32,
     position: [12]u8,
+    run_id: u16,
 
     fn byteAt(self: InlineEntry, arena: []const u8, i: usize) u8 {
         return if (i < self.prefix_len) self.prefix[i] else arena[self.tail_offset + i - self.prefix_len];
@@ -578,7 +581,87 @@ pub const InlineEntry = struct {
         const k = a.keyOrder(aa, b, ba);
         return if (k != .eq) k else std.mem.order(u8, &a.position, &b.position);
     }
+
+    /// Scatter preserves the run id, so equal inline prefixes still use each entry's own tail arena.
+    pub fn orderRuns(a: InlineEntry, b: InlineEntry, arenas: []const []const u8) std.math.Order {
+        return a.order(arenas[a.run_id], b, arenas[b.run_id]);
+    }
 };
+
+test "inline entries retain tail arena identity across runs" {
+    const t = std.testing;
+    var budget: core_memory.SharedBudget = .{ .limit = 4096 };
+    var left: KeyTails = .{ .charged = .{ .child = t.allocator, .budget = &budget }, .run_id = 0 };
+    defer left.deinit();
+    var right: KeyTails = .{ .charged = .{ .child = t.allocator, .budget = &budget }, .run_id = 1 };
+    defer right.deinit();
+    const a = try left.append("abcdefghijklmnopz", .{ .file = 0, .rg = 0 });
+    const b = try right.append("abcdefghijklmnopa", .{ .file = 1, .rg = 0 });
+    const c = try right.append("abcdefghijklmnopz", .{ .file = 1, .rg = 0 });
+    const arenas = [_][]const u8{ left.bytes.items, right.bytes.items };
+    try t.expectEqual(std.math.Order.gt, a.orderRuns(b, &arenas));
+    try t.expectEqual(std.math.Order.lt, a.orderRuns(c, &arenas));
+    try t.expectEqual(std.math.Order.eq, a.keyOrder(arenas[a.run_id], c, arenas[c.run_id]));
+}
+
+fn randomBoundCell(r: std.Random, kind: KeyKind, nullable: bool) SortCell {
+    if (nullable and r.int(u3) == 0) return .null;
+    return switch (kind) {
+        .boolean => .{ .int = r.int(u1) },
+        .i32 => .{ .int = r.int(i32) },
+        .i64 => .{ .int = r.int(i64) },
+        .i128 => .{ .int = switch (r.int(u2)) {
+            0 => std.math.minInt(i128),
+            1 => std.math.maxInt(i128),
+            else => r.int(i128),
+        } },
+        .u32 => .{ .int = r.int(u32) },
+        .u64 => .{ .int = if (r.boolean()) r.int(u64) else std.math.maxInt(u64) },
+        .float => .{ .float = @bitCast(switch (r.int(u3)) {
+            0 => @as(u64, 0),
+            1 => 0x8000000000000000,
+            2 => 0x7ff0000000000000,
+            3 => 0xfff0000000000000,
+            4 => 0x7ff0000000000001,
+            5 => 0xfff8000000000001,
+            else => r.int(u64),
+        }) },
+        .string => .{ .str = (&[_][]const u8{ "", "\x00", "\xff", "a\x00b", "abcdefghijklmnopq0", "abcdefghijklmnopq1", "abcdefghijklmnop\x00\xff", "abcdefghijklmnop" })[r.int(u3)] },
+    };
+}
+
+test "compiled bound tuple encoding agrees with row comparator" {
+    const t = std.testing;
+    var prng: std.Random.DefaultPrng = .init(0x94a130c65e72b1);
+    const r = prng.random();
+    const kinds = [_]KeyKind{ .boolean, .i32, .i64, .i128, .u32, .u64, .float, .string };
+    for (0..100_000) |_| {
+        var ab: [256]u8 = undefined;
+        var bb: [256]u8 = undefined;
+        var aw: std.Io.Writer = .fixed(&ab);
+        var bw: std.Io.Writer = .fixed(&bb);
+        var expected: std.math.Order = .eq;
+        const same = r.int(u2) == 0;
+        for (0..(@as(usize, r.int(u2)) + 1)) |_| {
+            const kind = kinds[r.int(u3)];
+            const desc = r.boolean();
+            const first = r.boolean();
+            const bound: BoundKey = .{ .kind = kind, .nullable = r.boolean(), .descending = desc, .nulls_first = first };
+            const key: RowSortKey = .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = desc, .unsigned = kind == .u32 or kind == .u64, .nulls_first = first };
+            const a = randomBoundCell(r, kind, bound.nullable);
+            const b = if (same) a else randomBoundCell(r, kind, bound.nullable);
+            try encodeBoundCell(&aw, bound, a);
+            try encodeBoundCell(&bw, bound, b);
+            if (expected == .eq) expected = cellOrder(key, a, b);
+        }
+        try t.expectEqual(expected, std.mem.order(u8, aw.buffered(), bw.buffered()));
+        const a: RowPos = .{ .file = r.int(u32), .rg = r.int(u32), .ord = r.int(u32) };
+        const b: RowPos = .{ .file = r.int(u32), .rg = r.int(u32), .ord = r.int(u32) };
+        try appendRowPos(&aw, a);
+        try appendRowPos(&bw, b);
+        try t.expectEqual(if (expected == .eq) a.order(b) else expected, std.mem.order(u8, aw.buffered(), bw.buffered()));
+    }
+}
 
 test "bound keys pin widths, range and null placement" {
     const t = std.testing;
@@ -1234,6 +1317,85 @@ const RankEntry = struct {
     }
 };
 
+fn boundKind(col: consumer.OutputAggregator.ColumnBuf, unsigned: bool) KeyKind {
+    return switch (col) {
+        .boolean => .boolean,
+        .i32 => if (unsigned) .u32 else .i32,
+        .i64 => if (unsigned) .u64 else .i64,
+        .i128 => .i128,
+        .f32, .f64 => .float,
+        .string => .string,
+    };
+}
+
+/// Sort the survivors only after the old workers have established their error and cutoff semantics.
+fn sortRankEntries(
+    mem: *ReservedMem,
+    entries: []RankEntry,
+    keys: []const RowSortKey,
+    metas: []const schema.FileMetaData,
+    workers: usize,
+) ![]RankEntry {
+    if (entries.len == 0) return entries;
+    var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
+    var temporary = std.heap.ArenaAllocator.init(charged.allocator());
+    defer temporary.deinit();
+    const a = temporary.allocator();
+    const specs = a.alloc(consumer.OutputCol, keys.len) catch return error.ExceededMemoryBudget;
+    const bound = a.alloc(BoundKey, keys.len) catch return error.ExceededMemoryBudget;
+    for (keys, specs) |key, *spec| spec.* = key.spec;
+    for (metas, 0..) |*meta, file| {
+        const cols = consumer.initOutputAggregator(a, meta, specs) catch return error.SortDeclined;
+        for (cols.cols, keys, 0..) |col, key, i| {
+            const kind = boundKind(col, key.unsigned);
+            if (kind == .i32 or kind == .i64 or kind == .u32 or kind == .u64) {
+                var walk: schema.LeafIterator = undefined;
+                const leaf = meta.leafAt(key.spec.passthrough.ci, &walk) orelse return error.SortDeclined;
+                if (schema.isUnsignedInt(leaf.element.*) != key.unsigned) return error.SortDeclined;
+            }
+            if (file == 0) {
+                bound[i] = .{ .kind = kind, .nullable = true, .descending = key.descending, .nulls_first = key.nulls_first };
+            } else if (bound[i].kind != kind) return error.SortDeclined;
+        }
+    }
+    var max_key: usize = 0;
+    var tail_capacity: usize = 0;
+    for (entries) |entry| {
+        var n: usize = 0;
+        for (entry.cells, bound) |cell, b| {
+            const width = if (b.valueWidth()) |v| v + 1 else if (cell == .str)
+                std.math.add(usize, std.math.mul(usize, cell.str.len, 2) catch return error.SortDeclined, 3) catch return error.SortDeclined
+            else
+                1;
+            n = std.math.add(usize, n, width) catch return error.SortDeclined;
+        }
+        max_key = @max(max_key, n);
+        tail_capacity = std.math.add(usize, tail_capacity, n -| 16) catch return error.SortDeclined;
+    }
+    if (tail_capacity > std.math.maxInt(u32)) return error.SortDeclined;
+    const scratch = try mem.alloc(u8, max_key);
+    const tails = try mem.alloc(u8, tail_capacity);
+    const normalized = try mem.alloc(row_sample_sort.Entry, entries.len);
+    var tail_at: usize = 0;
+    for (entries, normalized, 0..) |entry, *out, i| {
+        var writer: std.Io.Writer = .fixed(scratch);
+        for (bound, entry.cells) |b, cell| encodeBoundCell(&writer, b, cell) catch return error.SortDeclined;
+        const bytes = writer.buffered();
+        const prefix_len = @min(bytes.len, 16);
+        const tail = bytes[prefix_len..];
+        var key: InlineEntry = .{ .prefix = @splat(0), .prefix_len = @intCast(prefix_len), .tail_offset = @intCast(tail_at), .tail_len = @intCast(tail.len), .position = encodeRowPos(entry.pos), .run_id = 0 };
+        @memcpy(key.prefix[0..prefix_len], bytes[0..prefix_len]);
+        @memcpy(tails[tail_at..][0..tail.len], tail);
+        tail_at += tail.len;
+        out.* = .{ .key = key, .index = i };
+    }
+    const arenas = [_][]const u8{tails[0..tail_at]};
+    row_sample_sort.sort(charged.allocator(), normalized, &arenas, workers) catch return error.ExceededMemoryBudget;
+    const sorted = try mem.alloc(RankEntry, entries.len);
+    for (normalized, sorted) |entry, *dst| dst.* = entries[entry.index];
+    return sorted;
+}
+
 const RankWorker = struct {
     shared: *RankShared,
     index: usize,
@@ -1792,7 +1954,7 @@ const RankRun = struct {
         r.live = 0;
     }
 
-    fn go(r: *RankRun, mem: *ReservedMem, args: QueryArgs, threads: usize, t: *Timings) !void {
+    fn go(r: *RankRun, mem: *ReservedMem, args: QueryArgs, threads: usize, t: *Timings, forced_sort: bool) !void {
         const s = &r.shared;
         const prof = profile.threadOf(args.profiler, .main);
         // Every worker holds a heap of h: fewer workers rather than heaps taking more than an eighth of the budget.
@@ -1830,7 +1992,11 @@ const RankRun = struct {
             @memcpy(r.entries[at..][0..w.heap.count()], w.heap.items);
             at += w.heap.count();
         }
-        std.mem.sortUnstable(RankEntry, r.entries, s.keys, RankEntry.lessThan);
+        if (forced_sort) {
+            r.entries = sortRankEntries(mem, r.entries, s.keys, s.metas, n_workers) catch return error.SortDeclined;
+        } else {
+            std.mem.sortUnstable(RankEntry, r.entries, s.keys, RankEntry.lessThan);
+        }
         profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ n_entries, @min(s.h, n_entries) }));
     }
 };
@@ -1910,7 +2076,7 @@ pub fn kthKey(
         const pass_items = rest[0..if (pass == 0) 1 else rest.len];
         var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, pass_items, res, seed);
         defer run.deinit();
-        try run.go(&mem, args, threads, t);
+        try run.go(&mem, args, threads, t, false);
         for (run.entries[0..@min(h, run.entries.len)]) |e| try best.append(arena, e.cells[0]);
         std.mem.sort(SortCell, best.items, key, struct {
             fn lt(k: RowSortKey, a: SortCell, b: SortCell) bool {
@@ -1950,6 +2116,7 @@ pub fn rankAndGather(
     items: []RankedRG,
     t: *Timings,
 ) !?Gathered {
+    const forced_sort = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_SORT");
     const res = try arena.create(Reservation);
     // Heaps, gather and the workers' decode together: the query's budget.
     res.* = .{ .ledger = .{ .limit = topnLimit(ctx, args, inputs) } };
@@ -1957,9 +2124,9 @@ pub fn rankAndGather(
         .out = try consumer.initOutputAggregator(arena, &metas[0], specs),
         .mem = .{ .gpa = ctx.gpa, .res = res },
     };
-    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t) catch |e| {
+    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort) catch |e| {
         g.deinit();
-        return if (e == error.ExceededMemoryBudget) null else e;
+        return if (e == error.ExceededMemoryBudget or e == error.SortDeclined) null else e;
     };
     return g;
 }
@@ -1978,6 +2145,7 @@ fn gatherInto(
     h: usize,
     items: []RankedRG,
     t: *Timings,
+    forced_sort: bool,
 ) !void {
     const gpa = ctx.gpa;
     const res = g.mem.res;
@@ -1986,7 +2154,7 @@ fn gatherInto(
     const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
     var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, items, res, null);
     defer run.deinit();
-    try run.go(&g.mem, args, threads, t);
+    try run.go(&g.mem, args, threads, t, forced_sort);
     const entries = run.entries;
     const winners = entries[0..@min(h, entries.len)];
     if (winners.len == 0) return;

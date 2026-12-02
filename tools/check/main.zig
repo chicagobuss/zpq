@@ -1352,6 +1352,7 @@ fn runCli(
         try env.put(entry[0..at], entry[at + 1 ..]);
     }
     if (point.row_route == .old) try env.put("ZPQ_TOPN_GATHER", "0");
+    if (point.row_route == .new) try env.put("ZPQ_ROWS_SORT", "1");
     run.spawned += 1;
     const out = try oracle_mod.captureTimed(run.gpa, run.io, argv.items, &env, c.timeout_s);
     defer run.gpa.free(out.stdout);
@@ -1393,19 +1394,23 @@ fn runCli(
 }
 
 fn requireRowRoute(point: Point) !void {
-    if (point.row_route == .new) return error.ForcedRowRouteUnavailable;
     if (point.row_route) |route| {
-        const want = if (route == .old) "row_heap" else "row_gather";
+        const want = switch (route) {
+            .old => "row_heap",
+            .gather => "row_gather",
+            .new => "row_sample_sort",
+        };
         const paths = point.took orelse return error.RowRouteNeedsPathAssertion;
         for (paths) |path| if (std.mem.eql(u8, path, want)) return;
         return error.RowRouteNeedsPathAssertion;
     }
 }
 
-test "unavailable forced row route is refused before execution" {
-    try std.testing.expectError(error.ForcedRowRouteUnavailable, requireRowRoute(.{ .row_route = .new }));
+test "forced row routes require their own path assertion" {
+    try std.testing.expectError(error.RowRouteNeedsPathAssertion, requireRowRoute(.{ .row_route = .new }));
     try std.testing.expectError(error.RowRouteNeedsPathAssertion, requireRowRoute(.{ .row_route = .old }));
     try requireRowRoute(.{ .row_route = .old, .took = &.{"row_heap"} });
+    try requireRowRoute(.{ .row_route = .new, .took = &.{"row_sample_sort"} });
 }
 
 /// The `code` of a `--summary=json` error record on stderr, when there is one.
@@ -1789,7 +1794,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     expect((try selfCase(run, arena, "", "{\"id\":\"row-new\",\"cli\":[\"query\",\"--query\",\"SELECT id FROM '{path}' ORDER BY id LIMIT 1\",\"--summary=json\"]," ++
         "\"axes\":[{\"row_route\":\"new\",\"took\":[\"row_gather\"]}],\"same\":\"unavailable route\"}")).failed == 1, "a forced unavailable row route fails", &problems);
     expect((try selfCase(run, arena, "", "{\"id\":\"row-path\",\"cli\":[\"query\",\"--query\",\"SELECT id FROM '{path}' ORDER BY id LIMIT 1\",\"--summary=json\"]," ++
-            "\"axes\":[{\"row_route\":\"old\",\"took\":[\"row_heap\"]},{\"took\":[\"row_full\"]}]," ++
+        "\"axes\":[{\"row_route\":\"old\",\"took\":[\"row_heap\"]},{\"took\":[\"row_full\"]}]," ++
         "\"same\":\"per-point path check\"}")).failed == 2, "each comparison point asserts its own path", &problems);
     // Extra, missing, changed, duplicate and NULL rows fail; equal rows pass.
     for ([_][]const u8{ "id = 1", "id IS NOT NULL", "id <> 2", "id IS NULL" }) |where| {

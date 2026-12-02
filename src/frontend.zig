@@ -492,6 +492,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         error.WindowColumnType => diagnosticPrint("zpq query: a column of a window query has a type zpq does not carry through a window (nested, INT96, fixed-length bytes)\n", .{}),
         error.WindowTooManyRows => diagnosticPrint("zpq query: a window over more than 4294967294 rows is not supported\n", .{}),
         error.WindowArgumentType => diagnosticPrint("zpq query: this window function does not take that type (SUM and AVG take integers and DECIMALs; TIMESTAMP, including INT96, is unsupported)\n", .{}),
+        error.ForcedRowSortUnsupported => diagnosticPrint("zpq query: forced row sort cannot serve this query\n", .{}),
         error.ExceededMemoryBudget => diagnosticPrint(
             "zpq query: the query needs more memory than --max-memory allows\n",
             .{},

@@ -1112,6 +1112,7 @@ fn printRows(
     var total_printed: usize = 0;
     var rgs_in: usize = 0;
     var rgs_pruned: usize = 0;
+    if (envFlag(ctx.env, "ZPQ_ROWS_SORT") and proj.row_keys.len == 0) return error.ForcedRowSortUnsupported;
     if (proj.row_keys.len > 0) {
         // Without a LIMIT every row is kept and sorted, within half the memory budget (as decoded rows are).
         const keep = if (limit) |l| offset +| l else std.math.maxInt(usize);
@@ -1132,12 +1133,14 @@ fn printRows(
             };
         }
         const eligible = gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
+        const forced_sort = envFlag(ctx.env, "ZPQ_ROWS_SORT");
+        if (forced_sort and !eligible) return error.ForcedRowSortUnsupported;
         var gathered = if (eligible)
             try rankAndGather(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t)
         else
             null;
         defer if (gathered) |*g| g.deinit();
-        t.core.paths.mark(if (gathered != null) .row_gather else if (eligible) .row_heap_fallback else if (limit == null) .row_full else .row_heap);
+        t.core.paths.mark(if (forced_sort) (if (gathered != null) .row_sample_sort else .row_sort_fallback) else if (gathered != null) .row_gather else if (eligible) .row_heap_fallback else if (limit == null) .row_full else .row_heap);
         var ranked = if (gathered) |g| g.out else ranked: {
             const top_limit = topnLimit(ctx, args, opened.inputs);
             var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);

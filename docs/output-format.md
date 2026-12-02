@@ -214,9 +214,12 @@ a LIMIT top-N, whose workers may each read a row group before a cut passes over 
 `coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry),
 `dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
 parts), `gated_codes` (a filtered payload column read as codes) and `dict_filter` (a predicate evaluated once per
-dictionary entry). A path appears when any row group took it; the list is empty for a query none of them serves. The
-names are stable (`src/core/path_registry.zig`); `--explain` lists the ones a plan commits to before it reads a row
-group.
+dictionary entry). A scan path appears when any row group took it. Ordered row output also records the route that
+produced its answer: `row_gather` for parallel ranking and gather, `row_heap` for the serial bounded heap,
+`row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
+The forced sample-sort candidate records `row_sample_sort` when it runs and `row_sort_fallback` when it declines and
+the serial heap answers. The list is empty when no registered path serves a query. Names are registered in
+`src/core/path_registry.zig`; `--explain` lists paths a plan commits to before it reads a row group.
 
 ### Byte copy
 

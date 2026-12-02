@@ -1,5 +1,5 @@
-//! The path registry: one stable name for each fast path an aggregate scan can take, marked where the path is
-//! admitted and runs. `--summary=json` prints the paths a query took (`paths`); `--explain` prints the ones its plan
+//! The path registry: stable names for scan and row-ordering paths, marked where a path runs.
+//! `--summary=json` prints the paths a query took (`paths`); `--explain` prints the ones its plan
 //! commits to before any row group is read. A check case can then assert which path ran, not only the answer
 //! (`took`, tools/check/README.md). The names are a contract with those cases: never rename one, add new ones at
 //! the end. Marking is diagnostic only: no decision reads it.
@@ -34,6 +34,10 @@ pub const Path = enum(u5) {
     /// A numeric aggregate argument evaluated by the register evaluator (`expr/regs.zig`), which only a program forced to
     /// registers (`ZPQ_EXPR_REGISTERS=1`) takes. Absent from a query that asked for it means the tree answered.
     register_args,
+    /// The forced sample-sort route ordered the worker survivors and gathered the answer.
+    row_sample_sort,
+    /// The forced sample-sort route declined and the serial heap answered.
+    row_sort_fallback,
 };
 
 pub const Taken = struct {

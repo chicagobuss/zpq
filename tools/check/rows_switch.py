@@ -159,6 +159,38 @@ def gather_pins(binary, workdir):
     return checks + 1
 
 
+def bounded_recovery(binary, rows_path):
+    """A bounded Top-N the serial heap is refused for memory, answered by the run at the identical budget
+    (`row_run_recovered`), at one worker and at two. The keeps are above the gather and below the executor's own region,
+    so the default is the heap and the replacement is the only way the run is taken. Per worker count: legacy is refused at
+    the low budget; the unset default answers at that very budget, marks the recovery and holds within its ledger; at the
+    high budget both answer on the heap, and the low and high outputs are the same bytes, the ones legacy prints with
+    memory enough. Nothing is promised past that: which budgets answer depends on the input and the workers."""
+    legacy = {"ZPQ_ROWS_RUN": "0"}
+    low, high = "40MB", "128MB"
+    checks = 0
+    for sql in ("SELECT id, k, s FROM '{path}' ORDER BY k LIMIT 70000",
+                "SELECT id, k, s FROM '{path}' ORDER BY k LIMIT 60000 OFFSET 20000"):
+        reference = run(binary, rows_path, sql, 1, legacy, "512MB")
+        need(reference.answered and route_of(reference) == ["row_heap"], f"{sql}: legacy with memory enough")
+        for jobs in (1, 2):
+            where = f"{sql[-24:]} -j{jobs}"
+            first = run(binary, rows_path, sql, jobs, legacy, low)
+            need(refused(first), f"{where}: legacy at {low} was not refused for memory: {first.error}")
+            second = run(binary, rows_path, sql, jobs, {}, low)
+            need(second.answered, f"{where}: the default at {low} did not answer: {second.error}")
+            need({"row_run", "row_run_recovered"} <= second.paths and not {"row_heap", "row_gather", "row_full"} & second.paths,
+                 f"{where}: not a recovery: {sorted(second.paths)}")
+            within_ledger(second, f"{where} at {low}")
+            need(second.out == reference.out, f"{where}: the recovered bytes at {low} are not legacy's")
+            both = [run(binary, rows_path, sql, jobs, force, high) for force in (legacy, {})]
+            need(all(o.answered and route_of(o) == ["row_heap"] and "row_run" not in o.paths for o in both),
+                 f"{where}: at {high} the heap answers and nothing is retried")
+            need(both[0].out == both[1].out == second.out == reference.out, f"{where}: low and high outputs differ")
+            checks += 5
+    return checks
+
+
 def route_of(outcome):
     names = [n for n in ("row_gather", "row_heap", "row_full", "row_heap_fallback") if n in outcome.paths]
     return names + (["row_run"] if "row_run" in outcome.paths else [])
@@ -269,7 +301,7 @@ def auto_checks(binary, workdir, rows_path):
         need(route_of(first) == route_of(second) == ["row_full"] and "row_run" not in second.paths,
              f"-j{j}: a full sort the heap answers changed route: {sorted(second.paths)}")
         checks += 3
-    return checks
+    return checks + bounded_recovery(binary, rows_path)
 
 
 def controls(binary, reference, workdir, rows_path):

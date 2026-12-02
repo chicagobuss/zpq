@@ -499,8 +499,11 @@ test "fanout parity: schema disagreement and plan version refusals before I/O" {
         try std.testing.expectError(error.SchemaMismatch, zpq.engine.fanout.run(scratch, a, client.transport(), mixed, .{ .workers = 2, .concurrency = 4, .counts = hint }));
     }
     const bad = [_]struct { body: []const u8, reason: []const u8 }{
-        .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":2,\"plan\":{}}", .reason = "UnsupportedPlanVersion" },
+        .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":3,\"plan\":{}}", .reason = "UnsupportedPlanVersion" },
         .{ .body = "{\"inputs\":[\"missing\"],\"plan\":{}}", .reason = "UnsupportedPlanVersion" },
+        // Version 2: a plan nested past the constant, and one with an operand that is no earlier node.
+        .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[],\"calls\":[[[[[[]]]]]]}}", .reason = "PlanTooDeep" },
+        .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"neg\",0]],\"calls\":[]}}", .reason = "BadFieldType" },
         .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"plan\":{},\"inputs\":[\"missing\"]}", .reason = "ConflictingPlanFields" },
         .{ .body = "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"inputs\":[\"missing\"],\"partial\":{}}", .reason = "ConflictingPlanFields" },
     };
@@ -511,6 +514,20 @@ test "fanout parity: schema disagreement and plan version refusals before I/O" {
     const legacy = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, "{\"inputs\":[\"" ++ full ++ "\"],\"aggregate\":\"count(*) AS n\"}"));
     const null_fields = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, "{\"inputs\":[\"" ++ full ++ "\"],\"aggregate\":\"count(*) AS n\",\"operation\":null,\"plan\":null,\"plan_version\":null}"));
     try std.testing.expect(same(try get(legacy, "agg"), try get(null_fields, "agg")));
+    // A worker process advertises both plan versions, and reads a version 2 plan far deeper than any stack could recurse
+    // over: it decodes it whole and the binder refuses it by its own depth limit's name.
+    const caps = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, "{\"operation\":\"capabilities\"}"));
+    const advertised = (try get(caps, "structured_plan_versions")).array.items;
+    try std.testing.expectEqual(@as(usize, 2), advertised.len);
+    try std.testing.expectEqualStrings("1", advertised[0].number_string);
+    try std.testing.expectEqualStrings("2", advertised[1].number_string);
+    var chain: std.ArrayList(u8) = .empty;
+    try chain.appendSlice(scratch, "{\"inputs\":[\"" ++ full ++ "\"],\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"]");
+    const links = 5000;
+    for (0..links) |k| try chain.print(scratch, ",[\"num\",\"1\",false],[\"bin\",\"add\",{d},{d}]", .{ if (k == 0) 0 else 2 * k, 1 + 2 * k });
+    try chain.print(scratch, "],\"calls\":[{{\"func\":\"sum\",\"arg\":{d},\"alias\":\"a\"}}]}}}}", .{2 * links});
+    const chained = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, chain.items));
+    try std.testing.expectEqualStrings("ExpressionTooDeep", (try get(chained, "reason")).string);
     var deep: std.ArrayList(u8) = .empty;
     try deep.appendSlice(scratch, "{\"inputs\":[\"missing\"],\"plan_version\":1,\"plan\":");
     try deep.appendNTimes(scratch, '[', 512);

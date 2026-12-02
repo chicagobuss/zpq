@@ -306,12 +306,12 @@ pub fn main(init: std.process.Init) !void {
     var case_files: std.ArrayList([]const u8) = .empty;
     var duckdb: []const u8 = "";
     var python: []const u8 = ".venv/bin/python";
-    var work: []const u8 = if (init.minimal.environ.getAlloc(arena, "ZPQ_TEST_PARQUET_DIR")) |dir|
-        try std.fs.path.join(arena, &.{ dir, "check-work" })
-    else |err| switch (err) {
-        error.EnvironmentVariableMissing => "zig-out/check-work",
-        else => return err,
-    };
+    var work: []const u8 = try defaultWork(
+        arena,
+        init.minimal.environ.getAlloc(arena, "ZPQ_CHECK_WORK") catch null,
+        init.minimal.environ.getAlloc(arena, "XDG_CACHE_HOME") catch null,
+        std.mem.span(std.c.getenv("HOME") orelse return error.BadArgs),
+    );
     var zpq_bin: []const u8 = "zig-out/bin/zpq";
     var data_root: ?[]const u8 = null;
     var bless = false;
@@ -402,6 +402,7 @@ pub fn main(init: std.process.Init) !void {
     const tz = if (std.c.getenv("TZ")) |t| std.mem.span(t) else "";
 
     try std.Io.Dir.cwd().createDirPath(io, work);
+    try holdWorkDir(arena, io, work);
     // The expression program's parity check (`core/expr/program_check.zig`) logs to this file from every process of the
     // run, this one and the CLI children; it starts empty so the summary below is this run's alone.
     const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
@@ -429,8 +430,6 @@ pub fn main(init: std.process.Init) !void {
     defer zpq.frontend.diagnostic_fn = null;
 
     var oracle = try oracle_mod.Oracle.init(gpa, io, duckdb, cache, tz);
-    // Fixtures live under the work directory: key them relative to it, so a new worktree hits.
-    oracle.setRoot(work);
     var manifest: std.ArrayList([]const u8) = .empty;
     defer manifest.deinit(gpa);
     var run: Run = .{
@@ -707,6 +706,30 @@ fn instantiate(
         },
         else => return t,
     }
+}
+
+/// The fixture directory every run on a host shares by default, whatever worktree or scratch directory it runs from:
+/// the oracle cache keys a fixture by its absolute path, so byte-identical fixtures hit only when they sit at the same
+/// path. `ZPQ_CHECK_WORK` overrides it (tests that want isolation).
+fn defaultWork(arena: std.mem.Allocator, override: ?[]const u8, xdg_cache: ?[]const u8, home: []const u8) ![]const u8 {
+    if (override) |dir| if (dir.len > 0) return dir;
+    if (xdg_cache) |dir| if (dir.len > 0) return std.fs.path.join(arena, &.{ dir, "zpq-check", "work" });
+    return std.fs.path.join(arena, &.{ home, ".cache", "zpq-check", "work" });
+}
+
+/// Hold an exclusive lock on the work directory until this process exits, so two runs sharing it take turns: fixtures
+/// are written in place (DuckDB, zpq and the prepare scripts), and a second run would otherwise read half-written
+/// ones. The kernel drops the lock when the process dies, however it dies.
+fn holdWorkDir(arena: std.mem.Allocator, io: std.Io, work: []const u8) !void {
+    const path = try std.fs.path.join(arena, &.{ work, ".lock" });
+    _ = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => {
+            std.debug.print("check: work directory {s} is in use by another run; waiting\n", .{work});
+            _ = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive });
+            return;
+        },
+        else => return err,
+    };
 }
 
 // ---- fixtures
@@ -1967,6 +1990,35 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         std.process.exit(1);
     }
     std.debug.print("check: self-test passed ({d} cases ran, {d} expected failures)\n", .{ run.total, run.failed });
+}
+
+test "the default work directory is the same from every worktree and scratch directory" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Nothing about the worktree or ZPQ_TEST_PARQUET_DIR is an input.
+    try std.testing.expectEqualStrings("/home/u/.cache/zpq-check/work", try defaultWork(a, null, null, "/home/u"));
+    try std.testing.expectEqualStrings("/home/u/.cache/zpq-check/work", try defaultWork(a, "", "", "/home/u"));
+    try std.testing.expectEqualStrings("/x/zpq-check/work", try defaultWork(a, null, "/x", "/home/u"));
+    try std.testing.expectEqualStrings("/t/w", try defaultWork(a, "/t/w", "/x", "/home/u"));
+}
+
+test "two runs on one work directory take turns" {
+    const zt = @import("zpq").test_scratch;
+    var tmp = zt.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    try holdWorkDir(a, io, tmp.path);
+    // A second holder in the same process is refused without blocking, which shows the first still holds the lock.
+    const path = try std.fs.path.join(a, &.{ tmp.path, ".lock" });
+    try std.testing.expectError(error.WouldBlock, std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }));
 }
 
 test {

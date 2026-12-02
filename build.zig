@@ -427,6 +427,11 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     const runner = safe.check;
     const dir = "zig-out/receipts";
     const parquet_dir = b.graph.environ_map.get("ZPQ_TEST_PARQUET_DIR") orelse "zig-out";
+    // The correctness runner's fixtures sit at one fixed path per host, whatever the worktree: the oracle cache keys a
+    // fixture by its absolute path, so a fresh worktree hits only when its fixtures are where the last one's were.
+    const check_work = b.option([]const u8, "check-work", "Directory for the correctness runner's fixtures (default: one per host under the user cache)") orelse
+        b.graph.environ_map.get("ZPQ_CHECK_WORK") orelse
+        if (b.graph.environ_map.get("XDG_CACHE_HOME")) |x| b.pathJoin(&.{ x, "zpq-check", "work" }) else b.pathJoin(&.{ b.graph.environ_map.get("HOME") orelse "", ".cache", "zpq-check", "work" });
     const tier_name = @tagName(tier);
 
     const Stage = struct { name: []const u8, run: *std.Build.Step.Run };
@@ -560,7 +565,7 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         r.addArg("--");
         r.addArtifactArg(runner);
         for (c.files) |f| r.addArgs(&.{ "--cases", f });
-        r.addArgs(&.{ "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ parquet_dir, b.fmt("check-work-{s}", .{c.name}) }) });
+        r.addArgs(&.{ "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ check_work, c.name }) });
         if (oracle_cache) |path| r.addArgs(&.{ "--cache", path });
         if (c.fresh) r.addArg("--no-cache");
         if (std.mem.eql(u8, c.name, "corpus-odd")) r.addArgs(&.{ "--force", "ZPQ_DECODE_BATCH_ROWS=97" });

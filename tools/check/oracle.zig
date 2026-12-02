@@ -2,16 +2,13 @@
 //!
 //! DuckDB runs with no init file (`-no-init`: ~/.duckdbrc could change any default) and only TZ, LC_ALL=C and PATH
 //! in its environment. A cache key is that configuration, the DuckDB binary's sha256, the SQL verbatim, and the
-//! sha256 of every file a quoted literal in it names (a glob by its sorted matches), found by lexing the SQL, so a
-//! quote in a comment, a doubled quote or a `''`-escaped filename cannot hide a file. The one thing a key leaves out
-//! is the run's root directory (`setRoot`, the check work directory): a literal path under it is keyed as `$ROOT`
-//! plus the rest, so the same fixtures hit from any worktree, and an answer's root prefix is stored as `$ROOT` and
-//! restored to the asking run's root on a hit. The relative path stays in the key. A question is uncacheable when a
-//! file it names cannot be hashed, when a glob uses `?` or `[`, when the root appears in a fixture's bytes or in the
-//! SQL outside a path literal, when `$ROOT` appears anywhere, or when a path is an argument of a function (its
-//! answer could depend on the root's text). An entry is used only when its stored key matches exactly, its answer
-//! matches its stored digest, and the answer decodes; anything else is a miss that asks DuckDB again. Commit runs
-//! use the cache; full runs pass no cache directory.
+//! sha256 of every file a quoted literal in it names (a glob by its sorted matches), each with its absolute path:
+//! the answer may depend on the path, so the key never drops it. Literals are found by lexing the SQL, so a quote in
+//! a comment, a doubled quote or a quoted identifier cannot hide a file. A named file that cannot be hashed, or a
+//! literal using `?` or `[` (a glob this key cannot list), makes the question uncacheable. An entry is used only
+//! when its stored key matches exactly, its answer matches its stored digest, and the answer decodes; anything
+//! else is a miss that asks DuckDB again. Commit runs use the cache; full runs pass no cache directory. Hits across
+//! worktrees come from the runner's fixed work directory, not from the key.
 
 const std = @import("std");
 const compare = @import("compare.zig");
@@ -37,8 +34,6 @@ pub const Oracle = struct {
     misses: usize = 0,
     /// DuckDB's worker threads, part of every key. One by default: parallel float sums fold in varying order.
     threads: u16 = 1,
-    /// The run's root directory, absolute and normalized, or empty: paths under it are keyed relative to it.
-    root: []const u8 = "",
     /// File hashes already taken, by path, for a long-lived oracle (`zpq-check compare`). Null: hash every time.
     memo: ?*Memo = null,
 
@@ -62,19 +57,6 @@ pub const Oracle = struct {
             .tz = if (tz.len == 0) "UTC" else tz,
             .cache_dir = cache_dir,
         };
-    }
-
-    /// Key paths under `dir` relative to it. A directory that is not absolute and normalized, or whose text JSON would
-    /// escape, is ignored: its paths stay in the key in full, which is correct and shares nothing.
-    pub fn setRoot(self: *Oracle, dir: []const u8) void {
-        const d = std.mem.trimEnd(u8, dir, "/");
-        if (d.len < 2 or d.len > 4096 or d[0] != '/') return;
-        for (d) |c| if (c < 0x20 or c == '"' or c == '\\' or c == '\'') return;
-        var parts = std.mem.splitScalar(u8, d[1..], '/');
-        while (parts.next()) |part| {
-            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return;
-        }
-        self.root = d;
     }
 
     fn run(self: *Oracle, args: []const []const u8) !Captured {
@@ -115,15 +97,15 @@ pub const Oracle = struct {
 
     fn rawAnswer(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) ![]const u8 {
         // Hashing every named file is the cost of a key: an uncached run never pays it.
-        const key = if (self.cache_dir == null) null else try self.keyMaterialAfter(arena, setup, sql);
+        const material = if (self.cache_dir == null) null else try self.keyMaterialAfter(arena, setup, sql);
         var path: ?[]const u8 = null;
-        if (self.cache_dir) |dir| if (key) |k| {
+        if (self.cache_dir) |dir| if (material) |m| {
             var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(k.text, &digest, .{});
+            std.crypto.hash.sha2.Sha256.hash(m, &digest, .{});
             path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, &std.fmt.bytesToHex(digest, .lower) });
-            if (self.lookup(arena, path.?, k.text)) |hit| {
+            if (self.lookup(arena, path.?, m)) |hit| {
                 self.hits += 1;
-                return if (k.rooted) try std.mem.replaceOwned(u8, arena, hit, root_token, self.root) else hit;
+                return hit;
             }
         };
         self.misses += 1;
@@ -140,18 +122,9 @@ pub const Oracle = struct {
             try std.fmt.allocPrint(arena, "O{s}", .{out.stdout})
         else
             try std.fmt.allocPrint(arena, "E{s}", .{std.mem.trim(u8, out.stderr, " \t\r\n")});
-        if (path) |p| if (try self.hidden(arena, raw, key.?.rooted)) |stored| self.store(arena, p, key.?.text, stored) catch |err|
+        if (path) |p| self.store(arena, p, material.?, raw) catch |err|
             std.debug.print("oracle cache: {s}\n", .{@errorName(err)});
         return raw;
-    }
-
-    /// The answer as stored: the root replaced by `$ROOT`. Null (store nothing) when the answer already holds `$ROOT`,
-    /// or holds the root though no path literal under it asked for it: there the root's origin is not known.
-    fn hidden(self: *Oracle, arena: std.mem.Allocator, raw: []const u8, rooted: bool) !?[]const u8 {
-        if (self.root.len == 0) return raw;
-        if (std.mem.indexOf(u8, raw, root_token) != null) return null;
-        if (!rooted) return if (std.mem.indexOf(u8, raw, self.root) == null) raw else null;
-        return try std.mem.replaceOwned(u8, arena, raw, self.root, root_token);
     }
 
     fn lookup(self: *Oracle, arena: std.mem.Allocator, path: []const u8, material: []const u8) ?[]const u8 {
@@ -183,242 +156,98 @@ pub const Oracle = struct {
 
     /// The bytes that decide an answer, or null when the question cannot be keyed (no cache then).
     pub fn keyMaterial(self: *Oracle, arena: std.mem.Allocator, sql: []const u8) !?[]const u8 {
-        return if (try self.keyMaterialAfter(arena, "", sql)) |k| k.text else null;
+        return self.keyMaterialAfter(arena, "", sql);
     }
 
-    const Key = struct {
-        text: []const u8,
-        /// A path literal under the root was keyed as `$ROOT`: the answer's root prefix is stored the same way.
-        rooted: bool,
-    };
-
-    fn keyMaterialAfter(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) !?Key {
-        if (self.root.len > 0) for ([_][]const u8{ setup, sql }) |t| {
-            if (std.mem.indexOf(u8, t, root_token) != null) return null;
-        };
-        var lex: Lex = .{ .oracle = self, .arena = arena };
-        const setup_text = try lex.run(setup) orelse return null;
-        const sql_text = try lex.run(sql) orelse return null;
-        // A root left in the text sits outside a path literal's prefix: it could be data, or an argument of a string
-        // function, so the keyed text no longer says what DuckDB will see.
-        if (self.root.len > 0) for ([_][]const u8{ setup_text, sql_text }) |t| {
-            if (std.mem.indexOf(u8, t, self.root) != null) return null;
-        };
-        if (lex.rooted and lex.filename_misuse) return null;
-        return .{
-            .text = try std.fmt.allocPrint(
-                arena,
-                "zpq-oracle v4\nduckdb {s} -no-agent -no-init threads={d}\nTZ={s} LC_ALL=C\nsetup {d}:{s}\nsql {d}:{s}\n{s}",
-                .{ &self.duckdb_sha, self.threads, self.tz, setup_text.len, setup_text, sql_text.len, sql_text, lex.files.items },
-            ),
-            .rooted = lex.rooted,
-        };
+    fn keyMaterialAfter(self: *Oracle, arena: std.mem.Allocator, setup: []const u8, sql: []const u8) !?[]const u8 {
+        var files: std.ArrayList(u8) = .empty;
+        if (!try self.scan(arena, setup, &files) or !try self.scan(arena, sql, &files)) return null;
+        return try std.fmt.allocPrint(
+            arena,
+            "zpq-oracle v4\nduckdb {s} -no-agent -no-init threads={d}\nTZ={s} LC_ALL=C\nsetup {d}:{s}\nsql {d}:{s}\n{s}",
+            .{ &self.duckdb_sha, self.threads, self.tz, setup.len, setup, sql.len, sql, files.items },
+        );
     }
 
-    /// Whether `path` is the root or lives under it.
-    fn underRoot(self: *const Oracle, path: []const u8) bool {
-        const r = self.root;
-        return r.len > 0 and std.mem.startsWith(u8, path, r) and (path.len == r.len or path[r.len] == '/');
-    }
-
-    /// `path` as keyed: `$ROOT` and the rest when it lives under the root.
-    fn keyed(self: *const Oracle, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-        if (!self.underRoot(path)) return path;
-        return std.mem.concat(arena, u8, &.{ root_token, path[self.root.len..] });
+    /// One `file` line in `files` for every quoted literal in `text` that names a file. False: unkeyable.
+    fn scan(self: *Oracle, arena: std.mem.Allocator, text: []const u8, files: *std.ArrayList(u8)) !bool {
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '-' and std.mem.startsWith(u8, text[i..], "--")) {
+                i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+            } else if (c == '/' and std.mem.startsWith(u8, text[i..], "/*")) {
+                // Block comments nest, as in DuckDB.
+                var depth: usize = 0;
+                while (i < text.len) {
+                    if (std.mem.startsWith(u8, text[i..], "/*")) {
+                        depth += 1;
+                        i += 2;
+                    } else if (std.mem.startsWith(u8, text[i..], "*/")) {
+                        depth -= 1;
+                        i += 2;
+                        if (depth == 0) break;
+                    } else i += 1;
+                }
+                if (depth != 0) return false;
+            } else if (c == '"') {
+                i = (closing(text, i, '"') orelse return false) + 1;
+            } else if (c == '\'') {
+                // E'..' and U&'..' have escapes this scanner does not undo.
+                if (i > 0 and (text[i - 1] == '&' or (std.ascii.toLower(text[i - 1]) == 'e' and
+                    (i < 2 or !isWordChar(text[i - 2]))))) return false;
+                const end = closing(text, i, '\'') orelse return false;
+                const raw = text[i + 1 .. end];
+                const literal = if (std.mem.indexOf(u8, raw, "''") == null) raw else try std.mem.replaceOwned(u8, arena, raw, "''", "'");
+                switch (try self.contentOf(arena, literal)) {
+                    .not_a_file => {},
+                    .unhashable => return false,
+                    .hashed => |h| try files.print(arena, "file {d}:{s} {s}\n", .{ literal.len, literal, h }),
+                }
+                i = end + 1;
+            } else if (c == '$') {
+                // Dollar quoting (`$$..$$`, `$tag$..$tag$`) is not scanned; a `$1` parameter is fine.
+                if (i + 1 < text.len and text[i + 1] == '$') return false;
+                var j = i + 1;
+                while (j < text.len and isWordChar(text[j])) j += 1;
+                if (j > i + 1 and !std.ascii.isDigit(text[i + 1]) and j < text.len and text[j] == '$') return false;
+                i += 1;
+            } else i += 1;
+        }
+        return true;
     }
 
     const Content = union(enum) { not_a_file, unhashable, hashed: []const u8 };
 
-    const Hashed = struct {
-        sha: [64]u8,
-        /// The root's text is in the file's bytes.
-        tainted: bool,
-    };
-
-    fn hashOf(self: *Oracle, path: []const u8) !Hashed {
-        const memo = self.memo orelse return fileShaFinding(self.io, path, self.root);
+    fn hashOf(self: *Oracle, path: []const u8) ![64]u8 {
+        const memo = self.memo orelse return fileSha(self.gpa, self.io, path);
         const st = try std.Io.Dir.cwd().statFile(self.io, path, .{});
         const id: Memo.Id = .{ .inode = st.inode, .size = st.size, .mtime = st.mtime.nanoseconds };
-        if (memo.files.get(path)) |e| if (std.meta.eql(e.id, id)) return e.hashed;
-        const h = try fileShaFinding(self.io, path, self.root);
-        try memo.files.put(memo.arena, try memo.arena.dupe(u8, path), .{ .id = id, .hashed = h });
+        if (memo.files.get(path)) |e| if (std.meta.eql(e.id, id)) return e.sha;
+        const h = try fileSha(self.gpa, self.io, path);
+        try memo.files.put(memo.arena, try memo.arena.dupe(u8, path), .{ .id = id, .sha = h });
         return h;
     }
 
-    /// What a quoted literal names. A file whose bytes hold the root is unhashable: its data could echo the root into
-    /// an answer, and a hit would rewrite it.
     fn contentOf(self: *Oracle, arena: std.mem.Allocator, literal: []const u8) !Content {
         if (literal.len == 0) return .not_a_file;
-        const meta = std.mem.indexOfAny(u8, literal, "*?[") != null;
-        // Only a last-component `*` is expanded here; `?` and `[...]` would match files this key never lists.
-        if (meta and std.mem.indexOfAny(u8, literal, "?[") != null and
-            (std.mem.indexOfScalar(u8, literal, '/') != null or std.mem.indexOfScalar(u8, literal, '.') != null))
-            return .unhashable;
-        if (!meta) {
+        // Only a last-component `*` is expanded here; `?` and `[..]` would match files this key never lists.
+        if (std.mem.indexOfAny(u8, literal, "?[") != null) return .unhashable;
+        if (std.mem.indexOfScalar(u8, literal, '*') == null) {
             const h = self.hashOf(literal) catch |err| return switch (err) {
                 error.FileNotFound, error.IsDir, error.NotDir, error.NameTooLong, error.BadPathName => .not_a_file,
                 else => .unhashable,
             };
-            if (h.tainted) return .unhashable;
-            return .{ .hashed = try arena.dupe(u8, &h.sha) };
+            return .{ .hashed = try arena.dupe(u8, &h) };
         }
         const matches = globFiles(arena, self.io, literal) catch return .unhashable;
         if (matches.len == 0) return .not_a_file;
         var out: std.ArrayList(u8) = .empty;
         for (matches) |m| {
             const h = self.hashOf(m) catch return .unhashable;
-            if (h.tainted) return .unhashable;
-            try out.print(arena, "{s}={s} ", .{ try self.keyed(arena, m), &h.sha });
+            try out.print(arena, "{s}={s} ", .{ m, &h });
         }
         return .{ .hashed = out.items };
-    }
-};
-
-const root_token = "$ROOT";
-
-/// One pass over a SQL text: finds every quoted string literal the way DuckDB does (skipping comments and quoted
-/// identifiers, undoing `''`), hashes the files they name, and rewrites a path under the root as `$ROOT` and the rest.
-const Lex = struct {
-    oracle: *Oracle,
-    arena: std.mem.Allocator,
-    /// The `file` lines of the key, one per file literal, across every text lexed.
-    files: std.ArrayList(u8) = .empty,
-    rooted: bool = false,
-    /// The file-name column is an argument of a function.
-    filename_misuse: bool = false,
-    last: Last = .none,
-    /// The word before each open bracket (empty for a bare one), `[` for a list.
-    open: std.ArrayList([]const u8) = .empty,
-
-    const Last = union(enum) { none, word: []const u8, punct: u8 };
-
-    /// Null when the text cannot be keyed.
-    fn run(lex: *Lex, text: []const u8) !?[]const u8 {
-        lex.last = .none;
-        lex.open.items.len = 0;
-        var out: std.ArrayList(u8) = .empty;
-        var i: usize = 0;
-        while (i < text.len) {
-            const c = text[i];
-            if (c == '-' and std.mem.startsWith(u8, text[i..], "--")) {
-                const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
-                try out.appendSlice(lex.arena, text[i..end]);
-                i = end;
-            } else if (c == '/' and std.mem.startsWith(u8, text[i..], "/*")) {
-                // Block comments nest, as in DuckDB.
-                var depth: usize = 0;
-                var j = i;
-                while (j < text.len) {
-                    if (std.mem.startsWith(u8, text[j..], "/*")) {
-                        depth += 1;
-                        j += 2;
-                    } else if (std.mem.startsWith(u8, text[j..], "*/")) {
-                        depth -= 1;
-                        j += 2;
-                        if (depth == 0) break;
-                    } else j += 1;
-                }
-                if (depth != 0) return null;
-                try out.appendSlice(lex.arena, text[i..j]);
-                i = j;
-            } else if (c == '"') {
-                var j = i + 1;
-                while (true) {
-                    j = std.mem.indexOfScalarPos(u8, text, j, '"') orelse return null;
-                    if (j + 1 < text.len and text[j + 1] == '"') j += 2 else break;
-                }
-                try out.appendSlice(lex.arena, text[i .. j + 1]);
-                i = j + 1;
-                lex.last = .{ .word = "" };
-            } else if (c == '\'') {
-                // E'..' and U&'..' have escapes this lexer does not undo.
-                if (i > 0 and (text[i - 1] == '&' or (std.ascii.toLower(text[i - 1]) == 'e' and
-                    (i < 2 or !isWordChar(text[i - 2]))))) return null;
-                var j = i + 1;
-                while (true) {
-                    j = std.mem.indexOfScalarPos(u8, text, j, '\'') orelse return null;
-                    if (j + 1 < text.len and text[j + 1] == '\'') j += 2 else break;
-                }
-                if (!try lex.literal(&out, text[i + 1 .. j])) return null;
-                i = j + 1;
-                lex.last = .{ .word = "" };
-            } else if (c == '$') {
-                // Dollar quoting (`$$..$$`, `$tag$..$tag$`) is not lexed; a `$1` parameter is fine.
-                if (i + 1 < text.len and text[i + 1] == '$') return null;
-                var j = i + 1;
-                while (j < text.len and isWordChar(text[j])) j += 1;
-                if (j > i + 1 and !std.ascii.isDigit(text[i + 1]) and j < text.len and text[j] == '$') return null;
-                try out.append(lex.arena, c);
-                i += 1;
-                lex.last = .{ .punct = c };
-            } else if (isWordChar(c)) {
-                var j = i;
-                while (j < text.len and isWordChar(text[j])) j += 1;
-                const word = text[i..j];
-                if (isFileNameColumn(word) and !lex.relocatable()) lex.filename_misuse = true;
-                try out.appendSlice(lex.arena, word);
-                lex.last = .{ .word = word };
-                i = j;
-            } else {
-                switch (c) {
-                    '(' => try lex.open.append(lex.arena, switch (lex.last) {
-                        .word => |w| w,
-                        else => "",
-                    }),
-                    '[' => try lex.open.append(lex.arena, "["),
-                    ')', ']' => if (lex.open.items.len > 0) {
-                        lex.open.items.len -= 1;
-                    },
-                    else => {},
-                }
-                try out.append(lex.arena, c);
-                if (!std.ascii.isWhitespace(c)) lex.last = .{ .punct = c };
-                i += 1;
-            }
-        }
-        return out.items;
-    }
-
-    /// Handle one quoted literal: its key text goes to `out`, the file it names (if any) to `files`. False: unkeyable.
-    fn literal(lex: *Lex, out: *std.ArrayList(u8), raw: []const u8) !bool {
-        const o = lex.oracle;
-        const decoded = if (std.mem.indexOf(u8, raw, "''") == null) raw else try std.mem.replaceOwned(u8, lex.arena, raw, "''", "'");
-        const under = o.underRoot(decoded);
-        // Under the root, `$ROOT` stands for the root's text only where nothing computes on it.
-        if (under and !lex.relocatable()) return false;
-        // The root holds no quote, so the raw and decoded texts share its prefix.
-        const shown = if (under) try std.mem.concat(lex.arena, u8, &.{ root_token, raw[o.root.len..] }) else raw;
-        try out.append(lex.arena, '\'');
-        try out.appendSlice(lex.arena, shown);
-        try out.append(lex.arena, '\'');
-        switch (try o.contentOf(lex.arena, decoded)) {
-            .not_a_file => {},
-            .unhashable => return false,
-            .hashed => |h| {
-                const name = try o.keyed(lex.arena, decoded);
-                try lex.files.print(lex.arena, "file {d}:{s} {s}\n", .{ name.len, name, h });
-            },
-        }
-        lex.rooted = lex.rooted or under;
-        return true;
-    }
-
-    /// Whether a path (or the file-name column) here keeps its meaning when the root moves: not an argument of a
-    /// function that could read its text, such as `length('/root/f')`.
-    fn relocatable(lex: *const Lex) bool {
-        const c = switch (lex.last) {
-            .punct => |c| c,
-            else => return true,
-        };
-        if (c != '(' and c != ',' and c != '[') return true;
-        var i = lex.open.items.len;
-        while (i > 0) {
-            i -= 1;
-            const w = lex.open.items[i];
-            if (std.mem.eql(u8, w, "[")) continue;
-            return pathSafeWord(w);
-        }
-        return true;
     }
 };
 
@@ -426,28 +255,19 @@ fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-fn isFileNameColumn(w: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(w, "filename") or std.ascii.eqlIgnoreCase(w, "file_name") or
-        std.ascii.eqlIgnoreCase(w, "input_file_name");
-}
-
-/// A word before an open bracket under which a path is data, not a function's argument.
-fn pathSafeWord(w: []const u8) bool {
-    if (w.len == 0) return true;
-    inline for (.{ "read_", "parquet_", "glob", "scan" }) |p| {
-        if (w.len >= p.len and std.ascii.eqlIgnoreCase(w[0..p.len], p)) return true;
+/// Index of the quote closing the one at `open`, undoing a doubled quote; null when unterminated.
+fn closing(text: []const u8, open: usize, quote: u8) ?usize {
+    var j = open + 1;
+    while (true) {
+        j = std.mem.indexOfScalarPos(u8, text, j, quote) orelse return null;
+        if (j + 1 < text.len and text[j + 1] == quote) j += 2 else return j;
     }
-    inline for (.{
-        "in",     "any",   "all",   "values", "as",   "from", "join", "on",   "where", "and", "or", "not",
-        "select", "using", "exclude", "replace", "over", "by", "case", "when", "then", "else", "end", "distinct",
-    }) |k| if (std.ascii.eqlIgnoreCase(w, k)) return true;
-    return false;
 }
 
 /// A file is hashed again when its inode, size or mtime moves; the caller keeps inputs immutable otherwise.
 pub const Memo = struct {
     arena: std.mem.Allocator,
-    files: std.StringHashMapUnmanaged(struct { id: Id, hashed: Oracle.Hashed }) = .empty,
+    files: std.StringHashMapUnmanaged(struct { id: Id, sha: [64]u8 }) = .empty,
 
     const Id = struct { inode: std.Io.File.INode, size: u64, mtime: i96 };
 };
@@ -490,33 +310,21 @@ fn wildMatch(pattern: []const u8, name: []const u8) bool {
 /// sha256 of a file's bytes, streamed: no size limit.
 pub fn fileSha(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![64]u8 {
     _ = gpa;
-    return (try fileShaFinding(io, path, "")).sha;
-}
-
-/// `fileSha`, and whether the file's bytes contain `needle` (at most 4096 bytes; empty finds nothing).
-fn fileShaFinding(io: std.Io, path: []const u8, needle: []const u8) !Oracle.Hashed {
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     if ((try file.stat(io)).kind == .directory) return error.IsDir;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var buf: [1 << 16]u8 = undefined;
     var reader = file.reader(io, &buf);
-    // The window is the last needle.len - 1 bytes read, then a new chunk, so a match across chunks is found.
-    var window: [(1 << 16) + 4096]u8 = undefined;
-    var keep: usize = 0;
-    var found = false;
+    var chunk: [1 << 16]u8 = undefined;
     while (true) {
-        const n = try reader.interface.readSliceShort(window[keep..][0 .. 1 << 16]);
+        const n = try reader.interface.readSliceShort(&chunk);
         if (n == 0) break;
-        hasher.update(window[keep..][0..n]);
-        const have = keep + n;
-        if (needle.len > 0 and std.mem.indexOf(u8, window[0..have], needle) != null) found = true;
-        keep = @min(needle.len -| 1, have);
-        std.mem.copyForwards(u8, window[0..keep], window[have - keep .. have]);
+        hasher.update(chunk[0..n]);
     }
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
-    return .{ .sha = std.fmt.bytesToHex(digest, .lower), .tainted = found };
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 /// Split DuckDB's -json output (one top-level array per statement) and decode DESCRIBE + rows.
@@ -782,70 +590,62 @@ test "a truncated, foreign, corrupted or undecodable entry is a miss that asks D
     }
 }
 
-/// A sandbox oracle whose root is the sandbox directory; the fake DuckDB answers `value`.
-fn rootedOracle(box: *Sandbox, cache: ?[]const u8, duck: []const u8) !Oracle {
-    var o = try Oracle.init(testing.allocator, testing.io, duck, cache, "");
-    o.setRoot(box.root);
-    try testing.expect(o.root.len > 0);
-    return o;
-}
-
 fn keyOf(o: *Oracle, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !?[]const u8 {
     return o.keyMaterial(a, try std.fmt.allocPrint(a, fmt, args));
 }
 
-test "the key names a path under the root relative to it: the same files in any worktree are one question" {
+test "the key holds each file's absolute path and hash, and the SQL as written" {
     const io = testing.io;
     var box = try Sandbox.init();
     defer box.deinit();
     var box2 = try Sandbox.init();
     defer box2.deinit();
-    var outside = try Sandbox.init();
-    defer outside.deinit();
     const a = box.arena_state.allocator();
     const duck = try fakeDuck(io, box.root, "1");
     defer testing.allocator.free(duck);
-    var o = try rootedOracle(&box, null, duck);
-    var o2 = try rootedOracle(&box2, null, duck);
-    _ = try box.file("f.parquet", "same");
-    _ = try box.file("g.parquet", "same");
-    _ = try box2.file("f.parquet", "same");
-    _ = try box2.file("g.parquet", "same");
-    const k1 = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}/f.parquet'", .{box.root})).?;
-    const k2 = (try keyOf(&o2, a, "SELECT count(*) AS n FROM '{s}/f.parquet'", .{box2.root})).?;
-    try testing.expectEqualStrings(k1, k2);
-    try testing.expect(std.mem.indexOf(u8, k1, box.root) == null and std.mem.indexOf(u8, k1, box2.root) == null);
-    try testing.expect(std.mem.indexOf(u8, k1, "'$ROOT/f.parquet'") != null);
-    try testing.expect(std.mem.indexOf(u8, k1, &sha("same")) != null);
-    try testing.expect(std.mem.startsWith(u8, k1, "zpq-oracle v4\n"));
-    // P1 #1: the relative path stays in the key, so a predicate naming the other identical file is another question.
-    const f = (try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}/f.parquet'", .{ box.root, box.root })).?;
-    const g = (try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}/g.parquet'", .{ box.root, box.root })).?;
-    try testing.expect(!std.mem.eql(u8, f, g));
-    const f2 = (try keyOf(&o2, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}/f.parquet'", .{ box2.root, box2.root })).?;
-    try testing.expectEqualStrings(f, f2);
-    // The same bytes under another name, or other bytes under the name, are other questions.
-    const k3 = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}/g.parquet'", .{box.root})).?;
-    try testing.expect(!std.mem.eql(u8, k1, k3));
-    _ = try box2.file("f.parquet", "other");
-    const k4 = (try keyOf(&o2, a, "SELECT count(*) AS n FROM '{s}/f.parquet'", .{box2.root})).?;
-    try testing.expect(!std.mem.eql(u8, k1, k4));
-    // A path outside the root stays in the key in full.
-    const out_file = try outside.file("f.parquet", "same");
-    const k5 = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}'", .{out_file})).?;
-    try testing.expect(std.mem.indexOf(u8, k5, out_file) != null);
-    // P1 #4: a bare glob, an absolute glob and two patterns in one directory are four questions.
-    const bare = (try o.keyMaterial(a, "SELECT filename FROM read_parquet('*.parquet', filename=true)")) orelse "";
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
+    const f = try box.file("f.parquet", "same");
+    const g = try box.file("g.parquet", "same");
+    const f2 = try box2.file("f.parquet", "same");
+    const k = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.startsWith(u8, k, "zpq-oracle v4\n"));
+    try testing.expect(std.mem.indexOf(u8, k, f) != null and std.mem.indexOf(u8, k, &sha("same")) != null);
+    // Verify 3: nothing is rewritten, so no token can stand for two things.
+    try testing.expect(std.mem.indexOf(u8, k, try std.fmt.allocPrint(a, "FROM '{s}'", .{f})) != null);
+    // Round 1 #1: an equal-content file at another path is another question, and so is a predicate naming it.
+    const kg = (try keyOf(&o, a, "SELECT count(*) AS n FROM '{s}'", .{g})).?;
+    try testing.expect(!std.mem.eql(u8, k, kg));
+    const pf = (try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}'", .{ box.root, f })).?;
+    const pg = (try keyOf(&o, a, "SELECT count(*) FROM read_parquet('{s}/*.parquet', filename=true) WHERE filename = '{s}'", .{ box.root, g })).?;
+    try testing.expect(!std.mem.eql(u8, pf, pg));
+    // Verify 1, 2, 5: the same bytes under another root are another question, whatever the SQL does with the path:
+    // a string function on the file-name column, a path built beside the table path, a Hive partition in the directory.
+    inline for (.{
+        "SELECT length(t.filename) AS n FROM read_parquet('{0s}', filename=true) AS t",
+        "SELECT '/w' || '/a-other/f' AS p FROM read_parquet('{0s}') LIMIT 1",
+        "SELECT year AS y FROM read_parquet('{0s}', hive_partitioning=true)",
+    }) |sql| {
+        const x = (try keyOf(&o, a, sql, .{f})).?;
+        const y = (try keyOf(&o, a, sql, .{f2})).?;
+        try testing.expect(!std.mem.eql(u8, x, y));
+    }
+    // Round 1 #3, Verify 3: placeholder-looking text in the SQL is only text.
+    const lookalike = (try keyOf(&o, a, "SELECT count(*) AS n FROM '<file#0:{s}>'", .{&sha("same")})).?;
+    try testing.expect(!std.mem.eql(u8, k, lookalike));
+    const t1 = (try o.keyMaterial(a, "SELECT '/w/a/f' = ('$' || 'ROOT/f') AS b")).?;
+    const t2 = (try o.keyMaterial(a, "SELECT '$ROOT/f' = ('$' || 'ROOT/f') AS b")).?;
+    try testing.expect(!std.mem.eql(u8, t1, t2));
+    // Round 1 #4: a bare glob, an absolute glob and two patterns in one directory are different questions.
+    const bare = (try o.keyMaterial(a, "SELECT filename FROM read_parquet('*.parquet', filename=true)")).?;
     const abs1 = (try keyOf(&o, a, "SELECT filename FROM read_parquet('{s}/*.parquet', filename=true)", .{box.root})).?;
     const abs2 = (try keyOf(&o, a, "SELECT filename FROM read_parquet('{s}/f*.parquet', filename=true)", .{box.root})).?;
     try testing.expect(!std.mem.eql(u8, bare, abs1) and !std.mem.eql(u8, abs1, abs2));
-    const abs1b = (try keyOf(&o2, a, "SELECT filename FROM read_parquet('{s}/*.parquet', filename=true)", .{box2.root})).?;
-    _ = try box2.file("f.parquet", "same");
-    const abs1c = (try keyOf(&o2, a, "SELECT filename FROM read_parquet('{s}/*.parquet', filename=true)", .{box2.root})).?;
-    try testing.expect(!std.mem.eql(u8, abs1, abs1b) and std.mem.eql(u8, abs1, abs1c));
+    // A glob is keyed by its matches' names and bytes.
+    _ = try box.file("g.parquet", "changed");
+    try testing.expect(!std.mem.eql(u8, abs1, (try keyOf(&o, a, "SELECT filename FROM read_parquet('{s}/*.parquet', filename=true)", .{box.root})).?));
 }
 
-test "an answer that names the root is stored without it and restored to the asking run's root" {
+test "the same fixtures at the same path hit from another oracle, and an answer naming the path is the path asked" {
     const io = testing.io;
     var box = try Sandbox.init();
     defer box.deinit();
@@ -853,118 +653,74 @@ test "an answer that names the root is stored without it and restored to the ask
     defer box2.deinit();
     const a = box.arena_state.allocator();
     const cache = try std.fmt.allocPrint(a, "{s}/cache", .{box.root});
-    const one = try box.file("f.parquet", "same");
-    const two = try box2.file("f.parquet", "same");
-    const duck = try fakeDuck(io, box.root, try std.fmt.allocPrint(a, "\"{s}\"", .{one}));
+    const f = try box.file("f.parquet", "same");
+    const f2 = try box2.file("f.parquet", "same");
+    // Round 1 #2: data that looks like a path under the asked file is returned as stored, never rewritten.
+    const duck = try fakeDuck(io, box.root, try std.fmt.allocPrint(a, "\"{s}.backup\"", .{f}));
     defer testing.allocator.free(duck);
-    var o = try rootedOracle(&box, cache, duck);
-    var o2 = try rootedOracle(&box2, cache, duck);
-    const sql = "SELECT filename AS a FROM read_parquet('{s}', filename=true)";
-    const first = try o.ask(a, try std.fmt.allocPrint(a, sql, .{one}));
-    try testing.expectEqualStrings(one, first.rows[0].get("a").?.string);
-    const entry = try entryPath(&o, a, try std.fmt.allocPrint(a, sql, .{one}));
-    const stored = try std.Io.Dir.cwd().readFileAlloc(io, entry, a, .limited(1 << 20));
-    try testing.expect(std.mem.indexOf(u8, stored, box.root) == null and std.mem.indexOf(u8, stored, "$ROOT/f.parquet") != null);
-    const second = try o2.ask(a, try std.fmt.allocPrint(a, sql, .{two}));
+    const sql = "SELECT a FROM read_parquet('{s}', filename=true)";
+    var o = try Oracle.init(testing.allocator, io, duck, cache, "");
+    var o2 = try Oracle.init(testing.allocator, io, duck, cache, "");
+    const first = try o.ask(a, try std.fmt.allocPrint(a, sql, .{f}));
+    const again = try o2.ask(a, try std.fmt.allocPrint(a, sql, .{f}));
     try testing.expectEqual(@as(usize, 1), try calls(io, a, box.root));
     try testing.expectEqual(@as(usize, 1), o2.hits);
-    try testing.expectEqualStrings(two, second.rows[0].get("a").?.string);
-}
-
-test "a question whose root could be data, or already holds the token, is never cached" {
-    const io = testing.io;
-    var box = try Sandbox.init();
-    defer box.deinit();
-    const a = box.arena_state.allocator();
-    const cache = try std.fmt.allocPrint(a, "{s}/cache", .{box.root});
-    const duck = try fakeDuck(io, box.root, try std.fmt.allocPrint(a, "\"{s}/f.parquet.backup\"", .{box.root}));
-    defer testing.allocator.free(duck);
-    var o = try rootedOracle(&box, cache, duck);
-    const f = try box.file("f.parquet", "same");
-    // P1 #2: a fixture holding the root's text.
-    const holder = try box.file("holder.parquet", try std.fmt.allocPrint(a, "xx{s}/f.parquet.backup", .{box.root}));
-    try testing.expect((try keyOf(&o, a, "SELECT a FROM '{s}'", .{holder})) == null);
-    try testing.expect((try keyOf(&o, a, "SELECT a FROM '{s}'", .{f})) != null);
-    // The root in the SQL outside a path literal, or in a literal that is not at its start.
-    try testing.expect((try keyOf(&o, a, "SELECT a FROM '{s}' -- {s}", .{ f, box.root })) == null);
-    try testing.expect((try keyOf(&o, a, "SELECT '{s}/f.parquet.backup' AS a, a FROM '{s}'", .{ box.root, f })) != null);
-    try testing.expect((try keyOf(&o, a, "SELECT 'x{s}' AS a", .{box.root})) == null);
-    // P1 #3: the token in the SQL, however it is spelled.
-    try testing.expect((try o.keyMaterial(a, "SELECT 1 FROM '$ROOT/f.parquet'")) == null);
-    // An answer that holds the root with no path literal asking for it is not stored: a second ask asks DuckDB again.
-    _ = try o.ask(a, "SELECT 1 AS a");
-    _ = try o.ask(a, "SELECT 1 AS a");
+    try testing.expectEqualStrings(first.rows[0].get("a").?.string, again.rows[0].get("a").?.string);
+    // The identical file at another path is another question: DuckDB is asked, not answered from the first.
+    _ = try o2.ask(a, try std.fmt.allocPrint(a, sql, .{f2}));
     try testing.expectEqual(@as(usize, 2), try calls(io, a, box.root));
+    try testing.expectEqual(@as(usize, 1), o2.hits);
 }
 
-test "a path is relocatable only where nothing computes on its text" {
+test "a file literal is found in lexical context: comments, doubled quotes, quoted identifiers, odd names" {
     const io = testing.io;
     var box = try Sandbox.init();
     defer box.deinit();
     const a = box.arena_state.allocator();
     const duck = try fakeDuck(io, box.root, "1");
     defer testing.allocator.free(duck);
-    var o = try rootedOracle(&box, null, duck);
-    _ = try box.file("f.parquet", "same");
-    _ = try box.file("g.parquet", "same");
-    const r = box.root;
-    try testing.expect((try keyOf(&o, a, "SELECT length('{s}/f.parquet') AS n", .{r})) == null);
-    try testing.expect((try keyOf(&o, a, "SELECT concat('x', '{s}/f.parquet') AS n", .{r})) == null);
-    try testing.expect((try keyOf(&o, a, "SELECT length(filename) FROM read_parquet('{s}/f.parquet', filename=true)", .{r})) == null);
-    try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM read_parquet(['{s}/f.parquet', '{s}/g.parquet'], filename=true)", .{ r, r })) != null);
-    try testing.expect((try keyOf(&o, a, "SELECT CASE filename WHEN '{s}/f.parquet' THEN 1 END, filename FROM read_parquet('{s}/f.parquet', filename=true) ORDER BY filename", .{ r, r })) != null);
-    try testing.expect((try keyOf(&o, a, "SELECT * EXCLUDE (filename) FROM read_parquet('{s}/f.parquet', filename=true)", .{r})) != null);
-}
-
-test "a literal is found in lexical context: comments, doubled quotes and the escapes that hide one" {
-    const io = testing.io;
-    var box = try Sandbox.init();
-    defer box.deinit();
-    const a = box.arena_state.allocator();
-    const duck = try fakeDuck(io, box.root, "1");
-    defer testing.allocator.free(duck);
-    var o = try rootedOracle(&box, null, duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
     const f = try box.file("f.parquet", "one");
     const h = &sha("one");
-    // P1 #5: an apostrophe in a comment must not pair with the path's quote.
+    // Round 1 #5: an apostrophe in a comment must not pair with the path's quote.
     const k1 = (try keyOf(&o, a, "SELECT count(*) AS n /* it's intentional */ FROM '{s}'", .{f})).?;
     try testing.expect(std.mem.indexOf(u8, k1, h) != null);
     const k2 = (try keyOf(&o, a, "SELECT count(*) AS n -- it's\nFROM '{s}'", .{f})).?;
     try testing.expect(std.mem.indexOf(u8, k2, h) != null);
     const k3 = (try keyOf(&o, a, "SELECT 'don''t' AS s, count(*) FROM '{s}'", .{f})).?;
     try testing.expect(std.mem.indexOf(u8, k3, h) != null);
-    // A filename with a quote is SQL-escaped by doubling, and still found.
+    const k4 = (try keyOf(&o, a, "SELECT \"it's\" /* /* nested */ ' */ FROM '{s}'", .{f})).?;
+    try testing.expect(std.mem.indexOf(u8, k4, h) != null);
+    // A filename with a quote is SQL-escaped by doubling, and still found; so is one with a newline.
     const quoted = try box.file("it's.parquet", "two");
     const doubled = try std.mem.replaceOwned(u8, a, quoted, "'", "''");
-    const k4 = (try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{doubled})).?;
-    try testing.expect(std.mem.indexOf(u8, k4, &sha("two")) != null);
-    // A quoted identifier may hold a quote; a newline in a filename is still a file.
-    const k5 = (try keyOf(&o, a, "SELECT \"it's\" FROM '{s}'", .{f})).?;
-    try testing.expect(std.mem.indexOf(u8, k5, h) != null);
+    const k5 = (try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{doubled})).?;
+    try testing.expect(std.mem.indexOf(u8, k5, &sha("two")) != null);
     const nl = try box.file("a\nb.parquet", "three");
     const k6 = (try keyOf(&o, a, "SELECT count(*) FROM '{s}'", .{nl})).?;
     try testing.expect(std.mem.indexOf(u8, k6, &sha("three")) != null);
-    // Escapes this lexer does not undo make the question uncacheable.
+    // Escapes this scanner does not undo make the question uncacheable.
     try testing.expect((try keyOf(&o, a, "SELECT E'a\\'b' FROM '{s}'", .{f})) == null);
     try testing.expect((try keyOf(&o, a, "SELECT $$x$$ FROM '{s}'", .{f})) == null);
     try testing.expect((try keyOf(&o, a, "SELECT 1 FROM '{s}' /* open", .{f})) == null);
 }
 
-test "a glob with ? or [..] is uncacheable: its matches are not listed" {
+test "a literal with ? or [..] is uncacheable: its matches are not listed, with or without a directory" {
     const io = testing.io;
     var box = try Sandbox.init();
     defer box.deinit();
     const a = box.arena_state.allocator();
     const duck = try fakeDuck(io, box.root, "1");
     defer testing.allocator.free(duck);
-    var o = try rootedOracle(&box, null, duck);
+    var o = try Oracle.init(testing.allocator, io, duck, null, "");
     _ = try box.file("f1.parquet", "one");
-    // P1 #6
+    // Round 1 #6, Verify 4
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f?.parquet'", .{box.root})) == null);
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f[12].parquet'", .{box.root})) == null);
+    try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM glob('f?')")) == null);
+    try testing.expect((try o.keyMaterial(a, "SELECT count(*) FROM read_parquet('f[12]')")) == null);
     try testing.expect((try keyOf(&o, a, "SELECT count(*) FROM '{s}/f*.parquet'", .{box.root})) != null);
-    // A question mark in plain text is no glob.
-    try testing.expect((try o.keyMaterial(a, "SELECT 'what?' AS q")) != null);
+    try testing.expect((try o.keyMaterial(a, "SELECT 1 AS q")) != null);
 }
 
 test "a named file that cannot be hashed makes the question uncacheable" {

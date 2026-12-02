@@ -1140,7 +1140,7 @@ fn printRows(
         else
             null;
         defer if (gathered) |*g| g.deinit();
-        t.core.paths.mark(if (forced_sort) (if (gathered != null) .row_sample_sort else .row_sort_fallback) else if (gathered != null) .row_gather else if (eligible) .row_heap_fallback else if (limit == null) .row_full else .row_heap);
+        t.core.paths.mark(if (forced_sort) (if (gathered) |g| (if (g.sort_did_work) .row_sample_sort else .row_sort_trivial) else .row_sort_fallback) else if (gathered != null) .row_gather else if (eligible) .row_heap_fallback else if (limit == null) .row_full else .row_heap);
         var ranked = if (gathered) |g| g.out else ranked: {
             const top_limit = topnLimit(ctx, args, opened.inputs);
             var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);

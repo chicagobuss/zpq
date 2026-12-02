@@ -217,8 +217,9 @@ parts), `gated_codes` (a filtered payload column read as codes) and `dict_filter
 dictionary entry). A scan path appears when any row group took it. Ordered row output also records the route that
 produced its answer: `row_gather` for parallel ranking and gather, `row_heap` for the serial bounded heap,
 `row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
-The forced sample-sort candidate records `row_sample_sort` when it runs and `row_sort_fallback` when it declines and
-the serial heap answers. The list is empty when no registered path serves a query. Names are registered in
+The forced sample-sort candidate records `row_sample_sort` when it orders at least two survivors, `row_sort_trivial`
+when fewer survive, and `row_sort_fallback` when its ranking, sort or gather declines and the serial heap answers.
+The list is empty when no registered path serves a query. Names are registered in
 `src/core/path_registry.zig`; `--explain` lists paths a plan commits to before it reads a row group.
 
 ### Byte copy

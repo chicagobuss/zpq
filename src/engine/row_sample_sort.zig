@@ -4,6 +4,8 @@ const rank = @import("rank.zig");
 const hw = @import("../core/hw.zig");
 const spawn = @import("../core/spawn.zig");
 const worker_stack = @import("../core/scan/types.zig").WORKER_STACK_SIZE;
+const builtin = @import("builtin");
+threadlocal var test_stack_size: ?usize = null;
 
 pub const Entry = struct { key: rank.InlineEntry, index: usize };
 
@@ -68,7 +70,8 @@ const Sort = struct {
     fn runPhase(s: *Sort, tasks: []Task, phase: @TypeOf(s.phase)) void {
         s.phase = phase;
         s.cursor.store(0, .monotonic);
-        if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{ .stack_size = worker_stack }, run)) run(&tasks[0]);
+        const stack = if (builtin.is_test) test_stack_size orelse worker_stack else worker_stack;
+        if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{ .stack_size = stack }, run)) run(&tasks[0]);
     }
 };
 
@@ -162,5 +165,17 @@ test "sample sort preserves complete cross-run order and survives allocation fai
     std.mem.reverse(Entry, &entries);
     // A single started task must claim every chunk and range left by workers that did not start.
     try sortWithTasks(testing.allocator, &entries, &arenas, 4, 1);
+    for (expected, entries) |a, b| try testing.expectEqual(a.index, b.index);
+
+    hw.test_cpu = .{ .l2 = .{ .bytes = 128, .max_sharing = 1 } };
+    defer hw.test_cpu = null;
+    try testing.expect(@divCeil(entries.len * @sizeOf(Entry), hw.l2BytesPerWorker()) > 4);
+    test_stack_size = spawn.Pool.stack_size * 2;
+    defer test_stack_size = null;
+    spawn.injectFailureAfter(1);
+    defer spawn.resetFailure();
+    std.mem.reverse(Entry, &entries);
+    try sort(testing.allocator, &entries, &arenas, 4);
+    try testing.expect(spawn.failuresInjected() > 0);
     for (expected, entries) |a, b| try testing.expectEqual(a.index, b.index);
 }

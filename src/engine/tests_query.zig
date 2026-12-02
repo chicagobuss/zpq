@@ -438,8 +438,13 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
     };
     const proj = try planProjection(sa, args, &metas[0]);
     const items = try rankRowGroups(sa, &inputs, &metas, proj.row_keys[0], true);
-    try std.testing.checkAllAllocationFailures(gpa, struct {
-        fn run(a: std.mem.Allocator, x: QueryArgs, ins: []const scan.Input, ms: []const schema.FileMetaData, p: ProjectionPlan, its: []RankedRG) !void {
+    var baseline_t: Timings = .{};
+    const baseline_ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
+    var baseline = (try rankAndGather(baseline_ctx, sa, args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, 4, items, &baseline_t)).?;
+    const expected_ids = try sa.dupe(i64, baseline.out.cols[0].i64.values.items);
+    baseline.deinit();
+    const Run = struct {
+        fn run(a: std.mem.Allocator, x: QueryArgs, ins: []const scan.Input, ms: []const schema.FileMetaData, p: ProjectionPlan, its: []RankedRG, expected: []const i64, forced: bool) !void {
             // An arena that may grow a block in place allocates a varying number of times, by where the heap left
             // room; refusing every resize keeps the count fixed from run to run.
             var fixed: NoResizeAllocator = .{ .child = a };
@@ -447,12 +452,18 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
             var arena = std.heap.ArenaAllocator.init(fa);
             defer arena.deinit();
             var t: Timings = .{};
-            const ctx: Context = .{ .gpa = fa, .env = .empty, .io = std.testing.io };
-            var g = (try rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, 4, its, &t)).?;
+            const lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_SORT=1"};
+            const env: std.process.Environ = if (forced) .{ .block = .{ .slice = &lines } } else .empty;
+            const ctx: Context = .{ .gpa = fa, .env = env, .io = std.testing.io };
+            var g = (try rankAndGather(ctx, arena.allocator(), x, ins, ms, p.filter, p.fetch, p.output_specs, p.row_keys, 4, its, &t)) orelse return error.OutOfMemory;
             defer g.deinit();
             try std.testing.expectEqual(@as(usize, 4), g.out.num_rows);
+            try std.testing.expectEqualSlices(i64, expected, g.out.cols[0].i64.values.items);
         }
-    }.run, .{ args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items });
+    };
+    for ([_]bool{ false, true }) |forced| try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
+        args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items, expected_ids, forced,
+    });
 }
 
 test "kthKey is the h-th best key of the rows the filter keeps, either way up, at any thread count" {

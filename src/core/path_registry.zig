@@ -38,6 +38,8 @@ pub const Path = enum(u5) {
     row_sample_sort,
     /// The forced sample-sort route declined and the serial heap answered.
     row_sort_fallback,
+    /// Forced sorting had fewer than two survivors and needed no sort.
+    row_sort_trivial,
 };
 
 pub const Taken = struct {

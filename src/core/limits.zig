@@ -67,6 +67,11 @@ pub const Limits = struct {
     /// refused, in a select list, WHERE, GROUP BY, ORDER BY, ON and QUALIFY alike.
     pub const expression_depth_offset: u32 = 6;
 
+    /// How deep the rest of a version 2 plan's JSON nests: the plan, its node list, a node, a CASE's arms and one arm.
+    /// Class: wire, and a constant: the expressions are a list of nodes whose operands are indices, so how long or how
+    /// deep a plan is changes how many nodes it has, never how they nest.
+    pub const flat_plan_json_depth: u32 = 5;
+
     /// A predicate tree binds to up to this many nodes (an AND, an OR and a NOT) per grouping level: the unit its depth
     /// is counted in, against the expression's one level per node.
     pub const bind_levels_per_group: u32 = 3;
@@ -76,8 +81,9 @@ pub const Limits = struct {
         return self.filter_group_depth * bind_levels_per_group;
     }
 
-    /// How deep a plan's JSON may nest on the wire. Class: wire: tagged nodes add an object and an array around each
-    /// level of the bounded expression and predicate trees, and the plan's own fields add a few more.
+    /// How deep a version 1 plan's JSON may nest on the wire, and a version 2 plan's `join`. Class: wire: tagged nodes
+    /// add an object and an array around each level of the bounded expression and predicate trees, and the plan's own
+    /// fields add a few more.
     pub fn planJsonDepth(self: Limits) u32 {
         return 3 * self.predicateBindDepth() + 16;
     }

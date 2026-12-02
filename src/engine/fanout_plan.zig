@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const plans = @import("bound_plan.zig");
 const syntax_plan = @import("syntax_plan.zig");
 const syntax = @import("../core/expr/syntax.zig");
+const plan_flat = @import("plan_flat.zig");
 const parser = @import("../core/expr/parser.zig");
 const filters = @import("../core/filter/parser.zig");
 const limits = @import("../core/limits.zig");
@@ -16,6 +17,37 @@ const schema = @import("../core/schema.zig");
 const lookup = @import("../core/join/lookup.zig");
 
 pub const Query = syntax.Query;
+
+/// The structured plan versions: 1 is `syntax.Query` as nested JSON, 2 is `plan_flat`'s list of nodes. A worker reads
+/// both; a coordinator sends the highest every worker advertises (`fanout.run`).
+pub const plan_v1: u32 = 1;
+pub const plan_v2: u32 = 2;
+
+/// A plan as a version writes it into a request or a response (`encode`).
+pub const PlanJson = union(enum) {
+    v1: *const syntax.Query,
+    v2: plan_flat.Flat,
+
+    pub fn jsonStringify(self: PlanJson, jw: anytype) !void {
+        switch (self) {
+            .v1 => |query| try jw.write(query.*),
+            .v2 => |flat| try flat.write(jw),
+        }
+    }
+};
+
+/// `query` as version `version` carries it. Version 1 refuses a plan it cannot carry, one that nests past what its
+/// receivers take, as `PlanTooDeep`: the same refusal a receiver of that plan would give, where it can be given before
+/// any worker is asked.
+pub fn encode(a: std.mem.Allocator, query: *const syntax.Query, version: u32) !PlanJson {
+    const flat = try plan_flat.flatten(a, query);
+    return switch (version) {
+        plan_v1 => if (flat.fitsV1()) .{ .v1 = query } else error.PlanTooDeep,
+        plan_v2 => .{ .v2 = flat },
+        else => error.UnsupportedPlanVersion,
+    };
+}
+
 pub const MergeColumn = struct { function: []const u8, name: []const u8 };
 
 pub fn prepare(ctx: types.Context, args: types.QueryArgs, result_limit: usize, version: u32) ![]u8 {
@@ -73,7 +105,11 @@ pub fn mergeable(a: std.mem.Allocator, aggregate: []const u8, group_by: ?[]const
 /// the plan's JSON, in hex; workers that planned the query apart answer different digests), then `aggregates` and
 /// `groups` as `Mergeable` holds them.
 pub fn partialMembers(a: std.mem.Allocator, m: Mergeable) ![]const u8 {
-    const plan = try std.json.Stringify.valueAlloc(a, m.query, .{});
+    // Version 1's JSON wherever version 1 can carry the plan, so a digest that exists stays what it was, and version 2's
+    // otherwise: a plan too deep for version 1 is also too deep to write recursively.
+    const flat = try plan_flat.flatten(a, &m.query);
+    const written: PlanJson = if (flat.fitsV1()) .{ .v1 = &m.query } else .{ .v2 = flat };
+    const plan = try std.json.Stringify.valueAlloc(a, written, .{});
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(plan, &digest, .{});
     const json = try std.json.Stringify.valueAlloc(a, .{
@@ -90,6 +126,8 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     const a = state.allocator();
     const m = try mergeable(a, args.aggregate orelse return error.EmptyAggregate, args.group_by, args.filter);
     const query = m.query;
+    // Before any footer is read: a plan the version cannot carry is refused first.
+    const plan = try encode(a, &query, version);
     const merge_columns = m.aggregates;
     const groups = m.groups;
     var cache: plans.Cache = .{};
@@ -130,7 +168,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     };
     const json = try std.json.Stringify.valueAlloc(a, .{
         .plan_version = version,
-        .plan = query,
+        .plan = plan,
         .inputs = args.inputs,
         .row_group_counts = counts,
         .source_snapshots = snapshots,
@@ -153,8 +191,17 @@ pub fn decodeSnapshots(a: std.mem.Allocator, value: std.json.Value) !types.Sourc
     return out;
 }
 
-/// The JSON request codec keeps an opaque value; only the engine owns native syntax types across Zig modules.
-pub fn decode(arena: std.mem.Allocator, value: std.json.Value) !syntax.Query {
+/// The JSON request codec keeps an opaque value; only the engine owns native syntax types across Zig modules. Version 1
+/// is checked for its depth, then decoded as typed JSON; version 2 is a list, decoded in one pass (`plan_flat`).
+pub fn decode(arena: std.mem.Allocator, value: std.json.Value, version: u32) !syntax.Query {
+    if (version == plan_v2) {
+        var query = try plan_flat.decode(arena, value);
+        if (value.object.get("join")) |join| if (join != .null) {
+            query.join = try decodeJoin(arena, join);
+        };
+        return query;
+    }
+    if (version != plan_v1) return error.UnsupportedPlanVersion;
     try checkDepth(value, 0);
     const query = std.json.parseFromValueLeaky(syntax.Query, arena, value, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;

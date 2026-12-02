@@ -233,7 +233,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         defer req.deinit();
         if (req.operation == .capabilities)
             return std.json.Stringify.valueAlloc(allocator, .{
-                .structured_plan_versions = .{request.plan_version},
+                .structured_plan_versions = request.plan_versions,
                 .prepare_aggregate_version = request.plan_version,
                 .partial_aggregate_version = request.partial_version,
                 .partial_join_aggregate_version = request.partial_version,
@@ -242,7 +242,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }, .{});
 
         const decoded_plan: ?engine.fanout_plan.Query = if (req.plan) |value|
-            engine.fanout_plan.decode(req.parsed.arena.allocator(), value) catch |err| {
+            engine.fanout_plan.decode(req.parsed.arena.allocator(), value, req.plan_version) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 return rejectResponse(allocator, "bad_json", if (err == error.PlanTooDeep) "PlanTooDeep" else "BadFieldType", "field", "plan");
             }
@@ -419,7 +419,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 return engine.fanout_plan.prepareAligned(ctx, qa, j, req.workers, result_cap.bytes) catch |err|
                     return engineError(allocator, err, &diag);
             }
-            return engine.fanout_plan.prepare(ctx, qa, result_cap.bytes, request.plan_version) catch |err|
+            return engine.fanout_plan.prepare(ctx, qa, result_cap.bytes, req.plan_version) catch |err|
                 return engineError(allocator, err, &diag);
         }
         if (req.operation.isPartial()) {

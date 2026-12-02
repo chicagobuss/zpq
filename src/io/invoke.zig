@@ -47,7 +47,8 @@ const HttpFailure = struct {
 pub const Pool = struct {
     connections: pool_mod.Pool(256) = undefined,
     capability_key: [32]u8 = @splat(0),
-    prepared_v1: bool = false,
+    /// The structured plan versions the pinned Lambda advertised (`fanout.Transport.plan_versions`); 0 until asked.
+    plan_versions: u8 = 0,
     aligned_v1: bool = false,
     changed_input: @import("../core/diag.zig").Text = .{},
     retry_counts: [retry_names.len]std.atomic.Value(u64) = @splat(.init(0)),
@@ -187,7 +188,7 @@ pub const Client = struct {
     /// Non-null only for AWS; local endpoints never inspect credentials.
     region: ?[]const u8 = null,
     pub fn transport(self: *Client) fanout.Transport {
-        var known: ?*bool = null;
+        var known: ?*u8 = null;
         if (self.region) |region| if (self.endpoints.len == 1) {
             const path = self.endpoints[0].path;
             if (std.mem.indexOf(u8, path, "?Qualifier=")) |q| {
@@ -204,14 +205,20 @@ pub const Client = struct {
                     const key = hash.finalResult();
                     if (!std.mem.eql(u8, &key, &self.pool.capability_key)) {
                         self.pool.capability_key = key;
-                        self.pool.prepared_v1 = false;
+                        self.pool.plan_versions = 0;
                         self.pool.aligned_v1 = false;
                     }
-                    known = &self.pool.prepared_v1;
+                    known = &self.pool.plan_versions;
                 }
             }
         };
-        return .{ .ctx = self, .invoke = invoke, .prepared_v1 = known, .aligned_v1 = if (known != null) &self.pool.aligned_v1 else null };
+        return .{
+            .ctx = self,
+            .invoke = invoke,
+            .plan_versions = known,
+            .aligned_v1 = if (known != null) &self.pool.aligned_v1 else null,
+            .endpoints = self.endpoints.len,
+        };
     }
     fn invoke(ctx: *anyopaque, a: A, index: usize, body: []const u8) ![]const u8 {
         const self: *Client = @ptrCast(@alignCast(ctx));

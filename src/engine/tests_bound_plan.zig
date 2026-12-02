@@ -320,7 +320,7 @@ test "syntax: native fanout preparation and structured workers share exact aggre
     defer state.deinit();
     const worker_value = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
     defer worker_value.deinit();
-    const query = try @import("fanout_plan.zig").decode(state.allocator(), worker_value.value.object.get("plan").?);
+    const query = try @import("fanout_plan.zig").decode(state.allocator(), worker_value.value.object.get("plan").?, 1);
     var result = try aggregate.runQuery(ctx, .{
         .inputs = &.{fixture},
         .parallelism = 1,
@@ -392,7 +392,7 @@ test "syntax: deeply nested worker JSON refuses before typed recursive decoding"
     defer value.deinit();
     var state = std.heap.ArenaAllocator.init(a);
     defer state.deinit();
-    try std.testing.expectError(error.PlanTooDeep, @import("fanout_plan.zig").decode(state.allocator(), value.value));
+    try std.testing.expectError(error.PlanTooDeep, @import("fanout_plan.zig").decode(state.allocator(), value.value, 1));
 }
 
 test "syntax: unsupported SQL modifiers and casts retain refusal instead of dropping clauses" {
@@ -606,7 +606,7 @@ test "regression: a structured fanout plan of a filtered integer COUNT plans as 
         const prepared = try fanout.prepare(ctx, fragments, 1 << 20, 1);
         defer a.free(prepared);
         const value = try std.json.parseFromSliceLeaky(std.json.Value, fa, prepared, .{});
-        const query = try fanout.decode(fa, value.object.get("plan").?);
+        const query = try fanout.decode(fa, value.object.get("plan").?, 1);
         var worker: types.QueryArgs = .{
             .inputs = &.{path},
             .plan_source = @import("syntax_plan.zig").source(&query),
@@ -685,7 +685,7 @@ test "bound frontend: a resolved join travels with the worker plan" {
     };
     const json = try std.json.Stringify.valueAlloc(a, query, .{});
     const value = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
-    const back = try @import("fanout_plan.zig").decode(a, value);
+    const back = try @import("fanout_plan.zig").decode(a, value, 1);
     const j = back.join.?;
     try std.testing.expectEqualStrings("l_orderkey", j.fk);
     try std.testing.expectEqualStrings("orders.parquet", j.build.path);
@@ -709,7 +709,7 @@ test "bound frontend: a comparison of two expressions travels with the worker pl
     };
     const json = try std.json.Stringify.valueAlloc(a, query, .{});
     const value = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
-    const back = try @import("fanout_plan.zig").decode(a, value);
+    const back = try @import("fanout_plan.zig").decode(a, value, 1);
     const x = back.filter.?.expr_compare;
     try std.testing.expectEqual(.Lt, x.op);
     try std.testing.expectEqualStrings("l_commitdate", x.left.column);

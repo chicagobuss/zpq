@@ -47,10 +47,46 @@ pub fn split(a: A, counts: []const u64, workers: usize) ![]const Split {
 /// No provider types cross the seam. Every call returns bytes allocated from its own request arena.
 pub const Transport = struct {
     ctx: *anyopaque,
-    prepared_v1: ?*bool = null,
+    /// The structured plan versions every endpoint advertised, bit `v` for version `v`, or 0 if not known yet. Set only
+    /// where the answer cannot change under the caller: a pinned Lambda version.
+    plan_versions: ?*u8 = null,
     aligned_v1: ?*bool = null,
+    /// How many distinct workers `invoke` reaches: invocation `i` goes to endpoint `i % endpoints`, so a capability
+    /// asked of each index below this has asked each one.
+    endpoints: usize = 1,
     invoke: *const fn (*anyopaque, A, usize, []const u8) anyerror![]const u8,
 };
+
+/// The highest structured plan version every worker advertises (`fanout_plan.plan_v1`, `plan_v2`): the coordinator
+/// sends it to all of them, so a plan reaches no worker that cannot read it. A worker that predates version 2
+/// advertises `[1]`, a worker that advertises no structured plan at all has none, and a fleet with none in common has
+/// no version to send: `UnsupportedPlanVersion`. Whether a plan fits the version chosen is the worker's to say
+/// (`fanout_plan.encode`).
+fn planVersion(a: A, transport: Transport) !u32 {
+    const all: u8 = (1 << fanout_plan.plan_v1) | (1 << fanout_plan.plan_v2);
+    var common: u8 = if (transport.plan_versions) |known| known.* else 0;
+    if (common == 0) {
+        common = all;
+        for (0..@max(1, transport.endpoints)) |endpoint| {
+            const asked = "{\"operation\":\"capabilities\"}";
+            const cap = try parse(a, try transport.invoke(transport.ctx, a, endpoint, asked));
+            const version = try member(cap, "prepare_aggregate_version");
+            if (version != .number_string or !std.mem.eql(u8, version.number_string, "1"))
+                return error.UnsupportedPlanVersion;
+            var has: u8 = 0;
+            for (try array(try member(cap, "structured_plan_versions"))) |v| {
+                if (v != .number_string) continue;
+                inline for (.{ fanout_plan.plan_v1, fanout_plan.plan_v2 }) |known| {
+                    if (std.mem.eql(u8, v.number_string, std.fmt.comptimePrint("{d}", .{known}))) has |= 1 << known;
+                }
+            }
+            common &= has;
+        }
+        if (common == 0) return error.UnsupportedPlanVersion;
+        if (transport.plan_versions) |known| known.* = common;
+    }
+    return if (common & (1 << fanout_plan.plan_v2) != 0) fanout_plan.plan_v2 else fanout_plan.plan_v1;
+}
 
 pub fn parse(a: A, bytes: []const u8) !V {
     return std.json.parseFromSliceLeaky(V, a, bytes, .{ .parse_numbers = false });
@@ -708,27 +744,19 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
         }
     }
     if (aligned) {} else if (patterned) {
-        if (transport.prepared_v1 == null or !transport.prepared_v1.?.*) {
-            const cap = try parse(a, try transport.invoke(transport.ctx, a, 0, "{\"operation\":\"capabilities\"}"));
-            const version = try member(cap, "prepare_aggregate_version");
-            if (version != .number_string or !std.mem.eql(u8, version.number_string, "1")) return error.UnsupportedPlanVersion;
-            var supports = false;
-            for (try array(try member(cap, "structured_plan_versions"))) |v| {
-                if (v == .number_string and std.mem.eql(u8, v.number_string, "1")) supports = true;
-            }
-            if (!supports) return error.UnsupportedPlanVersion;
-            if (transport.prepared_v1) |known| known.* = true;
-        }
+        const plan_version = try planVersion(a, transport);
         var prep_request = request;
         // Clone the map before overriding an operation; caller's request remains unchanged.
         prep_request.object = try request.object.clone(a);
         try put(a, &prep_request, "operation", text("prepare_aggregate"));
-        try put(a, &prep_request, "plan_version", try number(a, 1));
+        try put(a, &prep_request, "plan_version", try number(a, plan_version));
         prepared = try parse(a, try transport.invoke(transport.ctx, a, 0, try std.json.Stringify.valueAlloc(a, prep_request, .{})));
         const p = prepared.?;
         try checkWorkerInput(p, opts.changed_input);
         const pv = try member(p, "plan_version");
-        if (pv != .number_string or !std.mem.eql(u8, pv.number_string, "1")) return error.UnsupportedPlanVersion;
+        if (pv != .number_string) return error.UnsupportedPlanVersion;
+        if ((std.fmt.parseInt(u32, pv.number_string, 10) catch return error.UnsupportedPlanVersion) != plan_version)
+            return error.UnsupportedPlanVersion;
         const urls = try array(try member(p, "inputs"));
         const snapshots = if (remote) try member(p, "source_snapshots") else null;
         pinned = snapshots != null;
@@ -757,7 +785,7 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
             try put(a, &payload, "row_groups", ranges);
             if (snapshots) |sources| try put(a, &payload, "source_snapshots", try selectSnapshots(a, sources, selected.array.items));
             try put(a, &payload, "plan", try member(p, "plan"));
-            try put(a, &payload, "plan_version", try number(a, 1));
+            try put(a, &payload, "plan_version", try number(a, plan_version));
             try payloads.append(a, try std.json.Stringify.valueAlloc(a, payload, .{}));
         }
     } else {
@@ -931,8 +959,8 @@ test "fanout: only explicit immutable transport acknowledgement is cached; bool 
     const alloc = arena.allocator();
     const req = try parse(alloc, "{\"inputs\":[\"x*\"],\"aggregate\":\"count(*) AS n\"}");
     var mock: Mock = .{};
-    var known = false;
-    const transport: Transport = .{ .ctx = &mock, .invoke = Mock.invoke, .prepared_v1 = &known };
+    var known: u8 = 0;
+    const transport: Transport = .{ .ctx = &mock, .invoke = Mock.invoke, .plan_versions = &known };
     for (0..3) |_| _ = try run(alloc, std.heap.smp_allocator, transport, req, .{ .workers = 1 });
     try std.testing.expectEqual(1, mock.caps.load(.monotonic));
     for (0..3) |_| _ = try run(alloc, std.heap.smp_allocator, .{ .ctx = &mock, .invoke = Mock.invoke }, req, .{ .workers = 1 });
@@ -941,6 +969,134 @@ test "fanout: only explicit immutable transport acknowledgement is cached; bool 
     try std.testing.expectError(error.UnsupportedPlanVersion, run(alloc, std.heap.smp_allocator, .{ .ctx = &mock, .invoke = Mock.invoke }, req, .{ .workers = 1 }));
     mock.refused = true;
     try std.testing.expectError(error.WorkerLacksPartialAggregate, run(alloc, std.heap.smp_allocator, transport, req, .{ .workers = 1 }));
+}
+
+/// A fleet of workers that advertise structured plan versions as given, one entry per endpoint, and answer a preparation
+/// with `answer` in place of the version they were asked for when it is set. Records what the coordinator sent.
+const Fleet = struct {
+    advertised: []const []const u8,
+    answer: ?u32 = null,
+    capabilities: std.atomic.Value(usize) = .init(0),
+    probed: std.atomic.Value(u32) = .init(0),
+    prepared: ?u32 = null,
+    payload_versions: [4]u32 = @splat(0),
+    payloads: usize = 0,
+    plan: []const u8 = "",
+    fn invoke(ctx: *anyopaque, a: A, index: usize, body: []const u8) ![]const u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const req = try parse(a, body);
+        const op = if (req.object.get("operation")) |v| v.string else "";
+        if (std.mem.eql(u8, op, "capabilities")) {
+            _ = self.capabilities.fetchAdd(1, .monotonic);
+            _ = self.probed.fetchOr(@as(u32, 1) << @intCast(index), .monotonic);
+            return std.fmt.allocPrint(a, "{{\"prepare_aggregate_version\":1,\"structured_plan_versions\":{s}}}", .{self.advertised[index % self.advertised.len]});
+        }
+        const asked = try std.fmt.parseInt(u32, (try member(req, "plan_version")).number_string, 10);
+        if (std.mem.eql(u8, op, "prepare_aggregate")) {
+            self.prepared = asked;
+            return std.fmt.allocPrint(a, "{{\"plan_version\":{d},\"plan\":{{\"nodes\":[[\"col\",\"x\"]],\"v\":{d}}},\"inputs\":[\"x\"],\"row_group_counts\":[2],\"aggregates\":[{{\"function\":\"count\",\"name\":\"n\"}}],\"groups\":[],\"avg_decimal\":{{}}}}", .{ self.answer orelse asked, asked });
+        }
+        self.payload_versions[self.payloads] = asked;
+        self.payloads += 1;
+        self.plan = try std.json.Stringify.valueAlloc(a, try member(req, "plan"), .{});
+        return a.dupe(u8, "{\"agg\":{\"_a0\":1}}");
+    }
+};
+
+test "fanout: the plan version is the highest every worker advertises, and the plan reaches no worker that cannot read it" {
+    const Case = struct { advertised: []const []const u8, version: ?u32, probes: u32 = 1, err: ?anyerror = null };
+    const cases = [_]Case{
+        .{ .advertised = &.{"[1,2]"}, .version = 2 },
+        .{ .advertised = &.{"[2,1]"}, .version = 2 },
+        .{ .advertised = &.{"[1]"}, .version = 1 },
+        .{ .advertised = &.{"[2]"}, .version = 2 },
+        // The fleet is as new as its oldest worker, wherever that one is, and each worker is asked.
+        .{ .advertised = &.{ "[1,2]", "[1]" }, .version = 1, .probes = 2 },
+        .{ .advertised = &.{ "[1]", "[1,2]" }, .version = 1, .probes = 2 },
+        .{ .advertised = &.{ "[1,2]", "[1,2]", "[1,2]" }, .version = 2, .probes = 3 },
+        .{ .advertised = &.{ "[1,2]", "[1,2]", "[1]" }, .version = 1, .probes = 3 },
+        // No structured plan in common: nothing to send. Versions that are not 1 or 2, or are not whole numbers or are
+        // not numbers, are no version.
+        .{ .advertised = &.{"[]"}, .version = null, .err = error.UnsupportedPlanVersion },
+        .{ .advertised = &.{"[3]"}, .version = null, .err = error.UnsupportedPlanVersion },
+        .{ .advertised = &.{"[0,3,4294967297]"}, .version = null, .err = error.UnsupportedPlanVersion },
+        .{ .advertised = &.{"[\"1\",\"2\"]"}, .version = null, .err = error.UnsupportedPlanVersion },
+        .{ .advertised = &.{"[2.0,true,null]"}, .version = null, .err = error.UnsupportedPlanVersion },
+        .{ .advertised = &.{"[1,2.0]"}, .version = 1 },
+        .{ .advertised = &.{ "[1,2]", "[]" }, .version = null, .probes = 2, .err = error.UnsupportedPlanVersion },
+        .{ .advertised = &.{ "[2]", "[1]" }, .version = null, .probes = 2, .err = error.UnsupportedPlanVersion },
+        // Not an array: the worker's answer is not a capability answer.
+        .{ .advertised = &.{"2"}, .version = null, .err = error.InvalidWorkerResponse },
+        .{ .advertised = &.{ "[1,2]", "{}" }, .version = null, .probes = 2, .err = error.InvalidWorkerResponse },
+    };
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var fleet: Fleet = .{ .advertised = c.advertised };
+        const req = try parse(a, "{\"inputs\":[\"x*\"],\"aggregate\":\"count(*) AS n\"}");
+        const transport: Transport = .{ .ctx = &fleet, .invoke = Fleet.invoke, .endpoints = c.advertised.len };
+        if (c.err) |err| {
+            try std.testing.expectError(err, run(a, std.heap.smp_allocator, transport, req, .{ .workers = 2 }));
+            try std.testing.expectEqual(@as(?u32, null), fleet.prepared);
+            try std.testing.expectEqual(@as(usize, 0), fleet.payloads);
+        } else {
+            _ = try run(a, std.heap.smp_allocator, transport, req, .{ .workers = 2 });
+            try std.testing.expectEqual(c.version, fleet.prepared);
+            // Every worker gets the version asked of the preparing one, and the plan it answered, untouched.
+            try std.testing.expectEqual(@as(usize, 2), fleet.payloads);
+            for (fleet.payload_versions[0..fleet.payloads]) |v| try std.testing.expectEqual(c.version.?, v);
+            const want = try std.fmt.allocPrint(a, "{{\"nodes\":[[\"col\",\"x\"]],\"v\":{d}}}", .{c.version.?});
+            try std.testing.expectEqualStrings(want, fleet.plan);
+        }
+        try std.testing.expectEqual(c.probes, @as(u32, @intCast(fleet.capabilities.load(.monotonic))));
+        // One probe per distinct endpoint, each asked once.
+        try std.testing.expectEqual((@as(u32, 1) << @intCast(c.probes)) - 1, fleet.probed.load(.monotonic));
+    }
+}
+
+test "fanout: an answer in a version that was not asked for is refused, whichever way it differs" {
+    for ([_]struct { advertised: []const []const u8, answer: u32 }{
+        .{ .advertised = &.{"[1,2]"}, .answer = 1 },
+        .{ .advertised = &.{"[1]"}, .answer = 2 },
+        .{ .advertised = &.{"[1,2]"}, .answer = 3 },
+        .{ .advertised = &.{"[1,2]"}, .answer = 0 },
+    }) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var fleet: Fleet = .{ .advertised = c.advertised, .answer = c.answer };
+        const req = try parse(a, "{\"inputs\":[\"x*\"],\"aggregate\":\"count(*) AS n\"}");
+        try std.testing.expectError(error.UnsupportedPlanVersion, run(a, std.heap.smp_allocator, .{ .ctx = &fleet, .invoke = Fleet.invoke, .endpoints = c.advertised.len }, req, .{ .workers = 2 }));
+        try std.testing.expectEqual(@as(usize, 0), fleet.payloads);
+    }
+}
+
+test "fanout: a pinned worker version is asked once, and what it advertised is what every later run sends" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fleet: Fleet = .{ .advertised = &.{"[1,2]"} };
+    var known: u8 = 0;
+    const transport: Transport = .{ .ctx = &fleet, .invoke = Fleet.invoke, .plan_versions = &known };
+    const req = try parse(a, "{\"inputs\":[\"x*\"],\"aggregate\":\"count(*) AS n\"}");
+    for (0..3) |_| {
+        _ = try run(a, std.heap.smp_allocator, transport, req, .{ .workers = 1 });
+        try std.testing.expectEqual(@as(?u32, 2), fleet.prepared);
+        fleet.payloads = 0;
+    }
+    try std.testing.expectEqual(@as(usize, 1), fleet.capabilities.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, 0b110), known);
+    // An old worker's cached answer sends version 1; the cache is the mask, not a flag for "any".
+    known = 0b010;
+    _ = try run(a, std.heap.smp_allocator, transport, req, .{ .workers = 1 });
+    try std.testing.expectEqual(@as(?u32, 1), fleet.prepared);
+    try std.testing.expectEqual(@as(usize, 1), fleet.capabilities.load(.monotonic));
+    // A fleet with nothing in common caches nothing.
+    var none: Fleet = .{ .advertised = &.{"[]"} };
+    var unknown: u8 = 0;
+    try std.testing.expectError(error.UnsupportedPlanVersion, run(a, std.heap.smp_allocator, .{ .ctx = &none, .invoke = Fleet.invoke, .plan_versions = &unknown }, req, .{ .workers = 1 }));
+    try std.testing.expectEqual(@as(u8, 0), unknown);
 }
 
 fn workerStats(a: A, answer: V, measured: InvokeStat) !V {

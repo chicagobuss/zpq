@@ -6,7 +6,12 @@
 const std = @import("std");
 const RowGroupRange = @import("zpq").engine.RowGroupRange;
 
+/// The version of every envelope that carries no structured plan (a partial aggregate's text fragments, an aligned
+/// preparation), and of a nested-JSON plan.
 pub const plan_version = 1;
+/// The structured plan versions a worker reads and writes: 1, the nested JSON of `syntax.Query`, and 2, the flat list
+/// of nodes (`engine/plan_flat.zig`). `capabilities` advertises them; a coordinator sends the highest all workers have.
+pub const plan_versions = [_]u32{ 1, 2 };
 /// `partial_aggregate`: the worker prepares the aggregate itself and answers its partial with what the coordinator
 /// merges by and checks (`handler.zig`); its inputs and query ride in the `partial` object. Version 2 adds
 /// `avg_decimal`, the DECIMAL type each AVG's input has, which a DECIMAL mean is finalized at; a coordinator takes
@@ -82,6 +87,8 @@ const partial_fields = .{ "inputs", "s3_url", "row_groups", "aggregate", "group_
 
 pub const Request = struct {
     operation: Operation = .query,
+    /// `plan_version`: how `plan` is encoded, or the version a `prepare_aggregate` answers its plan in.
+    plan_version: u32 = plan_version,
     plan: ?std.json.Value = null,
     join: ?std.json.Value = null,
     alignment: ?std.json.Value = null,
@@ -151,7 +158,12 @@ pub const Request = struct {
         const has_plan = if (parsed.value.plan) |v| v != .null else false;
         const version = if (parsed.value.plan_version) |v| (if (v == .null) null else v) else null;
         if (version) |v| {
-            if (v != .integer or v.integer != plan_version) return error.UnsupportedPlanVersion;
+            // Version 2 names a plan's encoding, so only a request that holds a plan or asks for one has it.
+            const structured = req.operation == .prepare_aggregate or (req.operation == .query and has_plan);
+            if (v != .integer) return error.UnsupportedPlanVersion;
+            if (v.integer == 2 and structured) {
+                req.plan_version = 2;
+            } else if (v.integer != plan_version) return error.UnsupportedPlanVersion;
         } else if (req.operation == .prepare_aggregate or req.operation.isPartial() or has_plan)
             return error.UnsupportedPlanVersion;
         if (parsed.value.plan) |v| if (v != .null) {
@@ -724,8 +736,32 @@ test "syntax: worker negotiation and plan version fail closed" {
     defer capabilities.deinit();
     try std.testing.expectEqual(Operation.capabilities, capabilities.operation);
     try std.testing.expectEqual(@as(usize, 0), capabilities.inputs.len);
-    try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":2,\"plan\":{}}", &field));
+    try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":3,\"plan\":{}}", &field));
     try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan\":{}}", &field));
+    // Versions 1 and 2 name how a plan is encoded, so 2 needs a plan (or a preparation that answers one); nothing else
+    // is a version, whatever it is spelled as.
+    for ([_]struct { body: []const u8, version: u32 }{
+        .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":1,\"plan\":{}}", .version = 1 },
+        .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":2,\"plan\":{}}", .version = 2 },
+        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}", .version = 2 },
+        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}", .version = 1 },
+        .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":1,\"aggregate\":\"count(*)\"}", .version = 1 },
+    }) |t| {
+        var r = try Request.parse(a, t.body, &field);
+        defer r.deinit();
+        try std.testing.expectEqual(t.version, r.plan_version);
+    }
+    for ([_][]const u8{
+        "{\"inputs\":[\"x\"],\"plan_version\":2,\"aggregate\":\"count(*)\"}",
+        "{\"inputs\":[\"x\"],\"plan_version\":2}",
+        "{\"inputs\":[\"x\"],\"plan_version\":0,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":-1,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":2.0,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":\"2\",\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":true,\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":[2],\"plan\":{}}",
+        "{\"inputs\":[\"x\"],\"plan_version\":12345678901234567890,\"plan\":{}}",
+    }) |body| try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, body, &field));
     try std.testing.expectError(error.ConflictingPlanFields, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":1,\"plan\":{},\"aggregate\":\"count(*)\"}", &field));
     try std.testing.expectError(error.ConflictingPlanFields, Request.parse(a, "{\"operation\":\"capabilities\",\"inputs\":[\"x\"]}", &field));
 }

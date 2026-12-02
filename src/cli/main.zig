@@ -98,13 +98,20 @@ fn emitError(err: anyerror) !void {
 }
 
 pub fn main(init: std.process.Init) void {
+    zpq.core.expr.program_check.begin();
     runMain(init) catch |err| {
-        zpq.core.expr.program_check.flush();
-        if (err == error.BrokenPipe) std.process.exit(141);
+        if (err == error.BrokenPipe) exitWith(141);
         std.debug.print("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
-        std.process.exit(1);
+        exitWith(1);
     };
     zpq.core.expr.program_check.flush();
+}
+
+/// Leave with `code` after writing what this process did to the expression program's parity log (a no-op unless that
+/// check is engaged): a refusal is the path on which the log's account of a query is most easily lost.
+fn exitWith(code: u8) noreturn {
+    zpq.core.expr.program_check.flush();
+    std.process.exit(code);
 }
 
 fn runMain(init: std.process.Init) !void {
@@ -172,10 +179,10 @@ fn runMain(init: std.process.Init) !void {
         var query_arena = std.heap.ArenaAllocator.init(gpa);
         defer query_arena.deinit();
         runQuery(init, &iter, &diag, query_arena.allocator()) catch |err| {
-            if (err == error.BrokenPipe) std.process.exit(141);
+            if (err == error.BrokenPipe) exitWith(141);
             zpq.frontend.queryError(err, &diag);
             if (machine_diagnostics) try emitError(err);
-            std.process.exit(queryExitCode(err, diag.execution_started));
+            exitWith(queryExitCode(err, diag.execution_started));
         };
         local_fs.releaseLeft();
         return;
@@ -183,7 +190,7 @@ fn runMain(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "conform")) {
         const path = iter.next() orelse {
             diagnosticPrint("zpq conform: give one local Parquet path; see `zpq --help`\n", .{});
-            std.process.exit(2);
+            exitWith(2);
         };
         if (std.mem.eql(u8, path, "--help") or std.mem.eql(u8, path, "-h")) {
             var ws: StdoutWriter = .{};
@@ -193,28 +200,28 @@ fn runMain(init: std.process.Init) !void {
         }
         if (iter.next() != null or std.mem.startsWith(u8, path, "-")) {
             diagnosticPrint("zpq conform: use one local path; see `zpq --help`\n", .{});
-            std.process.exit(2);
+            exitWith(2);
         }
-        if (!try runConform(gpa, path)) std.process.exit(1);
+        if (!try runConform(gpa, path)) exitWith(1);
         return;
     }
     if (std.mem.eql(u8, cmd, "inspect")) {
         runInspect(init, &iter) catch |err| {
-            if (err == error.BrokenPipe) std.process.exit(141);
+            if (err == error.BrokenPipe) exitWith(141);
             if (err != error.InspectionFailed and err != error.BadArgs) {
                 diagnosticPrint("zpq inspect: {s}\n", .{if (err == error.NoInputs)
                     "give one or more Parquet paths; see `zpq --help`"
                 else
                     zpq.frontend.failureMessage(err)});
             }
-            std.process.exit(if (err == error.BadArgs or err == error.NoInputs) @as(u8, 2) else @as(u8, 1));
+            exitWith(if (err == error.BadArgs or err == error.NoInputs) @as(u8, 2) else @as(u8, 1));
         };
         return;
     }
     if (std.mem.eql(u8, cmd, "schema")) {
         const path = iter.next() orelse {
             diagnosticPrint("zpq schema: give one Parquet path or s3:// URL\n", .{});
-            std.process.exit(2);
+            exitWith(2);
         };
         if (std.mem.eql(u8, path, "--help") or std.mem.eql(u8, path, "-h")) {
             var ws: StdoutWriter = .{};
@@ -224,13 +231,13 @@ fn runMain(init: std.process.Init) !void {
         }
         if (iter.next() != null or std.mem.startsWith(u8, path, "-")) {
             diagnosticPrint("zpq schema: use one path; use inspect for multiple files\n", .{});
-            std.process.exit(2);
+            exitWith(2);
         }
         try runSchema(init, path);
         return;
     }
     diagnosticPrint("unknown subcommand: {s}; use `zpq --help` for commands\n", .{cmd});
-    std.process.exit(2);
+    exitWith(2);
 }
 
 const CliFormat = enum { csv, jsonl, json, parquet, arrow };
@@ -1922,18 +1929,18 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
             .io = init.io,
         }, path, arena) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
-            std.process.exit(1);
+            exitWith(1);
         };
     } else {
         const bytes = local_fs.readFile(gpa, path) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
-            std.process.exit(1);
+            exitWith(1);
         };
         file_bytes = bytes;
 
         meta = metadata.open(arena, bytes) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
-            std.process.exit(1);
+            exitWith(1);
         };
     }
 
@@ -1951,7 +1958,7 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
 
     const tree = schema_tree.SchemaTree.build(arena, meta.schema.items) catch |err| {
         diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
-        std.process.exit(1);
+        exitWith(1);
     };
 
     for (tree.leaves) |leaf| {

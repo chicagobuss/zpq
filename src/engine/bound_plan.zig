@@ -55,6 +55,9 @@ pub const Source = struct {
     /// The query's join: the engine reads its builds and extends the probe's schema before anything binds
     /// (`engine/join.zig`).
     join: ?*const syntax.Join = null,
+    /// The source's bind leaves its trees final and tied to their program (the join's, which copies the calls it binds
+    /// into a group-join): the cache neither rewrites them nor builds a program again.
+    settled: bool = false,
 };
 
 pub const Cache = struct {
@@ -94,6 +97,7 @@ pub const Cache = struct {
                 if ((a.keys == null) != (a.outputs == null)) return error.InvalidBoundPlan;
             },
         }
+        if (source.settled) return query;
         if (options.trust_stats) switch (query) {
             .aggregate => |*a| if (a.filter) |f| {
                 a.filter = try filter_ast.trustStats(arena, f);

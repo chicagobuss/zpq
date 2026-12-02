@@ -284,7 +284,7 @@ pub const Prepared = struct {
     /// gave the build columns.
     pub fn source(self: *Prepared, inner: plans.Source) plans.Source {
         self.inner = inner;
-        return .{ .context = self, .kind = inner.kind, .bind_fn = bind, .join = inner.join };
+        return .{ .context = self, .kind = inner.kind, .bind_fn = bind, .join = inner.join, .settled = true };
     }
 
     /// Each publishing build's columns as virtual leaves, the main build's first, in the same order in every footer.
@@ -356,6 +356,10 @@ pub const Prepared = struct {
         // A join's rows run as their groups (`ResultOrder.repeat`), and a group's FLOAT or DOUBLE key is no row's value:
         // -0.0 groups with 0.0, every NaN with every other, and a FLOAT is held as a DOUBLE.
         if (self.order.repeat != null) for (a.keys orelse &.{}) |k| if (k.typeOf() == .f64) {
+            // The refusal names the key's column from its tree: a query refused here has no program, and none is built
+            // for a diagnostic.
+            const deferral = program_check.deferred(.join_float_key);
+            defer deferral.end();
             if (try floatColumn(arena, meta, k)) |leaf| if (try metadata.leafPathSegments(arena, meta, leaf)) |path| {
                 Diag.setColumn(diag, path[path.len - 1]);
             };
@@ -371,35 +375,41 @@ pub const Prepared = struct {
         var main_leaf = try leafOf(arena, meta, self.main, diag);
         if (residual.items.len != 0) main_leaf.lookup.residual = try self.residualOf(arena, residual.items);
         a.filter = try withLookup(arena, a.filter, main_leaf);
-        // The group-join below copies the calls' arguments, so the program is made now, from the final trees, and the
-        // copies carry what ties them to it; the plan cache then finds them tied and leaves them.
+        const j = self.main.join;
+        // A group-join is admitted for a single probe file, when none exists yet and the query's shape fits one; it is
+        // made below, from the calls once they are tied to the program, so its copies carry what ties them.
+        const admit = self.single_probe and j.group == null and j.kind == .inner and groupJoinFits(j, a.*);
+        // Without a group-join, a GROUP BY key that is a build column another key determines groups by that key alone,
+        // and reads once per group (`expr_ast.Fetch`).
+        if (j.group == null and !admit) if (a.keys) |keys| {
+            a.keys = try self.withFetches(arena, keys);
+        };
+        // The trees are final: the filter has the lookups, the residual and what `--trust-stats` makes of its leaves
+        // (the plan cache would do it for any other source, `Source.settled`), and the keys their fetches. The program
+        // is built from them, so what it holds of a column's fetch and a leaf's trust is what the plan-time passes
+        // read.
+        if (options.trust_stats) if (a.filter) |f| {
+            a.filter = try filter_ast.trustStats(arena, f);
+        };
         const roots: program_check.AggregateRoots = .{
             .calls = a.calls,
             .keys = a.keys orelse &.{},
             .filter = if (a.filter) |*f| f else null,
         };
         self.program_bytes += try roots.attach(arena, meta, self.ledger);
-        const j = self.main.join;
-        if (self.single_probe and j.group == null and j.kind == .inner) {
-            const admitted = groupJoin(self.charge.allocator(), j, a.*, meta) catch |err| {
+        if (admit) {
+            const g = groupJoin(self.charge.allocator(), j, a.*, meta) catch |err| {
                 Diag.setInput(diag, j.build_name, null);
                 Diag.setColumn(diag, j.key_name);
                 return if (self.charge.refusal(err) == error.ExceededMemoryBudget) error.JoinBuildExceedsBudget else err;
             };
-            if (admitted) |g| {
-                self.group_bytes = lookup.GroupJoin.bytesFor(j.n, g.calls);
-                self.charged += self.group_bytes;
-                j.group = g;
-            }
+            self.group_bytes = lookup.GroupJoin.bytesFor(j.n, g.calls);
+            self.charged += self.group_bytes;
+            j.group = g;
         }
         // Under `post`, ORDER BY and HAVING index the result program's wider row, not the slots' outputs: the
         // group-join then keeps every slot, and the result program ranks and cuts them.
         if (j.group) |g| g.order = if (self.order.post) .{} else self.order;
-        // Without a group-join, a GROUP BY key that is a build column another key determines groups by that key alone,
-        // and reads once per group (`expr_ast.Fetch`).
-        if (j.group == null) if (a.keys) |keys| {
-            a.keys = try self.withFetches(arena, keys);
-        };
         return q;
     }
 
@@ -472,8 +482,8 @@ pub const Prepared = struct {
             (&f)[0..1];
         var kept: std.ArrayList(filter_ast.Filter) = .empty;
         var cols: std.ArrayList(usize) = .empty;
-        // The probe's own conjuncts are bound but have no program yet: the plan cache builds it from the trees this
-        // function and its caller make final, so these walks are the tree's, by design.
+        // The probe's own conjuncts are bound but have no program yet: it is built from the trees this function and
+        // its caller make final, at the end of the bind, so these walks are the tree's, by design.
         const deferral = program_check.deferred(.join_residual);
         defer deferral.end();
         for (kids) |k| {
@@ -633,33 +643,41 @@ fn withLookup(arena: std.mem.Allocator, f: ?filter_ast.Filter, leaf: filter_ast.
     return .{ .and_filter = .{ .children = kids } };
 }
 
-/// A group-join when the FK is a GROUP BY key and every other key is a build column (each group is one build slot)
-/// and every aggregate is one the slots fold; else null, and the query groups as any other.
-fn groupJoin(gpa: std.mem.Allocator, j: *lookup.Join, q: plans.Aggregate, meta: *const schema.FileMetaData) !?*lookup.GroupJoin {
+/// Whether the query takes a group-join: the FK is a GROUP BY key and every other key is a build column (each group is
+/// one build slot) and every aggregate is one the slots fold; else the query groups as any other.
+fn groupJoinFits(j: *const lookup.Join, q: plans.Aggregate) bool {
     // An ANTI join's rows have no slot, and a LEFT join's misses none: their groups are the probe's own. A string or
     // composite key's slot gives back what its columns pack to, not the FK's value.
-    if (j.kind == .anti or j.kind == .left or !j.ownKey()) return null;
-    for (j.payloads) |p| if (p.deferred != null) return null;
-    const keys = q.keys orelse return null;
-    const outputs = q.outputs orelse return null;
+    if (j.kind == .anti or j.kind == .left or !j.ownKey()) return false;
+    for (j.payloads) |p| if (p.deferred != null) return false;
+    const keys = q.keys orelse return false;
+    const outputs = q.outputs orelse return false;
     // Build columns alone (GROUP BY a dimension attribute) gather many slots into one group.
     var by_fk = false;
     for (keys) |k| {
-        if (k != .col_ref) return null;
+        if (k != .col_ref) return false;
         const ci = k.col_ref.col_idx;
-        if (ci != j.fk_leaf and j.virtualPayload(ci) == null) return null;
+        if (ci != j.fk_leaf and j.virtualPayload(ci) == null) return false;
         by_fk = by_fk or ci == j.fk_leaf;
     }
-    if (!by_fk) return null;
+    if (!by_fk) return false;
     for (q.calls) |c| {
-        if (c.where != null or c.state or c.offset != 0 or c.as_date) return null;
+        if (c.where != null or c.state or c.offset != 0 or c.as_date) return false;
         switch (c.func) {
-            .sum, .count, .min, .max => if (c.result != .f64 and c.result != .i64) return null,
-            .avg => if (c.result != .avg_f64) return null,
-            else => return null,
+            .sum, .count, .min, .max => if (c.result != .f64 and c.result != .i64) return false,
+            .avg => if (c.result != .avg_f64) return false,
+            else => return false,
         }
     }
-    for (outputs) |o| if (o.derived != null) return null;
+    for (outputs) |o| if (o.derived != null) return false;
+    return true;
+}
+
+/// The group-join of a query that fits one (`groupJoinFits`). It copies the calls' arguments, so it is made from calls
+/// already tied to the query's program: the copies carry what ties them.
+fn groupJoin(gpa: std.mem.Allocator, j: *lookup.Join, q: plans.Aggregate, meta: *const schema.FileMetaData) !*lookup.GroupJoin {
+    const keys = q.keys.?;
+    const outputs = q.outputs.?;
     const G = lookup.GroupJoin;
     // Each array is the group-join's once `init` succeeds, and freed here when anything refuses before.
     const leaves = try gpa.alloc(usize, keys.len);

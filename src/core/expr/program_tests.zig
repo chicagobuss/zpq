@@ -257,6 +257,133 @@ test "uses over different rows are different nodes: AND, CASE arms, FILTER, WHER
     try testing.expectEqual(@as(usize, 2), countOp(keyed.prog, .mul));
 }
 
+/// The nodes of `op` in `prog` are `want`: said by name when not, as a count alone does not say which use failed.
+fn expectOps(label: []const u8, prog: *const program.Program, op: ast.Op, want: usize) !void {
+    const got = countOp(prog, op);
+    if (got != want) std.debug.print("{s}: {d} nodes of {s}, wanted {d}\n", .{ label, got, @tagName(op), want });
+    try testing.expectEqual(want, got);
+}
+
+/// `build`, naming the statement when it does not bind: an error alone does not say which of many statements it was.
+fn buildSaying(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !Built {
+    return build(a, file, sql) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), sql });
+        return err;
+    };
+}
+
+fn buildAggSaying(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !BuiltAgg {
+    return buildAgg(a, file, sql) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), sql });
+        return err;
+    };
+}
+
+test "a COALESCE argument is a use over the rows the earlier ones left NULL" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    // `100 // b` faults where `b` is 0. Under `coalesce(a, ...)` it is evaluated only where `a` is NULL.
+    const guarded = try buildSaying(a, &file, "SELECT coalesce(a, 100 // b) AS p, 100 // b AS q FROM 't'");
+    try expectOps("guarded", guarded.prog, .intdiv, 2);
+    // Another guard is another set of rows: `a` NULL against `c` NULL.
+    const other = try buildSaying(a, &file, "SELECT coalesce(a, 100 // b) AS p, coalesce(c, 100 // b) AS q FROM 't'");
+    try expectOps("other", other.prog, .intdiv, 2);
+    // Overlapping guards: after `a` alone, and after `a` and `c` both left NULL: each argument follows what came
+    // before it.
+    const overlap = try buildSaying(
+        a,
+        &file,
+        "SELECT coalesce(a, c, 100 // b) AS p, coalesce(a, 100 // b) AS q FROM 't'",
+    );
+    try expectOps("overlap", overlap.prog, .intdiv, 2);
+    const third = try buildSaying(
+        a,
+        &file,
+        "SELECT coalesce(a, c, 100 // b) AS p, coalesce(c, a, 100 // b) AS q FROM 't'",
+    );
+    try expectOps("third", third.prog, .intdiv, 2);
+    // The same guard over the same rows is one use, and so one node for the whole call.
+    const same = try buildSaying(a, &file, "SELECT coalesce(a, 100 // b) AS p, coalesce(a, 100 // b) AS q FROM 't'");
+    try expectOps("same", same.prog, .intdiv, 1);
+    try testing.expectEqual(same.prog.roots[0].node, same.prog.roots[1].node);
+    // The first argument is evaluated over the rows the call is: it is the unguarded use.
+    const first = try buildSaying(a, &file, "SELECT coalesce(100 // b, a) AS p, 100 // b AS q FROM 't'");
+    try expectOps("first", first.prog, .intdiv, 1);
+    // Under a CASE arm and under a COALESCE argument, nested: each narrows the one it sits in.
+    const nested = try buildSaying(a, &file, "SELECT coalesce(a, CASE WHEN c > 0 THEN 100 // b END) AS p, " ++
+        "CASE WHEN c > 0 THEN 100 // b END AS q FROM 't'");
+    try expectOps("nested", nested.prog, .intdiv, 2);
+    // The nodes keep the order the evaluator visits them in: the guard before what it guards.
+    const order = guarded.prog.roots[0].node;
+    try testing.expect(guarded.prog.operands(order)[0] < guarded.prog.operands(order)[1]);
+}
+
+test "a faulting operand is one node only where every use runs over the same rows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    // Positive: two uses over the same rows are one node.
+    const plain = try buildSaying(a, &file, "SELECT 10 // a AS p, 10 // a + 1 AS q FROM 't'");
+    try expectOps("plain", plain.prog, .intdiv, 1);
+    // CASE: the ELSE runs over the rows no arm took, so `10 // a` there is not the unguarded one.
+    const arms = try buildSaying(
+        a,
+        &file,
+        "SELECT CASE WHEN a = 0 THEN 0 ELSE 10 // a END AS p, 10 // a AS q FROM 't'",
+    );
+    try expectOps("arms", arms.prog, .intdiv, 2);
+    // The same guard twice is one use; another guard, or a longer one over the same ELSE, is another.
+    const guards = try buildSaying(a, &file, "SELECT CASE WHEN a = 0 THEN 0 ELSE 10 // a END AS p, " ++
+        "CASE WHEN a = 0 THEN 0 ELSE 10 // a END AS q, CASE WHEN b = 0 THEN 0 ELSE 10 // a END AS r, " ++
+        "CASE WHEN a = 0 THEN 0 WHEN c = 0 THEN 1 ELSE 10 // a END AS t FROM 't'");
+    try expectOps("guards", guards.prog, .intdiv, 3);
+    try testing.expectEqual(guards.prog.roots[0].node, guards.prog.roots[1].node);
+    // An arm's value runs over the rows its condition took, the ELSE over those no arm took.
+    const values = try buildSaying(
+        a,
+        &file,
+        "SELECT CASE WHEN a > 0 THEN 10 // a ELSE 10 // a END AS p, 10 // a AS q FROM 't'",
+    );
+    try expectOps("values", values.prog, .intdiv, 3);
+    // AND: the second conjunct runs over the rows the first kept; each OR operand over the rows the OR was entered
+    // with.
+    const disjoint = try buildSaying(
+        a,
+        &file,
+        "SELECT a AS p FROM 't' WHERE (a != 0 AND 10 // a > 1) OR (b != 0 AND 10 // a > 2)",
+    );
+    try expectOps("disjoint", disjoint.prog, .intdiv, 2);
+    // Overlapping guards: after `a != 0`, and after `a != 0` and `c != 0`.
+    const overlap = try buildSaying(
+        a,
+        &file,
+        "SELECT a AS p FROM 't' WHERE (a != 0 AND c != 0 AND 10 // a > 1) OR (a != 0 AND 10 // a > 2)",
+    );
+    try expectOps("overlap", overlap.prog, .intdiv, 2);
+    // The same guard twice is the same rows twice: one node, and the OR's operands are one conjunction.
+    const twice = try buildSaying(
+        a,
+        &file,
+        "SELECT a AS p FROM 't' WHERE (a != 0 AND 10 // a > 1) OR (a != 0 AND 10 // a > 1)",
+    );
+    try expectOps("twice", twice.prog, .intdiv, 1);
+    try testing.expectEqual(@as(usize, 1), countTag(twice.prog, .pred_and));
+    // The WHERE and the select list are different rows: the unguarded use shares with none of the guarded ones.
+    const crossing = try buildSaying(a, &file, "SELECT 10 // a AS p FROM 't' WHERE (a != 0 AND 10 // a > 1) OR a = 0");
+    try expectOps("crossing", crossing.prog, .intdiv, 2);
+    // An aggregate under a FILTER reads its argument over the rows the FILTER kept.
+    const filtered = try buildAggSaying(
+        a,
+        &file,
+        "SELECT sum(10 // a) AS s, sum(10 // a) FILTER (WHERE a != 0) AS t, " ++
+            "sum(10 // a) FILTER (WHERE b != 0) AS u FROM 't'",
+    );
+    try expectOps("filtered", filtered.prog, .intdiv, 3);
+}
+
 test "two predicate leaves that differ only in their stored form are two nodes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -711,6 +838,100 @@ test "a query with no expression builds no program and draws nothing" {
     const roots: program_check.RowRoots = .{};
     _ = try roots.attach(a, &file, &ledger);
     try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+}
+
+/// What a bind left on the budget and whether it tied its trees, with the check off or on.
+const Outcome = struct { tied: bool, used: usize, peak: usize };
+
+fn bindOutcome(
+    file: *const schema.FileMetaData,
+    sql: []const u8,
+    limit: usize,
+    engaged: bool,
+    check_scratch: std.mem.Allocator,
+) !Outcome {
+    const saved = program_check.forced;
+    program_check.forced = engaged;
+    defer program_check.forced = saved;
+    var trees = std.heap.ArenaAllocator.init(testing.allocator);
+    defer trees.deinit();
+    var bind = std.heap.ArenaAllocator.init(testing.allocator);
+    defer bind.deinit();
+    const roots = try bindRows(trees.allocator(), file, sql);
+    var ledger: memory.SharedBudget = .{ .limit = limit };
+    _ = try program_check.attach(bind.allocator(), file, .{ .budget = &ledger, .check_scratch = check_scratch }, roots);
+    const tied = roots.items[0].expr.ref() != null;
+    const out: Outcome = .{ .tied = tied, .used = ledger.used.load(.monotonic), .peak = ledger.peak.load(.monotonic) };
+    if (tied) ledger.release(roots.items[0].expr.ref().?.program.charged);
+    try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    return out;
+}
+
+test "the check's own memory never comes from the query's budget" {
+    var files = std.heap.ArenaAllocator.init(testing.allocator);
+    defer files.deinit();
+    const file = try testFile(files.allocator());
+    const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't' WHERE a * 2 > b";
+    // Every budget from far too small to plenty: a checked bind refuses where an unchecked one does, draws as much and
+    // peaks as high, so the check cannot turn a query the budget would take into a refused one, or the reverse.
+    var limit: usize = 64;
+    var tied: usize = 0;
+    while (limit <= 1 << 20) : (limit *= 2) {
+        const off = try bindOutcome(&file, sql, limit, false, std.heap.page_allocator);
+        const on = try bindOutcome(&file, sql, limit, true, std.heap.page_allocator);
+        try testing.expectEqual(off, on);
+        if (on.tied) tied += 1;
+    }
+    try testing.expect(tied > 0 and tied < 15);
+}
+
+test "an allocation that fails in the check's own memory stops the bind and gives the budget back" {
+    var files = std.heap.ArenaAllocator.init(testing.allocator);
+    defer files.deinit();
+    const file = try testFile(files.allocator());
+    const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't' WHERE a * 2 > b";
+    var failures: usize = 0;
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        const got = bindOutcome(&file, sql, 1 << 20, true, failing.allocator());
+        if (got) |_| break else |err| {
+            // The helper asserts the ledger is back at zero whenever it returns; here it never got that far, so the
+            // bind itself must have left nothing drawn.
+            try testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        }
+    }
+    try testing.expect(failures > 2);
+}
+
+/// Roots that were never added: a query that says it expects `want` of them and a builder given none.
+const Silent = struct {
+    want: usize,
+    pub fn add(_: Silent, _: *program.Builder) program.Error!void {}
+    pub fn expected(self: Silent, a: std.mem.Allocator) std.mem.Allocator.Error![]const program_check.Expected {
+        const out = try a.alloc(program_check.Expected, self.want);
+        for (out, 0..) |*o, i| o.* = .{ .kind = .select, .index = @intCast(i), .tree = .{} };
+        return out;
+    }
+    pub fn compound(_: Silent) bool {
+        return true;
+    }
+};
+
+test "a query that expects roots and builds no node fails the check; one that expects none has nothing to say" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    const saved = program_check.forced;
+    program_check.forced = true;
+    defer program_check.forced = saved;
+    try testing.expectError(error.ProgramMismatch, program_check.attach(a, &file, .{}, Silent{ .want = 2 }));
+    try testing.expectEqual(@as(usize, 0), try program_check.attach(a, &file, .{}, Silent{ .want = 0 }));
+    // A private ledger's draw is nobody's to give back: a bind with no ledger returns no charge.
+    const roots = try bindRows(a, &file, "SELECT a * b + c AS v FROM 't'");
+    try testing.expectEqual(@as(usize, 0), try program_check.attach(a, &file, .{}, roots));
 }
 
 test "a column far out in a wide schema costs the columns a node reads, not the schema's width" {

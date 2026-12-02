@@ -196,19 +196,26 @@ plan-time questions ask, and per column). A difference stops the query at bind w
 the property and the node; every difference is also written to the parity log.
 
 Every `cases` stage sets the switch for the runner and for each CLI the runner starts, and gives them one log
-(`ZPQ_EXPR_PARITY_LOG`) that the runner begins with its own marker. The run's verdict reads the log, not the cases' exit
-codes, so a CLI that reports the stop as a declared refusal hides nothing. **The run fails**, whatever its cases
-reported, when the log cannot be read or lacks the marker, a program differed from its tree or had other roots than its
-query, a bound query has no program (a shape the builder has no node for), or a plan-time question (`mentions`,
-`mark_set`, `exact_tree`, `float_safe`, `range`, `collect_columns`, `append_columns`) was answered by the tree with no
-declared reason. A declared deferral is counted as one, by reason, and not as coverage; binds that ended with no program
-for a budget refusal or a tree already tied to another program are reported. `tools/check/parity.zig` holds the verdict
-and its own cases (`zpq-check --self-test` runs them).
+(`ZPQ_EXPR_PARITY_LOG`) that the runner begins with its own marker. Each process opens an account in the log as it
+starts (`open`) and closes it as it ends (`close`, with the counts of what it answered), on every exit path the CLI has,
+a refusal included. The run's verdict reads the log, not the cases' exit codes, so a CLI that reports the stop as a
+declared refusal hides nothing. **The run fails**, whatever its cases reported, when the log cannot be read or lacks the
+marker; when a process opened an account and never closed it; when the log holds the account of fewer processes than
+the runner started (a log with nothing but the marker is right only for a run that started none); when a program
+differed from its tree or had other roots than its query; when a bound query has no program (a shape the builder has no
+node for); or when a plan-time question (`mentions`, `mark_set`, `exact_tree`, `float_safe`, `range`,
+`collect_columns`, `append_columns`) was answered by the tree with no declared reason, whether counted at the end of its
+process or noted as it happened (`fallback`, which stands alone: the process may not have lived to count). A declared
+deferral is counted as one, by reason, and not as coverage; binds that ended with no program for a budget refusal or a
+tree already tied to another program are reported. `tools/check/parity.zig` holds the verdict and its own cases
+(`zpq-check --self-test` runs them).
 
-`ZPQ_EXPR_PARITY_INJECT=property|root|operand` corrupts every program built, to show the gate red; with
+`ZPQ_EXPR_PARITY_INJECT=property|root|operand` corrupts every program built, to show the gate red; `undeclared` makes a
+process answer its declared deferrals as gaps, and `unclosed` has it leave its account open. With
 `ZPQ_EXPR_PARITY_TRACE=1` a stack trace is printed at the first question each walker answers from the tree. With the
 check engaged a bind with no query ledger builds its program under a ledger of its own, so every route is held to its
-trees; without it, such a bind builds none and the tree answers.
+trees; without it, such a bind builds none and the tree answers. The check's own memory (visits, expected roots,
+comparison maps) never comes from a query's ledger, so a checked bind refuses where an unchecked one does.
 
 ## Tiers
 

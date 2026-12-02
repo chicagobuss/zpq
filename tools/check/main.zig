@@ -265,13 +265,15 @@ const Run = struct {
     refusals: usize = 0,
     declared_refusals: usize = 0,
     known_red: usize = 0,
+    /// CLI processes started to run cases: what the expression program's parity log owes accounts of (`parity.zig`).
+    spawned: u64 = 0,
 };
 
 /// What the expression program's parity check did in this run (`parity.zig`), added up from the log every process
-/// wrote. The run fails here, whatever its cases reported, when the log is not the one this runner started, a program differed
-/// from its tree or had other roots than its query, or a plan-time question was answered by the tree with no declared
-/// reason.
-fn parityGate(arena: std.mem.Allocator, io: std.Io, path: []const u8) bool {
+/// wrote. The run fails here, whatever its cases reported, when the log is not the one this runner started, a process
+/// left its account open or too few of the processes the run started are in it, a program differed from its tree or
+/// had other roots than its query, or a plan-time question was answered by the tree with no declared reason.
+fn parityGate(arena: std.mem.Allocator, io: std.Io, path: []const u8, spawned: u64) bool {
     // The check reads its switch from the environment through libc, which this OS does not give it: a run that asked
     // for parity there has none, and says so.
     if (comptime @import("builtin").os.tag == .windows) {
@@ -282,7 +284,7 @@ fn parityGate(arena: std.mem.Allocator, io: std.Io, path: []const u8) bool {
         std.debug.print("check: expr program parity FAILED: the log {s} cannot be read: no evidence\n", .{path});
         return false;
     };
-    const summary = parity.read(text);
+    const summary = parity.read(text, spawned);
     parity.print(summary);
     if (summary.failure()) |why| {
         std.debug.print("check: expr program parity FAILED: {s}\n", .{why});
@@ -400,7 +402,10 @@ pub fn main(init: std.process.Init) !void {
     // The expression program's parity check (`core/expr/program_check.zig`) logs to this file from every process of the
     // run, this one and the CLI children; it starts empty so the summary below is this run's alone.
     const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
-    if (parity_log) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = parity.marker ++ "\n" });
+    if (parity_log) |path| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = parity.marker ++ "\n" });
+        zpq.core.expr.program_check.begin();
+    }
     var ctx: engine.Context = .{ .gpa = gpa, .env = init.minimal.environ, .io = io };
     forcing.cli_overrides = forced.items;
     forcing.observe = parity_case != null;
@@ -505,7 +510,7 @@ pub fn main(init: std.process.Init) !void {
     var parity_ok = true;
     if (parity_log) |path| {
         zpq.core.expr.program_check.flush();
-        parity_ok = parityGate(arena, io, path);
+        parity_ok = parityGate(arena, io, path, run.spawned);
     }
     std.debug.print("check: {d}/{d} checks match\n", .{ run.matched, run.total });
     std.debug.print("check: expected {d}\n", .{run.expected});
@@ -1298,6 +1303,7 @@ fn runCli(
         const at = std.mem.indexOfScalar(u8, entry, '=').?;
         try env.put(entry[0..at], entry[at + 1 ..]);
     }
+    run.spawned += 1;
     const out = try oracle_mod.captureTimed(run.gpa, run.io, argv.items, &env, c.timeout_s);
     defer run.gpa.free(out.stdout);
     defer run.gpa.free(out.stderr);

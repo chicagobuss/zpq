@@ -1829,6 +1829,121 @@ test "a join whose group-join the budget refuses frees what it allocated, reques
     }
 }
 
+/// A join's probe bound through the plan cache as the engine binds it: the join prepared on a ledger, the probe's
+/// footer extended with the build's columns. What `engine/aggregate.zig` does before a scan.
+fn boundJoin(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    sql: []const u8,
+    fact: []const u8,
+    ledger: *@import("../core/memory.zig").SharedBudget,
+    cache: *@import("bound_plan.zig").Cache,
+) !struct { prepared: *@import("join.zig").Prepared, query: *const @import("bound_plan.zig").Query } {
+    const sql_parser = @import("../core/expr/sql_parser.zig");
+    const engine_join = @import("join.zig");
+    var schemas: engine_join.LocalSchemas = .{ .arena = arena };
+    defer schemas.deinit();
+    const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{
+        .ctx = &schemas,
+        .footer = engine_join.LocalSchemas.footer,
+    })).?;
+    const args: engine_types.QueryArgs = .{
+        .inputs = &.{fact},
+        .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+        .aggregate = pq.aggregate_str,
+        .filter = pq.filter_str,
+        .group_by = pq.group_by_str,
+        .select = pq.select_str,
+        .select_cols = pq.select_cols,
+        .result_order = pq.result_order,
+        .parallelism = 1,
+        .trust_stats = true,
+    };
+    const p = (try engine_join.prepare(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, arena, args, ledger)).?;
+    errdefer p.release();
+    const bytes = try metadata.readFileSlice(fact, arena);
+    var meta = try metadata.open(arena, bytes);
+    try p.extend(arena, &meta);
+    const query = try cache.get(p.source(args.plan_source.?), arena, &meta, null, .{
+        .trust_stats = true,
+        .nested_output = false,
+    });
+    return .{ .prepared = p, .query = query };
+}
+
+test "a join's program is built from its final trees: trust, fetches and the group-join's copied calls" {
+    const fact = "ci/fixtures/parquet/full_match.parquet"; // `ts` unique, `b` INT32, `n` INT64
+    std.Io.Dir.cwd().access(std.testing.io, fact, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const memory = @import("../core/memory.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().copyFile(fact, tmp.dir, "dim.parquet", std.testing.io, .{});
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dim = try std.fmt.bufPrint(&path_buf, "{s}/dim.parquet", .{tmp.path});
+
+    // A group-join: the plan cache binds with `--trust-stats`, and the group-join copies the calls' arguments.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const sql = try std.fmt.allocPrint(arena, "SELECT f.ts, sum(f.b * 2) AS s FROM '{s}' f JOIN '{s}' d " ++
+            "ON f.ts = d.ts WHERE f.b > 3 GROUP BY f.ts", .{ fact, dim });
+        var ledger: memory.SharedBudget = .{ .limit = 1 << 28 };
+        var cache: @import("bound_plan.zig").Cache = .{ .ledger = &ledger };
+        const got = try boundJoin(gpa, arena, sql, fact, &ledger, &cache);
+        defer got.prepared.release();
+        const bound = got.query.aggregate;
+        const tied = bound.calls[0].arg.?.ref() orelse return error.TestUnexpectedResult;
+        const group = got.prepared.main.join.group orelse return error.TestUnexpectedResult;
+        // The copy the group-join keeps is tied to the same node of the same program as the call it copied.
+        const copied = group.calls[0].arg.?.ref() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(tied.program, copied.program);
+        try std.testing.expectEqual(tied.node, copied.node);
+        // The program holds the predicate as the trust rewrite made it, not as the probe first bound it.
+        var leaves: usize = 0;
+        for (tied.program.nodes) |n| if (n.tag == .pred_leaf) switch (tied.program.attrs[n.aux].leaf) {
+            .int32 => |l| {
+                try std.testing.expect(l.trust_stats);
+                leaves += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(@as(usize, 1), leaves);
+        // The cache left it alone: one program, built by the join, and nothing for the cache to give back.
+        try std.testing.expectEqual(@as(usize, 0), cache.held);
+        try std.testing.expect(ledger.used.load(.monotonic) >= tied.program.charged);
+    }
+    // Not a group-join (an aggregate with a FILTER): the keys carry their fetches, and the program holds each key as
+    // the query finally has it.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const sql = try std.fmt.allocPrint(arena, "SELECT f.ts, d.n AS dn, sum(f.b * 2) FILTER (WHERE f.b > 5) AS s " ++
+            "FROM '{s}' f JOIN '{s}' d ON f.ts = d.ts WHERE f.b > 3 GROUP BY f.ts, d.n", .{ fact, dim });
+        var ledger: memory.SharedBudget = .{ .limit = 1 << 28 };
+        var cache: @import("bound_plan.zig").Cache = .{ .ledger = &ledger };
+        const got = try boundJoin(gpa, arena, sql, fact, &ledger, &cache);
+        defer got.prepared.release();
+        try std.testing.expect(got.prepared.main.join.group == null);
+        const bound = got.query.aggregate;
+        const tied = bound.calls[0].arg.?.ref() orelse return error.TestUnexpectedResult;
+        var fetched: usize = 0;
+        for (bound.keys.?, 0..) |key, i| {
+            var node: ?u32 = null;
+            for (tied.program.roots) |r| if (r.kind == .key and r.index == i) {
+                node = r.node;
+            };
+            const held = tied.program.attrs[tied.program.nodes[node.?].aux].col;
+            try std.testing.expect(std.meta.eql(key.col_ref, held));
+            if (key.col_ref.fetch != null) fetched += 1;
+        }
+        // The fetch is what makes the second key read from the first: it was in the program the moment it was built.
+        try std.testing.expect(fetched > 0);
+    }
+}
+
 test "concurrent builds the budget refuses at any point free what they allocated" {
     // Two dimensions build at once (`engine/join.zig` `Task`), each part's keys and codes outside its arena
     // (`join/lookup.zig` `Part.freeLarge`): a budget that runs out anywhere in either build leaks nothing.

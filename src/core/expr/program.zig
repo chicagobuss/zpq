@@ -442,9 +442,10 @@ pub const RootTree = struct { expr: ?*const ast.Expr = null, filter: ?*const fil
 
 /// What narrows the rows a context stands for, or where they start. The roots are the rows each clause is evaluated
 /// over; the rest are the ways the evaluators narrow them: an AND's conjunct runs over the rows the ones before it
-/// kept,
-/// a CASE condition over the rows no earlier arm took, an arm's value over the rows its condition took, and an
-/// aggregate's argument over the rows its FILTER kept.
+/// kept, a COALESCE argument over the rows every earlier one left NULL, a CASE condition over the rows no earlier arm
+/// took, an arm's value over the rows its condition took, and an aggregate's argument over the rows its FILTER kept.
+/// Those are the only places the evaluators restrict the rows of an operand, so a use under one is never one node with
+/// a use outside it: its faults (`100 // b` where `b` is 0) count only on the rows it is evaluated over.
 const CtxTag = enum(u32) {
     root_select = 1,
     root_key,
@@ -453,6 +454,7 @@ const CtxTag = enum(u32) {
     root_sort,
     root_residual,
     and_after,
+    coalesce_after,
     case_after,
     case_taken,
     filtered,
@@ -499,6 +501,9 @@ pub const Builder = struct {
     /// Filled when the caller wants to check the program against the tree (`program_check.zig`).
     visits: ?std.ArrayList(Visit) = null,
     filter_visits: ?std.ArrayList(FilterVisit) = null,
+    /// Where the visit lists grow: the check's own memory, apart from the scratch a query's budget pays for, so a
+    /// checked build draws what an unchecked one does. Null: the builder's scratch.
+    check_tmp: ?std.mem.Allocator = null,
     stats: Stats = .{},
     /// Set when the build stopped at a tree another program already owns.
     tied: bool = false,
@@ -1144,7 +1149,7 @@ pub const Builder = struct {
             return error.ProgramUnsupported;
         }
         self.stats.visited += 1;
-        if (self.visits) |*v| try v.append(self.tmp, .{ .expr = e, .node = node });
+        if (self.visits) |*v| try v.append(self.check_tmp orelse self.tmp, .{ .expr = e, .node = node });
     }
 
     fn stepExpr(self: *Builder, top: usize, f: Frame, e: *const ast.Expr) Error!void {
@@ -1196,8 +1201,19 @@ pub const Builder = struct {
                 },
             },
             .call => |c| if (f.step < c.args.len) {
+                // `coalesce` evaluates each argument over the rows every earlier one left NULL (`evalCoalesceAny`), so
+                // a later argument is a use over fewer rows than the same expression outside it, or after other
+                // arguments. Every other function evaluates its arguments over the rows it is evaluated over.
+                var at = f.ctx;
+                if (c.func == .coalesce) {
+                    if (f.step > 0) {
+                        const prev = self.results.items[self.results.items.len - 1];
+                        self.frames.items[top].run = try self.contextOf(f.run, .coalesce_after, &.{prev});
+                    }
+                    at = self.frames.items[top].run;
+                }
                 self.frames.items[top].step = f.step + 1;
-                try self.pushChild(f, .{ .expr = c.args[f.step] }, f.ctx);
+                try self.pushChild(f, .{ .expr = c.args[f.step] }, at);
             } else {
                 const n = c.args.len;
                 const operands = self.results.items[self.results.items.len - n ..];
@@ -1349,7 +1365,7 @@ pub const Builder = struct {
 
     fn visitFilter(self: *Builder, fl: *const filter_ast.Filter, node: u32) Error!void {
         self.stats.visited += 1;
-        if (self.filter_visits) |*v| try v.append(self.tmp, .{ .filter = fl, .node = node });
+        if (self.filter_visits) |*v| try v.append(self.check_tmp orelse self.tmp, .{ .filter = fl, .node = node });
     }
 
     // -----------------------------------------------------------------------------------------------------------------

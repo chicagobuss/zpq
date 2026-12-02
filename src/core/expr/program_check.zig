@@ -21,8 +21,13 @@
 //! Engagement: `ZPQ_EXPR_PARITY=1` in the environment of any zpq process (the check runner sets it for every case it
 //! runs, in-process or as a child). `ZPQ_EXPR_PARITY_LOG=path` appends what each process did, so a run's evidence can
 //! be added up across processes. `ZPQ_EXPR_PARITY_TRACE=1` prints a stack trace at the first question each walker
-//! answers from the tree. `ZPQ_EXPR_PARITY_INJECT=property|root|operand` corrupts every program built, to show the
-//! gate turns red (a negative control for the gate itself).
+//! answers from the tree. `ZPQ_EXPR_PARITY_INJECT=property|root|operand` corrupts every program built, and
+//! `undeclared|unclosed` make a process answer a declared deferral as a gap, or not close its account, to show the
+//! gate turns red (negative controls for the gate itself).
+//!
+//! Each process that runs with the check engaged opens an account in the log as it starts (`begin`) and closes it as
+//! it ends (`flush`), on every exit path it has: the gate fails a log with an account left open, because what that
+//! process answered is then unknown.
 //!
 //! A query's budget: the program and the work of building it draw from the query's ledger before they allocate
 //! (`Options.budget`). A bind that has no ledger builds none in production, and the tree answers; with the check
@@ -63,9 +68,12 @@ const walkers = @typeInfo(Walker).@"enum".field_names.len;
 /// Routes that answer from the tree on purpose, for now, with the reason each is deferred and who owns the change:
 /// - `late_projection`: an INT96 column written back is wrapped in a new `store_timestamp_ns` call after bind
 ///   (`engine/projection.zig`), a node no program has. Owner: the row-output evaluator (EC3).
-/// - `join_residual`: the join wrapper plans its residual conjuncts inside its own bind, before the plan cache can
-///   build the program (`engine/join.zig`). Owner: the join wrapper's bind order, a decision for the campaign lead.
-pub const Deferral = enum { late_projection, join_residual };
+/// - `join_residual`: the join wrapper plans its residual conjuncts inside its own bind, before the program of the
+///   final trees is built (`engine/join.zig`). Owner: the join wrapper's bind order, a decision for the campaign lead.
+/// - `join_float_key`: the join wrapper refuses a FLOAT or DOUBLE group key before anything else of the query is bound,
+///   and names the key's column in the refusal from its tree. A refused query has no program, and builds none for
+///   a diagnostic. Owner: none; the question dies with the refusal.
+pub const Deferral = enum { late_projection, join_residual, join_float_key };
 const deferrals = @typeInfo(Deferral).@"enum".field_names.len;
 
 var env_state: Atomic(u8) = .init(0);
@@ -125,7 +133,7 @@ pub fn engaged() bool {
 pub fn fallback(e: ast.Expr, walker: Walker) void {
     // A leaf has no program and needs none: its answer is one step.
     if (checking or e == .literal or e == .col_ref or !engaged()) return;
-    const reason: ?Deferral = deferral orelse
+    const reason: ?Deferral = if (injected("undeclared")) null else deferral orelse
         if (e == .call and e.call.func == .store_timestamp_ns) .late_projection else null;
     if (reason) |r| {
         _ = deferred_counts[@backingInt(r)].fetchAdd(1, .monotonic);
@@ -145,10 +153,22 @@ pub fn fallback(e: ast.Expr, walker: Walker) void {
     }
 }
 
-/// Write this process's counts to the log: `questions walker=answered_by_program/answered_by_tree` and
-/// `deferred reason=count`. A process calls it as it ends.
+/// This process's account in the log: 0 not opened, 1 open, 2 closed.
+var account: Atomic(u8) = .init(0);
+
+/// Open this process's account in the log (`open`): the gate expects a `close` for it. A process calls it as it starts.
+pub fn begin() void {
+    if (!engaged()) return;
+    if (account.fetchMax(1, .monotonic) == 0) appendLog("open\n");
+}
+
+/// Write this process's counts to the log, `questions walker=answered_by_program/answered_by_tree` and
+/// `deferred reason=count`, and close its account (`close`). A process calls it as it ends, whichever way it ends: a
+/// refusal that exits early is the path a query's answers are most easily lost on. Once only.
 pub fn flush() void {
     if (!engaged()) return;
+    if (injected("unclosed")) return;
+    if (account.fetchMax(2, .monotonic) != 1) return;
     var buf: [384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     w.writeAll("questions") catch return;
@@ -180,6 +200,13 @@ pub fn flush() void {
         d.writeAll("\n") catch return;
         appendLog(d.buffered());
     }
+    appendLog("close\n");
+}
+
+/// Whether `ZPQ_EXPR_PARITY_INJECT` names `what`: a negative control for the gate.
+fn injected(comptime what: []const u8) bool {
+    const v = getenv("ZPQ_EXPR_PARITY_INJECT") orelse return false;
+    return std.mem.eql(u8, v, what);
 }
 
 /// Append a line to the parity log (a no-op without `ZPQ_EXPR_PARITY_LOG`): the runner marks its own start with one,
@@ -325,6 +352,16 @@ const Checker = struct {
                     self.expectEqual("call result", node, c.result_type, prog.attrs[n.aux].call.result_type);
                     self.expectEqual("call dec", node, c.dec, prog.attrs[n.aux].call.dec);
                     self.expectEqual("call lenient", node, c.lenient, prog.attrs[n.aux].call.lenient);
+                    const have = prog.attrs[n.aux].call;
+                    self.expectEqual("call part", node, c.part, have.part);
+                    self.expectEqual("call diff", node, c.diff, have.diff);
+                    self.expectEqual("call math", node, c.math, have.math);
+                    self.expectEqual("call str_test", node, c.str_test, have.str_test);
+                    // Which compiled forms the bound call carries: replace, extract, format, match.
+                    const compiled = @as(u4, @intFromBool(c.replace != null)) |
+                        @as(u4, @intFromBool(c.extract != null)) << 1 |
+                        @as(u4, @intFromBool(c.format != null)) << 2 | @as(u4, @intFromBool(c.match != null)) << 3;
+                    self.expectEqual("call compiled", node, compiled, have.compiled);
                 }
             },
             .case_ => |k| {
@@ -612,8 +649,8 @@ pub fn run(
 }
 
 /// A negative control for the gate: corrupt the program the way `ZPQ_EXPR_PARITY_INJECT` says, so a run shows the gate
-/// red. `property` flips a derived fact of the first node, `root` drops the last root, `operand` points the first
-/// binary node's operands at each other.
+/// red. `property` flips a derived fact of the first node, `root` drops the last root, `operand` swaps the first
+/// binary node's operands. (`undeclared` and `unclosed` act on the log, in `fallback` and `flush`.)
 fn inject(prog: *const program.Program) void {
     const what = getenv("ZPQ_EXPR_PARITY_INJECT") orelse return;
     if (prog.nodes.len == 0) return;
@@ -640,6 +677,9 @@ pub const Options = struct {
     budget: ?*memory.SharedBudget = null,
     /// Where the scratch of building comes from, drawn through the budget first. Tests give one that fails.
     scratch: std.mem.Allocator = std.heap.page_allocator,
+    /// Where the check's own memory comes from (the visits, the roots it expects, its comparison maps): never drawn
+    /// from the budget, so a checked bind refuses where an unchecked one does and leaves the ledger as it does.
+    check_scratch: std.mem.Allocator = std.heap.page_allocator,
 };
 
 /// Why a bind did not end with its trees tied to a program.
@@ -679,22 +719,40 @@ pub fn attach(
     var charged: memory.Charged = .{ .child = opts.scratch, .budget = budget, .grow_in_place = false };
     var scratch = std.heap.ArenaAllocator.init(charged.allocator());
     defer scratch.deinit();
+    var verify = std.heap.ArenaAllocator.init(opts.check_scratch);
+    defer verify.deinit();
     var b = program.Builder.init(arena, scratch.allocator(), file, check);
     b.budget = budget;
+    if (check) b.check_tmp = verify.allocator();
     roots.add(&b) catch |err| return stop(err, &charged, &b);
-    // No expression anywhere in the query: nothing to build, and nothing a check could say.
-    if (b.nodes.items.len == 0) return 0;
+    if (b.nodes.items.len == 0) {
+        // No expression anywhere in the query: nothing to build, and no root a program should have held.
+        if (check) try emptyProgram((try roots.expected(verify.allocator())).len);
+        return 0;
+    }
     const prog = b.finish() catch |err| return stop(err, &charged, &b);
     var kept = false;
     defer if (!kept) budget.release(prog.charged);
     if (check) {
         inject(prog);
-        const expected = try roots.expected(scratch.allocator());
-        try run(scratch.allocator(), &b, prog, file, expected);
+        const expected = try roots.expected(verify.allocator());
+        try run(verify.allocator(), &b, prog, file, expected);
     }
     b.attach(prog);
     kept = true;
-    return prog.charged;
+    // What a private ledger drew is nobody's to give back.
+    return if (opts.budget != null) prog.charged else 0;
+}
+
+/// A builder that made no node holds no root, so a query that expects any is one whose roots were never added.
+fn emptyProgram(expected: usize) Error!void {
+    if (expected == 0) return;
+    _ = counters.mismatched.fetchAdd(1, .monotonic);
+    std.debug.print("expr program parity: root count differs at node 0 (tree {d}, array 0)\n", .{expected});
+    var buf: [128]u8 = undefined;
+    const fmt = "program roots=0 expected={d} visited=0 nodes=0 shared=0 compared=1 mismatched=1\n";
+    appendLog(std.fmt.bufPrint(&buf, fmt, .{expected}) catch return error.ProgramMismatch);
+    return error.ProgramMismatch;
 }
 
 fn stop(err: program.Error, charged: *const memory.Charged, b: *const program.Builder) Error!usize {

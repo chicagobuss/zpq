@@ -90,18 +90,35 @@ pub const Run = struct {
         }
     }
 
+    /// A pivot that does not depend on the order the entries arrive in: the median of three, drawn by a fixed generator.
+    /// The middle element was the extreme one at every pass on input that improves group after group (a descending
+    /// column read in ascending order), which spent the depth guard and then a full sort on each trim. Any pivot keeps
+    /// the same `keep` entries (the order is total), so the choice cannot change a byte.
+    fn pivotOf(self: *const Run, lo: usize, hi: usize, state: *u64) sample.Entry {
+        var picks: [3]sample.Entry = undefined;
+        for (&picks) |*pick| {
+            state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
+            pick.* = self.entries.items[lo + @as(usize, @intCast((state.* >> 33) % (hi - lo)))];
+        }
+        if (self.less(picks[1], picks[0])) std.mem.swap(sample.Entry, &picks[0], &picks[1]);
+        if (self.less(picks[2], picks[1])) std.mem.swap(sample.Entry, &picks[1], &picks[2]);
+        if (self.less(picks[1], picks[0])) std.mem.swap(sample.Entry, &picks[0], &picks[1]);
+        return picks[1];
+    }
+
     /// Partition around the full key and source position. The depth guard bounds adversarial inputs.
     fn trim(self: *Run) void {
         var lo: usize = 0;
         var hi = self.entries.items.len;
         var depth: usize = 2 * @as(usize, @bitSizeOf(usize));
+        var state: u64 = 0x9e3779b97f4a7c15;
         while (lo < hi and self.keep > lo and self.keep < hi) {
             if (depth == 0) {
                 std.mem.sortUnstable(sample.Entry, self.entries.items[lo..hi], self, less);
                 break;
             }
             depth -= 1;
-            const pivot = self.entries.items[lo + (hi - lo) / 2];
+            const pivot = self.pivotOf(lo, hi, &state);
             var i = lo;
             var left = lo;
             var right = hi;
@@ -282,6 +299,24 @@ test "worker entries remember their item, and giving the entries back keeps the 
         try t.expect(budget.used.load(.monotonic) < held);
         try t.expect(budget.used.load(.monotonic) >= tails);
     }
+}
+
+test "trimming keeps the best entries of input that improves group after group" {
+    const t = std.testing;
+    var budget: memory.SharedBudget = .{ .limit = 64 << 20 };
+    const keep: usize = 1000;
+    var run = Run.init(t.allocator, &budget, 0, keep, 128);
+    defer run.deinit();
+    // Eleven groups of 1,000 rows, each wholly better than the last, ascending within: a descending column in order.
+    for (0..11) |g| for (0..1000) |i| {
+        var bytes: [24]u8 = @splat('a');
+        std.mem.writeInt(u64, bytes[16..24], (10 - g) * 1_000_000 + i, .big);
+        try run.offer(&bytes, .{ .file = 0, .rg = @intCast(g), .ord = @intCast(i) });
+    };
+    run.finish();
+    try t.expectEqual(keep, run.entries.items.len);
+    // The best group is the last: every entry kept is one of its rows.
+    for (run.entries.items) |entry| try t.expectEqual(@as(u32, 10), std.mem.readInt(u32, entry.key.position[4..8], .big));
 }
 
 test "worker run allocation failures release all charged memory" {

@@ -341,6 +341,7 @@ const Checker = struct {
                     self.operand("right", node, n.b, b.right);
                     self.expectEqual("op", node, b.op, prog.attrs[n.aux].bin.op);
                     self.expectEqual("binop dec", node, b.dec, prog.attrs[n.aux].bin.dec);
+                    self.expectEqual("binop int", node, b.int, prog.attrs[n.aux].bin.int);
                 }
             },
             .call => |c| {
@@ -680,7 +681,17 @@ pub const Options = struct {
     /// Where the check's own memory comes from (the visits, the roots it expects, its comparison maps): never drawn
     /// from the budget, so a checked bind refuses where an unchecked one does and leaves the ledger as it does.
     check_scratch: std.mem.Allocator = std.heap.page_allocator,
+    /// Force the register evaluator on the program's aggregate arguments (`Program.registers`). Null: whatever the
+    /// environment says (`registersRequested`).
+    registers: ?bool = null,
 };
+
+/// Whether the environment forces the register evaluator: `ZPQ_EXPR_REGISTERS` set to anything but `0`. Read where a
+/// program is made, so a process that sets it per query changes the next bind and nothing already bound.
+pub fn registersRequested() bool {
+    const v = getenv("ZPQ_EXPR_REGISTERS") orelse return false;
+    return v.len > 0 and !std.mem.eql(u8, v, "0");
+}
 
 /// Why a bind did not end with its trees tied to a program.
 const Skip = enum { refused, unsupported, tied, unbudgeted };
@@ -723,6 +734,7 @@ pub fn attach(
     defer verify.deinit();
     var b = program.Builder.init(arena, scratch.allocator(), file, check);
     b.budget = budget;
+    b.registers = opts.registers orelse registersRequested();
     if (check) b.check_tmp = verify.allocator();
     roots.add(&b) catch |err| return stop(err, &charged, &b);
     if (b.nodes.items.len == 0) {
@@ -880,6 +892,16 @@ pub const AggregateRoots = struct {
         budget: ?*memory.SharedBudget,
     ) Error!usize {
         return program_attach(arena, file, .{ .budget = budget }, self);
+    }
+
+    /// `attach` with every option, which a test or a caller that forces a route sets.
+    pub fn attachWith(
+        self: AggregateRoots,
+        arena: std.mem.Allocator,
+        file: ?*const schema.FileMetaData,
+        opts: Options,
+    ) Error!usize {
+        return program_attach(arena, file, opts, self);
     }
 };
 

@@ -607,10 +607,10 @@ pub fn applyScalarKernel(comptime T: type, op: ast.Op, a: T, b: T) Error!T {
 /// FILTER), all of them otherwise. A row left out holds whatever its columns do, so an overflow or a zero divisor on
 /// it is not the query's to fail on. Null rows never reach the integer kernels: the vector path refuses nullable
 /// operands and the null-aware key path skips them.
-const Consumed = struct {
+pub const Consumed = struct {
     sel: ?*const selection.SelectionVector = null,
 
-    fn has(self: Consumed, i: usize) bool {
+    pub fn has(self: Consumed, i: usize) bool {
         const s = self.sel orelse return true;
         return s.isActive(i);
     }
@@ -809,40 +809,69 @@ fn evalBinOp(
 /// this): a result outside the type, in a row the query consumes and that is not NULL, fails as the lane's own overflow
 /// does. One min/max pass over the slice; only a value outside the type sends it looking at its row.
 fn narrowRange(b: ast.BinOp, res: Batch.Column, l: Batch.Column, r: Batch.Column, consumed: Consumed) Error!Batch.Column {
-    if (b.op != .add and b.op != .sub and b.op != .mul) return res;
-    const t = b.int orelse return res;
+    try narrowRangeValues(b.op, b.int, res.i64.values, consumed, l, r);
+    return res;
+}
+
+/// `narrowRange` over the result values alone. `l` and `r`, when given, are the operands whose NULL rows are skipped;
+/// the register evaluator folds the operands' validity into `consumed` instead and gives none.
+pub fn narrowRangeValues(
+    op: ast.Op,
+    int: ?ast.IntType,
+    values: []const i64,
+    consumed: Consumed,
+    l: ?Batch.Column,
+    r: ?Batch.Column,
+) Error!void {
+    if (op != .add and op != .sub and op != .mul) return;
+    const t = int orelse return;
     switch (t) {
         .i8, .i16, .i32, .u8, .u16, .u32 => {},
-        .i64, .i128, .u64 => return res,
+        .i64, .i128, .u64 => return,
     }
     const lo: i64 = @intCast(t.minValue());
     const hi: i64 = @intCast(t.maxValue());
-    const values = res.i64.values;
     var least: i64 = std.math.maxInt(i64);
     var most: i64 = std.math.minInt(i64);
     for (values) |v| {
         least = @min(least, v);
         most = @max(most, v);
     }
-    if (least >= lo and most <= hi) return res;
+    if (least >= lo and most <= hi) return;
     for (values, 0..) |v, i| {
         if (v >= lo and v <= hi) continue;
-        if (!consumed.has(i) or rowIsNull(l, i) or rowIsNull(r, i)) continue;
-        return switch (b.op) {
+        if (!consumed.has(i)) continue;
+        if (l) |lc| if (rowIsNull(lc, i)) continue;
+        if (r) |rc| if (rowIsNull(rc, i)) continue;
+        return switch (op) {
             .add => error.IntegerOverflowAdd,
             .sub => error.IntegerOverflowSub,
             else => error.IntegerOverflowMul,
         };
     }
-    return res;
 }
 
 /// `minimum // -1` of a SQL integer type narrower than the i64 lane the rows are computed in: an overflow DuckDB
 /// raises, in a row the query consumes and that is not NULL. (`minimum % -1` is 0, which fits.)
 fn narrowMinOverflow(min: i64, l: Batch.Column, r: Batch.Column, consumed: Consumed) Error!void {
-    for (l.i64.values, r.i64.values, 0..) |x, y, i| {
+    return narrowMinOverflowRows(min, l.i64.values, r.i64.values, consumed, l, r);
+}
+
+/// `narrowMinOverflow` over the operand values alone; `l` and `r` are as in `narrowRangeValues`.
+pub fn narrowMinOverflowRows(
+    min: i64,
+    lv: []const i64,
+    rv: []const i64,
+    consumed: Consumed,
+    l: ?Batch.Column,
+    r: ?Batch.Column,
+) Error!void {
+    for (lv, rv, 0..) |x, y, i| {
         if (x != min or y != -1) continue;
-        if (consumed.has(i) and !rowIsNull(l, i) and !rowIsNull(r, i)) return error.IntegerOverflowDiv;
+        if (!consumed.has(i)) continue;
+        if (l) |lc| if (rowIsNull(lc, i)) continue;
+        if (r) |rc| if (rowIsNull(rc, i)) continue;
+        return error.IntegerOverflowDiv;
     }
 }
 
@@ -3516,19 +3545,25 @@ fn applyKernel(
 ) Error![]T {
     std.debug.assert(a.len == b.len);
     const out = try arena.alloc(T, a.len);
+    try applyKernelInto(T, out, op, a, b, consumed);
+    return out;
+}
+
+/// `applyKernel` into `out`, which the register evaluator owns and which must not overlap `a` or `b`: after a fault is
+/// flagged the rows are read again to find the first consumed one.
+pub fn applyKernelInto(
+    comptime T: type,
+    out: []T,
+    op: ast.Op,
+    a: []const T,
+    b: []const T,
+    consumed: Consumed,
+) Error!void {
+    std.debug.assert(a.len == b.len and out.len == a.len);
     if (@typeInfo(T) == .int) switch (op) {
-        .add => {
-            try checkedIntKernel(T, .add, out, a, b, consumed);
-            return out;
-        },
-        .sub => {
-            try checkedIntKernel(T, .sub, out, a, b, consumed);
-            return out;
-        },
-        .mul => {
-            try checkedIntKernel(T, .mul, out, a, b, consumed);
-            return out;
-        },
+        .add => return checkedIntKernel(T, .add, out, a, b, consumed),
+        .sub => return checkedIntKernel(T, .sub, out, a, b, consumed),
+        .mul => return checkedIntKernel(T, .mul, out, a, b, consumed),
         else => {},
     };
     switch (op) {
@@ -3569,7 +3604,6 @@ fn applyKernel(
         // reach the numeric kernel.
         .concat => return error.TypeMismatch,
     }
-    return out;
 }
 
 /// Refuse a nested (repeated) operand: arithmetic over a list's elements has no row to put its result in.

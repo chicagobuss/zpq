@@ -92,6 +92,10 @@ pub const BinAttr = struct {
     op: ast.Op,
     /// The binder's DECIMAL spec. Not a function of the operands alone: `-x` is `0 - x` with x's own spec.
     dec: ?ast.Dec,
+    /// The SQL integer type the binder stored on the tree node (`BinOp.int`), which the narrow-type overflow checks of
+    /// `+ - *` and `//` read. Null where the binder stored none, even where a type could be derived from the operands:
+    /// an evaluator that checks a range the tree does not would fail a query the tree answers.
+    int: ?ast.IntType = null,
 };
 /// An AND or OR: the IN list's prepared set (compared by identity) and the NULL member flag.
 pub const SetAttr = struct { null_member: bool, in_set: usize };
@@ -164,6 +168,9 @@ pub const Program = struct {
     refs: []const ast.Ref,
     /// The bytes this program drew from the query's budget when it was made, held while the query is.
     charged: usize = 0,
+    /// Forced: the register evaluator (`regs.zig`) answers the aggregate arguments it admits, and the tree answers the
+    /// rest. Off by default, so automatic routing stays on the tree. It is read where the program is made (`attach`).
+    registers: bool = false,
 
     pub fn operands(self: *const Program, node: u32) []const u32 {
         const n = self.nodes[node];
@@ -507,6 +514,8 @@ pub const Builder = struct {
     stats: Stats = .{},
     /// Set when the build stopped at a tree another program already owns.
     tied: bool = false,
+    /// What the program made records as `Program.registers`.
+    registers: bool = false,
     // Scratch of one lowering: the frames, and the node indices of finished operands.
     frames: std.ArrayList(Frame) = .empty,
     results: std.ArrayList(u32) = .empty,
@@ -1193,7 +1202,7 @@ pub const Builder = struct {
                         .ctx = f.ctx,
                         .a = l,
                         .b = r,
-                        .attr = .{ .bin = .{ .op = b.op, .dec = b.dec } },
+                        .attr = .{ .bin = .{ .op = b.op, .dec = b.dec, .int = b.int } },
                     });
                     try self.visit(e, idx);
                     try self.slots.append(self.tmp, .{ .slot = &@constCast(e).binop.ref, .node = idx });
@@ -1470,6 +1479,7 @@ pub const Builder = struct {
             .col_sets = try self.gpa.dupe(u32, self.col_starts.items),
             .refs = refs,
             .charged = if (self.budget != null) bytes else 0,
+            .registers = self.registers,
         };
         return prog;
     }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const expr_eval = @import("../eval.zig");
+const regs = @import("../regs.zig");
 const agg_coded = @import("../agg_coded.zig");
 const SharedBudget = @import("../../memory.zig").SharedBudget;
 const DistinctSet = @import("distinct.zig").DistinctSet;
@@ -1078,7 +1079,7 @@ pub const PreparedAggInput = struct {
             else => {
                 // A float sum folds gathered values in their rows' blocks (`gathered_from`), which a NULL found after
                 // the gather would shift: an argument that turns out to have one is evaluated again in place.
-                in.values = if (rowless) try in.evalArg(arena, batch, column_lookup, arg, true) else try expr_eval.evalExpr(arena, &batch.restrictedTo(in.selection()), column_lookup, arg);
+                in.values = if (rowless) try in.evalArg(arena, batch, column_lookup, arg, true) else try regs.evalArgument(arena, &batch.restrictedTo(in.selection()), column_lookup, arg);
                 if (rowless and in.gathered_from != null and agg_coded.floatSum(call) and columnHasNulls(in.values.?)) {
                     in.own_sel = in.gathered_from;
                     in.gathered_from = null;
@@ -1123,7 +1124,7 @@ pub const PreparedAggInput = struct {
         const sel = self.selection();
         const active = sel.count();
         const sparse = may_gather and active * 4 <= batch.num_rows;
-        if (!sparse and !any_coded) return expr_eval.evalExpr(arena, &batch.restrictedTo(sel), column_lookup, arg);
+        if (!sparse and !any_coded) return regs.evalArgument(arena, &batch.restrictedTo(sel), column_lookup, arg);
 
         const cols = try arena.dupe(filter_eval.Batch.Column, batch.cols);
         for (refs, column_lookup) |r, pos| if (r) if (pos) |p| {
@@ -1135,7 +1136,7 @@ pub const PreparedAggInput = struct {
         const rows = if (sparse) active else batch.num_rows;
         // Dense, the gathered columns keep every row: the selection still says which ones the result is wanted for.
         const gathered: filter_eval.Batch = .{ .cols = cols, .num_rows = rows, .sel = if (sparse) null else sel };
-        const values = try expr_eval.evalExpr(arena, &gathered, column_lookup, arg);
+        const values = try regs.evalArgument(arena, &gathered, column_lookup, arg);
         if (!sparse) return values;
         self.gathered_from = if (self.own_sel) |s| s else try self.outer_sel.cloneAlloc(arena);
         self.own_sel = try filter_selection.SelectionVector.init(arena, active);

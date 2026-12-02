@@ -16,6 +16,7 @@ const filter_ast = @import("../filter/ast.zig");
 const filter_selection = @import("../filter/selection.zig");
 const expr_ast = @import("ast.zig");
 const expr_eval = @import("eval.zig");
+const regs = @import("regs.zig");
 const agg = @import("agg.zig");
 const DecodeBudget = @import("../consumer.zig").DecodeBudget;
 const huge_pages = @import("../huge_pages.zig");
@@ -2193,7 +2194,7 @@ pub inline fn forEachActive(sel: *const Sel, n: usize, comptime f: anytype, ctx:
 /// them, and the results go back to their rows. A row `sel` drops holds no value then (NULL where `e` has NULLs).
 fn evalSelected(ra: std.mem.Allocator, batch: *const filter_eval.Batch, lookup: []const ?usize, sel: *const Sel, e: expr_ast.Expr) !Column {
     const active = sel.count();
-    if (active * 4 > batch.num_rows or sel.len != batch.num_rows) return expr_eval.evalExpr(ra, &batch.restrictedTo(sel), lookup, e);
+    if (active * 4 > batch.num_rows or sel.len != batch.num_rows) return regs.evalArgument(ra, &batch.restrictedTo(sel), lookup, e);
     const refs = try ra.alloc(bool, lookup.len);
     @memset(refs, false);
     e.collectColumns(refs);
@@ -2202,7 +2203,7 @@ fn evalSelected(ra: std.mem.Allocator, batch: *const filter_eval.Batch, lookup: 
         cols[p] = try gatherSelected(ra, batch.cols[p], sel, active);
     };
     const gathered: filter_eval.Batch = .{ .cols = cols, .num_rows = active, .expr_batch_rows = batch.expr_batch_rows };
-    return switch (try expr_eval.evalExpr(ra, &gathered, lookup, e)) {
+    return switch (try regs.evalArgument(ra, &gathered, lookup, e)) {
         inline else => |c, tag| blk: {
             if (c.max_rep > 0 or c.codes != null or c.unscaled != null) return error.UnsupportedAggType;
             const T = @TypeOf(c.values[0]);

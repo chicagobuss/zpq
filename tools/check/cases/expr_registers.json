@@ -1,0 +1,1168 @@
+{
+  "fixtures": [
+    {
+      "name": "ec",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i+1)::BIGINT AS a, (CASE WHEN i % 3 = 0 THEN NULL ELSE i+2 END)::BIGINT AS b, (CASE WHEN i % 2 = 0 THEN 0 ELSE 2 END)::BIGINT AS d FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "fault",
+      "copy": "COPY (SELECT 1::BIGINT AS a, (CASE WHEN i=1900 THEN 0 ELSE 1 END)::BIGINT AS d, (CASE WHEN i=2 THEN 9223372036854775807 ELSE 1 END)::BIGINT AS b FROM range(2048) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "fault2",
+      "copy": "COPY (SELECT i::BIGINT AS id, i::BIGINT AS a, (CASE WHEN i = 1900 THEN 0 ELSE 1 + (i % 9973) END)::BIGINT AS d, (CASE WHEN i = 2 THEN 9223372036854775807 ELSE (i * 7) % 4999 END)::BIGINT AS b FROM range(2048) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "rich",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i % 11)::INTEGER AS k, ((i * 7919) % 100003 - 50000)::BIGINT AS a, (CASE WHEN i % 7 = 0 THEN NULL ELSE ((i * 104729) % 9973) - 4000 END)::BIGINT AS b, ((i * 31) % 20011 - 10000)::INTEGER AS c, (((i * 7919) % 100003) / 8.0 - 6000.0)::DOUBLE AS x, (((i * 31) % 20011) / 4.0 - 2000.0)::FLOAT AS y, NULL::BIGINT AS n, (i % 5 = 0) AS f, ('s' || (i % 13)::VARCHAR) AS s, ((i % 9000) / 100.0)::DECIMAL(18,2) AS p FROM range(20000) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "sparse",
+      "copy": "COPY (SELECT i::BIGINT AS id, (i % 11)::INTEGER AS k, 1::BIGINT AS a, (CASE WHEN i = 6406 THEN 9223372036854775807 ELSE (i * 7) % 5003 END)::BIGINT AS b, (CASE WHEN i = 646 THEN 0 ELSE 1 + (i % 5) END)::BIGINT AS d FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "script": "tools/check/prepare_expr_ec0.py",
+      "files": [
+        "coded",
+        "flat"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "ec3:int-nullable",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + d) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + d) AS v FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-filter",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + d) FILTER (WHERE id > 2) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + d) FILTER (WHERE id > 2) AS v FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-where-dense",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + 2) AS v FROM '{path}' WHERE id % 2 = 0",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + 2) AS v FROM '{path}' WHERE id % 2 = 0",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-where-sparse",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + c) AS v, count(*) AS n FROM '{path}' WHERE id % 64 = 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + c) AS v, count(*) AS n FROM '{path}' WHERE id % 64 = 3",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-all-null",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(n * a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(n * a) AS v FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-i32",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(c * c + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(c * c + a) AS v FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-minmax",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT min(a * b - c) AS lo, max(a * b - c) AS hi FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT min(a * b - c) AS lo, max(a * b - c) AS hi FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-mod-intdiv",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a % 7 + c // 3) AS v FROM '{path}' WHERE c <> 0",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a % 7 + c // 3) AS v FROM '{path}' WHERE c <> 0",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-chain-31",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:int-avg",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT avg(a * 2 + b) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT avg(a * 2 + b) AS v FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:double-minmax",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(x * 0.5 + a) AS hi, min(x * y - c) AS lo FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(x * 0.5 + a) AS hi, min(x * y - c) AS lo FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:double-div",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(x / (x * x + 1.0)) AS hi FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(x / (x * x + 1.0)) AS hi FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:double-sparse",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(x * x + a) AS hi FROM '{path}' WHERE id % 100 = 7",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(x * x + a) AS hi FROM '{path}' WHERE id % 100 = 7",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:group-hash",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:group-coded",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT s, sum(a * c) AS v, count(*) AS n FROM '{path}' GROUP BY s ORDER BY s",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT s, sum(a * c) AS v, count(*) AS n FROM '{path}' GROUP BY s ORDER BY s",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:group-coded-sparse",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT s, sum(a * c) AS v FROM '{path}' WHERE id % 64 = 3 GROUP BY s ORDER BY s",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT s, sum(a * c) AS v FROM '{path}' WHERE id % 64 = 3 GROUP BY s ORDER BY s",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:group-expr-key",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a % 97 AS g, sum(b * c) AS v FROM '{path}' GROUP BY g ORDER BY g",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a % 97 AS g, sum(b * c) AS v FROM '{path}' GROUP BY g ORDER BY g",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:group-hash-filter",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id % 101 AS g, sum(a * b) FILTER (WHERE c > 0) AS v FROM '{path}' GROUP BY g ORDER BY g",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id % 101 AS g, sum(a * b) FILTER (WHERE c > 0) AS v FROM '{path}' GROUP BY g ORDER BY g",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:group-filter",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, max(a * b) AS v FROM '{path}' WHERE id % 3 = 0 GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, max(a * b) AS v FROM '{path}' WHERE id % 3 = 0 GROUP BY k ORDER BY k",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:fault-twin",
+      "fixture": "fault2",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + (b * b)) AS v FROM '{path}' WHERE id <> 1900 AND id <> 2",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + (b * b)) AS v FROM '{path}' WHERE id <> 1900 AND id <> 2",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:filter-guarded",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) FILTER (WHERE d <> 0) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE d <> 0",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:ec0-all-null",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(b + a) AS v FROM '{path}' WHERE id = 0",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(b + a) AS v FROM '{path}' WHERE id = 0",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:ec0-unselected-fault",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id % 2 = 1",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:fault-competing",
+      "fixture": "fault2",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:fault-competing-swapped",
+      "fixture": "fault2",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((b * b) + (a // d)) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "IntegerOverflowMul",
+        "diag": "integer overflow",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:fault-compacted",
+      "fixture": "sparse",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "IntegerOverflowMul",
+        "diag": "integer overflow",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:filter-unguarded",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:fault-downstream-null",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum((a // d) + b) AS v FROM '{path}' WHERE id IN (0, 6)",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:fallback-call",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(abs(a) * 2 + b) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(abs(a) * 2 + b) AS v FROM '{path}'",
+        "avoided": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:fallback-decimal",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(p * 2 + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(p * 2 + a) AS v FROM '{path}'",
+        "avoided": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:fallback-decimal-double",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT max(p * x) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT max(p * x) AS v FROM '{path}'",
+        "avoided": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:fallback-coded",
+      "fixture": "coded",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(v + 1) AS v FROM '{fixture:coded}'",
+        "--summary=json"
+      ],
+      "same_as": [
+        "query",
+        "--query",
+        "SELECT sum(v + 1) AS v FROM '{fixture:flat}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(v + 1) AS v FROM '{fixture:coded}'",
+        "avoided": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:parity:int",
+      "fixture": "rich",
+      "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k",
+      "axes": [
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(a * b + c) AS v FROM '{path}' GROUP BY k ORDER BY k"
+      }
+    }
+  ]
+}

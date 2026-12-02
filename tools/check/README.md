@@ -80,6 +80,9 @@ from the spec's hashing alone), `summary` (`rg_pruned`: exactly that many row gr
 `stderr_has` and `max_scans` (plan events in a `--profile` trace) apply to any mode. So does `took`: the fast paths
 the query must have taken, by their names in `src/core/path_registry.zig`, read from the `paths` of the
 `--summary=json` line the CLI case prints (`--explain` names the paths a plan commits to before it reads a row group).
+`avoided` is its converse: paths the query must not have taken, so a case that forces a route and gives it a shape it
+declines asserts the decline, and a fallback is a result and not a missing mark. Both read the first point, so a case
+that forces a route puts the forced point first and the default after it, and every point must print the same bytes.
 A file-level `known_red` map names cases, by id, whose `took` path is not taken yet, each with the work item that owns
 the fix: the answer must still be right and the path must still be missed, so an entry that turns green fails until it
 is removed. The list only shrinks.

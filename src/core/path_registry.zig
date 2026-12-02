@@ -31,6 +31,9 @@ pub const Path = enum(u5) {
     row_heap_fallback,
     /// The serial row heap retained all rows for an unbounded ordering.
     row_full,
+    /// A numeric aggregate argument evaluated by the register evaluator (`expr/regs.zig`), which only a program forced to
+    /// registers (`ZPQ_EXPR_REGISTERS=1`) takes. Absent from a query that asked for it means the tree answered.
+    register_args,
 };
 
 pub const Taken = struct {

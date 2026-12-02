@@ -72,6 +72,7 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_MSD_CACHE_ROWS` | Retained-group scratch rows; unset uses shared L2, `0` keeps 4096, positive values force a bounded power of two |
 | `ZPQ_PARTAGG` | `1` forces an eligible plain GROUP BY through shared tables |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
+| `ZPQ_EXPR_REGISTERS` | `1` forces the register evaluator (`src/core/expr/regs.zig`) on numeric aggregate arguments; every argument it declines stays on the tree evaluator. Read where a query's program is built, so only aggregate routes with a ledger take it |
 
 A positive `ZPQ_DECODE_BATCH_ROWS` caps windows at that many rows, rounded down
 to a multiple of 64 with a minimum of 64. Ledger admission and its measured
@@ -89,6 +90,13 @@ boundaries, page sizes, float summation blocks or merge order. A cache size
 must never reach any choice that changes bytes or float bits.
 Retained-group admission, scratch headroom and override bounds are described in
 [aggregation execution overrides](execution_knobs.md).
+
+`ZPQ_EXPR_REGISTERS=1` evaluates the arguments it admits (`+ - * / % //` and DOUBLE negation over INT32, INT64, BOOLEAN,
+FLOAT and DOUBLE flat columns and literals) in windows of `ZPQ_EXPR_BATCH_ROWS` rows, or the cache's share, in a few
+registers shared by liveness. It declines a DECIMAL, a string, a function or CASE, and a nested, dictionary-coded or unsigned
+64-bit column, and the tree answers those. It never changes a result byte: a fault in any window discards the windows
+and replays the batch as one, in the tree's node order, so the first error is the tree's. Windows and replay registers are
+drawn from the query's ledger. The route is named `register_args` in `--summary=json`.
 
 `tools/check/cases/hardware.json` runs q1-like scalar and grouped float
 answers through the CLI and requires the bytes of the 1M-L2, 32M-L3, j1 answer

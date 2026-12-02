@@ -3,11 +3,55 @@ import math
 import struct
 
 import pyarrow.parquet as pq
+import pyarrow as pa
 
 import prepare_keyed_k0
 
 
+def check_bounds(binary, directory, run):
+    # Each tuple was chosen at a boundary where the alternative merges different partials.
+    probes = {"a": (0, 1, 2), "b": (0, 6, 7), "c": (0, 7, 8)}
+    path = directory / "bounds-v1.parquet"
+    schema = pa.schema([("k", pa.string()), ("v", pa.float64())])
+    with pq.ParquetWriter(path, schema, use_dictionary=False) as writer:
+        for rg in range(72):
+            values = []
+            for positions in probes.values():
+                values.append(next((v for p, v in zip(positions, (1e16, -1e16, 1.0)) if p == rg), None))
+            writer.write_table(pa.table({"k": list(probes), "v": values}, schema=schema))
+
+    def fold(positions, blocks, ceiling=False):
+        total = 0.0
+        for block in range(blocks):
+            bias = blocks - 1 if ceiling else 0
+            lo = (block * 72 + bias) // blocks
+            hi = ((block + 1) * 72 + bias) // blocks
+            values = [v for p, v in zip(positions, (1e16, -1e16, 1.0)) if lo <= p < hi]
+            if values:
+                partial = 0.0
+                for v in values:
+                    partial += v
+                total += partial
+        return struct.pack("<d", total)
+
+    golden = {"a": struct.pack("<d", 1.0), "b": struct.pack("<d", 1.0),
+              "c": struct.pack("<d", 0.0)}
+    if {k: fold(p, 64) for k, p in probes.items()} != golden:
+        raise AssertionError("64-block fixture differs from asserted raw-bit goldens")
+    for blocks, ceiling in ((48, False), (63, False), (65, False), (72, False), (64, True)):
+        if all(fold(p, blocks, ceiling) == golden[k] for k, p in probes.items()):
+            raise AssertionError(f"fixture accepts incorrect bounds: {blocks}, ceil={ceiling}")
+        print(f"bounds negative: blocks={blocks} ceil={ceiling} rejected", flush=True)
+    sql = "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k"
+    for jobs in (1, 2, 16, 64):
+        answer = run(binary, path, directory, jobs, sql=sql)
+        if dict(answer[1]) != golden:
+            raise AssertionError(f"j{jobs}: incorrect 64-block raw bits: {answer[1]}")
+        print(f"bounds: jobs={jobs} raw goldens matched", flush=True)
+
+
 def check(binary, directory, run):
+    check_bounds(binary, directory, run)
     paths = []
     for index in range(4):
         path = directory / f"special-{'coded' if index < 2 else 'plain'}-{index % 2}.parquet"

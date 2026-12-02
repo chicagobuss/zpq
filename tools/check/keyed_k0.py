@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -179,6 +180,11 @@ def main():
     if args.reference_binary:
         require_distinct_binaries(args.binary, args.reference_binary)
     args.workdir.mkdir(parents=True, exist_ok=True)
+    # These numbered files are owned by this fixture; stale copies change the work list and its block bounds.
+    for pattern in (r"wide-\d+\.parquet", r"special-(?:coded|plain)-\d+\.parquet", r"fault-\d+\.parquet"):
+        for path in args.workdir.iterdir():
+            if re.fullmatch(pattern, path.name):
+                path.unlink()
     if args.fixture is None:
         import prepare_float_blocks as fixture
         for index, (count, coded) in enumerate(((41, True), (38, False), (33, False))):

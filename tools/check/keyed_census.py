@@ -16,11 +16,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--reference-binary", type=Path, required=True)
+    parser.add_argument("--pin-binary", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--workdir", type=Path, required=True)
     args = parser.parse_args()
-    if hashlib.sha256(args.binary.read_bytes()).digest() == hashlib.sha256(args.reference_binary.read_bytes()).digest():
-        raise AssertionError("reference binary is identical to current binary")
+    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in
+              (("candidate", args.binary), ("release", args.reference_binary), ("pin", args.pin_binary))}
+    if len(set(hashes.values())) != len(hashes):
+        raise AssertionError("candidate and reference binaries must be distinct")
+    print(json.dumps({"binary_sha256": hashes}), flush=True)
     args.workdir.mkdir(parents=True, exist_ok=True)
     for name, template in KEYED_CENSUS_QUERIES.items():
         sql = template.replace("{T}", "'{path}'")
@@ -36,12 +40,18 @@ def main():
                 got = [(row[0], row[1], row[6], row[7], row[8], row[9]) for row in current[1]]
                 if got != expected or any(row[5] is not None and row[5].as_tuple().exponent != -2 for row in got):
                     raise AssertionError("ten-aggregate integer or DECIMAL lanes differ from oracle")
-            # DECIMAL output semantics changed after 0.6.3; the pin is the reference for that query.
-            if name != "mid_10aggs":
-                previous = run(args.reference_binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
-                               require_paths=False, sql=sql)
-                if current[:2] != previous[:2]:
-                    raise AssertionError(f"{name} j{jobs}: released answer differs")
+            pinned = run(args.pin_binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                         require_paths=False, sql=sql)
+            if current[:2] != pinned[:2]:
+                raise AssertionError(f"{name} j{jobs}: reviewed pin answer differs")
+            # Compare all floating lanes against the release without relying on DECIMAL semantics.
+            release_sql = sql.replace(", sum(dec)", "") if name == "mid_10aggs" else sql
+            released = run(args.reference_binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                           require_paths=False, sql=release_sql)
+            release_candidate = (run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                                     sql=release_sql) if name == "mid_10aggs" else current)
+            if release_candidate[:2] != released[:2]:
+                raise AssertionError(f"{name} j{jobs}: released answer differs")
             if first is None:
                 first = current[:2]
             elif current[:2] != first:
@@ -65,11 +75,9 @@ def main():
                               "auto_paths": sorted(auto_paths), "forced_paths": sorted(forced_paths),
                               "distinct_hash_comparison": distinct, "distinct_one_part_comparison": distinct_parts,
                               "dispatch": explain(args.binary.resolve(), args.fixture.resolve(), jobs, sql),
-                              "reference_dispatch": (None if name == "mid_10aggs" else
-                                                     explain(args.reference_binary.resolve(), args.fixture.resolve(),
-                                                             jobs, sql)),
-                              "reference": "pin" if name == "mid_10aggs"
-                              else "0.6.3"}), flush=True)
+                              "reference_dispatch": explain(args.reference_binary.resolve(), args.fixture.resolve(),
+                                                            jobs, release_sql),
+                              "reference": "pin and 0.6.3"}), flush=True)
 
 
 if __name__ == "__main__":

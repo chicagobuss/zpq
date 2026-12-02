@@ -680,7 +680,8 @@ test "a default name is printed by a loop, and stops where it always stopped" {
         defer c.arena_destroy(lp);
         var msg: [*c]const u8 = null;
         const text = try a.dupeSentinel(u8, sql.items, 0);
-        const stmts = try sql_parser.parseAll(text.ptr, lp, &msg);
+        // The text is this test's own, not a user's: nothing admits it, as at every other call that builds its own.
+        const stmts = try sql_parser.parseAll(text.ptr, lp, &msg, null);
         const root: *c.LpNode = stmts.*.items[0].?;
         const item: *c.LpNode = root.*.u.select.result_columns.items[0].?;
         if (shape.nameable) {

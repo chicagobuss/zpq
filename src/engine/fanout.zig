@@ -1023,12 +1023,14 @@ const Fleet = struct {
             self.prepares += 1;
             return std.fmt.allocPrint(a, "{{\"plan_version\":{d},\"plan\":{{\"nodes\":[[\"col\",\"x\"]],\"v\":{d}}},\"inputs\":[\"x\"],\"row_group_counts\":[2],\"aggregates\":[{{\"function\":\"count\",\"name\":\"n\"}}],\"groups\":[],\"avg_decimal\":{{}}}}", .{ self.answer orelse asked, asked });
         }
+        // The reply is allocated first: once the plan is in `payloads` it is the list's, and nothing after that may fail.
+        const reply = try a.dupe(u8, "{\"agg\":{\"_a0\":1}}");
         const plan = try std.json.Stringify.valueAlloc(std.testing.allocator, try member(req, "plan"), .{});
         errdefer std.testing.allocator.free(plan);
         self.mutex.lockUncancelable(std.testing.io);
         defer self.mutex.unlock(std.testing.io);
         try self.payloads.append(std.testing.allocator, .{ .version = asked, .plan = plan });
-        return a.dupe(u8, "{\"agg\":{\"_a0\":1}}");
+        return reply;
     }
 };
 
@@ -1104,6 +1106,26 @@ test "fanout: the plan version is the highest every worker advertises, and the p
         try std.testing.expectEqual(c.probes, @as(u32, @intCast(fleet.capabilities)));
         // One probe per distinct endpoint, each asked once.
         try std.testing.expectEqual((@as(u32, 1) << @intCast(c.probes)) - 1, fleet.probed);
+    }
+}
+
+test "fanout: a mock worker that cannot allocate its reply owns no payload it did not keep" {
+    // The payload's plan is the fleet's once it is in the list, and what follows may not fail: each failing allocation of
+    // the invocation's arena (its parse, then its reply) must leave the list holding its own copies and nothing twice.
+    for (0..24) |fail_at| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_at });
+        var fleet: Fleet = .{ .capabilities_of = &.{lists("[1,2]")} };
+        defer fleet.deinit();
+        const body = "{\"plan_version\":2,\"plan\":{\"nodes\":[[\"col\",\"x\"]]},\"inputs\":[\"x\"]}";
+        if (Fleet.invoke(&fleet, failing.allocator(), 0, body)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), fleet.payloads.items.len);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            // A refused reply keeps no payload: the plan was not copied before the reply could not be.
+            try std.testing.expect(fleet.payloads.items.len <= 1);
+        }
     }
 }
 

@@ -119,15 +119,17 @@ pub fn mergeable(a: std.mem.Allocator, aggregate: []const u8, group_by: ?[]const
 
 /// The members a `partial_aggregate` answer adds, without braces: `plan_digest` (the first 16 bytes of SHA-256 over
 /// the plan's JSON, in hex; workers that planned the query apart answer different digests), then `aggregates` and
-/// `groups` as `Mergeable` holds them. The JSON is hashed as it is written, so no copy of it is held. It is version 1's
-/// wherever version 1 can carry the plan (so a digest that exists stays what it was) and version 2's otherwise; a plan
-/// neither can carry, a `join` nested past what a writer holds included, is `PlanTooDeep`. `scratch` holds only the walk
-/// of the plan and is the caller's to free.
+/// `groups` as `Mergeable` holds them. The JSON is hashed as it is written, so no copy of it is held. It is version 1's,
+/// byte for byte what the integration base hashed, for every plan nesting up to `plan_flat.digest_v1_max` (every digest a
+/// worker of that base ever answered, joins that nest as deep as a request may carry them included: the writer has no
+/// limit of its own); a plan that nests deeper has no such digest, being one that worker's binder refuses, and is hashed
+/// as version 2, or is `PlanTooDeep` if its join is past what a version 2 writer holds. `scratch` holds only the walk of
+/// the plan and is the caller's to free.
 pub fn partialMembers(a: std.mem.Allocator, scratch: std.mem.Allocator, m: Mergeable) ![]const u8 {
     var buffer: [512]u8 = undefined;
     var hashing = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&buffer);
-    if (plan_flat.fitsV1(try plan_flat.v1Nesting(scratch, &m.query), plan_flat.standalone)) {
-        try std.json.Stringify.value(m.query, .{}, &hashing.writer);
+    if ((try plan_flat.v1Nesting(scratch, &m.query)) <= plan_flat.digest_v1_max) {
+        try plan_flat.writeDeep(&hashing.writer, m.query);
     } else {
         if (!try plan_flat.fitsV2(scratch, &m.query, plan_flat.standalone)) return error.PlanTooDeep;
         var jw: std.json.Stringify = .{ .writer = &hashing.writer };
@@ -490,29 +492,122 @@ test "fanout plan: a digest is over the JSON the plan has always had, hashed as 
         var hash: [32]u8 = undefined;
         Sha.hash(text, &hash, .{});
         const members = try partialMembers(a, a, m);
-        try std.testing.expect(std.mem.startsWith(u8, members, "\"plan_digest\":\"" ++ ""));
         try std.testing.expect(std.mem.indexOf(u8, members, &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
     }
-    // Past what version 1 carries, the digest is over version 2's JSON; and a join past what a writer holds is refused, as
-    // it is where a plan is prepared.
+    // Past what version 1 carries in a response, a digest is still over version 1's JSON as far as a worker of the
+    // integration base could have answered one (`digest_v1_max`): below, the splice tests hold the text.
     var deep = try mergeable(a, "sum(n) AS s", null, null);
     deep.query = try chainQuery(a, 400);
     const v2_text = try std.json.Stringify.valueAlloc(a, try encode(a, &deep.query, plan_v2), .{});
     var hash: [32]u8 = undefined;
     Sha.hash(v2_text, &hash, .{});
     try std.testing.expect(std.mem.indexOf(u8, try partialMembers(a, a, deep), &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
+    // A join nested past anything a request can carry, past what a version 2 writer holds, is refused by name.
     var wide = try mergeable(a, "sum(n) AS s", null, null);
-    wide.query.join = try nestedJoin(a, 300);
+    wide.query.join = try nestedJoin(a, plan_flat.digest_v1_max + 50);
     try std.testing.expectError(error.PlanTooDeep, partialMembers(a, a, wide));
-    // A digest is not enveloped: a plan of 256 containers is hashed in version 1's JSON, where a response would refuse it.
-    var edge = try mergeable(a, "sum(n) AS s", null, null);
-    edge.query.join = try nestedJoin(a, 252);
-    const nesting = try plan_flat.v1Nesting(a, &edge.query);
-    try std.testing.expectEqual(@as(u32, 256), nesting);
-    try std.testing.expectError(error.PlanTooDeep, encode(a, &edge.query, plan_v1));
-    const edge_text = try std.json.Stringify.valueAlloc(a, edge.query, .{});
-    Sha.hash(edge_text, &hash, .{});
-    try std.testing.expect(std.mem.indexOf(u8, try partialMembers(a, a, edge), &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
+}
+
+/// The text a plan nesting `depth` levels of one repeated unit has, from std's own text of the plan at one level: the unit
+/// is what `make(1)` adds around the innermost part `make(0)` writes, found by the marker only that part holds, so the
+/// text at any depth is `before` ++ `open`^depth ++ innermost ++ `close`^depth ++ `after`. The text at a small depth is
+/// checked against std's by the caller, so the formula is std's wherever std can be asked, and holds at any depth.
+const Pumped = struct {
+    before: []const u8,
+    open: []const u8,
+    inner: []const u8,
+    close: []const u8,
+    after: []const u8,
+
+    fn text(self: Pumped, a: std.mem.Allocator, depth: usize) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        try out.writer.writeAll(self.before);
+        for (0..depth) |_| try out.writer.writeAll(self.open);
+        try out.writer.writeAll(self.inner);
+        for (0..depth) |_| try out.writer.writeAll(self.close);
+        try out.writer.writeAll(self.after);
+        return out.toOwnedSlice();
+    }
+};
+
+/// `base` is std's text of the innermost part alone (found inside `at0`, the text at depth 0, by `marker`), and `at1` is
+/// the text at depth 1: the text only grows by the unit around that part.
+fn pump(at0: []const u8, at1: []const u8, marker: []const u8) !Pumped {
+    const start = std.mem.indexOf(u8, at0, marker) orelse return error.TestUnexpectedResult;
+    const before = at0[0..start];
+    const after_marker = at0[start + marker.len ..];
+    // At depth 1 the same prefix and suffix surround the unit and the marker.
+    if (!std.mem.startsWith(u8, at1, before) or !std.mem.endsWith(u8, at1, after_marker)) return error.TestUnexpectedResult;
+    const middle = at1[before.len .. at1.len - after_marker.len];
+    const at = std.mem.indexOf(u8, middle, marker) orelse return error.TestUnexpectedResult;
+    return .{ .before = before, .open = middle[0..at], .inner = marker, .close = middle[at + marker.len ..], .after = after_marker };
+}
+
+fn notsQuery(a: std.mem.Allocator, nots: usize) !syntax.Query {
+    var at = try a.create(syntax.Predicate);
+    at.* = .{ .boolean = "zz-marker" };
+    for (0..nots) |_| {
+        const next = try a.create(syntax.Predicate);
+        next.* = .{ .not_ = at };
+        at = next;
+    }
+    return .{ .aggregate = true, .join = .{ .kind = .inner, .fk = "fk", .build = .{ .path = "o.parquet", .key = "k", .filter = at.* } } };
+}
+
+/// A join whose builds nest `depth` deep through `semis`, each level a build with a semi join to the next.
+fn snowflakeQuery(a: std.mem.Allocator, depth: usize) !syntax.Query {
+    var build: syntax.Build = .{ .path = "zz-leaf.parquet", .key = "k" };
+    for (0..depth) |_| {
+        const semis = try a.alloc(syntax.Semi, 1);
+        semis[0] = .{ .fk = "fk", .build = build };
+        build = .{ .path = "o.parquet", .key = "k", .semis = semis };
+    }
+    return .{ .aggregate = true, .join = .{ .kind = .inner, .fk = "fk", .build = build } };
+}
+
+fn deepText(a: std.mem.Allocator, query: syntax.Query) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try plan_flat.writeDeep(&out.writer, query);
+    return out.toOwnedSlice();
+}
+
+test "fanout plan: a join that nests past the checked writer is written as std writes it, and hashed as the integration base hashed it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Sha = std.crypto.hash.sha2.Sha256;
+    const Family = struct { marker: []const u8, make: *const fn (std.mem.Allocator, usize) anyerror!syntax.Query, deep: []const usize };
+    // The innermost part of each family, as std writes it alone: the one thing at depth 0 that the unit is found around.
+    const leaf_build: syntax.Build = .{ .path = "zz-leaf.parquet", .key = "k" };
+    for ([_]Family{
+        // A chain of NOTs in a build's filter, and a snowflake of builds through `semis`: each level is one container, or three.
+        .{ .marker = "{\"boolean\":\"zz-marker\"}", .make = notsQuery, .deep = &.{ 253, 280, 301 } },
+        .{ .marker = try std.json.Stringify.valueAlloc(a, leaf_build, .{}), .make = snowflakeQuery, .deep = &.{ 86, 95, 100 } },
+    }) |f| {
+        // The unit, from std's text at depths 0 and 1; and the formula against std's text at every depth std can write.
+        const at0 = try std.json.Stringify.valueAlloc(a, try f.make(a, 0), .{});
+        const at1 = try std.json.Stringify.valueAlloc(a, try f.make(a, 1), .{});
+        const pumped = try pump(at0, at1, f.marker);
+        for (0..40) |depth| {
+            const query = try f.make(a, depth);
+            const std_text = try std.json.Stringify.valueAlloc(a, query, .{});
+            try std.testing.expectEqualStrings(std_text, try pumped.text(a, depth));
+            try std.testing.expectEqualStrings(std_text, try deepText(a, query));
+        }
+        // Past 256 containers: no std to ask in a checked build, so the formula is the text, and the digest is its hash.
+        for (f.deep) |depth| {
+            const query = try f.make(a, depth);
+            const nesting = try plan_flat.v1Nesting(a, &query);
+            try std.testing.expect(nesting > plan_flat.stringify_depth and nesting <= plan_flat.digest_v1_max);
+            const want = try pumped.text(a, depth);
+            try std.testing.expectEqualStrings(want, try deepText(a, query));
+            var hash: [32]u8 = undefined;
+            Sha.hash(want, &hash, .{});
+            var m = try mergeable(a, "sum(n) AS s", null, null);
+            m.query = query;
+            try std.testing.expect(std.mem.indexOf(u8, try partialMembers(a, a, m), &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
+        }
+    }
 }
 
 test "fanout aligned: equal-key boundaries have one owner; overlap refuses; INT64 edge does not wrap" {

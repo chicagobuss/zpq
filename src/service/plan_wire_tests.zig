@@ -579,10 +579,13 @@ test "plan wire: a structured aggregate is admitted like a text one, and what it
     try std.testing.expectEqual(@as(usize, 123456789), gate.bytes);
     try std.testing.expectEqualStrings("ok", try reason(a, &pool, "{\"inputs\":[\"" ++ fixture ++ "\"],\"aggregate\":\"count(*) AS n\",\"max_memory\":123456789}"));
     try std.testing.expectEqual(@as(usize, 2), gate.acquired);
-    // Neither a capabilities request nor a plan that is refused as malformed spends the gate.
+    // A capabilities request spends no gate. A plan that is refused as malformed does: it is admitted first, so that what is
+    // built to read it is held against the budget, and the reservation is given back with it.
     _ = try reason(a, &pool, "{\"operation\":\"capabilities\"}");
-    try std.testing.expectEqualStrings(wire_plan_error, try refusalText(a, &pool, try planBody(a, "2", "{\"aggregate\":true,\"nodes\":[[\"neg\",0]],\"calls\":[]}")));
     try std.testing.expectEqual(@as(usize, 2), gate.acquired);
+    try std.testing.expectEqualStrings(wire_plan_error, try refusalText(a, &pool, try planBody(a, "2", "{\"aggregate\":true,\"nodes\":[[\"neg\",0]],\"calls\":[]}")));
+    try std.testing.expectEqual(@as(usize, 3), gate.acquired);
+    try std.testing.expectEqual(@as(usize, 3), gate.released);
 
     // The plan is drawn from the budget as it is decoded: a plan of 10,001 nodes cannot be held in 100 KB, and is refused
     // by the budget's name before an input is looked at; in a budget that holds it, the binder is what refuses it.
@@ -607,4 +610,175 @@ test "plan wire: a structured aggregate is admitted like a text one, and what it
     try std.testing.expectEqualStrings("ExceededMemoryBudget", try reason(a, &pool, try partial(a, long.written(), 2000)));
     try std.testing.expectEqualStrings("ExpressionTooDeep", try reason(a, &pool, try partial(a, long.written(), 1 << 30)));
     try std.testing.expectEqualStrings("ok", try reason(a, &pool, try partial(a, "sum(n + 1) AS s", 1 << 30)));
+}
+
+/// An allocator that counts the blocks of at least `threshold` bytes it hands out and takes back, so a test can see when
+/// the one big thing a request builds is made and unmade.
+const Probe = struct {
+    child: std.mem.Allocator,
+    threshold: usize,
+    allocs: std.atomic.Value(usize) = .init(0),
+    frees: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *Probe) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn crossed(self: *Probe, old: usize, new: usize) void {
+        if (old < self.threshold and new >= self.threshold) _ = self.allocs.fetchAdd(1, .monotonic);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *Probe = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ret) orelse return null;
+        self.crossed(0, len);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const self: *Probe = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret)) return false;
+        self.crossed(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const self: *Probe = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(memory, alignment, new_len, ret) orelse return null;
+        self.crossed(memory.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *Probe = @ptrCast(@alignCast(ctx));
+        if (memory.len >= self.threshold) _ = self.frees.fetchAdd(1, .monotonic);
+        self.child.rawFree(memory, alignment, ret);
+    }
+};
+
+/// A gate that records what the probe had seen when it admitted a request and when it was given the reservation back, and
+/// can refuse.
+const ProbeGate = struct {
+    probe: *Probe,
+    refuse: ?handler.Admission.Refusal = null,
+    acquired: usize = 0,
+    released: usize = 0,
+    allocs_at_acquire: usize = 0,
+    frees_at_acquire: usize = 0,
+    allocs_at_release: usize = 0,
+    frees_at_release: usize = 0,
+
+    fn acquire(ctx: *anyopaque, _: usize, _: ?u64) handler.Admission.Refusal!void {
+        const self: *ProbeGate = @ptrCast(@alignCast(ctx));
+        self.allocs_at_acquire = self.probe.allocs.load(.monotonic);
+        self.frees_at_acquire = self.probe.frees.load(.monotonic);
+        if (self.refuse) |err| return err;
+        self.acquired += 1;
+    }
+
+    fn release(ctx: *anyopaque, _: usize) void {
+        const self: *ProbeGate = @ptrCast(@alignCast(ctx));
+        self.released += 1;
+        self.allocs_at_release = self.probe.allocs.load(.monotonic);
+        self.frees_at_release = self.probe.frees.load(.monotonic);
+    }
+};
+
+/// A version 2 plan of `conjuncts` comparisons under one AND (a big, shallow list: its decode holds 80 bytes a node), counting
+/// rows; `tail` is another node after the AND, such as one that is wrong.
+fn wideFilterPlan(a: std.mem.Allocator, conjuncts: usize, tail: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.writeAll("{\"aggregate\":true,\"nodes\":[");
+    for (0..conjuncts) |_| try w.writeAll("[\"cmp\",\"n\",false,\"Gt\",\"0\"],");
+    try w.writeAll("[\"and\",[");
+    for (0..conjuncts) |i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", i });
+    try w.print("]]{s}],\"calls\":[{{\"func\":\"count\",\"alias\":\"a\"}}],\"filter\":{d}}}", .{ tail, conjuncts });
+    return out.toOwnedSlice();
+}
+
+test "plan wire: a plan is typed storage of the query: none of it exists before admission and all of it is gone before the admission is given back" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var probe: Probe = .{ .child = gpa, .threshold = 100_000 };
+    var gate: ProbeGate = .{ .probe = &probe };
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    pool.admission = .{ .ctx = &gate, .acquireFn = ProbeGate.acquire, .releaseFn = ProbeGate.release, .ceiling = 1 << 30 };
+    const pa = probe.allocator();
+    const request_of = struct {
+        fn make(alloc: std.mem.Allocator, plan: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(alloc, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"max_memory\":1073741824,\"plan\":{s}}}", .{ fixture, plan });
+        }
+    }.make;
+    const good = try request_of(a, try wideFilterPlan(a, 3000, ""));
+    // A plan that is wrong only in its last node: the slots for all of it are made before that is found.
+    const wrong = try request_of(a, try wideFilterPlan(a, 3000, ",[\"bogus\"]"));
+
+    // Admitted and answered: the plan's block is made after the gate and freed before it is released.
+    {
+        const answer = try handler.handle(std.testing.io, pa, .empty, good, &pool, null);
+        defer pa.free(answer);
+        try std.testing.expect(std.mem.startsWith(u8, answer, "{\"ok\":true"));
+        try std.testing.expectEqual(@as(usize, 1), gate.acquired);
+        try std.testing.expectEqual(@as(usize, 1), gate.released);
+        const built = gate.allocs_at_release - gate.allocs_at_acquire;
+        try std.testing.expect(built >= 1);
+        try std.testing.expectEqual(built, gate.frees_at_release - gate.frees_at_acquire);
+    }
+    // Admitted and refused as malformed, by the plan's own wire error: the same, on the error path.
+    {
+        const answer = try handler.handle(std.testing.io, pa, .empty, wrong, &pool, null);
+        defer pa.free(answer);
+        try std.testing.expectEqualStrings(wire_plan_error, answer);
+        try std.testing.expectEqual(@as(usize, 2), gate.acquired);
+        try std.testing.expectEqual(@as(usize, 2), gate.released);
+        const built = gate.allocs_at_release - gate.allocs_at_acquire;
+        try std.testing.expect(built >= 1);
+        try std.testing.expectEqual(built, gate.frees_at_release - gate.frees_at_acquire);
+    }
+    // Not admitted: over the ceiling, or waited out. Nothing is built for the plan, and a malformed plan is not looked at,
+    // so the answer is the gate's, not the plan's.
+    for ([_]handler.Admission.Refusal{ error.OverCeiling, error.WaitTimeout }) |refusal| {
+        gate.refuse = refusal;
+        for ([_][]const u8{ good, wrong }) |body| {
+            const before = probe.allocs.load(.monotonic);
+            const answer = try handler.handle(std.testing.io, pa, .empty, body, &pool, null);
+            defer pa.free(answer);
+            try std.testing.expect(std.mem.indexOf(u8, answer, "\"error\":\"budget\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, answer, @errorName(refusal)) != null);
+            try std.testing.expect(std.mem.indexOf(u8, answer, "BadFieldType") == null);
+            // The gate ran after the request's own JSON was parsed, and nothing typed was built after it.
+            try std.testing.expectEqual(gate.allocs_at_acquire, probe.allocs.load(.monotonic));
+            try std.testing.expect(before <= gate.allocs_at_acquire);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), gate.acquired);
+    try std.testing.expectEqual(@as(usize, 2), gate.released);
+    // A caller whose handle is going away gets no answer.
+    gate.refuse = error.Closed;
+    try std.testing.expectError(error.ContextClosed, handler.handle(std.testing.io, pa, .empty, good, &pool, null));
+}
+
+test "plan wire: a join as deep as a request may carry it still has the digest a worker of the integration base answered" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    for ([_]usize{ 20, 250, 280, 300 }) |nots| {
+        var join: std.Io.Writer.Allocating = .init(a);
+        try join.writer.writeAll("{\"kind\":\"inner\",\"fk\":\"b\",\"build\":{\"path\":\"no-such-build.parquet\",\"key\":\"k\",\"filter\":");
+        for (0..nots) |_| try join.writer.writeAll("{\"not_\":");
+        try join.writer.writeAll("{\"boolean\":\"true\"}");
+        for (0..nots) |_| try join.writer.writeAll("}");
+        try join.writer.writeAll("}}");
+        const body = try plainBody(a, "{{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[\"{s}\"],\"row_groups\":[[0,1,1]],\"aggregate\":\"count(*) AS n\",\"join\":{s}}}}}", .{ fixture, join.written() });
+        // The digest is taken before the join runs, and this one cannot run here (its build is nowhere), so the answer is
+        // the join's refusal: what it must not be is a refusal of the plan's depth, which no worker before this one gave.
+        const named = try reason(a, &pool, body);
+        try std.testing.expect(!std.mem.eql(u8, "PlanTooDeep", named));
+        try std.testing.expect(!std.mem.eql(u8, "ok", named));
+    }
 }

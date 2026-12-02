@@ -241,26 +241,14 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 .aligned_join_version = 1,
             }, .{});
 
-        // A budget of 0 is refused below, as libzpq's context ceiling of 0 is: it can run nothing.
+        // A budget of 0 is refused below, before anything is admitted or built, as libzpq's context ceiling of 0 is: it
+        // can run nothing.
         const max_memory: ?usize = if (req.max_memory) |m| switch (m) {
             .bytes => |n| n,
             .text => |t| zpq.core.system.parseSizeString(t) catch 0,
         } else null;
         const budget = max_memory orelse pool.query_memory orelse
             pool.queryMemory(zpq.core.system.discoverAvailableMemory(env));
-
-        // What this request builds beside the query (a decoded plan, a partial's parsed fragments and the walk of its
-        // digest) draws from the query's budget as it is built, and the engine runs on what is left of it. The request's
-        // own JSON is parsed before there is a budget and is bounded by the transport.
-        var plan_ledger: zpq.core.memory.SharedBudget = .{ .limit = if (max_memory == 0) std.math.maxInt(usize) else budget };
-        var plan_charged: zpq.core.memory.Charged = .{ .child = req.parsed.arena.allocator(), .budget = &plan_ledger, .grow_in_place = false };
-        const decoded_plan: ?engine.fanout_plan.Query = if (req.plan) |value|
-            engine.fanout_plan.decode(plan_charged.allocator(), value, req.plan_version) catch |err| {
-                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_charged, err);
-                return rejectResponse(allocator, "bad_json", if (err == error.PlanTooDeep) "PlanTooDeep" else "BadFieldType", "field", "plan");
-            }
-        else
-            null;
 
         // Output codec: "snappy", "zstd", "gzip", "lz4"/"lz4_raw" (both LZ4_RAW;
         // nothing compresses to the deprecated LZ4 codec), or "uncompressed" —
@@ -352,9 +340,26 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             profiler = try zpq.profile.Profiler.create(allocator, prof_opts, meta);
         }
 
+        // What this request builds from its JSON beside the query (a decoded plan, the source snapshots, a partial's parsed
+        // fragments, an alignment and the walk of a digest) is typed working storage of the query: it is built only once
+        // the request is admitted, draws from the query's budget as it is built (less what the profiler holds), and is
+        // destroyed before the admission is given back, whichever way the request ends (defers run last to first). The
+        // request's own generic JSON is parsed before there is a budget and is not part of this: Invoke bounds it (6 MiB),
+        // libzpq bounds it only by what the caller can address.
+        var plan_arena = std.heap.ArenaAllocator.init(allocator);
+        defer plan_arena.deinit();
+        var plan_ledger: zpq.core.memory.SharedBudget = .{ .limit = scratchLimit(budget, if (profiler != null) prof_opts.reservedBytes() else 0) };
+        var plan_charged: zpq.core.memory.Charged = .{ .child = plan_arena.allocator(), .budget = &plan_ledger, .grow_in_place = false };
+        const decoded_plan: ?engine.fanout_plan.Query = if (req.plan) |value|
+            engine.fanout_plan.decode(plan_charged.allocator(), value, req.plan_version) catch |err| {
+                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_charged, err);
+                return rejectResponse(allocator, "bad_json", if (err == error.PlanTooDeep) "PlanTooDeep" else "BadFieldType", "field", "plan");
+            }
+        else
+            null;
         var planned_sources = if (req.source_snapshots) |value|
-            engine.fanout_plan.decodeSnapshots(req.parsed.arena.allocator(), value) catch |err| {
-                if (err == error.OutOfMemory) return err;
+            engine.fanout_plan.decodeSnapshots(plan_charged.allocator(), value) catch |err| {
+                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_charged, err);
                 return rejectResponse(allocator, "bad_json", "BadFieldType", "field", "source_snapshots");
             }
         else
@@ -445,36 +450,9 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             var held: zpq.core.memory.Charged = .{ .child = allocator, .budget = &plan_ledger, .grow_in_place = false };
             var arena_state = std.heap.ArenaAllocator.init(held.allocator());
             defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            var merged = engine.fanout_plan.mergeable(arena, req.aggregate.?, req.group_by, req.filter) catch |err|
+            const partial = partialArgs(&held, arena_state.allocator(), &plan_ledger, &req, qa) catch |err|
                 return budgetRefusal(allocator, &held, err);
-            if (req.join) |value| {
-                merged.query.join = engine.fanout_plan.decodeJoin(arena, value) catch |err| return budgetRefusal(allocator, &held, err);
-            }
-            // The digest hashes the plan as it writes it; only the walk of the plan is held, and it is freed before the run.
-            const common_members = blk: {
-                var scratch_state = std.heap.ArenaAllocator.init(held.allocator());
-                defer scratch_state.deinit();
-                break :blk engine.fanout_plan.partialMembers(arena, scratch_state.allocator(), merged) catch |err|
-                    return budgetRefusal(allocator, &held, err);
-            };
-            var pa = qa;
-            pa.max_memory = engineShare(qa.max_memory, 0, plan_ledger.used.load(.monotonic)) orelse
-                return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
-            if (req.join != null) pa.replicated_join_limit = @min(64 << 20, pa.max_memory / 8);
-            if (req.alignment) |value| {
-                const selection = engine.fanout_plan.decodeAlignment(arena, value) catch |err| return engineError(allocator, err, &Diag{});
-                if (selection.probes.len != pa.inputs.len or pa.row_groups == null) return engineError(allocator, error.AlignedJoinBadRange, &Diag{});
-                for (pa.row_groups.?) |r| if (r == null or r.?.of != null) return engineError(allocator, error.AlignedJoinBadRange, &Diag{});
-                pa.aligned_join = selection;
-                pa.input_snapshots = selection.probes;
-                merged.query.filter = try engine.fanout_plan.intervalFilter(arena, merged.query.filter, merged.query.join.?.fk, selection.low, selection.high);
-            }
-            pa.plan_source = engine.syntax_plan.source(&merged.query);
-            pa.aggregate = null;
-            pa.group_by = null;
-            pa.filter = null;
-            const response = try runAggregate(io, allocator, env, pool, pa, result_cap, common_members);
+            const response = try runAggregate(io, allocator, env, pool, partial.args, result_cap, partial.members);
             const prof = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, prof, req.profile_url, budget, response);
         }
@@ -978,6 +956,54 @@ pub fn publicationError(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
     return engineError(allocator, err, &.{});
 }
 
+/// How much of a query's budget request-built storage may draw: the budget less the profiler's buffers, which are held
+/// beside the ledger and so are not the storage's to spend.
+fn scratchLimit(budget: usize, reserved: usize) usize {
+    return budget -| reserved;
+}
+
+const Partial = struct { args: engine.QueryArgs, members: []const u8 };
+
+/// A partial aggregate's engine arguments and the plan members of its answer. Everything the partial holds beside its
+/// query is built here, in `arena` (drawn from `ledger` through `held`): the parsed fragments, the join, the digest, an
+/// alignment's snapshots and the interval filter on its key. The engine's allowance, and the replicated join's, are set
+/// after the last of it, from what the ledger then holds, so every retained byte is out of what the engine may spend. A
+/// ledger denial is an out-of-memory the caller names with `budgetRefusal`; any other error is the request's own.
+fn partialArgs(
+    held: *zpq.core.memory.Charged,
+    arena: std.mem.Allocator,
+    ledger: *const zpq.core.memory.SharedBudget,
+    req: *const request.Request,
+    qa: engine.QueryArgs,
+) !Partial {
+    const merged = try arena.create(engine.fanout_plan.Mergeable);
+    merged.* = try engine.fanout_plan.mergeable(arena, req.aggregate.?, req.group_by, req.filter);
+    if (req.join) |value| merged.query.join = try engine.fanout_plan.decodeJoin(arena, value);
+    // The digest hashes the plan as it writes it; only the walk of the plan is held, and it is freed before the share is set.
+    var scratch = std.heap.ArenaAllocator.init(held.allocator());
+    const members = engine.fanout_plan.partialMembers(arena, scratch.allocator(), merged.*) catch |err| {
+        scratch.deinit();
+        return err;
+    };
+    scratch.deinit();
+    var pa = qa;
+    if (req.alignment) |value| {
+        const selection = try engine.fanout_plan.decodeAlignment(arena, value);
+        if (selection.probes.len != pa.inputs.len or pa.row_groups == null) return error.AlignedJoinBadRange;
+        for (pa.row_groups.?) |r| if (r == null or r.?.of != null) return error.AlignedJoinBadRange;
+        pa.aligned_join = selection;
+        pa.input_snapshots = selection.probes;
+        merged.query.filter = try engine.fanout_plan.intervalFilter(arena, merged.query.filter, merged.query.join.?.fk, selection.low, selection.high);
+    }
+    pa.plan_source = engine.syntax_plan.source(&merged.query);
+    pa.aggregate = null;
+    pa.group_by = null;
+    pa.filter = null;
+    pa.max_memory = engineShare(qa.max_memory, 0, ledger.used.load(.monotonic)) orelse return error.ExceededMemoryBudget;
+    if (req.join != null) pa.replicated_join_limit = @min(64 << 20, pa.max_memory / 8);
+    return .{ .args = pa, .members = members };
+}
+
 /// What the engine may spend of a query's budget: the budget less the profiler's buffers and less what the request holds
 /// beside the query (a decoded plan, a partial's parsed fragments), or null when the request holds something and nothing
 /// is left for the query.
@@ -996,6 +1022,140 @@ test "the engine runs on the budget less the profiler's buffers and what the req
     try std.testing.expectEqual(@as(?usize, null), engineShare(100, 0, 101));
     // A request that holds nothing keeps the answer it always had, a profiler reservation past the budget included.
     try std.testing.expectEqual(@as(?usize, 0), engineShare(100, 200, 0));
+}
+
+test "scratch storage draws from the budget less the profiler's buffers" {
+    try std.testing.expectEqual(@as(usize, 100), scratchLimit(100, 0));
+    try std.testing.expectEqual(@as(usize, 60), scratchLimit(100, 40));
+    try std.testing.expectEqual(@as(usize, 0), scratchLimit(100, 100));
+    try std.testing.expectEqual(@as(usize, 0), scratchLimit(100, 400));
+}
+
+/// An aligned partial of `probes` inputs, each one row group, with a probe snapshot apiece: what `decodeAlignment` holds is
+/// the size of the list.
+fn alignedBody(a: std.mem.Allocator, probes: usize, max_memory: usize, aligned: bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.print("{{\"operation\":\"{s}\",\"plan_version\":1,\"max_memory\":{d},\"partial\":{{\"inputs\":[", .{ if (aligned) "partial_aligned_join_aggregate" else "partial_join_aggregate", max_memory });
+    for (0..probes) |i| try w.print("{s}\"f{d}.parquet\"", .{ if (i == 0) "" else ",", i });
+    try w.writeAll("],\"row_groups\":[");
+    for (0..probes) |i| try w.print("{s}[0,1]", .{if (i == 0) "" else ","});
+    try w.writeAll("],\"aggregate\":\"count(*) AS n\",\"join\":{\"kind\":\"inner\",\"fk\":\"k\",\"build\":{\"path\":\"b.parquet\",\"key\":\"k\"}}");
+    if (aligned) {
+        try w.writeAll(",\"alignment\":{\"low\":1,\"high\":9,\"build\":{\"start\":0,\"end\":1},\"build_snapshot\":{\"etag\":\"e\",\"size\":100},\"probes\":[");
+        for (0..probes) |i| try w.print("{s}{{\"etag\":\"e{d}\",\"size\":100}}", .{ if (i == 0) "" else ",", i });
+        try w.writeAll("]}");
+    }
+    try w.writeAll("}}");
+    return out.toOwnedSlice();
+}
+
+const Setup = struct {
+    request: request.Request,
+    ledger: zpq.core.memory.SharedBudget,
+    held: zpq.core.memory.Charged,
+    arena: std.heap.ArenaAllocator,
+
+    fn init(self: *Setup, backing: std.mem.Allocator, body: []const u8, limit: usize) !void {
+        var field: []const u8 = "";
+        self.request = try request.Request.parse(backing, body, &field);
+        self.ledger = .{ .limit = limit };
+        self.held = .{ .child = backing, .budget = &self.ledger, .grow_in_place = false };
+        self.arena = std.heap.ArenaAllocator.init(self.held.allocator());
+    }
+
+    fn deinit(self: *Setup) void {
+        self.arena.deinit();
+        self.request.deinit();
+    }
+
+    fn run(self: *Setup, engine_budget: usize) !Partial {
+        const qa: engine.QueryArgs = .{ .inputs = self.request.inputs, .row_groups = self.request.row_groups, .max_memory = engine_budget };
+        return partialArgs(&self.held, self.arena.allocator(), &self.ledger, &self.request, qa);
+    }
+};
+
+test "an aligned partial's engine and replica allowances are set after the last allocation it retains, and a denial is the budget's" {
+    const a = std.testing.allocator;
+    const engine_budget: usize = 100 << 20;
+    const probes = 1500;
+
+    // The same partial without an alignment holds the fragments, the join and their digest: the engine gets what is left.
+    var plain: Setup = undefined;
+    const plain_body = try alignedBody(a, probes, engine_budget, false);
+    defer a.free(plain_body);
+    try plain.init(a, plain_body, std.math.maxInt(usize));
+    defer plain.deinit();
+    const plain_partial = try plain.run(engine_budget);
+    const plain_used = plain.ledger.used.load(.monotonic);
+    try std.testing.expect(plain_used > 0);
+    try std.testing.expectEqual(engine_budget - plain_used, plain_partial.args.max_memory);
+
+    // With an alignment it also holds the snapshot list and the interval filter, a list as long as the probes: the
+    // allowances come from what the ledger holds once all of it is built, not from before it.
+    var aligned: Setup = undefined;
+    const aligned_body = try alignedBody(a, probes, engine_budget, true);
+    defer a.free(aligned_body);
+    try aligned.init(a, aligned_body, std.math.maxInt(usize));
+    defer aligned.deinit();
+    const partial = try aligned.run(engine_budget);
+    const used = aligned.ledger.used.load(.monotonic);
+    try std.testing.expect(used >= plain_used + probes * @sizeOf(engine.types.SourceSnapshot));
+    try std.testing.expectEqual(engine_budget - used, partial.args.max_memory);
+    try std.testing.expect(partial.args.max_memory < plain_partial.args.max_memory);
+    try std.testing.expectEqual(@min(64 << 20, partial.args.max_memory / 8), partial.args.replicated_join_limit);
+    try std.testing.expect(partial.args.aligned_join != null and partial.args.input_snapshots.?.len == probes);
+
+    // A budget that holds the partial but not its alignment refuses at the alignment, by the budget's name.
+    var tight: Setup = undefined;
+    try tight.init(a, aligned_body, plain_used + 1024);
+    defer tight.deinit();
+    const denied = tight.run(engine_budget);
+    try std.testing.expectError(error.OutOfMemory, denied);
+    try std.testing.expect(tight.held.refused.load(.monotonic));
+    const refusal = try budgetRefusal(a, &tight.held, error.OutOfMemory);
+    defer a.free(refusal);
+    try std.testing.expect(std.mem.indexOf(u8, refusal, "\"reason\":\"ExceededMemoryBudget\"") != null);
+
+    // The engine is refused, by the same name, when what the partial holds leaves it nothing, and exactly at the edge.
+    var edge: Setup = undefined;
+    try edge.init(a, aligned_body, std.math.maxInt(usize));
+    defer edge.deinit();
+    try std.testing.expectError(error.ExceededMemoryBudget, edge.run(used));
+    const named = try budgetRefusal(a, &edge.held, error.ExceededMemoryBudget);
+    defer a.free(named);
+    try std.testing.expect(std.mem.indexOf(u8, named, "\"reason\":\"ExceededMemoryBudget\"") != null);
+    var one: Setup = undefined;
+    try one.init(a, aligned_body, std.math.maxInt(usize));
+    defer one.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try one.run(used + 1)).args.max_memory);
+}
+
+test "an aligned partial's allocation errors that are not the budget's stay the process's own" {
+    const a = std.testing.allocator;
+    const body = try alignedBody(a, 40, 100 << 20, true);
+    defer a.free(body);
+    var survived: usize = 0;
+    for (0..60) |fail_at| {
+        var field: []const u8 = "";
+        var req = try request.Request.parse(a, body, &field);
+        defer req.deinit();
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
+        var ledger: zpq.core.memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+        var held: zpq.core.memory.Charged = .{ .child = failing.allocator(), .budget = &ledger, .grow_in_place = false };
+        var arena = std.heap.ArenaAllocator.init(held.allocator());
+        defer arena.deinit();
+        const qa: engine.QueryArgs = .{ .inputs = req.inputs, .row_groups = req.row_groups, .max_memory = 100 << 20 };
+        if (partialArgs(&held, arena.allocator(), &ledger, &req, qa)) |_| {
+            survived += 1;
+        } else |err| {
+            // The allocator failed, not the ledger: the error comes back as it is, never as the budget's.
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(!held.refused.load(.monotonic));
+            try std.testing.expectError(error.OutOfMemory, budgetRefusal(a, &held, err));
+        }
+    }
+    try std.testing.expect(survived > 0);
 }
 
 /// A refusal from an allocator that draws on a query's budget: its out-of-memory is the budget's, named, and any other

@@ -248,6 +248,74 @@ pub fn fitsV2(a: A, query: *const syntax.Query, enclosing: u32) A.Error!bool {
     return writable(try v2Nesting(a, query), enclosing);
 }
 
+/// How many containers a plan's version 1 digest is hashed over. A worker of the integration base hashed whatever join its
+/// request carried, and the request's own depth check bounds that join at 304 levels (305 containers where the deepest
+/// holds nothing), which with the query's object around it is 306. Every digest such a worker answered is in this range
+/// (an expression tree that nests deeper is refused by its binder, so none exists there); past it there is no historical
+/// digest to keep, and the plan is hashed as version 2.
+pub const digest_v1_max: u32 = limits.default.planJsonDepth() + 2;
+
+/// One leaf, by a fresh `std.json.Stringify`: its text is std's own, and it holds no nesting.
+fn writeLeaf(w: *std.Io.Writer, v: anytype) std.Io.Writer.Error!void {
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.write(v);
+}
+
+/// The text `std.json.Stringify.value(v, .{}, w)` writes, byte for byte, without its limit on nesting: a checked build
+/// asserts at 256 containers, which is less than a join a request may carry. The containers (structs, tagged unions,
+/// slices, optionals, pointers) are written here, each by recursion one level for one container, so the stack it needs is
+/// the plan's nesting and no more; every leaf, field names and strings included, is std's. The caller bounds the nesting
+/// (`digest_v1_max`).
+pub fn writeDeep(w: *std.Io.Writer, v: anytype) std.Io.Writer.Error!void {
+    const T = @TypeOf(v);
+    switch (@typeInfo(T)) {
+        .optional => if (v) |payload| try writeDeep(w, payload) else try w.writeAll("null"),
+        .pointer => |p| switch (p.size) {
+            .one => switch (@typeInfo(p.child)) {
+                .array => try writeLeaf(w, v),
+                else => try writeDeep(w, v.*),
+            },
+            .slice => if (p.child == u8) try writeLeaf(w, v) else {
+                try w.writeByte('[');
+                for (v, 0..) |item, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try writeDeep(w, item);
+                }
+                try w.writeByte(']');
+            },
+            else => try writeLeaf(w, v),
+        },
+        .@"struct" => |S| {
+            if (S.is_tuple or std.meta.hasFn(T, "jsonStringify")) return writeLeaf(w, v);
+            try w.writeByte('{');
+            var first = true;
+            inline for (S.field_names, S.field_types) |name, field_type| {
+                if (field_type != void) {
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try writeLeaf(w, @as([]const u8, name));
+                    try w.writeByte(':');
+                    try writeDeep(w, @field(v, name));
+                }
+            }
+            try w.writeByte('}');
+        },
+        .@"union" => |U| {
+            if (U.tag_type == null or std.meta.hasFn(T, "jsonStringify")) return writeLeaf(w, v);
+            try w.writeByte('{');
+            inline for (U.field_names, U.field_types) |name, field_type| {
+                if (v == @field(U.tag_type.?, name)) {
+                    try writeLeaf(w, @as([]const u8, name));
+                    try w.writeByte(':');
+                    if (field_type == void) try w.writeAll("{}") else try writeDeep(w, @field(v, name));
+                }
+            }
+            try w.writeByte('}');
+        },
+        else => try writeLeaf(w, v),
+    }
+}
+
 pub const Rec = struct { src: Src, kids: u32, n: u32 };
 
 /// The query's expressions and predicates in dependency order (every operand before its node), and what the roots name.
@@ -1009,6 +1077,10 @@ test "plan_flat: the version 1 depth is what std.json writes, the join included"
         const text = try std.json.Stringify.valueAlloc(a, q.*, .{});
         const n = try v1Nesting(a, q);
         try testing.expectEqual(containerDepth(text), n);
+        // The writer that has no limit on nesting writes std's text, byte for byte.
+        var deep: std.Io.Writer.Allocating = .init(a);
+        try writeDeep(&deep.writer, q.*);
+        try testing.expectEqualStrings(text, deep.written());
         // A receiver counts scalars: the deepest value is the container nesting, or one less where the deepest container is
         // empty (`[]`), which holds nothing a level below it.
         const depth = valueDepth(try std.json.parseFromSliceLeaky(V, a, text, .{}), 0);
@@ -1276,4 +1348,113 @@ test "plan_flat: numbers read as text, as a coordinator parses them, decode the 
     const as_text = try std.json.parseFromSliceLeaky(V, a, text, .{ .parse_numbers = false });
     const as_numbers = try std.json.parseFromSliceLeaky(V, a, text, .{});
     try expectSame(a, try decode(a, as_text), try decode(a, as_numbers));
+}
+
+/// A random tree under `depth` levels and at most `size` more nodes, from `rng`: every node kind, strings with escapes,
+/// unicode and a byte sequence that is no UTF-8 (which std writes as an array of numbers).
+fn randomExpr(a: A, rng: std.Random, depth: u32, size: *u32) A.Error!*const syntax.Expr {
+    const e = try a.create(syntax.Expr);
+    const texts = [_][]const u8{ "plain", "it's", "quo\"te", "back\\slash", "tab\tnew\nline", "caf\u{e9} \u{1f600}", "\xff\xfe", "" };
+    const text = texts[rng.uintLessThan(usize, texts.len)];
+    const pick = if (depth == 0 or size.* == 0) rng.uintLessThan(u32, 3) else rng.uintLessThan(u32, 8);
+    size.* -|= 1;
+    e.* = switch (pick) {
+        0 => .{ .column = text },
+        1 => .{ .string = text },
+        2 => .{ .number = .{ .token = "12.5e3", .floating = rng.boolean() } },
+        3 => .{ .negate = try randomExpr(a, rng, depth - 1, size) },
+        4 => .{ .binary = .{ .op = rng.enumValue(ast.Op), .left = try randomExpr(a, rng, depth - 1, size), .right = try randomExpr(a, rng, depth - 1, size) } },
+        5 => blk: {
+            const args = try a.alloc(*const syntax.Expr, rng.uintLessThan(usize, 3));
+            for (args) |*arg| arg.* = try randomExpr(a, rng, depth - 1, size);
+            break :blk .{ .call = .{ .name = text, .args = args } };
+        },
+        6 => .{ .cast_text = try randomExpr(a, rng, depth - 1, size) },
+        else => blk: {
+            const whens = try a.alloc(syntax.Expr.When, rng.uintLessThan(usize, 3));
+            for (whens) |*w| w.* = .{ .cond = (try randomPred(a, rng, depth - 1, size)).*, .then = if (rng.boolean()) try randomExpr(a, rng, depth - 1, size) else null };
+            break :blk .{ .case_ = .{ .whens = whens, .else_ = if (rng.boolean()) try randomExpr(a, rng, depth - 1, size) else null } };
+        },
+    };
+    return e;
+}
+
+fn randomPred(a: A, rng: std.Random, depth: u32, size: *u32) A.Error!*const syntax.Predicate {
+    const p = try a.create(syntax.Predicate);
+    const texts = [_][]const u8{ "x", "it's", "quo\"te", "caf\u{e9}", "\xff", "" };
+    const t = texts[rng.uintLessThan(usize, texts.len)];
+    const pick = if (depth == 0 or size.* == 0) rng.uintLessThan(u32, 5) else rng.uintLessThan(u32, 9);
+    size.* -|= 1;
+    p.* = switch (pick) {
+        0 => .{ .boolean = t },
+        1 => .{ .null_check = .{ .column = t, .is_not = rng.boolean() } },
+        2 => .{ .like = .{ .column = t, .pattern = "a%", .negate = rng.boolean(), .fold = rng.boolean() } },
+        3 => .{ .comparison = .{ .operand = .{ .column = t, .make_date = rng.boolean() }, .op = rng.enumValue(filter_ast.Operator), .value = t } },
+        4 => .{ .between = .{ .operand = .{ .column = t }, .low = "1", .high = t, .negate = rng.boolean() } },
+        5 => blk: {
+            const items = try a.alloc(syntax.Predicate, rng.uintLessThan(usize, 3));
+            for (items) |*item| item.* = (try randomPred(a, rng, depth - 1, size)).*;
+            break :blk if (rng.boolean()) .{ .and_ = items } else .{ .or_ = items };
+        },
+        6 => .{ .not_ = try randomPred(a, rng, depth - 1, size) },
+        7 => .{ .expr_compare = .{ .left = try randomExpr(a, rng, depth - 1, size), .op = .Lt, .right = try randomExpr(a, rng, depth - 1, size) } },
+        else => blk: {
+            const values = try a.alloc([]const u8, 2);
+            values[0] = "1";
+            values[1] = t;
+            break :blk .{ .in_list = .{ .operand = .{ .column = t }, .values = values, .negate = rng.boolean() } };
+        },
+    };
+    return p;
+}
+
+test "plan_flat: the writer with no limit on nesting writes std's text for random plans, escapes and bad UTF-8 included" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x6d0e5);
+    const rng = prng.random();
+    for (0..300) |_| {
+        var size: u32 = 60;
+        const calls = try a.alloc(syntax.Aggregate, rng.uintLessThan(usize, 3));
+        for (calls, 0..) |*c, i| c.* = .{
+            .func = .sum,
+            .arg = if (rng.boolean()) (try randomExpr(a, rng, 12, &size)).* else null,
+            .where = if (rng.boolean()) (try randomPred(a, rng, 8, &size)).* else null,
+            .alias = "a\"b",
+            .default_name = if (i == 0) null else "n\u{e9}",
+            .arg2 = if (rng.boolean()) (try randomExpr(a, rng, 6, &size)).* else null,
+        };
+        const keys = try a.alloc(syntax.SelectItem, rng.uintLessThan(usize, 3));
+        for (keys) |*k| k.* = .{ .expr = (try randomExpr(a, rng, 10, &size)).*, .alias = if (rng.boolean()) "g" else null, .display = "d\\" };
+        const query: syntax.Query = .{ .aggregate = true, .calls = calls, .keys = if (keys.len == 0) null else keys, .filter = if (rng.boolean()) (try randomPred(a, rng, 12, &size)).* else null };
+        const want = try std.json.Stringify.valueAlloc(a, query, .{});
+        var got: std.Io.Writer.Allocating = .init(a);
+        try writeDeep(&got.writer, query);
+        try testing.expectEqualStrings(want, got.written());
+    }
+}
+
+test "plan_flat: past the checked writer's room the text is still std's, where std can write it at all" {
+    // Only an unchecked build (ReleaseFast) can write 257 containers with std; run there, this compares the two over the
+    // range a digest is hashed in. In a checked build the same text is checked by splicing (`fanout plan` tests).
+    if (std.debug.runtime_safety) return;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 250, 252, 253, 280, 301 }) |nots| {
+        var at = try a.create(syntax.Predicate);
+        at.* = .{ .boolean = "true" };
+        for (0..nots) |_| {
+            const next = try a.create(syntax.Predicate);
+            next.* = .{ .not_ = at };
+            at = next;
+        }
+        const query: syntax.Query = .{ .aggregate = true, .join = .{ .kind = .inner, .fk = "fk", .build = .{ .path = "o.parquet", .key = "k", .filter = at.* } } };
+        const want = try std.json.Stringify.valueAlloc(a, query, .{});
+        var got: std.Io.Writer.Allocating = .init(a);
+        try writeDeep(&got.writer, query);
+        try testing.expectEqualStrings(want, got.written());
+        try testing.expect(try v1Nesting(a, &query) <= digest_v1_max);
+    }
 }

@@ -5,12 +5,16 @@
       "copy": "COPY (SELECT i::BIGINT AS id, (i+1)::BIGINT AS a, (CASE WHEN i % 3 = 0 THEN NULL ELSE i+2 END)::BIGINT AS b, (CASE WHEN i % 2 = 0 THEN 0 ELSE 2 END)::BIGINT AS d FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
     },
     {
-      "name": "fault",
-      "copy": "COPY (SELECT 1::BIGINT AS a, (CASE WHEN i=1900 THEN 0 ELSE 1 END)::BIGINT AS d, (CASE WHEN i=2 THEN 9223372036854775807 ELSE 1 END)::BIGINT AS b FROM range(2048) t(i)) TO '{path}' (FORMAT PARQUET)"
-    },
-    {
       "name": "fault2",
       "copy": "COPY (SELECT i::BIGINT AS id, i::BIGINT AS a, (CASE WHEN i = 1900 THEN 0 ELSE 1 + (i % 9973) END)::BIGINT AS d, (CASE WHEN i = 2 THEN 9223372036854775807 ELSE (i * 7) % 4999 END)::BIGINT AS b FROM range(2048) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "bench100",
+      "path": "data/benchmark_100mb.parquet"
+    },
+    {
+      "name": "multi",
+      "copy": "COPY (SELECT i::BIGINT AS id, (CASE WHEN i % 3 = 0 THEN NULL ELSE i END)::BIGINT AS n, (3037000500 + (i * 7919) % 100003)::BIGINT AS a, (1 + (i * 7919) % 100003)::BIGINT AS b FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET)"
     },
     {
       "name": "rich",
@@ -695,6 +699,112 @@
       }
     },
     {
+      "id": "ec3:multi-root:review-twin",
+      "fixture": "bench100",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(int64_nullable, int64_mod * int64_mod) AS x, sum((int64_mod // (int64_mod + 1)) + (int64_mod * int64_mod)) AS y FROM '{path}' WHERE int64_nullable IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT arg_max(int64_nullable, int64_mod * int64_mod) AS x, sum((int64_mod // (int64_mod + 1)) + (int64_mod * int64_mod)) AS y FROM '{path}' WHERE int64_nullable IS NULL",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:multi-root:small-twin",
+      "fixture": "multi",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(n, b * b) AS x, sum((b // (b + 1)) + (b * b)) AS y FROM '{path}' WHERE n IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT arg_max(n, b * b) AS x, sum((b // (b + 1)) + (b * b)) AS y FROM '{path}' WHERE n IS NULL",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
+      "id": "ec3:multi-root:shared",
+      "fixture": "rich",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a * b + c) AS s, max((a * b) - c) AS m, min(c * (a * b) + (a * b)) AS l, sum((a * b) + (c * c)) AS t FROM '{path}'",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 4,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1"
+          }
+        },
+        {
+          "jobs": 1
+        }
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a * b + c) AS s, max((a * b) - c) AS m, min(c * (a * b) + (a * b)) AS l, sum((a * b) + (c * c)) AS t FROM '{path}'",
+        "took": [
+          "register_args"
+        ]
+      }
+    },
+    {
       "id": "ec3:fault-twin",
       "fixture": "fault2",
       "cli": [
@@ -962,6 +1072,96 @@
         },
         {
           "jobs": 1
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:multi-root:review",
+      "fixture": "bench100",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(int64_nullable, int64 * int64) AS x, sum((int64 // (int64 - int64)) + (int64 * int64)) AS y FROM '{path}' WHERE int64_nullable IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "0",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "0",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        }
+      ],
+      "refuse": {
+        "error": "DivisionByZero",
+        "diag": "division by zero",
+        "exit": 1
+      }
+    },
+    {
+      "id": "ec3:multi-root:small",
+      "fixture": "multi",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT arg_max(n, a * a) AS x, sum((a // (a - a)) + (a * a)) AS y FROM '{path}' WHERE n IS NULL",
+        "--summary=json"
+      ],
+      "axes": [
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "1",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "0",
+            "ZPQ_EXPR_BATCH_ROWS": "64"
+          }
+        },
+        {
+          "jobs": 1,
+          "force": {
+            "ZPQ_EXPR_REGISTERS": "0",
+            "ZPQ_EXPR_BATCH_ROWS": "0"
+          }
         }
       ],
       "refuse": {

@@ -151,14 +151,16 @@ pub const Vec = struct {
         return .{ .lane = .f64, .form = .flat, .n = n, .data = .{ .f64 = values }, .valid = valid, .life = life };
     }
 
+    /// A constant over `v`, which the caller owns: its life is the shortest the interface has, the safe claim for a
+    /// pointer into a run's own plan. A literal of the parse's arena would say `query`.
     pub fn constI64(n: usize, v: *const [1]i64) Vec {
         const rows: u32 = @intCast(n);
-        return .{ .lane = .i64, .form = .constant, .n = rows, .data = .{ .i64 = v }, .valid = .all, .life = .query };
+        return .{ .lane = .i64, .form = .constant, .n = rows, .data = .{ .i64 = v }, .valid = .all, .life = .window };
     }
 
     pub fn constF64(n: usize, v: *const [1]f64) Vec {
         const rows: u32 = @intCast(n);
-        return .{ .lane = .f64, .form = .constant, .n = rows, .data = .{ .f64 = v }, .valid = .all, .life = .query };
+        return .{ .lane = .f64, .form = .constant, .n = rows, .data = .{ .f64 = v }, .valid = .all, .life = .window };
     }
 };
 
@@ -321,4 +323,11 @@ test "an all-NULL coded vector has no entries and flattens to its NULL entry" {
         .life = .row_group,
     };
     try testing.expectEqualSlices(f64, &.{ 0, 0, 0 }, try flatten(f64, v, &buf));
+}
+
+test "a constant over a caller's pointer claims the shortest life, not the parse's" {
+    const seven = [_]i64{7};
+    try testing.expectEqual(Life.window, Vec.constI64(3, &seven).life);
+    const half = [_]f64{0.5};
+    try testing.expectEqual(Life.window, Vec.constF64(3, &half).life);
 }

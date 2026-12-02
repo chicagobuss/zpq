@@ -94,9 +94,19 @@ Retained-group admission, scratch headroom and override bounds are described in
 `ZPQ_EXPR_REGISTERS=1` evaluates the arguments it admits (`+ - * / % //` and DOUBLE negation over INT32, INT64, BOOLEAN,
 FLOAT and DOUBLE flat columns and literals) in windows of `ZPQ_EXPR_BATCH_ROWS` rows, or the cache's share, in a few
 registers shared by liveness. It declines a DECIMAL, a string, a function or CASE, and a nested, dictionary-coded or unsigned
-64-bit column, and the tree answers those. It never changes a result byte: a fault in any window discards the windows
-and replays the batch as one, in the tree's node order, so the first error is the tree's. Windows and replay registers are
-drawn from the query's ledger. The route is named `register_args` in `--summary=json`.
+64-bit column, and the tree answers those. The route is named `register_args` in `--summary=json`.
+
+What is held, by differential tests and by cases whose first point forces the route: an argument runs its operands in the
+order the tree does for that argument (first visit, left before right), whatever nodes another aggregate's argument
+shares with it, with the tree's own kernels, so it answers what the tree answers and fails with the tree's error. A
+fault in any window discards every window's results and replays the batch as one window, because a window may meet a
+later operator's fault before an earlier operator faults in another window. A fault is raised only for a row the
+argument consumes, never for a NULL operand's placeholder or a row a filter dropped.
+
+Not held: that a query under a tight `--max-memory` succeeds or fails as the tree does. The windows' and the replay's
+registers are drawn from the query's ledger, and a replay draws registers for the whole batch, which a window does not.
+Equal budget behaviour, shown on the worker and not only on an allocator, is a gate before the route is chosen
+automatically.
 
 `tools/check/cases/hardware.json` runs q1-like scalar and grouped float
 answers through the CLI and requires the bytes of the 1M-L2, 32M-L3, j1 answer

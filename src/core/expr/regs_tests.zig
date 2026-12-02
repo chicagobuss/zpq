@@ -1474,3 +1474,327 @@ test "a program records the route that was asked for where it is built, and noth
         budget.release(kept);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Several roots in one program
+
+/// One program over several aggregate calls, as the engine builds one over a query's, and the trees tied to it.
+fn tieCalls(a: std.mem.Allocator, calls: []agg.AggCall, forced: bool) !*const program.Program {
+    const roots: program_check.AggregateRoots = .{ .calls = calls };
+    var b = program.Builder.init(a, a, null, false);
+    b.registers = forced;
+    try roots.add(&b);
+    const prog = try b.finish();
+    b.attach(prog);
+    return prog;
+}
+
+/// `exprs` as the arguments of as many sums in one program: their shared nodes are one node, at the place the first
+/// root to use one registered it.
+const TiedMany = struct {
+    calls: []agg.AggCall,
+    prog: *const program.Program,
+
+    fn expr(self: *const TiedMany, i: usize) ast.Expr {
+        return self.calls[i].arg.?;
+    }
+
+    fn root(self: *const TiedMany, i: usize) u32 {
+        return self.calls[i].arg.?.binop.ref.?.node;
+    }
+};
+
+fn tieMany(a: std.mem.Allocator, exprs: []const *ast.Expr, forced: bool) !*TiedMany {
+    const calls = try a.alloc(agg.AggCall, exprs.len);
+    for (exprs, calls, 0..) |e, *call, i| {
+        call.* = .{
+            .func = .sum,
+            .arg = try cloneExpr(a, e.*),
+            .where = null,
+            .alias = "s",
+            .result = if (e.typeOf() == .f64) .f64 else .i64,
+        };
+        _ = i;
+    }
+    const t = try a.create(TiedMany);
+    t.* = .{ .calls = calls, .prog = try tieCalls(a, calls, forced) };
+    return t;
+}
+
+test "a root runs in its own first-visit, left-before-right order, whatever another root put first in the program" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(30);
+    const fx = try Fixture.init(a, prng.random(), 300, 0, 0, 0, 0);
+    // Squares overflow at rows 5 and 200; `a - a` is zero in every row.
+    fx.a[5] = 1 << 40;
+    fx.a[200] = 1 << 40;
+    // arg_max(n, a * a), sum((a // (a - a)) + (a * a)): the first call's second argument registers the product before
+    // the second call's divide, so the product has the lower node index, and the tree still divides first.
+    const calls = try a.alloc(agg.AggCall, 2);
+    calls[0] = .{
+        .func = .arg_max,
+        .arg = (try colE(a, col_b)).*,
+        .arg2 = (try mulI(a, try colE(a, col_a), try colE(a, col_a))).*,
+        .where = null,
+        .alias = "x",
+        .result = .i64,
+    };
+    const zero = try bin(a, .sub, try colE(a, col_a), try colE(a, col_a), .i64);
+    const divide = try bin(a, .intdiv, try colE(a, col_a), zero, .i64);
+    calls[1] = .{
+        .func = .sum,
+        .arg = (try addI(a, divide, try mulI(a, try colE(a, col_a), try colE(a, col_a)))).*,
+        .where = null,
+        .alias = "y",
+        .result = .i64,
+    };
+    const prog = try tieCalls(a, calls, true);
+    const root = calls[1].arg.?.binop.ref.?.node;
+    const product = calls[0].arg2.?.binop.ref.?.node;
+    const left = prog.nodes[root].a;
+    // The shape that matters: the shared product sits below the divide that the tree evaluates before it.
+    try testing.expect(product < left);
+    try testing.expectEqual(product, prog.nodes[root].b);
+
+    for ([_]?usize{ 64, 0, null }) |window| {
+        var batch = fx.batch(window);
+        const want = eval.evalExpr(a, &batch, &lookup, calls[1].arg.?);
+        try testing.expectError(error.DivisionByZero, want);
+        const got = try regs.run(a, prog, root, .{ .batch = &batch, .lookup = &lookup, .ordinal = true });
+        try expectSame(want, got, null);
+        // The divide is the node that failed, and its first row is the first.
+        try testing.expectEqual(left, got.fault.node);
+        try testing.expectEqual(@as(?u64, 0), got.fault.ordinal);
+    }
+}
+
+test "roots that share nodes in different orders each answer as the tree answers, on the register route" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(31);
+    const fx = try Fixture.init(a, prng.random(), 260, 0, 6, 0b0101, 40);
+    const ab = try mulI(a, try colE(a, col_a), try colE(a, col_b));
+    const exprs = [_]*ast.Expr{
+        try addI(a, ab, try colE(a, col_c)),
+        try bin(a, .sub, ab, try colE(a, col_c), .i64),
+        try addI(a, try mulI(a, try colE(a, col_c), ab), ab),
+        try bin(a, .add, try bin(a, .intdiv, try colE(a, col_d), try colE(a, col_c), .i64), ab, .i64),
+    };
+    const t = try tieMany(a, &exprs, true);
+    // Four roots over three products: `a * b` is one node whichever root reaches it first.
+    try testing.expectEqual(@as(usize, 2), countOp(t.prog, .mul));
+    regs.counters.reset();
+    for ([_]?usize{ 64, 128, 0, null }) |window| {
+        var batch = fx.batch(window);
+        for (0..exprs.len) |i| {
+            const want = eval.evalExpr(a, &batch, &lookup, t.expr(i));
+            const got = try regs.run(a, t.prog, t.root(i), .{ .batch = &batch, .lookup = &lookup });
+            try expectSame(want, got, null);
+        }
+    }
+    try testing.expectEqual(@as(u64, 0), regs.counters.replay_clean.load(.monotonic));
+}
+
+fn countOp(prog: *const program.Program, op: ast.Op) usize {
+    var n: usize = 0;
+    for (prog.nodes) |node| {
+        if (node.tag == .binop and prog.attrs[node.aux].bin.op == op) n += 1;
+    }
+    return n;
+}
+
+test "random roots of one program, sharing nodes, answer or fail as the tree does, each in its own order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xec33);
+    const rnd = prng.random();
+    seen_columns = 0;
+    seen_faults = 0;
+    var programs: usize = 0;
+    for (0..300) |round| {
+        const n = choose(usize, &[_]usize{ 63, 130, 257 }, rnd.uintLessThan(usize, 3));
+        const big: u8 = choose(u8, &[_]u8{ 0, 2, 12 }, rnd.uintLessThan(usize, 3));
+        const zero: u8 = choose(u8, &[_]u8{ 0, 4, 30 }, rnd.uintLessThan(usize, 3));
+        const null_cols: u8 = choose(u8, &[_]u8{ 0, 0b0000_0011, 0b1111_1111 }, rnd.uintLessThan(usize, 3));
+        const fx = try Fixture.init(a, rnd, n, big, zero, null_cols, 60);
+        // One generator, one pool: the roots draw their subtrees from the same places, so they share them.
+        var gen: Gen = .{ .a = a, .rnd = rnd };
+        var roots: std.ArrayList(*ast.Expr) = .empty;
+        for (0..2 + rnd.uintLessThan(usize, 3)) |_| {
+            const lane: ast.Type = if (rnd.boolean()) .i64 else .f64;
+            const e = (try gen.gen(lane, 3)).e;
+            if (e.* == .binop) try roots.append(a, e);
+        }
+        if (roots.items.len < 2) continue;
+        const t = try tieMany(a, roots.items, true);
+        const sel: ?*Sel = if (rnd.boolean()) null else try randomSelection(a, rnd, n, 90);
+        programs += 1;
+        for ([_]?usize{ 64, 0 }) |window| {
+            var batch = fx.batch(window);
+            batch.sel = sel;
+            for (0..roots.items.len) |i| {
+                const want = eval.evalExpr(a, &batch, &lookup, t.expr(i));
+                const got = try regs.run(a, t.prog, t.root(i), .{ .batch = &batch, .lookup = &lookup });
+                expectSame(want, got, sel) catch |err| {
+                    const at = .{ round, i, roots.items.len, window };
+                    std.debug.print("round {d}, root {d} of {d}, window {?d}\n", at);
+                    return err;
+                };
+            }
+        }
+    }
+    std.debug.print("random roots: {d} programs, {d} answered alike, {d} failed alike\n", .{
+        programs, seen_columns, seen_faults,
+    });
+    try testing.expect(programs > 150 and seen_columns > 300 and seen_faults > 100);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Which fault an ordinal belongs to
+
+/// `c // d` as a narrow SQL integer: INTEGER (`int`), over INT32 and INT64 columns of `n` ordinary rows.
+fn narrowDivision(a: std.mem.Allocator, n: usize, int: ast.IntType) !struct { fx: *Fixture, e: *ast.Expr } {
+    var prng = std.Random.DefaultPrng.init(32);
+    const fx = try Fixture.init(a, prng.random(), n, 0, 0, 0, 0);
+    for (0..n) |i| {
+        fx.c[i] = @intCast(i % 50 + 1);
+        fx.d[i] = 1;
+    }
+    return .{ .fx = fx, .e = try bin(a, .intdiv, try colE(a, col_c), try colE(a, col_d), int) };
+}
+
+test "a fault's ordinal is the row of the fault that won, not of another phase of the same node" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nd = try narrowDivision(a, 130, .i8);
+    const fx = nd.fx;
+    // A zero divisor at row 1, TINYINT's minimum over -1 at row 70. The type's overflow is checked over the whole batch
+    // before the kernel finds the zero, so the overflow is the error and row 70 its row.
+    fx.c[1] = 5;
+    fx.d[1] = 0;
+    fx.c[70] = -128;
+    fx.d[70] = -1;
+    const t = try tie(a, nd.e.*, true);
+    for ([_]?usize{ 64, 0, null }) |window| {
+        var batch = fx.batch(window);
+        try testing.expectError(error.IntegerOverflowDiv, eval.evalExpr(a, &batch, &lookup, t.expr()));
+        const src: regs.Source = .{ .batch = &batch, .lookup = &lookup, .ordinal = true, .base = 500 };
+        const r = try regs.run(a, t.prog, t.root(), src);
+        try testing.expectEqual(error.IntegerOverflowDiv, r.fault.err);
+        try testing.expectEqual(@as(?u64, 570), r.fault.ordinal);
+    }
+    // With row 70 not selected the zero divisor is the only fault, and row 1 its row.
+    var keep = try Sel.init(a, 130);
+    keep.set(70, false);
+    var batch = fx.batch(64);
+    batch.sel = &keep;
+    const only = try regs.run(a, t.prog, t.root(), .{ .batch = &batch, .lookup = &lookup, .ordinal = true });
+    try testing.expectEqual(error.DivisionByZero, only.fault.err);
+    try testing.expectEqual(@as(?u64, 1), only.fault.ordinal);
+
+    // Compacted to the selected rows 1, 70 and 100 (source rows), the winner is still source row 70.
+    fx.c[100] = 7;
+    var rows = try Sel.init(a, 130);
+    rows.clearAll();
+    const origin = [_]u32{ 1, 70, 100 };
+    for (origin) |row| rows.set(row, true);
+    const cols = try gather(a, fx, &rows, origin.len);
+    const compact: Batch = .{ .cols = &cols, .num_rows = origin.len, .expr_batch_rows = 64 };
+    const c = try regs.run(a, t.prog, t.root(), .{
+        .batch = &compact,
+        .lookup = &lookup,
+        .ordinal = true,
+        .base = 1000,
+        .origin = &origin,
+    });
+    try testing.expectEqual(error.IntegerOverflowDiv, c.fault.err);
+    try testing.expectEqual(@as(?u64, 1070), c.fault.ordinal);
+}
+
+test "an ordinal does not mistake the type's range check for the lane's overflow that came first" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(33);
+    const fx = try Fixture.init(a, prng.random(), 130, 0, 0, 0, 0);
+    // SMALLINT `a + b`: 40000 at row 3 is past the type; the lane overflows at row 50. Both are IntegerOverflowAdd, the
+    // lane's kernel runs first over the batch, and its row is the answer.
+    for (0..130) |i| {
+        fx.a[i] = @intCast(i % 20);
+        fx.b[i] = 1;
+    }
+    fx.a[3] = 40000;
+    fx.a[50] = std.math.maxInt(i64);
+    const e = try bin(a, .add, try colE(a, col_a), try colE(a, col_b), .i16);
+    const t = try tie(a, e.*, true);
+    for ([_]?usize{ 64, 0, null }) |window| {
+        var batch = fx.batch(window);
+        try testing.expectError(error.IntegerOverflowAdd, eval.evalExpr(a, &batch, &lookup, t.expr()));
+        const r = try regs.run(a, t.prog, t.root(), .{ .batch = &batch, .lookup = &lookup, .ordinal = true });
+        try testing.expectEqual(error.IntegerOverflowAdd, r.fault.err);
+        try testing.expectEqual(@as(?u64, 50), r.fault.ordinal);
+    }
+    // Without the lane's overflow the range check is the fault, at its own row.
+    fx.a[50] = 5;
+    var batch = fx.batch(64);
+    const range = try regs.run(a, t.prog, t.root(), .{ .batch = &batch, .lookup = &lookup, .ordinal = true });
+    try testing.expectEqual(error.IntegerOverflowAdd, range.fault.err);
+    try testing.expectEqual(@as(?u64, 3), range.fault.ordinal);
+}
+
+test "an expression far deeper than the stack could recurse is walked with a frame each, and keeps two registers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(34);
+    const fx = try Fixture.init(a, prng.random(), 130, 0, 0, 0, 0);
+    // `a + b + a + b + ...` of 50,000 terms, built in a loop and tied without a copy: a recursive walk of the tree,
+    // here or in the program's builder, would overflow the thread's stack long before this.
+    const terms = 50_000;
+    const e = try chain(a, terms);
+    const calls = try a.alloc(agg.AggCall, 1);
+    calls[0] = .{ .func = .sum, .arg = e.*, .where = null, .alias = "s", .result = .i64 };
+    const prog = try tieCalls(a, calls, true);
+    const root = calls[0].arg.?.binop.ref.?.node;
+    for ([_]?usize{ 64, 0 }) |window| {
+        var batch = fx.batch(window);
+        const sh = (try regs.shape(a, prog, root, &batch, &lookup)).shape;
+        try testing.expectEqual(@as(u32, 2), sh.regs);
+        try testing.expectEqual(terms - 1 + 2, sh.instrs);
+        const r = try regs.run(a, prog, root, .{ .batch = &batch, .lookup = &lookup });
+        for (0..fx.n) |i| try testing.expectEqual((terms / 2) * (fx.a[i] + fx.b[i]), r.column.i64.values[i]);
+    }
+}
+
+test "a node a late root reads again is read from the register it was left in, after other nodes came and went" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(35);
+    const fx = try Fixture.init(a, prng.random(), 200, 0, 0, 0b0011, 50);
+    // `a * b` is read first by the left of a product, then by every later sibling, with new nodes between the reads.
+    const ab = try mulI(a, try colE(a, col_a), try colE(a, col_b));
+    const left = try addI(a, ab, try colE(a, col_c));
+    const right = try addI(a, ab, try colE(a, col_d));
+    const exprs = [_]*ast.Expr{
+        try addI(a, try mulI(a, left, right), ab),
+        try addI(a, ab, try mulI(a, right, left)),
+        try mulI(a, try addI(a, left, ab), try addI(a, right, ab)),
+    };
+    const t = try tieMany(a, &exprs, true);
+    regs.counters.reset();
+    for ([_]?usize{ 64, 0 }) |window| {
+        var batch = fx.batch(window);
+        for (0..exprs.len) |i| {
+            const want = eval.evalExpr(a, &batch, &lookup, t.expr(i));
+            const got = try regs.run(a, t.prog, t.root(i), .{ .batch = &batch, .lookup = &lookup });
+            try expectSame(want, got, null);
+        }
+    }
+    try testing.expectEqual(@as(u64, 0), regs.counters.replay_clean.load(.monotonic));
+}

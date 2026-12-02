@@ -314,40 +314,68 @@ const Compiler = struct {
         };
     }
 
-    /// The instructions of `root` in array order, which is the tree's evaluation order.
-    fn emit(self: *Compiler, root: u32, marks: []const bool) Declined!void {
-        for (marks, 0..) |marked, k| {
-            if (!marked) continue;
-            const n = self.prog.nodes[k];
-            if (n.tag != .binop) continue;
-            const lane = kindLane(n.kind) orelse return self.decline(.shape);
-            const attr = self.prog.attrs[n.aux].bin;
-            switch (attr.op) {
-                .add, .sub, .mul, .div, .mod, .intdiv => {},
-                .neg => if (lane == .i64) return self.decline(.shape),
-                .concat => return self.decline(.shape),
+    /// The instructions of `root` in the order the tree evaluates them: each operand in first-visit, left-before-right
+    /// postorder, a node shared with an earlier visit read where it is. The array's order is only a topological one,
+    /// and a root's own order is not the array's: another root that registered a shared node first puts it below nodes
+    /// this root evaluates before it, and which of two failing nodes is reported follows the order they run in. An
+    /// explicit stack walks it, so the depth of an expression costs a frame and no call.
+    fn emit(self: *Compiler, root: u32, stack: []Frame) Declined!void {
+        stack[0] = .{ .node = root, .step = 0 };
+        var top: usize = 1;
+        while (top > 0) {
+            const f = &stack[top - 1];
+            if (self.nat[f.node] != none) {
+                top -= 1;
+                continue;
             }
-            const a = try self.operand(n.a, lane);
-            const b = try self.operand(n.b, lane);
-            const at: u32 = @intCast(self.instrs.items.len);
-            self.noteUse(a, at);
-            self.noteUse(b, at);
-            const dst = self.newCell(lane, self.operandNullable(a) or self.operandNullable(b));
-            self.nat[k] = dst;
-            self.instrs.appendAssumeCapacity(.{
-                .kind = .bin,
-                .node = @intCast(k),
-                .lane = lane,
-                .dst = dst,
-                .a = a,
-                .b = b,
-                .op = attr.op,
-                .int = attr.int,
-            });
+            const n = self.prog.nodes[f.node];
+            if (f.step < 2) {
+                const child = if (f.step == 0) n.a else n.b;
+                f.step += 1;
+                if (self.prog.nodes[child].tag == .binop and self.nat[child] == none) {
+                    stack[top] = .{ .node = child, .step = 0 };
+                    top += 1;
+                }
+                continue;
+            }
+            try self.emitBin(f.node);
+            top -= 1;
         }
         if (self.nat[root] == none) return self.decline(.shape);
     }
+
+    /// The instruction of binop `k`, after its operands' own.
+    fn emitBin(self: *Compiler, k: u32) Declined!void {
+        const n = self.prog.nodes[k];
+        const lane = kindLane(n.kind) orelse return self.decline(.shape);
+        const attr = self.prog.attrs[n.aux].bin;
+        switch (attr.op) {
+            .add, .sub, .mul, .div, .mod, .intdiv => {},
+            .neg => if (lane == .i64) return self.decline(.shape),
+            .concat => return self.decline(.shape),
+        }
+        const a = try self.operand(n.a, lane);
+        const b = try self.operand(n.b, lane);
+        const at: u32 = @intCast(self.instrs.items.len);
+        self.noteUse(a, at);
+        self.noteUse(b, at);
+        const dst = self.newCell(lane, self.operandNullable(a) or self.operandNullable(b));
+        self.nat[k] = dst;
+        self.instrs.appendAssumeCapacity(.{
+            .kind = .bin,
+            .node = k,
+            .lane = lane,
+            .dst = dst,
+            .a = a,
+            .b = b,
+            .op = attr.op,
+            .int = attr.int,
+        });
+    }
 };
+
+/// A node on the walk's stack, and how many of its operands have been visited.
+const Frame = struct { node: u32, step: u8 };
 
 /// The instructions of `root`, or why it stays on the tree. Allocates from `arena`; the plan's arrays are the caller's
 /// to give back (`Plan.release`).
@@ -392,6 +420,9 @@ fn compile(
     const maps = try arena.alloc(u32, 2 * total);
     defer arena.free(maps);
     @memset(maps, none);
+    // The walk's stack: a path of distinct binops, at most as many as the root reads.
+    const stack = try arena.alloc(Frame, marked);
+    defer arena.free(stack);
     const instr_mem = try arena.alloc(Instr, cap);
     errdefer arena.free(instr_mem);
     const cell_mem = try arena.alloc(Cell, cap);
@@ -409,7 +440,7 @@ fn compile(
         .nat = maps[0..total],
         .conv = maps[total..],
     };
-    c.emit(root, marks) catch {
+    c.emit(root, stack) catch {
         arena.free(const_mem);
         arena.free(cell_mem);
         arena.free(instr_mem);
@@ -489,8 +520,13 @@ fn compile(
     } };
 }
 
-/// A fault a pass met: the kernel's error and the instruction that raised it.
-const Fault = struct { err: Error, instr: u32 };
+/// A fault a pass met: the error, the instruction that raised it and the check of that instruction, which tells two
+/// faults of one node apart (`Phase`).
+const Fault = struct { err: Error, instr: u32, phase: Phase };
+
+/// The checks of one binary node, in the order the tree runs them over the whole batch: a narrow type's `//` overflow,
+/// the lane's kernel, the narrow type's range. Which one raised a fault is part of what it is.
+const Phase = enum(u8) { setup, narrow_division, kernel, narrow_range };
 
 /// The result's storage: one value per row, and definition levels when the root can hold NULL.
 const Output = struct {
@@ -555,6 +591,8 @@ const Pass = struct {
     /// Instructions run per window: all of them, except while a search for a fault's first row stops at the one that
     /// raised it, since a node after it has faults of its own that are not that fault's.
     stop: usize,
+    /// The check of the current binary node, which a fault is reported with.
+    phase: Phase = .setup,
 
     fn init(
         arena: std.mem.Allocator,
@@ -626,7 +664,7 @@ const Pass = struct {
                     .i64 => self.bin(i64, ins, base, len),
                     else => self.bin(f64, ins, base, len),
                 };
-                r catch |err| return .{ .err = err, .instr = @intCast(at) };
+                r catch |err| return .{ .err = err, .instr = @intCast(at), .phase = self.phase };
             },
         };
         return null;
@@ -677,7 +715,7 @@ const Pass = struct {
                     },
                     else => unreachable,
                 };
-                self.views[ins.dst] = vec.Vec.flatI64(v, valid, life);
+                self.views[ins.dst] = vec.Vec.flatI64(v, valid, viewLife(life, valid));
             },
             else => {
                 var life: vec.Life = .window;
@@ -712,7 +750,7 @@ const Pass = struct {
                     },
                     else => unreachable,
                 };
-                self.views[ins.dst] = vec.Vec.flatF64(v, valid, life);
+                self.views[ins.dst] = vec.Vec.flatF64(v, valid, viewLife(life, valid));
             },
         }
     }
@@ -793,11 +831,18 @@ const Pass = struct {
 
         // The tree's order within a node: a narrow type's `//` overflow before the kernel, its range check after.
         if (T == i64 and ins.op == .intdiv) if (ins.int) |t| switch (t) {
-            .i8, .i16, .i32 => try eval.narrowMinOverflowRows(@intCast(t.minValue()), a, b, consumed, null, null),
+            .i8, .i16, .i32 => {
+                self.phase = .narrow_division;
+                try eval.narrowMinOverflowRows(@intCast(t.minValue()), a, b, consumed, null, null);
+            },
             else => {},
         };
+        self.phase = .kernel;
         try eval.applyKernelInto(T, out, ins.op, a, b, consumed);
-        if (T == i64) try eval.narrowRangeValues(ins.op, ins.int, out, consumed, null, null);
+        if (T == i64) {
+            self.phase = .narrow_range;
+            try eval.narrowRangeValues(ins.op, ins.int, out, consumed, null, null);
+        }
 
         if (is_root) {
             // The result's own NULL rows hold zero and one bit of level each, as the tree's null path leaves them.
@@ -821,6 +866,12 @@ const Pass = struct {
             vec.Vec.flatF64(out, valid, .window);
     }
 };
+
+/// How long a view of borrowed values lasts: as long as the shorter of the values and their validity, which is a
+/// register's bits, good for this window alone.
+fn viewLife(values: vec.Life, valid: vec.Validity) vec.Life {
+    return if (valid == .bits) values.meet(.window) else values;
+}
 
 /// What a root compiles to, which sizes its registers and its windows.
 pub const Shape = struct {
@@ -940,13 +991,21 @@ pub fn run(arena: std.mem.Allocator, prog: *const Program, root: u32, src: Sourc
     }
     var cand: Candidate = .{ .node = plan.instrs[fault.instr].node, .err = fault.err };
     if (src.ordinal) {
-        // The shortest prefix whose nodes still fault: faults on a prefix are faults of the batch, so this is monotone.
+        // The shortest prefix that still faults as this fault does: in the same instruction, in the same check, with
+        // the same error. A prefix that faults in another check of the node (a zero divisor ahead of the narrow type's
+        // overflow the tree found first) is not this fault's row. The checks before this one pass on every prefix,
+        // since they passed on the batch, so a prefix's fault is this one's exactly when it has these three, which
+        // holds from this fault's row on: the search is monotone.
         reference.stop = fault.instr + 1;
         var lo: usize = 1;
         var hi: usize = n;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (reference.runWindow(0, mid) != null) hi = mid else lo = mid + 1;
+            const same = if (reference.runWindow(0, mid)) |f|
+                f.instr == fault.instr and f.phase == fault.phase and f.err == fault.err
+            else
+                false;
+            if (same) hi = mid else lo = mid + 1;
         }
         const rows: u32 = @intCast(@min(n, std.math.maxInt(u32)));
         const window: vec.Window = .{ .n = rows, .base = src.base, .origin = src.origin };
@@ -976,4 +1035,12 @@ pub fn evalArgument(
         .declined => |why| _ = counters.declined[@backingInt(why)].fetchAdd(1, .monotonic),
     };
     return eval.evalExpr(arena, batch, lookup, e);
+}
+
+test "a view of borrowed values with validity in window scratch lasts as long as the scratch" {
+    const testing = std.testing;
+    var words = [_]u64{0b101};
+    try testing.expectEqual(vec.Life.row_group, viewLife(.row_group, .all));
+    try testing.expectEqual(vec.Life.window, viewLife(.row_group, .{ .bits = &words }));
+    try testing.expectEqual(vec.Life.window, viewLife(.window, .all));
 }

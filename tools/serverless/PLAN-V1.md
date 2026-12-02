@@ -58,12 +58,31 @@ plan version.
 
 **Negotiation.** Before the preparation the coordinator asks every worker endpoint for its capabilities and takes the
 highest plan version they all list: 2 for a fleet of workers from this release, 1 if any worker lists only 1, so a plan
-reaches no worker that cannot read it. A fleet with no version in common, or a worker whose answer lists no plan
-versions, is `UnsupportedPlanVersion` and nothing is sent. The preparation and every query then name that version, and
-a preparation that answers another one is refused. The preparation is where a plan too deep for version 1 is refused,
-as `PlanTooDeep`, before any worker reads a footer: a worker reads version 1 plans up to 304 levels of JSON, and the
-encoder writes them up to 255, the most the JSON writer holds in a checked build. For a published (immutable) Lambda
-version the acknowledgement that is cached is the set of versions it listed.
+reaches no worker that cannot read it. What a worker does not say it does not do, and nothing is read as an implicit
+version 1:
+
+| A capability answer | Result |
+|---|---|
+| lists 1 and 2 (or only one of them) in `structured_plan_versions`, and `prepare_aggregate_version` is 1 | that worker's versions |
+| `structured_plan_versions` absent, empty, or listing nothing this build speaks; `prepare_aggregate_version` absent or not 1; an error answer | `UnsupportedPlanVersion`: it does not advertise structured plans |
+| `structured_plan_versions` present and not an array; the answer is not an object | `InvalidWorkerResponse`: it is no capability answer |
+| every worker answers, with no version in common | `UnsupportedPlanVersion` |
+
+Entries of the list that are not the whole numbers 1 or 2 are ignored. Nothing is sent but the capability questions
+until a version is settled. The preparation and every query then name that version, and a preparation that answers
+another one is refused.
+
+**Refusing a plan version 1 cannot carry.** When version 1 is what the fleet needs, the coordinator parses the
+aggregate, group-by and filter fragments as a worker does (no input is read) and refuses a plan version 1 cannot carry
+as `PlanTooDeep` before any preparation is sent, wherever the preparing worker is in the fleet and whatever build it
+is: a worker of an earlier build opens its inputs and binds before it serializes, and would answer its binder's depth
+refusal or an input error instead. A fragment that does not parse is left to the worker to name. A worker given such a
+preparation directly (version 1) refuses it the same way before it expands a glob or opens a footer. What version 1
+carries: a worker reads a value up to 304 levels deep counting scalars, root at 0 (a deepest container that holds
+something may nest 304 containers; an empty one at 305 is read but never written), and the encoder writes at most the
+JSON writer's 256 containers in a checked build, 255 inside a response's envelope, counting the whole plan, `join`
+included. The rule is the same in every build. For a published (immutable) Lambda version the acknowledgement that is
+cached is the set of versions it listed.
 
 **The plan.** A version 2 plan is an object:
 
@@ -89,12 +108,29 @@ unknown or of the wrong type; if a node has a tag it does not know or the wrong 
 operand is not the index of an earlier node, or names a node of the other kind (an expression where a predicate goes
 or the reverse); if a node is used twice, or by nothing. Each node is used exactly once because a plan is a tree: the
 binder walks it as one, so a node used twice would make the work of a request grow with its sharing, not its size.
-Anything nested past five containers outside `join` is `PlanTooDeep`. Version 2 names a plan's encoding, so it is
-accepted by `prepare_aggregate` and by a query that carries a `plan`, and refused (`UnsupportedPlanVersion`) anywhere
-else; a partial aggregate's envelope stays version 1.
+Anything nested past five containers outside `join` is `PlanTooDeep`. A binary node's `op` is one of `add`, `sub`,
+`mul`, `div`, `mod`, `intdiv`, `concat`: `neg` is the binder's own form of unary negation (a node of its own tag says
+`-x`), so a binary node that carries it is refused by the decoder, and by the binder for a version 1 plan
+(`BadOperator`). The wire error for every structural defect is the same,
+`{"error":"bad_json","reason":"BadFieldType","field":"plan"}`: a coordinator cannot tell a node used twice from one
+used by nothing, and does not need to. Each node is referenced exactly once, by an operand or by a root, and the worker
+checks that before anything binds; a shared operand is not a version 2 plan (a future wire that shares nodes is a
+negotiated version of its own). Version 2 names a plan's encoding only, so it is accepted by `prepare_aggregate`
+without a `join` and by a query that carries a `plan`, and refused (`UnsupportedPlanVersion`, before an input is
+touched) anywhere else: an aligned preparation answers footer selections and no plan, so it is version 1, and a
+partial aggregate's envelope stays version 1.
 
-**Digests.** `plan_digest` of a partial is over version 1's JSON wherever version 1 can carry the plan, so a digest
-that existed is the digest, and over version 2's JSON for a plan too deep for version 1.
+**Memory.** A decoded plan stays live beside the query, so it is drawn from the query's `max_memory` as it is built and
+the engine runs on what is left (a plan too big for the budget is `ExceededMemoryBudget`, before an input is looked
+at); a structured aggregate takes the same admission as a text one. A partial's parsed fragments are held the same way
+and the walk its digest needs is freed before the run. The request's own JSON is parsed before a budget exists and is
+bounded by the transport.
+
+**Digests.** `plan_digest` of a partial is over version 1's JSON wherever version 1 can carry the plan (up to 256
+containers: the digest is hashed as it is written and has no envelope), so a digest that existed is the digest, and over
+version 2's JSON for a plan too deep for version 1. A `join` nested past what a writer holds is `PlanTooDeep`, as it is
+when a plan is prepared; a worker of an earlier build wrote such a digest in release builds, so a partial whose join
+nests past 256 containers has no digest in common with it.
 
 **Compatibility.**
 

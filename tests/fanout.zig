@@ -504,6 +504,9 @@ test "fanout parity: schema disagreement and plan version refusals before I/O" {
         // Version 2: a plan nested past the constant, and one with an operand that is no earlier node.
         .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[],\"calls\":[[[[[[]]]]]]}}", .reason = "PlanTooDeep" },
         .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"neg\",0]],\"calls\":[]}}", .reason = "BadFieldType" },
+        // A binary node does not carry the binder's own `neg`, and an aligned preparation (it has a join) has no version 2.
+        .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"col\",\"n\"],[\"bin\",\"neg\",0,1]],\"calls\":[{\"func\":\"sum\",\"arg\":2,\"alias\":\"a\"}]}}", .reason = "BadFieldType" },
+        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"missing\"],\"aggregate\":\"count(*) AS n\",\"join\":{},\"workers\":2}", .reason = "UnsupportedPlanVersion" },
         .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"plan\":{},\"inputs\":[\"missing\"]}", .reason = "ConflictingPlanFields" },
         .{ .body = "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"inputs\":[\"missing\"],\"partial\":{}}", .reason = "ConflictingPlanFields" },
     };

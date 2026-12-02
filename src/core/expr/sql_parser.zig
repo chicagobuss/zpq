@@ -3783,6 +3783,10 @@ test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting
     if (!@import("builtin").link_libc) return error.SkipZigTest;
     const Rewrite = struct {
         const Kind = enum { position, cast };
+        /// What a rewrite made of a text: how many of its calls it wrote in the new form, how many of the old are left,
+        /// or the refusal that ended it. A mark taken of a rewrite that refused, or did less than the text asked, is a
+        /// mark of something else.
+        const Done = struct { rewritten: usize = 0, left: usize = 0, refused: ?anyerror = null };
         fn text(a: std.mem.Allocator, kind: Kind, n: usize) ![]u8 {
             var out: std.ArrayList(u8) = .empty;
             for (0..n) |_| try out.appendSlice(a, if (kind == .position) "position('a' IN " else "TRY_CAST(");
@@ -3790,30 +3794,50 @@ test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting
             for (0..n) |_| try out.appendSlice(a, if (kind == .position) ")" else " AS BIGINT)");
             return out.toOwnedSlice(a);
         }
-        fn once(kind: Kind, sql: []const u8) void {
-            const out = (if (kind == .position) positionAsStrpos(std.heap.page_allocator, sql, 0) else tryCasts(std.heap.page_allocator, sql, 0)) catch return;
-            std.heap.page_allocator.free(out);
+        fn once(kind: Kind, sql: []const u8, done: *Done) void {
+            const heap = std.heap.page_allocator;
+            const rewritten = if (kind == .position) positionAsStrpos(heap, sql, 0) else tryCasts(heap, sql, 0);
+            const out = rewritten catch |err| {
+                done.refused = err;
+                return;
+            };
+            defer std.heap.page_allocator.free(out);
+            done.* = .{
+                .rewritten = std.mem.count(u8, out, if (kind == .position) "strpos(" else "zpq_try_BIGINT"),
+                .left = std.mem.count(u8, out, if (kind == .position) "position(" else "TRY_CAST"),
+            };
         }
         fn quiet(_: []const u8) void {}
         /// Both rewrites at 300 and 600 levels, from a stack painted from its measured bound: the difference is what
         /// the 300 levels between cost, whatever the thread's size.
-        fn marks(out: *[2][2]?usize) void {
+        fn marks(out: *[2][2]?usize, done: *[2][2]Done) void {
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena.deinit();
             for ([_]Kind{ .position, .cast }, 0..) |kind, k| {
                 const small = text(arena.allocator(), kind, 300) catch return;
                 const large = text(arena.allocator(), kind, 600) catch return;
-                once(kind, small);
-                out[k] = .{ stack_guard.highWater(once, .{ kind, small }), stack_guard.highWater(once, .{ kind, large }) };
+                var warm: Done = .{};
+                once(kind, small, &warm);
+                out[k] = .{
+                    stack_guard.highWater(once, .{ kind, small, &done[k][0] }),
+                    stack_guard.highWater(once, .{ kind, large, &done[k][1] }),
+                };
             }
         }
     };
     var marks: [2][2]?usize = .{ .{ null, null }, .{ null, null } };
-    const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Rewrite.marks, .{&marks});
+    var done: [2][2]Rewrite.Done = @splat(@splat(.{}));
+    const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Rewrite.marks, .{ &marks, &done });
     t.join();
     // The ceiling `stack_tests.zig` holds every other level of nesting to.
     const ceiling: usize = if (@import("builtin").mode == .debug) 16 << 10 else 2 << 10;
     for (marks) |m| try std.testing.expect((m[1].? -| m[0].?) / 300 < ceiling);
+    // Both sizes of both rewrites reached the operation and did all of it: every call rewritten, none left as written.
+    for (done) |per_kind| for (per_kind, [2]usize{ 300, 600 }) |d, levels| {
+        try std.testing.expect(d.refused == null);
+        try std.testing.expectEqual(levels, d.rewritten);
+        try std.testing.expectEqual(@as(usize, 0), d.left);
+    };
 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -3822,8 +3846,14 @@ test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting
     defer diagnostic_fn = saved;
     try std.testing.expectError(error.QueryTooDeep, positionAsStrpos(arena.allocator(), try Rewrite.text(arena.allocator(), .position, 1_001), 0));
     try std.testing.expectError(error.QueryTooDeep, tryCasts(arena.allocator(), try Rewrite.text(arena.allocator(), .cast, 1_001), 0));
-    // One level under the counter is read.
-    try std.testing.expect((try positionAsStrpos(arena.allocator(), try Rewrite.text(arena.allocator(), .position, 999), 0)).len > 0);
+    // One level under the counter is read, whole.
+    var last: Rewrite.Done = .{};
+    Rewrite.once(.position, try Rewrite.text(arena.allocator(), .position, 999), &last);
+    try std.testing.expect(last.refused == null);
+    try std.testing.expectEqual(@as(usize, 999), last.rewritten);
+    Rewrite.once(.cast, try Rewrite.text(arena.allocator(), .cast, 999), &last);
+    try std.testing.expect(last.refused == null);
+    try std.testing.expectEqual(@as(usize, 999), last.rewritten);
 }
 
 test "sql_parser reads substring(x FROM a FOR b) as substring(x, a, b), and only that" {

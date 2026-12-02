@@ -870,3 +870,93 @@ test "regression: a filter nested near the depth cap runs from a host thread wit
     try testing.expectEqual(@as(c_int, 0), status);
     try testing.expect(out != null);
 }
+
+/// One `zpq_run` made from a thread with a measured amount of stack left, and what the context did with it.
+const Placed = struct {
+    ctx: *Ctx,
+    request: []const u8,
+    /// Stack to leave below the caller before the call, as `stackLeft` measures it; 0 calls from the thread's start.
+    leave: usize,
+    /// `stackLeft` where the call was made, and the request threads the context held before and after it.
+    left: usize = 0,
+    before: usize = 0,
+    after: usize = 0,
+    status: c_int = -1,
+    out: ?[*:0]u8 = null,
+
+    fn descend(self: *Placed) void {
+        var pad: [4096]u8 = undefined;
+        @memset(&pad, 1);
+        std.mem.doNotOptimizeAway(&pad);
+        const here = zpq.core.stack_guard.stackLeft() orelse 0;
+        if (self.leave != 0 and here > self.leave) return @call(.never_inline, descend, .{self});
+        self.left = here;
+        self.before = self.ctx.runners.threads.items.len;
+        self.status = zpq_run(self.ctx, self.request.ptr, self.request.len, &self.out, null);
+        self.after = self.ctx.runners.threads.items.len;
+    }
+};
+
+test "a request runs on the caller's thread with 4 MiB of stack left, and on one of zpq's own with less, as measured" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "thread stack bounds");
+    const fixture = "ci/fixtures/parquet/mixed_codec.parquet";
+    std.Io.Dir.cwd().access(testing.io, fixture, .{}) catch return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // A chain nearly at the default depth limit: the deepest request an unraised context answers, so the thread it runs
+    // on is the one asked to hold it. It answers 900 rows.
+    const request = try chainRequest(arena.allocator(), 900, "");
+    // What a thread's stack size is asked for is no measure of what it has: the test places each call by what
+    // `stackLeft` reports where it is made, and checks that report against the threshold from both sides. The threshold
+    // is the design's (STACK-SAFETY-070 Q2: inline with at least 4 MiB left), not `inline_stack`, so a change to that
+    // constant moves the route the test observes and not the test.
+    const threshold: usize = 4 << 20;
+    const margin: usize = 64 << 10;
+    const Case = struct { name: []const u8, stack: usize, leave: usize, inline_run: bool };
+    const small_host = (zpq.core.spawn.signal_stack_size orelse 0) + (192 << 10);
+    const cases = [_]Case{
+        .{ .name = "a thread with 16 MiB", .stack = 16 << 20, .leave = 0, .inline_run = true },
+        .{ .name = "4 MiB and a margin left", .stack = 16 << 20, .leave = threshold + margin, .inline_run = true },
+        .{ .name = "4 MiB less a margin left", .stack = 16 << 20, .leave = threshold - margin, .inline_run = false },
+        .{ .name = "a host thread with 192 KiB", .stack = small_host, .leave = 0, .inline_run = false },
+    };
+    var answers: [cases.len][]u8 = undefined;
+    var taken: usize = 0;
+    defer for (answers[0..taken]) |a| testing.allocator.free(a);
+    for (cases) |case| {
+        var ctx: ?*Ctx = null;
+        try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"256MB\"}", &ctx, null));
+        defer zpq_close(ctx);
+        var placed: Placed = .{ .ctx = ctx.?, .request = request, .leave = case.leave };
+        const t = try std.Thread.spawn(.{ .stack_size = case.stack }, Placed.descend, .{&placed});
+        t.join();
+        errdefer std.debug.print("{s}: {d} bytes left, status {d}, runner threads {d} then {d}\n", .{
+            case.name, placed.left, placed.status, placed.before, placed.after,
+        });
+        try testing.expectEqual(@as(c_int, 0), placed.status);
+        defer zpq_free(placed.out);
+        if (std.c.getenv("ZPQ_STACK_REPORT") != null) {
+            std.debug.print("libzpq: {s}: {d} bytes left at the call, runner threads {d} before and {d} after\n", .{
+                case.name, placed.left, placed.before, placed.after,
+            });
+        }
+        // The call was made on the side of the threshold the case is about, by what the thread had.
+        if (case.inline_run) {
+            try testing.expect(placed.left >= threshold + margin / 2);
+        } else {
+            try testing.expect(placed.left + margin / 2 <= threshold);
+        }
+        if (case.leave != 0) {
+            const off = @max(placed.left, case.leave) - @min(placed.left, case.leave);
+            try testing.expect(off < 16 << 10);
+        }
+        // The route: a request taken from the caller's thread starts no runner; one handed over starts the first.
+        try testing.expectEqual(@as(usize, 0), placed.before);
+        try testing.expectEqual(@as(usize, if (case.inline_run) 0 else 1), placed.after);
+        answers[taken] = try testing.allocator.dupe(u8, std.mem.span(placed.out.?));
+        taken += 1;
+    }
+    // Whichever thread ran it, the request has the same answer.
+    try testing.expect(std.mem.indexOf(u8, answers[0], "{\\\"n\\\":900}") != null);
+    for (answers[1..taken]) |a| try testing.expectEqualStrings(answers[0], a);
+}

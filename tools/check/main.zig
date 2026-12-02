@@ -429,6 +429,8 @@ pub fn main(init: std.process.Init) !void {
     defer zpq.frontend.diagnostic_fn = null;
 
     var oracle = try oracle_mod.Oracle.init(gpa, io, duckdb, cache, tz);
+    // Fixtures live under the work directory: key them relative to it, so a new worktree hits.
+    oracle.setRoot(work);
     var manifest: std.ArrayList([]const u8) = .empty;
     defer manifest.deinit(gpa);
     var run: Run = .{

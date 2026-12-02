@@ -122,15 +122,17 @@ partial aggregate's envelope stays version 1.
 
 **Memory.** What a request builds from its JSON beside the query (a decoded plan, the source snapshots, a partial's parsed
 fragments, an alignment's snapshots and the interval filter on its key, the walk of a digest) is typed working storage of
-the query. It is built only once the request is admitted, drawn from the query's `max_memory` (less what the profiler
-holds) as it is built, and destroyed before the admission is given back, whichever way the request ends. The engine and
-a replicated join run on what is left once the last of it is built (a plan too big for the budget is
-`ExceededMemoryBudget`, before an input is looked at). A structured aggregate takes the same admission as a text one: for
-an embedding caller a plan-only request waits or is refused (`OverCeiling`, `WaitTimeout`) with nothing built for it, and
-a malformed plan is reported once the request is admitted. The request's own JSON is parsed before there is a budget and
-is not part of this: an Invoke request is at most 6 MiB (the coordinator refuses a larger body, and Lambda a larger
-event), while libzpq bounds it only by the length its caller passes (up to what it can address), so an embedding that
-takes untrusted bodies bounds them itself.
+the query. It is built only once the request is admitted, in an arena whose backing blocks are charged to the query's
+`max_memory` (less what the profiler holds) as the arena obtains them, unused capacity included, so the ledger holds the
+arena's live bytes and no byte twice; it is destroyed before the admission is given back, whichever way the request ends.
+The engine and a replicated join run on one share, set once after the last of it is built: the budget less the profiler's
+buffers, less what the ledger then holds (a plan too big for the budget is `ExceededMemoryBudget`, before an input is looked
+at, and so is a request whose storage leaves the engine nothing). A structured aggregate takes the same admission as a text
+one: for an embedding caller a plan-only request waits or is refused (`OverCeiling`, `WaitTimeout`) with nothing built for
+it, and a malformed plan is reported once the request is admitted. The request's own JSON is parsed before there is a
+budget and is not part of this: an Invoke request is at most 6 MiB (the coordinator refuses a larger body, and Lambda a
+larger event), while libzpq bounds it only by the length its caller passes (up to what it can address), so an embedding
+that takes untrusted bodies bounds them itself.
 
 **Digests.** `plan_digest` of a partial is over version 1's JSON, byte for byte what the integration base hashed, for
 every plan that nests up to 306 containers: a request's join is bounded at 304 levels by its own depth check and the

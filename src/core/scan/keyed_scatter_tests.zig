@@ -545,14 +545,9 @@ test "keyed scatter: key images match the established serializer over flat and c
     try testing.expectError(error.BadColumn, keyed_scatter.appendKey(&list, a, bad, 0, false));
 }
 
-test "keyed scatter: positions that could name two rows are declined before anything is written" {
-    // The last representable and the first unrepresentable counts, as pure boundaries...
-    const limit = keyed_scatter.position_limit;
-    try testing.expect(keyed_scatter.positionsFit(limit, limit));
-    try testing.expect(!keyed_scatter.positionsFit(limit + 1, 1));
-    try testing.expect(!keyed_scatter.positionsFit(1, limit + 1));
-    try testing.expect(keyed_scatter.positionsFit(0, 0));
-    // ...and through admission, over metadata that says what the row groups hold.
+test "keyed scatter: positions that could name two rows, or counts that cannot be held, are declined before any write" {
+    // The scalar boundaries live in `position_counts.zig`, run on a 32-bit target as well; this is admission itself,
+    // over metadata that says what the row groups hold.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -570,9 +565,13 @@ test "keyed scatter: positions that could name two rows are declined before anyt
     };
     const args = argsFor(fx, queries[0], 1, 0);
     const rows = &fx.metas[0].row_groups.items[1].num_rows;
+    const wide = @bitSizeOf(usize) > 32;
     const cases = [_]struct { rows: i64, position: ?u64, reason: keyed.Probe.Reason }{
-        .{ .rows = 1 << 32, .position = null, .reason = .none },
+        // 2^32 rows: its last ordinal fits the row field, so a host that can count them admits it...
+        .{ .rows = 1 << 32, .position = null, .reason = if (wide) .none else .positions },
+        .{ .rows = 0xffff_ffff, .position = null, .reason = .none },
         .{ .rows = (1 << 32) + 1, .position = null, .reason = .positions },
+        .{ .rows = 1 << 53, .position = null, .reason = .positions },
         .{ .rows = -1, .position = null, .reason = .positions },
         .{ .rows = 8, .position = 5, .reason = .subgroups },
     };
@@ -583,6 +582,8 @@ test "keyed scatter: positions that could name two rows are declined before anyt
         const layout = try keyed_scatter.admit(a, args, fx.metas, &work, &.{call}, &.{key}, &reason);
         try testing.expectEqual(c.reason == .none, layout != null);
         try testing.expectEqual(c.reason, reason);
+        // The count admission hands on is the sum it checked, in the owner's row type.
+        if (layout) |l| try testing.expectEqual(@as(usize, @intCast(c.rows + 8)), l.rows);
     }
 }
 

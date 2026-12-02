@@ -512,7 +512,7 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
             }
 
             fn partitionRows(s: *const State, p: usize) usize {
-                if (comptime bytes) return @intCast(s.recordsIn(p));
+                if (comptime bytes) return std.math.cast(usize, s.recordsIn(p)) orelse std.math.maxInt(usize);
                 var n: usize = 0;
                 for (s.locals) |l| n += @intCast(l.frontier.histogram[p]);
                 if (s.small) |extra| for (extra.frontiers) |f| {

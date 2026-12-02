@@ -33,14 +33,8 @@ const Probe = keyed.Probe;
 
 const max_workers = 64;
 
-/// A source position packs the work item in its high 32 bits and the row in its low 32 (`firstPosition`), so it
-/// identifies a row only if there are at most 2^32 items and every item has at most 2^32 rows. A count of exactly 2^32
-/// is representable (indices 0..2^32 - 1); one more is not.
-pub const position_limit: u64 = 1 << 32;
-
-pub fn positionsFit(items: usize, max_rows: u64) bool {
-    return items <= position_limit and max_rows <= position_limit;
-}
+const position_counts = @import("position_counts.zig");
+const position_limit = position_counts.limit;
 
 const SlotSpec = struct {
     col: expr_ast.ColRef,
@@ -50,10 +44,12 @@ const SlotSpec = struct {
 };
 
 /// What the query's keys and calls make of a record.
-const Layout = struct {
+pub const Layout = struct {
     keys: []const expr_ast.ColRef,
     slots: []const SlotSpec,
     shape: keyed.Shape,
+    /// Rows across the work list, as admission counted them (`position_counts.Tally`).
+    rows: usize,
 };
 
 fn decline(reason: *Probe.Reason, why: Probe.Reason) ?Layout {
@@ -77,14 +73,13 @@ pub fn admit(
     for (args.inputs) |in| if (in.gate != null or !in.rescannable()) return decline(reason, .inputs);
     // A split row group, or an item with a position of its own, has a base this pass would have to rebase.
     for (work) |item| if (item.subgroup != null or item.position != null) return decline(reason, .subgroups);
-    // Before anything is written: every row's position must be representable, with no two rows sharing one.
-    var most: u64 = 0;
+    // Before anything is written or any count is used: every row's position must be representable, with no two rows
+    // sharing one, and every count must fit the type the owner counts rows in. A 32-bit host declines a row group of
+    // exactly 2^32 rows that a 64-bit host admits.
+    var tally: position_counts.Tally = .{};
     for (work) |item| {
-        const n = metas[item.file].row_groups.items[item.rg].num_rows;
-        if (n < 0) return decline(reason, .positions);
-        most = @max(most, @as(u64, @intCast(n)));
+        if (!tally.add(metas[item.file].row_groups.items[item.rg].num_rows)) return decline(reason, .positions);
     }
-    if (!positionsFit(work.len, most)) return decline(reason, .positions);
     const keys = keys_opt orelse return decline(reason, .keys);
     if (keys.len == 0) return decline(reason, .keys);
     const refs = try arena.alloc(expr_ast.ColRef, keys.len);
@@ -126,6 +121,7 @@ pub fn admit(
         .keys = refs,
         .slots = slots.items,
         .shape = .{ .key_stride = expr_agg.fixedGroupStride(keys) orelse 0, .slots = kinds },
+        .rows = tally.rows,
     };
 }
 
@@ -454,11 +450,8 @@ fn passOver(
     } else for (sources) |*source| {
         source.block = 0;
     }
-    var rows: usize = 0;
-    for (work, sources, 0..) |item, *source, idx| {
-        source.pos_base = expr_agg.firstPosition(idx, 0);
-        rows +|= @intCast(metas[item.file].row_groups.items[item.rg].num_rows);
-    }
+    for (sources, 0..) |*source, idx| source.pos_base = expr_agg.firstPosition(idx, 0);
+    const rows = layout.rows;
     const parts = if (forced_parts != 0) forced_parts else partitionCount(rows, layout.shape.encodedLen(24) orelse 64);
 
     comptime std.debug.assert(Owner.storage == .ordered_bytes);

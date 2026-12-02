@@ -339,9 +339,24 @@ pub const ExactTiles = struct {
         base: usize,
         pulls: ?[]const ?CodePull,
     ) !Outcome {
+        const outcome = try self.foldTile(ra, ta, cols, lookup, sel, base, pulls);
+        // The route is taken by a tile that folded, not by one that left its row group to the established path.
+        if (outcome == .folded and sel.len != 0 and self.from_program) path_registry.note(.exact_tiles_program);
+        return outcome;
+    }
+
+    fn foldTile(
+        self: *ExactTiles,
+        ra: std.mem.Allocator,
+        ta: std.mem.Allocator,
+        cols: []const Column,
+        lookup: []const ?usize,
+        sel: *const Sel,
+        base: usize,
+        pulls: ?[]const ?CodePull,
+    ) !Outcome {
         const n = sel.len;
         if (n == 0) return .folded;
-        if (self.from_program) path_registry.note(.exact_tiles_program);
         if (!try self.bindKeys(ra, cols, lookup, pulls)) return .abandon;
         // Every column a tree reads: coded with its exact dictionary, or exact values; flat either way. A pull is a
         // coded column whose codes are not buffered yet.

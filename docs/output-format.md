@@ -213,8 +213,10 @@ a LIMIT top-N, whose workers may each read a row group before a cut passes over 
 `paths` names the fast paths the query's scan took, as a list in a fixed order: `hash_group_by` (keys hashed per row),
 `coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry),
 `dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
-parts), `gated_codes` (a filtered payload column read as codes) and `dict_filter` (a predicate evaluated once per
-dictionary entry). A scan path appears when any row group took it. Ordered row output also records the route that
+parts), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
+dictionary entry), and `float_plan_program`, `exact_plan_program` and `exact_tiles_program` (a computed DOUBLE or
+DECIMAL argument planned from the query's program rather than flattened from its tree; the exact tiles name a tile that
+folded). A scan path appears when any row group took it. Ordered row output also records the route that
 produced its answer: `row_gather` for parallel ranking and gather, `row_heap` for the serial bounded heap,
 `row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
 The forced sample-sort candidate records `row_sample_sort` when it orders at least two survivors, `row_sort_trivial`

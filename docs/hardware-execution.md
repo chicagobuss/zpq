@@ -73,6 +73,7 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_PARTAGG` | `1` forces an eligible plain GROUP BY through shared tables |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
 | `ZPQ_EXPR_REGISTERS` | `1` forces the register evaluator (`src/core/expr/regs.zig`) on numeric aggregate arguments; every argument it declines stays on the tree evaluator. Read where a query's program is built, so only aggregate routes with a ledger take it |
+| `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read where the program is built |
 
 A positive `ZPQ_DECODE_BATCH_ROWS` caps windows at that many rows, rounded down
 to a multiple of 64 with a minimum of 64. Ledger admission and its measured
@@ -107,6 +108,31 @@ Not held: that a query under a tight `--max-memory` succeeds or fails as the tre
 registers are drawn from the query's ledger, and a replay draws registers for the whole batch, which a window does not.
 Equal budget behaviour, shown on the worker and not only on an allocator, is a gate before the route is chosen
 automatically.
+
+### Plans read from the program
+
+`FloatPlan` (a computed DOUBLE argument), `ExactPlan` (a computed DECIMAL argument) and the exact tiles
+(`src/core/expr/exact_tiles.zig`) share common subtrees across a query's aggregates. An argument tied to the query's
+program (`src/core/expr/program.zig`) is planned from it; one with no program (a Lambda query, a bind with no ledger)
+or built under `ZPQ_EXPR_PROGRAM_PLANS=0` is flattened from its tree, which is the reference. Both make the same nodes
+in the same order, so a plan's size estimates, window and tile sizes, kernels and results do not depend on the source.
+The routes are named `float_plan_program`, `exact_plan_program` and `exact_tiles_program` in `--summary=json`.
+
+A root is read in the order its tree evaluates it (`Program.Walk`: first visit, left before right), never in the
+program array's order, which is only topological: a node that another aggregate registered first sits below nodes this
+root evaluates before it, and which of two failing nodes is reported follows evaluation order. The exact plan
+evaluates a program node with a loop that takes the steps of the tree's recursion in its order, an operand's subtree,
+then its rescale, then the other operand, so a rescale that fails is reported before the other operand's subtree is read.
+A bare column argument and a tree reading the same column share one node whichever came first.
+
+Held by differential tests that bind each tree twice, tied and untied, over random multi-root trees with NULLs and
+selections; by pins whose faults sit where the array's order and the tree's differ; by cases whose first point forces
+each route and whose later points run the reference and tight budgets; and by the parity gate, which counts each plan as
+answered by the program or by the tree.
+
+Not held: the exact tiles' admission (`exact_tiles.admits`) is a property the program derives for each node and the
+check compares with the tree's own walk, but the plan-time size estimates in `consumer/scan.zig`
+(`cacheExpandedTreeBytes`, `wholeFloatTreeBytes`) still walk trees.
 
 `tools/check/cases/hardware.json` runs q1-like scalar and grouped float
 answers through the CLI and requires the bytes of the 1M-L2, 32M-L3, j1 answer

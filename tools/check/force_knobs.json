@@ -224,5 +224,16 @@
     "alternate": "1",
     "pair_kind": "enable_registers",
     "note": "numeric aggregate arguments on the register evaluator must print the tree's JSON and Parquet bytes; cases/expr_registers.json asserts the route (took) and its declines (avoided)"
+  },
+  {
+    "name": "ZPQ_EXPR_PROGRAM_PLANS",
+    "cases": [
+      "ec4:parity:exact",
+      "ec4:parity:float"
+    ],
+    "evidence": "unavailable",
+    "alternate": "0",
+    "pair_kind": "tree_plans",
+    "note": "FloatPlan, ExactPlan and the exact tiles planned from the query's program must print the JSON and Parquet bytes of the ones flattened from its tree; cases/expr_program_plans.json asserts each route (took) and the reference (avoided)"
   }
 ]

@@ -147,6 +147,21 @@ pub const ProjectionPlan = struct {
     }
 };
 
+/// A row query's ORDER BY keys, bound from the fragment text (`result_order.rows`).
+fn fragmentRowKeys(
+    arena: std.mem.Allocator,
+    meta0: *const schema.FileMetaData,
+    args: QueryArgs,
+    diag: ?*Diag,
+) ![]RowSortKey {
+    const keys = try arena.alloc(RowSortKey, args.result_order.rows.len);
+    for (args.result_order.rows, keys, 0..) |rk, *key, k| {
+        const e = try expr_parser.parseExprOnly(arena, rk.expr, meta0, diag);
+        key.* = try rowSortKey(arena, meta0, e, rk.descending, rk.nulls_first, k, rk.expr, diag);
+    }
+    return keys;
+}
+
 pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const schema.FileMetaData) !ProjectionPlan {
     const num_leaves = metadata.leafCount(meta0);
     const bound = if (try args.bound(arena, meta0)) |query| switch (query.*) {
@@ -178,11 +193,33 @@ pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const s
         filter = try bindFilter(arena, fs, meta0, args);
     };
 
-    // Fragments are bound here, not through a plan cache: this is where their program is made.
-    if (bound == null) try program_check.attach(arena, meta0, program_check.RowRoots{
-        .items = select_items orelse &.{},
-        .filter = if (filter) |*f| f else null,
-    }, program_check.RowRoots.add);
+    // The sort keys, bound now so one program holds the whole query. A key that fails here is bound again where its
+    // error belongs, after the select list's, with the diagnostic: nothing here changes which error a query reports.
+    const early_keys: ?[]const RowSortKey = if (bound) |p|
+        p.row_keys
+    else
+        fragmentRowKeys(arena, meta0, args, null) catch null;
+
+    // Fragments are bound here, not through a plan cache: this is where their one program is made, select list, WHERE
+    // and sort keys together. No ledger reaches this bind, so in production the trees answer.
+    if (bound == null) {
+        const early = early_keys orelse &.{};
+        const sort_exprs = try arena.alloc(*const expr_ast.Expr, early.len);
+        var n: usize = 0;
+        for (early) |*key| switch (key.spec) {
+            .computed => |*c| {
+                sort_exprs[n] = &c.expr;
+                n += 1;
+            },
+            .passthrough => {},
+        };
+        const roots: program_check.RowRoots = .{
+            .items = select_items orelse &.{},
+            .filter = if (filter) |*f| f else null,
+            .sort_keys = sort_exprs[0..n],
+        };
+        _ = try roots.attach(arena, meta0, null);
+    }
 
     const kept = try arena.alloc(bool, num_leaves);
     if (kept_set) |s| @memcpy(kept, s) else @memset(kept, true);
@@ -262,27 +299,7 @@ pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const s
             if (ci < num_leaves) fetch[ci] = true;
         }
     }
-    const row_keys: []const RowSortKey = if (bound) |p| p.row_keys else blk: {
-        const keys = try arena.alloc(RowSortKey, args.result_order.rows.len);
-        for (args.result_order.rows, keys, 0..) |rk, *key, k| {
-            const e = try expr_parser.parseExprOnly(arena, rk.expr, meta0, args.diag);
-            key.* = try rowSortKey(arena, meta0, e, rk.descending, rk.nulls_first, k, rk.expr, args.diag);
-        }
-        break :blk keys;
-    };
-    if (bound == null) {
-        const sort_exprs = try arena.alloc(*const expr_ast.Expr, row_keys.len);
-        var n: usize = 0;
-        for (row_keys) |*key| switch (key.spec) {
-            .computed => |*c| {
-                sort_exprs[n] = &c.expr;
-                n += 1;
-            },
-            .passthrough => {},
-        };
-        const roots: program_check.RowRoots = .{ .sort_keys = sort_exprs[0..n] };
-        try program_check.attach(arena, meta0, roots, program_check.RowRoots.add);
-    }
+    const row_keys: []const RowSortKey = early_keys orelse try fragmentRowKeys(arena, meta0, args, args.diag);
     for (row_keys) |key| switch (key.spec) {
         .passthrough => |p| if (p.ci < fetch.len) {
             fetch[p.ci] = true;

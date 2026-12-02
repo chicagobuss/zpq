@@ -131,6 +131,9 @@ pub fn withoutCommand(message: []const u8) []const u8 {
 
 pub fn failureMessage(err: anyerror) []const u8 {
     return switch (err) {
+        // Only with `ZPQ_EXPR_PARITY` set: a refusal no case declares, so a case that expects one cannot pass over it.
+        error.ProgramMismatch => "an expression program differs from the tree it was built beside (ZPQ_EXPR_PARITY); " ++
+            "this is a zpq bug",
         error.FileNotFound => "file not found; check the path and spelling",
         error.NotAFile, error.IsDir => "the path is a directory; give a Parquet file",
         error.AccessDenied, error.PermissionDenied => "permission denied; check file and directory permissions",

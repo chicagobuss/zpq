@@ -12,6 +12,7 @@ const zpq = @import("zpq");
 const engine = zpq.engine;
 const forcing = @import("forcing.zig");
 const compare = @import("compare.zig");
+const parity = @import("parity.zig");
 const oracle_mod = @import("oracle.zig");
 const verdict = @import("verdict.zig");
 const verdicts = @import("verdicts.zig");
@@ -266,80 +267,28 @@ const Run = struct {
     known_red: usize = 0,
 };
 
-/// What the expression program's parity check did in this run, added up from the log every process wrote: programs
-/// built and checked, tree nodes visited, nodes of the arrays (the difference is the sharing), property comparisons,
-/// programs that differed from their tree, and which plan-time walkers ever had to answer from the tree.
-fn printParity(arena: std.mem.Allocator, io: std.Io, path: []const u8) void {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 << 20)) catch {
-        std.debug.print("check: expr program parity log {s} unreadable\n", .{path});
-        return;
-    };
-    var programs: u64 = 0;
-    var roots: u64 = 0;
-    var visited: u64 = 0;
-    var nodes: u64 = 0;
-    var shared: u64 = 0;
-    var compared: u64 = 0;
-    var differed: u64 = 0;
-    var fallbacks: [8][]const u8 = undefined;
-    var fallback_n: usize = 0;
-    const walker_names = .{ "mentions", "mark_set", "exact_tree", "float_safe", "range", "collect_columns", "append_columns" };
-    var walker_counts: [7][2]u64 = @splat(.{ 0, 0 });
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "questions ")) {
-            var fields = std.mem.tokenizeScalar(u8, line["questions ".len..], ' ');
-            while (fields.next()) |field| {
-                const eq = std.mem.indexOfScalar(u8, field, '=') orelse continue;
-                const slash = std.mem.indexOfScalar(u8, field, '/') orelse continue;
-                const by_program = std.fmt.parseInt(u64, field[eq + 1 .. slash], 10) catch continue;
-                const by_tree = std.fmt.parseInt(u64, field[slash + 1 ..], 10) catch continue;
-                inline for (walker_names, 0..) |name, i| {
-                    if (std.mem.eql(u8, field[0..eq], name)) {
-                        walker_counts[i][0] += by_program;
-                        walker_counts[i][1] += by_tree;
-                    }
-                }
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "fallback ")) {
-            const name = line["fallback ".len..];
-            const seen = for (fallbacks[0..fallback_n]) |f| {
-                if (std.mem.eql(u8, f, name)) break true;
-            } else false;
-            if (!seen and fallback_n < fallbacks.len) {
-                fallbacks[fallback_n] = name;
-                fallback_n += 1;
-            }
-            continue;
-        }
-        if (!std.mem.startsWith(u8, line, "program ")) continue;
-        programs += 1;
-        var fields = std.mem.tokenizeScalar(u8, line["program ".len..], ' ');
-        while (fields.next()) |field| {
-            const eq = std.mem.indexOfScalar(u8, field, '=') orelse continue;
-            const v = std.fmt.parseInt(u64, field[eq + 1 ..], 10) catch continue;
-            const key = field[0..eq];
-            if (std.mem.eql(u8, key, "roots")) roots += v;
-            if (std.mem.eql(u8, key, "visited")) visited += v;
-            if (std.mem.eql(u8, key, "nodes")) nodes += v;
-            if (std.mem.eql(u8, key, "shared")) shared += v;
-            if (std.mem.eql(u8, key, "compared")) compared += v;
-            if (std.mem.eql(u8, key, "mismatched")) differed += v;
-        }
+/// What the expression program's parity check did in this run (`parity.zig`), added up from the log every process
+/// wrote. The run fails here, whatever its cases reported, when the log is not the one this runner started, a program differed
+/// from its tree or had other roots than its query, or a plan-time question was answered by the tree with no declared
+/// reason.
+fn parityGate(arena: std.mem.Allocator, io: std.Io, path: []const u8) bool {
+    // The check reads its switch from the environment through libc, which this OS does not give it: a run that asked
+    // for parity there has none, and says so.
+    if (comptime @import("builtin").os.tag == .windows) {
+        std.debug.print("check: expr program parity FAILED: the check cannot run on this OS: no evidence\n", .{});
+        return false;
     }
-    std.debug.print("check: expr programs {d} ({d} roots, {d} tree nodes, {d} array nodes, {d} shared), " ++
-        "{d} property comparisons, {d} differed\n", .{
-        programs, roots, visited, nodes, shared, compared, differed,
-    });
-    std.debug.print("check: expr plan questions answered by the program / by the tree: mentions {d}/{d}, " ++
-        "mark_set {d}/{d}, exact_tree {d}/{d}, float_safe {d}/{d}, range {d}/{d}, " ++
-        "collect_columns {d}/{d}, append_columns {d}/{d}\n", .{
-        walker_counts[0][0], walker_counts[0][1], walker_counts[1][0], walker_counts[1][1], walker_counts[2][0],
-        walker_counts[2][1], walker_counts[3][0], walker_counts[3][1], walker_counts[4][0], walker_counts[4][1],
-        walker_counts[5][0], walker_counts[5][1], walker_counts[6][0], walker_counts[6][1],
-    });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(512 << 20)) catch {
+        std.debug.print("check: expr program parity FAILED: the log {s} cannot be read: no evidence\n", .{path});
+        return false;
+    };
+    const summary = parity.read(text);
+    parity.print(summary);
+    if (summary.failure()) |why| {
+        std.debug.print("check: expr program parity FAILED: {s}\n", .{why});
+        return false;
+    }
+    return true;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -451,7 +400,7 @@ pub fn main(init: std.process.Init) !void {
     // The expression program's parity check (`core/expr/program_check.zig`) logs to this file from every process of the
     // run, this one and the CLI children; it starts empty so the summary below is this run's alone.
     const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
-    if (parity_log) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "" });
+    if (parity_log) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = parity.marker ++ "\n" });
     var ctx: engine.Context = .{ .gpa = gpa, .env = init.minimal.environ, .io = io };
     forcing.cli_overrides = forced.items;
     forcing.observe = parity_case != null;
@@ -553,9 +502,10 @@ pub fn main(init: std.process.Init) !void {
             path, manifest.items.len, run.left_out_host, run.left_out_depth,
         });
     }
+    var parity_ok = true;
     if (parity_log) |path| {
         zpq.core.expr.program_check.flush();
-        printParity(arena, io, path);
+        parity_ok = parityGate(arena, io, path);
     }
     std.debug.print("check: {d}/{d} checks match\n", .{ run.matched, run.total });
     std.debug.print("check: expected {d}\n", .{run.expected});
@@ -568,7 +518,7 @@ pub fn main(init: std.process.Init) !void {
         oracle.misses,
         if (cache == null) " (uncached)" else "",
     });
-    if (run.failed != 0) std.process.exit(1);
+    if (run.failed != 0 or !parity_ok) std.process.exit(1);
     if (bless) {
         // A bless run is never a verification, even when nothing else failed.
         std.debug.print("check: blessed {d} goldens; review the diff, then run without --bless\n", .{run.blessed});
@@ -1963,6 +1913,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         "",
         "{\"id\": \"mode\", \"query\": {\"aggregate\": \"sum(id) AS s\"}, \"oracle\": {\"compare\": \"agregate\"}}",
     )).failed == 1, "an unknown compare mode fails", &problems);
+    problems += parity.selfTest();
     if (problems != 0) {
         std.debug.print("check: self-test found {d} guards that let a wrong result through\n", .{problems});
         std.process.exit(1);

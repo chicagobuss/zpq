@@ -260,6 +260,8 @@ pub const Prepared = struct {
     /// and the group-join's part of it.
     charged: usize = 0,
     group_bytes: usize = 0,
+    /// What the programs of this join's query hold on `ledger` (`program_check.attach`), given back at `release`.
+    program_bytes: usize = 0,
     ledger: *core_memory.SharedBudget,
     gpa: std.mem.Allocator,
     /// Every allocation a build or the group-join makes draws from the query's ledger as it is made (`charge`): the
@@ -369,6 +371,14 @@ pub const Prepared = struct {
         var main_leaf = try leafOf(arena, meta, self.main, diag);
         if (residual.items.len != 0) main_leaf.lookup.residual = try self.residualOf(arena, residual.items);
         a.filter = try withLookup(arena, a.filter, main_leaf);
+        // The group-join below copies the calls' arguments, so the program is made now, from the final trees, and the
+        // copies carry what ties them to it; the plan cache then finds them tied and leaves them.
+        const roots: program_check.AggregateRoots = .{
+            .calls = a.calls,
+            .keys = a.keys orelse &.{},
+            .filter = if (a.filter) |*f| f else null,
+        };
+        self.program_bytes += try roots.attach(arena, meta, self.ledger);
         const j = self.main.join;
         if (self.single_probe and j.group == null and j.kind == .inner) {
             const admitted = groupJoin(self.charge.allocator(), j, a.*, meta) catch |err| {
@@ -462,6 +472,10 @@ pub const Prepared = struct {
             (&f)[0..1];
         var kept: std.ArrayList(filter_ast.Filter) = .empty;
         var cols: std.ArrayList(usize) = .empty;
+        // The probe's own conjuncts are bound but have no program yet: the plan cache builds it from the trees this
+        // function and its caller make final, so these walks are the tree's, by design.
+        const deferral = program_check.deferred(.join_residual);
+        defer deferral.end();
         for (kids) |k| {
             cols.clearRetainingCapacity();
             try k.collectColumns(&cols, a);
@@ -482,6 +496,8 @@ pub const Prepared = struct {
         var virtual: std.ArrayList(usize) = .empty;
         var joins: std.ArrayList(*const lookup.Join) = .empty;
         var cols: std.ArrayList(usize) = .empty;
+        const deferral = program_check.deferred(.join_residual);
+        defer deferral.end();
         for (conjuncts) |k| try k.collectColumns(&cols, a);
         for (cols.items) |ci| {
             if (!self.isVirtual(ci)) {
@@ -547,6 +563,8 @@ pub const Prepared = struct {
     /// Everything the join holds goes back: a group-join whose rows were not taken (an explained or failed query),
     /// the builds, their mappings.
     pub fn release(self: *Prepared) void {
+        self.ledger.release(self.program_bytes);
+        self.program_bytes = 0;
         if (self.main.join.group) |g| {
             self.main.join.group = null;
             g.deinit();
@@ -794,7 +812,8 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
     // This build's filter is read by its own scan, outside the probe's plan: it has its program, made from the trees as
     // they are now.
     const roots: program_check.RowRoots = .{ .filter = if (filter) |*f| f else null };
-    try program_check.attach(arena, meta, roots, program_check.RowRoots.add);
+    // The build's filter is answered by the tree here: a task of its own, with no end to give a charge back at.
+    _ = try roots.attach(arena, meta, null);
     const store = if (aligned != null) &t.aligned_store else &t.store;
     const before = store.capacity();
     const spec: lookup.Spec = .{

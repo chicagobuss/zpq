@@ -927,13 +927,13 @@ pub fn planCodeUses(ra: std.mem.Allocator, in: AggRowGroup, target: AggTarget) !
         if (call.arg) |arg| switch (arg) {
             .col_ref => |c| mark(if (call.func == .count and target == .scalar) u.levels else u.code, c.col_idx),
             // A scalar fold evaluates a computed argument itself, gathering coded columns (`agg_coded.gatherSelected`).
-            else => if (target == .scalar) arg.collectColumns(u.code) else markExprValues(u, arg),
+            else => if (target == .scalar) arg.collectColumns(u.code) else plan_facts.markSet(u.value, arg, true),
         };
     }
     switch (target) {
         .grouped => |g| for (g.keys) |k| switch (k) {
             .col_ref => |c| mark(u.code, c.col_idx),
-            else => if (agg_coded.entryKeyRef(k)) |c| mark(u.code, c.col_idx) else markExprValues(u, k),
+            else => if (agg_coded.entryKeyRef(k)) |c| mark(u.code, c.col_idx) else plan_facts.markSet(u.value, k, true),
         },
         .scalar => {},
     }
@@ -991,28 +991,9 @@ fn markFilter(u: CodeUses, f: filter_ast.Filter) void {
             }
         },
         .expr => |e| {
-            markExprValues(u, e.left.*);
-            markExprValues(u, e.right.*);
+            plan_facts.markSet(u.value, e.left.*, true);
+            plan_facts.markSet(u.value, e.right.*, true);
         },
     }
 }
 
-fn markExprValues(u: CodeUses, e: expr_ast.Expr) void {
-    switch (e) {
-        .literal => {},
-        .col_ref => |c| mark(u.value, c.col_idx),
-        .binop => |b| {
-            markExprValues(u, b.left.*);
-            markExprValues(u, b.right.*);
-        },
-        .call => |c| for (c.args) |a| markExprValues(u, a.*),
-        // A condition reads values too: the CASE evaluates it over the row values it gives its branches.
-        .case_ => |c| {
-            for (c.whens) |w| {
-                markFilterSet(u.value, w.cond, true);
-                if (w.then) |t| markExprValues(u, t.*);
-            }
-            if (c.else_) |other| markExprValues(u, other.*);
-        },
-    }
-}

@@ -570,6 +570,8 @@ pub const BoundQueryPhase = struct {
     error_keys: ?[]const expr_ast.Expr,
     error_outputs: ?[]const BoundOutputColumn,
     sources: []?schema.SchemaElement,
+    /// What the fragments' program holds on the query's ledger; the caller gives it back when the query ends.
+    program_charged: usize = 0,
 };
 
 fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMetaData) !void {
@@ -623,12 +625,18 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
         for (items, 0..) |item, i| exprs[i] = item.expr;
         break :blk exprs;
     } else null;
-    // Fragments are bound here, not through a plan cache: this is where their program is made, from the bound trees.
-    if (args.bound_aggregate == null) try program_check.attach(arena, meta0, program_check.AggregateRoots{
-        .calls = agg_calls,
-        .keys = group_by_keys orelse &.{},
-        .filter = if (filter_opt) |*f| f else null,
-    }, program_check.AggregateRoots.add);
+    // Fragments are bound here, not through a plan cache: this is where their program is made, from the bound trees,
+    // drawn from the query's ledger when it has one.
+    var program_charged: usize = 0;
+    if (args.bound_aggregate == null) {
+        const roots: program_check.AggregateRoots = .{
+            .calls = agg_calls,
+            .keys = group_by_keys orelse &.{},
+            .filter = if (filter_opt) |*f| f else null,
+        };
+        program_charged = try roots.attach(arena, meta0, args.ledger);
+    }
+    errdefer if (args.ledger) |l| l.release(program_charged);
     try refuseRepeated(arena, meta0, agg_calls, group_by_keys, args.diag);
     var key_names = try KeyNames.init(arena, meta0, group_by_items orelse &.{});
     key_names.sql = sqlBound(args.select_cols);
@@ -657,6 +665,7 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
         .error_keys = error_group_keys,
         .error_outputs = error_outputs,
         .sources = agg_sources,
+        .program_charged = program_charged,
     };
 }
 
@@ -1080,6 +1089,7 @@ fn prepareAggregateWithMetas(
     try validateAggregateSchemas(args, metas);
     const meta0 = &metas[0];
     const bound = try bindAggregateQuery(arena, args, meta0);
+    defer if (args.ledger) |l| l.release(bound.program_charged);
     const agg_calls = bound.calls;
     const filter_opt = bound.filter;
     const group_by_keys = bound.keys;

@@ -326,6 +326,12 @@ fn executeAggregateOver(
     // The query's ledger: what the scan's tables, decode memory, merge and answer hold together stays under it.
     var ledger: core_memory.SharedBudget = .{ .limit = args_in.max_memory };
     defer if (args_in.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), args_in.max_memory);
+    // What this query binds draws its programs from the ledger, for as long as the ledger is the query's.
+    if (args_in.plan_cache) |c| c.ledger = &ledger;
+    defer if (args_in.plan_cache) |c| {
+        c.ledger = null;
+    };
+    defer if (args_in.plan_cache) |c| c.releaseProgram();
     // A join reads its builds first, on this ledger; the probe binds against footers given the build columns.
     var args = args_in;
     const joined = try engine_join.prepare(ctx, arena, args_in, &ledger);

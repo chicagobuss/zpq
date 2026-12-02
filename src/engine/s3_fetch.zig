@@ -299,7 +299,7 @@ pub fn planRanges(arena: std.mem.Allocator, args: QueryArgs, metas: []const sche
             .keys = group_keys orelse &.{},
             .filter = if (filter) |*f| f else null,
         };
-        try program_check.attach(arena, meta0, roots, program_check.AggregateRoots.add);
+        _ = try roots.attach(arena, meta0, null);
         return .{ .aggregate = try .init(arena, .{
             .filter = filter,
             .calls = calls,

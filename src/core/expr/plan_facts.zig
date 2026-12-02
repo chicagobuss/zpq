@@ -61,8 +61,7 @@ pub fn range(e: Expr, keys: []const Expr) ?program.Range {
     if (e.ref()) |r| {
         check.answered(.range);
         const rg = r.program.prop(.range, r.node) orelse return null;
-        var it = ColumnIterator.init(r.program.colWords(r.node));
-        while (it.next()) |ci| if (keyOf(ci, keys) == null) return null;
+        for (r.program.columns(r.node)) |ci| if (keyOf(ci, keys) == null) return null;
         return rg;
     }
     check.fallback(e, .range);
@@ -84,29 +83,13 @@ fn keyOf(ci: usize, keys: []const Expr) ?usize {
     return null;
 }
 
-const ColumnIterator = struct {
-    words: []const u64,
-    w: usize = 0,
-    bits: u64,
-
-    fn init(words: []const u64) ColumnIterator {
-        return .{ .words = words, .bits = if (words.len > 0) words[0] else 0 };
-    }
-
-    fn next(self: *ColumnIterator) ?usize {
-        while (self.bits == 0) {
-            self.w += 1;
-            if (self.w >= self.words.len) return null;
-            self.bits = self.words[self.w];
-        }
-        const ci = self.w * 64 + @ctz(self.bits);
-        self.bits &= self.bits - 1;
-        return ci;
-    }
-};
-
 // ---------------------------------------------------------------------------------------------------------------------
 // The tree's answers: the reference, and the answer for a node without a program
+//
+// These walk a tree and nothing else, with one exception that the check relies on not mattering: a CASE condition holds
+// a predicate, and the predicate walkers of `filter/ast.zig` ask `plan_facts` about its expression sides, which answer
+// from a program where the side is tied to one. The check runs before any tree is tied, so for it every walk here is
+// the tree's own; afterwards they are the answer for whatever is not tied.
 
 pub const tree = struct {
     pub fn mentions(e: Expr, ci: usize) bool {

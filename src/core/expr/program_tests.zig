@@ -1,18 +1,26 @@
-//! The flat program against the bound tree: sharing, contexts, crossings, order, depth, and the check that stops a
-//! query when the two disagree. Trees come from the SQL front end and the binders, as a worker gets them.
+//! The flat program against the bound tree: sharing, contexts, crossings, order, depth, the budget it draws from, and
+//! the check that stops a query when the two disagree. Trees come from the SQL front end and the binders, as a worker
+//! gets them.
+//!
+//! The sharing and isolation tests read node numbers and contexts off the program alone. None of them asks the property
+//! checker, which compares what a program derives with what the tree says and has no opinion about which rows a use is
+//! evaluated over.
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
+const agg = @import("agg.zig");
 const filter_ast = @import("../filter/ast.zig");
 const filter_parser = @import("../filter/parser.zig");
+const memory = @import("../memory.zig");
 const parser = @import("parser.zig");
 const parser_tests = @import("parser_tests.zig");
 const program = @import("program.zig");
 const program_check = @import("program_check.zig");
 const plan_facts = @import("plan_facts.zig");
 const schema = @import("../schema.zig");
-const sql_parser = @import("sql_parser.zig");
 const sql_names = @import("sql_names.zig");
-const builtin = @import("builtin");
+const sql_parser = @import("sql_parser.zig");
+const syntax = @import("syntax.zig");
 const testing = std.testing;
 
 fn quiet(_: []const u8) void {}
@@ -25,9 +33,9 @@ fn testFile(a: std.mem.Allocator) !schema.FileMetaData {
     );
 }
 
-/// A statement's select items and WHERE, bound as the engine binds them, and the program built from them.
+/// A row statement bound as the engine binds it, and the program built and checked from it.
 const Built = struct {
-    select: []ast.Expr,
+    select: []ast.SelectItem,
     filter: ?filter_ast.Filter,
     builder: program.Builder,
     prog: *const program.Program,
@@ -39,15 +47,58 @@ fn build(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8
     defer sql_parser.diagnostic_fn = saved;
     const plan = (try sql_parser.parseSqlPlan(a, sql)).syntax.?;
     const items = plan.select orelse &.{};
-    const select = try a.alloc(ast.Expr, items.len);
-    for (items, select) |item, *out| out.* = try parser.bindSyntax(a, item.expr, file, null);
-    var filter: ?filter_ast.Filter = if (plan.filter) |f| try filter_parser.bindSyntax(a, f, file, null) else null;
+    const select = try selectItems(a, file, items);
+    const filter: ?*filter_ast.Filter = if (plan.filter) |f| blk: {
+        const out = try a.create(filter_ast.Filter);
+        out.* = try filter_parser.bindSyntax(a, f, file, null);
+        break :blk out;
+    } else null;
+    const roots: program_check.RowRoots = .{ .items = select, .filter = filter };
     var b = program.Builder.init(a, a, file, true);
-    for (select, 0..) |*e, i| try b.addExpr(e, .select, @intCast(i));
-    if (filter) |*f| try b.addFilter(f, .filter, 0);
+    try roots.add(&b);
     const prog = try b.finish();
-    try program_check.run(a, &b, prog, file);
-    return .{ .select = select, .filter = filter, .builder = b, .prog = prog };
+    try program_check.run(a, &b, prog, file, try roots.expected(a));
+    return .{ .select = select, .filter = if (filter) |f| f.* else null, .builder = b, .prog = prog };
+}
+
+/// An aggregate statement bound as the engine binds it, and its program, built and checked.
+const BuiltAgg = struct {
+    calls: []agg.AggCall,
+    keys: []ast.Expr,
+    filter: ?*filter_ast.Filter,
+    prog: *const program.Program,
+};
+
+fn buildAgg(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !BuiltAgg {
+    const saved = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = quiet;
+    defer sql_parser.diagnostic_fn = saved;
+    const plan = (try sql_parser.parseSqlPlan(a, sql)).syntax.?;
+    const calls = try a.alloc(agg.AggCall, plan.calls.len);
+    for (plan.calls, calls) |call, *out| out.* = try parser.bindAggSyntax(a, call, file, null);
+    const keys = try a.alloc(ast.Expr, if (plan.keys) |k| k.len else 0);
+    for (plan.keys orelse &.{}, keys) |key, *out| out.* = try parser.bindSyntax(a, key.expr, file, null);
+    const filter: ?*filter_ast.Filter = if (plan.filter) |f| blk: {
+        const out = try a.create(filter_ast.Filter);
+        out.* = try filter_parser.bindSyntax(a, f, file, null);
+        break :blk out;
+    } else null;
+    const roots: program_check.AggregateRoots = .{ .calls = calls, .keys = keys, .filter = filter };
+    var b = program.Builder.init(a, a, file, true);
+    try roots.add(&b);
+    const prog = try b.finish();
+    try program_check.run(a, &b, prog, file, try roots.expected(a));
+    return .{ .calls = calls, .keys = keys, .filter = filter, .prog = prog };
+}
+
+fn selectItems(
+    a: std.mem.Allocator,
+    file: *const schema.FileMetaData,
+    items: []const syntax.SelectItem,
+) ![]ast.SelectItem {
+    const out = try a.alloc(ast.SelectItem, items.len);
+    for (items, out) |item, *o| o.* = .{ .expr = try parser.bindSyntax(a, item.expr, file, null), .alias = item.alias };
+    return out;
 }
 
 fn countTag(prog: *const program.Program, tag: program.Tag) usize {
@@ -64,6 +115,12 @@ fn countOp(prog: *const program.Program, op: ast.Op) usize {
         if (node.tag == .binop and prog.attrs[node.aux].bin.op == op) n += 1;
     }
     return n;
+}
+
+/// The root of `kind` and `index`.
+fn rootNode(prog: *const program.Program, kind: program.RootKind, index: u32) u32 {
+    for (prog.roots) |r| if (r.kind == kind and r.index == index) return r.node;
+    unreachable;
 }
 
 test "a repeated expression is one node, and distinct roots stay distinct" {
@@ -95,8 +152,8 @@ test "a literal is the same node only at its exact value and lane" {
     try testing.expectEqual(built.prog.roots[0].node, built.prog.roots[2].node);
     try testing.expect(built.prog.roots[0].node != built.prog.roots[1].node);
     try testing.expect(built.prog.roots[1].node != built.prog.roots[3].node);
-    try testing.expectEqual(ast.Type.dec, built.select[1].typeOf());
-    try testing.expectEqual(ast.Type.f64, built.select[3].typeOf());
+    try testing.expectEqual(ast.Type.dec, built.select[1].expr.typeOf());
+    try testing.expectEqual(ast.Type.f64, built.select[3].expr.typeOf());
 }
 
 test "a CASE arm is its own context, and two identical CASEs are one node" {
@@ -114,25 +171,125 @@ test "a CASE arm is its own context, and two identical CASEs are one node" {
     var ctxs = std.AutoHashMap(u32, void).init(a);
     for (prog.nodes) |n| if (n.tag == .binop and prog.attrs[n.aux].bin.op == .mul) try ctxs.put(n.ctx, {});
     try testing.expectEqual(@as(u32, 2), ctxs.count());
-    // The CASE's condition is a predicate node; its comparison is a leaf of a column and a literal.
     try testing.expect(countTag(prog, .pred_leaf) >= 1);
 }
 
-test "a predicate comparison of expressions shares its sides with the select list" {
+// ---------------------------------------------------------------------------------------------------------------------
+// D2: a node is shared only by uses evaluated over the same rows. Sharing and isolation, read off the program.
+
+test "uses over the same rows share: select items, aggregate arguments, an OR's operands" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const file = try testFile(a);
-    const built = try build(a, &file, "SELECT a * b AS p FROM 't' WHERE a * b > c AND a * b < 100 AND a > 0");
+    // Two select items and two aggregates read `a * b` over the same post-WHERE rows.
+    const rows = try build(a, &file, "SELECT a * b AS p, a * b + c AS q FROM 't'");
+    try testing.expectEqual(@as(usize, 1), countOp(rows.prog, .mul));
+    const aggs = try buildAgg(a, &file, "SELECT sum(a * b) AS s, sum(a * b * c) AS t FROM 't'");
+    try testing.expectEqual(@as(usize, 2), countOp(aggs.prog, .mul));
+    // Two aggregates under the same FILTER read their arguments over the rows it kept: one use of `a * b`.
+    const gated = try buildAgg(
+        a,
+        &file,
+        "SELECT sum(a * b) FILTER (WHERE c > 0) AS s, sum(a * b * 2) FILTER (WHERE c > 0) AS t FROM 't'",
+    );
+    try testing.expectEqual(@as(usize, 2), countOp(gated.prog, .mul));
+    try testing.expectEqual(@as(usize, 1), countTag(gated.prog, .pred_leaf));
+    // An OR evaluates every operand over the rows it was entered with: `s || t` once.
+    const either = try build(
+        a,
+        &file,
+        "SELECT a AS p FROM 't' WHERE starts_with(s || t, 'x') OR starts_with(s || t, 'y')",
+    );
+    try testing.expectEqual(@as(usize, 1), countOp(either.prog, .concat));
+    // The first condition of a CASE is evaluated over the rows the CASE is, so it is the same use as the CASE's own.
+    const first = try build(
+        a,
+        &file,
+        "SELECT CASE WHEN starts_with(s || t, 'x') THEN 1 ELSE 0 END AS p, s || t AS q FROM 't'",
+    );
+    try testing.expectEqual(@as(usize, 1), countOp(first.prog, .concat));
+}
+
+test "uses over different rows are different nodes: AND, CASE arms, FILTER, WHERE" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    // An AND runs its second conjunct over the rows the first kept.
+    const and_ = try build(
+        a,
+        &file,
+        "SELECT a AS p FROM 't' WHERE starts_with(s || t, 'x') AND starts_with(s || t, 'y')",
+    );
+    try testing.expectEqual(@as(usize, 2), countOp(and_.prog, .concat));
+    // Disjoint guards: the same condition behind two different first conjuncts is two uses.
+    const guarded = try build(
+        a,
+        &file,
+        "SELECT a AS p FROM 't' WHERE (a > 0 AND starts_with(s || t, 'x')) OR (b > 0 AND starts_with(s || t, 'x'))",
+    );
+    try testing.expectEqual(@as(usize, 2), countOp(guarded.prog, .concat));
+    // A CASE condition runs over the rows no earlier arm took: arm 1's is not arm 0's.
+    const arms = try build(
+        a,
+        &file,
+        "SELECT CASE WHEN starts_with(s || t, 'x') THEN 1 WHEN starts_with(s || t, 'x') THEN 2 ELSE 0 END " ++
+            "AS p FROM 't'",
+    );
+    try testing.expectEqual(@as(usize, 2), countOp(arms.prog, .concat));
+    // Two CASEs whose second arms follow different first arms are different uses, though the arm is the same.
+    const cases = try build(a, &file, "SELECT CASE WHEN a > 0 THEN 1 WHEN starts_with(s || t, 'x') THEN 2 END AS p, " ++
+        "CASE WHEN b > 0 THEN 1 WHEN starts_with(s || t, 'x') THEN 2 END AS q FROM 't'");
+    try testing.expectEqual(@as(usize, 2), countOp(cases.prog, .concat));
+    // An aggregate under a FILTER reads its argument over fewer rows than the unfiltered one, and than another
+    // FILTER's.
+    const filtered = try buildAgg(
+        a,
+        &file,
+        "SELECT sum(a * b) AS s, sum(a * b) FILTER (WHERE c > 0) AS t, sum(a * b) FILTER (WHERE c > 1) AS u FROM 't'",
+    );
+    try testing.expectEqual(@as(usize, 3), countOp(filtered.prog, .mul));
+    // The WHERE and the select list are different rows; a key and an argument are different clauses.
+    const clauses = try build(a, &file, "SELECT s || t AS p FROM 't' WHERE starts_with(s || t, 'x')");
+    try testing.expectEqual(@as(usize, 2), countOp(clauses.prog, .concat));
+    const keyed = try buildAgg(a, &file, "SELECT sum(a * b) AS s FROM 't' GROUP BY a * b");
+    try testing.expectEqual(@as(usize, 2), countOp(keyed.prog, .mul));
+}
+
+test "two predicate leaves that differ only in their stored form are two nodes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    const kept: filter_ast.Filter = .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = 5, .stored = true } };
+    const converted: filter_ast.Filter = .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = 5, .stored = false } };
+    try testing.expect(filter_ast.eql(kept, converted)); // what the filter module treats as one predicate
+    try testing.expect(!program.leafSame(kept, converted));
+    const same_twice: filter_ast.Filter = .{ .or_filter = .{ .children = &.{ kept, kept } } };
+    const different: filter_ast.Filter = .{ .or_filter = .{ .children = &.{ kept, converted } } };
+    var b1 = program.Builder.init(a, a, &file, false);
+    _ = try b1.addFilter(&same_twice, .filter, 0);
+    try testing.expectEqual(@as(usize, 1), countTag(try b1.finish(), .pred_leaf));
+    var b2 = program.Builder.init(a, a, &file, false);
+    _ = try b2.addFilter(&different, .filter, 0);
+    try testing.expectEqual(@as(usize, 2), countTag(try b2.finish(), .pred_leaf));
+}
+
+test "a predicate comparison of expressions shares its sides with nothing outside its own conjunct" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    const built = try build(a, &file, "SELECT a * b AS p FROM 't' WHERE starts_with(s || t, 'x') AND a > 0");
     const prog = built.prog;
-    try testing.expectEqual(@as(usize, 1), countOp(prog, .mul));
-    try testing.expectEqual(@as(usize, 2), countTag(prog, .pred_expr));
+    try testing.expectEqual(@as(usize, 1), countTag(prog, .pred_expr));
     try testing.expectEqual(@as(usize, 1), countTag(prog, .pred_and));
     try testing.expectEqual(@as(usize, 2), prog.roots.len);
     // The WHERE reads three columns and the select two, as columns of the same program.
     const filter_node = prog.roots[1].node;
-    try testing.expect(prog.mentions(filter_node, 0) and prog.mentions(filter_node, 1));
-    try testing.expect(prog.mentions(filter_node, 2));
+    try testing.expect(prog.mentions(filter_node, 4) and prog.mentions(filter_node, 5));
+    try testing.expect(prog.mentions(filter_node, 0));
     try testing.expect(!prog.mentions(filter_node, 3));
 }
 
@@ -162,7 +319,7 @@ test "a chain at the depth limit is a loop over the array: heights, columns and 
     const built = try build(a, &file, sql.items);
     const root = built.prog.roots[0].node;
     try testing.expectEqual(@as(u32, 31), built.prog.prop(.height, root));
-    try testing.expectEqual(@as(u32, 31), built.select[0].depth());
+    try testing.expectEqual(@as(u32, 31), built.select[0].expr.depth());
     try testing.expect(built.prog.mentions(root, 0) and built.prog.mentions(root, 1) and !built.prog.mentions(root, 2));
     // 31 operands, but two columns and thirty adds.
     try testing.expectEqual(@as(usize, 30), countOp(built.prog, .add));
@@ -176,7 +333,7 @@ test "the ordered column walk keeps the tree's order and its repeats" {
     const file = try testFile(a);
     const built = try build(a, &file, "SELECT b + a * b + CASE WHEN a > 1 AND c > 2 THEN c ELSE b END AS v FROM 't'");
     var tree_cols: std.ArrayList(usize) = .empty;
-    try filter_ast.appendExprColumns(built.select[0], &tree_cols, a);
+    try filter_ast.appendExprColumns(built.select[0].expr, &tree_cols, a);
     var prog_cols: std.ArrayList(usize) = .empty;
     try built.prog.appendColumns(a, built.prog.roots[0].node, &prog_cols);
     try testing.expectEqualSlices(usize, tree_cols.items, prog_cols.items);
@@ -192,39 +349,133 @@ test "properties derive from operands: nullability, lanes, FLOAT typing and inte
         "a % 7 AS m FROM 't'";
     const built = try build(a, &file, sql);
     const p = built.prog;
-    for (built.select, 0..) |e, i| {
+    for (built.select, 0..) |item, i| {
         const node = p.roots[i].node;
-        try testing.expectEqual(e.typeOf(), switch (p.prop(.kind, node)) {
+        try testing.expectEqual(item.expr.typeOf(), switch (p.prop(.kind, node)) {
             .i64 => ast.Type.i64,
             .f64 => ast.Type.f64,
             .str => ast.Type.str,
             .dec => ast.Type.dec,
             .pred => unreachable,
         });
-        try testing.expectEqual(e.mayBeNull(), p.prop(.nullable, node));
-        try testing.expectEqual(e.depth(), p.prop(.height, node));
+        try testing.expectEqual(item.expr.mayBeNull(), p.prop(.nullable, node));
+        try testing.expectEqual(item.expr.depth(), p.prop(.height, node));
     }
     try testing.expectEqual(@as(?ast.IntType, .i64), p.prop(.int, p.roots[0].node));
 }
 
-test "the check names the property when a program differs from its tree" {
+// ---------------------------------------------------------------------------------------------------------------------
+// The check, and that it can be red
+
+/// A row statement's trees, bound as the engine binds them.
+fn bindRows(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !program_check.RowRoots {
+    const saved = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = quiet;
+    defer sql_parser.diagnostic_fn = saved;
+    const plan = (try sql_parser.parseSqlPlan(a, sql)).syntax.?;
+    const items = plan.select.?;
+    const select = try selectItems(a, file, items);
+    const filter: ?*filter_ast.Filter = if (plan.filter) |f| blk: {
+        const out = try a.create(filter_ast.Filter);
+        out.* = try filter_parser.bindSyntax(a, f, file, null);
+        break :blk out;
+    } else null;
+    return .{ .items = select, .filter = filter };
+}
+
+/// A statement's program, built and not yet checked, to corrupt one thing and ask the check.
+fn unchecked(
+    a: std.mem.Allocator,
+    file: *const schema.FileMetaData,
+    sql: []const u8,
+    roots: *program_check.RowRoots,
+) !struct {
+    builder: program.Builder,
+    prog: *const program.Program,
+} {
+    roots.* = try bindRows(a, file, sql);
+    var b = program.Builder.init(a, a, file, true);
+    try roots.add(&b);
+    return .{ .builder = b, .prog = try b.finish() };
+}
+
+fn expectMismatch(
+    a: std.mem.Allocator,
+    file: *const schema.FileMetaData,
+    u: anytype,
+    roots: program_check.RowRoots,
+) !void {
+    const expected = try roots.expected(a);
+    try testing.expectError(error.ProgramMismatch, program_check.run(a, &u.builder, u.prog, file, expected));
+}
+
+test "the check names the property when a program differs from its tree, and nothing is tied" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const file = try testFile(a);
-    const sql_saved = sql_parser.diagnostic_fn;
-    sql_parser.diagnostic_fn = quiet;
-    defer sql_parser.diagnostic_fn = sql_saved;
-    const plan = (try sql_parser.parseSqlPlan(a, "SELECT a * b + c AS v FROM 't'")).syntax.?;
-    var e = try parser.bindSyntax(a, plan.select.?[0].expr, &file, null);
-    var b = program.Builder.init(a, a, &file, true);
-    try b.addExpr(&e, .select, 0);
+    var roots: program_check.RowRoots = undefined;
+    var u = try unchecked(a, &file, "SELECT a * b + c AS v FROM 't'", &roots);
     // A property the pass would never produce: the root is claimed to be exact DECIMAL arithmetic.
-    b.props.items(.exact)[b.roots.items[0].node] = true;
-    const prog = try b.finish();
-    try testing.expectError(error.ProgramMismatch, program_check.run(a, &b, prog, &file));
-    // Nothing was tied to the tree.
-    try testing.expect(e.ref() == null);
+    u.prog.props.items(.exact)[u.prog.roots[0].node] = true;
+    try expectMismatch(a, &file, &u, roots);
+    try testing.expect(roots.items[0].expr.ref() == null);
+}
+
+test "the check is red for a missing root, a mis-wired operand and a corrupted predicate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    const sql = "SELECT a * b + c AS v, a - b AS w FROM 't' WHERE starts_with(s || t, 'x') AND a > 0";
+    // Green first: the same program, unmodified, passes.
+    {
+        var roots: program_check.RowRoots = undefined;
+        var u = try unchecked(a, &file, sql, &roots);
+        try program_check.run(a, &u.builder, u.prog, &file, try roots.expected(a));
+    }
+    // A root the query has and the program never got.
+    {
+        var roots: program_check.RowRoots = undefined;
+        var u = try unchecked(a, &file, sql, &roots);
+        @constCast(u.prog).roots = u.prog.roots[0 .. u.prog.roots.len - 1];
+        try expectMismatch(a, &file, &u, roots);
+    }
+    // A root registered by another kind than the query's.
+    {
+        var roots: program_check.RowRoots = undefined;
+        var u = try unchecked(a, &file, sql, &roots);
+        @constCast(u.prog.roots)[0].kind = .key;
+        try expectMismatch(a, &file, &u, roots);
+    }
+    // An operand pointed at the wrong node.
+    {
+        var roots: program_check.RowRoots = undefined;
+        var u = try unchecked(a, &file, sql, &roots);
+        for (@constCast(u.prog.nodes)) |*n| if (n.tag == .binop) {
+            std.mem.swap(u32, &n.a, &n.b);
+            break;
+        };
+        try expectMismatch(a, &file, &u, roots);
+    }
+    // A predicate node: its attribute, which a tree walk of the select list never reaches.
+    {
+        var roots: program_check.RowRoots = undefined;
+        var u = try unchecked(a, &file, sql, &roots);
+        for (@constCast(u.prog.attrs)) |*attr| if (attr.* == .set) {
+            attr.set.null_member = true;
+            break;
+        };
+        try expectMismatch(a, &file, &u, roots);
+    }
+    // A predicate's columns: a node that reads one column fewer than its leaf does.
+    {
+        var roots: program_check.RowRoots = undefined;
+        var u = try unchecked(a, &file, sql, &roots);
+        const filter_node = rootNode(u.prog, .filter, 0);
+        u.prog.props.items(.cols)[filter_node] = u.prog.props.items(.cols)[rootNode(u.prog, .select, 1)];
+        try expectMismatch(a, &file, &u, roots);
+    }
 }
 
 test "attaching ties each compound node, and the plan-time questions then read the program" {
@@ -234,12 +485,12 @@ test "attaching ties each compound node, and the plan-time questions then read t
     const file = try testFile(a);
     var built = try build(a, &file, "SELECT a * b + c AS v, x * 2.5 AS w FROM 't'");
     built.builder.attach(built.prog);
-    const v = built.select[0];
+    const v = built.select[0].expr;
     try testing.expect(v.ref() != null);
     try testing.expect(v.binop.left.ref() != null);
     try testing.expect(plan_facts.mentions(v, 0) and plan_facts.mentions(v, 2) and !plan_facts.mentions(v, 3));
     try testing.expect(!plan_facts.exactTree(v)); // INT64 columns under INT64 arithmetic are not DECIMAL arithmetic
-    try testing.expect(plan_facts.floatTreeSafe(built.select[1]));
+    try testing.expect(plan_facts.floatTreeSafe(built.select[1].expr));
     var cols: [6]bool = @splat(false);
     v.collectColumns(&cols);
     try testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false }, &cols);
@@ -266,7 +517,8 @@ test "a tree already tied to a program is left with it" {
     var built = try build(a, &file, "SELECT a * b + c AS v FROM 't'");
     built.builder.attach(built.prog);
     var again = program.Builder.init(a, a, &file, false);
-    try testing.expectError(error.ProgramUnsupported, again.addExpr(&built.select[0], .select, 0));
+    try testing.expectError(error.ProgramUnsupported, again.addExpr(&built.select[0].expr, .select, 0));
+    try testing.expect(again.tied);
 }
 
 /// The text DuckDB gives `a + a + ... + a` of `terms` terms: every sum in parentheses, left to right.
@@ -345,34 +597,160 @@ test "a chain far past the depth limit builds, derives and walks without recursi
     try testing.expectEqual(@as(usize, terms), cols.items.len);
 }
 
-test "a failed allocation stops the build and leaves the trees as they were" {
-    var trees = std.heap.ArenaAllocator.init(testing.allocator);
-    defer trees.deinit();
-    const t = trees.allocator();
-    const file = try testFile(t);
-    const saved = sql_parser.diagnostic_fn;
-    sql_parser.diagnostic_fn = quiet;
-    defer sql_parser.diagnostic_fn = saved;
-    const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't'";
-    const plan = (try sql_parser.parseSqlPlan(t, sql)).syntax.?;
-    const items = try t.alloc(ast.SelectItem, plan.select.?.len);
-    for (plan.select.?, items) |item, *out| {
-        out.* = .{ .expr = try parser.bindSyntax(t, item.expr, &file, null), .alias = item.alias };
+// ---------------------------------------------------------------------------------------------------------------------
+// Memory: what the program draws from the query's budget, and what a failure leaves
+
+test "a program draws exactly its live bytes from the budget, and a tight budget leaves the query on its trees" {
+    const file_arena_state = try testing.allocator.create(std.heap.ArenaAllocator);
+    file_arena_state.* = std.heap.ArenaAllocator.init(testing.allocator);
+    defer {
+        file_arena_state.deinit();
+        testing.allocator.destroy(file_arena_state);
     }
-    // Fail the first allocation, then the second, and so on, until a build succeeds.
+    const file = try testFile(file_arena_state.allocator());
+    const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't'";
+
+    // Room enough: the ledger holds the live program, and only that once the scratch is back.
+    {
+        var trees = std.heap.ArenaAllocator.init(testing.allocator);
+        defer trees.deinit();
+        var bind = std.heap.ArenaAllocator.init(testing.allocator);
+        defer bind.deinit();
+        const roots = try bindRows(trees.allocator(), &file, sql);
+        var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
+        _ = try roots.attach(bind.allocator(), &file, &ledger);
+        const tied = roots.items[0].expr.ref().?.program;
+        try testing.expect(tied.charged > 0);
+        try testing.expectEqual(tied.charged, ledger.used.load(.monotonic));
+    }
+    // Tighter and tighter: a budget that cannot hold the work refuses, leaves nothing drawn and nothing tied, and
+    // returns normally. The first budget that fits ties the trees, and every budget above it does.
+    var refused: usize = 0;
+    var fitted_at: usize = 0;
+    var limit: usize = 64;
+    while (limit <= 1 << 20) : (limit *= 2) {
+        var trees = std.heap.ArenaAllocator.init(testing.allocator);
+        defer trees.deinit();
+        var bind = std.heap.ArenaAllocator.init(testing.allocator);
+        defer bind.deinit();
+        const roots = try bindRows(trees.allocator(), &file, sql);
+        var ledger: memory.SharedBudget = .{ .limit = limit };
+        _ = try roots.attach(bind.allocator(), &file, &ledger);
+        if (roots.items[0].expr.ref() == null) {
+            try testing.expectEqual(@as(usize, 0), fitted_at);
+            refused += 1;
+            try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+        } else {
+            if (fitted_at == 0) fitted_at = limit;
+            try testing.expect(ledger.used.load(.monotonic) <= limit);
+        }
+    }
+    try testing.expect(refused > 0);
+    try testing.expect(fitted_at != 0);
+}
+
+test "an allocation that fails while building the program stops the build and gives everything back" {
+    var files = std.heap.ArenaAllocator.init(testing.allocator);
+    defer files.deinit();
+    const file = try testFile(files.allocator());
+    const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't'";
+    var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
+    // Fail each scratch allocation in turn, through the normal build: the first that does not fail ends the sweep.
+    var scratch_failures: usize = 0;
     var fail_at: usize = 0;
     while (true) : (fail_at += 1) {
+        var trees = std.heap.ArenaAllocator.init(testing.allocator);
+        defer trees.deinit();
+        var bind = std.heap.ArenaAllocator.init(testing.allocator);
+        defer bind.deinit();
+        const roots = try bindRows(trees.allocator(), &file, sql);
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        const opts: program_check.Options = .{ .budget = &ledger, .scratch = failing.allocator() };
+        _ = program_check.attach(bind.allocator(), &file, opts, roots) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            for (roots.items) |item| try testing.expect(item.expr.ref() == null);
+            try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+            scratch_failures += 1;
+            continue;
+        };
+        const tied = roots.items[0].expr.ref().?.program;
+        try testing.expectEqual(tied.charged, ledger.used.load(.monotonic));
+        ledger.release(tied.charged);
+        break;
+    }
+    try testing.expect(scratch_failures > 3);
+    // And the program's own copy: fail each allocation of the bind arena in turn.
+    var live_failures: usize = 0;
+    fail_at = 0;
+    while (true) : (fail_at += 1) {
+        var trees = std.heap.ArenaAllocator.init(testing.allocator);
+        defer trees.deinit();
+        const roots = try bindRows(trees.allocator(), &file, sql);
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
         var bind = std.heap.ArenaAllocator.init(failing.allocator());
         defer bind.deinit();
-        const roots: program_check.RowRoots = .{ .items = items };
-        program_check.attach(bind.allocator(), &file, roots, program_check.RowRoots.add) catch |err| {
+        _ = program_check.attach(bind.allocator(), &file, .{ .budget = &ledger }, roots) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
-            for (items) |item| try testing.expect(item.expr.ref() == null);
+            for (roots.items) |item| try testing.expect(item.expr.ref() == null);
+            try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+            live_failures += 1;
             continue;
         };
-        for (items) |item| try testing.expect(item.expr.ref() != null);
+        ledger.release(roots.items[0].expr.ref().?.program.charged);
         break;
     }
-    try testing.expect(fail_at > 0);
+    try testing.expect(live_failures > 0);
+}
+
+test "a query with no expression builds no program and draws nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
+    const roots: program_check.RowRoots = .{};
+    _ = try roots.attach(a, &file, &ledger);
+    try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+}
+
+test "a column far out in a wide schema costs the columns a node reads, not the schema's width" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A thousand-term chain over two columns a million and two million places along: dense bit words would be 125 KiB
+    // for the first and 250 KiB for the second, per node.
+    const terms = 1000;
+    const far = try a.create(ast.Expr);
+    far.* = .{ .col_ref = .{ .col_idx = 1_000_000, .physical_type = .INT64, .expr_type = .i64 } };
+    const farther = try a.create(ast.Expr);
+    farther.* = .{ .col_ref = .{ .col_idx = 2_000_000, .physical_type = .INT64, .expr_type = .i64 } };
+    var chain = far;
+    for (1..terms) |i| {
+        const next = try a.create(ast.Expr);
+        next.* = .{ .binop = .{
+            .op = .add,
+            .left = chain,
+            .right = if (i % 2 == 0) far else farther,
+            .result_type = .i64,
+            .depth = @intCast(i + 1),
+        } };
+        chain = next;
+    }
+    var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
+    var b = program.Builder.init(a, a, null, false);
+    b.budget = &ledger;
+    try b.addExpr(chain, .select, 0);
+    const prog = try b.finish();
+    // Three sets in all ({far}, {farther}, both), however many nodes read them.
+    try testing.expect(prog.col_sets.len <= 3);
+    try testing.expect(prog.col_pool.len <= 4);
+    try testing.expect(prog.charged < 256 * 1024);
+    try testing.expectEqual(prog.charged, ledger.used.load(.monotonic));
+    const root = prog.roots[0].node;
+    try testing.expect(prog.mentions(root, 1_000_000) and prog.mentions(root, 2_000_000));
+    try testing.expect(!prog.mentions(root, 999_999));
+    // A mark set shorter than the column is left alone.
+    var marks: [8]bool = @splat(false);
+    prog.markColumns(root, &marks, true);
+    try testing.expectEqualSlices(bool, &@as([8]bool, @splat(false)), &marks);
 }

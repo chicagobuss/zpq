@@ -185,17 +185,30 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
 
 ## Expression program parity
 
-A bound query's expressions are also built into one flat program, beside the trees (`src/core/expr/program.zig`).
-With `ZPQ_EXPR_PARITY=1` in a zpq process's environment, each program is held to its trees at bind
-(`program_check.zig`): every tree node's lane, DECIMAL spec, SQL integer type, nullability, boolean-ness, FLOAT typing,
-height and the columns it reads (as an ordered walk, with its repeats, and as the sets the plan-time questions ask) must
-equal what the program derived for the node it was interned into, or the query stops at bind with
-`ProgramMismatch` and the line names the property and the node. Every `cases` stage sets it for the runner and for each
-CLI the runner starts. The runner prints what was checked, summed over every process of the run (they append to
-`ZPQ_EXPR_PARITY_LOG`): programs, roots, tree and array nodes (the difference is what was shared), property comparisons,
-programs that differed, and the plan-time questions (`mentions`, `mark_set`, `exact_tree`, `float_safe`, `range`)
-answered by the program and by the tree. A node without a program (built outside the binders) is answered by the tree,
-which is also the reference.
+A bound query's expressions and conditions are also built into one flat program, beside the trees
+(`src/core/expr/program.zig`). With `ZPQ_EXPR_PARITY=1` in a zpq process's environment, each program is held to its
+trees at bind (`program_check.zig`): the roots the query should have (listed from the bound query by a walk of its own)
+against the roots the program has, in order, by kind, index and the tree each came from; then every tree node,
+expression and predicate alike, against the node it was interned into: its tag, each operand (a node some visit of the
+operand's tree produced), the attribute the binder chose, lane, DECIMAL spec, SQL integer type, nullability,
+boolean-ness, FLOAT typing, height, and the columns it reads (as the ordered walk with its repeats, as the sets the
+plan-time questions ask, and per column). A difference stops the query at bind with `ProgramMismatch` and the line names
+the property and the node; every difference is also written to the parity log.
+
+Every `cases` stage sets the switch for the runner and for each CLI the runner starts, and gives them one log
+(`ZPQ_EXPR_PARITY_LOG`) that the runner begins with its own marker. The run's verdict reads the log, not the cases' exit
+codes, so a CLI that reports the stop as a declared refusal hides nothing. **The run fails**, whatever its cases
+reported, when the log cannot be read or lacks the marker, a program differed from its tree or had other roots than its
+query, a bound query has no program (a shape the builder has no node for), or a plan-time question (`mentions`,
+`mark_set`, `exact_tree`, `float_safe`, `range`, `collect_columns`, `append_columns`) was answered by the tree with no
+declared reason. A declared deferral is counted as one, by reason, and not as coverage; binds that ended with no program
+for a budget refusal or a tree already tied to another program are reported. `tools/check/parity.zig` holds the verdict
+and its own cases (`zpq-check --self-test` runs them).
+
+`ZPQ_EXPR_PARITY_INJECT=property|root|operand` corrupts every program built, to show the gate red; with
+`ZPQ_EXPR_PARITY_TRACE=1` a stack trace is printed at the first question each walker answers from the tree. With the
+check engaged a bind with no query ledger builds its program under a ledger of its own, so every route is held to its
+trees; without it, such a bind builds none and the tree answers.
 
 ## Tiers
 

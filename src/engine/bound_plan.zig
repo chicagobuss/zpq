@@ -9,6 +9,7 @@ const scan_types = @import("../core/scan/types.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const syntax = @import("../core/expr/syntax.zig");
 const program_check = @import("../core/expr/program_check.zig");
+const memory = @import("../core/memory.zig");
 
 pub const Kind = enum { rows, scalar, grouped };
 pub const Aggregate = scan_types.BoundAggregate;
@@ -57,6 +58,11 @@ pub const Source = struct {
 };
 
 pub const Cache = struct {
+    /// The query's ledger, once the query has one: the programs of what this cache binds draw from it
+    /// (`attachProgram`). Null before, and where no ledger reaches the bind: no program is built, and the trees answer.
+    ledger: ?*memory.SharedBudget = null,
+    /// What the programs this cache built hold on `ledger`, given back by `releaseProgram` when the query ends.
+    held: usize = 0,
     query: ?Query = null,
     schema_items: []const schema.SchemaElement = &.{},
     extra: ?*Entry = null,
@@ -71,7 +77,14 @@ pub const Cache = struct {
         return true;
     }
 
-    fn bind(source: Source, arena: std.mem.Allocator, meta: *const schema.FileMetaData, diag: ?*Diag, options: Options) !Query {
+    fn bind(
+        self: *Cache,
+        source: Source,
+        arena: std.mem.Allocator,
+        meta: *const schema.FileMetaData,
+        diag: ?*Diag,
+        options: Options,
+    ) !Query {
         var query = try source.bind_fn(source.context, arena, meta, diag, options);
         switch (query) {
             .projection => if (source.kind != .rows) return error.InvalidBoundPlan,
@@ -89,19 +102,27 @@ pub const Cache = struct {
                 p.filter = try filter_ast.trustStats(arena, f);
             },
         };
-        try attachProgram(arena, meta, &query);
+        self.held += try attachProgram(arena, meta, &query, self.ledger);
         return query;
     }
 
     /// Build the program of this bound query beside its trees and tie them to it. The trees are final here (the
     /// filter's trust rewrite has run), so every root is a node of the program the plan-time passes read.
-    fn attachProgram(arena: std.mem.Allocator, meta: *const schema.FileMetaData, query: *const Query) !void {
+    fn attachProgram(
+        arena: std.mem.Allocator,
+        meta: *const schema.FileMetaData,
+        query: *const Query,
+        ledger: ?*memory.SharedBudget,
+    ) !usize {
         switch (query.*) {
-            .aggregate => |*a| try program_check.attach(arena, meta, program_check.AggregateRoots{
-                .calls = a.calls,
-                .keys = a.keys orelse &.{},
-                .filter = if (a.filter) |*f| f else null,
-            }, program_check.AggregateRoots.add),
+            .aggregate => |*a| {
+                const roots: program_check.AggregateRoots = .{
+                    .calls = a.calls,
+                    .keys = a.keys orelse &.{},
+                    .filter = if (a.filter) |*f| f else null,
+                };
+                return roots.attach(arena, meta, ledger);
+            },
             .projection => |*p| {
                 const keys = try arena.alloc(*const expr_ast.Expr, p.row_keys.len);
                 var n: usize = 0;
@@ -112,11 +133,12 @@ pub const Cache = struct {
                     },
                     .passthrough => {},
                 };
-                try program_check.attach(arena, meta, program_check.RowRoots{
+                const roots: program_check.RowRoots = .{
                     .items = p.select_items orelse &.{},
                     .filter = if (p.filter) |*f| f else null,
                     .sort_keys = keys[0..n],
-                }, program_check.RowRoots.add);
+                };
+                return roots.attach(arena, meta, ledger);
             },
         }
     }
@@ -146,6 +168,12 @@ pub const Cache = struct {
         a.filter = .{ .and_filter = .{ .children = kids } };
     }
 
+    /// Give back what this cache's programs hold on the query's ledger: the query is over with them.
+    pub fn releaseProgram(self: *Cache) void {
+        if (self.ledger) |l| l.release(self.held);
+        self.held = 0;
+    }
+
     pub fn get(
         self: *Cache,
         source: Source,
@@ -155,7 +183,7 @@ pub const Cache = struct {
         options: Options,
     ) !*const Query {
         if (self.query == null) {
-            self.query = try bind(source, arena, meta, diag, options);
+            self.query = try self.bind(source, arena, meta, diag, options);
             self.schema_items = meta.schema.items;
         }
         if (sameBinding(self.schema_items, meta.schema.items)) return &self.query.?;
@@ -165,7 +193,7 @@ pub const Cache = struct {
         }
         // Bind each distinct schema as the legacy per-input planner did; never reuse an INT32 proof for INT64.
         // Consumers retain their schema validation and diagnostics, including errors from binding a missing column.
-        const query = try bind(source, arena, meta, diag, options);
+        const query = try self.bind(source, arena, meta, diag, options);
         const e = try arena.create(Entry);
         e.* = .{ .query = query, .schema_items = meta.schema.items, .next = self.extra };
         self.extra = e;

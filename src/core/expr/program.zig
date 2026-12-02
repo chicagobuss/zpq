@@ -27,14 +27,19 @@ const ast = @import("ast.zig");
 const filter_ast = @import("../filter/ast.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
+const memory = @import("../memory.zig");
 
 pub const none: u32 = std.math.maxInt(u32);
 
 pub const Error = error{
     OutOfMemory,
-    /// A tree the program has no node for: a shape the binders never build, or a join lookup inside a CASE condition.
-    /// The caller leaves the tree without a program, which is always correct.
+    /// A tree the program has no node for: a shape the binders never build, or a join lookup inside a CASE condition,
+    /// or a program too large for 32-bit indices. The caller leaves the tree without a program, which is always
+    /// correct.
     ProgramUnsupported,
+    /// The query's memory budget would not hold the program, or the work of building it. The caller leaves the tree
+    /// without a program, so a budget that a query fits never fails it for want of one.
+    ProgramRefused,
 };
 
 /// What a node evaluates to: one of the four expression lanes, or a predicate.
@@ -134,9 +139,9 @@ pub const Props = struct {
     range: ?Range,
     /// The first column leaf in left-to-right order of an arithmetic tree, or `none`.
     first_col: u32,
-    /// The columns the node reads, as `cols_len` words of `Program.col_words` from `cols_off`.
-    cols_off: u32,
-    cols_len: u32,
+    /// The columns the node reads: an id into `Program.col_sets`. A set is interned, so the many nodes of a chain that
+    /// read the same columns hold one, and its size is its columns', not the schema's.
+    cols: u32,
 };
 
 pub const RootKind = enum { select, agg_arg, agg_arg2, agg_where, key, filter, row_key, residual };
@@ -151,9 +156,14 @@ pub const Program = struct {
     attrs: []const Attr,
     roots: []const Root,
     props: std.MultiArrayList(Props).Slice,
-    col_words: []const u64,
+    /// The interned column sets: set `i` is `col_pool[col_sets[i]..]` up to the next set's start, ascending, with no
+    /// repeats.
+    col_pool: []const u32,
+    col_sets: []const u32,
     /// One `ast.Ref` per node, which the bound tree nodes point at.
     refs: []const ast.Ref,
+    /// The bytes this program drew from the query's budget when it was made, held while the query is.
+    charged: usize = 0,
 
     pub fn operands(self: *const Program, node: u32) []const u32 {
         const n = self.nodes[node];
@@ -163,27 +173,29 @@ pub const Program = struct {
         };
     }
 
-    pub fn colWords(self: *const Program, node: u32) []const u64 {
-        const p = self.props.items(.cols_off)[node];
-        return self.col_words[p..][0..self.props.items(.cols_len)[node]];
+    /// The columns the node reads, ascending and without repeats.
+    pub fn columns(self: *const Program, node: u32) []const u32 {
+        const set = self.props.items(.cols)[node];
+        const start = self.col_sets[set];
+        const end = if (set + 1 < self.col_sets.len) self.col_sets[set + 1] else self.col_pool.len;
+        return self.col_pool[start..end];
     }
 
     /// Whether the node reads column `ci`.
     pub fn mentions(self: *const Program, node: u32, ci: usize) bool {
-        const words = self.colWords(node);
-        const w = ci / 64;
-        return w < words.len and (words[w] >> @intCast(ci % 64)) & 1 != 0;
+        const c = std.math.cast(u32, ci) orelse return false;
+        return std.sort.binarySearch(u32, self.columns(node), c, orderU32) != null;
+    }
+
+    fn orderU32(key: u32, item: u32) std.math.Order {
+        return std.math.order(key, item);
     }
 
     /// Set `set[c]` to `v` for every column `c` the node reads that `set` holds.
     pub fn markColumns(self: *const Program, node: u32, set: []bool, v: bool) void {
-        for (self.colWords(node), 0..) |word, w| {
-            var bits = word;
-            while (bits != 0) : (bits &= bits - 1) {
-                const ci = w * 64 + @ctz(bits);
-                if (ci >= set.len) return;
-                set[ci] = v;
-            }
+        for (self.columns(node)) |ci| {
+            if (ci >= set.len) return;
+            set[ci] = v;
         }
     }
 
@@ -258,17 +270,25 @@ pub fn forEachLeafColumn(
     }
 }
 
-/// The tripwire of §7: no IR type holds a pointer or slice of an IR type, so a tree walk has nothing to follow. The
-/// attribute types may name a tree-side object (a column's `Fetch`), never an IR one.
+/// Whether `T` is, or holds as an optional, an array, a pointer or a slice, a pointer to `U`.
+fn reaches(comptime T: type, comptime U: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.child == U or reaches(p.child, U),
+        .optional => |o| reaches(o.child, U),
+        .array => |arr| reaches(arr.child, U),
+        else => false,
+    };
+}
+
+/// The tripwire of §7: no IR type holds a pointer or slice of an IR type, directly or inside an optional or an array,
+/// so a tree walk has nothing to follow. The attribute types may name a tree-side object (a column's `Fetch`), never an
+/// IR one; the union `Attr` is held to the same rule through its payloads, which are all in the list.
 fn irHoldsNoPointers() void {
-    const ir = [_]type{ Node, CallAttr, CaseAttr, BinAttr, SetAttr, Range, Props, Root };
+    const ir = [_]type{ Node, CallAttr, CaseAttr, BinAttr, SetAttr, Range, Props, Root, Visit, FilterVisit, RootTree };
     inline for (ir) |T| {
         inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, FieldType| {
-            if (@typeInfo(FieldType) == .pointer) {
-                const child = @typeInfo(FieldType).pointer.child;
-                inline for (ir) |U| if (child == U) {
-                    @compileError(@typeName(T) ++ "." ++ name ++ " points at an IR type");
-                };
+            inline for (.{ Node, Props, Root, Program }) |U| {
+                if (reaches(FieldType, U)) @compileError(@typeName(T) ++ "." ++ name ++ " points at an IR type");
             }
         }
     }
@@ -291,6 +311,20 @@ fn litEql(a: ast.Literal, b: ast.Literal) bool {
     };
 }
 
+/// Whether a leaf's literal is exactly a value its column stores (`Leaf.stored`): what a Bloom filter or a dictionary
+/// may be asked, so two leaves that differ only in it are not one predicate (`filter_ast.eql` leaves it out).
+fn leafStored(f: filter_ast.Filter) bool {
+    return switch (f) {
+        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean => |l| l.stored,
+        else => false,
+    };
+}
+
+/// Whether two leaves are one predicate: as `filter_ast.eql` has it, and the same stored form.
+pub fn leafSame(a: filter_ast.Filter, b: filter_ast.Filter) bool {
+    return filter_ast.eql(a, b) and leafStored(a) == leafStored(b);
+}
+
 fn attrEql(a: Attr, b: Attr) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
@@ -300,7 +334,7 @@ fn attrEql(a: Attr, b: Attr) bool {
         .call => |x| std.meta.eql(x, b.call),
         .case => |x| std.meta.eql(x, b.case),
         .set => |x| std.meta.eql(x, b.set),
-        .leaf => |l| filter_ast.eql(l, b.leaf),
+        .leaf => |l| leafSame(l, b.leaf),
         .cmp => |o| o == b.cmp,
     };
 }
@@ -402,6 +436,27 @@ fn hashCand(c: *const Cand) u64 {
 
 /// A tree node and the program node it was interned into, for the check that holds the two to each other.
 pub const Visit = struct { expr: *const ast.Expr, node: u32 };
+pub const FilterVisit = struct { filter: *const filter_ast.Filter, node: u32 };
+/// The tree a root was built from: exactly one is set.
+pub const RootTree = struct { expr: ?*const ast.Expr = null, filter: ?*const filter_ast.Filter = null };
+
+/// What narrows the rows a context stands for, or where they start. The roots are the rows each clause is evaluated
+/// over; the rest are the ways the evaluators narrow them: an AND's conjunct runs over the rows the ones before it
+/// kept,
+/// a CASE condition over the rows no earlier arm took, an arm's value over the rows its condition took, and an
+/// aggregate's argument over the rows its FILTER kept.
+const CtxTag = enum(u32) {
+    root_select = 1,
+    root_key,
+    root_arg,
+    root_where,
+    root_sort,
+    root_residual,
+    and_after,
+    case_after,
+    case_taken,
+    filtered,
+};
 
 /// A reference slot of a tree node, set once the program is final.
 const Slot = struct { slot: *?*const ast.Ref, node: u32 };
@@ -415,31 +470,42 @@ pub const Stats = struct {
 pub const Builder = struct {
     /// Owns the program `finish` makes, which lives as long as the query's bind arena does.
     gpa: std.mem.Allocator,
-    /// Owns everything else: the arrays as they grow, the intern map, the frames, the check's visit list. The caller
-    /// frees it when the program is made.
+    /// Owns everything else: the arrays as they grow, the intern map, the frames, the check's visit lists. The caller
+    /// frees it when the program is made, and a budget that charges it (`program_check.attach`) gets it back then.
     tmp: std.mem.Allocator,
     file: ?*const schema.FileMetaData,
+    /// The query's ledger, which `finish` draws the live program from before it allocates one byte of it.
+    budget: ?*memory.SharedBudget = null,
     nodes: std.ArrayList(Node) = .empty,
     attrs: std.ArrayList(Attr) = .empty,
     args: std.ArrayList(u32) = .empty,
     props: std.MultiArrayList(Props) = .empty,
-    col_words: std.ArrayList(u64) = .empty,
+    /// The interned column sets: `col_starts[i]` into `col_pool`, each ascending, with the hash `col_map` finds it by.
+    col_pool: std.ArrayList(u32) = .empty,
+    col_starts: std.ArrayList(u32) = .empty,
+    col_hashes: std.ArrayList(u64) = .empty,
+    col_map: std.HashMapUnmanaged(u32, void, SetContext, 80) = .empty,
+    /// Columns being gathered into a set.
+    merge: std.ArrayList(u32) = .empty,
     hashes: std.ArrayList(u64) = .empty,
     map: std.HashMapUnmanaged(u32, void, NodeContext, 80) = .empty,
     contexts: std.StringHashMapUnmanaged(u32) = .empty,
     roots: std.ArrayList(Root) = .empty,
+    root_trees: std.ArrayList(RootTree) = .empty,
     slots: std.ArrayList(Slot) = .empty,
-    /// Filters a join lookup carries (`Residual.filter`), to be built once the filter holding the lookup is.
+    /// Filters a join lookup carries (`Residual.filter`), built after the filter holding the lookup, in order.
     pending: std.ArrayList(*const filter_ast.Filter) = .empty,
+    pending_next: usize = 0,
     /// Filled when the caller wants to check the program against the tree (`program_check.zig`).
     visits: ?std.ArrayList(Visit) = null,
+    filter_visits: ?std.ArrayList(FilterVisit) = null,
     stats: Stats = .{},
+    /// Set when the build stopped at a tree another program already owns.
+    tied: bool = false,
     // Scratch of one lowering: the frames, and the node indices of finished operands.
     frames: std.ArrayList(Frame) = .empty,
     results: std.ArrayList(u32) = .empty,
     scratch: std.ArrayList(u32) = .empty,
-    /// Where the column words of the node being derived start.
-    cols_start: usize = 0,
 
     const NodeContext = struct {
         b: *const Builder,
@@ -463,8 +529,32 @@ pub const Builder = struct {
         }
     };
 
+    const SetContext = struct {
+        b: *const Builder,
+        pub fn hash(self: SetContext, k: u32) u64 {
+            return self.b.col_hashes.items[k];
+        }
+        pub fn eql(_: SetContext, a: u32, b: u32) bool {
+            return a == b;
+        }
+    };
+
+    const SetAdapter = struct {
+        b: *const Builder,
+        items: []const u32,
+        h: u64,
+        pub fn hash(self: SetAdapter, _: void) u64 {
+            return self.h;
+        }
+        pub fn eql(self: SetAdapter, _: void, existing: u32) bool {
+            return std.mem.eql(u32, self.b.setItems(existing), self.items);
+        }
+    };
+
     const Item = union(enum) { expr: *const ast.Expr, filter: *const filter_ast.Filter };
-    const Frame = struct { item: Item, ctx: u32, step: u32 };
+    /// `ctx` is the context the frame's node is evaluated in; `run` is the context its next operand is, which an AND
+    /// and a CASE narrow as their operands finish. `in_case` holds under a CASE.
+    const Frame = struct { item: Item, ctx: u32, run: u32, step: u32, in_case: bool };
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -472,7 +562,13 @@ pub const Builder = struct {
         file: ?*const schema.FileMetaData,
         check: bool,
     ) Builder {
-        return .{ .gpa = gpa, .tmp = tmp, .file = file, .visits = if (check) .empty else null };
+        return .{
+            .gpa = gpa,
+            .tmp = tmp,
+            .file = file,
+            .visits = if (check) .empty else null,
+            .filter_visits = if (check) .empty else null,
+        };
     }
 
     fn matches(self: *const Builder, idx: u32, c: *const Cand) bool {
@@ -484,44 +580,129 @@ pub const Builder = struct {
         return attrEql(self.attrs.items[n.aux], c.attr);
     }
 
-    /// The context of a CASE arm (`arm` its index, or `none` for the conditions as a whole, `whens` for ELSE), given
-    /// the context of the CASE and the condition nodes up to the arm. Equal definitions give one context.
-    fn contextOf(self: *Builder, parent: u32, arm: u32, conds: []const u32) Error!u32 {
-        const key = try self.tmp.alloc(u32, 2 + conds.len);
+    /// The context a use runs in, given the context it narrows and what narrows it (`CtxTag`, with the nodes it narrows
+    /// by). Equal definitions give one context, so two identical uses share; contexts are numbered from 1.
+    fn contextOf(self: *Builder, parent: u32, tag: CtxTag, ids: []const u32) Error!u32 {
+        const next = std.math.cast(u32, self.contexts.count() + 1) orelse return error.ProgramUnsupported;
+        const key = try self.tmp.alloc(u32, 2 + ids.len);
         key[0] = parent;
-        key[1] = arm;
-        @memcpy(key[2..], conds);
+        key[1] = @backingInt(tag);
+        @memcpy(key[2..], ids);
         const gop = try self.contexts.getOrPut(self.tmp, std.mem.sliceAsBytes(key));
-        if (!gop.found_existing) gop.value_ptr.* = @intCast(self.contexts.count()); // the top level is 0
+        if (!gop.found_existing) gop.value_ptr.* = next;
         return gop.value_ptr.*;
     }
 
+    /// The rows a root's clause is evaluated over, as the evaluators have them.
+    fn rootCtx(self: *Builder, kind: RootKind) Error!u32 {
+        const tag: CtxTag = switch (kind) {
+            .select => .root_select,
+            .key => .root_key,
+            .agg_arg, .agg_arg2, .agg_where => .root_arg,
+            .filter => .root_where,
+            .row_key => .root_sort,
+            .residual => .root_residual,
+        };
+        return self.contextOf(0, tag, &.{});
+    }
+
+    fn setItems(self: *const Builder, id: u32) []const u32 {
+        const start = self.col_starts.items[id];
+        const end = if (id + 1 < self.col_starts.items.len) self.col_starts.items[id + 1] else self.col_pool.items.len;
+        return self.col_pool.items[start..end];
+    }
+
+    /// The set holding exactly `items` (ascending, no repeats): the existing one, or a new one. Failure leaves the
+    /// sets as they were.
+    fn internSet(self: *Builder, items: []const u32) Error!u32 {
+        var hasher = std.hash.Wyhash.init(0x5e75);
+        hasher.update(std.mem.sliceAsBytes(items));
+        const h = hasher.final();
+        const adapter: SetAdapter = .{ .b = self, .items = items, .h = h };
+        if (self.col_map.getKeyAdapted({}, adapter)) |id| return id;
+        const id = std.math.cast(u32, self.col_starts.items.len) orelse return error.ProgramUnsupported;
+        const start = std.math.cast(u32, self.col_pool.items.len) orelse return error.ProgramUnsupported;
+        const count = std.math.cast(u32, items.len) orelse return error.ProgramUnsupported;
+        _ = std.math.add(u32, start, count) catch return error.ProgramUnsupported;
+        const ctx: SetContext = .{ .b = self };
+        try self.col_pool.ensureUnusedCapacity(self.tmp, items.len);
+        try self.col_starts.ensureUnusedCapacity(self.tmp, 1);
+        try self.col_hashes.ensureUnusedCapacity(self.tmp, 1);
+        try self.col_map.ensureUnusedCapacityContext(self.tmp, 1, ctx);
+        self.col_pool.appendSliceAssumeCapacity(items);
+        self.col_starts.appendAssumeCapacity(start);
+        self.col_hashes.appendAssumeCapacity(h);
+        self.col_map.putAssumeCapacityNoClobberContext(id, {}, ctx);
+        return id;
+    }
+
+    /// The set of what `merge` holds: sorted, repeats dropped.
+    fn mergedSet(self: *Builder) Error!u32 {
+        const items = self.merge.items;
+        std.mem.sort(u32, items, {}, std.sort.asc(u32));
+        var n: usize = 0;
+        for (items) |x| {
+            if (n == 0 or items[n - 1] != x) {
+                items[n] = x;
+                n += 1;
+            }
+        }
+        return self.internSet(items[0..n]);
+    }
+
+    /// The columns of the nodes `operands` read together. A node over operands that read the same columns reads those:
+    /// the set is shared, not copied, however long the chain.
+    fn unionOf(self: *Builder, operands: []const u32) Error!u32 {
+        var only: ?u32 = null;
+        var mixed = false;
+        for (operands) |o| {
+            if (o == none) continue;
+            const set = self.P(o).cols;
+            if (only) |x| {
+                if (x != set) mixed = true;
+            } else only = set;
+        }
+        const first = only orelse return self.internSet(&.{});
+        if (!mixed) return first;
+        self.merge.clearRetainingCapacity();
+        for (operands) |o| {
+            if (o == none) continue;
+            try self.merge.appendSlice(self.tmp, self.setItems(self.P(o).cols));
+        }
+        return self.mergedSet();
+    }
+
+    /// Add the node `c` stands for, or find it. All that can fail happens before the first array changes, so a refused
+    /// or failed build leaves nothing half made.
     fn intern(self: *Builder, c: Cand) Error!u32 {
         const h = hashCand(&c);
-        try self.nodes.ensureUnusedCapacity(self.tmp, 1);
-        try self.attrs.ensureUnusedCapacity(self.tmp, 1);
-        try self.hashes.ensureUnusedCapacity(self.tmp, 1);
-        try self.props.ensureUnusedCapacity(self.tmp, 1);
         const adapter: Adapter = .{ .b = self, .c = &c, .h = h };
-        const gop = try self.map.getOrPutContextAdapted(self.tmp, {}, adapter, NodeContext{ .b = self });
-        if (gop.found_existing) {
+        if (self.map.getKeyAdapted({}, adapter)) |existing| {
             self.stats.shared += 1;
-            return gop.key_ptr.*;
+            return existing;
         }
         const idx: u32 = std.math.cast(u32, self.nodes.items.len) orelse return error.ProgramUnsupported;
         if (idx == none) return error.ProgramUnsupported;
-        gop.key_ptr.* = idx;
         var node: Node = .{ .tag = c.tag, .kind = c.kind, .ctx = c.ctx, .a = c.a, .b = c.b, .aux = idx };
         if (hasList(c.tag)) {
             node.a = std.math.cast(u32, self.args.items.len) orelse return error.ProgramUnsupported;
             node.b = std.math.cast(u32, c.args.len) orelse return error.ProgramUnsupported;
-            try self.args.appendSlice(self.tmp, c.args);
+            _ = std.math.add(u32, node.a, node.b) catch return error.ProgramUnsupported;
         }
-        self.attrs.appendAssumeCapacity(c.attr);
         const p = try self.derive(node, c);
+        const ctx: NodeContext = .{ .b = self };
+        try self.nodes.ensureUnusedCapacity(self.tmp, 1);
+        try self.attrs.ensureUnusedCapacity(self.tmp, 1);
+        try self.hashes.ensureUnusedCapacity(self.tmp, 1);
+        try self.props.ensureUnusedCapacity(self.tmp, 1);
+        try self.map.ensureUnusedCapacityContext(self.tmp, 1, ctx);
+        if (hasList(c.tag)) try self.args.ensureUnusedCapacity(self.tmp, c.args.len);
+        if (hasList(c.tag)) self.args.appendSliceAssumeCapacity(c.args);
+        self.attrs.appendAssumeCapacity(c.attr);
         self.nodes.appendAssumeCapacity(node);
         self.hashes.appendAssumeCapacity(h);
         self.props.appendAssumeCapacity(p);
+        self.map.putAssumeCapacityNoClobberContext(idx, {}, ctx);
         return idx;
     }
 
@@ -658,7 +839,6 @@ pub const Builder = struct {
     }
 
     fn derive(self: *Builder, node: Node, c: Cand) Error!Props {
-        self.cols_start = self.col_words.items.len;
         var p: Props = .{
             .kind = node.kind,
             .dec = null,
@@ -674,8 +854,7 @@ pub const Builder = struct {
             .float_safe = false,
             .range = null,
             .first_col = none,
-            .cols_off = @intCast(self.cols_start),
-            .cols_len = 0,
+            .cols = 0,
         };
         switch (c.attr) {
             .lit => |l| {
@@ -690,6 +869,7 @@ pub const Builder = struct {
                 }
                 p.exact = l == .dec or l == .i64;
                 p.float_safe = l != .str;
+                p.cols = try self.internSet(&.{});
             },
             .col => |col| {
                 p.dec = widenedDec(node.kind, col.dec, switch (col.physical_type) {
@@ -718,7 +898,9 @@ pub const Builder = struct {
                     .INT64 => .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64), .column = true },
                     else => null,
                 };
-                try self.addColumnBit(col.col_idx);
+                self.merge.clearRetainingCapacity();
+                try self.merge.append(self.tmp, std.math.cast(u32, col.col_idx) orelse return error.ProgramUnsupported);
+                p.cols = try self.mergedSet();
             },
             .bin => |b| {
                 const l = self.P(c.a);
@@ -737,7 +919,7 @@ pub const Builder = struct {
                 p.int = if (b.op == .div or b.op == .concat) null else self.arithInt(c.a, c.b);
                 p.first_col = if (l.first_col != none) l.first_col else r.first_col;
                 p.range = binRange(b.op, node.kind, l.range, r.range);
-                try self.orColumns(&.{ c.a, c.b });
+                p.cols = try self.unionOf(&.{ c.a, c.b });
             },
             .call => |call| {
                 p.dec = widenedDec(node.kind, call.dec, ast.Dec.ofInt(19));
@@ -786,7 +968,7 @@ pub const Builder = struct {
                     .coalesce, .least, .greatest => self.branchInt(c.args),
                     else => null,
                 };
-                try self.orColumns(c.args);
+                p.cols = try self.unionOf(c.args);
             },
             .case => |k| {
                 p.dec = widenedDec(node.kind, k.dec, ast.Dec.ofInt(19));
@@ -818,21 +1000,22 @@ pub const Builder = struct {
                 p.float32 = mix.result();
                 p.involves_float = involves;
                 p.int = self.branchInt(try branchItems(c.args, whens, &self.scratch, self.tmp));
-                try self.orColumns(c.args);
+                p.cols = try self.unionOf(c.args);
             },
-            .set => try self.orColumns(c.args),
+            .set => p.cols = try self.unionOf(c.args),
             .leaf => |leaf| {
                 const Add = struct {
                     b: *Builder,
-                    fn add(s: @This(), ci: usize) Error!void {
-                        try s.b.addColumnBit(ci);
+                    fn add(g: @This(), ci: usize) Error!void {
+                        try g.b.merge.append(g.b.tmp, std.math.cast(u32, ci) orelse return error.ProgramUnsupported);
                     }
                 };
+                self.merge.clearRetainingCapacity();
                 try forEachLeafColumn(leaf, Add{ .b = self }, Add.add);
+                p.cols = try self.mergedSet();
             },
-            .cmp => try self.orColumns(&.{ c.a, c.b }),
+            .cmp => p.cols = try self.unionOf(&.{ c.a, c.b }),
         }
-        p.cols_len = @intCast(self.col_words.items.len - p.cols_off);
         return p;
     }
 
@@ -847,25 +1030,6 @@ pub const Builder = struct {
         for (0..whens) |i| try scratch.append(gpa, args[2 * i + 1]);
         try scratch.append(gpa, args[2 * whens]);
         return scratch.items;
-    }
-
-    /// Set bit `ci` in the column words of the node being derived.
-    fn addColumnBit(self: *Builder, ci: usize) Error!void {
-        const need = ci / 64 + 1;
-        const have = self.col_words.items.len - self.cols_start;
-        if (have < need) try self.col_words.appendNTimes(self.tmp, 0, need - have);
-        self.col_words.items[self.cols_start + ci / 64] |= @as(u64, 1) << @intCast(ci % 64);
-    }
-
-    /// The columns of the node being derived are the union of its operands'.
-    fn orColumns(self: *Builder, operands: []const u32) Error!void {
-        for (operands) |o| {
-            if (o == none) continue;
-            const pr = self.P(o);
-            const have = self.col_words.items.len - self.cols_start;
-            if (have < pr.cols_len) try self.col_words.appendNTimes(self.tmp, 0, pr.cols_len - have);
-            for (0..pr.cols_len) |w| self.col_words.items[self.cols_start + w] |= self.col_words.items[pr.cols_off + w];
-        }
     }
 
     fn callNullable(self: *const Builder, call: CallAttr, args: []const u32) bool {
@@ -934,16 +1098,21 @@ pub const Builder = struct {
     // -----------------------------------------------------------------------------------------------------------------
     // Lowering a bound tree: a loop over explicit frames
 
-    fn push(self: *Builder, item: Item, ctx: u32) Error!void {
-        try self.frames.append(self.tmp, .{ .item = item, .ctx = ctx, .step = 0 });
+    fn pushIn(self: *Builder, item: Item, ctx: u32, in_case: bool) Error!void {
+        try self.frames.append(self.tmp, .{ .item = item, .ctx = ctx, .run = ctx, .step = 0, .in_case = in_case });
     }
 
-    /// The node `root` stands for, interned in `ctx` (0 at the top of the query). Operands are built in evaluation
-    /// order: left before right, a call's arguments in order, a CASE's condition and then its value, arm by arm.
-    fn lower(self: *Builder, root: Item) Error!u32 {
+    /// An operand of `f`'s node, evaluated in `ctx`.
+    fn pushChild(self: *Builder, f: Frame, item: Item, ctx: u32) Error!void {
+        try self.pushIn(item, ctx, f.in_case);
+    }
+
+    /// The node `root` stands for, interned in `ctx`. Operands are built in evaluation order: left before right, a
+    /// call's arguments in order, a CASE's condition and then its value, arm by arm.
+    fn lower(self: *Builder, root: Item, ctx: u32) Error!u32 {
         self.frames.clearRetainingCapacity();
         self.results.clearRetainingCapacity();
-        try self.push(root, 0);
+        try self.pushIn(root, ctx, false);
         while (self.frames.items.len > 0) {
             const top = self.frames.items.len - 1;
             const f = self.frames.items[top];
@@ -970,7 +1139,10 @@ pub const Builder = struct {
 
     fn visit(self: *Builder, e: *const ast.Expr, node: u32) Error!void {
         // A tree another program already owns keeps it: the references would be rewritten under its readers.
-        if (e.ref() != null) return error.ProgramUnsupported;
+        if (e.ref() != null) {
+            self.tied = true;
+            return error.ProgramUnsupported;
+        }
         self.stats.visited += 1;
         if (self.visits) |*v| try v.append(self.tmp, .{ .expr = e, .node = node });
     }
@@ -1000,11 +1172,11 @@ pub const Builder = struct {
             .binop => |b| switch (f.step) {
                 0 => {
                     self.frames.items[top].step = 1;
-                    try self.push(.{ .expr = b.left }, f.ctx);
+                    try self.pushChild(f, .{ .expr = b.left }, f.ctx);
                 },
                 1 => {
                     self.frames.items[top].step = 2;
-                    try self.push(.{ .expr = b.right }, f.ctx);
+                    try self.pushChild(f, .{ .expr = b.right }, f.ctx);
                 },
                 else => {
                     const l = self.results.items[self.results.items.len - 2];
@@ -1025,7 +1197,7 @@ pub const Builder = struct {
             },
             .call => |c| if (f.step < c.args.len) {
                 self.frames.items[top].step = f.step + 1;
-                try self.push(.{ .expr = c.args[f.step] }, f.ctx);
+                try self.pushChild(f, .{ .expr = c.args[f.step] }, f.ctx);
             } else {
                 const n = c.args.len;
                 const operands = self.results.items[self.results.items.len - n ..];
@@ -1072,25 +1244,19 @@ pub const Builder = struct {
         self.frames.items[top].step = s + 1;
         if (s == 2 * whens) {
             // ELSE is reached by the rows no condition took.
-            const ctx = try self.contextOf(f.ctx, @intCast(whens), try self.condNodes(s, whens));
-            if (k.else_) |x| try self.push(.{ .expr = x }, ctx) else try self.results.append(self.tmp, none);
+            if (k.else_) |x| try self.pushIn(.{ .expr = x }, f.run, true) else try self.results.append(self.tmp, none);
         } else if (s % 2 == 0) {
-            // Conditions are tested over the rows still unclaimed, whichever arm claims them.
-            try self.push(.{ .filter = &k.whens[s / 2].cond }, try self.contextOf(f.ctx, none, &.{}));
+            // A condition is tested over the rows no earlier arm took: `run`, narrowed by each arm as it finishes.
+            try self.pushIn(.{ .filter = &k.whens[s / 2].cond }, f.run, true);
         } else {
-            const arm = s / 2;
-            const ctx = try self.contextOf(f.ctx, @intCast(arm), try self.condNodes(s, arm + 1));
-            if (k.whens[arm].then) |t| try self.push(.{ .expr = t }, ctx) else try self.results.append(self.tmp, none);
+            // The arm's value is evaluated over the rows its condition took; the next condition over those it did not.
+            const cond = self.results.items[self.results.items.len - 1];
+            const taken = try self.contextOf(f.run, .case_taken, &.{cond});
+            self.frames.items[top].run = try self.contextOf(f.run, .case_after, &.{cond});
+            if (k.whens[s / 2].then) |t| {
+                try self.pushIn(.{ .expr = t }, taken, true);
+            } else try self.results.append(self.tmp, none);
         }
-    }
-
-    /// The first `count` condition nodes of the CASE being built. At step `s` the CASE owns the `s` newest results,
-    /// `cond0, then0, cond1, ...`, so the conditions are every second one from the oldest.
-    fn condNodes(self: *Builder, s: usize, count: usize) Error![]const u32 {
-        self.scratch.clearRetainingCapacity();
-        const base = self.results.items.len - s;
-        for (0..count) |i| try self.scratch.append(self.tmp, self.results.items[base + 2 * i]);
-        return self.scratch.items;
     }
 
     fn binKind(self: *const Builder, op: ast.Op, l: u32, r: u32) Error!Kind {
@@ -1115,8 +1281,18 @@ pub const Builder = struct {
     fn stepFilter(self: *Builder, top: usize, f: Frame, fl: *const filter_ast.Filter) Error!void {
         switch (fl.*) {
             .and_filter, .or_filter => |c| if (f.step < c.children.len) {
+                // An AND runs each conjunct over the rows the ones before it kept; an OR every operand over the rows
+                // it was entered with; an IN list's operands are one set, tested apart from their order.
+                var at = f.ctx;
+                if (fl.* == .and_filter and c.in_set == null) {
+                    if (f.step > 0) {
+                        const prev = self.results.items[self.results.items.len - 1];
+                        self.frames.items[top].run = try self.contextOf(f.run, .and_after, &.{prev});
+                    }
+                    at = self.frames.items[top].run;
+                }
                 self.frames.items[top].step = f.step + 1;
-                try self.push(.{ .filter = &c.children[f.step] }, f.ctx);
+                try self.pushChild(f, .{ .filter = &c.children[f.step] }, at);
             } else {
                 const n = c.children.len;
                 const operands = self.results.items[self.results.items.len - n ..];
@@ -1127,17 +1303,17 @@ pub const Builder = struct {
                     .args = operands,
                     .attr = .{ .set = .{ .null_member = c.null_member, .in_set = @intFromPtr(c.in_set) } },
                 });
-                self.stats.visited += 1;
+                try self.visitFilter(fl, idx);
                 try self.finishN(n, idx);
             },
             .expr => |x| switch (f.step) {
                 0 => {
                     self.frames.items[top].step = 1;
-                    try self.push(.{ .expr = x.left }, f.ctx);
+                    try self.pushChild(f, .{ .expr = x.left }, f.ctx);
                 },
                 1 => {
                     self.frames.items[top].step = 2;
-                    try self.push(.{ .expr = x.right }, f.ctx);
+                    try self.pushChild(f, .{ .expr = x.right }, f.ctx);
                 },
                 else => {
                     const l = self.results.items[self.results.items.len - 2];
@@ -1150,13 +1326,13 @@ pub const Builder = struct {
                         .b = r,
                         .attr = .{ .cmp = x.op },
                     });
-                    self.stats.visited += 1;
+                    try self.visitFilter(fl, idx);
                     try self.finishN(2, idx);
                 },
             },
             .lookup => |l| {
-                // A join's lookup is a top-level conjunct only; one under a CASE has no node.
-                if (f.ctx != 0) return error.ProgramUnsupported;
+                // A join's lookup is a conjunct of the WHERE; one under a CASE has no node.
+                if (f.in_case) return error.ProgramUnsupported;
                 // Its residual is a filter of the same query, over the probe's columns and the build's.
                 if (l.residual) |r| try self.pending.append(self.tmp, &r.filter);
                 try self.leafNode(fl, f.ctx);
@@ -1167,37 +1343,98 @@ pub const Builder = struct {
 
     fn leafNode(self: *Builder, fl: *const filter_ast.Filter, ctx: u32) Error!void {
         const idx = try self.intern(.{ .tag = .pred_leaf, .kind = .pred, .ctx = ctx, .attr = .{ .leaf = fl.* } });
-        self.stats.visited += 1;
+        try self.visitFilter(fl, idx);
         try self.finish1(idx);
+    }
+
+    fn visitFilter(self: *Builder, fl: *const filter_ast.Filter, node: u32) Error!void {
+        self.stats.visited += 1;
+        if (self.filter_visits) |*v| try v.append(self.tmp, .{ .filter = fl, .node = node });
     }
 
     // -----------------------------------------------------------------------------------------------------------------
     // Roots and the finished program
 
+    /// A root expression, evaluated over the rows its clause is.
     pub fn addExpr(self: *Builder, e: *const ast.Expr, kind: RootKind, index: u32) Error!void {
-        const node = try self.lower(.{ .expr = e });
-        try self.roots.append(self.tmp, .{ .node = node, .kind = kind, .index = index });
+        try self.addExprIn(e, kind, index, try self.rootCtx(kind));
+    }
+
+    /// An aggregate's argument under its FILTER (`filter_node`, the node `addFilter` returned for it): it is evaluated
+    /// over the rows the FILTER kept, so it is not the same use as the unfiltered aggregate's, nor another FILTER's.
+    pub fn addExprFiltered(
+        self: *Builder,
+        e: *const ast.Expr,
+        kind: RootKind,
+        index: u32,
+        filter_node: u32,
+    ) Error!void {
+        const base = try self.rootCtx(kind);
+        try self.addExprIn(e, kind, index, try self.contextOf(base, .filtered, &.{filter_node}));
+    }
+
+    fn addExprIn(self: *Builder, e: *const ast.Expr, kind: RootKind, index: u32, ctx: u32) Error!void {
+        const node = try self.lower(.{ .expr = e }, ctx);
+        try self.roots.ensureUnusedCapacity(self.tmp, 1);
+        try self.root_trees.ensureUnusedCapacity(self.tmp, 1);
+        self.roots.appendAssumeCapacity(.{ .node = node, .kind = kind, .index = index });
+        self.root_trees.appendAssumeCapacity(.{ .expr = e });
         try self.drainPending();
     }
 
-    pub fn addFilter(self: *Builder, f: *const filter_ast.Filter, kind: RootKind, index: u32) Error!void {
-        const node = try self.lower(.{ .filter = f });
-        try self.roots.append(self.tmp, .{ .node = node, .kind = kind, .index = index });
+    /// A root predicate. Returns its node, which a FILTER's aggregate arguments are keyed by.
+    pub fn addFilter(self: *Builder, f: *const filter_ast.Filter, kind: RootKind, index: u32) Error!u32 {
+        const node = try self.lower(.{ .filter = f }, try self.rootCtx(kind));
+        try self.roots.ensureUnusedCapacity(self.tmp, 1);
+        try self.root_trees.ensureUnusedCapacity(self.tmp, 1);
+        self.roots.appendAssumeCapacity(.{ .node = node, .kind = kind, .index = index });
+        self.root_trees.appendAssumeCapacity(.{ .filter = f });
         try self.drainPending();
+        return node;
     }
 
-    /// The residual filters of the lookups just built, each a root of its own (and their lookups', if any).
+    /// The residual filters of the lookups built so far, each a root of its own, in the order the lookups came (and
+    /// theirs after them).
     fn drainPending(self: *Builder) Error!void {
-        while (self.pending.pop()) |f| {
-            const node = try self.lower(.{ .filter = f });
-            try self.roots.append(self.tmp, .{ .node = node, .kind = .residual, .index = 0 });
+        while (self.pending_next < self.pending.items.len) {
+            const f = self.pending.items[self.pending_next];
+            self.pending_next += 1;
+            const node = try self.lower(.{ .filter = f }, try self.rootCtx(.residual));
+            try self.roots.ensureUnusedCapacity(self.tmp, 1);
+            try self.root_trees.ensureUnusedCapacity(self.tmp, 1);
+            self.roots.appendAssumeCapacity(.{ .node = node, .kind = .residual, .index = 0 });
+            self.root_trees.appendAssumeCapacity(.{ .filter = f });
         }
     }
 
+    /// What the live program holds, to the byte: every array `finish` copies, the references, the program itself.
+    fn liveBytes(self: *const Builder) Error!usize {
+        const n = self.nodes.items.len;
+        const parts = [_][2]usize{
+            .{ n, @sizeOf(ast.Ref) },
+            .{ n, @sizeOf(Node) },
+            .{ self.attrs.items.len, @sizeOf(Attr) },
+            .{ self.args.items.len, @sizeOf(u32) },
+            .{ self.roots.items.len, @sizeOf(Root) },
+            .{ self.col_pool.items.len, @sizeOf(u32) },
+            .{ self.col_starts.items.len, @sizeOf(u32) },
+        };
+        var total: usize = @sizeOf(Program) + std.MultiArrayList(Props).capacityInBytes(n);
+        for (parts) |part| {
+            const bytes = std.math.mul(usize, part[0], part[1]) catch return error.ProgramUnsupported;
+            total = std.math.add(usize, total, bytes) catch return error.ProgramUnsupported;
+        }
+        return total;
+    }
+
     /// The program, copied at its exact size into `gpa` with its references allocated: the growth the arrays went
-    /// through while building stays in `tmp`, for the caller to free. The tree is not touched until `attach`.
+    /// through while building stays in `tmp`, for the caller to free. The live bytes are drawn from `budget` first, and
+    /// given back if the copy then fails; a refusal is `ProgramRefused`. The tree is not touched until `attach`.
     pub fn finish(self: *Builder) Error!*const Program {
         const n = self.nodes.items.len;
+        const bytes = try self.liveBytes();
+        if (self.budget) |b| _ = b.drawExact(bytes) orelse return error.ProgramRefused;
+        errdefer if (self.budget) |b| b.release(bytes);
         const prog = try self.gpa.create(Program);
         const refs = try self.gpa.alloc(ast.Ref, n);
         for (refs, 0..) |*r, i| r.* = .{ .program = prog, .node = @intCast(i) };
@@ -1213,8 +1450,10 @@ pub const Builder = struct {
             .attrs = try self.gpa.dupe(Attr, self.attrs.items),
             .roots = try self.gpa.dupe(Root, self.roots.items),
             .props = props.slice(),
-            .col_words = try self.gpa.dupe(u64, self.col_words.items),
+            .col_pool = try self.gpa.dupe(u32, self.col_pool.items),
+            .col_sets = try self.gpa.dupe(u32, self.col_starts.items),
             .refs = refs,
+            .charged = if (self.budget != null) bytes else 0,
         };
         return prog;
     }

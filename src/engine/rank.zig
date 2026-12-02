@@ -403,6 +403,116 @@ pub fn cellOrder(key: RowSortKey, a: SortCell, b: SortCell) std.math.Order {
     return ord;
 }
 
+/// Writes one self-delimiting cell into caller-owned storage. The caller reserves the storage in its query ledger.
+/// A bound key has one type across rows; mixed non-null cell tags are not comparable by cellOrder either.
+pub fn encodeSortCell(w: *std.Io.Writer, key: RowSortKey, cell: SortCell) !void {
+    if (cell == .null) {
+        try w.writeByte(if (key.nulls_first) 0 else 1);
+        return;
+    }
+    try w.writeByte(if (key.nulls_first) 1 else 0);
+    const mask: u8 = if (key.descending) 0xff else 0;
+    switch (cell) {
+        .null => unreachable,
+        .int => |v| {
+            const bits: u128 = @as(u128, @bitCast(v)) ^ (@as(u128, 1) << 127);
+            var bytes: [16]u8 = undefined;
+            std.mem.writeInt(u128, &bytes, bits, .big);
+            for (bytes) |b| try w.writeByte(b ^ mask);
+        },
+        .float => |v| {
+            const canonical: f64 = if (std.math.isNan(v)) std.math.nan(f64) else if (v == 0) 0 else v;
+            const bits: u64 = @bitCast(canonical);
+            const ordered = if (bits >> 63 != 0) ~bits else bits ^ (@as(u64, 1) << 63);
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, ordered, .big);
+            for (bytes) |b| try w.writeByte(b ^ mask);
+        },
+        .str => |v| {
+            for (v) |b| {
+                try w.writeByte(b ^ mask);
+                if (b == 0) try w.writeByte(0xff ^ mask);
+            }
+            try w.writeByte(mask);
+            try w.writeByte(mask);
+        },
+    }
+}
+
+/// The complete key precedes position, including string tails. Peer equality ignores the position.
+pub const NormalizedEntry = struct {
+    key: []const u8,
+    pos: RowPos,
+
+    pub fn order(a: NormalizedEntry, b: NormalizedEntry) std.math.Order {
+        const keys = std.mem.order(u8, a.key, b.key);
+        return if (keys == .eq) RowPos.order(a.pos, b.pos) else keys;
+    }
+
+    pub fn peers(a: NormalizedEntry, b: NormalizedEntry) bool {
+        return std.mem.eql(u8, a.key, b.key);
+    }
+};
+
+test "normalized keys agree with cellOrder" {
+    const t = std.testing;
+    const ints = [_]SortCell{ .null, .{ .int = std.math.minInt(i128) }, .{ .int = -1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = std.math.maxInt(u64) }, .{ .int = std.math.maxInt(i128) } };
+    const floats = [_]SortCell{ .null, .{ .float = -std.math.inf(f64) }, .{ .float = -1 }, .{ .float = -0.0 }, .{ .float = 0.0 }, .{ .float = 1 }, .{ .float = std.math.inf(f64) }, .{ .float = @bitCast(@as(u64, 0xfff8000000000001)) }, .{ .float = @bitCast(@as(u64, 0x7ff0000000000001)) } };
+    const strings = [_]SortCell{ .null, .{ .str = "" }, .{ .str = "\x00" }, .{ .str = "\x00a" }, .{ .str = "a" }, .{ .str = "a\x00" }, .{ .str = "abcdefghijklmnopq0" }, .{ .str = "abcdefghijklmnopq1" }, .{ .str = "\xff" } };
+    const groups = [_][]const SortCell{ &ints, &floats, &strings };
+    for ([_]bool{ false, true }) |desc| for ([_]bool{ false, true }) |first| {
+        const key: RowSortKey = .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = desc, .unsigned = false, .nulls_first = first };
+        for (groups) |cells| for (cells) |a| for (cells) |b| {
+            var abuf: [256]u8 = undefined;
+            var bbuf: [256]u8 = undefined;
+            var aw: std.Io.Writer = .fixed(&abuf);
+            var bw: std.Io.Writer = .fixed(&bbuf);
+            try encodeSortCell(&aw, key, a);
+            try encodeSortCell(&bw, key, b);
+            try t.expectEqual(cellOrder(key, a, b), std.mem.order(u8, aw.buffered(), bw.buffered()));
+        };
+        var state: u64 = 0x9e3779b97f4a7c15;
+        for (0..256) |_| {
+            state = state *% 6364136223846793005 +% 1;
+            const x = state;
+            state = state *% 6364136223846793005 +% 1;
+            const y = state;
+            const pairs = [_][2]SortCell{
+                .{ .{ .int = @as(i64, @bitCast(x)) }, .{ .int = @as(i64, @bitCast(y)) } },
+                .{ .{ .float = @bitCast(x) }, .{ .float = @bitCast(y) } },
+            };
+            for (pairs) |pair| {
+                var abuf: [32]u8 = undefined;
+                var bbuf: [32]u8 = undefined;
+                var aw: std.Io.Writer = .fixed(&abuf);
+                var bw: std.Io.Writer = .fixed(&bbuf);
+                try encodeSortCell(&aw, key, pair[0]);
+                try encodeSortCell(&bw, key, pair[1]);
+                try t.expectEqual(cellOrder(key, pair[0], pair[1]), std.mem.order(u8, aw.buffered(), bw.buffered()));
+            }
+        }
+    };
+}
+
+test "normalized keys compare complete tails before subsequent keys and position" {
+    const t = std.testing;
+    const key: RowSortKey = .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false };
+    var abuf: [128]u8 = undefined;
+    var bbuf: [128]u8 = undefined;
+    var aw: std.Io.Writer = .fixed(&abuf);
+    var bw: std.Io.Writer = .fixed(&bbuf);
+    try encodeSortCell(&aw, key, .{ .str = "abcdefghijklmnopq0" });
+    try encodeSortCell(&bw, key, .{ .str = "abcdefghijklmnopq1" });
+    try encodeSortCell(&aw, key, .{ .int = 10 });
+    try encodeSortCell(&bw, key, .{ .int = -10 });
+    const a: NormalizedEntry = .{ .key = aw.buffered(), .pos = .{ .file = 1, .rg = 0, .ord = 0 } };
+    const b: NormalizedEntry = .{ .key = bw.buffered(), .pos = .{ .file = 0, .rg = 0, .ord = 0 } };
+    try t.expectEqual(std.math.Order.lt, a.order(b));
+    const peer: NormalizedEntry = .{ .key = a.key, .pos = b.pos };
+    try t.expect(a.peers(peer));
+    try t.expectEqual(std.math.Order.gt, a.order(peer));
+}
+
 /// The best first-key value any row of a row group can have, from the column chunk's statistics: its min ascending, its
 /// max descending, NULL when every row is NULL. Null when the statistics prove nothing: a computed key, bounds missing,
 /// in an order zpq does not read, or of a type whose cell is not plainly the bound. Floats descending prove nothing

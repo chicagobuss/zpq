@@ -23,6 +23,14 @@ pub const Path = enum(u5) {
     gated_codes,
     /// A filter predicate evaluated once per dictionary entry and applied to the codes.
     dict_filter,
+    /// A bounded row heap and late gather produced the answer.
+    row_gather,
+    /// The serial row heap produced the answer without a failed gather reservation.
+    row_heap,
+    /// A gather reservation failed and the serial row heap produced the answer.
+    row_heap_fallback,
+    /// The serial row heap retained all rows for an unbounded ordering.
+    row_full,
 };
 
 pub const Taken = struct {
@@ -52,7 +60,7 @@ pub const Taken = struct {
     }
 
     fn bit(p: Path) u32 {
-        return @as(u32, 1) << @intFromEnum(p);
+        return @as(u32, 1) << @backingInt(p);
     }
 };
 

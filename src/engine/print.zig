@@ -1131,11 +1131,13 @@ fn printRows(
                 if (filter_prune.pruneRowGroup(rg, f, meta_i) == .skip) rgs_pruned += 1;
             };
         }
-        var gathered = if (gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys))
+        const eligible = gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
+        var gathered = if (eligible)
             try rankAndGather(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t)
         else
             null;
         defer if (gathered) |*g| g.deinit();
+        t.core.paths.mark(if (gathered != null) .row_gather else if (eligible) .row_heap_fallback else if (limit == null) .row_full else .row_heap);
         var ranked = if (gathered) |g| g.out else ranked: {
             const top_limit = topnLimit(ctx, args, opened.inputs);
             var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);

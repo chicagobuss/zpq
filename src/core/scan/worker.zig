@@ -263,22 +263,28 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
     var next: usize = 0;
     var block_end: usize = 0;
     var block: ?usize = null;
-    var table: ?*expr_agg.GroupTable = if (w.blocks == null and w.group_tables.len > 0) &w.group_tables[w.index] else null;
+    // Blocks fold into a table each only under a merge; a record scan claims the same blocks and keeps its one table.
+    var table: ?*expr_agg.GroupTable = if ((w.blocks == null or w.block_merge == null) and w.group_tables.len > 0)
+        &w.group_tables[w.index]
+    else
+        null;
     // What this worker's item holds of the read-ahead's cap for its gated columns (`ReadAhead.adviseClaimed`).
     var gated_held: u64 = 0;
     defer if (w.read_ahead) |ra| ra.releaseHeld(&gated_held);
     while (true) {
         const claimed: ?usize = if (w.blocks) |bounds| claim: {
             while (next == block_end) {
-                if (block) |done| try w.block_merge.?.finish(done);
+                if (block) |done| if (w.block_merge) |m| try m.finish(done);
                 block = null;
                 const b = w.block_cursor.?.fetchAdd(1, .monotonic);
                 if (b + 1 >= bounds.len) break :claim null;
-                if (!w.block_merge.?.awaitTurn(b)) break :claim null;
+                if (w.block_merge) |m| {
+                    if (!m.awaitTurn(b)) break :claim null;
+                    table = &w.group_tables[b];
+                }
                 next = bounds[b];
                 block_end = bounds[b + 1];
                 block = b;
-                table = &w.group_tables[b];
             }
             next += 1;
             break :claim next - 1;

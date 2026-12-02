@@ -71,6 +71,7 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_MSD_RECORDS` | Eligible retained-page COUNT top-k; `0` selects the general executor |
 | `ZPQ_MSD_CACHE_ROWS` | Retained-group scratch rows; unset uses shared L2, `0` keeps 4096, positive values force a bounded power of two |
 | `ZPQ_PARTAGG` | `1` forces an eligible plain GROUP BY through shared tables |
+| `ZPQ_KEYED_RECORDS` | `1` scatters a grouped query's rows live into the generalized owner's funded, block-tagged records, reads them back and checks them, then rolls the attempt back before the established executor answers. For tests: it changes no answer, no mark and no output, and shapes it has no record for run as if it were unset |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
 | `ZPQ_EXPR_REGISTERS` | `1` forces the register evaluator (`src/core/expr/regs.zig`) on numeric aggregate arguments; every argument it declines stays on the tree evaluator. Read where a query's program is built, so only aggregate routes with a ledger take it |
 | `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read where the program is built |

@@ -32,7 +32,7 @@ pub fn planAggregate(in: PlanInputs) ScanPlan {
     const keys = in.keys orelse &.{};
     const part_on = partAggWanted(args, in.calls, in.keys != null, in.outputs);
     const use_blocks = in.keys != null and !args.unordered and orderSensitive(in.calls);
-    const blocks = @max(1, @min(in.work.len, group_blocks_max));
+    const blocks = blockCount(in.work.len);
     const tables: usize = if (in.keys == null) 0 else if (!use_blocks) in.workers else blocks;
     const sketch_fits = if (args.sketch_topk) |cfg|
         (in.workers *| (@as(usize, 4) << @intCast(cfg.cell_bits))) *| 8 <= args.max_memory
@@ -448,6 +448,16 @@ pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
 /// depend on `-j`. Enough that 32 workers share them evenly; few enough that their tables cost little more than one
 /// per worker.
 pub const group_blocks_max = 64;
+
+/// How many blocks an ordered GROUP BY cuts a work list of `items` into, and where block `i` of `n` starts. Pure
+/// functions of the list, so every executor that folds in blocks cuts the same ones, whatever it chooses after.
+pub fn blockCount(items: usize) usize {
+    return @max(1, @min(items, group_blocks_max));
+}
+
+pub fn blockStart(i: usize, items: usize, n: usize) usize {
+    return i * items / n;
+}
 
 /// Plain GROUP BY that the shared partitions can answer exactly, with the same bits at every `-j`.
 fn partAggWanted(

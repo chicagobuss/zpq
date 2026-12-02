@@ -93,7 +93,8 @@ pub const Record = struct {
     key: []const u8,
     /// The slots' bytes, back to back.
     values: []const u8,
-    /// Encoded length, so a reader steps to the next record.
+    /// The whole encoding, and its length: what a reader steps over.
+    raw: []const u8,
     len: usize,
 
     pub fn isNull(r: Record, i: usize) bool {
@@ -131,6 +132,7 @@ pub fn decode(s: Shape, bytes: []const u8) error{BadRecord}!Record {
         .nulls = nulls,
         .key = bytes[at..][0..key_len],
         .values = bytes[at + key_len .. total],
+        .raw = bytes[0..total],
         .len = total,
     };
 }
@@ -420,7 +422,15 @@ pub const Probe = struct {
         scan,
     };
 
+    /// Called with every record read back, in the order a fold would see them: a test's independent model of what the
+    /// input's rows should have become.
+    pub const Visit = struct {
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque, shape: Shape, r: Record) anyerror!void,
+    };
+
     parts: usize = 0,
+    visit: ?Visit = null,
     outcome: Outcome = .none,
     reason: Reason = .none,
     workers: usize = 0,
@@ -432,8 +442,6 @@ pub const Probe = struct {
     writers: usize = 0,
     keys: u64 = 0,
     max_record_bytes: usize = 0,
-    /// The ledger's high-water mark above where the pass began.
-    peak: usize = 0,
 };
 
 const testing = std.testing;

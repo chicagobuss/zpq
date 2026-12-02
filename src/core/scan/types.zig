@@ -179,6 +179,11 @@ pub const MultiAggArgs = struct {
     typed_answer: bool = false,
     /// A synchronous text consumer can drain full owners without narrowing their exact SUMs to Parquet lanes.
     record_answer: bool = false,
+    /// Forces the generalized record pass (`keyed_scatter.zig`) before the established executor answers. The CLI sets it
+    /// from `ZPQ_KEYED_RECORDS=1`; it never changes an answer.
+    keyed_records: bool = false,
+    /// Receives what that pass observed, and takes its partition count when set (`owner_keyed.Probe`).
+    keyed_probe: ?*@import("../owner_keyed.zig").Probe = null,
     /// Exact inline records for integer COUNT/SUM answers, SUM/DISTINCT cuts, and scalar distinct, when prepaid.
     integer_records: bool = true,
     /// Stream ordered COUNT top-H runs; false retains the materialized run owner.

@@ -747,6 +747,7 @@ inline fn aggregateScanArgs(
         .record_answer = (args.text_output != null or args.aggregate_sink != null) and args.output == null and
             args.result_order.repeat == null,
         .integer_records = !envDisables(ctx.env, "ZPQ_INTEGER_RECORDS"),
+        .keyed_records = envFlag(ctx.env, "ZPQ_KEYED_RECORDS"),
         .sorted_count_stream = !envDisables(ctx.env, "ZPQ_SORTED_COUNT_STREAM"),
         .msd_records = !envDisables(ctx.env, "ZPQ_MSD_RECORDS"),
         .msd_cache_rows = if (vars.getPosix("ZPQ_MSD_CACHE_ROWS")) |v|

@@ -232,6 +232,7 @@ const rewindInputs = input_rewind.rewindInputs;
 const owner_integer = @import("owner_integer.zig");
 const IntegerCountBounds = owner_integer.IntegerCountBounds;
 const inlineIntegerAnswer = owner_integer.inlineIntegerAnswer;
+const keyed_scatter = @import("keyed_scatter.zig");
 const owner_pair = @import("owner_pair.zig");
 const inlinePairAnswer = owner_pair.inlinePairAnswer;
 const countedCalls = owner_pair.countedCalls;
@@ -1137,6 +1138,19 @@ fn prepareAggregateWithMetas(
     var n_workers = work_phase.workers;
     plan_span.end(.plan, profile.args(.{ work_items.items.len, n_workers, total_rgs }));
 
+    // Forced for tests: the generalized record layer runs live over these inputs, then rolls back before this scan answers.
+    if (!explain and args.keyed_records) try keyed_scatter.run(
+        gpa,
+        args,
+        metas,
+        &plan,
+        work_items.items,
+        agg_calls,
+        group_by_keys,
+        group_outputs,
+        n_workers,
+        t,
+    );
     const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t);
     if (!explain) if (early.answer) |result| return result;
     const string_record_path = early.string_path;
@@ -1590,7 +1604,7 @@ fn prepareAggregateWithMetas(
     const n_tables = if (worker_work.ptr != work_items.items.ptr) n_workers else decision.tables;
     if (use_blocks) {
         const bounds = try arena.alloc(usize, n_tables + 1);
-        for (bounds, 0..) |*b, i| b.* = i * work_items.items.len / n_tables;
+        for (bounds, 0..) |*b, i| b.* = scan_plan_impl.blockStart(i, work_items.items.len, n_tables);
         block_bounds = bounds;
     }
     // A dense fold (below) needs one table more, after the workers': the one its lanes merge into.

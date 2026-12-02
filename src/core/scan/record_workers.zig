@@ -72,6 +72,26 @@ pub fn runRecordWorkers(
     outputs: []const BoundOutputColumn,
     timings: Timings,
 ) !RecordRun {
+    return runRecordWorkersBlocks(gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings, null);
+}
+
+/// As `runRecordWorkers`, and with `blocks` set each worker claims a whole block of the work list at a time, through
+/// one shared cursor, and scans its items in order: block `b` is `work[blocks[b]..blocks[b + 1]]`. No table merges.
+pub fn runRecordWorkersBlocks(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    plan: *const agg_plan.Plan,
+    work: []const WorkItem,
+    calls: []const expr_agg.AggCall,
+    keys: []const expr_ast.Expr,
+    sinks: []const consumer.RecordSink,
+    starts: []const u32,
+    outputs: []const BoundOutputColumn,
+    timings: Timings,
+    blocks: ?[]const usize,
+) !RecordRun {
     const n = sinks.len;
     const workers = try arena.alloc(Worker, n);
     @memset(workers, undefined);
@@ -80,6 +100,7 @@ pub fn runRecordWorkers(
     defer for (tables) |*table| table.deinit();
     var decode_budget: ?consumer.DecodeBudget = if (args.decode_limit) |l| .{ .limit = l, .workers = n } else null;
     var cursor = std.atomic.Value(usize).init(0);
+    var block_cursor = std.atomic.Value(usize).init(0);
     // Mapped inputs read ahead of the workers, as the aggregate scan's do (`execute.zig`).
     var read_ahead_state = try @import("read_ahead.zig").ReadAhead.forScan(arena, args.read_ahead, args.inputs, work, metas, plan, n, args.ledger);
     // An indirect handle keeps the ordinary worker/target layout unchanged; only record paths dispatch the tag.
@@ -107,6 +128,8 @@ pub fn runRecordWorkers(
         .group_by_keys = keys,
         .group_tables = tables,
         .index = i,
+        .blocks = blocks,
+        .block_cursor = if (blocks != null) &block_cursor else null,
         .records = &sinks[i],
         .record_starts = starts,
         .ledger = args.ledger,

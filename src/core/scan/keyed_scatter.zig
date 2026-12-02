@@ -1,8 +1,13 @@
 //! The forced generalized-record pass. With `MultiAggArgs.keyed_records` a grouped query's rows are scattered by the
-//! real scan workers into the funded, block-tagged chains of `owner_keyed`, read back and checked, and the whole
-//! attempt is rolled back before anything is published: the established executor then answers, on its own marks. The
-//! pass proves the record layer on live inputs (every key's rows in input order at any worker count, whole-block
-//! claims, the ledger returning to where it began); it computes no group, and no mark or output depends on it.
+//! real scan workers into the byte storage of the packed owner framework (`owner_packed.Keyed`: funded, block-tagged
+//! chains from `owner_keyed`), read back by the framework's parallel finish and checked, and the whole attempt is
+//! rolled back before anything is published: the established executor then answers, on its own marks. The pass proves
+//! the record layer on live inputs (every key's rows in input order at any worker count, whole-block claims, the
+//! ledger returning to where it began); it computes no group, and no mark or output depends on it.
+//!
+//! Everything the pass holds draws from one ledger, the scan's own or a private one of the query's size, and that same
+//! ledger is the one its workers decode against: the admission metadata and the runner's arrays come from an arena over
+//! a charged allocator, so a draw that fails stops the pass before the allocation it would have made.
 const std = @import("std");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 const profile = @import("../../profile.zig");
@@ -15,6 +20,7 @@ const core_memory = @import("../memory.zig");
 const eval = @import("../filter/eval.zig");
 const hw = @import("../hw.zig");
 const keyed = @import("../owner_keyed.zig");
+const Owner = @import("../owner_packed.zig").Keyed;
 const SelectedBatch = @import("../selected_batch.zig").SelectedBatch;
 const types = @import("types.zig");
 const MultiAggArgs = types.MultiAggArgs;
@@ -26,6 +32,15 @@ const Timings = @import("result.zig").Timings;
 const Probe = keyed.Probe;
 
 const max_workers = 64;
+
+/// A source position packs the work item in its high 32 bits and the row in its low 32 (`firstPosition`), so it
+/// identifies a row only if there are at most 2^32 items and every item has at most 2^32 rows. A count of exactly 2^32
+/// is representable (indices 0..2^32 - 1); one more is not.
+pub const position_limit: u64 = 1 << 32;
+
+pub fn positionsFit(items: usize, max_rows: u64) bool {
+    return items <= position_limit and max_rows <= position_limit;
+}
 
 const SlotSpec = struct {
     col: expr_ast.ColRef,
@@ -48,9 +63,10 @@ fn decline(reason: *Probe.Reason, why: Probe.Reason) ?Layout {
 
 /// Bare columns only: a computed key or argument is the expression evaluator's, and DECIMAL, string and moment
 /// aggregates have no slot yet. Null, with the reason, leaves the query to the established executor untouched.
-fn admit(
+pub fn admit(
     arena: std.mem.Allocator,
     args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
     work: []const WorkItem,
     calls: []const expr_agg.AggCall,
     keys_opt: ?[]const expr_ast.Expr,
@@ -59,8 +75,16 @@ fn admit(
     // A reader-backed or streamed input is read once; this pass would spend it before the answer.
     if (work.len == 0 or args.start_reads != null) return decline(reason, .inputs);
     for (args.inputs) |in| if (in.gate != null or !in.rescannable()) return decline(reason, .inputs);
-    // A split row group has positions this pass would have to rebase; ordered blocks never split.
-    for (work) |item| if (item.subgroup != null) return decline(reason, .subgroups);
+    // A split row group, or an item with a position of its own, has a base this pass would have to rebase.
+    for (work) |item| if (item.subgroup != null or item.position != null) return decline(reason, .subgroups);
+    // Before anything is written: every row's position must be representable, with no two rows sharing one.
+    var most: u64 = 0;
+    for (work) |item| {
+        const n = metas[item.file].row_groups.items[item.rg].num_rows;
+        if (n < 0) return decline(reason, .positions);
+        most = @max(most, @as(u64, @intCast(n)));
+    }
+    if (!positionsFit(work.len, most)) return decline(reason, .positions);
     const keys = keys_opt orelse return decline(reason, .keys);
     if (keys.len == 0) return decline(reason, .keys);
     const refs = try arena.alloc(expr_ast.ColRef, keys.len);
@@ -110,7 +134,7 @@ const Source = struct { pos_base: u64, block: u32 };
 /// One worker's seam into its writer. The scan hands it borrowed decoded batches; everything it keeps is copied into
 /// the writer's chains before the callback returns.
 const Sink = struct {
-    writer: *keyed.Writer,
+    local: *Owner.Local,
     layout: *const Layout,
     sources: []const Source,
     key_cols: []eval.Batch.Column = &.{},
@@ -119,17 +143,22 @@ const Sink = struct {
     list: std.ArrayList(u8) = .empty,
     source: Source = .{ .pos_base = 0, .block = 0 },
 
-    fn init(s: *Sink, writer: *keyed.Writer, layout: *const Layout, sources: []const Source) keyed.Error!void {
-        s.* = .{ .writer = writer, .layout = layout, .sources = sources };
+    fn funded(s: *const Sink) std.mem.Allocator {
+        return s.local.writer.funded.allocator();
+    }
+
+    fn init(s: *Sink, local: *Owner.Local, layout: *const Layout, sources: []const Source) keyed.Error!void {
+        s.* = .{ .local = local, .layout = layout, .sources = sources };
         errdefer s.deinit();
-        const a = writer.funded.allocator();
-        s.key_cols = a.alloc(eval.Batch.Column, layout.keys.len) catch |e| return writer.funded.refusal(e);
-        s.slot_cols = a.alloc(eval.Batch.Column, layout.slots.len) catch |e| return writer.funded.refusal(e);
-        s.bits = a.alloc(u128, layout.slots.len) catch |e| return writer.funded.refusal(e);
+        const a = s.funded();
+        const funding = &local.writer.funded;
+        s.key_cols = a.alloc(eval.Batch.Column, layout.keys.len) catch |e| return funding.refusal(e);
+        s.slot_cols = a.alloc(eval.Batch.Column, layout.slots.len) catch |e| return funding.refusal(e);
+        s.bits = a.alloc(u128, layout.slots.len) catch |e| return funding.refusal(e);
     }
 
     fn deinit(s: *Sink) void {
-        const a = s.writer.funded.allocator();
+        const a = s.funded();
         a.free(s.key_cols);
         a.free(s.slot_cols);
         a.free(s.bits);
@@ -140,7 +169,7 @@ const Sink = struct {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         std.debug.assert(item < s.sources.len);
         s.source = s.sources[item];
-        s.writer.setBlock(s.source.block);
+        s.local.setBlock(s.source.block);
     }
 
     fn batchErased(ctx: *anyopaque, source: SelectedBatch, lookup: []const ?usize) anyerror!void {
@@ -163,10 +192,11 @@ const Sink = struct {
     }
 
     fn emit(s: *Sink, ordinal: u64, row: usize) !void {
-        const a = s.writer.funded.allocator();
+        const a = s.funded();
         s.list.clearRetainingCapacity();
-        for (s.key_cols) |col| appendKey(&s.list, a, col, row, s.writer.shape.key_stride != 0) catch |e|
-            return s.writer.funded.refusal(e);
+        const fixed = s.local.state.shape.key_stride != 0;
+        for (s.key_cols) |col| appendKey(&s.list, a, col, row, fixed) catch |e|
+            return s.local.writer.funded.refusal(e);
         var nulls: u32 = 0;
         for (s.layout.slots, s.slot_cols, s.bits, 0..) |spec, col, *bits, i| {
             bits.* = 0;
@@ -174,9 +204,11 @@ const Sink = struct {
                 nulls |= @as(u32, 1) << @intCast(i);
             } else if (spec.needs_value) bits.* = try slotBits(spec.col.unsigned_32, col, row);
         }
+        // The row field is 32 bits and admission proved every item fits it: a row past it is metadata that lied.
+        if (ordinal >= position_limit) return error.BadColumn;
         const position = std.math.add(u64, s.source.pos_base, ordinal) catch return error.BadColumn;
         const hash = std.hash.Wyhash.hash(0, s.list.items);
-        try s.writer.append(hash, position, nulls, s.list.items, s.bits);
+        try s.local.appendRow(hash, position, nulls, s.list.items, s.bits);
     }
 };
 
@@ -272,6 +304,20 @@ fn partitionCount(rows: usize, record_bytes: usize) usize {
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(want, 2, 4096)) catch 4096;
 }
 
+/// The arguments the pass's scan runs with. It answers nothing and must leave no trace in the chain a refusal walks,
+/// the diagnostics or the failure probe the established scan will use; and its workers decode against the ledger the
+/// pass itself draws from, the query's or the private one, never against none.
+pub fn passArgs(args: MultiAggArgs, ledger: *core_memory.SharedBudget) MultiAggArgs {
+    var pass = args;
+    pass.taken = null;
+    pass.diag = null;
+    pass.failure_probe = null;
+    pass.keyed_records = false;
+    pass.keyed_probe = null;
+    pass.ledger = ledger;
+    return pass;
+}
+
 fn note(probe: ?*Probe, outcome: Probe.Outcome, reason: Probe.Reason) void {
     if (probe) |p| {
         p.outcome = outcome;
@@ -279,8 +325,9 @@ fn note(probe: ?*Probe, outcome: Probe.Outcome, reason: Probe.Reason) void {
     }
 }
 
-/// Run the pass over `work`. Returns normally whether it verified, declined or was refused; every storage byte it drew
-/// is back in the ledger either way, and only an invalid record (a bug) or a failed allocation is an error.
+/// Run the pass over `work`. Returns normally whether it verified, declined or was refused; every byte it drew is back
+/// in the ledger either way (the tap, if any, sees that), and only an invalid record (a bug) or a failed allocation
+/// outside the ledger is an error.
 pub fn run(
     gpa: std.mem.Allocator,
     args: MultiAggArgs,
@@ -296,20 +343,99 @@ pub fn run(
     const probe = args.keyed_probe;
     const forced_parts: usize = if (probe) |p| p.parts else 0;
     const visit = if (probe) |p| p.visit else null;
-    if (probe) |p| p.* = .{ .parts = forced_parts, .visit = visit };
-    var temporary = std.heap.ArenaAllocator.init(gpa);
-    defer temporary.deinit();
-    const scratch = temporary.allocator();
-    var reason: Probe.Reason = .none;
-    const layout = (try admit(scratch, args, work, calls, keys_opt, &reason)) orelse
-        return note(probe, .declined, reason);
-    const keys = keys_opt.?;
-    const outputs = outputs_opt orelse return note(probe, .declined, .keys);
-
+    const tap = if (probe) |p| p.tap else null;
+    if (probe) |p| p.* = .{ .parts = forced_parts, .visit = visit, .tap = tap };
+    // One ledger for everything: the query's, or a private one of its size. Workers draw decode memory from it too.
     var private: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private;
     const before = ledger.used.load(.monotonic);
-    defer std.debug.assert(ledger.used.load(.monotonic) == before);
+    if (tap) |t| t.call(t.ctx, .enter, ledger);
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    const result = scatter(
+        gpa,
+        &charged,
+        ledger,
+        args,
+        metas,
+        plan,
+        work,
+        calls,
+        keys_opt,
+        outputs_opt,
+        requested_workers,
+        timings,
+    );
+    if (tap) |t| t.call(t.ctx, .exit, ledger);
+    std.debug.assert(ledger.used.load(.monotonic) == before);
+    return result;
+}
+
+fn scatter(
+    gpa: std.mem.Allocator,
+    charged: *core_memory.Charged,
+    ledger: *core_memory.SharedBudget,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    plan: *const agg_plan.Plan,
+    work: []const WorkItem,
+    calls: []const expr_agg.AggCall,
+    keys_opt: ?[]const expr_ast.Expr,
+    outputs_opt: ?[]const BoundOutputColumn,
+    requested_workers: usize,
+    timings: Timings,
+) !void {
+    const probe = args.keyed_probe;
+    // A refused draw, from the arena below or from any writer, ends the pass here and nowhere else.
+    const attempt = passOver(
+        gpa,
+        charged,
+        ledger,
+        args,
+        metas,
+        plan,
+        work,
+        calls,
+        keys_opt,
+        outputs_opt,
+        requested_workers,
+        timings,
+    );
+    attempt catch |e| {
+        switch (charged.refusal(e)) {
+            error.ExceededMemoryBudget => return note(probe, .refused, .funding),
+            else => |other| return other,
+        }
+    };
+}
+
+fn passOver(
+    gpa: std.mem.Allocator,
+    charged: *core_memory.Charged,
+    ledger: *core_memory.SharedBudget,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    plan: *const agg_plan.Plan,
+    work: []const WorkItem,
+    calls: []const expr_agg.AggCall,
+    keys_opt: ?[]const expr_ast.Expr,
+    outputs_opt: ?[]const BoundOutputColumn,
+    requested_workers: usize,
+    timings: Timings,
+) !void {
+    const probe = args.keyed_probe;
+    const forced_parts: usize = if (probe) |p| p.parts else 0;
+    const visit = if (probe) |p| p.visit else null;
+    const tap = if (probe) |p| p.tap else null;
+    // The admission metadata, the work-list arrays, the runner's workers and read-ahead all come from here: an arena
+    // over the charged allocator draws every chunk before it is allocated, so nothing is made that was refused.
+    var temporary = std.heap.ArenaAllocator.init(charged.allocator());
+    defer temporary.deinit();
+    const scratch = temporary.allocator();
+    var reason: Probe.Reason = .none;
+    const layout = (try admit(scratch, args, metas, work, calls, keys_opt, &reason)) orelse
+        return note(probe, .declined, reason);
+    const keys = keys_opt.?;
+    const outputs = outputs_opt orelse return note(probe, .declined, .keys);
 
     const ordered = !args.unordered and plan_impl.orderSensitive(calls);
     const n_blocks: usize = if (ordered) plan_impl.blockCount(work.len) else 0;
@@ -330,32 +456,22 @@ pub fn run(
     }
     var rows: usize = 0;
     for (work, sources, 0..) |item, *source, idx| {
-        source.pos_base = item.position orelse expr_agg.firstPosition(idx, 0);
-        const n = std.math.cast(usize, metas[item.file].row_groups.items[item.rg].num_rows) orelse
-            return note(probe, .declined, .inputs);
-        rows +|= n;
+        source.pos_base = expr_agg.firstPosition(idx, 0);
+        rows +|= @intCast(metas[item.file].row_groups.items[item.rg].num_rows);
     }
     const parts = if (forced_parts != 0) forced_parts else partitionCount(rows, layout.shape.encodedLen(24) orelse 64);
 
-    const credit = workers *| (@sizeOf(Sink) +| @sizeOf(consumer.RecordSink)) +|
-        work.len *| (@sizeOf(Source) +| @sizeOf(u32));
-    _ = ledger.drawExact(credit) orelse return note(probe, .refused, .funding);
-    defer ledger.release(credit);
-    const state = (keyed.State.init(gpa, ledger, layout.shape, workers, parts, ordered) catch |e| switch (e) {
-        error.ExceededMemoryBudget => return note(probe, .refused, .funding),
-        else => return e,
-    }) orelse return note(probe, .refused, .funding);
+    comptime std.debug.assert(Owner.storage == .ordered_bytes);
+    const state = (try Owner.State.initBytes(gpa, ledger, layout.shape, rows, workers, parts, ordered)) orelse
+        return note(probe, .refused, .funding);
     defer state.deinit();
 
     const adapters = try scratch.alloc(Sink, workers);
     const sinks = try scratch.alloc(consumer.RecordSink, workers);
     var ready: usize = 0;
     defer for (adapters[0..ready]) |*sink| sink.deinit();
-    for (adapters, sinks, state.writers()) |*sink, *record_sink, *writer| {
-        sink.init(writer, &layout, sources) catch |e| switch (e) {
-            error.ExceededMemoryBudget => return note(probe, .refused, .funding),
-            else => return e,
-        };
+    for (adapters, sinks, state.locals) |*sink, *record_sink, *local| {
+        try sink.init(local, &layout, sources);
         ready += 1;
         record_sink.* = .{ .selected = .{ .ctx = sink, .startFn = Sink.startErased, .batchFn = Sink.batchErased } };
     }
@@ -363,14 +479,7 @@ pub fn run(
     const starts = try scratch.alloc(u32, work.len);
     @memset(starts, 0);
 
-    // This pass answers nothing and must leave no trace in the chain a refusal walks, the diagnostics or the probe the
-    // established scan will use.
-    var pass = args;
-    pass.taken = null;
-    pass.diag = null;
-    pass.failure_probe = null;
-    pass.keyed_records = false;
-    pass.keyed_probe = null;
+    const pass = passArgs(args, ledger);
     const prof = profile.threadOf(args.profiler, .main);
     const t0 = nowMonoNs();
     const scan = record_workers.runRecordWorkersBlocks(
@@ -397,18 +506,14 @@ pub fn run(
     var written: u64 = 0;
     var digest: u64 = 0;
     var writing: usize = 0;
-    for (state.writers()) |w| {
+    for (state.writers) |w| {
         written += w.records;
         digest +%= w.digest;
         writing += @intFromBool(w.records != 0);
     }
     if (std.math.cast(u64, scan.rows_matched) != written) return error.BadRecord;
 
-    var checked: Checked = .{};
-    verify(gpa, state, ledger, visit, &checked) catch |e| switch (e) {
-        error.ExceededMemoryBudget => return note(probe, .refused, .funding),
-        else => return e,
-    };
+    const checked = try verify(gpa, scratch, state, ledger, visit);
     if (checked.records != written or checked.digest != digest) return error.BadRecord;
     const t2 = nowMonoNs();
 
@@ -418,6 +523,7 @@ pub fn run(
     if (probe) |p| p.* = .{
         .parts = forced_parts,
         .visit = visit,
+        .tap = tap,
         .outcome = .verified,
         .workers = workers,
         .blocks = n_blocks,
@@ -432,44 +538,79 @@ pub fn run(
 
 const Checked = struct { records: u64 = 0, segments: u64 = 0, keys: u64 = 0, digest: u64 = 0, max_record: usize = 0 };
 
-/// Read every partition back in segment order and check what a fold would rely on: each record sits in the partition
-/// its key hashes to, blocks never go backwards, and, for an ordered scan, each key's positions strictly increase (its
-/// rows are in input order, whichever workers wrote them). Draws its per-partition tables from the ledger; a refusal
-/// is the pass's.
-fn verify(
-    gpa: std.mem.Allocator,
-    state: *keyed.State,
-    ledger: *core_memory.SharedBudget,
+/// One worker's reader of the partitions the framework's finish hands it. It checks what a fold would rely on: each
+/// record sits in the partition its key hashes to, blocks never go backwards, and, for an ordered scan, each key's
+/// positions strictly increase (its rows are in input order, whichever workers wrote them). Its per-partition table
+/// draws from the ledger; a refusal is the pass's.
+const Verifier = struct {
+    charged: core_memory.Charged,
+    shape: keyed.Shape,
+    shift: u6,
+    ordered: bool,
     visit: ?Probe.Visit,
-    out: *Checked,
-) !void {
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
-    const a = charged.allocator();
-    for (0..state.parts) |p| {
-        var cursor = state.cursor(a, p) catch |e| return charged.refusal(e);
-        defer cursor.deinit(a);
+    /// A test's visitor is not thread-safe: calls to it are serialized.
+    gate: *std.atomic.Value(bool),
+    checked: Checked = .{},
+
+    fn receive(v: *Verifier, p: usize, cursor: *keyed.Cursor) !void {
+        const a = v.charged.allocator();
         var seen: std.StringHashMapUnmanaged(u64) = .empty;
         defer seen.deinit(a);
         var block: ?u32 = null;
         var n: u64 = 0;
         while (try cursor.next()) |r| {
             const hash = std.hash.Wyhash.hash(0, r.key);
-            if (r.hash != @as(u32, @truncate(hash)) or state.storage[0].partitionOf(hash) != p) return error.BadRecord;
+            const part: usize = @intCast(hash >> v.shift);
+            if (r.hash != @as(u32, @truncate(hash)) or part != p) return error.BadRecord;
             const block_now = cursor.current().?.block;
             if (block) |b| if (block_now < b) return error.BadRecord;
             block = block_now;
-            const slot = seen.getOrPut(a, r.key) catch |e| return charged.refusal(e);
+            const slot = seen.getOrPut(a, r.key) catch |e| return v.charged.refusal(e);
             // Only whole-block claims promise input order; an order-free scan's workers each hold a share of every key.
-            if (state.ordered and slot.found_existing and slot.value_ptr.* >= r.position) return error.BadRecord;
+            if (v.ordered and slot.found_existing and slot.value_ptr.* >= r.position) return error.BadRecord;
             slot.value_ptr.* = r.position;
-            if (visit) |v| try v.call(v.ctx, state.shape, r);
-            out.digest +%= std.hash.Wyhash.hash(0, r.raw);
-            out.max_record = @max(out.max_record, r.len);
+            if (v.visit) |visit| {
+                while (v.gate.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+                defer v.gate.store(false, .release);
+                try visit.call(visit.ctx, v.shape, r);
+            }
+            v.checked.digest +%= std.hash.Wyhash.hash(0, r.raw);
+            v.checked.max_record = @max(v.checked.max_record, r.len);
             n += 1;
         }
-        if (n != state.records(p)) return error.BadRecord;
-        out.records += n;
-        out.keys += seen.count();
-        out.segments += state.segments(p);
+        v.checked.records += n;
+        v.checked.keys += seen.count();
+        v.checked.segments += cursor.refs.len;
     }
+};
+
+/// Read every partition back, in parallel, through the framework's finish; its scratch for the readers is drawn before
+/// any worker makes one.
+fn verify(
+    gpa: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    state: *Owner.State,
+    ledger: *core_memory.SharedBudget,
+    visit: ?Probe.Visit,
+) !Checked {
+    var gate: std.atomic.Value(bool) = .init(false);
+    const verifiers = try scratch.alloc(Verifier, state.locals.len);
+    for (verifiers) |*v| v.* = .{
+        .charged = .{ .child = gpa, .budget = ledger },
+        .shape = state.shape,
+        .shift = state.shift,
+        .ordered = state.ordered,
+        .visit = visit,
+        .gate = &gate,
+    };
+    try state.finish(verifiers, Verifier.receive);
+    var out: Checked = .{};
+    for (verifiers) |v| {
+        out.records += v.checked.records;
+        out.segments += v.checked.segments;
+        out.keys += v.checked.keys;
+        out.digest +%= v.checked.digest;
+        out.max_record = @max(out.max_record, v.checked.max_record);
+    }
+    return out;
 }

@@ -250,8 +250,9 @@ an absent record pass and a lost row. The stage owns `wide-*`, `special-*` and `
 earlier copies before generating.
 
 **The forced record pass.** `ZPQ_KEYED_RECORDS=1` scatters a grouped query's rows live, through the real workers, into
-funded, block-tagged owned records (`src/core/owner_keyed.zig`, `src/core/scan/keyed_scatter.zig`), reads them back,
-checks them, and rolls the attempt back before the established executor answers. It adds no path mark and changes no
+funded, block-tagged owned records (the byte storage of the packed owner framework, `src/core/owner_packed.zig`, over
+`src/core/owner_keyed.zig`; the pass itself is `src/core/scan/keyed_scatter.zig`), reads them back in parallel, checks
+them, and rolls the attempt back before the established executor answers. It adds no path mark and changes no
 answer; a profile trace carries one `keyed_scatter` event (records, segments, partitions, blocks, workers) and one
 `keyed_verify` event (records, keys) when it ran, and none when the shape has no record (computed or non-numeric
 arguments, FILTER, DISTINCT, computed keys, streamed inputs). `require_pass` in `keyed_k0.py` asserts every row was seen

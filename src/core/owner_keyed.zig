@@ -42,12 +42,18 @@ pub const Shape = struct {
         return n;
     }
 
+    /// The most a stored record may take: chunk sizes and offsets are `u32`, and a record is never split.
+    pub const max_record = std.math.maxInt(u32) / 2;
+
     /// The size of a record with a `key_len`-byte key; null when it cannot be stored, or the key breaks the stride.
+    /// `key_len` is untrusted (a decoded header's): it is bounded before anything is added to it, and the sum is
+    /// computed in u64, so no usize width can wrap.
     pub fn encodedLen(s: Shape, key_len: usize) ?usize {
         if (s.key_stride != 0 and key_len != s.key_stride) return null;
-        const key = if (s.key_stride != 0) key_len else 4 + key_len;
-        const n = head + s.nullBytes() + key + s.valueBytes();
-        return if (n <= std.math.maxInt(u32) / 2) n else null;
+        if (key_len > max_record) return null;
+        const key: u64 = if (s.key_stride != 0) key_len else 4 + @as(u64, key_len);
+        const n: u64 = head + @as(u64, s.nullBytes()) + key + @as(u64, s.valueBytes());
+        return if (n <= max_record) @intCast(n) else null;
     }
 };
 
@@ -154,7 +160,7 @@ const Chunk = struct {
 
 /// A run of `count` records one writer appended to one partition while it held `block`, starting at `offset` in `chunk`
 /// and continuing through the chunks after it.
-pub const Segment = struct { block: u32, count: u32, chunk: *Chunk, offset: u32 };
+pub const Segment = struct { block: u32, offset: u32, count: u64, chunk: *Chunk };
 
 const Chain = struct {
     tail: ?*Chunk = null,
@@ -216,6 +222,10 @@ pub const Writer = struct {
         const len = w.shape.encodedLen(key.len) orelse return error.BadRecord;
         const a = w.funded.allocator();
         const chain = &w.chains[w.partitionOf(hash)];
+        // A segment counts its records in a u64; one that cannot take another refuses before anything changes.
+        if (chain.segments.getLastOrNull()) |open| {
+            if (open.block == w.block and open.count == std.math.maxInt(u64)) return error.ExceededMemoryBudget;
+        }
         var tail = chain.tail;
         if (tail == null or tail.?.cap - tail.?.len < len) {
             const fresh = w.chunk(len) catch |e| return w.funded.refusal(e);
@@ -226,7 +236,7 @@ pub const Writer = struct {
         const c = tail.?;
         const segments = &chain.segments;
         if (segments.items.len == 0 or segments.items[segments.items.len - 1].block != w.block) {
-            segments.append(a, .{ .block = w.block, .count = 0, .chunk = c, .offset = c.len }) catch |e|
+            segments.append(a, .{ .block = w.block, .offset = c.len, .count = 0, .chunk = c }) catch |e|
                 return w.funded.refusal(e);
         }
         const encoded = c.data()[c.len..][0..len];
@@ -265,100 +275,26 @@ pub const Writer = struct {
     }
 };
 
-/// Every writer of one query, and the partition fanout they share.
-pub const State = struct {
-    gpa: std.mem.Allocator,
-    ledger: *memory.SharedBudget,
-    shape: Shape,
-    parts: usize,
-    /// Blocks are claimed whole, so no two writers may hold segments of one block.
-    ordered: bool,
-    charged: usize,
-    storage: []Writer,
-    ready: usize = 0,
+/// Partition `p`'s records across `writers`.
+pub fn recordsIn(writers: []const Writer, p: usize) u64 {
+    var n: u64 = 0;
+    for (writers) |w| n += w.chains[p].records;
+    return n;
+}
 
-    pub fn quote(workers: usize) usize {
-        return @sizeOf(State) +| workers *| @sizeOf(Writer);
-    }
+/// Partition `p`'s segments across `writers`.
+pub fn segmentsIn(writers: []const Writer, p: usize) usize {
+    var n: usize = 0;
+    for (writers) |w| n += w.chains[p].segments.items.len;
+    return n;
+}
 
-    /// Null, with nothing drawn, when the ledger cannot fund the writers' own state or the shape is not stored.
-    pub fn init(
-        gpa: std.mem.Allocator,
-        ledger: *memory.SharedBudget,
-        shape: Shape,
-        workers: usize,
-        parts: usize,
-        ordered: bool,
-    ) Error!?*State {
-        if (!shape.valid() or workers == 0 or workers > 64 or parts < 2 or parts > 16384 or
-            !std.math.isPowerOfTwo(parts)) return null;
-        const quoted = quote(workers);
-        _ = ledger.drawExact(quoted) orelse return null;
-        errdefer ledger.release(quoted);
-        const s = try gpa.create(State);
-        errdefer gpa.destroy(s);
-        const storage = try gpa.alloc(Writer, workers);
-        errdefer gpa.free(storage);
-        s.* = .{
-            .gpa = gpa,
-            .ledger = ledger,
-            .shape = shape,
-            .parts = parts,
-            .ordered = ordered,
-            .charged = quoted,
-            .storage = storage,
-        };
-        errdefer for (storage[0..s.ready]) |*w| w.deinit();
-        for (storage) |*w| {
-            try w.init(gpa, ledger, shape, parts);
-            s.ready += 1;
-        }
-        return s;
-    }
-
-    pub fn deinit(s: *State) void {
-        for (s.writers()) |*w| w.deinit();
-        s.gpa.free(s.storage);
-        s.ledger.release(s.charged);
-        s.gpa.destroy(s);
-    }
-
-    pub fn writers(s: *State) []Writer {
-        return s.storage[0..s.ready];
-    }
-
-    pub fn records(s: *const State, p: usize) u64 {
-        var n: u64 = 0;
-        for (s.storage[0..s.ready]) |w| n += w.chains[p].records;
-        return n;
-    }
-
-    pub fn segments(s: *const State, p: usize) usize {
-        var n: usize = 0;
-        for (s.storage[0..s.ready]) |w| n += w.chains[p].segments.items.len;
-        return n;
-    }
-
-    /// Bytes `cursor` draws for partition `p`.
-    pub fn cursorBytes(s: *const State, p: usize) usize {
-        return s.segments(p) *| @sizeOf(Cursor.Ref);
-    }
-
-    /// A reader of partition `p`'s records, segments in block order. `a` should draw from the ledger.
-    pub fn cursor(s: *const State, a: std.mem.Allocator, p: usize) Error!Cursor {
-        const refs = try a.alloc(Cursor.Ref, s.segments(p));
-        errdefer a.free(refs);
-        var n: usize = 0;
-        for (s.storage[0..s.ready], 0..) |w, wi| for (w.chains[p].segments.items) |*seg| {
-            refs[n] = .{ .block = seg.block, .writer = @intCast(wi), .segment = seg };
-            n += 1;
-        };
-        std.mem.sortUnstable(Cursor.Ref, refs, {}, Cursor.Ref.before);
-        if (s.ordered and refs.len > 1) for (refs[0 .. refs.len - 1], refs[1..]) |x, y| {
-            if (x.block == y.block) return error.BadRecord;
-        };
-        return .{ .shape = s.shape, .refs = refs };
-    }
+/// The packed framework's layout for variable-length byte records (`owner_packed.Framework`): no typed record, no group
+/// and no combining cache. Storage is `Writer`'s chains and the reader of a partition is a `Cursor`.
+pub const Layout = struct {
+    pub const byte_storage = true;
+    pub const Record = @import("owner_keyed.zig").Record;
+    pub const Group = void;
 };
 
 pub const Cursor = struct {
@@ -367,7 +303,7 @@ pub const Cursor = struct {
     at: usize = 0,
     chunk: ?*Chunk = null,
     offset: u32 = 0,
-    remaining: u32 = 0,
+    remaining: u64 = 0,
 
     pub const Ref = struct {
         block: u32,
@@ -379,6 +315,28 @@ pub const Cursor = struct {
             return x.writer < y.writer;
         }
     };
+
+    /// Bytes `init` draws for partition `p`.
+    pub fn bytes(writers: []const Writer, p: usize) usize {
+        return segmentsIn(writers, p) *| @sizeOf(Ref);
+    }
+
+    /// A reader of partition `p`'s records, segments in block order. `ordered`: blocks were claimed whole, so two
+    /// writers holding segments of one block is refused. `a` should draw from the ledger.
+    pub fn init(a: std.mem.Allocator, shape: Shape, writers: []const Writer, p: usize, ordered: bool) Error!Cursor {
+        const refs = try a.alloc(Ref, segmentsIn(writers, p));
+        errdefer a.free(refs);
+        var n: usize = 0;
+        for (writers, 0..) |w, wi| for (w.chains[p].segments.items) |*seg| {
+            refs[n] = .{ .block = seg.block, .writer = @intCast(wi), .segment = seg };
+            n += 1;
+        };
+        std.mem.sortUnstable(Ref, refs, {}, Ref.before);
+        if (ordered and refs.len > 1) for (refs[0 .. refs.len - 1], refs[1..]) |x, y| {
+            if (x.block == y.block) return error.BadRecord;
+        };
+        return .{ .shape = shape, .refs = refs };
+    }
 
     pub fn deinit(c: *Cursor, a: std.mem.Allocator) void {
         a.free(c.refs);
@@ -424,6 +382,7 @@ pub const Probe = struct {
         calls,
         slots,
         subgroups,
+        positions,
         funding,
         scan,
     };
@@ -435,8 +394,17 @@ pub const Probe = struct {
         call: *const fn (ctx: *anyopaque, shape: Shape, r: Record) anyerror!void,
     };
 
+    /// Called as the pass starts and again once everything it drew is back in the ledger, with the effective ledger
+    /// (supplied or private): a test's view of what the pass held and when it let go.
+    pub const Tap = struct {
+        pub const Phase = enum { enter, exit };
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque, phase: Phase, ledger: *memory.SharedBudget) void,
+    };
+
     parts: usize = 0,
     visit: ?Visit = null,
+    tap: ?Tap = null,
     outcome: Outcome = .none,
     reason: Reason = .none,
     workers: usize = 0,
@@ -517,16 +485,18 @@ fn writeKey(buf: []u8, id: usize, len: usize) []u8 {
     return buf[0..len];
 }
 
+const Keyed = @import("owner_packed.zig").Keyed;
+
 const Check = struct {
     shape: Shape,
-    state: *State,
+    state: *Keyed.State,
     /// Per key id: the last position seen, to prove input order.
     last: []?u64,
     seen: u64 = 0,
     digest: u64 = 0,
 
     fn partition(c: *Check, p: usize) !void {
-        var cur = try c.state.cursor(testing.allocator, p);
+        var cur = try c.state.reader(testing.allocator, p);
         defer cur.deinit(testing.allocator);
         var block: ?u32 = null;
         var n: u64 = 0;
@@ -534,7 +504,7 @@ const Check = struct {
             const seg = cur.current().?;
             if (block) |b| try testing.expect(b <= seg.block);
             block = seg.block;
-            try testing.expectEqual(p, c.state.storage[0].partitionOf(hashOf(r.key)));
+            try testing.expectEqual(p, c.state.writers[0].partitionOf(hashOf(r.key)));
             try testing.expectEqual(@as(u32, @truncate(hashOf(r.key))), r.hash);
             const id: usize = @intCast(std.mem.readInt(u64, r.key[0..8], .little));
             if (c.last[id]) |prev| try testing.expect(prev < r.position);
@@ -555,25 +525,25 @@ const Check = struct {
             c.seen += 1;
             n += 1;
         }
-        try testing.expectEqual(c.state.records(p), n);
+        try testing.expectEqual(c.state.recordsIn(p), n);
     }
 };
 
-/// Writer `w` of `workers` appends the rows of the blocks it claims, in block order: row `i` of the input has key
+/// Worker `w` of `workers` appends the rows of the blocks it claims, in block order: row `i` of the input has key
 /// `i % ids` and position `i`, and block `b` holds rows `[b * per, (b + 1) * per)`.
-fn scatterBlocks(state: *State, w: usize, workers: usize, blocks: usize, per: usize, ids: usize, key_len: usize) !void {
+fn scatterBlocks(state: *Keyed.State, w: usize, workers: usize, blocks: usize, per: usize, ids: usize) !void {
     var b = w;
     while (b < blocks) : (b += workers) {
-        state.writers()[w].setBlock(@intCast(b));
+        state.locals[w].setBlock(@intCast(b));
         for (b * per..(b + 1) * per) |row| {
             var buf: [128]u8 = undefined;
             const id = row % ids;
-            const klen = if (state.shape.key_stride != 0) state.shape.key_stride else key_len + id % 3;
+            const klen = if (state.shape.key_stride != 0) state.shape.key_stride else 12 + id % 3;
             const key = writeKey(buf[0..klen], id, klen);
             const as_int: u64 = @bitCast(@as(i64, @intCast(row)));
             const as_float: u64 = @bitCast(@as(f64, @floatFromInt(row)));
             const values = [_]u128{ as_int, as_float };
-            try state.writers()[w].append(hashOf(key), row, @intCast(row % 4), key, &values);
+            try state.locals[w].appendRow(hashOf(key), row, @intCast(row % 4), key, &values);
         }
     }
 }
@@ -583,17 +553,18 @@ test "keyed records: segments read in block order give every key's rows in input
     const per = 37;
     const ids = 23;
     for ([_]usize{ 1, 2, 3, 16, 64 }) |workers| for ([_]usize{ 2, 64 }) |parts| {
-        var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
+        var ledger: memory.SharedBudget = .{ .limit = 256 << 20 };
         const shape: Shape = .{ .slots = &.{ .i64, .f64 } };
-        const state = (try State.init(testing.allocator, &ledger, shape, workers, parts, true)).?;
+        const rows = blocks * per;
+        const state = (try Keyed.State.initBytes(testing.allocator, &ledger, shape, rows, workers, parts, true)).?;
         {
             defer state.deinit();
             var threads: [64]std.Thread = undefined;
             for (0..workers) |w| threads[w] = try std.Thread.spawn(.{}, struct {
-                fn run(s: *State, wi: usize, n: usize, bl: usize, pr: usize, id: usize) void {
-                    scatterBlocks(s, wi, n, bl, pr, id, 12) catch @panic("scatter");
+                fn run(s: *Keyed.State, wi: usize, n: usize) void {
+                    scatterBlocks(s, wi, n, blocks, per, ids) catch @panic("scatter");
                 }
-            }.run, .{ state, w, workers, blocks, per, ids });
+            }.run, .{ state, w, workers });
             for (threads[0..workers]) |t| t.join();
             var last: [ids]?u64 = @splat(null);
             var check: Check = .{ .shape = shape, .state = state, .last = &last };
@@ -601,7 +572,7 @@ test "keyed records: segments read in block order give every key's rows in input
             try testing.expectEqual(@as(u64, blocks * per), check.seen);
             var written: u64 = 0;
             var digest: u64 = 0;
-            for (state.writers()) |w| {
+            for (state.writers) |w| {
                 written += w.records;
                 digest +%= w.digest;
             }
@@ -612,18 +583,34 @@ test "keyed records: segments read in block order give every key's rows in input
     };
 }
 
-test "keyed records: whole-block claims are enforced: two writers holding one block is refused" {
-    var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
-    const state = (try State.init(testing.allocator, &ledger, .{}, 2, 2, true)).?;
+test "keyed records: byte storage keeps every row and has no combining cache; fixed records keep theirs" {
+    try testing.expect(Keyed.storage == .ordered_bytes);
+    try testing.expect(@FieldType(Keyed.Local, "hot") == void);
+    try testing.expect(@FieldType(Keyed.Local, "frontier") == void);
+    const Fixed = @import("owner_packed.zig").Owner(u64, &.{.sum}, u32);
+    try testing.expect(Fixed.storage == .combining_records);
+    try testing.expect(@FieldType(Fixed.Local, "hot") != void);
+    var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
+    const state = (try Keyed.State.initBytes(testing.allocator, &ledger, .{ .slots = &.{.f64} }, 100, 1, 2, true)).?;
     defer state.deinit();
-    for (state.writers()) |*w| {
-        w.setBlock(7);
-        try w.append(0, 1, 0, "k", &.{});
-        try w.append(std.math.maxInt(u64), 1, 0, "k", &.{});
+    // The same key, the same value, a hundred times: a combining cache would hold one entry.
+    for (0..100) |i| try state.locals[0].appendRow(7, i, 0, "same", &.{0x3ff0_0000_0000_0000});
+    try testing.expectEqual(@as(u64, 100), state.writers[0].records);
+    try testing.expectError(error.BadRecord, state.locals[0].appendRow(7, 100, 0, "same", &.{0}));
+}
+
+test "keyed records: whole-block claims are enforced: two writers holding one block is refused" {
+    var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
+    const state = (try Keyed.State.initBytes(testing.allocator, &ledger, .{}, 8, 2, 2, true)).?;
+    defer state.deinit();
+    for (state.locals) |*l| {
+        l.setBlock(7);
+        try l.appendRow(0, 1, 0, "k", &.{});
+        try l.appendRow(std.math.maxInt(u64), 1, 0, "k", &.{});
     }
-    try testing.expectError(error.BadRecord, state.cursor(testing.allocator, 0));
+    try testing.expectError(error.BadRecord, state.reader(testing.allocator, 0));
     state.ordered = false;
-    var cur = try state.cursor(testing.allocator, 0);
+    var cur = try state.reader(testing.allocator, 0);
     defer cur.deinit(testing.allocator);
     var n: usize = 0;
     while (try cur.next()) |_| n += 1;
@@ -631,19 +618,19 @@ test "keyed records: whole-block claims are enforced: two writers holding one bl
 }
 
 test "keyed records: keys from empty to larger than a slab cross every chunk boundary and stay whole" {
-    var ledger: memory.SharedBudget = .{ .limit = 8 << 20 };
+    var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
     const shape: Shape = .{ .slots = &.{.i64} };
-    const state = (try State.init(testing.allocator, &ledger, shape, 1, 2, false)).?;
+    const state = (try Keyed.State.initBytes(testing.allocator, &ledger, shape, 100, 1, 2, false)).?;
     defer state.deinit();
     const lengths = [_]usize{ 8, 9, 100, 979, 980, 981, 1000, 1024, 5000, 70_000, 200_000 };
     var buf: [200_000]u8 = undefined;
-    const w = &state.writers()[0];
+    const w = &state.locals[0];
     for (lengths, 0..) |len, i| for (0..3) |rep| {
         const key = writeKey(buf[0..len], i, len);
-        try w.append(hashOf(key), i * 3 + rep, 0, key, &.{@as(u128, i)});
+        try w.appendRow(hashOf(key), i * 3 + rep, 0, key, &.{@as(u128, i)});
     };
     for (0..2) |p| {
-        var cur = try state.cursor(testing.allocator, p);
+        var cur = try state.reader(testing.allocator, p);
         defer cur.deinit(testing.allocator);
         var n: usize = 0;
         while (try cur.next()) |r| : (n += 1) {
@@ -652,20 +639,20 @@ test "keyed records: keys from empty to larger than a slab cross every chunk bou
             try testing.expectEqualSlices(u8, writeKey(buf[0..r.key.len], id, r.key.len), r.key);
             try testing.expectEqual(@as(u128, id), r.bits(shape, 0));
         }
-        try testing.expectEqual(state.records(p), n);
+        try testing.expectEqual(state.recordsIn(p), n);
     }
-    try testing.expectEqual(@as(u64, lengths.len * 3), w.records);
+    try testing.expectEqual(@as(u64, lengths.len * 3), w.writer.records);
 }
 
 test "keyed records: a refused draw returns every byte and leaves earlier records readable" {
     var ledger: memory.SharedBudget = .{ .limit = 0 };
     const shape: Shape = .{ .slots = &.{.i64} };
-    // Fund the state alone, then add one chunk's worth at a time until the whole run fits.
-    var funded: usize = State.quote(1) + 2 * @sizeOf(Chain);
+    // Fund the shell alone, then add a little at a time until the whole run fits.
+    var funded: usize = Keyed.State.chargeBytes(1) + 2 * @sizeOf(Chain);
     var refused: usize = 0;
-    while (funded < 4 << 20) : (funded += 4096) {
+    while (funded < 8 << 20) : (funded += 4096) {
         ledger.limit = funded;
-        const maybe = try State.init(testing.allocator, &ledger, shape, 1, 2, false);
+        const maybe = try Keyed.State.initBytes(testing.allocator, &ledger, shape, 4000, 1, 2, false);
         const state = maybe orelse continue;
         defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch @panic("ledger leak");
         defer state.deinit();
@@ -673,7 +660,7 @@ test "keyed records: a refused draw returns every byte and leaves earlier record
         var buf: [32]u8 = undefined;
         const failed = for (0..4000) |i| {
             const key = writeKey(buf[0..16], i % 50, 16);
-            state.writers()[0].append(hashOf(key), i, 0, key, &.{@as(u128, i)}) catch |e| {
+            state.locals[0].appendRow(hashOf(key), i, 0, key, &.{@as(u128, i)}) catch |e| {
                 try testing.expect(e == error.ExceededMemoryBudget);
                 break true;
             };
@@ -682,7 +669,7 @@ test "keyed records: a refused draw returns every byte and leaves earlier record
         if (failed) refused += 1;
         var total: u64 = 0;
         for (0..2) |p| {
-            var cur = try state.cursor(testing.allocator, p);
+            var cur = try state.reader(testing.allocator, p);
             defer cur.deinit(testing.allocator);
             var prev: [50]?u64 = @splat(null);
             while (try cur.next()) |r| : (total += 1) {
@@ -697,22 +684,66 @@ test "keyed records: a refused draw returns every byte and leaves earlier record
     try testing.expect(refused > 10);
 }
 
-test "keyed records: writer funding survives every allocation failure without leaking" {
+test "keyed records: shell and writer funding survive every allocation failure without leaking" {
     const Trial = struct {
         fn run(a: std.mem.Allocator) !void {
-            var ledger: memory.SharedBudget = .{ .limit = 8 << 20 };
+            var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
             defer std.debug.assert(ledger.used.load(.monotonic) == 0);
             const shape: Shape = .{ .slots = &.{.i64} };
-            const state = (try State.init(a, &ledger, shape, 2, 4, true)) orelse return;
+            const state = (try Keyed.State.initBytes(a, &ledger, shape, 40, 2, 4, true)) orelse return;
             defer state.deinit();
             var buf: [256]u8 = undefined;
             for (0..40) |i| {
-                const w = &state.writers()[i % 2];
-                w.setBlock(@intCast(i % 2));
+                const l = &state.locals[i % 2];
+                l.setBlock(@intCast(i % 2));
                 const key = writeKey(buf[0..(8 + i * 3)], i, 8 + i * 3);
-                try w.append(hashOf(key), i, 0, key, &.{@as(u128, i)});
+                try l.appendRow(hashOf(key), i, 0, key, &.{@as(u128, i)});
             }
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Trial.run, .{});
+}
+
+test "keyed records: the last representable length and count are stored, the first past them is refused first" {
+    // A record's length is bounded before anything is added to it, so no usize width can wrap: a key of 0xffffffff
+    // bytes (a corrupt header's) and of usize's maximum both refuse, and the largest stored one is exact.
+    const variable: Shape = .{ .slots = &.{.i64} };
+    const largest = Shape.max_record - (12 + 4 + 4 + 8);
+    try testing.expectEqual(@as(?usize, Shape.max_record), variable.encodedLen(largest));
+    try testing.expectEqual(@as(?usize, null), variable.encodedLen(largest + 1));
+    try testing.expectEqual(@as(?usize, null), variable.encodedLen(std.math.maxInt(u32)));
+    try testing.expectEqual(@as(?usize, null), variable.encodedLen(std.math.maxInt(usize)));
+    try testing.expectEqual(@as(?usize, null), (Shape{ .key_stride = 9 }).encodedLen(std.math.maxInt(usize)));
+    var header: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, header[16..20], 0xffff_ffff, .little);
+    try testing.expectError(error.BadRecord, decode(variable, &header));
+
+    // A segment counts its records in a u64: one past u32's maximum is stored, and a full u64 counter refuses before
+    // anything changes.
+    var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
+    const state = (try Keyed.State.initBytes(testing.allocator, &ledger, .{}, 8, 1, 2, true)).?;
+    defer state.deinit();
+    const l = &state.locals[0];
+    try l.appendRow(0, 1, 0, "k", &.{});
+    const chain = &l.writer.chains[0];
+    chain.segments.items[0].count = std.math.maxInt(u32);
+    try l.appendRow(0, 2, 0, "k", &.{});
+    try testing.expectEqual(@as(u64, 1 << 32), chain.segments.items[0].count);
+    chain.segments.items[0].count = std.math.maxInt(u64);
+    const used = chain.tail.?.len;
+    const digest = l.writer.digest;
+    try testing.expectError(error.ExceededMemoryBudget, l.writer.append(0, 3, 0, "k", &.{}));
+    try testing.expectEqual(used, chain.tail.?.len);
+    try testing.expectEqual(digest, l.writer.digest);
+    try testing.expectEqual(@as(u64, 2), chain.records);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), chain.segments.items[0].count);
+
+    // The reader keeps the whole count: it neither wraps at 2^32 nor stops early, it reports a segment that claims more
+    // records than the chunks hold.
+    chain.segments.items[0].count = (1 << 32) + 2;
+    var cur = try state.reader(testing.allocator, 0);
+    defer cur.deinit(testing.allocator);
+    try testing.expect((try cur.next()) != null);
+    try testing.expect((try cur.next()) != null);
+    try testing.expectError(error.BadRecord, cur.next());
 }

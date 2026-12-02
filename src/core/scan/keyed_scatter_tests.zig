@@ -12,6 +12,7 @@ const keyed = @import("../owner_keyed.zig");
 const plan_impl = @import("plan.zig");
 const execute = @import("execute.zig");
 const keyed_scatter = @import("keyed_scatter.zig");
+const expr_ast = @import("../expr/ast.zig");
 const types = @import("types.zig");
 const loadFixture = @import("test_support.zig").loadFixture;
 const MultiAggArgs = types.MultiAggArgs;
@@ -542,4 +543,207 @@ test "keyed scatter: key images match the established serializer over flat and c
     }
     const bad: eval.Batch.Column = .{ .string = .{ .values = &.{}, .codes = &.{9}, .dict = &dict } };
     try testing.expectError(error.BadColumn, keyed_scatter.appendKey(&list, a, bad, 0, false));
+}
+
+test "keyed scatter: positions that could name two rows are declined before anything is written" {
+    // The last representable and the first unrepresentable counts, as pure boundaries...
+    const limit = keyed_scatter.position_limit;
+    try testing.expect(keyed_scatter.positionsFit(limit, limit));
+    try testing.expect(!keyed_scatter.positionsFit(limit + 1, 1));
+    try testing.expect(!keyed_scatter.positionsFit(1, limit + 1));
+    try testing.expect(keyed_scatter.positionsFit(0, 0));
+    // ...and through admission, over metadata that says what the row groups hold.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fx = try Fixture.build(a, 1, 2, 8, null, false);
+    const key: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } };
+    const call: expr_agg.AggCall = .{ .func = .count, .alias = "c", .result = .i64, .where = null, .arg = null };
+    var work: [2]types.WorkItem = undefined;
+    for (&work, 0..) |*item, rg| item.* = .{
+        .file = 0,
+        .rg = rg,
+        .agg_start = 0,
+        .agg_len = 1,
+        .columns = undefined,
+        .accumulators = &.{},
+    };
+    const args = argsFor(fx, queries[0], 1, 0);
+    const rows = &fx.metas[0].row_groups.items[1].num_rows;
+    const cases = [_]struct { rows: i64, position: ?u64, reason: keyed.Probe.Reason }{
+        .{ .rows = 1 << 32, .position = null, .reason = .none },
+        .{ .rows = (1 << 32) + 1, .position = null, .reason = .positions },
+        .{ .rows = -1, .position = null, .reason = .positions },
+        .{ .rows = 8, .position = 5, .reason = .subgroups },
+    };
+    for (cases) |c| {
+        rows.* = c.rows;
+        work[0].position = c.position;
+        var reason: keyed.Probe.Reason = .none;
+        const layout = try keyed_scatter.admit(a, args, fx.metas, &work, &.{call}, &.{key}, &reason);
+        try testing.expectEqual(c.reason == .none, layout != null);
+        try testing.expectEqual(c.reason, reason);
+    }
+}
+
+/// Counts live bytes and enforces a cap while armed, so a test can see what a stretch of code allocated, and fail any
+/// allocation past what it was funded for.
+const Tracking = struct {
+    child: std.mem.Allocator,
+    live: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+    base: usize = 0,
+    /// Live bytes allowed while armed; `maxInt` is unarmed.
+    cap: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn allocator(t: *Tracking) std.mem.Allocator {
+        return .{ .ptr = t, .vtable = &vtable };
+    }
+
+    fn grow(t: *Tracking, by: usize) bool {
+        const now = t.live.fetchAdd(by, .monotonic) + by;
+        if (now > t.cap.load(.monotonic)) {
+            _ = t.live.fetchSub(by, .monotonic);
+            return false;
+        }
+        var peak = t.peak.load(.monotonic);
+        while (now > peak) peak = t.peak.cmpxchgWeak(peak, now, .monotonic, .monotonic) orelse break;
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const t: *Tracking = @ptrCast(@alignCast(ctx));
+        if (!t.grow(len)) return null;
+        return t.child.rawAlloc(len, alignment, ret) orelse {
+            _ = t.live.fetchSub(len, .monotonic);
+            return null;
+        };
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const t: *Tracking = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !t.grow(new_len - memory.len)) return false;
+        if (!t.child.rawResize(memory, alignment, new_len, ret)) {
+            if (new_len > memory.len) _ = t.live.fetchSub(new_len - memory.len, .monotonic);
+            return false;
+        }
+        if (new_len < memory.len) _ = t.live.fetchSub(memory.len - new_len, .monotonic);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const t: *Tracking = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !t.grow(new_len - memory.len)) return null;
+        const p = t.child.rawRemap(memory, alignment, new_len, ret) orelse {
+            if (new_len > memory.len) _ = t.live.fetchSub(new_len - memory.len, .monotonic);
+            return null;
+        };
+        if (new_len < memory.len) _ = t.live.fetchSub(memory.len - new_len, .monotonic);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const t: *Tracking = @ptrCast(@alignCast(ctx));
+        t.child.rawFree(memory, alignment, ret);
+        _ = t.live.fetchSub(memory.len, .monotonic);
+    }
+};
+
+/// Leaves the pass `credit` bytes of the ledger and the heap `credit` plus a little slack, for exactly as long as it
+/// runs, and notes what the ledger held when it began and when everything it drew had come back.
+const Squeeze = struct {
+    track: *Tracking,
+    credit: usize,
+    saved: usize = 0,
+    used_enter: usize = 0,
+    used_exit: usize = 0,
+    heap_enter: usize = 0,
+    heap_peak: usize = 0,
+    entered: bool = false,
+    exited: bool = false,
+
+    const slack = 4096;
+
+    fn tap(self: *Squeeze) keyed.Probe.Tap {
+        return .{ .ctx = self, .call = call };
+    }
+
+    fn call(ctx: *anyopaque, phase: keyed.Probe.Tap.Phase, ledger: *core_memory.SharedBudget) void {
+        const self: *Squeeze = @ptrCast(@alignCast(ctx));
+        switch (phase) {
+            .enter => {
+                self.entered = true;
+                self.saved = ledger.limit;
+                self.used_enter = ledger.used.load(.monotonic);
+                ledger.limit = self.used_enter + self.credit;
+                self.heap_enter = self.track.live.load(.monotonic);
+                self.track.peak.store(self.heap_enter, .monotonic);
+                self.track.cap.store(self.heap_enter + self.credit + slack, .monotonic);
+            },
+            .exit => {
+                self.exited = true;
+                self.track.cap.store(std.math.maxInt(usize), .monotonic);
+                self.heap_peak = self.track.peak.load(.monotonic);
+                self.used_exit = ledger.used.load(.monotonic);
+                ledger.limit = self.saved;
+            },
+        }
+    }
+};
+
+test "keyed scatter: with little credit left a long work list is refused before it is allocated, on either ledger" {
+    var tracking: Tracking = .{ .child = testing.allocator };
+    const gpa = tracking.allocator();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 20,000 work items: their per-item arrays alone are several hundred KiB.
+    const fx = try Fixture.build(a, 1, 20_000, 8, null, false);
+    const q = queries[0];
+    var want = try execute.prepareAggregate(gpa, a, argsFor(fx, q, 4, 0), false);
+    defer want.deinit(gpa);
+    for ([_]bool{ false, true }) |supplied| for ([_]usize{ 16 << 10, 64 << 10, 512 << 10, 2 << 20 }) |credit| {
+        var ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+        var squeeze: Squeeze = .{ .track = &tracking, .credit = credit };
+        var probe: keyed.Probe = .{ .tap = squeeze.tap() };
+        var args = argsFor(fx, q, 4, 0);
+        args.keyed_records = true;
+        args.keyed_probe = &probe;
+        if (supplied) args.ledger = &ledger;
+        var got = try execute.prepareAggregate(gpa, a, args, false);
+        defer got.deinit(gpa);
+        try testing.expect(squeeze.entered and squeeze.exited);
+        try testing.expectEqual(keyed.Probe.Outcome.refused, probe.outcome);
+        try testing.expectEqual(keyed.Probe.Reason.funding, probe.reason);
+        // The heap never grew past the credit the ledger had left (plus a few unfunded words), and every byte the pass
+        // drew was back before the established scan began.
+        try testing.expect(squeeze.heap_peak - squeeze.heap_enter <= credit + Squeeze.slack);
+        try testing.expectEqual(squeeze.used_enter, squeeze.used_exit);
+        try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+    };
+}
+
+test "keyed scatter: the pass's scan decodes against the effective ledger, supplied or private, and shares no state" {
+    var supplied: core_memory.SharedBudget = .{ .limit = 1 << 20 };
+    var private: core_memory.SharedBudget = .{ .limit = 2 << 20 };
+    var taken: std.EnumSet(types.FastPath) = .{};
+    var probe: keyed.Probe = .{};
+    var base: MultiAggArgs = .{ .inputs = &.{}, .aggregate = "", .keyed_records = true, .keyed_probe = &probe };
+    base.taken = &taken;
+    for ([_]?*core_memory.SharedBudget{ &supplied, null }) |own| {
+        var args = base;
+        args.ledger = own;
+        // The effective ledger is the query's when it has one, else the private one: the pass's scan gets exactly it.
+        const effective = own orelse &private;
+        const pass = keyed_scatter.passArgs(args, effective);
+        try testing.expectEqual(@as(?*core_memory.SharedBudget, effective), pass.ledger);
+        try testing.expectEqual(@as(?*std.EnumSet(types.FastPath), null), pass.taken);
+        try testing.expect(pass.diag == null and pass.failure_probe == null and pass.keyed_probe == null);
+        try testing.expect(!pass.keyed_records);
+        // The established scan keeps what it had.
+        try testing.expectEqual(own, args.ledger);
+        try testing.expect(args.taken != null and args.keyed_probe != null and args.keyed_records);
+    }
 }

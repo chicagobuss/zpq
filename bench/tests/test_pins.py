@@ -225,8 +225,8 @@ class PinScoring(unittest.TestCase):
         import json
         from bench import score
 
-        long_check = "row 0 sum_charge mismatch: " + ("x" * 170) + " | TAIL_CHECK_TOKEN_98765"
-        long_reason = "answer diff: " + ("y" * 170) + " | TAIL_REASON_TOKEN_43210"
+        long_check = "  row 0 sum_charge mismatch: " + ("x" * 170) + " | TAIL_CHECK_TOKEN_98765  "
+        long_reason = "  answer diff: " + ("y" * 170) + " | TAIL_REASON_TOKEN_43210  "
         self.assertGreater(len(long_check), 200)
         self.assertGreater(len(long_reason), 200)
         planned_cases = ["pdsh/publisher-sf1/6", "expr/unpinned/long_reason"]
@@ -238,19 +238,29 @@ class PinScoring(unittest.TestCase):
         )
         scored = score.score(self._header(), records, planned_cases)
         payload = json.loads(json.dumps(scored))
+
+        def assert_structured():
+            self.assertEqual(payload["cells"]["pdsh/publisher-sf1/6"]["duckdb20"]["failed"], f"wrong: {long_check}")
+            self.assertEqual(payload["cells"]["expr/unpinned/long_reason"]["polars"]["failed"], f"wrong: {long_reason}")
+            reasons = {(x["case"], x["engine"]): x for x in payload["ship_bar"]["rival_incorrect"]}
+            self.assertEqual(reasons[("pdsh/publisher-sf1/6", "duckdb20")]["label"],
+                             "rival answer incorrect: not timed")
+            self.assertEqual(reasons[("pdsh/publisher-sf1/6", "duckdb20")]["reason"], long_check)
+            self.assertEqual(reasons[("expr/unpinned/long_reason", "polars")]["reason"], long_reason)
+
+        assert_structured()
         rendered = score.render(payload)
-        self.assertEqual(payload["cells"]["pdsh/publisher-sf1/6"]["duckdb20"]["failed"], f"wrong: {long_check}")
-        self.assertEqual(payload["cells"]["expr/unpinned/long_reason"]["polars"]["failed"], f"wrong: {long_reason}")
-        reasons = {(x["case"], x["engine"]): x for x in payload["ship_bar"]["rival_incorrect"]}
-        self.assertEqual(reasons[("pdsh/publisher-sf1/6", "duckdb20")]["label"],
-                         "rival answer incorrect: not timed")
-        self.assertEqual(reasons[("pdsh/publisher-sf1/6", "duckdb20")]["reason"], long_check)
-        self.assertEqual(reasons[("expr/unpinned/long_reason", "polars")]["reason"], long_reason)
+        assert_structured()
         self.assertIn("rival answer incorrect: not timed", rendered)
         self.assertIn(f"({long_check[:160]})", rendered)
         self.assertIn(f"({long_reason[:160]})", rendered)
         self.assertNotIn("TAIL_CHECK_TOKEN_98765", rendered)
         self.assertNotIn("TAIL_REASON_TOKEN_43210", rendered)
+        self.assertEqual(score.failure_reason({"failed": "wrong:   keep  "}), "  keep  ")
+        self.assertEqual(score.failure_reason({"failed": "wrong:legacy"}), "legacy")
+        self.assertEqual(score.failure_reason({"failed": "wrong: "}), "")
+        self.assertEqual(score.failure_reason({"failed": "wrong:"}), "")
+        self.assertEqual(score.failure_reason({"failed": "wrong"}), "")
 
 
 class PinnedJudgeRoundTrip(unittest.TestCase):

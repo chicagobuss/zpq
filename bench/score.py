@@ -51,8 +51,10 @@ def is_rival_runtime_failure(entry):
 
 def failure_reason(entry):
     failed = entry.get("failed", "")
+    if failed.startswith("wrong: "):
+        return failed[len("wrong: "):]
     if failed.startswith("wrong:"):
-        return failed[len("wrong:"):].strip()
+        return failed[len("wrong:"):]
     return ""
 
 

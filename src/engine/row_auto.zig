@@ -36,8 +36,8 @@ const map_unit: usize = 2 << 20;
 /// Bytes of a run entry (`row_sample_sort.Entry`) and of a gather entry (`rank.RankEntry`), as laid out.
 const entry_bytes: usize = 48;
 
-/// What a query's shape costs the run, from its footers alone: the row groups it would rank, and the widths of the
-/// columns it reads. Every figure errs high, so that a run funded by it fits.
+/// What a query's shape costs the run, from its footers alone: the row groups it would rank, and the maximum lane and
+/// decode storage across all non-pruned row groups. Every figure errs high, so that a run funded by it fits.
 pub const Geometry = struct {
     /// The row groups the filter's statistics leave, their rows, and the most rows in one.
     groups: usize = 0,
@@ -49,27 +49,216 @@ pub const Geometry = struct {
     /// row group before any cut exists, would read several. Where the statistics prove nothing, all of them.
     heap_groups: usize = 0,
     heap_rows: usize = 0,
-    /// Bytes a row holds while the scan decodes it: every column the query reads, one lane each.
-    scan_width: usize = 0,
-    /// Bytes beyond a key's 16 inline ones that a kept row's key holds (a string key's tail).
-    key_width: usize = 0,
-    /// Bytes a row of the answer holds.
-    out_width: usize = 0,
+    /// Worst-case Pass-1 `w.decode` bump bytes across non-pruned row groups.
+    max_scan_bytes: usize = 0,
+    /// Worst-case normalized key tail bytes per row (beyond the 16 inline prefix bytes, including escaping).
+    max_key_tail: usize = 0,
+    /// Worst-case Pass-2 single-column `GatherTask.readWhole` decode bytes across non-pruned row groups.
+    max_gather_bytes: usize = 0,
+    /// Worst-case per-row output value + def-level slot bytes across non-pruned row groups.
+    max_out_fixed: usize = 0,
+    /// Worst-case per-row expanded string/FLBA output payload bytes across non-pruned row groups.
+    max_out_payload: usize = 0,
+    /// Number of projected output columns (`specs.len`).
+    out_cols: usize = 0,
+    /// True when any non-pruned row group lacks footer metadata to bound expanded string/FLBA storage.
+    insufficient: bool = false,
 };
 
-/// One lane of column `ci` of a row group, in bytes: a numeric lane, or a string's slice and its average length.
-fn laneWidth(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize) usize {
-    const cm = rg.columns.items[ci].meta_data orelse return 16;
-    if (meta.getColumnSchema(cm.path_in_schema.items)) |element| {
-        if (decimal_mod.exactKind(&element) != null) return 16;
+const ColSize = struct {
+    fixed: usize = 0,
+    payload: usize = 0,
+    kept_payload: usize = 0,
+    chunk_bytes: usize = 0,
+    is_string: bool = false,
+    is_delta: bool = false,
+    insufficient: bool = false,
+};
+
+fn isDictionaryEncoded(cm: *const schema.ColumnMetaData) bool {
+    if (cm.dictionary_page_offset != null) return true;
+    for (cm.encodings.items) |enc| {
+        if (enc == .RLE_DICTIONARY or enc == .PLAIN_DICTIONARY) return true;
     }
-    return switch (cm.type) {
-        .BOOLEAN => 1,
-        .INT32, .FLOAT => 4,
-        .INT64, .DOUBLE => 8,
-        .INT96, .FIXED_LEN_BYTE_ARRAY => 16,
-        .BYTE_ARRAY => 16 +| @as(usize, @intCast(@max(cm.total_uncompressed_size, 0))) / @max(@as(usize, @intCast(@max(rg.num_rows, 1))), 1),
-    };
+    if (cm.encoding_stats) |es| {
+        for (es.items) |s| {
+            if (s.count <= 0) continue;
+            if (s.page_type == @backingInt(schema.PageType.DICTIONARY_PAGE)) return true;
+            if (s.encoding == @backingInt(schema.Encoding.RLE_DICTIONARY) or
+                s.encoding == @backingInt(schema.Encoding.PLAIN_DICTIONARY)) return true;
+        }
+    }
+    return false;
+}
+
+fn isDeltaByteArray(cm: *const schema.ColumnMetaData) bool {
+    for (cm.encodings.items) |enc| {
+        if (enc == .DELTA_BYTE_ARRAY) return true;
+    }
+    if (cm.encoding_stats) |es| {
+        for (es.items) |s| {
+            if (s.count > 0 and s.encoding == @backingInt(schema.Encoding.DELTA_BYTE_ARRAY)) return true;
+        }
+    }
+    return false;
+}
+
+/// Expanded per-row and chunk sizing for column `ci` in `rg` using footer metadata alone.
+fn colSize(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize) ColSize {
+    if (rg.num_rows <= 0) return .{};
+    const rows: usize = @intCast(rg.num_rows);
+    if (ci >= rg.columns.items.len) return .{ .fixed = 16, .insufficient = true };
+    const cm = &(rg.columns.items[ci].meta_data orelse return .{ .fixed = 16, .insufficient = true });
+    if (cm.total_uncompressed_size < 0) return .{ .fixed = 16, .insufficient = true };
+    const uncomp: usize = @intCast(cm.total_uncompressed_size);
+
+    const elem = meta.getColumnSchema(cm.path_in_schema.items);
+    if (elem) |e| {
+        if (decimal_mod.exactKind(&e) != null) return .{ .fixed = 16, .chunk_bytes = uncomp };
+        if (schema.isFloat16(e)) return .{ .fixed = 8, .chunk_bytes = uncomp };
+    }
+
+    switch (cm.type) {
+        .BOOLEAN => return .{ .fixed = 1, .chunk_bytes = uncomp },
+        .INT32, .FLOAT => return .{ .fixed = 4, .chunk_bytes = uncomp },
+        .INT64, .DOUBLE => return .{ .fixed = 8, .chunk_bytes = uncomp },
+        .INT96 => return .{ .fixed = 16, .chunk_bytes = uncomp },
+        .FIXED_LEN_BYTE_ARRAY => {
+            const tl = if (elem) |e| (e.type_length orelse 0) else 0;
+            if (tl <= 0) return .{ .fixed = 16, .chunk_bytes = uncomp, .is_string = true, .insufficient = true };
+            const width: usize = @intCast(tl);
+            return .{
+                .fixed = 16,
+                .payload = width,
+                .kept_payload = width,
+                .chunk_bytes = uncomp,
+                .is_string = true,
+            };
+        },
+        .BYTE_ARRAY => {
+            var stat_len: usize = 0;
+            var has_bounds = false;
+            var truncated = false;
+            var distinct: ?usize = null;
+            var non_null: usize = rows;
+            var all_null = false;
+            if (cm.statistics) |s| {
+                const min_b = s.min_value orelse s.min;
+                const max_b = s.max_value orelse s.max;
+                if (min_b != null and max_b != null) {
+                    has_bounds = true;
+                    stat_len = @max(min_b.?.len, max_b.?.len);
+                }
+                if (s.is_min_value_exact == false or s.is_max_value_exact == false) truncated = true;
+                if (s.distinct_count) |d| {
+                    if (d > 0) distinct = @intCast(d);
+                }
+                if (s.null_count) |nc| {
+                    const nulls: usize = if (nc <= 0) 0 else @min(@as(usize, @intCast(nc)), rows);
+                    non_null = rows -| nulls;
+                    all_null = cm.writer_stats == .trust and non_null == 0;
+                }
+            }
+            if (all_null) {
+                return .{ .fixed = 16, .payload = 0, .kept_payload = 0, .chunk_bytes = uncomp, .is_string = true };
+            }
+            const is_delta = isDeltaByteArray(cm);
+            if (is_delta) {
+                // Prefix-compressed DELTA_BYTE_ARRAY can expand to O(rows * uncomp) with no footer bound.
+                return .{
+                    .fixed = 16,
+                    .payload = uncomp,
+                    .kept_payload = uncomp,
+                    .chunk_bytes = uncomp,
+                    .is_string = true,
+                    .is_delta = true,
+                    .insufficient = true,
+                };
+            }
+            if (!isDictionaryEncoded(cm)) {
+                const avg = std.math.divCeil(usize, uncomp, rows) catch uncomp;
+                const non_null_avg = if (non_null > 0) (std.math.divCeil(usize, uncomp, non_null) catch uncomp) else 0;
+                return .{
+                    .fixed = 16,
+                    .payload = avg,
+                    .kept_payload = @max(non_null_avg, stat_len),
+                    .chunk_bytes = uncomp,
+                    .is_string = true,
+                };
+            }
+
+            // Dictionary-encoded BYTE_ARRAY: `total_uncompressed_size` sums dictionary + index pages, so dividing by
+            // `rows` misses repeated long strings. Use statistics/distinct_count where trusted, else mark insufficient.
+            const dict_upper: usize = if (cm.codec == .UNCOMPRESSED and cm.dictionary_page_offset != null and
+                cm.data_page_offset > cm.dictionary_page_offset.?)
+                @min(uncomp, @as(usize, @intCast(cm.data_page_offset - cm.dictionary_page_offset.?)))
+            else
+                uncomp;
+            const trusted_bounds = has_bounds and !truncated and cm.writer_stats == .trust;
+            // Detect truncated/synthetic bounds (0 or 1 byte) that contradict a large dictionary payload.
+            const contradiction = trusted_bounds and distinct == null and ((stat_len == 0 and
+                (if (cm.codec == .UNCOMPRESSED) dict_upper > 64 else uncomp > rows +| 4096)) or
+                (stat_len == 1 and
+                    (if (cm.codec == .UNCOMPRESSED) dict_upper > 2048 else uncomp > rows *| 2 +| 6144)));
+            if ((!trusted_bounds and distinct == null) or contradiction) {
+                return .{
+                    .fixed = 16,
+                    .payload = dict_upper,
+                    .kept_payload = dict_upper,
+                    .chunk_bytes = uncomp,
+                    .is_string = true,
+                    .insufficient = true,
+                };
+            }
+            const from_stats: usize = if (trusted_bounds) stat_len else 0;
+            const from_distinct: usize = if (distinct) |d| blk: {
+                if (cm.codec == .UNCOMPRESSED and cm.dictionary_page_offset != null and
+                    cm.data_page_offset > cm.dictionary_page_offset.?)
+                {
+                    break :blk std.math.divCeil(usize, dict_upper, d) catch dict_upper;
+                }
+                const bytes = if (trusted_bounds) uncomp -| (rows *| 5) else uncomp;
+                break :blk std.math.divCeil(usize, bytes, d) catch bytes;
+            } else 0;
+            const from_rows: usize = if (non_null > 0)
+                (std.math.divCeil(usize, uncomp, non_null) catch uncomp)
+            else
+                (std.math.divCeil(usize, uncomp, rows) catch uncomp);
+            const est = @max(@max(from_stats, from_distinct), from_rows);
+            return .{
+                .fixed = 16,
+                .payload = est,
+                .kept_payload = est,
+                .chunk_bytes = uncomp,
+                .is_string = true,
+            };
+        },
+    }
+}
+
+/// Models Zig's `std.heap.ArenaAllocator` over `huge_pages.Region`: when `rg_arena` is no longer the last block on
+/// `w.decode` (because `late` allocated after it), a growth allocates a new node of `1.5 * (cap + need)`. When it is
+/// last, `ArenaAllocator` bumps `end_index` before `rawResize` to `aligned_used + 2 * need`.
+fn arenaAlloc(cap: *usize, used: *usize, is_last: *bool, bump: *usize, need: usize) void {
+    if (need == 0) return;
+    const aligned_used = std.mem.alignForward(usize, used.*, 8);
+    if (aligned_used +| need <= cap.*) {
+        used.* = aligned_used +| need;
+        return;
+    }
+    if (is_last.* and cap.* > 0) {
+        const new_cap = aligned_used +| need +| need;
+        bump.* +|= new_cap - cap.*;
+        cap.* = new_cap;
+        used.* = new_cap;
+        return;
+    }
+    const big = cap.* +| need +| 128;
+    const new_cap = big +| big / 2;
+    bump.* +|= new_cap;
+    cap.* = new_cap;
+    used.* = need;
+    is_last.* = true;
 }
 
 /// The shape of the row groups the query will read: those its filter's statistics do not rule out (`prune`, as the scan
@@ -84,8 +273,17 @@ pub fn geometry(
     keys: []const rank.RowSortKey,
     keep: usize,
 ) Geometry {
-    var g: Geometry = .{};
-    var widest: ?struct { meta: *const schema.FileMetaData, rg: *const schema.RowGroup } = null;
+    var g: Geometry = .{ .out_cols = specs.len };
+    var filter_buf: [2048]u8 = undefined;
+    var filter_fba = std.heap.FixedBufferAllocator.init(&filter_buf);
+    var filter_cols: std.ArrayList(usize) = .empty;
+    var all_fetch_filter = false;
+    if (filter) |f| {
+        f.collectColumns(&filter_cols, filter_fba.allocator()) catch {
+            all_fetch_filter = true;
+        };
+    }
+
     // The serial heap's own order and cut, from footers: `items` are most promising first when the heap's bounds exist.
     var held: usize = 0;
     var cut: ?rank.SortCell = null;
@@ -97,11 +295,77 @@ pub fn geometry(
         const rows: usize = @intCast(@max(rg.num_rows, 0));
         g.groups += 1;
         g.rows +|= rows;
-        if (rows >= g.max_rows) {
-            g.max_rows = rows;
-            widest = .{ .meta = meta, .rg = rg };
+        g.max_rows = @max(g.max_rows, rows);
+        if (rows > 0) {
+            // Pass-1 `w.decode` bump usage across filter columns and ordered key columns for this row group.
+            var bump: usize = 4096;
+            if (filter != null) {
+                bump +|= rows / 8 +| 4096;
+                for (fetch, 0..) |needed, ci| {
+                    if (!needed) continue;
+                    const in_filter = all_fetch_filter or std.mem.indexOfScalar(usize, filter_cols.items, ci) != null;
+                    if (!in_filter) continue;
+                    const is_key = for (keys) |k| {
+                        if (k.spec == .passthrough and k.spec.passthrough.ci == ci) break true;
+                    } else false;
+                    if (is_key) continue;
+                    const c = colSize(meta, rg, ci);
+                    if (c.is_delta) g.insufficient = true;
+                    const raw = rows *| (c.fixed +| 4) +| (if (c.is_delta) rows *| c.payload else c.chunk_bytes);
+                    bump +|= raw +| raw / 2;
+                }
+            }
+            var rg_cap: usize = 4096;
+            var rg_used: usize = 4096;
+            var rg_is_last = false;
+            var rg_key_encoded: usize = 0;
+            for (keys) |key| switch (key.spec) {
+                .passthrough => |pt| {
+                    const c = colSize(meta, rg, pt.ci);
+                    if (c.insufficient) g.insufficient = true;
+                    const late_raw = rows *| (c.fixed +| 4) +|
+                        (if (c.is_delta) rows *| c.payload else c.chunk_bytes);
+                    bump +|= late_raw +| late_raw / 2;
+                    rg_is_last = false;
+                    arenaAlloc(&rg_cap, &rg_used, &rg_is_last, &bump, rows *| c.fixed);
+                    if (c.is_string) arenaAlloc(&rg_cap, &rg_used, &rg_is_last, &bump, rows *| c.payload);
+                    arenaAlloc(&rg_cap, &rg_used, &rg_is_last, &bump, rows *| 4);
+                    // Worst-case escaped normalized key: 1 null marker + 2*L escaped bytes + 2 terminator bytes.
+                    rg_key_encoded +|= if (c.is_string) 2 *| c.kept_payload +| 3 else c.fixed +| 1;
+                },
+                .computed => {
+                    bump +|= rows *| 24;
+                    rg_key_encoded +|= 17;
+                },
+            };
+            g.max_scan_bytes = @max(g.max_scan_bytes, bump);
+            g.max_key_tail = @max(g.max_key_tail, rg_key_encoded -| 16);
+
+            // Pass-2 `GatherTask.readWhole` and winner output accumulation for this row group.
+            var rg_out_fixed: usize = 0;
+            var rg_out_payload: usize = 0;
+            for (specs) |spec| switch (spec) {
+                .passthrough => |pt| {
+                    const c = colSize(meta, rg, pt.ci);
+                    if (c.insufficient) g.insufficient = true;
+                    const task_raw = rows *| (c.fixed +| 4) +|
+                        (if (c.is_delta) rows *| c.payload else c.chunk_bytes);
+                    g.max_gather_bytes = @max(g.max_gather_bytes, task_raw +| task_raw / 2);
+                    rg_out_fixed +|= c.fixed +| 4;
+                    if (c.is_string) rg_out_payload +|= c.kept_payload;
+                },
+                .computed => {
+                    g.max_gather_bytes = @max(g.max_gather_bytes, rows *| 24);
+                    rg_out_fixed +|= 20;
+                },
+            };
+            g.max_out_fixed = @max(g.max_out_fixed, rg_out_fixed);
+            g.max_out_payload = @max(g.max_out_payload, rg_out_payload);
         }
-        if (keys.len > 0 and held >= keep and cut_known) if (item.best) |best| if (cut) |c| if (rank.sortsAfter(keys[0], best, c)) continue;
+
+        if (keys.len > 0 and held >= keep and cut_known) {
+            if (item.best) |best| if (cut) |c| if (rank.sortsAfter(keys[0], best, c)) continue;
+        }
         g.heap_groups += 1;
         g.heap_rows +|= rows;
         if (held < keep) {
@@ -112,42 +376,37 @@ pub fn geometry(
             } else cut_known = false;
         }
     }
-    const w = widest orelse return g;
-    for (fetch, 0..) |needed, ci| if (needed and ci < w.rg.columns.items.len) {
-        g.scan_width +|= laneWidth(w.meta, w.rg, ci);
-    };
-    for (specs) |spec| switch (spec) {
-        .passthrough => |pt| if (pt.ci < w.rg.columns.items.len) {
-            g.out_width +|= laneWidth(w.meta, w.rg, pt.ci);
-        },
-        .computed => g.out_width +|= 16,
-    };
-    for (keys) |key| switch (key.spec) {
-        .passthrough => |pt| if (pt.ci < w.rg.columns.items.len) {
-            g.key_width +|= laneWidth(w.meta, w.rg, pt.ci);
-        },
-        .computed => g.key_width +|= 16,
-    };
     return g;
 }
 
-/// Bytes the run holds at its peak for `workers` of them, over `keep` (`maxInt` for no LIMIT): the workers' decode
-/// regions, their entries and key tails, the merge's copy and the sort's target, the winners' entries, and the gather's
-/// whole decoded chunks, all counted as if at once.
+/// Peak bytes the run holds for `workers` of them, over `keep` (`maxInt` for no LIMIT). Pass 1 (`rank`) releases
+/// worker decode regions, entries and tails via `run.release()` and `order.deinit()` before Pass 2 (`gather`) runs,
+/// so peak is `max(pass1_scan, pass1_merge, pass2_gather)`.
 pub fn runBytes(g: Geometry, keep: usize, workers: usize, threads: usize) usize {
     const w = @max(workers, 1);
-    const region = roundUp(g.max_rows *| (g.scan_width +| 4)) +| map_unit;
+    const region = roundUp(g.max_scan_bytes) +| map_unit;
     // One worker may take a row group more than its share.
     const own_rows = @min(g.rows, ((std.math.divCeil(usize, g.groups, w) catch 1) +| 1) *| g.max_rows);
     const entries = @min(own_rows, keep *| 2);
-    const kept = w *| (entries *| (entry_bytes + entry_bytes / 2 +| g.key_width));
+    const worker_entries = entries *| (entry_bytes + entry_bytes / 2);
+    const tail_floor = if (g.max_key_tail > 0) @min(own_rows *| 2 *| g.max_key_tail, map_unit) else 0;
+    const tail_rows_scan = @min(own_rows *| 2, keep *| 4);
+    const worker_tails_scan = @max(tail_rows_scan *| g.max_key_tail, tail_floor);
+    const tail_rows_merge = @min(own_rows *| 3 / 2, keep *| 3);
+    const worker_tails_merge = @max(tail_rows_merge *| g.max_key_tail, tail_floor);
     const retained = @min(g.rows, w *| @min(keep, own_rows));
-    const merge = retained *| (2 * entry_bytes);
     const winners = @min(keep, g.rows);
-    const answer = winners *| (entry_bytes +| 16 +| g.out_width);
-    const runners = @min(@max(threads, 1), g.groups);
-    const gather = runners *| g.max_rows *| (g.out_width +| 4);
-    return w *| region +| kept +| merge +| answer +| gather;
+
+    const pass1_scan = w *| (region +| worker_entries +| worker_tails_scan);
+    const pass1_merge = w *| (region +| worker_tails_merge) +|
+        @max(w *| worker_entries +| retained *| entry_bytes, retained *| (2 * entry_bytes) +| winners *| 64);
+
+    const gather_tasks = g.groups *| @max(g.out_cols, 1);
+    const runners = @min(@max(threads, 1), gather_tasks);
+    const gather = runners *| g.max_gather_bytes;
+    const answer = winners *| (64 +| 2 *| g.max_out_fixed +| g.max_out_payload +| g.max_out_payload / 2);
+    const pass2_gather = gather +| answer;
+    return @max(@max(pass1_scan, pass1_merge), pass2_gather);
 }
 
 fn roundUp(n: usize) usize {
@@ -182,6 +441,7 @@ pub const Input = struct {
 /// The workers to run on when the cost region admits the run, else null (the default's route stands).
 pub fn choose(in: Input) ?usize {
     if (in.disabled or in.legacy_gather or !in.eligible or !in.limited) return null;
+    if (in.geo.insufficient) return null;
     if (in.keep < keep_min or in.keep > keep_max) return null;
     if (in.geo.heap_rows / rows_per_keep < in.keep) return null;
     const want = @min(in.threads, in.geo.heap_groups);
@@ -193,6 +453,7 @@ pub fn choose(in: Input) ?usize {
 /// Workers for the run that answers a query the serial heap was refused for memory (`print.printRows`): as many as
 /// are funded, at least one. The refusal is the outcome the run may only improve.
 pub fn recoveryWorkers(in: Input) usize {
+    if (in.geo.insufficient) return 1;
     const want = @max(@min(in.threads, in.geo.groups), 1);
     return @max(fundedWorkers(in.geo, in.keep, want, in.threads, in.budget), 1);
 }
@@ -206,7 +467,17 @@ fn input(keep: usize) Input {
         .limited = true,
         .threads = 16,
         .budget = 8 << 30,
-        .geo = .{ .groups = 10, .rows = 10_000_000, .max_rows = 1_000_000, .heap_groups = 10, .heap_rows = 10_000_000, .scan_width = 16, .out_width = 16 },
+        .geo = .{
+            .groups = 10,
+            .rows = 10_000_000,
+            .max_rows = 1_000_000,
+            .heap_groups = 10,
+            .heap_rows = 10_000_000,
+            .max_scan_bytes = 24 << 20,
+            .max_gather_bytes = 24 << 20,
+            .max_out_fixed = 16,
+            .out_cols = 2,
+        },
     };
 }
 
@@ -257,7 +528,17 @@ test "the cost region needs rows enough beyond the keep and two funded workers" 
     const t = std.testing;
     var in = input(100_000);
     in.legacy_gather = false;
-    in.geo = .{ .groups = 11, .rows = 1_000_000, .max_rows = 100_000, .heap_groups = 11, .heap_rows = 1_000_000, .scan_width = 16, .out_width = 16 };
+    in.geo = .{
+        .groups = 11,
+        .rows = 1_000_000,
+        .max_rows = 100_000,
+        .heap_groups = 11,
+        .heap_rows = 1_000_000,
+        .max_scan_bytes = 8 << 20,
+        .max_gather_bytes = 8 << 20,
+        .max_out_fixed = 16,
+        .out_cols = 2,
+    };
     try t.expect(choose(in) != null);
     in.geo.heap_rows = 999_999;
     try t.expect(choose(in) == null);
@@ -276,7 +557,6 @@ test "funding picks the most workers the ledger holds, and none when two do not 
     const t = std.testing;
     var in = input(100_000);
     in.legacy_gather = false;
-    in.geo = .{ .groups = 10, .rows = 10_000_000, .max_rows = 1_000_000, .heap_groups = 10, .heap_rows = 10_000_000, .scan_width = 16, .out_width = 16 };
     const two = runBytes(in.geo, in.keep, 2, 2);
     const ten = runBytes(in.geo, in.keep, 10, 10);
     try t.expect(two > 0 and ten > two);
@@ -334,4 +614,309 @@ test "the heap's reads are what its statistics leave once it holds the keep: sor
     // More than all of them: nothing is passed over.
     g = geometry(items, &metas, null, true, &fetch, &specs, &keys, 1000);
     try t.expectEqual(@as(usize, 4), g.heap_groups);
+}
+
+const TestCol = struct {
+    phys: schema.Type,
+    type_length: ?i32 = null,
+    uncomp: i64,
+    codec: schema.CompressionCodec = .SNAPPY,
+    dict_off: ?i64 = null,
+    data_off: i64 = 100,
+    encodings: []const schema.Encoding = &.{.PLAIN},
+    encoding_stats: ?[]const schema.PageEncodingStats = null,
+    stats: ?schema.Statistics = null,
+    writer_stats: @import("../core/parquet/writer_statistics.zig").Policy = .trust,
+};
+
+fn buildTestMeta(a: std.mem.Allocator, group_rows: []const i64, cols_per_rg: []const []const TestCol) !schema.FileMetaData {
+    var elems: std.ArrayList(schema.SchemaElement) = .empty;
+    const n_cols = cols_per_rg[0].len;
+    try elems.append(a, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "schema",
+        .num_children = @intCast(n_cols),
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    var names = try a.alloc([]const u8, n_cols);
+    for (0..n_cols) |ci| {
+        names[ci] = try std.fmt.allocPrint(a, "c{d}", .{ci});
+        try elems.append(a, .{
+            .type = cols_per_rg[0][ci].phys,
+            .type_length = cols_per_rg[0][ci].type_length,
+            .repetition_type = .OPTIONAL,
+            .name = names[ci],
+            .num_children = 0,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        });
+    }
+    var rgs: std.ArrayList(schema.RowGroup) = .empty;
+    var total_rows: i64 = 0;
+    for (group_rows, cols_per_rg) |nr, specs| {
+        total_rows += nr;
+        var rg_cols: std.ArrayList(schema.ColumnChunk) = .empty;
+        for (specs, 0..) |tc, ci| {
+            var encs: schema.EncodingList = .empty;
+            try encs.appendSlice(a, tc.encodings);
+            var path: schema.StringList = .empty;
+            try path.append(a, names[ci]);
+            var es_list: ?std.ArrayList(schema.PageEncodingStats) = null;
+            if (tc.encoding_stats) |es| {
+                var list: std.ArrayList(schema.PageEncodingStats) = .empty;
+                try list.appendSlice(a, es);
+                es_list = list;
+            }
+            try rg_cols.append(a, .{
+                .file_path = null,
+                .file_offset = 0,
+                .meta_data = .{
+                    .writer_stats = tc.writer_stats,
+                    .type = tc.phys,
+                    .encodings = encs,
+                    .path_in_schema = path,
+                    .codec = tc.codec,
+                    .num_values = nr,
+                    .total_uncompressed_size = tc.uncomp,
+                    .total_compressed_size = @divTrunc(tc.uncomp, 2),
+                    .data_page_offset = tc.data_off,
+                    .index_page_offset = null,
+                    .dictionary_page_offset = tc.dict_off,
+                    .statistics = tc.stats,
+                    .encoding_stats = es_list,
+                },
+            });
+        }
+        try rgs.append(a, .{ .columns = rg_cols, .total_byte_size = 0, .num_rows = nr });
+    }
+    return .{ .version = 2, .schema = elems, .num_rows = total_rows, .created_by = null, .row_groups = rgs };
+}
+
+test "dictionary-aware colSize and uneven maximum across row groups" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const s16: [16]u8 = @splat('a');
+    const s240: [240]u8 = @splat('b');
+    const s240_max: [240]u8 = @splat('z');
+    // Middle RG 1 has fewer rows than RG 0/2 (500k vs 1M) yet far wider dictionary strings (240 B vs 16 B).
+    const meta = try buildTestMeta(a, &.{ 1_000_000, 500_000, 1_000_000 }, &.{
+        &.{
+            .{ .phys = .INT64, .uncomp = 8_000_000 },
+            .{
+                .phys = .BYTE_ARRAY,
+                .uncomp = 250_000,
+                .dict_off = 4,
+                .encodings = &.{ .PLAIN, .RLE, .RLE_DICTIONARY },
+                .stats = .{ .min_value = &s16, .max_value = &s16, .distinct_count = 64 },
+            },
+        },
+        &.{
+            .{ .phys = .INT64, .uncomp = 4_000_000 },
+            .{
+                .phys = .BYTE_ARRAY,
+                .uncomp = 16_000_000,
+                .dict_off = 4,
+                .encodings = &.{ .PLAIN, .RLE, .RLE_DICTIONARY },
+                .stats = .{ .min_value = &s240, .max_value = &s240_max, .distinct_count = 65536 },
+            },
+        },
+        &.{
+            .{ .phys = .INT64, .uncomp = 8_000_000 },
+            .{
+                .phys = .BYTE_ARRAY,
+                .uncomp = 250_000,
+                .dict_off = 4,
+                .encodings = &.{ .PLAIN, .RLE, .RLE_DICTIONARY },
+                .stats = .{ .min_value = &s16, .max_value = &s16, .distinct_count = 64 },
+            },
+        },
+    });
+    const metas = [_]schema.FileMetaData{meta};
+    const items = [_]rank.RankedRG{
+        .{ .file = 0, .rg = 0, .best = null },
+        .{ .file = 0, .rg = 1, .best = null },
+        .{ .file = 0, .rg = 2, .best = null },
+    };
+    const fetch = [_]bool{ true, true };
+    const specs = [_]consumer.OutputCol{
+        .{ .passthrough = .{ .ci = 0 } },
+        .{ .passthrough = .{ .ci = 1 } },
+    };
+    const keys = [_]rank.RowSortKey{
+        .{ .spec = .{ .passthrough = .{ .ci = 1 } }, .descending = false, .unsigned = false },
+        .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false },
+    };
+    const g = geometry(&items, &metas, null, false, &fetch, &specs, &keys, 100_000);
+    try t.expect(!g.insufficient);
+    try t.expectEqual(@as(usize, 1_000_000), g.max_rows);
+    try t.expectEqual(@as(usize, 240), g.max_out_payload);
+    // Escaped key: (2 * 240 + 3) + (8 + 1) - 16 = 476 B tail per row.
+    try t.expectEqual(@as(usize, 476), g.max_key_tail);
+    // Scan bytes must reflect RG 1's 240 B * 500k expanded strings, not RG 2's 16 B * 1M.
+    try t.expect(g.max_scan_bytes >= 500_000 * 240);
+}
+
+test "insufficient dictionary metadata falls back conservatively to legacy up front" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Case 1: RLE_DICTIONARY via encoding_stats only (dict_off = null), no statistics and no distinct_count.
+    const dict_page_only = [_]schema.PageEncodingStats{
+        .{ .page_type = @backingInt(schema.PageType.DATA_PAGE), .encoding = @backingInt(schema.Encoding.RLE_DICTIONARY), .count = 1 },
+    };
+    // Case 2: Truncated string bounds (is_max_value_exact = false) without distinct_count.
+    // Case 3: Contradictory 1-byte bounds on a huge compressed dictionary chunk.
+    // Case 4: All-null dictionary chunk (non_null == 0) must remain sufficient.
+    const cases = [_]struct { tc: TestCol, expect_insufficient: bool }{
+        .{ .tc = .{ .phys = .BYTE_ARRAY, .uncomp = 2_000_000, .encodings = &.{.PLAIN}, .encoding_stats = &dict_page_only }, .expect_insufficient = true },
+        .{ .tc = .{
+            .phys = .BYTE_ARRAY,
+            .uncomp = 2_000_000,
+            .dict_off = 4,
+            .encodings = &.{.RLE_DICTIONARY},
+            .stats = .{ .min_value = "aaa", .max_value = "zzz", .is_max_value_exact = false },
+        }, .expect_insufficient = true },
+        .{ .tc = .{
+            .phys = .BYTE_ARRAY,
+            .uncomp = 5_000_000,
+            .dict_off = 4,
+            .encodings = &.{.PLAIN_DICTIONARY},
+            .stats = .{ .min_value = "a", .max_value = "z" },
+        }, .expect_insufficient = true },
+        .{ .tc = .{
+            .phys = .BYTE_ARRAY,
+            .uncomp = 1_000_000,
+            .dict_off = 4,
+            .encodings = &.{.RLE_DICTIONARY},
+            .stats = .{ .min_value = "aaa", .max_value = "zzz" },
+            .writer_stats = .absent,
+        }, .expect_insufficient = true },
+        .{ .tc = .{
+            .phys = .BYTE_ARRAY,
+            .uncomp = 10_000_000,
+            .encodings = &.{ .PLAIN, .DELTA_BYTE_ARRAY },
+            .stats = .{ .min_value = "a", .max_value = "z" },
+        }, .expect_insufficient = true },
+        .{ .tc = .{
+            .phys = .BYTE_ARRAY,
+            .uncomp = 128,
+            .dict_off = 4,
+            .encodings = &.{.RLE_DICTIONARY},
+            .stats = .{ .null_count = 1_000_000 },
+        }, .expect_insufficient = false },
+    };
+
+    for (cases) |c| {
+        const meta = try buildTestMeta(a, &.{1_000_000}, &.{&.{c.tc}});
+        const metas = [_]schema.FileMetaData{meta};
+        const items = [_]rank.RankedRG{.{ .file = 0, .rg = 0, .best = null }};
+        const fetch = [_]bool{true};
+        const specs = [_]consumer.OutputCol{.{ .passthrough = .{ .ci = 0 } }};
+        const keys = [_]rank.RowSortKey{.{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false }};
+        var g = geometry(&items, &metas, null, false, &fetch, &specs, &keys, 100_000);
+        try t.expectEqual(c.expect_insufficient, g.insufficient);
+        if (c.expect_insufficient) {
+            g.groups = 11;
+            g.rows = 11_000_000;
+            g.heap_groups = 11;
+            g.heap_rows = 11_000_000;
+            const in: Input = .{
+                .disabled = false,
+                .legacy_gather = false,
+                .eligible = true,
+                .keep = 100_000,
+                .limited = true,
+                .threads = 16,
+                .budget = 16 << 30,
+                .geo = g,
+            };
+            try t.expect(choose(in) == null);
+            try t.expectEqual(@as(usize, 1), recoveryWorkers(in));
+        }
+    }
+}
+
+test "dictionary-long and c10d_long funding regimes stay within budget and preserve qualified anchors" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 11 RGs x 1M rows, 198-byte dictionary key + i64 id (worst RG has 15.26 MB compressed chunk, last RG only 1.81 MB).
+    const s198: [198]u8 = @splat('k');
+    const uncomps = [11]i64{ 1_480_867, 3_303_805, 8_515_657, 15_257_294, 2_351_411, 5_083_589, 11_947_725, 15_257_294, 8_515_657, 3_303_805, 1_812_715 };
+    var rg_rows: [11]i64 = @splat(1_000_000);
+    var rg_cols: [11][]const TestCol = undefined;
+    for (uncomps, 0..) |u, i| {
+        const pair = try a.alloc(TestCol, 2);
+        pair[0] = .{ .phys = .INT64, .uncomp = 8_003_850 };
+        pair[1] = .{
+            .phys = .BYTE_ARRAY,
+            .uncomp = u,
+            .dict_off = 4,
+            .encodings = &.{ .PLAIN, .RLE, .RLE_DICTIONARY },
+            .stats = .{ .min_value = &s198, .max_value = &s198 },
+        };
+        rg_cols[i] = pair;
+    }
+    const dict_meta = try buildTestMeta(a, &rg_rows, &rg_cols);
+    const dict_metas = [_]schema.FileMetaData{dict_meta};
+    var dict_items: [11]rank.RankedRG = undefined;
+    for (&dict_items, 0..) |*it, i| it.* = .{ .file = 0, .rg = @intCast(i), .best = null };
+    const fetch2 = [_]bool{ true, true };
+    const specs2 = [_]consumer.OutputCol{ .{ .passthrough = .{ .ci = 0 } }, .{ .passthrough = .{ .ci = 1 } } };
+    const keys2 = [_]rank.RowSortKey{
+        .{ .spec = .{ .passthrough = .{ .ci = 1 } }, .descending = false, .unsigned = false },
+        .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false },
+    };
+    const default_budget: usize = 12_809_109_504;
+    const g100k = geometry(&dict_items, &dict_metas, null, false, &fetch2, &specs2, &keys2, 100_000);
+    const w100k = choose(.{ .disabled = false, .legacy_gather = false, .eligible = true, .keep = 100_000, .limited = true, .threads = 16, .budget = default_budget, .geo = g100k });
+    try t.expect(w100k != null and w100k.? >= 2 and w100k.? < 11);
+
+    const g1m = geometry(&dict_items, &dict_metas, null, false, &fetch2, &specs2, &keys2, 1_000_000);
+    const w1m = choose(.{ .disabled = false, .legacy_gather = false, .eligible = true, .keep = 1_000_000, .limited = true, .threads = 16, .budget = default_budget, .geo = g1m });
+    try t.expect(w1m != null and w1m.? >= 2 and w1m.? < w100k.?);
+
+    // At a tighter budget where < 2 workers fit, the executor legitimately stays on row_heap up front.
+    try t.expect(choose(.{ .disabled = false, .legacy_gather = false, .eligible = true, .keep = 100_000, .limited = true, .threads = 16, .budget = 1 << 30, .geo = g100k }) == null);
+
+    // c10d_long scale: 29 RGs x 1,034,483 rows, 22-byte PLAIN k_long + filter f < 500 + SELECT *, 8 GiB budget -> still funds all 16 workers!
+    const s22: [22]u8 = @splat('c');
+    var c10d_rows: [29]i64 = @splat(1_034_483);
+    var c10d_cols: [29][]const TestCol = undefined;
+    for (0..29) |i| {
+        const cols = try a.alloc(TestCol, 4);
+        cols[0] = .{ .phys = .INT64, .uncomp = 8_275_864 };
+        cols[1] = .{ .phys = .INT64, .uncomp = 8_275_864 }; // f
+        cols[2] = .{ .phys = .BYTE_ARRAY, .uncomp = 26_896_558, .stats = .{ .min_value = &s22, .max_value = &s22 } }; // k_long
+        cols[3] = .{ .phys = .BYTE_ARRAY, .uncomp = 26_896_558, .stats = .{ .min_value = &s22, .max_value = &s22 } }; // payload
+        c10d_cols[i] = cols;
+    }
+    const c10d_meta = try buildTestMeta(a, &c10d_rows, &c10d_cols);
+    const c10d_metas = [_]schema.FileMetaData{c10d_meta};
+    var c10d_items: [29]rank.RankedRG = undefined;
+    for (&c10d_items, 0..) |*it, i| it.* = .{ .file = 0, .rg = @intCast(i), .best = null };
+    const fetch4 = [_]bool{ true, true, true, true };
+    const specs4 = [_]consumer.OutputCol{
+        .{ .passthrough = .{ .ci = 0 } },
+        .{ .passthrough = .{ .ci = 1 } },
+        .{ .passthrough = .{ .ci = 2 } },
+        .{ .passthrough = .{ .ci = 3 } },
+    };
+    const keys1 = [_]rank.RowSortKey{.{ .spec = .{ .passthrough = .{ .ci = 2 } }, .descending = false, .unsigned = false }};
+    const f_filter: filter_ast.Filter = .{ .int64 = .{ .col_idx = 1, .op = .Lt, .value = 500 } };
+    const gc10d = geometry(&c10d_items, &c10d_metas, f_filter, false, &fetch4, &specs4, &keys1, 1_000_000);
+    const wc10d = choose(.{ .disabled = false, .legacy_gather = false, .eligible = true, .keep = 1_000_000, .limited = true, .threads = 16, .budget = 8_514_142_208, .geo = gc10d });
+    try t.expectEqual(@as(?usize, 16), wc10d);
 }

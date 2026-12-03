@@ -74,7 +74,7 @@ class Outcome:
         return cpu["ledger_peak"], cpu["ledger_limit"]
 
 
-def run(binary, path, sql, jobs, force, budget=None):
+def run(binary, path, sql, jobs, force, budget=None, trace_path=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_")}
     env["ZPQ_IO_PROFILE"] = "mmap"
     env.update(force)
@@ -82,7 +82,15 @@ def run(binary, path, sql, jobs, force, budget=None):
            "--profile-summary=json"]
     if budget:
         cmd += ["--max-memory", budget]
+    if trace_path:
+        cmd += ["--profile", str(trace_path)]
     return Outcome(subprocess.run(cmd, capture_output=True, env=env))
+
+
+def scan_workers(trace_path):
+    trace = json.loads(trace_path.read_text())
+    return [e["args"]["workers"] for e in trace.get("traceEvents", [])
+            if e.get("ph") == "X" and e.get("name") == "scan" and "workers" in e.get("args", {})]
 
 
 def need(condition, what):
@@ -196,6 +204,127 @@ def route_of(outcome):
     return names + (["row_run"] if "row_run" in outcome.paths else [])
 
 
+def make_dict_fixtures(workdir):
+    stamp = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:8]
+    rows_per_rg = 100_000
+    n_rgs = 11
+    paths = {}
+
+    # 1. Uneven dictionary widths and cardinalities with the worst in nonrepresentative RG 3.
+    p_uneven = workdir / f"dict_uneven-{stamp}.parquet"
+    if not p_uneven.exists():
+        schema = pa.schema([("id", pa.int64()), ("k_long", pa.string())])
+        with pq.ParquetWriter(p_uneven, schema, compression="snappy", use_dictionary=True,
+                              write_statistics=True) as writer:
+            for g in range(n_rgs):
+                base = g * rows_per_rg
+                ids = pa.array(range(base, base + rows_per_rg), type=pa.int64())
+                if g == 3:
+                    pad = "w" * 392
+                    pool = [f"m{j:06d}_{pad}" for j in range(4096)]
+                    vals = [pool[(i * 131 + g) % 4096] for i in range(rows_per_rg)]
+                else:
+                    pad = "s" * 8
+                    pool = [f"k{j:06d}_{pad}" for j in range(64)]
+                    vals = [pool[(i * 37 + g) % 64] for i in range(rows_per_rg)]
+                writer.write_table(pa.table({"id": ids, "k_long": pa.array(vals, type=pa.string())}, schema=schema))
+    paths["uneven"] = p_uneven
+
+    # 2. Dictionary-encoded long strings with statistics absent (insufficient footer metadata -> up-front heap).
+    p_nostats = workdir / f"dict_nostats-{stamp}.parquet"
+    if not p_nostats.exists():
+        schema = pa.schema([("id", pa.int64()), ("k_long", pa.string())])
+        with pq.ParquetWriter(p_nostats, schema, compression="snappy", use_dictionary=True,
+                              write_statistics=False) as writer:
+            pad = "x" * 190
+            for g in range(n_rgs):
+                base = g * rows_per_rg
+                ids = pa.array(range(base, base + rows_per_rg), type=pa.int64())
+                n_dict = 4096 if g in (3, 7) else 256
+                pool = [f"n{j:06d}_{pad}" for j in range(n_dict)]
+                vals = [pool[(i * 73 + g) % n_dict] for i in range(rows_per_rg)]
+                writer.write_table(pa.table({"id": ids, "k_long": pa.array(vals, type=pa.string())}, schema=schema))
+    paths["nostats"] = p_nostats
+
+    # 3. Plain long strings and escaped embedded-NUL strings across 11 row groups.
+    p_plain = workdir / f"plain_escaped-{stamp}.parquet"
+    if not p_plain.exists():
+        schema = pa.schema([("id", pa.int64()), ("k_long", pa.string()), ("k_zero", pa.string())])
+        with pq.ParquetWriter(p_plain, schema, compression="snappy", use_dictionary=False,
+                              write_statistics=True) as writer:
+            pad_long = "p" * 184
+            pad_zero = ("z\x00z\x00" * 38)
+            for g in range(n_rgs):
+                base = g * rows_per_rg
+                ids = pa.array(range(base, base + rows_per_rg), type=pa.int64())
+                k_long = pa.array([f"p{((base + i) * 1000003) % 999983:06d}_{pad_long}_{i % 97:03d}"
+                                   for i in range(rows_per_rg)], type=pa.string())
+                k_zero = pa.array([f"z{((base + i) * 123457) % 999979:06d}\x00{pad_zero}"
+                                   for i in range(rows_per_rg)], type=pa.string())
+                writer.write_table(pa.table({"id": ids, "k_long": k_long, "k_zero": k_zero}, schema=schema))
+    paths["plain"] = p_plain
+    return paths
+
+
+def dictionary_estimate_checks(binary, workdir):
+    """Dictionary-aware max-over-row-groups funding, worker clamping, up-front heap fallback, and plain/escaped keys."""
+    legacy = {"ZPQ_ROWS_RUN": "0"}
+    paths = make_dict_fixtures(workdir)
+    checks = 0
+
+    sql_k = "SELECT id, k_long FROM '{path}' ORDER BY k_long, id LIMIT 100000"
+    ref_uneven = run(binary, paths["uneven"], sql_k, 1, legacy, "4GB")
+    need(ref_uneven.answered and route_of(ref_uneven) == ["row_heap"], "dict_uneven: legacy reference")
+
+    # Generous budget: runs row_run + row_run_select with zero fallback.
+    o_full = run(binary, paths["uneven"], sql_k, 16, {}, "6GB")
+    need(o_full.answered and o_full.out == ref_uneven.out, "dict_uneven 6GB: bytes")
+    need({"row_run", "row_run_select"} <= o_full.paths and "row_run_fallback" not in o_full.paths
+         and "row_heap" not in o_full.paths, f"dict_uneven 6GB: {sorted(o_full.paths)}")
+    within_ledger(o_full, "dict_uneven 6GB")
+    checks += 1
+
+    # Tighter budget that funds fewer than 11 workers (>= 2): succeeds on row_run with reduced workers, no fallback.
+    trace_reduced = workdir / "dict_uneven_reduced.trace.json"
+    o_red = run(binary, paths["uneven"], sql_k, 16, {}, "1600MB", trace_path=trace_reduced)
+    need(o_red.answered and o_red.out == ref_uneven.out, "dict_uneven 1600MB: bytes")
+    need({"row_run", "row_run_select"} <= o_red.paths and "row_run_fallback" not in o_red.paths
+         and "row_heap" not in o_red.paths, f"dict_uneven 1600MB: {sorted(o_red.paths)}")
+    within_ledger(o_red, "dict_uneven 1600MB")
+    workers = scan_workers(trace_reduced)
+    need(len(workers) == 1 and 2 <= workers[0] < 11, f"dict_uneven 1600MB workers: {workers}")
+    checks += 1
+
+    # Budget where legacy row_heap answers cleanly, < 2 run workers fit: legitimately selects row_heap up front.
+    o_heap = run(binary, paths["uneven"], sql_k, 16, {}, "800MB")
+    need(o_heap.answered and o_heap.out == ref_uneven.out, "dict_uneven 800MB: bytes")
+    need(route_of(o_heap) == ["row_heap"] and "row_run" not in o_heap.paths
+         and "row_run_fallback" not in o_heap.paths, f"dict_uneven 800MB: {sorted(o_heap.paths)}")
+    within_ledger(o_heap, "dict_uneven 800MB")
+    checks += 1
+
+    # Insufficient footer metadata (no statistics, no distinct_count): up-front row_heap without wasted run pass.
+    ref_nostats = run(binary, paths["nostats"], sql_k, 16, legacy)
+    o_nostats = run(binary, paths["nostats"], sql_k, 16, {})
+    need(ref_nostats.answered and o_nostats.answered and o_nostats.out == ref_nostats.out, "dict_nostats: bytes")
+    need(route_of(o_nostats) == ["row_heap"] and "row_run" not in o_nostats.paths
+         and "row_run_fallback" not in o_nostats.paths, f"dict_nostats: {sorted(o_nostats.paths)}")
+    checks += 1
+
+    # Plain long strings and embedded-NUL escaped strings: run succeeds without fallback at generous and tight budgets.
+    for col, budget in (("k_long", "4GB"), ("k_long", "1200MB"), ("k_zero", "4GB"), ("k_zero", "1200MB")):
+        sql = f"SELECT id, {col} FROM '{{path}}' ORDER BY {col}, id LIMIT 100000"
+        ref = run(binary, paths["plain"], sql, 16, legacy, budget)
+        got = run(binary, paths["plain"], sql, 16, {}, budget)
+        need(ref.answered and got.answered and got.out == ref.out, f"plain {col} {budget}: bytes")
+        need({"row_run", "row_run_select"} <= got.paths and "row_run_fallback" not in got.paths
+             and "row_heap" not in got.paths, f"plain {col} {budget}: {sorted(got.paths)}")
+        within_ledger(got, f"plain {col} {budget}")
+        checks += 1
+
+    return checks
+
+
 def auto_checks(binary, workdir, rows_path):
     legacy = {"ZPQ_ROWS_RUN": "0"}
     checks = gather_pins(binary, workdir)
@@ -301,7 +430,7 @@ def auto_checks(binary, workdir, rows_path):
         need(route_of(first) == route_of(second) == ["row_full"] and "row_run" not in second.paths,
              f"-j{j}: a full sort the heap answers changed route: {sorted(second.paths)}")
         checks += 3
-    return checks + bounded_recovery(binary, rows_path)
+    return checks + bounded_recovery(binary, rows_path) + dictionary_estimate_checks(binary, workdir)
 
 
 def controls(binary, reference, workdir, rows_path):

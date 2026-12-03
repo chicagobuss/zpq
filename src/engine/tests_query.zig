@@ -937,6 +937,110 @@ test "the run's funded estimate is never below what its ledger held, whatever th
     };
 }
 
+test "funded estimate covers uneven dictionary strings, escaped zero-byte keys, and plain long strings" {
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var setup = std.heap.ArenaAllocator.init(gpa);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    const makeSet = struct {
+        fn build(
+            a: std.mem.Allocator,
+            dir: []const u8,
+            tag: []const u8,
+            lens: [3]usize,
+            mods: [3]usize,
+            with_zero: bool,
+        ) ![3][]const u8 {
+            var paths: [3][]const u8 = undefined;
+            const n: usize = 1500;
+            const col_names = [_][]const u8{ "id", "k" };
+            const col_types = [_]scan.GroupColType{
+                .{ .lane = .i64, .nullable = false },
+                .{ .lane = .string, .nullable = false },
+            };
+            for (lens, mods, 0..) |str_len, mod, fi| {
+                const ids = try a.alloc(i64, n);
+                const id_defs = try a.alloc(u32, n);
+                const strs = try a.alloc([]const u8, n);
+                const str_defs = try a.alloc(u32, n);
+                for (0..n) |i| {
+                    ids[i] = @intCast(fi * n + i);
+                    id_defs[i] = 1;
+                    str_defs[i] = 1;
+                    const buf = try a.alloc(u8, str_len);
+                    @memset(buf, if (with_zero) 0 else 'x');
+                    const tag_s = try std.fmt.bufPrint(buf[0..@min(8, str_len)], "{x:0>8}", .{i % mod});
+                    _ = tag_s;
+                    strs[i] = buf;
+                }
+                var cols = [_]scan.TypedAnswer.TypedColumn{
+                    .{ .i64 = .{ .values = ids, .defs = id_defs } },
+                    .{ .string = .{ .values = strs, .defs = str_defs } },
+                };
+                const answer: scan.TypedAnswer = .{ .rows = n, .columns = &cols };
+                const path = try std.fmt.allocPrint(a, "{s}/{s}_{d}.parquet", .{ dir, tag, fi });
+                _ = try writeTypedParquet(a, path, &col_names, &col_types, answer, .SNAPPY, .{}, .{ .parquet_version = .v1 }, null);
+                paths[fi] = path;
+            }
+            return paths;
+        }
+    }.build;
+
+    const sets = [_]struct {
+        name: []const u8,
+        lens: [3]usize,
+        mods: [3]usize,
+        with_zero: bool,
+        expect_insufficient: bool,
+    }{
+        .{ .name = "uneven_dict_exact", .lens = .{ 16, 60, 16 }, .mods = .{ 16, 64, 16 }, .with_zero = false, .expect_insufficient = false },
+        .{ .name = "escaped_dict_exact", .lens = .{ 16, 60, 16 }, .mods = .{ 16, 64, 16 }, .with_zero = true, .expect_insufficient = false },
+        .{ .name = "truncated_dict_long", .lens = .{ 16, 240, 16 }, .mods = .{ 16, 64, 16 }, .with_zero = false, .expect_insufficient = true },
+        .{ .name = "plain_escaped", .lens = .{ 40, 200, 40 }, .mods = .{ 1500, 1500, 1500 }, .with_zero = true, .expect_insufficient = false },
+    };
+    const keys = [_]expr_ast.RowKey{
+        .{ .expr = "k", .descending = false },
+        .{ .expr = "id", .descending = false },
+    };
+    for (sets) |s| {
+        const paths = try makeSet(sa, tmp.path, s.name, s.lens, s.mods, s.with_zero);
+        var inputs: [3]scan.Input = undefined;
+        var metas: [3]schema.FileMetaData = undefined;
+        for (paths, &inputs, &metas) |path, *in, *m| {
+            const bytes = try metadata.readFileSlice(path, sa);
+            in.* = .{ .name = path, .bytes = bytes };
+            m.* = try metadata.open(sa, bytes);
+        }
+        for ([_]?usize{ 500, 1500, null }) |limit| for ([_]usize{ 1, 2, 4 }) |workers| {
+            const keep = limit orelse std.math.maxInt(usize);
+            const args: QueryArgs = .{
+                .inputs = &paths,
+                .select = "id, k",
+                .result_order = .{ .rows = &keys, .limit = limit },
+                .parallelism = workers,
+            };
+            const proj = try planProjection(sa, args, &metas[0]);
+            const items = try rankRowGroups(sa, &inputs, &metas, proj.row_keys[0], limit != null);
+            const geo = row_auto.geometry(items, &metas, proj.filter, true, proj.fetch, proj.output_specs, proj.row_keys, keep);
+            try std.testing.expectEqual(s.expect_insufficient, geo.insufficient);
+            const p = try profile.Profiler.create(gpa, profile.Options.forBudget(1 << 30), .{});
+            defer p.destroy();
+            var run_args = args;
+            run_args.profiler = p;
+            var t: Timings = .{};
+            const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
+            var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, keep, items, &t, false, true, workers)) orelse return error.RunDeclined;
+            defer g.deinit();
+            const estimate = row_auto.runBytes(geo, keep, workers, workers);
+            errdefer std.debug.print("{s} limit {?d} workers {d}: held {d}, estimate {d}\n", .{ s.name, limit, workers, p.ledger_peak, estimate });
+            try std.testing.expect(p.ledger_peak > 0 and p.ledger_peak <= estimate);
+        };
+    }
+}
+
 test "a full sort whose run fails at any one allocation answers as the serial heap does, or fails as the heap would" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const wide = "ci/fixtures/parquet/topn_budget_80.parquet";

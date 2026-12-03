@@ -859,7 +859,7 @@ test "a profiled write records encode and sink spans and reconciles with its tim
             .query, .open_inputs, .footer_parse, .parse_query, .reencode, .encode_rg, .footer_write, .sink_write,
         });
         if (std.mem.eql(u8, filter, "x > 0")) try expectKinds(counts, &.{
-            .decode, .column_chunk, .filter, .project, .encode, .encode_chunk,
+            .decode, .column_chunk, .filter, .project, .encode_work, .encode_job, .encode_chunk,
         });
         const s = try profile_summary.compute(gpa, p);
         const t = r.write.timings;

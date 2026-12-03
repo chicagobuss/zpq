@@ -387,6 +387,7 @@ fn tally(
         },
         .aggregate => s.reconcile.agg_ns += dur,
         .encode => s.reconcile.encode_ns += dur,
+        .encode_job => s.reconcile.encode_ns += a[0],
         .plan_ranges => {
             s.io.ranges += a[0];
             s.io.merged += a[1];
@@ -985,6 +986,21 @@ test "the text summary says busy, not CPU, and leaves out pruning a write does n
     try testing.expect(std.mem.indexOf(u8, text, "share ms") != null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try testing.expect(line.len <= 80);
+}
+
+test "encode work is busy time and job elapsed reconciles separately from serial encoding" {
+    if (!profile.enabled) return error.SkipZigTest;
+    const p = try fakeProfiler();
+    defer p.destroy();
+    const t0 = p.epoch_ns;
+    const main = p.thread(.main).?;
+    main.record(.encode, t0 + 10, t0 + 30, profile.args(.{ 1, 10 }));
+    main.record(.encode_work, t0 + 40, t0 + 50, profile.args(.{}));
+    main.record(.encode_job, t0 + 45, t0 + 45, profile.args(.{ 80, 1, 10 }));
+    main.record(.query, t0, t0 + 100, profile.args(.{}));
+    const s = try compute(testing.allocator, p);
+    try testing.expectEqual(@as(u64, 100), s.reconcile.encode_ns);
+    try testing.expectEqual(@as(u64, 30), s.phases[@backingInt(Phase.encode)].busy_ns);
 }
 
 test "summary JSON preserves whole multibyte column tails and replaces invalid bytes" {

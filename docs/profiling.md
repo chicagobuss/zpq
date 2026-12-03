@@ -50,7 +50,9 @@ JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it wit
 | `reencode` | wait | The write path's dispatcher waiting on its window of row groups. | `row_groups`, `workers`, `window` |
 | `encode_rg` | other | One output row group on an encode thread. | `file`, `rg`, `passthrough` (byte copy) |
 | `project` | project | Applying the selection and copying values into the output buffers. | `rows`, `columns` |
-| `encode`, `encode_chunk` | encode | Encoding (and compressing) a row group's columns, and each column chunk. `encode` has the timestamps of the write path's `encode_ms`. | `col`, `codec`, `bytes_in`, `bytes_out`, `values` |
+| `encode`, `encode_chunk` | encode | Synchronous encoding (and compressing), and each column chunk. | `col`, `codec`, `bytes_in`, `bytes_out`, `values` |
+| `encode_work` | encode | An executor worker's active turn encoding a row group. | |
+| `encode_job` | wait | An instant at job completion carrying its elapsed time, including waits; this and synchronous `encode` reconcile with the write path's `encode_ms`. | `elapsed_ns`, `columns`, `rows` |
 | `copy_rg` | write | A byte-copied row group. | `bytes` |
 | `sink_write` | write | Bytes handed to the output (file, multipart upload, row-group buffer, or stdout for `--format`). | `bytes` |
 | `upload_create`, `upload_complete` | io | Starting and completing a multipart upload (a single PUT when the output fits one part). | `parts` |

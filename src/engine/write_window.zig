@@ -823,10 +823,10 @@ const EncodeJob = struct {
         job.encode_ns = @intCast(t1 - job.started_ns);
         profile.record(
             profile.threadOf(w.profiler, .encode),
-            .encode,
-            job.started_ns,
+            .encode_job,
             t1,
-            profile.args(.{ w.out_elems.len, job.rows }),
+            t1,
+            profile.args(.{ job.encode_ns, w.out_elems.len, job.rows }),
         );
         _ = w.executor.?.active.fetchSub(1, .acq_rel);
         // Publication may destroy the job immediately after this store.
@@ -932,6 +932,8 @@ const EncodeExecutor = struct {
             const work = e.queue.getOneUncancelable(e.w.io) catch return;
             e.slots.waitUncancelable(e.w.io);
             defer e.slots.post(e.w.io);
+            const work_span = profile.Span.begin(profile.threadOf(e.w.profiler, .encode));
+            defer work_span.end(.encode_work, profile.args(.{}));
             switch (work) {
                 .begin => |job| job.begin(),
                 .phase => |task| {

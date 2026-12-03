@@ -446,6 +446,36 @@ fn randomExact(a: std.mem.Allocator, rnd: std.Random, depth: u8) !*ast.Expr {
 
 const Tally = struct { answered: usize = 0, failed: usize = 0 };
 
+test "exact plan shares columns between tree and program roots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cols = try faultColumns(a, 8);
+    const batch: Batch = .{ .cols = &cols, .num_rows = 8 };
+    const col = try leafColumn(a, 0);
+    const roots = [_]*ast.Expr{
+        try dbin(a, .add, col, try lit(a, 1), null),
+        try dbin(a, .sub, col, try lit(a, 2), null),
+    };
+    const pair = try Pair.init(a, &roots, false);
+    for ([_]bool{ false, true }) |program_first| {
+        var mixed: eval.ExactPlan = .{};
+        var plain: eval.ExactPlan = .{};
+        var ids: [2]usize = undefined;
+        var expected: [2]usize = undefined;
+        for (0..2) |i| {
+            const source = if ((i == 0) == program_first) &pair.tied[i] else &pair.plain[i];
+            ids[i] = (try mixed.add(a, &batch, &exact_lookup, &source.arg.?)).?;
+            expected[i] = (try plain.add(a, &batch, &exact_lookup, &pair.plain[i].arg.?)).?;
+        }
+        try testing.expectEqual(plain.nodes.items.len, mixed.nodes.items.len);
+        for (0..2) |i| try expectSameOutcome(
+            plain.evaluate(a, &batch, &exact_lookup, expected[i]),
+            mixed.evaluate(a, &batch, &exact_lookup, ids[i]),
+        );
+    }
+}
+
 /// Binds `trees` twice and evaluates every root of each plan in `order`, each on a fresh plan: the same node count, and
 /// per root the same column or the same error. `tally` counts which of the two the roots came to.
 fn expectExactPlansAgree(

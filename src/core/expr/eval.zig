@@ -1190,6 +1190,8 @@ pub const ExactPlan = struct {
         lookup: []const ?usize,
         e: ast.Expr,
     ) Error!Batch.Column {
+        if (e == .col_ref) if (self.leafColumn(e.col_ref.col_idx)) |i|
+            return self.evaluate(a, batch, lookup, i);
         for (self.nodes.items, 0..) |node, i| switch (node.src) {
             .tree => |t| if (t.eql(e)) return self.evaluate(a, batch, lookup, i),
             else => {},

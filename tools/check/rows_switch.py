@@ -25,7 +25,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import prepare_rows_reads as reads  # noqa: E402
+from datagen import parquet as footer  # noqa: E402
 
 ROWS = 120_000
 FULL = "SELECT id, k, s FROM '{path}' ORDER BY k"
@@ -204,17 +206,30 @@ def route_of(outcome):
     return names + (["row_run"] if "row_run" in outcome.paths else [])
 
 
+def set_distinct_count(path, col_name, counts):
+    def edit(meta, _body):
+        for rg_idx, rg in enumerate(footer.field(meta, 4)[2][1]):
+            for chunk in footer.field(rg, 1)[2][1]:
+                cmd = footer.field(chunk, 3)[2]
+                if footer.field(cmd, 3)[2][1][0].decode() == col_name:
+                    stats = footer.field(cmd, 12)[2]
+                    stats[:] = [f for f in stats if f[0] != 4] + [[4, footer.T_I64, counts[rg_idx]]]
+
+    footer.rewrite_footer(path, edit)
+
+
 def make_dict_fixtures(workdir):
     stamp = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:8]
     rows_per_rg = 100_000
     n_rgs = 11
     paths = {}
 
-    # 1. Uneven dictionary widths and cardinalities with the worst in nonrepresentative RG 3.
+    # 1. Uneven dictionary widths and cardinalities with the worst in nonrepresentative RG 3 (usable UNCOMPRESSED + distinct_count).
     p_uneven = workdir / f"dict_uneven-{stamp}.parquet"
     if not p_uneven.exists():
         schema = pa.schema([("id", pa.int64()), ("k_long", pa.string())])
-        with pq.ParquetWriter(p_uneven, schema, compression="snappy", use_dictionary=True,
+        counts = [4096 if g == 3 else 64 for g in range(n_rgs)]
+        with pq.ParquetWriter(p_uneven, schema, compression="NONE", use_dictionary=True,
                               write_statistics=True) as writer:
             for g in range(n_rgs):
                 base = g * rows_per_rg
@@ -228,9 +243,42 @@ def make_dict_fixtures(workdir):
                     pool = [f"k{j:06d}_{pad}" for j in range(64)]
                     vals = [pool[(i * 37 + g) % 64] for i in range(rows_per_rg)]
                 writer.write_table(pa.table({"id": ids, "k_long": pa.array(vals, type=pa.string())}, schema=schema))
+        set_distinct_count(p_uneven, "k_long", counts)
     paths["uneven"] = p_uneven
 
-    # 2. Dictionary-encoded long strings with statistics absent (insufficient footer metadata -> up-front heap).
+    # 2. L1 two-byte extrema / long interior dictionary reproducer (no distinct_count -> unknown width -> up-front heap).
+    p_short_extrema = workdir / f"dict_short_extrema-{stamp}.parquet"
+    if not p_short_extrema.exists():
+        schema = pa.schema([("id", pa.int64()), ("k_long", pa.string())])
+        pad = "x" * 190
+        pool = [f"k{j:06d}_{pad}" for j in range(4096)]
+        with pq.ParquetWriter(p_short_extrema, schema, compression="snappy", use_dictionary=True,
+                              write_statistics=True) as writer:
+            for g in range(n_rgs):
+                base = g * rows_per_rg
+                ids = pa.array(range(base, base + rows_per_rg), type=pa.int64())
+                vals = [pool[(i * 131 + g) % 4096] for i in range(rows_per_rg)]
+                vals[0] = "aa"
+                vals[1] = "zz"
+                writer.write_table(pa.table({"id": ids, "k_long": pa.array(vals, type=pa.string())}, schema=schema))
+    paths["short_extrema"] = p_short_extrema
+
+    # 3. L1 uniform 198-byte dictionary min/max without distinct_count -> unknown width -> up-front heap.
+    p_minmax_only = workdir / f"dict_minmax_only-{stamp}.parquet"
+    if not p_minmax_only.exists():
+        schema = pa.schema([("id", pa.int64()), ("k_long", pa.string())])
+        pad = "k" * 190
+        pool = [f"k{j:06d}_{pad}" for j in range(4096)]
+        with pq.ParquetWriter(p_minmax_only, schema, compression="snappy", use_dictionary=True,
+                              write_statistics=True) as writer:
+            for g in range(n_rgs):
+                base = g * rows_per_rg
+                ids = pa.array(range(base, base + rows_per_rg), type=pa.int64())
+                vals = [pool[(i * 131 + g) % 4096] for i in range(rows_per_rg)]
+                writer.write_table(pa.table({"id": ids, "k_long": pa.array(vals, type=pa.string())}, schema=schema))
+    paths["minmax_only"] = p_minmax_only
+
+    # 4. Dictionary-encoded long strings with statistics absent (insufficient footer metadata -> up-front heap).
     p_nostats = workdir / f"dict_nostats-{stamp}.parquet"
     if not p_nostats.exists():
         schema = pa.schema([("id", pa.int64()), ("k_long", pa.string())])
@@ -246,7 +294,7 @@ def make_dict_fixtures(workdir):
                 writer.write_table(pa.table({"id": ids, "k_long": pa.array(vals, type=pa.string())}, schema=schema))
     paths["nostats"] = p_nostats
 
-    # 3. Plain long strings and escaped embedded-NUL strings across 11 row groups.
+    # 5. Plain long strings and escaped embedded-NUL strings across 11 row groups.
     p_plain = workdir / f"plain_escaped-{stamp}.parquet"
     if not p_plain.exists():
         schema = pa.schema([("id", pa.int64()), ("k_long", pa.string()), ("k_zero", pa.string())])
@@ -302,6 +350,19 @@ def dictionary_estimate_checks(binary, workdir):
          and "row_run_fallback" not in o_heap.paths, f"dict_uneven 800MB: {sorted(o_heap.paths)}")
     within_ledger(o_heap, "dict_uneven 800MB")
     checks += 1
+
+    # L1: lexicographic min/max only (short extrema + long interior, or uniform long min/max) with no distinct_count
+    # selects legacy row_heap up front with ordered legacy bytes and zero row_run_fallback.
+    for name in ("short_extrema", "minmax_only"):
+        ref_l1 = run(binary, paths[name], sql_k, 16, legacy, "4GB")
+        need(ref_l1.answered and route_of(ref_l1) == ["row_heap"], f"dict_{name}: legacy reference")
+        for budget in ("1GB", "4GB"):
+            got = run(binary, paths[name], sql_k, 16, {}, budget)
+            need(got.answered and got.out == ref_l1.out, f"dict_{name} {budget}: bytes")
+            need(route_of(got) == ["row_heap"] and "row_run" not in got.paths
+                 and "row_run_fallback" not in got.paths, f"dict_{name} {budget}: {sorted(got.paths)}")
+            within_ledger(got, f"dict_{name} {budget}")
+            checks += 1
 
     # Insufficient footer metadata (no statistics, no distinct_count): up-front row_heap without wasted run pass.
     ref_nostats = run(binary, paths["nostats"], sql_k, 16, legacy)

@@ -67,15 +67,15 @@ pub const Lower = struct {
         return self.expressionAt(node, depth);
     }
 
-    fn binarySpine(self: *Lower, root: *const c.LpNode, initial_depth: u32) Error!syntax.Expr {
-        const Frame = struct { node: *const c.LpNode, left: *syntax.Expr, op: @import("ast.zig").Op, depth: u32 };
-        var frames: [parser.MAX_EXPR_DEPTH + 1]Frame = undefined;
-        var count: usize = 0;
-        var node = root;
-        var depth = initial_depth;
-        while (node.kind == c.LP_EXPR_BINARY_OP) {
-            if (depth > parser.MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
-            const op: @import("ast.zig").Op = switch (node.u.binary.op) {
+    const Binary = struct {
+        op: @import("ast.zig").Op,
+        left: ?*const c.LpNode,
+        right: ?*const c.LpNode,
+    };
+
+    fn binary(node: *const c.LpNode) Error!?Binary {
+        if (node.kind == c.LP_EXPR_BINARY_OP) return .{
+            .op = switch (node.u.binary.op) {
                 c.LP_OP_ADD => .add,
                 c.LP_OP_SUB => .sub,
                 c.LP_OP_MUL => .mul,
@@ -83,26 +83,57 @@ pub const Lower = struct {
                 c.LP_OP_CONCAT => .concat,
                 c.LP_OP_MOD => .mod,
                 else => return error.UnexpectedChar,
-            };
-            const left_node = node.u.binary.left orelse return error.SqlParseError;
-            const left = try self.arena.create(syntax.Expr);
-            frames[count] = .{ .node = node, .left = left, .op = op, .depth = depth };
-            count += 1;
-            node = left_node;
-            depth += 1;
+            },
+            .left = node.u.binary.left,
+            .right = node.u.binary.right,
+        };
+        if (node.kind != c.LP_EXPR_FUNCTION) return null;
+        const f = node.u.function;
+        if (f.args.count != 2 or f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0)
+            return null;
+        const name_ = std.mem.span(f.name);
+        const op: @import("ast.zig").Op = if (std.mem.eql(u8, name_, "//") or
+            std.mem.eql(u8, name_, "\"//\"")) .intdiv else if (std.ascii.eqlIgnoreCase(name_, "mod")) .mod else return null;
+        return .{ .op = op, .left = f.args.items[0], .right = f.args.items[1] };
+    }
+
+    fn binarySpine(self: *Lower, root: *const c.LpNode, initial_depth: u32) Error!syntax.Expr {
+        const Frame = struct {
+            bin: Binary,
+            left: *syntax.Expr,
+            right: ?*syntax.Expr = null,
+            depth: u32,
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.arena);
+        var node = root;
+        var depth = initial_depth;
+        while (true) {
+            if (depth > parser.MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+            if (try binary(node)) |bin| {
+                const left_node = bin.left orelse return error.SqlParseError;
+                const left = try self.arena.create(syntax.Expr);
+                try frames.append(self.arena, .{ .bin = bin, .left = left, .depth = depth });
+                node = left_node;
+                depth += 1;
+                continue;
+            }
+            var result = try self.expression(node, depth);
+            while (frames.items.len != 0) {
+                const frame = &frames.items[frames.items.len - 1];
+                if (frame.right) |right| {
+                    right.* = result;
+                    result = .{ .binary = .{ .op = frame.bin.op, .left = frame.left, .right = right } };
+                    _ = frames.pop();
+                } else {
+                    frame.left.* = result;
+                    node = frame.bin.right orelse return error.SqlParseError;
+                    frame.right = try self.arena.create(syntax.Expr);
+                    depth = frame.depth + 1;
+                    break;
+                }
+            } else return result;
         }
-        var result = try self.expression(node, depth);
-        while (count > 0) {
-            count -= 1;
-            const frame = frames[count];
-            frame.left.* = result;
-            result = .{ .binary = .{
-                .op = frame.op,
-                .left = frame.left,
-                .right = try self.ptr(frame.node.u.binary.right orelse return error.SqlParseError, frame.depth + 1),
-            } };
-        }
-        return result;
     }
 
     fn expressionAt(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
@@ -125,22 +156,8 @@ pub const Lower = struct {
             c.LP_EXPR_FUNCTION => blk: {
                 const f = node.u.function;
                 const name_ = std.mem.span(f.name);
-                // `a // b` reaches the parser as `"//"(a, b)` (`sql_parser.integerDivision`): DuckDB's own name for it.
-                if ((std.mem.eql(u8, name_, "//") or std.mem.eql(u8, name_, "\"//\"")) and f.args.count == 2 and f.over == null and f.distinct == 0 and
-                    f.filter == null and f.order_by.count == 0)
-                    break :blk .{ .binary = .{
-                        .op = .intdiv,
-                        .left = try self.ptr(f.args.items[0] orelse return error.SqlParseError, depth + 1),
-                        .right = try self.ptr(f.args.items[1] orelse return error.SqlParseError, depth + 1),
-                    } };
-                // `mod(a, b)` is `a % b`.
-                if (std.ascii.eqlIgnoreCase(name_, "mod") and f.args.count == 2 and f.over == null and f.distinct == 0 and
-                    f.filter == null and f.order_by.count == 0)
-                    break :blk .{ .binary = .{
-                        .op = .mod,
-                        .left = try self.ptr(f.args.items[0] orelse return error.SqlParseError, depth + 1),
-                        .right = try self.ptr(f.args.items[1] orelse return error.SqlParseError, depth + 1),
-                    } };
+                // The parser represents integer division and modulo calls as binary expressions here.
+                if (try binary(node) != null) break :blk try self.binarySpine(node, depth);
                 if (try self.sugarCall(f, name_, depth)) |rewritten| break :blk rewritten;
                 if (parser.resolveFunc(name_) != null) {
                     if (f.order_by.count != 0) return error.ExpectedRParen;
@@ -790,6 +807,47 @@ test "binary spine lowering preserves depth boundary and operand order" {
     try std.testing.expectError(error.ExpressionTooDeep, lower.expression(item.*.u.result_column.expr, 1));
 }
 
+test "binary spine lowering preserves mixed operands, errors and ownership" {
+    const gpa = std.testing.allocator;
+    const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var message: [*c]const u8 = null;
+    const stmts = c.lp_parse_all("SELECT (x - 12) * mod(17, 8 + y)", lp, &message) orelse return error.SqlParseError;
+    const root: *c.LpNode = stmts.*.items[0].*.u.select.result_columns.items[0].*.u.result_column.expr orelse
+        return error.SqlParseError;
+    var lower: Lower = .{ .arena = arena.allocator(), .lp_arena = lp };
+    const expr = try lower.expression(root, 0);
+    const left: *c.LpNode = root.u.binary.left orelse return error.SqlParseError;
+    const saved_op = left.u.binary.op;
+    const saved_right = root.u.binary.right;
+    left.u.binary.op = c.LP_OP_EQ;
+    root.u.binary.right = null;
+    try std.testing.expectError(error.UnexpectedChar, lower.expression(root, 0));
+    left.u.binary.op = saved_op;
+    try std.testing.expectError(error.SqlParseError, lower.expression(root, 0));
+    root.u.binary.right = saved_right;
+    const function: *c.LpNode = root.u.binary.right orelse return error.SqlParseError;
+    const saved_name = function.u.function.name;
+    var division_name: [4:0]u8 = .{ '"', '/', '/', '"' };
+    function.u.function.name = &division_name;
+    const division = try lower.expression(root, 0);
+    try std.testing.expectEqual(.intdiv, division.binary.right.binary.op);
+    try std.testing.expectEqualStrings("17", division.binary.right.binary.left.number.token);
+    try std.testing.expectEqual(.add, division.binary.right.binary.right.binary.op);
+    function.u.function.name = saved_name;
+    c.arena_destroy(lp);
+    try std.testing.expectEqual(.mul, expr.binary.op);
+    try std.testing.expectEqual(.sub, expr.binary.left.binary.op);
+    try std.testing.expectEqualStrings("x", expr.binary.left.binary.left.column);
+    try std.testing.expectEqualStrings("12", expr.binary.left.binary.right.number.token);
+    try std.testing.expectEqual(.mod, expr.binary.right.binary.op);
+    try std.testing.expectEqualStrings("17", expr.binary.right.binary.left.number.token);
+    try std.testing.expectEqual(.add, expr.binary.right.binary.right.binary.op);
+    try std.testing.expectEqualStrings("8", expr.binary.right.binary.right.binary.left.number.token);
+    try std.testing.expectEqualStrings("y", expr.binary.right.binary.right.binary.right.column);
+}
+
 test "binary spine lowering uses bounded stack" {
     const builtin = @import("builtin");
     if (!builtin.link_libc or (builtin.os.tag != .linux and !builtin.os.tag.isDarwin())) return;
@@ -798,53 +856,83 @@ test "binary spine lowering uses bounded stack" {
         fn lower(l: *Lower, node: *const c.LpNode, result: *?anyerror) void {
             result.* = if (l.expression(node, 0)) |_| null else |err| err;
         }
-        fn recursive(node: *const c.LpNode) usize {
+        fn recursive(node: *const c.LpNode, mode: u8) usize {
             var frame: [128]u8 = undefined;
             @memset(&frame, 1);
             std.mem.doNotOptimizeAway(&frame);
-            const n = if (node.kind == c.LP_EXPR_BINARY_OP)
-                @call(.never_inline, recursive, .{node.u.binary.left.?})
+            const next = switch (mode) {
+                0 => if (node.kind == c.LP_EXPR_BINARY_OP) node.u.binary.left else null,
+                1 => if (node.kind == c.LP_EXPR_BINARY_OP) node.u.binary.right else null,
+                else => if (node.kind == c.LP_EXPR_FUNCTION) node.u.function.args.items[1] else null,
+            };
+            const n = if (next) |child|
+                @call(.never_inline, recursive, .{ child, mode })
             else
                 0;
             return n + frame[0];
         }
-        fn control(node: *const c.LpNode, result: *usize) void {
-            result.* = recursive(node);
+        fn control(node: *const c.LpNode, mode: u8, result: *usize) void {
+            result.* = recursive(node, mode);
         }
-        fn run(marks: *[4]?usize, result: *?anyerror) void {
+        fn run(marks: *[3][4]?usize, result: *?anyerror) void {
             const lp = c.arena_create(64 * 1024) orelse return;
             defer c.arena_destroy(lp);
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena.deinit();
             const a = arena.allocator();
             var sql: std.ArrayList(u8) = .empty;
-            sql.appendSlice(a, "SELECT x") catch return;
-            for (0..parser.MAX_EXPR_DEPTH) |_| sql.appendSlice(a, " - 1") catch return;
-            sql.append(a, 0) catch return;
-            var message: [*c]const u8 = null;
-            const stmts = c.lp_parse_all(sql.items[0 .. sql.items.len - 1 :0], lp, &message) orelse return;
-            const long: *const c.LpNode = stmts.*.items[0].*.u.select.result_columns.items[0].*.u.result_column.expr.?;
-            var short: *const c.LpNode = long;
-            for (0..parser.MAX_EXPR_DEPTH - 12) |_| short = short.u.binary.left.?;
-            var l: Lower = .{ .arena = a, .lp_arena = lp };
-            lower(&l, short, result);
-            marks[0] = guard.highWater(lower, .{ &l, short, result });
-            marks[1] = guard.highWater(lower, .{ &l, long, result });
-            var control_result: usize = 0;
-            marks[2] = guard.highWater(control, .{ short, &control_result });
-            marks[3] = guard.highWater(control, .{ long, &control_result });
-            std.mem.doNotOptimizeAway(control_result);
+            for (0..3) |mode_index| {
+                const mode: u8 = @intCast(mode_index);
+                sql.clearRetainingCapacity();
+                sql.appendSlice(a, "SELECT ") catch return;
+                if (mode == 0) {
+                    sql.appendSlice(a, "x") catch return;
+                    for (0..parser.MAX_EXPR_DEPTH) |_| sql.appendSlice(a, " - 1") catch return;
+                } else {
+                    for (0..parser.MAX_EXPR_DEPTH) |_| sql.appendSlice(a, if (mode == 1) "(1 - " else "mod(1, ") catch return;
+                    sql.appendSlice(a, "x") catch return;
+                    for (0..parser.MAX_EXPR_DEPTH) |_| sql.append(a, ')') catch return;
+                }
+                sql.append(a, 0) catch return;
+                var message: [*c]const u8 = null;
+                const stmts = c.lp_parse_all(sql.items[0 .. sql.items.len - 1 :0], lp, &message) orelse return;
+                const long: *const c.LpNode = stmts.*.items[0].*.u.select.result_columns.items[0].*.u.result_column.expr.?;
+                var short: *const c.LpNode = long;
+                for (0..parser.MAX_EXPR_DEPTH - 12) |_| short = switch (mode) {
+                    0 => short.u.binary.left.?,
+                    1 => short.u.binary.right.?,
+                    else => short.u.function.args.items[1].?,
+                };
+                var l: Lower = .{ .arena = a, .lp_arena = lp };
+                if (l.expression(long, 1)) |_| {
+                    result.* = error.TestUnexpectedResult;
+                    return;
+                } else |err| if (err != error.ExpressionTooDeep) {
+                    result.* = err;
+                    return;
+                }
+                marks[mode][0] = guard.highWater(lower, .{ &l, short, result });
+                if (result.* != null) return;
+                marks[mode][1] = guard.highWater(lower, .{ &l, long, result });
+                if (result.* != null) return;
+                var control_result: usize = 0;
+                marks[mode][2] = guard.highWater(control, .{ short, mode, &control_result });
+                marks[mode][3] = guard.highWater(control, .{ long, mode, &control_result });
+                std.mem.doNotOptimizeAway(control_result);
+            }
         }
     };
-    var marks: [4]?usize = .{ null, null, null, null };
+    var marks: [3][4]?usize = @splat(.{ null, null, null, null });
     var result: ?anyerror = error.TestUnexpectedResult;
     const thread = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Probe.run, .{ &marks, &result });
     thread.join();
     if (std.c.getenv("ZPQ_STACK_REPORT") != null) std.debug.print("spine stack: {any}\n", .{marks});
     try std.testing.expectEqual(@as(?anyerror, null), result);
-    for (marks) |mark| try std.testing.expect(mark != null);
-    try std.testing.expect(marks[1].? -| marks[0].? < 1024);
-    try std.testing.expect(marks[3].? > marks[2].? + 128);
+    for (marks) |row| {
+        for (row) |mark| try std.testing.expect(mark != null);
+        try std.testing.expect(row[1].? -| row[0].? < 1024);
+        try std.testing.expect(row[3].? > row[2].? + 128);
+    }
 }
 
 test "a deep constant tree folds from a worklist, left operand first, with the same values and refusals" {

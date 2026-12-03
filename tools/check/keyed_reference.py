@@ -88,7 +88,7 @@ def build(args):
         raise SystemExit(f"{args.name}: built binary differs from the recorded hash {record['sha256']}")
 
 
-def count_cells(log):
+def count_cells(log, *, require_refs=False):
     """Cells a comparison script logged: its JSON lines that name a case and a worker count."""
     cells = 0
     keyed_fold_cells = 0
@@ -98,10 +98,17 @@ def count_cells(log):
             if "case" in row and "jobs" in row:
                 cells += 1
                 keyed_fold_cells += int(bool(row.get("keyed_fold_participated")))
+                if require_refs:
+                    if not row.get("keyed_fold_participated"):
+                        raise AssertionError(f"{log.name}: cell missing keyed_fold participation: {row}")
+                    if row.get("references") != ["pin", "release"]:
+                        raise AssertionError(f"{log.name}: cell missing release/pin comparison: {row}")
+                    if row.get("non_nan_diffs") != 0:
+                        raise AssertionError(f"{log.name}: unexpected non-NaN diff: {row}")
     return cells, keyed_fold_cells
 
 
-def run_logged(name, argv, evidence, expected):
+def run_logged(name, argv, evidence, expected, *, require_refs=False):
     """Run one comparison script, keep its JSON-lines log, and require every expected cell in it."""
     log = evidence / f"{name}.log"
     started = time.time()
@@ -109,7 +116,7 @@ def run_logged(name, argv, evidence, expected):
         process = subprocess.run([sys.executable, *argv], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
     if process.returncode != 0:
         raise AssertionError(f"{name} failed (exit {process.returncode}); see {log}")
-    cells, keyed_fold_cells = count_cells(log) if expected is not None else (None, None)
+    cells, keyed_fold_cells = count_cells(log, require_refs=require_refs) if expected is not None else (None, None)
     if cells != expected:
         raise AssertionError(f"{name}: {cells} cells ran, {expected} expected; see {log}")
     if expected is not None and keyed_fold_cells < 1:
@@ -171,7 +178,8 @@ def compare(args):
                                         "--workdir", str(workdir / "census")],
                              evidence, expected["census"]),
         "k0": run_logged("k0", [str(HERE / "keyed_k0.py"), "--binary", c, "--reference-binary", r,
-                                "--workdir", str(workdir / "k0")], evidence, None),
+                                "--pin-binary", p, "--workdir", str(workdir / "k0")],
+                         evidence, 16, require_refs=True),
     }
     summary = {"manifest_sha256": sha256(MANIFEST), "zig": manifest()["zig"], "binaries": binaries,
                "expected_cells": expected, "results": results}

@@ -268,6 +268,73 @@ fn expectRowsBitEqual(
     }
 }
 
+fn expectTypedAnswerBitEqual(
+    want_opt: ?@import("typed_answer.zig").TypedAnswer,
+    got_opt: ?@import("typed_answer.zig").TypedAnswer,
+) !void {
+    const want = want_opt orelse return testing.expect(got_opt == null);
+    const got = got_opt orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(want.rows, got.rows);
+    try testing.expectEqual(want.columns.len, got.columns.len);
+    for (want.columns, got.columns) |wc, gc| {
+        try testing.expectEqual(std.meta.activeTag(wc), std.meta.activeTag(gc));
+        switch (wc) {
+            .i64 => |wl| {
+                const gl = gc.i64;
+                try testing.expectEqualSlices(u32, wl.defs[0..want.rows], gl.defs[0..got.rows]);
+                for (0..want.rows) |r| {
+                    if (wl.defs[r] == 1) try testing.expectEqual(wl.values[r], gl.values[r]);
+                }
+            },
+            .dec => |wl| {
+                const gl = gc.dec;
+                try testing.expectEqualSlices(u32, wl.defs[0..want.rows], gl.defs[0..got.rows]);
+                for (0..want.rows) |r| {
+                    if (wl.defs[r] == 1) try testing.expectEqual(wl.values[r], gl.values[r]);
+                }
+            },
+            .f64 => |wl| {
+                const gl = gc.f64;
+                try testing.expectEqualSlices(u32, wl.defs[0..want.rows], gl.defs[0..got.rows]);
+                for (0..want.rows) |r| {
+                    if (wl.defs[r] == 1) {
+                        const wb: u64 = @bitCast(wl.values[r]);
+                        const gb: u64 = @bitCast(gl.values[r]);
+                        try testing.expectEqual(wb, gb);
+                    }
+                }
+            },
+            .string => |wl| {
+                const gl = gc.string;
+                try testing.expectEqualSlices(u32, wl.defs[0..want.rows], gl.defs[0..got.rows]);
+                for (0..want.rows) |r| {
+                    if (wl.defs[r] == 1) try testing.expectEqualStrings(wl.values[r], gl.values[r]);
+                }
+            },
+            .avg => |wa| {
+                const ga = gc.avg;
+                try testing.expectEqualSlices(i64, wa.count[0..want.rows], ga.count[0..got.rows]);
+                try testing.expectEqualSlices(u32, wa.sum.defs[0..want.rows], ga.sum.defs[0..got.rows]);
+                for (0..want.rows) |r| {
+                    if (wa.sum.defs[r] == 1) {
+                        const wb: u64 = @bitCast(wa.sum.values[r]);
+                        const gb: u64 = @bitCast(ga.sum.values[r]);
+                        try testing.expectEqual(wb, gb);
+                    }
+                }
+            },
+            .avg_dec => |wa| {
+                const ga = gc.avg_dec;
+                try testing.expectEqualSlices(i64, wa.count[0..want.rows], ga.count[0..got.rows]);
+                try testing.expectEqualSlices(u32, wa.sum.defs[0..want.rows], ga.sum.defs[0..got.rows]);
+                for (0..want.rows) |r| {
+                    if (wa.sum.defs[r] == 1) try testing.expectEqual(wa.sum.values[r], ga.sum.values[r]);
+                }
+            },
+        }
+    }
+}
+
 fn expectFolded(
     probe: keyed.Probe,
     result: MultiAggResult,
@@ -280,6 +347,7 @@ fn expectFolded(
     try testing.expectEqual(keyed.Probe.Reason.none, probe.reason);
     try testing.expect(result.timings.core.paths.has(.keyed_fold));
     try testing.expect(!result.timings.core.paths.has(.owner_groups));
+    try testing.expect(!result.timings.core.paths.has(.ordered_parts));
     try testing.expect(!result.timings.core.paths.has(.hash_group_by));
     try testing.expect(!result.timings.core.paths.has(.coded_group_by));
     try testing.expectEqual(m.total, probe.records);
@@ -935,12 +1003,19 @@ test "keyed fold: typed answers, DECIMAL, unsigned keys/args, offset sum and emp
     const u32_k = try a.alloc(i32, n);
     const u64_a = try a.alloc(i64, n);
     const i32_a = try a.alloc(i32, n);
+    const f64_a = try a.alloc(f64, n);
     const dec_a = try a.alloc(i128, n);
     const def_a = try a.alloc(u32, n);
     for (0..n) |i| {
         u32_k[i] = @bitCast(@as(u32, @intCast(0x8000_0000 + (i % 13))));
         u64_a[i] = @bitCast(@as(u64, 0xffff_ffff_ffff_ff00 + i));
         i32_a[i] = @intCast(@as(i64, @intCast(i % 29)) - 14);
+        f64_a[i] = if (i % 19 == 0)
+            -0.0
+        else if (i % 23 == 0)
+            std.math.inf(f64)
+        else
+            @as(f64, @floatFromInt(@as(i64, @intCast(i % 31)) - 15)) * 0.25;
         dec_a[i] = @as(i128, @intCast(i)) * 125 - 5000;
         def_a[i] = @intFromBool(i % 7 != 0);
     }
@@ -961,6 +1036,7 @@ test "keyed fold: typed answers, DECIMAL, unsigned keys/args, offset sum and emp
             .converted_type = .UINT_64,
         },
         outCol("ia", .{ .i32 = .{ .values = i32_a, .def_levels = def_a, .max_def = 1 } }, .INT32),
+        outCol("fv", .{ .f64 = .{ .values = f64_a, .def_levels = def_a, .max_def = 1 } }, .DOUBLE),
         .{
             .name = "dc",
             .col = .{ .i128 = .{ .values = dec_a, .def_levels = def_a, .max_def = 1 } },
@@ -988,7 +1064,8 @@ test "keyed fold: typed answers, DECIMAL, unsigned keys/args, offset sum and emp
             .typed = false,
         },
         .{
-            .agg = "count(*) AS c, sum(dc) AS sd, avg(dc) AS ad, min(ia) AS mi",
+            .agg = "count(*) AS c, sum(dc) AS sd, avg(dc) AS ad, min(ia) AS mi, " ++
+                "sum(fv) AS sf, avg(fv) AS af, min(fv) AS mf",
             .filter = null,
             .typed = true,
         },
@@ -1013,17 +1090,19 @@ test "keyed fold: typed answers, DECIMAL, unsigned keys/args, offset sum and emp
         };
         var want = try execute.prepareAggregate(gpa, a, args, false);
         defer want.deinit(gpa);
+        try testing.expect(!want.timings.core.paths.has(.keyed_fold));
         args.keyed_records = true;
         args.keyed_probe = &probe;
         var got = try execute.prepareAggregate(gpa, a, args, false);
         defer got.deinit(gpa);
         try testing.expectEqual(keyed.Probe.Outcome.folded, probe.outcome);
         try testing.expect(got.timings.core.paths.has(.keyed_fold));
+        try testing.expect(!got.timings.core.paths.has(.owner_groups));
+        try testing.expect(!got.timings.core.paths.has(.ordered_parts));
+        try testing.expect(!got.timings.core.paths.has(.hash_group_by));
+        try testing.expect(!got.timings.core.paths.has(.coded_group_by));
         if (sq.typed) {
-            const wt = want.output.typed.?;
-            const gt = got.output.typed.?;
-            try testing.expectEqual(wt.rows, gt.rows);
-            try testing.expectEqual(wt.columns.len, gt.columns.len);
+            try expectTypedAnswerBitEqual(want.output.typed, got.output.typed);
         } else {
             try expectRowsBitEqual(want.output.group_rows, got.output.group_rows);
         }

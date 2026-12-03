@@ -243,11 +243,13 @@ independent.
 **In the commit tier (`keyed-k0`, `keyed_k0.py`).** Generates its own inputs and runs the CLI at `-j` 1, 2, 16 and 64:
 printed and typed answers (floating-point raw bits and validity, read back by PyArrow and DuckDB) equal across worker
 counts, encodings and disabled families; the routes the summary reports; competing faults across files, row groups,
-calls and subtrees; budgets and the terminal refusal; and a 72-row-group fixture whose cancellation keys sit on block
-boundaries, with raw-bit goldens computed independently of zpq (`keyed_special.py`), so 48, 63, 65 or 72 blocks or
-ceiling bounds fail. Each comparator has a self-test that it rejects a missing route, a one-bit change, a later error,
-an absent record pass and a lost row. The stage owns `wide-*`, `special-*` and `fault-*` in its workdir and deletes
-earlier copies before generating.
+calls and subtrees (including admitted K2 filter faults); budgets and the terminal refusal; a 72-row-group fixture
+whose cancellation keys sit on block boundaries, with raw-bit goldens computed independently of zpq (`keyed_special.py`),
+so 48, 63, 65 or 72 blocks or ceiling bounds fail; and an exhaustive 2,049-group both-NaN probe (`sum`/`avg` treat two
+NaNs as equivalent regardless of sign or payload, while finite values, signed zero, infinities, `min`/`max` payloads,
+types and NULLs match bit-for-bit). Each comparator has a self-test that it rejects a missing route, a one-bit change,
+a later error, an absent record pass, a lost row, NaN vs finite/infinity/NULL, signed-zero or infinity mismatch, and type
+mismatch. The stage owns `wide-*`, `special-*`, `exh-*` and `fault-*` in its workdir and deletes earlier copies before generating.
 
 **The forced keyed fold.** `ZPQ_KEYED_RECORDS=1` scatters a grouped query's rows live, through the real workers, into
 funded, block-tagged owned records (the byte storage of the packed owner framework, `src/core/owner_packed.zig`, over

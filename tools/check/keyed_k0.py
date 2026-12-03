@@ -104,10 +104,10 @@ def compare_failure(reference, candidate):
         raise AssertionError("error, exit, diagnostic, or partial output differs")
 
 
-def run_failure(binary, fixture, jobs, expression, grouped=False, force=None):
+def run_failure(binary, fixture, jobs, expression, grouped=False, force=None, where="selected"):
     sql = f"SELECT sum({expression}) AS v FROM '{fixture}'"
     if grouped:
-        sql = (f"SELECT k, count(*) AS c, sum({expression}) AS v FROM '{fixture}' WHERE selected "
+        sql = (f"SELECT k, count(*) AS c, sum({expression}) AS v FROM '{fixture}' WHERE {where} "
                "GROUP BY k ORDER BY c DESC LIMIT 1")
     env = os.environ.copy()
     env.pop("ZPQ_KEYED_RECORDS", None)
@@ -226,12 +226,16 @@ def main():
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--reference-binary", type=Path)
+    parser.add_argument("--pin-binary", type=Path)
     args = parser.parse_args()
     if args.reference_binary:
         require_distinct_binaries(args.binary, args.reference_binary)
+    if args.pin_binary:
+        require_distinct_binaries(args.binary, args.pin_binary)
     args.workdir.mkdir(parents=True, exist_ok=True)
     # These numbered files are owned by this fixture; stale copies change the work list and its block bounds.
-    for pattern in (r"wide-\d+\.parquet", r"special-(?:coded|plain)-\d+\.parquet", r"fault-\d+\.parquet"):
+    for pattern in (r"wide-\d+\.parquet", r"special-(?:coded|plain)-\d+\.parquet",
+                    r"fault-\d+\.parquet", r"exh-(?:coded|plain)\.parquet"):
         for path in args.workdir.iterdir():
             if re.fullmatch(pattern, path.name):
                 path.unlink()
@@ -366,6 +370,14 @@ def main():
         forced_failure = run_failure(args.binary.resolve(), grouped_fixture, jobs, "(a // d) + (b * b)",
                                      grouped=True, force={"ZPQ_KEYED_RECORDS": "1"})
         compare_failure(grouped_reference, forced_failure)
+        # Bare-column aggregate so keyed_scatter admits the query and hits the filter fault inside its own scan.
+        admitted_where = "selected AND ((a // d) + (b * b)) != -1"
+        admitted_auto = run_failure(args.binary.resolve(), grouped_fixture, jobs, "a", grouped=True,
+                                    where=admitted_where)
+        compare_failure(grouped_reference, admitted_auto)
+        admitted_forced = run_failure(args.binary.resolve(), grouped_fixture, jobs, "a", grouped=True,
+                                      force={"ZPQ_KEYED_RECORDS": "1"}, where=admitted_where)
+        compare_failure(grouped_reference, admitted_forced)
         sql = (f"SELECT k, count(*) AS c, sum((a // d) + (b * b)) AS v FROM '{grouped_fixture}' "
                "WHERE selected GROUP BY k ORDER BY c DESC LIMIT 1")
         plan = subprocess.run([str(args.binary.resolve()), "query", "--query", sql, "-j", str(jobs), "--explain"],
@@ -374,8 +386,13 @@ def main():
         print(json.dumps({"jobs": jobs, "grouped_error": failure[2], "exit": failure[0],
                           "diagnostic": failure[3], "planned_workers": dispatch["workers"],
                           "work_items": dispatch["work_items"]}))
+    references = {}
+    if args.reference_binary:
+        references["release"] = args.reference_binary.resolve()
+    if args.pin_binary:
+        references["pin"] = args.pin_binary.resolve()
     import keyed_special
-    keyed_special.check(args.binary.resolve(), args.workdir.resolve(), run)
+    keyed_special.check(args.binary.resolve(), args.workdir.resolve(), run, references=references or None)
 
 
 if __name__ == "__main__":

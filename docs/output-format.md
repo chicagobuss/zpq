@@ -212,8 +212,7 @@ a LIMIT top-N, whose workers may each read a row group before a cut passes over 
 
 `paths` names the fast paths the query's scan took, as a list in a fixed order: `hash_group_by` (keys hashed per row),
 `coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry),
-`dense_fold`, `owner_groups` (keys completed in owner partitions), `keyed_fold` (the forced keyed partition fold over
-framework-owned byte records), `ordered_parts` (an ordered GROUP BY merged in hash
+`dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
 parts), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
 dictionary entry), and `float_plan_program`, `exact_plan_program` and `exact_tiles_program` (a computed DOUBLE or
 DECIMAL argument planned from the query's program rather than flattened from its tree; the exact tiles name a tile that
@@ -226,8 +225,9 @@ The forced normalized worker-run path records `row_run` when it orders at least 
 survive, `row_run_fallback` when its reservation or sort declines and the serial path answers, and
 `row_run_unsupported` when the query shape uses the existing path.
 When `row_run` answers, `row_run_heap`, `row_run_select` or `row_run_full` identifies its workers' storage mode.
-The list is empty when no registered path serves a query. Names are registered in
-`src/core/path_registry.zig`; `--explain` lists paths a plan commits to before it reads a row group.
+When `ZPQ_KEYED_RECORDS=1` runs, `keyed_fold` (the forced keyed partition fold over framework-owned byte records) appears
+after all earlier paths in declaration order. The list is empty when no registered path serves a query. Names are
+registered in `src/core/path_registry.zig`; `--explain` lists paths a plan commits to before it reads a row group.
 
 ### Byte copy
 

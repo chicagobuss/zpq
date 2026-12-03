@@ -707,12 +707,38 @@ test "keyed fold: SumF and AvgF reproduce ordered block partials, cancellation, 
     try testing.expect(neg_zero.flush());
     try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(neg_zero.result().?)));
 
+    var pos_inf: SumF = .{};
+    const pinf_bits: u64 = @bitCast(std.math.inf(f64));
+    const ninf_bits: u64 = @bitCast(-std.math.inf(f64));
+    try testing.expect(!pos_inf.add(0, std.math.inf(f64)));
+    try testing.expect(pos_inf.flush());
+    try testing.expectEqual(pinf_bits, @as(u64, @bitCast(pos_inf.result().?)));
+
+    var neg_inf: SumF = .{};
+    try testing.expect(!neg_inf.add(0, -std.math.inf(f64)));
+    try testing.expect(neg_inf.flush());
+    try testing.expectEqual(ninf_bits, @as(u64, @bitCast(neg_inf.result().?)));
+
     var nan_sum: SumF = .{};
-    const qnan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0042));
+    const qnan_bits: u64 = 0x7ff8_0000_0000_0042;
+    const qnan: f64 = @bitCast(qnan_bits);
     try testing.expect(!nan_sum.add(0, qnan));
     try testing.expect(nan_sum.add(1, 5.0));
     try testing.expect(nan_sum.flush());
-    try testing.expect(std.math.isNan(nan_sum.result().?));
+    try testing.expectEqual(qnan_bits, @as(u64, @bitCast(nan_sum.result().?)));
+
+    var avg_nan: AvgF = .{};
+    try testing.expect(!avg_nan.add(0, 2.5));
+    try testing.expect(avg_nan.add(1, qnan));
+    try testing.expect(avg_nan.flush());
+    const avg_nan_acc = try avg_nan.accumulator();
+    try testing.expectEqual(qnan_bits, @as(u64, @bitCast(avg_nan_acc.avg.sum)));
+
+    var inf_cancel: SumF = .{};
+    try testing.expect(!inf_cancel.add(0, std.math.inf(f64)));
+    try testing.expect(inf_cancel.add(1, -std.math.inf(f64)));
+    try testing.expect(inf_cancel.flush());
+    try testing.expect(std.math.isNan(inf_cancel.result().?));
 
     var af: AvgF = .{};
     try testing.expect(!af.add(0, 1e16));
@@ -821,8 +847,10 @@ test "keyed fold: all typed lanes match exact scalar/accumulator semantics inclu
             try testing.expectEqual(@as(?i128, -3), (try layout.toAccumulator(row, 3)).min_i);
             try testing.expectEqual(@as(?i128, std.math.maxInt(u64)), (try layout.toAccumulator(row, 4)).max_i);
             try testing.expectEqual(@as(?f64, 3.5), expr_agg.avgMean((try layout.toAccumulator(row, 5)).avg));
-            try testing.expect(std.math.isNan((try layout.toAccumulator(row, 6)).sum_f.?));
-            try testing.expect(std.math.isNan(expr_agg.avgMean((try layout.toAccumulator(row, 7)).avg).?));
+            const got_sum_f = (try layout.toAccumulator(row, 6)).sum_f.?;
+            try testing.expectEqual(qnan_bits, @as(u64, @bitCast(got_sum_f)));
+            const got_avg_f = expr_agg.avgMean((try layout.toAccumulator(row, 7)).avg).?;
+            try testing.expectEqual(qnan_bits, @as(u64, @bitCast(got_avg_f)));
             // Total order: -0.0 sorts below NaN in min_f; NaN sorts above -0.0 in max_f.
             try testing.expectEqual(neg_zero_bits, @as(u64, @bitCast((try layout.toAccumulator(row, 8)).min_f.?)));
             try testing.expectEqual(qnan_bits, @as(u64, @bitCast((try layout.toAccumulator(row, 9)).max_f.?)));

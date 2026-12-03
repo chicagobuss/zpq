@@ -6,7 +6,7 @@
 
 const std = @import("std");
 
-pub const Path = enum(u5) {
+pub const Path = enum(u6) {
     /// GROUP BY keys evaluated per row, serialized and hashed into the generic group table.
     hash_group_by,
     /// GROUP BY keys grouped by their dictionary codes (one key, or a composite of coded keys).
@@ -63,19 +63,20 @@ pub const Path = enum(u5) {
     /// A decode tile folded by the exact tiles (`expr/exact_tiles.zig`), whose nodes were read from the query's
     /// program.
     exact_tiles_program,
+    // 26 is reserved for `row_run_recovered`.
     /// The forced keyed partition fold answered over framework-owned byte records.
-    keyed_fold,
+    keyed_fold = 27,
 };
 
 pub const Taken = struct {
-    bits: u32 = 0,
+    bits: u64 = 0,
 
     pub fn mark(t: *Taken, p: Path) void {
-        t.bits |= bit(p);
+        t.bits |= bit(@backingInt(p));
     }
 
     pub fn unmark(t: *Taken, p: Path) void {
-        t.bits &= ~bit(p);
+        t.bits &= ~bit(@backingInt(p));
     }
 
     pub fn merge(t: *Taken, o: Taken) void {
@@ -83,7 +84,7 @@ pub const Taken = struct {
     }
 
     pub fn has(t: Taken, p: Path) bool {
-        return t.bits & bit(p) != 0;
+        return t.bits & bit(@backingInt(p)) != 0;
     }
 
     /// A JSON array of the names taken, in declaration order, so the same paths print the same bytes.
@@ -97,8 +98,8 @@ pub const Taken = struct {
         try w.writeByte(']');
     }
 
-    fn bit(p: Path) u32 {
-        return @as(u32, 1) << @backingInt(p);
+    fn bit(index: u6) u64 {
+        return @as(u64, 1) << index;
     }
 };
 
@@ -131,4 +132,30 @@ test "taken paths print by name in declaration order, once each" {
     note(.dict_filter);
     try std.testing.expect(drain().has(.dict_filter));
     try std.testing.expect(drain().bits == 0);
+}
+
+test "taken paths pin u6/u64 mask and explicit keyed_fold ordinal 27" {
+    try std.testing.expect(@typeInfo(Path).@"enum".tag_type == u6);
+    try std.testing.expectEqual(@as(u6, 0), @backingInt(Path.hash_group_by));
+    try std.testing.expectEqual(@as(u6, 22), @backingInt(Path.row_run_full));
+    try std.testing.expectEqual(@as(u6, 23), @backingInt(Path.float_plan_program));
+    try std.testing.expectEqual(@as(u6, 25), @backingInt(Path.exact_tiles_program));
+    try std.testing.expectEqual(@as(u6, 27), @backingInt(Path.keyed_fold));
+
+    var t: Taken = .{ .bits = Taken.bit(26) | Taken.bit(32) | Taken.bit(63) };
+    try std.testing.expect(@TypeOf(t.bits) == u64);
+    for (std.enums.values(Path)) |p| try std.testing.expect(!t.has(p));
+
+    var ord: Taken = .{};
+    ord.mark(.keyed_fold);
+    ord.mark(.owner_groups);
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try ord.writeJson(&w);
+    try std.testing.expectEqualStrings("[\"owner_groups\",\"keyed_fold\"]", w.buffered());
+
+    ord.unmark(.owner_groups);
+    var w2: std.Io.Writer = .fixed(&buf);
+    try ord.writeJson(&w2);
+    try std.testing.expectEqualStrings("[\"keyed_fold\"]", w2.buffered());
 }

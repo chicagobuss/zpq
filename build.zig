@@ -515,7 +515,14 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     };
     // The scorecard's rules decide what a timing counts for (stalls, quarantine, the denominator): a gate too.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "bench-self", "plain", 300)) |r| {
-        r.addArgs(&.{ "--", python, "-m", "unittest", "discover", "-s", "bench/tests" });
+        r.addArgs(&.{
+            "--",
+            python,
+            "-c",
+            "import os, runpy, sys; os.environ['ZPQ_CHECK_BIN'] = sys.argv[1]; " ++
+                "sys.argv = [sys.argv[0], 'discover', '-s', 'bench/tests']; runpy.run_module('unittest', run_name='__main__')",
+        });
+        r.addArtifactArg(runner);
     };
     // The packaging checks release.yml and Verify run, which need no build or network: the generated CLI docs and the
     // manual's pin, every doc the archive's man page and guides name being in the archive, the CHANGELOG section a

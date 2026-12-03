@@ -61,8 +61,9 @@ class Judge:
     def __init__(self, zpq_check, duckdb, python, cpus, cache):
         argv = [str(zpq_check), "compare", "--duckdb", str(duckdb), "--python", str(python),
                 "--threads", str(min(8, len(cpus)))] + (["--cache", str(cache)] if cache else ["--no-cache"])
+        preexec = (lambda: os.sched_setaffinity(0, set(cpus))) if cpus and hasattr(os, "sched_setaffinity") else None
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT,
-                                     preexec_fn=lambda: os.sched_setaffinity(0, set(cpus)))
+                                     preexec_fn=preexec)
 
     def __call__(self, case, answer, parquet, kind="zpq"):
         req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet, "spec": spec(case, kind)}
@@ -76,7 +77,11 @@ class Judge:
 
     def close(self):
         self.proc.stdin.close()
-        self.proc.wait(timeout=60)
+        try:
+            self.proc.wait(timeout=60)
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
 
 
 class Spawner:
@@ -302,6 +307,7 @@ def header(args, cases, names, timing, housekeeping):
         "engines": {n: engines.describe(n, paths[n]) for n in names},
         "zpq_check_sha256": engines.sha256(args.zpq_check),
         "cases_sha256": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
+        "pinned_cases": [c["id"] for c in cases if c.get("pin")],
         "inputs": {p: {"bytes": os.path.getsize(p), "mtime_ns": os.stat(p).st_mtime_ns} for p in inputs},
         "argv": sys.argv,
     }

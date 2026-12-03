@@ -195,11 +195,14 @@ most twice; if still disturbed it is quarantined: no median, listed with its evi
 
 ## Score
 
-`score.py`: a case's engine median needs every rep checked. Ship bar: zpq beats each rival on a majority of cases,
-at most 20% behind the best rival, none over 1.5x. The denominator is every planned case; a zpq error, timeout or
-incorrect answer is a failed cell (behind and over 1.5x); a rival's failure counts as zpq beating it; quarantined cases
-are neither. The lane is INCOMPLETE when a cell has no result or more than 2% of cases are quarantined, UNCERTIFIED
-without PSI (or for `--smoke`), else COMPLETE (exit 0, 2, 3). The control's geomean is reported, never scored.
+`score.py`: a case's engine median needs every rep checked. Ship bar: zpq beats each rival on a majority of
+comparable cases, at most 20% behind the best rival, none over 1.5x. The denominator is every planned case; a zpq
+error, timeout or incorrect answer is a failed cell (behind and over 1.5x); a rival execution failure or timeout
+counts as zpq beating it; a rival that fails the answer judge is excluded from wins, losses, comparable denominators,
+and geomeans, and listed separately as `rival answer incorrect: not timed`; missing, incomplete, or unjudged rival
+arms never count as wins; quarantined cases are neither. The lane is INCOMPLETE when a cell has no result or more
+than 2% of cases are quarantined, UNCERTIFIED without PSI (or for `--smoke`), else COMPLETE (exit 0, 2, 3). The
+control's geomean is reported, never scored.
 
 ## Records
 

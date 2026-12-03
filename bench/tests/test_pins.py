@@ -109,5 +109,168 @@ class Pins(unittest.TestCase):
                 suites.DATA, suites.PINS = old
 
 
+class PinScoring(unittest.TestCase):
+    @staticmethod
+    def _header(reps=3):
+        return {"lane": "cold", "host": "h", "sha": "abc1234567890", "reps": reps, "psi": True, "smoke": False}
+
+    @staticmethod
+    def _rec(case, engine, elapsed_ns=10, status="ok", rep=1, **extra):
+        r = {"case": case, "engine": engine, "rep": rep, "round": 0, "status": status, "elapsed_ns": elapsed_ns,
+             "rss_bytes": 100, "rows": 1, "check": "ok", "cpu_user_ns": 1, "cpu_sys_ns": 0, "io_read_bytes": 0,
+             "io_write_bytes": 0, "io_read_ops": 0, "io_write_ops": 0, "minor_faults": 0, "major_faults": 0,
+             "voluntary_ctx": 0, "involuntary_ctx": 0, "psi_cpu_some_ns": 0, "psi_io_some_ns": 0,
+             "psi_mem_some_ns": 0, "dmesg": ""}
+        r.update(extra)
+        return r
+
+    def _cohort(self, case, zpq_ns, duck_ns, polars_ns, reps=3, **overrides):
+        out = []
+        for rep in range(1, reps + 1):
+            for engine, ns in (("zpq", zpq_ns), ("duckdb20", duck_ns), ("polars", polars_ns)):
+                extra = dict(overrides.get(engine, {}))
+                out.append(self._rec(case, engine, elapsed_ns=ns, rep=rep, **extra))
+        return out
+
+    def test_observed_rival_failure_and_mixed_cells(self):
+        from bench import score
+
+        pinned_ids = sorted(pins())
+        pin_a, pin_b = "pdsh/publisher-sf1/6", "reads-sf1/li_snappy/LS2_q6"
+        self.assertIn(pin_a, pinned_ids)
+        self.assertIn(pin_b, pinned_ids)
+        planned_cases = [pin_a, pin_b, "expr/unpinned/fast", "expr/unpinned/both_wrong", "expr/unpinned/verified"]
+        records = (
+            self._cohort(pin_a, 25, 50, 10, polars={"status": "wrong", "reason": "row 0: overflow mismatch"})
+            + self._cohort(pin_b, 30, 10, 20,
+                           duckdb20={"status": "ok", "validation": "wrong", "check": "row 0 decimal mismatch"})
+            + self._cohort("expr/unpinned/fast", 20, 40, 10,
+                           polars={"status": "wrong", "reason": "unpinned wrong"})
+            + self._cohort("expr/unpinned/both_wrong", 25, 10, 10,
+                           duckdb20={"status": "wrong", "reason": "bad d"},
+                           polars={"status": "wrong", "reason": "bad p"})
+            + self._cohort("expr/unpinned/verified", 30, 20, 60)
+        )
+        scored = score.score(self._header(), records, planned_cases)
+        bar = scored["ship_bar"]
+        self.assertEqual(bar["beats"], {"duckdb20": 2, "polars": 1})
+        self.assertEqual(bar["comparable"], {"duckdb20": 3, "polars": 2})
+        self.assertEqual(bar["behind_cases"], 4)
+        self.assertEqual(bar["behind"], 2)  # pin_b (30/20=1.5x) and expr/unpinned/verified (30/20=1.5x)
+        self.assertEqual(bar["over_1_5x"], 0)
+        expected_gm = (0.5 * 1.5 * 0.5 * 1.5) ** 0.25
+        self.assertAlmostEqual(bar["geomean"], expected_gm, places=9)
+        self.assertEqual(len(bar["rival_incorrect"]), 5)
+        self.assertTrue(all(x["label"] == "rival answer incorrect: not timed" for x in bar["rival_incorrect"]))
+        reasons = {(x["case"], x["engine"]): x["reason"] for x in bar["rival_incorrect"]}
+        self.assertEqual(reasons[(pin_a, "polars")], "row 0: overflow mismatch")
+        self.assertEqual(reasons[(pin_b, "duckdb20")], "row 0 decimal mismatch")
+        rendered = score.render(scored)
+        self.assertIn("zpq beats duckdb20: 2/3", rendered)
+        self.assertIn("zpq beats polars: 1/2", rendered)
+        self.assertIn("behind the best rival 2/4", rendered)
+        self.assertIn("rival answer incorrect: not timed", rendered)
+        self.assertIn("row 0: overflow mismatch", rendered)
+
+    def test_missing_incomplete_unjudged_and_runtime_failures_distinct(self):
+        from bench import score
+
+        planned_cases = ["c/runtime_fail", "c/missing", "c/incomplete", "c/unjudged", "c/legacy"]
+        records = (
+            self._cohort("c/runtime_fail", 20, 10, 10,
+                         duckdb20={"status": "timeout", "reason": "10s"},
+                         polars={"status": "failed", "reason": "oom"})
+            + [r for r in self._cohort("c/missing", 20, 40, 10) if r["engine"] != "polars"]
+            + [r for r in self._cohort("c/incomplete", 20, 40, 10)
+               if not (r["engine"] == "polars" and r["rep"] == 3)]
+            + self._cohort("c/unjudged", 20, 40, 10, polars={"validation": "unchecked"})
+            + self._cohort("c/legacy", 20, 40, 40)
+        )
+        scored = score.score(self._header(), records, planned_cases)
+        bar = scored["ship_bar"]
+        self.assertEqual(bar["beats"], {"duckdb20": 5, "polars": 2})  # runtime fail + c/legacy only
+        self.assertEqual(bar["comparable"], {"duckdb20": 5, "polars": 5})
+        self.assertEqual(bar["rival_incorrect"], [])
+        self.assertEqual({(x["case"], x["engine"]): x["status"] for x in bar["rival_unjudged"]},
+                         {("c/missing", "polars"): "missing",
+                          ("c/incomplete", "polars"): "incomplete",
+                          ("c/unjudged", "polars"): "unjudged"})
+        self.assertIn("incomplete", scored["cells"]["c/incomplete"]["polars"])
+        self.assertIn("unjudged", scored["cells"]["c/unjudged"]["polars"])
+        self.assertIn("median_ns", scored["cells"]["c/legacy"]["polars"])
+
+    def test_same_engine_confirmations_and_historical_render_preserved(self):
+        from bench import score
+
+        pin_id = "pdsh/publisher-sf1/1"
+        records = self._cohort(pin_id, 16, 40, 10, polars={"status": "wrong", "reason": "bad"})
+        for rep, ns in ((1, 9), (2, 10), (3, 11)):
+            records.append(self._rec(pin_id, "zpq_prev", elapsed_ns=ns, rep=rep))
+        scored = score.score(self._header(), records, [pin_id])
+        self.assertEqual(score.confirmations(scored), [pin_id])
+        self.assertEqual(scored["control"]["cases"], 1)
+        self.assertAlmostEqual(scored["control"]["geomean"], 1.6, places=9)
+        old_style = {
+            "lane": "cold", "host": "h", "sha": "abc1234567890", "verdict": "COMPLETE",
+            "quarantine_share": 0.0, "quarantined": {}, "pending_rerun": [], "missing": [],
+            "psi": True, "control": None, "bounds": None, "cells": {},
+            "ship_bar": {"cases": 1, "quarantined": 0, "beats": {"duckdb20": 1, "polars": 1},
+                         "behind": 0, "over_1_5x": 0, "zpq_failed": [], "geomean": 0.5, "met": True, "worst": []},
+        }
+        rendered = score.render(old_style)
+        self.assertIn("zpq beats duckdb20: 1/1", rendered)
+        self.assertIn("behind the best rival 0/1", rendered)
+
+
+class PinnedJudgeRoundTrip(unittest.TestCase):
+    def test_pinned_judge_roundtrip_pass_one_ulp_and_decimal18(self):
+        import math
+        import os
+        import sys
+        import tempfile
+        from bench import lane
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+        exact_dec = Decimal("559276670892.116819")
+        float_rounded_dec = Decimal(repr(float(exact_dec)))
+        self.assertNotEqual(float_rounded_dec, exact_dec)
+        one_ulp = math.nextafter(1.0, 2.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "f.parquet"
+            fixture.write_bytes(b"PAR1")
+            case = {
+                "id": "pin/roundtrip",
+                "inputs": [str(fixture)],
+                "pin": {"rows": suites.dumps([{"k": "A", "x": 1.0, "d": exact_dec}]), "why": "roundtrip test"},
+            }
+            ans_ok = td_path / "ok.jsonl"
+            ans_ok.write_text('{"k":"A","x":1.0,"d":559276670892.116819}\n')
+            ans_ulp = td_path / "ulp.jsonl"
+            ans_ulp.write_text(f'{{"k":"A","x":{one_ulp!r},"d":559276670892.116819}}\n')
+            ans_dec_float = td_path / "dec_float.jsonl"
+            ans_dec_float.write_text(f'{{"k":"A","x":1.0,"d":{float_rounded_dec}}}\n')
+
+            judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
+            try:
+                ok, reason = judge(case, ans_ok, parquet=False, kind="zpq")
+                self.assertTrue(ok, reason)
+
+                ok_ulp, reason_ulp = judge(case, ans_ulp, parquet=False, kind="zpq")
+                self.assertFalse(ok_ulp)
+                self.assertTrue(reason_ulp)
+
+                ok_dec, reason_dec = judge(case, ans_dec_float, parquet=False, kind="zpq")
+                self.assertFalse(ok_dec)
+                self.assertTrue(reason_dec)
+            finally:
+                judge.close()
+
+
 if __name__ == "__main__":
     unittest.main()

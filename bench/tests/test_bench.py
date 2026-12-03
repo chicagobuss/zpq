@@ -98,18 +98,24 @@ class Score(unittest.TestCase):
         self.assertEqual(score.score(self.header(), cohort("s/d/0", [30, 31, 29]), ["s/d/0", "s/d/1"])["verdict"],
                          "INCOMPLETE")
 
-    def test_a_zpq_failure_is_a_failed_cell_and_a_rival_failure_a_zpq_win(self):
-        planned = ["s/d/0", "s/d/1", "s/d/2"]
+    def test_a_zpq_failure_is_a_failed_cell_and_rival_failures_split_by_reason(self):
+        planned = ["s/d/0", "s/d/1", "s/d/2", "s/d/3"]
         records = [r for c in planned for r in cohort(c, [30, 31, 29])]
         for r in records:
             if r["case"] == "s/d/0" and r["engine"] == "zpq":
                 r.update(status="failed", reason="sql parse error")
             if r["case"] == "s/d/1" and r["engine"] == "polars":
-                r.update(status="wrong")
+                r.update(status="wrong", reason="row 0 mismatch")
+            if r["case"] == "s/d/2" and r["engine"] == "polars":
+                r.update(status="failed", reason="oom")
         bar = score.score(self.header(), records, planned)["ship_bar"]
         self.assertEqual(bar["zpq_failed"], ["s/d/0"])
         self.assertEqual((bar["behind"], bar["over_1_5x"], bar["met"]), (1, 1, False))  # ties are not behind
-        self.assertEqual(bar["beats"]["polars"], 1)  # s/d/1: polars was wrong, zpq answered
+        self.assertEqual(bar["beats"]["polars"], 1)  # s/d/2 execution failure counts as win; s/d/1 wrong excluded
+        self.assertEqual(bar["comparable"]["polars"], 3)
+        self.assertEqual(len(bar["rival_incorrect"]), 1)
+        self.assertEqual(bar["rival_incorrect"][0]["label"], "rival answer incorrect: not timed")
+        self.assertEqual(bar["rival_incorrect"][0]["reason"], "row 0 mismatch")
 
     def test_majority_and_twenty_percent(self):
         planned = [f"s/d/{i}" for i in range(10)]

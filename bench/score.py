@@ -25,6 +25,15 @@ from bench import stalls, suites
 RIVALS = ("duckdb20", "polars")
 QUARANTINE_LIMIT = 0.02
 RIVAL_WRONG_LABEL = "rival answer incorrect: not timed"
+RENDER_REASON_LIMIT = 160
+
+
+def _bound_cell_failure(entry):
+    if "failed" not in entry:
+        return entry
+    status, sep, reason = entry["failed"].partition(": ")
+    bounded = f"{status}{sep}{reason[:RENDER_REASON_LIMIT]}" if sep else entry["failed"][:RENDER_REASON_LIMIT]
+    return {**entry, "failed": bounded}
 
 
 def geomean(xs):
@@ -70,7 +79,7 @@ def cells(records, reps, max_round=2):
                 wrong = [r for r in bad if r["status"] == "wrong" or r.get("validation") == "wrong"]
                 rep0 = wrong[0] if wrong else bad[0]
                 status = "wrong" if wrong else rep0["status"]
-                why = (rep0.get("reason") or rep0.get("check") or "")[:160]
+                why = rep0.get("reason") or rep0.get("check") or ""
                 out[case][engine] = {"failed": f"{status}: {why}"}
             elif len(ok) == reps:
                 out[case][engine] = {"median_ns": statistics.median(ok), "min_ns": min(ok), "max_ns": max(ok)}
@@ -228,9 +237,11 @@ def render(s):
         for case in b["missing"]:
             lines.append(f"  bound unmeasured {case}")
     for case in bar["zpq_failed"]:
-        lines.append(f"  zpq failed {case}: {s['cells'].get(case, {}).get('zpq', {'failed': 'no result'})}")
+        entry = _bound_cell_failure(s["cells"].get(case, {}).get("zpq", {"failed": "no result"}))
+        lines.append(f"  zpq failed {case}: {entry}")
     for item in bar.get("rival_incorrect", ()):
-        why = f" ({item['reason']})" if item.get("reason") else ""
+        reason = (item.get("reason") or "")[:RENDER_REASON_LIMIT]
+        why = f" ({reason})" if reason else ""
         lines.append(f"  {item['case']} {item['engine']}: {item['label']}{why}")
     for item in bar.get("rival_unjudged", ()):
         lines.append(f"  {item['case']} {item['engine']}: {item['status']} (not timed)")

@@ -221,6 +221,37 @@ class PinScoring(unittest.TestCase):
         self.assertIn("zpq beats duckdb20: 1/1", rendered)
         self.assertIn("behind the best rival 0/1", rendered)
 
+    def test_long_rival_judge_reason_preserved_past_160_chars(self):
+        import json
+        from bench import score
+
+        long_check = "row 0 sum_charge mismatch: " + ("x" * 170) + " | TAIL_CHECK_TOKEN_98765"
+        long_reason = "answer diff: " + ("y" * 170) + " | TAIL_REASON_TOKEN_43210"
+        self.assertGreater(len(long_check), 200)
+        self.assertGreater(len(long_reason), 200)
+        planned_cases = ["pdsh/publisher-sf1/6", "expr/unpinned/long_reason"]
+        records = (
+            self._cohort("pdsh/publisher-sf1/6", 20, 40, 60,
+                         duckdb20={"status": "wrong", "validation": "wrong", "check": long_check})
+            + self._cohort("expr/unpinned/long_reason", 20, 40, 60,
+                           polars={"status": "wrong", "reason": long_reason})
+        )
+        scored = score.score(self._header(), records, planned_cases)
+        payload = json.loads(json.dumps(scored))
+        rendered = score.render(payload)
+        self.assertEqual(payload["cells"]["pdsh/publisher-sf1/6"]["duckdb20"]["failed"], f"wrong: {long_check}")
+        self.assertEqual(payload["cells"]["expr/unpinned/long_reason"]["polars"]["failed"], f"wrong: {long_reason}")
+        reasons = {(x["case"], x["engine"]): x for x in payload["ship_bar"]["rival_incorrect"]}
+        self.assertEqual(reasons[("pdsh/publisher-sf1/6", "duckdb20")]["label"],
+                         "rival answer incorrect: not timed")
+        self.assertEqual(reasons[("pdsh/publisher-sf1/6", "duckdb20")]["reason"], long_check)
+        self.assertEqual(reasons[("expr/unpinned/long_reason", "polars")]["reason"], long_reason)
+        self.assertIn("rival answer incorrect: not timed", rendered)
+        self.assertIn(f"({long_check[:160]})", rendered)
+        self.assertIn(f"({long_reason[:160]})", rendered)
+        self.assertNotIn("TAIL_CHECK_TOKEN_98765", rendered)
+        self.assertNotIn("TAIL_REASON_TOKEN_43210", rendered)
+
 
 class PinnedJudgeRoundTrip(unittest.TestCase):
     def test_pinned_judge_roundtrip_pass_one_ulp_and_decimal18(self):

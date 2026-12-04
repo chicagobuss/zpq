@@ -377,7 +377,7 @@ pub const F64Sum = extern struct {
             self.sum = t;
             return;
         }
-        self.sum = t;
+        self.sum = if (std.math.isNan(s)) s else t;
         self.comp = 0.0;
     }
 

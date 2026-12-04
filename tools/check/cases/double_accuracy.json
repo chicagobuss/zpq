@@ -212,7 +212,8 @@
       "cli": [
         "query",
         "--query",
-        "SELECT k, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'"
+        "SELECT k, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'",
+        "--summary=json"
       ],
       "refuse": {
         "error": "WindowFloatAggregate"
@@ -224,7 +225,8 @@
       "cli": [
         "query",
         "--query",
-        "SELECT k, AVG(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'"
+        "SELECT k, AVG(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'",
+        "--summary=json"
       ],
       "refuse": {
         "error": "WindowFloatAggregate"
@@ -236,7 +238,8 @@
       "cli": [
         "query",
         "--query",
-        "SELECT k, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'"
+        "SELECT k, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'",
+        "--summary=json"
       ],
       "refuse": {
         "error": "WindowFloatAggregate"
@@ -256,7 +259,7 @@
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, iv, SUM(iv)::BIGINT OVER (PARTITION BY k) AS si, AVG(iv) OVER (PARTITION BY k) AS ai, SUM(decv) OVER (PARTITION BY k) AS sd FROM '{path}' ORDER BY k, iv"
+        "sql": "SELECT k, iv, CAST(SUM(iv) OVER (PARTITION BY k) AS BIGINT) AS si, AVG(iv) OVER (PARTITION BY k) AS ai, SUM(decv) OVER (PARTITION BY k) AS sd FROM '{path}' ORDER BY k, iv"
       }
     },
     {

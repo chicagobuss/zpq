@@ -67,6 +67,10 @@ pub const Path = enum(u6) {
     row_run_recovered = 26,
     /// The forced keyed partition fold answered over framework-owned byte records.
     keyed_fold = 27,
+    /// Direct decoded-row hash-group fold without an intermediate byte-record stream.
+    direct_hash_fold = 28,
+    /// Deterministic compensated DOUBLE reduction path inside direct_hash_fold.
+    direct_hash_fold_f64 = 29,
 };
 
 pub const Taken = struct {
@@ -143,6 +147,8 @@ test "taken paths pin u6/u64 mask, row_run_recovered at ordinal 26 and keyed_fol
     try std.testing.expectEqual(@as(u6, 25), @backingInt(Path.exact_tiles_program));
     try std.testing.expectEqual(@as(u6, 26), @backingInt(Path.row_run_recovered));
     try std.testing.expectEqual(@as(u6, 27), @backingInt(Path.keyed_fold));
+    try std.testing.expectEqual(@as(u6, 28), @backingInt(Path.direct_hash_fold));
+    try std.testing.expectEqual(@as(u6, 29), @backingInt(Path.direct_hash_fold_f64));
 
     // Past the last registered ordinal the mask has room that no path owns: bits 32 and 63 survive a merge unnamed.
     var t: Taken = .{ .bits = Taken.bit(32) | Taken.bit(63) };

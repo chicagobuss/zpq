@@ -72,6 +72,8 @@ pub const FastPath = enum {
     decode_memory,
     /// The merge of several workers' tables was refused its maps and lists: one worker's table needs none.
     merge_memory,
+    /// Adaptive direct hash-group fold (`direct_hash_fold`): its refusal falls back to the incumbent route.
+    direct_hash_fold,
 };
 
 pub const RowGroupGate = @import("contracts.zig").RowGroupGate;
@@ -95,6 +97,8 @@ pub const ReadStart = struct {
     /// Planning has read every probe it will: what was probed only for planning can go back.
     planned: ?*const fn (ctx: *anyopaque) void = null,
 };
+
+pub const DirectFoldMode = enum { off, force, auto };
 
 pub const MultiAggArgs = struct {
     /// Internal error handoff; prepareAggregate owns it until all scan state has been released.
@@ -183,6 +187,11 @@ pub const MultiAggArgs = struct {
     /// falling back cleanly to the established executor on decline or budget refusal. The CLI sets it from
     /// `ZPQ_KEYED_RECORDS=1`.
     keyed_records: bool = false,
+    /// Adaptive direct hash-group fold over decoded batches (`.auto` default at planner entry, `.force` for testing,
+    /// `.off` to keep incumbent routes). Controlled by `ZPQ_DIRECT_HASH_FOLD`.
+    direct_hash_fold: DirectFoldMode = .auto,
+    /// Emit structured JSON selector & execution diagnostics to stderr (`ZPQ_PROBE_DIAG=1` or `ZPQ_G2_DIAG=1`).
+    probe_diag: bool = false,
     /// Receives what that pass observed, and takes its partition count when set (`owner_keyed.Probe`).
     keyed_probe: ?*@import("../owner_keyed.zig").Probe = null,
     /// Exact inline records for integer COUNT/SUM answers, SUM/DISTINCT cuts, and scalar distinct, when prepaid.

@@ -27,6 +27,7 @@ const Owner = @import("../owner_packed.zig").Keyed;
 const SelectedBatch = @import("../selected_batch.zig").SelectedBatch;
 const types = @import("types.zig");
 const MultiAggArgs = types.MultiAggArgs;
+const direct_hash_fold = @import("direct_hash_fold.zig");
 const WorkItem = types.WorkItem;
 const BoundOutputColumn = types.BoundOutputColumn;
 const GroupColType = types.GroupColType;
@@ -394,6 +395,7 @@ pub fn passArgs(args: MultiAggArgs, ledger: *core_memory.SharedBudget) MultiAggA
     pass.diag = null;
     pass.failure_probe = null;
     pass.keyed_records = false;
+    pass.direct_hash_fold = .off;
     pass.keyed_probe = null;
     pass.ledger = ledger;
     return pass;
@@ -566,6 +568,11 @@ fn passOver(
         note(probe, .declined, .keys);
         return null;
     };
+    // Superseded fixed-width numeric shapes are covered by `direct_hash_fold`; K2 retains only residual shapes.
+    if (try direct_hash_fold.coversK2Shape(scratch, args, metas, plan, work, calls, keys_opt, outputs_opt)) {
+        note(probe, .declined, .calls);
+        return null;
+    }
 
     const state_layout = try fold.StateLayout.init(scratch, layout.shape, calls, layout.slot_map);
     const ordered = !args.unordered and plan_impl.orderSensitive(calls);

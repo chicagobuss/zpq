@@ -115,6 +115,7 @@ pub const SelectedRecords = struct {
     ctx: *anyopaque,
     startFn: *const fn (*anyopaque, u64, usize) void,
     batchFn: *const fn (*anyopaque, SelectedBatch, []const ?usize) anyerror!void,
+    gather_partial: bool = true,
 
     pub fn start(s: SelectedRecords, original_input_base: u64, item: usize) void {
         s.startFn(s.ctx, original_input_base, item);

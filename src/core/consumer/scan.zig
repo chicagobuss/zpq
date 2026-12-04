@@ -90,7 +90,9 @@ fn emitRecords(
     lookup: []const ?usize,
 ) !void {
     const kept = sel.count();
-    if (records.* != .selected or kept == batch.num_rows or batch.num_rows > std.math.maxInt(u32)) {
+    if (records.* != .selected or !records.selected.gather_partial or
+        kept == batch.num_rows or batch.num_rows > std.math.maxInt(u32))
+    {
         const window = try selectedWindow(batch, sel, input_base, null, batch.num_rows);
         return records.emit(window, lookup, legacy_offset, sel);
     }
@@ -869,7 +871,8 @@ fn planDecode(
     const discovering = target == .grouped and target.grouped.table.discovery != null;
     const exact = ws.decode_batch_rows != 0 and !discovering and !cacheExpressionsSafe(target) and
         exactTileTarget(in, target);
-    const force_cache = ws.decode_batch_rows != 0 and (discovering or cacheExpressionsSafe(target) or exact);
+    const force_cache = ws.force_sliced or
+        (ws.decode_batch_rows != 0 and (discovering or cacheExpressionsSafe(target) or exact));
     // A filter-only or hash-only string is hashed or compared per page. Decoding the chunk whole faults the
     // decompressed bytes into the row-group region and holds them until the scan releases every region.
     const stream_rows = streamWindowRows(in, target, num_rows);

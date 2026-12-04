@@ -945,8 +945,8 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
             var count: usize = 0;
             for (std.enums.values(FastPath)) |path| {
                 // Independent executor prefixes are checked below this general-chain walk.
-                if (path == .msd_records or path == .shared_strings or path == .grouped_distinct_bitmap or
-                    path == .ordered_parts) continue;
+                if (path == .direct_hash_fold or path == .msd_records or path == .shared_strings or
+                    path == .grouped_distinct_bitmap or path == .ordered_parts) continue;
                 if (path == .integer_records and (!st.a.integer_records or !st.a.typed_answer)) continue;
                 candidates[count] = path;
                 count += 1;
@@ -1017,6 +1017,13 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(args.parallelism, bitmap_declined.parallelism);
     try testing.expectEqual(args.integer_records, bitmap_declined.integer_records);
     try testing.expect(!bitmap_chain.parts_tried);
+    var direct_chain: Chain = .{ .parts_tried = false };
+    const direct_declined = narrowed(args, args, S.initMany(&.{.direct_hash_fold}), &direct_chain, false).?;
+    try testing.expectEqual(scan_types.DirectFoldMode.off, direct_declined.direct_hash_fold);
+    try testing.expectEqual(args.parallelism, direct_declined.parallelism);
+    try testing.expectEqual(args.integer_records, direct_declined.integer_records);
+    try testing.expectEqual(args.dense, direct_declined.dense);
+    try testing.expect(!direct_chain.parts_tried);
     // The cost rules' shared partitions, a fast path's mask, the plain tables, the forced partitions, one worker, and
     // one worker on a small decode budget.
     try testing.expectEqual(@as(usize, 7), try Walk.longest(args, start, 0));

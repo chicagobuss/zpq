@@ -1,0 +1,188 @@
+{
+  "fixtures": [
+    {
+      "name": "g2int",
+      "copy": "COPY (SELECT (i % 4096)::BIGINT AS k, ((i * 31) % 997 - 400)::INTEGER AS v1, ((i * 17) % 503 - 200)::INTEGER AS v2 FROM range(32768) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"
+    },
+    {
+      "name": "g2u64",
+      "copy": "COPY (SELECT CASE WHEN i % 16 = 0 THEN NULL ELSE (9223372036854775808::UBIGINT + (i % 64)::UBIGINT) END AS uk, (1 + (i % 7))::UBIGINT AS uv FROM range(8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2dbl",
+      "copy": "COPY (SELECT CASE WHEN i % 16 = 0 THEN NULL ELSE (i % 16)::BIGINT END AS k, CASE WHEN i % 16 = 1 THEN NULL WHEN i % 16 = 2 THEN -0.0::DOUBLE WHEN i % 16 = 3 THEN 'inf'::DOUBLE WHEN i % 16 = 4 THEN '-inf'::DOUBLE WHEN i % 16 = 5 THEN CASE WHEN (i // 16) % 2 = 0 THEN 'inf'::DOUBLE ELSE '-inf'::DOUBLE END WHEN i % 16 = 6 THEN 'nan'::DOUBLE WHEN i % 16 = 7 THEN CASE (i // 16) % 4 WHEN 0 THEN 1e16::DOUBLE WHEN 1 THEN 1.0::DOUBLE WHEN 2 THEN -1e16::DOUBLE ELSE 2.5::DOUBLE END ELSE (((i * 7919) % 100003) / 16.0 - 3000.0)::DOUBLE END AS d FROM range(16384) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "g2dim",
+      "copy": "COPY (SELECT i::INTEGER AS k, (i % 8)::INTEGER AS grp FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    }
+  ],
+  "cases": [
+    {
+      "id": "direct-hash-fold:int-exact",
+      "fixture": "g2int",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "took": ["direct_hash_fold"],
+        "avoided": ["keyed_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:int-typed",
+      "fixture": "g2int",
+      "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+      "axes": [
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20"
+      },
+      "typed": {"compare": "parquet", "jobs": 4}
+    },
+    {
+      "id": "direct-hash-fold:uint64-null",
+      "fixture": "g2u64",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
+        "took": ["direct_hash_fold"],
+        "avoided": ["keyed_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:uint64-typed",
+      "fixture": "g2u64",
+      "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
+      "axes": [
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20"
+      },
+      "typed": {"compare": "parquet", "jobs": 4}
+    },
+    {
+      "id": "direct-hash-fold:dbl-det",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 2, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "same": "direct_hash_fold_f64 folds work items in canonical (item, sub) order with Neumaier compensation, so every worker count produces identical bytes and IEEE-754 bits for a fixed memory setting and route."
+    },
+    {
+      "id": "direct-hash-fold:k2-redirect",
+      "fixture": "g2int",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY k ASC LIMIT 20",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 2, "force": {"ZPQ_KEYED_RECORDS": "1"}},
+        {"jobs": 8, "force": {"ZPQ_KEYED_RECORDS": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY k ASC LIMIT 20",
+        "took": ["direct_hash_fold"],
+        "avoided": ["keyed_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:cte-protect",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "WITH a AS (SELECT k, count(*) AS c, sum(d) AS sd FROM '{path}' WHERE k IS NOT NULL AND k >= 8 GROUP BY k) SELECT count(*) AS g, max(c) AS mc FROM a",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "WITH a AS (SELECT k, count(*) AS c, sum(d) AS sd FROM '{path}' WHERE k IS NOT NULL AND k >= 8 GROUP BY k) SELECT count(*) AS g, max(c) AS mc FROM a",
+        "avoided": ["direct_hash_fold", "direct_hash_fold_f64"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:join-protect",
+      "fixture": "g2int",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT d.grp, count(*) AS c, sum(t.v1) AS s FROM '{path}' t JOIN '{fixture:g2dim}' d ON t.k = d.k GROUP BY d.grp ORDER BY d.grp",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT d.grp, count(*) AS c, sum(t.v1) AS s FROM '{path}' t JOIN '{fixture:g2dim}' d ON t.k = d.k GROUP BY d.grp ORDER BY d.grp",
+        "avoided": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:budget-parity-8m",
+      "fixture": "g2int",
+      "max_memory": "8M",
+      "sql": "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+      "axes": [
+        {"jobs": 4},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "direct-hash-fold:budget-parity-24m",
+      "fixture": "g2int",
+      "max_memory": "24M",
+      "sql": "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+      "axes": [
+        {"jobs": 4},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "safe": ["ExceededMemoryBudget"]
+    }
+  ]
+}

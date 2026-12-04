@@ -103,7 +103,9 @@ fn fail(in: Inputs, comptime fmt: []const u8, args: anytype) Reason {
 
 pub fn run(in_raw: Inputs, spec: Spec) !Reason {
     var in = in_raw;
-    if (spec.double_sums != null and !std.mem.eql(u8, spec.compare, "golden_rows")) return error.UnexpectedSumBound;
+    if (spec.double_sums != null and
+        !std.mem.eql(u8, spec.compare, "golden_rows") and
+        !std.mem.eql(u8, spec.compare, "tied_rows")) return error.UnexpectedSumBound;
     if (spec.setup) |setup| in.setup = setup;
     if (spec.stderr_has) |fragments| for (fragments) |f| {
         if (std.mem.indexOf(u8, in.stderr, f) == null) return fail(in, "stderr lacks {s}", .{f});
@@ -1457,8 +1459,15 @@ fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
         for (got) |row| row[c] = try timestampIn(row[c], per_second);
     };
     const positional = for (got, t.rows) |g, w| {
-        const equal = for (g, w) |a, b| {
-            if (!compare.same(a, b)) break false;
+        const equal = for (g, w, 0..) |a, b, c| {
+            if (compare.same(a, b)) continue;
+            if (spec.double_sums) |bounds| if (c < t.names.len and a == .float and b == .float) {
+                const is_dbl_col = for (bounds.columns) |col| {
+                    if (std.mem.eql(u8, col, t.names[c])) break true;
+                } else false;
+                if (is_dbl_col and compare.withinUlps(a.float, b.float, bounds.max_ulps)) continue;
+            };
+            break false;
         } else true;
         if (!equal) break false;
     } else true;

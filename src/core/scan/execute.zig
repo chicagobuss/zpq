@@ -232,6 +232,7 @@ const rewindInputs = input_rewind.rewindInputs;
 const owner_integer = @import("owner_integer.zig");
 const IntegerCountBounds = owner_integer.IntegerCountBounds;
 const inlineIntegerAnswer = owner_integer.inlineIntegerAnswer;
+const direct_hash_fold = @import("direct_hash_fold.zig");
 const keyed_scatter = @import("keyed_scatter.zig");
 const owner_pair = @import("owner_pair.zig");
 const inlinePairAnswer = owner_pair.inlinePairAnswer;
@@ -410,6 +411,10 @@ pub fn narrowed(
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
     // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
+    if (taken.contains(.direct_hash_fold)) {
+        next.direct_hash_fold = .off;
+        return next;
+    }
     if (taken.contains(.ordered_parts)) {
         next.ordered_parts = false;
         return next;
@@ -504,6 +509,7 @@ fn joinPaths(args: MultiAggArgs) MultiAggArgs {
     // hot certificate samples its keys from the probe's own chunks, where a build column has none.
     if (join_lookup.ofFilter(bound_filter)) |j| if (j.group != null) {
         out.sketch_topk = null;
+        out.direct_hash_fold = .off;
     };
     if (out.sketch_topk) |*cfg| cfg.hot = false;
     return out;
@@ -1138,8 +1144,8 @@ fn prepareAggregateWithMetas(
     var n_workers = work_phase.workers;
     plan_span.end(.plan, profile.args(.{ work_items.items.len, n_workers, total_rgs }));
 
-    // Forced for tests: scatter into framework-owned byte records and answer through K2's typed partition fold.
-    if (!explain and args.keyed_records) if (try keyed_scatter.run(
+    // Forced direct hash-group fold over decoded batches (testing / explicit route selection).
+    if (!explain and args.direct_hash_fold == .force) if (try direct_hash_fold.run(
         gpa,
         arena,
         args,
@@ -1154,6 +1160,53 @@ fn prepareAggregateWithMetas(
         membership_stats,
         t,
     )) |result| return result;
+    // Forced K2 byte-record scatter/fold: superseded fixed-width numeric shapes redirect to direct_hash_fold;
+    // residual uncovered shapes (string keys, DECIMALs, multi-column float SUM/AVG, HAVING/offset) remain on K2.
+    if (!explain and args.keyed_records) {
+        if (try direct_hash_fold.coversK2Shape(
+            arena,
+            args,
+            metas,
+            &plan,
+            work_items.items,
+            agg_calls,
+            group_by_keys,
+            group_outputs,
+        )) {
+            if (args.keyed_probe) |p| {
+                p.outcome = .declined;
+                p.reason = .calls;
+            } else if (try direct_hash_fold.run(
+                gpa,
+                arena,
+                args,
+                metas,
+                &plan,
+                work_items.items,
+                agg_calls,
+                agg_sources,
+                group_by_keys,
+                group_outputs,
+                n_workers,
+                membership_stats,
+                t,
+            )) |result| return result;
+        } else if (try keyed_scatter.run(
+            gpa,
+            arena,
+            args,
+            metas,
+            &plan,
+            work_items.items,
+            agg_calls,
+            agg_sources,
+            group_by_keys,
+            group_outputs,
+            n_workers,
+            membership_stats,
+            t,
+        )) |result| return result;
+    }
     const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t);
     if (!explain) if (early.answer) |result| return result;
     const string_record_path = early.string_path;
@@ -1413,6 +1466,53 @@ fn prepareAggregateWithMetas(
         plan_inputs.sampled_pass = try sampledPassShare(gpa, arena, &plan, metas, args.inputs, work, options, limit);
         plan_inputs.sample_unread = plan_inputs.sampled_pass == null;
         scan_plan = planAggregate(plan_inputs);
+    }
+    if (!explain and args.direct_hash_fold == .auto) {
+        const dense_active = scan_plan.dispatch.strategy == .plain_hash and
+            !scan_plan.dispatch.use_blocks and
+            dense_supported and domain != null and domain.?.globalFits(n_workers) and
+            plan_inputs.dense_bytes != null and dense_profitable;
+        const auto_sel = try direct_hash_fold.selectForAuto(
+            gpa,
+            arena,
+            args,
+            metas,
+            &plan,
+            scan_plan,
+            work_items.items,
+            agg_calls,
+            group_by_keys,
+            group_outputs,
+            ndv_stat,
+            if (plan_inputs.sampled_pass) |s| provenPassShare(plan_inputs) * s else passShare(plan_inputs),
+            dense_active,
+            n_workers,
+        );
+        if (auto_sel.use_direct) {
+            const dropped_domain = domain != null;
+            if (dropped_domain) {
+                if (domain) |*d| d.deinit(gpa);
+                domain = null;
+                if (args.taken) |taken| taken.insert(.direct_hash_fold);
+            }
+            if (try direct_hash_fold.run(
+                gpa,
+                arena,
+                args,
+                metas,
+                &plan,
+                work_items.items,
+                agg_calls,
+                agg_sources,
+                group_by_keys,
+                group_outputs,
+                n_workers,
+                membership_stats,
+                t,
+            )) |result| return result;
+            // If we released a pre-probed dense domain before refusal, replay cleanly with direct_hash_fold off.
+            if (dropped_domain) return error.ExceededMemoryBudget;
+        }
     }
     scan_plan.facts.probe_ranges = probe_facts.probe_ranges;
     scan_plan.facts.probe_bytes = probe_facts.probe_bytes;
@@ -3053,4 +3153,8 @@ test "bound plans preserve scalar absence and grouped output without query text"
     var count: i128 = 0;
     for (grouped.output.group_rows.?) |row| count += row[1].i;
     try std.testing.expectEqual(@as(i128, meta.num_rows), count);
+}
+
+test {
+    _ = direct_hash_fold;
 }

@@ -748,6 +748,13 @@ inline fn aggregateScanArgs(
             args.result_order.repeat == null,
         .integer_records = !envDisables(ctx.env, "ZPQ_INTEGER_RECORDS"),
         .keyed_records = envFlag(ctx.env, "ZPQ_KEYED_RECORDS"),
+        .direct_hash_fold = blk: {
+            const v = vars.getPosix("ZPQ_DIRECT_HASH_FOLD") orelse break :blk .auto;
+            if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) break :blk .off;
+            if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "force")) break :blk .force;
+            break :blk .auto;
+        },
+        .probe_diag = envFlag(ctx.env, "ZPQ_PROBE_DIAG") or envFlag(ctx.env, "ZPQ_G2_DIAG"),
         .sorted_count_stream = !envDisables(ctx.env, "ZPQ_SORTED_COUNT_STREAM"),
         .msd_records = !envDisables(ctx.env, "ZPQ_MSD_RECORDS"),
         .msd_cache_rows = if (vars.getPosix("ZPQ_MSD_CACHE_ROWS")) |v|

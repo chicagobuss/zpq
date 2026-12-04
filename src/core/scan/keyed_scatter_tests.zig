@@ -153,7 +153,7 @@ const queries = [_]Query{
         .slots = "v",
         .ordered = false,
     },
-    .{ .aggregate = "sum(d) AS sd,count(d) AS n", .group_by = "k", .keys = "k", .slots = "d", .ordered = true },
+    .{ .aggregate = "sum(d) AS sd,sum(v) AS sv", .group_by = "k", .keys = "k", .slots = "dv", .ordered = true },
     .{
         .aggregate = "count(*) AS c,sum(d) AS sd,max(v) AS hi",
         .group_by = "s,k",
@@ -470,6 +470,9 @@ test "keyed scatter: shapes without a record decline and leave the established a
         .{ .aggregate = "sum(v) FILTER (WHERE f < 5) AS n", .group_by = "k", .reason = .calls },
         .{ .aggregate = "sum(v) AS n", .group_by = "k + 1 AS kk", .reason = .keys },
         .{ .aggregate = "sum(v) AS n", .group_by = "", .reason = .keys },
+        // Superseded fixed-width numeric shapes decline K2 scatter/fold in favor of direct_hash_fold.
+        .{ .aggregate = "count(*) AS c, sum(v) AS n", .group_by = "k", .reason = .calls },
+        .{ .aggregate = "sum(d) AS sd, count(d) AS n", .group_by = "k", .reason = .calls },
     };
     for (cases, 0..) |c, ci| {
         var probe: keyed.Probe = .{};
@@ -577,7 +580,7 @@ test "keyed scatter: a corrupt page fails the query as it does unforced, at ever
             .inputs = &inputs,
             .metas = &.{meta},
             .aggregate = "count(*) AS c",
-            .group_by = "k,f",
+            .group_by = "k,b",
             .max_memory = 512 << 20,
             .parallelism = jobs,
             .min_bytes_per_worker = 1,

@@ -1,0 +1,1690 @@
+#!/usr/bin/env python3
+"""Standing differential gate for R stage-boundary rewrites: default vs ZPQ_STAGE_REWRITE=0.
+
+Generates compact deterministic Parquet fixtures in `--workdir` (including all reviewer
+reproducers B1-B6 and the portable 61+3 R2/D23 matrix), runs each query through the normal
+CLI `zpq query --query ...` twice (production default vs `ZPQ_STAGE_REWRITE=0`), and asserts
+parity on exit code, first error class, Parquet schema/nullability, Arrow IPC schema/nullability,
+ordered values, and NDJSON output where requested.
+"""
+import argparse
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import pyarrow as pa
+import pyarrow.ipc as ipc
+import pyarrow.parquet as pq
+
+TRACE_RE = re.compile(
+    r"^stage_plan: decision=(\w+) rule=(\S+) reason=(\S+) recognize_us=(\d+)",
+    re.MULTILINE,
+)
+
+TIGHT_LIMIT = 1_000_000_000
+MAX_LINE = 120
+
+
+def build_reviewer_fixtures(fdir: Path):
+    # t1: 2000 rows, rg=500 -> id, k (i64 NN), kind, v, x (i32), f (f64), kn (i64 NULLs)
+    n_t1 = 2000
+    t1 = pa.table(
+        {
+            "id": pa.array(list(range(n_t1)), type=pa.int64()),
+            "k": pa.array([i % 10 for i in range(n_t1)], type=pa.int64()),
+            "kind": pa.array([f"k_{i % 5}" for i in range(n_t1)], type=pa.string()),
+            "v": pa.array([(i * 17) % 1000 - 300 for i in range(n_t1)], type=pa.int64()),
+            "x": pa.array([(i % 97) - 40 for i in range(n_t1)], type=pa.int32()),
+            "f": pa.array([((i % 200) - 50) * 0.25 for i in range(n_t1)], type=pa.float64()),
+            "kn": pa.array(
+                [None if i % 4 == 0 else (i % 10) for i in range(n_t1)], type=pa.int64()
+            ),
+        },
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("k", pa.int64(), nullable=False),
+                pa.field("kind", pa.string(), nullable=True),
+                pa.field("v", pa.int64(), nullable=True),
+                pa.field("x", pa.int32(), nullable=True),
+                pa.field("f", pa.float64(), nullable=True),
+                pa.field("kn", pa.int64(), nullable=True),
+            ]
+        ),
+    )
+    pq.write_table(t1, fdir / "t1.parquet", row_group_size=500)
+
+    n_a = 500
+    a_tbl = pa.table(
+        {
+            "kind": pa.array([f"g_{i % 4}" for i in range(n_a)], type=pa.string()),
+            "v": pa.array([(i % 50) - 10 for i in range(n_a)], type=pa.int32()),
+            "x": pa.array([i % 7 for i in range(n_a)], type=pa.int32()),
+            "k": pa.array([i % 5 for i in range(n_a)], type=pa.int64()),
+        }
+    )
+    pq.write_table(a_tbl, fdir / "a.parquet", row_group_size=250)
+
+    n_b = 300
+    b_tbl = pa.table(
+        {
+            "kind": pa.array([f"g_{i % 4}" for i in range(n_b)], type=pa.string()),
+            "v": pa.array([(i % 60) * 10 for i in range(n_b)], type=pa.int64()),
+            "x": pa.array([i % 11 for i in range(n_b)], type=pa.int64()),
+            "k": pa.array([i % 5 for i in range(n_b)], type=pa.int64()),
+        }
+    )
+    pq.write_table(b_tbl, fdir / "b.parquet", row_group_size=150)
+
+    big_tbl = pa.table(
+        {
+            "kind": pa.array(["g_0" for _ in range(49)], type=pa.string()),
+            "v": pa.array([9223372036854775000 for _ in range(49)], type=pa.int64()),
+            "x": pa.array(list(range(49)), type=pa.int64()),
+            "k": pa.array([1 for _ in range(49)], type=pa.int64()),
+        }
+    )
+    pq.write_table(big_tbl, fdir / "big.parquet", row_group_size=49)
+
+    # Extra reserved/edge column fixture for randomized differential checks.
+    n_res = 240
+    res_tbl = pa.table(
+        {
+            "order": pa.array([i % 6 for i in range(n_res)], type=pa.int64()),
+            "Mixed Case": pa.array([(i * 3) - 20 for i in range(n_res)], type=pa.int64()),
+            "__zpq_g0": pa.array([i % 3 for i in range(n_res)], type=pa.int64()),
+            "val": pa.array([None if i % 9 == 0 else (i % 19) for i in range(n_res)], type=pa.int64()),
+        },
+        schema=pa.schema(
+            [
+                pa.field("order", pa.int64(), nullable=False),
+                pa.field("Mixed Case", pa.int64(), nullable=False),
+                pa.field("__zpq_g0", pa.int64(), nullable=False),
+                pa.field("val", pa.int64(), nullable=True),
+            ]
+        ),
+    )
+    pq.write_table(res_tbl, fdir / "reserved.parquet", row_group_size=120)
+
+
+def build_matrix_fixtures(fdir: Path):
+    n_r1 = 4000
+    pq.write_table(
+        pa.table(
+            {
+                "tenant_shard": pa.array([i % 80 for i in range(n_r1)], type=pa.int64()),
+                "region_id": pa.array([i % 15 for i in range(n_r1)], type=pa.int64()),
+                "row_seq": pa.array(list(range(n_r1)), type=pa.int64()),
+                "payload_amt": pa.array([(i % 200) * 1.5 for i in range(n_r1)], type=pa.float64()),
+                "aux_code": pa.array(["vip" if i % 5 == 0 else "std" for i in range(n_r1)], type=pa.string()),
+            }
+        ),
+        fdir / "r1_telemetry.parquet",
+        row_group_size=1000,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "region_code": pa.array(
+                    [None if i % 9 == 0 else f"reg_{i % 35:02d}" for i in range(n_r1)],
+                    type=pa.string(),
+                ),
+                "acct_tier": pa.array([i % 4 for i in range(n_r1)], type=pa.int64()),
+                "amount_f64": pa.array(
+                    [None if i % 13 == 0 else ((i % 300) - 50) * 0.5 for i in range(n_r1)],
+                    type=pa.float64(),
+                ),
+                "posted_seq": pa.array(list(range(n_r1)), type=pa.int64()),
+            }
+        ),
+        fdir / "r1_ledger.parquet",
+        row_group_size=1000,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "tenant_shard": pa.array([], type=pa.int64()),
+                "row_seq": pa.array([], type=pa.int64()),
+            }
+        ),
+        fdir / "r1_empty.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "tenant_shard": pa.array([i % 12 for i in range(120)], type=pa.int64()),
+                "row_seq": pa.array(list(range(120)), type=pa.int64()),
+                "zero_denom": pa.array([0 if i % 25 == 0 else 5 for i in range(120)], type=pa.int64()),
+                "bad_text": pa.array(["notint" if i == 10 else "123" for i in range(120)], type=pa.string()),
+            }
+        ),
+        fdir / "r1_fault.parquet",
+        row_group_size=60,
+    )
+
+    n_r2 = 3000
+    grp_vals = [f"g_{i % 20:02d}" if i % 50 != 0 else "g_allnull" for i in range(n_r2)]
+    dec_type = pa.decimal128(12, 2)
+    pq.write_table(
+        pa.table(
+            {
+                "alpha_grp": pa.array(grp_vals, type=pa.string()),
+                "alpha_i64": pa.array(
+                    [None if g == "g_allnull" else (i % 500) - 100 for i, g in enumerate(grp_vals)],
+                    type=pa.int64(),
+                ),
+                "alpha_dec": pa.array(
+                    [None if g == "g_allnull" else Decimal(f"{(i % 400) - 50}.25") for i, g in enumerate(grp_vals)],
+                    type=dec_type,
+                ),
+                "alpha_f64": pa.array(
+                    [None if g == "g_allnull" else ((i % 100) - 20) * 0.25 for i, g in enumerate(grp_vals)],
+                    type=pa.float64(),
+                ),
+                "alpha_flag": pa.array([i % 100 for i in range(n_r2)], type=pa.int64()),
+            }
+        ),
+        fdir / "r2_feed_alpha.parquet",
+        row_group_size=1000,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "beta_bucket": pa.array(grp_vals, type=pa.string()),
+                "beta_qty": pa.array(
+                    [None if g == "g_allnull" else (i % 600) - 200 for i, g in enumerate(grp_vals)],
+                    type=pa.int64(),
+                ),
+                "beta_dec": pa.array(
+                    [None if g == "g_allnull" else Decimal(f"{(i % 300) - 40}.50") for i, g in enumerate(grp_vals)],
+                    type=dec_type,
+                ),
+                "beta_amt": pa.array(
+                    [None if g == "g_allnull" else ((i % 80) - 10) * 0.5 for i, g in enumerate(grp_vals)],
+                    type=pa.float64(),
+                ),
+                "beta_tier": pa.array([i % 100 for i in range(n_r2)], type=pa.int64()),
+            }
+        ),
+        fdir / "r2_feed_beta.parquet",
+        row_group_size=1000,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "gamma_key": pa.array(grp_vals, type=pa.string()),
+                "gamma_n": pa.array(
+                    [None if g == "g_allnull" else (i % 700) - 50 for i, g in enumerate(grp_vals)],
+                    type=pa.int64(),
+                ),
+                "gamma_dec": pa.array(
+                    [None if g == "g_allnull" else Decimal(f"{(i % 250) + 10}.75") for i, g in enumerate(grp_vals)],
+                    type=dec_type,
+                ),
+                "gamma_val": pa.array(
+                    [None if g == "g_allnull" else ((i % 90) - 15) * 0.125 for i, g in enumerate(grp_vals)],
+                    type=pa.float64(),
+                ),
+                "gamma_band": pa.array([i % 100 for i in range(n_r2)], type=pa.int64()),
+            }
+        ),
+        fdir / "r2_feed_gamma.parquet",
+        row_group_size=1000,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "beta_bucket": pa.array(["g_null_only" for _ in range(200)], type=pa.string()),
+                "beta_qty": pa.array([None] * 200, type=pa.int64()),
+                "beta_dec": pa.array([None] * 200, type=dec_type),
+                "beta_amt": pa.array([None] * 200, type=pa.float64()),
+                "beta_tier": pa.array([i % 100 for i in range(200)], type=pa.int64()),
+            }
+        ),
+        fdir / "r2_feed_allnull.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "gamma_key": pa.array([], type=pa.string()),
+                "gamma_n": pa.array([], type=pa.int64()),
+                "gamma_dec": pa.array([], type=dec_type),
+                "gamma_val": pa.array([], type=pa.float64()),
+                "gamma_band": pa.array([], type=pa.int64()),
+            }
+        ),
+        fdir / "r2_feed_empty.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "grp": pa.array(["drop_me" if i < 20 else "keep_ok" for i in range(60)], type=pa.string()),
+                "denom": pa.array([0 if i == 5 else 2 for i in range(60)], type=pa.int64()),
+                "txt": pa.array(["abc" if i == 5 else "42" for i in range(60)], type=pa.string()),
+            }
+        ),
+        fdir / "r2_fault_b1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "grp": pa.array(["keep_ok" for _ in range(60)], type=pa.string()),
+                "denom": pa.array([0 if i == 10 else 3 for i in range(60)], type=pa.int64()),
+                "txt": pa.array(["99" for _ in range(60)], type=pa.string()),
+            }
+        ),
+        fdir / "r2_fault_b2.parquet",
+    )
+
+    n_r3 = 5000
+    r3_schema = pa.schema(
+        [
+            pa.field("acct_key", pa.int64(), nullable=False),
+            pa.field("other_key", pa.int64(), nullable=False),
+            pa.field("event_ts", pa.int64(), nullable=False),
+            pa.field("seq_id", pa.int64(), nullable=False),
+            pa.field("delta_i64", pa.int64(), nullable=False),
+            pa.field("flag_i64", pa.int64(), nullable=False),
+            pa.field("amt_f64", pa.float64(), nullable=False),
+        ]
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "acct_key": pa.array([i % 50 for i in range(n_r3)], type=pa.int64()),
+                "other_key": pa.array([(i * 7) % 30 for i in range(n_r3)], type=pa.int64()),
+                "event_ts": pa.array([1000 + (i // 3) for i in range(n_r3)], type=pa.int64()),
+                "seq_id": pa.array(list(range(n_r3)), type=pa.int64()),
+                "delta_i64": pa.array([(i % 200) - 50 for i in range(n_r3)], type=pa.int64()),
+                "flag_i64": pa.array([i % 3 for i in range(n_r3)], type=pa.int64()),
+                "amt_f64": pa.array([((i % 100) + 1) * 0.5 for i in range(n_r3)], type=pa.float64()),
+            },
+            schema=r3_schema,
+        ),
+        fdir / "r3_orders.parquet",
+        row_group_size=1250,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "grp_id": pa.array([i % 40 for i in range(n_r3)], type=pa.int64()),
+                "score_i64": pa.array([(i % 80) // 4 for i in range(n_r3)], type=pa.int64()),
+                "row_id": pa.array(list(range(n_r3)), type=pa.int64()),
+            },
+            schema=pa.schema(
+                [
+                    pa.field("grp_id", pa.int64(), nullable=False),
+                    pa.field("score_i64", pa.int64(), nullable=False),
+                    pa.field("row_id", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        fdir / "r3_ties.parquet",
+        row_group_size=1250,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "acct_key": pa.array([None if i % 10 == 0 else i % 20 for i in range(200)], type=pa.int64()),
+                "seq_id": pa.array(list(range(200)), type=pa.int64()),
+                "delta_i64": pa.array([i % 50 for i in range(200)], type=pa.int64()),
+            }
+        ),
+        fdir / "r3_nullable.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "acct_key": pa.array([1 if i < 30 else 2 for i in range(60)], type=pa.int64()),
+                "seq_id": pa.array(list(range(60)), type=pa.int64()),
+                "huge_i64": pa.array([9223372036854775000 for _ in range(60)], type=pa.int64()),
+            },
+            schema=pa.schema(
+                [
+                    pa.field("acct_key", pa.int64(), nullable=False),
+                    pa.field("seq_id", pa.int64(), nullable=False),
+                    pa.field("huge_i64", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        fdir / "r3_overflow.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "acct_key": pa.array([], type=pa.int64()),
+                "seq_id": pa.array([], type=pa.int64()),
+                "delta_i64": pa.array([], type=pa.int64()),
+            }
+        ),
+        fdir / "r3_empty.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "acct_key": pa.array([i // 5 for i in range(100)], type=pa.int64()),
+                "seq_id": pa.array(list(range(100)), type=pa.int64()),
+                "zero_denom": pa.array([0 if i == 90 else 2 for i in range(100)], type=pa.int64()),
+                "delta_i64": pa.array(list(range(100)), type=pa.int64()),
+            },
+            schema=pa.schema(
+                [
+                    pa.field("acct_key", pa.int64(), nullable=False),
+                    pa.field("seq_id", pa.int64(), nullable=False),
+                    pa.field("zero_denom", pa.int64(), nullable=False),
+                    pa.field("delta_i64", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        fdir / "r3_fault.parquet",
+    )
+
+    n_r4 = 7999
+    pq.write_table(
+        pa.table(
+            {
+                "row_id": pa.array(list(range(n_r4)), type=pa.int64()),
+                "shard_mod": pa.array([i % 100 for i in range(n_r4)], type=pa.int64()),
+                "metric_f64": pa.array([None if i % 37 == 0 else i * 0.25 for i in range(n_r4)], type=pa.float64()),
+            }
+        ),
+        fdir / "r4_events.parquet",
+        row_group_size=2000,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "row_id": pa.array(list(range(12)), type=pa.int64()),
+                "grp_k": pa.array([i % 3 for i in range(12)], type=pa.int64()),
+                "val_i64": pa.array([i * 10 for i in range(12)], type=pa.int64()),
+                "shard_mod": pa.array([i * 10 for i in range(12)], type=pa.int64()),
+            }
+        ),
+        fdir / "r4_tiny_12rows.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "row_id": pa.array(list(range(7)), type=pa.int64()),
+                "shard_mod": pa.array(list(range(7)), type=pa.int64()),
+            }
+        ),
+        fdir / "r4_tiny_7rows.parquet",
+    )
+    pq.write_table(
+        pa.table({"row_id": pa.array([], type=pa.int64()), "shard_mod": pa.array([], type=pa.int64())}),
+        fdir / "r4_empty.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "row_id": pa.array(list(range(50)), type=pa.int64()),
+                "zero_denom": pa.array([0 if i == 25 else 3 for i in range(50)], type=pa.int64()),
+            }
+        ),
+        fdir / "r4_fault.parquet",
+    )
+
+
+def run_cli(binary: str, sql: str, out_path: str | None, rewrite: bool, trace: bool, fmt=None, extra=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_STAGE_")}
+    env["ZPQ_STAGE_REWRITE"] = "1" if rewrite else "0"
+    if trace:
+        env["ZPQ_STAGE_TRACE"] = "1"
+    cmd = [binary, "query", "--query", sql]
+    if out_path is not None:
+        cmd.extend(["-o", out_path])
+    if fmt is not None:
+        cmd.extend(["--format", fmt])
+    if extra:
+        cmd.extend(extra)
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    traces = TRACE_RE.findall(p.stderr)
+    err_lines = [l for l in p.stderr.splitlines() if not l.startswith("stage_plan:")]
+    return p.returncode, p.stdout, "\n".join(err_lines), traces
+
+
+def schema_sig(schema):
+    return [(f.name, str(f.type), f.nullable) for f in schema]
+
+
+def arrow_read(path: str):
+    with open(path, "rb") as f:
+        return ipc.open_stream(f).read_all()
+
+
+def error_tag(stderr_clean: str) -> str:
+    for line in reversed(stderr_clean.splitlines()):
+        if line.startswith("zpq query: "):
+            return line
+    return stderr_clean.splitlines()[0] if stderr_clean else ""
+
+
+def check_pair(
+    binary: str,
+    workdir: Path,
+    cid: str,
+    sql: str,
+    expect_dec=None,
+    expect_rule=None,
+    expect_rc=None,
+    check_arrow=False,
+    check_ndjson=False,
+    require_nonnull_cols=(),
+    extra=None,
+    expect_ndjson_rc=None,
+):
+    out1 = str(workdir / f"{cid}_on.parquet")
+    out0 = str(workdir / f"{cid}_off.parquet")
+    rc1, so1, se1, tr1 = run_cli(binary, sql, out1, rewrite=True, trace=True, extra=extra)
+    rc0, so0, se0, _ = run_cli(binary, sql, out0, rewrite=False, trace=False, extra=extra)
+
+    dec, rule, reason, _ = tr1[0] if tr1 else ("none", "none", "no_trace", "0")
+    if expect_dec == "admit" and (dec != "admit" or (expect_rule and rule != expect_rule)):
+        return f"{cid}: expected admit/{expect_rule}, got {dec}/{rule} ({reason})"
+    if expect_dec == "decline" and dec == "admit":
+        return f"{cid}: expected decline, got admit/{rule} ({reason})"
+    if expect_rc is not None and (rc1 != expect_rc or rc0 != expect_rc):
+        return f"{cid}: expected rc={expect_rc}, got rc1={rc1} rc0={rc0} se1={se1!r}"
+    if rc1 != rc0:
+        return f"{cid}: exit code mismatch ON={rc1} OFF={rc0} se1={se1!r} se0={se0!r}"
+    if rc1 != 0:
+        if error_tag(se1) != error_tag(se0):
+            return f"{cid}: error class mismatch ON={error_tag(se1)!r} OFF={error_tag(se0)!r}"
+        if os.path.exists(out1):
+            return f"{cid}: partial output file left on failure"
+        if check_ndjson:
+            nrc1, nso1, nse1, _ = run_cli(
+                binary, sql, None, rewrite=True, trace=False, fmt="ndjson", extra=extra
+            )
+            nrc0, nso0, nse0, _ = run_cli(
+                binary, sql, None, rewrite=False, trace=False, fmt="ndjson", extra=extra
+            )
+            if expect_ndjson_rc is not None and (
+                nrc1 != expect_ndjson_rc or nrc0 != expect_ndjson_rc
+            ):
+                return (
+                    f"{cid}: expected ndjson rc={expect_ndjson_rc}, "
+                    f"got {nrc1}/{nrc0} err={nse1!r}"
+                )
+            if nrc1 != nrc0:
+                return f"{cid}: ndjson exit code ON={nrc1} OFF={nrc0} se1={nse1!r} se0={nse0!r}"
+            if nrc1 == 0:
+                if nso1 != nso0:
+                    return f"{cid}: ndjson output mismatch"
+            elif error_tag(nse1) != error_tag(nse0):
+                return (
+                    f"{cid}: ndjson error class ON={error_tag(nse1)!r} OFF={error_tag(nse0)!r}"
+                )
+        return None
+
+    t1, t0 = pq.read_table(out1), pq.read_table(out0)
+    sig1, sig0 = schema_sig(t1.schema), schema_sig(t0.schema)
+    if sig1 != sig0:
+        return f"{cid}: parquet schema mismatch ON={sig1} vs OFF={sig0}"
+    if t1.to_pylist() != t0.to_pylist():
+        return f"{cid}: parquet values/order mismatch (len {len(t1)} vs {len(t0)})"
+    for cname in require_nonnull_cols:
+        matched = [f for f in sig1 if f[0] == cname]
+        if not matched or matched[0][2]:
+            return f"{cid}: column {cname!r} expected nullable=False, got {matched}"
+
+    if check_arrow:
+        a1, a0 = str(workdir / f"{cid}_on.arrow"), str(workdir / f"{cid}_off.arrow")
+        arc1, _, ase1, _ = run_cli(binary, sql, a1, rewrite=True, trace=False, fmt="arrow", extra=extra)
+        arc0, _, _, _ = run_cli(binary, sql, a0, rewrite=False, trace=False, fmt="arrow", extra=extra)
+        if arc1 != 0 or arc0 != 0:
+            return f"{cid}: arrow exit rc={arc1}/{arc0} err={ase1!r}"
+        at1, at0 = arrow_read(a1), arrow_read(a0)
+        as1, as0 = schema_sig(at1.schema), schema_sig(at0.schema)
+        if as1 != as0 or at1.to_pylist() != at0.to_pylist():
+            return f"{cid}: arrow schema/rows mismatch ON={as1} vs OFF={as0}"
+        for cname in require_nonnull_cols:
+            matched = [f for f in as1 if f[0] == cname]
+            if not matched or matched[0][2]:
+                return f"{cid}: arrow column {cname!r} expected nullable=False, got {matched}"
+
+    if check_ndjson:
+        nrc1, nso1, nse1, _ = run_cli(binary, sql, None, rewrite=True, trace=False, fmt="ndjson", extra=extra)
+        nrc0, nso0, _, _ = run_cli(binary, sql, None, rewrite=False, trace=False, fmt="ndjson", extra=extra)
+        if nrc1 != 0 or nrc0 != 0 or nso1 != nso0:
+            return f"{cid}: ndjson mismatch rc={nrc1}/{nrc0} err={nse1!r}"
+
+    return None
+
+
+def reviewer_cases(f: Path):
+    t1, a, b, big = str(f / "t1.parquet"), str(f / "a.parquet"), str(f / "b.parquet"), str(f / "big.parquet")
+    r4_12 = str(f / "r4_tiny_12rows.parquet")
+    r4_ev = str(f / "r4_events.parquet")
+    return [
+        # B1: quoted outer & inner aliases across all four rules
+        (
+            "B1_r1_outer",
+            (
+                f'SELECT k, rn AS "Rank" FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER '
+                f'BY id) AS rn FROM \'{t1}\') s WHERE k = 3 ORDER BY "Rank" LIMIT 5'
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "B1_r1_inner",
+            (
+                f'SELECT rn, k FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) '
+                f'AS "rn" FROM \'{t1}\') s WHERE k = 3 ORDER BY rn LIMIT 5'
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "B1_r2_outer",
+            (
+                f'SELECT kind AS "order", COUNT(*) AS "Total" FROM (SELECT \'A\' AS tag, kind '
+                f'FROM \'{a}\' UNION ALL SELECT \'B\' AS tag, kind FROM \'{b}\') u GROUP BY tag, '
+                f'kind ORDER BY tag, "order"'
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("Total",),
+        ),
+        (
+            "B1_r3_outer",
+            (
+                f'SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS "Rn" FROM \'{t1}\' '
+                f'ORDER BY k, id LIMIT 10'
+            ),
+            "admit",
+            "window_order_prefix_bound",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "B1_r4_outer",
+            (
+                f'SELECT bkt, COUNT(*) AS "N" FROM (SELECT NTILE(7) OVER (ORDER BY id) AS bkt '
+                f'FROM \'{t1}\') s GROUP BY bkt ORDER BY bkt'
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+            0,
+            True,
+            True,
+            ("N",),
+        ),
+        # B2: Rule 2 tag and non-tag alias shadowing base column
+        (
+            "B2_tag_shadow",
+            (
+                f"SELECT kind, COUNT(*) AS n, SUM(v) AS s FROM (SELECT 'A' AS kind, v FROM '{a}' "
+                f"UNION ALL SELECT 'B' AS kind, v FROM '{b}') u GROUP BY kind ORDER BY kind"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "B2_expr_shadow",
+            (
+                f"SELECT tag, k, COUNT(*) AS n FROM (SELECT 'A' AS tag, coalesce(x, 0) AS k FROM "
+                f"'{a}' UNION ALL SELECT 'B' AS tag, coalesce(x, 0) AS k FROM '{b}') u GROUP "
+                f"BY tag, k ORDER BY tag, k"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        # B3: Canonical typed tag comparison & mixed tag literal decline
+        (
+            "B3_int_zero_pad",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 1 AS tag, v FROM '{a}' UNION ALL SELECT "
+                f"01 AS tag, v FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            0,
+            False,
+            True,
+            (),
+        ),
+        (
+            "B3_neg_zero_pad",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT -1 AS tag, v FROM '{a}' UNION ALL SELECT "
+                f"-01 AS tag, v FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            0,
+            False,
+            True,
+            (),
+        ),
+        (
+            "B3_distinct_int_neg",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT -1 AS tag, v FROM '{a}' UNION ALL SELECT "
+                f"1 AS tag, v FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            False,
+            True,
+            ("n",),
+        ),
+        (
+            "B3_mixed_type_tag",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 1 AS tag, v FROM '{a}' UNION ALL SELECT "
+                f"'1' AS tag, v FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        # B4: Unused projections & ORDER BY column binding
+        (
+            "B4_r2_unused_bad",
+            (
+                f"SELECT tag, COUNT(*) AS n, MIN(v) AS lo FROM (SELECT 'A' AS tag, v, nosuch "
+                f"FROM '{a}' UNION ALL SELECT 'B' AS tag, v, x FROM '{b}') u GROUP BY tag ORDER "
+                f"BY tag"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B4_r2_unused_type_mismatch",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'A' AS tag, kind AS mix FROM '{a}' UNION "
+                f"ALL SELECT 'B' AS tag, x AS mix FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B4_r4_unused_bad",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT nosuch, NTILE(7) OVER (ORDER BY id) "
+                f"AS bkt FROM '{t1}') s GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B4_r4_order_bad",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(7) OVER (ORDER BY nosuch) AS bkt "
+                f"FROM '{t1}') s GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        # B5: Wide SUM preservation (NDJSON succeeds with i128; Parquet raises AggIntTooWide cleanly on wide branch)
+        (
+            "B5_wide_sum_ndjson",
+            (
+                f"SELECT tag, SUM(v) AS s, MIN(v) AS lo FROM (SELECT 'A' AS tag, v FROM '{a}' "
+                f"UNION ALL SELECT 'B' AS tag, v FROM '{big}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            True,
+            (),
+        ),
+        # Non-blocking: NTILE() OVER () unordered window + WHERE error preservation
+        (
+            "NB_ntile_empty_over_where",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(9) OVER () AS bkt FROM '{r4_12}' "
+                f"WHERE row_id > 0) s GROUP BY bkt"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "NB_ntile_empty_over",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(9) OVER () AS bkt FROM '{r4_12}') "
+                f"s GROUP BY bkt"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        # Budget boundary for Rule 4 huge B ledger funding
+        (
+            "NB_ntile_budget",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(50000000) OVER (ORDER BY row_id) "
+                f"AS bkt FROM '{r4_ev}') s GROUP BY bkt ORDER BY bkt"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+            1,
+            False,
+            False,
+            (),
+        ),
+    ]
+
+
+def portable_61_plus_3_cases(f: Path):
+    fx = str(f)
+    cases = [
+        # Rule 1 (5 admits + 8 controls)
+        (
+            "R1_POS_01",
+            (
+                f"SELECT rn, part_cnt, gross_val, org_bucket, seq_key FROM (SELECT tenant_shard "
+                f"AS org_bucket, payload_amt AS gross_val, row_seq AS seq_key, row_number() OVER "
+                f"(PARTITION BY tenant_shard ORDER BY row_seq) AS rn, count(*) OVER (PARTITION "
+                f"BY tenant_shard) AS part_cnt FROM '{fx}/r1_telemetry.parquet') AS win_sub WHERE "
+                f"org_bucket = 17 OR org_bucket = 42 ORDER BY seq_key LIMIT 200"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+        ),
+        (
+            "R1_POS_02",
+            (
+                f"SELECT geo_area, tier_lvl, amt, seq_id, rn, geo_n FROM (SELECT region_code "
+                f"AS geo_area, acct_tier AS tier_lvl, amount_f64 AS amt, posted_seq AS seq_id, "
+                f"row_number() OVER (PARTITION BY region_code, acct_tier ORDER BY amount_f64 "
+                f"DESC NULLS LAST, posted_seq) AS rn, count(*) OVER (PARTITION BY region_code) "
+                f"AS geo_n FROM '{fx}/r1_ledger.parquet') AS ledger_w WHERE geo_area IN ('reg_01', "
+                f"'reg_05', 'reg_10', 'reg_20', 'reg_30') AND rn <= 5 ORDER BY geo_area, tier_lvl, "
+                f"rn LIMIT 300"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+        ),
+        (
+            "R1_POS_03",
+            (
+                f"SELECT prev_val, rk, pid, zone_tag, val FROM (SELECT region_code AS zone_tag, "
+                f"amount_f64 AS val, posted_seq AS pid, rank() OVER (PARTITION BY region_code "
+                f"ORDER BY amount_f64 ASC NULLS FIRST) AS rk, lag(amount_f64, 1) OVER (PARTITION "
+                f"BY region_code ORDER BY posted_seq) AS prev_val FROM '{fx}/r1_ledger.parquet') "
+                f"AS null_part_w WHERE zone_tag IS NULL ORDER BY pid LIMIT 250"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+        ),
+        (
+            "R1_POS_04a",
+            (
+                f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, row_seq "
+                f"AS seq_key, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) "
+                f"AS rn FROM '{fx}/r1_telemetry.parquet') AS s WHERE org_bucket = 999999 ORDER "
+                f"BY seq_key"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+        ),
+        (
+            "R1_POS_04b",
+            (
+                f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, row_seq "
+                f"AS seq_key, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) "
+                f"AS rn FROM '{fx}/r1_empty.parquet') AS s WHERE org_bucket = 17 ORDER BY seq_key"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+        ),
+        (
+            "R1_NEG_01",
+            (
+                f"SELECT seq_key, org_bucket, rn, rk_reg FROM (SELECT tenant_shard AS org_bucket, "
+                f"region_id AS reg_key, row_seq AS seq_key, row_number() OVER (PARTITION BY tenant_shard "
+                f"ORDER BY row_seq) AS rn, rank() OVER (PARTITION BY region_id ORDER BY payload_amt "
+                f"DESC NULLS LAST) AS rk_reg FROM '{fx}/r1_telemetry.parquet') AS s WHERE org_bucket "
+                f"= 17 ORDER BY seq_key LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_02",
+            (
+                f"SELECT seq_key, org_bucket, rn_part, rn_global FROM (SELECT tenant_shard AS "
+                f"org_bucket, row_seq AS seq_key, row_number() OVER (PARTITION BY tenant_shard "
+                f"ORDER BY row_seq) AS rn_part, row_number() OVER (ORDER BY row_seq) AS rn_global "
+                f"FROM '{fx}/r1_telemetry.parquet') AS s WHERE org_bucket = 17 ORDER BY seq_key "
+                f"LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_03",
+            (
+                f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, row_seq "
+                f"AS seq_key, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) "
+                f"AS rn FROM '{fx}/r1_telemetry.parquet') AS s WHERE rn <= 2 ORDER BY seq_key "
+                f"LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_04",
+            (
+                f"SELECT seq_key, org_bucket, aux_renamed, rn FROM (SELECT tenant_shard AS org_bucket, "
+                f"aux_code AS aux_renamed, row_seq AS seq_key, row_number() OVER (PARTITION BY "
+                f"tenant_shard ORDER BY row_seq) AS rn FROM '{fx}/r1_telemetry.parquet') AS s "
+                f"WHERE aux_renamed = 'vip' ORDER BY seq_key LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_05",
+            (
+                f"SELECT seq_key, org_bucket, aux_renamed, rn FROM (SELECT tenant_shard AS org_bucket, "
+                f"aux_code AS aux_renamed, row_seq AS seq_key, row_number() OVER (PARTITION BY "
+                f"tenant_shard ORDER BY row_seq) AS rn FROM '{fx}/r1_telemetry.parquet') AS s "
+                f"WHERE org_bucket = 17 OR aux_renamed = 'vip' ORDER BY seq_key LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_06",
+            (
+                f"SELECT seq_key, org_bucket, q_val, rn FROM (SELECT tenant_shard AS org_bucket, "
+                f"row_seq AS seq_key, 1000 // zero_denom AS q_val, row_number() OVER (PARTITION "
+                f"BY tenant_shard ORDER BY row_seq) AS rn FROM '{fx}/r1_fault.parquet') AS s "
+                f"WHERE org_bucket = 7 ORDER BY seq_key"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_07",
+            (
+                f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, bad_text "
+                f"AS txt_v, row_seq AS seq_key, row_number() OVER (PARTITION BY tenant_shard "
+                f"ORDER BY row_seq) AS rn FROM '{fx}/r1_fault.parquet') AS s WHERE org_bucket "
+                f"= 7 AND CAST(txt_v AS BIGINT) > 0 ORDER BY seq_key"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R1_NEG_08",
+            (
+                f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, row_seq "
+                f"AS seq_key, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) "
+                f"AS rn FROM '{fx}/r1_telemetry.parquet' LIMIT 5000) AS s WHERE org_bucket = "
+                f"17 ORDER BY seq_key"
+            ),
+            "decline",
+            None,
+        ),
+        # Rule 2 (5 admits + 9 controls)
+        (
+            "R2_POS_01",
+            (
+                f"SELECT SUM(m_dec) AS total_dec, COUNT(*) AS row_cnt, MIN(m_f64) AS min_f, MAX(m_i64) "
+                f"AS max_i, COUNT(m_i64) AS nn_i, grp_key AS bucket_out, src_tag AS feed_out "
+                f"FROM (SELECT 'feed_a' AS src_tag, alpha_grp AS grp_key, alpha_i64 AS m_i64, "
+                f"alpha_dec AS m_dec, alpha_f64 AS m_f64 FROM '{fx}/r2_feed_alpha.parquet' UNION "
+                f"ALL SELECT 'feed_b' AS src_tag, beta_bucket AS grp_key, beta_qty AS m_i64, "
+                f"beta_dec AS m_dec, beta_amt AS m_f64 FROM '{fx}/r2_feed_beta.parquet' UNION "
+                f"ALL SELECT 'feed_c' AS src_tag, gamma_key AS grp_key, gamma_n AS m_i64, gamma_dec "
+                f"AS m_dec, gamma_val AS m_f64 FROM '{fx}/r2_feed_gamma.parquet') AS u GROUP "
+                f"BY src_tag, grp_key ORDER BY feed_out, bucket_out"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+        ),
+        (
+            "R2_POS_02",
+            (
+                f"SELECT bucket_k AS grp_out, src_code AS code_out, COUNT(*) AS n_rows, SUM(m_i64) "
+                f"AS sum_i, MAX(m_f64) AS max_f FROM (SELECT 101 AS src_code, alpha_grp AS bucket_k, "
+                f"alpha_i64 AS m_i64, alpha_f64 AS m_f64 FROM '{fx}/r2_feed_alpha.parquet' WHERE "
+                f"alpha_flag < 20 UNION ALL SELECT 202 AS src_code, beta_bucket AS bucket_k, "
+                f"beta_qty AS m_i64, beta_amt AS m_f64 FROM '{fx}/r2_feed_beta.parquet' WHERE "
+                f"beta_tier < 50 UNION ALL SELECT 303 AS src_code, gamma_key AS bucket_k, gamma_n "
+                f"AS m_i64, gamma_val AS m_f64 FROM '{fx}/r2_feed_empty.parquet' UNION ALL SELECT "
+                f"404 AS src_code, gamma_key AS bucket_k, gamma_n AS m_i64, gamma_val AS m_f64 "
+                f"FROM '{fx}/r2_feed_gamma.parquet' WHERE gamma_band < 0) AS u GROUP BY src_code, "
+                f"bucket_k ORDER BY code_out, grp_out"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+        ),
+        (
+            "R2_POS_03",
+            (
+                f"SELECT feed_id, COUNT(*) AS total_rows, COUNT(m_f64) AS non_null_f, SUM(m_i64) "
+                f"AS sum_i, SUM(m_dec) AS sum_d, MIN(m_f64) AS min_f, MAX(m_i64) AS max_i FROM "
+                f"(SELECT 'pop' AS feed_id, alpha_i64 AS m_i64, alpha_dec AS m_dec, alpha_f64 "
+                f"AS m_f64 FROM '{fx}/r2_feed_alpha.parquet' UNION ALL SELECT 'allnull' AS feed_id, "
+                f"beta_qty AS m_i64, beta_dec AS m_dec, beta_amt AS m_f64 FROM '{fx}/r2_feed_allnull.parquet' "
+                f"UNION ALL SELECT 'empty_b' AS feed_id, gamma_n AS m_i64, gamma_dec AS m_dec, "
+                f"gamma_val AS m_f64 FROM '{fx}/r2_feed_empty.parquet') AS u GROUP BY feed_id "
+                f"HAVING COUNT(*) > 100 ORDER BY feed_id"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+        ),
+        (
+            "R2_POS_04",
+            (
+                f"SELECT feed_id, grp_key, COUNT(*) AS n, SUM(m_i64) AS sum_i FROM (SELECT 'e1' "
+                f"AS feed_id, gamma_key AS grp_key, gamma_n AS m_i64 FROM '{fx}/r2_feed_empty.parquet' "
+                f"UNION ALL SELECT 'e2' AS feed_id, gamma_key AS grp_key, gamma_n AS m_i64 FROM "
+                f"'{fx}/r2_feed_empty.parquet') AS u GROUP BY feed_id, grp_key ORDER BY feed_id, "
+                f"grp_key"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+        ),
+        (
+            "R2_POS_05",
+            (
+                f"SELECT MIN(m_i64) AS lo_i, SUM(m_dec) AS tot_d, COUNT(m_f64) AS n_f, bucket_k "
+                f"AS grp_out, src_tag AS tag_out FROM (SELECT 'a' AS src_tag, alpha_grp AS bucket_k, "
+                f"alpha_i64 AS m_i64, alpha_dec AS m_dec, alpha_f64 AS m_f64 FROM '{fx}/r2_feed_alpha.parquet' "
+                f"WHERE alpha_flag < 10 UNION ALL SELECT 'b' AS src_tag, beta_bucket AS bucket_k, "
+                f"beta_qty AS m_i64, beta_dec AS m_dec, beta_amt AS m_f64 FROM '{fx}/r2_feed_beta.parquet' "
+                f"WHERE beta_tier < 80 UNION ALL SELECT 'c' AS src_tag, gamma_key AS bucket_k, "
+                f"gamma_n AS m_i64, gamma_dec AS m_dec, gamma_val AS m_f64 FROM '{fx}/r2_feed_gamma.parquet' "
+                f"WHERE gamma_band < 5) AS u WHERE bucket_k IN ('g_00', 'g_01', 'g_02', 'g_allnull') "
+                f"GROUP BY src_tag, bucket_k ORDER BY tag_out, grp_out"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+        ),
+        (
+            "R2_NEG_01",
+            (
+                f"SELECT src_tag, grp_key, COUNT(*) AS n FROM (SELECT 'dup' AS src_tag, alpha_grp "
+                f"AS grp_key FROM '{fx}/r2_feed_alpha.parquet' WHERE alpha_flag = 0 UNION ALL "
+                f"SELECT 'dup' AS src_tag, beta_bucket AS grp_key FROM '{fx}/r2_feed_beta.parquet' "
+                f"WHERE beta_tier = 0) AS u GROUP BY src_tag, grp_key ORDER BY src_tag, grp_key "
+                f"LIMIT 20"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_02",
+            (
+                f"SELECT grp_key, COUNT(*) AS n FROM (SELECT alpha_grp AS grp_key, alpha_i64 "
+                f"AS m_i64 FROM '{fx}/r2_feed_alpha.parquet' WHERE alpha_flag = 0 UNION ALL SELECT "
+                f"beta_bucket AS grp_key, beta_qty AS m_i64 FROM '{fx}/r2_feed_beta.parquet' "
+                f"WHERE beta_tier = 0) AS u GROUP BY grp_key ORDER BY grp_key LIMIT 20"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_03",
+            (
+                f"SELECT grp_key, COUNT(*) AS n, SUM(m_i64) AS sum_i FROM (SELECT 'a' AS src_tag, "
+                f"alpha_grp AS grp_key, alpha_i64 AS m_i64 FROM '{fx}/r2_feed_alpha.parquet' "
+                f"WHERE alpha_flag = 0 UNION ALL SELECT 'b' AS src_tag, beta_bucket AS grp_key, "
+                f"beta_qty AS m_i64 FROM '{fx}/r2_feed_beta.parquet' WHERE beta_tier = 0) AS "
+                f"u GROUP BY grp_key ORDER BY grp_key LIMIT 20"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_04",
+            (
+                f"SELECT src_tag, COUNT(DISTINCT m_i64) AS uniq_i FROM (SELECT 'a' AS src_tag, "
+                f"alpha_i64 AS m_i64 FROM '{fx}/r2_feed_alpha.parquet' WHERE alpha_flag = 0 UNION "
+                f"ALL SELECT 'b' AS src_tag, beta_qty AS m_i64 FROM '{fx}/r2_feed_beta.parquet' "
+                f"WHERE beta_tier = 0) AS u GROUP BY src_tag ORDER BY src_tag"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_05",
+            (
+                f"SELECT src_tag, COUNT(*) AS n FROM (SELECT 'a' AS src_tag, alpha_grp AS grp_key "
+                f"FROM '{fx}/r2_feed_alpha.parquet' WHERE alpha_flag = 0 UNION SELECT 'b' AS "
+                f"src_tag, beta_bucket AS grp_key FROM '{fx}/r2_feed_beta.parquet' WHERE beta_tier "
+                f"= 0) AS u GROUP BY src_tag ORDER BY src_tag"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_06",
+            (
+                f"SELECT src_tag, COUNT(*) AS n FROM (SELECT NULL AS src_tag, alpha_grp AS grp_key "
+                f"FROM '{fx}/r2_feed_alpha.parquet' WHERE alpha_flag = 0 UNION ALL SELECT 'b' "
+                f"AS src_tag, beta_bucket AS grp_key FROM '{fx}/r2_feed_beta.parquet' WHERE beta_tier "
+                f"= 0) AS u GROUP BY src_tag ORDER BY src_tag NULLS FIRST"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_07",
+            (
+                f"SELECT src_tag, grp_k, COUNT(*) AS n FROM (SELECT 'b1' AS src_tag, grp AS grp_k, "
+                f"denom AS d_k FROM '{fx}/r2_fault_b1.parquet' UNION ALL SELECT 'b2' AS src_tag, "
+                f"grp AS grp_k, denom AS d_k FROM '{fx}/r2_fault_b2.parquet') AS u WHERE grp_k "
+                f"= 'keep_ok' AND 1000 // d_k > 0 GROUP BY src_tag, grp_k ORDER BY src_tag, grp_k"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_08",
+            (
+                f"SELECT src_tag, COUNT(*) AS n, SUM(x_val) AS s FROM (SELECT 'b1' AS src_tag, "
+                f"CAST(txt AS BIGINT) AS x_val FROM '{fx}/r2_fault_b1.parquet' UNION ALL SELECT "
+                f"'b2' AS src_tag, 1000 // denom AS x_val FROM '{fx}/r2_fault_b2.parquet') AS "
+                f"u GROUP BY src_tag ORDER BY src_tag"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R2_NEG_09",
+            (
+                f"SELECT src_tag, grp_key, SUM(m_f64) AS sum_f FROM (SELECT 'a' AS src_tag, alpha_grp "
+                f"AS grp_key, alpha_f64 AS m_f64 FROM '{fx}/r2_feed_alpha.parquet' WHERE alpha_flag "
+                f"< 10 UNION ALL SELECT 'b' AS src_tag, beta_bucket AS grp_key, beta_amt AS m_f64 "
+                f"FROM '{fx}/r2_feed_beta.parquet' WHERE beta_tier < 10) AS u GROUP BY src_tag, "
+                f"grp_key ORDER BY src_tag, grp_key"
+            ),
+            "decline",
+            None,
+        ),
+        # Rule 3 (6 admits + 11 controls)
+        (
+            "R3_POS_01",
+            (
+                f"SELECT SUM(delta_i64) OVER (PARTITION BY acct_key ORDER BY event_ts, seq_id "
+                f"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_delta, other_key "
+                f"AS dept_id, seq_id AS rid, event_ts AS ts_val, acct_key AS cust_id FROM '{fx}/r3_orders.parquet' "
+                f"ORDER BY cust_id, ts_val, rid LIMIT 250"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+        ),
+        (
+            "R3_POS_02",
+            (
+                f"SELECT acct_key, seq_id, LAG(delta_i64) OVER (ORDER BY acct_key DESC, seq_id "
+                f"DESC) AS prev_delta FROM '{fx}/r3_orders.parquet' ORDER BY acct_key DESC, seq_id "
+                f"DESC LIMIT 200 OFFSET 50"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+        ),
+        (
+            "R3_POS_03",
+            (
+                f"SELECT peer_cum, rk, pid, sc, bucket_k FROM (SELECT grp_id AS bucket_k, score_i64 "
+                f"AS sc, row_id AS pid, COUNT(*) OVER (PARTITION BY grp_id ORDER BY score_i64, "
+                f"row_id) AS peer_cum, RANK() OVER (PARTITION BY grp_id ORDER BY score_i64) AS "
+                f"rk FROM '{fx}/r3_ties.parquet') AS sub ORDER BY bucket_k, sc, pid LIMIT 600"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+        ),
+        (
+            "R3_POS_04",
+            (
+                f"SELECT rn, fv, s_out, k_out FROM (SELECT acct_key AS k_out, seq_id AS s_out, "
+                f"ROW_NUMBER() OVER (ORDER BY acct_key, seq_id) AS rn, FIRST_VALUE(delta_i64) "
+                f"OVER (ORDER BY acct_key, seq_id) AS fv FROM '{fx}/r3_orders.parquet' WHERE "
+                f"flag_i64 = 1) AS sub ORDER BY k_out, s_out LIMIT 300"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+        ),
+        (
+            "R3_POS_05",
+            (
+                f"SELECT acct_key, seq_id, LAG(delta_i64) OVER (ORDER BY acct_key, seq_id) AS "
+                f"prev_delta FROM '{fx}/r3_empty.parquet' ORDER BY acct_key, seq_id LIMIT 100"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+        ),
+        (
+            "R3_POS_06",
+            (
+                f"SELECT grp_id, score_i64, row_id, DENSE_RANK() OVER (PARTITION BY grp_id ORDER "
+                f"BY score_i64) AS drk FROM '{fx}/r3_ties.parquet' ORDER BY grp_id, score_i64, "
+                f"row_id LIMIT 1 OFFSET 10"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+        ),
+        (
+            "R3_NEG_01",
+            (
+                f"SELECT acct_key, seq_id, LAG(delta_i64) OVER (ORDER BY acct_key, seq_id) AS "
+                f"prev_d FROM '{fx}/r3_nullable.parquet' ORDER BY acct_key NULLS FIRST, seq_id "
+                f"LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_02",
+            (
+                f"SELECT acct_key, seq_id, ROW_NUMBER() OVER (PARTITION BY other_key ORDER BY "
+                f"seq_id) AS rn FROM '{fx}/r3_orders.parquet' ORDER BY acct_key, seq_id LIMIT "
+                f"50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_03",
+            (
+                f"SELECT acct_key, seq_id, ROW_NUMBER() OVER (PARTITION BY acct_key ORDER BY "
+                f"seq_id) AS rn1, RANK() OVER (PARTITION BY other_key ORDER BY seq_id) AS rk2 "
+                f"FROM '{fx}/r3_orders.parquet' ORDER BY acct_key, seq_id LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_04",
+            (
+                f"SELECT acct_key, seq_id, LEAD(delta_i64) OVER (ORDER BY acct_key, seq_id) AS "
+                f"nxt FROM '{fx}/r3_orders.parquet' ORDER BY acct_key, seq_id LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_05",
+            (
+                f"SELECT acct_key, seq_id, SUM(delta_i64) OVER (ORDER BY acct_key, seq_id ROWS "
+                f"BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS tot_s FROM '{fx}/r3_orders.parquet' "
+                f"ORDER BY acct_key, seq_id LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_06",
+            (
+                f"SELECT acct_key, seq_id, NTILE(10) OVER (ORDER BY acct_key, seq_id) AS bkt "
+                f"FROM '{fx}/r3_orders.parquet' ORDER BY acct_key, seq_id LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_07",
+            (
+                f"SELECT acct_key, seq_id, LAG(delta_i64) OVER (ORDER BY acct_key ASC, seq_id "
+                f"ASC) AS prev_d FROM '{fx}/r3_orders.parquet' ORDER BY acct_key DESC, seq_id "
+                f"DESC LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_08",
+            (
+                f"SELECT acct_key, seq_id, LAG(delta_i64) OVER (ORDER BY acct_key, seq_id) AS "
+                f"prev_d FROM '{fx}/r3_nullable.parquet' ORDER BY acct_key NULLS FIRST, seq_id"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_09",
+            (
+                f"SELECT acct_key, seq_id, 1000 // zero_denom AS q, LAG(delta_i64) OVER (ORDER "
+                f"BY acct_key, seq_id) AS prev_d FROM '{fx}/r3_fault.parquet' ORDER BY acct_key, "
+                f"seq_id LIMIT 20"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_10",
+            (
+                f"SELECT acct_key, seq_id, SUM(huge_i64) OVER (PARTITION BY acct_key) AS s FROM "
+                f"'{fx}/r3_overflow.parquet' ORDER BY acct_key, seq_id LIMIT 20"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R3_NEG_11",
+            (
+                f"SELECT acct_key, seq_id, amt_f64, LAG(delta_i64) OVER (ORDER BY acct_key, seq_id) "
+                f"AS prev_d FROM '{fx}/r3_orders.parquet' ORDER BY acct_key, seq_id LIMIT 50"
+            ),
+            "decline",
+            None,
+        ),
+        # Rule 4 (7 admits + 10 controls)
+        (
+            "R4_POS_01",
+            (
+                f"SELECT COUNT(*) AS tile_rows, b_out AS bucket_label FROM (SELECT NTILE(100) "
+                f"OVER (ORDER BY metric_f64 DESC NULLS LAST, row_id) AS b_out FROM '{fx}/r4_events.parquet') "
+                f"AS sub GROUP BY b_out ORDER BY bucket_label"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_POS_02",
+            (
+                f"SELECT tile_b AS bkt_out, COUNT(*) AS cnt_out FROM (SELECT NTILE(64) OVER (ORDER "
+                f"BY row_id) AS tile_b FROM '{fx}/r4_events.parquet' WHERE shard_mod < 35) AS "
+                f"sub WHERE tile_b <= 40 GROUP BY tile_b HAVING COUNT(*) > 43 ORDER BY bkt_out "
+                f"DESC LIMIT 15 OFFSET 5"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_POS_03",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(1) OVER (ORDER BY row_id) AS bkt "
+                f"FROM '{fx}/r4_events.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_POS_04",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY row_id) AS bkt "
+                f"FROM '{fx}/r4_tiny_12rows.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_POS_05",
+            (
+                f"SELECT COUNT(*) AS n, bkt FROM (SELECT NTILE(25) OVER (ORDER BY row_id) AS "
+                f"bkt FROM '{fx}/r4_tiny_7rows.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_POS_06a",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(10) OVER (ORDER BY row_id) AS "
+                f"bkt FROM '{fx}/r4_events.parquet' WHERE shard_mod < 0) AS sub GROUP BY bkt "
+                f"ORDER BY bkt"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_POS_06b",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(10) OVER (ORDER BY row_id) AS "
+                f"bkt FROM '{fx}/r4_empty.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+        ),
+        (
+            "R4_NEG_01",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(10) OVER (PARTITION BY grp_k ORDER "
+                f"BY row_id) AS bkt FROM '{fx}/r4_tiny_12rows.parquet') AS sub GROUP BY bkt ORDER "
+                f"BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_02",
+            (
+                f"SELECT bkt, grp_k, COUNT(*) AS n FROM (SELECT grp_k, NTILE(4) OVER (ORDER BY "
+                f"row_id) AS bkt FROM '{fx}/r4_tiny_12rows.parquet') AS sub GROUP BY bkt, grp_k "
+                f"ORDER BY bkt, grp_k"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_03",
+            (
+                f"SELECT bkt, COUNT(*) AS n, SUM(val_i64) AS sv FROM (SELECT val_i64, NTILE(4) "
+                f"OVER (ORDER BY row_id) AS bkt FROM '{fx}/r4_tiny_12rows.parquet') AS sub GROUP "
+                f"BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_04",
+            (
+                f"SELECT bkt, COUNT(val_i64) AS nn_v FROM (SELECT val_i64, NTILE(4) OVER (ORDER "
+                f"BY row_id) AS bkt FROM '{fx}/r4_tiny_12rows.parquet') AS sub GROUP BY bkt ORDER "
+                f"BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_05",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY row_id) AS bkt, "
+                f"ROW_NUMBER() OVER (ORDER BY row_id) AS rn FROM '{fx}/r4_tiny_12rows.parquet') "
+                f"AS sub WHERE rn > 3 GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_06",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT shard_mod, NTILE(4) OVER (ORDER BY row_id) "
+                f"AS bkt FROM '{fx}/r4_tiny_12rows.parquet') AS sub WHERE shard_mod < 50 GROUP "
+                f"BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_07",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(0) OVER (ORDER BY row_id) AS bkt "
+                f"FROM '{fx}/r4_tiny_7rows.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_08",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(shard_mod) OVER (ORDER BY row_id) "
+                f"AS bkt FROM '{fx}/r4_tiny_7rows.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_09",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT 1000 // zero_denom AS bad_q, NTILE(10) "
+                f"OVER (ORDER BY row_id) AS bkt FROM '{fx}/r4_fault.parquet') AS sub GROUP BY "
+                f"bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+        (
+            "R4_NEG_10",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(-5) OVER (ORDER BY row_id) AS "
+                f"bkt FROM '{fx}/r4_tiny_7rows.parquet') AS sub GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+        ),
+    ]
+    d23 = [
+        (
+            "D23_bare",
+            (
+                f"SELECT acct_key, SUM(amt_f64) OVER (PARTITION BY acct_key ORDER BY seq_id) "
+                f"AS s FROM '{fx}/r3_orders.parquet'"
+            ),
+        ),
+        (
+            "D23_limit",
+            (
+                f"SELECT acct_key, SUM(amt_f64) OVER (PARTITION BY acct_key ORDER BY seq_id) "
+                f"AS s FROM '{fx}/r3_orders.parquet' ORDER BY acct_key, seq_id LIMIT 10"
+            ),
+        ),
+        (
+            "D23_where",
+            (
+                f"SELECT acct_key, s FROM (SELECT acct_key, SUM(amt_f64) OVER (PARTITION BY acct_key "
+                f"ORDER BY seq_id) AS s FROM '{fx}/r3_orders.parquet') w WHERE acct_key = 1"
+            ),
+        ),
+    ]
+    return cases, d23
+
+
+def generated_cases(f: Path, count: int = 60):
+    rng = random.Random(20261204)
+    t1 = str(f / "t1.parquet")
+    a = str(f / "a.parquet")
+    b = str(f / "b.parquet")
+    big = str(f / "big.parquet")
+    res = str(f / "reserved.parquet")
+    out = []
+
+    alias_pool = ['"Order"', '"Rank"', '"N"', '"Mixed Case"', '"__zpq_g0"', 'plain_al', '"x""q"']
+    tag_pairs = [
+        ("'A'", "'B'"),
+        ("1", "01"),
+        ("1", "2"),
+        ("-3", "-03"),
+        ("-3", "+3"),
+        ("1", "'1'"),
+        ("NULL", "'B'"),
+    ]
+    base_tag_names = ["tag", "kind", "k", '"order"', "__zpq_g0"]
+    srcs = [(a, b), (a, big), (res, res)]
+
+    for i in range(count):
+        kind_pick = i % 4
+        al0 = rng.choice(alias_pool)
+        al1 = rng.choice(alias_pool)
+        while al1 == al0:
+            al1 = rng.choice(alias_pool)
+
+        if kind_pick == 0:
+            col = "k" if i % 3 else "kind"
+            val = "3" if col == "k" else "'k_1'"
+            bad_proj = ", nosuch_col" if i % 7 == 0 else ""
+            bad_ord = "missing_k" if i % 9 == 0 else "id"
+            sql = (
+                f"SELECT k_in AS {al0}, w_col AS {al1} FROM "
+                f"(SELECT {col} AS k_in{bad_proj}, row_number() OVER (PARTITION BY {col} ORDER BY {bad_ord}) AS w_col "
+                f"FROM '{t1}') sub WHERE k_in = {val} ORDER BY {al1} LIMIT 7"
+            )
+        elif kind_pick == 1:
+            t_a, t_b = rng.choice(tag_pairs)
+            t_name = rng.choice(base_tag_names)
+            s_a, s_b = rng.choice(srcs)
+            col_v = '"Mixed Case"' if s_a == res else "v"
+            key_c = '"order"' if s_a == res else rng.choice(["kind", "coalesce(x, 0)"])
+            key_ref = key_c if "(" not in key_c else "gk"
+            key_decl = key_c if "(" not in key_c else f"{key_c} AS gk"
+            unused = ", missing_unused" if i % 8 == 0 else (", x AS mix_c" if i % 10 == 0 and s_a != res else "")
+            unused_b = ", x" if (i % 8 == 0 or (i % 10 == 0 and s_a != res)) and s_b != res else ""
+            if unused and unused_b == "" and s_b == res:
+                unused_b = ", val"
+            sql = (
+                f"SELECT {t_name} AS {al0}, SUM({col_v}) AS s_out, COUNT(*) AS {al1} FROM "
+                f"(SELECT {t_a} AS {t_name}, {key_decl}, {col_v}{unused} FROM '{s_a}' UNION ALL "
+                f"SELECT {t_b} AS {t_name}, {key_decl}, {col_v}{unused_b} FROM '{s_b}') u "
+                f"GROUP BY {t_name}, {key_ref} ORDER BY {al0}, {key_ref}"
+            )
+            use_ndjson = s_b == big
+            out.append((f"GEN_{i:02d}_union", sql, use_ndjson))
+            continue
+        elif kind_pick == 2:
+            lead = rng.choice(["k", "kn", "missing_ord"])
+            fn = rng.choice(["ROW_NUMBER()", "RANK()", "DENSE_RANK()", "SUM(v)"])
+            desc = " DESC" if i % 2 == 0 else ""
+            lim = 5 if i % 3 else 0
+            if lim > 0:
+                sql = (
+                    f"SELECT {lead}, {fn} OVER (PARTITION BY k ORDER BY id) AS {al0} FROM '{t1}' "
+                    f"ORDER BY {lead}{desc}, id LIMIT {lim} OFFSET {i % 3}"
+                )
+            else:
+                sql = f"SELECT {lead}, {fn} OVER (ORDER BY k, id) AS {al0} FROM '{t1}' ORDER BY {lead}{desc}"
+        else:
+            bkt_n = rng.choice([7, 9, 0, -2, 2500])
+            over = "" if (i % 6 == 0) else "ORDER BY " + ("missing_o" if i % 11 == 0 else "id")
+            bad_proj = "missing_p, " if i % 13 == 0 else ""
+            wh = "WHERE b_in >= 1 " if i % 2 == 0 else ""
+            sql = (
+                f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
+                f"(SELECT {bad_proj}NTILE({bkt_n}) OVER ({over}) AS b_in FROM '{t1}') s "
+                f"{wh}GROUP BY b_in ORDER BY {al0}"
+            )
+        out.append((f"GEN_{i:02d}", sql, False))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--binary", required=True, help="Path to zpq binary")
+    ap.add_argument("--workdir", required=True, help="Directory for deterministic fixtures and scratch files")
+    ap.add_argument("--only", choices=["reviewer", "matrix", "generated", "all"], default="all")
+    args = ap.parse_args()
+
+    wdir = Path(args.workdir)
+    fdir = wdir / "fixtures"
+    fdir.mkdir(parents=True, exist_ok=True)
+    build_reviewer_fixtures(fdir)
+    build_matrix_fixtures(fdir)
+
+    failures = []
+    checks = 0
+
+    with tempfile.TemporaryDirectory(dir=wdir, prefix="runs_") as rtmp:
+        rdir = Path(rtmp)
+
+        if args.only in ("reviewer", "all"):
+            for cid, sql, dec, rule, rc, arrow, ndj, nn in reviewer_cases(fdir):
+                checks += 1
+                extra = ["--max-memory", "20M"] if cid == "NB_ntile_budget" else None
+                if cid == "NB_ntile_budget":
+                    # Small N fits 20M; use tight 64K to verify ledger ceiling or clean refusal.
+                    extra = ["--max-memory", "16384"]
+                err = check_pair(
+                    args.binary,
+                    rdir,
+                    cid,
+                    sql,
+                    expect_dec=dec if cid != "NB_ntile_budget" else None,
+                    expect_rule=rule if cid != "NB_ntile_budget" else None,
+                    expect_rc=rc if cid != "NB_ntile_budget" else None,
+                    check_arrow=arrow,
+                    check_ndjson=ndj,
+                    require_nonnull_cols=nn if cid != "NB_ntile_budget" else (),
+                    extra=extra,
+                    expect_ndjson_rc=0 if cid == "B5_wide_sum_ndjson" else None,
+                )
+                if err:
+                    failures.append(err)
+
+        if args.only in ("matrix", "all"):
+            m_cases, d23_cases = portable_61_plus_3_cases(fdir)
+            for idx, (cid, sql, dec, rule) in enumerate(m_cases):
+                checks += 1
+                nn = ()
+                if cid == "R2_POS_01":
+                    nn = ("row_cnt", "nn_i")
+                elif cid == "R4_POS_01":
+                    nn = ("tile_rows",)
+                err = check_pair(
+                    args.binary,
+                    rdir,
+                    cid,
+                    sql,
+                    expect_dec=dec,
+                    expect_rule=rule,
+                    check_arrow=(dec == "admit" and idx % 3 == 0),
+                    require_nonnull_cols=nn,
+                )
+                if err:
+                    failures.append(err)
+            for did, dsql in d23_cases:
+                checks += 1
+                err = check_pair(args.binary, rdir, did, dsql, expect_dec="decline", expect_rc=1)
+                if err:
+                    failures.append(err)
+
+        if args.only in ("generated", "all"):
+            for cid, sql, ndj in generated_cases(fdir):
+                checks += 1
+                err = check_pair(args.binary, rdir, cid, sql, check_ndjson=ndj)
+                if err:
+                    failures.append(err)
+
+    print(f"stage-rewrites: {checks - len(failures)}/{checks} checks passed")
+    for f in failures:
+        print(f"stage-rewrites: FAIL {f}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

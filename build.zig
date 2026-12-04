@@ -513,6 +513,12 @@ fn addTiers(b: *std.Build, cfg: Config) void {
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "stage-rewrites", "plain", 600)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/stage_rewrites.py", "--workdir" });
+        r.addArg(b.pathJoin(&.{ parquet_dir, "stage-rewrites" }));
+        r.addArg("--binary");
+        r.addArtifactArg(fast.cli);
+    };
     // The scorecard's rules decide what a timing counts for (stalls, quarantine, the denominator): a gate too.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "bench-self", "plain", 300)) |r| {
         r.addArgs(&.{

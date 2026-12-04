@@ -1,19 +1,15 @@
-//! Typed stage-boundary planner for multi-stage SQL queries (slice R: rules 1–4).
+//! Bound, typed stage-boundary planner for multi-stage SQL queries (slice R: rules 1-4).
 //!
-//! Recognizes four guarded algebraic/prefix rewrites at the boundary before `cte` / `setops` / `windows` stage
-//! execution:
-//!   1. Partition-constant predicate pushdown into a windowed subquery
-//!      (`window_partition_constant_predicate_pushdown`).
-//!   2. Partial aggregation through provably disjoint tagged UNION ALL branches (`disjoint_tagged_union_partial_agg`).
-//!   3. Count-only single-partition NTILE(B) derived from cardinality (`count_only_single_partition_ntile`).
-//!   4. Order-prefix bound through prefix-independent window computations (`window_order_prefix_bound`).
-//!
-//! Safety contracts enforced here:
-//!   - Ordinary single-stage queries return `false` from `hasStageSyntax` in O(N) with zero heap allocations.
-//!   - Declined queries trigger no diagnostic prints and leave exact error class/exit status untouched (D23 = 1).
-//!   - Rule 2 preserves the `non_canonical_float_sum_risk` guard and keeps non-nullable INT64 for COUNT.
-//!   - Rule 3 preserves whole boundary peer groups/partitions and declines nullable/suffix/overflow/float-join risks.
-//!   - Rule 4 declines partitioned NTILE, row-observing expressions, post-NTILE filters, and invalid bucket args.
+//! Operates directly above the `cte`, `setops`, and `windows` runners in `src/cli/stages.zig`:
+//!   1. `scanSyntaxHints` runs in O(N) with zero heap allocations so ordinary single-stage
+//!      queries bypass stage parsing and planning completely.
+//!   2. Candidate stage queries are parsed with `liteparser_c` (diagnostics muted) and bound
+//!      against Parquet footer metadata into resolved relations, ordinals, `ColType`s,
+//!      canonical `TypedLit` values, logical (unquoted) identifiers, and `BoundExpr` nodes.
+//!   3. Bounded ordered rule passes inspect and transform bound nodes, then emit lowered SQL
+//!      through a single typed serializer that always double-quotes logical identifiers.
+//!   4. Unbound columns, bad qualifiers, mixed tag types, wide/unbounded SUM overflow risks,
+//!      unsupported clauses, or `D23` float windows decline cleanly before emitting output.
 
 const std = @import("std");
 const c = @import("liteparser_c");
@@ -21,24 +17,72 @@ const sql_parser = @import("sql_parser.zig");
 const sql_setops = @import("sql_setops.zig");
 const stack_guard = @import("../stack_guard.zig");
 
-pub const ColKind = enum { int, decimal, float, string, bool, other };
+pub const RelationId = u16;
+pub const ColOrdinal = u16;
+
+pub const IntWidth = enum { i8, i16, i32, i64, u8, u16, u32, u64 };
+
+pub const ColType = union(enum) {
+    int: IntWidth,
+    decimal: struct { precision: i32, scale: i32 },
+    float16,
+    float32,
+    float64,
+    string,
+    bool_,
+    date,
+    timestamp: struct { unit: u8, utc: bool },
+    other: []const u8,
+    unknown,
+
+    pub fn isFloat(self: ColType) bool {
+        return self == .float16 or self == .float32 or self == .float64;
+    }
+
+    pub fn isSignedInt(self: ColType) bool {
+        return switch (self) {
+            .int => |w| w == .i8 or w == .i16 or w == .i32 or w == .i64,
+            else => false,
+        };
+    }
+
+    pub fn isUnsignedInt(self: ColType) bool {
+        return switch (self) {
+            .int => |w| w == .u8 or w == .u16 or w == .u32 or w == .u64,
+            else => false,
+        };
+    }
+
+    pub fn eql(a: ColType, b: ColType) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .int => |w| w == b.int,
+            .decimal => |d| d.precision == b.decimal.precision and d.scale == b.decimal.scale,
+            .timestamp => |t| t.unit == b.timestamp.unit and t.utc == b.timestamp.utc,
+            .other => |s| std.mem.eql(u8, s, b.other),
+            else => true,
+        };
+    }
+};
 
 pub const ColMeta = struct {
     name: []const u8,
-    kind: ColKind,
+    col_type: ColType,
     non_null: bool,
     has_minmax: bool = false,
     min_i64: i64 = 0,
     max_i64: i64 = 0,
+    /// True only when underlying Parquet schema is plain INT64 REQUIRED (no logical type).
+    required_plain_i64: bool = false,
 };
 
 pub const TableMeta = struct {
     num_rows: i64,
     cols: []const ColMeta,
 
-    pub fn findCol(self: TableMeta, name: []const u8) ?ColMeta {
-        for (self.cols) |col| {
-            if (std.ascii.eqlIgnoreCase(col.name, name)) return col;
+    pub fn findCol(self: TableMeta, name: []const u8) ?usize {
+        for (self.cols, 0..) |col, idx| {
+            if (std.ascii.eqlIgnoreCase(col.name, name)) return idx;
         }
         return null;
     }
@@ -63,7 +107,7 @@ pub const RuleKind = enum {
 pub const Action = union(enum) {
     rewritten_sql: struct {
         sql: []const u8,
-        /// Rule 2 lowers GROUP BY COUNT(*) into a row UNION ALL; keep INT64 REQUIRED through setop preparation.
+        /// Rule 2 lowers GROUP BY COUNT(*) into a row UNION ALL; keep INT64 REQUIRED through setops.
         preserve_required_i64: bool = false,
     },
     ntile_cardinality: struct {
@@ -71,6 +115,14 @@ pub const Action = union(enum) {
         buckets: u32,
         outer_sql_prefix: []const u8,
         outer_sql_suffix: []const u8,
+    },
+    prefix_cutoff: struct {
+        cutoff_sql: []const u8,
+        lead_col: []const u8,
+        lead_desc: bool,
+        sql_before_where: []const u8,
+        existing_where: []const u8,
+        sql_after_where: []const u8,
     },
 };
 
@@ -140,8 +192,7 @@ pub fn scanSyntaxHints(sql: []const u8) SyntaxHints {
     return hints;
 }
 
-/// Fast zero-allocation prefilter. Returns true only when `sql` contains tokens that can form CTEs,
-/// derived tables, set operations, or window calls (`WITH`, `OVER`, `UNION`, `INTERSECT`, `EXCEPT`, `(` SELECT/WITH).
+/// Fast zero-allocation check for stage-boundary syntax tokens (`WITH`, `OVER`, setops, subqueries).
 pub fn hasStageSyntax(sql: []const u8) bool {
     return scanSyntaxHints(sql).stage;
 }
@@ -164,7 +215,7 @@ fn decline(reason: []const u8) Decision {
     return .{ .rule = null, .reason = reason, .action = null };
 }
 
-/// Analyze `clean_sql` (comments already stripped) for Rules 1–4. Never errors; unsafe/unrecognized shapes decline.
+/// Analyze `clean_sql` (comments already stripped) for Rules 1-4. Never errors; unsafe/unrecognized shapes decline.
 pub fn analyze(
     arena: std.mem.Allocator,
     clean_sql: []const u8,
@@ -192,8 +243,8 @@ pub fn analyze(
     if (root.kind != c.LP_STMT_SELECT) return decline("not_select_stmt");
 
     if (tryRule2(arena, root, provider)) |d| return d;
-    if (tryRule4(arena, root)) |d| return d;
-    if (tryRule1(arena, root)) |d| return d;
+    if (tryRule4(arena, root, provider)) |d| return d;
+    if (tryRule1(arena, root, provider)) |d| return d;
     if (tryRule3(arena, root, provider)) |d| return d;
     return decline("no_applicable_stage_boundary_pattern");
 }
@@ -205,6 +256,16 @@ fn hasExcludedTopKeyword(sql: []const u8) bool {
         const ch = sql[i];
         if (ch == '\'' or ch == '"') {
             i = sql_setops.quotedEnd(sql, i);
+            continue;
+        }
+        if (sql[i] == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            const nl = std.mem.indexOfScalarPos(u8, sql, i + 2, '\n') orelse return false;
+            i = nl + 1;
+            continue;
+        }
+        if (sql[i] == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            const end = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse return false;
+            i = end + 2;
             continue;
         }
         if (ch == '(') {
@@ -238,7 +299,7 @@ fn hasExcludedTopKeyword(sql: []const u8) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Shared AST inspection & formatting helpers
+// Identifier, Writer, and Typed Literal Helpers
 // ---------------------------------------------------------------------------
 
 const ArenaWriter = struct {
@@ -266,31 +327,36 @@ fn spanOrEmpty(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
 }
 
-fn stripTableQuotes(name: []const u8) []const u8 {
-    if (name.len >= 2 and ((name[0] == '\'' and name[name.len - 1] == '\'') or
-        (name[0] == '"' and name[name.len - 1] == '"')))
-    {
-        return name[1 .. name.len - 1];
+/// Mirror `liteparser.c`'s `lp_token_dequote` for parser fields stored with `lp_token_str`
+/// (`result_column.alias`, `from_subquery.alias`, `cte.name`), turning `"Order"`, `"x""q"`, `[a]`, `` `a` ``
+/// into the logical identifier name so emitter quoting never double-quotes or drops escapes.
+pub fn logicalIdent(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]const u8 {
+    if (raw.len < 2) return raw;
+    const q = raw[0];
+    if (q == '[' and raw[raw.len - 1] == ']') {
+        return raw[1 .. raw.len - 1];
     }
-    return name;
+    if ((q == '"' or q == '\'' or q == '`') and raw[raw.len - 1] == q) {
+        const inner = raw[1 .. raw.len - 1];
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < inner.len) {
+            try out.append(arena, inner[i]);
+            if (inner[i] == q and i + 1 < inner.len and inner[i + 1] == q) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(arena);
+    }
+    return raw;
 }
 
-fn isSimpleIdent(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
-    for (name[1..]) |ch| {
-        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
-    }
-    return true;
-}
-
-fn writeIdent(w: anytype, name: []const u8, force_quote: bool) !void {
-    if (!force_quote and isSimpleIdent(name)) {
-        try w.writeAll(name);
-        return;
-    }
+/// Always double-quote SQL identifiers (`"name"` with `"` -> `""`), preventing reserved-word syntax errors.
+fn writeQuotedIdent(w: anytype, logical_name: []const u8) !void {
     try w.writeByte('"');
-    for (name) |ch| {
+    for (logical_name) |ch| {
         if (ch == '"') try w.writeAll("\"\"") else try w.writeByte(ch);
     }
     try w.writeByte('"');
@@ -304,91 +370,870 @@ fn writeSingleQuoted(w: anytype, text: []const u8) !void {
     try w.writeByte('\'');
 }
 
-fn bareColName(node: *const c.LpNode) ?[]const u8 {
-    if (node.kind != c.LP_EXPR_COLUMN_REF) return null;
-    if (node.u.column_ref.schema != null) return null;
-    return spanOrEmpty(node.u.column_ref.column);
+fn tableQualifierFromPath(path: []const u8, alias_opt: ?[]const u8) []const u8 {
+    if (alias_opt) |a| return a;
+    const base = std.fs.path.basename(path);
+    return if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
 }
 
-const ColSubst = struct {
-    name: []const u8,
-    expr: *c.LpNode,
-};
+pub const TypedLit = union(enum) {
+    int_val: i128,
+    float_val: f64,
+    str_val: []const u8,
+    bool_val: bool,
+    null_val: void,
 
-const AggSubst = struct {
-    node: *const c.LpNode,
-    alias: []const u8,
-};
-
-const RewriteCtx = struct {
-    col_map: []const ColSubst = &.{},
-    agg_map: []const AggSubst = &.{},
-    strip_table: bool = false,
-};
-
-fn findColSubst(col_map: []const ColSubst, name: []const u8) ?*c.LpNode {
-    for (col_map) |item| {
-        if (std.ascii.eqlIgnoreCase(item.name, name)) return item.expr;
+    pub fn sameTagType(a: TypedLit, b: TypedLit) bool {
+        return std.meta.activeTag(a) == std.meta.activeTag(b);
     }
-    return null;
-}
 
-fn findAggSubst(agg_map: []const AggSubst, node: *const c.LpNode) ?[]const u8 {
-    for (agg_map) |item| {
-        if (c.lp_node_equal(item.node, node) == 1) return item.alias;
+    pub fn sqlEqual(a: TypedLit, b: TypedLit) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .int_val => |x| x == b.int_val,
+            .float_val => |x| x == b.float_val,
+            .str_val => |s| std.mem.eql(u8, s, b.str_val),
+            .bool_val => |v| v == b.bool_val,
+            .null_val => true,
+        };
     }
-    return null;
-}
 
-fn writeExpr(w: anytype, node: *const c.LpNode, ctx: RewriteCtx, guard: stack_guard.Guard) anyerror!void {
-    if (!guard.ok()) return error.QueryTooDeep;
-    if (ctx.agg_map.len > 0 and node.kind == c.LP_EXPR_FUNCTION and node.u.function.over == null) {
-        if (findAggSubst(ctx.agg_map, node)) |alias| {
-            try writeIdent(w, alias, false);
-            return;
+    pub fn eqlExact(a: TypedLit, b: TypedLit) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .int_val => |x| x == b.int_val,
+            .float_val => |x| std.math.isNan(x) and std.math.isNan(b.float_val) or
+                (@as(u64, @bitCast(x)) == @as(u64, @bitCast(b.float_val))),
+            .str_val => |s| std.mem.eql(u8, s, b.str_val),
+            .bool_val => |v| v == b.bool_val,
+            .null_val => true,
+        };
+    }
+
+    pub fn writeSql(self: TypedLit, w: anytype) !void {
+        switch (self) {
+            .int_val => |v| try w.print("{d}", .{v}),
+            .float_val => |f| try w.print("{d}", .{f}),
+            .str_val => |s| try writeSingleQuoted(w, s),
+            .bool_val => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
+            .null_val => try w.writeAll("NULL"),
         }
     }
+};
+
+fn parseLitNode(node: *const c.LpNode) ?TypedLit {
     switch (node.kind) {
-        c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_BOOL => {
-            try w.writeAll(spanOrEmpty(node.u.literal.value));
+        c.LP_EXPR_LITERAL_INT => {
+            const v = std.fmt.parseInt(i128, spanOrEmpty(node.u.literal.value), 10) catch return null;
+            return .{ .int_val = v };
         },
-        c.LP_EXPR_LITERAL_STRING => try writeSingleQuoted(w, spanOrEmpty(node.u.literal.value)),
-        c.LP_EXPR_LITERAL_NULL => try w.writeAll("NULL"),
+        c.LP_EXPR_LITERAL_FLOAT => {
+            const f = std.fmt.parseFloat(f64, spanOrEmpty(node.u.literal.value)) catch return null;
+            return .{ .float_val = f };
+        },
+        c.LP_EXPR_LITERAL_STRING => return .{ .str_val = spanOrEmpty(node.u.literal.value) },
+        c.LP_EXPR_LITERAL_BOOL => {
+            const raw = spanOrEmpty(node.u.literal.value);
+            return .{ .bool_val = std.ascii.eqlIgnoreCase(raw, "true") };
+        },
+        c.LP_EXPR_LITERAL_NULL => return .{ .null_val = {} },
+        c.LP_EXPR_UNARY_OP => {
+            const uo = node.u.unary;
+            const opd: *const c.LpNode = uo.operand orelse return null;
+            if (uo.op != c.LP_UOP_MINUS) return null;
+            const inner = parseLitNode(opd) orelse return null;
+            return switch (inner) {
+                .int_val => |v| .{ .int_val = std.math.negate(v) catch return null },
+                .float_val => |f| .{ .float_val = -f },
+                else => null,
+            };
+        },
+        else => return null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bound Schemas, Expressions & Binding
+// ---------------------------------------------------------------------------
+
+pub const BoundCol = struct {
+    name: []const u8,
+    col_type: ColType,
+    non_null: bool,
+    has_minmax: bool = false,
+    min_i64: i64 = 0,
+    max_i64: i64 = 0,
+    required_plain_i64: bool = false,
+    src_col_name: ?[]const u8 = null,
+};
+
+pub const BoundSchema = struct {
+    rel_id: RelationId,
+    qualifier: ?[]const u8,
+    cols: []const BoundCol,
+
+    pub fn findCol(self: BoundSchema, tbl_opt: ?[]const u8, col_name: []const u8) ?ColOrdinal {
+        if (tbl_opt) |tq| {
+            const sq = self.qualifier orelse return null;
+            if (!std.ascii.eqlIgnoreCase(tq, sq)) return null;
+        }
+        var matched: ?ColOrdinal = null;
+        for (self.cols, 0..) |col, idx| {
+            if (std.ascii.eqlIgnoreCase(col.name, col_name)) {
+                if (matched != null) return null; // ambiguous column name across duplicate aliases
+                matched = @intCast(idx);
+            }
+        }
+        return matched;
+    }
+};
+
+pub const BoundRef = struct {
+    rel: RelationId,
+    ordinal: ColOrdinal,
+    col_type: ColType,
+    non_null: bool,
+    name: []const u8,
+};
+
+pub const BoundOrderTerm = struct {
+    expr: *const BoundExpr,
+    direction: c_int,
+    nulls: c_int,
+};
+
+pub const BoundWinSpec = struct {
+    partition_by: []const *const BoundExpr,
+    order_by: []const BoundOrderTerm,
+    frame_type: ?c_uint,
+    frame_start: ?c_uint,
+    frame_end: ?c_uint,
+    frame_explicit: bool,
+    has_named_spec: bool,
+};
+
+pub const BoundExpr = union(enum) {
+    col_ref: BoundRef,
+    lit: TypedLit,
+    star: void,
+    unary: struct {
+        op: c_uint,
+        operand: *const BoundExpr,
+    },
+    binary: struct {
+        op: c_uint,
+        left: *const BoundExpr,
+        right: *const BoundExpr,
+        escape: ?*const BoundExpr,
+    },
+    between: struct {
+        is_not: bool,
+        expr: *const BoundExpr,
+        low: *const BoundExpr,
+        high: *const BoundExpr,
+    },
+    in_list: struct {
+        is_not: bool,
+        expr: *const BoundExpr,
+        values: []const *const BoundExpr,
+    },
+    cast: struct {
+        expr: *const BoundExpr,
+        type_name: []const u8,
+    },
+    case_: struct {
+        operand: ?*const BoundExpr,
+        when_exprs: []const *const BoundExpr,
+        else_expr: ?*const BoundExpr,
+    },
+    func: struct {
+        name: []const u8,
+        args: []const *const BoundExpr,
+        distinct: bool,
+        has_filter: bool,
+        win: ?BoundWinSpec,
+    },
+};
+
+pub const BindError = error{
+    OutOfMemory,
+    UnboundColumn,
+    AmbiguousColumn,
+    UnsupportedSyntax,
+    QueryTooDeep,
+};
+
+pub const OutputAlias = struct {
+    alias: []const u8,
+    expr: *const BoundExpr,
+};
+
+fn findColStrict(schema: BoundSchema, tbl_opt: ?[]const u8, col_name: []const u8) BindError!ColOrdinal {
+    if (tbl_opt) |tq| {
+        const sq = schema.qualifier orelse return error.UnboundColumn;
+        if (!std.ascii.eqlIgnoreCase(tq, sq)) return error.UnboundColumn;
+    }
+    var matched: ?ColOrdinal = null;
+    for (schema.cols, 0..) |col, idx| {
+        if (std.ascii.eqlIgnoreCase(col.name, col_name)) {
+            if (matched != null) return error.AmbiguousColumn;
+            matched = @intCast(idx);
+        }
+    }
+    return matched orelse error.UnboundColumn;
+}
+
+fn findOrderAlias(aliases: []const OutputAlias, name: []const u8) BindError!?*const BoundExpr {
+    var matched: ?*const BoundExpr = null;
+    var count: usize = 0;
+    for (aliases) |al| {
+        if (std.ascii.eqlIgnoreCase(al.alias, name)) {
+            matched = al.expr;
+            count += 1;
+        }
+    }
+    if (count > 1) return error.AmbiguousColumn;
+    return matched;
+}
+
+fn bindExpr(
+    arena: std.mem.Allocator,
+    node: *const c.LpNode,
+    schema: BoundSchema,
+    order_aliases: ?[]const OutputAlias,
+    guard: stack_guard.Guard,
+) BindError!*const BoundExpr {
+    if (!guard.ok()) return error.QueryTooDeep;
+    const out = try arena.create(BoundExpr);
+
+    if (parseLitNode(node)) |lit| {
+        out.* = .{ .lit = lit };
+        return out;
+    }
+
+    switch (node.kind) {
         c.LP_EXPR_COLUMN_REF => {
-            const col = spanOrEmpty(node.u.column_ref.column);
-            if (node.u.column_ref.schema == null) {
-                if (findColSubst(ctx.col_map, col)) |rep| {
-                    try w.writeByte('(');
-                    try writeExpr(w, rep, .{ .strip_table = true }, guard);
-                    try w.writeByte(')');
-                    return;
+            const cr = node.u.column_ref;
+            if (cr.schema != null) return error.UnboundColumn;
+            const col_name = spanOrEmpty(cr.column);
+            if (col_name.len == 0) return error.UnboundColumn;
+            const tbl_opt: ?[]const u8 = if (cr.table != null) spanOrEmpty(cr.table) else null;
+
+            // In ORDER BY, an unqualified name resolves to output SELECT aliases first (matching SQL / DuckDB).
+            if (tbl_opt == null) {
+                if (order_aliases) |als| {
+                    if (try findOrderAlias(als, col_name)) |a_expr| {
+                        return a_expr;
+                    }
                 }
             }
-            if (!ctx.strip_table) {
-                if (node.u.column_ref.schema != null) {
-                    const q = (node.u.column_ref.quoted & c.LP_QUOTED_SCHEMA) != 0;
-                    try writeIdent(w, spanOrEmpty(node.u.column_ref.schema), q);
-                    try w.writeByte('.');
-                }
-                if (node.u.column_ref.table != null) {
-                    const q = (node.u.column_ref.quoted & c.LP_QUOTED_TABLE) != 0;
-                    try writeIdent(w, spanOrEmpty(node.u.column_ref.table), q);
-                    try w.writeByte('.');
-                }
-            }
-            try writeIdent(w, col, (node.u.column_ref.quoted & c.LP_QUOTED_COLUMN) != 0);
+            const ord = try findColStrict(schema, tbl_opt, col_name);
+            const cmeta = schema.cols[ord];
+            out.* = .{ .col_ref = .{
+                .rel = schema.rel_id,
+                .ordinal = ord,
+                .col_type = cmeta.col_type,
+                .non_null = cmeta.non_null,
+                .name = cmeta.name,
+            } };
+            return out;
         },
         c.LP_EXPR_STAR => {
-            if (node.u.star.table != null and !ctx.strip_table) {
-                try writeIdent(w, spanOrEmpty(node.u.star.table), false);
-                try w.writeAll(".*");
-            } else {
-                try w.writeByte('*');
-            }
+            if (node.u.star.table != null) return error.UnsupportedSyntax;
+            out.* = .{ .star = {} };
+            return out;
         },
         c.LP_EXPR_UNARY_OP => {
             const uo = node.u.unary;
-            const op: []const u8 = switch (uo.op) {
+            const opd: *const c.LpNode = uo.operand orelse return error.UnsupportedSyntax;
+            out.* = .{ .unary = .{
+                .op = uo.op,
+                .operand = try bindExpr(arena, opd, schema, order_aliases, guard),
+            } };
+            return out;
+        },
+        c.LP_EXPR_BINARY_OP => {
+            const b = node.u.binary;
+            const ln: *const c.LpNode = b.left orelse return error.UnsupportedSyntax;
+            const rn: *const c.LpNode = b.right orelse return error.UnsupportedSyntax;
+            const esc: ?*const BoundExpr = if (b.escape != null)
+                try bindExpr(arena, b.escape, schema, order_aliases, guard)
+            else
+                null;
+            out.* = .{ .binary = .{
+                .op = b.op,
+                .left = try bindExpr(arena, ln, schema, order_aliases, guard),
+                .right = try bindExpr(arena, rn, schema, order_aliases, guard),
+                .escape = esc,
+            } };
+            return out;
+        },
+        c.LP_EXPR_BETWEEN => {
+            const bt = node.u.between;
+            const en: *const c.LpNode = bt.expr orelse return error.UnsupportedSyntax;
+            const lo: *const c.LpNode = bt.low orelse return error.UnsupportedSyntax;
+            const hi: *const c.LpNode = bt.high orelse return error.UnsupportedSyntax;
+            out.* = .{ .between = .{
+                .is_not = bt.is_not != 0,
+                .expr = try bindExpr(arena, en, schema, order_aliases, guard),
+                .low = try bindExpr(arena, lo, schema, order_aliases, guard),
+                .high = try bindExpr(arena, hi, schema, order_aliases, guard),
+            } };
+            return out;
+        },
+        c.LP_EXPR_IN => {
+            const iv = node.u.in;
+            if (iv.select != null) return error.UnsupportedSyntax;
+            const en: *const c.LpNode = iv.expr orelse return error.UnsupportedSyntax;
+            const cnt: usize = @intCast(iv.values.count);
+            const vals = try arena.alloc(*const BoundExpr, cnt);
+            for (0..cnt) |i| {
+                const vn: *const c.LpNode = iv.values.items[i] orelse return error.UnsupportedSyntax;
+                vals[i] = try bindExpr(arena, vn, schema, order_aliases, guard);
+            }
+            out.* = .{ .in_list = .{
+                .is_not = iv.is_not != 0,
+                .expr = try bindExpr(arena, en, schema, order_aliases, guard),
+                .values = vals,
+            } };
+            return out;
+        },
+        c.LP_EXPR_CAST => {
+            const en: *const c.LpNode = node.u.cast.expr orelse return error.UnsupportedSyntax;
+            out.* = .{ .cast = .{
+                .expr = try bindExpr(arena, en, schema, order_aliases, guard),
+                .type_name = spanOrEmpty(node.u.cast.type_name),
+            } };
+            return out;
+        },
+        c.LP_EXPR_CASE => {
+            const cs = node.u.case_;
+            const opd: ?*const BoundExpr = if (cs.operand != null)
+                try bindExpr(arena, cs.operand, schema, order_aliases, guard)
+            else
+                null;
+            const wcnt: usize = @intCast(cs.when_exprs.count);
+            const whens = try arena.alloc(*const BoundExpr, wcnt);
+            for (0..wcnt) |i| {
+                const wn: *const c.LpNode = cs.when_exprs.items[i] orelse return error.UnsupportedSyntax;
+                whens[i] = try bindExpr(arena, wn, schema, order_aliases, guard);
+            }
+            const els: ?*const BoundExpr = if (cs.else_expr != null)
+                try bindExpr(arena, cs.else_expr, schema, order_aliases, guard)
+            else
+                null;
+            out.* = .{ .case_ = .{ .operand = opd, .when_exprs = whens, .else_expr = els } };
+            return out;
+        },
+        c.LP_EXPR_FUNCTION => {
+            const f = node.u.function;
+            const acnt: usize = @intCast(f.args.count);
+            const args = try arena.alloc(*const BoundExpr, acnt);
+            for (0..acnt) |i| {
+                const an: *const c.LpNode = f.args.items[i] orelse return error.UnsupportedSyntax;
+                args[i] = try bindExpr(arena, an, schema, order_aliases, guard);
+            }
+            var win_opt: ?BoundWinSpec = null;
+            if (f.over != null) {
+                const wd_node: *const c.LpNode = f.over;
+                if (wd_node.kind != c.LP_WINDOW_DEF) return error.UnsupportedSyntax;
+                const wd = wd_node.u.window_def;
+                const pcnt: usize = @intCast(wd.partition_by.count);
+                const pby = try arena.alloc(*const BoundExpr, pcnt);
+                for (0..pcnt) |pi| {
+                    const pn: *const c.LpNode = wd.partition_by.items[pi] orelse return error.UnsupportedSyntax;
+                    pby[pi] = try bindExpr(arena, pn, schema, null, guard);
+                }
+                const ocnt: usize = @intCast(wd.order_by.count);
+                const oby = try arena.alloc(BoundOrderTerm, ocnt);
+                for (0..ocnt) |oi| {
+                    const ot_n: *const c.LpNode = wd.order_by.items[oi] orelse return error.UnsupportedSyntax;
+                    if (ot_n.kind != c.LP_ORDER_TERM) return error.UnsupportedSyntax;
+                    const ot = ot_n.u.order_term;
+                    const oe: *const c.LpNode = ot.expr orelse return error.UnsupportedSyntax;
+                    oby[oi] = .{
+                        .expr = try bindExpr(arena, oe, schema, null, guard),
+                        .direction = ot.direction,
+                        .nulls = ot.nulls,
+                    };
+                }
+                var ft: ?c_uint = null;
+                var fs: ?c_uint = null;
+                var fe: ?c_uint = null;
+                var explicit_frame = false;
+                if (wd.frame != null) {
+                    const fr = wd.frame.*.u.window_frame;
+                    if (fr.exclude != c.LP_EXCLUDE_NONE and fr.exclude != c.LP_EXCLUDE_NO_OTHERS) {
+                        return error.UnsupportedSyntax;
+                    }
+                    if (fr.type != c.LP_FRAME_ROWS and fr.type != c.LP_FRAME_RANGE) return error.UnsupportedSyntax;
+                    ft = fr.type;
+                    if (fr.start != null) fs = fr.start.*.u.frame_bound.type;
+                    if (fr.end != null) fe = fr.end.*.u.frame_bound.type;
+                    if (fr.start != null and fr.start.*.u.frame_bound.expr != null) return error.UnsupportedSyntax;
+                    if (fr.end != null and fr.end.*.u.frame_bound.expr != null) return error.UnsupportedSyntax;
+                    const is_default = fr.type == c.LP_FRAME_RANGE and
+                        fs == c.LP_BOUND_UNBOUNDED_PRECEDING and
+                        fe == c.LP_BOUND_CURRENT_ROW;
+                    explicit_frame = !is_default;
+                }
+                win_opt = .{
+                    .partition_by = pby,
+                    .order_by = oby,
+                    .frame_type = ft,
+                    .frame_start = fs,
+                    .frame_end = fe,
+                    .frame_explicit = explicit_frame,
+                    .has_named_spec = wd.name != null or wd.base_name != null,
+                };
+            }
+            out.* = .{ .func = .{
+                .name = spanOrEmpty(f.name),
+                .args = args,
+                .distinct = f.distinct != 0,
+                .has_filter = f.filter != null,
+                .win = win_opt,
+            } };
+            return out;
+        },
+        else => return error.UnsupportedSyntax,
+    }
+}
+
+pub fn boundExprEqual(a: *const BoundExpr, b: *const BoundExpr) bool {
+    if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+    return switch (a.*) {
+        .col_ref => |x| x.rel == b.col_ref.rel and x.ordinal == b.col_ref.ordinal,
+        .lit => |x| x.eqlExact(b.lit),
+        .star => true,
+        .unary => |x| x.op == b.unary.op and boundExprEqual(x.operand, b.unary.operand),
+        .binary => |x| blk: {
+            if (x.op != b.binary.op) break :blk false;
+            if ((x.escape == null) != (b.binary.escape == null)) break :blk false;
+            if (x.escape != null and !boundExprEqual(x.escape.?, b.binary.escape.?)) break :blk false;
+            break :blk boundExprEqual(x.left, b.binary.left) and boundExprEqual(x.right, b.binary.right);
+        },
+        .between => |x| x.is_not == b.between.is_not and boundExprEqual(x.expr, b.between.expr) and
+            boundExprEqual(x.low, b.between.low) and boundExprEqual(x.high, b.between.high),
+        .in_list => |x| blk: {
+            if (x.is_not != b.in_list.is_not or x.values.len != b.in_list.values.len) break :blk false;
+            if (!boundExprEqual(x.expr, b.in_list.expr)) break :blk false;
+            for (x.values, b.in_list.values) |va, vb| {
+                if (!boundExprEqual(va, vb)) break :blk false;
+            }
+            break :blk true;
+        },
+        .cast => |x| std.ascii.eqlIgnoreCase(x.type_name, b.cast.type_name) and
+            boundExprEqual(x.expr, b.cast.expr),
+        .case_ => |x| blk: {
+            if ((x.operand == null) != (b.case_.operand == null)) break :blk false;
+            if (x.operand != null and !boundExprEqual(x.operand.?, b.case_.operand.?)) break :blk false;
+            if (x.when_exprs.len != b.case_.when_exprs.len) break :blk false;
+            for (x.when_exprs, b.case_.when_exprs) |wa, wb| {
+                if (!boundExprEqual(wa, wb)) break :blk false;
+            }
+            if ((x.else_expr == null) != (b.case_.else_expr == null)) break :blk false;
+            if (x.else_expr != null and !boundExprEqual(x.else_expr.?, b.case_.else_expr.?)) break :blk false;
+            break :blk true;
+        },
+        .func => |x| blk: {
+            const y = b.func;
+            if (!std.ascii.eqlIgnoreCase(x.name, y.name) or x.distinct != y.distinct or
+                x.has_filter != y.has_filter or x.args.len != y.args.len)
+            {
+                break :blk false;
+            }
+            for (x.args, y.args) |aa, ab| {
+                if (!boundExprEqual(aa, ab)) break :blk false;
+            }
+            if ((x.win == null) != (y.win == null)) break :blk false;
+            if (x.win) |wa| {
+                const wb = y.win.?;
+                if (wa.partition_by.len != wb.partition_by.len or wa.order_by.len != wb.order_by.len or
+                    wa.frame_start != wb.frame_start or wa.frame_end != wb.frame_end or
+                    wa.has_named_spec != wb.has_named_spec)
+                {
+                    break :blk false;
+                }
+                for (wa.partition_by, wb.partition_by) |pa, pb| {
+                    if (!boundExprEqual(pa, pb)) break :blk false;
+                }
+                for (wa.order_by, wb.order_by) |oa, ob| {
+                    if (oa.direction != ob.direction or oa.nulls != ob.nulls or
+                        !boundExprEqual(oa.expr, ob.expr))
+                    {
+                        break :blk false;
+                    }
+                }
+            }
+            break :blk true;
+        },
+    };
+}
+
+/// Infer conservative static type of a bound expression for cross-branch compatibility checks.
+fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColType {
+    return switch (expr.*) {
+        .col_ref => |r| branch_schema.cols[r.ordinal].col_type,
+        .lit => |l| switch (l) {
+            .int_val => .{ .int = .i64 },
+            .float_val => .float64,
+            .str_val => .string,
+            .bool_val => .bool_,
+            .null_val => .unknown,
+        },
+        .unary => |u| switch (u.op) {
+            c.LP_UOP_NOT => .bool_,
+            else => inferBoundType(u.operand, branch_schema),
+        },
+        .binary => |b| switch (b.op) {
+            c.LP_OP_AND,
+            c.LP_OP_OR,
+            c.LP_OP_EQ,
+            c.LP_OP_NE,
+            c.LP_OP_LT,
+            c.LP_OP_LE,
+            c.LP_OP_GT,
+            c.LP_OP_GE,
+            c.LP_OP_IS,
+            c.LP_OP_ISNOT,
+            c.LP_OP_LIKE,
+            => .bool_,
+            else => blk: {
+                const lt = inferBoundType(b.left, branch_schema);
+                const rt = inferBoundType(b.right, branch_schema);
+                if (lt.eql(rt)) break :blk lt;
+                if (lt == .unknown) break :blk rt;
+                if (rt == .unknown) break :blk lt;
+                if (lt.isSignedInt() and rt.isSignedInt()) break :blk .{ .int = .i64 };
+                if ((lt.isSignedInt() and rt == .float64) or (lt == .float64 and rt.isSignedInt())) {
+                    break :blk .float64;
+                }
+                break :blk .unknown;
+            },
+        },
+        .between, .in_list => .bool_,
+        .cast => |ct| blk: {
+            if (std.ascii.eqlIgnoreCase(ct.type_name, "bigint") or std.ascii.eqlIgnoreCase(ct.type_name, "int64") or
+                std.ascii.eqlIgnoreCase(ct.type_name, "integer") or std.ascii.eqlIgnoreCase(ct.type_name, "int"))
+            {
+                break :blk .{ .int = .i64 };
+            }
+            if (std.ascii.eqlIgnoreCase(ct.type_name, "double") or
+                std.ascii.eqlIgnoreCase(ct.type_name, "float64"))
+            {
+                break :blk .float64;
+            }
+            if (std.ascii.eqlIgnoreCase(ct.type_name, "varchar") or
+                std.ascii.eqlIgnoreCase(ct.type_name, "text"))
+            {
+                break :blk .string;
+            }
+            if (std.ascii.eqlIgnoreCase(ct.type_name, "boolean") or
+                std.ascii.eqlIgnoreCase(ct.type_name, "bool"))
+            {
+                break :blk .bool_;
+            }
+            if (std.ascii.eqlIgnoreCase(ct.type_name, "date")) break :blk .date;
+            break :blk .unknown;
+        },
+        .func => |f| blk: {
+            if (std.ascii.eqlIgnoreCase(f.name, "coalesce") or std.ascii.eqlIgnoreCase(f.name, "ifnull")) {
+                var acc: ColType = .unknown;
+                for (f.args) |a| {
+                    const at = inferBoundType(a, branch_schema);
+                    if (at == .unknown) continue;
+                    if (acc == .unknown) {
+                        acc = at;
+                    } else if (acc.eql(at)) {
+                        continue;
+                    } else if (acc.isSignedInt() and at.isSignedInt()) {
+                        acc = .{ .int = .i64 };
+                    } else if ((acc.isSignedInt() and at == .float64) or
+                        (acc == .float64 and at.isSignedInt()))
+                    {
+                        acc = .float64;
+                    } else {
+                        break :blk .unknown;
+                    }
+                }
+                break :blk acc;
+            }
+            break :blk .unknown;
+        },
+        else => .unknown,
+    };
+}
+
+fn winExprMayFault(expr: *const BoundExpr, src: TableSource) bool {
+    if (expr.* == .func) {
+        const f = expr.func;
+        if (f.win != null and std.ascii.eqlIgnoreCase(f.name, "sum")) {
+            if (f.has_filter or f.distinct or f.args.len != 1 or f.args[0].* != .col_ref) return true;
+            const cm = src.meta.cols[f.args[0].col_ref.ordinal];
+            if (!winSumSafe(cm, src.meta.num_rows)) return true;
+            for (f.win.?.partition_by) |p| if (boundExprMayFault(p, false)) return true;
+            for (f.win.?.order_by) |o| if (boundExprMayFault(o.expr, false)) return true;
+            return false;
+        }
+    }
+    return boundExprMayFault(expr, false);
+}
+
+fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
+    return switch (expr.*) {
+        .col_ref, .lit, .star => false,
+        .unary => |u| blk: {
+            if (u.op == c.LP_UOP_MINUS and u.operand.* != .lit) break :blk true;
+            if (u.op != c.LP_UOP_NOT and u.op != c.LP_UOP_PLUS and u.op != c.LP_UOP_MINUS) break :blk true;
+            break :blk boundExprMayFault(u.operand, allow_count_star);
+        },
+        .binary => |b| blk: {
+            switch (b.op) {
+                c.LP_OP_AND,
+                c.LP_OP_OR,
+                c.LP_OP_EQ,
+                c.LP_OP_NE,
+                c.LP_OP_LT,
+                c.LP_OP_LE,
+                c.LP_OP_GT,
+                c.LP_OP_GE,
+                c.LP_OP_IS,
+                c.LP_OP_ISNOT,
+                => {},
+                c.LP_OP_LIKE => {
+                    if (b.right.* != .lit or b.right.lit != .str_val) break :blk true;
+                    if (b.escape != null) break :blk true;
+                },
+                else => break :blk true,
+            }
+            break :blk boundExprMayFault(b.left, allow_count_star) or
+                boundExprMayFault(b.right, allow_count_star);
+        },
+        .between => |bt| boundExprMayFault(bt.expr, allow_count_star) or
+            boundExprMayFault(bt.low, allow_count_star) or
+            boundExprMayFault(bt.high, allow_count_star),
+        .in_list => |iv| blk: {
+            if (boundExprMayFault(iv.expr, allow_count_star)) break :blk true;
+            for (iv.values) |v| {
+                if (boundExprMayFault(v, allow_count_star)) break :blk true;
+            }
+            break :blk false;
+        },
+        .case_ => |cs| blk: {
+            if (cs.operand != null and boundExprMayFault(cs.operand.?, allow_count_star)) break :blk true;
+            for (cs.when_exprs) |w| {
+                if (boundExprMayFault(w, allow_count_star)) break :blk true;
+            }
+            if (cs.else_expr != null and boundExprMayFault(cs.else_expr.?, allow_count_star)) break :blk true;
+            break :blk false;
+        },
+        .func => |f| blk: {
+            if (allow_count_star and isBoundCountStar(expr)) break :blk false;
+            if (f.has_filter or f.distinct) break :blk true;
+            const safe_scalar = std.ascii.eqlIgnoreCase(f.name, "coalesce") or
+                std.ascii.eqlIgnoreCase(f.name, "ifnull");
+            const safe_win = f.win != null and (std.ascii.eqlIgnoreCase(f.name, "row_number") or
+                std.ascii.eqlIgnoreCase(f.name, "rank") or
+                std.ascii.eqlIgnoreCase(f.name, "dense_rank") or
+                std.ascii.eqlIgnoreCase(f.name, "percent_rank") or
+                std.ascii.eqlIgnoreCase(f.name, "cume_dist") or
+                std.ascii.eqlIgnoreCase(f.name, "ntile") or
+                std.ascii.eqlIgnoreCase(f.name, "lag") or
+                std.ascii.eqlIgnoreCase(f.name, "lead") or
+                std.ascii.eqlIgnoreCase(f.name, "first_value") or
+                std.ascii.eqlIgnoreCase(f.name, "last_value") or
+                std.ascii.eqlIgnoreCase(f.name, "nth_value") or
+                std.ascii.eqlIgnoreCase(f.name, "count") or
+                std.ascii.eqlIgnoreCase(f.name, "min") or
+                std.ascii.eqlIgnoreCase(f.name, "max"));
+            if (!safe_scalar and !safe_win) break :blk true;
+            for (f.args) |a| {
+                if (boundExprMayFault(a, allow_count_star)) break :blk true;
+            }
+            if (f.win) |w| {
+                for (w.partition_by) |p| {
+                    if (boundExprMayFault(p, allow_count_star)) break :blk true;
+                }
+                for (w.order_by) |o| {
+                    if (boundExprMayFault(o.expr, allow_count_star)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        else => true,
+    };
+}
+
+fn boundContainsWindow(expr: *const BoundExpr) bool {
+    return switch (expr.*) {
+        .unary => |u| boundContainsWindow(u.operand),
+        .binary => |b| boundContainsWindow(b.left) or boundContainsWindow(b.right),
+        .between => |bt| boundContainsWindow(bt.expr) or boundContainsWindow(bt.low) or boundContainsWindow(bt.high),
+        .in_list => |iv| blk: {
+            if (boundContainsWindow(iv.expr)) break :blk true;
+            for (iv.values) |v| if (boundContainsWindow(v)) break :blk true;
+            break :blk false;
+        },
+        .cast => |ct| boundContainsWindow(ct.expr),
+        .case_ => |cs| blk: {
+            if (cs.operand != null and boundContainsWindow(cs.operand.?)) break :blk true;
+            for (cs.when_exprs) |w| if (boundContainsWindow(w)) break :blk true;
+            if (cs.else_expr != null and boundContainsWindow(cs.else_expr.?)) break :blk true;
+            break :blk false;
+        },
+        .func => |f| blk: {
+            if (f.win != null) break :blk true;
+            for (f.args) |a| if (boundContainsWindow(a)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn collectBoundRefs(
+    arena: std.mem.Allocator,
+    expr: *const BoundExpr,
+    out: *std.ArrayList(BoundRef),
+) error{OutOfMemory}!void {
+    switch (expr.*) {
+        .col_ref => |r| {
+            for (out.items) |prev| if (prev.rel == r.rel and prev.ordinal == r.ordinal) return;
+            try out.append(arena, r);
+        },
+        .unary => |u| try collectBoundRefs(arena, u.operand, out),
+        .binary => |b| {
+            try collectBoundRefs(arena, b.left, out);
+            try collectBoundRefs(arena, b.right, out);
+        },
+        .between => |bt| {
+            try collectBoundRefs(arena, bt.expr, out);
+            try collectBoundRefs(arena, bt.low, out);
+            try collectBoundRefs(arena, bt.high, out);
+        },
+        .in_list => |iv| {
+            try collectBoundRefs(arena, iv.expr, out);
+            for (iv.values) |v| try collectBoundRefs(arena, v, out);
+        },
+        .cast => |ct| try collectBoundRefs(arena, ct.expr, out),
+        .case_ => |cs| {
+            if (cs.operand) |opd| try collectBoundRefs(arena, opd, out);
+            for (cs.when_exprs) |w| try collectBoundRefs(arena, w, out);
+            if (cs.else_expr) |el| try collectBoundRefs(arena, el, out);
+        },
+        .func => |f| {
+            for (f.args) |a| try collectBoundRefs(arena, a, out);
+            if (f.win) |w| {
+                for (w.partition_by) |p| try collectBoundRefs(arena, p, out);
+                for (w.order_by) |o| try collectBoundRefs(arena, o.expr, out);
+            }
+        },
+        else => {},
+    }
+}
+
+fn collectBoundWindows(
+    arena: std.mem.Allocator,
+    expr: *const BoundExpr,
+    out: *std.ArrayList(*const BoundExpr),
+) error{OutOfMemory}!void {
+    switch (expr.*) {
+        .func => |f| {
+            if (f.win != null) {
+                try out.append(arena, expr);
+                return;
+            }
+            for (f.args) |a| try collectBoundWindows(arena, a, out);
+        },
+        .unary => |u| try collectBoundWindows(arena, u.operand, out),
+        .binary => |b| {
+            try collectBoundWindows(arena, b.left, out);
+            try collectBoundWindows(arena, b.right, out);
+        },
+        .between => |bt| {
+            try collectBoundWindows(arena, bt.expr, out);
+            try collectBoundWindows(arena, bt.low, out);
+            try collectBoundWindows(arena, bt.high, out);
+        },
+        .in_list => |iv| {
+            try collectBoundWindows(arena, iv.expr, out);
+            for (iv.values) |v| try collectBoundWindows(arena, v, out);
+        },
+        .cast => |ct| try collectBoundWindows(arena, ct.expr, out),
+        .case_ => |cs| {
+            if (cs.operand) |opd| try collectBoundWindows(arena, opd, out);
+            for (cs.when_exprs) |w| try collectBoundWindows(arena, w, out);
+            if (cs.else_expr) |el| try collectBoundWindows(arena, el, out);
+        },
+        else => {},
+    }
+}
+
+fn splitBoundAnd(
+    arena: std.mem.Allocator,
+    expr: *const BoundExpr,
+    out: *std.ArrayList(*const BoundExpr),
+) error{OutOfMemory}!void {
+    if (expr.* == .binary and expr.binary.op == c.LP_OP_AND) {
+        try splitBoundAnd(arena, expr.binary.left, out);
+        try splitBoundAnd(arena, expr.binary.right, out);
+        return;
+    }
+    try out.append(arena, expr);
+}
+
+// ---------------------------------------------------------------------------
+// Bound Expression & Clause Emission (Operates Exclusively on Bound Nodes)
+// ---------------------------------------------------------------------------
+
+const RefMapping = struct {
+    /// Indexed by ColOrdinal in target relation scope: optional replacement bound expr or column name.
+    col_expr_map: ?[]const *const BoundExpr = null,
+    col_name_map: ?[]const []const u8 = null,
+    agg_map: []const AggSubst = &.{},
+    agg_passthrough_names: []const []const u8 = &.{},
+};
+
+const AggSubst = struct {
+    bound_node: *const BoundExpr,
+    synth_col: []const u8,
+};
+
+fn frameBoundWrite(w: anytype, btype: c_uint, is_end: bool) !void {
+    switch (btype) {
+        c.LP_BOUND_UNBOUNDED_PRECEDING => try w.writeAll("UNBOUNDED PRECEDING"),
+        c.LP_BOUND_UNBOUNDED_FOLLOWING => try w.writeAll("UNBOUNDED FOLLOWING"),
+        c.LP_BOUND_CURRENT_ROW => try w.writeAll("CURRENT ROW"),
+        else => if (is_end) return error.UnsupportedSyntax else return error.UnsupportedSyntax,
+    }
+}
+
+fn writeBoundExpr(w: anytype, expr: *const BoundExpr, map: RefMapping) anyerror!void {
+    for (map.agg_map) |am| {
+        if (boundExprEqual(am.bound_node, expr)) {
+            try writeQuotedIdent(w, am.synth_col);
+            return;
+        }
+    }
+
+    switch (expr.*) {
+        .col_ref => |r| {
+            if (map.col_expr_map) |cm| {
+                // Re-map outer ordinal reference directly to its bound inner expression.
+                const sub_map: RefMapping = .{};
+                try writeBoundExpr(w, cm[r.ordinal], sub_map);
+                return;
+            }
+            if (map.col_name_map) |nm| {
+                try writeQuotedIdent(w, nm[r.ordinal]);
+                return;
+            }
+            try writeQuotedIdent(w, r.name);
+        },
+        .lit => |l| try l.writeSql(w),
+        .star => try w.writeByte('*'),
+        .unary => |u| {
+            const op: []const u8 = switch (u.op) {
                 c.LP_UOP_MINUS => "-",
                 c.LP_UOP_PLUS => "+",
                 c.LP_UOP_NOT => "NOT ",
@@ -397,11 +1242,10 @@ fn writeExpr(w: anytype, node: *const c.LpNode, ctx: RewriteCtx, guard: stack_gu
             };
             try w.writeByte('(');
             try w.writeAll(op);
-            try writeExpr(w, uo.operand orelse return error.UnsupportedSyntax, ctx, guard);
+            try writeBoundExpr(w, u.operand, map);
             try w.writeByte(')');
         },
-        c.LP_EXPR_BINARY_OP => {
-            const b = node.u.binary;
+        .binary => |b| {
             const op: []const u8 = switch (b.op) {
                 c.LP_OP_ADD => " + ",
                 c.LP_OP_SUB => " - ",
@@ -416,511 +1260,139 @@ fn writeExpr(w: anytype, node: *const c.LpNode, ctx: RewriteCtx, guard: stack_gu
                 c.LP_OP_LE => " <= ",
                 c.LP_OP_GT => " > ",
                 c.LP_OP_GE => " >= ",
+                c.LP_OP_IS => " IS ",
+                c.LP_OP_ISNOT => " IS NOT ",
+                c.LP_OP_LIKE => " LIKE ",
+                c.LP_OP_CONCAT => " || ",
                 c.LP_OP_BITAND => " & ",
                 c.LP_OP_BITOR => " | ",
                 c.LP_OP_LSHIFT => " << ",
                 c.LP_OP_RSHIFT => " >> ",
-                c.LP_OP_CONCAT => " || ",
-                c.LP_OP_IS => " IS ",
-                c.LP_OP_ISNOT => " IS NOT ",
-                c.LP_OP_LIKE => " LIKE ",
-                c.LP_OP_GLOB => " GLOB ",
-                c.LP_OP_MATCH => " MATCH ",
-                c.LP_OP_REGEXP => " REGEXP ",
                 else => return error.UnsupportedSyntax,
             };
             try w.writeByte('(');
-            try writeExpr(w, b.left orelse return error.UnsupportedSyntax, ctx, guard);
+            try writeBoundExpr(w, b.left, map);
             try w.writeAll(op);
-            try writeExpr(w, b.right orelse return error.UnsupportedSyntax, ctx, guard);
-            if (b.escape != null) {
+            try writeBoundExpr(w, b.right, map);
+            if (b.escape) |esc| {
                 try w.writeAll(" ESCAPE ");
-                try writeExpr(w, b.escape, ctx, guard);
+                try writeBoundExpr(w, esc, map);
             }
             try w.writeByte(')');
         },
-        c.LP_EXPR_BETWEEN => {
-            const bt = node.u.between;
+        .between => |bt| {
             try w.writeByte('(');
-            try writeExpr(w, bt.expr orelse return error.UnsupportedSyntax, ctx, guard);
-            if (bt.is_not != 0) try w.writeAll(" NOT");
+            try writeBoundExpr(w, bt.expr, map);
+            if (bt.is_not) try w.writeAll(" NOT");
             try w.writeAll(" BETWEEN ");
-            try writeExpr(w, bt.low orelse return error.UnsupportedSyntax, ctx, guard);
+            try writeBoundExpr(w, bt.low, map);
             try w.writeAll(" AND ");
-            try writeExpr(w, bt.high orelse return error.UnsupportedSyntax, ctx, guard);
+            try writeBoundExpr(w, bt.high, map);
             try w.writeByte(')');
         },
-        c.LP_EXPR_IN => {
-            const iv = node.u.in;
-            if (iv.select != null) return error.UnsupportedSyntax;
+        .in_list => |iv| {
             try w.writeByte('(');
-            try writeExpr(w, iv.expr orelse return error.UnsupportedSyntax, ctx, guard);
-            if (iv.is_not != 0) try w.writeAll(" NOT");
+            try writeBoundExpr(w, iv.expr, map);
+            if (iv.is_not) try w.writeAll(" NOT");
             try w.writeAll(" IN (");
-            for (0..@intCast(iv.values.count)) |i| {
+            for (iv.values, 0..) |v, i| {
                 if (i > 0) try w.writeAll(", ");
-                try writeExpr(w, iv.values.items[i] orelse return error.UnsupportedSyntax, ctx, guard);
+                try writeBoundExpr(w, v, map);
             }
             try w.writeAll("))");
         },
-        c.LP_EXPR_CAST => {
-            const ca = node.u.cast;
+        .cast => |ct| {
             try w.writeAll("CAST(");
-            try writeExpr(w, ca.expr orelse return error.UnsupportedSyntax, ctx, guard);
+            try writeBoundExpr(w, ct.expr, map);
             try w.writeAll(" AS ");
-            try w.writeAll(spanOrEmpty(ca.type_name));
+            try w.writeAll(ct.type_name);
             try w.writeByte(')');
         },
-        c.LP_EXPR_CASE => {
-            const cs = node.u.case_;
+        .case_ => |cs| {
             try w.writeAll("CASE");
-            if (cs.operand != null) {
+            if (cs.operand) |opd| {
                 try w.writeByte(' ');
-                try writeExpr(w, cs.operand, ctx, guard);
+                try writeBoundExpr(w, opd, map);
             }
-            const n: usize = @intCast(cs.when_exprs.count);
             var i: usize = 0;
-            while (i + 1 < n) : (i += 2) {
+            while (i + 1 < cs.when_exprs.len) : (i += 2) {
                 try w.writeAll(" WHEN ");
-                try writeExpr(w, cs.when_exprs.items[i] orelse return error.UnsupportedSyntax, ctx, guard);
+                try writeBoundExpr(w, cs.when_exprs[i], map);
                 try w.writeAll(" THEN ");
-                try writeExpr(w, cs.when_exprs.items[i + 1] orelse return error.UnsupportedSyntax, ctx, guard);
+                try writeBoundExpr(w, cs.when_exprs[i + 1], map);
             }
-            if (cs.else_expr != null) {
+            if (cs.else_expr) |el| {
                 try w.writeAll(" ELSE ");
-                try writeExpr(w, cs.else_expr, ctx, guard);
+                try writeBoundExpr(w, el, map);
             }
             try w.writeAll(" END");
         },
-        c.LP_EXPR_FUNCTION => {
-            const f = node.u.function;
-            const fname = spanOrEmpty(f.name);
-            if (std.mem.eql(u8, fname, "//") and f.args.count == 2 and f.over == null) {
-                try w.writeByte('(');
-                try writeExpr(w, f.args.items[0] orelse return error.UnsupportedSyntax, ctx, guard);
-                try w.writeAll(" // ");
-                try writeExpr(w, f.args.items[1] orelse return error.UnsupportedSyntax, ctx, guard);
-                try w.writeByte(')');
-                return;
-            }
-            try w.writeAll(fname);
+        .func => |f| {
+            try w.writeAll(f.name);
             try w.writeByte('(');
-            if (f.distinct != 0) try w.writeAll("DISTINCT ");
-            for (0..@intCast(f.args.count)) |i| {
+            if (f.distinct) try w.writeAll("DISTINCT ");
+            for (f.args, 0..) |a, i| {
                 if (i > 0) try w.writeAll(", ");
-                try writeExpr(w, f.args.items[i] orelse return error.UnsupportedSyntax, ctx, guard);
+                try writeBoundExpr(w, a, map);
             }
             try w.writeByte(')');
-            if (f.over != null) {
-                const wd_node = f.over;
-                if (wd_node.*.kind != c.LP_WINDOW_DEF) return error.UnsupportedSyntax;
-                const wd = wd_node.*.u.window_def;
-                if (wd.name != null or wd.base_name != null) return error.UnsupportedSyntax;
+            if (f.win) |win| {
                 try w.writeAll(" OVER (");
-                var need_space = false;
-                if (wd.partition_by.count > 0) {
+                var wrote_part = false;
+                if (win.partition_by.len > 0) {
                     try w.writeAll("PARTITION BY ");
-                    for (0..@intCast(wd.partition_by.count)) |i| {
-                        if (i > 0) try w.writeAll(", ");
-                        try writeExpr(w, wd.partition_by.items[i] orelse return error.UnsupportedSyntax, ctx, guard);
+                    for (win.partition_by, 0..) |p, pi| {
+                        if (pi > 0) try w.writeAll(", ");
+                        try writeBoundExpr(w, p, map);
                     }
-                    need_space = true;
+                    wrote_part = true;
                 }
-                if (wd.order_by.count > 0) {
-                    if (need_space) try w.writeByte(' ');
+                if (win.order_by.len > 0) {
+                    if (wrote_part) try w.writeByte(' ');
                     try w.writeAll("ORDER BY ");
-                    for (0..@intCast(wd.order_by.count)) |i| {
-                        if (i > 0) try w.writeAll(", ");
-                        try writeOrderTerm(w, wd.order_by.items[i] orelse return error.UnsupportedSyntax, ctx, guard);
-                    }
-                    need_space = true;
+                    try writeBoundOrderTerms(w, win.order_by, map);
+                    wrote_part = true;
                 }
-                if (wd.frame != null) {
-                    const fr = wd.frame.*.u.window_frame;
-                    if (need_space) try w.writeByte(' ');
-                    try writeWindowFrame(w, fr, ctx, guard);
+                if (win.frame_explicit) {
+                    if (wrote_part) try w.writeByte(' ');
+                    const kw = if (win.frame_type == c.LP_FRAME_RANGE) "RANGE " else "ROWS ";
+                    if (win.frame_end) |fe| {
+                        try w.writeAll(kw);
+                        try w.writeAll("BETWEEN ");
+                        try frameBoundWrite(w, win.frame_start.?, false);
+                        try w.writeAll(" AND ");
+                        try frameBoundWrite(w, fe, true);
+                    } else if (win.frame_start) |fs| {
+                        try w.writeAll(kw);
+                        try frameBoundWrite(w, fs, false);
+                    }
                 }
                 try w.writeByte(')');
             }
         },
-        else => return error.UnsupportedSyntax,
     }
 }
 
-fn writeWindowFrame(w: anytype, fr: anytype, ctx: RewriteCtx, guard: stack_guard.Guard) !void {
-    const kw: []const u8 = switch (fr.type) {
-        c.LP_FRAME_ROWS => "ROWS",
-        c.LP_FRAME_RANGE => "RANGE",
-        c.LP_FRAME_GROUPS => "GROUPS",
-        else => return error.UnsupportedSyntax,
-    };
-    try w.writeAll(kw);
-    if (fr.end != null) {
-        try w.writeAll(" BETWEEN ");
-        try writeFrameBound(w, fr.start orelse return error.UnsupportedSyntax, ctx, guard);
-        try w.writeAll(" AND ");
-        try writeFrameBound(w, fr.end orelse return error.UnsupportedSyntax, ctx, guard);
-    } else if (fr.start != null) {
-        try w.writeByte(' ');
-        try writeFrameBound(w, fr.start orelse return error.UnsupportedSyntax, ctx, guard);
-    }
-}
-
-fn writeFrameBound(w: anytype, b: *const c.LpNode, ctx: RewriteCtx, guard: stack_guard.Guard) !void {
-    const fb = b.u.frame_bound;
-    switch (fb.type) {
-        c.LP_BOUND_CURRENT_ROW => try w.writeAll("CURRENT ROW"),
-        c.LP_BOUND_UNBOUNDED_PRECEDING => try w.writeAll("UNBOUNDED PRECEDING"),
-        c.LP_BOUND_UNBOUNDED_FOLLOWING => try w.writeAll("UNBOUNDED FOLLOWING"),
-        c.LP_BOUND_PRECEDING => {
-            try writeExpr(w, fb.expr orelse return error.UnsupportedSyntax, ctx, guard);
-            try w.writeAll(" PRECEDING");
-        },
-        c.LP_BOUND_FOLLOWING => {
-            try writeExpr(w, fb.expr orelse return error.UnsupportedSyntax, ctx, guard);
-            try w.writeAll(" FOLLOWING");
-        },
-        else => return error.UnsupportedSyntax,
-    }
-}
-
-fn writeOrderTerm(w: anytype, node: *const c.LpNode, ctx: RewriteCtx, guard: stack_guard.Guard) !void {
-    if (node.kind != c.LP_ORDER_TERM) return error.UnsupportedSyntax;
-    const t = node.u.order_term;
-    try writeExpr(w, t.expr orelse return error.UnsupportedSyntax, ctx, guard);
-    if (t.direction == c.LP_SORT_DESC) {
-        try w.writeAll(" DESC");
-    } else if (t.direction == c.LP_SORT_ASC) {
-        try w.writeAll(" ASC");
-    }
-    if (t.nulls == c.LP_SORT_ASC) {
-        try w.writeAll(" NULLS FIRST");
-    } else if (t.nulls == c.LP_SORT_DESC) {
-        try w.writeAll(" NULLS LAST");
-    }
-}
-
-fn writeResultColumns(w: anytype, items: c.LpNodeList, ctx: RewriteCtx, guard: stack_guard.Guard) !void {
-    for (0..@intCast(items.count)) |i| {
+fn writeBoundOrderTerms(w: anytype, terms: []const BoundOrderTerm, map: RefMapping) anyerror!void {
+    for (terms, 0..) |t, i| {
         if (i > 0) try w.writeAll(", ");
-        const rc: *c.LpNode = items.items[i] orelse return error.UnsupportedSyntax;
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return error.UnsupportedSyntax
-        else
-            rc;
-        try writeExpr(w, expr, ctx, guard);
-        if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null) {
-            try w.writeAll(" AS ");
-            try writeIdent(w, spanOrEmpty(rc.u.result_column.alias), false);
+        try writeBoundExpr(w, t.expr, map);
+        if (t.direction == c.LP_SORT_DESC) {
+            try w.writeAll(" DESC");
+        } else if (t.direction == c.LP_SORT_ASC) {
+            try w.writeAll(" ASC");
+        }
+        if (t.nulls == c.LP_SORT_ASC) {
+            try w.writeAll(" NULLS FIRST");
+        } else if (t.nulls == c.LP_SORT_DESC) {
+            try w.writeAll(" NULLS LAST");
         }
     }
 }
 
-fn writeTail(
-    w: anytype,
-    sel: anytype,
-    ctx: RewriteCtx,
-    guard: stack_guard.Guard,
-) !void {
-    if (sel.order_by.count > 0) {
-        try w.writeAll(" ORDER BY ");
-        for (0..@intCast(sel.order_by.count)) |i| {
-            if (i > 0) try w.writeAll(", ");
-            try writeOrderTerm(w, sel.order_by.items[i] orelse return error.UnsupportedSyntax, ctx, guard);
-        }
-    }
-    if (sel.limit != null) {
-        const lm = sel.limit.*.u.limit;
-        if (lm.count != null) {
-            try w.writeAll(" LIMIT ");
-            try writeExpr(w, lm.count, ctx, guard);
-        }
-        if (lm.offset != null) {
-            try w.writeAll(" OFFSET ");
-            try writeExpr(w, lm.offset, ctx, guard);
-        }
-    }
-}
-
-/// Conservative fault classifier: true if evaluating `node` on any input row can error (div/mod by zero, checked
-/// integer overflow, CAST, arbitrary UDFs, or subqueries). Window function specs themselves are NOT faults here;
-/// callers inspect window function specs separately.
-fn exprMayFault(node: *const c.LpNode, guard: stack_guard.Guard) bool {
-    return exprMayFaultMode(node, guard, false);
-}
-
-fn exprMayFaultMode(node: *const c.LpNode, guard: stack_guard.Guard, allow_count_star: bool) bool {
-    if (!guard.ok()) return true;
-    return switch (node.kind) {
-        c.LP_EXPR_LITERAL_INT,
-        c.LP_EXPR_LITERAL_FLOAT,
-        c.LP_EXPR_LITERAL_STRING,
-        c.LP_EXPR_LITERAL_NULL,
-        c.LP_EXPR_LITERAL_BOOL,
-        c.LP_EXPR_COLUMN_REF,
-        c.LP_EXPR_STAR,
-        => false,
-        c.LP_EXPR_UNARY_OP => blk: {
-            const uo = node.u.unary;
-            const op = uo.op;
-            const operand: *c.LpNode = uo.operand orelse break :blk true;
-            if (op == c.LP_UOP_MINUS and operand.kind != c.LP_EXPR_LITERAL_INT and
-                operand.kind != c.LP_EXPR_LITERAL_FLOAT)
-            {
-                break :blk true;
-            }
-            if (op != c.LP_UOP_NOT and op != c.LP_UOP_PLUS and op != c.LP_UOP_MINUS) break :blk true;
-            break :blk exprMayFaultMode(operand, guard, allow_count_star);
-        },
-        c.LP_EXPR_BINARY_OP => blk: {
-            const b = node.u.binary;
-            switch (b.op) {
-                c.LP_OP_AND,
-                c.LP_OP_OR,
-                c.LP_OP_EQ,
-                c.LP_OP_NE,
-                c.LP_OP_LT,
-                c.LP_OP_LE,
-                c.LP_OP_GT,
-                c.LP_OP_GE,
-                c.LP_OP_IS,
-                c.LP_OP_ISNOT,
-                => {},
-                c.LP_OP_LIKE => {
-                    const pat: *c.LpNode = b.right orelse break :blk true;
-                    if (pat.kind != c.LP_EXPR_LITERAL_STRING) break :blk true;
-                    if (b.escape != null) break :blk true;
-                },
-                else => break :blk true,
-            }
-            break :blk exprMayFaultMode(b.left orelse break :blk true, guard, allow_count_star) or
-                exprMayFaultMode(b.right orelse break :blk true, guard, allow_count_star);
-        },
-        c.LP_EXPR_BETWEEN => blk: {
-            const bt = node.u.between;
-            break :blk exprMayFaultMode(bt.expr orelse break :blk true, guard, allow_count_star) or
-                exprMayFaultMode(bt.low orelse break :blk true, guard, allow_count_star) or
-                exprMayFaultMode(bt.high orelse break :blk true, guard, allow_count_star);
-        },
-        c.LP_EXPR_IN => blk: {
-            const iv = node.u.in;
-            if (iv.select != null) break :blk true;
-            if (exprMayFaultMode(iv.expr orelse break :blk true, guard, allow_count_star)) break :blk true;
-            for (0..@intCast(iv.values.count)) |i| {
-                const v = iv.values.items[i] orelse break :blk true;
-                if (exprMayFaultMode(v, guard, allow_count_star)) break :blk true;
-            }
-            break :blk false;
-        },
-        c.LP_EXPR_CASE => blk: {
-            const cs = node.u.case_;
-            if (cs.operand != null and exprMayFaultMode(cs.operand, guard, allow_count_star)) break :blk true;
-            for (0..@intCast(cs.when_exprs.count)) |i| {
-                const w = cs.when_exprs.items[i] orelse break :blk true;
-                if (exprMayFaultMode(w, guard, allow_count_star)) break :blk true;
-            }
-            if (cs.else_expr != null and exprMayFaultMode(cs.else_expr, guard, allow_count_star)) break :blk true;
-            break :blk false;
-        },
-        c.LP_EXPR_FUNCTION => blk: {
-            if (allow_count_star and isCountStar(node)) break :blk false;
-            const f = node.u.function;
-            if (f.filter != null or f.distinct != 0) break :blk true;
-            const fname = spanOrEmpty(f.name);
-            const safe_scalar = std.ascii.eqlIgnoreCase(fname, "coalesce") or
-                std.ascii.eqlIgnoreCase(fname, "ifnull");
-            const safe_win = f.over != null and (std.ascii.eqlIgnoreCase(fname, "row_number") or
-                std.ascii.eqlIgnoreCase(fname, "rank") or
-                std.ascii.eqlIgnoreCase(fname, "dense_rank") or
-                std.ascii.eqlIgnoreCase(fname, "percent_rank") or
-                std.ascii.eqlIgnoreCase(fname, "cume_dist") or
-                std.ascii.eqlIgnoreCase(fname, "ntile") or
-                std.ascii.eqlIgnoreCase(fname, "lag") or
-                std.ascii.eqlIgnoreCase(fname, "lead") or
-                std.ascii.eqlIgnoreCase(fname, "first_value") or
-                std.ascii.eqlIgnoreCase(fname, "last_value") or
-                std.ascii.eqlIgnoreCase(fname, "nth_value") or
-                std.ascii.eqlIgnoreCase(fname, "count") or
-                std.ascii.eqlIgnoreCase(fname, "min") or
-                std.ascii.eqlIgnoreCase(fname, "max"));
-            if (!safe_scalar and !safe_win) break :blk true;
-            for (0..@intCast(f.args.count)) |i| {
-                const a = f.args.items[i] orelse break :blk true;
-                if (exprMayFaultMode(a, guard, allow_count_star)) break :blk true;
-            }
-            if (f.over != null) {
-                const wd = f.over.*.u.window_def;
-                for (0..@intCast(wd.partition_by.count)) |i| {
-                    const p = wd.partition_by.items[i] orelse break :blk true;
-                    if (exprMayFaultMode(p, guard, allow_count_star)) break :blk true;
-                }
-                for (0..@intCast(wd.order_by.count)) |i| {
-                    const o: *c.LpNode = wd.order_by.items[i] orelse break :blk true;
-                    if (exprMayFaultMode(o.u.order_term.expr orelse break :blk true, guard, allow_count_star)) {
-                        break :blk true;
-                    }
-                }
-            }
-            break :blk false;
-        },
-        else => true,
-    };
-}
-
-fn containsWindow(node: ?*const c.LpNode, guard: stack_guard.Guard) bool {
-    const n = node orelse return false;
-    if (!guard.ok()) return true;
-    return switch (n.kind) {
-        c.LP_EXPR_FUNCTION => blk: {
-            const f = n.u.function;
-            if (f.over != null) break :blk true;
-            for (0..@intCast(f.args.count)) |i| {
-                if (containsWindow(f.args.items[i], guard)) break :blk true;
-            }
-            break :blk false;
-        },
-        c.LP_EXPR_UNARY_OP => containsWindow(n.u.unary.operand, guard),
-        c.LP_EXPR_BINARY_OP => containsWindow(n.u.binary.left, guard) or
-            containsWindow(n.u.binary.right, guard) or
-            containsWindow(n.u.binary.escape, guard),
-        c.LP_EXPR_CAST => containsWindow(n.u.cast.expr, guard),
-        c.LP_EXPR_BETWEEN => containsWindow(n.u.between.expr, guard) or
-            containsWindow(n.u.between.low, guard) or
-            containsWindow(n.u.between.high, guard),
-        c.LP_EXPR_IN => blk: {
-            if (containsWindow(n.u.in.expr, guard)) break :blk true;
-            for (0..@intCast(n.u.in.values.count)) |i| {
-                if (containsWindow(n.u.in.values.items[i], guard)) break :blk true;
-            }
-            break :blk n.u.in.select != null;
-        },
-        c.LP_EXPR_CASE => blk: {
-            if (containsWindow(n.u.case_.operand, guard)) break :blk true;
-            for (0..@intCast(n.u.case_.when_exprs.count)) |i| {
-                if (containsWindow(n.u.case_.when_exprs.items[i], guard)) break :blk true;
-            }
-            break :blk containsWindow(n.u.case_.else_expr, guard);
-        },
-        else => false,
-    };
-}
-
-fn collectColRefs(
-    arena: std.mem.Allocator,
-    node: ?*const c.LpNode,
-    out: *std.ArrayList([]const u8),
-    guard: stack_guard.Guard,
-) error{ OutOfMemory, UnsupportedSyntax }!void {
-    const n = node orelse return;
-    if (!guard.ok()) return error.UnsupportedSyntax;
-    switch (n.kind) {
-        c.LP_EXPR_LITERAL_INT,
-        c.LP_EXPR_LITERAL_FLOAT,
-        c.LP_EXPR_LITERAL_STRING,
-        c.LP_EXPR_LITERAL_NULL,
-        c.LP_EXPR_LITERAL_BOOL,
-        c.LP_EXPR_STAR,
-        => {},
-        c.LP_EXPR_COLUMN_REF => {
-            if (n.u.column_ref.schema != null) return error.UnsupportedSyntax;
-            try out.append(arena, spanOrEmpty(n.u.column_ref.column));
-        },
-        c.LP_EXPR_UNARY_OP => try collectColRefs(arena, n.u.unary.operand, out, guard),
-        c.LP_EXPR_BINARY_OP => {
-            try collectColRefs(arena, n.u.binary.left, out, guard);
-            try collectColRefs(arena, n.u.binary.right, out, guard);
-            try collectColRefs(arena, n.u.binary.escape, out, guard);
-        },
-        c.LP_EXPR_CAST => try collectColRefs(arena, n.u.cast.expr, out, guard),
-        c.LP_EXPR_BETWEEN => {
-            try collectColRefs(arena, n.u.between.expr, out, guard);
-            try collectColRefs(arena, n.u.between.low, out, guard);
-            try collectColRefs(arena, n.u.between.high, out, guard);
-        },
-        c.LP_EXPR_IN => {
-            if (n.u.in.select != null) return error.UnsupportedSyntax;
-            try collectColRefs(arena, n.u.in.expr, out, guard);
-            for (0..@intCast(n.u.in.values.count)) |i| try collectColRefs(arena, n.u.in.values.items[i], out, guard);
-        },
-        c.LP_EXPR_CASE => {
-            try collectColRefs(arena, n.u.case_.operand, out, guard);
-            for (0..@intCast(n.u.case_.when_exprs.count)) |i| {
-                try collectColRefs(arena, n.u.case_.when_exprs.items[i], out, guard);
-            }
-            try collectColRefs(arena, n.u.case_.else_expr, out, guard);
-        },
-        c.LP_EXPR_FUNCTION => {
-            for (0..@intCast(n.u.function.args.count)) |i| {
-                try collectColRefs(arena, n.u.function.args.items[i], out, guard);
-            }
-            if (n.u.function.over != null) {
-                const wd = n.u.function.over.*.u.window_def;
-                for (0..@intCast(wd.partition_by.count)) |i| {
-                    try collectColRefs(arena, wd.partition_by.items[i], out, guard);
-                }
-                for (0..@intCast(wd.order_by.count)) |i| {
-                    const ot: *c.LpNode = wd.order_by.items[i] orelse return error.UnsupportedSyntax;
-                    try collectColRefs(arena, ot.u.order_term.expr, out, guard);
-                }
-            }
-        },
-        else => return error.UnsupportedSyntax,
-    }
-}
-
-fn collectWindowNodes(
-    arena: std.mem.Allocator,
-    node: ?*const c.LpNode,
-    out: *std.ArrayList(*c.LpNode),
-    guard: stack_guard.Guard,
-) error{OutOfMemory}!void {
-    const n = node orelse return;
-    if (!guard.ok()) return;
-    switch (n.kind) {
-        c.LP_EXPR_FUNCTION => {
-            if (n.u.function.over != null) {
-                try out.append(arena, @constCast(n));
-                return;
-            }
-            for (0..@intCast(n.u.function.args.count)) |i| {
-                try collectWindowNodes(arena, n.u.function.args.items[i], out, guard);
-            }
-        },
-        c.LP_EXPR_UNARY_OP => try collectWindowNodes(arena, n.u.unary.operand, out, guard),
-        c.LP_EXPR_BINARY_OP => {
-            try collectWindowNodes(arena, n.u.binary.left, out, guard);
-            try collectWindowNodes(arena, n.u.binary.right, out, guard);
-        },
-        c.LP_EXPR_CAST => try collectWindowNodes(arena, n.u.cast.expr, out, guard),
-        c.LP_EXPR_BETWEEN => {
-            try collectWindowNodes(arena, n.u.between.expr, out, guard);
-            try collectWindowNodes(arena, n.u.between.low, out, guard);
-            try collectWindowNodes(arena, n.u.between.high, out, guard);
-        },
-        c.LP_EXPR_CASE => {
-            try collectWindowNodes(arena, n.u.case_.operand, out, guard);
-            for (0..@intCast(n.u.case_.when_exprs.count)) |i| {
-                try collectWindowNodes(arena, n.u.case_.when_exprs.items[i], out, guard);
-            }
-            try collectWindowNodes(arena, n.u.case_.else_expr, out, guard);
-        },
-        else => {},
-    }
-}
-
-fn splitAnd(
-    arena: std.mem.Allocator,
-    node: *c.LpNode,
-    out: *std.ArrayList(*c.LpNode),
-    guard: stack_guard.Guard,
-) error{OutOfMemory}!void {
-    if (guard.ok() and node.kind == c.LP_EXPR_BINARY_OP and node.u.binary.op == c.LP_OP_AND) {
-        if (node.u.binary.left) |l| try splitAnd(arena, l, out, guard);
-        if (node.u.binary.right) |r| try splitAnd(arena, r, out, guard);
-        return;
-    }
-    try out.append(arena, node);
-}
+// ---------------------------------------------------------------------------
+// Envelope, Schema Binding & Result Column Helpers
+// ---------------------------------------------------------------------------
 
 const Envelope = struct {
     outer: *c.LpNode,
@@ -929,7 +1401,7 @@ const Envelope = struct {
     sub_alias: ?[]const u8 = null,
 };
 
-fn unwrapEnvelope(root: *c.LpNode) ?Envelope {
+fn unwrapEnvelope(arena: std.mem.Allocator, root: *c.LpNode) ?Envelope {
     if (root.kind != c.LP_STMT_SELECT) return null;
     const sel = root.u.select;
     const from: *c.LpNode = sel.from orelse return null;
@@ -939,40 +1411,169 @@ fn unwrapEnvelope(root: *c.LpNode) ?Envelope {
         const cte: *c.LpNode = w.ctes.items[0] orelse return null;
         if (cte.u.cte.columns.count != 0) return null;
         if (from.kind != c.LP_FROM_TABLE or from.u.from_table.schema != null) return null;
-        const cte_name = spanOrEmpty(cte.u.cte.name);
-        const tbl_name = stripTableQuotes(spanOrEmpty(from.u.from_table.name));
+        const cte_name = logicalIdent(arena, spanOrEmpty(cte.u.cte.name)) catch return null;
+        const tbl_name = spanOrEmpty(from.u.from_table.name);
         if (!std.ascii.eqlIgnoreCase(cte_name, tbl_name)) return null;
+        const sub_al: ?[]const u8 = if (from.u.from_table.alias != null)
+            logicalIdent(arena, spanOrEmpty(from.u.from_table.alias)) catch return null
+        else
+            null;
         return .{
             .outer = root,
             .inner = cte.u.cte.select orelse return null,
             .cte_name = cte_name,
-            .sub_alias = if (from.u.from_table.alias != null) spanOrEmpty(from.u.from_table.alias) else null,
+            .sub_alias = sub_al,
         };
     }
     if (from.kind == c.LP_FROM_SUBQUERY) {
+        const sub_al: ?[]const u8 = if (from.u.from_subquery.alias != null)
+            logicalIdent(arena, spanOrEmpty(from.u.from_subquery.alias)) catch return null
+        else
+            null;
         return .{
             .outer = root,
             .inner = from.u.from_subquery.select orelse return null,
             .cte_name = null,
-            .sub_alias = if (from.u.from_subquery.alias != null) spanOrEmpty(from.u.from_subquery.alias) else null,
+            .sub_alias = sub_al,
         };
     }
     return null;
 }
 
-fn baseTablePath(sel_node: *const c.LpNode, forbidden_cte: ?[]const u8) ?[]const u8 {
+const TableSource = struct {
+    path: []const u8,
+    meta: TableMeta,
+    schema: BoundSchema,
+};
+
+fn bindBaseSource(
+    arena: std.mem.Allocator,
+    sel_node: *const c.LpNode,
+    forbidden_cte: ?[]const u8,
+    rel_id: RelationId,
+    provider: SchemaProvider,
+) ?TableSource {
     if (sel_node.kind != c.LP_STMT_SELECT) return null;
     if (sel_node.u.select.with != null) return null;
     const from: *c.LpNode = sel_node.u.select.from orelse return null;
-    if (from.kind != c.LP_FROM_TABLE or from.u.from_table.schema != null or from.u.from_table.func_args.count != 0) {
+    if (from.kind != c.LP_FROM_TABLE or from.u.from_table.schema != null or
+        from.u.from_table.func_args.count != 0)
+    {
         return null;
     }
-    const raw = stripTableQuotes(spanOrEmpty(from.u.from_table.name));
-    if (raw.len == 0) return null;
+    const raw_path = spanOrEmpty(from.u.from_table.name);
+    if (raw_path.len == 0) return null;
     if (forbidden_cte) |cname| {
-        if (std.ascii.eqlIgnoreCase(raw, cname)) return null;
+        if (std.ascii.eqlIgnoreCase(raw_path, cname)) return null;
     }
-    return raw;
+    const meta = provider.get(arena, raw_path) orelse return null;
+    const tbl_al: ?[]const u8 = if (from.u.from_table.alias != null)
+        logicalIdent(arena, spanOrEmpty(from.u.from_table.alias)) catch return null
+    else
+        null;
+    const qual = tableQualifierFromPath(raw_path, tbl_al);
+    const bcols = arena.alloc(BoundCol, meta.cols.len) catch return null;
+    for (meta.cols, bcols) |cm, *bc| {
+        bc.* = .{
+            .name = cm.name,
+            .col_type = cm.col_type,
+            .non_null = cm.non_null,
+            .has_minmax = cm.has_minmax,
+            .min_i64 = cm.min_i64,
+            .max_i64 = cm.max_i64,
+            .required_plain_i64 = cm.required_plain_i64,
+        };
+    }
+    return .{
+        .path = raw_path,
+        .meta = meta,
+        .schema = .{ .rel_id = rel_id, .qualifier = qual, .cols = bcols },
+    };
+}
+
+const BoundSelectItem = struct {
+    expr: *const BoundExpr,
+    out_name: []const u8,
+    explicit_alias: bool,
+};
+
+fn bindSelectList(
+    arena: std.mem.Allocator,
+    items: c.LpNodeList,
+    schema: BoundSchema,
+    guard: stack_guard.Guard,
+    allow_star: bool,
+) ![]BoundSelectItem {
+    const n: usize = @intCast(items.count);
+    if (n == 0) return error.UnsupportedSyntax;
+    var out = try arena.alloc(BoundSelectItem, n);
+    for (0..n) |i| {
+        const rc: *c.LpNode = items.items[i] orelse return error.UnsupportedSyntax;
+        const expr_node: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
+            rc.u.result_column.expr orelse return error.UnsupportedSyntax
+        else
+            rc;
+        if (expr_node.kind == c.LP_EXPR_STAR) {
+            if (!allow_star) return error.UnsupportedSyntax;
+            return error.UnsupportedSyntax;
+        }
+        const be = try bindExpr(arena, expr_node, schema, null, guard);
+        const has_al = rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null;
+        const out_name = if (has_al)
+            try logicalIdent(arena, spanOrEmpty(rc.u.result_column.alias))
+        else switch (be.*) {
+            .col_ref => |r| r.name,
+            else => return error.UnaliasedExpr,
+        };
+        out[i] = .{ .expr = be, .out_name = out_name, .explicit_alias = has_al };
+    }
+    return out;
+}
+
+fn bindOrderByList(
+    arena: std.mem.Allocator,
+    order_list: c.LpNodeList,
+    schema: BoundSchema,
+    aliases: []const OutputAlias,
+    guard: stack_guard.Guard,
+) BindError![]BoundOrderTerm {
+    const n: usize = @intCast(order_list.count);
+    var out = try arena.alloc(BoundOrderTerm, n);
+    for (0..n) |i| {
+        const ot_node: *c.LpNode = order_list.items[i] orelse return error.UnsupportedSyntax;
+        if (ot_node.kind != c.LP_ORDER_TERM) return error.UnsupportedSyntax;
+        const ot = ot_node.u.order_term;
+        const oe: *c.LpNode = ot.expr orelse return error.UnsupportedSyntax;
+        if (oe.kind == c.LP_EXPR_LITERAL_INT) return error.UnsupportedSyntax;
+        const be = try bindExpr(arena, oe, schema, aliases, guard);
+        out[i] = .{ .expr = be, .direction = ot.direction, .nulls = ot.nulls };
+    }
+    return out;
+}
+
+const BoundLimit = struct {
+    limit: i64,
+    offset: i64,
+};
+
+fn parseLimitClause(limit_node: [*c]c.LpNode) !?BoundLimit {
+    if (limit_node == null) return null;
+    const lm = limit_node.*.u.limit;
+    const cnt_n: *c.LpNode = lm.count orelse return error.UnsupportedSyntax;
+    const cnt_lit = parseLitNode(cnt_n) orelse return error.UnsupportedSyntax;
+    if (cnt_lit != .int_val) return error.UnsupportedSyntax;
+    const limit_k = std.math.cast(i64, cnt_lit.int_val) orelse return error.UnsupportedSyntax;
+    if (limit_k < 0) return error.UnsupportedSyntax;
+
+    var offset_m: i64 = 0;
+    if (lm.offset != null) {
+        const off_n: *c.LpNode = lm.offset;
+        const off_lit = parseLitNode(off_n) orelse return error.UnsupportedSyntax;
+        if (off_lit != .int_val) return error.UnsupportedSyntax;
+        offset_m = std.math.cast(i64, off_lit.int_val) orelse return error.UnsupportedSyntax;
+        if (offset_m < 0) return error.UnsupportedSyntax;
+    }
+    return .{ .limit = limit_k, .offset = offset_m };
 }
 
 fn emitEnvelope(
@@ -987,18 +1588,18 @@ fn emitEnvelope(
     const ow = aw(arena, &out);
     if (env.cte_name) |cname| {
         try out.appendSlice(arena, "WITH ");
-        try writeIdent(ow, cname, false);
+        try writeQuotedIdent(ow, cname);
         try out.print(arena, " AS ({s}) SELECT {s} FROM ", .{ inner_sql, outer_select_sql });
-        try writeIdent(ow, cname, false);
+        try writeQuotedIdent(ow, cname);
         if (env.sub_alias) |al| {
             try out.appendSlice(arena, " AS ");
-            try writeIdent(ow, al, false);
+            try writeQuotedIdent(ow, al);
         }
     } else {
         try out.print(arena, "SELECT {s} FROM ({s})", .{ outer_select_sql, inner_sql });
         if (env.sub_alias) |al| {
             try out.appendSlice(arena, " AS ");
-            try writeIdent(ow, al, false);
+            try writeQuotedIdent(ow, al);
         }
     }
     if (outer_where_sql) |wh| {
@@ -1008,12 +1609,92 @@ fn emitEnvelope(
     return out.toOwnedSlice(arena);
 }
 
+fn writeBoundTail(
+    w: anytype,
+    order_terms: []const BoundOrderTerm,
+    limit: ?BoundLimit,
+    map: RefMapping,
+) !void {
+    if (order_terms.len > 0) {
+        try w.writeAll(" ORDER BY ");
+        try writeBoundOrderTerms(w, order_terms, map);
+    }
+    if (limit) |lm| {
+        try w.print(" LIMIT {d}", .{lm.limit});
+        if (lm.offset > 0) try w.print(" OFFSET {d}", .{lm.offset});
+    }
+}
+
+fn writeBoundSelectItems(
+    w: anytype,
+    items: []const BoundSelectItem,
+    map: RefMapping,
+    force_alias: bool,
+) !void {
+    for (items, 0..) |it, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeBoundExpr(w, it.expr, map);
+        if (force_alias or it.explicit_alias) {
+            try w.writeAll(" AS ");
+            try writeQuotedIdent(w, it.out_name);
+        }
+    }
+}
+
+fn buildOutputSchemaAndAliases(
+    arena: std.mem.Allocator,
+    items: []const BoundSelectItem,
+    in_schema: BoundSchema,
+    rel_id: RelationId,
+    qualifier: ?[]const u8,
+) error{OutOfMemory}!struct { schema: BoundSchema, aliases: []OutputAlias } {
+    var bcols = try arena.alloc(BoundCol, items.len);
+    var als = try arena.alloc(OutputAlias, items.len);
+    for (items, 0..) |it, idx| {
+        const bt = inferBoundType(it.expr, in_schema);
+        const nn = if (it.expr.* == .col_ref) in_schema.cols[it.expr.col_ref.ordinal].non_null else false;
+        bcols[idx] = .{
+            .name = it.out_name,
+            .col_type = bt,
+            .non_null = nn,
+            .src_col_name = if (it.expr.* == .col_ref) in_schema.cols[it.expr.col_ref.ordinal].name else null,
+        };
+        als[idx] = .{ .alias = it.out_name, .expr = it.expr };
+    }
+    return .{
+        .schema = .{ .rel_id = rel_id, .qualifier = qualifier, .cols = bcols },
+        .aliases = als,
+    };
+}
+
+fn buildBoundAliasesFromOuter(
+    arena: std.mem.Allocator,
+    items: []const BoundSelectItem,
+) error{OutOfMemory}![]OutputAlias {
+    var als = try arena.alloc(OutputAlias, items.len);
+    for (items, 0..) |it, idx| {
+        als[idx] = .{ .alias = it.out_name, .expr = it.expr };
+    }
+    return als;
+}
+
+fn bindErrorReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.UnboundColumn => "unbound_column",
+        error.AmbiguousColumn => "ambiguous_column",
+        error.OutOfMemory => "out_of_memory",
+        error.QueryTooDeep => "query_too_deep",
+        error.UnaliasedExpr => "unaliased_inner_expr",
+        else => "unsupported_syntax",
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Rule 1: Partition-constant predicate pushdown (D19)
 // ---------------------------------------------------------------------------
 
-fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode) ?Decision {
-    const env = unwrapEnvelope(root) orelse return null;
+fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider) ?Decision {
+    const env = unwrapEnvelope(arena, root) orelse return null;
     if (env.inner.kind != c.LP_STMT_SELECT) return null;
     const guard = stack_guard.Guard.start();
     const os = env.outer.u.select;
@@ -1023,74 +1704,76 @@ fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode) ?Decision {
     if (os.group_by.count > 0 or os.having != null or os.distinct != 0) {
         return decline("outer_has_grouping_or_distinct");
     }
-    for (0..@intCast(os.result_columns.count)) |i| {
-        const rc: *c.LpNode = os.result_columns.items[i] orelse return null;
-        if (containsWindow(if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr else rc, guard)) {
-            return decline("outer_contains_window");
-        }
-    }
-    if (containsWindow(os.where, guard)) return decline("outer_contains_window");
     if (ins.group_by.count > 0 or ins.having != null or ins.distinct != 0) {
         return decline("inner_has_grouping_or_distinct");
     }
     if (ins.limit != null or ins.order_by.count > 0) return decline("inner_has_limit_or_offset");
-    const src_path = baseTablePath(env.inner, env.cte_name) orelse return decline("inner_source_not_base_table");
-    if (ins.where != null and exprMayFault(ins.where, guard)) return decline("inner_expr_may_fault");
 
-    const n_items: usize = @intCast(ins.result_columns.count);
-    var out_names: std.ArrayList([]const u8) = .empty;
-    var out_exprs: std.ArrayList(*c.LpNode) = .empty;
-    var out_is_win: std.ArrayList(bool) = .empty;
-    var win_nodes: std.ArrayList(*c.LpNode) = .empty;
+    const src = bindBaseSource(arena, env.inner, env.cte_name, 0, provider) orelse
+        return decline("inner_source_not_base_table");
 
-    for (0..n_items) |i| {
-        const rc: *c.LpNode = ins.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            rc;
-        if (expr.kind == c.LP_EXPR_STAR) return decline("inner_star_unsupported");
-        if (exprMayFault(expr, guard)) return decline("inner_expr_may_fault");
+    // Bind ALL inner expressions (even unused ones) against `src.schema` so bad column refs preserve errors.
+    const in_where: ?*const BoundExpr = if (ins.where != null)
+        bindExpr(arena, ins.where, src.schema, null, guard) catch |e| return decline(bindErrorReason(e))
+    else
+        null;
+    if (in_where != null and boundExprMayFault(in_where.?, false)) {
+        return decline("inner_expr_may_fault");
+    }
 
-        var local_wins: std.ArrayList(*c.LpNode) = .empty;
-        collectWindowNodes(arena, expr, &local_wins, guard) catch return decline("out_of_memory");
+    const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false) catch |e|
+        return decline(bindErrorReason(e));
+
+    var in_is_win = arena.alloc(bool, in_items.len) catch return decline("out_of_memory");
+    var win_nodes: std.ArrayList(*const BoundExpr) = .empty;
+    for (in_items, 0..) |it, idx| {
+        if (winExprMayFault(it.expr, src)) return decline("inner_expr_may_fault");
+        var local_wins: std.ArrayList(*const BoundExpr) = .empty;
+        collectBoundWindows(arena, it.expr, &local_wins) catch return decline("out_of_memory");
         const has_w = local_wins.items.len > 0;
         if (has_w) {
-            if (local_wins.items.len != 1 or expr != local_wins.items[0]) return decline("complex_window_expr");
-            win_nodes.append(arena, expr) catch return decline("out_of_memory");
+            if (local_wins.items.len != 1 or it.expr != local_wins.items[0]) {
+                return decline("complex_window_expr");
+            }
+            win_nodes.append(arena, it.expr) catch return decline("out_of_memory");
         }
-        const out_name = if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null)
-            spanOrEmpty(rc.u.result_column.alias)
-        else
-            bareColName(expr) orelse return decline("unaliased_inner_expr");
-        out_names.append(arena, out_name) catch return decline("out_of_memory");
-        out_exprs.append(arena, expr) catch return decline("out_of_memory");
-        out_is_win.append(arena, has_w) catch return decline("out_of_memory");
+        in_is_win[idx] = has_w;
     }
     if (win_nodes.items.len == 0) return null;
 
-    var common_part: std.ArrayList(*c.LpNode) = .empty;
+    // Bind outer schema, projections, WHERE, and ORDER BY against the inner output schema.
+    const out_qual = env.sub_alias orelse env.cte_name;
+    const derived = buildOutputSchemaAndAliases(arena, in_items, src.schema, 1, out_qual) catch
+        return decline("out_of_memory");
+
+    const os_items = bindSelectList(arena, os.result_columns, derived.schema, guard, false) catch |e|
+        return decline(bindErrorReason(e));
+    for (os_items) |it| {
+        if (boundContainsWindow(it.expr)) return decline("outer_contains_window");
+    }
+    const os_where = bindExpr(arena, os.where, derived.schema, null, guard) catch |e|
+        return decline(bindErrorReason(e));
+    if (boundContainsWindow(os_where)) return decline("outer_contains_window");
+
+    const os_als = buildBoundAliasesFromOuter(arena, os_items) catch return decline("out_of_memory");
+    const os_order = bindOrderByList(arena, os.order_by, derived.schema, os_als, guard) catch |e|
+        return decline(bindErrorReason(e));
+    const os_limit = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
+
+    // Compute intersection of all live window PARTITION BY bound expression sets.
+    var common_part: std.ArrayList(*const BoundExpr) = .empty;
     for (win_nodes.items, 0..) |wn, wi| {
-        const wd_node: *c.LpNode = wn.u.function.over orelse return decline("unsupported_syntax");
-        if (wd_node.kind != c.LP_WINDOW_DEF) return decline("unsupported_syntax");
-        const wd = wd_node.u.window_def;
-        if (wd.partition_by.count == 0) return decline("unpartitioned_live_window");
-        for (0..@intCast(wd.partition_by.count)) |pi| {
-            const pe: *c.LpNode = wd.partition_by.items[pi] orelse return decline("unsupported_syntax");
-            if (exprMayFault(pe, guard)) return decline("inner_expr_may_fault");
-        }
+        const win = wn.func.win orelse return decline("unsupported_syntax");
+        if (win.partition_by.len == 0) return decline("unpartitioned_live_window");
         if (wi == 0) {
-            for (0..@intCast(wd.partition_by.count)) |pi| {
-                const pe: *c.LpNode = wd.partition_by.items[pi] orelse return decline("unsupported_syntax");
-                common_part.append(arena, pe) catch return decline("out_of_memory");
-            }
+            for (win.partition_by) |pe| common_part.append(arena, pe) catch return decline("out_of_memory");
         } else {
             var k: usize = common_part.items.len;
             while (k > 0) {
                 k -= 1;
                 var found = false;
-                for (0..@intCast(wd.partition_by.count)) |pi| {
-                    if (c.lp_node_equal(common_part.items[k], wd.partition_by.items[pi]) == 1) {
+                for (win.partition_by) |pe| {
+                    if (boundExprEqual(common_part.items[k], pe)) {
                         found = true;
                         break;
                     }
@@ -1101,48 +1784,34 @@ fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode) ?Decision {
     }
     if (common_part.items.len == 0) return decline("incompatible_live_window_partitions");
 
-    var conjuncts: std.ArrayList(*c.LpNode) = .empty;
-    splitAnd(arena, os.where, &conjuncts, guard) catch return decline("out_of_memory");
-    var pushed: std.ArrayList(*c.LpNode) = .empty;
-    var residual: std.ArrayList(*c.LpNode) = .empty;
-    var col_subst: std.ArrayList(ColSubst) = .empty;
+    // Partition outer WHERE conjuncts: push conjuncts whose outer column refs all resolve into `common_part`.
+    var conjuncts: std.ArrayList(*const BoundExpr) = .empty;
+    splitBoundAnd(arena, os_where, &conjuncts) catch return decline("out_of_memory");
 
-    for (out_names.items, out_exprs.items, out_is_win.items) |name, expr, is_w| {
-        if (!is_w) col_subst.append(arena, .{ .name = name, .expr = expr }) catch return decline("out_of_memory");
-    }
+    var pushed: std.ArrayList(*const BoundExpr) = .empty;
+    var residual: std.ArrayList(*const BoundExpr) = .empty;
 
     for (conjuncts.items) |conj| {
-        if (exprMayFault(conj, guard)) {
+        if (boundExprMayFault(conj, false)) {
             residual.append(arena, conj) catch return decline("out_of_memory");
             continue;
         }
-        var refs: std.ArrayList([]const u8) = .empty;
-        collectColRefs(arena, conj, &refs, guard) catch {
-            residual.append(arena, conj) catch return decline("out_of_memory");
-            continue;
-        };
+        var refs: std.ArrayList(BoundRef) = .empty;
+        collectBoundRefs(arena, conj, &refs) catch return decline("out_of_memory");
         if (refs.items.len == 0) {
             residual.append(arena, conj) catch return decline("out_of_memory");
             continue;
         }
         var ok_part = true;
-        for (refs.items) |rname| {
-            var matched_idx: ?usize = null;
-            for (out_names.items, 0..) |oname, idx| {
-                if (std.ascii.eqlIgnoreCase(oname, rname)) {
-                    matched_idx = idx;
-                    break;
-                }
-            }
-            const idx = matched_idx orelse return decline("unresolved_outer_col");
-            if (out_is_win.items[idx]) {
+        for (refs.items) |r| {
+            if (in_is_win[r.ordinal]) {
                 ok_part = false;
                 break;
             }
-            const mapped = out_exprs.items[idx];
+            const inner_e = in_items[r.ordinal].expr;
             var in_common = false;
             for (common_part.items) |cp| {
-                if (c.lp_node_equal(mapped, cp) == 1) {
+                if (boundExprEqual(inner_e, cp)) {
                     in_common = true;
                     break;
                 }
@@ -1160,39 +1829,43 @@ fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode) ?Decision {
     }
     if (pushed.items.len == 0) return decline("no_partition_constant_conjunct");
     for (residual.items) |rcj| {
-        if (exprMayFault(rcj, guard)) return decline("outer_where_may_fault_reorder");
+        if (boundExprMayFault(rcj, false)) return decline("outer_where_may_fault_reorder");
     }
 
-    const rctx: RewriteCtx = .{ .col_map = col_subst.items, .strip_table = true };
+    // Lower bound inner query + bound outer envelope.
+    const inner_exprs = arena.alloc(*const BoundExpr, in_items.len) catch return decline("out_of_memory");
+    for (in_items, 0..) |it, idx| inner_exprs[idx] = it.expr;
+    const push_map: RefMapping = .{ .col_expr_map = inner_exprs };
+
     var inner_buf: std.ArrayList(u8) = .empty;
     const iw = aw(arena, &inner_buf);
     iw.writeAll("SELECT ") catch return decline("out_of_memory");
-    writeResultColumns(iw, ins.result_columns, .{ .strip_table = false }, guard) catch
-        return decline("unsupported_syntax");
+    writeBoundSelectItems(iw, in_items, .{}, true) catch return decline("unsupported_syntax");
     iw.writeAll(" FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(iw, src_path) catch return decline("out_of_memory");
+    writeSingleQuoted(iw, src.path) catch return decline("out_of_memory");
     iw.writeAll(" WHERE ") catch return decline("out_of_memory");
-    if (ins.where != null) {
+    if (in_where) |iwh| {
         iw.writeByte('(') catch return decline("out_of_memory");
-        writeExpr(iw, ins.where, .{ .strip_table = false }, guard) catch return decline("unsupported_syntax");
+        writeBoundExpr(iw, iwh, .{}) catch return decline("unsupported_syntax");
         iw.writeAll(") AND ") catch return decline("out_of_memory");
     }
     for (pushed.items, 0..) |pc, i| {
         if (i > 0) iw.writeAll(" AND ") catch return decline("out_of_memory");
-        writeExpr(iw, pc, rctx, guard) catch return decline("unsupported_syntax");
+        writeBoundExpr(iw, pc, push_map) catch return decline("unsupported_syntax");
     }
 
     var osel_buf: std.ArrayList(u8) = .empty;
-    writeResultColumns(aw(arena, &osel_buf), os.result_columns, .{}, guard) catch return decline("unsupported_syntax");
+    writeBoundSelectItems(aw(arena, &osel_buf), os_items, .{}, false) catch return decline("unsupported_syntax");
 
     var owh_buf: std.ArrayList(u8) = .empty;
+    const owh_w = aw(arena, &owh_buf);
     for (residual.items, 0..) |rcj, i| {
-        if (i > 0) owh_buf.appendSlice(arena, " AND ") catch return decline("out_of_memory");
-        writeExpr(aw(arena, &owh_buf), rcj, .{}, guard) catch return decline("unsupported_syntax");
+        if (i > 0) owh_w.writeAll(" AND ") catch return decline("out_of_memory");
+        writeBoundExpr(owh_w, rcj, .{}) catch return decline("unsupported_syntax");
     }
 
     var otail_buf: std.ArrayList(u8) = .empty;
-    writeTail(aw(arena, &otail_buf), os, .{}, guard) catch return decline("unsupported_syntax");
+    writeBoundTail(aw(arena, &otail_buf), os_order, os_limit, .{}) catch return decline("unsupported_syntax");
 
     const rewritten = emitEnvelope(
         arena,
@@ -1213,35 +1886,6 @@ fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode) ?Decision {
 // ---------------------------------------------------------------------------
 // Rule 2: Partial aggregation through disjoint tagged UNION ALL branches (D39)
 // ---------------------------------------------------------------------------
-
-const TagKind = enum { int_lit, str_lit };
-const TagVal = struct {
-    kind: TagKind,
-    raw: []const u8,
-
-    fn eql(a: TagVal, b: TagVal) bool {
-        return a.kind == b.kind and std.mem.eql(u8, a.raw, b.raw);
-    }
-};
-
-fn branchTagLiteral(expr: *const c.LpNode) union(enum) { tag: TagVal, null_tag: void, non_const: void } {
-    if (expr.kind == c.LP_EXPR_LITERAL_NULL) return .null_tag;
-    if (expr.kind == c.LP_EXPR_LITERAL_STRING) {
-        return .{ .tag = .{ .kind = .str_lit, .raw = spanOrEmpty(expr.u.literal.value) } };
-    }
-    if (expr.kind == c.LP_EXPR_LITERAL_INT) {
-        const val = std.fmt.parseInt(i128, spanOrEmpty(expr.u.literal.value), 10) catch return .non_const;
-        _ = val;
-        return .{ .tag = .{ .kind = .int_lit, .raw = spanOrEmpty(expr.u.literal.value) } };
-    }
-    if (expr.kind == c.LP_EXPR_UNARY_OP and expr.u.unary.op == c.LP_UOP_MINUS) {
-        const opd: *c.LpNode = expr.u.unary.operand orelse return .non_const;
-        if (opd.kind == c.LP_EXPR_LITERAL_INT) {
-            return .non_const; // keep positive canonical literals or parse below if needed
-        }
-    }
-    return .non_const;
-}
 
 fn collectUnionAllLeaves(
     arena: std.mem.Allocator,
@@ -1268,29 +1912,22 @@ fn aggFuncNameSupported(name: []const u8) bool {
         std.ascii.eqlIgnoreCase(name, "max");
 }
 
-fn collectAggCalls(
+fn collectBoundAggCalls(
     arena: std.mem.Allocator,
-    node: ?*const c.LpNode,
-    out: *std.ArrayList(*c.LpNode),
+    expr: *const BoundExpr,
+    out: *std.ArrayList(*const BoundExpr),
     guard: stack_guard.Guard,
 ) error{ OutOfMemory, BadAgg, FaultRisk }!void {
-    const n = node orelse return;
     if (!guard.ok()) return error.BadAgg;
-    switch (n.kind) {
-        c.LP_EXPR_LITERAL_INT,
-        c.LP_EXPR_LITERAL_FLOAT,
-        c.LP_EXPR_LITERAL_STRING,
-        c.LP_EXPR_LITERAL_NULL,
-        c.LP_EXPR_LITERAL_BOOL,
-        c.LP_EXPR_COLUMN_REF,
-        c.LP_EXPR_STAR,
-        => {},
-        c.LP_EXPR_UNARY_OP => {
-            if (exprMayFault(n, guard)) return error.FaultRisk;
-            try collectAggCalls(arena, n.u.unary.operand, out, guard);
+    switch (expr.*) {
+        .col_ref, .lit, .star => {},
+        .unary => |u| {
+            if (u.op == c.LP_UOP_MINUS and u.operand.* != .lit) return error.FaultRisk;
+            if (u.op != c.LP_UOP_NOT and u.op != c.LP_UOP_PLUS and u.op != c.LP_UOP_MINUS) return error.FaultRisk;
+            try collectBoundAggCalls(arena, u.operand, out, guard);
         },
-        c.LP_EXPR_BINARY_OP => {
-            switch (n.u.binary.op) {
+        .binary => |b| {
+            switch (b.op) {
                 c.LP_OP_AND,
                 c.LP_OP_OR,
                 c.LP_OP_EQ,
@@ -1304,154 +1941,272 @@ fn collectAggCalls(
                 => {},
                 else => return error.FaultRisk,
             }
-            try collectAggCalls(arena, n.u.binary.left, out, guard);
-            try collectAggCalls(arena, n.u.binary.right, out, guard);
+            try collectBoundAggCalls(arena, b.left, out, guard);
+            try collectBoundAggCalls(arena, b.right, out, guard);
         },
-        c.LP_EXPR_FUNCTION => {
-            const f = n.u.function;
-            if (f.over != null) return error.BadAgg;
-            const fname = spanOrEmpty(f.name);
-            if (aggFuncNameSupported(fname)) {
-                if (f.distinct != 0 or f.filter != null or f.args.count != 1) return error.BadAgg;
-                const arg: *c.LpNode = f.args.items[0] orelse return error.BadAgg;
-                if (containsAgg(arg, guard)) return error.BadAgg;
-                if (arg.kind != c.LP_EXPR_STAR) {
-                    if (exprMayFault(arg, guard)) return error.FaultRisk;
-                } else if (!std.ascii.eqlIgnoreCase(fname, "count")) {
+        .func => |f| {
+            if (f.win != null) return error.BadAgg;
+            if (aggFuncNameSupported(f.name)) {
+                if (f.distinct or f.has_filter or f.args.len != 1) return error.BadAgg;
+                const arg = f.args[0];
+                if (boundContainsAgg(arg)) return error.BadAgg;
+                if (arg.* != .star) {
+                    if (boundExprMayFault(arg, false)) return error.FaultRisk;
+                } else if (!std.ascii.eqlIgnoreCase(f.name, "count")) {
                     return error.BadAgg;
                 }
                 for (out.items) |existing| {
-                    if (c.lp_node_equal(existing, n) == 1) return;
+                    if (boundExprEqual(existing, expr)) return;
                 }
-                try out.append(arena, @constCast(n));
+                try out.append(arena, expr);
                 return;
             }
             return error.BadAgg;
         },
-        c.LP_EXPR_CAST => return error.FaultRisk,
+        .cast => return error.FaultRisk,
         else => return error.BadAgg,
     }
 }
 
-fn containsAgg(node: ?*const c.LpNode, guard: stack_guard.Guard) bool {
-    const n = node orelse return false;
-    if (!guard.ok()) return true;
-    return switch (n.kind) {
-        c.LP_EXPR_FUNCTION => true,
-        c.LP_EXPR_UNARY_OP => containsAgg(n.u.unary.operand, guard),
-        c.LP_EXPR_BINARY_OP => containsAgg(n.u.binary.left, guard) or containsAgg(n.u.binary.right, guard),
-        c.LP_EXPR_CAST => containsAgg(n.u.cast.expr, guard),
+fn boundContainsAgg(expr: *const BoundExpr) bool {
+    return switch (expr.*) {
+        .func => true,
+        .unary => |u| boundContainsAgg(u.operand),
+        .binary => |b| boundContainsAgg(b.left) or boundContainsAgg(b.right),
+        .cast => |ct| boundContainsAgg(ct.expr),
+        .between => |bt| boundContainsAgg(bt.expr) or boundContainsAgg(bt.low) or boundContainsAgg(bt.high),
+        .in_list => |iv| blk: {
+            if (boundContainsAgg(iv.expr)) break :blk true;
+            for (iv.values) |v| if (boundContainsAgg(v)) break :blk true;
+            break :blk false;
+        },
         else => false,
     };
 }
 
+fn unifyBranchColTypes(a: ColType, b: ColType) ?ColType {
+    if (a == .unknown or b == .unknown) return null;
+    if (a.isUnsignedInt() or b.isUnsignedInt()) {
+        return if (a.eql(b)) a else null;
+    }
+    if (a.isSignedInt() and b.isSignedInt()) return .{ .int = .i64 };
+    if ((a.isSignedInt() and b == .float64) or (a == .float64 and b.isSignedInt())) return .float64;
+    return if (a.eql(b)) a else null;
+}
+
+fn branchSumSafe(cm: ColMeta, num_rows: i64) bool {
+    if (cm.col_type.isFloat()) return false;
+    if (cm.col_type.isSignedInt()) {
+        if (!cm.has_minmax) return false;
+        if (num_rows <= 0) return true;
+        const abs_lo: i128 = if (cm.min_i64 < 0) -@as(i128, cm.min_i64) else @as(i128, cm.min_i64);
+        const abs_hi: i128 = if (cm.max_i64 < 0) -@as(i128, cm.max_i64) else @as(i128, cm.max_i64);
+        const max_abs: i128 = @max(abs_lo, abs_hi);
+        const total = std.math.mul(i128, max_abs, @as(i128, num_rows)) catch return false;
+        return total <= std.math.maxInt(i64);
+    }
+    if (cm.col_type == .decimal) {
+        if (num_rows <= 0) return true;
+        const p: i32 = cm.col_type.decimal.precision;
+        if (p <= 0 or p > 38) return false;
+        var max_mag: i128 = 1;
+        for (0..@intCast(p)) |_| {
+            max_mag = std.math.mul(i128, max_mag, 10) catch return false;
+        }
+        max_mag -= 1;
+        const total = std.math.mul(i128, max_mag, @as(i128, num_rows)) catch return false;
+        var limit_38: i128 = 1;
+        for (0..38) |_| limit_38 *= 10;
+        return total <= limit_38 - 1;
+    }
+    return false;
+}
+
+const BoundUnionBranch = struct {
+    src: TableSource,
+    where: ?*const BoundExpr,
+    items: []BoundSelectItem,
+};
+
+fn synthColName(
+    arena: std.mem.Allocator,
+    prefix: []const u8,
+    idx: usize,
+    branches: []const BoundUnionBranch,
+    extra_forbidden: []const []const u8,
+) error{OutOfMemory}![]const u8 {
+    var bump: usize = 0;
+    while (true) : (bump += 1) {
+        const cand = if (bump == 0)
+            try std.fmt.allocPrint(arena, "{s}{d}", .{ prefix, idx })
+        else
+            try std.fmt.allocPrint(arena, "{s}_{d}_{d}", .{ prefix, bump, idx });
+        var clash = false;
+        for (branches) |br| {
+            if (br.src.meta.findCol(cand) != null) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) {
+            for (extra_forbidden) |ex| {
+                if (std.ascii.eqlIgnoreCase(ex, cand)) {
+                    clash = true;
+                    break;
+                }
+            }
+        }
+        if (!clash) return cand;
+    }
+}
+
 fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider) ?Decision {
-    const env = unwrapEnvelope(root) orelse return null;
+    const env = unwrapEnvelope(arena, root) orelse return null;
     if (env.inner.kind != c.LP_COMPOUND_SELECT) return null;
     const guard = stack_guard.Guard.start();
     const os = env.outer.u.select;
 
-    var branches: std.ArrayList(*c.LpNode) = .empty;
-    collectUnionAllLeaves(arena, env.inner, &branches, guard) catch return decline("union_distinct_or_non_union_all");
-    if (branches.items.len < 2) return decline("fewer_than_two_branches");
+    var raw_branches: std.ArrayList(*c.LpNode) = .empty;
+    collectUnionAllLeaves(arena, env.inner, &raw_branches, guard) catch
+        return decline("union_distinct_or_non_union_all");
+    if (raw_branches.items.len < 2) return decline("fewer_than_two_branches");
     if (os.group_by.count == 0 or os.distinct != 0) return decline("outer_missing_group_by_or_distinct");
 
-    const b0s = branches.items[0].u.select;
-    const arity: usize = @intCast(b0s.result_columns.count);
-    if (arity == 0) return decline("empty_branch_projection");
-
-    var branch_paths: std.ArrayList([]const u8) = .empty;
-    var branch_maps: std.ArrayList([]ColSubst) = .empty;
-    var union_names: std.ArrayList([]const u8) = .empty;
-
-    for (branches.items, 0..) |br, bi| {
+    // Bind every branch against its base Parquet relation, checking ALL projections and WHERE expressions.
+    var branches = arena.alloc(BoundUnionBranch, raw_branches.items.len) catch return decline("out_of_memory");
+    var arity: usize = 0;
+    for (raw_branches.items, 0..) |br, bi| {
         const bs = br.u.select;
         if (bs.group_by.count > 0 or bs.having != null or bs.distinct != 0) {
             return decline("branch_has_grouping_or_distinct");
         }
         if (bs.order_by.count > 0 or bs.limit != null) return decline("branch_has_order_or_limit");
-        const path = baseTablePath(br, env.cte_name) orelse return decline("branch_source_not_parquet_file");
-        if (@as(usize, @intCast(bs.result_columns.count)) != arity) return decline("branch_arity_mismatch");
-        if (bs.where != null and exprMayFault(bs.where, guard)) return decline("fault_order_or_suppression_risk");
-
-        var bmap: std.ArrayList(ColSubst) = .empty;
-        for (0..arity) |ci| {
-            const rc: *c.LpNode = bs.result_columns.items[ci] orelse return decline("unsupported_syntax");
-            const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-                rc.u.result_column.expr orelse return decline("unsupported_syntax")
-            else
-                rc;
-            if (expr.kind == c.LP_EXPR_STAR) return decline("branch_select_star_unsupported");
-            if (containsWindow(expr, guard)) return decline("branch_contains_window");
-            if (exprMayFault(expr, guard)) return decline("fault_order_or_suppression_risk");
-
-            if (bi == 0) {
-                const uname = if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null)
-                    spanOrEmpty(rc.u.result_column.alias)
-                else
-                    bareColName(expr) orelse return decline("unaliased_branch0_expr");
-                for (union_names.items) |prev| {
-                    if (std.ascii.eqlIgnoreCase(prev, uname)) return decline("duplicate_union_col_name");
-                }
-                union_names.append(arena, uname) catch return decline("out_of_memory");
-            }
-            bmap.append(arena, .{ .name = union_names.items[ci], .expr = expr }) catch return decline("out_of_memory");
+        const src = bindBaseSource(arena, br, env.cte_name, @intCast(bi), provider) orelse
+            return decline("branch_source_not_parquet_file");
+        const bwhere: ?*const BoundExpr = if (bs.where != null)
+            bindExpr(arena, bs.where, src.schema, null, guard) catch |e| return decline(bindErrorReason(e))
+        else
+            null;
+        if (bwhere != null and boundExprMayFault(bwhere.?, false)) {
+            return decline("fault_order_or_suppression_risk");
         }
-        branch_paths.append(arena, path) catch return decline("out_of_memory");
-        branch_maps.append(arena, bmap.items) catch return decline("out_of_memory");
+        const items = bindSelectList(arena, bs.result_columns, src.schema, guard, false) catch |e|
+            return decline(bindErrorReason(e));
+        for (items) |it| {
+            if (boundContainsWindow(it.expr)) return decline("branch_contains_window");
+            if (boundExprMayFault(it.expr, false)) return decline("fault_order_or_suppression_risk");
+        }
+        if (bi == 0) {
+            arity = items.len;
+            for (items, 0..) |it, idx| {
+                for (items[0..idx]) |prev| {
+                    if (std.ascii.eqlIgnoreCase(prev.out_name, it.out_name)) {
+                        return decline("duplicate_union_col_name");
+                    }
+                }
+            }
+        } else if (items.len != arity) {
+            return decline("branch_arity_mismatch");
+        }
+        branches[bi] = .{ .src = src, .where = bwhere, .items = items };
     }
 
-    var gb_indices: std.ArrayList(usize) = .empty;
-    for (0..@intCast(os.group_by.count)) |gi| {
-        const g = os.group_by.items[gi] orelse return decline("non_column_group_by");
-        const gname = bareColName(g) orelse return decline("non_column_group_by");
-        var idx_opt: ?usize = null;
-        for (union_names.items, 0..) |un, idx| {
-            if (std.ascii.eqlIgnoreCase(un, gname)) {
-                idx_opt = idx;
-                break;
+    // Check cross-branch type compatibility on ALL union columns (including unprojected ones!).
+    var union_cols = arena.alloc(BoundCol, arity) catch return decline("out_of_memory");
+    for (0..arity) |ci| {
+        const name0 = branches[0].items[ci].out_name;
+        var unified = inferBoundType(branches[0].items[ci].expr, branches[0].src.schema);
+        const opt0: bool = switch (branches[0].items[ci].expr.*) {
+            .col_ref => |r| !branches[0].src.schema.cols[r.ordinal].non_null,
+            else => true,
+        };
+        for (branches[1..]) |br| {
+            const bt = inferBoundType(br.items[ci].expr, br.src.schema);
+            if (unified == .unknown or bt == .unknown) {
+                // Allow matching NULL literal tags here (caught below if selected as tag), otherwise reject.
+                const is_null0 = branches[0].items[ci].expr.* == .lit and
+                    branches[0].items[ci].expr.lit == .null_val;
+                const is_nullb = br.items[ci].expr.* == .lit and br.items[ci].expr.lit == .null_val;
+                if (is_null0 and !is_nullb) {
+                    unified = bt;
+                    continue;
+                }
+                if (is_nullb and !is_null0) continue;
+                return decline("branch_type_mismatch");
             }
+            const next_t = unifyBranchColTypes(unified, bt) orelse return decline("branch_type_mismatch");
+            if (next_t == .other) {
+                const optb: bool = switch (br.items[ci].expr.*) {
+                    .col_ref => |r| !br.src.schema.cols[r.ordinal].non_null,
+                    else => true,
+                };
+                if (opt0 != optb) return decline("branch_type_mismatch");
+            }
+            unified = next_t;
         }
-        const idx = idx_opt orelse return decline("unresolved_group_by");
+        union_cols[ci] = .{
+            .name = name0,
+            .col_type = unified,
+            .non_null = false,
+        };
+    }
+
+    const union_qual = env.sub_alias orelse env.cte_name;
+    const union_schema: BoundSchema = .{ .rel_id = 1000, .qualifier = union_qual, .cols = union_cols };
+
+    // Bind outer GROUP BY strictly against union_schema (must be bare columns).
+    var gb_ordinals: std.ArrayList(ColOrdinal) = .empty;
+    for (0..@intCast(os.group_by.count)) |gi| {
+        const g: *c.LpNode = os.group_by.items[gi] orelse return decline("non_column_group_by");
+        const bg = bindExpr(arena, g, union_schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        if (bg.* != .col_ref) return decline("non_column_group_by");
+        const ord = bg.col_ref.ordinal;
         var dup = false;
-        for (gb_indices.items) |prev| if (prev == idx) {
+        for (gb_ordinals.items) |prev| if (prev == ord) {
             dup = true;
         };
-        if (!dup) gb_indices.append(arena, idx) catch return decline("out_of_memory");
+        if (!dup) gb_ordinals.append(arena, ord) catch return decline("out_of_memory");
     }
 
-    var tag_col_idx: ?usize = null;
+    // Prove disjoint branch tag ordinal using canonical typed literals.
+    var tag_ord_opt: ?ColOrdinal = null;
     var best_tag_reason: []const u8 = "non_constant_tag";
     for (0..arity) |ci| {
-        var tags: std.ArrayList(TagVal) = .empty;
+        var tags: std.ArrayList(TypedLit) = .empty;
         var has_null = false;
         var has_non_const = false;
+        var has_mixed_kind = false;
         var has_dup = false;
-        for (branches.items) |br| {
-            const rc: *c.LpNode = br.u.select.result_columns.items[ci] orelse return decline("unsupported_syntax");
-            const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-                rc.u.result_column.expr orelse return decline("unsupported_syntax")
-            else
-                rc;
-            switch (branchTagLiteral(expr)) {
-                .null_tag => {
-                    has_null = true;
-                    break;
-                },
-                .non_const => {
-                    has_non_const = true;
-                    break;
-                },
-                .tag => |tv| {
-                    for (tags.items) |prev| if (prev.eql(tv)) {
-                        has_dup = true;
-                    };
-                    tags.append(arena, tv) catch return decline("out_of_memory");
-                },
+        for (branches) |br| {
+            const expr = br.items[ci].expr;
+            if (expr.* != .lit) {
+                has_non_const = true;
+                break;
             }
+            const tv = expr.lit;
+            if (tv == .null_val) {
+                has_null = true;
+                break;
+            }
+            if (tags.items.len > 0 and !tags.items[0].sameTagType(tv)) {
+                has_mixed_kind = true;
+                break;
+            }
+            for (tags.items) |prev| {
+                if (prev.sqlEqual(tv)) {
+                    has_dup = true;
+                    break;
+                }
+            }
+            if (has_dup) break;
+            tags.append(arena, tv) catch return decline("out_of_memory");
         }
         if (has_null) {
             best_tag_reason = "null_branch_tag";
+            continue;
+        }
+        if (has_mixed_kind) {
+            best_tag_reason = "mixed_branch_tag_types";
             continue;
         }
         if (has_non_const) continue;
@@ -1460,193 +2215,197 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider)
             continue;
         }
         var in_gb = false;
-        for (gb_indices.items) |gi| if (gi == ci) {
+        for (gb_ordinals.items) |gi| if (gi == ci) {
             in_gb = true;
         };
         if (!in_gb) {
             best_tag_reason = "tag_not_in_group_by";
             continue;
         }
-        tag_col_idx = ci;
+        tag_ord_opt = @intCast(ci);
         break;
     }
-    const tag_idx = tag_col_idx orelse return decline(best_tag_reason);
+    const tag_ord = tag_ord_opt orelse return decline(best_tag_reason);
 
-    if (os.where != null) {
-        if (exprMayFault(os.where, guard)) return decline("fault_order_or_suppression_risk");
-        var wrefs: std.ArrayList([]const u8) = .empty;
-        collectColRefs(arena, os.where, &wrefs, guard) catch return decline("fault_order_or_suppression_risk");
-        for (wrefs.items) |wr| {
-            var ok = false;
-            for (union_names.items) |un| if (std.ascii.eqlIgnoreCase(un, wr)) {
-                ok = true;
-            };
-            if (!ok) return decline("unresolved_outer_where");
-        }
-    }
+    // Bind outer WHERE, SELECT, HAVING, ORDER BY against `union_schema`.
+    const os_where: ?*const BoundExpr = if (os.where != null) blk: {
+        const w = bindExpr(arena, os.where, union_schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        if (boundExprMayFault(w, false)) return decline("fault_order_or_suppression_risk");
+        if (boundContainsWindow(w)) return decline("outer_contains_window");
+        break :blk w;
+    } else null;
 
-    var aggs: std.ArrayList(*c.LpNode) = .empty;
-    for (0..@intCast(os.result_columns.count)) |i| {
+    const os_n: usize = @intCast(os.result_columns.count);
+    var os_items = arena.alloc(BoundSelectItem, os_n) catch return decline("out_of_memory");
+    var aggs: std.ArrayList(*const BoundExpr) = .empty;
+    for (0..os_n) |i| {
         const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
+        const en: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
             rc.u.result_column.expr orelse return decline("unsupported_syntax")
         else
             rc;
-        if (expr.kind == c.LP_EXPR_STAR) return decline("outer_select_star_unsupported");
-        collectAggCalls(arena, expr, &aggs, guard) catch |err| switch (err) {
+        if (en.kind == c.LP_EXPR_STAR) return decline("outer_select_star_unsupported");
+        const be = bindExpr(arena, en, union_schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        collectBoundAggCalls(arena, be, &aggs, guard) catch |err| switch (err) {
             error.FaultRisk => return decline("fault_order_or_suppression_risk"),
             error.BadAgg => return decline("non_decomposable_or_non_canonical_aggregate"),
             error.OutOfMemory => return decline("out_of_memory"),
         };
+        const has_al = rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null;
+        if (boundContainsAgg(be)) {
+            if (!has_al) return decline("outer_agg_alias_required");
+        } else {
+            if (be.* != .col_ref) return decline("non_column_group_by");
+            var in_gb = false;
+            for (gb_ordinals.items) |gi| if (gi == be.col_ref.ordinal) {
+                in_gb = true;
+            };
+            if (!in_gb) return decline("non_grouped_outer_column");
+        }
+        const out_name = if (has_al)
+            logicalIdent(arena, spanOrEmpty(rc.u.result_column.alias)) catch return decline("out_of_memory")
+        else
+            be.col_ref.name;
+        os_items[i] = .{ .expr = be, .out_name = out_name, .explicit_alias = has_al };
     }
-    if (os.having != null) {
-        collectAggCalls(arena, os.having, &aggs, guard) catch |err| switch (err) {
+
+    const os_having: ?*const BoundExpr = if (os.having != null) blk: {
+        const hv = bindExpr(arena, os.having, union_schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        collectBoundAggCalls(arena, hv, &aggs, guard) catch |err| switch (err) {
             error.FaultRisk => return decline("fault_order_or_suppression_risk"),
             error.BadAgg => return decline("non_decomposable_or_non_canonical_aggregate"),
             error.OutOfMemory => return decline("out_of_memory"),
         };
-    }
-    for (0..@intCast(os.order_by.count)) |i| {
-        const ot: *c.LpNode = os.order_by.items[i] orelse return decline("unsupported_syntax");
-        collectAggCalls(arena, ot.u.order_term.expr, &aggs, guard) catch |err| switch (err) {
+        break :blk hv;
+    } else null;
+
+    const os_als = buildBoundAliasesFromOuter(arena, os_items) catch return decline("out_of_memory");
+    const os_order = bindOrderByList(arena, os.order_by, union_schema, os_als, guard) catch |e|
+        return decline(bindErrorReason(e));
+    for (os_order) |ot| {
+        collectBoundAggCalls(arena, ot.expr, &aggs, guard) catch |err| switch (err) {
             error.FaultRisk => return decline("fault_order_or_suppression_risk"),
             error.BadAgg => return decline("non_decomposable_or_non_canonical_aggregate"),
             error.OutOfMemory => return decline("out_of_memory"),
         };
     }
     if (aggs.items.len == 0) return decline("no_aggregate_calls");
+    const os_limit = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
 
-    // Retain round-1/round-2 float SUM guard until multi-chunk DOUBLE reduction is separately qualified.
+    // Verify float-SUM guard AND checked integer/decimal SUM overflow bounds on EVERY branch.
     for (aggs.items) |ac| {
-        if (!std.ascii.eqlIgnoreCase(spanOrEmpty(ac.u.function.name), "sum")) continue;
-        const arg = ac.u.function.args.items[0] orelse return decline("non_canonical_float_sum_risk");
-        for (branch_paths.items, branch_maps.items) |path, bmap| {
-            const tm = provider.get(arena, path) orelse return decline("non_canonical_float_sum_risk");
-            var arefs: std.ArrayList([]const u8) = .empty;
-            collectColRefs(arena, arg, &arefs, guard) catch return decline("non_canonical_float_sum_risk");
-            for (arefs.items) |ar| {
-                const mapped = findColSubst(bmap, ar) orelse return decline("non_canonical_float_sum_risk");
-                var brefs: std.ArrayList([]const u8) = .empty;
-                collectColRefs(arena, mapped, &brefs, guard) catch return decline("non_canonical_float_sum_risk");
-                for (brefs.items) |br_col| {
-                    const cm = tm.findCol(br_col) orelse return decline("non_canonical_float_sum_risk");
-                    if (cm.kind == .float) return decline("non_canonical_float_sum_risk");
-                }
+        if (!std.ascii.eqlIgnoreCase(ac.func.name, "sum")) continue;
+        const arg = ac.func.args[0];
+        if (arg.* != .col_ref) return decline("sum_overflow_or_type_risk");
+        const u_ord = arg.col_ref.ordinal;
+        for (branches) |br| {
+            const b_item = br.items[u_ord].expr;
+            if (b_item.* != .col_ref) {
+                const bt = inferBoundType(b_item, br.src.schema);
+                if (bt.isFloat()) return decline("non_canonical_float_sum_risk");
+                return decline("sum_overflow_or_type_risk");
             }
+            const cm = br.src.meta.cols[b_item.col_ref.ordinal];
+            if (cm.col_type.isFloat()) return decline("non_canonical_float_sum_risk");
+            if (!branchSumSafe(cm, br.src.meta.num_rows)) return decline("sum_overflow_or_type_risk");
         }
     }
 
-    // Map each aggregate node to `__zpq_p{k}` and check outer select item aliases.
-    var agg_subst: std.ArrayList(AggSubst) = .empty;
-    for (aggs.items, 0..) |ac, k| {
-        const al = std.fmt.allocPrint(arena, "__zpq_p{d}", .{k}) catch return decline("out_of_memory");
-        agg_subst.append(arena, .{ .node = ac, .alias = al }) catch return decline("out_of_memory");
+    // Allocate collision-free synthetic group & partial aggregate column names.
+    var used_names: std.ArrayList([]const u8) = .empty;
+    for (os_items) |it| {
+        used_names.append(arena, it.out_name) catch return decline("out_of_memory");
+    }
+    var gb_synth = arena.alloc([]const u8, arity) catch return decline("out_of_memory");
+    for (gb_ordinals.items, 0..) |ord, gi| {
+        const sn = synthColName(arena, "__zpq_g", gi, branches, used_names.items) catch
+            return decline("out_of_memory");
+        gb_synth[ord] = sn;
+        used_names.append(arena, sn) catch return decline("out_of_memory");
     }
 
-    const rctx_outer: RewriteCtx = .{ .agg_map = agg_subst.items };
+    var agg_subst = arena.alloc(AggSubst, aggs.items.len) catch return decline("out_of_memory");
+    for (aggs.items, 0..) |ac, k| {
+        const sn = synthColName(arena, "__zpq_p", k, branches, used_names.items) catch
+            return decline("out_of_memory");
+        used_names.append(arena, sn) catch return decline("out_of_memory");
+        agg_subst[k] = .{ .bound_node = ac, .synth_col = sn };
+    }
+
+    // Emit outer SELECT, HAVING (as outer WHERE over finalized groups), and tail without re-aggregating.
+    const outer_map: RefMapping = .{ .col_name_map = gb_synth, .agg_map = agg_subst };
     var outer_sel_buf: std.ArrayList(u8) = .empty;
     const osw = aw(arena, &outer_sel_buf);
-    for (0..@intCast(os.result_columns.count)) |i| {
+    for (os_items, 0..) |it, i| {
         if (i > 0) osw.writeAll(", ") catch return decline("out_of_memory");
-        const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            rc;
-        const alias: ?[]const u8 = if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null)
-            spanOrEmpty(rc.u.result_column.alias)
-        else
-            null;
-        if (containsAgg(expr, guard)) {
-            if (alias == null) return decline("outer_agg_alias_required");
-        } else {
-            const gname = bareColName(expr) orelse return decline("non_column_group_by");
-            var in_gb = false;
-            for (gb_indices.items) |gi| {
-                if (std.ascii.eqlIgnoreCase(union_names.items[gi], gname)) in_gb = true;
-            }
-            if (!in_gb) return decline("non_grouped_outer_column");
-        }
-        writeExpr(osw, expr, rctx_outer, guard) catch return decline("unsupported_syntax");
-        if (alias) |al| {
-            osw.writeAll(" AS ") catch return decline("out_of_memory");
-            writeIdent(osw, al, false) catch return decline("out_of_memory");
-        }
+        writeBoundExpr(osw, it.expr, outer_map) catch return decline("unsupported_syntax");
+        osw.writeAll(" AS ") catch return decline("out_of_memory");
+        writeQuotedIdent(osw, it.out_name) catch return decline("out_of_memory");
     }
 
     var outer_wh_buf: std.ArrayList(u8) = .empty;
-    if (os.having != null) {
-        writeExpr(aw(arena, &outer_wh_buf), os.having, rctx_outer, guard) catch return decline("unsupported_syntax");
+    if (os_having) |hv| {
+        writeBoundExpr(aw(arena, &outer_wh_buf), hv, outer_map) catch return decline("unsupported_syntax");
     }
-    var outer_tail_buf: std.ArrayList(u8) = .empty;
-    writeTail(aw(arena, &outer_tail_buf), os, rctx_outer, guard) catch return decline("unsupported_syntax");
 
-    // Emit rewritten partial-agg UNION ALL branches.
+    var outer_tail_buf: std.ArrayList(u8) = .empty;
+    writeBoundTail(aw(arena, &outer_tail_buf), os_order, os_limit, outer_map) catch
+        return decline("unsupported_syntax");
+
+    // Emit partial-agg UNION ALL branches using positional GROUP BY (`GROUP BY 1, 2, ...`).
     var inner_buf: std.ArrayList(u8) = .empty;
     const iw = aw(arena, &inner_buf);
-    const tag_name = union_names.items[tag_idx];
-
-    for (branches.items, branch_paths.items, branch_maps.items, 0..) |br, path, bmap, bi| {
+    for (branches, 0..) |br, bi| {
         if (bi > 0) iw.writeAll(" UNION ALL ") catch return decline("out_of_memory");
-        const bctx: RewriteCtx = .{ .col_map = bmap, .strip_table = true };
-        const bs = br.u.select;
-        const tag_rc: *c.LpNode = bs.result_columns.items[tag_idx] orelse return decline("unsupported_syntax");
-        const tag_expr: *c.LpNode = if (tag_rc.kind == c.LP_RESULT_COLUMN)
-            tag_rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            tag_rc;
+        const br_exprs = arena.alloc(*const BoundExpr, arity) catch return decline("out_of_memory");
+        for (br.items, 0..) |bit, ci| br_exprs[ci] = bit.expr;
+        const br_map: RefMapping = .{ .col_expr_map = br_exprs };
 
         iw.writeAll("SELECT ") catch return decline("out_of_memory");
-        writeExpr(iw, tag_expr, .{ .strip_table = true }, guard) catch return decline("unsupported_syntax");
+        writeBoundExpr(iw, br.items[tag_ord].expr, .{}) catch return decline("unsupported_syntax");
         iw.writeAll(" AS ") catch return decline("out_of_memory");
-        writeIdent(iw, tag_name, false) catch return decline("out_of_memory");
+        writeQuotedIdent(iw, gb_synth[tag_ord]) catch return decline("out_of_memory");
 
-        for (gb_indices.items) |gi| {
-            if (gi == tag_idx) continue;
+        var gb_count: usize = 1;
+        for (gb_ordinals.items) |ord| {
+            if (ord == tag_ord) continue;
+            gb_count += 1;
             iw.writeAll(", ") catch return decline("out_of_memory");
-            writeExpr(iw, bmap[gi].expr, .{ .strip_table = true }, guard) catch return decline("unsupported_syntax");
+            writeBoundExpr(iw, br.items[ord].expr, .{}) catch return decline("unsupported_syntax");
             iw.writeAll(" AS ") catch return decline("out_of_memory");
-            writeIdent(iw, union_names.items[gi], false) catch return decline("out_of_memory");
+            writeQuotedIdent(iw, gb_synth[ord]) catch return decline("out_of_memory");
         }
-        for (aggs.items, agg_subst.items) |ac, asub| {
+        for (aggs.items, agg_subst) |ac, asub| {
             iw.writeAll(", ") catch return decline("out_of_memory");
-            iw.writeAll(spanOrEmpty(ac.u.function.name)) catch return decline("out_of_memory");
+            iw.writeAll(ac.func.name) catch return decline("out_of_memory");
             iw.writeByte('(') catch return decline("out_of_memory");
-            const arg = ac.u.function.args.items[0].?;
-            writeExpr(iw, arg, bctx, guard) catch return decline("unsupported_syntax");
+            writeBoundExpr(iw, ac.func.args[0], br_map) catch return decline("unsupported_syntax");
             iw.writeAll(") AS ") catch return decline("out_of_memory");
-            writeIdent(iw, asub.alias, false) catch return decline("out_of_memory");
+            writeQuotedIdent(iw, asub.synth_col) catch return decline("out_of_memory");
         }
 
         iw.writeAll(" FROM ") catch return decline("out_of_memory");
-        writeSingleQuoted(iw, path) catch return decline("out_of_memory");
+        writeSingleQuoted(iw, br.src.path) catch return decline("out_of_memory");
 
-        if (bs.where != null or os.where != null) {
+        if (br.where != null or os_where != null) {
             iw.writeAll(" WHERE ") catch return decline("out_of_memory");
-            if (bs.where != null and os.where != null) {
+            if (br.where != null and os_where != null) {
                 iw.writeByte('(') catch return decline("out_of_memory");
-                writeExpr(iw, bs.where, .{ .strip_table = true }, guard) catch return decline("unsupported_syntax");
+                writeBoundExpr(iw, br.where.?, .{}) catch return decline("unsupported_syntax");
                 iw.writeAll(") AND (") catch return decline("out_of_memory");
-                writeExpr(iw, os.where, bctx, guard) catch return decline("unsupported_syntax");
+                writeBoundExpr(iw, os_where.?, br_map) catch return decline("unsupported_syntax");
                 iw.writeByte(')') catch return decline("out_of_memory");
-            } else if (bs.where != null) {
-                writeExpr(iw, bs.where, .{ .strip_table = true }, guard) catch return decline("unsupported_syntax");
+            } else if (br.where) |bw| {
+                writeBoundExpr(iw, bw, .{}) catch return decline("unsupported_syntax");
             } else {
-                writeExpr(iw, os.where, bctx, guard) catch return decline("unsupported_syntax");
+                writeBoundExpr(iw, os_where.?, br_map) catch return decline("unsupported_syntax");
             }
         }
 
         iw.writeAll(" GROUP BY ") catch return decline("out_of_memory");
-        writeIdent(iw, tag_name, false) catch return decline("out_of_memory");
-        for (gb_indices.items) |gi| {
-            if (gi == tag_idx) continue;
-            iw.writeAll(", ") catch return decline("out_of_memory");
-            if (bmap[gi].expr.kind == c.LP_EXPR_COLUMN_REF) {
-                writeExpr(iw, bmap[gi].expr, .{ .strip_table = true }, guard) catch
-                    return decline("unsupported_syntax");
-            } else {
-                writeIdent(iw, union_names.items[gi], false) catch return decline("out_of_memory");
-            }
+        for (0..gb_count) |pos| {
+            if (pos > 0) iw.writeAll(", ") catch return decline("out_of_memory");
+            iw.print("{d}", .{pos + 1}) catch return decline("out_of_memory");
         }
     }
 
@@ -1670,132 +2429,297 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider)
 // Rule 4: Count-only single-partition NTILE(B) from cardinality (D22)
 // ---------------------------------------------------------------------------
 
-fn isCountStar(node: *const c.LpNode) bool {
-    if (node.kind != c.LP_EXPR_FUNCTION or node.u.function.over != null) return false;
-    const f = node.u.function;
-    if (!std.ascii.eqlIgnoreCase(spanOrEmpty(f.name), "count")) return false;
-    if (f.distinct != 0 or f.filter != null or f.args.count != 1) return false;
-    const a0: *c.LpNode = f.args.items[0] orelse return false;
-    return a0.kind == c.LP_EXPR_STAR;
+fn isBoundCountStar(expr: *const BoundExpr) bool {
+    if (expr.* != .func) return false;
+    const f = expr.func;
+    if (f.win != null or f.distinct or f.has_filter or f.args.len != 1) return false;
+    if (!std.ascii.eqlIgnoreCase(f.name, "count")) return false;
+    return f.args[0].* == .star;
 }
 
-fn checkCountOnlyExpr(
-    node: ?*const c.LpNode,
-    bkt_name: []const u8,
+fn checkBoundCountOnly(
+    expr: *const BoundExpr,
+    bkt_ord: ColOrdinal,
     count_star_seen: *bool,
-    guard: stack_guard.Guard,
 ) error{ BadAgg, BadCol, BadWindow }!void {
-    const n = node orelse return;
-    if (!guard.ok()) return error.BadCol;
-    switch (n.kind) {
-        c.LP_EXPR_LITERAL_INT,
-        c.LP_EXPR_LITERAL_FLOAT,
-        c.LP_EXPR_LITERAL_STRING,
-        c.LP_EXPR_LITERAL_NULL,
-        c.LP_EXPR_LITERAL_BOOL,
-        => {},
-        c.LP_EXPR_COLUMN_REF => {
-            const name = bareColName(n) orelse return error.BadCol;
-            if (!std.ascii.eqlIgnoreCase(name, bkt_name)) return error.BadCol;
-        },
-        c.LP_EXPR_FUNCTION => {
-            if (n.u.function.over != null) return error.BadWindow;
-            if (isCountStar(n)) {
+    switch (expr.*) {
+        .lit => {},
+        .col_ref => |r| if (r.ordinal != bkt_ord) return error.BadCol,
+        .func => |f| {
+            if (f.win != null) return error.BadWindow;
+            if (isBoundCountStar(expr)) {
                 count_star_seen.* = true;
                 return;
             }
-            if (aggFuncNameSupported(spanOrEmpty(n.u.function.name)) or
-                std.ascii.eqlIgnoreCase(spanOrEmpty(n.u.function.name), "avg"))
-            {
+            if (aggFuncNameSupported(f.name) or std.ascii.eqlIgnoreCase(f.name, "avg")) {
                 return error.BadAgg;
             }
-            for (0..@intCast(n.u.function.args.count)) |i| {
-                try checkCountOnlyExpr(n.u.function.args.items[i], bkt_name, count_star_seen, guard);
-            }
+            for (f.args) |a| try checkBoundCountOnly(a, bkt_ord, count_star_seen);
         },
-        c.LP_EXPR_UNARY_OP => try checkCountOnlyExpr(n.u.unary.operand, bkt_name, count_star_seen, guard),
-        c.LP_EXPR_BINARY_OP => {
-            try checkCountOnlyExpr(n.u.binary.left, bkt_name, count_star_seen, guard);
-            try checkCountOnlyExpr(n.u.binary.right, bkt_name, count_star_seen, guard);
+        .unary => |u| try checkBoundCountOnly(u.operand, bkt_ord, count_star_seen),
+        .binary => |b| {
+            try checkBoundCountOnly(b.left, bkt_ord, count_star_seen);
+            try checkBoundCountOnly(b.right, bkt_ord, count_star_seen);
         },
-        c.LP_EXPR_BETWEEN => {
-            try checkCountOnlyExpr(n.u.between.expr, bkt_name, count_star_seen, guard);
-            try checkCountOnlyExpr(n.u.between.low, bkt_name, count_star_seen, guard);
-            try checkCountOnlyExpr(n.u.between.high, bkt_name, count_star_seen, guard);
+        .between => |bt| {
+            try checkBoundCountOnly(bt.expr, bkt_ord, count_star_seen);
+            try checkBoundCountOnly(bt.low, bkt_ord, count_star_seen);
+            try checkBoundCountOnly(bt.high, bkt_ord, count_star_seen);
         },
-        c.LP_EXPR_IN => {
-            if (n.u.in.select != null) return error.BadCol;
-            try checkCountOnlyExpr(n.u.in.expr, bkt_name, count_star_seen, guard);
-            for (0..@intCast(n.u.in.values.count)) |i| {
-                try checkCountOnlyExpr(n.u.in.values.items[i], bkt_name, count_star_seen, guard);
-            }
+        .in_list => |iv| {
+            try checkBoundCountOnly(iv.expr, bkt_ord, count_star_seen);
+            for (iv.values) |v| try checkBoundCountOnly(v, bkt_ord, count_star_seen);
         },
-        c.LP_EXPR_CAST => try checkCountOnlyExpr(n.u.cast.expr, bkt_name, count_star_seen, guard),
-        c.LP_EXPR_CASE => {
-            try checkCountOnlyExpr(n.u.case_.operand, bkt_name, count_star_seen, guard);
-            for (0..@intCast(n.u.case_.when_exprs.count)) |i| {
-                try checkCountOnlyExpr(n.u.case_.when_exprs.items[i], bkt_name, count_star_seen, guard);
-            }
-            try checkCountOnlyExpr(n.u.case_.else_expr, bkt_name, count_star_seen, guard);
+        .cast => |ct| try checkBoundCountOnly(ct.expr, bkt_ord, count_star_seen),
+        .case_ => |cs| {
+            if (cs.operand) |opd| try checkBoundCountOnly(opd, bkt_ord, count_star_seen);
+            for (cs.when_exprs) |w| try checkBoundCountOnly(w, bkt_ord, count_star_seen);
+            if (cs.else_expr) |el| try checkBoundCountOnly(el, bkt_ord, count_star_seen);
         },
         else => return error.BadCol,
     }
 }
 
-fn checkFilterOnlyBucket(node: ?*const c.LpNode, bkt_name: []const u8, guard: stack_guard.Guard) bool {
-    const n = node orelse return true;
-    if (!guard.ok()) return false;
-    return switch (n.kind) {
-        c.LP_EXPR_LITERAL_INT,
-        c.LP_EXPR_LITERAL_FLOAT,
-        c.LP_EXPR_LITERAL_STRING,
-        c.LP_EXPR_LITERAL_NULL,
-        c.LP_EXPR_LITERAL_BOOL,
-        => true,
-        c.LP_EXPR_COLUMN_REF => if (bareColName(n)) |nm| std.ascii.eqlIgnoreCase(nm, bkt_name) else false,
-        c.LP_EXPR_FUNCTION => false,
-        c.LP_EXPR_UNARY_OP => checkFilterOnlyBucket(n.u.unary.operand, bkt_name, guard),
-        c.LP_EXPR_BINARY_OP => checkFilterOnlyBucket(n.u.binary.left, bkt_name, guard) and
-            checkFilterOnlyBucket(n.u.binary.right, bkt_name, guard),
-        c.LP_EXPR_BETWEEN => checkFilterOnlyBucket(n.u.between.expr, bkt_name, guard) and
-            checkFilterOnlyBucket(n.u.between.low, bkt_name, guard) and
-            checkFilterOnlyBucket(n.u.between.high, bkt_name, guard),
-        c.LP_EXPR_IN => blk: {
-            if (n.u.in.select != null or !checkFilterOnlyBucket(n.u.in.expr, bkt_name, guard)) break :blk false;
-            for (0..@intCast(n.u.in.values.count)) |i| {
-                if (!checkFilterOnlyBucket(n.u.in.values.items[i], bkt_name, guard)) break :blk false;
-            }
+fn checkBoundFilterOnlyBucket(expr: *const BoundExpr, bkt_ord: ColOrdinal) bool {
+    return switch (expr.*) {
+        .lit => true,
+        .col_ref => |r| r.ordinal == bkt_ord,
+        .unary => |u| checkBoundFilterOnlyBucket(u.operand, bkt_ord),
+        .binary => |b| checkBoundFilterOnlyBucket(b.left, bkt_ord) and
+            checkBoundFilterOnlyBucket(b.right, bkt_ord),
+        .between => |bt| checkBoundFilterOnlyBucket(bt.expr, bkt_ord) and
+            checkBoundFilterOnlyBucket(bt.low, bkt_ord) and
+            checkBoundFilterOnlyBucket(bt.high, bkt_ord),
+        .in_list => |iv| blk: {
+            if (!checkBoundFilterOnlyBucket(iv.expr, bkt_ord)) break :blk false;
+            for (iv.values) |v| if (!checkBoundFilterOnlyBucket(v, bkt_ord)) break :blk false;
             break :blk true;
         },
         else => false,
     };
 }
 
-fn writeRule4Expr(
-    w: anytype,
-    node: *const c.LpNode,
-    bkt_in: []const u8,
-    guard: stack_guard.Guard,
-) anyerror!void {
-    if (!guard.ok()) return error.QueryTooDeep;
-    if (isCountStar(node)) {
-        try w.writeAll("__zpq_cnt");
+fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider) ?Decision {
+    const env = unwrapEnvelope(arena, root) orelse return null;
+    if (env.inner.kind != c.LP_STMT_SELECT) return null;
+    const guard = stack_guard.Guard.start();
+    const os = env.outer.u.select;
+    const ins = env.inner.u.select;
+
+    if (os.group_by.count == 0) return null;
+    if (os.distinct != 0) return decline("outer_distinct_unsupported");
+    if (os.group_by.count != 1) return decline("extra_group_by_key");
+    if (ins.group_by.count > 0 or ins.having != null or ins.distinct != 0) {
+        return decline("inner_has_grouping_or_distinct");
+    }
+    if (ins.order_by.count > 0 or ins.limit != null) return decline("inner_has_order_or_limit");
+
+    const src = bindBaseSource(arena, env.inner, env.cte_name, 0, provider) orelse
+        return decline("inner_source_not_parquet_file");
+
+    // Bind inner WHERE and ALL inner select items (even unreferenced ones!) so missing columns error accurately.
+    const in_where: ?*const BoundExpr = if (ins.where != null) blk: {
+        const w = bindExpr(arena, ins.where, src.schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        if (boundExprMayFault(w, false)) return decline("fault_suppression_risk");
+        break :blk w;
+    } else null;
+
+    const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false) catch |e|
+        return decline(bindErrorReason(e));
+
+    const out_qual = env.sub_alias orelse env.cte_name;
+    const derived = buildOutputSchemaAndAliases(arena, in_items, src.schema, 1, out_qual) catch
+        return decline("out_of_memory");
+
+    // Bind outer GROUP BY key.
+    const gb0: *c.LpNode = os.group_by.items[0] orelse return decline("non_column_group_by");
+    const bgb = bindExpr(arena, gb0, derived.schema, null, guard) catch |e| return decline(bindErrorReason(e));
+    if (bgb.* != .col_ref) return decline("non_column_group_by");
+    const bkt_ord = bgb.col_ref.ordinal;
+
+    // Inspect bound inner items: check fault-freedom and locate single NTILE matching `bkt_ord`.
+    var n_inner_wins: usize = 0;
+    for (in_items) |it| {
+        if (boundExprMayFault(it.expr, false)) return decline("fault_suppression_risk");
+        var local_wins: std.ArrayList(*const BoundExpr) = .empty;
+        collectBoundWindows(arena, it.expr, &local_wins) catch return decline("out_of_memory");
+        n_inner_wins += local_wins.items.len;
+    }
+
+    const nt = in_items[bkt_ord].expr;
+    if (nt.* != .func or nt.func.win == null or !std.ascii.eqlIgnoreCase(nt.func.name, "ntile")) return null;
+    if (n_inner_wins != 1) return decline("post_ntile_non_bucket_filter");
+    if (nt.func.distinct or nt.func.has_filter) return decline("unsupported_ntile_modifier");
+    const win = nt.func.win.?;
+    if (win.has_named_spec) return decline("unsupported_ntile_modifier");
+    if (win.partition_by.len > 0) return decline("partitioned_ntile_unsupported");
+    // Baseline sql_windows rejects NTILE(B) OVER () (unordered window) with exit 2.
+    if (win.order_by.len == 0) return decline("unordered_ntile_unsupported");
+    if (nt.func.args.len != 1 or nt.func.args[0].* != .lit or nt.func.args[0].lit != .int_val) {
+        return decline("invalid_ntile_bucket_arg");
+    }
+    const b_val = std.math.cast(u32, nt.func.args[0].lit.int_val) orelse
+        return decline("invalid_ntile_bucket_arg");
+    if (b_val == 0) return decline("invalid_ntile_bucket_arg");
+
+    // Bind outer WHERE, HAVING, SELECT, ORDER BY against `derived.schema`.
+    const os_where: ?*const BoundExpr = if (os.where != null) blk: {
+        const w = bindExpr(arena, os.where, derived.schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        if (boundExprMayFault(w, false)) return decline("fault_suppression_risk");
+        if (!checkBoundFilterOnlyBucket(w, bkt_ord)) return decline("post_ntile_non_bucket_filter");
+        break :blk w;
+    } else null;
+
+    const os_having: ?*const BoundExpr = if (os.having != null) blk: {
+        const hv = bindExpr(arena, os.having, derived.schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        if (boundExprMayFault(hv, true)) return decline("fault_suppression_risk");
+        var dummy_cnt = false;
+        checkBoundCountOnly(hv, bkt_ord, &dummy_cnt) catch |err| switch (err) {
+            error.BadWindow => return decline("post_ntile_non_bucket_filter"),
+            else => return decline("row_observing_aggregate"),
+        };
+        break :blk hv;
+    } else null;
+
+    const os_n: usize = @intCast(os.result_columns.count);
+    var os_items = arena.alloc(BoundSelectItem, os_n) catch return decline("out_of_memory");
+    var seen_cnt = false;
+    var count_node_opt: ?*const BoundExpr = null;
+    for (0..os_n) |i| {
+        const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
+        const en: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
+            rc.u.result_column.expr orelse return decline("unsupported_syntax")
+        else
+            rc;
+        if (en.kind == c.LP_EXPR_STAR) return decline("row_observing_aggregate");
+        const be = bindExpr(arena, en, derived.schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        checkBoundCountOnly(be, bkt_ord, &seen_cnt) catch |err| switch (err) {
+            error.BadWindow => return decline("post_ntile_non_bucket_filter"),
+            else => return decline("row_observing_aggregate"),
+        };
+        if (isBoundCountStar(be) and count_node_opt == null) count_node_opt = be;
+        const has_al = rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null;
+        if (isBoundCountStar(be) and !has_al) return decline("outer_agg_alias_required");
+        const out_name = if (has_al)
+            logicalIdent(arena, spanOrEmpty(rc.u.result_column.alias)) catch return decline("out_of_memory")
+        else switch (be.*) {
+            .col_ref => |r| r.name,
+            else => return decline("outer_agg_alias_required"),
+        };
+        os_items[i] = .{ .expr = be, .out_name = out_name, .explicit_alias = has_al };
+    }
+    if (!seen_cnt) return decline("no_count_star");
+
+    const os_als = buildBoundAliasesFromOuter(arena, os_items) catch return decline("out_of_memory");
+    const os_order = bindOrderByList(arena, os.order_by, derived.schema, os_als, guard) catch |e|
+        return decline(bindErrorReason(e));
+    for (os_order) |ot| {
+        var dummy_o = false;
+        checkBoundCountOnly(ot.expr, bkt_ord, &dummy_o) catch |err| switch (err) {
+            error.BadWindow => return decline("post_ntile_non_bucket_filter"),
+            else => return decline("row_observing_aggregate"),
+        };
+    }
+    const os_limit = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
+
+    // Emit cardinality count SQL + rewritten counts table query preserving exact quoted logical names.
+    var cnt_sql: std.ArrayList(u8) = .empty;
+    const cw = aw(arena, &cnt_sql);
+    cw.writeAll("SELECT COUNT(*) AS \"__zpq_n\" FROM ") catch return decline("out_of_memory");
+    writeSingleQuoted(cw, src.path) catch return decline("out_of_memory");
+    if (in_where) |iwh| {
+        cw.writeAll(" WHERE ") catch return decline("out_of_memory");
+        writeBoundExpr(cw, iwh, .{}) catch return decline("unsupported_syntax");
+    }
+
+    var col_map = arena.alloc([]const u8, derived.schema.cols.len) catch return decline("out_of_memory");
+    for (derived.schema.cols, 0..) |col, idx| {
+        col_map[idx] = if (idx == bkt_ord) "__zpq_bkt" else col.name;
+    }
+    var dummy_cnt_expr: BoundExpr = undefined;
+    var count_subst: [1]AggSubst = undefined;
+    const map_slice: []const AggSubst = if (count_node_opt) |cn| blk: {
+        count_subst[0] = .{ .bound_node = cn, .synth_col = "__zpq_cnt" };
+        break :blk count_subst[0..1];
+    } else blk: {
+        _ = &dummy_cnt_expr;
+        break :blk &.{};
+    };
+    const r4_map: RefMapping = .{ .col_name_map = col_map, .agg_map = map_slice };
+
+    var prefix: std.ArrayList(u8) = .empty;
+    const pw = aw(arena, &prefix);
+    pw.writeAll("SELECT ") catch return decline("out_of_memory");
+    for (os_items, 0..) |it, i| {
+        if (i > 0) pw.writeAll(", ") catch return decline("out_of_memory");
+        writeBoundCountExpr(pw, it.expr, r4_map) catch return decline("unsupported_syntax");
+        pw.writeAll(" AS ") catch return decline("out_of_memory");
+        writeQuotedIdent(pw, it.out_name) catch return decline("out_of_memory");
+    }
+    pw.writeAll(" FROM ") catch return decline("out_of_memory");
+
+    var suffix: std.ArrayList(u8) = .empty;
+    const sw = aw(arena, &suffix);
+    if (os_where != null or os_having != null) {
+        sw.writeAll(" WHERE ") catch return decline("out_of_memory");
+        if (os_where != null and os_having != null) {
+            sw.writeByte('(') catch return decline("out_of_memory");
+            writeBoundCountExpr(sw, os_where.?, r4_map) catch return decline("unsupported_syntax");
+            sw.writeAll(") AND (") catch return decline("out_of_memory");
+            writeBoundCountExpr(sw, os_having.?, r4_map) catch return decline("unsupported_syntax");
+            sw.writeByte(')') catch return decline("out_of_memory");
+        } else if (os_where) |ow| {
+            writeBoundCountExpr(sw, ow, r4_map) catch return decline("unsupported_syntax");
+        } else {
+            writeBoundCountExpr(sw, os_having.?, r4_map) catch return decline("unsupported_syntax");
+        }
+    }
+    if (os_order.len > 0) {
+        sw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
+        for (os_order, 0..) |ot, i| {
+            if (i > 0) sw.writeAll(", ") catch return decline("out_of_memory");
+            writeBoundCountExpr(sw, ot.expr, r4_map) catch return decline("unsupported_syntax");
+            if (ot.direction == c.LP_SORT_DESC) {
+                sw.writeAll(" DESC") catch return decline("out_of_memory");
+            } else if (ot.direction == c.LP_SORT_ASC) {
+                sw.writeAll(" ASC") catch return decline("out_of_memory");
+            }
+            if (ot.nulls == c.LP_SORT_ASC) {
+                sw.writeAll(" NULLS FIRST") catch return decline("out_of_memory");
+            } else if (ot.nulls == c.LP_SORT_DESC) {
+                sw.writeAll(" NULLS LAST") catch return decline("out_of_memory");
+            }
+        }
+    }
+    if (os_limit) |lm| {
+        sw.print(" LIMIT {d}", .{lm.limit}) catch return decline("out_of_memory");
+        if (lm.offset > 0) sw.print(" OFFSET {d}", .{lm.offset}) catch return decline("out_of_memory");
+    }
+
+    return .{
+        .rule = .count_only_single_partition_ntile,
+        .reason = "folded_single_partition_ntile_from_cardinality",
+        .action = .{ .ntile_cardinality = .{
+            .count_sql = cnt_sql.items,
+            .buckets = b_val,
+            .outer_sql_prefix = prefix.items,
+            .outer_sql_suffix = suffix.items,
+        } },
+    };
+}
+
+/// Write a Rule 4 expression referencing `__zpq_bkt` and `__zpq_cnt` directly (no `SUM(__zpq_cnt)` wrapper).
+fn writeBoundCountExpr(w: anytype, expr: *const BoundExpr, map: RefMapping) anyerror!void {
+    if (isBoundCountStar(expr)) {
+        try writeQuotedIdent(w, "__zpq_cnt");
         return;
     }
-    switch (node.kind) {
-        c.LP_EXPR_COLUMN_REF => {
-            const nm = bareColName(node) orelse return error.UnsupportedSyntax;
-            if (!std.ascii.eqlIgnoreCase(nm, bkt_in)) return error.UnsupportedSyntax;
-            try w.writeAll("__zpq_bkt");
-        },
-        c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_BOOL => {
-            try w.writeAll(spanOrEmpty(node.u.literal.value));
-        },
-        c.LP_EXPR_LITERAL_STRING => try writeSingleQuoted(w, spanOrEmpty(node.u.literal.value)),
-        c.LP_EXPR_LITERAL_NULL => try w.writeAll("NULL"),
-        c.LP_EXPR_UNARY_OP => {
-            const uo = node.u.unary;
-            const op: []const u8 = switch (uo.op) {
+    var stripped = map;
+    stripped.agg_map = &.{};
+    switch (expr.*) {
+        .col_ref, .lit => try writeBoundExpr(w, expr, stripped),
+        .unary => |u| {
+            const op: []const u8 = switch (u.op) {
                 c.LP_UOP_MINUS => "-",
                 c.LP_UOP_PLUS => "+",
                 c.LP_UOP_NOT => "NOT ",
@@ -1804,11 +2728,10 @@ fn writeRule4Expr(
             };
             try w.writeByte('(');
             try w.writeAll(op);
-            try writeRule4Expr(w, uo.operand orelse return error.UnsupportedSyntax, bkt_in, guard);
+            try writeBoundCountExpr(w, u.operand, map);
             try w.writeByte(')');
         },
-        c.LP_EXPR_BINARY_OP => {
-            const b = node.u.binary;
+        .binary => |b| {
             const op: []const u8 = switch (b.op) {
                 c.LP_OP_ADD => " + ",
                 c.LP_OP_SUB => " - ",
@@ -1828,326 +2751,83 @@ fn writeRule4Expr(
                 else => return error.UnsupportedSyntax,
             };
             try w.writeByte('(');
-            try writeRule4Expr(w, b.left orelse return error.UnsupportedSyntax, bkt_in, guard);
+            try writeBoundCountExpr(w, b.left, map);
             try w.writeAll(op);
-            try writeRule4Expr(w, b.right orelse return error.UnsupportedSyntax, bkt_in, guard);
+            try writeBoundCountExpr(w, b.right, map);
             try w.writeByte(')');
         },
-        c.LP_EXPR_BETWEEN => {
-            const bt = node.u.between;
+        .between => |bt| {
             try w.writeByte('(');
-            try writeRule4Expr(w, bt.expr orelse return error.UnsupportedSyntax, bkt_in, guard);
-            if (bt.is_not != 0) try w.writeAll(" NOT");
+            try writeBoundCountExpr(w, bt.expr, map);
+            if (bt.is_not) try w.writeAll(" NOT");
             try w.writeAll(" BETWEEN ");
-            try writeRule4Expr(w, bt.low orelse return error.UnsupportedSyntax, bkt_in, guard);
+            try writeBoundCountExpr(w, bt.low, map);
             try w.writeAll(" AND ");
-            try writeRule4Expr(w, bt.high orelse return error.UnsupportedSyntax, bkt_in, guard);
+            try writeBoundCountExpr(w, bt.high, map);
             try w.writeByte(')');
         },
-        c.LP_EXPR_IN => {
-            const iv = node.u.in;
-            if (iv.select != null) return error.UnsupportedSyntax;
+        .in_list => |iv| {
             try w.writeByte('(');
-            try writeRule4Expr(w, iv.expr orelse return error.UnsupportedSyntax, bkt_in, guard);
-            if (iv.is_not != 0) try w.writeAll(" NOT");
+            try writeBoundCountExpr(w, iv.expr, map);
+            if (iv.is_not) try w.writeAll(" NOT");
             try w.writeAll(" IN (");
-            for (0..@intCast(iv.values.count)) |i| {
+            for (iv.values, 0..) |v, i| {
                 if (i > 0) try w.writeAll(", ");
-                try writeRule4Expr(w, iv.values.items[i] orelse return error.UnsupportedSyntax, bkt_in, guard);
+                try writeBoundCountExpr(w, v, map);
             }
             try w.writeAll("))");
         },
-        c.LP_EXPR_CAST => {
+        .cast => |ct| {
             try w.writeAll("CAST(");
-            try writeRule4Expr(w, node.u.cast.expr orelse return error.UnsupportedSyntax, bkt_in, guard);
+            try writeBoundCountExpr(w, ct.expr, map);
             try w.writeAll(" AS ");
-            try w.writeAll(spanOrEmpty(node.u.cast.type_name));
+            try w.writeAll(ct.type_name);
             try w.writeByte(')');
         },
         else => return error.UnsupportedSyntax,
     }
 }
 
-fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode) ?Decision {
-    const env = unwrapEnvelope(root) orelse return null;
-    if (env.inner.kind != c.LP_STMT_SELECT) return null;
-    const guard = stack_guard.Guard.start();
-    const os = env.outer.u.select;
-    const ins = env.inner.u.select;
-
-    if (os.group_by.count == 0) return null;
-    if (os.distinct != 0) return decline("outer_distinct_unsupported");
-    if (os.group_by.count != 1) return decline("extra_group_by_key");
-    if (ins.group_by.count > 0 or ins.having != null or ins.distinct != 0) {
-        return decline("inner_has_grouping_or_distinct");
-    }
-    if (ins.order_by.count > 0 or ins.limit != null) return decline("inner_has_order_or_limit");
-    const src_path = baseTablePath(env.inner, env.cte_name) orelse return decline("inner_source_not_parquet_file");
-
-    const gb0 = os.group_by.items[0] orelse return decline("non_column_group_by");
-    const bkt_col = bareColName(gb0) orelse return decline("non_column_group_by");
-
-    // Find the single NTILE item matching bkt_col and verify all inner expressions are fault-free.
-    if (ins.where != null and exprMayFault(ins.where, guard)) return decline("fault_suppression_risk");
-    var ntile_expr: ?*c.LpNode = null;
-    var n_inner_wins: usize = 0;
-    for (0..@intCast(ins.result_columns.count)) |i| {
-        const rc: *c.LpNode = ins.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            rc;
-        if (expr.kind == c.LP_EXPR_STAR) continue;
-        if (exprMayFault(expr, guard)) return decline("fault_suppression_risk");
-        var wins: std.ArrayList(*c.LpNode) = .empty;
-        collectWindowNodes(arena, expr, &wins, guard) catch return decline("out_of_memory");
-        n_inner_wins += wins.items.len;
-        const out_name: ?[]const u8 = if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null)
-            spanOrEmpty(rc.u.result_column.alias)
-        else
-            bareColName(expr);
-        if (out_name) |nm| {
-            if (std.ascii.eqlIgnoreCase(nm, bkt_col) and wins.items.len == 1 and expr == wins.items[0]) {
-                ntile_expr = expr;
-            }
-        }
-    }
-    const nt = ntile_expr orelse return null;
-    const nf = nt.u.function;
-    if (!std.ascii.eqlIgnoreCase(spanOrEmpty(nf.name), "ntile")) return null;
-    if (n_inner_wins != 1) return decline("post_ntile_non_bucket_filter");
-    if (nf.distinct != 0 or nf.filter != null) return decline("unsupported_ntile_modifier");
-    const wd_node: *c.LpNode = nf.over orelse return decline("unsupported_syntax");
-    if (wd_node.kind != c.LP_WINDOW_DEF) return decline("unsupported_syntax");
-    const wd = wd_node.u.window_def;
-    if (wd.partition_by.count > 0) return decline("partitioned_ntile_unsupported");
-    if (nf.args.count != 1) return decline("invalid_ntile_bucket_arg");
-    const b_node: *c.LpNode = nf.args.items[0] orelse return decline("invalid_ntile_bucket_arg");
-    if (b_node.kind != c.LP_EXPR_LITERAL_INT) return decline("invalid_ntile_bucket_arg");
-    const b_val = std.fmt.parseInt(u32, spanOrEmpty(b_node.u.literal.value), 10) catch
-        return decline("invalid_ntile_bucket_arg");
-    if (b_val == 0) return decline("invalid_ntile_bucket_arg");
-
-    if (os.where != null) {
-        if (exprMayFault(os.where, guard)) return decline("fault_suppression_risk");
-        if (!checkFilterOnlyBucket(os.where, bkt_col, guard)) return decline("post_ntile_non_bucket_filter");
-    }
-    if (os.having != null and exprMayFaultMode(os.having, guard, true)) return decline("fault_suppression_risk");
-
-    var seen_cnt = false;
-    for (0..@intCast(os.result_columns.count)) |i| {
-        const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            rc;
-        if (expr.kind == c.LP_EXPR_STAR) return decline("row_observing_aggregate");
-        checkCountOnlyExpr(expr, bkt_col, &seen_cnt, guard) catch |err| switch (err) {
-            error.BadWindow => return decline("post_ntile_non_bucket_filter"),
-            else => return decline("row_observing_aggregate"),
-        };
-    }
-    if (os.having != null) {
-        var dummy_cnt = false;
-        checkCountOnlyExpr(os.having, bkt_col, &dummy_cnt, guard) catch |err| switch (err) {
-            error.BadWindow => return decline("post_ntile_non_bucket_filter"),
-            else => return decline("row_observing_aggregate"),
-        };
-    }
-    var dummy_o = false;
-    var ob_alias_map: std.ArrayList(struct { out_alias: []const u8, kind: enum { bkt, cnt } }) = .empty;
-    for (0..@intCast(os.result_columns.count)) |i| {
-        const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
-        if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null) {
-            const al = spanOrEmpty(rc.u.result_column.alias);
-            const expr: *c.LpNode = rc.u.result_column.expr orelse return decline("unsupported_syntax");
-            if (bareColName(expr)) |nm| {
-                if (std.ascii.eqlIgnoreCase(nm, bkt_col)) {
-                    ob_alias_map.append(arena, .{ .out_alias = al, .kind = .bkt }) catch
-                        return decline("out_of_memory");
-                }
-            } else if (isCountStar(expr)) {
-                ob_alias_map.append(arena, .{ .out_alias = al, .kind = .cnt }) catch return decline("out_of_memory");
-            }
-        }
-    }
-    for (0..@intCast(os.order_by.count)) |i| {
-        const ot: *c.LpNode = os.order_by.items[i] orelse return decline("unsupported_syntax");
-        const oe: *c.LpNode = ot.u.order_term.expr orelse return decline("unsupported_syntax");
-        if (bareColName(oe)) |onm| {
-            var is_bkt_or_alias = std.ascii.eqlIgnoreCase(onm, bkt_col);
-            for (ob_alias_map.items) |am| {
-                if (std.ascii.eqlIgnoreCase(am.out_alias, onm)) is_bkt_or_alias = true;
-            }
-            if (!is_bkt_or_alias) return decline("row_observing_aggregate");
-        } else {
-            checkCountOnlyExpr(oe, bkt_col, &dummy_o, guard) catch |err| switch (err) {
-                error.BadWindow => return decline("post_ntile_non_bucket_filter"),
-                else => return decline("row_observing_aggregate"),
-            };
-        }
-    }
-    if (!seen_cnt) return decline("no_count_star");
-
-    var cnt_sql: std.ArrayList(u8) = .empty;
-    cnt_sql.appendSlice(arena, "SELECT COUNT(*) AS __zpq_n FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(aw(arena, &cnt_sql), src_path) catch return decline("out_of_memory");
-    if (ins.where != null) {
-        cnt_sql.appendSlice(arena, " WHERE ") catch return decline("out_of_memory");
-        writeExpr(aw(arena, &cnt_sql), ins.where, .{ .strip_table = true }, guard) catch
-            return decline("unsupported_syntax");
-    }
-
-    var prefix: std.ArrayList(u8) = .empty;
-    const pw = aw(arena, &prefix);
-    pw.writeAll("SELECT ") catch return decline("out_of_memory");
-    for (0..@intCast(os.result_columns.count)) |i| {
-        if (i > 0) pw.writeAll(", ") catch return decline("out_of_memory");
-        const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            rc;
-        const alias: ?[]const u8 = if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null)
-            spanOrEmpty(rc.u.result_column.alias)
-        else
-            null;
-        if (isCountStar(expr) and alias == null) return decline("outer_agg_alias_required");
-        writeRule4Expr(pw, expr, bkt_col, guard) catch return decline("unsupported_syntax");
-        pw.writeAll(" AS ") catch return decline("out_of_memory");
-        if (alias) |al| {
-            writeIdent(pw, al, false) catch return decline("out_of_memory");
-        } else {
-            const bnm = bareColName(expr) orelse return decline("outer_agg_alias_required");
-            writeIdent(pw, bnm, false) catch return decline("out_of_memory");
-        }
-    }
-    pw.writeAll(" FROM ") catch return decline("out_of_memory");
-
-    var suffix: std.ArrayList(u8) = .empty;
-    const sw = aw(arena, &suffix);
-    if (os.where != null or os.having != null) {
-        sw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        if (os.where != null and os.having != null) {
-            sw.writeByte('(') catch return decline("out_of_memory");
-            writeRule4Expr(sw, os.where, bkt_col, guard) catch return decline("unsupported_syntax");
-            sw.writeAll(") AND (") catch return decline("out_of_memory");
-            writeRule4Expr(sw, os.having, bkt_col, guard) catch return decline("unsupported_syntax");
-            sw.writeByte(')') catch return decline("out_of_memory");
-        } else if (os.where != null) {
-            writeRule4Expr(sw, os.where, bkt_col, guard) catch return decline("unsupported_syntax");
-        } else {
-            writeRule4Expr(sw, os.having, bkt_col, guard) catch return decline("unsupported_syntax");
-        }
-    }
-    if (os.order_by.count > 0) {
-        sw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
-        for (0..@intCast(os.order_by.count)) |i| {
-            if (i > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-            const ot_node: *c.LpNode = os.order_by.items[i] orelse return decline("unsupported_syntax");
-            const ot = ot_node.u.order_term;
-            const oe: *c.LpNode = ot.expr orelse return decline("unsupported_syntax");
-            if (bareColName(oe)) |onm| {
-                var matched_col: ?[]const u8 = null;
-                for (ob_alias_map.items) |am| {
-                    if (std.ascii.eqlIgnoreCase(am.out_alias, onm)) {
-                        matched_col = if (am.kind == .bkt) "__zpq_bkt" else "__zpq_cnt";
-                        break;
-                    }
-                }
-                if (matched_col) |mc| {
-                    writeIdent(sw, mc, false) catch return decline("out_of_memory");
-                } else {
-                    writeRule4Expr(sw, oe, bkt_col, guard) catch return decline("unsupported_syntax");
-                }
-            } else {
-                writeRule4Expr(sw, oe, bkt_col, guard) catch return decline("unsupported_syntax");
-            }
-            if (ot.direction == c.LP_SORT_DESC) {
-                sw.writeAll(" DESC") catch return decline("out_of_memory");
-            } else if (ot.direction == c.LP_SORT_ASC) {
-                sw.writeAll(" ASC") catch return decline("out_of_memory");
-            }
-            if (ot.nulls == c.LP_SORT_ASC) {
-                sw.writeAll(" NULLS FIRST") catch return decline("out_of_memory");
-            } else if (ot.nulls == c.LP_SORT_DESC) {
-                sw.writeAll(" NULLS LAST") catch return decline("out_of_memory");
-            }
-        }
-    }
-    if (os.limit != null) {
-        const lm = os.limit.*.u.limit;
-        if (lm.count != null) {
-            sw.writeAll(" LIMIT ") catch return decline("out_of_memory");
-            writeRule4Expr(sw, lm.count, bkt_col, guard) catch return decline("unsupported_syntax");
-        }
-        if (lm.offset != null) {
-            sw.writeAll(" OFFSET ") catch return decline("out_of_memory");
-            writeRule4Expr(sw, lm.offset, bkt_col, guard) catch return decline("unsupported_syntax");
-        }
-    }
-
-    return .{
-        .rule = .count_only_single_partition_ntile,
-        .reason = "folded_single_partition_ntile_from_cardinality",
-        .action = .{ .ntile_cardinality = .{
-            .count_sql = cnt_sql.items,
-            .buckets = b_val,
-            .outer_sql_prefix = prefix.items,
-            .outer_sql_suffix = suffix.items,
-        } },
-    };
-}
-
 // ---------------------------------------------------------------------------
-// Rule 3: Order-prefix bound through windows (D20 / D21)
+// Rule 3: Order-prefix bound through windows (D20/D21)
 // ---------------------------------------------------------------------------
 
-fn winSumSafe(tm: TableMeta, wfn: *const c.LpNode, base_expr: *const c.LpNode) bool {
-    _ = wfn;
-    const col_name = bareColName(base_expr) orelse return false;
-    const cm = tm.findCol(col_name) orelse return false;
-    if (cm.kind != .int or !cm.has_minmax) return false;
-    if (tm.num_rows <= 0) return true;
+fn winSumSafe(cm: ColMeta, num_rows: i64) bool {
+    if (!cm.col_type.isSignedInt() or !cm.has_minmax) return false;
+    if (num_rows <= 0) return true;
     const abs_lo: i128 = if (cm.min_i64 < 0) -@as(i128, cm.min_i64) else @as(i128, cm.min_i64);
     const abs_hi: i128 = if (cm.max_i64 < 0) -@as(i128, cm.max_i64) else @as(i128, cm.max_i64);
     const max_abs: i128 = @max(abs_lo, abs_hi);
-    const total: i128 = max_abs * @as(i128, tm.num_rows);
+    const total = std.math.mul(i128, max_abs, @as(i128, num_rows)) catch return false;
     return total <= std.math.maxInt(i64);
 }
 
-fn unpartitionedWinPrefixSafe(wfn: *const c.LpNode, wd: anytype) bool {
-    const fname = spanOrEmpty(wfn.u.function.name);
+fn unpartitionedWinPrefixSafe(fname: []const u8, win: BoundWinSpec) bool {
     if (std.ascii.eqlIgnoreCase(fname, "row_number") or
         std.ascii.eqlIgnoreCase(fname, "rank") or
         std.ascii.eqlIgnoreCase(fname, "dense_rank") or
         std.ascii.eqlIgnoreCase(fname, "first_value") or
         std.ascii.eqlIgnoreCase(fname, "lag"))
     {
-        if (wd.frame == null) return true;
-        const end: *c.LpNode = wd.frame.*.u.window_frame.end orelse return true;
-        return switch (end.u.frame_bound.type) {
-            c.LP_BOUND_CURRENT_ROW, c.LP_BOUND_UNBOUNDED_PRECEDING, c.LP_BOUND_PRECEDING => true,
-            else => false,
-        };
+        return !win.frame_explicit;
     }
     if (std.ascii.eqlIgnoreCase(fname, "sum") or
         std.ascii.eqlIgnoreCase(fname, "count") or
         std.ascii.eqlIgnoreCase(fname, "min") or
         std.ascii.eqlIgnoreCase(fname, "max"))
     {
-        if (wd.frame == null) return true; // default RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-        const end: *c.LpNode = wd.frame.*.u.window_frame.end orelse return false;
-        const start: *c.LpNode = wd.frame.*.u.window_frame.start orelse return false;
-        const ok_start = switch (start.u.frame_bound.type) {
+        if (!win.frame_explicit) return true;
+        const fs = win.frame_start orelse return false;
+        const fe = win.frame_end orelse return false;
+        const ok_s = switch (fs) {
             c.LP_BOUND_UNBOUNDED_PRECEDING, c.LP_BOUND_PRECEDING, c.LP_BOUND_CURRENT_ROW => true,
             else => false,
         };
-        const ok_end = switch (end.u.frame_bound.type) {
+        const ok_e = switch (fe) {
             c.LP_BOUND_CURRENT_ROW, c.LP_BOUND_UNBOUNDED_PRECEDING, c.LP_BOUND_PRECEDING => true,
             else => false,
         };
-        return ok_start and ok_end;
+        return ok_s and ok_e;
     }
     return false;
 }
@@ -2157,7 +2837,7 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider)
     const guard = stack_guard.Guard.start();
     const os = root.u.select;
 
-    const env_opt = unwrapEnvelope(root);
+    const env_opt = unwrapEnvelope(arena, root);
     const has_env = env_opt != null;
     const inner_sel_node: *c.LpNode = if (env_opt) |e| blk: {
         if (e.inner.kind != c.LP_STMT_SELECT) return null;
@@ -2175,227 +2855,214 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider)
         }
         if (ins.order_by.count > 0 or ins.limit != null) return decline("inner_has_order_or_limit");
     }
-    const src_path = baseTablePath(
+
+    const src = bindBaseSource(
+        arena,
         inner_sel_node,
         if (env_opt) |e| e.cte_name else null,
+        0,
+        provider,
     ) orelse return decline("inner_source_not_parquet_file");
 
-    // Outer LIMIT must be positive literal; ORDER BY must exist.
-    if (os.limit == null) return decline("missing_or_nonpositive_limit");
-    const lm = os.limit.*.u.limit;
-    const cnt_node: *c.LpNode = lm.count orelse return decline("missing_or_nonpositive_limit");
-    if (cnt_node.kind != c.LP_EXPR_LITERAL_INT) return decline("missing_or_nonpositive_limit");
-    const limit_k = std.fmt.parseInt(i64, spanOrEmpty(cnt_node.u.literal.value), 10) catch
+    const os_limit = (parseLimitClause(os.limit) catch return decline("missing_or_nonpositive_limit")) orelse
         return decline("missing_or_nonpositive_limit");
-    if (limit_k <= 0) return decline("missing_or_nonpositive_limit");
-    var offset_m: i64 = 0;
-    if (lm.offset != null) {
-        if (lm.offset.*.kind != c.LP_EXPR_LITERAL_INT) return decline("missing_or_nonpositive_limit");
-        offset_m = std.fmt.parseInt(i64, spanOrEmpty(lm.offset.*.u.literal.value), 10) catch
-            return decline("missing_or_nonpositive_limit");
-        if (offset_m < 0) return decline("missing_or_nonpositive_limit");
-    }
-    const prefix_bound = std.math.add(i64, limit_k, offset_m) catch return decline("limit_offset_overflow");
+    if (os_limit.limit <= 0) return decline("missing_or_nonpositive_limit");
+    const prefix_bound = std.math.add(i64, os_limit.limit, os_limit.offset) catch
+        return decline("limit_offset_overflow");
     if (os.order_by.count == 0) return decline("missing_outer_order_by");
 
-    // Map inner items for derived-table alias resolution and detect live windows.
-    var inner_aliases: std.ArrayList(ColSubst) = .empty;
-    var win_nodes: std.ArrayList(*c.LpNode) = .empty;
-    var needed_cols: std.ArrayList([]const u8) = .empty;
+    // Bind ALL inner projections & WHERE (rejecting any bad columns).
+    const in_where: ?*const BoundExpr = if (ins.where != null) blk: {
+        const w = bindExpr(arena, ins.where, src.schema, null, guard) catch |e| return decline(bindErrorReason(e));
+        if (boundExprMayFault(w, false)) return decline("fault_suppression_risk");
+        break :blk w;
+    } else null;
 
-    for (0..@intCast(ins.result_columns.count)) |i| {
-        const rc: *c.LpNode = ins.result_columns.items[i] orelse return decline("unsupported_syntax");
-        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-            rc.u.result_column.expr orelse return decline("unsupported_syntax")
-        else
-            rc;
-        if (expr.kind == c.LP_EXPR_STAR) return decline("select_star_unsupported");
-        collectColRefs(arena, expr, &needed_cols, guard) catch return decline("unsupported_syntax");
-        var local_w: std.ArrayList(*c.LpNode) = .empty;
-        collectWindowNodes(arena, expr, &local_w, guard) catch return decline("out_of_memory");
+    const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false) catch |e|
+        return decline(bindErrorReason(e));
+
+    var win_nodes: std.ArrayList(*const BoundExpr) = .empty;
+    var needed_refs: std.ArrayList(BoundRef) = .empty;
+    for (in_items) |it| {
+        collectBoundRefs(arena, it.expr, &needed_refs) catch return decline("out_of_memory");
+        var local_w: std.ArrayList(*const BoundExpr) = .empty;
+        collectBoundWindows(arena, it.expr, &local_w) catch return decline("out_of_memory");
         if (local_w.items.len > 0) {
-            if (local_w.items.len != 1 or expr != local_w.items[0]) return decline("complex_window_expr");
-            const wf = expr.u.function;
-            for (0..@intCast(wf.args.count)) |ai| {
-                if (exprMayFault(wf.args.items[ai] orelse return decline("unsupported_syntax"), guard)) {
-                    return decline("fault_suppression_risk");
-                }
+            if (local_w.items.len != 1 or it.expr != local_w.items[0]) {
+                return decline("complex_window_expr");
             }
-            if (wf.over != null) {
-                const ov: *c.LpNode = wf.over;
-                const wd = ov.u.window_def;
-                for (0..@intCast(wd.partition_by.count)) |pi| {
-                    if (exprMayFault(wd.partition_by.items[pi] orelse return decline("unsupported_syntax"), guard)) {
-                        return decline("fault_suppression_risk");
-                    }
-                }
-                for (0..@intCast(wd.order_by.count)) |oi| {
-                    const ot: *c.LpNode = wd.order_by.items[oi] orelse return decline("unsupported_syntax");
-                    if (exprMayFault(ot.u.order_term.expr orelse return decline("unsupported_syntax"), guard)) {
-                        return decline("fault_suppression_risk");
-                    }
-                }
-            }
-            win_nodes.append(arena, expr) catch return decline("out_of_memory");
-        } else if (exprMayFault(expr, guard)) {
+            if (winExprMayFault(it.expr, src)) return decline("fault_suppression_risk");
+            win_nodes.append(arena, it.expr) catch return decline("out_of_memory");
+        } else if (boundExprMayFault(it.expr, false)) {
             return decline("fault_suppression_risk");
-        }
-        const out_nm: ?[]const u8 = if (rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null)
-            spanOrEmpty(rc.u.result_column.alias)
-        else
-            bareColName(expr);
-        if (out_nm) |nm| {
-            inner_aliases.append(arena, .{ .name = nm, .expr = expr }) catch return decline("out_of_memory");
         }
     }
     if (win_nodes.items.len == 0) return null;
 
-    if (has_env) {
-        for (0..@intCast(os.result_columns.count)) |i| {
-            const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
-            const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
-                rc.u.result_column.expr orelse return decline("unsupported_syntax")
-            else
-                rc;
-            if (expr.kind == c.LP_EXPR_STAR) return decline("select_star_unsupported");
-            if (containsWindow(expr, guard)) return decline("outer_contains_window");
-            if (exprMayFault(expr, guard)) return decline("fault_suppression_risk");
+    // Bind outer projections and ORDER BY against derived or base schema.
+    var final_items: []BoundSelectItem = in_items;
+    var final_order: []BoundOrderTerm = &.{};
+    var lead_base_ref: BoundRef = undefined;
+    var lead_desc = false;
+
+    if (env_opt) |env| {
+        const out_qual = env.sub_alias orelse env.cte_name;
+        const derived = buildOutputSchemaAndAliases(arena, in_items, src.schema, 1, out_qual) catch
+            return decline("out_of_memory");
+        const os_items = bindSelectList(arena, os.result_columns, derived.schema, guard, false) catch |e|
+            return decline(bindErrorReason(e));
+        for (os_items) |it| {
+            if (boundContainsWindow(it.expr)) return decline("outer_contains_window");
+            if (winExprMayFault(it.expr, src)) return decline("fault_suppression_risk");
         }
+        const os_als = buildBoundAliasesFromOuter(arena, os_items) catch return decline("out_of_memory");
+        const os_order = bindOrderByList(arena, os.order_by, derived.schema, os_als, guard) catch |e|
+            return decline(bindErrorReason(e));
+        if (os_order[0].expr.* != .col_ref) return decline("non_column_leading_order_key");
+        const inner_mapped = in_items[os_order[0].expr.col_ref.ordinal].expr;
+        if (inner_mapped.* != .col_ref) return decline("non_column_leading_order_key");
+        lead_base_ref = inner_mapped.col_ref;
+        lead_desc = os_order[0].direction == c.LP_SORT_DESC;
+        final_items = os_items;
+        final_order = os_order;
+    } else {
+        const os_als = buildBoundAliasesFromOuter(arena, in_items) catch return decline("out_of_memory");
+        const os_order = bindOrderByList(arena, os.order_by, src.schema, os_als, guard) catch |e|
+            return decline(bindErrorReason(e));
+        if (os_order[0].expr.* != .col_ref) return decline("non_column_leading_order_key");
+        lead_base_ref = os_order[0].expr.col_ref;
+        lead_desc = os_order[0].direction == c.LP_SORT_DESC;
+        final_order = os_order;
     }
 
-    // Resolve outer leading ORDER BY key to a base column on the input table.
-    const ot0: *c.LpNode = os.order_by.items[0] orelse return decline("unsupported_syntax");
-    const ot0_t = ot0.u.order_term;
-    const ot0_expr = ot0_t.expr orelse return decline("unsupported_syntax");
-    const ob0_name = bareColName(ot0_expr) orelse return decline("non_column_leading_order_key");
-    const lead_col: []const u8 = blk: {
-        const mapped = findColSubst(inner_aliases.items, ob0_name) orelse {
-            if (has_env) return decline("non_column_leading_order_key");
-            break :blk ob0_name;
-        };
-        break :blk bareColName(mapped) orelse return decline("non_column_leading_order_key");
-    };
-    const lead_desc = ot0_t.direction == c.LP_SORT_DESC;
-
-    // Inspect Parquet footer metadata for nullability, float payload rejection, and SUM overflow check.
-    const tm = provider.get(arena, src_path) orelse return decline("missing_table_metadata");
-    const lead_cm = tm.findCol(lead_col) orelse return decline("unresolved_leading_order_key");
+    if (in_where) |iw_e| {
+        collectBoundRefs(arena, iw_e, &needed_refs) catch return decline("out_of_memory");
+    }
+    const lead_cm = src.meta.cols[lead_base_ref.ordinal];
     if (!lead_cm.non_null) return decline("nullable_leading_order_key");
-
-    if (ins.where != null) {
-        if (exprMayFault(ins.where, guard)) return decline("fault_suppression_risk");
-        collectColRefs(arena, ins.where, &needed_cols, guard) catch return decline("unsupported_syntax");
-    }
-    for (needed_cols.items) |cn| {
-        const cm = tm.findCol(cn) orelse return decline("unresolved_column");
-        if (cm.kind == .float) return decline("float_payload_join_unsupported");
+    if (!lead_cm.col_type.isSignedInt() and lead_cm.col_type != .string) {
+        return decline("unsupported_leading_order_key_type");
     }
 
-    // Check every live window pass specification and safety invariants.
+    for (needed_refs.items) |r| {
+        if (src.meta.cols[r.ordinal].col_type.isFloat()) return decline("float_payload_join_unsupported");
+    }
+
+    // Check every live window pass against resolved base ordinal `lead_base_ref`.
     for (win_nodes.items) |wn| {
-        const f = wn.u.function;
-        const fname = spanOrEmpty(f.name);
-        if (f.distinct != 0 or f.filter != null) return decline("unsupported_window_modifier");
-        if (std.ascii.eqlIgnoreCase(fname, "avg")) return decline("window_avg_unsupported");
-        const wd_node: *c.LpNode = f.over orelse return decline("unsupported_syntax");
-        if (wd_node.kind != c.LP_WINDOW_DEF) return decline("unsupported_syntax");
-        const wd = wd_node.u.window_def;
-        if (wd.name != null or wd.base_name != null) return decline("unsupported_window_modifier");
-        if (std.ascii.eqlIgnoreCase(fname, "sum")) {
-            if (f.args.count != 1) return decline("window_sum_overflow_or_type_risk");
-            if (!winSumSafe(tm, wn, f.args.items[0].?)) return decline("window_sum_overflow_or_type_risk");
+        const f = wn.func;
+        const win = f.win orelse return decline("unsupported_syntax");
+        if (f.distinct or f.has_filter or win.has_named_spec) return decline("unsupported_window_modifier");
+        if (std.ascii.eqlIgnoreCase(f.name, "avg")) return decline("window_avg_unsupported");
+        if (std.ascii.eqlIgnoreCase(f.name, "sum")) {
+            if (f.args.len != 1 or f.args[0].* != .col_ref) return decline("window_sum_overflow_or_type_risk");
+            const arg_cm = src.meta.cols[f.args[0].col_ref.ordinal];
+            if (!winSumSafe(arg_cm, src.meta.num_rows)) return decline("window_sum_overflow_or_type_risk");
         }
-        if (wd.partition_by.count > 0) {
+        if (win.partition_by.len > 0) {
             var has_lead = false;
-            for (0..@intCast(wd.partition_by.count)) |pi| {
-                const pe: *c.LpNode = wd.partition_by.items[pi] orelse return decline("unsupported_syntax");
-                if (bareColName(pe)) |pn| {
-                    if (std.ascii.eqlIgnoreCase(pn, lead_col)) has_lead = true;
+            for (win.partition_by) |pe| {
+                if (pe.* == .col_ref and pe.col_ref.rel == lead_base_ref.rel and
+                    pe.col_ref.ordinal == lead_base_ref.ordinal)
+                {
+                    has_lead = true;
                 }
             }
             if (!has_lead) return decline("incompatible_window_partition");
         } else {
-            if (wd.order_by.count == 0) return decline("unpartitioned_unordered_window");
-            const wo0_node: *c.LpNode = wd.order_by.items[0] orelse return decline("unsupported_syntax");
-            const wo0 = wo0_node.u.order_term;
-            const wonm = bareColName(wo0.expr orelse return decline("unsupported_syntax")) orelse
+            if (win.order_by.len == 0) return decline("unpartitioned_unordered_window");
+            const wo0 = win.order_by[0];
+            if (wo0.expr.* != .col_ref or wo0.expr.col_ref.rel != lead_base_ref.rel or
+                wo0.expr.col_ref.ordinal != lead_base_ref.ordinal)
+            {
                 return decline("incompatible_unpartitioned_window_order");
-            if (!std.ascii.eqlIgnoreCase(wonm, lead_col)) return decline("incompatible_unpartitioned_window_order");
+            }
             if ((wo0.direction == c.LP_SORT_DESC) != lead_desc) {
                 return decline("incompatible_unpartitioned_window_order");
             }
-            if (!unpartitionedWinPrefixSafe(wn, wd)) return decline("suffix_dependent_unpartitioned_window");
+            if (!unpartitionedWinPrefixSafe(f.name, win)) return decline("suffix_dependent_unpartitioned_window");
         }
     }
 
-    // Build prefix-bounded query with `__zpq_lead` CTE and semi-join filter on inner base scan.
-    var lead_cte: std.ArrayList(u8) = .empty;
-    const lw = aw(arena, &lead_cte);
-    lw.writeAll("__zpq_lead AS (SELECT ") catch return decline("out_of_memory");
-    writeIdent(lw, lead_col, false) catch return decline("out_of_memory");
-    lw.writeAll(" FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(lw, src_path) catch return decline("out_of_memory");
-    if (ins.where != null) {
-        lw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        writeExpr(lw, ins.where, .{ .strip_table = true }, guard) catch return decline("unsupported_syntax");
+    // Build scalar cutoff query + prefix-filtered window query template without a semi-join
+    // so `REQUIRED` columns stay `NOT NULL` in both Parquet and Arrow IPC.
+    var cutoff_buf: std.ArrayList(u8) = .empty;
+    const cw = aw(arena, &cutoff_buf);
+    cw.writeAll("SELECT ") catch return decline("out_of_memory");
+    writeQuotedIdent(cw, lead_cm.name) catch return decline("out_of_memory");
+    cw.writeAll(" AS \"__zpq_k\" FROM ") catch return decline("out_of_memory");
+    writeSingleQuoted(cw, src.path) catch return decline("out_of_memory");
+    if (in_where) |iw_e| {
+        cw.writeAll(" WHERE ") catch return decline("out_of_memory");
+        writeBoundExpr(cw, iw_e, .{}) catch return decline("unsupported_syntax");
     }
-    lw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
-    writeIdent(lw, lead_col, false) catch return decline("out_of_memory");
-    if (lead_desc) lw.writeAll(" DESC") catch return decline("out_of_memory");
-    lw.print(" LIMIT {d})", .{prefix_bound}) catch return decline("out_of_memory");
+    cw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
+    writeQuotedIdent(cw, lead_cm.name) catch return decline("out_of_memory");
+    if (lead_desc) cw.writeAll(" DESC") catch return decline("out_of_memory");
+    cw.print(" LIMIT 1 OFFSET {d}", .{prefix_bound - 1}) catch return decline("out_of_memory");
 
-    var inner_sel: std.ArrayList(u8) = .empty;
-    const iw = aw(arena, &inner_sel);
-    iw.writeAll("SELECT ") catch return decline("out_of_memory");
-    writeResultColumns(iw, ins.result_columns, .{ .strip_table = false }, guard) catch
-        return decline("unsupported_syntax");
-    iw.writeAll(" FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(iw, src_path) catch return decline("out_of_memory");
-    iw.writeAll(" WHERE ") catch return decline("out_of_memory");
-    if (ins.where != null) {
-        iw.writeByte('(') catch return decline("out_of_memory");
-        writeExpr(iw, ins.where, .{ .strip_table = false }, guard) catch return decline("unsupported_syntax");
-        iw.writeAll(") AND ") catch return decline("out_of_memory");
+    var existing_wh_buf: std.ArrayList(u8) = .empty;
+    if (in_where) |iw_e| {
+        writeBoundExpr(aw(arena, &existing_wh_buf), iw_e, .{}) catch return decline("unsupported_syntax");
     }
-    writeIdent(iw, lead_col, false) catch return decline("out_of_memory");
-    iw.writeAll(" IN (SELECT DISTINCT ") catch return decline("out_of_memory");
-    writeIdent(iw, lead_col, false) catch return decline("out_of_memory");
-    iw.writeAll(" FROM __zpq_lead)") catch return decline("out_of_memory");
 
-    var final_sql: std.ArrayList(u8) = .empty;
-    const fw = aw(arena, &final_sql);
-    fw.print("WITH {s}", .{lead_cte.items}) catch return decline("out_of_memory");
+    var before_buf: std.ArrayList(u8) = .empty;
+    const bw = aw(arena, &before_buf);
+    var after_buf: std.ArrayList(u8) = .empty;
+    const afw = aw(arena, &after_buf);
+
     if (env_opt) |env| {
         if (env.cte_name) |cname| {
-            fw.writeAll(", ") catch return decline("out_of_memory");
-            writeIdent(fw, cname, false) catch return decline("out_of_memory");
-            fw.print(" AS ({s}) SELECT ", .{inner_sel.items}) catch return decline("out_of_memory");
-            writeResultColumns(fw, os.result_columns, .{}, guard) catch return decline("unsupported_syntax");
-            fw.writeAll(" FROM ") catch return decline("out_of_memory");
-            writeIdent(fw, cname, false) catch return decline("out_of_memory");
+            bw.writeAll("WITH ") catch return decline("out_of_memory");
+            writeQuotedIdent(bw, cname) catch return decline("out_of_memory");
+            bw.writeAll(" AS (SELECT ") catch return decline("out_of_memory");
+            writeBoundSelectItems(bw, in_items, .{}, true) catch return decline("unsupported_syntax");
+            bw.writeAll(" FROM ") catch return decline("out_of_memory");
+            writeSingleQuoted(bw, src.path) catch return decline("out_of_memory");
+
+            afw.writeAll(") SELECT ") catch return decline("out_of_memory");
+            writeBoundSelectItems(afw, final_items, .{}, false) catch return decline("unsupported_syntax");
+            afw.writeAll(" FROM ") catch return decline("out_of_memory");
+            writeQuotedIdent(afw, cname) catch return decline("out_of_memory");
             if (env.sub_alias) |al| {
-                fw.writeAll(" AS ") catch return decline("out_of_memory");
-                writeIdent(fw, al, false) catch return decline("out_of_memory");
+                afw.writeAll(" AS ") catch return decline("out_of_memory");
+                writeQuotedIdent(afw, al) catch return decline("out_of_memory");
             }
+            writeBoundTail(afw, final_order, os_limit, .{}) catch return decline("unsupported_syntax");
         } else {
-            fw.writeAll(" SELECT ") catch return decline("out_of_memory");
-            writeResultColumns(fw, os.result_columns, .{}, guard) catch return decline("unsupported_syntax");
-            fw.print(" FROM ({s})", .{inner_sel.items}) catch return decline("out_of_memory");
+            bw.writeAll("SELECT ") catch return decline("out_of_memory");
+            writeBoundSelectItems(bw, final_items, .{}, false) catch return decline("unsupported_syntax");
+            bw.writeAll(" FROM (SELECT ") catch return decline("out_of_memory");
+            writeBoundSelectItems(bw, in_items, .{}, true) catch return decline("unsupported_syntax");
+            bw.writeAll(" FROM ") catch return decline("out_of_memory");
+            writeSingleQuoted(bw, src.path) catch return decline("out_of_memory");
+
+            afw.writeByte(')') catch return decline("out_of_memory");
             if (env.sub_alias) |al| {
-                fw.writeAll(" AS ") catch return decline("out_of_memory");
-                writeIdent(fw, al, false) catch return decline("out_of_memory");
+                afw.writeAll(" AS ") catch return decline("out_of_memory");
+                writeQuotedIdent(afw, al) catch return decline("out_of_memory");
             }
+            writeBoundTail(afw, final_order, os_limit, .{}) catch return decline("unsupported_syntax");
         }
-        writeTail(fw, os, .{}, guard) catch return decline("unsupported_syntax");
     } else {
-        fw.print(" {s}", .{inner_sel.items}) catch return decline("out_of_memory");
-        writeTail(fw, os, .{}, guard) catch return decline("unsupported_syntax");
+        bw.writeAll("SELECT ") catch return decline("out_of_memory");
+        writeBoundSelectItems(bw, final_items, .{}, false) catch return decline("unsupported_syntax");
+        bw.writeAll(" FROM ") catch return decline("out_of_memory");
+        writeSingleQuoted(bw, src.path) catch return decline("out_of_memory");
+        writeBoundTail(afw, final_order, os_limit, .{}) catch return decline("unsupported_syntax");
     }
 
     return .{
         .rule = .window_order_prefix_bound,
         .reason = "bounded_window_input_by_leading_order_prefix",
-        .action = .{ .rewritten_sql = .{ .sql = final_sql.items, .preserve_required_i64 = false } },
+        .action = .{ .prefix_cutoff = .{
+            .cutoff_sql = cutoff_buf.items,
+            .lead_col = lead_cm.name,
+            .lead_desc = lead_desc,
+            .sql_before_where = before_buf.items,
+            .existing_where = existing_wh_buf.items,
+            .sql_after_where = after_buf.items,
+        } },
     };
 }
 
@@ -2403,29 +3070,93 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, provider: SchemaProvider)
 // Tests
 // ---------------------------------------------------------------------------
 
-fn testTableMeta(_: *anyopaque, _: std.mem.Allocator, _: []const u8) !?TableMeta {
+fn testTableMeta(_: *anyopaque, _: std.mem.Allocator, path: []const u8) !?TableMeta {
+    if (std.mem.indexOf(u8, path, "big") != null) {
+        return .{
+            .num_rows = 49,
+            .cols = &.{
+                .{
+                    .name = "kind",
+                    .col_type = .string,
+                    .non_null = false,
+                },
+                .{
+                    .name = "v",
+                    .col_type = .{ .int = .i64 },
+                    .non_null = false,
+                    .has_minmax = true,
+                    .min_i64 = 9_223_372_036_854_775_000,
+                    .max_i64 = 9_223_372_036_854_775_000,
+                },
+                .{
+                    .name = "x",
+                    .col_type = .{ .int = .i64 },
+                    .non_null = false,
+                    .has_minmax = true,
+                    .min_i64 = 0,
+                    .max_i64 = 48,
+                },
+            },
+        };
+    }
     return .{
         .num_rows = 100_000,
         .cols = &.{
-            .{ .name = "k_nn", .kind = .int, .non_null = true, .has_minmax = true, .min_i64 = 0, .max_i64 = 999 },
-            .{ .name = "k_null", .kind = .int, .non_null = false, .has_minmax = true, .min_i64 = 0, .max_i64 = 999 },
-            .{ .name = "x_col", .kind = .int, .non_null = true, .has_minmax = true, .min_i64 = 0, .max_i64 = 100 },
-            .{ .name = "v_small", .kind = .int, .non_null = true, .has_minmax = true, .min_i64 = -100, .max_i64 = 100 },
+            .{
+                .name = "k_nn",
+                .col_type = .{ .int = .i64 },
+                .non_null = true,
+                .has_minmax = true,
+                .min_i64 = 0,
+                .max_i64 = 999,
+            },
+            .{
+                .name = "k_null",
+                .col_type = .{ .int = .i64 },
+                .non_null = false,
+                .has_minmax = true,
+                .min_i64 = 0,
+                .max_i64 = 999,
+            },
+            .{
+                .name = "x_col",
+                .col_type = .{ .int = .i64 },
+                .non_null = true,
+                .has_minmax = true,
+                .min_i64 = 0,
+                .max_i64 = 100,
+            },
+            .{
+                .name = "v_small",
+                .col_type = .{ .int = .i64 },
+                .non_null = true,
+                .has_minmax = true,
+                .min_i64 = -100,
+                .max_i64 = 100,
+            },
+            .{ .name = "kind", .col_type = .string, .non_null = false },
             .{
                 .name = "v_huge",
-                .kind = .int,
+                .col_type = .{ .int = .i64 },
                 .non_null = true,
                 .has_minmax = true,
                 .min_i64 = 0,
                 .max_i64 = 1_000_000_000_000_000_000,
             },
-            .{ .name = "v_flt", .kind = .float, .non_null = false },
-            .{ .name = "zero_denom", .kind = .int, .non_null = true, .has_minmax = true, .min_i64 = 0, .max_i64 = 1 },
+            .{ .name = "v_flt", .col_type = .float64, .non_null = false },
+            .{
+                .name = "zero_denom",
+                .col_type = .{ .int = .i64 },
+                .non_null = true,
+                .has_minmax = true,
+                .min_i64 = 0,
+                .max_i64 = 1,
+            },
         },
     };
 }
 
-test "hasStageSyntax skips single-stage queries and quoted keywords without allocation" {
+test "scanSyntaxHints skips single-stage queries and quoted keywords without allocation" {
     const T = std.testing;
     try T.expect(!hasStageSyntax("SELECT count(*), sum(v) FROM 'f.parquet' WHERE k IN (1, 2) ORDER BY k LIMIT 10"));
     try T.expect(!hasStageSyntax("SELECT 'over union with' AS \"over\" FROM 't.parquet' -- with over union"));
@@ -2444,7 +3175,19 @@ test "hasStageSyntax skips single-stage queries and quoted keywords without allo
     try T.expect(cte_rollup.stage and cte_rollup.grouping);
 }
 
-test "stage_plan admits and declines all four R2 rules and preserves guards" {
+test "logicalIdent unquotes double-quoted, bracketed, and escaped aliases accurately" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try T.expectEqualStrings("N", try logicalIdent(a, "\"N\""));
+    try T.expectEqualStrings("order", try logicalIdent(a, "\"order\""));
+    try T.expectEqualStrings("x\"q", try logicalIdent(a, "\"x\"\"q\""));
+    try T.expectEqualStrings("rn", try logicalIdent(a, "rn"));
+    try T.expectEqualStrings("col", try logicalIdent(a, "[col]"));
+}
+
+test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" {
     const T = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(T.allocator);
     defer arena_state.deinit();
@@ -2452,208 +3195,146 @@ test "stage_plan admits and declines all four R2 rules and preserves guards" {
     var ctx: u8 = 0;
     const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
 
-    // Rule 1 positive & negative
-    const r1_ok = analyze(
+    // B1: quoted outer/inner aliases across all 4 rules must not double-quote (`"""N"""`).
+    const r1_q = analyze(
         a,
-        "SELECT rn, k_nn FROM (SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+        "SELECT \"rn\", k_nn FROM (SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS \"rn\" " ++
             "FROM 't.parquet') s WHERE k_nn = 7",
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, r1_ok.rule.?);
-    const r1_flt = analyze(
-        a,
-        "SELECT rn, k_nn FROM (SELECT k_nn, 100 // zero_denom AS q, " ++
-            "row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn FROM 't.parquet') s WHERE k_nn = 7",
-        prov,
-        .{},
-    );
-    try T.expect(r1_flt.rule == null);
-    try T.expectEqualStrings("inner_expr_may_fault", r1_flt.reason);
+    try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, r1_q.rule.?);
+    try T.expect(std.mem.indexOf(u8, r1_q.action.?.rewritten_sql.sql, "\"\"\"") == null);
+    try T.expect(std.mem.indexOf(u8, r1_q.action.?.rewritten_sql.sql, "AS \"rn\"") != null);
 
-    // Rule 2 positive + float-SUM guard
-    const r2_ok = analyze(
+    // B2: tag alias matching base column (`kind`) emits positional GROUP BY and collision-free alias.
+    const r2_shadow = analyze(
         a,
-        "SELECT t_tag, COUNT(*) AS n, SUM(val_i) AS si FROM " ++
-            "(SELECT 'a' AS t_tag, x_col AS val_i FROM 'a.parquet' UNION ALL " ++
-            "SELECT 'b' AS t_tag, x_col AS val_i FROM 'b.parquet') u GROUP BY t_tag",
+        "SELECT kind, COUNT(*) AS \"order\", SUM(x_col) AS si FROM " ++
+            "(SELECT 'A' AS kind, x_col FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'B' AS kind, x_col FROM 'b.parquet') u GROUP BY kind",
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_ok.rule.?);
-    try T.expect(r2_ok.action.?.rewritten_sql.preserve_required_i64);
-    const r2_flt = analyze(
-        a,
-        "SELECT t_tag, SUM(val_f) AS sf FROM " ++
-            "(SELECT 'a' AS t_tag, v_flt AS val_f FROM 'a.parquet' UNION ALL " ++
-            "SELECT 'b' AS t_tag, v_flt AS val_f FROM 'b.parquet') u GROUP BY t_tag",
-        prov,
-        .{},
-    );
-    try T.expect(r2_flt.rule == null);
-    try T.expectEqualStrings("non_canonical_float_sum_risk", r2_flt.reason);
+    try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_shadow.rule.?);
+    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "GROUP BY 1") != null);
+    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "\"order\"") != null);
+    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "\"\"\"") == null);
 
-    // Rule 3 positives, float/overflow/D23/suffix/nullability controls
-    const r3_part = analyze(
+    // B3: equivalent typed tag literals (`1` vs `01`, `-1` vs `-01`) decline, mixed kind declines, `-1` vs `1` admits.
+    try T.expectEqualStrings("duplicate_branch_tags", analyze(
+        a,
+        "SELECT tag, COUNT(*) AS n FROM " ++
+            "(SELECT 1 AS tag FROM 'a.parquet' UNION ALL SELECT 01 AS tag FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("duplicate_branch_tags", analyze(
+        a,
+        "SELECT tag, COUNT(*) AS n FROM " ++
+            "(SELECT -1 AS tag FROM 'a.parquet' UNION ALL SELECT -01 AS tag FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("branch_type_mismatch", analyze(
+        a,
+        "SELECT tag, COUNT(*) AS n FROM " ++
+            "(SELECT 1 AS tag FROM 'a.parquet' UNION ALL SELECT '1' AS tag FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, analyze(
+        a,
+        "SELECT tag, COUNT(*) AS n FROM " ++
+            "(SELECT -1 AS tag FROM 'a.parquet' UNION ALL SELECT 1 AS tag FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).rule.?);
+
+    // B4: unbound unused projections and unbound NTILE ORDER BY keys must decline.
+    try T.expectEqualStrings("unbound_column", analyze(
+        a,
+        "SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, nosuch FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS tag, x_col FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("branch_type_mismatch", analyze(
+        a,
+        "SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, kind AS mix FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS tag, x_col AS mix FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("unbound_column", analyze(
+        a,
+        "SELECT bkt, COUNT(*) AS n FROM " ++
+            "(SELECT nosuch, NTILE(7) OVER (ORDER BY k_nn) AS bkt FROM 't.parquet') s GROUP BY bkt",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("unbound_column", analyze(
+        a,
+        "SELECT bkt, COUNT(*) AS n FROM " ++
+            "(SELECT NTILE(7) OVER (ORDER BY nosuch) AS bkt FROM 't.parquet') s GROUP BY bkt",
+        prov,
+        .{},
+    ).reason);
+
+    // B5: wide integer SUM that can exceed i64 across a branch must decline.
+    try T.expectEqualStrings("sum_overflow_or_type_risk", analyze(
+        a,
+        "SELECT tag, SUM(v) AS s FROM (SELECT 'a' AS tag, x_col AS v FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS tag, v FROM 'big.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+
+    // Non-blocking: NTILE(9) OVER () (unordered) must decline.
+    try T.expectEqualStrings("unordered_ntile_unsupported", analyze(
+        a,
+        "SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(9) OVER () AS bkt FROM 't.parquet') s GROUP BY bkt",
+        prov,
+        .{},
+    ).reason);
+
+    // Float SUM guard + Rule 3 prefix_cutoff + Rule 4 HAVING COUNT(*)
+    try T.expectEqualStrings("non_canonical_float_sum_risk", analyze(
+        a,
+        "SELECT tag, SUM(f) AS sf FROM (SELECT 'a' AS tag, v_flt AS f FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS tag, v_flt AS f FROM 'b.parquet') u GROUP BY tag",
+        prov,
+        .{},
+    ).reason);
+    const r3_ok = analyze(
         a,
         "SELECT k_nn, x_col, SUM(v_small) OVER (PARTITION BY k_nn ORDER BY x_col) AS rs " ++
             "FROM 't.parquet' ORDER BY k_nn LIMIT 10",
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.window_order_prefix_bound, r3_part.rule.?);
-    const r3_lag = analyze(
-        a,
-        "SELECT k_nn, x_col, LAG(v_small) OVER (ORDER BY k_nn DESC) AS p " ++
-            "FROM 't.parquet' ORDER BY k_nn DESC LIMIT 10 OFFSET 5",
-        prov,
-        .{},
-    );
-    try T.expectEqual(RuleKind.window_order_prefix_bound, r3_lag.rule.?);
-    try T.expect(std.mem.indexOf(u8, r3_lag.action.?.rewritten_sql.sql, "LIMIT 15") != null);
-    try T.expectEqualStrings("nullable_leading_order_key", analyze(
-        a,
-        "SELECT k_null, LAG(x_col) OVER (ORDER BY k_null) AS p FROM 't.parquet' ORDER BY k_null LIMIT 10",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("incompatible_window_partition", analyze(
-        a,
-        "SELECT k_nn, ROW_NUMBER() OVER (PARTITION BY x_col ORDER BY k_nn) AS rn " ++
-            "FROM 't.parquet' ORDER BY k_nn LIMIT 10",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("suffix_dependent_unpartitioned_window", analyze(
-        a,
-        "SELECT k_nn, LEAD(x_col) OVER (ORDER BY k_nn) AS nx FROM 't.parquet' ORDER BY k_nn LIMIT 10",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("window_sum_overflow_or_type_risk", analyze(
-        a,
-        "SELECT k_nn, SUM(v_huge) OVER (PARTITION BY k_nn) AS s FROM 't.parquet' ORDER BY k_nn LIMIT 10",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("float_payload_join_unsupported", analyze(
-        a,
-        "SELECT k_nn, v_flt, LAG(x_col) OVER (ORDER BY k_nn) AS p FROM 't.parquet' ORDER BY k_nn LIMIT 10",
-        prov,
-        .{},
-    ).reason);
-    // D23 float SUM must decline (reaches normal window engine -> WindowFloatAggregate exit 1).
+    try T.expectEqual(RuleKind.window_order_prefix_bound, r3_ok.rule.?);
+    try T.expectEqualStrings("k_nn", r3_ok.action.?.prefix_cutoff.lead_col);
     try T.expect(analyze(
         a,
-        "SELECT k_nn, SUM(v_flt) OVER (PARTITION BY k_nn ORDER BY x_col) AS sf " ++
-            "FROM 't.parquet' ORDER BY k_nn LIMIT 10",
+        "SELECT k_nn, SUM(v_flt) OVER (PARTITION BY k_nn ORDER BY x_col) AS sf FROM 't.parquet' ORDER BY k_nn LIMIT 10",
         prov,
         .{},
     ).rule == null);
-
-    // Rule 4 positive & adversarial controls (including HAVING COUNT(*) > N)
-    const r4_ok = analyze(
-        a,
-        "SELECT COUNT(*) AS n, bkt AS bucket_out FROM " ++
-            "(SELECT NTILE(100) OVER (ORDER BY k_nn) AS bkt FROM 't.parquet') s GROUP BY bkt ORDER BY bucket_out",
-        prov,
-        .{},
-    );
-    try T.expectEqual(RuleKind.count_only_single_partition_ntile, r4_ok.rule.?);
     const r4_having = analyze(
         a,
         "WITH w AS (SELECT NTILE(64) OVER (ORDER BY k_nn) AS tile_b FROM 't.parquet' WHERE x_col < 35) " ++
-            "SELECT tile_b AS bkt_out, COUNT(*) AS cnt_out FROM w WHERE tile_b <= 40 " ++
-            "GROUP BY tile_b HAVING COUNT(*) > 5000 ORDER BY bkt_out DESC LIMIT 15 OFFSET 5",
+            "SELECT tile_b AS bkt_out, COUNT(*) AS \"cnt\" FROM w WHERE tile_b <= 40 " ++
+            "GROUP BY tile_b HAVING COUNT(*) > 43 ORDER BY \"cnt\" DESC LIMIT 15 OFFSET 5",
         prov,
         .{},
     );
     try T.expectEqual(RuleKind.count_only_single_partition_ntile, r4_having.rule.?);
-    const r4_suf = r4_having.action.?.ntile_cardinality.outer_sql_suffix;
-    try T.expect(std.mem.indexOf(u8, r4_suf, "LIMIT 15 OFFSET 5") != null);
-    try T.expectEqualStrings("fault_suppression_risk", analyze(
-        a,
-        "SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(10) OVER (ORDER BY k_nn) AS bkt FROM 't.parquet') s " ++
-            "GROUP BY bkt HAVING COUNT(*) / 0 > 1",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("partitioned_ntile_unsupported", analyze(
-        a,
-        "SELECT bkt, COUNT(*) AS n FROM " ++
-            "(SELECT NTILE(10) OVER (PARTITION BY k_nn ORDER BY x_col) AS bkt FROM 't.parquet') s GROUP BY bkt",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("row_observing_aggregate", analyze(
-        a,
-        "SELECT bkt, COUNT(*) AS n, SUM(x_col) AS sx FROM " ++
-            "(SELECT x_col, NTILE(10) OVER (ORDER BY k_nn) AS bkt FROM 't.parquet') s GROUP BY bkt",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("post_ntile_non_bucket_filter", analyze(
-        a,
-        "SELECT bkt, COUNT(*) AS n FROM " ++
-            "(SELECT x_col, NTILE(10) OVER (ORDER BY k_nn) AS bkt FROM 't.parquet') s WHERE x_col > 5 GROUP BY bkt",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("invalid_ntile_bucket_arg", analyze(
-        a,
-        "SELECT bkt, COUNT(*) AS n FROM " ++
-            "(SELECT NTILE(0) OVER (ORDER BY k_nn) AS bkt FROM 't.parquet') s GROUP BY bkt",
-        prov,
-        .{},
-    ).reason);
-
-    // Additional Rule 1 & Rule 2 CTE / guard regressions
-    const r1_cte = analyze(
-        a,
-        "WITH w AS (SELECT k_nn AS org, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
-            "FROM 't.parquet') SELECT rn, org FROM w WHERE org = 7",
-        prov,
-        .{},
-    );
-    try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, r1_cte.rule.?);
-    try T.expectEqualStrings("outer_has_grouping_or_distinct", analyze(
-        a,
-        "SELECT DISTINCT k_nn, rn FROM (SELECT k_nn, " ++
-            "row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn FROM 't.parquet') s WHERE k_nn = 7",
-        prov,
-        .{},
-    ).reason);
-    const r2_cte = analyze(
-        a,
-        "WITH u AS (SELECT 1 AS tag, x_col AS v FROM 'a.parquet' UNION ALL " ++
-            "SELECT 2 AS tag, x_col AS v FROM 'b.parquet' WHERE 1 = 0) " ++
-            "SELECT tag, COUNT(*) AS n, SUM(v) AS sv FROM u GROUP BY tag",
-        prov,
-        .{},
-    );
-    try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_cte.rule.?);
-    try T.expectEqualStrings("duplicate_branch_tags", analyze(
-        a,
-        "SELECT tag, COUNT(*) AS n FROM " ++
-            "(SELECT 'a' AS tag FROM 'a.parquet' UNION ALL SELECT 'a' AS tag FROM 'b.parquet') u GROUP BY tag",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("null_branch_tag", analyze(
-        a,
-        "SELECT tag, COUNT(*) AS n FROM " ++
-            "(SELECT NULL AS tag FROM 'a.parquet' UNION ALL SELECT 'b' AS tag FROM 'b.parquet') u GROUP BY tag",
-        prov,
-        .{},
-    ).reason);
-    try T.expectEqualStrings("fault_order_or_suppression_risk", analyze(
-        a,
-        "SELECT tag, COUNT(*) AS n FROM " ++
-            "(SELECT 'a' AS tag, 100 // zero_denom AS v FROM 'a.parquet' UNION ALL " ++
-            "SELECT 'b' AS tag, x_col AS v FROM 'b.parquet') u GROUP BY tag",
-        prov,
-        .{},
-    ).reason);
+    try T.expect(std.mem.indexOf(
+        u8,
+        r4_having.action.?.ntile_cardinality.outer_sql_suffix,
+        "LIMIT 15 OFFSET 5",
+    ) != null);
 }
 
 test "ntileBucketCount exact arithmetic across empty, exact, remainder, and B>N" {

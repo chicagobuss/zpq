@@ -180,7 +180,9 @@ const gatherEligible = engine_rank.gatherEligible;
 const topnLimit = engine_rank.topnLimit;
 const rankAndGather = engine_rank.rankAndGather;
 const rankAndGatherWith = engine_rank.rankAndGatherWith;
+const rankAndGatherWithOffset = engine_rank.rankAndGatherWithOffset;
 const row_auto = @import("row_auto.zig");
+const mem_stage = @import("mem_stage.zig");
 const topn_gather_inputs = engine_rank.topn_gather_inputs;
 const pageIndexTestChunk = engine_s3_rebase.pageIndexTestChunk;
 const profile_summary = @import("../profile_summary.zig");
@@ -228,6 +230,7 @@ pub const StdoutWriter = struct {
     skip_remaining: usize = 0,
     parquet: ?*ParquetPrint = null,
     columnar: ?ColumnarSink = null,
+    mem_capture: ?*mem_stage.Capture = null,
     /// Names the column of a value that cannot be printed (`TextKind`).
     diag: ?*Diag = null,
 
@@ -498,6 +501,14 @@ pub fn flushAggregator(
     total_printed: *usize,
 ) !void {
     if (agg.num_rows > 0 and writer.output_started_ns == 0) writer.output_started_ns = nowMonoNs();
+    if (writer.mem_capture) |mc| {
+        const lo = @min(writer.skip_remaining, agg.num_rows);
+        writer.skip_remaining -= lo;
+        const hi = lo + @min(agg.num_rows - lo, if (limit) |n| n -| total_printed.* else agg.num_rows);
+        if (hi > lo) try mc.acceptRange(agg, names, lo, hi);
+        total_printed.* += hi - lo;
+        return;
+    }
     if (writer.parquet) |pq| {
         try pq.append(agg, limit, total_printed, &writer.skip_remaining);
         return;
@@ -867,6 +878,12 @@ fn runPrintSinkOver(
 
     var agg = try consumer.initOutputAggregator(arena, meta0, output_specs);
 
+    const use_mem_capture = args.mem_capture != null;
+    if (use_mem_capture and !mem_stage.Capture.supportsSchema(&agg)) {
+        args.mem_capture.?.declined = true;
+        return error.MemCaptureDeclined;
+    }
+
     var parquet: ParquetPrint = .{
         .parquet_version = args.parquet_version,
         .arena = arena,
@@ -880,7 +897,7 @@ fn runPrintSinkOver(
     };
     defer parquet.deinit();
     var output_started_ns: i64 = 0;
-    if (format == .parquet) {
+    if (format == .parquet and !use_mem_capture) {
         coerceByteArrayDecimalLeavesToFlba(&parquet.schema_items);
         coerceFloat16LeavesToDouble(&parquet.schema_items);
         output_started_ns = nowMonoNs();
@@ -891,8 +908,9 @@ fn runPrintSinkOver(
         .sink = sink,
         .json_array = format == .json,
         .columnar = args.columnar_sink,
+        .mem_capture = args.mem_capture,
         .skip_remaining = offset,
-        .parquet = if (format == .parquet) &parquet else null,
+        .parquet = if (format == .parquet and !use_mem_capture) &parquet else null,
         .output_started_ns = output_started_ns,
         .diag = args.diag,
     };
@@ -911,13 +929,15 @@ fn runPrintSinkOver(
         if (decimal) try dc.names.append(dc.gpa, try dc.gpa.dupe(u8, name));
     };
     const is_jsonl = format != .csv;
-    if (format == .json) try stdout_writer.writeByte('[');
-    if (!is_jsonl) {
-        for (names, 0..) |name, col_idx| {
-            if (col_idx > 0) try stdout_writer.writeAll(",");
-            try writeCsvString(&stdout_writer, name);
+    if (!use_mem_capture) {
+        if (format == .json) try stdout_writer.writeByte('[');
+        if (!is_jsonl) {
+            for (names, 0..) |name, col_idx| {
+                if (col_idx > 0) try stdout_writer.writeAll(",");
+                try writeCsvString(&stdout_writer, name);
+            }
+            try stdout_writer.writeAll("\n");
         }
-        try stdout_writer.writeAll("\n");
     }
 
     if (args.diag) |diag| diag.execution_started = true;
@@ -934,9 +954,13 @@ fn runPrintSinkOver(
     const finish_start = nowMonoNs();
     if (stdout_writer.output_started_ns == 0) stdout_writer.output_started_ns = finish_start;
     try opened.intact();
-    if (format == .json) try stdout_writer.writeAll("]\n");
-    if (format == .parquet) try parquet.finish(total_printed);
-    try stdout_writer.flush();
+    if (args.mem_capture) |mc| {
+        try mc.commit(&agg, names);
+    } else {
+        if (format == .json) try stdout_writer.writeAll("]\n");
+        if (format == .parquet) try parquet.finish(total_printed);
+        try stdout_writer.flush();
+    }
     t.output_started_ns = stdout_writer.output_started_ns;
     stdout_writer.output_ns = @intCast(nowMonoNs() - t.output_started_ns);
     _ = t_start;
@@ -1148,6 +1172,7 @@ fn printRows(
         const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
         const auto_in: row_auto.Input = .{
             .disabled = auto_off,
+            .baseline_admission = envFlag(ctx.env, "ZPQ_ROW_AUTO_BASELINE"),
             .legacy_gather = legacy_gather,
             .eligible = run_eligible,
             .keep = keep,
@@ -1159,9 +1184,9 @@ fn printRows(
         const auto_workers: ?usize = row_auto.choose(auto_in);
         const ran_run = forced_run or auto_workers != null;
         var gathered = if (auto_workers) |w|
-            try rankAndGatherWith(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t, false, true, w)
+            try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, offset, items, t, false, true, w)
         else if (eligible)
-            try rankAndGather(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t)
+            try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, if (forced_run) offset else 0, items, t, forced_sort, forced_run, null)
         else
             null;
         defer if (gathered) |*g| g.deinit();
@@ -1232,7 +1257,7 @@ fn printRows(
             if (serial == null) {
                 // The same budget, the same rows: counted once, and every route mark the run's.
                 t.core = saved;
-                gathered = try rankAndGatherWith(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, items, t, false, true, row_auto.recoveryWorkers(auto_in));
+                gathered = try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, offset, items, t, false, true, row_auto.recoveryWorkers(auto_in));
                 // Whatever the run met, the answer is the one the heap gave.
                 if (gathered == null) return error.ExceededMemoryBudget;
                 t.core.paths.mark(if (gathered.?.sort_did_work) .row_run else .row_run_trivial);
@@ -1244,6 +1269,7 @@ fn printRows(
                 t.core.paths.mark(.row_run_recovered);
             } else if (serial_mark) t.core.paths.mark(path);
         }
+        if (gathered) |g| stdout_writer.skip_remaining -|= g.applied_offset;
         var ranked = if (gathered) |g| g.out else serial.?;
         const print_span = profile.Span.begin(prof);
         try flushAggregator(&ranked, names, stdout_writer, is_jsonl, limit, &total_printed);

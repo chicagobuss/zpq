@@ -21,7 +21,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
         stager.say("sql: CTEs and subqueries in FROM keep their scratch files beside the output; its directory name may not contain a quote or a *\n");
         return error.BadArgs;
     }
-    try std.Io.Dir.cwd().createDirPath(io, dir);
+    if (stager.mem_store == null) try std.Io.Dir.cwd().createDirPath(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
     for (plan.stages) |s| {
@@ -29,9 +29,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
             try stager.stage(stager.ptr, s.sql, s.out, true);
             continue;
         }
-        // A column list renames the stage's first columns: one pass over its rows, which are a query's answer.
+        // A column list renames the stage's first columns: zero-copy when the stage stayed in memory,
+        // else one pass over its rows on disk.
         const raw = try std.fmt.allocPrint(arena, "{s}.raw.parquet", .{s.out});
         try stager.stage(stager.ptr, s.sql, raw, true);
+        if (stager.mem_store) |store| {
+            if (try store.renameColumns(raw, s.out, s.columns)) continue;
+        }
         const cols = try setops.readColumns(arena, raw);
         var select: std.ArrayList(u8) = .empty;
         for (cols, 0..) |c, i| {
@@ -41,6 +45,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
         }
         try stager.stage(stager.ptr, try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}'", .{ select.items, raw }), s.out, false);
     }
-    // The outer query is the user's, over the scratch files their CTEs and derived tables were written to.
+    // The outer query is the user's, over the scratch files (or in-memory tables) their CTEs and derived tables produced.
     try stager.finish(stager.ptr, plan.sql, .user);
 }

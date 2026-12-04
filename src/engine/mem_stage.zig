@@ -1,0 +1,2008 @@
+//! Query-owned in-memory stage storage and direct consumer execution under `core.memory.SharedBudget`.
+//!
+//! Eliminates intermediate scratch Parquet write/read round-trips between staged subqueries, CTEs,
+//! Top-N producers, window passes, and final scalar/row consumers while accounting for simultaneous
+//! producer/consumer storage on one query ledger. Unsupported shapes or tight budgets unwind cleanly
+//! and fall back to the existing funded file-based paths before emitting any output.
+const std = @import("std");
+const builtin = @import("builtin");
+const nowMonoNs = @import("../clock.zig").monoNs;
+const local_fs = @import("../local_fs.zig");
+const schema = @import("../core/schema.zig");
+const metadata = @import("../core/parquet/metadata.zig");
+const column_mod = @import("../core/parquet/column.zig");
+const decimal_mod = @import("../core/parquet/decimal.zig");
+const consumer = @import("../core/consumer.zig");
+const consumer_column = @import("../core/consumer/column.zig");
+const filter_ast = @import("../core/filter/ast.zig");
+const filter_eval = @import("../core/filter/eval.zig");
+const filter_selection = @import("../core/filter/selection.zig");
+const expr_ast = @import("../core/expr/ast.zig");
+const expr_agg = @import("../core/expr/agg.zig");
+const scan = @import("../core/scan.zig");
+const streaming = @import("../core/writer/streaming.zig");
+const core_memory = @import("../core/memory.zig");
+const spawn = @import("../core/spawn.zig");
+const system = @import("../core/system.zig");
+const worker_stack = @import("../core/scan/types.zig").WORKER_STACK_SIZE;
+const engine_types = @import("types.zig");
+const engine_write = @import("write.zig");
+const engine_aggregate = @import("aggregate.zig");
+const engine_projection = @import("projection.zig");
+const engine_print = @import("print.zig");
+const engine_input = @import("input.zig");
+
+pub const Column = filter_eval.Batch.Column;
+pub const CHUNK_ROWS: usize = 65_536;
+
+pub const Error = error{
+    MemCaptureDeclined,
+    MemTableUnsupported,
+};
+
+/// Reference-counted per-column memory owner backed by `core_memory.Charged` against the query's `SharedBudget`.
+/// Allocates exact column buffer sizes (values, optional def_levels, optional string blob) without ArenaAllocator's
+/// 1.5x chunk over-allocation, and immediately frees every buffer and credits the query ledger back on release.
+pub const ColOwner = struct {
+    const AllocRec = struct { ptr: [*]u8, len: usize, alignment: std.mem.Alignment };
+
+    gpa: std.mem.Allocator,
+    charged: core_memory.Charged,
+    recs: std.ArrayList(AllocRec) = .empty,
+    refs: usize = 1,
+
+    pub fn create(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget) !*ColOwner {
+        const o = try gpa.create(ColOwner);
+        o.* = .{
+            .gpa = gpa,
+            .charged = .{ .child = gpa, .budget = budget },
+        };
+        return o;
+    }
+
+    pub fn retain(o: *ColOwner) void {
+        o.refs += 1;
+    }
+
+    pub fn release(o: *ColOwner) void {
+        o.refs -= 1;
+        if (o.refs == 0) {
+            const ca = o.charged.allocator();
+            for (o.recs.items) |rec| {
+                ca.rawFree(rec.ptr[0..rec.len], rec.alignment, @returnAddress());
+            }
+            o.recs.deinit(o.gpa);
+            o.gpa.destroy(o);
+        }
+    }
+
+    pub fn allocator(o: *ColOwner) std.mem.Allocator {
+        return .{ .ptr = o, .vtable = &.{
+            .alloc = ownerAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = ownerFree,
+        } };
+    }
+
+    fn ownerAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const o: *ColOwner = @ptrCast(@alignCast(ctx));
+        const ca = o.charged.allocator();
+        const ptr = ca.rawAlloc(len, alignment, ret_addr) orelse return null;
+        o.recs.append(o.gpa, .{ .ptr = ptr, .len = len, .alignment = alignment }) catch {
+            ca.rawFree(ptr[0..len], alignment, ret_addr);
+            return null;
+        };
+        return ptr;
+    }
+
+    fn ownerFree(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+};
+
+/// Deep-copies `elem`'s borrowed strings (`name`, `logical_type_raw`) into `a` so the schema element
+/// has zero lifetime dependency on source file mmaps.
+pub fn cloneSchemaElem(a: std.mem.Allocator, elem: schema.SchemaElement, name_override: ?[]const u8) !schema.SchemaElement {
+    var out = elem;
+    out.name = try a.dupe(u8, name_override orelse elem.name);
+    if (elem.logical_type_raw.len > 0) {
+        out.logical_type_raw = try a.dupe(u8, elem.logical_type_raw);
+    }
+    return out;
+}
+
+/// An in-memory columnar table whose columns are individually owned (`ColOwner`) under the query's `SharedBudget`.
+pub const MemTable = struct {
+    gpa: std.mem.Allocator,
+    rows: usize,
+    cols: []Column,
+    elems: []schema.SchemaElement,
+    decs: []?expr_ast.Dec,
+    names: [][]const u8,
+    owners: []*ColOwner,
+    /// Arena for duped column names / schema metadata owned by this table wrapper itself.
+    meta_arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *MemTable) void {
+        for (self.owners) |o| o.release();
+        self.gpa.free(self.cols);
+        self.gpa.free(self.elems);
+        self.gpa.free(self.decs);
+        self.gpa.free(self.names);
+        self.gpa.free(self.owners);
+        self.meta_arena.deinit();
+        self.gpa.destroy(self);
+    }
+
+    /// Synthesizes a valid `schema.FileMetaData` describing this table for zpq's standard SQL/expression binders.
+    pub fn buildSyntheticMeta(self: *const MemTable, arena: std.mem.Allocator) !schema.FileMetaData {
+        var elems: std.ArrayList(schema.SchemaElement) = .empty;
+        try elems.ensureTotalCapacityPrecise(arena, self.elems.len + 1);
+        elems.appendAssumeCapacity(.{
+            .type = null,
+            .type_length = null,
+            .repetition_type = null,
+            .name = "schema",
+            .num_children = @intCast(self.elems.len),
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        });
+        for (self.elems) |e| elems.appendAssumeCapacity(e);
+        return .{
+            .version = 2,
+            .schema = elems,
+            .num_rows = @intCast(self.rows),
+            .row_groups = .empty,
+            .created_by = schema.ZPQ_CREATED_BY,
+        };
+    }
+
+    pub fn outputCol(self: *const MemTable, ci: usize, name_override: ?[]const u8) expr_agg.OutputCol {
+        const elem = self.elems[ci];
+        const dec = self.decs[ci];
+        return .{
+            .name = name_override orelse self.names[ci],
+            .col = self.cols[ci],
+            .parquet_type = if (dec) |d| d.physical() else elem.type.?,
+            .type_length = if (dec != null) null else elem.type_length,
+            .nullable = (elem.repetition_type orelse .REQUIRED) != .REQUIRED,
+            .logical_type = if (dec != null) null else elem.logical_type,
+            .logical_type_raw = if (dec != null) &.{} else elem.logical_type_raw,
+            .converted_type = if (dec != null) null else elem.converted_type,
+            .dec = dec,
+        };
+    }
+
+    pub fn writeParquetToFd(
+        self: *const MemTable,
+        arena: std.mem.Allocator,
+        fd: local_fs.fd_t,
+        codec: schema.CompressionCodec,
+        zstd: @import("../core/parquet/compression.zig").ZstdPlan,
+        encode: consumer.AggEncode,
+    ) !u64 {
+        const all = try arena.alloc(expr_agg.OutputCol, self.cols.len);
+        for (0..self.cols.len) |ci| all[ci] = self.outputCol(ci, null);
+        var fd_sink: engine_write.FdSink = .{ .fd = fd };
+        return consumer.writeAggregateRows(arena, fd_sink.sink(), all, @intCast(self.rows), codec, zstd, encode);
+    }
+
+    pub fn writeParquetFile(
+        self: *const MemTable,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        budget: *core_memory.SharedBudget,
+        threads: usize,
+    ) !void {
+        if (std.fs.path.dirname(path)) |dir| {
+            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+        }
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const fd = try engine_write.createFile(path);
+        var open = true;
+        defer if (open) local_fs.close(fd);
+        errdefer local_fs.removeFile(path);
+        _ = try self.writeParquetToFd(arena_state.allocator(), fd, .SNAPPY, .{}, .{
+            .workers = @max(@as(usize, 1), threads),
+            .budget = budget.available(),
+            .ledger = budget,
+        });
+        open = false;
+        try local_fs.closeChecked(fd);
+    }
+};
+
+/// Query-owned store holding intermediate stage tables under one shared `SharedBudget`.
+pub const Store = struct {
+    gpa: std.mem.Allocator,
+    budget: core_memory.SharedBudget,
+    tables: std.StringHashMapUnmanaged(*MemTable) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, max_memory: usize) Store {
+        return .{
+            .gpa = gpa,
+            .budget = .{ .limit = max_memory },
+        };
+    }
+
+    pub fn deinit(self: *Store) void {
+        var it = self.tables.iterator();
+        while (it.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            entry.value_ptr.*.deinit();
+        }
+        self.tables.deinit(self.gpa);
+        self.tables = .empty;
+    }
+
+    pub fn put(self: *Store, key: []const u8, tbl: *MemTable) !void {
+        const gop = try self.tables.getOrPut(self.gpa, key);
+        if (gop.found_existing) {
+            gop.value_ptr.*.deinit();
+            gop.value_ptr.* = tbl;
+        } else {
+            gop.key_ptr.* = self.gpa.dupe(u8, key) catch |err| {
+                _ = self.tables.remove(key);
+                return err;
+            };
+            gop.value_ptr.* = tbl;
+        }
+    }
+
+    pub fn get(self: *const Store, key: []const u8) ?*MemTable {
+        return self.tables.get(key);
+    }
+
+    pub fn remove(self: *Store, key: []const u8) void {
+        if (self.tables.fetchRemove(key)) |kv| {
+            self.gpa.free(kv.key);
+            kv.value.deinit();
+        }
+    }
+
+    pub fn take(self: *Store, key: []const u8) ?*MemTable {
+        if (self.tables.fetchRemove(key)) |kv| {
+            self.gpa.free(kv.key);
+            return kv.value;
+        }
+        return null;
+    }
+
+    /// Zero-copy CTE column rename (`WITH t(a, b) AS (...)`) when `src_key` lives in memory.
+    pub fn renameColumns(self: *Store, src_key: []const u8, dst_key: []const u8, new_names: []const []const u8) !bool {
+        const src = self.get(src_key) orelse return false;
+        const ncols = src.cols.len;
+        const tbl = try self.gpa.create(MemTable);
+        errdefer self.gpa.destroy(tbl);
+        tbl.* = .{
+            .gpa = self.gpa,
+            .rows = src.rows,
+            .cols = try self.gpa.dupe(Column, src.cols),
+            .elems = try self.gpa.alloc(schema.SchemaElement, ncols),
+            .decs = try self.gpa.dupe(?expr_ast.Dec, src.decs),
+            .names = try self.gpa.alloc([]const u8, ncols),
+            .owners = try self.gpa.alloc(*ColOwner, ncols),
+            .meta_arena = std.heap.ArenaAllocator.init(self.gpa),
+        };
+        errdefer {
+            self.gpa.free(tbl.cols);
+            self.gpa.free(tbl.elems);
+            self.gpa.free(tbl.decs);
+            self.gpa.free(tbl.names);
+            self.gpa.free(tbl.owners);
+            tbl.meta_arena.deinit();
+        }
+        const ma = tbl.meta_arena.allocator();
+        for (0..ncols) |i| {
+            const name = if (i < new_names.len) new_names[i] else src.names[i];
+            tbl.elems[i] = try cloneSchemaElem(ma, src.elems[i], name);
+            tbl.names[i] = tbl.elems[i].name;
+            src.owners[i].retain();
+            tbl.owners[i] = src.owners[i];
+        }
+        try self.put(dst_key, tbl);
+        self.remove(src_key);
+        return true;
+    }
+
+    /// Materializes `key` to disk at its path and removes it from memory, releasing its ledger charge.
+    pub fn materializeToDisk(self: *Store, io: std.Io, key: []const u8, threads: usize) !bool {
+        const tbl = self.take(key) orelse return false;
+        defer tbl.deinit();
+        try tbl.writeParquetFile(self.gpa, io, key, &self.budget, threads);
+        return true;
+    }
+
+    /// Materializes every live in-memory table whose path appears in `sql_text` (fallback for joins/setops/etc.).
+    pub fn materializeAllInSql(self: *Store, io: std.Io, sql_text: []const u8, threads: usize) !void {
+        if (self.tables.count() == 0) return;
+        var to_flush: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (to_flush.items) |k| self.gpa.free(k);
+            to_flush.deinit(self.gpa);
+        }
+        var it = self.tables.keyIterator();
+        while (it.next()) |kptr| {
+            if (std.mem.indexOf(u8, sql_text, kptr.*) != null) {
+                try to_flush.append(self.gpa, try self.gpa.dupe(u8, kptr.*));
+            }
+        }
+        for (to_flush.items) |k| _ = try self.materializeToDisk(io, k, threads);
+    }
+};
+
+/// Captures row-pipeline output (`engine/print.zig`) directly into `Store` without writing a scratch Parquet file.
+pub const Capture = struct {
+    store: *Store,
+    key: []const u8,
+    declined: bool = false,
+    built: ?*MemTable = null,
+    /// Multi-batch accumulator when streaming rows (non-ORDER BY); single-shot Top-N populates `built` directly.
+    batches: std.ArrayList(*MemTable) = .empty,
+
+    pub fn deinit(self: *Capture) void {
+        if (self.built) |b| b.deinit();
+        self.built = null;
+        for (self.batches.items) |b| b.deinit();
+        self.batches.deinit(self.store.gpa);
+        self.batches = .empty;
+    }
+
+    /// Checks whether all columns of `agg` can be represented cleanly in a `MemTable`.
+    pub fn supportsSchema(agg: *const consumer.OutputAggregator) bool {
+        for (agg.schema_elems) |elem| {
+            if ((elem.num_children orelse 0) > 0 or elem.repetition_type == .REPEATED) return false;
+            const kind = decimal_mod.kindFromSchema(&elem);
+            if (kind) |k| {
+                if (k.precision > 38 or k.precision < 1 or k.scale < 0) return false;
+            } else {
+                const phys = elem.type orelse return false;
+                switch (phys) {
+                    .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
+                    else => return false,
+                }
+            }
+        }
+        return true;
+    }
+
+    pub fn acceptRange(
+        self: *Capture,
+        agg: *const consumer.OutputAggregator,
+        names: []const []const u8,
+        lo: usize,
+        hi: usize,
+    ) !void {
+        if (self.declined) return error.MemCaptureDeclined;
+        const tbl = captureAggregatorRange(self.store.gpa, &self.store.budget, agg, names, lo, hi) catch {
+            self.declined = true;
+            self.deinit();
+            return error.MemCaptureDeclined;
+        };
+        if (self.built == null and self.batches.items.len == 0) {
+            self.built = tbl;
+        } else {
+            if (self.built) |first| {
+                self.batches.append(self.store.gpa, first) catch {
+                    first.deinit();
+                    tbl.deinit();
+                    self.built = null;
+                    self.declined = true;
+                    return error.MemCaptureDeclined;
+                };
+                self.built = null;
+            }
+            self.batches.append(self.store.gpa, tbl) catch {
+                tbl.deinit();
+                self.declined = true;
+                self.deinit();
+                return error.MemCaptureDeclined;
+            };
+        }
+    }
+
+    /// Finalizes captured batch(es) into `store` under `self.key`. Handles 0-row outputs cleanly using `agg` schema.
+    pub fn commit(self: *Capture, agg: *const consumer.OutputAggregator, names: []const []const u8) !void {
+        if (self.declined) return error.MemCaptureDeclined;
+        if (self.built) |tbl| {
+            self.built = null;
+            errdefer tbl.deinit();
+            try self.store.put(self.key, tbl);
+            return;
+        }
+        if (self.batches.items.len == 0) {
+            const empty_tbl = captureAggregatorRange(self.store.gpa, &self.store.budget, agg, names, 0, 0) catch {
+                self.declined = true;
+                return error.MemCaptureDeclined;
+            };
+            errdefer empty_tbl.deinit();
+            try self.store.put(self.key, empty_tbl);
+            return;
+        }
+        const merged = mergeMemTables(self.store.gpa, &self.store.budget, self.batches.items) catch {
+            self.declined = true;
+            self.deinit();
+            return error.MemCaptureDeclined;
+        };
+        errdefer merged.deinit();
+        for (self.batches.items) |b| b.deinit();
+        self.batches.deinit(self.store.gpa);
+        self.batches = .empty;
+        try self.store.put(self.key, merged);
+    }
+};
+
+/// Captures rows `[lo..hi)` of `agg` into a newly allocated, ledger-charged `MemTable`.
+pub fn captureAggregatorRange(
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    agg: *const consumer.OutputAggregator,
+    names: []const []const u8,
+    lo: usize,
+    hi: usize,
+) !*MemTable {
+    if (!Capture.supportsSchema(agg)) return error.MemTableUnsupported;
+    const n = hi - lo;
+    const ncols = agg.cols.len;
+
+    // Pre-check exact bytes before allocating so denial unwinds cheaply.
+    var need_bytes: usize = 0;
+    for (agg.cols) |col_buf| {
+        switch (col_buf) {
+            inline else => |tb, tag| {
+                const T = @typeInfo(@TypeOf(tb.values.items)).pointer.child;
+                need_bytes +|= n *| @sizeOf(T);
+                if (tb.def_levels.items.len > 0) need_bytes +|= n *| @sizeOf(u32);
+                if (comptime tag == .string) {
+                    var str_bytes: usize = 0;
+                    for (tb.values.items[lo..hi]) |s| str_bytes +|= s.len;
+                    need_bytes +|= str_bytes;
+                }
+            },
+        }
+    }
+    if (need_bytes *| 2 > budget.available()) return error.ExceededMemoryBudget;
+
+    const tbl = try gpa.create(MemTable);
+    errdefer gpa.destroy(tbl);
+    tbl.* = .{
+        .gpa = gpa,
+        .rows = n,
+        .cols = try gpa.alloc(Column, ncols),
+        .elems = try gpa.alloc(schema.SchemaElement, ncols),
+        .decs = try gpa.alloc(?expr_ast.Dec, ncols),
+        .names = try gpa.alloc([]const u8, ncols),
+        .owners = try gpa.alloc(*ColOwner, ncols),
+        .meta_arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    var owned_count: usize = 0;
+    errdefer {
+        for (tbl.owners[0..owned_count]) |o| o.release();
+        gpa.free(tbl.cols);
+        gpa.free(tbl.elems);
+        gpa.free(tbl.decs);
+        gpa.free(tbl.names);
+        gpa.free(tbl.owners);
+        tbl.meta_arena.deinit();
+    }
+
+    const ma = tbl.meta_arena.allocator();
+    for (0..ncols) |ci| {
+        const owner = try ColOwner.create(gpa, budget);
+        tbl.owners[ci] = owner;
+        owned_count = ci + 1;
+        const ca = owner.allocator();
+
+        const src_elem = agg.schema_elems[ci];
+        tbl.elems[ci] = try cloneSchemaElem(ma, src_elem, names[ci]);
+        tbl.names[ci] = tbl.elems[ci].name;
+        tbl.decs[ci] = if (decimal_mod.kindFromSchema(&src_elem)) |k|
+            .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) }
+        else
+            null;
+
+        switch (agg.cols[ci]) {
+            inline else => |tb, tag| {
+                const T = @typeInfo(@TypeOf(tb.values.items)).pointer.child;
+                const vals = try ca.alloc(T, n);
+                if (comptime tag == .string) {
+                    var str_total: usize = 0;
+                    for (tb.values.items[lo..hi]) |s| str_total += s.len;
+                    const blob = try ca.alloc(u8, str_total);
+                    var at: usize = 0;
+                    for (tb.values.items[lo..hi], vals) |s, *dst| {
+                        if (s.len > 0) @memcpy(blob[at..][0..s.len], s);
+                        dst.* = blob[at..][0..s.len];
+                        at += s.len;
+                    }
+                } else if (n > 0) {
+                    @memcpy(vals, tb.values.items[lo..hi]);
+                }
+
+                var defs: ?[]u32 = null;
+                var any_null = false;
+                if (tb.def_levels.items.len > 0 and n > 0) {
+                    const src_defs = tb.def_levels.items[lo..hi];
+                    for (src_defs) |d| {
+                        if (d < tb.max_def) {
+                            any_null = true;
+                            break;
+                        }
+                    }
+                    if (any_null) {
+                        defs = try ca.alloc(u32, n);
+                        @memcpy(defs.?, src_defs);
+                    }
+                }
+                tbl.cols[ci] = @unionInit(Column, @tagName(tag), .{
+                    .values = vals,
+                    .def_levels = defs,
+                    .max_def = if (defs != null) tb.max_def else 0,
+                    .has_nulls = any_null,
+                });
+            },
+        }
+    }
+    return tbl;
+}
+
+fn mergeMemTables(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, parts: []const *MemTable) !*MemTable {
+    std.debug.assert(parts.len > 0);
+    const first = parts[0];
+    const ncols = first.cols.len;
+    var total_rows: usize = 0;
+    for (parts) |p| total_rows = std.math.add(usize, total_rows, p.rows) catch return error.ExceededMemoryBudget;
+
+    var need_bytes: usize = 0;
+    for (0..ncols) |ci| {
+        var any_null = false;
+        for (parts) |p| {
+            switch (p.cols[ci]) {
+                inline else => |x| if (x.has_nulls) {
+                    any_null = true;
+                },
+            }
+        }
+        switch (first.cols[ci]) {
+            inline else => |x, tag| {
+                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+                need_bytes +|= total_rows *| @sizeOf(T);
+                if (any_null) need_bytes +|= total_rows *| @sizeOf(u32);
+                if (comptime tag == .string) {
+                    for (parts) |p| for (p.cols[ci].string.values) |s| {
+                        need_bytes +|= s.len;
+                    };
+                }
+            },
+        }
+    }
+    if (need_bytes *| 2 > budget.available()) return error.ExceededMemoryBudget;
+
+    const tbl = try gpa.create(MemTable);
+    errdefer gpa.destroy(tbl);
+    tbl.* = .{
+        .gpa = gpa,
+        .rows = total_rows,
+        .cols = try gpa.alloc(Column, ncols),
+        .elems = try gpa.alloc(schema.SchemaElement, ncols),
+        .decs = try gpa.dupe(?expr_ast.Dec, first.decs),
+        .names = try gpa.alloc([]const u8, ncols),
+        .owners = try gpa.alloc(*ColOwner, ncols),
+        .meta_arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    var owned_count: usize = 0;
+    errdefer {
+        for (tbl.owners[0..owned_count]) |o| o.release();
+        gpa.free(tbl.cols);
+        gpa.free(tbl.elems);
+        gpa.free(tbl.decs);
+        gpa.free(tbl.names);
+        gpa.free(tbl.owners);
+        tbl.meta_arena.deinit();
+    }
+    const ma = tbl.meta_arena.allocator();
+    for (0..ncols) |ci| {
+        const owner = try ColOwner.create(gpa, budget);
+        tbl.owners[ci] = owner;
+        owned_count = ci + 1;
+        const ca = owner.allocator();
+
+        tbl.elems[ci] = try cloneSchemaElem(ma, first.elems[ci], first.names[ci]);
+        tbl.names[ci] = tbl.elems[ci].name;
+
+        var any_null = false;
+        var max_def: u32 = 0;
+        for (parts) |p| switch (p.cols[ci]) {
+            inline else => |x| if (x.has_nulls) {
+                any_null = true;
+                max_def = @max(max_def, x.max_def);
+            },
+        };
+        if (any_null and max_def == 0) max_def = 1;
+
+        switch (first.cols[ci]) {
+            inline else => |x, tag| {
+                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+                const vals = try ca.alloc(T, total_rows);
+                const defs: ?[]u32 = if (any_null) try ca.alloc(u32, total_rows) else null;
+                var blob: []u8 = &.{};
+                var blob_at: usize = 0;
+                if (comptime tag == .string) {
+                    var str_bytes: usize = 0;
+                    for (parts) |p| for (p.cols[ci].string.values) |s| {
+                        str_bytes += s.len;
+                    };
+                    blob = try ca.alloc(u8, str_bytes);
+                }
+                var row_at: usize = 0;
+                for (parts) |p| {
+                    const pc = @field(p.cols[ci], @tagName(tag));
+                    if (comptime tag == .string) {
+                        for (pc.values, 0..) |s, ri| {
+                            if (s.len > 0) @memcpy(blob[blob_at..][0..s.len], s);
+                            vals[row_at + ri] = blob[blob_at..][0..s.len];
+                            blob_at += s.len;
+                        }
+                    } else if (p.rows > 0) {
+                        @memcpy(vals[row_at..][0..p.rows], pc.values);
+                    }
+                    if (defs) |d| {
+                        if (pc.def_levels) |src_d| {
+                            for (src_d, 0..) |dv, ri| d[row_at + ri] = if (dv < pc.max_def) 0 else max_def;
+                        } else {
+                            @memset(d[row_at..][0..p.rows], max_def);
+                        }
+                    }
+                    row_at += p.rows;
+                }
+                tbl.cols[ci] = @unionInit(Column, @tagName(tag), .{
+                    .values = vals,
+                    .def_levels = defs,
+                    .max_def = if (defs != null) max_def else 0,
+                    .has_nulls = any_null,
+                });
+            },
+        }
+    }
+    return tbl;
+}
+
+const LaneTag = enum { i32, i64, f32, f64, string, boolean, i128 };
+
+fn laneOf(phys: schema.Type) LaneTag {
+    return switch (phys) {
+        .INT32 => .i32,
+        .INT64 => .i64,
+        .FLOAT => .f32,
+        .DOUBLE => .f64,
+        .BOOLEAN => .boolean,
+        else => .string,
+    };
+}
+
+fn LaneType(comptime tag: LaneTag) type {
+    return switch (tag) {
+        .i32 => i32,
+        .i64 => i64,
+        .f32 => f32,
+        .f64 => f64,
+        .string => []const u8,
+        .boolean => bool,
+        .i128 => i128,
+    };
+}
+
+fn chunkOf(bytes: []const u8, cm: schema.ColumnMetaData) ![]const u8 {
+    const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
+    const len: usize = @intCast(cm.total_compressed_size);
+    if (start > bytes.len or len > bytes.len - start) return error.MissingChunkBytes;
+    return bytes[start..][0..len];
+}
+
+fn spawnTasks(comptime T: type, tasks: []T, comptime func: fn (*T) void) void {
+    if (tasks.len <= 1 or !spawn.runTree(T, tasks, .{ .stack_size = worker_stack }, func)) {
+        for (tasks) |*t| func(t);
+    }
+}
+
+/// Loads bare passthrough columns from local Parquet files directly into `Store` in parallel under `store.budget`,
+/// avoiding an intermediate scratch Parquet file. Returns `false` if the shape is unsupported or budget is tight,
+/// leaving `store` unchanged so the caller falls back cleanly to the disk stage path.
+pub fn tryLoadSimpleSelect(
+    ctx: engine_types.Context,
+    store: *Store,
+    dst_key: []const u8,
+    args: engine_types.QueryArgs,
+    threads: usize,
+) !bool {
+    if (args.inputs.len == 0) return false;
+    if (args.filter != null or args.aggregate != null or args.group_by != null) return false;
+    if (args.result_order.rows.len > 0 or args.result_order.limit != null or args.result_order.offset != 0) return false;
+    if (args.plan_source) |ps| if (ps.join != null) return false;
+    for (args.inputs) |p| if (std.mem.startsWith(u8, p, "s3://")) return false;
+    if (try @import("csv_write.zig").csvInput(args) != null) return false;
+
+    var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cache: engine_types.bound_plan.Cache = .{};
+    const bound_args = args.withPlanCache(&cache);
+
+    var opened = engine_input.openInputs(ctx, arena, bound_args, .{
+        .limit = @import("s3_fetch.zig").s3FetchWindow(ctx.env, store.budget.available()),
+        .always = false,
+        .footer_only = false,
+    }) catch return false;
+    defer opened.deinit();
+
+    const metas = engine_input.materializeMetas(arena, opened, args.diag, null) catch return false;
+    if (metas.len == 0) return false;
+    const meta0 = &metas[0];
+    for (metas[1..]) |*m| {
+        if (metadata.schemaMismatch(meta0.schema.items, m.schema.items, .exact) != null) return false;
+    }
+
+    var proj = engine_projection.planProjection(arena, bound_args, meta0) catch return false;
+    if (proj.filter != null or proj.row_keys.len > 0) return false;
+    for (proj.output_specs) |spec| if (spec != .passthrough) return false;
+
+    const names = proj.names(arena) catch return false;
+    const ncols = proj.output_specs.len;
+
+    // Validate all projected leaf columns are flat, supported by MemTable/window.Table.
+    const leaf_elems = try arena.alloc(schema.SchemaElement, ncols);
+    const leaf_cis = try arena.alloc(usize, ncols);
+    const leaf_decs = try arena.alloc(?expr_ast.Dec, ncols);
+    const leaf_kinds = try arena.alloc(?decimal_mod.Kind, ncols);
+    for (proj.output_specs, 0..) |spec, i| {
+        const ci = spec.passthrough.ci;
+        leaf_cis[i] = ci;
+        // Require flat schema: leaf index `ci` must match `meta0.schema.items[ci + 1]`.
+        if (ci + 1 >= meta0.schema.items.len) return false;
+        const elem = meta0.schema.items[ci + 1];
+        if ((elem.num_children orelse 0) > 0 or elem.repetition_type == .REPEATED) return false;
+        const dk = decimal_mod.kindFromSchema(&elem);
+        if (dk) |k| {
+            if (k.precision > 38 or k.precision < 1 or k.scale < 0) return false;
+            leaf_decs[i] = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) };
+        } else {
+            const phys = elem.type orelse return false;
+            switch (phys) {
+                .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
+                else => return false,
+            }
+            leaf_decs[i] = null;
+        }
+        leaf_elems[i] = elem;
+        leaf_kinds[i] = dk;
+    }
+
+    // Compute total rows, per-RG offsets, and conservative byte estimate before allocating.
+    const RgSpan = struct { file: usize, rg: usize, row_start: usize, num_rows: usize };
+    var rg_spans: std.ArrayList(RgSpan) = .empty;
+    var total_rows: usize = 0;
+    var est_bytes: usize = 0;
+    var max_chunk_bytes: usize = 0;
+    for (metas, 0..) |*m, fi| {
+        for (m.row_groups.items, 0..) |*rg, ri| {
+            if (rg.num_rows < 0) return false;
+            const nr: usize = @intCast(rg.num_rows);
+            try rg_spans.append(arena, .{ .file = fi, .rg = ri, .row_start = total_rows, .num_rows = nr });
+            total_rows = std.math.add(usize, total_rows, nr) catch return false;
+            for (leaf_cis, leaf_elems, leaf_decs) |ci, elem, dec| {
+                const cm = rg.columns.items[ci].meta_data orelse return false;
+                if (cm.total_uncompressed_size < 0) return false;
+                const uncomp: usize = @intCast(cm.total_uncompressed_size);
+                max_chunk_bytes = @max(max_chunk_bytes, uncomp *| 2 +| nr *| 16);
+                if (elem.type == .BYTE_ARRAY and dec == null) est_bytes +|= uncomp;
+            }
+        }
+    }
+    if (total_rows > std.math.maxInt(u32) - 1) return false;
+    for (leaf_elems, leaf_decs) |elem, dec| {
+        const w: usize = if (dec != null) 16 else switch (elem.type.?) {
+            .BOOLEAN => 1,
+            .INT32, .FLOAT => 4,
+            .INT64, .DOUBLE => 8,
+            .BYTE_ARRAY => 16,
+            else => 8,
+        };
+        est_bytes +|= total_rows *| w;
+        if ((elem.repetition_type orelse .REQUIRED) != .REQUIRED) est_bytes +|= total_rows *| 4;
+    }
+
+    const avail = store.budget.available();
+    if (est_bytes > avail) return false;
+    if (args.diag) |d| d.execution_started = true;
+
+    // Derive funded decode workers from remaining credit after column buffers.
+    const decode_headroom = avail - est_bytes;
+    var funded_w: usize = @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), rg_spans.items.len *| @max(ncols, 1)));
+    while (funded_w > 1 and funded_w *| max_chunk_bytes > decode_headroom) {
+        funded_w -= 1;
+    }
+
+    const tbl = try store.gpa.create(MemTable);
+    errdefer store.gpa.destroy(tbl);
+    tbl.* = .{
+        .gpa = store.gpa,
+        .rows = total_rows,
+        .cols = try store.gpa.alloc(Column, ncols),
+        .elems = try store.gpa.alloc(schema.SchemaElement, ncols),
+        .decs = try store.gpa.dupe(?expr_ast.Dec, leaf_decs),
+        .names = try store.gpa.alloc([]const u8, ncols),
+        .owners = try store.gpa.alloc(*ColOwner, ncols),
+        .meta_arena = std.heap.ArenaAllocator.init(store.gpa),
+    };
+    var owned_count: usize = 0;
+    errdefer {
+        for (tbl.owners[0..owned_count]) |o| o.release();
+        store.gpa.free(tbl.cols);
+        store.gpa.free(tbl.elems);
+        store.gpa.free(tbl.decs);
+        store.gpa.free(tbl.names);
+        store.gpa.free(tbl.owners);
+        tbl.meta_arena.deinit();
+    }
+
+    const ma = tbl.meta_arena.allocator();
+    const col_defs = try arena.alloc(?[]u32, ncols);
+    const col_max_def = try arena.alloc(u32, ncols);
+    const col_has_nulls = try arena.alloc(std.atomic.Value(bool), ncols);
+    for (0..ncols) |i| {
+        const owner = ColOwner.create(store.gpa, &store.budget) catch return false;
+        tbl.owners[i] = owner;
+        owned_count = i + 1;
+        const ca = owner.allocator();
+
+        tbl.elems[i] = cloneSchemaElem(ma, leaf_elems[i], names[i]) catch return false;
+        tbl.names[i] = tbl.elems[i].name;
+        col_has_nulls[i] = .init(false);
+
+        const nullable = (leaf_elems[i].repetition_type orelse .REQUIRED) != .REQUIRED;
+        col_max_def[i] = if (nullable) 1 else 0;
+        col_defs[i] = if (nullable and total_rows > 0) (ca.alloc(u32, total_rows) catch return false) else null;
+
+        const which: LaneTag = if (leaf_kinds[i] != null) .i128 else laneOf(leaf_elems[i].type.?);
+        switch (which) {
+            inline else => |tag| {
+                const T = LaneType(tag);
+                const vals = ca.alloc(T, total_rows) catch return false;
+                tbl.cols[i] = @unionInit(Column, @tagName(tag), .{
+                    .values = vals,
+                    .def_levels = col_defs[i],
+                    .max_def = col_max_def[i],
+                    .has_nulls = false,
+                });
+            },
+        }
+    }
+
+    const n_rgs = rg_spans.items.len;
+    const n_jobs = ncols * n_rgs;
+    if (n_jobs > 0 and total_rows > 0) {
+        // String columns retain per-chunk decode arenas inside the column's owner? Since `ColOwner.arena` is not
+        // thread-safe across parallel jobs of the same string column, decode string columns serially per column or
+        // via per-job arena then merge? Actually each string job allocates its own `ColOwner`-charged arena and
+        // we copy string bytes into `tbl.owners[col_i]` sequentially, OR keep fixed-width fully parallel and decode
+        // string columns in parallel across jobs into per-job arenas attached to a string owner!
+        // Simple, race-free, fast: each job decodes into its own temporary arena (charged to `store.budget`), copies
+        // fixed-width values directly into `tbl.cols[out_i]`, and for string jobs stores the chunk's `[]const u8`
+        // into `job_str_arenas[job_idx]` then copies/attaches cleanly! Even cleaner: for fixed-width columns we run
+        // all `(col, rg)` jobs in parallel; for string columns we decode each RG into a per-RG temporary arena and
+        // copy into `tbl.owners[out_i]` on the main thread (or keep per-column lockless sequential copy).
+        const Job = struct {
+            out_i: usize,
+            rg_idx: usize,
+            err: ?anyerror = null,
+            str_vals: ?[]const []const u8 = null,
+            str_arena: ?std.heap.ArenaAllocator = null,
+            str_charged: ?*core_memory.Charged = null,
+        };
+        const jobs = try arena.alloc(Job, n_jobs);
+        for (0..ncols) |oi| {
+            for (0..n_rgs) |ri| {
+                jobs[oi * n_rgs + ri] = .{ .out_i = oi, .rg_idx = ri };
+            }
+        }
+        defer for (jobs) |*j| {
+            if (j.str_arena) |*sa| sa.deinit();
+            if (j.str_charged) |sc| store.gpa.destroy(sc);
+        };
+
+        var cursor: std.atomic.Value(usize) = .init(0);
+        const DecodeWorker = struct {
+            gpa: std.mem.Allocator,
+            budget: *core_memory.SharedBudget,
+            opened_inputs: []const scan.Input,
+            metas: []const schema.FileMetaData,
+            rg_spans: []const RgSpan,
+            leaf_cis: []const usize,
+            leaf_kinds: []const ?decimal_mod.Kind,
+            cols: []Column,
+            col_defs: []const ?[]u32,
+            col_max_def: []const u32,
+            col_has_nulls: []std.atomic.Value(bool),
+            jobs: []Job,
+            cursor: *std.atomic.Value(usize),
+            fast_levels: bool,
+
+            fn run(w: *@This()) void {
+                var scratch_charged: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+                var scratch_arena = std.heap.ArenaAllocator.init(scratch_charged.allocator());
+                defer scratch_arena.deinit();
+
+                while (true) {
+                    const ji = w.cursor.fetchAdd(1, .monotonic);
+                    if (ji >= w.jobs.len) return;
+                    const job = &w.jobs[ji];
+                    const oi = job.out_i;
+                    const span = w.rg_spans[job.rg_idx];
+                    if (span.num_rows == 0) continue;
+
+                    const meta = &w.metas[span.file];
+                    const rg = &meta.row_groups.items[span.rg];
+                    const ci = w.leaf_cis[oi];
+                    const cm = rg.columns.items[ci].meta_data orelse {
+                        job.err = error.ColumnMetaMissing;
+                        continue;
+                    };
+                    const chunk = chunkOf(w.opened_inputs[span.file].bytes, cm) catch |e| {
+                        job.err = e;
+                        continue;
+                    };
+                    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+                    const opts = column_mod.chunkOptions(.{ .fast_levels = w.fast_levels }, meta, cm);
+                    const md: u32 = @intCast(levels.max_def);
+
+                    switch (w.cols[oi]) {
+                        .string => {
+                            const sc = w.gpa.create(core_memory.Charged) catch |e| {
+                                job.err = e;
+                                continue;
+                            };
+                            sc.* = .{ .child = w.gpa, .budget = w.budget };
+                            var sa = std.heap.ArenaAllocator.init(sc.allocator());
+                            const got = consumer_column.decodeColumnTWithOptions([]const u8, sa.allocator(), chunk, cm.codec, levels, span.num_rows, opts) catch |e| {
+                                sa.deinit();
+                                w.gpa.destroy(sc);
+                                job.err = e;
+                                continue;
+                            };
+                            if (got.values.len != span.num_rows) {
+                                sa.deinit();
+                                w.gpa.destroy(sc);
+                                job.err = error.MemTableUnsupported;
+                                continue;
+                            }
+                            if (w.col_defs[oi]) |defs| {
+                                if (got.def_levels) |dl| {
+                                    @memcpy(defs[span.row_start..][0..span.num_rows], dl);
+                                    for (dl) |d| if (d < md) {
+                                        w.col_has_nulls[oi].store(true, .monotonic);
+                                        break;
+                                    };
+                                } else {
+                                    @memset(defs[span.row_start..][0..span.num_rows], md);
+                                }
+                            }
+                            job.str_vals = got.values;
+                            job.str_arena = sa;
+                            job.str_charged = sc;
+                        },
+                        inline else => |col, tag| {
+                            _ = scratch_arena.reset(.retain_capacity);
+                            const sa = scratch_arena.allocator();
+                            const T = @typeInfo(@TypeOf(col.values)).pointer.child;
+                            const got = (if (comptime tag == .i128)
+                                decimal_mod.decodeColumnAsI128WithOptions(sa, chunk, cm.codec, levels, span.num_rows, w.leaf_kinds[oi].?, opts)
+                            else
+                                consumer_column.decodeColumnTWithOptions(T, sa, chunk, cm.codec, levels, span.num_rows, opts)) catch |e| {
+                                job.err = e;
+                                continue;
+                            };
+                            if (got.values.len != span.num_rows) {
+                                job.err = error.MemTableUnsupported;
+                                continue;
+                            }
+                            @memcpy(@constCast(col.values)[span.row_start..][0..span.num_rows], got.values);
+                            if (w.col_defs[oi]) |defs| {
+                                if (got.def_levels) |dl| {
+                                    @memcpy(defs[span.row_start..][0..span.num_rows], dl);
+                                    for (dl) |d| if (d < md) {
+                                        w.col_has_nulls[oi].store(true, .monotonic);
+                                        break;
+                                    };
+                                } else {
+                                    @memset(defs[span.row_start..][0..span.num_rows], md);
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        };
+
+        var workers_buf: [256]DecodeWorker = undefined;
+        const wcount = @min(@as(usize, 256), @min(funded_w, n_jobs));
+        for (workers_buf[0..wcount]) |*w| {
+            w.* = .{
+                .gpa = store.gpa,
+                .budget = &store.budget,
+                .opened_inputs = opened.inputs,
+                .metas = metas,
+                .rg_spans = rg_spans.items,
+                .leaf_cis = leaf_cis,
+                .leaf_kinds = leaf_kinds,
+                .cols = tbl.cols,
+                .col_defs = col_defs,
+                .col_max_def = col_max_def,
+                .col_has_nulls = col_has_nulls,
+                .jobs = jobs,
+                .cursor = &cursor,
+                .fast_levels = args.fast_levels,
+            };
+        }
+        spawnTasks(DecodeWorker, workers_buf[0..wcount], DecodeWorker.run);
+
+        // If any job failed (decode error or OOM), unwind cleanly and let the disk path produce exact diagnostics.
+        for (jobs) |*j| {
+            if (j.err != null) {
+                tbl.deinit();
+                return false;
+            }
+        }
+
+        // Copy decoded string chunks into each string column's own `ColOwner` and release per-job arenas.
+        for (0..ncols) |oi| {
+            if (tbl.cols[oi] == .string) {
+                const ca = tbl.owners[oi].allocator();
+                var str_total: usize = 0;
+                for (0..n_rgs) |ri| {
+                    if (jobs[oi * n_rgs + ri].str_vals) |sv| for (sv) |s| {
+                        str_total += s.len;
+                    };
+                }
+                const blob = ca.alloc(u8, str_total) catch {
+                    tbl.deinit();
+                    return false;
+                };
+                var at: usize = 0;
+                const dst_vals = @constCast(tbl.cols[oi].string.values);
+                for (0..n_rgs) |ri| {
+                    const job = &jobs[oi * n_rgs + ri];
+                    const span = rg_spans.items[ri];
+                    if (job.str_vals) |sv| {
+                        for (sv, 0..) |s, k| {
+                            if (s.len > 0) @memcpy(blob[at..][0..s.len], s);
+                            dst_vals[span.row_start + k] = blob[at..][0..s.len];
+                            at += s.len;
+                        }
+                    }
+                    if (job.str_arena) |*sa| {
+                        sa.deinit();
+                        job.str_arena = null;
+                    }
+                    if (job.str_charged) |sc| {
+                        store.gpa.destroy(sc);
+                        job.str_charged = null;
+                    }
+                }
+            }
+            const has_n = col_has_nulls[oi].load(.monotonic);
+            switch (tbl.cols[oi]) {
+                inline else => |*c| {
+                    c.has_nulls = has_n;
+                    if (!has_n) {
+                        c.def_levels = null;
+                        c.max_def = 0;
+                    }
+                },
+            }
+        }
+    }
+
+    opened.intact() catch {
+        tbl.deinit();
+        return false;
+    };
+
+    try store.put(dst_key, tbl);
+    return true;
+}
+
+/// Zero-copy slice of `col` over `[lo..hi)`.
+pub fn sliceColumn(col: Column, lo: usize, hi: usize) Column {
+    return switch (col) {
+        inline else => |x, tag| @unionInit(Column, @tagName(tag), .{
+            .values = x.values[lo..hi],
+            .def_levels = if (x.def_levels) |dl| dl[lo..hi] else null,
+            .max_def = x.max_def,
+            .has_nulls = x.has_nulls,
+        }),
+    };
+}
+
+/// Evaluates a passthrough projection (with optional `WHERE`) from `src_tbl` into `dst_key` in `store`.
+/// When unfiltered, zero-copies by retaining `ColOwner` references so unprojected columns are freed immediately
+/// once `src_key` is dropped. Returns `false` if unsupported or budget refuses.
+pub fn tryProjectToMemTable(
+    store: *Store,
+    src_tbl: *const MemTable,
+    dst_key: []const u8,
+    args: engine_types.QueryArgs,
+    threads: usize,
+) !bool {
+    if (args.aggregate != null or args.group_by != null) return false;
+    if (args.result_order.rows.len > 0 or args.result_order.limit != null or args.result_order.offset != 0) return false;
+
+    var arena_state = std.heap.ArenaAllocator.init(store.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const meta = try src_tbl.buildSyntheticMeta(arena);
+    var cache: engine_types.bound_plan.Cache = .{ .ledger = &store.budget };
+    defer cache.releaseProgram();
+    const bound_args = args.withPlanCache(&cache);
+    var proj = engine_projection.planProjection(arena, bound_args, &meta) catch return false;
+    if (proj.row_keys.len > 0) return false;
+    for (proj.output_specs) |spec| if (spec != .passthrough) return false;
+    const names = try proj.names(arena);
+    const ncols = proj.output_specs.len;
+    if (args.diag) |d| d.execution_started = true;
+
+    // Fast path: unfiltered passthrough projection -> zero-copy column retain!
+    if (proj.filter == null) {
+        const tbl = try store.gpa.create(MemTable);
+        errdefer store.gpa.destroy(tbl);
+        tbl.* = .{
+            .gpa = store.gpa,
+            .rows = src_tbl.rows,
+            .cols = try store.gpa.alloc(Column, ncols),
+            .elems = try store.gpa.alloc(schema.SchemaElement, ncols),
+            .decs = try store.gpa.alloc(?expr_ast.Dec, ncols),
+            .names = try store.gpa.alloc([]const u8, ncols),
+            .owners = try store.gpa.alloc(*ColOwner, ncols),
+            .meta_arena = std.heap.ArenaAllocator.init(store.gpa),
+        };
+        var retained: usize = 0;
+        errdefer {
+            for (tbl.owners[0..retained]) |o| o.release();
+            store.gpa.free(tbl.cols);
+            store.gpa.free(tbl.elems);
+            store.gpa.free(tbl.decs);
+            store.gpa.free(tbl.names);
+            store.gpa.free(tbl.owners);
+            tbl.meta_arena.deinit();
+        }
+        const ma = tbl.meta_arena.allocator();
+        for (proj.output_specs, names, 0..) |spec, name, i| {
+            const ci = spec.passthrough.ci;
+            tbl.cols[i] = src_tbl.cols[ci];
+            tbl.elems[i] = try cloneSchemaElem(ma, src_tbl.elems[ci], name);
+            tbl.decs[i] = src_tbl.decs[ci];
+            tbl.names[i] = tbl.elems[i].name;
+            src_tbl.owners[ci].retain();
+            tbl.owners[i] = src_tbl.owners[ci];
+            retained = i + 1;
+        }
+        try store.put(dst_key, tbl);
+        return true;
+    }
+
+    // Filtered passthrough projection: evaluate predicate in parallel chunks, then compact survivors.
+    const filter = proj.filter.?;
+    const rows = src_tbl.rows;
+    const num_chunks = if (rows == 0) 0 else (rows + CHUNK_ROWS - 1) / CHUNK_ROWS;
+    const lookup = try arena.alloc(?usize, src_tbl.cols.len);
+    for (lookup, 0..) |*l, i| l.* = i;
+
+    const chunk_masks = try arena.alloc([]u64, num_chunks);
+    const chunk_counts = try arena.alloc(usize, num_chunks);
+    const chunk_errs = try arena.alloc(?anyerror, num_chunks);
+    @memset(chunk_counts, 0);
+    @memset(chunk_errs, null);
+    for (0..num_chunks) |ci| {
+        const lo = ci * CHUNK_ROWS;
+        const hi = @min(rows, lo + CHUNK_ROWS);
+        const words = (hi - lo + 63) / 64;
+        chunk_masks[ci] = try arena.alloc(u64, words);
+    }
+
+    if (num_chunks > 0) {
+        var cursor: std.atomic.Value(usize) = .init(0);
+        const FilterTask = struct {
+            gpa: std.mem.Allocator,
+            src_tbl: *const MemTable,
+            filter: filter_ast.Filter,
+            lookup: []const ?usize,
+            chunk_masks: []const []u64,
+            chunk_counts: []usize,
+            chunk_errs: []?anyerror,
+            cursor: *std.atomic.Value(usize),
+            fn run(t: *@This()) void {
+                var scratch = std.heap.ArenaAllocator.init(t.gpa);
+                defer scratch.deinit();
+                const col_views = scratch.allocator().alloc(Column, t.src_tbl.cols.len) catch |e| {
+                    t.chunk_errs[0] = e;
+                    return;
+                };
+                while (true) {
+                    const ci = t.cursor.fetchAdd(1, .monotonic);
+                    if (ci >= t.chunk_masks.len) return;
+                    const lo = ci * CHUNK_ROWS;
+                    const hi = @min(t.src_tbl.rows, lo + CHUNK_ROWS);
+                    const n = hi - lo;
+                    for (t.src_tbl.cols, col_views) |c, *dst| dst.* = sliceColumn(c, lo, hi);
+                    var eval_arena = std.heap.ArenaAllocator.init(t.gpa);
+                    defer eval_arena.deinit();
+                    var sel = filter_selection.SelectionVector.init(eval_arena.allocator(), n) catch |e| {
+                        t.chunk_errs[ci] = e;
+                        continue;
+                    };
+                    filter_eval.evaluate(t.filter, &.{ .cols = col_views, .num_rows = n }, &sel, t.lookup, eval_arena.allocator()) catch |e| {
+                        t.chunk_errs[ci] = e;
+                        continue;
+                    };
+                    @memcpy(t.chunk_masks[ci], sel.mask);
+                    t.chunk_counts[ci] = sel.count();
+                }
+            }
+        };
+        var tasks_buf: [256]FilterTask = undefined;
+        const tw = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), num_chunks));
+        for (tasks_buf[0..tw]) |*t| t.* = .{
+            .gpa = store.gpa,
+            .src_tbl = src_tbl,
+            .filter = filter,
+            .lookup = lookup,
+            .chunk_masks = chunk_masks,
+            .chunk_counts = chunk_counts,
+            .chunk_errs = chunk_errs,
+            .cursor = &cursor,
+        };
+        spawnTasks(FilterTask, tasks_buf[0..tw], FilterTask.run);
+        for (chunk_errs) |e| if (e != null) return false;
+    }
+
+    var kept_rows: usize = 0;
+    const chunk_offsets = try arena.alloc(usize, num_chunks);
+    for (chunk_counts, chunk_offsets) |cnt, *off| {
+        off.* = kept_rows;
+        kept_rows += cnt;
+    }
+
+    // Check budget before allocating compacted output columns.
+    var need_bytes: usize = 0;
+    for (proj.output_specs) |spec| {
+        const ci = spec.passthrough.ci;
+        switch (src_tbl.cols[ci]) {
+            inline else => |x, tag| {
+                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+                need_bytes +|= kept_rows *| @sizeOf(T);
+                if (x.def_levels != null) need_bytes +|= kept_rows *| @sizeOf(u32);
+                if (comptime tag == .string) {
+                    var sb: usize = 0;
+                    for (0..num_chunks) |ch| {
+                        const lo = ch * CHUNK_ROWS;
+                        for (chunk_masks[ch], 0..) |word_in, wi| {
+                            var bits = word_in;
+                            while (bits != 0) : (bits &= bits - 1) {
+                                sb +|= x.values[lo + wi * 64 + @ctz(bits)].len;
+                            }
+                        }
+                    }
+                    need_bytes +|= sb;
+                }
+            },
+        }
+    }
+    if (need_bytes > store.budget.available()) return false;
+
+    const tbl = try store.gpa.create(MemTable);
+    errdefer store.gpa.destroy(tbl);
+    tbl.* = .{
+        .gpa = store.gpa,
+        .rows = kept_rows,
+        .cols = try store.gpa.alloc(Column, ncols),
+        .elems = try store.gpa.alloc(schema.SchemaElement, ncols),
+        .decs = try store.gpa.alloc(?expr_ast.Dec, ncols),
+        .names = try store.gpa.alloc([]const u8, ncols),
+        .owners = try store.gpa.alloc(*ColOwner, ncols),
+        .meta_arena = std.heap.ArenaAllocator.init(store.gpa),
+    };
+    var owned_count: usize = 0;
+    errdefer {
+        for (tbl.owners[0..owned_count]) |o| o.release();
+        store.gpa.free(tbl.cols);
+        store.gpa.free(tbl.elems);
+        store.gpa.free(tbl.decs);
+        store.gpa.free(tbl.names);
+        store.gpa.free(tbl.owners);
+        tbl.meta_arena.deinit();
+    }
+    const ma = tbl.meta_arena.allocator();
+    for (proj.output_specs, names, 0..) |spec, name, oi| {
+        const ci = spec.passthrough.ci;
+        const owner = ColOwner.create(store.gpa, &store.budget) catch return false;
+        tbl.owners[oi] = owner;
+        owned_count = oi + 1;
+        const ca = owner.allocator();
+        tbl.elems[oi] = try cloneSchemaElem(ma, src_tbl.elems[ci], name);
+        tbl.decs[oi] = src_tbl.decs[ci];
+        tbl.names[oi] = tbl.elems[oi].name;
+
+        switch (src_tbl.cols[ci]) {
+            inline else => |x, tag| {
+                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+                const vals = ca.alloc(T, kept_rows) catch return false;
+                const defs: ?[]u32 = if (x.def_levels != null) (ca.alloc(u32, kept_rows) catch return false) else null;
+                var blob: []u8 = &.{};
+                var blob_at: usize = 0;
+                if (comptime tag == .string) {
+                    var sb: usize = 0;
+                    for (0..num_chunks) |ch| {
+                        const lo = ch * CHUNK_ROWS;
+                        for (chunk_masks[ch], 0..) |word_in, wi| {
+                            var bits = word_in;
+                            while (bits != 0) : (bits &= bits - 1) {
+                                sb += x.values[lo + wi * 64 + @ctz(bits)].len;
+                            }
+                        }
+                    }
+                    blob = ca.alloc(u8, sb) catch return false;
+                }
+                var any_null = false;
+                var out_at: usize = 0;
+                for (0..num_chunks) |ch| {
+                    const lo = ch * CHUNK_ROWS;
+                    for (chunk_masks[ch], 0..) |word_in, wi| {
+                        var bits = word_in;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const row = lo + wi * 64 + @ctz(bits);
+                            if (comptime tag == .string) {
+                                const s = x.values[row];
+                                if (s.len > 0) @memcpy(blob[blob_at..][0..s.len], s);
+                                vals[out_at] = blob[blob_at..][0..s.len];
+                                blob_at += s.len;
+                            } else {
+                                vals[out_at] = x.values[row];
+                            }
+                            if (defs) |d| {
+                                const dv = x.def_levels.?[row];
+                                d[out_at] = dv;
+                                if (dv < x.max_def) any_null = true;
+                            }
+                            out_at += 1;
+                        }
+                    }
+                }
+                tbl.cols[oi] = @unionInit(Column, @tagName(tag), .{
+                    .values = vals,
+                    .def_levels = if (any_null) defs else null,
+                    .max_def = if (any_null) x.max_def else 0,
+                    .has_nulls = any_null,
+                });
+            },
+        }
+    }
+    try store.put(dst_key, tbl);
+    return true;
+}
+
+fn isSupportedScalarAggCall(call: expr_agg.AggCall) bool {
+    if (call.state or call.arg2 != null) return false;
+    return switch (call.func) {
+        .count, .sum, .min, .max, .avg => true,
+        else => false,
+    };
+}
+
+/// Evaluates a scalar aggregate query over `tbl` in parallel fixed `65_536`-row chunks folded in strict
+/// ascending chunk-index order, then delegates answer finalization/formatting/output to `engine.aggregate.answerAggregate`.
+/// Returns `null` when the query shape is not a supported scalar aggregate (e.g. GROUP BY) so the caller
+/// can materialize `tbl` and execute through the standard disk path.
+pub fn tryExecuteScalarAgg(
+    ctx: engine_types.Context,
+    store: *Store,
+    tbl: *const MemTable,
+    initial_args: engine_types.QueryArgs,
+) !?engine_types.AggResult {
+    if (initial_args.group_by != null) return null;
+    if (initial_args.result_order.hidden.len > 0) return null;
+    if (initial_args.plan_source == null) return null;
+    if (initial_args.plan_source.?.join != null) return null;
+
+    var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cache: engine_types.bound_plan.Cache = .{ .ledger = &store.budget };
+    defer cache.releaseProgram();
+    const args = initial_args.withPlanCache(&cache);
+
+    const t_start = nowMonoNs();
+    const meta = try tbl.buildSyntheticMeta(arena);
+    // Binding errors (missing columns, invalid types) propagate immediately just like disk execution.
+    const bound_agg = (try args.boundAggregate(arena, &meta)) orelse return null;
+    if (bound_agg.keys != null) return null;
+    for (bound_agg.calls) |call| if (!isSupportedScalarAggCall(call)) return null;
+    if (args.diag) |d| d.execution_started = true;
+
+    const n_calls = bound_agg.calls.len;
+    const rows = tbl.rows;
+    const num_chunks = if (rows == 0) 0 else (rows + CHUNK_ROWS - 1) / CHUNK_ROWS;
+    const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
+
+    // Derive funded worker count for parallel chunk evaluation.
+    const per_worker_scratch: usize = 64 * 1024 + n_calls * @sizeOf(expr_agg.Accumulator);
+    var funded_w: usize = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), num_chunks)));
+    while (funded_w > 1 and funded_w *| per_worker_scratch > store.budget.available()) {
+        funded_w -= 1;
+    }
+
+    const lookup = try arena.alloc(?usize, tbl.cols.len);
+    for (lookup, 0..) |*l, i| l.* = i;
+
+    const accs = try arena.alloc(expr_agg.Accumulator, n_calls);
+    for (bound_agg.calls, accs) |call, *acc| acc.* = expr_agg.Accumulator.init(call);
+    var accs_owned = true;
+    defer if (accs_owned) @import("../core/scan/owned_merge.zig").freeOwnedAccumulatorStrings(ctx.gpa, accs);
+
+    var total_matched: u64 = 0;
+    if (num_chunks > 0) {
+        const chunk_accs = try arena.alloc(expr_agg.Accumulator, num_chunks * n_calls);
+        for (0..num_chunks) |ch| {
+            for (bound_agg.calls, 0..) |call, ci| {
+                chunk_accs[ch * n_calls + ci] = expr_agg.Accumulator.init(call);
+            }
+        }
+        defer @import("../core/scan/owned_merge.zig").freeOwnedAccumulatorStrings(ctx.gpa, chunk_accs);
+
+        const chunk_matched = try arena.alloc(u64, num_chunks);
+        @memset(chunk_matched, 0);
+        const chunk_errs = try arena.alloc(?anyerror, num_chunks);
+        @memset(chunk_errs, null);
+
+        var cursor: std.atomic.Value(usize) = .init(0);
+        const ChunkWorker = struct {
+            gpa: std.mem.Allocator,
+            tbl: *const MemTable,
+            calls: []const expr_agg.AggCall,
+            filter: ?filter_ast.Filter,
+            lookup: []const ?usize,
+            chunk_accs: []expr_agg.Accumulator,
+            chunk_matched: []u64,
+            chunk_errs: []?anyerror,
+            num_chunks: usize,
+            cursor: *std.atomic.Value(usize),
+
+            fn run(w: *@This()) void {
+                var scratch = std.heap.ArenaAllocator.init(w.gpa);
+                defer scratch.deinit();
+                const col_views = w.gpa.alloc(Column, w.tbl.cols.len) catch |e| {
+                    w.chunk_errs[0] = e;
+                    return;
+                };
+                defer w.gpa.free(col_views);
+
+                while (true) {
+                    const ch = w.cursor.fetchAdd(1, .monotonic);
+                    if (ch >= w.num_chunks) return;
+                    _ = scratch.reset(.retain_capacity);
+                    const sa = scratch.allocator();
+                    const lo = ch * CHUNK_ROWS;
+                    const hi = @min(w.tbl.rows, lo + CHUNK_ROWS);
+                    const n = hi - lo;
+                    for (w.tbl.cols, col_views) |c, *dst| dst.* = sliceColumn(c, lo, hi);
+                    const batch: filter_eval.Batch = .{ .cols = col_views, .num_rows = n };
+                    var sel = filter_selection.SelectionVector.init(sa, n) catch |e| {
+                        w.chunk_errs[ch] = e;
+                        continue;
+                    };
+                    if (w.filter) |f| {
+                        filter_eval.evaluate(f, &batch, &sel, w.lookup, sa) catch |e| {
+                            w.chunk_errs[ch] = e;
+                            continue;
+                        };
+                    }
+                    w.chunk_matched[ch] = sel.count();
+                    if (w.chunk_matched[ch] == 0) continue;
+                    const base = ch * w.calls.len;
+                    for (w.calls, 0..) |call, ci| {
+                        expr_agg.updateOne(sa, w.gpa, &w.chunk_accs[base + ci], call, &batch, w.lookup, &sel) catch |e| {
+                            w.chunk_errs[ch] = e;
+                            break;
+                        };
+                    }
+                }
+            }
+        };
+
+        var workers_buf: [256]ChunkWorker = undefined;
+        for (workers_buf[0..funded_w]) |*w| {
+            w.* = .{
+                .gpa = ctx.gpa,
+                .tbl = tbl,
+                .calls = bound_agg.calls,
+                .filter = bound_agg.filter,
+                .lookup = lookup,
+                .chunk_accs = chunk_accs,
+                .chunk_matched = chunk_matched,
+                .chunk_errs = chunk_errs,
+                .num_chunks = num_chunks,
+                .cursor = &cursor,
+            };
+        }
+        spawnTasks(ChunkWorker, workers_buf[0..funded_w], ChunkWorker.run);
+
+        // Deterministic first-fault propagation in chunk order.
+        for (chunk_errs) |maybe_err| {
+            if (maybe_err) |e| return e;
+        }
+
+        // Fold chunk accumulators in strict ascending chunk index order for bit-identical DOUBLE sums/avgs
+        // across all worker counts and repeated runs.
+        for (0..num_chunks) |ch| {
+            total_matched += chunk_matched[ch];
+            if (chunk_matched[ch] == 0) continue;
+            const base = ch * n_calls;
+            for (0..n_calls) |ci| {
+                try accs[ci].merge(chunk_accs[base + ci], ctx.gpa);
+                // Ownership of any string winner moved or freed inside `merge`; clear source slot so defer won't double-free.
+                chunk_accs[base + ci] = expr_agg.Accumulator.init(bound_agg.calls[ci]);
+            }
+        }
+    }
+
+    var output: scan.AggOutput = .{};
+    errdefer output.deinit(ctx.gpa);
+    const items = try ctx.gpa.alloc(scan.AggOutputItem, n_calls);
+    @memset(items, .{ .alias = "", .value = .null_val });
+    output.aggs = items;
+    for (bound_agg.calls, items, accs) |call, *item, acc| {
+        item.alias = try ctx.gpa.dupe(u8, call.alias);
+        item.value = try scan.materializeOne(ctx.gpa, call, acc);
+    }
+
+    var t: engine_types.Timings = .{};
+    t.decode_wall_ns = @intCast(nowMonoNs() - t_start);
+
+    const passThroughSource = @import("../core/scan/owner_support.zig").passThroughSource;
+    const agg_sources = try arena.alloc(?schema.SchemaElement, n_calls);
+    for (bound_agg.calls, agg_sources) |call, *src| src.* = passThroughSource(call, &meta);
+
+    var r: scan.MultiAggResult = .{
+        .files_in = 1,
+        .rows_in = @intCast(rows),
+        .rows_scanned = @intCast(rows),
+        .rows_matched = @intCast(total_matched),
+        .bytes_in = 0,
+        .row_groups_in = 1,
+        .row_groups_pruned = 0,
+        .cols_stat_pruned = 0,
+        .timings = .{},
+        .output = output,
+        .visible_cols = null,
+        .state = .{
+            .accumulators = accs,
+            .agg_calls = bound_agg.calls,
+            .agg_sources = agg_sources,
+        },
+    };
+    accs_owned = false;
+
+    const NoopCheck = struct {
+        fn check(_: *const anyopaque) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    return try engine_aggregate.answerAggregate(
+        ctx,
+        arena,
+        args,
+        &r,
+        &store.budget,
+        &t,
+        .{},
+        .{ .ctx = &dummy, .check = NoopCheck.check },
+        null,
+    );
+}
+
+/// Direct Parquet output for plain-row passthrough queries over `tbl` (no ORDER BY, no LIMIT/OFFSET, no WHERE,
+/// no bloom filters, no columnar sink). Returns `null` for any other shape so the caller falls back cleanly.
+pub fn tryWriteParquetFinal(
+    ctx: engine_types.Context,
+    store: *Store,
+    tbl: *const MemTable,
+    initial_args: engine_types.QueryArgs,
+    fd: local_fs.fd_t,
+) !?engine_types.WriteResult {
+    if (initial_args.aggregate != null or initial_args.group_by != null) return null;
+    if (initial_args.bloom_filters.len > 0 or initial_args.columnar_sink != null) return null;
+    if (initial_args.result_order.rows.len > 0 or initial_args.result_order.limit != null or initial_args.result_order.offset != 0) return null;
+    if (initial_args.plan_source == null) return null;
+    if (initial_args.plan_source.?.join != null) return null;
+
+    var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cache: engine_types.bound_plan.Cache = .{ .ledger = &store.budget };
+    defer cache.releaseProgram();
+    const args = initial_args.withPlanCache(&cache);
+
+    const t_start = nowMonoNs();
+    const meta = try tbl.buildSyntheticMeta(arena);
+    var proj = try engine_projection.planProjection(arena, args, &meta);
+    if (proj.filter != null or proj.row_keys.len > 0) return null;
+    for (proj.output_specs) |spec| if (spec != .passthrough) return null;
+
+    const names = try proj.names(arena);
+    if (args.diag) |d| d.execution_started = true;
+    const out_cols = try arena.alloc(expr_agg.OutputCol, proj.output_specs.len);
+    for (proj.output_specs, names, out_cols) |spec, name, *dst| {
+        dst.* = tbl.outputCol(spec.passthrough.ci, name);
+    }
+
+    const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
+    const codec = args.codec orelse .SNAPPY;
+    var fd_sink: engine_write.FdSink = .{ .fd = fd };
+    const out_started = nowMonoNs();
+    const bytes_out = try consumer.writeAggregateRows(
+        arena,
+        fd_sink.sink(),
+        out_cols,
+        @intCast(tbl.rows),
+        codec,
+        .{ .lambda = args.compress_priority.lambda() },
+        .{
+            .parquet_version = args.parquet_version,
+            .dictionary_bloom = args.bloom_filters_enabled,
+            .workers = @max(@as(usize, 1), threads),
+            .budget = store.budget.available(),
+            .ledger = &store.budget,
+        },
+    );
+
+    var t: engine_types.Timings = .{};
+    t.output_started_ns = out_started;
+    t.decode_wall_ns = @intCast(out_started - t_start);
+    return .{
+        .files_in = 1,
+        .rows_in = @intCast(tbl.rows),
+        .rows_scanned = @intCast(tbl.rows),
+        .rows_matched = @intCast(tbl.rows),
+        .bytes_in = 0,
+        .bytes_out = bytes_out,
+        .row_groups_in = 1,
+        .row_groups_kept = 1,
+        .row_groups_pruned = 0,
+        .timings = t,
+        .codec = codec,
+    };
+}
+
+// ============================================================
+// Unit Tests
+// ============================================================
+
+test "mem_stage: ColOwner refcounting and Store lifecycle return 100% of budget credit" {
+    const t = std.testing;
+    var store = Store.init(t.allocator, 4 << 20);
+    defer store.deinit();
+
+    const tbl = try t.allocator.create(MemTable);
+    const o0 = try ColOwner.create(t.allocator, &store.budget);
+    const o1 = try ColOwner.create(t.allocator, &store.budget);
+    const v0 = try o0.allocator().alloc(i64, 1024);
+    const v1 = try o1.allocator().alloc(f64, 1024);
+    for (v0, v1, 0..) |*a, *b, i| {
+        a.* = @intCast(i);
+        b.* = @as(f64, @floatFromInt(i)) * 0.25;
+    }
+    var ma = std.heap.ArenaAllocator.init(t.allocator);
+    const e0 = try cloneSchemaElem(ma.allocator(), .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "id",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }, null);
+    const e1 = try cloneSchemaElem(ma.allocator(), .{
+        .type = .DOUBLE,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "x",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }, null);
+    tbl.* = .{
+        .gpa = t.allocator,
+        .rows = 1024,
+        .cols = try t.allocator.dupe(Column, &.{
+            .{ .i64 = .{ .values = v0 } },
+            .{ .f64 = .{ .values = v1 } },
+        }),
+        .elems = try t.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+        .decs = try t.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+        .names = try t.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+        .owners = try t.allocator.dupe(*ColOwner, &.{ o0, o1 }),
+        .meta_arena = ma,
+    };
+    try store.put("s0.parquet", tbl);
+    const used_before = store.budget.used.load(.monotonic);
+    try t.expect(used_before >= 1024 * 16);
+
+    try t.expect(try store.renameColumns("s0.parquet", "s1.parquet", &.{"renamed_id"}));
+    try t.expect(store.get("s0.parquet") == null);
+    const renamed = store.get("s1.parquet").?;
+    try t.expectEqualStrings("renamed_id", renamed.names[0]);
+    try t.expectEqualStrings("x", renamed.names[1]);
+    try t.expectEqual(used_before, store.budget.used.load(.monotonic));
+
+    store.remove("s1.parquet");
+    try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+}
+
+test "mem_stage: tryExecuteScalarAgg is bit-identical across worker counts on DOUBLE, NULLs, signed zeros" {
+    const t = std.testing;
+    const n: usize = CHUNK_ROWS * 3 + 137;
+    var store = Store.init(t.allocator, 64 << 20);
+    defer store.deinit();
+
+    const o0 = try ColOwner.create(t.allocator, &store.budget);
+    const o1 = try ColOwner.create(t.allocator, &store.budget);
+    const ids = try o0.allocator().alloc(i64, n);
+    const vals = try o1.allocator().alloc(f64, n);
+    const defs = try o1.allocator().alloc(u32, n);
+    for (0..n) |i| {
+        ids[i] = @intCast(i);
+        if (i % 19 == 0) {
+            vals[i] = 0.0;
+            defs[i] = 0;
+        } else if (i % 23 == 0) {
+            vals[i] = -0.0;
+            defs[i] = 1;
+        } else {
+            vals[i] = @as(f64, @floatFromInt((i * 7919) % 100003)) * 1e-5;
+            defs[i] = 1;
+        }
+    }
+
+    var ma = std.heap.ArenaAllocator.init(t.allocator);
+    const e0 = try cloneSchemaElem(ma.allocator(), .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "id",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }, null);
+    const e1 = try cloneSchemaElem(ma.allocator(), .{
+        .type = .DOUBLE,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "v",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }, null);
+    const tbl = try t.allocator.create(MemTable);
+    tbl.* = .{
+        .gpa = t.allocator,
+        .rows = n,
+        .cols = try t.allocator.dupe(Column, &.{
+            .{ .i64 = .{ .values = ids } },
+            .{ .f64 = .{ .values = vals, .def_levels = defs, .max_def = 1, .has_nulls = true } },
+        }),
+        .elems = try t.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+        .decs = try t.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+        .names = try t.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+        .owners = try t.allocator.dupe(*ColOwner, &.{ o0, o1 }),
+        .meta_arena = ma,
+    };
+    try store.put("mem_test.parquet", tbl);
+
+    const syntax = @import("../core/expr/syntax.zig");
+    const syntax_plan = @import("syntax_plan.zig");
+    const calls = [_]syntax.Aggregate{
+        .{ .func = .count, .arg = null, .where = null, .alias = "c", .default_name = "count(*)" },
+        .{ .func = .sum, .arg = .{ .column = "v" }, .where = null, .alias = "s", .default_name = null },
+        .{ .func = .avg, .arg = .{ .column = "v" }, .where = null, .alias = "a", .default_name = null },
+    };
+    const sq: syntax.Query = .{ .aggregate = true, .calls = &calls };
+    const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = std.testing.io, .env = .empty };
+
+    var ref_bytes: ?[]u8 = null;
+    defer if (ref_bytes) |b| t.allocator.free(b);
+
+    for ([_]usize{ 1, 2, 3, 5, 8 }) |workers| {
+        var out_sink: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out_sink.deinit();
+        const qargs: engine_types.QueryArgs = .{
+            .inputs = &.{"mem_test.parquet"},
+            .plan_source = syntax_plan.source(&sq),
+            .aggregate = "count(*),sum(v),avg(v)",
+            .parallelism = workers,
+            .max_memory = 64 << 20,
+            .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
+        };
+        var res = (try tryExecuteScalarAgg(ctx, &store, tbl, qargs)).?;
+        defer res.deinit(t.allocator);
+        if (ref_bytes) |want| {
+            try t.expectEqualStrings(want, out_sink.written());
+        } else {
+            ref_bytes = try t.allocator.dupe(u8, out_sink.written());
+        }
+    }
+    try t.expect(ref_bytes != null and ref_bytes.?.len > 0);
+}
+
+test "mem_stage: Capture declines cleanly under tight budget and rolls back 100% of credit" {
+    const t = std.testing;
+    var store = Store.init(t.allocator, 4096); // far too small for 1024 i64s * 2
+    defer store.deinit();
+
+    const elems = [_]schema.SchemaElement{.{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "id",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }};
+    var vals: [1024]i64 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @intCast(i);
+    var col_bufs = [_]consumer.OutputAggregator.ColumnBuf{.{ .i64 = .{} }};
+    try col_bufs[0].i64.values.appendSlice(t.allocator, &vals);
+    defer col_bufs[0].i64.values.deinit(t.allocator);
+    var paths_buf: [1][]const []const u8 = .{&.{"id"}};
+    const agg: consumer.OutputAggregator = .{
+        .arena = t.allocator,
+        .cols = &col_bufs,
+        .schema_elems = @constCast(&elems),
+        .paths = &paths_buf,
+        .num_rows = 1024,
+        .captured = true,
+    };
+
+    var cap: Capture = .{ .store = &store, .key = "cap.parquet" };
+    defer cap.deinit();
+    try t.expectError(error.MemCaptureDeclined, cap.acceptRange(&agg, &.{"id"}, 0, 1024));
+    try t.expect(cap.declined);
+    try t.expect(store.get("cap.parquet") == null);
+    try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+}
+
+test "mem_stage: tryProjectToMemTable zero-copy and filtered projection plus empty/string scalar agg" {
+    const t = std.testing;
+    const syntax = @import("../core/expr/syntax.zig");
+    const syntax_plan = @import("syntax_plan.zig");
+
+    var store = Store.init(t.allocator, 32 << 20);
+    defer store.deinit();
+
+    const n: usize = 2000;
+    const o0 = try ColOwner.create(t.allocator, &store.budget);
+    const o1 = try ColOwner.create(t.allocator, &store.budget);
+    const ids = try o0.allocator().alloc(i64, n);
+    const strs = try o1.allocator().alloc([]const u8, n);
+    const sdefs = try o1.allocator().alloc(u32, n);
+    const pool = [_][]const u8{ "alpha", "beta", "gamma", "delta", "zeta" };
+    for (0..n) |i| {
+        ids[i] = @intCast(i);
+        if (i % 10 == 0) {
+            strs[i] = "";
+            sdefs[i] = 0;
+        } else {
+            strs[i] = pool[i % pool.len];
+            sdefs[i] = 1;
+        }
+    }
+    var ma = std.heap.ArenaAllocator.init(t.allocator);
+    const e0 = try cloneSchemaElem(ma.allocator(), .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "id",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }, null);
+    const e1 = try cloneSchemaElem(ma.allocator(), .{
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "s",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    }, null);
+    const tbl = try t.allocator.create(MemTable);
+    tbl.* = .{
+        .gpa = t.allocator,
+        .rows = n,
+        .cols = try t.allocator.dupe(Column, &.{
+            .{ .i64 = .{ .values = ids } },
+            .{ .string = .{ .values = strs, .def_levels = sdefs, .max_def = 1, .has_nulls = true } },
+        }),
+        .elems = try t.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+        .decs = try t.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+        .names = try t.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+        .owners = try t.allocator.dupe(*ColOwner, &.{ o0, o1 }),
+        .meta_arena = ma,
+    };
+    try store.put("src.parquet", tbl);
+
+    // 1. Unfiltered passthrough projection of just `id` -> zero-copy retain, dropping `src` frees `s` immediately!
+    const used_both = store.budget.used.load(.monotonic);
+    const proj_items = [_]syntax.SelectItem{.{ .expr = .{ .column = "id" }, .alias = "id" }};
+    const sq_proj: syntax.Query = .{ .aggregate = false, .select = &proj_items };
+    try t.expect(try tryProjectToMemTable(&store, tbl, "proj.parquet", .{
+        .inputs = &.{"src.parquet"},
+        .plan_source = syntax_plan.source(&sq_proj),
+    }, 2));
+    store.remove("src.parquet");
+    const used_one = store.budget.used.load(.monotonic);
+    try t.expect(used_one < used_both);
+
+    // 2. Filtered passthrough projection (`WHERE id >= 1995`) -> 5 rows kept.
+    const filter_node: syntax.Predicate = .{ .comparison = .{
+        .operand = .{ .column = "id" },
+        .op = .GtEq,
+        .value = "1995",
+    } };
+    const sq_filt: syntax.Query = .{ .aggregate = false, .select = &proj_items, .filter = filter_node };
+    try t.expect(try tryProjectToMemTable(&store, store.get("proj.parquet").?, "filt.parquet", .{
+        .inputs = &.{"proj.parquet"},
+        .plan_source = syntax_plan.source(&sq_filt),
+    }, 2));
+    const filt_tbl = store.get("filt.parquet").?;
+    try t.expectEqual(@as(usize, 5), filt_tbl.rows);
+    try t.expectEqualSlices(i64, &.{ 1995, 1996, 1997, 1998, 1999 }, filt_tbl.cols[0].i64.values);
+
+    // 3. Scalar aggregate on empty filtered table (`WHERE id < 0`) -> count=0, sum=null, no crash.
+    const empty_filter: syntax.Predicate = .{ .comparison = .{
+        .operand = .{ .column = "id" },
+        .op = .Lt,
+        .value = "0",
+    } };
+    const agg_calls = [_]syntax.Aggregate{
+        .{ .func = .count, .arg = null, .where = null, .alias = "c", .default_name = "count(*)" },
+        .{ .func = .sum, .arg = .{ .column = "id" }, .where = null, .alias = "s", .default_name = null },
+    };
+    const sq_empty_agg: syntax.Query = .{ .aggregate = true, .calls = &agg_calls, .filter = empty_filter };
+    var out_sink: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out_sink.deinit();
+    const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = std.testing.io, .env = .empty };
+    var res = (try tryExecuteScalarAgg(ctx, &store, filt_tbl, .{
+        .inputs = &.{"filt.parquet"},
+        .plan_source = syntax_plan.source(&sq_empty_agg),
+        .aggregate = "count(*),sum(id)",
+        .parallelism = 4,
+        .max_memory = 32 << 20,
+        .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
+    })).?;
+    defer res.deinit(t.allocator);
+    try t.expectEqualStrings("{\"c\":0,\"s\":null}\n", out_sink.written());
+
+    store.remove("proj.parquet");
+    store.remove("filt.parquet");
+    try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+}

@@ -166,6 +166,8 @@ pub const QueryArgs = struct {
         write_fn: *const fn (*anyopaque, AggResult) anyerror!void,
     } = null,
     columnar_sink: ?ColumnarSink = null,
+    /// Optional in-memory stage capture sink (CLI staged subqueries/CTEs); null on normal output paths.
+    mem_capture: ?*@import("mem_stage.zig").Capture = null,
     empty_scalar: bool = false,
     quiet_diagnostics: bool = false,
     filter: ?[]const u8 = null,

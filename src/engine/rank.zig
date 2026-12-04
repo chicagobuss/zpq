@@ -2350,8 +2350,9 @@ const RankRun = struct {
     entries: []RankEntry = &.{},
     /// The rows the workers kept in all, before the cut to `h`.
     retained: usize = 0,
-    /// The run route: per item, whether a winner sits in it, and the last item that holds one.
+    /// The run route: per item, whether an emitted winner sits in it, whether any winner exists, and the last item holding one.
     has_winner: []bool = &.{},
+    any_winner: bool = false,
     last_winner: usize = 0,
 
     /// `seed`: the best first key a full heap elsewhere already reached, from which rows are passed over at once.
@@ -2483,7 +2484,10 @@ const RankRun = struct {
                 s.rg_file_base = fbase;
                 s.rg_to_item = map;
             }
-            if (!any_string and fixed_w > 0 and fixed_w <= 24 and row_radix_sort.posFits(s.metas.len, max_rgs_in_file)) {
+            const hw = @import("../core/hw.zig");
+            const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+            const radix_eligible_mode = s.h == std.math.maxInt(usize) or s.h > cache / @sizeOf(row_sample_sort.Entry);
+            if (radix_eligible_mode and !any_string and fixed_w > 0 and fixed_w <= 24 and row_radix_sort.posFits(s.metas.len, max_rgs_in_file)) {
                 const rm: RadixMode = if (fixed_w <= 8) .k64 else if (fixed_w <= 16) .k128 else .k192;
                 const entry_sz: usize = switch (rm) {
                     .k64 => @sizeOf(row_radix_sort.Key64Pos64),
@@ -2614,18 +2618,20 @@ const RankRun = struct {
                 r.retained = count;
                 r.has_winner = try mem.alloc(bool, s.cursor.items.len);
                 @memset(r.has_winner, false);
+                r.any_winner = winners_keep > 0;
                 for (entries[0..winners_keep]) |e| {
                     const p = row_radix_sort.unpackPos(e.pos);
                     const idx = s.itemIndexOf(p);
-                    r.has_winner[idx] = true;
                     r.last_winner = @max(r.last_winner, idx);
                 }
                 const start = @min(s.offset, winners_keep);
                 const out_slice = entries[start..winners_keep];
                 r.entries = try mem.alloc(RankEntry, out_slice.len);
                 for (out_slice, r.entries) |e, *dst| {
+                    const p = row_radix_sort.unpackPos(e.pos);
+                    r.has_winner[s.itemIndexOf(p)] = true;
                     dst.* = .{
-                        .pos = row_radix_sort.unpackPos(e.pos),
+                        .pos = p,
                         .cells = &.{},
                         .block = &.{},
                     };
@@ -2664,14 +2670,15 @@ const RankRun = struct {
         const winners_keep = @min(s.h, count);
         r.has_winner = try mem.alloc(bool, s.cursor.items.len);
         @memset(r.has_winner, false);
+        r.any_winner = winners_keep > 0;
         for (entries[0..winners_keep]) |entry| {
-            r.has_winner[entry.index] = true;
             r.last_winner = @max(r.last_winner, entry.index);
         }
         const start = @min(s.offset, winners_keep);
         const out_slice = entries[start..winners_keep];
         r.entries = try mem.alloc(RankEntry, out_slice.len);
         for (out_slice, r.entries) |entry, *dst| {
+            r.has_winner[entry.index] = true;
             const pos = entry.key.position;
             dst.* = .{
                 .pos = .{
@@ -2685,13 +2692,12 @@ const RankRun = struct {
         }
     }
 
-    /// Whether the run route reads item `i`'s output columns though no winner sits in it. The serial heap reads them
-    /// for every row group it admits a row from, winners or not, so a fault there is one it raises. It admits from a
-    /// row group that was read and held rows, unless the `h` winners all sit in earlier row groups: those rows then
-    /// stand before every row of this one, and none is admitted. A row group after the last winner's, or with no rows
-    /// read, is therefore left alone.
+    /// Whether the run route reads item `i`'s output columns though no emitted winner sits in it. The serial heap reads
+    /// them for every row group it admits a row from, winners or not, so a fault there is one it raises. It admits from a
+    /// row group that was read and held rows, unless the `h` winners all sit in earlier row groups (including rows dropped
+    /// by OFFSET, whose row groups are still covered via `any_winner` and `i <= last_winner`).
     fn needsReading(r: *const RankRun, i: usize) bool {
-        return r.shared.touched[i] and !r.has_winner[i] and i < r.last_winner;
+        return r.shared.touched[i] and !r.has_winner[i] and r.any_winner and i <= r.last_winner;
     }
 };
 
@@ -2703,12 +2709,20 @@ test "the run route reads a row group without winners only where the serial heap
     var r: RankRun = undefined;
     r.shared.touched = &touched;
     r.has_winner = &has_winner;
+    r.any_winner = true;
     r.last_winner = 3;
     const want = [_]bool{ true, false, false, false, false, false };
     for (want, 0..) |w, i| try std.testing.expectEqual(w, r.needsReading(i));
+    // With OFFSET discarding item 3's winners, `has_winner[3]` is false, so item 3 still needs reading.
+    has_winner = .{ false, true, false, false, false, false };
+    try std.testing.expect(r.needsReading(3));
     // With the winners all in item 0, every later item is past them.
     has_winner = .{ true, false, false, false, false, false };
     r.last_winner = 0;
+    for (0..6) |i| try std.testing.expect(!r.needsReading(i));
+    // With zero winners at all, nothing needs reading.
+    r.any_winner = false;
+    has_winner = .{ false, false, false, false, false, false };
     for (0..6) |i| try std.testing.expect(!r.needsReading(i));
 }
 

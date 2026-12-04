@@ -42,6 +42,7 @@ pub const Host = struct {
     run_rewritten: *const fn (ctx: *anyopaque, sql: []const u8, preserve_required_i64: bool) anyerror!void,
     table_columns: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8,
     set_cte_dir: *const fn (ctx: *anyopaque, dir: ?[]const u8) void,
+    set_mem_store: *const fn (ctx: *anyopaque, store: ?*zpq.engine.mem_stage.Store) void,
 };
 
 pub const Request = struct {
@@ -60,6 +61,8 @@ pub const Request = struct {
     admit: if (build_options.enable_sql) sql_parser.Admit else void,
     stager: setops.Stager,
     host: Host,
+    mem_store: ?*zpq.engine.mem_stage.Store = null,
+    threads: usize = 1,
 };
 
 pub const DispatchOutcome = struct {
@@ -71,10 +74,12 @@ const FooterProvider = struct {
     arena: std.mem.Allocator,
     io: std.Io,
     env: std.process.Environ,
+    mem_store: ?*zpq.engine.mem_stage.Store = null,
 
     fn tableMeta(raw: *anyopaque, a: std.mem.Allocator, table_path: []const u8) anyerror!?stage_plan.TableMeta {
         const self: *FooterProvider = @ptrCast(@alignCast(raw));
         if (std.mem.startsWith(u8, table_path, "s3://")) return null;
+        if (self.mem_store) |st| if (st.get(table_path) != null) return null;
         const matches = zpq.frontend.expandGlob(a, self.io, table_path, self.env, null) catch return null;
         if (matches.len != 1) return null;
 
@@ -526,7 +531,7 @@ pub fn dispatch(req: Request) !DispatchOutcome {
     const rewrite_off = std.c.getenv("ZPQ_STAGE_REWRITE");
     const enabled = rewrite_off == null or !std.mem.eql(u8, std.mem.span(rewrite_off.?), "0");
     if (hints.stage and enabled and !req.explain and !req.in_stage_rewrite and !req.internal_text) {
-        var fp: FooterProvider = .{ .arena = req.arena, .io = req.io, .env = req.env };
+        var fp: FooterProvider = .{ .arena = req.arena, .io = req.io, .env = req.env, .mem_store = req.mem_store };
         const prov: stage_plan.SchemaProvider = .{ .ctx = &fp, .table_meta = FooterProvider.tableMeta };
         const t0 = nowMonoNs();
         const dec = stage_plan.analyze(req.arena, clean, prov, req.admit);
@@ -538,12 +543,22 @@ pub fn dispatch(req: Request) !DispatchOutcome {
             },
             .ntile_cardinality => |nc| {
                 if (req.diag) |d| d.execution_started = true;
-                try executeNtileAction(req, nc);
+                var disk_req = req;
+                disk_req.stager.mem_store = null;
+                disk_req.mem_store = null;
+                req.host.set_mem_store(req.host.ctx, null);
+                defer req.host.set_mem_store(req.host.ctx, req.mem_store);
+                try executeNtileAction(disk_req, nc);
                 return .{ .handled = true, .query = clean };
             },
             .prefix_cutoff => |pc| {
                 if (req.diag) |d| d.execution_started = true;
-                try executePrefixCutoffAction(req, pc);
+                var disk_req = req;
+                disk_req.stager.mem_store = null;
+                disk_req.mem_store = null;
+                req.host.set_mem_store(req.host.ctx, null);
+                defer req.host.set_mem_store(req.host.ctx, req.mem_store);
+                try executePrefixCutoffAction(disk_req, pc);
                 return .{ .handled = true, .query = clean };
             },
         };
@@ -561,9 +576,20 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         for (plan.stages) |st| try texts.append(req.arena, st.sql);
         try texts.append(req.arena, plan.sql);
         try preflight(req.arena, req.admit, texts.items);
+        var local_store: ?zpq.engine.mem_stage.Store = if (req.mem_store == null)
+            zpq.engine.mem_stage.Store.init(req.gpa, req.max_memory)
+        else
+            null;
+        defer if (local_store) |*s| s.deinit();
+        const store_ptr: *zpq.engine.mem_stage.Store = req.mem_store orelse &local_store.?;
+        var mem_stager = req.stager;
+        mem_stager.mem_store = store_ptr;
+        mem_stager.threads = req.threads;
         req.host.set_cte_dir(req.host.ctx, dir);
         defer req.host.set_cte_dir(req.host.ctx, null);
-        try cte.run(req.gpa, req.io, plan, dir, req.stager);
+        req.host.set_mem_store(req.host.ctx, store_ptr);
+        defer req.host.set_mem_store(req.host.ctx, req.mem_store);
+        try cte.run(req.gpa, req.io, plan, dir, mem_stager);
         return .{ .handled = true, .query = clean };
     }
 
@@ -670,7 +696,18 @@ pub fn dispatch(req: Request) !DispatchOutcome {
             }
             return err;
         };
-        try windows.run(req.gpa, req.io, plan, scratchDirHint(req.output), req.stager, req.max_memory);
+        var local_store: ?zpq.engine.mem_stage.Store = if (req.mem_store == null)
+            zpq.engine.mem_stage.Store.init(req.gpa, req.max_memory)
+        else
+            null;
+        defer if (local_store) |*s| s.deinit();
+        const store_ptr: *zpq.engine.mem_stage.Store = req.mem_store orelse &local_store.?;
+        var mem_stager = req.stager;
+        mem_stager.mem_store = store_ptr;
+        mem_stager.threads = req.threads;
+        req.host.set_mem_store(req.host.ctx, store_ptr);
+        defer req.host.set_mem_store(req.host.ctx, req.mem_store);
+        try windows.run(req.gpa, req.io, plan, scratchDirHint(req.output), mem_stager, req.max_memory);
         return .{ .handled = true, .query = expanded };
     }
 
@@ -686,12 +723,21 @@ pub fn dispatch(req: Request) !DispatchOutcome {
             try std.fmt.allocPrint(req.arena, "SELECT 1 FROM 't' {s}", .{compound.tail}),
         );
         try preflight(req.arena, req.admit, texts.items);
+        if (req.mem_store) |store| {
+            for (compound.leaves) |leaf| try store.materializeAllInSql(req.io, leaf, req.threads);
+            if (compound.tail.len > 0) try store.materializeAllInSql(req.io, compound.tail, req.threads);
+        }
+        // Set operations read staged branch footers and rename/combine scratch Parquet files directly on disk.
+        var disk_stager = req.stager;
+        disk_stager.mem_store = null;
+        req.host.set_mem_store(req.host.ctx, null);
+        defer req.host.set_mem_store(req.host.ctx, req.mem_store);
         try setops.runWith(
             req.gpa,
             req.io,
             compound,
             scratchDirHint(req.output),
-            req.stager,
+            disk_stager,
             .{ .preserve_required_i64 = req.preserve_required_i64 },
         );
         return .{ .handled = true, .query = expanded };

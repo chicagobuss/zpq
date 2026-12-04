@@ -393,10 +393,11 @@ def auto_checks(binary, workdir, rows_path):
     query = "SELECT id, k, v FROM '{path}' ORDER BY k LIMIT {limit} OFFSET {offset}"
 
     # Which route each keep takes, both sides of every bound, on 1.1 million rows over eleven row groups. The default
-    # keeps the gather through 65,536 and the heap from there; the executor takes the run from 100,000 on two workers
-    # or more, through the largest keep that leaves ten times as many rows (110,000), and never past that.
+    # keeps the gather through 65,536 and the heap from there; under W2 lifted bounded admission (`rows_per_keep = 2`),
+    # the executor takes the run from 100,000 on two workers or more through 550,000 and stays on the heap past that.
+    # With `ZPQ_ROW_AUTO_BASELINE=1` (`rows_per_keep = 10`), the upper bound reverts to 110,000.
     shapes = [(65_535, 0), (65_536, 0), (65_537, 0), (99_999, 0), (100_000, 0), (50_000, 50_000), (50_000, 49_999),
-              (110_000, 0), (110_001, 0), (55_000, 55_000)]
+              (110_000, 0), (110_001, 0), (55_000, 55_000), (550_000, 0), (550_001, 0), (275_000, 275_000)]
     for limit, offset in shapes:
         keep = limit + offset
         for jobs in ((1, 2, 16) if keep == 100_000 else (2, 16)):
@@ -407,13 +408,21 @@ def auto_checks(binary, workdir, rows_path):
             need(first.answered and second.answered and first.out == second.out, f"{where}: bytes")
             if keep <= 65_536:
                 need(route_of(first) == route_of(second) == ["row_gather"], f"{where}: {route_of(second)}")
-            elif keep < 100_000 or keep > 110_000 or jobs < 2:
+            elif keep < 100_000 or keep > 550_000 or jobs < 2:
                 need(route_of(first) == route_of(second) == ["row_heap"], f"{where}: {route_of(second)}")
             else:
                 need(route_of(first) == ["row_heap"] and "row_run" in second.paths and "row_heap" not in second.paths,
                      f"{where}: legacy {route_of(first)} auto {route_of(second)}")
                 within_ledger(second, where)
             checks += 1
+    # Original-admission control (`ZPQ_ROW_AUTO_BASELINE=1`): 110,000 admitted, 110,001 stays on row_heap.
+    for limit, want_route in ((110_000, "row_run"), (110_001, "row_heap")):
+        sql = query.replace("{limit}", str(limit)).replace("{offset}", "0")
+        base_arm = run(binary, big, sql, 2, {"ZPQ_ROW_AUTO_BASELINE": "1"})
+        ref_arm = run(binary, big, sql, 2, legacy)
+        need(base_arm.answered and ref_arm.answered and base_arm.out == ref_arm.out, f"baseline {limit}: bytes")
+        need(want_route in base_arm.paths, f"baseline {limit}: {sorted(base_arm.paths)}")
+        checks += 1
     # A force knob and the switch off are never overridden: the run on request, the heap when asked for it.
     sql = query.replace("{limit}", "100000").replace("{offset}", "0")
     for force, mark in (({"ZPQ_ROWS_RUN": "1"}, "row_run"), ({"ZPQ_TOPN_GATHER": "0"}, "row_heap"), (legacy, "row_heap")):

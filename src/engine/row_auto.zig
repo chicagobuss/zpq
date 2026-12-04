@@ -22,12 +22,14 @@ const decimal_mod = @import("../core/parquet/decimal.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_prune = @import("../core/filter/prune.zig");
 
-/// The smallest and largest keep (OFFSET + LIMIT) of a win in the map.
+/// The smallest and largest keep (OFFSET + LIMIT) admitted by W2 lifted bounded admission.
+/// `baseline_*` retain the original measured bounds when `ZPQ_ROW_AUTO_BASELINE=1` is set.
 pub const keep_min: usize = 100_000;
-pub const keep_max: usize = 1_000_000;
-/// The fewest input rows per kept row of a win in the map (10M rows at keep 1,000,000). Where the input is not much
-/// larger than the keep, the serial heap keeps most of what it reads, a shape the map did not sample.
-pub const rows_per_keep: usize = 10;
+pub const keep_max: usize = std.math.maxInt(usize);
+pub const baseline_keep_max: usize = 1_000_000;
+/// The fewest input rows per kept row admitted by W2 lifted bounded admission (and baseline 10x).
+pub const rows_per_keep: usize = 2;
+pub const baseline_rows_per_keep: usize = 10;
 /// The fewest workers of a win in the map (jobs 2). One worker was never timed.
 pub const workers_min: usize = 2;
 
@@ -447,6 +449,8 @@ pub fn fundedWorkers(g: Geometry, keep: usize, want: usize, threads: usize, budg
 pub const Input = struct {
     /// A force knob or the legacy switch is set: the executor chooses nothing.
     disabled: bool,
+    /// Restore original `baseline_keep_max` (1M) and `baseline_rows_per_keep` (10x) admission (`ZPQ_ROW_AUTO_BASELINE=1`).
+    baseline_admission: bool = false,
     /// The default would run the parallel gather for this query.
     legacy_gather: bool,
     /// `rank.runEligible`: bare columns, no gated input, no repeated output.
@@ -464,8 +468,10 @@ pub const Input = struct {
 pub fn choose(in: Input) ?usize {
     if (in.disabled or in.legacy_gather or !in.eligible or !in.limited) return null;
     if (in.geo.insufficient) return null;
-    if (in.keep < keep_min or in.keep > keep_max) return null;
-    if (in.geo.heap_rows / rows_per_keep < in.keep) return null;
+    const max_keep = if (in.baseline_admission) baseline_keep_max else keep_max;
+    const min_ratio = if (in.baseline_admission) baseline_rows_per_keep else rows_per_keep;
+    if (in.keep < keep_min or in.keep > max_keep) return null;
+    if (in.geo.heap_rows / min_ratio < in.keep) return null;
     const want = @min(in.threads, in.geo.heap_groups);
     if (want < workers_min) return null;
     const funded = fundedWorkers(in.geo, in.keep, want, in.threads, in.budget);
@@ -519,10 +525,17 @@ test "the cost region is the measured keeps, both sides of each bound" {
         in.legacy_gather = false;
         try t.expect(choose(in) != null);
     }
-    // Past the largest measured keep, and without a LIMIT (the full sort has one timed cell and no region).
-    var big = input(1_000_001);
+    // Lifted admission admits keeps past 1M (e.g. OFFSET 1M LIMIT 10 -> keep 1,000,010) while still requiring
+    // `heap_rows / 2 >= keep` and funded workers; baseline admission restores the 1M / 10x cap.
+    var big = input(1_000_010);
     big.legacy_gather = false;
+    try t.expect(choose(big) != null);
+    big.baseline_admission = true;
     try t.expect(choose(big) == null);
+    // Past the 2x ratio bound (5,000,001 > 10M / 2): stays on the serial heap.
+    var over_half = input(5_000_001);
+    over_half.legacy_gather = false;
+    try t.expect(choose(over_half) == null);
     var full = input(std.math.maxInt(usize));
     full.legacy_gather = false;
     full.limited = false;
@@ -562,7 +575,13 @@ test "the cost region needs rows enough beyond the keep and two funded workers" 
         .out_cols = 2,
     };
     try t.expect(choose(in) != null);
+    // Under baseline admission (10x ratio), 999,999 rows for keep 100,000 stays on the heap; lifted (2x) admits down to 200,000.
     in.geo.heap_rows = 999_999;
+    in.baseline_admission = true;
+    try t.expect(choose(in) == null);
+    in.baseline_admission = false;
+    try t.expect(choose(in) != null);
+    in.geo.heap_rows = 199_999;
     try t.expect(choose(in) == null);
     in.geo.heap_rows = 1_000_000;
     // One worker was never timed: a single row group, or one thread, stays on the heap.

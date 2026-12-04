@@ -296,6 +296,10 @@ const QueryOptions = struct {
     in_stage_rewrite: bool = false,
     /// A set operation's branch: receives the input files the query expanded to.
     collect_inputs: ?*std.ArrayList([]const u8) = null,
+    /// Query-owned in-memory stage store shared across staged subqueries/CTEs/windows.
+    mem_store: ?*engine.mem_stage.Store = null,
+    /// When set, this staged invocation attempts to capture its output into `mem_store` under this key.
+    mem_capture_key: ?[]const u8 = null,
 
     fn deinit(self: *QueryOptions, gpa: std.mem.Allocator) void {
         self.bloom_filters.deinit(gpa);
@@ -510,7 +514,7 @@ const QueryOptions = struct {
                 self.max_expression_depth = zpq.core.limits.parseDepth(v) orelse {
                     diagnosticPrint(
                         "zpq query: invalid --max-expression-depth: {s} (a whole number of levels, 1 or more; " ++
-                        "DuckDB's default is 1000)\n",
+                            "DuckDB's default is 1000)\n",
                         .{v},
                     );
                     return error.BadArgs;
@@ -570,6 +574,8 @@ const SetopStager = struct {
     /// one that does not reads the user's inputs, with their input options. Null for a set operation, whose last query
     /// reads only scratch.
     cte_dir: ?[]const u8 = null,
+    mem_store: ?*engine.mem_stage.Store = null,
+    threads: usize = 1,
 
     fn readsScratch(self: *const SetopStager, sql: []const u8) bool {
         const dir = self.cte_dir orelse return true;
@@ -577,7 +583,14 @@ const SetopStager = struct {
     }
 
     fn interface(self: *SetopStager) setops.Stager {
-        return .{ .ptr = self, .stage = stage, .finish = finish, .say = say };
+        return .{
+            .ptr = self,
+            .stage = stage,
+            .finish = finish,
+            .say = say,
+            .mem_store = self.mem_store,
+            .threads = self.threads,
+        };
     }
 
     fn stage(ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void {
@@ -586,6 +599,23 @@ const SetopStager = struct {
         if (leaf) o.collect_inputs = &self.collected;
         if (self.cte_dir != null and leaf) o.preserve_required_i64 = self.options.preserve_required_i64;
         if (leaf and self.cte_dir != null and self.readsScratch(sql)) parquetInputs(&o);
+        o.mem_store = self.mem_store;
+        if (self.mem_store != null) {
+            o.mem_capture_key = out;
+            runParsed(self.init, &o, self.diag, self.arena) catch |err| {
+                if (err != error.MemCaptureDeclined) return err;
+                // In-memory capture declined (unsupported schema or tight budget): unwind and replay to disk cleanly.
+                if (std.fs.path.dirname(out)) |dir| {
+                    if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+                }
+                o.mem_capture_key = null;
+                try runParsed(self.init, &o, self.diag, self.arena);
+            };
+            return;
+        }
+        if (std.fs.path.dirname(out)) |dir| {
+            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+        }
         try runParsed(self.init, &o, self.diag, self.arena);
     }
 
@@ -596,7 +626,19 @@ const SetopStager = struct {
         o.internal_text = origin == .generated;
         if (self.readsScratch(sql)) parquetInputs(&o);
         o.protect = self.collected.items;
-        try runParsed(self.init, &o, self.diag, self.arena);
+        o.mem_store = self.mem_store;
+        o.mem_capture_key = if (self.mem_store != null) self.options.mem_capture_key else null;
+        if (o.mem_capture_key == null) if (o.output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+        };
+        runParsed(self.init, &o, self.diag, self.arena) catch |err| {
+            if (err != error.MemCaptureDeclined or o.mem_capture_key == null) return err;
+            if (o.output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
+                if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+            };
+            o.mem_capture_key = null;
+            try runParsed(self.init, &o, self.diag, self.arena);
+        };
     }
 
     fn say(message: []const u8) void {
@@ -618,6 +660,7 @@ const StageHost = struct {
             .run_rewritten = runRewritten,
             .table_columns = tableColumns,
             .set_cte_dir = setCteDir,
+            .set_mem_store = setMemStore,
         };
     }
 
@@ -638,6 +681,12 @@ const StageHost = struct {
     fn setCteDir(ctx: *anyopaque, dir: ?[]const u8) void {
         const self: *StageHost = @ptrCast(@alignCast(ctx));
         self.stager.cte_dir = dir;
+    }
+
+    fn setMemStore(ctx: *anyopaque, store: ?*engine.mem_stage.Store) void {
+        const self: *StageHost = @ptrCast(@alignCast(ctx));
+        self.stager.mem_store = store;
+        self.names.mem_store = store;
     }
 };
 
@@ -669,6 +718,8 @@ fn stageOptions(base: QueryOptions, sql: []const u8, out: []const u8, leaf: bool
     o.exit_after = false;
     o.protect = &.{};
     o.collect_inputs = null;
+    o.mem_store = null;
+    o.mem_capture_key = null;
     o.internal_text = !leaf;
     // A branch may not read the file the user's query will write.
     o.refuse_output = if (leaf) base.output else null;
@@ -751,9 +802,15 @@ const ColumnNames = struct {
     io: std.Io,
     env: std.process.Environ,
     diag: ?*Diag,
+    mem_store: ?*engine.mem_stage.Store = null,
 
     fn of(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
         const self: *ColumnNames = @ptrCast(@alignCast(ctx));
+        if (self.mem_store) |store| if (store.get(table)) |tbl| {
+            const out = try arena.alloc([]const u8, tbl.names.len);
+            for (tbl.names, out) |n, *dst| dst.* = try arena.dupe(u8, n);
+            return out;
+        };
         const matches = try expandGlob(arena, self.io, table, self.env, self.diag);
         if (matches.len == 0) return error.NoMatches;
         const meta = engine.join.LocalSchemas.footer(self.schemas, matches[0]) catch |err| return if (err == error.JoinNotLocal) error.ColumnsNotSupported else err;
@@ -839,6 +896,7 @@ fn runParsedOnce(
     // `COLUMNS(...)` select items are written out once per column they name, which the footer says.
     var column_schemas: engine.join.LocalSchemas = .{ .arena = arena, .ctx = ctx };
     defer column_schemas.deinit();
+    const eff_threads = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env);
     if (options.query != null) {
         if (inputs_raw.items.len > 0) {
             diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
@@ -868,13 +926,20 @@ fn runParsedOnce(
     }
     const max_memory = options.max_memory;
     const query: ?[]const u8 = if (comptime build_options.enable_sql) if (options.query) |q| blk: {
-        var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena };
+        var stager: SetopStager = .{
+            .init = init,
+            .options = options,
+            .diag = diag,
+            .arena = arena,
+            .mem_store = options.mem_store,
+            .threads = eff_threads,
+        };
         var host_state: StageHost = .{
             .init = init,
             .options = options,
             .diag = diag,
             .arena = arena,
-            .names = .{ .schemas = &column_schemas, .io = io, .env = env, .diag = diag },
+            .names = .{ .schemas = &column_schemas, .io = io, .env = env, .diag = diag, .mem_store = options.mem_store },
             .stager = &stager,
         };
         const outcome = try stages.dispatch(.{
@@ -893,6 +958,8 @@ fn runParsedOnce(
             .admit = admission(options, env),
             .stager = stager.interface(),
             .host = host_state.host(),
+            .mem_store = options.mem_store,
+            .threads = eff_threads,
         });
         if (outcome.handled) return;
         break :blk outcome.query;
@@ -934,6 +1001,7 @@ fn runParsedOnce(
     // literal paths pass through. Sorted within each pattern for
     // deterministic ordering across runs.
     var inputs_list: std.ArrayList([]const u8) = .empty;
+    var mem_input_tbl: ?*engine.mem_stage.MemTable = null;
     if (query) |q_str| {
         // The SQL frontend is an opt-in build feature. When compiled out
         // (`-Dsql=false`, or any Lambda build) `sql_parser` is an empty stub,
@@ -960,11 +1028,32 @@ fn runParsedOnce(
             schemas.restore(memo);
             defer schemas.save(memo);
             defer schemas.deinit();
+            const MemJoinSchemas = struct {
+                inner: *zpq.frontend.JoinSchemas,
+                store: ?*engine.mem_stage.Store,
+                io: std.Io,
+                threads: usize,
+                fn footer(raw: *const anyopaque, path: []const u8) anyerror!*const schema.FileMetaData {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    if (self.store) |st| _ = try st.materializeToDisk(self.io, path, self.threads);
+                    return zpq.frontend.JoinSchemas.footer(self.inner, path);
+                }
+                fn prefetch(raw: *const anyopaque, paths: []const []const u8) error{AlignedJoinSnapshotChanged}!void {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    return zpq.frontend.JoinSchemas.prefetch(self.inner, paths);
+                }
+            };
+            const mem_join_schemas: MemJoinSchemas = .{
+                .inner = &schemas,
+                .store = options.mem_store,
+                .io = io,
+                .threads = eff_threads,
+            };
             const sql = zpq.core.expr.sql_parser;
             const join_schemas: zpq.core.expr.sql_parser.Schemas = .{
-                .ctx = &schemas,
-                .footer = zpq.frontend.JoinSchemas.footer,
-                .prefetch = zpq.frontend.JoinSchemas.prefetch,
+                .ctx = &mem_join_schemas,
+                .footer = MemJoinSchemas.footer,
+                .prefetch = MemJoinSchemas.prefetch,
             };
             const pq = (try sql.parseSqlJoinPlanRoot(arena, q_str, join_schemas, root, admission(options, env))) orelse
                 try sql.parseSqlPlanWith(arena, q_str, admission(options, env));
@@ -985,12 +1074,25 @@ fn runParsedOnce(
                 limit = @intCast(n);
             };
 
-            const matches = try schemas.listing(pq.table_name);
-            if (matches.len == 0) {
-                zpq.frontend.noSqlMatches(pq.table_name);
-                return error.NoMatches;
+            if (options.mem_store) |store| {
+                if (store.get(pq.table_name)) |tbl| {
+                    if (parsed_join != null or explain) {
+                        _ = try store.materializeToDisk(io, pq.table_name, eff_threads);
+                    } else {
+                        mem_input_tbl = tbl;
+                    }
+                }
             }
-            for (matches) |m| try inputs_list.append(arena, m);
+            if (mem_input_tbl != null) {
+                try inputs_list.append(arena, pq.table_name);
+            } else {
+                const matches = try schemas.listing(pq.table_name);
+                if (matches.len == 0) {
+                    zpq.frontend.noSqlMatches(pq.table_name);
+                    return error.NoMatches;
+                }
+                for (matches) |m| try inputs_list.append(arena, m);
+            }
         } else {
             // Referencing q_str here keeps it "used" in the minimal build,
             // where the comptime-true branch above is eliminated.
@@ -1008,8 +1110,8 @@ fn runParsedOnce(
         }
     }
     const inputs = inputs_list.items;
-    if (options.collect_inputs) |list| for (inputs) |p| try list.append(arena, p);
-    if (options.refuse_output) |out| for (inputs) |in| {
+    if (options.collect_inputs) |list| if (mem_input_tbl == null) for (inputs) |p| try list.append(arena, p);
+    if (options.refuse_output) |out| if (mem_input_tbl == null) for (inputs) |in| {
         if (std.mem.startsWith(u8, in, "s3://")) continue;
         if (local_fs.sameFile(in, out) catch false) {
             diagnosticPrint("zpq query: input and output must be different files\n", .{});
@@ -1020,6 +1122,66 @@ fn runParsedOnce(
         CliFormat.parquet
     else
         CliFormat.jsonl;
+
+    // Fast path for staged intermediate outputs targeting `mem_store` (zero scratch files created on disk).
+    if (options.mem_capture_key) |cap_key| if (options.mem_store) |store| if (!explain and fmt == .parquet and aggregate == null and group_by == null) {
+        if (mem_input_tbl) |src_tbl| {
+            const proj_args: engine.QueryArgs = .{
+                .inputs = inputs,
+                .plan_source = plan_source,
+                .stage_timestamps = options.stage_timestamps,
+                .filter = filter,
+                .select = select,
+                .parallelism = parallelism,
+                .trust_stats = trust_stats,
+                .max_memory = store.budget.available(),
+                .result_order = result_order,
+                .diag = diag,
+            };
+            if (try engine.mem_stage.tryProjectToMemTable(store, src_tbl, cap_key, proj_args, eff_threads)) return;
+            // Unsupported projection over MemTable (e.g. computed expr or ORDER BY): materialize source and continue to disk.
+            _ = try store.materializeToDisk(io, inputs[0], eff_threads);
+            mem_input_tbl = null;
+        } else {
+            const stage_args: engine.QueryArgs = .{
+                .inputs = inputs,
+                .plan_source = plan_source,
+                .stage_timestamps = options.stage_timestamps,
+                .filter = filter,
+                .columns = if (columns_csv) |csv| try splitCsv(arena, csv) else null,
+                .select = select,
+                .parallelism = parallelism,
+                .scan_all = scan_all,
+                .trust_stats = trust_stats,
+                .cache = cache,
+                .fast_levels = fast_levels,
+                .unordered = unordered,
+                .max_memory = store.budget.available(),
+                .max_memory_explicit = max_memory,
+                .result_order = result_order,
+                .input_format = options.input_format,
+                .csv = csv_opts,
+                .diag = diag,
+            };
+            if (limit == null and result_order.offset == 0 and result_order.rows.len == 0) {
+                if (try engine.mem_stage.tryLoadSimpleSelect(ctx, store, cap_key, stage_args, eff_threads)) return;
+            } else if (try engine.csv_write.csvInput(stage_args) == null) {
+                var capture: engine.mem_stage.Capture = .{ .store = store, .key = cap_key };
+                defer capture.deinit();
+                var cap_args = stage_args;
+                cap_args.mem_capture = &capture;
+                const dummy_fd: local_fs.fd_t = if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1;
+                _ = try engine.runPrintTo(ctx, cap_args, .parquet, limit, dummy_fd, @intCast(result_order.offset));
+                return;
+            }
+        }
+        // Disk fallback for staged output: ensure scratch directory exists before `publication.prepare`.
+        if (output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+        };
+    } else if (output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
+        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+    };
     const print_format: engine.PrintFormat = switch (fmt) {
         .arrow, .jsonl => .jsonl,
         .csv => .csv,
@@ -1188,21 +1350,61 @@ fn runParsedOnce(
     var output_started_ns: i64 = 0;
     var text_bytes_out: u64 = 0;
     if (aggregate != null or group_by != null) {
-        var result = try engine.runQuery(ctx, query_args);
-        defer result.deinit(gpa);
-        const ar = result.aggregate;
-        const answer = ar.output;
-        rows = if (query_args.empty_scalar) 0 else answer.rowCount();
-        output_started_ns = ar.timings.output_started_ns;
-        if (fmt != .parquet) text_bytes_out = ar.bytes_out;
-        stats = .{ .aggregate = true, .rows_in = ar.rows_in, .rows_scanned = ar.rows_scanned, .rows_matched = ar.rows_matched, .bytes_in = ar.bytes_in, .bytes_out = if (fmt == .parquet) ar.bytes_out else text_bytes_out, .files_in = ar.files_in, .row_groups_in = ar.row_groups_in, .row_groups_pruned = ar.row_groups_pruned, .row_groups_full_match = ar.row_groups_full_match, .cols_stat_pruned = ar.cols_stat_pruned, .membership = ar.membership, .timings = ar.timings };
+        var handled_mem = false;
+        if (mem_input_tbl) |tbl| {
+            if (try engine.mem_stage.tryExecuteScalarAgg(ctx, options.mem_store.?, tbl, query_args)) |ar_val| {
+                var ar = ar_val;
+                defer ar.deinit(gpa);
+                const answer = ar.output;
+                rows = if (query_args.empty_scalar) 0 else answer.rowCount();
+                output_started_ns = ar.timings.output_started_ns;
+                if (fmt != .parquet) text_bytes_out = ar.bytes_out;
+                stats = .{ .aggregate = true, .rows_in = ar.rows_in, .rows_scanned = ar.rows_scanned, .rows_matched = ar.rows_matched, .bytes_in = ar.bytes_in, .bytes_out = if (fmt == .parquet) ar.bytes_out else text_bytes_out, .files_in = ar.files_in, .row_groups_in = ar.row_groups_in, .row_groups_pruned = ar.row_groups_pruned, .row_groups_full_match = ar.row_groups_full_match, .cols_stat_pruned = ar.cols_stat_pruned, .membership = ar.membership, .timings = ar.timings };
+                handled_mem = true;
+            } else {
+                _ = try options.mem_store.?.materializeToDisk(io, inputs[0], eff_threads);
+                mem_input_tbl = null;
+            }
+        }
+        if (!handled_mem) {
+            var result = try engine.runQuery(ctx, query_args);
+            defer result.deinit(gpa);
+            const ar = result.aggregate;
+            const answer = ar.output;
+            rows = if (query_args.empty_scalar) 0 else answer.rowCount();
+            output_started_ns = ar.timings.output_started_ns;
+            if (fmt != .parquet) text_bytes_out = ar.bytes_out;
+            stats = .{ .aggregate = true, .rows_in = ar.rows_in, .rows_scanned = ar.rows_scanned, .rows_matched = ar.rows_matched, .bytes_in = ar.bytes_in, .bytes_out = if (fmt == .parquet) ar.bytes_out else text_bytes_out, .files_in = ar.files_in, .row_groups_in = ar.row_groups_in, .row_groups_pruned = ar.row_groups_pruned, .row_groups_full_match = ar.row_groups_full_match, .cols_stat_pruned = ar.cols_stat_pruned, .membership = ar.membership, .timings = ar.timings };
+        }
     } else if (fmt == .parquet and limit == null and result_order.offset == 0 and result_order.rows.len == 0) {
-        const result = (try engine.runQuery(ctx, query_args)).write;
-        rows = @intCast(result.rows_matched);
-        output_started_ns = result.timings.output_started_ns;
-        stats = .{ .rows_in = result.rows_in, .rows_scanned = result.rows_scanned, .rows_matched = result.rows_matched, .bytes_in = result.bytes_in, .bytes_out = result.bytes_out, .files_in = result.files_in, .row_groups_in = result.row_groups_in, .row_groups_pruned = result.row_groups_pruned, .membership = result.membership, .timings = result.timings, .codec = result.codec };
-        if (csv_report.chunks > 0) stats.csv = &csv_report;
+        var handled_mem = false;
+        if (mem_input_tbl) |tbl| if (query_args.output_fd) |out_fd| {
+            if (try engine.mem_stage.tryWriteParquetFinal(ctx, options.mem_store.?, tbl, query_args, out_fd)) |result| {
+                rows = @intCast(result.rows_matched);
+                output_started_ns = result.timings.output_started_ns;
+                stats = .{ .rows_in = result.rows_in, .rows_scanned = result.rows_scanned, .rows_matched = result.rows_matched, .bytes_in = result.bytes_in, .bytes_out = result.bytes_out, .files_in = result.files_in, .row_groups_in = result.row_groups_in, .row_groups_pruned = result.row_groups_pruned, .membership = result.membership, .timings = result.timings, .codec = result.codec };
+                handled_mem = true;
+            } else {
+                _ = try options.mem_store.?.materializeToDisk(io, inputs[0], eff_threads);
+                mem_input_tbl = null;
+            }
+        };
+        if (!handled_mem) {
+            if (mem_input_tbl != null) {
+                _ = try options.mem_store.?.materializeToDisk(io, inputs[0], eff_threads);
+                mem_input_tbl = null;
+            }
+            const result = (try engine.runQuery(ctx, query_args)).write;
+            rows = @intCast(result.rows_matched);
+            output_started_ns = result.timings.output_started_ns;
+            stats = .{ .rows_in = result.rows_in, .rows_scanned = result.rows_scanned, .rows_matched = result.rows_matched, .bytes_in = result.bytes_in, .bytes_out = result.bytes_out, .files_in = result.files_in, .row_groups_in = result.row_groups_in, .row_groups_pruned = result.row_groups_pruned, .membership = result.membership, .timings = result.timings, .codec = result.codec };
+            if (csv_report.chunks > 0) stats.csv = &csv_report;
+        }
     } else {
+        if (mem_input_tbl != null) {
+            _ = try options.mem_store.?.materializeToDisk(io, inputs[0], eff_threads);
+            mem_input_tbl = null;
+        }
         if (!to_stdout and std.mem.startsWith(u8, engine_output.?, "s3://")) {
             diagnosticPrint("zpq query: this output format does not support S3 destinations\n", .{});
             return error.BadArgs;
@@ -1403,25 +1605,25 @@ fn queryExitCode(err: anyerror, execution_started: bool) u8 {
     if (err == error.BrokenPipe) return 141;
     if (execution_started) return 1;
     const usage = [_][]const u8{
-        "BadArgs",                     "NoInputs",              "NoMatches",                    "SqlNotCompiledIn",            "UnknownColumn",              "UnknownFunction",
-        "UnknownAggFunc",              "WrongArity",            "EmptyExpr",                    "EmptyAggregate",              "EmptyColumnList",            "UnexpectedChar",
-        "UnexpectedEnd",               "BadNumber",             "UnterminatedString",           "TypeMismatch",                "ExpectedLParen",             "ExpectedRParen",
-        "ExpectedIdentifier",          "ExpectedWhere",         "ExpectedAggFunc",              "StarOnlyValidInCount",        "TrailingTokens",             "BadAggArg",
-        "AggregateMutexWithSelect",    "DuplicateOutputColumn", "AmbiguousOutputColumn",        "AmbiguousColumn",             "ExpressionTooDeep",          "GroupKeyAliasRequired",
-        "SqlParseError",               "OrderByNotSupported",   "LimitNotSupported",            "DistinctNotSupported",        "HavingNotSupported",         "MixedSelectNotSupported",
-        "UnsupportedStatement",        "SubqueryNotSupported",  "WindowNotSupported",           "ColumnMustBeGrouped",         "BadOutputUrl",               "BadOperator",
-        "BadValue",                    "BloomFilterNeedsRows",  "BloomFilterUnsupportedColumn", "Unsigned64Operand",           "NullableNotSupported",       "NestedNotSupported",
-        "NestedRowOutputNotSupported", "UnbalancedParentheses", "FilterTooDeep",                "AggregateInGroupBy",          "HavingTypeMismatch",         "UnsupportedCase",
-        "UnsupportedType",             "DecimalScaleTooLarge",  "AvgDecimalScaleTooLarge",  "MissingOutputOrAggregate",     "SelectAliasRequired",         "ColumnsNotSupported",        "ColumnsNoMatch",
-        "ColumnsExcludeMissing",       "WindowFloatAggregate",  "WindowArgumentType",           "MultipleStatements",          "CteNotSupported",            "AggregateInWhere",
-        "WindowRangeKey",              "WindowRangeCast",       "MissingFromClause",            "MissingTableName",            "UnsupportedFromClause",      "UnsupportedAggType",
-        "UnsupportedCoalesce",         "UnsupportedColumnType", "UnlabelledColumn",             "INT96ReencodeNotSupported",   "NestedReencodeNotSupported", "NestedFilterNotSupported",
-        "ModuloNotSupported",          "ExpressionInPredicate", "NestedColumnSelected",         "NestedAggregateNotSupported", "NestedGroupKeyNotSupported", "UnsupportedDatePart",
-        "InvalidRegex",                "UnsupportedRegex",      "RegexTooBig",                  "TypedLiteralColumn",          "BadInterval",                "IntervalNotSupported",
-        "TemporalOutOfRange",          "IlikePatternNotAscii",          "PostAggNotSupported",         "UpdateWithoutWhere",         "UnparseError",
-        "SetOperationAll",             "SetOperationByName",    "SetOperationOrder",            "SetOperationNesting",         "SetOperationColumns",        "SetOperationTypes",
-        "SetOperationNullability",     "GroupingSetsKey",       "GroupingSetsDistinct",         "GroupingSetsNesting",         "GroupingSetsGrouping",       "GroupingSetsTooMany",
-        "CteRecursive",                "CteDuplicate",          "CteCircular",                  "LateralNotSupported",         "JoinRowsNotSupported",       "JoinRowsShape",
+        "BadArgs",                     "NoInputs",              "NoMatches",                    "SqlNotCompiledIn",         "UnknownColumn",               "UnknownFunction",
+        "UnknownAggFunc",              "WrongArity",            "EmptyExpr",                    "EmptyAggregate",           "EmptyColumnList",             "UnexpectedChar",
+        "UnexpectedEnd",               "BadNumber",             "UnterminatedString",           "TypeMismatch",             "ExpectedLParen",              "ExpectedRParen",
+        "ExpectedIdentifier",          "ExpectedWhere",         "ExpectedAggFunc",              "StarOnlyValidInCount",     "TrailingTokens",              "BadAggArg",
+        "AggregateMutexWithSelect",    "DuplicateOutputColumn", "AmbiguousOutputColumn",        "AmbiguousColumn",          "ExpressionTooDeep",           "GroupKeyAliasRequired",
+        "SqlParseError",               "OrderByNotSupported",   "LimitNotSupported",            "DistinctNotSupported",     "HavingNotSupported",          "MixedSelectNotSupported",
+        "UnsupportedStatement",        "SubqueryNotSupported",  "WindowNotSupported",           "ColumnMustBeGrouped",      "BadOutputUrl",                "BadOperator",
+        "BadValue",                    "BloomFilterNeedsRows",  "BloomFilterUnsupportedColumn", "Unsigned64Operand",        "NullableNotSupported",        "NestedNotSupported",
+        "NestedRowOutputNotSupported", "UnbalancedParentheses", "FilterTooDeep",                "AggregateInGroupBy",       "HavingTypeMismatch",          "UnsupportedCase",
+        "UnsupportedType",             "DecimalScaleTooLarge",  "AvgDecimalScaleTooLarge",      "MissingOutputOrAggregate", "SelectAliasRequired",         "ColumnsNotSupported",
+        "ColumnsNoMatch",              "ColumnsExcludeMissing", "WindowFloatAggregate",         "WindowArgumentType",       "MultipleStatements",          "CteNotSupported",
+        "AggregateInWhere",            "WindowRangeKey",        "WindowRangeCast",              "MissingFromClause",        "MissingTableName",            "UnsupportedFromClause",
+        "UnsupportedAggType",          "UnsupportedCoalesce",   "UnsupportedColumnType",        "UnlabelledColumn",         "INT96ReencodeNotSupported",   "NestedReencodeNotSupported",
+        "NestedFilterNotSupported",    "ModuloNotSupported",    "ExpressionInPredicate",        "NestedColumnSelected",     "NestedAggregateNotSupported", "NestedGroupKeyNotSupported",
+        "UnsupportedDatePart",         "InvalidRegex",          "UnsupportedRegex",             "RegexTooBig",              "TypedLiteralColumn",          "BadInterval",
+        "IntervalNotSupported",        "TemporalOutOfRange",    "IlikePatternNotAscii",         "PostAggNotSupported",      "UpdateWithoutWhere",          "UnparseError",
+        "SetOperationAll",             "SetOperationByName",    "SetOperationOrder",            "SetOperationNesting",      "SetOperationColumns",         "SetOperationTypes",
+        "SetOperationNullability",     "GroupingSetsKey",       "GroupingSetsDistinct",         "GroupingSetsNesting",      "GroupingSetsGrouping",        "GroupingSetsTooMany",
+        "CteRecursive",                "CteDuplicate",          "CteCircular",                  "LateralNotSupported",      "JoinRowsNotSupported",        "JoinRowsShape",
         "StarWithItemsNotSupported",   "GroupingSetsQualify",   "QueryTooDeep",                 "PostAggregateTooDeep",
     };
     for (usage) |name| if (std.mem.eql(u8, name, @errorName(err))) return 2;

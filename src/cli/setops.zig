@@ -35,6 +35,10 @@ pub const Stager = struct {
     finish: *const fn (ptr: *anyopaque, sql: []const u8, origin: Origin) anyerror!void,
     /// A diagnostic for the user, as the SQL frontend prints its own.
     say: *const fn (message: []const u8) void,
+    /// Optional query-owned in-memory stage store shared across CTE/window stages.
+    mem_store: ?*zpq.engine.mem_stage.Store = null,
+    /// Effective worker parallelism for in-memory stages and window passes.
+    threads: usize = 1,
 };
 
 pub const Error = error{
@@ -473,7 +477,7 @@ pub fn makeScratchDir(
         stager.say(quote_err_msg);
         return error.BadArgs;
     }
-    try std.Io.Dir.cwd().createDirPath(io, dir);
+    if (stager.mem_store == null) try std.Io.Dir.cwd().createDirPath(io, dir);
     return dir;
 }
 
@@ -513,6 +517,9 @@ pub fn runWith(
     );
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
+    if (stager.mem_store) |store| {
+        for (compound.leaves) |leaf_sql| try store.materializeAllInSql(io, leaf_sql, stager.threads);
+    }
     var state: Run = .{
         .arena = arena,
         .dir = dir,

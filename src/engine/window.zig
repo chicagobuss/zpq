@@ -7,6 +7,8 @@
 //! refused as `ExceededMemoryBudget` past `--max-memory`. Columns are carried in the lane they were decoded in, so a
 //! value passes through to the output exactly as it was read; only the new columns are computed.
 const std = @import("std");
+const builtin = @import("builtin");
+const nowMonoNs = @import("../clock.zig").monoNs;
 const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const column_mod = @import("../core/parquet/column.zig");
@@ -20,7 +22,14 @@ const streaming = @import("../core/writer/streaming.zig");
 const local_fs = @import("../local_fs.zig");
 const write = @import("write.zig");
 const core_memory = @import("../core/memory.zig");
+const spawn = @import("../core/spawn.zig");
+const system = @import("../core/system.zig");
+const worker_stack = @import("../core/scan/types.zig").WORKER_STACK_SIZE;
 const sql_literals = @import("../core/expr/sql_literals.zig");
+const row_radix_sort = @import("row_radix_sort.zig");
+const row_sample_sort = @import("row_sample_sort.zig");
+const rank = @import("rank.zig");
+const mem_stage = @import("mem_stage.zig");
 
 const Column = filter_eval.Batch.Column;
 const OutputCol = expr_agg.OutputCol;
@@ -91,33 +100,23 @@ fn nullAt(c: Column, i: usize) bool {
     };
 }
 
-fn floatSame(a: anytype, b: @TypeOf(a)) bool {
-    return a == b or (std.math.isNan(a) and std.math.isNan(b));
-}
-
-/// Whether rows `i` and `j` hold the same value: NULL equals NULL and NaN equals NaN, as PARTITION BY and ORDER BY
-/// peers do.
+/// Whether rows `i` and `j` hold the same value: NULL equals NULL, -0.0 equals +0.0, and NaN equals NaN,
+/// sharing canonical scalar normalization with `row_radix_sort`.
 fn sameAt(c: Column, i: usize, j: usize) bool {
     const ni = nullAt(c, i);
     const nj = nullAt(c, j);
     if (ni or nj) return ni and nj;
     return switch (c) {
-        .f32 => |x| floatSame(x.values[i], x.values[j]),
-        .f64 => |x| floatSame(x.values[i], x.values[j]),
+        .f32 => |x| row_radix_sort.normF32(x.values[i]) == row_radix_sort.normF32(x.values[j]),
+        .f64 => |x| row_radix_sort.normF64(x.values[i]) == row_radix_sort.normF64(x.values[j]),
         .string => |x| std.mem.eql(u8, x.values[i], x.values[j]),
         inline else => |x| x.values[i] == x.values[j],
     };
 }
 
-fn floatOrder(a: anytype, b: @TypeOf(a)) std.math.Order {
-    const na = std.math.isNan(a);
-    const nb = std.math.isNan(b);
-    if (na or nb) return if (na and nb) .eq else if (na) .gt else .lt;
-    return std.math.order(a, b);
-}
-
-/// Rows `i` and `j`, neither NULL, in value order (NaN above every number, as DuckDB orders it). An unsigned integer sits in
-/// its signed lane as raw bits, and is ordered as the unsigned number it is.
+/// Rows `i` and `j`, neither NULL, in canonical total value order (sharing `row_radix_sort` float normalization
+/// so -0.0 == +0.0 and NaN sorts above every number). Residual callers: `min`/`max` sliding deque, `RangeKey`
+/// offset comparisons, and the general `SortOrder` fallback when radix/sample sorting is ineligible or unfunded.
 fn orderAt(c: Column, i: usize, j: usize, unsigned: bool) std.math.Order {
     if (unsigned) switch (c) {
         .i32 => |x| return std.math.order(@as(u32, @bitCast(x.values[i])), @as(u32, @bitCast(x.values[j]))),
@@ -125,8 +124,8 @@ fn orderAt(c: Column, i: usize, j: usize, unsigned: bool) std.math.Order {
         else => {},
     };
     return switch (c) {
-        .f32 => |x| floatOrder(x.values[i], x.values[j]),
-        .f64 => |x| floatOrder(x.values[i], x.values[j]),
+        .f32 => |x| std.math.order(row_radix_sort.normF32(x.values[i]), row_radix_sort.normF32(x.values[j])),
+        .f64 => |x| std.math.order(row_radix_sort.normF64(x.values[i]), row_radix_sort.normF64(x.values[j])),
         .string => |x| std.mem.order(u8, x.values[i], x.values[j]),
         .boolean => |x| std.math.order(@intFromBool(x.values[i]), @intFromBool(x.values[j])),
         inline else => |x| std.math.order(x.values[i], x.values[j]),
@@ -447,7 +446,7 @@ const RangeKey = struct {
     /// Row `j`'s key against `b`, in the units of the offset that made `b`.
     fn against(self: RangeKey, o: Offset, j: usize, b: Reached) std.math.Order {
         return switch (b) {
-            .float => |f| floatOrder(self.col.f64.values[j], f),
+            .float => |f| std.math.order(row_radix_sort.normF64(self.col.f64.values[j]), row_radix_sort.normF64(f)),
             .exact => |e| std.math.order(self.lane(j) * o.mult, e),
         };
     }
@@ -984,7 +983,12 @@ fn loadColumn(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileM
                 }
                 at += n;
             }
-            return @unionInit(Column, @tagName(tag), .{ .values = values, .def_levels = defs, .max_def = max_def, .has_nulls = any_null });
+            return @unionInit(Column, @tagName(tag), .{
+                .values = values,
+                .def_levels = if (any_null) defs else null,
+                .max_def = if (any_null) max_def else 0,
+                .has_nulls = any_null,
+            });
         },
     }
 }
@@ -1058,6 +1062,7 @@ pub const Request = struct {
     output: []const u8,
     pass: plan_types.Pass,
     max_memory: usize = std.math.maxInt(usize),
+    threads: usize = 0,
 };
 
 fn indexOf(names: []const []const u8, name: []const u8) !usize {
@@ -1065,41 +1070,11 @@ fn indexOf(names: []const []const u8, name: []const u8) !usize {
     return error.WindowColumnType;
 }
 
-/// An allocator over `inner` that draws every byte it hands out on a ledger and refuses past its limit. The pass's arena
-/// frees nothing before it ends, so nothing is given back: a count that can only be higher than what is held.
-const Ledgered = struct {
-    inner: std.mem.Allocator,
-    ledger: *core_memory.SharedBudget,
-
-    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
-
-    fn allocator(self: *Ledgered) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
+fn spawnTasks(comptime T: type, tasks: []T, comptime func: fn (*T) void) void {
+    if (tasks.len <= 1 or !spawn.runTree(T, tasks, .{ .stack_size = worker_stack }, func)) {
+        for (tasks) |*t| func(t);
     }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *Ledgered = @ptrCast(@alignCast(ctx));
-        _ = self.ledger.drawExact(len) orelse return null;
-        return self.inner.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *Ledgered = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) _ = self.ledger.drawExact(new_len - memory.len) orelse return false;
-        return self.inner.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *Ledgered = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) _ = self.ledger.drawExact(new_len - memory.len) orelse return null;
-        return self.inner.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *Ledgered = @ptrCast(@alignCast(ctx));
-        self.inner.rawFree(memory, alignment, ret_addr);
-    }
-};
+}
 
 const SortIdx = struct { col: usize, descending: bool, nulls_first: bool, unsigned: bool = false };
 
@@ -1107,7 +1082,8 @@ const SortOrder = struct {
     cols: []const Column,
     keys: []const SortIdx,
 
-    /// Row `x` before row `y` by the keys; equal rows keep their order (the sort is stable).
+    /// General residual comparator for `std.sort.block` fallback when normalized radix/sample sorting is
+    /// ineligible or unfunded. Equal rows keep their original order because `std.sort.block` is stable.
     fn less(self: SortOrder, x: u32, y: u32) bool {
         for (self.keys) |k| {
             const c = self.cols[k.col];
@@ -1125,7 +1101,492 @@ const SortOrder = struct {
     }
 };
 
+const SortMode = enum { none, radix64, radix96, radix128, radix192, sample_sort, block_sort };
+
+const FixedKeySpec = struct {
+    col: usize,
+    nullable: bool,
+    descending: bool,
+    nulls_first: bool,
+    unsigned: bool,
+    value_width: usize,
+    total_width: usize,
+};
+
+fn buildFixedKeySpecs(
+    cols: []const Column,
+    keys: []const SortIdx,
+    part_len: usize,
+    out_specs: []FixedKeySpec,
+) ?struct { total_bytes: usize, part_bytes: usize } {
+    if (keys.len == 0) return null;
+    var total_bytes: usize = 0;
+    var part_bytes: usize = 0;
+    for (keys, 0..) |k, i| {
+        const c = cols[k.col];
+        const vw: usize = switch (c) {
+            .boolean => 1,
+            .i32, .f32 => 4,
+            .i64, .f64 => 8,
+            .i128 => 16,
+            .string => return null,
+        };
+        const nullable = switch (c) {
+            inline else => |x| x.def_levels != null,
+        };
+        const tw = vw + @intFromBool(nullable);
+        out_specs[i] = .{
+            .col = k.col,
+            .nullable = nullable,
+            .descending = k.descending,
+            .nulls_first = k.nulls_first,
+            .unsigned = k.unsigned,
+            .value_width = vw,
+            .total_width = tw,
+        };
+        total_bytes += tw;
+        if (i < part_len) part_bytes += tw;
+    }
+    if (total_bytes == 0 or total_bytes > 24) return null;
+    return .{ .total_bytes = total_bytes, .part_bytes = part_bytes };
+}
+
+inline fn encodeWindowFixedKey(
+    specs: []const FixedKeySpec,
+    cols: []const Column,
+    row: usize,
+    dst: *[24]u8,
+) void {
+    var at: usize = 0;
+    for (specs) |fs| {
+        const c = cols[fs.col];
+        const is_null = nullAt(c, row);
+        if (fs.nullable) {
+            dst[at] = if (is_null) row_radix_sort.nullMarker(fs.nulls_first) else row_radix_sort.nonNullMarker(fs.nulls_first);
+            at += 1;
+        }
+        if (is_null) {
+            @memset(dst[at..][0..fs.value_width], 0);
+            at += fs.value_width;
+            continue;
+        }
+        const desc_u32: u32 = if (fs.descending) std.math.maxInt(u32) else 0;
+        const desc_u64: u64 = if (fs.descending) std.math.maxInt(u64) else 0;
+        const desc_u128: u128 = if (fs.descending) std.math.maxInt(u128) else 0;
+        switch (c) {
+            .boolean => |x| {
+                dst[at] = @intFromBool(x.values[row]) ^ row_radix_sort.descMask(fs.descending);
+            },
+            .i32 => |x| {
+                const raw = x.values[row];
+                const ord: u32 = (if (fs.unsigned) @as(u32, @bitCast(raw)) else row_radix_sort.normI32(raw)) ^ desc_u32;
+                std.mem.writeInt(u32, dst[at..][0..4], ord, .big);
+            },
+            .i64 => |x| {
+                const raw = x.values[row];
+                const ord: u64 = (if (fs.unsigned) @as(u64, @bitCast(raw)) else row_radix_sort.normI64(raw)) ^ desc_u64;
+                std.mem.writeInt(u64, dst[at..][0..8], ord, .big);
+            },
+            .i128 => |x| {
+                const ord: u128 = row_radix_sort.normI128(x.values[row]) ^ desc_u128;
+                std.mem.writeInt(u128, dst[at..][0..16], ord, .big);
+            },
+            .f32 => |x| {
+                const ord: u32 = row_radix_sort.normF32(x.values[row]) ^ desc_u32;
+                std.mem.writeInt(u32, dst[at..][0..4], ord, .big);
+            },
+            .f64 => |x| {
+                const ord: u64 = row_radix_sort.normF64(x.values[row]) ^ desc_u64;
+                std.mem.writeInt(u64, dst[at..][0..8], ord, .big);
+            },
+            .string => unreachable,
+        }
+        at += fs.value_width;
+    }
+}
+
+inline fn samePrefix(comptime E: type, a: E, b: E, part_bytes: usize) bool {
+    if (part_bytes == 0) return true;
+    if (comptime E == row_radix_sort.Key64Row32) {
+        if (part_bytes >= 8) return a.k0 == b.k0;
+        const shift: u6 = @intCast((8 - part_bytes) * 8);
+        return (a.k0 >> shift) == (b.k0 >> shift);
+    } else if (comptime E == row_radix_sort.Key96Row32) {
+        if (part_bytes == 4) return a.k_hi == b.k_hi;
+        if (part_bytes < 4) {
+            const shift: u5 = @intCast((4 - part_bytes) * 8);
+            return (a.k_hi >> shift) == (b.k_hi >> shift);
+        }
+        if (a.k_hi != b.k_hi) return false;
+        const rem = part_bytes - 4;
+        if (rem >= 8) return a.k_lo == b.k_lo;
+        const shift: u6 = @intCast((8 - rem) * 8);
+        return (a.k_lo >> shift) == (b.k_lo >> shift);
+    } else if (comptime E == row_radix_sort.Key128Row32) {
+        if (part_bytes == 8) return a.k0 == b.k0;
+        if (part_bytes < 8) {
+            const shift: u6 = @intCast((8 - part_bytes) * 8);
+            return (a.k0 >> shift) == (b.k0 >> shift);
+        }
+        if (a.k0 != b.k0) return false;
+        const rem = part_bytes - 8;
+        if (rem >= 8) return a.k1 == b.k1;
+        const shift: u6 = @intCast((8 - rem) * 8);
+        return (a.k1 >> shift) == (b.k1 >> shift);
+    } else {
+        if (part_bytes <= 8) {
+            if (part_bytes == 8) return a.k0 == b.k0;
+            const shift: u6 = @intCast((8 - part_bytes) * 8);
+            return (a.k0 >> shift) == (b.k0 >> shift);
+        }
+        if (a.k0 != b.k0) return false;
+        if (part_bytes <= 16) {
+            const rem = part_bytes - 8;
+            if (rem == 8) return a.k1 == b.k1;
+            const shift: u6 = @intCast((8 - rem) * 8);
+            return (a.k1 >> shift) == (b.k1 >> shift);
+        }
+        if (a.k1 != b.k1) return false;
+        const rem = part_bytes - 16;
+        if (rem >= 8) return a.k2 == b.k2;
+        const shift: u6 = @intCast((8 - rem) * 8);
+        return (a.k2 >> shift) == (b.k2 >> shift);
+    }
+}
+
+fn fillFixedEntries(
+    comptime E: type,
+    entries: []E,
+    specs: []const FixedKeySpec,
+    cols: []const Column,
+    threads: usize,
+) void {
+    const n = entries.len;
+    if (n == 0) return;
+    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 4096)));
+    if (w <= 1) {
+        var buf: [24]u8 = @splat(0);
+        for (entries, 0..) |*e, i| {
+            @memset(buf[0..E.key_bytes], 0);
+            encodeWindowFixedKey(specs, cols, i, &buf);
+            e.* = E.initRow(buf[0..E.key_bytes].*, @intCast(i));
+        }
+        return;
+    }
+    var cursor: std.atomic.Value(usize) = .init(0);
+    const FillTask = struct {
+        entries: []E,
+        specs: []const FixedKeySpec,
+        cols: []const Column,
+        workers: usize,
+        cursor: *std.atomic.Value(usize),
+        fn run(t: *@This()) void {
+            var buf: [24]u8 = @splat(0);
+            while (true) {
+                const wi = t.cursor.fetchAdd(1, .monotonic);
+                if (wi >= t.workers) return;
+                const lo = t.entries.len / t.workers * wi + @min(wi, t.entries.len % t.workers);
+                const hi = t.entries.len / t.workers * (wi + 1) + @min(wi + 1, t.entries.len % t.workers);
+                for (lo..hi) |i| {
+                    @memset(buf[0..E.key_bytes], 0);
+                    encodeWindowFixedKey(t.specs, t.cols, i, &buf);
+                    t.entries[i] = E.initRow(buf[0..E.key_bytes].*, @intCast(i));
+                }
+            }
+        }
+    };
+    var tasks_buf: [256]FillTask = undefined;
+    for (tasks_buf[0..w]) |*t| t.* = .{
+        .entries = entries,
+        .specs = specs,
+        .cols = cols,
+        .workers = w,
+        .cursor = &cursor,
+    };
+    spawnTasks(FillTask, tasks_buf[0..w], FillTask.run);
+}
+
+/// Fused parallel `row_number()` evaluation directly over sorted compact normalized-key entries:
+/// writes final `row_number` values directly in original file row order (`out_rn[entries[i].row]`),
+/// eliminating `perm`, input column gathers, `Runs` arrays, and reverse scatter.
+fn computeRowNumberFused(
+    comptime E: type,
+    entries: []const E,
+    part_bytes: usize,
+    out_rn: []i64,
+    threads: usize,
+) void {
+    const n = entries.len;
+    if (n == 0) return;
+    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
+    if (part_bytes == 0) {
+        if (w <= 1) {
+            for (entries, 0..) |e, i| out_rn[e.row] = @intCast(i + 1);
+            return;
+        }
+        var cursor: std.atomic.Value(usize) = .init(0);
+        const NoPartTask = struct {
+            entries: []const E,
+            out_rn: []i64,
+            workers: usize,
+            cursor: *std.atomic.Value(usize),
+            fn run(t: *@This()) void {
+                while (true) {
+                    const wi = t.cursor.fetchAdd(1, .monotonic);
+                    if (wi >= t.workers) return;
+                    const lo = t.entries.len / t.workers * wi + @min(wi, t.entries.len % t.workers);
+                    const hi = t.entries.len / t.workers * (wi + 1) + @min(wi + 1, t.entries.len % t.workers);
+                    for (lo..hi) |i| t.out_rn[t.entries[i].row] = @intCast(i + 1);
+                }
+            }
+        };
+        var tasks_buf: [256]NoPartTask = undefined;
+        for (tasks_buf[0..w]) |*t| t.* = .{ .entries = entries, .out_rn = out_rn, .workers = w, .cursor = &cursor };
+        spawnTasks(NoPartTask, tasks_buf[0..w], NoPartTask.run);
+        return;
+    }
+
+    if (w <= 1) {
+        var r: i64 = 0;
+        for (entries, 0..) |e, i| {
+            if (i == 0 or !samePrefix(E, entries[i - 1], e, part_bytes)) {
+                r = 1;
+            } else {
+                r += 1;
+            }
+            out_rn[e.row] = r;
+        }
+        return;
+    }
+
+    // Two-pass parallel prefix:
+    // Pass 1: per chunk find whether all rows share one partition and the length of the trailing partition.
+    const ChunkInfo = struct {
+        lo: usize,
+        hi: usize,
+        all_same: bool = false,
+        suffix_len: usize = 0,
+    };
+    var infos: [256]ChunkInfo = undefined;
+    for (0..w) |wi| {
+        infos[wi] = .{
+            .lo = n / w * wi + @min(wi, n % w),
+            .hi = n / w * (wi + 1) + @min(wi + 1, n % w),
+        };
+    }
+
+    var scan_cursor: std.atomic.Value(usize) = .init(0);
+    const ScanTask = struct {
+        entries: []const E,
+        part_bytes: usize,
+        infos: []ChunkInfo,
+        cursor: *std.atomic.Value(usize),
+        fn run(t: *@This()) void {
+            while (true) {
+                const wi = t.cursor.fetchAdd(1, .monotonic);
+                if (wi >= t.infos.len) return;
+                const inf = &t.infos[wi];
+                if (inf.lo >= inf.hi) {
+                    inf.all_same = true;
+                    inf.suffix_len = 0;
+                    continue;
+                }
+                const last = t.entries[inf.hi - 1];
+                var j = inf.hi - 1;
+                while (j > inf.lo and samePrefix(E, t.entries[j - 1], last, t.part_bytes)) : (j -= 1) {}
+                inf.suffix_len = inf.hi - j;
+                inf.all_same = (j == inf.lo);
+            }
+        }
+    };
+    var stasks: [256]ScanTask = undefined;
+    for (stasks[0..w]) |*t| t.* = .{
+        .entries = entries,
+        .part_bytes = part_bytes,
+        .infos = infos[0..w],
+        .cursor = &scan_cursor,
+    };
+    spawnTasks(ScanTask, stasks[0..w], ScanTask.run);
+
+    // Main thread O(w): compute incoming partition count `carry[wi]` at `infos[wi].lo`.
+    var carries: [256]i64 = @splat(0);
+    var running: usize = 0;
+    for (0..w) |wi| {
+        const inf = infos[wi];
+        if (inf.lo >= inf.hi) continue;
+        if (wi > 0 and infos[wi - 1].hi > infos[wi - 1].lo and
+            samePrefix(E, entries[infos[wi - 1].hi - 1], entries[inf.lo], part_bytes))
+        {
+            carries[wi] = @intCast(running);
+            running = if (inf.all_same) running + inf.suffix_len else inf.suffix_len;
+        } else {
+            carries[wi] = 0;
+            running = inf.suffix_len;
+        }
+    }
+
+    // Pass 2: parallel direct write of `row_number` into original file order.
+    var write_cursor: std.atomic.Value(usize) = .init(0);
+    const WriteTask = struct {
+        entries: []const E,
+        part_bytes: usize,
+        infos: []const ChunkInfo,
+        carries: []const i64,
+        out_rn: []i64,
+        cursor: *std.atomic.Value(usize),
+        fn run(t: *@This()) void {
+            while (true) {
+                const wi = t.cursor.fetchAdd(1, .monotonic);
+                if (wi >= t.infos.len) return;
+                const inf = t.infos[wi];
+                if (inf.lo >= inf.hi) continue;
+                var r: i64 = t.carries[wi] + 1;
+                t.out_rn[t.entries[inf.lo].row] = r;
+                for (inf.lo + 1..inf.hi) |i| {
+                    if (samePrefix(E, t.entries[i - 1], t.entries[i], t.part_bytes)) {
+                        r += 1;
+                    } else {
+                        r = 1;
+                    }
+                    t.out_rn[t.entries[i].row] = r;
+                }
+            }
+        }
+    };
+    var wtasks: [256]WriteTask = undefined;
+    for (wtasks[0..w]) |*t| t.* = .{
+        .entries = entries,
+        .part_bytes = part_bytes,
+        .infos = infos[0..w],
+        .carries = carries[0..w],
+        .out_rn = out_rn,
+        .cursor = &write_cursor,
+    };
+    spawnTasks(WriteTask, wtasks[0..w], WriteTask.run);
+}
+
+fn extractPermParallel(comptime E: type, entries: []const E, perm: []u32, threads: usize) void {
+    const n = entries.len;
+    if (n == 0) return;
+    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
+    if (w <= 1) {
+        for (entries, perm) |e, *p| p.* = e.row;
+        return;
+    }
+    var cursor: std.atomic.Value(usize) = .init(0);
+    const Task = struct {
+        entries: []const E,
+        perm: []u32,
+        workers: usize,
+        cursor: *std.atomic.Value(usize),
+        fn run(t: *@This()) void {
+            while (true) {
+                const wi = t.cursor.fetchAdd(1, .monotonic);
+                if (wi >= t.workers) return;
+                const lo = t.entries.len / t.workers * wi + @min(wi, t.entries.len % t.workers);
+                const hi = t.entries.len / t.workers * (wi + 1) + @min(wi + 1, t.entries.len % t.workers);
+                for (lo..hi) |i| t.perm[i] = t.entries[i].row;
+            }
+        }
+    };
+    var tasks_buf: [256]Task = undefined;
+    for (tasks_buf[0..w]) |*t| t.* = .{ .entries = entries, .perm = perm, .workers = w, .cursor = &cursor };
+    spawnTasks(Task, tasks_buf[0..w], Task.run);
+}
+
+fn sortViaSampleSortBudgeted(
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    cols: []const Column,
+    keys: []const SortIdx,
+    perm: []u32,
+    threads: usize,
+) !bool {
+    const n = perm.len;
+    if (n < 4096 or threads <= 1 or keys.len == 0) return false;
+    // Check that entry array + at least 2-worker sample sort scratch fit before allocating.
+    const base_need = n *| @sizeOf(row_sample_sort.Entry);
+    const sort_need = row_sample_sort.workBytes(n, 2);
+    if (base_need +| sort_need > budget.available()) return false;
+
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = budget };
+    const ca = charged.allocator();
+    const entries = ca.alloc(row_sample_sort.Entry, n) catch return false;
+    defer ca.free(entries);
+
+    var tails: rank.KeyTails = .{ .charged = .{ .child = gpa, .budget = budget }, .run_id = 0 };
+    defer tails.deinit();
+
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(ca);
+
+    for (0..n) |row| {
+        scratch.clearRetainingCapacity();
+        for (keys) |k| {
+            const c = cols[k.col];
+            const is_null = nullAt(c, row);
+            if (is_null) {
+                scratch.append(ca, row_radix_sort.nullMarker(k.nulls_first)) catch return false;
+                continue;
+            }
+            scratch.append(ca, row_radix_sort.nonNullMarker(k.nulls_first)) catch return false;
+            const mask = row_radix_sort.descMask(k.descending);
+            switch (c) {
+                .boolean => |x| scratch.append(ca, @intFromBool(x.values[row]) ^ mask) catch return false,
+                .i32 => |x| {
+                    var b: [4]u8 = undefined;
+                    const ord = if (k.unsigned) @as(u32, @bitCast(x.values[row])) else row_radix_sort.normI32(x.values[row]);
+                    std.mem.writeInt(u32, &b, ord, .big);
+                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                },
+                .i64 => |x| {
+                    var b: [8]u8 = undefined;
+                    const ord = if (k.unsigned) @as(u64, @bitCast(x.values[row])) else row_radix_sort.normI64(x.values[row]);
+                    std.mem.writeInt(u64, &b, ord, .big);
+                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                },
+                .i128 => |x| {
+                    var b: [16]u8 = undefined;
+                    std.mem.writeInt(u128, &b, row_radix_sort.normI128(x.values[row]), .big);
+                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                },
+                .f32 => |x| {
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b, row_radix_sort.normF32(x.values[row]), .big);
+                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                },
+                .f64 => |x| {
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, row_radix_sort.normF64(x.values[row]), .big);
+                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                },
+                .string => |x| {
+                    const s = x.values[row];
+                    for (s) |byte| {
+                        if (byte == 0) {
+                            scratch.append(ca, 0 ^ mask) catch return false;
+                            scratch.append(ca, 1 ^ mask) catch return false;
+                        } else {
+                            scratch.append(ca, byte ^ mask) catch return false;
+                        }
+                    }
+                    scratch.append(ca, 0 ^ mask) catch return false;
+                    scratch.append(ca, 0 ^ mask) catch return false;
+                },
+            }
+        }
+        const key = tails.append(scratch.items, .{ .file = 0, .rg = 0, .ord = @intCast(row) }) catch return false;
+        entries[row] = .{ .key = key, .index = @intCast(row) };
+    }
+
+    const arenas = [_][]const u8{tails.bytes.items};
+    row_sample_sort.sortBudgeted(gpa, budget, entries, &arenas, threads) catch return false;
+    for (entries, perm) |e, *p| p.* = @intCast(e.index);
+    return true;
+}
+
 /// The input rows' indices in the order of `keys`; the rows themselves are not moved.
+/// Retained for direct unit tests and serial/unsupported fallback.
 fn sortedRows(a: std.mem.Allocator, cols: []const Column, keys: []const SortIdx, rows: usize) ![]u32 {
     const perm = try a.alloc(u32, rows);
     for (perm, 0..) |*p, i| p.* = @intCast(i);
@@ -1133,28 +1594,885 @@ fn sortedRows(a: std.mem.Allocator, cols: []const Column, keys: []const SortIdx,
     return perm;
 }
 
-/// What the pass will hold, counted before anything is decoded: every column in its lane, the strings' bytes, the levels of
-/// a column that can be NULL, the key and argument columns again in window order, the run arrays and each call's answer.
-fn estimate(meta: *const schema.FileMetaData, rows: u64, ncalls: usize, referenced: []const bool) u64 {
-    var held: u64 = 0;
-    for (meta.schema.items[1..], 0..) |elem, ci| {
-        var width: u64 = 8;
-        if (decimal_mod.kindFromSchema(&elem) != null) width = 16 else switch (elem.type orelse .INT64) {
-            .INT32, .FLOAT => width = 4,
-            .BOOLEAN => width = 1,
-            .BYTE_ARRAY => width = 16,
-            else => {},
-        }
-        var bytes: u64 = rows * width;
-        if ((elem.repetition_type orelse .REQUIRED) != .REQUIRED) bytes += rows * 4;
-        if (elem.type == .BYTE_ARRAY) for (meta.row_groups.items) |*rg| {
-            bytes += @intCast((rg.columns.items[ci].meta_data orelse continue).total_uncompressed_size);
-        };
-        held += bytes;
-        if (ci < referenced.len and referenced[ci]) held += bytes;
+/// Gathers `c` into window order indexed directly by `perm: []const u32`, eliminating the redundant `[]i64`
+/// `pick` conversion array. Runs in parallel for large columns.
+fn gatherPermParallel(a: std.mem.Allocator, c: Column, perm: []const u32, threads: usize) !Column {
+    const n = perm.len;
+    const has_defs = switch (c) {
+        inline else => |x| x.def_levels != null,
+    };
+    const max_def = switch (c) {
+        inline else => |x| x.max_def,
+    };
+    const has_nulls = switch (c) {
+        inline else => |x| x.has_nulls,
+    };
+    const defs: ?[]u32 = if (has_defs) try a.alloc(u32, n) else null;
+    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
+
+    switch (c) {
+        inline else => |x, tag| {
+            const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+            const out = try a.alloc(T, n);
+            if (w <= 1) {
+                if (defs) |d| {
+                    const src_d = x.def_levels.?;
+                    for (perm, out, d) |idx, *ov, *od| {
+                        ov.* = x.values[idx];
+                        od.* = src_d[idx];
+                    }
+                } else {
+                    for (perm, out) |idx, *ov| ov.* = x.values[idx];
+                }
+            } else {
+                var cursor: std.atomic.Value(usize) = .init(0);
+                const Task = struct {
+                    src_vals: []const T,
+                    src_defs: ?[]const u32,
+                    perm: []const u32,
+                    out_vals: []T,
+                    out_defs: ?[]u32,
+                    workers: usize,
+                    cursor: *std.atomic.Value(usize),
+                    fn run(t: *@This()) void {
+                        while (true) {
+                            const wi = t.cursor.fetchAdd(1, .monotonic);
+                            if (wi >= t.workers) return;
+                            const lo = t.perm.len / t.workers * wi + @min(wi, t.perm.len % t.workers);
+                            const hi = t.perm.len / t.workers * (wi + 1) + @min(wi + 1, t.perm.len % t.workers);
+                            if (t.out_defs) |od| {
+                                const sd = t.src_defs.?;
+                                for (lo..hi) |i| {
+                                    const idx = t.perm[i];
+                                    t.out_vals[i] = t.src_vals[idx];
+                                    od[i] = sd[idx];
+                                }
+                            } else {
+                                for (lo..hi) |i| t.out_vals[i] = t.src_vals[t.perm[i]];
+                            }
+                        }
+                    }
+                };
+                var tasks_buf: [256]Task = undefined;
+                for (tasks_buf[0..w]) |*t| t.* = .{
+                    .src_vals = x.values,
+                    .src_defs = x.def_levels,
+                    .perm = perm,
+                    .out_vals = out,
+                    .out_defs = defs,
+                    .workers = w,
+                    .cursor = &cursor,
+                };
+                spawnTasks(Task, tasks_buf[0..w], Task.run);
+            }
+            return @unionInit(Column, @tagName(tag), .{
+                .values = out,
+                .def_levels = defs,
+                .max_def = max_def,
+                .has_nulls = has_nulls,
+            });
+        },
     }
-    // Two index arrays and the five run arrays, and per call a value, its levels, a prefix of counts and the frames.
-    return held + rows * (8 + 8 + 20 + ncalls * 40);
+}
+
+/// Scatters window result column `c` directly from sorted order back into original file order (`dst[perm[pos]] = src[pos]`),
+/// eliminating the redundant `back: []i64` inverse-permutation array. Race-free in parallel because `perm` is a bijection.
+fn scatterColParallel(a: std.mem.Allocator, c: Column, perm: []const u32, nullable: bool, threads: usize) !Column {
+    const n = perm.len;
+    const keep_defs = nullable and switch (c) {
+        inline else => |x| x.def_levels != null and x.has_nulls,
+    };
+    const max_def: u32 = if (keep_defs) switch (c) {
+        inline else => |x| x.max_def,
+    } else 0;
+    const defs: ?[]u32 = if (keep_defs) try a.alloc(u32, n) else null;
+    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
+
+    switch (c) {
+        inline else => |x, tag| {
+            const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+            const out = try a.alloc(T, n);
+            if (w <= 1) {
+                if (defs) |d| {
+                    const src_d = x.def_levels.?;
+                    for (perm, 0..) |orig_row, pos| {
+                        out[orig_row] = x.values[pos];
+                        d[orig_row] = src_d[pos];
+                    }
+                } else {
+                    for (perm, 0..) |orig_row, pos| out[orig_row] = x.values[pos];
+                }
+            } else {
+                var cursor: std.atomic.Value(usize) = .init(0);
+                const Task = struct {
+                    src_vals: []const T,
+                    src_defs: ?[]const u32,
+                    perm: []const u32,
+                    out_vals: []T,
+                    out_defs: ?[]u32,
+                    workers: usize,
+                    cursor: *std.atomic.Value(usize),
+                    fn run(t: *@This()) void {
+                        while (true) {
+                            const wi = t.cursor.fetchAdd(1, .monotonic);
+                            if (wi >= t.workers) return;
+                            const lo = t.perm.len / t.workers * wi + @min(wi, t.perm.len % t.workers);
+                            const hi = t.perm.len / t.workers * (wi + 1) + @min(wi + 1, t.perm.len % t.workers);
+                            if (t.out_defs) |od| {
+                                const sd = t.src_defs.?;
+                                for (lo..hi) |pos| {
+                                    const orig_row = t.perm[pos];
+                                    t.out_vals[orig_row] = t.src_vals[pos];
+                                    od[orig_row] = sd[pos];
+                                }
+                            } else {
+                                for (lo..hi) |pos| t.out_vals[t.perm[pos]] = t.src_vals[pos];
+                            }
+                        }
+                    }
+                };
+                var tasks_buf: [256]Task = undefined;
+                for (tasks_buf[0..w]) |*t| t.* = .{
+                    .src_vals = x.values,
+                    .src_defs = x.def_levels,
+                    .perm = perm,
+                    .out_vals = out,
+                    .out_defs = defs,
+                    .workers = w,
+                    .cursor = &cursor,
+                };
+                spawnTasks(Task, tasks_buf[0..w], Task.run);
+            }
+            return @unionInit(Column, @tagName(tag), .{
+                .values = out,
+                .def_levels = defs,
+                .max_def = max_def,
+                .has_nulls = keep_defs,
+            });
+        },
+    }
+}
+
+/// Copies a window output column into a `mem_stage.ColOwner` (deep-copying string payloads so it has zero
+/// dependency on temporary pass arenas).
+fn copyColToOwner(owner: *mem_stage.ColOwner, c: Column, nullable: bool) !Column {
+    const ca = owner.allocator();
+    const keep_defs = nullable and switch (c) {
+        inline else => |x| x.def_levels != null and x.has_nulls,
+    };
+    const max_def: u32 = if (keep_defs) switch (c) {
+        inline else => |x| x.max_def,
+    } else 0;
+
+    switch (c) {
+        inline else => |x, tag| {
+            const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+            const vals = try ca.alloc(T, x.values.len);
+            if (comptime tag == .string) {
+                var sb: usize = 0;
+                for (x.values) |s| sb += s.len;
+                const blob = try ca.alloc(u8, sb);
+                var at: usize = 0;
+                for (x.values, vals) |s, *dst| {
+                    if (s.len > 0) @memcpy(blob[at..][0..s.len], s);
+                    dst.* = blob[at..][0..s.len];
+                    at += s.len;
+                }
+            } else if (x.values.len > 0) {
+                @memcpy(vals, x.values);
+            }
+            const defs: ?[]u32 = if (keep_defs) blk: {
+                const d = try ca.alloc(u32, x.values.len);
+                @memcpy(d, x.def_levels.?);
+                break :blk d;
+            } else null;
+            return @unionInit(Column, @tagName(tag), .{
+                .values = vals,
+                .def_levels = defs,
+                .max_def = max_def,
+                .has_nulls = keep_defs,
+            });
+        },
+    }
+}
+
+const PassTimings = struct {
+    mode: SortMode = .none,
+    workers: usize = 1,
+    rn_only: bool = false,
+    rows: usize = 0,
+    load_ns: u64 = 0,
+    sort_ns: u64 = 0,
+    eval_ns: u64 = 0,
+    scatter_ns: u64 = 0,
+    build_ns: u64 = 0,
+};
+
+fn emitWindowTrace(tm: PassTimings) void {
+    if (std.c.getenv("ZPQ_WINDOW_TRACE") == null) return;
+    std.debug.print(
+        "window_trace mode={s} workers={d} rn_only={} rows={d} load_ms={d:.2} sort_ms={d:.2} eval_ms={d:.2} scatter_ms={d:.2} build_ms={d:.2}\n",
+        .{
+            @tagName(tm.mode),
+            tm.workers,
+            tm.rn_only,
+            tm.rows,
+            @as(f64, @floatFromInt(tm.load_ns)) / 1e6,
+            @as(f64, @floatFromInt(tm.sort_ns)) / 1e6,
+            @as(f64, @floatFromInt(tm.eval_ns)) / 1e6,
+            @as(f64, @floatFromInt(tm.scatter_ns)) / 1e6,
+            @as(f64, @floatFromInt(tm.build_ns)) / 1e6,
+        },
+    );
+}
+
+fn loadTableParallel(
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    meta: *const schema.FileMetaData,
+    threads: usize,
+) !Loaded {
+    const ncols = meta.schema.items.len - 1;
+    var rows: usize = 0;
+    for (meta.row_groups.items) |*rg| rows += @intCast(rg.num_rows);
+    const n_rgs = meta.row_groups.items.len;
+    if (threads <= 1 or ncols * n_rgs <= 1 or rows < 4096) {
+        return loadTable(a, bytes, meta);
+    }
+
+    const cols = try a.alloc(Column, ncols);
+    const elems = try a.alloc(schema.SchemaElement, ncols);
+    const decs = try a.alloc(?expr_ast.Dec, ncols);
+    const names = try a.alloc([]const u8, ncols);
+    const kinds = try a.alloc(?decimal_mod.Kind, ncols);
+    const defs_arr = try a.alloc(?[]u32, ncols);
+    const max_defs = try a.alloc(u32, ncols);
+    const has_nulls = try a.alloc(std.atomic.Value(bool), ncols);
+
+    var max_chunk_bytes: usize = 0;
+    for (0..ncols) |ci| {
+        const elem = meta.schema.items[ci + 1];
+        if ((elem.num_children orelse 0) > 0) return error.WindowColumnType;
+        if (elem.repetition_type == .REPEATED) return error.WindowColumnType;
+        elems[ci] = elem;
+        names[ci] = elem.name;
+        decs[ci] = null;
+        kinds[ci] = decimal_mod.kindFromSchema(&elem);
+        if (kinds[ci]) |k| {
+            if (k.precision > 38 or k.precision < 1 or k.scale < 0) return error.WindowColumnType;
+            decs[ci] = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) };
+        } else {
+            const phys = elem.type orelse return error.WindowColumnType;
+            switch (phys) {
+                .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
+                else => return error.WindowColumnType,
+            }
+        }
+        const nullable = (elem.repetition_type orelse .REQUIRED) != .REQUIRED;
+        max_defs[ci] = if (nullable) 1 else 0;
+        defs_arr[ci] = if (nullable) try a.alloc(u32, rows) else null;
+        has_nulls[ci] = .init(false);
+        const which: LaneTag = if (kinds[ci] != null) .i128 else lane(elem.type.?);
+        switch (which) {
+            inline else => |tag| {
+                const T = LaneType(tag);
+                const vals = try a.alloc(T, rows);
+                cols[ci] = @unionInit(Column, @tagName(tag), .{
+                    .values = vals,
+                    .def_levels = defs_arr[ci],
+                    .max_def = max_defs[ci],
+                    .has_nulls = false,
+                });
+            },
+        }
+        for (meta.row_groups.items) |*rg| {
+            const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
+            const nr: usize = @intCast(rg.num_rows);
+            const uncomp: usize = @intCast(@max(0, cm.total_uncompressed_size));
+            max_chunk_bytes = @max(max_chunk_bytes, uncomp *| 2 +| nr *| 16);
+        }
+    }
+
+    const rg_offsets = try a.alloc(usize, n_rgs);
+    var row_off: usize = 0;
+    for (meta.row_groups.items, rg_offsets) |*rg, *ro| {
+        ro.* = row_off;
+        row_off += @intCast(rg.num_rows);
+    }
+
+    // Derive funded decode workers from remaining credit.
+    const avail = budget.available();
+    var funded_w: usize = @min(@as(usize, 256), @min(threads, ncols * n_rgs));
+    while (funded_w > 1 and funded_w *| max_chunk_bytes > avail) {
+        funded_w -= 1;
+    }
+
+    const Job = struct {
+        ci: usize,
+        ri: usize,
+        err: ?anyerror = null,
+        str_vals: ?[]const []const u8 = null,
+        str_arena: ?std.heap.ArenaAllocator = null,
+        str_charged: ?*core_memory.Charged = null,
+    };
+    const jobs = try a.alloc(Job, ncols * n_rgs);
+    for (0..ncols) |ci| for (0..n_rgs) |ri| {
+        jobs[ci * n_rgs + ri] = .{ .ci = ci, .ri = ri };
+    };
+    defer for (jobs) |*j| {
+        if (j.str_arena) |*sa| sa.deinit();
+        if (j.str_charged) |sc| gpa.destroy(sc);
+    };
+
+    var cursor: std.atomic.Value(usize) = .init(0);
+    const Worker = struct {
+        gpa: std.mem.Allocator,
+        budget: *core_memory.SharedBudget,
+        bytes: []const u8,
+        meta: *const schema.FileMetaData,
+        rg_offsets: []const usize,
+        kinds: []const ?decimal_mod.Kind,
+        cols: []Column,
+        defs_arr: []const ?[]u32,
+        has_nulls: []std.atomic.Value(bool),
+        jobs: []Job,
+        cursor: *std.atomic.Value(usize),
+        fn run(w: *@This()) void {
+            var ch: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+            var scratch = std.heap.ArenaAllocator.init(ch.allocator());
+            defer scratch.deinit();
+            while (true) {
+                const ji = w.cursor.fetchAdd(1, .monotonic);
+                if (ji >= w.jobs.len) return;
+                const job = &w.jobs[ji];
+                const rg = &w.meta.row_groups.items[job.ri];
+                const n: usize = @intCast(rg.num_rows);
+                if (n == 0) continue;
+                const cm = rg.columns.items[job.ci].meta_data orelse {
+                    job.err = error.ColumnMetaMissing;
+                    continue;
+                };
+                const chunk = chunkOf(w.bytes, cm) catch |e| {
+                    job.err = e;
+                    continue;
+                };
+                const levels = w.meta.getColumnLevels(cm.path_in_schema.items);
+                const opts = column_mod.chunkOptions(.{}, w.meta, cm);
+                const md: u32 = @intCast(levels.max_def);
+                const at = w.rg_offsets[job.ri];
+                switch (w.cols[job.ci]) {
+                    .string => {
+                        const sc = w.gpa.create(core_memory.Charged) catch |e| {
+                            job.err = e;
+                            continue;
+                        };
+                        sc.* = .{ .child = w.gpa, .budget = w.budget };
+                        var sa = std.heap.ArenaAllocator.init(sc.allocator());
+                        const got = consumer_column.decodeColumnTWithOptions([]const u8, sa.allocator(), chunk, cm.codec, levels, n, opts) catch |e| {
+                            sa.deinit();
+                            w.gpa.destroy(sc);
+                            job.err = e;
+                            continue;
+                        };
+                        if (got.values.len != n) {
+                            sa.deinit();
+                            w.gpa.destroy(sc);
+                            job.err = error.WindowColumnType;
+                            continue;
+                        }
+                        if (w.defs_arr[job.ci]) |defs| {
+                            if (got.def_levels) |dl| {
+                                @memcpy(defs[at..][0..n], dl);
+                                for (dl) |d| if (d < md) {
+                                    w.has_nulls[job.ci].store(true, .monotonic);
+                                    break;
+                                };
+                            } else {
+                                @memset(defs[at..][0..n], md);
+                            }
+                        }
+                        job.str_vals = got.values;
+                        job.str_arena = sa;
+                        job.str_charged = sc;
+                    },
+                    inline else => |col, tag| {
+                        _ = scratch.reset(.retain_capacity);
+                        const sa = scratch.allocator();
+                        const T = @typeInfo(@TypeOf(col.values)).pointer.child;
+                        const got = (if (comptime tag == .i128)
+                            decimal_mod.decodeColumnAsI128WithOptions(sa, chunk, cm.codec, levels, n, w.kinds[job.ci].?, opts)
+                        else
+                            consumer_column.decodeColumnTWithOptions(T, sa, chunk, cm.codec, levels, n, opts)) catch |e| {
+                            job.err = e;
+                            continue;
+                        };
+                        if (got.values.len != n) {
+                            job.err = error.WindowColumnType;
+                            continue;
+                        }
+                        @memcpy(@constCast(col.values)[at..][0..n], got.values);
+                        if (w.defs_arr[job.ci]) |defs| {
+                            if (got.def_levels) |dl| {
+                                @memcpy(defs[at..][0..n], dl);
+                                for (dl) |d| if (d < md) {
+                                    w.has_nulls[job.ci].store(true, .monotonic);
+                                    break;
+                                };
+                            } else {
+                                @memset(defs[at..][0..n], md);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    };
+    var wbuf: [256]Worker = undefined;
+    for (wbuf[0..funded_w]) |*w| w.* = .{
+        .gpa = gpa,
+        .budget = budget,
+        .bytes = bytes,
+        .meta = meta,
+        .rg_offsets = rg_offsets,
+        .kinds = kinds,
+        .cols = cols,
+        .defs_arr = defs_arr,
+        .has_nulls = has_nulls,
+        .jobs = jobs,
+        .cursor = &cursor,
+    };
+    spawnTasks(Worker, wbuf[0..funded_w], Worker.run);
+
+    // Deterministic first error in canonical (ci, ri) order.
+    for (jobs) |*j| if (j.err) |e| return e;
+
+    for (0..ncols) |ci| {
+        if (cols[ci] == .string) {
+            var sb: usize = 0;
+            for (0..n_rgs) |ri| if (jobs[ci * n_rgs + ri].str_vals) |sv| for (sv) |s| {
+                sb += s.len;
+            };
+            const blob = try a.alloc(u8, sb);
+            var at: usize = 0;
+            const dst = @constCast(cols[ci].string.values);
+            for (0..n_rgs) |ri| {
+                const job = &jobs[ci * n_rgs + ri];
+                const off = rg_offsets[ri];
+                if (job.str_vals) |sv| {
+                    for (sv, 0..) |s, k| {
+                        if (s.len > 0) @memcpy(blob[at..][0..s.len], s);
+                        dst[off + k] = blob[at..][0..s.len];
+                        at += s.len;
+                    }
+                }
+                if (job.str_arena) |*sa| {
+                    sa.deinit();
+                    job.str_arena = null;
+                }
+                if (job.str_charged) |sc| {
+                    gpa.destroy(sc);
+                    job.str_charged = null;
+                }
+            }
+        }
+        const hn = has_nulls[ci].load(.monotonic);
+        switch (cols[ci]) {
+            inline else => |*c| {
+                c.has_nulls = hn;
+                if (!hn) {
+                    c.def_levels = null;
+                    c.max_def = 0;
+                }
+            },
+        }
+    }
+    return .{ .table = .{ .rows = rows, .cols = cols, .elems = elems, .decs = decs }, .names = names };
+}
+
+/// Executes one window pass over an in-memory `Table`, returning `[]const Out` in original file row order
+/// using shared normalized-key parallel radix sort, fused `row_number`, funded worker selection, and clean
+/// fallback/rollback on tight budgets or unsupported keys.
+fn executePass(
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    out_alloc: std.mem.Allocator,
+    t: Table,
+    names: []const []const u8,
+    pass: plan_types.Pass,
+    threads_in: usize,
+    tm: *PassTimings,
+) ![]const Out {
+    if (t.rows > std.math.maxInt(u32) - 1) return error.WindowTooManyRows;
+    const threads = @max(@as(usize, 1), threads_in);
+    tm.rows = t.rows;
+    tm.workers = threads;
+
+    var scratch_charged: core_memory.Charged = .{ .child = gpa, .budget = budget };
+    var scratch_arena = std.heap.ArenaAllocator.init(scratch_charged.allocator());
+    defer scratch_arena.deinit();
+    const sa = scratch_arena.allocator();
+
+    const ncols = t.cols.len;
+    const referenced = try sa.alloc(bool, ncols);
+    @memset(referenced, false);
+    const part = try sa.alloc(usize, pass.partition.len);
+    for (pass.partition, part) |n, *p| p.* = try indexOf(names, n);
+    const order = try sa.alloc(usize, pass.order.len);
+    for (pass.order, order) |n, *p| p.* = try indexOf(names, n);
+    const keys = try sa.alloc(SortIdx, pass.sort.len);
+    for (pass.sort, keys) |k, *out| {
+        const col = try indexOf(names, k.column);
+        out.* = .{
+            .col = col,
+            .descending = k.descending,
+            .nulls_first = k.nulls_first orelse false,
+            .unsigned = schema.isUnsignedInt(t.elems[col]),
+        };
+    }
+    const calls = try sa.alloc(Call, pass.calls.len);
+    for (pass.calls, calls) |nc, *c| c.* = .{
+        .func = nc.func,
+        .arg = if (nc.arg) |n| try indexOf(names, n) else null,
+        .offset = nc.offset,
+        .default = nc.default,
+        .frame = nc.frame,
+    };
+    for (part) |c| referenced[c] = true;
+    for (order) |c| referenced[c] = true;
+    for (calls) |c| if (c.arg) |ci| {
+        referenced[ci] = true;
+    };
+
+    var all_rn = calls.len > 0;
+    for (calls) |c| if (c.func != .row_number) {
+        all_rn = false;
+    };
+    var part_prefix_matches = keys.len >= part.len;
+    if (part_prefix_matches) {
+        for (part, 0..) |pc, i| if (keys[i].col != pc) {
+            part_prefix_matches = false;
+            break;
+        };
+    }
+    const rn_only = all_rn and part_prefix_matches;
+    tm.rn_only = rn_only;
+
+    // Fast path 0: no sort keys at all (`OVER ()`).
+    if (keys.len == 0) {
+        tm.mode = .none;
+        const t0 = nowMonoNs();
+        if (rn_only) {
+            const outs = try out_alloc.alloc(Out, calls.len);
+            const vals = try out_alloc.alloc(i64, t.rows);
+            for (vals, 0..) |*v, i| v.* = @intCast(i + 1);
+            for (outs) |*o| o.* = i64Out(vals, null, false);
+            tm.eval_ns = @intCast(nowMonoNs() - t0);
+            return outs;
+        }
+        const outs = try columns(out_alloc, t, .{ .partition = part, .order = order, .descending = false, .calls = calls });
+        tm.eval_ns = @intCast(nowMonoNs() - t0);
+        return outs;
+    }
+
+    // Attempt shared normalized-key parallel radix sort (`Key64Row32` / `Key96Row32` / `Key128Row32` / `Key192Row32`).
+    const fixed_specs = try sa.alloc(FixedKeySpec, keys.len);
+    const fixed_info = if (t.rows >= 4096) buildFixedKeySpecs(t.cols, keys, part.len, fixed_specs) else null;
+
+    var perm_opt: ?[]u32 = null;
+    const t_sort = nowMonoNs();
+    if (fixed_info) |fi| {
+        const radix_mode: SortMode = if (fi.total_bytes <= 8)
+            .radix64
+        else if (fi.total_bytes <= 12)
+            .radix96
+        else if (fi.total_bytes <= 16)
+            .radix128
+        else
+            .radix192;
+
+        const runRadix = struct {
+            fn go(
+                comptime E: type,
+                mode: SortMode,
+                g_gpa: std.mem.Allocator,
+                g_budget: *core_memory.SharedBudget,
+                g_out_alloc: std.mem.Allocator,
+                g_sa: std.mem.Allocator,
+                g_cols: []const Column,
+                g_specs: []const FixedKeySpec,
+                g_rows: usize,
+                g_part_bytes: usize,
+                g_rn_only: bool,
+                g_calls_len: usize,
+                g_threads: usize,
+                g_tm: *PassTimings,
+            ) !union(enum) { fused: []const Out, perm: []u32, fallback } {
+                const entry_bytes = g_rows *| @sizeOf(E);
+                if (entry_bytes > g_budget.available()) return .fallback;
+                var ch: core_memory.Charged = .{ .child = g_gpa, .budget = g_budget };
+                const entries = ch.allocator().alloc(E, g_rows) catch return .fallback;
+                defer ch.allocator().free(entries);
+
+                fillFixedEntries(E, entries, g_specs, g_cols, g_threads);
+                const funded_w = row_radix_sort.fundedWorkersForSort(E, g_rows, g_threads, g_budget.available());
+                row_radix_sort.sortEntriesBudgeted(E, g_gpa, g_budget, entries, funded_w) catch |err| {
+                    if (err == error.OutOfMemory) return .fallback;
+                    return err;
+                };
+                g_tm.mode = mode;
+                g_tm.workers = funded_w;
+
+                if (g_rn_only) {
+                    const t_ev = nowMonoNs();
+                    const vals = g_out_alloc.alloc(i64, g_rows) catch return .fallback;
+                    computeRowNumberFused(E, entries, g_part_bytes, vals, g_threads);
+                    const outs = g_out_alloc.alloc(Out, g_calls_len) catch return .fallback;
+                    for (outs) |*o| o.* = i64Out(vals, null, false);
+                    g_tm.eval_ns = @intCast(nowMonoNs() - t_ev);
+                    return .{ .fused = outs };
+                }
+
+                const p = g_sa.alloc(u32, g_rows) catch return .fallback;
+                extractPermParallel(E, entries, p, g_threads);
+                return .{ .perm = p };
+            }
+        }.go;
+
+        switch (radix_mode) {
+            .radix64 => switch (try runRadix(row_radix_sort.Key64Row32, .radix64, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
+                .fused => |outs| {
+                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
+                    return outs;
+                },
+                .perm => |p| perm_opt = p,
+                .fallback => {},
+            },
+            .radix96 => switch (try runRadix(row_radix_sort.Key96Row32, .radix96, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
+                .fused => |outs| {
+                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
+                    return outs;
+                },
+                .perm => |p| perm_opt = p,
+                .fallback => {},
+            },
+            .radix128 => switch (try runRadix(row_radix_sort.Key128Row32, .radix128, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
+                .fused => |outs| {
+                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
+                    return outs;
+                },
+                .perm => |p| perm_opt = p,
+                .fallback => {},
+            },
+            .radix192 => switch (try runRadix(row_radix_sort.Key192Row32, .radix192, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
+                .fused => |outs| {
+                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
+                    return outs;
+                },
+                .perm => |p| perm_opt = p,
+                .fallback => {},
+            },
+            else => unreachable,
+        }
+    }
+
+    if (perm_opt == null) {
+        const perm = try sa.alloc(u32, t.rows);
+        if (try sortViaSampleSortBudgeted(gpa, budget, t.cols, keys, perm, threads)) {
+            tm.mode = .sample_sort;
+            tm.workers = row_sample_sort.fundedWorkers(t.rows, threads, budget.available());
+        } else {
+            for (perm, 0..) |*p, i| p.* = @intCast(i);
+            std.sort.block(u32, perm, SortOrder{ .cols = t.cols, .keys = keys }, SortOrder.less);
+            tm.mode = .block_sort;
+            tm.workers = 1;
+        }
+        perm_opt = perm;
+    }
+    const perm = perm_opt.?;
+    const t_after_sort = nowMonoNs();
+    tm.sort_ns = @intCast(t_after_sort - t_sort);
+
+    // Fast path for `rn_only` on sample_sort / block_sort: compute `row_number` directly over `perm`
+    // without gathering input columns or allocating `Runs`!
+    if (rn_only) {
+        const vals = try out_alloc.alloc(i64, t.rows);
+        var r: i64 = 0;
+        for (perm, 0..) |row, i| {
+            var new_part = i == 0;
+            if (i > 0) {
+                const prev = perm[i - 1];
+                for (part) |pc| if (!sameAt(t.cols[pc], prev, row)) {
+                    new_part = true;
+                    break;
+                };
+            }
+            r = if (new_part) 1 else r + 1;
+            vals[row] = r;
+        }
+        const outs = try out_alloc.alloc(Out, calls.len);
+        for (outs) |*o| o.* = i64Out(vals, null, false);
+        tm.eval_ns = @intCast(nowMonoNs() - t_after_sort);
+        return outs;
+    }
+
+    // General window evaluation: gather only referenced columns in parallel, evaluate calls, then scatter directly
+    // back to original file order (no `pick: []i64` or `back: []i64` arrays).
+    const view = try sa.alloc(Column, ncols);
+    for (view, t.cols, referenced) |*v, c, used| {
+        v.* = if (used) try gatherPermParallel(sa, c, perm, threads) else .{ .i64 = .{ .values = &.{} } };
+    }
+    const sorted: Table = .{ .rows = t.rows, .cols = view, .elems = t.elems, .decs = t.decs };
+    const order_desc = order.len > 0 and keys[keys.len - 1].descending;
+    const outs = try columns(sa, sorted, .{ .partition = part, .order = order, .descending = order_desc, .calls = calls });
+    const t_after_eval = nowMonoNs();
+    tm.eval_ns = @intCast(t_after_eval - t_after_sort);
+
+    const moved = try out_alloc.alloc(Out, outs.len);
+    for (outs, moved) |o, *m| {
+        m.* = o;
+        m.col = try scatterColParallel(out_alloc, o.col, perm, o.nullable, threads);
+    }
+    tm.scatter_ns = @intCast(nowMonoNs() - t_after_eval);
+    return moved;
+}
+
+/// Runs one window pass in memory (`src_key` -> `dst_key`) inside `store`, sharing unchanged input columns via
+/// `mem_stage.ColOwner` reference counting and charging all working & output buffers to `store.budget`.
+pub fn runToMem(
+    gpa: std.mem.Allocator,
+    store: *mem_stage.Store,
+    src_key: []const u8,
+    dst_key: []const u8,
+    pass: plan_types.Pass,
+    threads: usize,
+) !void {
+    return runToMemInner(gpa, store, src_key, dst_key, pass, threads) catch |err| switch (err) {
+        error.OutOfMemory => error.ExceededMemoryBudget,
+        else => err,
+    };
+}
+
+fn runToMemInner(
+    gpa: std.mem.Allocator,
+    store: *mem_stage.Store,
+    src_key: []const u8,
+    dst_key: []const u8,
+    pass: plan_types.Pass,
+    threads: usize,
+) !void {
+    const src = store.get(src_key) orelse return error.WindowColumnType;
+    const t_table: Table = .{
+        .rows = src.rows,
+        .cols = src.cols,
+        .elems = src.elems,
+        .decs = src.decs,
+    };
+    var tm: PassTimings = .{};
+
+    // When there is a single non-string window output (the common `row_number`/`rank`/`sum` case),
+    // allocate directly into its final `ColOwner` to avoid a redundant copy and peak-memory spike.
+    const single_direct = pass.results.len == 1;
+    var single_owner: ?*mem_stage.ColOwner = if (single_direct) try mem_stage.ColOwner.create(gpa, &store.budget) else null;
+    errdefer if (single_owner) |o| o.release();
+
+    var out_charged: core_memory.Charged = .{ .child = gpa, .budget = &store.budget };
+    var out_arena = std.heap.ArenaAllocator.init(out_charged.allocator());
+    defer out_arena.deinit();
+
+    const out_alloc = if (single_owner) |o| o.allocator() else out_arena.allocator();
+    const results = try executePass(gpa, &store.budget, out_alloc, t_table, src.names, pass, threads, &tm);
+    const t_build = nowMonoNs();
+
+    const in_cols = src.cols.len;
+    const total_cols = in_cols + results.len;
+    const dst = try gpa.create(mem_stage.MemTable);
+    errdefer gpa.destroy(dst);
+    dst.* = .{
+        .gpa = gpa,
+        .rows = src.rows,
+        .cols = try gpa.alloc(Column, total_cols),
+        .elems = try gpa.alloc(schema.SchemaElement, total_cols),
+        .decs = try gpa.alloc(?expr_ast.Dec, total_cols),
+        .names = try gpa.alloc([]const u8, total_cols),
+        .owners = try gpa.alloc(*mem_stage.ColOwner, total_cols),
+        .meta_arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    var owned_count: usize = 0;
+    errdefer {
+        for (dst.owners[0..owned_count]) |o| o.release();
+        gpa.free(dst.cols);
+        gpa.free(dst.elems);
+        gpa.free(dst.decs);
+        gpa.free(dst.names);
+        gpa.free(dst.owners);
+        dst.meta_arena.deinit();
+    }
+    const ma = dst.meta_arena.allocator();
+
+    // Retain all input columns zero-copy.
+    for (0..in_cols) |ci| {
+        dst.cols[ci] = src.cols[ci];
+        dst.elems[ci] = try mem_stage.cloneSchemaElem(ma, src.elems[ci], src.names[ci]);
+        dst.decs[ci] = src.decs[ci];
+        dst.names[ci] = dst.elems[ci].name;
+        src.owners[ci].retain();
+        dst.owners[ci] = src.owners[ci];
+        owned_count = ci + 1;
+    }
+
+    // Move each computed window column into its own `ColOwner` with heap-duped schema metadata.
+    for (results, pass.results, 0..) |o, rname, i| {
+        const ci = in_cols + i;
+        if (single_owner != null and o.col != .string) {
+            dst.owners[ci] = single_owner.?;
+            single_owner = null;
+            owned_count = ci + 1;
+            var col = o.col;
+            if (!o.nullable) switch (col) {
+                inline else => |*c| {
+                    c.def_levels = null;
+                    c.max_def = 0;
+                    c.has_nulls = false;
+                },
+            };
+            dst.cols[ci] = col;
+        } else {
+            const owner = try mem_stage.ColOwner.create(gpa, &store.budget);
+            dst.owners[ci] = owner;
+            owned_count = ci + 1;
+            dst.cols[ci] = try copyColToOwner(owner, o.col, o.nullable);
+            if (single_owner) |so| {
+                so.release();
+                single_owner = null;
+            }
+        }
+        var elem: schema.SchemaElement = if (o.from) |from|
+            try mem_stage.cloneSchemaElem(ma, src.elems[from], rname)
+        else
+            .{
+                .type = o.physical,
+                .type_length = if (o.dec) |d| (if (d.physical() == .FIXED_LEN_BYTE_ARRAY) @as(?i32, 16) else null) else null,
+                .repetition_type = if (o.nullable) .OPTIONAL else .REQUIRED,
+                .name = try ma.dupe(u8, rname),
+                .num_children = null,
+                .scale = if (o.dec) |d| d.scale else null,
+                .precision = if (o.dec) |d| d.precision else null,
+                .field_id = null,
+                .logical_type = if (o.dec) |d| .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } } else null,
+                .converted_type = if (o.dec != null) .DECIMAL else null,
+            };
+        elem.repetition_type = if (o.nullable) .OPTIONAL else .REQUIRED;
+        dst.elems[ci] = elem;
+        dst.decs[ci] = if (o.from) |from| src.decs[from] else o.dec;
+        dst.names[ci] = dst.elems[ci].name;
+    }
+    if (single_owner) |so| so.release();
+
+    tm.build_ns = @intCast(nowMonoNs() - t_build);
+    emitWindowTrace(tm);
+    try store.put(dst_key, dst);
 }
 
 /// Read `req.input`, sort a view of it by the pass's keys, compute the calls, and write the file's columns, in the order
@@ -1168,84 +2486,25 @@ pub fn run(gpa: std.mem.Allocator, req: Request) !void {
 }
 
 fn runLedgered(gpa: std.mem.Allocator, req: Request) !void {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
     var ledger: core_memory.SharedBudget = .{ .limit = req.max_memory };
-    var counted: Ledgered = .{ .inner = arena_state.allocator(), .ledger = &ledger };
-    const a = counted.allocator();
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = &ledger };
+    var arena_state = std.heap.ArenaAllocator.init(charged.allocator());
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
 
+    const threads = @max(@as(usize, 1), req.threads);
     const mapped = try local_fs.mapFile(req.input);
     defer mapped.unmap();
     const meta = try metadata.open(a, mapped.bytes);
-    const ncols = meta.schema.items.len -| 1;
 
-    // The columns the window reads: its keys and its calls' arguments.
-    const names = try a.alloc([]const u8, ncols);
-    for (meta.schema.items[1..], names) |elem, *n| n.* = elem.name;
-    const referenced = try a.alloc(bool, ncols);
-    @memset(referenced, false);
-    const part = try a.alloc(usize, req.pass.partition.len);
-    for (req.pass.partition, part) |n, *p| p.* = try indexOf(names, n);
-    const order = try a.alloc(usize, req.pass.order.len);
-    for (req.pass.order, order) |n, *p| p.* = try indexOf(names, n);
-    const keys = try a.alloc(SortIdx, req.pass.sort.len);
-    for (req.pass.sort, keys) |k, *out| {
-        const col = try indexOf(names, k.column);
-        out.* = .{ .col = col, .descending = k.descending, .nulls_first = k.nulls_first orelse false, .unsigned = schema.isUnsignedInt(meta.schema.items[col + 1]) };
-    }
-    const calls = try a.alloc(Call, req.pass.calls.len);
-    for (req.pass.calls, calls) |nc, *c| c.* = .{
-        .func = nc.func,
-        .arg = if (nc.arg) |n| try indexOf(names, n) else null,
-        .offset = nc.offset,
-        .default = nc.default,
-        .frame = nc.frame,
-    };
-    for (part) |c| referenced[c] = true;
-    for (order) |c| referenced[c] = true;
-    for (calls) |c| if (c.arg) |ci| {
-        referenced[ci] = true;
-    };
-
-    var rows_total: u64 = 0;
-    for (meta.row_groups.items) |*rg| rows_total += @intCast(rg.num_rows);
-    if (estimate(&meta, rows_total, calls.len, referenced) > req.max_memory) return error.ExceededMemoryBudget;
-
-    const loaded = try loadTable(a, mapped.bytes, &meta);
+    var tm: PassTimings = .{};
+    const t_load = nowMonoNs();
+    const loaded = try loadTableParallel(gpa, &ledger, a, mapped.bytes, &meta, threads);
+    tm.load_ns = @intCast(nowMonoNs() - t_load);
     const t = loaded.table;
 
-    // The pass computes over a view in window order: only the columns it reads, gathered by the sort. With no keys the file's
-    // order is the window's.
-    const perm = try sortedRows(a, t.cols, keys, t.rows);
-    const sorted: Table = if (keys.len == 0) t else blk: {
-        const pick = try a.alloc(i64, t.rows);
-        for (pick, perm) |*p, row| p.* = row;
-        const view = try a.alloc(Column, ncols);
-        for (view, t.cols, referenced) |*v, c, used| v.* = if (used) try gather(a, c, pick, .null) else .{ .i64 = .{ .values = &.{} } };
-        break :blk .{ .rows = t.rows, .cols = view, .elems = t.elems, .decs = t.decs };
-    };
-    const order_desc = order.len > 0 and keys[keys.len - 1].descending;
-    const outs = try columns(a, sorted, .{ .partition = part, .order = order, .descending = order_desc, .calls = calls });
-
-    // Back to the file's order: row `i` takes the answer of the window position that held it.
-    const results: []const Out = if (keys.len == 0) outs else blk: {
-        const back = try a.alloc(i64, t.rows);
-        for (perm, 0..) |row, position| back[row] = @intCast(position);
-        const moved = try a.alloc(Out, outs.len);
-        for (outs, moved) |o, *m| {
-            m.* = o;
-            m.col = try gather(a, o.col, back, .null);
-            // An answer that is never NULL is written as a column that cannot be.
-            if (!o.nullable) switch (m.col) {
-                inline else => |*col| {
-                    col.def_levels = null;
-                    col.max_def = 0;
-                    col.has_nulls = false;
-                },
-            };
-        }
-        break :blk moved;
-    };
+    const results = try executePass(gpa, &ledger, a, t, loaded.names, req.pass, threads, &tm);
+    emitWindowTrace(tm);
 
     const all = try a.alloc(OutputCol, t.cols.len + results.len);
     for (t.cols, 0..) |c, i| all[i] = passThrough(loaded.names[i], c, t.elems[i], t.decs[i]);
@@ -1268,7 +2527,11 @@ fn runLedgered(gpa: std.mem.Allocator, req: Request) !void {
     errdefer local_fs.removeFile(req.output);
     var fd_sink: write.FdSink = .{ .fd = fd };
     const sink: streaming.Sink = fd_sink.sink();
-    _ = try consumer.writeAggregateRows(a, sink, all, @intCast(t.rows), .ZSTD, .{}, .{});
+    _ = try consumer.writeAggregateRows(a, sink, all, @intCast(t.rows), .ZSTD, .{}, .{
+        .workers = threads,
+        .budget = ledger.available(),
+        .ledger = &ledger,
+    });
     open = false;
     try local_fs.closeChecked(fd);
 }
@@ -1542,17 +2805,18 @@ test "window: an integer AVG finalizes as DuckDB does, 16-bit types in doubles a
     try T.expectEqual(@as(f64, 3.5), averageOf(7, 2, 64));
 }
 
-test "window: the allocator refuses past its ledger and counts what it hands out" {
+test "window: charged allocator refuses past its ledger and returns credit on free" {
     const T = std.testing;
     var ledger: core_memory.SharedBudget = .{ .limit = 1000 };
-    var counted: Ledgered = .{ .inner = T.allocator, .ledger = &ledger };
+    var counted: core_memory.Charged = .{ .child = T.allocator, .budget = &ledger };
     const a = counted.allocator();
     const first = try a.alloc(u8, 600);
-    defer a.free(first);
     try T.expectError(error.OutOfMemory, a.alloc(u8, 600));
     const second = try a.alloc(u8, 400);
-    defer a.free(second);
     try T.expectEqual(@as(usize, 1000), ledger.used.load(.monotonic));
+    a.free(first);
+    a.free(second);
+    try T.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
 }
 
 test "window: rows sort stably by key, descending, NULLs where asked" {
@@ -1693,4 +2957,458 @@ test "window: ntile spreads the remainder over the first buckets, and the value 
     const second = out[5].col.i64;
     try T.expectEqualSlices(u32, &.{ 1, 1, 1, 1, 0, 1, 0 }, second.def_levels.?);
     try T.expectEqual(@as(i64, 20), second.values[0]);
+}
+
+fn oracleWindowPass(
+    a: std.mem.Allocator,
+    t: Table,
+    names: []const []const u8,
+    pass: plan_types.Pass,
+) ![]const Out {
+    const part = try a.alloc(usize, pass.partition.len);
+    for (pass.partition, part) |n, *p| p.* = try indexOf(names, n);
+    const order = try a.alloc(usize, pass.order.len);
+    for (pass.order, order) |n, *p| p.* = try indexOf(names, n);
+    const keys = try a.alloc(SortIdx, pass.sort.len);
+    for (pass.sort, keys) |k, *out| {
+        const col = try indexOf(names, k.column);
+        out.* = .{
+            .col = col,
+            .descending = k.descending,
+            .nulls_first = k.nulls_first orelse false,
+            .unsigned = schema.isUnsignedInt(t.elems[col]),
+        };
+    }
+    const calls = try a.alloc(Call, pass.calls.len);
+    for (pass.calls, calls) |nc, *c| c.* = .{
+        .func = nc.func,
+        .arg = if (nc.arg) |n| try indexOf(names, n) else null,
+        .offset = nc.offset,
+        .default = nc.default,
+        .frame = nc.frame,
+    };
+    const perm = try sortedRows(a, t.cols, keys, t.rows);
+    const view = try a.alloc(Column, t.cols.len);
+    for (view, t.cols) |*v, c| v.* = try gatherPermParallel(a, c, perm, 1);
+    const sorted: Table = .{ .rows = t.rows, .cols = view, .elems = t.elems, .decs = t.decs };
+    const order_desc = order.len > 0 and keys[keys.len - 1].descending;
+    const outs = try columns(a, sorted, .{ .partition = part, .order = order, .descending = order_desc, .calls = calls });
+    const moved = try a.alloc(Out, outs.len);
+    for (outs, moved) |o, *m| {
+        m.* = o;
+        m.col = try scatterColParallel(a, o.col, perm, o.nullable, 1);
+    }
+    return moved;
+}
+
+fn expectColsEqual(want: Column, got: Column) !void {
+    const T = std.testing;
+    try T.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .i64 => |w| {
+            const g = got.i64;
+            try T.expectEqual(w.values.len, g.values.len);
+            for (0..w.values.len) |i| {
+                const wn = w.def_levels != null and w.def_levels.?[i] < w.max_def;
+                const gn = g.def_levels != null and g.def_levels.?[i] < g.max_def;
+                try T.expectEqual(wn, gn);
+                if (!wn) try T.expectEqual(w.values[i], g.values[i]);
+            }
+        },
+        .f64 => |w| {
+            const g = got.f64;
+            try T.expectEqual(w.values.len, g.values.len);
+            for (0..w.values.len) |i| {
+                const wn = w.def_levels != null and w.def_levels.?[i] < w.max_def;
+                const gn = g.def_levels != null and g.def_levels.?[i] < g.max_def;
+                try T.expectEqual(wn, gn);
+                if (!wn) {
+                    if (std.math.isNan(w.values[i])) {
+                        try T.expect(std.math.isNan(g.values[i]));
+                    } else {
+                        try T.expectEqual(@as(u64, @bitCast(w.values[i])), @as(u64, @bitCast(g.values[i])));
+                    }
+                }
+            }
+        },
+        .string => |w| {
+            const g = got.string;
+            try T.expectEqual(w.values.len, g.values.len);
+            for (0..w.values.len) |i| {
+                const wn = w.def_levels != null and w.def_levels.?[i] < w.max_def;
+                const gn = g.def_levels != null and g.def_levels.?[i] < g.max_def;
+                try T.expectEqual(wn, gn);
+                if (!wn) try T.expectEqualStrings(w.values[i], g.values[i]);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+test "window: radix64/96/128/192, sample_sort, and fused row_number match block_sort across workers, ties, NULLs, signed zeros, NaNs, unsigned, and strings" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n: usize = 6000;
+    const p_vals = try a.alloc(i64, n);
+    const p_defs = try a.alloc(u32, n);
+    const f_vals = try a.alloc(f64, n);
+    const f_defs = try a.alloc(u32, n);
+    const u_vals = try a.alloc(i64, n);
+    const d_vals = try a.alloc(i128, n);
+    const s_vals = try a.alloc([]const u8, n);
+    const s_defs = try a.alloc(u32, n);
+    const i32_vals = try a.alloc(i32, n);
+
+    const nan1: f64 = @bitCast(@as(u64, 0x7ff8000000000001));
+    const nan2: f64 = @bitCast(@as(u64, 0xfff8000000000002));
+    const str_pool = [_][]const u8{ "", "a", "a\x00b", "a\x00", "ab", "z", "alpha", "beta" };
+
+    var rng = std.Random.DefaultPrng.init(0x2026_0702);
+    const rand = rng.random();
+    for (0..n) |i| {
+        i32_vals[i] = @intCast(@as(i64, @intCast(i % 23)) - 11);
+        if (i % 13 == 0) {
+            p_vals[i] = 0;
+            p_defs[i] = 0;
+        } else {
+            p_vals[i] = @as(i64, @intCast(rand.uintLessThan(u32, 31))) - 15;
+            p_defs[i] = 1;
+        }
+        switch (i % 17) {
+            0 => {
+                f_vals[i] = 0.0;
+                f_defs[i] = 0;
+            },
+            1 => {
+                f_vals[i] = -0.0;
+                f_defs[i] = 1;
+            },
+            2 => {
+                f_vals[i] = 0.0;
+                f_defs[i] = 1;
+            },
+            3 => {
+                f_vals[i] = nan1;
+                f_defs[i] = 1;
+            },
+            4 => {
+                f_vals[i] = nan2;
+                f_defs[i] = 1;
+            },
+            5 => {
+                f_vals[i] = std.math.inf(f64);
+                f_defs[i] = 1;
+            },
+            6 => {
+                f_vals[i] = -std.math.inf(f64);
+                f_defs[i] = 1;
+            },
+            else => {
+                f_vals[i] = @as(f64, @floatFromInt(@as(i32, @intCast(rand.uintLessThan(u32, 25))) - 12)) * 0.5;
+                f_defs[i] = 1;
+            },
+        }
+        u_vals[i] = switch (i % 5) {
+            0 => 0,
+            1 => 1,
+            2 => std.math.minInt(i64),
+            3 => -1,
+            else => @bitCast(rand.int(u64)),
+        };
+        d_vals[i] = (@as(i128, p_vals[i]) << 70) + @as(i128, @intCast(i % 97));
+        if (i % 11 == 0) {
+            s_vals[i] = "";
+            s_defs[i] = 0;
+        } else {
+            s_vals[i] = str_pool[rand.uintLessThan(usize, str_pool.len)];
+            s_defs[i] = 1;
+        }
+    }
+
+    var u64_elem = intElem();
+    u64_elem.logical_type = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } };
+    var f64_elem = intElem();
+    f64_elem.type = .DOUBLE;
+    f64_elem.repetition_type = .OPTIONAL;
+    var p_elem = intElem();
+    p_elem.repetition_type = .OPTIONAL;
+    var i32_elem = intElem();
+    i32_elem.type = .INT32;
+    var d_elem = intElem();
+    d_elem.type = .FIXED_LEN_BYTE_ARRAY;
+    d_elem.type_length = 16;
+    d_elem.precision = 38;
+    d_elem.scale = 0;
+    var s_elem = intElem();
+    s_elem.type = .BYTE_ARRAY;
+    s_elem.repetition_type = .OPTIONAL;
+
+    const cols = [_]Column{
+        .{ .i64 = .{ .values = p_vals, .def_levels = p_defs, .max_def = 1, .has_nulls = true } },
+        .{ .f64 = .{ .values = f_vals, .def_levels = f_defs, .max_def = 1, .has_nulls = true } },
+        .{ .i64 = .{ .values = u_vals } },
+        .{ .i128 = .{ .values = d_vals } },
+        .{ .string = .{ .values = s_vals, .def_levels = s_defs, .max_def = 1, .has_nulls = true } },
+        .{ .i32 = .{ .values = i32_vals } },
+    };
+    const elems = [_]schema.SchemaElement{ p_elem, f64_elem, u64_elem, d_elem, s_elem, i32_elem };
+    const decs = [_]?expr_ast.Dec{ null, null, null, .{ .precision = 38, .scale = 0 }, null, null };
+    const names = [_][]const u8{ "p", "f", "u", "d", "s", "k32" };
+    const tbl: Table = .{ .rows = n, .cols = &cols, .elems = &elems, .decs = &decs };
+
+    const rn_call = [_]plan_types.Call{.{ .func = .row_number }};
+    const multi_calls = [_]plan_types.Call{
+        .{ .func = .row_number },
+        .{ .func = .rank },
+        .{ .func = .dense_rank },
+        .{ .func = .sum, .arg = "p" },
+        .{ .func = .lag, .arg = "f", .offset = 1 },
+        .{ .func = .lead, .arg = "s", .offset = 1 },
+    };
+
+    const cases = [_]struct { pass: plan_types.Pass, expect_mode: SortMode }{
+        // 1. radix64 fused row_number (unsigned u64 DESC)
+        .{
+            .pass = .{
+                .partition = &.{},
+                .order = &.{"u"},
+                .sort = &.{.{ .column = "u", .descending = true, .nulls_first = false }},
+                .calls = &rn_call,
+                .results = &.{"rn"},
+            },
+            .expect_mode = .radix64,
+        },
+        // 2. radix96 fused row_number (i32 + nullable i64 = 4 + 9 -> wait: 4+9=13 -> radix128; i32 + non-null u64 = 12 -> radix96)
+        .{
+            .pass = .{
+                .partition = &.{"k32"},
+                .order = &.{"u"},
+                .sort = &.{
+                    .{ .column = "k32", .descending = false, .nulls_first = false },
+                    .{ .column = "u", .descending = false, .nulls_first = false },
+                },
+                .calls = &rn_call,
+                .results = &.{"rn"},
+            },
+            .expect_mode = .radix96,
+        },
+        // 3. radix192 fused row_number (nullable p (9B) + nullable f with -0/+0/NaNs (9B) = 18B, NULLS FIRST + DESC)
+        .{
+            .pass = .{
+                .partition = &.{"p"},
+                .order = &.{"f"},
+                .sort = &.{
+                    .{ .column = "p", .descending = false, .nulls_first = true },
+                    .{ .column = "f", .descending = true, .nulls_first = false },
+                },
+                .calls = &rn_call,
+                .results = &.{"rn"},
+            },
+            .expect_mode = .radix192,
+        },
+        // 4. radix192 general multi-call (peers, rank, dense_rank, sum, lag on f64 NaN/-0, lead on string)
+        .{
+            .pass = .{
+                .partition = &.{"p"},
+                .order = &.{"f"},
+                .sort = &.{
+                    .{ .column = "p", .descending = false, .nulls_first = false },
+                    .{ .column = "f", .descending = false, .nulls_first = true },
+                },
+                .calls = &multi_calls,
+                .results = &.{ "rn", "rk", "drk", "sp", "lf", "ls" },
+            },
+            .expect_mode = .radix192,
+        },
+        // 5. radix192 DECIMAL i128 (16B) + i32 (4B) = 20B
+        .{
+            .pass = .{
+                .partition = &.{"k32"},
+                .order = &.{"d"},
+                .sort = &.{
+                    .{ .column = "k32", .descending = false, .nulls_first = false },
+                    .{ .column = "d", .descending = true, .nulls_first = false },
+                },
+                .calls = &rn_call,
+                .results = &.{"rn"},
+            },
+            .expect_mode = .radix192,
+        },
+        // 6. string key (with embedded NUL bytes + NULLs) -> sample_sort
+        .{
+            .pass = .{
+                .partition = &.{"s"},
+                .order = &.{"f"},
+                .sort = &.{
+                    .{ .column = "s", .descending = true, .nulls_first = true },
+                    .{ .column = "f", .descending = false, .nulls_first = false },
+                },
+                .calls = &multi_calls,
+                .results = &.{ "rn", "rk", "drk", "sp", "lf", "ls" },
+            },
+            .expect_mode = .sample_sort,
+        },
+    };
+
+    for (cases) |c| {
+        const oracle = try oracleWindowPass(a, tbl, &names, c.pass);
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |workers| {
+            var budget: core_memory.SharedBudget = .{ .limit = 256 << 20 };
+            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer out_arena.deinit();
+            var tm: PassTimings = .{};
+            const got = try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, c.pass, workers, &tm);
+            const want_mode: SortMode = if (c.expect_mode == .sample_sort and workers == 1) .block_sort else c.expect_mode;
+            try T.expectEqual(want_mode, tm.mode);
+            try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            try T.expectEqual(oracle.len, got.len);
+            for (oracle, got) |w, g| try expectColsEqual(w.col, g.col);
+        }
+    }
+}
+
+test "window: sorted and heavy-skew partition controls match across worker counts" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n: usize = 16_384;
+    const p_vals = try a.alloc(i64, n);
+    const o_vals = try a.alloc(i64, n);
+    const elems = [_]schema.SchemaElement{ intElem(), intElem() };
+    const decs = [_]?expr_ast.Dec{ null, null };
+    const names = [_][]const u8{ "p", "o" };
+    const rn_call = [_]plan_types.Call{.{ .func = .row_number }};
+    const pass: plan_types.Pass = .{
+        .partition = &.{"p"},
+        .order = &.{"o"},
+        .sort = &.{
+            .{ .column = "p", .descending = false, .nulls_first = false },
+            .{ .column = "o", .descending = true, .nulls_first = false },
+        },
+        .calls = &rn_call,
+        .results = &.{"rn"},
+    };
+
+    const Shapes = enum { sorted, reverse_sorted, all_equal, heavy_skew };
+    for ([_]Shapes{ .sorted, .reverse_sorted, .all_equal, .heavy_skew }) |shape| {
+        for (0..n) |i| {
+            switch (shape) {
+                .sorted => {
+                    p_vals[i] = @intCast(i / 64);
+                    o_vals[i] = @intCast(i);
+                },
+                .reverse_sorted => {
+                    p_vals[i] = @intCast((n - 1 - i) / 64);
+                    o_vals[i] = @intCast(n - 1 - i);
+                },
+                .all_equal => {
+                    p_vals[i] = 42;
+                    o_vals[i] = @intCast(i % 7); // heavy order ties too
+                },
+                .heavy_skew => {
+                    // 99% in partition 0, plus tiny 1- and 2-row partitions straddling chunk edges
+                    p_vals[i] = if (i % 128 == 0) @intCast(i / 128 + 1) else 0;
+                    o_vals[i] = @intCast((i * 17) % 1024);
+                },
+            }
+        }
+        const cols = [_]Column{ .{ .i64 = .{ .values = p_vals } }, .{ .i64 = .{ .values = o_vals } } };
+        const tbl: Table = .{ .rows = n, .cols = &cols, .elems = &elems, .decs = &decs };
+        const oracle = try oracleWindowPass(a, tbl, &names, pass);
+        for ([_]usize{ 1, 2, 3, 5, 8 }) |workers| {
+            var budget: core_memory.SharedBudget = .{ .limit = 128 << 20 };
+            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer out_arena.deinit();
+            var tm: PassTimings = .{};
+            const got = try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm);
+            try T.expectEqual(SortMode.radix128, tm.mode);
+            try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            try expectColsEqual(oracle[0].col, got[0].col);
+        }
+    }
+}
+
+test "window: runToMem funded-worker budget fallback and clean rollback on ExceededMemoryBudget" {
+    const T = std.testing;
+    const n: usize = 8192;
+    const rn_call = [_]plan_types.Call{.{ .func = .row_number }};
+    const pass: plan_types.Pass = .{
+        .partition = &.{"p"},
+        .order = &.{"o"},
+        .sort = &.{
+            .{ .column = "p", .descending = false, .nulls_first = false },
+            .{ .column = "o", .descending = true, .nulls_first = false },
+        },
+        .calls = &rn_call,
+        .results = &.{"rn"},
+    };
+
+    const makeInput = struct {
+        fn build(store: *mem_stage.Store) !void {
+            const o0 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const o1 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const pv = try o0.allocator().alloc(i64, n);
+            const ov = try o1.allocator().alloc(i64, n);
+            for (0..n) |i| {
+                pv[i] = @intCast(i % 19);
+                ov[i] = @intCast((i * 37) % 503);
+            }
+            var ma = std.heap.ArenaAllocator.init(T.allocator);
+            const e0 = try mem_stage.cloneSchemaElem(ma.allocator(), intElem(), "p");
+            const e1 = try mem_stage.cloneSchemaElem(ma.allocator(), intElem(), "o");
+            const tbl = try T.allocator.create(mem_stage.MemTable);
+            tbl.* = .{
+                .gpa = T.allocator,
+                .rows = n,
+                .cols = try T.allocator.dupe(Column, &.{
+                    .{ .i64 = .{ .values = pv } },
+                    .{ .i64 = .{ .values = ov } },
+                }),
+                .elems = try T.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+                .decs = try T.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+                .names = try T.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+                .owners = try T.allocator.dupe(*mem_stage.ColOwner, &.{ o0, o1 }),
+                .meta_arena = ma,
+            };
+            try store.put("in.parquet", tbl);
+        }
+    }.build;
+
+    // 1. Generous budget -> radix succeeds.
+    var store_hi = mem_stage.Store.init(T.allocator, 64 << 20);
+    defer store_hi.deinit();
+    try makeInput(&store_hi);
+    try runToMem(T.allocator, &store_hi, "in.parquet", "out.parquet", pass, 4);
+    const ref_rn = try T.allocator.dupe(i64, store_hi.get("out.parquet").?.cols[2].i64.values);
+    defer T.allocator.free(ref_rn);
+    store_hi.remove("in.parquet");
+    store_hi.remove("out.parquet");
+    try T.expectEqual(@as(usize, 0), store_hi.budget.used.load(.monotonic));
+
+    // 2. Tight budget: enough for input (128KB) + perm (32KB) + out_rn (64KB) + arena slack (~160KB),
+    //    but NOT enough for radix128 entries (192KB) + aux (192KB) -> falls back to block_sort and matches exactly!
+    var store_mid = mem_stage.Store.init(T.allocator, 320 * 1024);
+    defer store_mid.deinit();
+    try makeInput(&store_mid);
+    try runToMem(T.allocator, &store_mid, "in.parquet", "out.parquet", pass, 4);
+    try T.expectEqualSlices(i64, ref_rn, store_mid.get("out.parquet").?.cols[2].i64.values);
+    store_mid.remove("in.parquet");
+    store_mid.remove("out.parquet");
+    try T.expectEqual(@as(usize, 0), store_mid.budget.used.load(.monotonic));
+
+    // 3. Impossible budget: input (128KB) fits in 180KB, but output (64KB) + perm (32KB) cannot -> ExceededMemoryBudget & clean rollback!
+    var store_low = mem_stage.Store.init(T.allocator, 180 * 1024);
+    defer store_low.deinit();
+    try makeInput(&store_low);
+    const used_after_in = store_low.budget.used.load(.monotonic);
+    try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4));
+    try T.expect(store_low.get("out.parquet") == null);
+    try T.expectEqual(used_after_in, store_low.budget.used.load(.monotonic));
+    store_low.remove("in.parquet");
+    try T.expectEqual(@as(usize, 0), store_low.budget.used.load(.monotonic));
 }

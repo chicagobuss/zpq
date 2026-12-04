@@ -1286,7 +1286,7 @@ test "pruneHaving: state predicates agree with built rows, NULLs, hidden aggrega
     for (0..8) |i| accs[i * calls.len ..][0..calls.len].* = .{
         .{ .count = i / 2 },
         .{ .sum_i = if (i % 3 == 0) null else @as(i128, @intCast(i)) - 4 },
-        .{ .avg = .{ .sum = @floatFromInt(i), .count = if (i == 0) 0 else 2, .isum = 0 } },
+        .{ .avg = if (i == 0) .{} else expr_agg.AvgState.fromFloatVal(@floatFromInt(i), 2) },
     };
     const terms = [_]expr_ast.Having{
         .{ .cmp = .{ .column = 1, .op = .ge, .literal = .{ .number = "1" } } },

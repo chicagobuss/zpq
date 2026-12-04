@@ -6,6 +6,7 @@ const DistinctSet = @import("distinct.zig").DistinctSet;
 const types = @import("types.zig");
 const AggCall = types.AggCall;
 const DecSum = types.DecSum;
+const F64Sum = types.F64Sum;
 const AvgState = types.AvgState;
 const DistinctAcc = @import("distinct.zig").DistinctAcc;
 const KeyArena = @import("contracts.zig").KeyArena;
@@ -29,7 +30,7 @@ pub const Accumulator = union(enum) {
     /// `null` until a non-null value is folded in: SQL's sum over no values is
     /// NULL, not 0.
     sum_i: ?i128,
-    sum_f: ?f64,
+    sum_f: ?F64Sum,
     /// Min/max — `null` means no values seen yet. Distinguishes
     /// "all rows filtered out" from "min was 0". i128 so an unsigned-64
     /// extremum (up to 2^64-1) is representable; signed i64 values widen in.
@@ -302,7 +303,7 @@ pub const Accumulator = union(enum) {
                 .dec => .{ .max_d = null },
                 .avg_f64, .avg_dec => unreachable,
             },
-            .avg => if (call.result == .avg_dec) .{ .avg_d = .{} } else .{ .avg = .{ .sum = 0, .count = 0 } },
+            .avg => if (call.result == .avg_dec) .{ .avg_d = .{} } else .{ .avg = .{} },
             .var_samp, .var_pop, .stddev_samp, .stddev_pop => .{ .moments = .{} },
             .approx_count_distinct => .{ .blob = .{ .kind = .hll } },
             .quantile_cont => .{ .blob = .{ .kind = .quantile } },
@@ -344,7 +345,7 @@ pub const Accumulator = union(enum) {
                 s.* = (s.* orelse 0) + sv;
             },
             .sum_f => |*s| if (src.sum_f) |sv| {
-                s.* = (s.* orelse 0) + sv;
+                if (s.*) |*acc| acc.merge(sv) else s.* = sv;
             },
             .min_i => |*m| if (src.min_i) |sv| foldExtremeI(true, m, sv),
             .min_f => |*m| if (src.min_f) |sv| foldExtremeF(true, m, sv),
@@ -379,11 +380,7 @@ pub const Accumulator = union(enum) {
                 }
             },
             .min_arena, .max_arena => unreachable,
-            .avg => |*a| {
-                a.sum += src.avg.sum;
-                a.isum += src.avg.isum;
-                a.count += src.avg.count;
-            },
+            .avg => |*a| a.merge(src.avg),
             .sum_d => |*d| d.add(src.sum_d.get(), src.sum_d.n),
             .avg_d => |*d| d.add(src.avg_d.get(), src.avg_d.n),
             .min_d => |*m| if (src.min_d) |sv| foldExtremeI(true, m, sv),
@@ -398,6 +395,8 @@ pub const Accumulator = union(enum) {
 comptime {
     std.debug.assert(@sizeOf(types.Moments) <= @sizeOf(AvgState));
     std.debug.assert(@sizeOf(Accumulator.Blob) <= @sizeOf(AvgState));
+    std.debug.assert(@sizeOf(?F64Sum) <= @sizeOf(AvgState));
+    std.debug.assert(@sizeOf(Accumulator) == 48);
 }
 
 /// `a + b` for counts a footer claims: each file's is bounded (`metadata.max_row_count`), their sum across files is

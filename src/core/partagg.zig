@@ -842,8 +842,7 @@ fn compactPartitionTrial(backing: std.mem.Allocator, shared: bool) !void {
         n.count += 1;
         table.writeAcc(id, 0, calls.len, n);
         var avg = table.readAcc(id, 2, calls.len);
-        avg.avg.isum += @as(i128, @intCast(r));
-        avg.avg.count += 1;
+        avg.avg.addInt(@as(i128, @intCast(r)));
         table.writeAcc(id, 2, calls.len, avg);
         if (r % 8 == 7) try p.flush(&local, &table);
     }
@@ -855,7 +854,7 @@ fn compactPartitionTrial(backing: std.mem.Allocator, shared: bool) !void {
         try std.testing.expectEqual(@as(?i128, 360 + 16 * k), part.table.readAcc(g, 1, calls.len).sum_i);
         const avg = part.table.readAcc(g, 2, calls.len).avg;
         try std.testing.expectEqual(@as(u64, 16), avg.count);
-        try std.testing.expectEqual(@as(i128, 360 + 16 * k), avg.isum);
+        try std.testing.expectEqual(@as(i128, 360 + 16 * k), avg.intSum());
         try std.testing.expectEqual(@as(u64, @intCast(k)), part.table.first.items[g]);
         groups += 1;
     };

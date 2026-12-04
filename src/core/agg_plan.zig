@@ -137,11 +137,10 @@ pub const OwnerProgram = struct {
     pub fn accumulator(p: OwnerProgram, group: anytype, call: expr_agg.AggCall) !expr_agg.Accumulator {
         if (call.func == .avg) {
             const slots = (p.projection(call) orelse return error.BadAggArg).avg;
-            return .{ .avg = .{
-                .sum = 0,
-                .isum = (try group.integerAt(slots.sum)) orelse 0,
-                .count = @intCast((try group.integerAt(slots.count)).?),
-            } };
+            return .{ .avg = expr_agg.AvgState.fromInt(
+                (try group.integerAt(slots.sum)) orelse 0,
+                @intCast((try group.integerAt(slots.count)).?),
+            ) };
         }
         const value = try p.integer(group, call, null);
         return switch (call.func) {

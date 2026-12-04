@@ -174,11 +174,10 @@ pub const State = struct {
         return switch (f.kind) {
             .count => .{ .count = std.mem.readInt(u64, b[0..8], .little) },
             .sum => .{ .sum_i = if (present) std.mem.readInt(i128, b[0..16], .little) else null },
-            .avg => .{ .avg = .{
-                .sum = 0,
-                .isum = std.mem.readInt(i128, b[0..16], .little),
-                .count = std.mem.readInt(u64, b[16..24], .little),
-            } },
+            .avg => .{ .avg = agg.AvgState.fromInt(
+                std.mem.readInt(i128, b[0..16], .little),
+                std.mem.readInt(u64, b[16..24], .little),
+            ) },
             .min => .{ .min_i = if (present) extreme(b, f.unsigned) else null },
             .max => .{ .max_i = if (present) extreme(b, f.unsigned) else null },
         };
@@ -224,7 +223,7 @@ pub const State = struct {
             .count => std.mem.writeInt(u64, b[0..8], a.count, .little),
             .sum => std.mem.writeInt(i128, b[0..16], value orelse 0, .little),
             .avg => {
-                std.mem.writeInt(i128, b[0..16], a.avg.isum, .little);
+                std.mem.writeInt(i128, b[0..16], a.avg.intSum(), .little);
                 std.mem.writeInt(u64, b[16..24], a.avg.count, .little);
             },
             .min, .max => std.mem.writeInt(u64, b[0..8], @truncate(@as(u128, @bitCast(value orelse 0))), .little),

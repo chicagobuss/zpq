@@ -47,6 +47,7 @@ pub const resultDec = types.resultDec;
 pub const avgDecMean = types.avgDecMean;
 pub const meanOf = types.meanOf;
 pub const DecSum = types.DecSum;
+pub const F64Sum = types.F64Sum;
 
 pub const avgMean = types.avgMean;
 
@@ -159,5 +160,3 @@ pub const WinnerCharge = accumulator_mod.WinnerCharge;
 
 pub const winnerBytes = accumulator_mod.winnerBytes;
 pub const persistWinner = accumulator_mod.persistWinner;
-
-

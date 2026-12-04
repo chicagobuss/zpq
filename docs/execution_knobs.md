@@ -17,9 +17,10 @@ memory budget and reported as `cache_rows` on the `msd_fold` profile event.
 `direct_hash_fold_f64` in `--summary=json` `paths`). Unset or `auto` runs the planner's fixed selector, giving admitted
 `dense_fold`, `coded_group_by`, `ordered_parts`, `owner_groups`, and join coded-dictionary paths priority and selecting
 direct fold only in its prequalified region with funded ledger headroom; `0`/`off` disables it and keeps incumbent
-routes; `1`/`force` forces eligible shapes onto the direct kernel. Grouped DOUBLE SUM and AVG are deterministic across
-repeats and worker counts at a given memory setting for a given execution route. Their last digits may differ across
-memory settings or execution routes.
+routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG`
+routes use Neumaier compensated binary64 summation, carrying the compensation term through partial merges and
+finalization. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting
+for a given execution route. Their last digits may differ across memory settings or execution routes.
 
 `ZPQ_KEYED_RECORDS=1` forces residual admitted grouped queries not covered by `direct_hash_fold` (string keys, DECIMAL
 aggregates, multi-column float `SUM`/`AVG`, `HAVING`/offset shapes) through the real workers into memory-funded, owned

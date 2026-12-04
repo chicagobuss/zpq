@@ -26,6 +26,7 @@
     "cli_smoke.json": 8,
     "csv.json": 28,
     "direct_hash_fold.json": 2,
+    "double_accuracy.json": 4,
     "exact_tiles.json": 1,
     "expr_depth.json": 15,
     "expr_predicates.json": 2,

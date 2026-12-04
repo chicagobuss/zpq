@@ -177,9 +177,11 @@ pub fn updateOneCoded(
         const dict = (try widenDict(arena, col, c)).f64.values;
         const codes = col.codes().?;
         switch (state.*) {
-            .sum_f => |*t| t.* = agg.sumBlocksCodedF64(t.* orelse 0, codes, dict, sel),
+            .sum_f => |*t| t.* = agg.sumBlocksCodedF64(t.* orelse agg.F64Sum.identity, codes, dict, sel),
             .avg => |*a| {
-                a.sum = agg.sumBlocksCodedF64(a.sum, codes, dict, sel);
+                const seed = if (a.count == 0) agg.F64Sum.identity else a.floatSum();
+                a.setFloatSum(agg.sumBlocksCodedF64(seed, codes, dict, sel));
+                a.is_int = false;
                 a.count += sel.count();
             },
             else => return error.UnsupportedAggType,
@@ -279,12 +281,12 @@ fn foldHist(
             s.* = (s.* orelse 0) + acc + @as(i128, call.offset) * total;
         },
         .sum_f => |*s| {
-            var acc: f64 = 0;
+            var acc = agg.F64Sum.identity;
             for (hist, dict.f64.values) |h, v| {
                 if (h == 0) continue;
-                acc += @as(f64, @floatFromInt(h)) * v;
+                acc.add(@as(f64, @floatFromInt(h)) * v);
             }
-            s.* = (s.* orelse 0) + acc;
+            if (s.*) |*cur| cur.merge(acc) else s.* = acc;
         },
         .min_i, .max_i => |*m| {
             const is_min = state.* == .min_i;
@@ -326,9 +328,16 @@ fn foldHist(
             }
         },
         .avg => |*a| {
-            const vals: []const f64 = switch (dict) {
-                .f64 => |d| d.values,
-                .i64 => |d| blk: {
+            switch (dict) {
+                .f64 => |d| {
+                    var sum = agg.F64Sum.identity;
+                    for (hist, d.values) |h, v| {
+                        if (h == 0) continue;
+                        sum.add(@as(f64, @floatFromInt(h)) * v);
+                    }
+                    a.addFloatSum(sum, total);
+                },
+                .i64 => |d| {
                     // Built per call; dictionaries are small.
                     var sum: i128 = 0;
                     for (hist, d.values) |h, v| {
@@ -336,20 +345,9 @@ fn foldHist(
                         const x: i128 = if (unsigned_64) @as(u64, @bitCast(v)) else v;
                         sum += @as(i128, h) * x;
                     }
-                    a.isum += sum;
-                    a.count += total;
-                    break :blk &.{};
+                    a.addIntSum(sum, total);
                 },
                 else => return error.UnsupportedAggType,
-            };
-            if (dict == .f64) {
-                var sum: f64 = 0;
-                for (hist, vals) |h, v| {
-                    if (h == 0) continue;
-                    sum += @as(f64, @floatFromInt(h)) * v;
-                }
-                a.sum += sum;
-                a.count += total;
             }
         },
         // Exact DECIMAL over a dictionary (`widenDict` gives its unscaled entries): count × entry, summed wide.
@@ -912,27 +910,30 @@ fn entryKeyCodes(
         for (levels, reps) |*l, e| l.* = dl[e];
         keys.def_levels = levels;
     }
-    return .{ .keys = .{ .i64 = keys }, .col = switch (col) {
-        inline else => |cc, tag| blk: {
-            var out = cc;
-            const codes = cc.codes.?;
-            const renumbered = try ra.alloc(u32, codes.len);
-            // A null row's code is a placeholder the dictionary need not cover.
-            for (renumbered, codes) |*o, code| o.* = remap[@min(code, n)];
-            out.codes = renumbered;
-            const dict = try ra.alloc(@TypeOf(cc.dict[0]), unique);
-            for (dict, reps[0..unique]) |*d, e| d.* = cc.dict[e];
-            out.dict = dict;
-            if (cc.dict_unscaled) |du| out.dict_unscaled = switch (du) {
-                inline else => |entries, dtag| ext: {
-                    const u = try ra.alloc(@TypeOf(entries[0]), unique);
-                    for (u, reps[0..unique]) |*d, e| d.* = entries[e];
-                    break :ext @unionInit(filter_eval.Exact, @tagName(dtag), u);
-                },
-            };
-            break :blk @unionInit(Column, @tagName(tag), out);
+    return .{
+        .keys = .{ .i64 = keys },
+        .col = switch (col) {
+            inline else => |cc, tag| blk: {
+                var out = cc;
+                const codes = cc.codes.?;
+                const renumbered = try ra.alloc(u32, codes.len);
+                // A null row's code is a placeholder the dictionary need not cover.
+                for (renumbered, codes) |*o, code| o.* = remap[@min(code, n)];
+                out.codes = renumbered;
+                const dict = try ra.alloc(@TypeOf(cc.dict[0]), unique);
+                for (dict, reps[0..unique]) |*d, e| d.* = cc.dict[e];
+                out.dict = dict;
+                if (cc.dict_unscaled) |du| out.dict_unscaled = switch (du) {
+                    inline else => |entries, dtag| ext: {
+                        const u = try ra.alloc(@TypeOf(entries[0]), unique);
+                        for (u, reps[0..unique]) |*d, e| d.* = entries[e];
+                        break :ext @unionInit(filter_eval.Exact, @tagName(dtag), u);
+                    },
+                };
+                break :blk @unionInit(Column, @tagName(tag), out);
+            },
         },
-    } };
+    };
 }
 
 /// `e`, a key over column `c` alone, evaluated once per entry of `col`'s dictionary plus a trailing null entry.
@@ -1372,8 +1373,10 @@ pub const fuse_probe = if (@import("builtin").is_test) struct {
     pub threadlocal var passes: usize = 0;
 } else struct {};
 
-/// Float SUM/AVG roots that share a selection. One walk visits rows in `forEachActive` order; each root adds
-/// into its own partial, starting from that group's running sum, so the bits match a separate pass per root.
+/// Float SUM/AVG roots that share a selection. One walk visits rows in `forEachActive` order; each root folds
+/// into its own Neumaier-compensated partial (`F64Sum`), starting from that group's running compensated sum (or
+/// `F64Sum.identity` when no value has been folded yet), so the bits match a separate pass per root and preserve
+/// both the compensation term and signed-zero semantics.
 fn foldFloatPartials(
     ra: std.mem.Allocator,
     accs: []Accumulator,
@@ -1388,15 +1391,15 @@ fn foldFloatPartials(
     if (comptime @import("builtin").is_test) {
         if (roots.len >= 2) fuse_probe.passes += 1;
     }
-    const parts = try ra.alloc([]f64, roots.len);
+    const parts = try ra.alloc([]agg.F64Sum, roots.len);
     for (roots, parts) |root, *part| {
-        const p = try ra.alloc(f64, space);
+        const p = try ra.alloc(agg.F64Sum, space);
         // An id past the state has no selected row, so its partial is never written back.
         for (p, gid_of) |*slot, g| {
-            slot.* = if (g == unresolved or g * agg_len + root.ai >= accs.len) 0 else switch (accs[g * agg_len + root.ai]) {
-                .sum_f => |t| t orelse 0,
-                .avg => |a| a.sum,
-                else => 0,
+            slot.* = if (g == unresolved or g * agg_len + root.ai >= accs.len) agg.F64Sum.identity else switch (accs[g * agg_len + root.ai]) {
+                .sum_f => |t| t orelse agg.F64Sum.identity,
+                .avg => |a| if (a.count == 0) agg.F64Sum.identity else a.floatSum(),
+                else => agg.F64Sum.identity,
             };
         }
         part.* = p;
@@ -1407,7 +1410,7 @@ fn foldFloatPartials(
         fn f(ctx: anytype, r: usize) void {
             const cp = ctx.comp[r];
             ctx.seen[cp] += 1;
-            for (ctx.roots, ctx.parts) |root, part| part[cp] += root.at(r);
+            for (ctx.roots, ctx.parts) |root, part| part[cp].add(root.at(r));
         }
     }.f, .{ .comp = comp, .seen = seen, .roots = roots, .parts = parts });
     for (roots, parts) |root, part| {
@@ -1418,7 +1421,8 @@ fn foldFloatPartials(
             switch (st.*) {
                 .sum_f => |*s| s.* = part[cp],
                 .avg => |*a| {
-                    a.sum = part[cp];
+                    a.setFloatSum(part[cp]);
+                    a.is_int = false;
                     a.count += seen[cp];
                 },
                 else => return error.UnsupportedAggType,
@@ -1701,49 +1705,23 @@ fn foldGroupedNumeric(
             const is_min = call.func == .min;
             const part = try ra.alloc(f64, space);
             switch (call.func) {
-                // Each partial starts from its group's running sum and ends as it, so the rows add in the row fold's
-                // order (`agg.sumBlocksF64`'s grouped form): `seedable` saw one composite to a group.
-                .sum, .avg => for (part, gid_of) |*p, g| {
-                    p.* = if (g == unresolved) 0 else switch (accs[g * agg_len + ai]) {
-                        .sum_f => |t| t orelse 0,
-                        .avg => |a| a.sum,
-                        else => 0,
-                    };
-                },
                 // Each order's identity (`agg.minTotal`/`maxTotal`): NaN for min, -inf for max.
                 .min => @memset(part, std.math.nan(f64)),
                 .max => @memset(part, -std.math.inf(f64)),
-                .count, .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => unreachable,
+                .sum, .avg, .count, .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => unreachable,
             }
-            switch (call.func) {
-                .sum, .avg => forEachActive(sel, comp.len, struct {
-                    fn f(ctx: anytype, r: usize) void {
-                        const cp = ctx.comp[r];
-                        ctx.seen[cp] += 1;
-                        ctx.part[cp] += ctx.v[r];
-                    }
-                }.f, .{ .comp = comp, .seen = seen, .part = part, .v = v }),
-                .min, .max => {
-                    var r: usize = 0;
-                    while (r < comp.len) : (r += 1) {
-                        if (!sel.isActive(r)) continue;
-                        const cp = comp[r];
-                        seen[cp] += 1;
-                        part[cp] = if (is_min) agg.minTotal(part[cp], v[r]) else agg.maxTotal(part[cp], v[r]);
-                    }
-                },
-                .count, .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => unreachable,
+            var r: usize = 0;
+            while (r < comp.len) : (r += 1) {
+                if (!sel.isActive(r)) continue;
+                const cp = comp[r];
+                seen[cp] += 1;
+                part[cp] = if (is_min) agg.minTotal(part[cp], v[r]) else agg.maxTotal(part[cp], v[r]);
             }
             for (0..space) |cp| {
                 if (seen[cp] == 0) continue;
                 var local: Accumulator = undefined;
                 const st = statePtr(table, accs, gid_of[cp], ai, agg_len, &local);
                 switch (st.*) {
-                    .sum_f => |*s| s.* = part[cp],
-                    .avg => |*a| {
-                        a.sum = part[cp];
-                        a.count += seen[cp];
-                    },
                     .min_f => |*m| agg.foldExtremeF(true, m, part[cp]),
                     .max_f => |*m| agg.foldExtremeF(false, m, part[cp]),
                     else => return error.UnsupportedAggType,
@@ -1780,10 +1758,7 @@ fn foldGroupedNumeric(
                 const st = statePtr(table, accs, gid_of[cp], ai, agg_len, &local);
                 switch (st.*) {
                     .sum_i => |*s| s.* = (s.* orelse 0) + part[cp] + @as(i128, call.offset) * seen[cp],
-                    .avg => |*a| {
-                        a.isum += part[cp];
-                        a.count += seen[cp];
-                    },
+                    .avg => |*a| a.addIntSum(part[cp], seen[cp]),
                     .min_i => |*m| agg.foldExtremeI(true, m, part[cp]),
                     .max_i => |*m| agg.foldExtremeI(false, m, part[cp]),
                     // An INT32/INT64-backed DECIMAL, folded as the integers it is stored as.

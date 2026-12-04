@@ -24,7 +24,7 @@ pub fn materializeOne(gpa: std.mem.Allocator, call: expr_agg.AggCall, state: exp
         // sum/min/max over no values are NULL, never a 0 or "" stand-in.
         .sum => switch (call.result) {
             .i64 => if (state.sum_i) |v| .{ .i = v } else .null_val,
-            .f64 => if (state.sum_f) |v| .{ .f = v } else .null_val,
+            .f64 => if (state.sum_f) |v| .{ .f = v.result() } else .null_val,
             .dec => decValue(try state.sum_d.result(), expr_agg.resultDec(call)),
             .bytes, .avg_f64, .avg_dec => unreachable,
         },
@@ -77,4 +77,3 @@ fn avgStateValue(call: expr_agg.AggCall, state: expr_agg.Accumulator) !AggValue 
         .spec = call.arg.?.decSpec().?,
     } };
 }
-

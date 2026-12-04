@@ -901,15 +901,17 @@ test "keyed fold: 72-row-group cancellation fixture discriminates 64-block bound
     const a = arena.allocator();
 
     // Three keys whose cancellation triples straddle the 64-block boundaries of 72 row groups.
-    const ProbeKey = struct { name: []const u8, pos: [3]usize, golden: f64 };
+    // Naive uncompensated folding loses 1.0 on key "c" (0.0); Neumaier-compensated keyed_fold
+    // preserves the compensation term across every 64-block boundary and recovers 1.0 for all three.
+    const ProbeKey = struct { name: []const u8, pos: [3]usize, naive_golden: f64, exact_golden: f64 };
     const probes = [_]ProbeKey{
-        .{ .name = "a", .pos = .{ 0, 1, 2 }, .golden = 1.0 },
-        .{ .name = "b", .pos = .{ 0, 6, 7 }, .golden = 1.0 },
-        .{ .name = "c", .pos = .{ 0, 7, 8 }, .golden = 0.0 },
+        .{ .name = "a", .pos = .{ 0, 1, 2 }, .naive_golden = 1.0, .exact_golden = 1.0 },
+        .{ .name = "b", .pos = .{ 0, 6, 7 }, .naive_golden = 1.0, .exact_golden = 1.0 },
+        .{ .name = "c", .pos = .{ 0, 7, 8 }, .naive_golden = 0.0, .exact_golden = 1.0 },
     };
     const vals = [_]f64{ 1e16, -1e16, 1.0 };
     for (probes) |p| {
-        try testing.expectEqual(@as(u64, @bitCast(p.golden)), foldBounds(&p.pos, 64, false));
+        try testing.expectEqual(@as(u64, @bitCast(p.naive_golden)), foldBounds(&p.pos, 64, false));
     }
     for ([_]struct { blocks: usize, ceil: bool }{
         .{ .blocks = 48, .ceil = false },
@@ -919,7 +921,7 @@ test "keyed fold: 72-row-group cancellation fixture discriminates 64-block bound
         .{ .blocks = 64, .ceil = true },
     }) |alt| {
         const all_match = for (probes) |p| {
-            if (foldBounds(&p.pos, alt.blocks, alt.ceil) != @as(u64, @bitCast(p.golden))) break false;
+            if (foldBounds(&p.pos, alt.blocks, alt.ceil) != @as(u64, @bitCast(p.naive_golden))) break false;
         } else true;
         try testing.expect(!all_match);
     }
@@ -987,7 +989,7 @@ test "keyed fold: 72-row-group cancellation fixture discriminates 64-block bound
             const k = row[0].s;
             const s = row[1].f;
             for (probes, 0..) |p, pi| if (std.mem.eql(u8, k, p.name)) {
-                try testing.expectEqual(@as(u64, @bitCast(p.golden)), @as(u64, @bitCast(s)));
+                try testing.expectEqual(@as(u64, @bitCast(p.exact_golden)), @as(u64, @bitCast(s)));
                 matched[pi] = true;
             };
         }

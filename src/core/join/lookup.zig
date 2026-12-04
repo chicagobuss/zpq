@@ -1779,6 +1779,7 @@ const expr_eval = @import("../expr/eval.zig");
 const output_values = @import("../scan/output_values.zig");
 const AggValue = output_values.AggValue;
 const ResultProgram = @import("../result_program.zig").ResultProgram;
+const F64Sum = @import("../expr/agg.zig").F64Sum;
 
 /// GROUP BY keys that the build key determines (the FK, build columns): every group is one build slot, so the
 /// aggregates fold into per-slot accumulators, with no group table. Row groups fold in their order whatever the
@@ -1798,9 +1799,11 @@ pub const GroupJoin = struct {
     /// Per slot: whether any row reached it, and how many did when a `count(*)` is asked.
     seen: []u64,
     count: []u32,
-    /// Per call and slot: its accumulator in its lane (the sum, for avg); whether a non-NULL argument reached it
-    /// (sum, min, max: a bit per slot); and how many did (count of a column, avg).
+    /// Per call and slot: its accumulator in its lane (Neumaier `F64Sum` for float sum/avg, raw `f64` for float
+    /// min/max); whether a non-NULL argument reached it (sum, min, max: a bit per slot); and how many did (count of a
+    /// column, avg).
     f: [][]f64,
+    fs: [][]F64Sum,
     i: [][]i64,
     has: [][]u64,
     n: [][]u32,
@@ -1816,6 +1819,10 @@ pub const GroupJoin = struct {
         return c.arg != null and c.func != .count;
     }
 
+    fn floatSummed(c: Call) bool {
+        return c.arg != null and c.lane == .f64 and (c.func == .sum or c.func == .avg);
+    }
+
     fn counted(c: Call) bool {
         return c.arg != null and (c.func == .count or c.func == .avg);
     }
@@ -1826,13 +1833,16 @@ pub const GroupJoin = struct {
         slots: []u32,
         counts: []u32,
         f: [][]f64,
+        fs: [][]F64Sum,
         i: [][]i64,
         nn: [][]u32,
         fn free(p: *Partial, gpa: std.mem.Allocator) void {
             for (p.f) |x| gpa.free(x);
+            for (p.fs) |x| gpa.free(x);
             for (p.i) |x| gpa.free(x);
             for (p.nn) |x| gpa.free(x);
             gpa.free(p.f);
+            gpa.free(p.fs);
             gpa.free(p.i);
             gpa.free(p.nn);
             gpa.free(p.slots);
@@ -1857,6 +1867,10 @@ pub const GroupJoin = struct {
         errdefer gpa.free(f);
         @memset(f, &.{});
         errdefer for (f) |x| gpa.free(x);
+        const fs = try gpa.alloc([]F64Sum, n_calls);
+        errdefer gpa.free(fs);
+        @memset(fs, &.{});
+        errdefer for (fs) |x| gpa.free(x);
         const i = try gpa.alloc([]i64, n_calls);
         errdefer gpa.free(i);
         @memset(i, &.{});
@@ -1871,8 +1885,8 @@ pub const GroupJoin = struct {
         errdefer for (n) |x| gpa.free(x);
         const pending = try gpa.alloc(std.atomic.Value(?*Partial), row_groups);
         errdefer gpa.free(pending);
-        for (calls, f, i, has, n) |c, *fl, *il, *h, *nl| {
-            if (valued(c) and c.lane == .f64) fl.* = try gpa.alloc(f64, j.n);
+        for (calls, f, fs, i, has, n) |c, *fl, *fsl, *il, *h, *nl| {
+            if (floatSummed(c)) fsl.* = try gpa.alloc(F64Sum, j.n) else if (valued(c) and c.lane == .f64) fl.* = try gpa.alloc(f64, j.n);
             if (valued(c) and c.lane == .i64) il.* = try gpa.alloc(i64, j.n);
             if (valued(c) and c.func != .avg) h.* = try gpa.alloc(u64, j.n / 64 + 1);
             if (counted(c)) nl.* = try gpa.alloc(u32, j.n);
@@ -1886,6 +1900,7 @@ pub const GroupJoin = struct {
             .seen = seen,
             .count = count,
             .f = f,
+            .fs = fs,
             .i = i,
             .has = has,
             .n = n,
@@ -1927,10 +1942,12 @@ pub const GroupJoin = struct {
         g.discardPending();
         const gpa = g.gpa;
         for (g.f) |x| gpa.free(x);
+        for (g.fs) |x| gpa.free(x);
         for (g.i) |x| gpa.free(x);
         for (g.has) |x| gpa.free(x);
         for (g.n) |x| gpa.free(x);
         gpa.free(g.f);
+        gpa.free(g.fs);
         gpa.free(g.i);
         gpa.free(g.has);
         gpa.free(g.n);
@@ -1949,7 +1966,7 @@ pub const GroupJoin = struct {
         var bits: usize = 1;
         for (calls) |c| {
             if (c.func == .count and c.arg == null) per += 4;
-            if (valued(c)) per += 8;
+            if (valued(c)) per += if (floatSummed(c)) @sizeOf(F64Sum) else 8;
             if (valued(c) and c.func != .avg) bits += 1;
             if (counted(c)) per += 4;
         }
@@ -2028,6 +2045,7 @@ pub const GroupJoin = struct {
         counts: std.ArrayList(u32) = .empty,
         /// Per call: its run accumulators, in the call's lane; and its non-NULL rows per run, once a NULL showed.
         f: []std.ArrayList(f64) = &.{},
+        fs: []std.ArrayList(F64Sum) = &.{},
         i: []std.ArrayList(i64) = &.{},
         nn: []std.ArrayList(u32) = &.{},
 
@@ -2053,8 +2071,10 @@ pub const GroupJoin = struct {
             }
             try fold.slots.ensureUnusedCapacity(gpa, runs);
             try fold.counts.ensureUnusedCapacity(gpa, runs);
-            for (g.calls, fold.f, fold.i, args, fold.nn) |c, *f, *i, arg, *nn| {
-                if (valued(c)) switch (c.lane) {
+            for (g.calls, fold.f, fold.fs, fold.i, args, fold.nn) |c, *f, *fs, *i, arg, *nn| {
+                if (floatSummed(c))
+                    try fs.ensureUnusedCapacity(gpa, runs)
+                else if (valued(c)) switch (c.lane) {
                     .f64 => try f.ensureUnusedCapacity(gpa, runs),
                     .i64 => try i.ensureUnusedCapacity(gpa, runs),
                 };
@@ -2075,7 +2095,7 @@ pub const GroupJoin = struct {
                 // The rows of this run before this one.
                 const before_row = fold.counts.items[run];
                 fold.counts.items[run] += 1;
-                for (g.calls, fold.f, fold.i, fold.nn, args) |c, *f, *i, *nn, arg| {
+                for (g.calls, fold.f, fold.fs, fold.i, fold.nn, args) |c, *f, *fs, *i, *nn, arg| {
                     if (c.arg == null) continue;
                     const null_row = arg.isNull(r);
                     if (null_row and nn.items.len == 0) {
@@ -2085,22 +2105,29 @@ pub const GroupJoin = struct {
                     } else if (nn.items.len != 0 and nn.items.len < fold.counts.items.len) nn.appendAssumeCapacity(0);
                     // Whether this run already holds a value of this call.
                     const started = if (nn.items.len != 0) nn.items[run] != 0 else before_row != 0;
-                    if (fresh and valued(c)) switch (c.lane) {
-                        .f64 => f.appendAssumeCapacity(0),
-                        .i64 => i.appendAssumeCapacity(0),
-                    };
+                    if (fresh and valued(c)) {
+                        if (floatSummed(c))
+                            fs.appendAssumeCapacity(.{})
+                        else switch (c.lane) {
+                            .f64 => f.appendAssumeCapacity(0),
+                            .i64 => i.appendAssumeCapacity(0),
+                        }
+                    }
                     if (null_row) continue;
                     if (nn.items.len != 0) nn.items[run] += 1;
                     if (!valued(c)) continue;
-                    switch (c.lane) {
+                    if (floatSummed(c)) {
+                        const v = arg.f[r];
+                        const dst = &fs.items[run];
+                        if (!started) dst.* = F64Sum.init(v) else dst.add(v);
+                    } else switch (c.lane) {
                         .f64 => {
                             const v = arg.f[r];
                             const dst = &f.items[run];
                             dst.* = if (!started) v else switch (c.func) {
-                                .sum, .avg => dst.* + v,
                                 .min => @min(dst.*, v),
                                 .max => @max(dst.*, v),
-                                .count => unreachable,
+                                .sum, .avg, .count => unreachable,
                             };
                         },
                         .i64 => {
@@ -2124,6 +2151,8 @@ pub const GroupJoin = struct {
             const gpa = fold.g.gpa;
             fold.f = try gpa.alloc(std.ArrayList(f64), n);
             @memset(fold.f, .empty);
+            fold.fs = try gpa.alloc(std.ArrayList(F64Sum), n);
+            @memset(fold.fs, .empty);
             fold.i = try gpa.alloc(std.ArrayList(i64), n);
             @memset(fold.i, .empty);
             fold.nn = try gpa.alloc(std.ArrayList(u32), n);
@@ -2137,17 +2166,20 @@ pub const GroupJoin = struct {
             try fold.lanes();
             // Empty first: on a refusal the partial frees what has moved into it, and the caller's `deinit` the rest.
             const p = try gpa.create(Partial);
-            p.* = .{ .slots = &.{}, .counts = &.{}, .f = &.{}, .i = &.{}, .nn = &.{} };
+            p.* = .{ .slots = &.{}, .counts = &.{}, .f = &.{}, .fs = &.{}, .i = &.{}, .nn = &.{} };
             errdefer p.free(gpa);
             const n = g.calls.len;
             p.f = try gpa.alloc([]f64, n);
             @memset(p.f, &.{});
+            p.fs = try gpa.alloc([]F64Sum, n);
+            @memset(p.fs, &.{});
             p.i = try gpa.alloc([]i64, n);
             @memset(p.i, &.{});
             p.nn = try gpa.alloc([]u32, n);
             @memset(p.nn, &.{});
-            for (fold.f, fold.i, fold.nn, p.f, p.i, p.nn) |*lf, *li, *ln, *df, *di, *dn| {
+            for (fold.f, fold.fs, fold.i, fold.nn, p.f, p.fs, p.i, p.nn) |*lf, *lfs, *li, *ln, *df, *dfs, *di, *dn| {
                 df.* = try lf.toOwnedSlice(gpa);
+                dfs.* = try lfs.toOwnedSlice(gpa);
                 di.* = try li.toOwnedSlice(gpa);
                 dn.* = try ln.toOwnedSlice(gpa);
             }
@@ -2161,12 +2193,15 @@ pub const GroupJoin = struct {
         pub fn deinit(fold: *Fold) void {
             const gpa = fold.g.gpa;
             for (fold.f) |*x| x.deinit(gpa);
+            for (fold.fs) |*x| x.deinit(gpa);
             for (fold.i) |*x| x.deinit(gpa);
             for (fold.nn) |*x| x.deinit(gpa);
             gpa.free(fold.f);
+            gpa.free(fold.fs);
             gpa.free(fold.i);
             gpa.free(fold.nn);
             fold.f = &.{};
+            fold.fs = &.{};
             fold.i = &.{};
             fold.nn = &.{};
             fold.slots.deinit(gpa);
@@ -2189,15 +2224,18 @@ pub const GroupJoin = struct {
                 if (g.has[ci].len != 0) g.has[ci][word] |= bit;
                 if (g.n[ci].len != 0) g.n[ci][s] += values;
                 if (!valued(c)) continue;
-                switch (c.lane) {
+                if (floatSummed(c)) {
+                    const dst = &g.fs[ci][s];
+                    const v = p.fs[ci][at];
+                    if (first) dst.* = v else dst.merge(v);
+                } else switch (c.lane) {
                     .f64 => {
                         const dst = &g.f[ci][s];
                         const v = p.f[ci][at];
                         dst.* = if (first) v else switch (c.func) {
-                            .sum, .avg => dst.* + v,
                             .min => @min(dst.*, v),
                             .max => @max(dst.*, v),
-                            .count => unreachable,
+                            .sum, .avg, .count => unreachable,
                         };
                     },
                     .i64 => {
@@ -2297,12 +2335,19 @@ pub const GroupJoin = struct {
                         const n = g.n[ci][s];
                         if (n == 0) return .null_val;
                         const sum: f64 = switch (c.lane) {
-                            .f64 => g.f[ci][s],
+                            .f64 => g.fs[ci][s].result(),
                             .i64 => @floatFromInt(g.i[ci][s]),
                         };
                         return .{ .f = sum / @as(f64, @floatFromInt(n)) };
                     },
-                    .sum, .min, .max => {
+                    .sum => {
+                        if (!bitAt(g.has[ci], s)) return .null_val;
+                        return switch (c.lane) {
+                            .f64 => .{ .f = g.fs[ci][s].result() },
+                            .i64 => .{ .i = g.i[ci][s] },
+                        };
+                    },
+                    .min, .max => {
                         if (!bitAt(g.has[ci], s)) return .null_val;
                         return switch (c.lane) {
                             .f64 => .{ .f = g.f[ci][s] },
@@ -2506,14 +2551,87 @@ test "the group-join's cut keeps a NULL group first under NULLS FIRST (review R1
     // Slot 0's rows held only NULLs; slots 1 and 2 sum to 1 and 2.
     g.seen[0] = 7;
     g.has[0][0] = 6;
-    g.f[0][1] = 1;
-    g.f[0][2] = 2;
+    g.fs[0][1] = .{ .sum = 1, .comp = 0 };
+    g.fs[0][2] = .{ .sum = 2, .comp = 0 };
     g.order = .{ .keys = &.{.{ .column = 1, .descending = true, .nulls_first = true }}, .limit = 1 };
     const rows = try g.rows(&j, a);
     defer a.free(rows);
     defer for (rows) |row| a.free(row);
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqual(@as(i128, 0), rows[0][0].i);
+}
+
+test "GroupJoin: Neumaier compensated DOUBLE sum/avg across partials, signed zero, and bytesFor funding" {
+    const a = std.testing.allocator;
+    var bits = [_]u64{3};
+    var rank = [_]u32{0};
+    const j: Join = .{
+        .kind = .inner,
+        .build_name = "dim",
+        .key_name = "pk",
+        .n = 2,
+        .keys = .{ .dense = .{ .lo = 0, .bits = &bits, .rank = &rank } },
+        .payloads = &.{},
+        .bytes = 0,
+    };
+    const keys = try a.alloc(usize, 1);
+    keys[0] = 0;
+    const calls = try a.alloc(GroupJoin.Call, 2);
+    calls[0] = .{ .func = .sum, .arg = .{ .literal = .{ .f64 = 1.0 } }, .lane = .f64 };
+    calls[1] = .{ .func = .avg, .arg = .{ .literal = .{ .f64 = 1.0 } }, .lane = .f64 };
+    const outputs = try a.alloc(GroupJoin.Output, 3);
+    outputs[0] = .{ .key = 0 };
+    outputs[1] = .{ .agg = 0 };
+    outputs[2] = .{ .agg = 1 };
+
+    // bytesFor must account for 16-byte F64Sum lanes (2 calls * 16B * 2 slots >= 64B).
+    try std.testing.expect(GroupJoin.bytesFor(2, calls) >= 2 * 16 * 2);
+
+    const g = try GroupJoin.init(a, &j, keys, calls, outputs, 0);
+    defer g.deinit();
+
+    // Split cancellation [1e16, 1.0] and [-1e16, 2.5] across two partials on slot 0, and [-0.0, -0.0] on slot 1.
+    var p1 = try GroupJoin.Partial.init(g);
+    defer p1.deinit();
+    var p2 = try GroupJoin.Partial.init(g);
+    defer p2.deinit();
+
+    p1.seen[0] = 3;
+    p1.has[0][0] = 3;
+    p1.has[1][0] = 3;
+    p1.fs[0][0].add(1e16);
+    p1.fs[0][0].add(1.0);
+    p1.fs[1][0].add(1e16);
+    p1.fs[1][0].add(1.0);
+    p1.n[1][0] = 2;
+    p1.fs[0][1].add(-0.0);
+    p1.fs[1][1].add(-0.0);
+    p1.n[1][1] = 1;
+
+    p2.seen[0] = 3;
+    p2.has[0][0] = 3;
+    p2.has[1][0] = 3;
+    p2.fs[0][0].add(-1e16);
+    p2.fs[0][0].add(2.5);
+    p2.fs[1][0].add(-1e16);
+    p2.fs[1][0].add(2.5);
+    p2.n[1][0] = 2;
+    p2.fs[0][1].add(-0.0);
+    p2.fs[1][1].add(-0.0);
+    p2.n[1][1] = 1;
+
+    g.merge(&p1);
+    g.merge(&p2);
+    const rows = try g.rows(&j, a);
+    defer a.free(rows);
+    defer for (rows) |row| a.free(row);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    // Slot 0: SUM=3.5, AVG=0.875.
+    try std.testing.expectEqual(@as(f64, 3.5), rows[0][1].f);
+    try std.testing.expectEqual(@as(f64, 0.875), rows[0][2].f);
+    // Slot 1: all -0.0 preserves -0.0 signbit.
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(rows[1][1].f)));
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(rows[1][2].f)));
 }
 
 test "dense bits: disjoint parts set their own words plainly and still see a duplicate key" {

@@ -48,9 +48,9 @@ test "regression: sumBlocksF64 gives the same bits however a row group is cut in
         var sel = try filter_selection.SelectionVector.init(gpa, n);
         defer sel.deinit();
         for (0..n) |i| sel.set(i, keep_one_in == 1 or rnd.uintLessThan(u32, keep_one_in) == 0);
-        const whole = sumBlocksF64(0, vals, &sel);
+        const whole = sumBlocksF64(ac.F64Sum.identity, vals, &sel);
         for ([_]usize{ 64, 128, 64 * 5, 64 * 36 }) |slice| {
-            var acc: f64 = 0;
+            var acc = ac.F64Sum.identity;
             var lo: usize = 0;
             while (lo < n) : (lo += slice) {
                 const hi = @min(n, lo + slice);
@@ -59,7 +59,8 @@ test "regression: sumBlocksF64 gives the same bits however a row group is cut in
                 for (lo..hi) |i| part.set(i - lo, sel.isActive(i));
                 acc = sumBlocksF64(acc, vals[lo..hi], &part);
             }
-            try std.testing.expectEqual(@as(u64, @bitCast(whole)), @as(u64, @bitCast(acc)));
+            try std.testing.expectEqual(@as(u64, @bitCast(whole.sum)), @as(u64, @bitCast(acc.sum)));
+            try std.testing.expectEqual(@as(u64, @bitCast(whole.comp)), @as(u64, @bitCast(acc.comp)));
         }
     }
 }
@@ -72,8 +73,10 @@ test "regression: sumConstantF64 is sumBlocksF64 over the constant's rows" {
         @memset(vals, v);
         var sel = try filter_selection.SelectionVector.init(gpa, n);
         defer sel.deinit();
-        const want = sumBlocksF64(0.25, vals, &sel);
-        try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(sumConstantF64(0.25, v, n))));
+        const want = sumBlocksF64(ac.F64Sum.init(0.25), vals, &sel);
+        const got = sumConstantF64(ac.F64Sum.init(0.25), v, n);
+        try std.testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.sum)));
+        try std.testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.comp)));
     };
 }
 
@@ -95,9 +98,10 @@ test "regression: sumBlocksCodedF64 is sumBlocksF64 over the column the codes st
         var sel = try filter_selection.SelectionVector.init(gpa, n);
         defer sel.deinit();
         for (0..n) |i| sel.set(i, keep == 1 or rnd.uintLessThan(u32, keep) == 0);
-        const want = sumBlocksF64(0, vals, &sel);
-        const got = sumBlocksCodedF64(0, codes, &dict, &sel);
-        try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(got)));
+        const want = sumBlocksF64(ac.F64Sum.identity, vals, &sel);
+        const got = sumBlocksCodedF64(ac.F64Sum.identity, codes, &dict, &sel);
+        try std.testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.sum)));
+        try std.testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.comp)));
     }
 }
 
@@ -119,9 +123,10 @@ test "regression: sumBlocksGatheredF64 sums gathered values in their rows' block
         var gathered: std.ArrayList(f64) = .empty;
         defer gathered.deinit(gpa);
         for (vals, 0..) |v, i| if (sel.isActive(i)) try gathered.append(gpa, v);
-        const want = sumBlocksF64(0, vals, &sel);
-        const got = sumBlocksGatheredF64(0, gathered.items, &sel);
-        try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(got)));
+        const want = sumBlocksF64(ac.F64Sum.identity, vals, &sel);
+        const got = sumBlocksGatheredF64(ac.F64Sum.identity, gathered.items, &sel);
+        try std.testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.sum)));
+        try std.testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.comp)));
     }
 }
 
@@ -544,7 +549,7 @@ test "avg emits its mean; avg_state the sum + count pair" {
     };
     var state = Accumulator.init(call);
     try updateOne(a, a, &state, call, &batch, &lookup, &sel);
-    try testing.expectEqual(@as(f64, 10.0), state.avg.sum);
+    try testing.expectEqual(@as(?f64, 10.0), ac.avgSum(state.avg));
     try testing.expectEqual(@as(u64, 4), state.avg.count);
 
     const mean = try finalize(a, call, state);
@@ -562,6 +567,44 @@ test "avg emits its mean; avg_state the sum + count pair" {
     try testing.expectEqualStrings("mean_x__count", out[1].name);
     try testing.expectEqual(@as(f64, 10.0), out[0].col.f64.values[0]);
     try testing.expectEqual(@as(i64, 4), out[1].col.i64.values[0]);
+}
+
+test "scalar sumBlocksF64: Neumaier cancellation across full 64-row SIMD blocks, partial blocks, coded and slices" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 132 rows = 2 full 64-row SIMD blocks + 4-row tail; every 4-row cycle is [1e16, 1.0, -1e16, 2.5] -> 3.5.
+    const n: usize = 132;
+    const vals = try a.alloc(f64, n);
+    const codes = try a.alloc(u32, n);
+    const dict = [_]f64{ 1e16, 1.0, -1e16, 2.5 };
+    for (0..n) |i| {
+        codes[i] = @intCast(i % 4);
+        vals[i] = dict[i % 4];
+    }
+    var sel = try filter_selection.SelectionVector.init(a, n);
+    const want: f64 = 33.0 * 3.5;
+
+    const whole = sumBlocksF64(ac.F64Sum.identity, vals, &sel);
+    try testing.expectEqual(want, whole.result());
+
+    const coded = ac.sumBlocksCodedF64(ac.F64Sum.identity, codes, &dict, &sel);
+    try testing.expectEqual(want, coded.result());
+
+    // Split across two 64-row-aligned slices and merge partial F64Sums -> exact same answer.
+    var sel_a = try filter_selection.SelectionVector.init(a, 64);
+    var sel_b = try filter_selection.SelectionVector.init(a, n - 64);
+    var part = sumBlocksF64(ac.F64Sum.identity, vals[0..64], &sel_a);
+    part.merge(sumBlocksF64(ac.F64Sum.identity, vals[64..], &sel_b));
+    try testing.expectEqual(want, part.result());
+
+    // All -0.0 preserves -0.0 in both full 64-row SIMD blocks and partial blocks.
+    const negs = try a.alloc(f64, 68);
+    @memset(negs, -0.0);
+    var sel_neg = try filter_selection.SelectionVector.init(a, 68);
+    const neg_sum = sumBlocksF64(ac.F64Sum.identity, negs, &sel_neg);
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(neg_sum.result())));
 }
 
 test "updateOneFromStats sum: constant-column RG folds num_rows × value" {

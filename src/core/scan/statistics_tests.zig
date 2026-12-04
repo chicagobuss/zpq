@@ -688,8 +688,9 @@ test "in-place merge: the copying merge's rows, bit for bit, at every -j and whe
                     else => try testing.expect(std.meta.eql(wv, gv)),
                 }
             };
-            // A float sum of -0.0 is never an answer: the copying merge adds every one into +0.0.
-            try testing.expectEqual(@as(usize, 0), neg_zero);
+            // IEEE-754 signed zero is preserved when every partial is -0.0 (i % 5 == 0 -> 1600 of 8000 groups)
+            // and yields +0.0 when +0.0 mixes with -0.0 (i % 5 == 1), matching across copying and in-place merge.
+            try testing.expectEqual(@as(usize, 1600), neg_zero);
         }
     }
 }

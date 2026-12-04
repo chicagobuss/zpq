@@ -273,9 +273,9 @@ test "result cut extrema AVG DECIMAL: typed final ranks equal emitted sort keys 
     } };
     const states = [_]expr_agg.Accumulator{
         .{ .min_i = -(@as(i128, 1) << 100) }, .{ .max_i = (@as(i128, 1) << 100) },
-        .{ .avg = .{ .isum = 9007199254740993, .sum = 0, .count = 1 } }, // Distinct exact sums tie after f64 rounding.
-        .{ .avg = .{ .isum = 9007199254740992, .sum = 0, .count = 1 } },
-        .{ .avg = .{ .sum = 0, .count = 0 } },
+        .{ .avg = expr_agg.AvgState.fromInt(9007199254740993, 1) }, // Distinct exact sums tie after f64 rounding.
+        .{ .avg = expr_agg.AvgState.fromInt(9007199254740992, 1) },
+        .{ .avg = .{} },
         .{ .min_d = -10001 },
         .{ .max_d = null },
         .{ .sum_d = .{ .lo = 12345, .n = 2 } },

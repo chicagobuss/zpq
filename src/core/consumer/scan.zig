@@ -2688,14 +2688,25 @@ fn testScalarCache(backing: std.mem.Allocator) !void {
             ));
         }
         for (want, got) |w, g| switch (w) {
-            .sum_f, .min_f => |expected| {
-                const actual = if (g == .sum_f) g.sum_f else g.min_f;
-                try testing.expectEqual(expected != null, actual != null);
-                if (expected) |v| try testing.expectEqual(@as(u64, @bitCast(v)), @as(u64, @bitCast(actual.?)));
+            .sum_f => |expected| {
+                try testing.expectEqual(expected != null, g.sum_f != null);
+                if (expected) |v| {
+                    try testing.expectEqual(@as(u64, @bitCast(v.sum)), @as(u64, @bitCast(g.sum_f.?.sum)));
+                    try testing.expectEqual(@as(u64, @bitCast(v.comp)), @as(u64, @bitCast(g.sum_f.?.comp)));
+                }
+            },
+            .min_f => |expected| {
+                try testing.expectEqual(expected != null, g.min_f != null);
+                if (expected) |v| try testing.expectEqual(@as(u64, @bitCast(v)), @as(u64, @bitCast(g.min_f.?)));
             },
             .avg => |avg| {
                 try testing.expectEqual(avg.count, g.avg.count);
-                try testing.expectEqual(@as(u64, @bitCast(avg.sum)), @as(u64, @bitCast(g.avg.sum)));
+                if (avg.count != 0) {
+                    const wf = avg.floatSum();
+                    const gf = g.avg.floatSum();
+                    try testing.expectEqual(@as(u64, @bitCast(wf.sum)), @as(u64, @bitCast(gf.sum)));
+                    try testing.expectEqual(@as(u64, @bitCast(wf.comp)), @as(u64, @bitCast(gf.comp)));
+                }
             },
             .count => |count| try testing.expectEqual(count, g.count),
             else => unreachable,

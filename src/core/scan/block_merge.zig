@@ -399,7 +399,7 @@ fn mergedSums(n_parts: usize, budget: ?*expr_agg.SharedBudget, out: []?[2]u64) !
         if ((k + b) % 3 == 0) continue;
         const name = try std.fmt.bufPrint(&key, "key-{d:0>16}-{d}", .{ k * 2654435761 % 1000003, k });
         const id = try t.getOrInsert(name, &calls, b * 1000 + i);
-        t.accumulators.items[id] = .{ .sum_f = @as(f64, @floatFromInt(k + 1)) / 7.0 + @as(f64, @floatFromInt(b)) * 1e-3 };
+        t.accumulators.items[id] = .{ .sum_f = expr_agg.F64Sum.init(@as(f64, @floatFromInt(k + 1)) / 7.0 + @as(f64, @floatFromInt(b)) * 1e-3) };
     };
     var m: BlockMerge = try .init(arena.allocator(), gpa, &tables, parts[0..n_parts], &calls, tables.len, budget);
     defer m.deinit();
@@ -413,7 +413,7 @@ fn mergedSums(n_parts: usize, budget: ?*expr_agg.SharedBudget, out: []?[2]u64) !
     for (parts[0..n_parts]) |*p| for (0..p.groupCount()) |g| {
         const k = try std.fmt.parseInt(usize, p.keyAt(g)[std.mem.lastIndexOfScalar(u8, p.keyAt(g), '-').? + 1 ..], 10);
         try testing.expect(out[k] == null);
-        out[k] = .{ @bitCast(p.accumulators.items[g].sum_f.?), p.first.items[g] };
+        out[k] = .{ @bitCast(p.accumulators.items[g].sum_f.?.result()), p.first.items[g] };
     };
 }
 

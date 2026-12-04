@@ -338,7 +338,6 @@ test "DecSum.meanAt rounds half away from zero at up to 4 more digits, past 192-
     }
 }
 
-
 pub const Error = error{
     BadAggArg,
     UnsupportedAggType,
@@ -351,15 +350,234 @@ pub const Error = error{
     AggIntTooWide,
 } || std.mem.Allocator.Error || expr_eval.Error || filter_eval.Error;
 
+/// Neumaier compensated IEEE-754 binary64 running sum (`sum + comp`).
+/// Preserves lost low-order bits across catastrophic cancellation (e.g. `1e16 + 1.0 + (-1e16) + 2.5 == 3.5`)
+/// and propagates the compensation term through partial merges and finalization.
+pub const F64Sum = extern struct {
+    sum: f64 = 0.0,
+    comp: f64 = 0.0,
 
-/// avg over a non-DECIMAL argument: integer values summed exactly in `isum`, float values in `sum`. An integer avg
-/// therefore never rounds before its one division, whatever order its partials merge in, so it needs no fixed merge
-/// order (`orderSensitive`). Read the sum through `avgSum`.
-pub const AvgState = struct {
-    sum: f64,
-    count: u64,
-    isum: i128 = 0,
+    /// Additive identity for IEEE-754 binary64 round-to-nearest-even (`-0.0 + x == x` for every finite `x`,
+    /// including `-0.0` and `+0.0`).
+    pub const identity: F64Sum = .{ .sum = -0.0, .comp = 0.0 };
+
+    pub inline fn init(v: f64) F64Sum {
+        return .{ .sum = v, .comp = 0.0 };
+    }
+
+    pub inline fn add(self: *F64Sum, v: f64) void {
+        const s = self.sum;
+        const t = s + v;
+        if (std.math.isFinite(t)) {
+            const cond = @abs(s) >= @abs(v);
+            const big = if (cond) s else v;
+            const small = if (cond) v else s;
+            self.comp += (big - t) + small;
+            self.sum = t;
+            return;
+        }
+        self.sum = t;
+        self.comp = 0.0;
+    }
+
+    pub inline fn merge(dst: *F64Sum, src: F64Sum) void {
+        dst.add(src.sum);
+        if (src.comp != 0.0) dst.add(src.comp);
+    }
+
+    pub inline fn result(self: F64Sum) f64 {
+        if (!std.math.isFinite(self.sum) or self.comp == 0.0) return self.sum;
+        return self.sum + self.comp;
+    }
 };
+
+/// avg over a non-DECIMAL argument: integer values summed exactly in `i128`, float values in Neumaier-compensated
+/// `F64Sum`. An integer avg therefore never rounds before its one division, whatever order its partials merge in, so
+/// it needs no fixed merge order (`orderSensitive`). Read the sum through `avgSum`.
+///
+/// The 16-byte payload is stored in `bits: [2]u64` (8-byte aligned) so `@sizeOf(AvgState) == 32` and
+/// `@sizeOf(Accumulator) == 48` hold in both Debug and Release builds with zero untagged-union safety-tag bloat.
+pub const AvgState = struct {
+    bits: [2]u64 = .{ 0, 0 },
+    count: u64 = 0,
+    is_int: bool = false,
+
+    inline fn packFloat(fsum: F64Sum) [2]u64 {
+        return .{ @bitCast(fsum.sum), @bitCast(fsum.comp) };
+    }
+
+    inline fn unpackFloat(bits: [2]u64) F64Sum {
+        return .{ .sum = @bitCast(bits[0]), .comp = @bitCast(bits[1]) };
+    }
+
+    inline fn packInt(isum: i128) [2]u64 {
+        return @bitCast(isum);
+    }
+
+    inline fn unpackInt(bits: [2]u64) i128 {
+        return @bitCast(bits);
+    }
+
+    pub inline fn fromFloat(fsum: F64Sum, count: u64) AvgState {
+        return .{ .bits = packFloat(fsum), .count = count, .is_int = false };
+    }
+
+    pub inline fn fromFloatVal(v: f64, count: u64) AvgState {
+        return .{ .bits = packFloat(F64Sum.init(v)), .count = count, .is_int = false };
+    }
+
+    pub inline fn fromInt(isum: i128, count: u64) AvgState {
+        return .{ .bits = packInt(isum), .count = count, .is_int = true };
+    }
+
+    pub inline fn addFloat(self: *AvgState, v: f64) void {
+        std.debug.assert(!self.is_int);
+        var f = if (self.count == 0) F64Sum.init(v) else blk: {
+            var cur = unpackFloat(self.bits);
+            cur.add(v);
+            break :blk cur;
+        };
+        self.bits = packFloat(f);
+        _ = &f;
+        self.count += 1;
+    }
+
+    pub inline fn addFloatSum(self: *AvgState, part: F64Sum, n: u64) void {
+        if (n == 0) return;
+        std.debug.assert(!self.is_int);
+        if (self.count == 0) {
+            self.bits = packFloat(part);
+        } else {
+            var cur = unpackFloat(self.bits);
+            cur.merge(part);
+            self.bits = packFloat(cur);
+        }
+        self.count += n;
+    }
+
+    pub inline fn addInt(self: *AvgState, v: i128) void {
+        if (self.count == 0) {
+            self.is_int = true;
+            self.bits = packInt(v);
+        } else {
+            std.debug.assert(self.is_int);
+            self.bits = packInt(unpackInt(self.bits) + v);
+        }
+        self.count += 1;
+    }
+
+    pub inline fn addIntSum(self: *AvgState, sum: i128, n: u64) void {
+        if (n == 0) return;
+        if (self.count == 0) {
+            self.is_int = true;
+            self.bits = packInt(sum);
+        } else {
+            std.debug.assert(self.is_int);
+            self.bits = packInt(unpackInt(self.bits) + sum);
+        }
+        self.count += n;
+    }
+
+    pub inline fn merge(dst: *AvgState, src: AvgState) void {
+        if (src.count == 0) return;
+        if (dst.count == 0) {
+            dst.* = src;
+            return;
+        }
+        std.debug.assert(dst.is_int == src.is_int);
+        if (dst.is_int) {
+            dst.bits = packInt(unpackInt(dst.bits) + unpackInt(src.bits));
+        } else {
+            var cur = unpackFloat(dst.bits);
+            cur.merge(unpackFloat(src.bits));
+            dst.bits = packFloat(cur);
+        }
+        dst.count += src.count;
+    }
+
+    pub inline fn setFloatSum(self: *AvgState, fsum: F64Sum) void {
+        std.debug.assert(!self.is_int);
+        self.bits = packFloat(fsum);
+    }
+
+    pub inline fn floatSum(self: AvgState) F64Sum {
+        std.debug.assert(!self.is_int);
+        return if (self.count == 0) .{} else unpackFloat(self.bits);
+    }
+
+    pub inline fn intSum(self: AvgState) i128 {
+        return if (self.count == 0 or !self.is_int) 0 else unpackInt(self.bits);
+    }
+
+    pub inline fn sumValue(self: AvgState) ?f64 {
+        if (self.count == 0) return null;
+        return if (self.is_int) @as(f64, @floatFromInt(unpackInt(self.bits))) else unpackFloat(self.bits).result();
+    }
+};
+
+test "F64Sum: Neumaier cancellation, partial-merge correction, signed zero, infinities, NaN" {
+    // Direct cancellation: [1e16, 1.0, -1e16, 2.5] -> 3.5 (naive left-to-right loses 1.0 -> 2.5).
+    var s = F64Sum.identity;
+    for ([_]f64{ 1e16, 1.0, -1e16, 2.5 }) |v| s.add(v);
+    try testing.expectEqual(@as(f64, 3.5), s.result());
+
+    // Partial merge preserves comp across split chunks: [1e16, 1.0] merged with [-1e16, 2.5] -> 3.5.
+    var left = F64Sum.identity;
+    left.add(1e16);
+    left.add(1.0);
+    try testing.expectEqual(@as(f64, 1.0), left.comp);
+    var right = F64Sum.identity;
+    right.add(-1e16);
+    right.add(2.5);
+    left.merge(right);
+    try testing.expectEqual(@as(f64, 3.5), left.result());
+
+    // Signed zero: identity is -0.0; all -0.0 preserves -0.0; mixing +0.0 yields +0.0.
+    var neg_zero = F64Sum.identity;
+    neg_zero.add(-0.0);
+    neg_zero.add(-0.0);
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(neg_zero.result())));
+    var mixed_zero = neg_zero;
+    mixed_zero.add(0.0);
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(mixed_zero.result())));
+
+    // +Inf, -Inf, +Inf + -Inf = NaN, NaN propagation.
+    var pinf = F64Sum.identity;
+    pinf.add(std.math.inf(f64));
+    pinf.add(42.0);
+    try testing.expect(std.math.isPositiveInf(pinf.result()));
+
+    var ninf = F64Sum.identity;
+    ninf.add(-std.math.inf(f64));
+    try testing.expect(std.math.isNegativeInf(ninf.result()));
+
+    var inf_cancel = pinf;
+    inf_cancel.merge(ninf);
+    try testing.expect(std.math.isNan(inf_cancel.result()));
+
+    var nan_acc = F64Sum.init(1.0);
+    nan_acc.add(std.math.nan(f64));
+    nan_acc.add(2.0);
+    try testing.expect(std.math.isNan(nan_acc.result()));
+
+    // AvgState float cancellation + partial merge preserves comp and exact 0.875 mean.
+    var a1: AvgState = .{};
+    a1.addFloat(1e16);
+    a1.addFloat(1.0);
+    var a2: AvgState = .{};
+    a2.addFloat(-1e16);
+    a2.addFloat(2.5);
+    a1.merge(a2);
+    try testing.expectEqual(@as(u64, 4), a1.count);
+    try testing.expectEqual(@as(?f64, 3.5), avgSum(a1));
+    try testing.expectEqual(@as(?f64, 0.875), avgMean(a1));
+    try testing.expectEqual(@as(?f64, null), avgMean(.{}));
+}
+
+comptime {
+    std.debug.assert(@sizeOf(F64Sum) == 16 and @alignOf(F64Sum) == 8);
+    std.debug.assert(@sizeOf(AvgState) == 32 and @alignOf(AvgState) == 8);
+}
 
 pub const ResolveError = error{ BadAggArg, UnsupportedAggType };
 
@@ -447,9 +665,8 @@ pub fn avgMean(st: AvgState) ?f64 {
 
 /// The avg_state pair's sum, NULL when no value was averaged.
 pub fn avgSum(st: AvgState) ?f64 {
-    return if (st.count == 0) null else st.sum + @as(f64, @floatFromInt(st.isum));
+    return st.sumValue();
 }
-
 
 /// Materialize one agg's accumulator into one or two `Batch.Column`s
 /// for the final 1-row output. Allocates from `arena`. Returns a
@@ -473,4 +690,3 @@ pub const OutputCol = struct {
     /// An exact DECIMAL output: `col` is `.i128` (unscaled) and the leaf is DECIMAL(precision, scale).
     dec: ?expr_ast.Dec = null,
 };
-

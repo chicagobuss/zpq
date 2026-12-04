@@ -384,42 +384,9 @@ inline fn hashF64Key(key: u64, key_is_null: bool) u64 {
     return mix64(key ^ (@as(u64, @intFromBool(key_is_null)) *% 0x9e3779b97f4a7c15));
 }
 
-/// Neumaier compensated f64 accumulator: deterministic under fixed work-item + sub-chunk order
-/// across arbitrary `-j` worker counts while mitigating catastrophic cancellation.
-pub const F64Sum = extern struct {
-    sum: f64 = 0.0,
-    comp: f64 = 0.0,
-
-    pub inline fn add(self: *F64Sum, v: f64) void {
-        if (std.math.isFinite(self.sum) and std.math.isFinite(v)) {
-            const t = self.sum + v;
-            if (!std.math.isFinite(t)) {
-                self.sum = t;
-                self.comp = 0.0;
-                return;
-            }
-            if (@abs(self.sum) >= @abs(v)) {
-                self.comp += (self.sum - t) + v;
-            } else {
-                self.comp += (v - t) + self.sum;
-            }
-            self.sum = t;
-            return;
-        }
-        self.sum = self.sum + v;
-        self.comp = 0.0;
-    }
-
-    pub inline fn merge(dst: *F64Sum, src: F64Sum) void {
-        dst.add(src.sum);
-        if (src.comp != 0.0) dst.add(src.comp);
-    }
-
-    pub inline fn result(self: F64Sum) f64 {
-        if (!std.math.isFinite(self.sum) or self.comp == 0.0) return self.sum;
-        return self.sum + self.comp;
-    }
-};
+/// Neumaier compensated f64 accumulator: shared canonical implementation (`expr_agg.F64Sum`), deterministic under
+/// fixed work-item + sub-chunk order across arbitrary `-j` worker counts while mitigating catastrophic cancellation.
+pub const F64Sum = expr_agg.F64Sum;
 
 const FastEntry = extern struct {
     key: u64,
@@ -1589,11 +1556,7 @@ fn fastEntryAcc(layout: *const Layout, e: FastEntry, ci: usize) expr_agg.Accumul
     return switch (cm.op) {
         .count_star, .count_val => .{ .count = e.count },
         .sum_i => .{ .sum_i = if (cm.fast_lane == 0) e.lane0 else e.lane1 },
-        .avg_i => .{ .avg = .{
-            .sum = 0,
-            .count = e.count,
-            .isum = if (cm.fast_lane == 0) e.lane0 else e.lane1,
-        } },
+        .avg_i => .{ .avg = expr_agg.AvgState.fromInt(if (cm.fast_lane == 0) e.lane0 else e.lane1, e.count) },
         else => unreachable,
     };
 }
@@ -1603,12 +1566,8 @@ fn fastF64EntryAcc(layout: *const Layout, e: FastF64Entry, ci: usize) expr_agg.A
     return switch (cm.op) {
         .count_star => .{ .count = e.count },
         .count_val => .{ .count = e.agg_count },
-        .sum_f => .{ .sum_f = if (e.agg_count == 0) null else e.fsum.result() },
-        .avg_f => .{ .avg = .{
-            .sum = if (e.agg_count == 0) 0.0 else e.fsum.result(),
-            .count = e.agg_count,
-            .isum = 0,
-        } },
+        .sum_f => .{ .sum_f = if (e.agg_count == 0) null else e.fsum },
+        .avg_f => .{ .avg = if (e.agg_count == 0) .{} else expr_agg.AvgState.fromFloat(e.fsum, e.agg_count) },
         else => unreachable,
     };
 }
@@ -1620,7 +1579,7 @@ fn wideEntryAcc(layout: *const Layout, e: WideEntry, ci: usize) expr_agg.Accumul
         .count_star => .{ .count = e.count },
         .count_val => .{ .count = e.agg_counts[ci] },
         .sum_i => .{ .sum_i = if (e.agg_present & bit != 0) e.vals[ci] else null },
-        .avg_i => .{ .avg = .{ .sum = 0, .count = e.agg_counts[ci], .isum = e.vals[ci] } },
+        .avg_i => .{ .avg = expr_agg.AvgState.fromInt(e.vals[ci], e.agg_counts[ci]) },
         .min_i => .{ .min_i = if (e.agg_present & bit != 0) e.vals[ci] else null },
         .max_i => .{ .max_i = if (e.agg_present & bit != 0) e.vals[ci] else null },
         .min_f => .{ .min_f = if (e.agg_present & bit != 0)

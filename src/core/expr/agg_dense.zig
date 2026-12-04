@@ -1774,12 +1774,24 @@ fn expectNumericAcc(want: Accumulator, got: Accumulator) !void {
     switch (want) {
         .sum_f => |v| {
             try testing.expectEqual(v != null, got.sum_f != null);
-            if (v) |x| try testing.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(got.sum_f.?)));
+            if (v) |x| {
+                try testing.expectEqual(@as(u64, @bitCast(x.sum)), @as(u64, @bitCast(got.sum_f.?.sum)));
+                try testing.expectEqual(@as(u64, @bitCast(x.comp)), @as(u64, @bitCast(got.sum_f.?.comp)));
+            }
         },
         .avg => |v| {
             try testing.expectEqual(v.count, got.avg.count);
-            try testing.expectEqual(v.isum, got.avg.isum);
-            try testing.expectEqual(@as(u64, @bitCast(v.sum)), @as(u64, @bitCast(got.avg.sum)));
+            if (v.count != 0) {
+                try testing.expectEqual(v.is_int, got.avg.is_int);
+                if (v.is_int) {
+                    try testing.expectEqual(v.intSum(), got.avg.intSum());
+                } else {
+                    const wf = v.floatSum();
+                    const gf = got.avg.floatSum();
+                    try testing.expectEqual(@as(u64, @bitCast(wf.sum)), @as(u64, @bitCast(gf.sum)));
+                    try testing.expectEqual(@as(u64, @bitCast(wf.comp)), @as(u64, @bitCast(gf.comp)));
+                }
+            }
         },
         else => try testing.expectEqualDeep(want, got),
     }
@@ -1874,8 +1886,9 @@ test "dense selected floats reject reordered gathers and callback overlap before
         .input_rows = &.{ 0, 1, 2 },
     }, &.{ 0, 1 }));
     const id = Fixture.t0[0] * (axes[0].ids() + 1);
-    try testing.expectEqualDeep(Accumulator{ .sum_f = 0 }, lane.accumulator(id, 0));
-    try testing.expectEqualDeep(Accumulator{ .avg = .{ .sum = 0, .count = 3 } }, lane.accumulator(id, 1));
+    try testing.expectEqual(@as(f64, 1.0), lane.accumulator(id, 0).sum_f.?.result());
+    try testing.expectEqual(@as(u64, 3), lane.accumulator(id, 1).avg.count);
+    try testing.expectEqual(@as(?f64, 1.0), agg.avgSum(lane.accumulator(id, 1).avg));
     try testing.expectEqual(@as(u64, 2), lane.ordered_last);
     const states = try ra.dupe(Accumulator, lane.accs);
     const first = try ra.dupe(u64, lane.first);
@@ -1889,7 +1902,7 @@ test "dense selected floats reject reordered gathers and callback overlap before
             .{ .batch = &batch, .input_rows = &rows },
             &.{ 0, 1 },
         ));
-        try testing.expectEqualDeep(states, lane.accs);
+        for (states, lane.accs) |ws, gs| try expectNumericAcc(ws, gs);
         try testing.expectEqualSlices(u64, first, lane.first);
         try testing.expectEqual(@as(u64, 2), lane.ordered_last);
     }
@@ -1901,8 +1914,9 @@ test "dense selected floats reject reordered gathers and callback overlap before
         .input_base = 10,
         .input_rows = &.{ 0, 3 },
     }, &.{ 0, 1 }));
-    try testing.expectEqualDeep(Accumulator{ .sum_f = 5 }, lane.accumulator(id, 0));
-    try testing.expectEqualDeep(Accumulator{ .avg = .{ .sum = 5, .count = 5 } }, lane.accumulator(id, 1));
+    try testing.expectEqual(@as(f64, 6.0), lane.accumulator(id, 0).sum_f.?.result());
+    try testing.expectEqual(@as(u64, 5), lane.accumulator(id, 1).avg.count);
+    try testing.expectEqual(@as(?f64, 6.0), agg.avgSum(lane.accumulator(id, 1).avg));
     try testing.expectEqual(@as(u64, 13), lane.ordered_last);
     try testing.expectError(error.ExceededMemoryBudget, lane.foldSelected(
         no_alloc.allocator(),
@@ -1914,7 +1928,7 @@ test "dense selected floats reject reordered gathers and callback overlap before
         &.{ 0, 1 },
     ));
     try testing.expect(!no_alloc.has_induced_failure);
-    try testing.expectEqualDeep(Accumulator{ .sum_f = 5 }, lane.accumulator(id, 0));
+    try testing.expectEqual(@as(f64, 6.0), lane.accumulator(id, 0).sum_f.?.result());
 }
 
 test "dense numeric scratch covers tracked capped coded histograms and INT32 dictionary widening" {
@@ -1969,7 +1983,7 @@ test "dense numeric scratch covers tracked capped coded histograms and INT32 dic
                 count += 1;
             };
             try testing.expectEqualDeep(Accumulator{ .sum_i = sum }, accs[id * calls.len]);
-            const average: Accumulator = .{ .avg = .{ .sum = 0, .isum = sum, .count = count } };
+            const average: Accumulator = .{ .avg = agg.AvgState.fromInt(sum, count) };
             try testing.expectEqualDeep(average, accs[id * calls.len + 1]);
             try testing.expectEqualDeep(Accumulator{ .count = count }, accs[id * calls.len + 2]);
         }
@@ -2028,8 +2042,8 @@ test "dense ordered merge includes fresh identity and retains block order for si
                     else => @bitCast(@as(u64, 0x7ff8000000000011) + block),
                 };
                 lane.first[id] = agg.firstPosition(block, id);
-                lane.accs[id * 2] = .{ .sum_f = v };
-                lane.accs[id * 2 + 1] = .{ .avg = .{ .sum = v, .count = 1 } };
+                lane.accs[id * 2] = .{ .sum_f = agg.F64Sum.init(v) };
+                lane.accs[id * 2 + 1] = .{ .avg = agg.AvgState.fromFloatVal(v, 1) };
             }
         }
         var expected: [3][2]Accumulator = undefined;

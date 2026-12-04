@@ -15,12 +15,13 @@ const testing = std.testing;
 
 pub const batch_cap = 256;
 
-/// Ordered DOUBLE sum state (`total`, `partial`, current `block`, presence bits). Zero-initialized = all NULL.
-/// Every block starts from `0.0 + v` and flushes into `total` as `(total orelse 0.0) + partial`, matching
-/// `grouped.zig` (`foldSumGroupedOne`) and `accumulator.zig` (`Accumulator.merge`).
+/// Ordered DOUBLE sum state (`total`, `partial`, current `block`, presence bits) using Neumaier compensated
+/// summation (`F64Sum`). Zero-initialized = all NULL. Every block accumulates into `partial` with Neumaier
+/// compensation and flushes `partial` into `total` via `F64Sum.merge`, preserving the correction term across
+/// block transitions and matching `grouped.zig` (`foldSumGroupedOne`) and `accumulator.zig` (`Accumulator.merge`).
 pub const SumF = extern struct {
-    total: f64 = 0,
-    partial: f64 = 0,
+    total: expr_agg.F64Sum = .{},
+    partial: expr_agg.F64Sum = .{},
     block: u32 = 0,
     flags: u32 = 0,
 
@@ -31,16 +32,20 @@ pub const SumF = extern struct {
         var flushed = false;
         if (self.flags & flag_partial != 0) {
             if (self.block != blk) {
-                self.total = (if (self.flags & flag_total != 0) self.total else 0.0) + self.partial;
+                if (self.flags & flag_total != 0) {
+                    self.total.merge(self.partial);
+                } else {
+                    self.total = self.partial;
+                }
                 self.flags |= flag_total;
-                self.partial = 0.0 + v;
+                self.partial = expr_agg.F64Sum.init(v);
                 self.block = blk;
                 flushed = true;
             } else {
-                self.partial = self.partial + v;
+                self.partial.add(v);
             }
         } else {
-            self.partial = 0.0 + v;
+            self.partial = expr_agg.F64Sum.init(v);
             self.block = blk;
             self.flags |= flag_partial;
         }
@@ -49,18 +54,26 @@ pub const SumF = extern struct {
 
     pub inline fn flush(self: *SumF) bool {
         if (self.flags & flag_partial == 0) return false;
-        self.total = (if (self.flags & flag_total != 0) self.total else 0.0) + self.partial;
+        if (self.flags & flag_total != 0) {
+            self.total.merge(self.partial);
+        } else {
+            self.total = self.partial;
+        }
         self.flags = flag_total;
         return true;
     }
 
-    pub inline fn result(self: SumF) ?f64 {
+    pub inline fn sumState(self: SumF) ?expr_agg.F64Sum {
         std.debug.assert(self.flags & flag_partial == 0);
         return if (self.flags & flag_total != 0) self.total else null;
     }
+
+    pub inline fn result(self: SumF) ?f64 {
+        return if (self.sumState()) |s| s.result() else null;
+    }
 };
 
-/// Ordered DOUBLE avg state: exact block-ordered `SumF` plus exact count.
+/// Ordered DOUBLE avg state: Neumaier-compensated block-ordered `SumF` plus exact count.
 pub const AvgF = extern struct {
     sum: SumF = .{},
     count: u64 = 0,
@@ -76,13 +89,16 @@ pub const AvgF = extern struct {
 
     pub fn accumulator(self: AvgF) error{RowCountTooLarge}!expr_agg.Accumulator {
         if (self.count > std.math.maxInt(i64)) return error.RowCountTooLarge;
-        return .{ .avg = .{ .sum = self.sum.result() orelse 0.0, .count = self.count, .isum = 0 } };
+        return .{ .avg = if (self.sum.sumState()) |s|
+            expr_agg.AvgState.fromFloat(s, self.count)
+        else
+            .{} };
     }
 };
 
 comptime {
-    std.debug.assert(@sizeOf(SumF) == 24 and @alignOf(SumF) == 8);
-    std.debug.assert(@sizeOf(AvgF) == 32 and @alignOf(AvgF) == 8);
+    std.debug.assert(@sizeOf(SumF) == 40 and @alignOf(SumF) == 8);
+    std.debug.assert(@sizeOf(AvgF) == 48 and @alignOf(AvgF) == 8);
     std.debug.assert(@sizeOf(expr_agg.DecSum) == 32);
 }
 
@@ -123,8 +139,10 @@ pub const Lane = struct {
         return switch (kind) {
             .count_star, .count_val, .min_f, .max_f => 1,
             .sum_i, .min_i, .max_i, .min_d, .max_d => 2,
-            .avg_i, .sum_f => 3,
-            .avg_f, .sum_d, .avg_d => 4,
+            .avg_i => 3,
+            .sum_d, .avg_d => 4,
+            .sum_f => 5,
+            .avg_f => 6,
         };
     }
 };
@@ -232,9 +250,9 @@ pub const StateLayout = struct {
             .avg_i => blk: {
                 const count = row[lane.word_off + 2];
                 if (count > std.math.maxInt(i64)) return error.RowCountTooLarge;
-                break :blk .{ .avg = .{ .sum = 0, .count = count, .isum = readI128(row, lane.word_off) } };
+                break :blk .{ .avg = expr_agg.AvgState.fromInt(readI128(row, lane.word_off), count) };
             },
-            .sum_f => .{ .sum_f = sumFPtrConst(row, lane.word_off).result() },
+            .sum_f => .{ .sum_f = sumFPtrConst(row, lane.word_off).sumState() },
             .avg_f => try avgFPtrConst(row, lane.word_off).accumulator(),
             .min_f => .{ .min_f = if (present) @as(f64, @bitCast(row[lane.word_off])) else null },
             .max_f => .{ .max_f = if (present) @as(f64, @bitCast(row[lane.word_off])) else null },
@@ -689,15 +707,15 @@ test "keyed fold: SumF and AvgF reproduce ordered block partials, cancellation, 
     try testing.expect(!sf.flush());
     try testing.expectEqual(@as(?f64, 1.0), sf.result());
 
-    // Straddling block 0 -> block 1: (1e16 + 1.0) = 1e16, then + (-1e16) = 0.0.
+    // Straddling block 0 -> block 1: Neumaier compensation preserves 1.0 across block flush -> 1.0.
     var s2: SumF = .{};
     try testing.expect(!s2.add(0, 1e16));
     try testing.expect(!s2.add(0, 1.0));
     try testing.expect(s2.add(1, -1e16));
     try testing.expect(s2.flush());
-    try testing.expectEqual(@as(?f64, 0.0), s2.result());
+    try testing.expectEqual(@as(?f64, 1.0), s2.result());
 
-    // All-NULL stays null; -0.0 starts from 0.0 + (-0.0) == +0.0; quiet NaN payload survives.
+    // All-NULL stays null; -0.0 preserves IEEE-754 negative zero; +0.0 + -0.0 == +0.0; quiet NaN survives.
     var empty: SumF = .{};
     try testing.expect(!empty.flush());
     try testing.expectEqual(@as(?f64, null), empty.result());
@@ -705,7 +723,13 @@ test "keyed fold: SumF and AvgF reproduce ordered block partials, cancellation, 
     var neg_zero: SumF = .{};
     try testing.expect(!neg_zero.add(0, -0.0));
     try testing.expect(neg_zero.flush());
-    try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(neg_zero.result().?)));
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(neg_zero.result().?)));
+
+    var mixed_zero: SumF = .{};
+    try testing.expect(!mixed_zero.add(0, -0.0));
+    try testing.expect(mixed_zero.add(1, 0.0));
+    try testing.expect(mixed_zero.flush());
+    try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(mixed_zero.result().?)));
 
     var pos_inf: SumF = .{};
     const pinf_bits: u64 = @bitCast(std.math.inf(f64));
@@ -732,7 +756,7 @@ test "keyed fold: SumF and AvgF reproduce ordered block partials, cancellation, 
     try testing.expect(avg_nan.add(1, qnan));
     try testing.expect(avg_nan.flush());
     const avg_nan_acc = try avg_nan.accumulator();
-    try testing.expectEqual(qnan_bits, @as(u64, @bitCast(avg_nan_acc.avg.sum)));
+    try testing.expectEqual(qnan_bits, @as(u64, @bitCast(expr_agg.avgSum(avg_nan_acc.avg).?)));
 
     var inf_cancel: SumF = .{};
     try testing.expect(!inf_cancel.add(0, std.math.inf(f64)));
@@ -747,7 +771,7 @@ test "keyed fold: SumF and AvgF reproduce ordered block partials, cancellation, 
     try testing.expect(af.flush());
     const acc = try af.accumulator();
     try testing.expectEqual(@as(u64, 3), acc.avg.count);
-    try testing.expectEqual(@as(f64, 3.0), acc.avg.sum);
+    try testing.expectEqual(@as(?f64, 3.0), expr_agg.avgSum(acc.avg));
     try testing.expectEqual(@as(?f64, 1.0), expr_agg.avgMean(acc.avg));
 }
 
@@ -847,7 +871,7 @@ test "keyed fold: all typed lanes match exact scalar/accumulator semantics inclu
             try testing.expectEqual(@as(?i128, -3), (try layout.toAccumulator(row, 3)).min_i);
             try testing.expectEqual(@as(?i128, std.math.maxInt(u64)), (try layout.toAccumulator(row, 4)).max_i);
             try testing.expectEqual(@as(?f64, 3.5), expr_agg.avgMean((try layout.toAccumulator(row, 5)).avg));
-            const got_sum_f = (try layout.toAccumulator(row, 6)).sum_f.?;
+            const got_sum_f = (try layout.toAccumulator(row, 6)).sum_f.?.result();
             try testing.expectEqual(qnan_bits, @as(u64, @bitCast(got_sum_f)));
             const got_avg_f = expr_agg.avgMean((try layout.toAccumulator(row, 7)).avg).?;
             try testing.expectEqual(qnan_bits, @as(u64, @bitCast(got_avg_f)));
@@ -867,7 +891,7 @@ test "keyed fold: all typed lanes match exact scalar/accumulator semantics inclu
             try testing.expectEqual(@as(u64, 0), (try layout.toAccumulator(row, 1)).count);
             try testing.expectEqual(@as(?i128, null), (try layout.toAccumulator(row, 2)).sum_i);
             try testing.expectEqual(@as(?i128, null), (try layout.toAccumulator(row, 3)).min_i);
-            try testing.expectEqual(@as(?f64, null), (try layout.toAccumulator(row, 6)).sum_f);
+            try testing.expectEqual(@as(?expr_agg.F64Sum, null), (try layout.toAccumulator(row, 6)).sum_f);
             try testing.expectEqual(@as(?f64, null), expr_agg.avgMean((try layout.toAccumulator(row, 7)).avg));
             try testing.expectEqual(@as(?f64, null), (try layout.toAccumulator(row, 8)).min_f);
             try testing.expectEqual(@as(?i128, null), try (try layout.toAccumulator(row, 10)).sum_d.result());
@@ -955,9 +979,9 @@ fn multiWorkerFoldTrial(a: std.mem.Allocator, workers: usize, parts: usize) !voi
             try testing.expectEqual(@as(u64, k), e.first);
             const row = p.states.items[idx * layout.stride ..][0..layout.stride];
             const acc = try layout.toAccumulator(row, 0);
-            // Key 0: (1e16 + 1.0) + (-1e16) == 0.0; keys 1..18: (1e16 + (-1e16)) + 1.0 == 1.0.
-            const want: f64 = if (k == 0) 0.0 else 1.0;
-            try testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(acc.sum_f.?)));
+            // Neumaier compensation recovers 1.0 across block flushes for every key, including key 0 (1e16, 1.0, -1e16).
+            const want: f64 = 1.0;
+            try testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(acc.sum_f.?.result())));
         };
         for (seen) |ok| try testing.expect(ok);
     }

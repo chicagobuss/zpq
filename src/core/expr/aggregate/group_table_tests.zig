@@ -508,7 +508,7 @@ fn compactAllocationTrial(gpa: std.mem.Allocator, fixed: bool) !void {
         const g = try table.getOrInsert(&key, &calls, k);
         try std.testing.expectEqual(@as(?i128, null), table.readAcc(g, 1, calls.len).sum_i);
         table.writeAcc(g, 0, calls.len, .{ .count = 2 });
-        table.writeAcc(g, 2, calls.len, .{ .avg = .{ .sum = 0, .isum = -5, .count = 1 } });
+        table.writeAcc(g, 2, calls.len, .{ .avg = types.AvgState.fromInt(-5, 1) });
         table.writeAcc(g, 3, calls.len, .{ .min_i = -5 });
         table.writeAcc(g, 4, calls.len, .{ .max_i = -5 });
         try std.testing.expectEqual(@as(?i128, -5), table.readAcc(g, 1, calls.len).sum_i);

@@ -682,13 +682,13 @@ fn mixedFloatOracle(a: std.mem.Allocator) !struct { bits: [7]u64, count: u64, or
         null,
     ));
     const seed_z: f64 = -0.0;
-    table.accumulators.items[0] = .{ .sum_f = 0 };
-    table.accumulators.items[1] = .{ .sum_f = 0 };
-    table.accumulators.items[2] = .{ .avg = .{ .sum = 0, .count = 0 } };
-    table.accumulators.items[3] = .{ .sum_f = 0 };
-    table.accumulators.items[4] = .{ .sum_f = 0 };
-    table.accumulators.items[5] = .{ .sum_f = seed_z };
-    table.accumulators.items[6] = .{ .sum_f = 0 };
+    table.accumulators.items[0] = .{ .sum_f = agg.F64Sum.init(0) };
+    table.accumulators.items[1] = .{ .sum_f = agg.F64Sum.init(0) };
+    table.accumulators.items[2] = .{ .avg = .{} };
+    table.accumulators.items[3] = .{ .sum_f = agg.F64Sum.init(0) };
+    table.accumulators.items[4] = .{ .sum_f = agg.F64Sum.init(0) };
+    table.accumulators.items[5] = .{ .sum_f = agg.F64Sum.init(seed_z) };
+    table.accumulators.items[6] = .{ .sum_f = agg.F64Sum.init(0) };
     if (comptime @import("builtin").is_test) fuse_probe.passes = 0;
 
     var sel = try Sel.init(ra, n);
@@ -708,44 +708,44 @@ fn mixedFloatOracle(a: std.mem.Allocator) !struct { bits: [7]u64, count: u64, or
         null,
     ));
 
-    var ox: f64 = 0;
-    var oy: f64 = 0;
-    var oavg: f64 = 0;
+    var ox = agg.F64Sum.init(0);
+    var oy = agg.F64Sum.init(0);
+    var oavg = agg.F64Sum.identity;
     var ocount: u64 = 0;
-    var oxy: f64 = 0;
-    var oxmy: f64 = 0;
-    var oz: f64 = seed_z;
-    var ow: f64 = 0;
+    var oxy = agg.F64Sum.init(0);
+    var oxmy = agg.F64Sum.init(0);
+    var oz = agg.F64Sum.init(seed_z);
+    var ow = agg.F64Sum.init(0);
     for (0..n) |r| if (sel.isActive(r)) {
-        ox += xs[r];
-        oy += ys[r];
-        oavg += xs[r];
+        ox.add(xs[r]);
+        oy.add(ys[r]);
+        oavg.add(xs[r]);
         ocount += 1;
-        oxy += xs[r] + ys[r];
-        oxmy += xs[r] - ys[r];
-        oz += zs[r];
-        ow += ws[r];
+        oxy.add(xs[r] + ys[r]);
+        oxmy.add(xs[r] - ys[r]);
+        oz.add(zs[r]);
+        ow.add(ws[r]);
     };
     const acc = table.accumulators.items;
     return .{
         .bits = .{
-            @bitCast(acc[0].sum_f.?),
-            @bitCast(acc[1].sum_f.?),
-            @bitCast(acc[2].avg.sum),
-            @bitCast(acc[3].sum_f.?),
-            @bitCast(acc[4].sum_f.?),
-            @bitCast(acc[5].sum_f.?),
-            @bitCast(acc[6].sum_f.?),
+            @bitCast(acc[0].sum_f.?.result()),
+            @bitCast(acc[1].sum_f.?.result()),
+            @bitCast(agg.avgSum(acc[2].avg).?),
+            @bitCast(acc[3].sum_f.?.result()),
+            @bitCast(acc[4].sum_f.?.result()),
+            @bitCast(acc[5].sum_f.?.result()),
+            @bitCast(acc[6].sum_f.?.result()),
         },
         .count = acc[2].avg.count,
         .oracle = .{
-            @bitCast(ox),
-            @bitCast(oy),
-            @bitCast(oavg),
-            @bitCast(oxy),
-            @bitCast(oxmy),
-            @bitCast(oz),
-            @bitCast(ow),
+            @bitCast(ox.result()),
+            @bitCast(oy.result()),
+            @bitCast(oavg.result()),
+            @bitCast(oxy.result()),
+            @bitCast(oxmy.result()),
+            @bitCast(oz.result()),
+            @bitCast(ow.result()),
         },
         .oracle_count = ocount,
     };
@@ -897,7 +897,7 @@ test "regression: aggregates over a coded column that no row reaches stay NULL, 
         var got = Accumulator.init(call);
         try agg.updateOne(a, a, &got, call, &.{ .cols = &.{lane.coded}, .num_rows = n }, &lookup, &none);
         switch (got) {
-            .sum_f => |s| try testing.expectEqual(@as(?f64, null), s),
+            .sum_f => |s| try testing.expectEqual(@as(?agg.F64Sum, null), s),
             .sum_i => |s| try testing.expectEqual(@as(?i128, null), s),
             else => return error.TestUnexpectedResult,
         }
@@ -1093,7 +1093,7 @@ test "a composite space past 2^16 groups by code only when its scratch is reserv
         const accs = table.accumulators.items[g * calls.len ..][0..calls.len];
         try testing.expectEqual(@as(u64, 2), accs[0].count);
         // Exactly the two values added in row order, as the row path adds them.
-        try testing.expectEqual(vals[g] + vals[g + n_keys], accs[1].sum_f.?);
+        try testing.expectEqual(vals[g] + vals[g + n_keys], accs[1].sum_f.?.result());
     }
 }
 
@@ -1469,7 +1469,7 @@ test "regression: a sketched admit pass folds float sums over more than 4096 gro
             if (i == rejected[0] or i == rejected[1]) continue;
             const accs = table.accumulators.items[g * shape.calls.len ..];
             try testing.expectEqual(@as(u64, 2), accs[0].count);
-            try testing.expectEqual(@as(f64, (0 + vals[i]) + vals[i + n_keys]), accs[1].sum_f.?);
+            try testing.expectEqual(@as(f64, vals[i] + vals[i + n_keys]), accs[1].sum_f.?.result());
             g += 1;
         }
     }
@@ -1521,9 +1521,9 @@ const Int96Key = struct {
 };
 
 fn rowSum(xs: []const f64) f64 {
-    var s: f64 = 0;
-    for (xs) |x| s += x;
-    return s;
+    var s = agg.F64Sum.identity;
+    for (xs) |x| s.add(x);
+    return s.result();
 }
 
 test "INT96 calendar keys group by dictionary entry, merging the entries of one day" {
@@ -1560,7 +1560,7 @@ test "INT96 calendar keys group by dictionary entry, merging the entries of one 
             const i: usize = @intCast(4 - table.readAcc(g, 1, 2).count);
             try testing.expect(!seen[i]);
             seen[i] = true;
-            try testing.expectEqual(@as(u64, @bitCast(want_sums[i])), @as(u64, @bitCast(table.readAcc(g, 0, 2).sum_f.?)));
+            try testing.expectEqual(@as(u64, @bitCast(want_sums[i])), @as(u64, @bitCast(table.readAcc(g, 0, 2).sum_f.?.result())));
         }
     }
 }

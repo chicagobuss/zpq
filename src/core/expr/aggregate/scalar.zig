@@ -9,11 +9,12 @@ const types = @import("types.zig");
 const OutputCol = types.OutputCol;
 const AggFunc = types.AggFunc;
 const DecSum = types.DecSum;
-const AvgState = types.AvgState;
+pub const F64Sum = types.F64Sum;
+pub const AvgState = types.AvgState;
 const resultDec = types.resultDec;
 const avgDecMean = types.avgDecMean;
-const avgMean = types.avgMean;
-const avgSum = types.avgSum;
+pub const avgMean = types.avgMean;
+pub const avgSum = types.avgSum;
 const testing = std.testing;
 const expr_ast = @import("../ast.zig");
 const schema = @import("../../schema.zig");
@@ -29,32 +30,31 @@ const Accumulator = accumulator_mod.Accumulator;
 const addRowCount = accumulator_mod.addRowCount;
 const filter_selection = @import("../../filter/selection.zig");
 
-/// `acc` plus the selected values, in the one order every float sum and avg folds in, whatever the decode slicing,
-/// the worker count, the decoder (dictionary or plain) or the target: a row group's rows in 64-row blocks aligned
-/// to its first row, the blocks added to `acc` in row order, each block's sum taken alone: over 16 fixed lanes and
-/// a fixed pairwise reduction when all 64 rows are selected, else its selected rows in row order. A slice starts on a
-/// block boundary (see `consumer.sliceRows`) and carries `acc` on, so cutting a row group changes no bit. The lane
-/// count is fixed rather than the target's vector width, so x86_64 and arm64 builds agree too.
-pub fn sumBlocksF64(acc: f64, vals: []const f64, sel: *const filter_selection.SelectionVector) f64 {
+/// `acc` plus the selected values, in the one Neumaier-compensated order every scalar float sum and avg folds in,
+/// whatever the decode slicing, the worker count, the decoder (dictionary or plain) or the target: a row group's rows
+/// in 64-row blocks aligned to its first row, each block reduced with Neumaier compensation (16 fixed SIMD lanes when
+/// all 64 rows are selected, else its selected rows in row order) and merged into `acc` in row order, preserving the
+/// correction term across slices and row-group merges.
+pub fn sumBlocksF64(acc: F64Sum, vals: []const f64, sel: *const filter_selection.SelectionVector) F64Sum {
     var total = acc;
     var w: usize = 0;
     while ((w + 1) * 64 <= vals.len) : (w += 1) {
         const word = sel.mask[w];
         if (word == 0) continue;
         const block = vals[w * 64 ..][0..64];
-        total += if (word == std.math.maxInt(u64)) fullBlockSum(block) else partialBlockSum(block, word);
+        total.merge(if (word == std.math.maxInt(u64)) fullBlockF64Sum(block) else partialBlockF64Sum(block, word));
     }
     const tail = vals.len - w * 64;
     if (tail != 0) {
         const word = sel.mask[w] & ((@as(u64, 1) << @intCast(tail)) - 1);
-        if (word != 0) total += partialBlockSum(vals[w * 64 ..], word);
+        if (word != 0) total.merge(partialBlockF64Sum(vals[w * 64 ..], word));
     }
     return total;
 }
 
 /// `sumBlocksF64` over the rows `sel` selects when their values were gathered, in row order, into `vals`: each block
 /// takes the next values it selects, so the bits are those of summing them in place.
-pub fn sumBlocksGatheredF64(acc: f64, vals: []const f64, sel: *const filter_selection.SelectionVector) f64 {
+pub fn sumBlocksGatheredF64(acc: F64Sum, vals: []const f64, sel: *const filter_selection.SelectionVector) F64Sum {
     var total = acc;
     var at: usize = 0;
     const full_words = sel.len / 64;
@@ -63,11 +63,11 @@ pub fn sumBlocksGatheredF64(acc: f64, vals: []const f64, sel: *const filter_sele
         if (word == 0) continue;
         const n = @popCount(word);
         if (word == std.math.maxInt(u64)) {
-            total += fullBlockSum(vals[at..][0..64]);
+            total.merge(fullBlockF64Sum(vals[at..][0..64]));
         } else {
-            var sum = vals[at];
-            for (vals[at + 1 ..][0 .. n - 1]) |v| sum += v;
-            total += sum;
+            var part = F64Sum.init(vals[at]);
+            for (vals[at + 1 ..][0 .. n - 1]) |v| part.add(v);
+            total.merge(part);
         }
         at += n;
     }
@@ -77,11 +77,11 @@ pub fn sumBlocksGatheredF64(acc: f64, vals: []const f64, sel: *const filter_sele
 /// `sumBlocksF64` over a dictionary-coded column, `dict[codes[r]]` for row r: the same blocks, the same bits, without
 /// materializing the values.
 pub fn sumBlocksCodedF64(
-    acc: f64,
+    acc: F64Sum,
     codes: []const u32,
     dict: []const f64,
     sel: *const filter_selection.SelectionVector,
-) f64 {
+) F64Sum {
     var total = acc;
     var block: [64]f64 = undefined;
     var w: usize = 0;
@@ -91,61 +91,77 @@ pub fn sumBlocksCodedF64(
         const c = codes[w * 64 ..][0..64];
         if (word == std.math.maxInt(u64)) {
             for (&block, c) |*b, k| b.* = dict[k];
-            total += fullBlockSum(&block);
-        } else total += partialCodedSum(c, dict, word);
+            total.merge(fullBlockF64Sum(&block));
+        } else total.merge(partialCodedF64Sum(c, dict, word));
     }
     const tail = codes.len - w * 64;
     if (tail != 0) {
         const word = sel.mask[w] & ((@as(u64, 1) << @intCast(tail)) - 1);
-        if (word != 0) total += partialCodedSum(codes[w * 64 ..], dict, word);
+        if (word != 0) total.merge(partialCodedF64Sum(codes[w * 64 ..], dict, word));
     }
     return total;
 }
 
-inline fn partialCodedSum(codes: []const u32, dict: []const f64, word: u64) f64 {
+inline fn partialCodedF64Sum(codes: []const u32, dict: []const f64, word: u64) F64Sum {
     var bits = word;
-    var sum = dict[codes[@ctz(bits)]];
+    var part = F64Sum.init(dict[codes[@ctz(bits)]]);
     bits &= bits - 1;
-    while (bits != 0) : (bits &= bits - 1) sum += dict[codes[@ctz(bits)]];
-    return sum;
+    while (bits != 0) : (bits &= bits - 1) part.add(dict[codes[@ctz(bits)]]);
+    return part;
 }
 
 /// `sumBlocksF64` over `n` rows all holding `v`, all selected, in O(n / 64): every full block sums to the same value.
 /// Bit for bit what decoding the chunk and summing it gives, so a constant chunk may answer from its statistics.
-pub fn sumConstantF64(acc: f64, v: f64, n: u64) f64 {
+pub fn sumConstantF64(acc: F64Sum, v: f64, n: u64) F64Sum {
     var total = acc;
     const block: [64]f64 = @splat(v);
-    const b = fullBlockSum(&block);
-    for (0..@as(usize, @intCast(n / 64))) |_| total += b;
+    const b = fullBlockF64Sum(&block);
+    for (0..@as(usize, @intCast(n / 64))) |_| total.merge(b);
     if (n % 64 != 0) {
-        var t = v;
-        for (1..@as(usize, @intCast(n % 64))) |_| t += v;
-        total += t;
+        var t = F64Sum.init(v);
+        for (1..@as(usize, @intCast(n % 64))) |_| t.add(v);
+        total.merge(t);
     }
     return total;
 }
 
 const VF16 = @Vector(16, f64);
 
-inline fn fullBlockSum(block: *const [64]f64) f64 {
-    var lanes: VF16 = block[0..16].*;
-    lanes += @as(VF16, block[16..32].*);
-    lanes += @as(VF16, block[32..48].*);
-    lanes += @as(VF16, block[48..64].*);
-    const l: [16]f64 = lanes;
-    var half: [8]f64 = undefined;
-    for (&half, 0..) |*h, i| h.* = l[i] + l[i + 8];
-    var quarter: [4]f64 = undefined;
-    for (&quarter, 0..) |*q, i| q.* = half[i] + half[i + 4];
-    return (quarter[0] + quarter[2]) + (quarter[1] + quarter[3]);
+fn fullBlockF64Sum(block: *const [64]f64) F64Sum {
+    var vsum: VF16 = block[0..16].*;
+    var vcomp: VF16 = @splat(0.0);
+    const inf_v: VF16 = @splat(std.math.inf(f64));
+    var all_finite = @reduce(.And, @abs(vsum) < inf_v);
+    inline for (1..4) |k| {
+        const x: VF16 = block[k * 16 ..][0..16].*;
+        const t = vsum + x;
+        all_finite = all_finite and @reduce(.And, @abs(t) < inf_v);
+        const cond = @abs(vsum) >= @abs(x);
+        const big = @select(f64, cond, vsum, x);
+        const small = @select(f64, cond, x, vsum);
+        vcomp += (big - t) + small;
+        vsum = t;
+    }
+    if (!all_finite) {
+        var acc = F64Sum.init(block[0]);
+        for (block[1..]) |v| acc.add(v);
+        return acc;
+    }
+    const sums: [16]f64 = vsum;
+    const comps: [16]f64 = vcomp;
+    var acc: F64Sum = .{ .sum = sums[0], .comp = comps[0] };
+    for (1..16) |i| {
+        acc.merge(.{ .sum = sums[i], .comp = comps[i] });
+    }
+    return acc;
 }
 
-inline fn partialBlockSum(block: []const f64, word: u64) f64 {
+inline fn partialBlockF64Sum(block: []const f64, word: u64) F64Sum {
     var bits = word;
-    var sum = block[@ctz(bits)];
+    var part = F64Sum.init(block[@ctz(bits)]);
     bits &= bits - 1;
-    while (bits != 0) : (bits &= bits - 1) sum += block[@ctz(bits)];
-    return sum;
+    while (bits != 0) : (bits &= bits - 1) part.add(block[@ctz(bits)]);
+    return part;
 }
 
 const contracts = @import("contracts.zig");
@@ -470,7 +486,7 @@ fn foldConstantSumStatBytes(
                 },
                 else => return error.UnsupportedAggType,
             };
-            s.* = sumConstantF64(s.* orelse 0, v, @intCast(present));
+            s.* = sumConstantF64(s.* orelse F64Sum.identity, v, @intCast(present));
         },
         else => return error.UnsupportedAggType,
     }
@@ -549,7 +565,7 @@ pub fn finalize(
         .count_distinct => try emitOneI64(arena, call.alias, @intCast(state.distinct.count()), false),
         .sum => switch (call.result) {
             .i64 => try emitOneI64(arena, call.alias, state.sum_i, true),
-            .f64 => try emitOneF64(arena, call.alias, state.sum_f),
+            .f64 => try emitOneF64(arena, call.alias, if (state.sum_f) |s| s.result() else null),
             .dec => try emitOneDec(arena, call.alias, try state.sum_d.result(), resultDec(call)),
             .bytes, .avg_f64, .avg_dec => unreachable,
         },
@@ -888,10 +904,7 @@ fn foldShared(
             .max => if (stats.count != 0) {
                 state.max_i = if (state.max_i) |v| @max(v, stats.max) else stats.max;
             },
-            .avg => {
-                state.avg.isum += stats.sum;
-                state.avg.count += stats.count;
-            },
+            .avg => state.avg.addIntSum(stats.sum, stats.count),
             .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => unreachable,
         }
     }
@@ -1441,9 +1454,9 @@ fn foldSum(
             s.* = (s.* orelse 0) + sum + @as(i128, offset) * sel.count();
         },
         .sum_f => |*s| s.* = if (gathered_from) |g|
-            sumBlocksGatheredF64(s.* orelse 0, col.f64.values, g)
+            sumBlocksGatheredF64(s.* orelse F64Sum.identity, col.f64.values, g)
         else
-            sumBlocksF64(s.* orelse 0, col.f64.values, sel),
+            sumBlocksF64(s.* orelse F64Sum.identity, col.f64.values, sel),
         .sum_d => |*d| d.add(sumExact(col, sel), sel.count()),
         else => return error.UnsupportedAggType,
     }
@@ -1805,16 +1818,20 @@ fn foldAvg(
             // float (cost data is f64). Keep scalar; if profiling
             // shows otherwise, widen with a one-shot per-RG cast.
             for (c.values, 0..) |v, i| if (sel.isActive(i)) {
-                a.isum += if (unsigned_64) @as(u64, @bitCast(v)) else v;
-                a.count += 1;
+                a.addInt(if (unsigned_64) @as(u64, @bitCast(v)) else v);
             };
         },
         .f64 => |c| {
-            a.sum = if (gathered_from) |g|
-                sumBlocksGatheredF64(a.sum, c.values, g)
+            const cnt = sel.count();
+            if (cnt == 0) return;
+            const seed = if (a.count == 0) F64Sum.identity else a.floatSum();
+            const next = if (gathered_from) |g|
+                sumBlocksGatheredF64(seed, c.values, g)
             else
-                sumBlocksF64(a.sum, c.values, sel);
-            a.count += sel.count();
+                sumBlocksF64(seed, c.values, sel);
+            a.setFloatSum(next);
+            a.is_int = false;
+            a.count += cnt;
         },
         else => return error.UnsupportedAggType,
     }

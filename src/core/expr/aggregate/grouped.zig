@@ -603,7 +603,10 @@ fn foldSumGroupedOne(state: *Accumulator, col: filter_eval.Batch.Column, r: usiz
             const v = intAt(col, r, unsigned_64) orelse return error.UnsupportedAggType;
             s.* = (s.* orelse 0) + v + offset;
         },
-        .sum_f => |*s| s.* = (s.* orelse 0) + (floatAt(col, r) orelse return error.UnsupportedAggType),
+        .sum_f => |*s| {
+            const v = floatAt(col, r) orelse return error.UnsupportedAggType;
+            if (s.*) |*acc| acc.add(v) else s.* = types.F64Sum.init(v);
+        },
         .sum_d => |*d| d.add(exactAt(col, r), 1),
         else => return error.UnsupportedAggType,
     }
@@ -657,13 +660,12 @@ pub fn foldMinMaxBytesGroupedOneWithCharge(
 fn foldAvgGroupedOne(state: *Accumulator, col: filter_eval.Batch.Column, r: usize, unsigned_64: bool) !void {
     if (state.* == .avg_d) return state.avg_d.add(exactAt(col, r), 1);
     switch (col) {
-        .i32 => |c| state.avg.isum += c.values[r],
-        .i64 => |c| state.avg.isum += if (unsigned_64) @as(u64, @bitCast(c.values[r])) else c.values[r],
-        .f32 => |c| state.avg.sum += c.values[r],
-        .f64 => |c| state.avg.sum += c.values[r],
+        .i32 => |c| state.avg.addInt(c.values[r]),
+        .i64 => |c| state.avg.addInt(if (unsigned_64) @as(u64, @bitCast(c.values[r])) else c.values[r]),
+        .f32 => |c| state.avg.addFloat(c.values[r]),
+        .f64 => |c| state.avg.addFloat(c.values[r]),
         else => return error.UnsupportedAggType,
     }
-    state.avg.count += 1;
 }
 
 test "grouped sum/min over a group with only null values stays NULL" {
@@ -696,7 +698,6 @@ test "grouped sum/min over a group with only null values stays NULL" {
     try testing.expectEqual(@as(?i128, 5), accs[2].sum_i);
     try testing.expectEqual(@as(?i128, 5), accs[3].min_i);
 }
-
 
 test "string min/max folds keep the old winner when copying a new one fails" {
     const foldMinMaxBytes = scalar.foldMinMaxBytes;

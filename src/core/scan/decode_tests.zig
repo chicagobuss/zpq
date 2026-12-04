@@ -1645,7 +1645,7 @@ test "shared integer scalar consumer owns answers after releasing each full or s
         try testing.expectEqual(sum, acc[1].sum_i.?);
         try testing.expectEqual(lo, acc[2].min_i.?);
         try testing.expectEqual(hi, acc[3].max_i.?);
-        try testing.expectEqual(sum, acc[4].avg.isum);
+        try testing.expectEqual(sum, acc[4].avg.intSum());
         try testing.expectEqual(present, acc[4].avg.count);
         try testing.expectEqual(present, acc[5].count);
         try testing.expectEqual(@as(usize, 16), window.releases.load(.monotonic));
@@ -1752,11 +1752,19 @@ test "sliced consumer reuses payload survivors across releasing reader windows" 
             for (want.state.accumulators, got.state.accumulators) |w, g| switch (w) {
                 .sum_f => |value| {
                     try testing.expectEqual(value != null, g.sum_f != null);
-                    if (value) |v| try testing.expectEqual(@as(u64, @bitCast(v)), @as(u64, @bitCast(g.sum_f.?)));
+                    if (value) |v| {
+                        try testing.expectEqual(@as(u64, @bitCast(v.sum)), @as(u64, @bitCast(g.sum_f.?.sum)));
+                        try testing.expectEqual(@as(u64, @bitCast(v.comp)), @as(u64, @bitCast(g.sum_f.?.comp)));
+                    }
                 },
                 .avg => |avg| {
                     try testing.expectEqual(avg.count, g.avg.count);
-                    try testing.expectEqual(@as(u64, @bitCast(avg.sum)), @as(u64, @bitCast(g.avg.sum)));
+                    if (avg.count != 0) {
+                        const wf = avg.floatSum();
+                        const gf = g.avg.floatSum();
+                        try testing.expectEqual(@as(u64, @bitCast(wf.sum)), @as(u64, @bitCast(gf.sum)));
+                        try testing.expectEqual(@as(u64, @bitCast(wf.comp)), @as(u64, @bitCast(gf.comp)));
+                    }
                 },
                 .count => |count| try testing.expectEqual(count, g.count),
                 else => unreachable,

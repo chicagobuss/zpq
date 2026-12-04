@@ -1136,10 +1136,7 @@ const PairCompanions = struct {
                         .sum_i => |*sum| sum.* = (sum.* orelse 0) + value,
                         .min_i => |*minimum| minimum.* = if (minimum.*) |v| @min(v, value) else value,
                         .max_i => |*maximum| maximum.* = if (maximum.*) |v| @max(v, value) else value,
-                        .avg => |*avg| {
-                            avg.isum += value;
-                            avg.count += 1;
-                        },
+                        .avg => |*avg| avg.addInt(value),
                         else => return error.BadAggArg,
                     }
                 }

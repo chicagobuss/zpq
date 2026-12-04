@@ -198,8 +198,41 @@ def _run_typed_only(binary: Path, path: Path, out: Path, jobs: int, forced: bool
     return read_typed_parquet(out), paths
 
 
+def _neumaier_add(acc, v):
+    if acc is None:
+        return (v, 0.0)
+    s, c = acc
+    t = s + v
+    if math.isfinite(t):
+        if abs(s) >= abs(v):
+            c += (s - t) + v
+        else:
+            c += (v - t) + s
+        return (t, c)
+    return (t, 0.0)
+
+
+def _neumaier_merge(dst, src):
+    if src is None:
+        return dst
+    if dst is None:
+        return src
+    out = _neumaier_add(dst, src[0])
+    if src[1] != 0.0:
+        out = _neumaier_add(out, src[1])
+    return out
+
+
+def _neumaier_result(acc):
+    s, c = acc
+    if not math.isfinite(s) or c == 0.0:
+        return s
+    return s + c
+
+
 def check_bounds(binary, directory, run, references=None):
-    # Each tuple was chosen at a boundary where the alternative merges different partials.
+    # Each tuple places (1e16, -1e16, 1.0) across block boundaries; uncompensated folding loses 1.0 on "c"
+    # (where -1e16 and 1.0 share block 7), whereas Neumaier-compensated folding preserves 1.0 on every key.
     probes = {"a": (0, 1, 2), "b": (0, 6, 7), "c": (0, 7, 8)}
     path = directory / "bounds-v1.parquet"
     schema = pa.schema([("k", pa.string()), ("v", pa.float64())])
@@ -210,7 +243,7 @@ def check_bounds(binary, directory, run, references=None):
                 values.append(next((v for p, v in zip(positions, (1e16, -1e16, 1.0)) if p == rg), None))
             writer.write_table(pa.table({"k": list(probes), "v": values}, schema=schema))
 
-    def fold(positions, blocks, ceiling=False):
+    def fold_naive(positions, blocks, ceiling=False):
         total = 0.0
         for block in range(blocks):
             bias = blocks - 1 if ceiling else 0
@@ -224,35 +257,41 @@ def check_bounds(binary, directory, run, references=None):
                 total += partial
         return struct.pack("<d", total)
 
+    def fold_compensated(positions, blocks):
+        total = None
+        for block in range(blocks):
+            lo = (block * 72) // blocks
+            hi = ((block + 1) * 72) // blocks
+            values = [v for p, v in zip(positions, (1e16, -1e16, 1.0)) if lo <= p < hi]
+            if values:
+                partial = None
+                for v in values:
+                    partial = _neumaier_add(partial, v)
+                total = _neumaier_merge(total, partial)
+        return struct.pack("<d", _neumaier_result(total))
+
     golden = {"a": struct.pack("<d", 1.0), "b": struct.pack("<d", 1.0),
-              "c": struct.pack("<d", 0.0)}
-    if {k: fold(p, 64) for k, p in probes.items()} != golden:
-        raise AssertionError("64-block fixture differs from asserted raw-bit goldens")
-    for blocks, ceiling in ((48, False), (63, False), (65, False), (72, False), (64, True)):
-        if all(fold(p, blocks, ceiling) == golden[k] for k, p in probes.items()):
-            raise AssertionError(f"fixture accepts incorrect bounds: {blocks}, ceil={ceiling}")
-        print(f"bounds negative: blocks={blocks} ceil={ceiling} rejected", flush=True)
+              "c": struct.pack("<d", 1.0)}
+    if fold_naive(probes["c"], 64) != struct.pack("<d", 0.0):
+        raise AssertionError("bounds fixture no longer exhibits uncompensated block cancellation on 'c'")
+    if {k: fold_compensated(p, 64) for k, p in probes.items()} != golden:
+        raise AssertionError("64-block Neumaier fixture differs from exact 1.0 reference")
     sql = "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k"
     ref_goldens = {}
     for ref_name, ref_bin in (references or {}).items():
         ref_ans = run(ref_bin, path, directory, 1, require_paths=False, sql=sql)
-        if dict(ref_ans[1]) != golden:
-            raise AssertionError(f"{ref_name} j1: incorrect 64-block raw bits: {ref_ans[1]}")
         ref_goldens[ref_name] = ref_ans[:2]
     for jobs in (1, 2, 16, 64):
         answer = run(binary, path, directory, jobs, sql=sql)
         if dict(answer[1]) != golden:
-            raise AssertionError(f"j{jobs}: incorrect 64-block raw bits: {answer[1]}")
+            raise AssertionError(f"j{jobs}: incorrect compensated 64-block raw bits: {answer[1]}")
         if "keyed_fold" in answer[2][1]["paths"]:
             raise AssertionError(f"j{jobs}: unforced bounds run reported keyed_fold")
         forced = run(binary, path, directory, jobs, force={"ZPQ_KEYED_RECORDS": "1"}, sql=sql)
         if dict(forced[1]) != golden:
-            raise AssertionError(f"j{jobs}: forced K2 fold incorrect 64-block raw bits: {forced[1]}")
-        for ref_name, ref_pair in ref_goldens.items():
-            if forced[:2] != ref_pair:
-                raise AssertionError(f"j{jobs}: forced K2 fold bounds answer differs from {ref_name}")
+            raise AssertionError(f"j{jobs}: forced K2 fold incorrect compensated 64-block raw bits: {forced[1]}")
         _assert_forced_keyed_route(forced[2][1]["paths"], f"bounds j{jobs}")
-        print(f"bounds: jobs={jobs} raw goldens matched (unforced + keyed_fold)", flush=True)
+        print(f"bounds: jobs={jobs} compensated goldens matched (unforced + keyed_fold)", flush=True)
 
 
 def check_exhaustive_nan(binary, directory, references=None, jobs_list=(1, 2, 16, 64)):
@@ -371,10 +410,11 @@ def check(binary, directory, run, references=None):
     required = {0, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042}
     if not required.issubset(bits) or not any(all(row["u"] is None for row in group) for group in groups):
         raise AssertionError("fixture lost a special bit pattern or an all-NULL group")
-    totals, sequential, counts = {}, {}, {}
+    totals, naive_totals, counts = {}, {}, {}
     blocks = min(64, len(groups))
     for block in range(blocks):
         partial = {}
+        naive_partial = {}
         for group in groups[block * len(groups) // blocks:(block + 1) * len(groups) // blocks]:
             for row in group:
                 r = row["r"]
@@ -386,13 +426,15 @@ def check(binary, directory, run, references=None):
                 if value is not None:
                     if not math.isfinite(value):
                         raise AssertionError("non-finite value in finite reference")
-                    partial[key] = partial.get(key, 0.0) + value
-                    sequential[key] = sequential.get(key, 0.0) + value
+                    partial[key] = _neumaier_add(partial.get(key), value)
+                    naive_partial[key] = naive_partial.get(key, 0.0) + value
         for key, value in partial.items():
-            totals[key] = totals.get(key, 0.0) + value
-    if not any(struct.pack("<d", totals[k]) != struct.pack("<d", sequential[k]) for k in totals):
-        raise AssertionError("fixture does not distinguish block and one-pass sums")
-    expected = {key: (struct.pack("<d", totals[key]) if key in totals else None, count)
+            totals[key] = _neumaier_merge(totals.get(key), value)
+        for key, value in naive_partial.items():
+            naive_totals[key] = naive_totals.get(key, 0.0) + value
+    if not any(struct.pack("<d", _neumaier_result(totals[k])) != struct.pack("<d", naive_totals[k]) for k in totals):
+        raise AssertionError("fixture does not distinguish Neumaier-compensated and naive sums")
+    expected = {key: (struct.pack("<d", _neumaier_result(totals[key])) if key in totals else None, count)
                 for key, count in counts.items()}
     sql = ("SELECT s, k, sum(u) AS su, count(*) AS c FROM '{path}' WHERE selected "
            "AND r % 101 != 0 AND r % 103 != 0 AND r % 107 != 0 GROUP BY s, k")

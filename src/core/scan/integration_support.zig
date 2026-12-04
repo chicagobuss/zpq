@@ -676,15 +676,15 @@ pub fn fillInPlaceTables(gpa: std.mem.Allocator, tables: *[3]expr_agg.GroupTable
             accs[0].count = i % 4 + 1;
             accs[1] = .{ .sum_i = if (i % 13 == 0) null else @as(i128, @intCast(i)) * 3 - 700 };
             accs[2] = .{ .sum_f = switch (i % 5) {
-                0 => -0.0,
-                1 => if (ti == 0) 0.0 else -0.0,
+                0 => expr_agg.F64Sum.init(-0.0),
+                1 => expr_agg.F64Sum.init(if (ti == 0) 0.0 else -0.0),
                 2 => null,
-                else => v * 0.1,
+                else => expr_agg.F64Sum.init(v * 0.1),
             } };
             const tag = (i * 31 + ti * 5) % 97;
             const min: ?[]const u8 = if (i % 6 == 0) null else try std.fmt.allocPrint(gpa, "s{d}", .{tag});
             accs[3] = .{ .min_bytes = min };
-            accs[4] = .{ .avg = .{ .sum = v, .count = 1, .isum = @as(i128, @intCast(i)) + ti } };
+            accs[4] = .{ .avg = expr_agg.AvgState.fromFloatVal(v, 1) };
             accs[5] = .{ .max_f = if (i % 4 == 0) null else v };
         }
     }

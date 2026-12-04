@@ -125,33 +125,60 @@ pub fn sumConstantF64(acc: F64Sum, v: f64, n: u64) F64Sum {
     return total;
 }
 
-const VF16 = @Vector(16, f64);
+const VF8 = @Vector(8, f64);
+const VF4 = @Vector(4, f64);
+const VF2 = @Vector(2, f64);
+
+inline fn neumaierVec(
+    comptime N: comptime_int,
+    s: @Vector(N, f64),
+    c: @Vector(N, f64),
+    x: @Vector(N, f64),
+) struct { s: @Vector(N, f64), c: @Vector(N, f64) } {
+    const t = s + x;
+    const cond = @abs(s) >= @abs(x);
+    const big = @select(f64, cond, s, x);
+    const small = @select(f64, cond, x, s);
+    return .{ .s = t, .c = c + ((big - t) + small) };
+}
 
 fn fullBlockF64Sum(block: *const [64]f64) F64Sum {
-    var vsum: VF16 = block[0..16].*;
-    var vcomp: VF16 = @splat(0.0);
-    const inf_v: VF16 = @splat(std.math.inf(f64));
-    var all_finite = @reduce(.And, @abs(vsum) < inf_v);
-    inline for (1..4) |k| {
-        const x: VF16 = block[k * 16 ..][0..16].*;
-        const t = vsum + x;
-        all_finite = all_finite and @reduce(.And, @abs(t) < inf_v);
-        const cond = @abs(vsum) >= @abs(x);
-        const big = @select(f64, cond, vsum, x);
-        const small = @select(f64, cond, x, vsum);
-        vcomp += (big - t) + small;
-        vsum = t;
+    var vsum: VF8 = block[0..8].*;
+    var vcomp: VF8 = @splat(0.0);
+    inline for (1..8) |k| {
+        const step = neumaierVec(8, vsum, vcomp, block[k * 8 ..][0..8].*);
+        vsum = step.s;
+        vcomp = step.c;
     }
-    if (!all_finite) {
+    const inf8: VF8 = @splat(std.math.inf(f64));
+    // Any non-finite intermediate (NaN, +/-Inf, overflow) leaves vsum or vcomp non-finite
+    // permanently under IEEE-754 arithmetic; fall back to exact scalar order when triggered.
+    if (!@reduce(.And, (@abs(vsum) < inf8) & (@abs(vcomp) < inf8))) {
+        @branchHint(.unlikely);
         var acc = F64Sum.init(block[0]);
         for (block[1..]) |v| acc.add(v);
         return acc;
     }
-    const sums: [16]f64 = vsum;
-    const comps: [16]f64 = vcomp;
-    var acc: F64Sum = .{ .sum = sums[0], .comp = comps[0] };
-    for (1..16) |i| {
-        acc.merge(.{ .sum = sums[i], .comp = comps[i] });
+    // Vector tree reduction: 8 -> 4 -> 2 -> 1, carrying all compensation terms.
+    const s4_lo: VF4 = @shuffle(f64, vsum, undefined, [4]i32{ 0, 1, 2, 3 });
+    const s4_hi: VF4 = @shuffle(f64, vsum, undefined, [4]i32{ 4, 5, 6, 7 });
+    const c4_lo: VF4 = @shuffle(f64, vcomp, undefined, [4]i32{ 0, 1, 2, 3 });
+    const c4_hi: VF4 = @shuffle(f64, vcomp, undefined, [4]i32{ 4, 5, 6, 7 });
+    const r4 = neumaierVec(4, s4_lo, c4_lo + c4_hi, s4_hi);
+
+    const s2_lo: VF2 = .{ r4.s[0], r4.s[1] };
+    const s2_hi: VF2 = .{ r4.s[2], r4.s[3] };
+    const c2_lo: VF2 = .{ r4.c[0], r4.c[1] };
+    const c2_hi: VF2 = .{ r4.c[2], r4.c[3] };
+    const r2 = neumaierVec(2, s2_lo, c2_lo + c2_hi, s2_hi);
+
+    var acc: F64Sum = .{ .sum = r2.s[0], .comp = r2.c[0] };
+    acc.merge(.{ .sum = r2.s[1], .comp = r2.c[1] });
+    if (!std.math.isFinite(acc.sum) or !std.math.isFinite(acc.comp)) {
+        @branchHint(.unlikely);
+        var fb = F64Sum.init(block[0]);
+        for (block[1..]) |v| fb.add(v);
+        return fb;
     }
     return acc;
 }

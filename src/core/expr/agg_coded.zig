@@ -1251,7 +1251,7 @@ pub fn foldFloatBatches(
             for (calls, roots, 0..) |call, root, ai| if (root) |r| {
                 const slice = exprFloatValues(call, values[r], table, ai) orelse continue;
                 if (slice.len != n) continue;
-                expr_roots[nexpr] = .{ .ai = ai, .values = slice };
+                expr_roots[nexpr] = .{ .ai = ai, .values = slice, .is_avg = call.func == .avg };
                 nexpr += 1;
             };
             if (nexpr >= 2) {
@@ -1353,6 +1353,7 @@ const FloatRoot = struct {
     ai: usize,
     values: []const f64,
     codes: ?[]const u32 = null,
+    is_avg: bool = false,
 
     inline fn at(self: FloatRoot, r: usize) f64 {
         return if (self.codes) |c| self.values[c[r]] else self.values[r];
@@ -1363,9 +1364,9 @@ const FloatRoot = struct {
     }
 
     /// A DOUBLE column decoded as codes only, read through its dictionary; null for anything else.
-    fn coded(ai: usize, col: Column) ?FloatRoot {
+    fn coded(ai: usize, col: Column, is_avg: bool) ?FloatRoot {
         if (col != .f64 or !col.f64.codesOnly() or col.f64.dict.len == 0) return null;
-        return .{ .ai = ai, .values = col.f64.dict, .codes = col.f64.codes.? };
+        return .{ .ai = ai, .values = col.f64.dict, .codes = col.f64.codes.?, .is_avg = is_avg };
     }
 };
 
@@ -1391,6 +1392,13 @@ fn foldFloatPartials(
     if (comptime @import("builtin").is_test) {
         if (roots.len >= 2) fuse_probe.passes += 1;
     }
+    var any_avg = false;
+    for (roots) |root| {
+        if (root.is_avg) {
+            any_avg = true;
+            break;
+        }
+    }
     const parts = try ra.alloc([]agg.F64Sum, roots.len);
     for (roots, parts) |root, *part| {
         const p = try ra.alloc(agg.F64Sum, space);
@@ -1404,15 +1412,76 @@ fn foldFloatPartials(
         }
         part.* = p;
     }
-    const seen = try ra.alloc(u64, space);
-    @memset(seen, 0);
-    forEachActive(sel, comp.len, struct {
-        fn f(ctx: anytype, r: usize) void {
-            const cp = ctx.comp[r];
-            ctx.seen[cp] += 1;
-            for (ctx.roots, ctx.parts) |root, part| part[cp].add(root.at(r));
+    if (!any_avg) {
+        // Pure SUM(f64/f32): store-only u8 touched flag (8x smaller than u64 counts, zero RMW dependency).
+        const touched = try ra.alloc(u8, space);
+        @memset(touched, 0);
+        if (roots.len == 1 and roots[0].codes == null) {
+            forEachActive(sel, comp.len, struct {
+                fn f(ctx: anytype, r: usize) void {
+                    const cp = ctx.comp[r];
+                    ctx.touched[cp] = 1;
+                    ctx.part[cp].add(ctx.vals[r]);
+                }
+            }.f, .{ .comp = comp, .touched = touched, .part = parts[0], .vals = roots[0].values });
+        } else if (roots.len == 1) {
+            forEachActive(sel, comp.len, struct {
+                fn f(ctx: anytype, r: usize) void {
+                    const cp = ctx.comp[r];
+                    ctx.touched[cp] = 1;
+                    ctx.part[cp].add(ctx.dict[ctx.codes[r]]);
+                }
+            }.f, .{ .comp = comp, .touched = touched, .part = parts[0], .dict = roots[0].values, .codes = roots[0].codes.? });
+        } else {
+            forEachActive(sel, comp.len, struct {
+                fn f(ctx: anytype, r: usize) void {
+                    const cp = ctx.comp[r];
+                    ctx.touched[cp] = 1;
+                    for (ctx.roots, ctx.parts) |root, part| part[cp].add(root.at(r));
+                }
+            }.f, .{ .comp = comp, .touched = touched, .roots = roots, .parts = parts });
         }
-    }.f, .{ .comp = comp, .seen = seen, .roots = roots, .parts = parts });
+        for (roots, parts) |root, part| {
+            for (0..space) |cp| {
+                if (touched[cp] == 0) continue;
+                var local: Accumulator = undefined;
+                const st = statePtr(table, accs, gid_of[cp], root.ai, agg_len, &local);
+                switch (st.*) {
+                    .sum_f => |*s| s.* = part[cp],
+                    else => return error.UnsupportedAggType,
+                }
+                if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], root.ai, agg_len, st.*);
+            }
+        }
+        return;
+    }
+    const seen = try ra.alloc(u32, space);
+    @memset(seen, 0);
+    if (roots.len == 1 and roots[0].codes == null) {
+        forEachActive(sel, comp.len, struct {
+            fn f(ctx: anytype, r: usize) void {
+                const cp = ctx.comp[r];
+                ctx.seen[cp] += 1;
+                ctx.part[cp].add(ctx.vals[r]);
+            }
+        }.f, .{ .comp = comp, .seen = seen, .part = parts[0], .vals = roots[0].values });
+    } else if (roots.len == 1) {
+        forEachActive(sel, comp.len, struct {
+            fn f(ctx: anytype, r: usize) void {
+                const cp = ctx.comp[r];
+                ctx.seen[cp] += 1;
+                ctx.part[cp].add(ctx.dict[ctx.codes[r]]);
+            }
+        }.f, .{ .comp = comp, .seen = seen, .part = parts[0], .dict = roots[0].values, .codes = roots[0].codes.? });
+    } else {
+        forEachActive(sel, comp.len, struct {
+            fn f(ctx: anytype, r: usize) void {
+                const cp = ctx.comp[r];
+                ctx.seen[cp] += 1;
+                for (ctx.roots, ctx.parts) |root, part| part[cp].add(root.at(r));
+            }
+        }.f, .{ .comp = comp, .seen = seen, .roots = roots, .parts = parts });
+    }
     for (roots, parts) |root, part| {
         for (0..space) |cp| {
             if (seen[cp] == 0) continue;
@@ -1460,8 +1529,8 @@ fn bareFloatValues(
         inline else => |c| c.has_nulls,
     };
     if (has_nulls) return null;
-    if (FloatRoot.coded(ai, col)) |root| return root;
-    return .{ .ai = ai, .values = try expr_eval.widenToF64(ra, try materialize(ra, col)) };
+    if (FloatRoot.coded(ai, col, call.func == .avg)) |root| return root;
+    return .{ .ai = ai, .values = try expr_eval.widenToF64(ra, try materialize(ra, col)), .is_avg = call.func == .avg };
 }
 
 /// Two or more bare float sums share one pass. Fewer than two leaves every call on its own path.
@@ -1643,7 +1712,7 @@ fn foldGroupedValue(
 
     // A coded DOUBLE folds through its dictionary, as `foldGroupedNumeric` folds its materialized values.
     if (float_sum and call.arg.? == .col_ref and call.arg.?.col_ref.expr_type == .f64) {
-        if (FloatRoot.coded(ai, arg_col.?)) |root| if (root.rows() == comp.len and try seedable(ra, gid_of)) {
+        if (FloatRoot.coded(ai, arg_col.?, call.func == .avg)) |root| if (root.rows() == comp.len and try seedable(ra, gid_of)) {
             return foldFloatPartials(ra, accs, gid_of, comp, space, agg_len, sel, table, &.{root});
         };
     }
@@ -1692,15 +1761,15 @@ fn foldGroupedNumeric(
     vals_col: Column,
     unsigned_64: bool,
 ) !void {
+    if (vals_col == .f64 and (call.func == .sum or call.func == .avg)) {
+        const one = [_]FloatRoot{.{ .ai = ai, .values = vals_col.f64.values, .is_avg = call.func == .avg }};
+        try foldFloatPartials(ra, accs, gid_of, comp, space, agg_len, sel, table, &one);
+        return;
+    }
     const seen = try ra.alloc(u64, space);
     @memset(seen, 0);
     switch (vals_col) {
         .f64 => |vc| {
-            if (call.func == .sum or call.func == .avg) {
-                const one = [_]FloatRoot{.{ .ai = ai, .values = vc.values }};
-                try foldFloatPartials(ra, accs, gid_of, comp, space, agg_len, sel, table, &one);
-                return;
-            }
             const v = vc.values;
             const is_min = call.func == .min;
             const part = try ra.alloc(f64, space);

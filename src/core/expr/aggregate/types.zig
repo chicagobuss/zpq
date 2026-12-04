@@ -369,6 +369,7 @@ pub const F64Sum = extern struct {
         const s = self.sum;
         const t = s + v;
         if (std.math.isFinite(t)) {
+            @branchHint(.likely);
             const cond = @abs(s) >= @abs(v);
             const big = if (cond) s else v;
             const small = if (cond) v else s;

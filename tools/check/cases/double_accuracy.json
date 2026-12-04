@@ -44,7 +44,7 @@
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, fsum(d) AS sd, fsum(d) / COUNT(d) AS ad FROM '{path}' WHERE k BETWEEN -1010 AND -1001 GROUP BY k ORDER BY k"
+        "sql": "SELECT k, COUNT(*) AS c, COUNT(d) AS cd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) AS sd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) / COUNT(d) AS ad FROM '{path}' WHERE k BETWEEN -1010 AND -1001 GROUP BY k ORDER BY k"
       }
     },
     {
@@ -66,7 +66,7 @@
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, COUNT(*) AS c, fsum(d) AS sd, fsum(d) / COUNT(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k"
+        "sql": "SELECT k, COUNT(*) AS c, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) AS sd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) / COUNT(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k"
       }
     },
     {

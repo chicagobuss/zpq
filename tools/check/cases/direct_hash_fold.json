@@ -103,6 +103,53 @@
       "same": "direct_hash_fold_f64 folds work items in canonical (item, sub) order with Neumaier compensation, so every worker count produces identical bytes and IEEE-754 bits for a fixed memory setting and route."
     },
     {
+      "id": "direct-hash-fold:dbl-k7-exact-all-routes",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ORDERED_PARTS": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 4, "max_memory": "64M"}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, count(d) AS cd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) AS sd, CAST(SUM(CAST(d AS DECIMAL(38, 6))) AS DOUBLE) / count(d) AS ad FROM '{path}' WHERE k = 7 GROUP BY k"
+      }
+    },
+    {
+      "id": "direct-hash-fold:dbl-all-groups-default-exact",
+      "fixture": "g2dbl",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ORDERED_PARTS": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
+        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, count(d) AS cd, fsum(d) AS sd, fsum(d) / NULLIF(count(d), 0) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST"
+      }
+    },
+    {
       "id": "direct-hash-fold:k2-redirect",
       "fixture": "g2int",
       "cli": [

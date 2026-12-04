@@ -2563,6 +2563,10 @@ test "the group-join's cut keeps a NULL group first under NULLS FIRST (review R1
 
 test "GroupJoin: Neumaier compensated DOUBLE sum/avg across partials, signed zero, and bytesFor funding" {
     const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ta = arena_state.allocator();
+
     var bits = [_]u64{3};
     var rank = [_]u32{0};
     const j: Join = .{
@@ -2576,9 +2580,10 @@ test "GroupJoin: Neumaier compensated DOUBLE sum/avg across partials, signed zer
     };
     const keys = try a.alloc(usize, 1);
     keys[0] = 0;
+    const col_arg: @import("../expr/ast.zig").Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
     const calls = try a.alloc(GroupJoin.Call, 2);
-    calls[0] = .{ .func = .sum, .arg = .{ .literal = .{ .f64 = 1.0 } }, .lane = .f64 };
-    calls[1] = .{ .func = .avg, .arg = .{ .literal = .{ .f64 = 1.0 } }, .lane = .f64 };
+    calls[0] = .{ .func = .sum, .arg = col_arg, .lane = .f64 };
+    calls[1] = .{ .func = .avg, .arg = col_arg, .lane = .f64 };
     const outputs = try a.alloc(GroupJoin.Output, 3);
     outputs[0] = .{ .key = 0 };
     outputs[1] = .{ .agg = 0 };
@@ -2587,41 +2592,24 @@ test "GroupJoin: Neumaier compensated DOUBLE sum/avg across partials, signed zer
     // bytesFor must account for 16-byte F64Sum lanes (2 calls * 16B * 2 slots >= 64B).
     try std.testing.expect(GroupJoin.bytesFor(2, calls) >= 2 * 16 * 2);
 
-    const g = try GroupJoin.init(a, &j, keys, calls, outputs, 0);
+    const g = try GroupJoin.init(a, &j, keys, calls, outputs, 2);
     defer g.deinit();
 
-    // Split cancellation [1e16, 1.0] and [-1e16, 2.5] across two partials on slot 0, and [-0.0, -0.0] on slot 1.
-    var p1 = try GroupJoin.Partial.init(g);
-    defer p1.deinit();
-    var p2 = try GroupJoin.Partial.init(g);
-    defer p2.deinit();
+    // Split cancellation [1e16, 1.0] and [-1e16, 2.5] across two row-group partials on slot 0,
+    // and [-0.0, -0.0] across the two row groups on slot 1.
+    const lookup = [_]?usize{0};
+    const slots = [_]u32{ 0, 0, 1 };
+    var sel = try selection.SelectionVector.init(ta, 3);
+    const rg0_vals = [_]f64{ 1e16, 1.0, -0.0 };
+    const rg0_cols = [_]Column{.{ .f64 = .{ .values = &rg0_vals } }};
+    const rg0_batch: filter_eval.Batch = .{ .cols = &rg0_cols, .num_rows = 3 };
+    try g.foldRowGroup(&j, ta, 0, &rg0_batch, &lookup, &sel, &slots);
 
-    p1.seen[0] = 3;
-    p1.has[0][0] = 3;
-    p1.has[1][0] = 3;
-    p1.fs[0][0].add(1e16);
-    p1.fs[0][0].add(1.0);
-    p1.fs[1][0].add(1e16);
-    p1.fs[1][0].add(1.0);
-    p1.n[1][0] = 2;
-    p1.fs[0][1].add(-0.0);
-    p1.fs[1][1].add(-0.0);
-    p1.n[1][1] = 1;
+    const rg1_vals = [_]f64{ -1e16, 2.5, -0.0 };
+    const rg1_cols = [_]Column{.{ .f64 = .{ .values = &rg1_vals } }};
+    const rg1_batch: filter_eval.Batch = .{ .cols = &rg1_cols, .num_rows = 3 };
+    try g.foldRowGroup(&j, ta, 1, &rg1_batch, &lookup, &sel, &slots);
 
-    p2.seen[0] = 3;
-    p2.has[0][0] = 3;
-    p2.has[1][0] = 3;
-    p2.fs[0][0].add(-1e16);
-    p2.fs[0][0].add(2.5);
-    p2.fs[1][0].add(-1e16);
-    p2.fs[1][0].add(2.5);
-    p2.n[1][0] = 2;
-    p2.fs[0][1].add(-0.0);
-    p2.fs[1][1].add(-0.0);
-    p2.n[1][1] = 1;
-
-    g.merge(&p1);
-    g.merge(&p2);
     const rows = try g.rows(&j, a);
     defer a.free(rows);
     defer for (rows) |row| a.free(row);

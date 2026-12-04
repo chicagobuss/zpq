@@ -371,7 +371,14 @@ def check_exhaustive_nan(binary, directory, references=None, jobs_list=(1, 2, 16
                 ref_nans[rname] = compare_typed(rsnap, forced_snap, key_cols=1, nan_equiv_cols=nan_cols,
                                                 require_same_order=False,
                                                 label=f"exh-forced-vs-{rname}:{enc}:j{jobs}")
-            if auto_nan == 0:
+            both_nan_cells = sum(
+                1
+                for row in forced_snap.rows
+                for idx, (name, typ) in enumerate(forced_snap.schema_types)
+                if name in nan_cols and typ in ("float", "double")
+                and isinstance(row[idx], bytes) and math.isnan(_unpack_float_raw(row[idx], len(row[idx])))
+            )
+            if both_nan_cells == 0:
                 raise AssertionError(f"exhaustive {enc} j{jobs}: expected both-NaN cells to occur")
             for rname, n in ref_nans.items():
                 if n != auto_nan:

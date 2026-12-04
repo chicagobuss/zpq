@@ -74,7 +74,11 @@ const Kind = union(enum) {
     }
 };
 
-const Col = struct { name: []const u8, kind: Kind, optional: bool };
+pub const RunOptions = struct {
+    preserve_required_i64: bool = false,
+};
+
+const Col = struct { name: []const u8, kind: Kind, optional: bool, required_i64: bool = false };
 
 /// Rows in one or more Parquet files, all with the columns `cols`.
 const Dataset = struct {
@@ -89,6 +93,7 @@ const Run = struct {
     dir: []const u8,
     stager: Stager,
     leaves: []const []const u8,
+    preserve_required_i64: bool = false,
     next_file: usize = 0,
     /// The first branch's own column names: what the combination's result is called.
     names: []const []const u8 = &.{},
@@ -144,24 +149,25 @@ const Run = struct {
             return error.SetOperationColumns;
         }
         const kinds = try self.unify(left.cols, right.cols);
+        const keep_req = try self.unifyKeepRequired(left.cols, right.cols);
         switch (op) {
             .union_all => {
-                const l = try self.prepare(left, kinds, null);
-                const r = try self.prepare(right, kinds, null);
+                const l = try self.prepareWith(left, kinds, keep_req, null);
+                const r = try self.prepareWith(right, kinds, keep_req, null);
                 const files = try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files });
                 return .{ .files = files, .cols = l.cols, .prepared = true };
             },
             .union_distinct => {
-                const l = try self.prepare(left, kinds, null);
-                const r = try self.prepare(right, kinds, null);
+                const l = try self.prepareWith(left, kinds, keep_req, null);
+                const r = try self.prepareWith(right, kinds, keep_req, null);
                 const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
                 const out = try self.path("u");
                 try self.stager.stage(self.stager.ptr, try self.format("SELECT DISTINCT {s} FROM '{s}'", .{ try self.columnList(kinds.len), source }), out, false);
                 return self.single(out, l.cols);
             },
             .intersect, .except => {
-                const l = try self.prepare(left, kinds, 0);
-                const r = try self.prepare(right, kinds, 1);
+                const l = try self.prepareWith(left, kinds, keep_req, 0);
+                const r = try self.prepareWith(right, kinds, keep_req, 1);
                 const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
                 const keep = if (op == .intersect) "min(zpq_side) = 0 AND max(zpq_side) = 1" else "max(zpq_side) = 0";
                 const list = try self.columnList(kinds.len);
@@ -179,7 +185,16 @@ const Run = struct {
         const written = try readColumns(self.arena, out);
         // The kinds are the operands' (a writer may say an INT64 where a cast said BIGINT, and the reverse).
         const merged = try self.arena.alloc(Col, cols.len);
-        for (merged, cols, written) |*m, c, w| m.* = .{ .name = w.name, .kind = c.kind, .optional = w.optional };
+        const kept = try self.arena.alloc(bool, cols.len);
+        for (cols, written, kept) |c, w, *k| k.* = self.preserve_required_i64 and c.required_i64 and w.required_i64;
+        for (merged, cols, written, kept) |*m, c, w, keep| {
+            m.* = .{
+                .name = w.name,
+                .kind = c.kind,
+                .optional = if (keep) false else w.optional,
+                .required_i64 = keep,
+            };
+        }
         return .{ .files = files, .cols = merged, .prepared = false };
     }
 
@@ -223,19 +238,35 @@ const Run = struct {
         return out;
     }
 
+    fn unifyKeepRequired(self: *Run, a: []const Col, b: []const Col) ![]const bool {
+        const kept = try self.arena.alloc(bool, a.len);
+        for (a, b, kept) |x, y, *keep| {
+            keep.* = self.preserve_required_i64 and x.required_i64 and y.required_i64;
+        }
+        return kept;
+    }
+
     /// `ds` with every column `c{j}` of kind `kinds[j]`, castable ones nullable (the files of one scan must agree on
     /// it), and `zpq_side` after them when `tag` is given. A pass per file, unless the files already are that.
-    fn prepare(self: *Run, ds: Dataset, kinds: []const Kind, tag: ?i64) !Dataset {
+    fn prepareWith(self: *Run, ds: Dataset, kinds: []const Kind, keep_req: ?[]const bool, tag: ?i64) !Dataset {
         var same = ds.prepared and tag == null;
-        if (same) for (ds.cols, kinds) |c, k| if (!c.kind.eql(k)) {
-            same = false;
+        if (same) for (ds.cols, kinds, 0..) |c, k, j| {
+            const keep = if (keep_req) |kr| kr[j] else (self.preserve_required_i64 and c.required_i64 and k == .int);
+            const want_optional = if (keep) false else switch (k) {
+                .plain => c.optional,
+                else => true,
+            };
+            if (!c.kind.eql(k) or c.optional != want_optional) same = false;
         };
         if (same) return ds;
         var select: std.ArrayList(u8) = .empty;
         for (ds.cols, kinds, 0..) |c, k, j| {
             if (j > 0) try select.appendSlice(self.arena, ", ");
             const source = if (ds.prepared) try self.format("c{d}", .{j}) else try quoted(self.arena, c.name);
-            switch (k) {
+            const keep = if (keep_req) |kr| kr[j] else (self.preserve_required_i64 and c.required_i64 and k == .int);
+            if (keep) {
+                try select.appendSlice(self.arena, source);
+            } else switch (k) {
                 .int => try select.print(self.arena, "TRY_CAST({s} AS BIGINT)", .{source}),
                 .double => try select.print(self.arena, "TRY_CAST({s} AS DOUBLE)", .{source}),
                 .varchar => try select.print(self.arena, "TRY_CAST({s} AS VARCHAR)", .{source}),
@@ -248,14 +279,18 @@ const Run = struct {
         }
         if (tag) |t| try select.print(self.arena, ", {d} AS zpq_side", .{t});
         const cols = try self.arena.alloc(Col, ds.cols.len);
-        for (cols, ds.cols, kinds, 0..) |*c, was, k, j| c.* = .{
-            .name = try self.format("c{d}", .{j}),
-            .kind = k,
-            .optional = switch (k) {
-                .plain => was.optional,
-                else => true,
-            },
-        };
+        for (cols, ds.cols, kinds, 0..) |*c, was, k, j| {
+            const keep = if (keep_req) |kr| kr[j] else (self.preserve_required_i64 and was.required_i64 and k == .int);
+            c.* = .{
+                .name = try self.format("c{d}", .{j}),
+                .kind = k,
+                .optional = if (keep) false else switch (k) {
+                    .plain => was.optional,
+                    else => true,
+                },
+                .required_i64 = keep,
+            };
+        }
         const files = try self.arena.alloc([]const u8, ds.files.len);
         for (ds.files, files) |f, *out| {
             out.* = try self.path("p");
@@ -310,6 +345,8 @@ pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]const Col {
         .name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]),
         .kind = try classify(arena, leaf),
         .optional = leaf.repetition != .REQUIRED,
+        .required_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
+            leaf.logical_type == null and leaf.converted_type == null,
     };
     return cols;
 }
@@ -401,8 +438,46 @@ fn readsFrom(leaves: []const []const u8, dir: []const u8) bool {
     return false;
 }
 
-/// Run the combination `compound` writes and give the result to `stager.finish`. `dir_hint` is a directory on the
-/// filesystem the result goes to (or null for the system's temporary one), where the scratch directory is made.
+/// Shared scratch-directory path builder for setops, windows, CTEs, and NTILE stage rewrites.
+pub fn scratchDirPath(
+    arena: std.mem.Allocator,
+    leaves: []const []const u8,
+    dir_hint: ?[]const u8,
+    prefix: []const u8,
+) ![]const u8 {
+    const is_win = @import("builtin").os.tag == .windows;
+    const parent = if (is_win)
+        try scratchParentWindows(arena, leaves, dir_hint)
+    else
+        scratchParent(leaves, dir_hint);
+    const pid: u32 = if (is_win) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
+    const name = try std.fmt.allocPrint(arena, "{s}{d}", .{ prefix, pid });
+    return if (is_win)
+        windowsScratchJoin(arena, parent, name)
+    else
+        std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, parent, "/"), name });
+}
+
+/// Create a validated scratch directory for staged queries (no quotes or `*` that would break SQL paths).
+pub fn makeScratchDir(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    leaves: []const []const u8,
+    dir_hint: ?[]const u8,
+    prefix: []const u8,
+    quote_err_msg: []const u8,
+    stager: Stager,
+) ![]const u8 {
+    const dir = try scratchDirPath(arena, leaves, dir_hint, prefix);
+    if (std.mem.indexOfAny(u8, dir, "'*\"") != null) {
+        stager.say(quote_err_msg);
+        return error.BadArgs;
+    }
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    return dir;
+}
+
+/// Run the combination `compound` writes and give the result to `stager.finish`.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -410,34 +485,47 @@ pub fn run(
     dir_hint: ?[]const u8,
     stager: Stager,
 ) !void {
+    return runWith(gpa, io, compound, dir_hint, stager, .{});
+}
+
+/// Run the combination `compound` writes with explicit preservation options.
+pub fn runWith(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    compound: sql_setops.Compound,
+    dir_hint: ?[]const u8,
+    stager: Stager,
+    opts: RunOptions,
+) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parent = if (@import("builtin").os.tag == .windows)
-        try scratchParentWindows(arena, compound.leaves, dir_hint)
-    else
-        scratchParent(compound.leaves, dir_hint);
-    const pid: u32 = if (@import("builtin").os.tag == .windows) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
-    const dir = if (@import("builtin").os.tag == .windows)
-        try windowsScratchJoin(arena, parent, try std.fmt.allocPrint(arena, ".zpq-setop-{d}", .{pid}))
-    else
-        try std.fmt.allocPrint(arena, "{s}/.zpq-setop-{d}", .{ std.mem.trimEnd(u8, parent, "/"), pid });
-    // The directory's name goes into queries as a quoted path with a wildcard.
-    if (std.mem.indexOfAny(u8, dir, "'*\"") != null) {
-        stager.say("sql: set operations keep their scratch files beside the output; its directory name may not contain a quote or a *\n");
-        return error.BadArgs;
-    }
-    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const dir = try makeScratchDir(
+        arena,
+        io,
+        compound.leaves,
+        dir_hint,
+        ".zpq-setop-",
+        "sql: set operations keep their scratch files beside the output; " ++
+            "its directory name may not contain a quote or a *\n",
+        stager,
+    );
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
-    var state: Run = .{ .arena = arena, .dir = dir, .stager = stager, .leaves = compound.leaves };
+    var state: Run = .{
+        .arena = arena,
+        .dir = dir,
+        .stager = stager,
+        .leaves = compound.leaves,
+        .preserve_required_i64 = opts.preserve_required_i64,
+    };
     var result = try state.evalNode(compound.root);
     // A single branch (one grouping set) has not been through the pass that names its columns `c0`, `c1`, ...
     if (!result.prepared) {
         const kinds = try arena.alloc(Kind, result.cols.len);
         for (result.cols, kinds) |c, *k| k.* = c.kind;
-        result = try state.prepare(result, kinds, null);
+        result = try state.prepareWith(result, kinds, null, null);
     }
     const source = try state.glob(result.files);
 
@@ -527,4 +615,34 @@ test "review_windows: scratch uses the Windows temporary directory" {
         .leaves = &.{},
     };
     try std.testing.expectEqualStrings("\\\\?\\C:\\scratch\\raw1.parquet", try state.path("raw"));
+}
+
+test "preserve_required_i64 keeps non-nullable INT64 only when all unified sides require it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var state: Run = .{
+        .arena = a,
+        .dir = "/tmp",
+        .stager = .{ .ptr = undefined, .stage = undefined, .finish = undefined, .say = silent },
+        .leaves = &.{},
+        .preserve_required_i64 = true,
+    };
+    const req = [_]Col{.{ .name = "cnt", .kind = .int, .optional = false, .required_i64 = true }};
+    const opt = [_]Col{.{ .name = "cnt", .kind = .int, .optional = true, .required_i64 = false }};
+    const k_both_req = try state.unifyKeepRequired(&req, &req);
+    try std.testing.expect(k_both_req[0]);
+    const k_mixed = try state.unifyKeepRequired(&req, &opt);
+    try std.testing.expect(!k_mixed[0]);
+
+    // A prepared REQUIRED column must match when both keep_req=true, and re-prepare when keep_req=false.
+    const ds_req: Dataset = .{ .files = &.{"/tmp/a.parquet"}, .cols = &.{.{
+        .name = "c0",
+        .kind = .int,
+        .optional = false,
+        .required_i64 = true,
+    }}, .prepared = true };
+    const kinds = [_]Kind{.int};
+    const reused = try state.prepareWith(ds_req, &kinds, k_both_req, null);
+    try std.testing.expectEqualStrings("/tmp/a.parquet", reused.files[0]);
 }

@@ -34,8 +34,7 @@ const Diag = zpq.core.diag.Diag;
 
 const usage_text = @embedFile("help.txt");
 const setops = @import("setops.zig");
-const windows = @import("windows.zig");
-const cte = @import("cte.zig");
+const stages = @import("stages.zig");
 
 var machine_diagnostics = false;
 var diagnostic_buffer: [16 * 1024]u8 = undefined;
@@ -292,6 +291,9 @@ const QueryOptions = struct {
     protect: []const []const u8 = &.{},
     /// A set operation's branch: refuses an input that is this output, before it reads anything.
     refuse_output: ?[]const u8 = null,
+    /// Internal stage-rewrite flags set by `stages.zig` across lowered multi-stage dispatches.
+    preserve_required_i64: bool = false,
+    in_stage_rewrite: bool = false,
     /// A set operation's branch: receives the input files the query expanded to.
     collect_inputs: ?*std.ArrayList([]const u8) = null,
 
@@ -582,6 +584,7 @@ const SetopStager = struct {
         const self: *SetopStager = @ptrCast(@alignCast(ptr));
         var o = stageOptions(self.options.*, sql, out, leaf);
         if (leaf) o.collect_inputs = &self.collected;
+        if (self.cte_dir != null and leaf) o.preserve_required_i64 = self.options.preserve_required_i64;
         if (leaf and self.cte_dir != null and self.readsScratch(sql)) parquetInputs(&o);
         try runParsed(self.init, &o, self.diag, self.arena);
     }
@@ -601,6 +604,43 @@ const SetopStager = struct {
     }
 };
 
+const StageHost = struct {
+    init: std.process.Init,
+    options: *const QueryOptions,
+    diag: *Diag,
+    arena: std.mem.Allocator,
+    names: ColumnNames,
+    stager: *SetopStager,
+
+    fn host(self: *StageHost) stages.Host {
+        return .{
+            .ctx = self,
+            .run_rewritten = runRewritten,
+            .table_columns = tableColumns,
+            .set_cte_dir = setCteDir,
+        };
+    }
+
+    fn runRewritten(ctx: *anyopaque, sql: []const u8, preserve_required_i64: bool) anyerror!void {
+        const self: *StageHost = @ptrCast(@alignCast(ctx));
+        var o = self.options.*;
+        o.query = sql;
+        o.preserve_required_i64 = preserve_required_i64;
+        o.in_stage_rewrite = true;
+        try runParsed(self.init, &o, self.diag, self.arena);
+    }
+
+    fn tableColumns(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
+        const self: *StageHost = @ptrCast(@alignCast(ctx));
+        return ColumnNames.of(&self.names, arena, table);
+    }
+
+    fn setCteDir(ctx: *anyopaque, dir: ?[]const u8) void {
+        const self: *StageHost = @ptrCast(@alignCast(ctx));
+        self.stager.cte_dir = dir;
+    }
+};
+
 /// How the query's text is admitted (`sql_parser.Admit`): the depth limit and the memory its parse may hold, which is
 /// the query's `--max-memory`. A query of zpq's own writing (a set operation's combining query) is held to neither.
 fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.core.expr.sql_parser.Admit {
@@ -610,19 +650,6 @@ fn admission(options: *const QueryOptions, env: std.process.Environ) zpq.core.ex
         .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env),
         .knob = .flag,
     };
-}
-
-/// The text of a staged query that the user wrote (every CTE and derived table, the outer query, a set operation's
-/// branches and its trailing clauses), admitted before the first stage runs: a refusal then costs no stage's work, and
-/// exits as every refusal before execution does. Each is admitted again as it runs, for what a rewrite changes.
-fn preflight(
-    arena: std.mem.Allocator,
-    options: *const QueryOptions,
-    env: std.process.Environ,
-    texts: []const []const u8,
-) !void {
-    const admit = admission(options, env);
-    for (texts) |text| try zpq.core.expr.sql_parser.admitText(arena, text, admit);
 }
 
 /// The options a set operation runs one of its queries into the scratch file `out` with: the user's execution
@@ -645,6 +672,8 @@ fn stageOptions(base: QueryOptions, sql: []const u8, out: []const u8, leaf: bool
     o.internal_text = !leaf;
     // A branch may not read the file the user's query will write.
     o.refuse_output = if (leaf) base.output else null;
+    o.preserve_required_i64 = false;
+    o.in_stage_rewrite = base.in_stage_rewrite;
     if (!leaf) parquetInputs(&o);
     return o;
 }
@@ -742,21 +771,6 @@ const ColumnNames = struct {
     }
 };
 
-fn planCte(arena: std.mem.Allocator, sql: []const u8, dir: []const u8) !?zpq.core.expr.sql_cte.Plan {
-    return zpq.core.expr.sql_cte.plan(arena, sql, dir) catch |err| {
-        switch (err) {
-            error.CteRecursive => diagnosticPrint("sql: WITH RECURSIVE is not supported\n", .{}),
-            error.CteDuplicate => diagnosticPrint("sql: two CTEs of one WITH have the same name\n", .{}),
-            error.CteCircular => diagnosticPrint("sql: a CTE reads itself; only WITH RECURSIVE may, which is not supported\n", .{}),
-            error.LateralNotSupported => diagnosticPrint("sql: LATERAL (a subquery in FROM that reads the tables beside it) is not supported\n", .{}),
-            error.SqlParseError => diagnosticPrint("sql: a WITH list or a subquery's alias in FROM does not parse\n", .{}),
-            error.QueryTooDeep => diagnosticPrint("sql: CTEs, subqueries in FROM and parentheses nest deeper than zpq reads: {d} levels, or what this thread's stack holds\n", .{zpq.core.expr.sql_setops.max_nesting}),
-            error.OutOfMemory => {},
-        }
-        return err;
-    };
-}
-
 /// The query `options` describe. A set operation runs its branches through here too, on copies of the options.
 fn runParsed(
     init: std.process.Init,
@@ -825,42 +839,63 @@ fn runParsedOnce(
     // `COLUMNS(...)` select items are written out once per column they name, which the footer says.
     var column_schemas: engine.join.LocalSchemas = .{ .arena = arena, .ctx = ctx };
     defer column_schemas.deinit();
-    // CTEs and subqueries in FROM run first, as queries of their own into scratch files the query then reads.
-    if (comptime build_options.enable_sql) if (options.query) |q| {
-        const clean = try zpq.core.expr.sql_parser.stripComments(arena, q);
-        const sql_cte = zpq.core.expr.sql_cte;
-        if (try planCte(arena, clean, "") != null) {
-            if (explain) {
-                diagnosticPrint("zpq query: --explain is not supported for a query with CTEs or subqueries in FROM\n", .{});
-                return error.BadArgs;
-            }
-            const out_dir: ?[]const u8 = if (output) |o| blk: {
-                if (std.mem.eql(u8, o, "-") or std.mem.startsWith(u8, o, "s3://")) break :blk null;
-                break :blk std.fs.path.dirname(o) orelse ".";
-            } else null;
-            const dir = try cte.scratchDir(arena, clean, out_dir);
-            const plan: sql_cte.Plan = (try planCte(arena, clean, dir)).?;
-            var texts: std.ArrayList([]const u8) = .empty;
-            for (plan.stages) |stage| try texts.append(arena, stage.sql);
-            try texts.append(arena, plan.sql);
-            try preflight(arena, options, env, texts.items);
-            var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena, .cte_dir = dir };
-            return cte.run(gpa, io, plan, dir, stager.interface());
+    if (options.query != null) {
+        if (inputs_raw.items.len > 0) {
+            diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
+            return error.BadArgs;
         }
-    };
+        if (select != null or aggregate != null or filter != null or columns_csv != null or options.group_by != null or options.column_order != null) {
+            diagnosticPrint("zpq query: --query is mutually exclusive with --select / --aggregate / --filter / --columns / --group-by / --column-order\n", .{});
+            return error.BadArgs;
+        }
+    } else {
+        if (inputs_raw.items.len == 0) {
+            diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
+            return error.BadArgs;
+        }
+        if (aggregate != null and (select != null or columns_csv != null)) {
+            diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
+            return error.BadArgs;
+        }
+        if (options.group_by != null and (select != null or columns_csv != null)) {
+            diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
+            return error.BadArgs;
+        }
+        if (options.column_order != null and options.group_by == null) {
+            diagnosticPrint("zpq query: --column-order requires --group-by\n", .{});
+            return error.BadArgs;
+        }
+    }
+    const max_memory = options.max_memory;
     const query: ?[]const u8 = if (comptime build_options.enable_sql) if (options.query) |q| blk: {
-        var names: ColumnNames = .{ .schemas = &column_schemas, .io = io, .env = env, .diag = diag };
-        // Comments are gone first: a COLUMNS( in one is no call.
-        const clean = try zpq.core.expr.sql_parser.stripComments(arena, q);
-        break :blk zpq.core.expr.sql_columns.expand(arena, clean, .{ .ctx = &names, .names = ColumnNames.of }) catch |err| {
-            switch (err) {
-                error.ColumnsNotSupported => diagnosticPrint("sql: COLUMNS(...) is supported as select items over one local table, a regular expression or * [EXCLUDE (...)] (not REPLACE or RENAME), once in an item\n", .{}),
-                error.ColumnsNoMatch => diagnosticPrint("sql: no column matches COLUMNS(...)\n", .{}),
-                error.ColumnsExcludeMissing => diagnosticPrint("sql: a column in the EXCLUDE list of COLUMNS(...) is not found\n", .{}),
-                else => {},
-            }
-            return err;
+        var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena };
+        var host_state: StageHost = .{
+            .init = init,
+            .options = options,
+            .diag = diag,
+            .arena = arena,
+            .names = .{ .schemas = &column_schemas, .io = io, .env = env, .diag = diag },
+            .stager = &stager,
         };
+        const outcome = try stages.dispatch(.{
+            .gpa = gpa,
+            .io = io,
+            .env = env,
+            .diag = diag,
+            .arena = arena,
+            .raw_query = q,
+            .output = output,
+            .explain = explain,
+            .max_memory = max_memory orelse zpq.core.system.discoverAvailableMemory(env),
+            .internal_text = options.internal_text,
+            .preserve_required_i64 = options.preserve_required_i64,
+            .in_stage_rewrite = options.in_stage_rewrite,
+            .admit = admission(options, env),
+            .stager = stager.interface(),
+            .host = host_state.host(),
+        });
+        if (outcome.handled) return;
+        break :blk outcome.query;
     } else null else options.query;
     const fsync = options.fsync;
     const codec = options.codec;
@@ -875,7 +910,6 @@ fn runParsedOnce(
     const format = options.format;
     const summary = options.summary;
     var limit = options.limit;
-    const max_memory = options.max_memory;
     const row_group = options.row_group;
     var group_by = options.group_by;
     var plan_source: ?engine.types.bound_plan.Source = null;
@@ -890,123 +924,6 @@ fn runParsedOnce(
     csv_opts.nulls = options.csv_nulls.items;
     csv_opts.types = options.csv_types.items;
     var csv_report: engine.csv_write.Report = .{};
-
-    if (query != null) {
-        if (inputs_raw.items.len > 0) {
-            diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
-            return error.BadArgs;
-        }
-        if (select != null or aggregate != null or filter != null or columns_csv != null or group_by != null or column_order != null) {
-            diagnosticPrint("zpq query: --query is mutually exclusive with --select / --aggregate / --filter / --columns / --group-by / --column-order\n", .{});
-            return error.BadArgs;
-        }
-    } else {
-        if (inputs_raw.items.len == 0) {
-            diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
-            return error.BadArgs;
-        }
-        if (aggregate != null and (select != null or columns_csv != null)) {
-            diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
-            return error.BadArgs;
-        }
-        if (group_by != null and (select != null or columns_csv != null)) {
-            diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
-            return error.BadArgs;
-        }
-        if (column_order != null and group_by == null) {
-            diagnosticPrint("zpq query: --column-order requires --group-by\n", .{});
-            return error.BadArgs;
-        }
-    }
-    if (comptime build_options.enable_sql) if (query) |q| {
-        const stripped = try zpq.core.expr.sql_parser.stripComments(arena, q);
-        const combination = zpq.core.expr.sql_setops.split(arena, stripped) catch |err| {
-            switch (err) {
-                error.SetOperationAll => diagnosticPrint("sql: INTERSECT ALL and EXCEPT ALL are not supported yet\n", .{}),
-                error.SetOperationByName => diagnosticPrint("sql: UNION BY NAME is not supported yet\n", .{}),
-                error.SetOperationOrder => diagnosticPrint("sql: an ORDER BY, LIMIT or OFFSET before a set operator needs the SELECT in parentheses\n", .{}),
-                error.SetOperationNesting => diagnosticPrint("sql: a parenthesized set operation with its own ORDER BY, LIMIT or OFFSET is not supported yet\n", .{}),
-                error.QueryTooDeep => diagnosticPrint("sql: parenthesized set operations nest deeper than zpq reads: more than {d} levels\n", .{zpq.core.expr.sql_setops.max_nesting}),
-                else => {},
-            }
-            return err;
-        };
-        const sets = if (combination != null) null else zpq.core.expr.sql_grouping.expand(arena, stripped) catch |err| {
-            switch (err) {
-                error.GroupingSetsKey => diagnosticPrint("sql: a grouping key that a grouping set leaves out must be a column\n", .{}),
-                error.GroupingSetsDistinct => diagnosticPrint("sql: SELECT DISTINCT with ROLLUP, CUBE or GROUPING SETS is not supported yet\n", .{}),
-                error.GroupingSetsNesting => diagnosticPrint("sql: ROLLUP or CUBE inside GROUPING SETS is not supported yet\n", .{}),
-                error.GroupingSetsGrouping => diagnosticPrint("sql: GROUPING is supported as a select item of its own, of grouping keys written as they are in the GROUP BY\n", .{}),
-                error.GroupingSetsTooMany => diagnosticPrint("sql: ROLLUP, CUBE and GROUPING SETS make at most {d} grouping sets\n", .{zpq.core.expr.sql_grouping.max_sets}),
-                error.GroupingSetsQualify => diagnosticPrint("sql: QUALIFY with ROLLUP, CUBE or GROUPING SETS is not supported\n", .{}),
-                else => {},
-            }
-            return err;
-        };
-        if (combination == null and sets == null and zpq.core.expr.sql_windows.mentions(stripped)) {
-            if (explain) {
-                diagnosticPrint("zpq query: --explain is not supported for a query with window functions\n", .{});
-                return error.BadArgs;
-            }
-            // A star beside a window call is the columns it stands for: the stages are planned around them.
-            var star_names: ColumnNames = .{ .schemas = &column_schemas, .io = io, .env = env, .diag = diag };
-            const starred = zpq.core.expr.sql_columns.expandStars(arena, stripped, .{ .ctx = &star_names, .names = ColumnNames.of }) catch |err| {
-                switch (err) {
-                    error.ColumnsNotSupported => diagnosticPrint("sql: SELECT * with a window function needs one local table\n", .{}),
-                    error.ColumnsExcludeMissing => diagnosticPrint("sql: a column in the EXCLUDE list of * is not found\n", .{}),
-                    else => {},
-                }
-                return err;
-            };
-            const text = (try zpq.core.expr.sql_parser.parserText(arena, starred)) orelse {
-                diagnosticPrint("sql: window functions are not supported with typed literals, ILIKE or GROUP BY ALL yet\n", .{});
-                return error.WindowNotSupported;
-            };
-            var why: zpq.core.expr.sql_windows.Refusal = .{};
-            const plan = zpq.core.expr.sql_windows.buildWith(
-                arena,
-                text,
-                &why,
-                zpq.core.expr.sql_columns.tableColumns(arena, starred, .{
-                    .ctx = &star_names,
-                    .names = ColumnNames.of,
-                }),
-                admission(options, env),
-            ) catch |err| {
-                switch (err) {
-                    error.WindowNotSupported => diagnosticPrint("sql: {s}\n", .{why.text()}),
-                    error.SelectAliasRequired => diagnosticPrint("sql: a select item of a window query needs an alias (AS name)\n", .{}),
-                    else => {},
-                }
-                return err;
-            };
-            var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena };
-            const out_dir: ?[]const u8 = if (output) |o| blk: {
-                if (std.mem.eql(u8, o, "-") or std.mem.startsWith(u8, o, "s3://")) break :blk null;
-                break :blk std.fs.path.dirname(o) orelse ".";
-            } else null;
-            return windows.run(gpa, io, plan, out_dir, stager.interface(), max_memory orelse zpq.core.system.discoverAvailableMemory(env));
-        }
-        if (combination orelse sets) |compound| {
-            if (explain) {
-                diagnosticPrint("zpq query: --explain is not supported for a set operation\n", .{});
-                return error.BadArgs;
-            }
-            var texts: std.ArrayList([]const u8) = .empty;
-            try texts.appendSlice(arena, compound.leaves);
-            if (compound.tail.len > 0) try texts.append(
-                arena,
-                try std.fmt.allocPrint(arena, "SELECT 1 FROM 't' {s}", .{compound.tail}),
-            );
-            try preflight(arena, options, env, texts.items);
-            var stager: SetopStager = .{ .init = init, .options = options, .diag = diag, .arena = arena };
-            const out_dir: ?[]const u8 = if (output) |o| blk: {
-                if (std.mem.eql(u8, o, "-") or std.mem.startsWith(u8, o, "s3://")) break :blk null;
-                break :blk std.fs.path.dirname(o) orelse ".";
-            } else null;
-            return setops.run(gpa, io, compound, out_dir, stager.interface());
-        }
-    };
 
     if (bloom_filters.items.len > 0 and output == null) {
         diagnosticPrint("zpq query: --bloom-filter requires --output\n", .{});

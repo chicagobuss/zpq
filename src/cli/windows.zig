@@ -20,21 +20,16 @@ pub fn run(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parent = if (@import("builtin").os.tag == .windows)
-        try setops.scratchParentWindows(arena, &.{plan.input_sql}, dir_hint)
-    else
-        setops.scratchParent(&.{plan.input_sql}, dir_hint);
-    const pid: u32 = if (@import("builtin").os.tag == .windows) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
-    const dir = if (@import("builtin").os.tag == .windows)
-        try setops.windowsScratchJoin(arena, parent, try std.fmt.allocPrint(arena, ".zpq-window-{d}", .{pid}))
-    else
-        try std.fmt.allocPrint(arena, "{s}/.zpq-window-{d}", .{ std.mem.trimEnd(u8, parent, "/"), pid });
-    // The directory's name goes into queries as a quoted path.
-    if (std.mem.indexOfAny(u8, dir, "'*\"") != null) {
-        stager.say("sql: window functions keep their scratch files beside the output; its directory name may not contain a quote or a *\n");
-        return error.BadArgs;
-    }
-    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const dir = try setops.makeScratchDir(
+        arena,
+        io,
+        &.{plan.input_sql},
+        dir_hint,
+        ".zpq-window-",
+        "sql: window functions keep their scratch files beside the output; " ++
+            "its directory name may not contain a quote or a *\n",
+        stager,
+    );
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
     const trace = std.c.getenv("ZPQ_WINDOW_TRACE") != null;

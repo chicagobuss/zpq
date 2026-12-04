@@ -7,11 +7,7 @@ const setops = @import("setops.zig");
 
 /// The scratch directory a query's stages go in: `.zpq-cte-PID` where a set operation would put its own.
 pub fn scratchDir(arena: std.mem.Allocator, sql: []const u8, dir_hint: ?[]const u8) ![]const u8 {
-    const windows = @import("builtin").os.tag == .windows;
-    const parent = if (windows) try setops.scratchParentWindows(arena, &.{sql}, dir_hint) else setops.scratchParent(&.{sql}, dir_hint);
-    const pid: u32 = if (windows) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
-    const name = try std.fmt.allocPrint(arena, ".zpq-cte-{d}", .{pid});
-    return if (windows) setops.windowsScratchJoin(arena, parent, name) else std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, parent, "/"), name });
+    return setops.scratchDirPath(arena, &.{sql}, dir_hint, ".zpq-cte-");
 }
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const u8, stager: setops.Stager) !void {

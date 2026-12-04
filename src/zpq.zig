@@ -58,6 +58,10 @@ pub const core = struct {
             @import("core/expr/sql_windows.zig")
         else
             struct {};
+        pub const stage_plan = if (@import("build_options").enable_sql)
+            @import("core/expr/stage_plan.zig")
+        else
+            struct {};
         pub const sql_grouping = @import("core/expr/sql_grouping.zig");
         pub const sql_join = if (@import("build_options").enable_sql)
             @import("core/expr/sql_join.zig")

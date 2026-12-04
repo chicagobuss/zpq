@@ -2,6 +2,7 @@
 const std = @import("std");
 const rank = @import("rank.zig");
 const hw = @import("../core/hw.zig");
+const memory = @import("../core/memory.zig");
 const spawn = @import("../core/spawn.zig");
 const worker_stack = @import("../core/scan/types.zig").WORKER_STACK_SIZE;
 const builtin = @import("builtin");
@@ -75,9 +76,55 @@ const Sort = struct {
     }
 };
 
+/// Upper bound on temporary storage allocated by `sort` for `len` entries and `workers_in` workers.
+pub fn workBytes(len: usize, workers_in: usize) usize {
+    if (len < 2 or workers_in <= 1) return 0;
+    const workers = @min(len, workers_in);
+    const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+    const bytes = len *| @sizeOf(Entry);
+    const bucket_count = @min(len, @max(workers, std.math.divCeil(usize, bytes, cache) catch len));
+    const histogram_len = workers *| bucket_count;
+    const sample_count = @min(len, bucket_count *| workers);
+    return bytes +|
+        sample_count *| @sizeOf(Entry) +|
+        (bucket_count -| 1) *| @sizeOf(Entry) +|
+        histogram_len *| @sizeOf(usize) +|
+        bucket_count *| @sizeOf(usize) +|
+        workers *| @sizeOf(Sort.Task);
+}
+
+/// Derives the largest worker count whose `workBytes` fit in `available_bytes`, falling back to `1`.
+pub fn fundedWorkers(len: usize, requested: usize, available_bytes: usize) usize {
+    const top = @min(len, @max(@as(usize, 1), requested));
+    var w = top;
+    while (w >= 2) : (w -= 1) {
+        if (workBytes(len, w) <= available_bytes) return w;
+    }
+    return 1;
+}
+
 /// The allocator must be ledger-charged. On failure, entries are unchanged and the caller can retry the old route.
 pub fn sort(allocator: std.mem.Allocator, entries: []Entry, arenas: []const []const u8, threads: usize) !void {
     return sortWithTasks(allocator, entries, arenas, threads, threads);
+}
+
+/// Ledger-funded sample sort: derives worker count from `budget.available()`, stepping down cleanly
+/// to zero-heap in-place unstable sort when credit is tight.
+pub fn sortBudgeted(
+    gpa: std.mem.Allocator,
+    budget: *memory.SharedBudget,
+    entries: []Entry,
+    arenas: []const []const u8,
+    threads: usize,
+) !void {
+    if (entries.len < 2) return;
+    const w = fundedWorkers(entries.len, threads, budget.available());
+    if (w <= 1) {
+        std.mem.sortUnstable(Entry, entries, Context{ .arenas = arenas }, Context.less);
+        return;
+    }
+    var charged: memory.Charged = .{ .child = gpa, .budget = budget };
+    try sortWithTasks(charged.allocator(), entries, arenas, w, w);
 }
 
 fn sortWithTasks(
@@ -134,7 +181,6 @@ fn sortWithTasks(
 
 test "sample sort preserves complete cross-run order and survives allocation failure" {
     const testing = std.testing;
-    const memory = @import("../core/memory.zig");
     std.debug.print("row sort entry bytes={d}, inline key bytes={d}\n", .{ @sizeOf(Entry), @sizeOf(rank.InlineEntry) });
     var budget: memory.SharedBudget = .{ .limit = 1 << 20 };
     var left: rank.KeyTails = .{ .charged = .{ .child = testing.allocator, .budget = &budget }, .run_id = 0 };
@@ -178,4 +224,13 @@ test "sample sort preserves complete cross-run order and survives allocation fai
     try sort(testing.allocator, &entries, &arenas, 4);
     try testing.expect(spawn.failuresInjected() > 0);
     for (expected, entries) |a, b| try testing.expectEqual(a.index, b.index);
+
+    for ([_]usize{ std.math.maxInt(usize), workBytes(entries.len, 2), 64, 0 }) |limit| {
+        var budgeted: memory.SharedBudget = .{ .limit = limit };
+        var copy = entries;
+        std.mem.reverse(Entry, &copy);
+        try sortBudgeted(testing.allocator, &budgeted, &copy, &arenas, 4);
+        for (expected, copy) |a, b| try testing.expectEqual(a.index, b.index);
+        try testing.expectEqual(@as(usize, 0), budgeted.used.load(.monotonic));
+    }
 }

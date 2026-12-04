@@ -11,6 +11,7 @@ const profile = @import("../profile.zig");
 const work_cursor = @import("../io/work_cursor.zig");
 const filter_parser = @import("../core/filter/parser.zig");
 const filter_eval = @import("../core/filter/eval.zig");
+const row_radix_sort = @import("row_radix_sort.zig");
 const row_sample_sort = @import("row_sample_sort.zig");
 const row_run = @import("row_run.zig");
 const engine_types = @import("types.zig");
@@ -31,6 +32,8 @@ const filter_ast = @import("../core/filter/ast.zig");
 pub const RowSortKey = engine_types.RowSortKey;
 
 test {
+    _ = row_radix_sort;
+    _ = row_sample_sort;
     _ = row_run;
     _ = @import("row_auto.zig");
 }
@@ -414,25 +417,21 @@ pub fn cellOrder(key: RowSortKey, a: SortCell, b: SortCell) std.math.Order {
 /// A bound key has one type across rows; mixed non-null cell tags are not comparable by cellOrder either.
 pub fn encodeSortCell(w: *std.Io.Writer, key: RowSortKey, cell: SortCell) !void {
     if (cell == .null) {
-        try w.writeByte(if (key.nulls_first) 0 else 1);
+        try w.writeByte(row_radix_sort.nullMarker(key.nulls_first));
         return;
     }
-    try w.writeByte(if (key.nulls_first) 1 else 0);
-    const mask: u8 = if (key.descending) 0xff else 0;
+    try w.writeByte(row_radix_sort.nonNullMarker(key.nulls_first));
+    const mask = row_radix_sort.descMask(key.descending);
     switch (cell) {
         .null => unreachable,
         .int => |v| {
-            const bits: u128 = @as(u128, @bitCast(v)) ^ (@as(u128, 1) << 127);
             var bytes: [16]u8 = undefined;
-            std.mem.writeInt(u128, &bytes, bits, .big);
+            std.mem.writeInt(u128, &bytes, row_radix_sort.normI128(v), .big);
             for (bytes) |b| try w.writeByte(b ^ mask);
         },
         .float => |v| {
-            const canonical: f64 = if (std.math.isNan(v)) std.math.nan(f64) else if (v == 0) 0 else v;
-            const bits: u64 = @bitCast(canonical);
-            const ordered = if (bits >> 63 != 0) ~bits else bits ^ (@as(u64, 1) << 63);
             var bytes: [8]u8 = undefined;
-            std.mem.writeInt(u64, &bytes, ordered, .big);
+            std.mem.writeInt(u64, &bytes, row_radix_sort.normF64(v), .big);
             for (bytes) |b| try w.writeByte(b ^ mask);
         },
         .str => |v| {
@@ -470,54 +469,26 @@ pub const BoundKey = struct {
 
 /// Bound widths are checked before encoding; a null fixed-width cell occupies the same space as a value.
 pub fn encodeBoundCell(w: *std.Io.Writer, bound: BoundKey, cell: SortCell) !void {
-    if (cell == .null) {
-        if (!bound.nullable) return error.UnexpectedNull;
-        try w.writeByte(if (bound.nulls_first) 0 else 1);
-        if (bound.valueWidth()) |width| for (0..width) |_| try w.writeByte(0);
+    if (bound.kind != .string) {
+        var bytes: [17]u8 = undefined;
+        const written = try row_radix_sort.encodeFixedWidth(bound.kind, cell, bound.nullable, bound.descending, bound.nulls_first, &bytes);
+        try w.writeAll(bytes[0..written]);
         return;
     }
-    const mask: u8 = if (bound.descending) 0xff else 0;
-    var bytes: [16]u8 = undefined;
-    const width = bound.valueWidth();
-    switch (bound.kind) {
-        .boolean, .i32, .i64, .i128, .u32, .u64 => {
-            if (cell != .int) return error.KeyTypeMismatch;
-            const v = cell.int;
-            const valid = switch (bound.kind) {
-                .boolean => v >= 0 and v <= 1,
-                .i32 => std.math.cast(i32, v) != null,
-                .i64 => std.math.cast(i64, v) != null,
-                .i128 => true,
-                .u32 => std.math.cast(u32, v) != null,
-                .u64 => std.math.cast(u64, v) != null,
-                else => unreachable,
-            };
-            if (!valid) return error.KeyOutOfRange;
-            std.mem.writeInt(u128, &bytes, @bitCast(v), .big);
-            const start = 16 - width.?;
-            if (bound.kind == .i32 or bound.kind == .i64 or bound.kind == .i128) bytes[start] ^= 0x80;
-        },
-        .float => {
-            if (cell != .float) return error.KeyTypeMismatch;
-            const v = cell.float;
-            const canonical: f64 = if (std.math.isNan(v)) std.math.nan(f64) else if (v == 0) 0 else v;
-            const bits: u64 = @bitCast(canonical);
-            const ordered = if (bits >> 63 != 0) ~bits else bits ^ (@as(u64, 1) << 63);
-            std.mem.writeInt(u64, bytes[8..16], ordered, .big);
-        },
-        .string => if (cell != .str) return error.KeyTypeMismatch,
+    if (cell == .null) {
+        if (!bound.nullable) return error.UnexpectedNull;
+        try w.writeByte(row_radix_sort.nullMarker(bound.nulls_first));
+        return;
     }
-    if (bound.nullable) try w.writeByte(if (bound.nulls_first) 1 else 0);
-    if (width) |n| {
-        for (bytes[16 - n ..]) |b| try w.writeByte(b ^ mask);
-    } else {
-        for (cell.str) |b| {
-            try w.writeByte(b ^ mask);
-            if (b == 0) try w.writeByte(0xff ^ mask);
-        }
-        try w.writeByte(mask);
-        try w.writeByte(mask);
+    if (cell != .str) return error.KeyTypeMismatch;
+    if (bound.nullable) try w.writeByte(row_radix_sort.nonNullMarker(bound.nulls_first));
+    const mask = row_radix_sort.descMask(bound.descending);
+    for (cell.str) |b| {
+        try w.writeByte(b ^ mask);
+        if (b == 0) try w.writeByte(0xff ^ mask);
     }
+    try w.writeByte(mask);
+    try w.writeByte(mask);
 }
 
 pub fn encodeRowPos(pos: RowPos) [12]u8 {
@@ -569,23 +540,33 @@ pub const InlineEntry = struct {
     position: [12]u8,
     run_id: u16,
 
-    fn byteAt(self: InlineEntry, arena: []const u8, i: usize) u8 {
-        return if (i < self.prefix_len) self.prefix[i] else arena[self.tail_offset + i - self.prefix_len];
-    }
-
     pub fn keyOrder(a: InlineEntry, aa: []const u8, b: InlineEntry, ba: []const u8) std.math.Order {
-        const alen = @as(usize, a.prefix_len) + a.tail_len;
-        const blen = @as(usize, b.prefix_len) + b.tail_len;
-        for (0..@min(alen, blen)) |i| {
-            const ord = std.math.order(a.byteAt(aa, i), b.byteAt(ba, i));
-            if (ord != .eq) return ord;
+        const aw0 = std.mem.readInt(u64, a.prefix[0..8], .big);
+        const bw0 = std.mem.readInt(u64, b.prefix[0..8], .big);
+        if (aw0 != bw0) return std.math.order(aw0, bw0);
+        const aw1 = std.mem.readInt(u64, a.prefix[8..16], .big);
+        const bw1 = std.mem.readInt(u64, b.prefix[8..16], .big);
+        if (aw1 != bw1) return std.math.order(aw1, bw1);
+        if (a.tail_len == 0 and b.tail_len == 0) {
+            return std.math.order(a.prefix_len, b.prefix_len);
         }
-        return std.math.order(alen, blen);
+        if (a.prefix_len != b.prefix_len) return std.math.order(a.prefix_len, b.prefix_len);
+        std.debug.assert(a.tail_len == 0 or a.prefix_len == 16);
+        std.debug.assert(b.tail_len == 0 or b.prefix_len == 16);
+        const atail = aa[a.tail_offset..][0..a.tail_len];
+        const btail = ba[b.tail_offset..][0..b.tail_len];
+        return std.mem.order(u8, atail, btail);
     }
 
     pub fn order(a: InlineEntry, aa: []const u8, b: InlineEntry, ba: []const u8) std.math.Order {
         const k = a.keyOrder(aa, b, ba);
-        return if (k != .eq) k else std.mem.order(u8, &a.position, &b.position);
+        if (k != .eq) return k;
+        const ap0 = std.mem.readInt(u64, a.position[0..8], .big);
+        const bp0 = std.mem.readInt(u64, b.position[0..8], .big);
+        if (ap0 != bp0) return std.math.order(ap0, bp0);
+        const ap1 = std.mem.readInt(u32, a.position[8..12], .big);
+        const bp1 = std.mem.readInt(u32, b.position[8..12], .big);
+        return std.math.order(ap1, bp1);
     }
 
     /// Scatter preserves the run id, so equal inline prefixes still use each entry's own tail arena.
@@ -593,6 +574,53 @@ pub const InlineEntry = struct {
         return a.order(arenas[a.run_id], b, arenas[b.run_id]);
     }
 };
+
+test "inline entry two-word keyOrder matches byte-wise normalized order across prefix and tail lengths" {
+    const t = std.testing;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 * 1024 };
+    var left: KeyTails = .{ .charged = .{ .child = t.allocator, .budget = &budget }, .run_id = 0 };
+    defer left.deinit();
+    var right: KeyTails = .{ .charged = .{ .child = t.allocator, .budget = &budget }, .run_id = 1 };
+    defer right.deinit();
+    const samples = [_][]const u8{
+        "",
+        "\x00",
+        "\x00\x00",
+        "a",
+        "a\x00",
+        "a\x00\x00",
+        "aaaaaaa",
+        "aaaaaaaa",
+        "aaaaaaaab",
+        "abcdefghijklmno",
+        "abcdefghijklmnop",
+        "abcdefghijklmnop\x00",
+        "abcdefghijklmnop\x00\x00",
+        "abcdefghijklmnop\xff",
+        "zzzzzzzzzzzzzzzzzz",
+    };
+    const positions = [_]RowPos{
+        .{ .file = 0, .rg = 0, .ord = 0 },
+        .{ .file = 0, .rg = 0, .ord = 1 },
+        .{ .file = 0, .rg = 1, .ord = 0 },
+        .{ .file = 1, .rg = 0, .ord = 0 },
+    };
+    for (samples) |ka| {
+        for (positions) |pa| {
+            const ea = try left.append(ka, pa);
+            for (samples) |kb| {
+                for (positions) |pb| {
+                    const eb = try right.append(kb, pb);
+                    const ref_k = std.mem.order(u8, ka, kb);
+                    try t.expectEqual(ref_k, ea.keyOrder(left.bytes.items, eb, right.bytes.items));
+                    const ref_pos = std.mem.order(u8, &encodeRowPos(pa), &encodeRowPos(pb));
+                    const ref_ord = if (ref_k != .eq) ref_k else ref_pos;
+                    try t.expectEqual(ref_ord, ea.order(left.bytes.items, eb, right.bytes.items));
+                }
+            }
+        }
+    }
+}
 
 test "inline entries retain tail arena identity across runs" {
     const t = std.testing;
@@ -1280,6 +1308,7 @@ const RankShared = struct {
     keys: []const RowSortKey,
     key_specs: []const consumer.OutputCol,
     h: usize,
+    offset: usize = 0,
     prune: bool,
     /// The first key is a bare string column (`dictionaryBest`), and whether the filter reads that column alone.
     dict_key: ?DictKey,
@@ -1288,6 +1317,11 @@ const RankShared = struct {
     cursor: work_cursor.AtomicWorkCursor(RankedRG),
     res: *Reservation,
     run_bound: ?[]const BoundKey = null,
+    fixed_cols: []const FixedColMeta = &.{},
+    fixed_width: usize = 0,
+    radix_mode: ?RadixMode = null,
+    rg_file_base: []const usize = &.{},
+    rg_to_item: []const u32 = &.{},
     /// The run route only: per item, whether its key columns were read and a row survived the filter. Each is written
     /// by the one worker that took the item and read after the join: what the output pass must cover (`needsReading`).
     touched: []bool = &.{},
@@ -1305,6 +1339,175 @@ const RankShared = struct {
         if (self.cut) |c| if (c == .str) {
             self.res.give(c.str.len);
             self.gpa.free(c.str);
+        };
+    }
+
+    fn itemIndexOf(self: *const RankShared, pos: RowPos) usize {
+        if (self.rg_to_item.len > 0 and pos.file < self.rg_file_base.len) {
+            const idx = self.rg_file_base[pos.file] + pos.rg;
+            if (idx < self.rg_to_item.len) {
+                const it = self.rg_to_item[idx];
+                if (it != std.math.maxInt(u32)) return it;
+            }
+        }
+        for (self.cursor.items, 0..) |it, i| {
+            if (it.file == pos.file and it.rg == pos.rg) return i;
+        }
+        unreachable;
+    }
+};
+
+const RadixMode = enum { k64, k128, k192 };
+
+const FixedColMeta = struct {
+    kind: KeyKind,
+    nullable: bool,
+    descending: bool,
+    nulls_first: bool,
+    unsigned: bool,
+    width: usize,
+};
+
+fn fixedValueWidth(kind: KeyKind) usize {
+    return switch (kind) {
+        .boolean => 1,
+        .i32, .u32 => 4,
+        .i128 => 16,
+        .i64, .u64, .float => 8,
+        .string => unreachable,
+    };
+}
+
+fn encodeFixedKeyAt(
+    cols_meta: []const FixedColMeta,
+    cols: []const consumer.OutputAggregator.ColumnBuf,
+    row: usize,
+    dst: *[24]u8,
+) void {
+    var at: usize = 0;
+    for (cols_meta, cols) |fc, buf| {
+        const vw = fixedValueWidth(fc.kind);
+        const is_null = switch (buf) {
+            inline else => |tb| tb.def_levels.items.len > 0 and tb.def_levels.items[row] < tb.max_def,
+        };
+        if (fc.nullable) {
+            dst[at] = if (is_null) row_radix_sort.nullMarker(fc.nulls_first) else row_radix_sort.nonNullMarker(fc.nulls_first);
+            at += 1;
+        }
+        if (is_null) {
+            @memset(dst[at..][0..vw], 0);
+            at += vw;
+            continue;
+        }
+        const desc_u32: u32 = if (fc.descending) std.math.maxInt(u32) else 0;
+        const desc_u64: u64 = if (fc.descending) std.math.maxInt(u64) else 0;
+        const desc_u128: u128 = if (fc.descending) std.math.maxInt(u128) else 0;
+        switch (buf) {
+            .boolean => |tb| {
+                dst[at] = @intFromBool(tb.values.items[row]) ^ row_radix_sort.descMask(fc.descending);
+            },
+            .i32 => |tb| {
+                const raw = tb.values.items[row];
+                const ordered: u32 = (if (fc.unsigned) @as(u32, @bitCast(raw)) else row_radix_sort.normI32(raw)) ^ desc_u32;
+                std.mem.writeInt(u32, dst[at..][0..4], ordered, .big);
+            },
+            .i64 => |tb| {
+                const raw = tb.values.items[row];
+                const ordered: u64 = (if (fc.unsigned) @as(u64, @bitCast(raw)) else row_radix_sort.normI64(raw)) ^ desc_u64;
+                std.mem.writeInt(u64, dst[at..][0..8], ordered, .big);
+            },
+            .i128 => |tb| {
+                const ordered: u128 = row_radix_sort.normI128(tb.values.items[row]) ^ desc_u128;
+                std.mem.writeInt(u128, dst[at..][0..16], ordered, .big);
+            },
+            .f32 => |tb| {
+                const ordered: u64 = row_radix_sort.normF64(@as(f64, tb.values.items[row])) ^ desc_u64;
+                std.mem.writeInt(u64, dst[at..][0..8], ordered, .big);
+            },
+            .f64 => |tb| {
+                const ordered: u64 = row_radix_sort.normF64(tb.values.items[row]) ^ desc_u64;
+                std.mem.writeInt(u64, dst[at..][0..8], ordered, .big);
+            },
+            .string => unreachable,
+        }
+        at += vw;
+    }
+}
+
+fn encodeCutCellPrefix(fc: FixedColMeta, cell: SortCell, dst: *[24]u8) void {
+    const written = row_radix_sort.encodeFixedWidth(fc.kind, cell, fc.nullable, fc.descending, fc.nulls_first, dst) catch unreachable;
+    std.debug.assert(written == fc.width);
+}
+
+fn decodeCutCellFromPrefix(fc: FixedColMeta, key_bytes: []const u8) SortCell {
+    return row_radix_sort.decodeFixedWidth(fc.kind, fc.nullable, fc.descending, fc.nulls_first, key_bytes);
+}
+
+fn RadixWorkerList(comptime E: type) type {
+    return struct {
+        charged: core_memory.Charged,
+        entries: std.ArrayList(E) = .empty,
+        keep: usize,
+        has_thresh: bool = false,
+        thresh: E = undefined,
+
+        fn deinit(self: *@This()) void {
+            self.entries.deinit(self.charged.allocator());
+            self.entries = .empty;
+        }
+
+        fn trimToKeep(self: *@This()) void {
+            if (self.entries.items.len <= self.keep) {
+                if (self.entries.items.len == self.keep and self.keep > 0 and !self.has_thresh) {
+                    var worst = self.entries.items[0];
+                    for (self.entries.items[1..]) |e| {
+                        if (E.less({}, worst, e)) worst = e;
+                    }
+                    self.thresh = worst;
+                    self.has_thresh = true;
+                }
+                return;
+            }
+            if (self.keep == 0) {
+                self.entries.items.len = 0;
+                return;
+            }
+            self.thresh = row_radix_sort.nthElementMsd(E, self.entries.items, self.keep - 1);
+            self.entries.items.len = self.keep;
+            self.has_thresh = true;
+        }
+    };
+}
+
+const RadixWorker = union(RadixMode) {
+    k64: RadixWorkerList(row_radix_sort.Key64Pos64),
+    k128: RadixWorkerList(row_radix_sort.Key128Pos64),
+    k192: RadixWorkerList(row_radix_sort.Key192Pos64),
+
+    fn init(mode: RadixMode, gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, keep: usize) RadixWorker {
+        const ch: core_memory.Charged = .{ .child = gpa, .budget = budget };
+        return switch (mode) {
+            .k64 => .{ .k64 = .{ .charged = ch, .keep = keep } },
+            .k128 => .{ .k128 = .{ .charged = ch, .keep = keep } },
+            .k192 => .{ .k192 = .{ .charged = ch, .keep = keep } },
+        };
+    }
+
+    fn deinit(self: *RadixWorker) void {
+        switch (self.*) {
+            inline else => |*x| x.deinit(),
+        }
+    }
+
+    fn cutKey0(self: *RadixWorker, fc0: FixedColMeta) ?SortCell {
+        return switch (self.*) {
+            inline else => |*x| blk: {
+                if (x.keep == 0 or x.entries.items.len < x.keep) break :blk null;
+                x.trimToKeep();
+                var raw: [24]u8 = @splat(0);
+                for (0..fc0.width) |bi| raw[bi] = x.thresh.keyByte(bi);
+                break :blk decodeCutCellFromPrefix(fc0, raw[0..fc0.width]);
+            },
         };
     }
 };
@@ -1404,7 +1607,7 @@ fn sortRankEntries(
         out.* = .{ .key = key, .index = i };
     }
     const arenas = [_][]const u8{tails[0..tail_at]};
-    row_sample_sort.sort(charged.allocator(), normalized, &arenas, workers) catch return error.ExceededMemoryBudget;
+    row_sample_sort.sortBudgeted(mem.gpa, &mem.res.ledger, normalized, &arenas, workers) catch return error.ExceededMemoryBudget;
     const sorted = try sort_mem.alloc(RankEntry, entries.len);
     for (normalized, sorted) |entry, *dst| dst.* = entries[entry.index];
     @memcpy(entries, sorted);
@@ -1480,6 +1683,7 @@ const RankWorker = struct {
     /// Its capacity, `h`, reserved and allocated up front: a push never grows it.
     heap: std.PriorityQueue(RankEntry, []const RowSortKey, RankEntry.later),
     normalized: ?row_run.Run = null,
+    radix: ?RadixWorker = null,
     /// This worker's copy of the shared cutoff, as of `cut_seen`; its string on `cut_buf`, its source item `cut_src`.
     cut: ?SortCell = null,
     cut_buf: std.ArrayList(u8) = .empty,
@@ -1502,6 +1706,17 @@ const RankWorker = struct {
     decode: huge_pages.Region,
 
     fn init(shared: *RankShared, index: usize) !RankWorker {
+        if (shared.radix_mode) |rm| {
+            var decode: huge_pages.Region = .init(shared.gpa, ENCODE_REGION_RESERVE);
+            decode.budget = &shared.res.ledger;
+            return .{
+                .shared = shared,
+                .index = index,
+                .heap = .initContext(shared.keys),
+                .radix = RadixWorker.init(rm, shared.gpa, &shared.res.ledger, shared.h),
+                .decode = decode,
+            };
+        }
         if (shared.run_bound != null) {
             const id = std.math.cast(u16, index) orelse return error.SortDeclined;
             const hw = @import("../core/hw.zig");
@@ -1528,6 +1743,7 @@ const RankWorker = struct {
 
     fn deinit(w: *RankWorker) void {
         const s = w.shared;
+        if (w.radix) |*rw| rw.deinit();
         if (w.normalized) |*local_run| local_run.deinit();
         for (w.heap.items) |e| w.free(e);
         s.res.give(w.heap.capacity() * @sizeOf(RankEntry));
@@ -1601,6 +1817,46 @@ const RankWorker = struct {
         if (s.touched.len != 0) s.touched[w.at] = true;
         for (0..s.key_specs.len) |i| try p.projectColumn(&keyed, i, da, &w.timings);
         keyed.num_rows += p.surviving;
+
+        if (w.radix) |*rw| {
+            if (s.h == 0) return;
+            var cut_buf: [24]u8 = @splat(0);
+            const has_cut = w.cut != null;
+            const cut_w0 = s.fixed_cols[0].width;
+            if (has_cut) encodeCutCellPrefix(s.fixed_cols[0], w.cut.?, &cut_buf);
+            var key_buf: [24]u8 = @splat(0);
+            switch (rw.*) {
+                inline else => |*list, tag| {
+                    const E = @typeInfo(@TypeOf(list.entries.items)).pointer.child;
+                    const alloc = list.charged.allocator();
+                    // Pre-size when small to avoid geometric resizes on single-RG reads.
+                    if (p.surviving <= list.keep) {
+                        list.entries.ensureUnusedCapacity(alloc, p.surviving) catch return error.SortDeclined;
+                    }
+                    var row_at: usize = 0;
+                    for (p.sel.mask, 0..) |word, wi| {
+                        var bits = word;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const at = row_at;
+                            row_at += 1;
+                            encodeFixedKeyAt(s.fixed_cols, keyed.cols, at, &key_buf);
+                            if (has_cut and std.mem.order(u8, key_buf[0..cut_w0], cut_buf[0..cut_w0]) == .gt) continue;
+                            const pos: RowPos = .{ .file = item.file, .rg = item.rg, .ord = @intCast(wi * 64 + @ctz(bits)) };
+                            const packed_pos = row_radix_sort.packPos(pos);
+                            const entry: E = switch (tag) {
+                                .k64 => row_radix_sort.Key64Pos64.initPos(key_buf[0..8].*, packed_pos),
+                                .k128 => row_radix_sort.Key128Pos64.initPos(key_buf[0..16].*, packed_pos),
+                                .k192 => row_radix_sort.Key192Pos64.initPos(key_buf[0..24].*, packed_pos),
+                            };
+                            if (list.has_thresh and !E.less({}, entry, list.thresh)) continue;
+                            list.entries.append(alloc, entry) catch return error.SortDeclined;
+                            if (list.entries.items.len >= list.keep *| 2) list.trimToKeep();
+                        }
+                    }
+                },
+            }
+            return;
+        }
 
         const scratch = try ra.alloc(SortCell, s.keys.len);
         var i: usize = 0;
@@ -1720,7 +1976,9 @@ const RankWorker = struct {
     /// come from this worker's items so far, none after the one just ranked.
     fn publishCut(w: *RankWorker) !void {
         const s = w.shared;
-        const mine = if (w.normalized) |*local_run|
+        const mine = if (w.radix) |*rw|
+            (rw.cutKey0(s.fixed_cols[0]) orelse return)
+        else if (w.normalized) |*local_run|
             (local_run.cutoff(s.run_bound.?[0]) catch return error.SortDeclined) orelse return
         else blk: {
             if (w.heap.count() < s.h) return;
@@ -1754,6 +2012,8 @@ test "a Top-N worker's decode is drawn from the reservation before it is allocat
     shared.res = &reservation;
     shared.h = 1;
     shared.keys = &.{};
+    shared.run_bound = null;
+    shared.radix_mode = null;
     var worker = try RankWorker.init(&shared, 0);
     defer worker.deinit();
     if (worker.decode.buf.len == 0) return error.SkipZigTest;
@@ -2059,6 +2319,7 @@ const Gathered = struct {
     out: consumer.OutputAggregator,
     sort_did_work: bool = false,
     run_mode: ?row_run.Mode = null,
+    applied_offset: usize = 0,
     /// The answer's columns and the merge's arrays.
     mem: ReservedMem,
     /// The winners' columns per row group; the answer's strings point into them.
@@ -2155,19 +2416,25 @@ const RankRun = struct {
         const prof = profile.threadOf(args.profiler, .main);
         if (forced_run) {
             const bound = try mem.alloc(BoundKey, s.keys.len);
+            const fixed = try mem.alloc(FixedColMeta, s.keys.len);
             var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
             var temporary = std.heap.ArenaAllocator.init(charged.allocator());
             defer temporary.deinit();
+            const req_all = temporary.allocator().alloc(bool, s.keys.len) catch return error.ExceededMemoryBudget;
+            @memset(req_all, true);
+            var any_string = false;
             for (s.metas, 0..) |*meta, file| {
                 const cols = consumer.initOutputAggregator(temporary.allocator(), meta, s.key_specs) catch
                     return error.SortDeclined;
                 for (cols.cols, s.keys, 0..) |col, key, i| {
                     const kind = boundKind(col, key.unsigned);
+                    if (kind == .string) any_string = true;
+                    var walk: schema.LeafIterator = undefined;
+                    const leaf = meta.leafAt(key.spec.passthrough.ci, &walk) orelse return error.SortDeclined;
                     if (kind == .i32 or kind == .i64 or kind == .u32 or kind == .u64) {
-                        var walk: schema.LeafIterator = undefined;
-                        const leaf = meta.leafAt(key.spec.passthrough.ci, &walk) orelse return error.SortDeclined;
                         if (schema.isUnsignedInt(leaf.element.*) != key.unsigned) return error.SortDeclined;
                     }
+                    if ((leaf.element.repetition_type orelse .OPTIONAL) != .REQUIRED) req_all[i] = false;
                     if (file == 0) {
                         bound[i] = .{
                             .kind = kind,
@@ -2179,6 +2446,61 @@ const RankRun = struct {
                 }
             }
             s.run_bound = bound;
+            var fixed_w: usize = 0;
+            if (!any_string) {
+                for (bound, s.keys, req_all, 0..) |b, k, req, i| {
+                    const nullable = !req;
+                    const vw = b.valueWidth().?;
+                    const kw = vw + @intFromBool(nullable);
+                    fixed[i] = .{
+                        .kind = b.kind,
+                        .nullable = nullable,
+                        .descending = b.descending,
+                        .nulls_first = b.nulls_first,
+                        .unsigned = k.unsigned,
+                        .width = kw,
+                    };
+                    fixed_w += kw;
+                }
+            }
+            // Build O(1) `(file, rg) -> item_index` lookup when RG count is compact.
+            var total_rgs: usize = 0;
+            var max_rgs_in_file: usize = 0;
+            for (s.metas) |m| {
+                total_rgs += m.row_groups.items.len;
+                max_rgs_in_file = @max(max_rgs_in_file, m.row_groups.items.len);
+            }
+            if (total_rgs <= 65_536) {
+                const fbase = try mem.alloc(usize, s.metas.len);
+                var base_at: usize = 0;
+                for (s.metas, fbase) |m, *fb| {
+                    fb.* = base_at;
+                    base_at += m.row_groups.items.len;
+                }
+                const map = try mem.alloc(u32, total_rgs);
+                @memset(map, std.math.maxInt(u32));
+                for (s.cursor.items, 0..) |it, idx| map[fbase[it.file] + it.rg] = @intCast(idx);
+                s.rg_file_base = fbase;
+                s.rg_to_item = map;
+            }
+            if (!any_string and fixed_w > 0 and fixed_w <= 24 and row_radix_sort.posFits(s.metas.len, max_rgs_in_file)) {
+                const rm: RadixMode = if (fixed_w <= 8) .k64 else if (fixed_w <= 16) .k128 else .k192;
+                const entry_sz: usize = switch (rm) {
+                    .k64 => @sizeOf(row_radix_sort.Key64Pos64),
+                    .k128 => @sizeOf(row_radix_sort.Key128Pos64),
+                    .k192 => @sizeOf(row_radix_sort.Key192Pos64),
+                };
+                var est_rows: usize = 0;
+                for (s.cursor.items) |it| est_rows +|= @intCast(@max(0, s.metas[it.file].row_groups.items[it.rg].num_rows));
+                const n_w = std.math.clamp(threads, 1, s.cursor.items.len);
+                const max_worker_keep = @min(est_rows, n_w *| s.h *| 2);
+                const need_est = max_worker_keep *| entry_sz +| @min(est_rows, s.h) *| entry_sz;
+                if (need_est <= s.res.ledger.available()) {
+                    s.fixed_cols = fixed;
+                    s.fixed_width = fixed_w;
+                    s.radix_mode = rm;
+                }
+            }
             // The serial heap has no dictionary cut: it decodes the data pages of every row group it does not rule out
             // by statistics, so the run route, whose reads must cover those, takes none either.
             s.dict_key = null;
@@ -2215,7 +2537,11 @@ const RankRun = struct {
         }
 
         if (forced_run) {
-            try r.orderNormalized(mem, n_workers);
+            if (s.radix_mode != null) {
+                try r.orderFixedRadix(mem, n_workers);
+            } else {
+                try r.orderNormalized(mem, n_workers);
+            }
             profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ r.retained, r.entries.len }));
             return;
         }
@@ -2234,6 +2560,78 @@ const RankRun = struct {
             std.mem.sortUnstable(RankEntry, r.entries, s.keys, RankEntry.lessThan);
         }
         profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ n_entries, @min(s.h, n_entries) }));
+    }
+
+    fn orderFixedRadix(r: *RankRun, mem: *ReservedMem, workers: usize) !void {
+        const s = &r.shared;
+        const rm = s.radix_mode.?;
+        var scratch: ReservedMem = .{ .gpa = mem.gpa, .res = mem.res };
+        defer scratch.deinit();
+        switch (rm) {
+            inline else => |tag| {
+                const E = switch (tag) {
+                    .k64 => row_radix_sort.Key64Pos64,
+                    .k128 => row_radix_sort.Key128Pos64,
+                    .k192 => row_radix_sort.Key192Pos64,
+                };
+                var count: usize = 0;
+                const offsets = try scratch.alloc(usize, r.workers.len);
+                for (r.workers, offsets) |*w, *off| {
+                    off.* = count;
+                    const len = @field(w.radix.?, @tagName(tag)).entries.items.len;
+                    count = std.math.add(usize, count, len) catch return error.SortDeclined;
+                }
+                if (count > std.math.maxInt(u32)) return error.SortDeclined;
+                const entries = try scratch.alloc(E, count);
+                if (count > 0) {
+                    var shared_cursor: std.atomic.Value(usize) = .init(0);
+                    const CopyRunner = struct {
+                        workers: []RankWorker,
+                        offsets: []const usize,
+                        dst: []E,
+                        cursor: *std.atomic.Value(usize),
+                        fn exec(t: *@This()) void {
+                            while (true) {
+                                const wi = t.cursor.fetchAdd(1, .monotonic);
+                                if (wi >= t.workers.len) return;
+                                const rw = &@field(t.workers[wi].radix.?, @tagName(tag));
+                                const src = rw.entries.items;
+                                if (src.len > 0) @memcpy(t.dst[t.offsets[wi]..][0..src.len], src);
+                                rw.deinit();
+                            }
+                        }
+                    };
+                    const ctasks = try scratch.alloc(CopyRunner, @min(workers, r.workers.len));
+                    for (ctasks) |*ct| ct.* = .{ .workers = r.workers, .offsets = offsets, .dst = entries, .cursor = &shared_cursor };
+                    runAll(CopyRunner, ctasks, CopyRunner.exec);
+                }
+                const winners_keep = if (s.h < count)
+                    row_radix_sort.selectTopKBudgeted(E, mem.gpa, &mem.res.ledger, entries, s.h, workers) catch return error.SortDeclined
+                else blk: {
+                    row_radix_sort.sortEntriesBudgeted(E, mem.gpa, &mem.res.ledger, entries, workers) catch return error.SortDeclined;
+                    break :blk count;
+                };
+                r.retained = count;
+                r.has_winner = try mem.alloc(bool, s.cursor.items.len);
+                @memset(r.has_winner, false);
+                for (entries[0..winners_keep]) |e| {
+                    const p = row_radix_sort.unpackPos(e.pos);
+                    const idx = s.itemIndexOf(p);
+                    r.has_winner[idx] = true;
+                    r.last_winner = @max(r.last_winner, idx);
+                }
+                const start = @min(s.offset, winners_keep);
+                const out_slice = entries[start..winners_keep];
+                r.entries = try mem.alloc(RankEntry, out_slice.len);
+                for (out_slice, r.entries) |e, *dst| {
+                    dst.* = .{
+                        .pos = row_radix_sort.unpackPos(e.pos),
+                        .cells = &.{},
+                        .block = &.{},
+                    };
+                }
+            },
+        }
     }
 
     /// The run route's merge: every worker's kept rows ordered by one sample sort, and the first `h` of them read out
@@ -2261,14 +2659,19 @@ const RankRun = struct {
             at += run.entries.items.len;
             run.dropEntries();
         }
-        var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
-        row_sample_sort.sort(charged.allocator(), entries, arenas, workers) catch return error.SortDeclined;
+        row_sample_sort.sortBudgeted(mem.gpa, &mem.res.ledger, entries, arenas, workers) catch return error.SortDeclined;
         r.retained = count;
-        const winners = @min(s.h, count);
-        r.entries = try mem.alloc(RankEntry, winners);
+        const winners_keep = @min(s.h, count);
         r.has_winner = try mem.alloc(bool, s.cursor.items.len);
         @memset(r.has_winner, false);
-        for (entries[0..winners], r.entries) |entry, *dst| {
+        for (entries[0..winners_keep]) |entry| {
+            r.has_winner[entry.index] = true;
+            r.last_winner = @max(r.last_winner, entry.index);
+        }
+        const start = @min(s.offset, winners_keep);
+        const out_slice = entries[start..winners_keep];
+        r.entries = try mem.alloc(RankEntry, out_slice.len);
+        for (out_slice, r.entries) |entry, *dst| {
             const pos = entry.key.position;
             dst.* = .{
                 .pos = .{
@@ -2279,8 +2682,6 @@ const RankRun = struct {
                 .cells = &.{},
                 .block = &.{},
             };
-            r.has_winner[entry.index] = true;
-            r.last_winner = @max(r.last_winner, entry.index);
         }
     }
 
@@ -2451,6 +2852,27 @@ pub fn rankAndGatherWith(
     forced_run: bool,
     cap: ?usize,
 ) !?Gathered {
+    return rankAndGatherWithOffset(ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, 0, items, t, forced_sort, forced_run, cap);
+}
+
+pub fn rankAndGatherWithOffset(
+    ctx: Context,
+    arena: std.mem.Allocator,
+    args: QueryArgs,
+    inputs: []const scan.Input,
+    metas: []const schema.FileMetaData,
+    filter: ?filter_ast.Filter,
+    fetch: []const bool,
+    specs: []const consumer.OutputCol,
+    keys: []const RowSortKey,
+    h: usize,
+    offset: usize,
+    items: []RankedRG,
+    t: *Timings,
+    forced_sort: bool,
+    forced_run: bool,
+    cap: ?usize,
+) !?Gathered {
     // Setup that fails answers as the run does when it fails later: the run route declines, and the serial heap meets
     // the same failure, or none, itself.
     const res = arena.create(Reservation) catch |e| return if (forced_run) null else e;
@@ -2462,7 +2884,7 @@ pub fn rankAndGatherWith(
         .out = consumer.initOutputAggregator(arena, &metas[0], specs) catch |e| return if (forced_run) null else e,
         .mem = .{ .gpa = ctx.gpa, .res = res },
     };
-    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run, cap) catch |e| {
+    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, offset, items, t, forced_sort, forced_run, cap) catch |e| {
         g.deinit();
         if (forced_run) {
             // Whatever the run met (a fault in a chunk it read, a refused reservation, a failed allocation), the serial
@@ -2477,6 +2899,164 @@ pub fn rankAndGatherWith(
     return g;
 }
 
+const WinnerSlot = struct { group: u32, row: u32 };
+
+fn tryBuildParallelGatherGroups(
+    pm: *ReservedMem,
+    gpa: std.mem.Allocator,
+    res: *Reservation,
+    metas: []const schema.FileMetaData,
+    total_rgs: usize,
+    winners: []const RankEntry,
+    slots: []WinnerSlot,
+    rows: []u32,
+    n_read: usize,
+    forced_run: bool,
+    run: *const RankRun,
+    items: []RankedRG,
+    threads: usize,
+) !?[]GatherGroup {
+    var par_mem: ReservedMem = .{ .gpa = gpa, .res = res };
+    defer par_mem.deinit();
+
+    const RgMeta = struct { file: u32, rg: u32 };
+    const ActiveGrp = struct { rg_id: usize, start: usize, end: usize };
+    const fbase = par_mem.alloc(usize, metas.len) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+    const rg_meta = par_mem.alloc(RgMeta, total_rgs) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+    var b_at: usize = 0;
+    for (metas, fbase, 0..) |m, *fb, fi| {
+        fb.* = b_at;
+        for (0..m.row_groups.items.len) |ri| {
+            rg_meta[b_at + ri] = .{ .file = @intCast(fi), .rg = @intCast(ri) };
+        }
+        b_at += m.row_groups.items.len;
+    }
+    const bw: usize = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), winners.len / 4096)));
+    const hist = par_mem.alloc(u32, bw * total_rgs) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+    @memset(hist, 0);
+    const pairs = par_mem.alloc(u64, winners.len) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+
+    var count_cursor: std.atomic.Value(usize) = .init(0);
+    const CountTask = struct {
+        winners: []const RankEntry,
+        fbase: []const usize,
+        hist: []u32,
+        total_rgs: usize,
+        workers: usize,
+        cursor: *std.atomic.Value(usize),
+        fn exec(task: *@This()) void {
+            while (true) {
+                const wi = task.cursor.fetchAdd(1, .monotonic);
+                if (wi >= task.workers) return;
+                const lo = task.winners.len / task.workers * wi + @min(wi, task.winners.len % task.workers);
+                const hi = task.winners.len / task.workers * (wi + 1) + @min(wi + 1, task.winners.len % task.workers);
+                const c = task.hist[wi * task.total_rgs ..][0..task.total_rgs];
+                for (task.winners[lo..hi]) |w| c[task.fbase[w.pos.file] + w.pos.rg] += 1;
+            }
+        }
+    };
+    const ctasks = par_mem.alloc(CountTask, bw) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+    const active = par_mem.alloc(ActiveGrp, total_rgs) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+
+    var scatter_cursor: std.atomic.Value(usize) = .init(0);
+    const ScatterTask = struct {
+        winners: []const RankEntry,
+        fbase: []const usize,
+        hist: []u32,
+        pairs: []u64,
+        total_rgs: usize,
+        workers: usize,
+        cursor: *std.atomic.Value(usize),
+        fn exec(task: *@This()) void {
+            while (true) {
+                const wi = task.cursor.fetchAdd(1, .monotonic);
+                if (wi >= task.workers) return;
+                const lo = task.winners.len / task.workers * wi + @min(wi, task.winners.len % task.workers);
+                const hi = task.winners.len / task.workers * (wi + 1) + @min(wi + 1, task.winners.len % task.workers);
+                const c = task.hist[wi * task.total_rgs ..][0..task.total_rgs];
+                for (task.winners[lo..hi], lo..) |w, k| {
+                    const rg_id = task.fbase[w.pos.file] + w.pos.rg;
+                    const dst = c[rg_id];
+                    task.pairs[dst] = (@as(u64, w.pos.ord) << 32) | @as(u64, @intCast(k));
+                    c[rg_id] = dst + 1;
+                }
+            }
+        }
+    };
+    const stasks = par_mem.alloc(ScatterTask, bw) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+
+    for (ctasks) |*ct| ct.* = .{ .winners = winners, .fbase = fbase, .hist = hist, .total_rgs = total_rgs, .workers = bw, .cursor = &count_cursor };
+    runAll(CountTask, ctasks, CountTask.exec);
+
+    var n_groups: usize = 0;
+    var off: usize = 0;
+    for (0..total_rgs) |rg_id| {
+        const g_start = off;
+        for (0..bw) |wi| {
+            const slot = &hist[wi * total_rgs + rg_id];
+            const cnt = slot.*;
+            slot.* = @intCast(off);
+            off += cnt;
+        }
+        if (off > g_start) {
+            active[n_groups] = .{ .rg_id = rg_id, .start = g_start, .end = off };
+            n_groups += 1;
+        }
+    }
+    std.debug.assert(off == winners.len);
+
+    var gcursor: std.atomic.Value(usize) = .init(0);
+    const SortGroupTask = struct {
+        active: []const ActiveGrp,
+        rg_meta: []const RgMeta,
+        pairs: []u64,
+        rows: []u32,
+        slots: []WinnerSlot,
+        groups: []GatherGroup,
+        cursor: *std.atomic.Value(usize),
+        fn exec(task: *@This()) void {
+            while (true) {
+                const gi = task.cursor.fetchAdd(1, .monotonic);
+                if (gi >= task.active.len) return;
+                const ag = task.active[gi];
+                const sub = task.pairs[ag.start..ag.end];
+                std.mem.sortUnstable(u64, sub, {}, std.sort.asc(u64));
+                for (sub, 0..) |pair, r_idx| {
+                    task.rows[ag.start + r_idx] = @intCast(pair >> 32);
+                    const orig_k: usize = @intCast(pair & 0xffff_ffff);
+                    task.slots[orig_k] = .{ .group = @intCast(gi), .row = @intCast(r_idx) };
+                }
+                const rm = task.rg_meta[ag.rg_id];
+                task.groups[gi] = .{ .file = rm.file, .rg = rm.rg, .rows = task.rows[ag.start..ag.end] };
+            }
+        }
+    };
+    const gtasks = par_mem.alloc(SortGroupTask, @min(@max(@as(usize, 1), threads), n_groups)) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+
+    const groups = try pm.alloc(GatherGroup, n_groups + n_read);
+
+    for (stasks) |*st| st.* = .{ .winners = winners, .fbase = fbase, .hist = hist, .pairs = pairs, .total_rgs = total_rgs, .workers = bw, .cursor = &scatter_cursor };
+    runAll(ScatterTask, stasks, ScatterTask.exec);
+
+    for (gtasks) |*gt| gt.* = .{
+        .active = active[0..n_groups],
+        .rg_meta = rg_meta,
+        .pairs = pairs,
+        .rows = rows,
+        .slots = slots,
+        .groups = groups,
+        .cursor = &gcursor,
+    };
+    runAll(SortGroupTask, gtasks, SortGroupTask.exec);
+
+    var gi: usize = n_groups;
+    if (forced_run) for (items, 0..) |item, i| if (run.needsReading(i)) {
+        groups[gi] = .{ .file = item.file, .rg = item.rg, .rows = &.{} };
+        gi += 1;
+    };
+    return groups;
+}
+
 fn gatherInto(
     g: *Gathered,
     ctx: Context,
@@ -2489,6 +3069,7 @@ fn gatherInto(
     specs: []const consumer.OutputCol,
     keys: []const RowSortKey,
     h: usize,
+    offset: usize,
     items: []RankedRG,
     t: *Timings,
     forced_sort: bool,
@@ -2510,55 +3091,96 @@ fn gatherInto(
     defer order.deinit();
     const pm: *ReservedMem = if (forced_run) &plan else &g.mem;
     var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, items, res, null);
+    run.shared.offset = if (forced_run) offset else 0;
     defer run.deinit();
     try run.go(pm, args, threads, t, forced_sort, forced_run);
     const entries = run.entries;
     g.sort_did_work = (forced_sort or forced_run) and run.retained > 1;
-    if (forced_run and g.sort_did_work) g.run_mode = run.workers[0].normalized.?.mode;
-    const winners = entries[0..@min(h, entries.len)];
-    if (winners.len == 0) return;
-
-    // Winners by place in the input, grouped by row group; `slots[k]` is winner k's group and row within it.
-    const t_gather = nowMonoNs();
-    const by_pos = try (if (forced_run) &order else &g.mem).alloc(u32, winners.len);
-    for (by_pos, 0..) |*b, k| b.* = @intCast(k);
-    std.mem.sortUnstable(u32, by_pos, winners, struct {
-        fn lt(ws: []const RankEntry, a: u32, b: u32) bool {
-            return ws[a].pos.order(ws[b].pos) == .lt;
-        }
-    }.lt);
-    const WinnerSlot = struct { group: u32, row: u32 };
-    const slots = try pm.alloc(WinnerSlot, winners.len);
-    const rows = try pm.alloc(u32, winners.len);
-    var n_groups: usize = 0;
-    for (by_pos, 0..) |k, n| {
-        if (n == 0 or winners[k].pos.file != winners[by_pos[n - 1]].pos.file or
-            winners[k].pos.rg != winners[by_pos[n - 1]].pos.rg) n_groups += 1;
+    if (forced_run and g.sort_did_work) {
+        g.run_mode = if (run.workers[0].normalized) |n| n.mode else if (h == std.math.maxInt(usize)) .full else .select;
     }
+    if (forced_run) g.applied_offset = offset;
+    const winners = if (forced_run) entries else entries[0..@min(h, entries.len)];
+
     // The run route also reads the output columns of row groups the serial heap would (`needsReading`).
     var n_read: usize = 0;
     if (forced_run) for (0..items.len) |i| {
         if (run.needsReading(i)) n_read += 1;
     };
-    const groups = try pm.alloc(GatherGroup, n_groups + n_read);
-    var gi: usize = 0;
-    var start: usize = 0;
-    for (by_pos, 0..) |k, n| {
-        const p = winners[k].pos;
-        rows[n] = p.ord;
-        const last = n + 1 == by_pos.len or winners[by_pos[n + 1]].pos.file != p.file or
-            winners[by_pos[n + 1]].pos.rg != p.rg;
-        slots[k] = .{ .group = @intCast(gi), .row = @intCast(n - start) };
-        if (last) {
-            groups[gi] = .{ .file = p.file, .rg = p.rg, .rows = rows[start .. n + 1] };
+    if (winners.len == 0 and n_read == 0) return;
+
+    // Winners by place in the input, grouped by row group; `slots[k]` is winner k's group and row within it.
+    const t_gather = nowMonoNs();
+    var total_rgs: usize = 0;
+    for (metas) |m| total_rgs += m.row_groups.items.len;
+    const om: *ReservedMem = if (forced_run) &order else &g.mem;
+    const use_par_group = winners.len >= 4096 and total_rgs > 0 and total_rgs <= 4096 and winners.len <= std.math.maxInt(u32);
+
+    const slots = try pm.alloc(WinnerSlot, winners.len);
+    const rows = try pm.alloc(u32, winners.len);
+    var groups: ?[]GatherGroup = null;
+
+    if (winners.len == 0) {
+        const gs = try pm.alloc(GatherGroup, n_read);
+        var gi: usize = 0;
+        for (items, 0..) |item, i| if (run.needsReading(i)) {
+            gs[gi] = .{ .file = item.file, .rg = item.rg, .rows = &.{} };
             gi += 1;
-            start = n + 1;
-        }
+        };
+        groups = gs;
+    } else if (use_par_group) {
+        groups = try tryBuildParallelGatherGroups(
+            pm,
+            gpa,
+            res,
+            metas,
+            total_rgs,
+            winners,
+            slots,
+            rows,
+            n_read,
+            forced_run,
+            &run,
+            items,
+            threads,
+        );
     }
-    if (forced_run) for (items, 0..) |item, i| if (run.needsReading(i)) {
-        groups[gi] = .{ .file = item.file, .rg = item.rg, .rows = &.{} };
-        gi += 1;
-    };
+
+    if (groups == null) {
+        const by_pos = try om.alloc(u32, winners.len);
+        for (by_pos, 0..) |*b, k| b.* = @intCast(k);
+        std.mem.sortUnstable(u32, by_pos, winners, struct {
+            fn lt(ws: []const RankEntry, a: u32, b: u32) bool {
+                return ws[a].pos.order(ws[b].pos) == .lt;
+            }
+        }.lt);
+        var n_groups: usize = 0;
+        for (by_pos, 0..) |k, n| {
+            if (n == 0 or winners[k].pos.file != winners[by_pos[n - 1]].pos.file or
+                winners[k].pos.rg != winners[by_pos[n - 1]].pos.rg) n_groups += 1;
+        }
+        const gs = try pm.alloc(GatherGroup, n_groups + n_read);
+        var gi: usize = 0;
+        var start: usize = 0;
+        for (by_pos, 0..) |k, n| {
+            const p = winners[k].pos;
+            rows[n] = p.ord;
+            const last = n + 1 == by_pos.len or winners[by_pos[n + 1]].pos.file != p.file or
+                winners[by_pos[n + 1]].pos.rg != p.rg;
+            slots[k] = .{ .group = @intCast(gi), .row = @intCast(n - start) };
+            if (last) {
+                gs[gi] = .{ .file = p.file, .rg = p.rg, .rows = rows[start .. n + 1] };
+                gi += 1;
+                start = n + 1;
+            }
+        }
+        if (forced_run) for (items, 0..) |item, i| if (run.needsReading(i)) {
+            gs[gi] = .{ .file = item.file, .rg = item.rg, .rows = &.{} };
+            gi += 1;
+        };
+        groups = gs;
+    }
+    const built_groups = groups.?;
     // Only positions are needed from here: the heaps go before the winners' columns are read.
     run.release();
     if (forced_run) {
@@ -2566,8 +3188,8 @@ fn gatherInto(
         order = .{ .gpa = gpa, .res = res };
     }
 
-    const tasks = try g.mem.alloc(GatherTask, groups.len * specs.len);
-    for (groups, 0..) |*grp, k| for (specs, g.out.cols, 0..) |spec, col, ci| {
+    const tasks = try g.mem.alloc(GatherTask, built_groups.len * specs.len);
+    for (built_groups, 0..) |*grp, k| for (specs, g.out.cols, 0..) |spec, col, ci| {
         tasks[k * specs.len + ci] = .{
             .inputs = inputs,
             .metas = metas,
@@ -2595,26 +3217,69 @@ fn gatherInto(
     for (tasks) |*task| if (task.err) |e| return e;
 
     // The answer's columns, in rank order, borrowing the tasks' strings.
-    for (g.out.cols, 0..) |*col, ci| switch (col.*) {
-        inline else => |*ob, tag| {
-            const T = @typeInfo(@TypeOf(ob.values.items)).pointer.child;
-            const first = &@field(tasks[ci].buf, @tagName(tag));
-            const vals = try g.mem.alloc(T, winners.len);
-            const defs: ?[]u32 = if (first.def_levels.capacity > 0) try g.mem.alloc(u32, winners.len) else null;
-            for (slots, 0..) |s, k| {
-                const src = &@field(tasks[s.group * specs.len + ci].buf, @tagName(tag));
-                vals[k] = src.values.items[s.row];
-                if (defs) |d| d[k] = src.def_levels.items[s.row];
-            }
-            ob.values = .initBuffer(vals);
-            ob.values.items.len = vals.len;
-            if (defs) |d| {
-                ob.def_levels = .initBuffer(d);
-                ob.def_levels.items.len = d.len;
-            }
-            ob.max_def = first.max_def;
-        },
-    };
+    if (winners.len > 0) {
+        for (g.out.cols, 0..) |*col, ci| switch (col.*) {
+            inline else => |*ob, tag| {
+                const T = @typeInfo(@TypeOf(ob.values.items)).pointer.child;
+                const first = &@field(tasks[ci].buf, @tagName(tag));
+                const vals = try g.mem.alloc(T, winners.len);
+                const defs: ?[]u32 = if (first.def_levels.capacity > 0) try g.mem.alloc(u32, winners.len) else null;
+                if (winners.len >= 16_384 and threads > 1) {
+                    const aw: usize = @min(@as(usize, 64), @min(threads, winners.len / 4096));
+                    var assemble_cursor: std.atomic.Value(usize) = .init(0);
+                    const AssembleTask = struct {
+                        tasks: []const GatherTask,
+                        slots: []const WinnerSlot,
+                        vals: []T,
+                        defs: ?[]u32,
+                        specs_len: usize,
+                        ci: usize,
+                        workers: usize,
+                        cursor: *std.atomic.Value(usize),
+                        fn exec(atask: *@This()) void {
+                            while (true) {
+                                const wi = atask.cursor.fetchAdd(1, .monotonic);
+                                if (wi >= atask.workers) return;
+                                const lo = atask.slots.len / atask.workers * wi + @min(wi, atask.slots.len % atask.workers);
+                                const hi = atask.slots.len / atask.workers * (wi + 1) + @min(wi + 1, atask.slots.len % atask.workers);
+                                for (atask.slots[lo..hi], lo..) |sl, k| {
+                                    const src = &@field(atask.tasks[sl.group * atask.specs_len + atask.ci].buf, @tagName(tag));
+                                    atask.vals[k] = src.values.items[sl.row];
+                                    if (atask.defs) |d| d[k] = src.def_levels.items[sl.row];
+                                }
+                            }
+                        }
+                    };
+                    var atasks_buf: [64]AssembleTask = undefined;
+                    const atasks = atasks_buf[0..aw];
+                    for (atasks) |*atask| atask.* = .{
+                        .tasks = tasks,
+                        .slots = slots,
+                        .vals = vals,
+                        .defs = defs,
+                        .specs_len = specs.len,
+                        .ci = ci,
+                        .workers = aw,
+                        .cursor = &assemble_cursor,
+                    };
+                    runAll(AssembleTask, atasks, AssembleTask.exec);
+                } else {
+                    for (slots, 0..) |s, k| {
+                        const src = &@field(tasks[s.group * specs.len + ci].buf, @tagName(tag));
+                        vals[k] = src.values.items[s.row];
+                        if (defs) |d| d[k] = src.def_levels.items[s.row];
+                    }
+                }
+                ob.values = .initBuffer(vals);
+                ob.values.items.len = vals.len;
+                if (defs) |d| {
+                    ob.def_levels = .initBuffer(d);
+                    ob.def_levels.items.len = d.len;
+                }
+                ob.max_def = first.max_def;
+            },
+        };
+    }
     g.out.num_rows = winners.len;
     // The answer holds copies of the values and points at the strings' bytes, so the tasks' own value arrays go back:
     // on the run route they are as long as the winners, held through the output otherwise.
@@ -2651,3 +3316,155 @@ pub const topn_gather_inputs = [_][]const u8{
     "ci/fixtures/parquet/topn_gather_a.parquet",
     "ci/fixtures/parquet/topn_gather_b.parquet",
 };
+
+test "fixed-width key encoder and cut round-trip agree with encodeBoundCell across types and null placements" {
+    const t = std.testing;
+    var prng: std.Random.DefaultPrng = .init(0x52a1d1c0);
+    const r = prng.random();
+    const kinds = [_]KeyKind{ .boolean, .i32, .u32, .i64, .u64, .i128, .float };
+    for (kinds) |kind| {
+        for ([_]bool{ false, true }) |nullable| {
+            for ([_]bool{ false, true }) |desc| {
+                for ([_]bool{ false, true }) |nulls_first| {
+                    const bound: BoundKey = .{ .kind = kind, .nullable = nullable, .descending = desc, .nulls_first = nulls_first };
+                    const fc: FixedColMeta = .{
+                        .kind = kind,
+                        .nullable = nullable,
+                        .descending = desc,
+                        .nulls_first = nulls_first,
+                        .unsigned = kind == .u32 or kind == .u64,
+                        .width = bound.fixedWidth().?,
+                    };
+                    for (0..64) |_| {
+                        const cell = randomBoundCell(r, kind, nullable);
+                        var ref_buf: [24]u8 = @splat(0);
+                        var ref_w: std.Io.Writer = .fixed(&ref_buf);
+                        try encodeBoundCell(&ref_w, bound, cell);
+                        var cut_buf: [24]u8 = @splat(0);
+                        encodeCutCellPrefix(fc, cell, &cut_buf);
+                        try t.expectEqualSlices(u8, ref_buf[0..fc.width], cut_buf[0..fc.width]);
+                        const dec = decodeCutCellFromPrefix(fc, cut_buf[0..fc.width]);
+                        if (cell == .float and std.math.isNan(cell.float)) {
+                            try t.expect(dec == .float and std.math.isNan(dec.float));
+                        } else if (cell == .float and cell.float == 0.0) {
+                            try t.expect(dec == .float and dec.float == 0.0 and !std.math.signbit(dec.float));
+                        } else {
+                            try t.expectEqual(std.math.Order.eq, SortCell.order(cell, dec));
+                        }
+
+                        var single_def = [_]u32{if (cell == .null) 0 else 1};
+                        const defs_slice: []u32 = if (nullable) &single_def else &.{};
+                        const col_buf: consumer.OutputAggregator.ColumnBuf = switch (kind) {
+                            .boolean => .{ .boolean = .{ .values = .initBuffer(@constCast(&[_]bool{if (cell == .null) false else cell.int != 0})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .i32 => .{ .i32 = .{ .values = .initBuffer(@constCast(&[_]i32{if (cell == .null) 0 else @intCast(cell.int)})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .u32 => .{ .i32 = .{ .values = .initBuffer(@constCast(&[_]i32{if (cell == .null) 0 else @bitCast(@as(u32, @intCast(cell.int)))})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .i64 => .{ .i64 = .{ .values = .initBuffer(@constCast(&[_]i64{if (cell == .null) 0 else @intCast(cell.int)})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .u64 => .{ .i64 = .{ .values = .initBuffer(@constCast(&[_]i64{if (cell == .null) 0 else @bitCast(@as(u64, @intCast(cell.int)))})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .i128 => .{ .i128 = .{ .values = .initBuffer(@constCast(&[_]i128{if (cell == .null) 0 else cell.int})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .float => .{ .f64 = .{ .values = .initBuffer(@constCast(&[_]f64{if (cell == .null) 0 else cell.float})), .def_levels = .initBuffer(defs_slice), .max_def = 1 } },
+                            .string => unreachable,
+                        };
+                        var mut_col = col_buf;
+                        switch (mut_col) {
+                            inline else => |*tb| {
+                                tb.values.items.len = 1;
+                                if (nullable) tb.def_levels.items.len = 1;
+                            },
+                        }
+                        var col_encoded: [24]u8 = @splat(0);
+                        encodeFixedKeyAt(&.{fc}, &.{mut_col}, 0, &col_encoded);
+                        try t.expectEqualSlices(u8, cut_buf[0..fc.width], col_encoded[0..fc.width]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "radix rank gather matches serial heap across Top-K, offsets, and multi-worker merges" {
+    std.Io.Dir.cwd().access(std.testing.io, topn_gather_inputs[0], .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(std.testing.io, topn_gather_inputs[1], .{}) catch return error.SkipZigTest;
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var inputs: [2]scan.Input = undefined;
+    var metas: [2]schema.FileMetaData = undefined;
+    var items_list: std.ArrayList(RankedRG) = .empty;
+    defer items_list.deinit(gpa);
+    for (topn_gather_inputs, 0..) |path, fi| {
+        const bytes = try metadata.readFileSlice(path, a);
+        const meta = try metadata.open(a, bytes);
+        inputs[fi] = .{ .name = path, .bytes = bytes, .logical_size = bytes.len };
+        metas[fi] = meta;
+        for (0..meta.row_groups.items.len) |ri| try items_list.append(gpa, .{ .file = @intCast(fi), .rg = @intCast(ri), .best = null });
+    }
+    const items = try a.dupe(RankedRG, items_list.items);
+    const specs = [_]consumer.OutputCol{
+        .{ .passthrough = .{ .ci = 0 } },
+        .{ .passthrough = .{ .ci = 1 } },
+    };
+    const fetch = try a.alloc(bool, metas[0].row_groups.items[0].columns.items.len);
+    @memset(fetch, true);
+    const keys = [_]RowSortKey{
+        .{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false, .nulls_first = true },
+    };
+    const ctx: Context = .{ .gpa = gpa, .io = std.testing.io, .env = .empty };
+    const args: QueryArgs = .{ .inputs = &.{}, .max_memory = 32 << 20, .parallelism = 4 };
+    var tm: Timings = .{};
+
+    var heap = (try rankAndGatherWith(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, items, &tm, false, false, null)).?;
+    defer heap.deinit();
+    var radix = (try rankAndGatherWith(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, items, &tm, false, true, 4)).?;
+    defer radix.deinit();
+    try t.expectEqual(heap.out.num_rows, radix.out.num_rows);
+    for (0..heap.out.num_rows) |row| {
+        try t.expectEqual(std.math.Order.eq, SortCell.order(sortCell(heap.out.cols[0], row, false), sortCell(radix.out.cols[0], row, false)));
+    }
+
+    var off = (try rankAndGatherWithOffset(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, 5, items, &tm, false, true, 4)).?;
+    defer off.deinit();
+    try t.expectEqual(@as(usize, 5), off.applied_offset);
+    try t.expectEqual(heap.out.num_rows - 5, off.out.num_rows);
+    for (0..off.out.num_rows) |row| {
+        try t.expectEqual(std.math.Order.eq, SortCell.order(sortCell(heap.out.cols[0], row + 5, false), sortCell(off.out.cols[0], row, false)));
+    }
+}
+
+test "RadixWorker trim, cutoff, and budgeted selectTopKBudgeted handle tight budgets without leaking" {
+    const t = std.testing;
+    var budget: core_memory.SharedBudget = .{ .limit = 256 * 1024 };
+    var w = RadixWorker.init(.k64, t.allocator, &budget, 5);
+    defer w.deinit();
+    const fc: FixedColMeta = .{ .kind = .i64, .nullable = false, .descending = false, .nulls_first = true, .unsigned = false, .width = 8 };
+    for (0..20) |idx| {
+        const val: i64 = @as(i64, @intCast(20 - idx)) * 10;
+        var buf: [24]u8 = @splat(0);
+        encodeCutCellPrefix(fc, .{ .int = val }, &buf);
+        const e = row_radix_sort.Key64Pos64.initPos(buf[0..8].*, row_radix_sort.packPos(.{ .file = 0, .rg = 0, .ord = @intCast(idx) }));
+        try w.k64.entries.append(w.k64.charged.allocator(), e);
+        if (w.k64.entries.items.len >= 10) w.k64.trimToKeep();
+    }
+    const cut = w.cutKey0(fc).?;
+    try t.expectEqual(SortCell{ .int = 50 }, cut);
+
+    // Budget too tight for multi-worker radix scratch must still succeed via selectTopKBudgeted fallback and zero leaks.
+    var tight_budget: core_memory.SharedBudget = .{ .limit = 4096 };
+    var ch: core_memory.Charged = .{ .child = t.allocator, .budget = &tight_budget };
+    const entries = try ch.allocator().alloc(row_radix_sort.Key64Pos64, 64);
+    defer ch.allocator().free(entries);
+    for (entries, 0..) |*e, i| {
+        var kb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &kb, row_radix_sort.normI64(@intCast(63 - i)), .big);
+        e.* = row_radix_sort.Key64Pos64.initPos(kb, i);
+    }
+    const kept = try row_radix_sort.selectTopKBudgeted(row_radix_sort.Key64Pos64, t.allocator, &tight_budget, entries, 7, 8);
+    try t.expectEqual(@as(usize, 7), kept);
+    for (0..7) |i| {
+        var kb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &kb, row_radix_sort.normI64(@intCast(i)), .big);
+        for (0..8) |bi| try t.expectEqual(kb[bi], entries[i].keyByte(bi));
+    }
+}

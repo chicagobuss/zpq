@@ -1,6 +1,7 @@
 //! Worker-local normalized row runs. Keys and tails remain owned until the final ordering has completed.
 const std = @import("std");
 const rank = @import("rank.zig");
+const radix = @import("row_radix_sort.zig");
 const sample = @import("row_sample_sort.zig");
 const memory = @import("../core/memory.zig");
 
@@ -205,14 +206,14 @@ pub const Run = struct {
             if (self.later(entry, worst)) worst = entry;
         };
         const key = worst.key;
-        var at: usize = 0;
-        if (bound.nullable) {
-            const marker = self.keyByte(key, at);
-            at += 1;
-            if (marker == @intFromBool(!bound.nulls_first)) return .null;
-        }
-        const mask: u8 = if (bound.descending) 0xff else 0;
         if (bound.kind == .string) {
+            var at: usize = 0;
+            if (bound.nullable) {
+                const marker = self.keyByte(key, at);
+                at += 1;
+                if (marker == radix.nullMarker(bound.nulls_first)) return .null;
+            }
+            const mask = radix.descMask(bound.descending);
             const len = @as(usize, key.prefix_len) + key.tail_len;
             try self.scratch.resize(self.tails.charged.allocator(), len);
             var out: usize = 0;
@@ -231,24 +232,10 @@ pub const Run = struct {
             }
             return error.InvalidKey;
         }
-        const width = bound.valueWidth().?;
-        var bytes: [16]u8 = @splat(0);
-        for (0..width) |i| bytes[16 - width + i] = self.keyByte(key, at + i) ^ mask;
-        if (bound.kind == .i32 or bound.kind == .i64 or bound.kind == .i128) bytes[16 - width] ^= 0x80;
-        return switch (bound.kind) {
-            .boolean => .{ .int = bytes[15] },
-            .i32 => .{ .int = std.mem.readInt(i32, bytes[12..16], .big) },
-            .i64 => .{ .int = std.mem.readInt(i64, bytes[8..16], .big) },
-            .i128 => .{ .int = std.mem.readInt(i128, &bytes, .big) },
-            .u32 => .{ .int = std.mem.readInt(u32, bytes[12..16], .big) },
-            .u64 => .{ .int = std.mem.readInt(u64, bytes[8..16], .big) },
-            .float => blk: {
-                const ordered = std.mem.readInt(u64, bytes[8..16], .big);
-                const bits = if (ordered >> 63 != 0) ordered ^ (@as(u64, 1) << 63) else ~ordered;
-                break :blk .{ .float = @bitCast(bits) };
-            },
-            .string => unreachable,
-        };
+        const total = bound.fixedWidth().?;
+        var fixed: [17]u8 = undefined;
+        for (0..total) |i| fixed[i] = self.keyByte(key, i);
+        return radix.decodeFixedWidth(bound.kind, bound.nullable, bound.descending, bound.nulls_first, fixed[0..total]);
     }
 };
 
@@ -452,4 +439,50 @@ test "worker cutoff ignores later keys when publishing a bound" {
     try run.offerCells(&keys, &.{ .{ .int = 1 }, .{ .str = "a" } }, .{ .file = 0, .rg = 0, .ord = 1 });
     try run.offerCells(&keys, &.{ .{ .int = 2 }, .{ .str = "a" } }, .{ .file = 0, .rg = 0, .ord = 2 });
     try t.expectEqual(@as(i128, 1), (try run.cutoff(keys[0])).?.int);
+}
+
+test "worker cutoff decodes every fixed-width key kind across directions and null placements" {
+    const t = std.testing;
+    const kinds = [_]rank.KeyKind{ .boolean, .i32, .u32, .i64, .u64, .i128, .float };
+    for (kinds) |kind| {
+        for ([_]bool{ false, true }) |desc| {
+            for ([_]bool{ false, true }) |nulls_first| {
+                var budget: memory.SharedBudget = .{ .limit = 1 << 20 };
+                var run = Run.init(t.allocator, &budget, 0, 2, 128);
+                defer run.deinit();
+                const bound: rank.BoundKey = .{ .kind = kind, .nullable = true, .descending = desc, .nulls_first = nulls_first };
+                const vals: [3]rank.SortCell = switch (kind) {
+                    .boolean => .{ .null, .{ .int = 0 }, .{ .int = 1 } },
+                    .i32 => .{ .null, .{ .int = -42 }, .{ .int = 100 } },
+                    .u32 => .{ .null, .{ .int = 10 }, .{ .int = std.math.maxInt(u32) } },
+                    .i64 => .{ .null, .{ .int = std.math.minInt(i64) }, .{ .int = 77 } },
+                    .u64 => .{ .null, .{ .int = 5 }, .{ .int = std.math.maxInt(u64) } },
+                    .i128 => .{ .null, .{ .int = std.math.minInt(i128) }, .{ .int = std.math.maxInt(i128) } },
+                    .float => .{ .null, .{ .float = -0.0 }, .{ .float = std.math.nan(f64) } },
+                    .string => unreachable,
+                };
+                for (vals, 0..) |v, i| try run.offerCells(&.{bound}, &.{v}, .{ .file = 0, .rg = 0, .ord = @intCast(i) });
+                const got = (try run.cutoff(bound)).?;
+                if (kind == .float and got == .float and std.math.isNan(got.float)) {
+                    try t.expect(std.math.isNan(vals[2].float));
+                } else {
+                    const key: rank.RowSortKey = .{
+                        .spec = .{ .passthrough = .{ .ci = 0 } },
+                        .descending = desc,
+                        .unsigned = kind == .u32 or kind == .u64,
+                        .nulls_first = nulls_first,
+                    };
+                    var ordered = vals;
+                    const Ctx = struct {
+                        k: rank.RowSortKey,
+                        fn less(ctx: @This(), a: rank.SortCell, b: rank.SortCell) bool {
+                            return rank.cellOrder(ctx.k, a, b) == .lt;
+                        }
+                    };
+                    std.mem.sort(rank.SortCell, &ordered, Ctx{ .k = key }, Ctx.less);
+                    try t.expectEqual(std.math.Order.eq, rank.cellOrder(key, ordered[1], got));
+                }
+            }
+        }
+    }
 }

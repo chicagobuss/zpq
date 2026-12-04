@@ -113,6 +113,35 @@ def build_reviewer_fixtures(fdir: Path):
     )
     pq.write_table(res_tbl, fdir / "reserved.parquet", row_group_size=120)
 
+    # Case-distinct columns fixture: `k`/`K` and `id`/`ID` have opposite orders so wrong-case binding
+    # produces both wrong values and wrong prefix cutoffs.
+    n_cc = 200
+    cc_tbl = pa.table(
+        {
+            "id": pa.array(list(range(n_cc)), type=pa.int64()),
+            "ID": pa.array(list(range(n_cc - 1, -1, -1)), type=pa.int64()),
+            "k": pa.array([i % 5 for i in range(n_cc)], type=pa.int64()),
+            "K": pa.array([104 - (i % 5) for i in range(n_cc)], type=pa.int64()),
+            "v": pa.array([(i % 40) + 1 for i in range(n_cc)], type=pa.int64()),
+            "V": pa.array([10000 + (i % 40) for i in range(n_cc)], type=pa.int64()),
+            "kind": pa.array([f"lo_{i % 3}" for i in range(n_cc)], type=pa.string()),
+            "KIND": pa.array([f"HI_{i % 3}" for i in range(n_cc)], type=pa.string()),
+        },
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("ID", pa.int64(), nullable=False),
+                pa.field("k", pa.int64(), nullable=False),
+                pa.field("K", pa.int64(), nullable=False),
+                pa.field("v", pa.int64(), nullable=True),
+                pa.field("V", pa.int64(), nullable=True),
+                pa.field("kind", pa.string(), nullable=True),
+                pa.field("KIND", pa.string(), nullable=True),
+            ]
+        ),
+    )
+    pq.write_table(cc_tbl, fdir / "case_cols.parquet", row_group_size=100)
+
 
 def build_matrix_fixtures(fdir: Path):
     n_r1 = 4000
@@ -486,20 +515,42 @@ def check_pair(
     rc1, so1, se1, tr1 = run_cli(binary, sql, out1, rewrite=True, trace=True, extra=extra)
     rc0, so0, se0, _ = run_cli(binary, sql, out0, rewrite=False, trace=False, extra=extra)
 
-    dec, rule, reason, _ = tr1[0] if tr1 else ("none", "none", "no_trace", "0")
+    dec, rule, reason, rec_us = tr1[0] if tr1 else ("none", "none", "no_trace", "0")
+    rec = {
+        "id": cid,
+        "expect_dec": expect_dec,
+        "expect_rule": expect_rule,
+        "actual_dec": dec,
+        "actual_rule": rule,
+        "reason": reason,
+        "recognize_us": int(rec_us),
+        "rc_on": rc1,
+        "rc_off": rc0,
+    }
+
+    def fail(msg: str):
+        rec["passed"] = False
+        rec["error"] = msg
+        return msg, rec
+
+    def ok():
+        rec["passed"] = True
+        rec["error"] = None
+        return None, rec
+
     if expect_dec == "admit" and (dec != "admit" or (expect_rule and rule != expect_rule)):
-        return f"{cid}: expected admit/{expect_rule}, got {dec}/{rule} ({reason})"
+        return fail(f"{cid}: expected admit/{expect_rule}, got {dec}/{rule} ({reason})")
     if expect_dec == "decline" and dec == "admit":
-        return f"{cid}: expected decline, got admit/{rule} ({reason})"
+        return fail(f"{cid}: expected decline, got admit/{rule} ({reason})")
     if expect_rc is not None and (rc1 != expect_rc or rc0 != expect_rc):
-        return f"{cid}: expected rc={expect_rc}, got rc1={rc1} rc0={rc0} se1={se1!r}"
+        return fail(f"{cid}: expected rc={expect_rc}, got rc1={rc1} rc0={rc0} se1={se1!r}")
     if rc1 != rc0:
-        return f"{cid}: exit code mismatch ON={rc1} OFF={rc0} se1={se1!r} se0={se0!r}"
+        return fail(f"{cid}: exit code mismatch ON={rc1} OFF={rc0} se1={se1!r} se0={se0!r}")
     if rc1 != 0:
         if error_tag(se1) != error_tag(se0):
-            return f"{cid}: error class mismatch ON={error_tag(se1)!r} OFF={error_tag(se0)!r}"
+            return fail(f"{cid}: error class mismatch ON={error_tag(se1)!r} OFF={error_tag(se0)!r}")
         if os.path.exists(out1):
-            return f"{cid}: partial output file left on failure"
+            return fail(f"{cid}: partial output file left on failure")
         if check_ndjson:
             nrc1, nso1, nse1, _ = run_cli(
                 binary, sql, None, rewrite=True, trace=False, fmt="ndjson", extra=extra
@@ -510,58 +561,59 @@ def check_pair(
             if expect_ndjson_rc is not None and (
                 nrc1 != expect_ndjson_rc or nrc0 != expect_ndjson_rc
             ):
-                return (
+                return fail(
                     f"{cid}: expected ndjson rc={expect_ndjson_rc}, "
                     f"got {nrc1}/{nrc0} err={nse1!r}"
                 )
             if nrc1 != nrc0:
-                return f"{cid}: ndjson exit code ON={nrc1} OFF={nrc0} se1={nse1!r} se0={nse0!r}"
+                return fail(f"{cid}: ndjson exit code ON={nrc1} OFF={nrc0} se1={nse1!r} se0={nse0!r}")
             if nrc1 == 0:
                 if nso1 != nso0:
-                    return f"{cid}: ndjson output mismatch"
+                    return fail(f"{cid}: ndjson output mismatch")
             elif error_tag(nse1) != error_tag(nse0):
-                return (
+                return fail(
                     f"{cid}: ndjson error class ON={error_tag(nse1)!r} OFF={error_tag(nse0)!r}"
                 )
-        return None
+        return ok()
 
     t1, t0 = pq.read_table(out1), pq.read_table(out0)
     sig1, sig0 = schema_sig(t1.schema), schema_sig(t0.schema)
     if sig1 != sig0:
-        return f"{cid}: parquet schema mismatch ON={sig1} vs OFF={sig0}"
+        return fail(f"{cid}: parquet schema mismatch ON={sig1} vs OFF={sig0}")
     if t1.to_pylist() != t0.to_pylist():
-        return f"{cid}: parquet values/order mismatch (len {len(t1)} vs {len(t0)})"
+        return fail(f"{cid}: parquet values/order mismatch (len {len(t1)} vs {len(t0)})")
     for cname in require_nonnull_cols:
         matched = [f for f in sig1 if f[0] == cname]
         if not matched or matched[0][2]:
-            return f"{cid}: column {cname!r} expected nullable=False, got {matched}"
+            return fail(f"{cid}: column {cname!r} expected nullable=False, got {matched}")
 
     if check_arrow:
         a1, a0 = str(workdir / f"{cid}_on.arrow"), str(workdir / f"{cid}_off.arrow")
         arc1, _, ase1, _ = run_cli(binary, sql, a1, rewrite=True, trace=False, fmt="arrow", extra=extra)
         arc0, _, _, _ = run_cli(binary, sql, a0, rewrite=False, trace=False, fmt="arrow", extra=extra)
         if arc1 != 0 or arc0 != 0:
-            return f"{cid}: arrow exit rc={arc1}/{arc0} err={ase1!r}"
+            return fail(f"{cid}: arrow exit rc={arc1}/{arc0} err={ase1!r}")
         at1, at0 = arrow_read(a1), arrow_read(a0)
         as1, as0 = schema_sig(at1.schema), schema_sig(at0.schema)
         if as1 != as0 or at1.to_pylist() != at0.to_pylist():
-            return f"{cid}: arrow schema/rows mismatch ON={as1} vs OFF={as0}"
+            return fail(f"{cid}: arrow schema/rows mismatch ON={as1} vs OFF={as0}")
         for cname in require_nonnull_cols:
             matched = [f for f in as1 if f[0] == cname]
             if not matched or matched[0][2]:
-                return f"{cid}: arrow column {cname!r} expected nullable=False, got {matched}"
+                return fail(f"{cid}: arrow column {cname!r} expected nullable=False, got {matched}")
 
     if check_ndjson:
         nrc1, nso1, nse1, _ = run_cli(binary, sql, None, rewrite=True, trace=False, fmt="ndjson", extra=extra)
         nrc0, nso0, _, _ = run_cli(binary, sql, None, rewrite=False, trace=False, fmt="ndjson", extra=extra)
         if nrc1 != 0 or nrc0 != 0 or nso1 != nso0:
-            return f"{cid}: ndjson mismatch rc={nrc1}/{nrc0} err={nse1!r}"
+            return fail(f"{cid}: ndjson mismatch rc={nrc1}/{nrc0} err={nse1!r}")
 
-    return None
+    return ok()
 
 
 def reviewer_cases(f: Path):
     t1, a, b, big = str(f / "t1.parquet"), str(f / "a.parquet"), str(f / "b.parquet"), str(f / "big.parquet")
+    cc = str(f / "case_cols.parquet")
     r4_12 = str(f / "r4_tiny_12rows.parquet")
     r4_ev = str(f / "r4_events.parquet")
     return [
@@ -818,6 +870,322 @@ def reviewer_cases(f: Path):
             "admit",
             "count_only_single_partition_ntile",
             1,
+            False,
+            False,
+            (),
+        ),
+        # B7: Exact-case identifier binding across all four rules, quoted refs, case-distinct collisions,
+        # and case-insensitive SQL keywords.
+        (
+            "B7_r1_inner_case_mismatch",
+            (
+                f"SELECT id, k, rn FROM (SELECT id, K, row_number() OVER (PARTITION BY K ORDER BY id) "
+                f"AS rn FROM '{t1}') s WHERE k = 3 ORDER BY rn LIMIT 5"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r1_outer_case_mismatch",
+            (
+                f"SELECT k, rn FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}') s WHERE K = 3 ORDER BY rn LIMIT 5"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r1_order_unaliased_case",
+            (
+                f"SELECT k, rn FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}') s WHERE k = 3 ORDER BY K, rn LIMIT 5"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r1_order_expr_alias",
+            (
+                f'SELECT k, rn AS "Rank" FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) '
+                f'AS rn FROM \'{t1}\') s WHERE k = 3 ORDER BY "Rank" + 1 LIMIT 5'
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r1_case_distinct_admit",
+            (
+                f'SeLeCt "K", rn FrOm (sElEcT "K", RoW_NuMbEr() oVeR (PaRtItIoN bY "K" OrDeR bY "ID") '
+                f'aS rn FrOm \'{cc}\') s WhErE "K" = 102 OrDeR bY rn LiMiT 5'
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "B7_r2_outer_tag_case",
+            (
+                f"SELECT TAG, COUNT(*) AS n FROM (SELECT 'A' AS Tag, v FROM '{a}' UNION ALL "
+                f"SELECT 'B' AS tAG, v FROM '{b}') u GROUP BY TAG ORDER BY TAG"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r2_branch_col_case",
+            (
+                f"SELECT Tag, SUM(V) AS s FROM (SELECT 'A' AS Tag, V FROM '{a}' UNION ALL "
+                f"SELECT 'B' AS tAG, v FROM '{b}') u GROUP BY Tag ORDER BY Tag"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r2_branch_where_case",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'A' AS tag, v FROM '{a}' WHERE K < 3 "
+                f"UNION ALL SELECT 'B' AS tag, v FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r2_branch1_dup_case",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'A' AS tag, v FROM '{a}' UNION ALL "
+                f"SELECT 'B' AS tAG, v AS tag FROM '{b}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r2_case_distinct_admit",
+            (
+                f"SeLeCt Tag, SuM(V) aS s, CoUnT(*) aS n FrOm (sElEcT 'A' aS Tag, V FrOm '{cc}' "
+                f"UnIoN aLl sElEcT 'B' aS tAG, V FrOm '{cc}') u GrOuP bY Tag OrDeR bY Tag"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "B7_r2_order_alias_case_collision",
+            (
+                f'SELECT "src" AS "Order", SUM("Mixed Case") AS s_out, COUNT(*) AS plain_al FROM '
+                f'(SELECT -1 AS "src", "order", "Mixed Case" FROM \'{f / "reserved.parquet"}\' '
+                f'UNION ALL SELECT 1 AS "src", "order", "Mixed Case" FROM \'{f / "reserved.parquet"}\') u '
+                f'GROUP BY "src", "order" ORDER BY "Order", "order"'
+            ),
+            "decline",
+            None,
+            0,
+            False,
+            True,
+            (),
+        ),
+        (
+            "B7_r3_quoted_case_mismatch",
+            (
+                f'SELECT "K", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM \'{t1}\' '
+                f'ORDER BY "K", id LIMIT 5'
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r3_bare_order_case",
+            (
+                f"SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{t1}' "
+                f"ORDER BY k, ID LIMIT 5"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r3_wrapped_order_case",
+            (
+                f"SELECT k, rn FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}') s ORDER BY K, rn LIMIT 5"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r3_case_distinct_order_collision",
+            (
+                f"SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{cc}' "
+                f"ORDER BY K, id LIMIT 5"
+            ),
+            "decline",
+            None,
+            0,
+            False,
+            True,
+            (),
+        ),
+        (
+            "B7_r3_case_distinct_admit",
+            (
+                f'SeLeCt "K", RoW_NuMbEr() oVeR (PaRtItIoN bY "K" OrDeR bY "ID") aS rn '
+                f'FrOm \'{cc}\' OrDeR bY "K", "ID" LiMiT 5'
+            ),
+            "admit",
+            "window_order_prefix_bound",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "B7_r4_inner_order_case",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(3) OVER (ORDER BY ID) AS bkt "
+                f"FROM '{t1}') s GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r4_outer_groupby_case",
+            (
+                f"SELECT BKT, COUNT(*) AS n FROM (SELECT NTILE(3) OVER (ORDER BY id) AS bkt "
+                f"FROM '{t1}') s GROUP BY BKT ORDER BY BKT"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r4_outer_where_case",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(3) OVER (ORDER BY id) AS bkt "
+                f"FROM '{t1}') s WHERE BKT <= 2 GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r4_inner_dup_case",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT k, K, NTILE(3) OVER (ORDER BY id) AS bkt "
+                f"FROM '{cc}') s GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r4_case_distinct_admit",
+            (
+                f'SeLeCt bkt, CoUnT(*) aS n FrOm (sElEcT NtIlE(4) oVeR (OrDeR bY "ID") aS bkt '
+                f'FrOm \'{cc}\') s GrOuP bY bkt OrDeR bY bkt'
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "B7_qual_quoted_subalias",
+            (
+                f'SELECT "T".k, rn FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) '
+                f'AS rn FROM \'{t1}\') AS "T" WHERE "T".k = 3 ORDER BY rn LIMIT 5'
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_qual_r3_unaliased",
+            (
+                f"SELECT t.k, row_number() OVER (PARTITION BY t.k ORDER BY t.id) AS rn "
+                f"FROM '{t1}' AS t ORDER BY t.k, t.id LIMIT 5"
+            ),
+            "decline",
+            None,
+            2,
+            False,
+            False,
+            (),
+        ),
+        (
+            "B7_r3_escaped_quote_order",
+            (
+                f'SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS "x""q" '
+                f'FROM \'{t1}\' ORDER BY k, "x""q" LIMIT 5'
+            ),
+            "decline",
+            None,
+            2,
             False,
             False,
             (),
@@ -1517,89 +1885,266 @@ def portable_61_plus_3_cases(f: Path):
     return cases, d23
 
 
-def generated_cases(f: Path, count: int = 60):
+def generated_cases(f: Path, count: int = 72):
     rng = random.Random(20261204)
     t1 = str(f / "t1.parquet")
     a = str(f / "a.parquet")
     b = str(f / "b.parquet")
     big = str(f / "big.parquet")
     res = str(f / "reserved.parquet")
+    cc = str(f / "case_cols.parquet")
     out = []
 
     alias_pool = ['"Order"', '"Rank"', '"N"', '"Mixed Case"', '"__zpq_g0"', 'plain_al', '"x""q"']
-    tag_pairs = [
-        ("'A'", "'B'"),
-        ("1", "01"),
-        ("1", "2"),
-        ("-3", "-03"),
-        ("-3", "+3"),
-        ("1", "'1'"),
-        ("NULL", "'B'"),
-    ]
-    base_tag_names = ["tag", "kind", "k", '"order"', "__zpq_g0"]
-    srcs = [(a, b), (a, big), (res, res)]
+    # Safe non-reserved aliases for bare Rule 3 (which cannot ORDER BY escaped quotes in baseline sql_windows).
+    r3_alias_pool = ['"Order"', '"Rank"', '"N"', '"Mixed Case"', '"__zpq_g0"', 'plain_al']
+    admit_tag_pairs = [("'A'", "'B'"), ("1", "2"), ("-1", "1")]
+    decline_tag_pairs = [("1", "01"), ("-3", "-03"), ("1", "'1'"), ("NULL", "'B'")]
 
     for i in range(count):
         kind_pick = i % 4
+        slot = i // 4  # 0..17 per rule
         al0 = rng.choice(alias_pool)
         al1 = rng.choice(alias_pool)
         while al1 == al0:
             al1 = rng.choice(alias_pool)
 
         if kind_pick == 0:
-            col = "k" if i % 3 else "kind"
-            val = "3" if col == "k" else "'k_1'"
-            bad_proj = ", nosuch_col" if i % 7 == 0 else ""
-            bad_ord = "missing_k" if i % 9 == 0 else "id"
-            sql = (
-                f"SELECT k_in AS {al0}, w_col AS {al1} FROM "
-                f"(SELECT {col} AS k_in{bad_proj}, row_number() OVER (PARTITION BY {col} ORDER BY {bad_ord}) AS w_col "
-                f"FROM '{t1}') sub WHERE k_in = {val} ORDER BY {al1} LIMIT 7"
-            )
-        elif kind_pick == 1:
-            t_a, t_b = rng.choice(tag_pairs)
-            t_name = rng.choice(base_tag_names)
-            s_a, s_b = rng.choice(srcs)
-            col_v = '"Mixed Case"' if s_a == res else "v"
-            key_c = '"order"' if s_a == res else rng.choice(["kind", "coalesce(x, 0)"])
-            key_ref = key_c if "(" not in key_c else "gk"
-            key_decl = key_c if "(" not in key_c else f"{key_c} AS gk"
-            unused = ", missing_unused" if i % 8 == 0 else (", x AS mix_c" if i % 10 == 0 and s_a != res else "")
-            unused_b = ", x" if (i % 8 == 0 or (i % 10 == 0 and s_a != res)) and s_b != res else ""
-            if unused and unused_b == "" and s_b == res:
-                unused_b = ", val"
-            sql = (
-                f"SELECT {t_name} AS {al0}, SUM({col_v}) AS s_out, COUNT(*) AS {al1} FROM "
-                f"(SELECT {t_a} AS {t_name}, {key_decl}, {col_v}{unused} FROM '{s_a}' UNION ALL "
-                f"SELECT {t_b} AS {t_name}, {key_decl}, {col_v}{unused_b} FROM '{s_b}') u "
-                f"GROUP BY {t_name}, {key_ref} ORDER BY {al0}, {key_ref}"
-            )
-            use_ndjson = s_b == big
-            out.append((f"GEN_{i:02d}_union", sql, use_ndjson))
-            continue
-        elif kind_pick == 2:
-            lead = rng.choice(["k", "kn", "missing_ord"])
-            fn = rng.choice(["ROW_NUMBER()", "RANK()", "DENSE_RANK()", "SUM(v)"])
-            desc = " DESC" if i % 2 == 0 else ""
-            lim = 5 if i % 3 else 0
-            if lim > 0:
+            # Rule 1: mix of exact-spelling admits (incl case_cols + mixed keywords), case mismatches, and B4 declines.
+            if slot % 3 == 0:
+                use_cc = (slot % 6 == 0)
+                src = cc if use_cc else t1
+                col = '"K"' if use_cc else ("k" if slot % 2 else "kind")
+                ord_c = '"ID"' if use_cc else "id"
+                val = "102" if use_cc else ("3" if col == "k" else "'k_1'")
+                kw_sel = "SeLeCt" if use_cc else "SELECT"
+                kw_from = "FrOm" if use_cc else "FROM"
+                kw_wh = "WhErE" if use_cc else "WHERE"
                 sql = (
-                    f"SELECT {lead}, {fn} OVER (PARTITION BY k ORDER BY id) AS {al0} FROM '{t1}' "
-                    f"ORDER BY {lead}{desc}, id LIMIT {lim} OFFSET {i % 3}"
+                    f"{kw_sel} k_in AS {al0}, w_col AS {al1} {kw_from} "
+                    f"(SELECT {col} AS k_in, row_number() OVER (PARTITION BY {col} ORDER BY {ord_c}) AS w_col "
+                    f"{kw_from} '{src}') sub {kw_wh} k_in = {val} ORDER BY {al1} LIMIT 7"
                 )
+                out.append((f"GEN_{i:02d}_r1_admit", sql, "admit", "window_partition_constant_predicate_pushdown", False))
+            elif slot % 3 == 1:
+                # Per-rule generated case-variant mismatches (inner col, outer WHERE, or unaliased ORDER BY).
+                mode = (slot // 3) % 3
+                if mode == 0:
+                    sql = (
+                        f"SELECT k_in AS {al0}, w_col AS {al1} FROM "
+                        f"(SELECT k AS k_in, row_number() OVER (PARTITION BY K ORDER BY id) AS w_col "
+                        f"FROM '{t1}') sub WHERE k_in = 3 ORDER BY {al1} LIMIT 7"
+                    )
+                elif mode == 1:
+                    sql = (
+                        f"SELECT k_in AS {al0}, w_col AS {al1} FROM "
+                        f"(SELECT k AS k_in, row_number() OVER (PARTITION BY k ORDER BY id) AS w_col "
+                        f"FROM '{t1}') sub WHERE K_IN = 3 ORDER BY {al1} LIMIT 7"
+                    )
+                else:
+                    sql = (
+                        f"SELECT k_in, w_col AS {al1} FROM "
+                        f"(SELECT k AS k_in, row_number() OVER (PARTITION BY k ORDER BY id) AS w_col "
+                        f"FROM '{t1}') sub WHERE k_in = 3 ORDER BY K_IN, {al1} LIMIT 7"
+                    )
+                out.append((f"GEN_{i:02d}_r1_case_decline", sql, "decline", None, False))
             else:
-                sql = f"SELECT {lead}, {fn} OVER (ORDER BY k, id) AS {al0} FROM '{t1}' ORDER BY {lead}{desc}"
+                bad_proj = ", nosuch_col" if slot % 2 == 0 else ""
+                bad_ord = "id" if slot % 2 == 0 else "missing_k"
+                sql = (
+                    f"SELECT k_in AS {al0}, w_col AS {al1} FROM "
+                    f"(SELECT k AS k_in{bad_proj}, row_number() OVER (PARTITION BY k ORDER BY {bad_ord}) AS w_col "
+                    f"FROM '{t1}') sub WHERE k_in = 3 ORDER BY {al1} LIMIT 7"
+                )
+                out.append((f"GEN_{i:02d}_r1_decline", sql, "decline", None, False))
+
+        elif kind_pick == 1:
+            # Rule 2: 6+ exact-spelling admits (incl case_cols, reserved, shadowing tags), 6 case-variant declines,
+            # and 6 B3/B4/B5 declines.
+            if slot % 3 == 0:
+                t_a, t_b = admit_tag_pairs[(slot // 3) % len(admit_tag_pairs)]
+                variant = (slot // 3) % 3
+                if variant == 0:
+                    t_name = rng.choice(["tag", "kind", "__zpq_g0"])
+                    key_decl = "coalesce(x, 0) AS gk"
+                    key_ref = "gk"
+                    sql = (
+                        f"SELECT {t_name} AS {al0}, SUM(v) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT {t_a} AS {t_name}, {key_decl}, v FROM '{a}' UNION ALL "
+                        f"SELECT {t_b} AS {t_name}, {key_decl}, v FROM '{b}') u "
+                        f"GROUP BY {t_name}, {key_ref} ORDER BY {al0}, {key_ref}"
+                    )
+                elif variant == 1:
+                    sql = (
+                        f'SeLeCt Tag aS {al0}, SuM(V) aS s_out, CoUnT(*) aS {al1} FrOm '
+                        f'(sElEcT {t_a} aS Tag, "K", V FrOm \'{cc}\' UnIoN aLl '
+                        f'sElEcT {t_b} aS tAG, "K", V FrOm \'{cc}\') u '
+                        f'GrOuP bY Tag, "K" OrDeR bY {al0}, "K"'
+                    )
+                else:
+                    al_safe = '"TagOut"' if al0.strip('"').lower() == "order" else al0
+                    if al_safe == al1:
+                        al_safe = '"TagOut2"'
+                    sql = (
+                        f'SELECT "src" AS {al_safe}, SUM("Mixed Case") AS s_out, COUNT(*) AS {al1} FROM '
+                        f'(SELECT {t_a} AS "src", "order", "Mixed Case" FROM \'{res}\' UNION ALL '
+                        f'SELECT {t_b} AS "src", "order", "Mixed Case" FROM \'{res}\') u '
+                        f'GROUP BY "src", "order" ORDER BY {al_safe}, "order"'
+                    )
+                out.append((f"GEN_{i:02d}_r2_admit", sql, "admit", "disjoint_tagged_union_partial_agg", False))
+            elif slot % 3 == 1:
+                # Per-rule generated case-variant mismatches (outer tag, branch col, branch WHERE, or branch-1 dup).
+                mode = (slot // 3) % 4
+                if mode == 0:
+                    sql = (
+                        f"SELECT TAG AS {al0}, SUM(v) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT 'A' AS Tag, v FROM '{a}' UNION ALL "
+                        f"SELECT 'B' AS tAG, v FROM '{b}') u GROUP BY TAG ORDER BY {al0}"
+                    )
+                elif mode == 1:
+                    sql = (
+                        f"SELECT Tag AS {al0}, SUM(V) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT 'A' AS Tag, V FROM '{a}' UNION ALL "
+                        f"SELECT 'B' AS tAG, v FROM '{b}') u GROUP BY Tag ORDER BY {al0}"
+                    )
+                elif mode == 2:
+                    sql = (
+                        f"SELECT tag AS {al0}, SUM(v) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT 'A' AS tag, v FROM '{a}' WHERE K < 3 UNION ALL "
+                        f"SELECT 'B' AS tag, v FROM '{b}') u GROUP BY tag ORDER BY {al0}"
+                    )
+                else:
+                    sql = (
+                        f"SELECT tag AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT 'A' AS tag, v FROM '{a}' UNION ALL "
+                        f"SELECT 'B' AS tAG, v AS tag FROM '{b}') u GROUP BY tag ORDER BY {al0}"
+                    )
+                out.append((f"GEN_{i:02d}_r2_case_decline", sql, "decline", None, False))
+            else:
+                mode = (slot // 3) % 3
+                if mode == 0:
+                    t_a, t_b = decline_tag_pairs[(slot // 6) % len(decline_tag_pairs)]
+                    sql = (
+                        f"SELECT tag AS {al0}, SUM(v) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT {t_a} AS tag, v FROM '{a}' UNION ALL "
+                        f"SELECT {t_b} AS tag, v FROM '{b}') u GROUP BY tag ORDER BY {al0}"
+                    )
+                    out.append((f"GEN_{i:02d}_r2_tag_decline", sql, "decline", None, False))
+                elif mode == 1:
+                    sql = (
+                        f"SELECT tag AS {al0}, SUM(v) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT 'A' AS tag, v FROM '{a}' UNION ALL "
+                        f"SELECT 'B' AS tag, v FROM '{big}') u GROUP BY tag ORDER BY {al0}"
+                    )
+                    out.append((f"GEN_{i:02d}_r2_wide_decline", sql, "decline", None, True))
+                else:
+                    sql = (
+                        f"SELECT tag AS {al0}, SUM(v) AS s_out, COUNT(*) AS {al1} FROM "
+                        f"(SELECT 'A' AS tag, v, missing_unused FROM '{a}' UNION ALL "
+                        f"SELECT 'B' AS tag, v, x FROM '{b}') u GROUP BY tag ORDER BY {al0}"
+                    )
+                    out.append((f"GEN_{i:02d}_r2_unused_decline", sql, "decline", None, False))
+
+        elif kind_pick == 2:
+            # Rule 3: exact-spelling admits (incl case_cols + mixed keywords), case-variant declines, and guard declines.
+            r3_al = rng.choice(r3_alias_pool)
+            fn = rng.choice(["ROW_NUMBER()", "RANK()", "DENSE_RANK()", "SUM(v)"])
+            desc = " DESC" if slot % 2 == 0 else ""
+            if slot % 3 == 0:
+                use_cc = (slot % 6 == 0)
+                src = cc if use_cc else t1
+                lead = '"K"' if use_cc else "k"
+                ord_c = '"ID"' if use_cc else "id"
+                fn_use = "SUM(V)" if (use_cc and fn == "SUM(v)") else fn
+                sql = (
+                    f"SeLeCt {lead}, {fn_use} oVeR (PaRtItIoN bY {lead} OrDeR bY {ord_c}) aS {r3_al} "
+                    f"FrOm '{src}' OrDeR bY {lead}{desc}, {ord_c} LiMiT 5 OFFSET {slot % 3}"
+                )
+                out.append((f"GEN_{i:02d}_r3_admit", sql, "admit", "window_order_prefix_bound", False))
+            elif slot % 3 == 1:
+                mode = (slot // 3) % 3
+                if mode == 0:
+                    sql = (
+                        f'SELECT "K", {fn} OVER (PARTITION BY k ORDER BY id) AS {r3_al} FROM \'{t1}\' '
+                        f'ORDER BY "K"{desc}, id LIMIT 5'
+                    )
+                elif mode == 1:
+                    sql = (
+                        f"SELECT k, {fn} OVER (PARTITION BY k ORDER BY id) AS {r3_al} FROM '{t1}' "
+                        f"ORDER BY k{desc}, ID LIMIT 5"
+                    )
+                else:
+                    sql = (
+                        f"SELECT k, rn AS {r3_al} FROM "
+                        f"(SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{t1}') s "
+                        f"ORDER BY K{desc}, rn LIMIT 5"
+                    )
+                out.append((f"GEN_{i:02d}_r3_case_decline", sql, "decline", None, False))
+            else:
+                lead = "kn" if slot % 2 == 0 else "missing_ord"
+                sql = (
+                    f"SELECT {lead}, {fn} OVER (PARTITION BY k ORDER BY id) AS {r3_al} FROM '{t1}' "
+                    f"ORDER BY {lead}{desc}, id LIMIT 5"
+                )
+                out.append((f"GEN_{i:02d}_r3_decline", sql, "decline", None, False))
+
         else:
-            bkt_n = rng.choice([7, 9, 0, -2, 2500])
-            over = "" if (i % 6 == 0) else "ORDER BY " + ("missing_o" if i % 11 == 0 else "id")
-            bad_proj = "missing_p, " if i % 13 == 0 else ""
-            wh = "WHERE b_in >= 1 " if i % 2 == 0 else ""
-            sql = (
-                f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
-                f"(SELECT {bad_proj}NTILE({bkt_n}) OVER ({over}) AS b_in FROM '{t1}') s "
-                f"{wh}GROUP BY b_in ORDER BY {al0}"
-            )
-        out.append((f"GEN_{i:02d}", sql, False))
+            # Rule 4: exact-spelling admits (incl case_cols + mixed keywords), case-variant declines, and guard declines.
+            if slot % 3 == 0:
+                use_cc = (slot % 6 == 0)
+                src = cc if use_cc else t1
+                ord_c = '"ID"' if use_cc else "id"
+                bkt_n = rng.choice([4, 7, 9, 2500])
+                wh = "WHERE b_in >= 1 " if slot % 2 == 0 else ""
+                sql = (
+                    f"SeLeCt b_in aS {al0}, CoUnT(*) aS {al1} FrOm "
+                    f"(sElEcT NtIlE({bkt_n}) oVeR (OrDeR bY {ord_c}) aS b_in FrOm '{src}') s "
+                    f"{wh}GrOuP bY b_in OrDeR bY {al0}"
+                )
+                out.append((f"GEN_{i:02d}_r4_admit", sql, "admit", "count_only_single_partition_ntile", False))
+            elif slot % 3 == 1:
+                mode = (slot // 3) % 3
+                if mode == 0:
+                    sql = (
+                        f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT NTILE(7) OVER (ORDER BY ID) AS b_in FROM '{t1}') s "
+                        f"GROUP BY b_in ORDER BY {al0}"
+                    )
+                elif mode == 1:
+                    sql = (
+                        f"SELECT B_IN AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT NTILE(7) OVER (ORDER BY id) AS b_in FROM '{t1}') s "
+                        f"GROUP BY B_IN ORDER BY {al0}"
+                    )
+                else:
+                    sql = (
+                        f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT NTILE(7) OVER (ORDER BY id) AS b_in FROM '{t1}') s "
+                        f"WHERE B_IN >= 1 GROUP BY b_in ORDER BY {al0}"
+                    )
+                out.append((f"GEN_{i:02d}_r4_case_decline", sql, "decline", None, False))
+            else:
+                mode = (slot // 3) % 3
+                if mode == 0:
+                    bkt_n = rng.choice([0, -2])
+                    sql = (
+                        f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT NTILE({bkt_n}) OVER (ORDER BY id) AS b_in FROM '{t1}') s "
+                        f"GROUP BY b_in ORDER BY {al0}"
+                    )
+                elif mode == 1:
+                    sql = (
+                        f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT NTILE(7) OVER () AS b_in FROM '{t1}') s "
+                        f"GROUP BY b_in ORDER BY {al0}"
+                    )
+                else:
+                    sql = (
+                        f"SELECT b_in AS {al0}, COUNT(*) AS {al1} FROM "
+                        f"(SELECT missing_p, NTILE(7) OVER (ORDER BY id) AS b_in FROM '{t1}') s "
+                        f"GROUP BY b_in ORDER BY {al0}"
+                    )
+                out.append((f"GEN_{i:02d}_r4_decline", sql, "decline", None, False))
     return out
 
 
@@ -1608,6 +2153,7 @@ def main():
     ap.add_argument("--binary", required=True, help="Path to zpq binary")
     ap.add_argument("--workdir", required=True, help="Directory for deterministic fixtures and scratch files")
     ap.add_argument("--only", choices=["reviewer", "matrix", "generated", "all"], default="all")
+    ap.add_argument("--json-out", default=None, help="Optional path to write machine-readable JSON results")
     args = ap.parse_args()
 
     wdir = Path(args.workdir)
@@ -1617,7 +2163,9 @@ def main():
     build_matrix_fixtures(fdir)
 
     failures = []
+    records = []
     checks = 0
+    gen_admits_by_rule = {}
 
     with tempfile.TemporaryDirectory(dir=wdir, prefix="runs_") as rtmp:
         rdir = Path(rtmp)
@@ -1625,11 +2173,8 @@ def main():
         if args.only in ("reviewer", "all"):
             for cid, sql, dec, rule, rc, arrow, ndj, nn in reviewer_cases(fdir):
                 checks += 1
-                extra = ["--max-memory", "20M"] if cid == "NB_ntile_budget" else None
-                if cid == "NB_ntile_budget":
-                    # Small N fits 20M; use tight 64K to verify ledger ceiling or clean refusal.
-                    extra = ["--max-memory", "16384"]
-                err = check_pair(
+                extra = ["--max-memory", "16384"] if cid == "NB_ntile_budget" else None
+                err, rec = check_pair(
                     args.binary,
                     rdir,
                     cid,
@@ -1643,6 +2188,8 @@ def main():
                     extra=extra,
                     expect_ndjson_rc=0 if cid == "B5_wide_sum_ndjson" else None,
                 )
+                rec["group"] = "reviewer"
+                records.append(rec)
                 if err:
                     failures.append(err)
 
@@ -1655,7 +2202,7 @@ def main():
                     nn = ("row_cnt", "nn_i")
                 elif cid == "R4_POS_01":
                     nn = ("tile_rows",)
-                err = check_pair(
+                err, rec = check_pair(
                     args.binary,
                     rdir,
                     cid,
@@ -1665,20 +2212,51 @@ def main():
                     check_arrow=(dec == "admit" and idx % 3 == 0),
                     require_nonnull_cols=nn,
                 )
+                rec["group"] = "matrix"
+                records.append(rec)
                 if err:
                     failures.append(err)
             for did, dsql in d23_cases:
                 checks += 1
-                err = check_pair(args.binary, rdir, did, dsql, expect_dec="decline", expect_rc=1)
+                err, rec = check_pair(args.binary, rdir, did, dsql, expect_dec="decline", expect_rc=1)
+                rec["group"] = "d23"
+                records.append(rec)
                 if err:
                     failures.append(err)
 
         if args.only in ("generated", "all"):
-            for cid, sql, ndj in generated_cases(fdir):
+            for cid, sql, exp_dec, exp_rule, ndj in generated_cases(fdir):
                 checks += 1
-                err = check_pair(args.binary, rdir, cid, sql, check_ndjson=ndj)
+                err, rec = check_pair(
+                    args.binary,
+                    rdir,
+                    cid,
+                    sql,
+                    expect_dec=exp_dec,
+                    expect_rule=exp_rule,
+                    check_ndjson=ndj,
+                )
+                rec["group"] = "generated"
+                records.append(rec)
+                if rec["actual_dec"] == "admit":
+                    rname = rec["actual_rule"]
+                    gen_admits_by_rule[rname] = gen_admits_by_rule.get(rname, 0) + 1
                 if err:
                     failures.append(err)
+
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "binary": args.binary,
+            "total": checks,
+            "passed": checks - len(failures),
+            "failed": len(failures),
+            "generated_admits_by_rule": gen_admits_by_rule,
+            "failures": failures,
+            "cases": records,
+        }
+        out_p.write_text(json.dumps(payload, indent=2) + "\n")
 
     print(f"stage-rewrites: {checks - len(failures)}/{checks} checks passed")
     for f in failures:

@@ -377,7 +377,9 @@ pub const F64Sum = extern struct {
             self.sum = t;
             return;
         }
-        self.sum = if (std.math.isNan(s)) s else t;
+        // Deterministic first-NaN-wins (quieted): if `s` is already NaN, quiet and keep its payload
+        // regardless of whether codegen commuted `s + v` into `v + s`.
+        self.sum = if (std.math.isNan(s)) @bitCast(@as(u64, @bitCast(s)) | 0x0008_0000_0000_0000) else t;
         self.comp = 0.0;
     }
 

@@ -1961,6 +1961,65 @@ fn spaceAtEnd(s: []const u8) usize {
     return 0;
 }
 
+/// Map ASCII and Unicode case one code point to one (`upper` / `lower`). Specializing on `to_upper` keeps the
+/// per-byte loop branch-free on function tag (avoiding layout-sensitive taken-branch penalties), and scanning an
+/// unchanged ASCII prefix returns the original slice without touching `bytes`.
+fn mapCase(comptime to_upper: bool, arena: std.mem.Allocator, bytes: *std.ArrayList(u8), text: []const u8) Error!Mapped {
+    var at: usize = 0;
+    while (at < text.len) : (at += 1) {
+        const b = text[at];
+        if (b >= 0x80) break;
+        if (comptime to_upper) {
+            if (b >= 'a' and b <= 'z') break;
+        } else {
+            if (b >= 'A' and b <= 'Z') break;
+        }
+    }
+    if (at == text.len) return .{ .text = text };
+    const start = bytes.items.len;
+    try bytes.ensureUnusedCapacity(arena, text.len);
+    const out = bytes.allocatedSlice()[start .. start + text.len];
+    @memcpy(out[0..at], text[0..at]);
+    // Pure ASCII fast path: 1 byte in -> 1 byte out, zero per-byte capacity checks or branch on function tag.
+    var changed = text[at] < 0x80;
+    while (at < text.len) : (at += 1) {
+        const b = text[at];
+        if (b >= 0x80) break;
+        out[at] = if (comptime to_upper) std.ascii.toUpper(b) else std.ascii.toLower(b);
+    }
+    bytes.items.len = start + at;
+    if (at == text.len) return .{ .built = .{ start, bytes.items.len } };
+    while (at < text.len) {
+        const b = text[at];
+        if (b < 0x80) {
+            const m = if (comptime to_upper) std.ascii.toUpper(b) else std.ascii.toLower(b);
+            changed = changed or m != b;
+            try bytes.append(arena, m);
+            at += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        const cp = if (n > 1 and at + n <= text.len) std.unicode.utf8Decode(text[at..][0..n]) catch null else null;
+        const mapped = if (cp) |x| (if (comptime to_upper) case_map.upper(x) else case_map.lower(x)) else null;
+        if (mapped) |m| {
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(@intCast(m), &buf) catch unreachable;
+            changed = changed or m != cp.?;
+            try bytes.appendSlice(arena, buf[0..len]);
+            at += n;
+        } else {
+            // Bytes that are no UTF-8 code point pass through as they are.
+            try bytes.append(arena, b);
+            at += 1;
+        }
+    }
+    if (!changed) {
+        bytes.shrinkRetainingCapacity(start);
+        return .{ .text = text };
+    }
+    return .{ .built = .{ start, bytes.items.len } };
+}
+
 /// One text through a string function; `bytes` holds what is built. Characters are code points, positions 1-based.
 fn applyStringFn(arena: std.mem.Allocator, bytes: *std.ArrayList(u8), scratch: *regex.Scratch, c: ast.Call, text: []const u8) Error!Mapped {
     const int = struct {
@@ -1994,41 +2053,8 @@ fn applyStringFn(arena: std.mem.Allocator, bytes: *std.ArrayList(u8), scratch: *
                 else => charRange(text, @intCast(n), if (k >= 0) n - k + 1 else -k + 1, n),
             } };
         },
-        .upper, .lower => {
-            // Code points map one to one, and many texts change nothing: those stay a view of the input.
-            const start = bytes.items.len;
-            var changed = false;
-            var at: usize = 0;
-            while (at < text.len) {
-                const b = text[at];
-                if (b < 0x80) {
-                    const m = if (c.func == .upper) std.ascii.toUpper(b) else std.ascii.toLower(b);
-                    changed = changed or m != b;
-                    try bytes.append(arena, m);
-                    at += 1;
-                    continue;
-                }
-                const n = std.unicode.utf8ByteSequenceLength(b) catch 1;
-                const cp = if (n > 1 and at + n <= text.len) std.unicode.utf8Decode(text[at..][0..n]) catch null else null;
-                const mapped = if (cp) |x| (if (c.func == .upper) case_map.upper(x) else case_map.lower(x)) else null;
-                if (mapped) |m| {
-                    var buf: [4]u8 = undefined;
-                    const len = std.unicode.utf8Encode(@intCast(m), &buf) catch unreachable;
-                    changed = changed or m != cp.?;
-                    try bytes.appendSlice(arena, buf[0..len]);
-                    at += n;
-                } else {
-                    // Bytes that are no UTF-8 code point pass through as they are.
-                    try bytes.append(arena, b);
-                    at += 1;
-                }
-            }
-            if (!changed) {
-                bytes.shrinkRetainingCapacity(start);
-                return .{ .text = text };
-            }
-            return .{ .built = .{ start, bytes.items.len } };
-        },
+        .upper => return mapCase(true, arena, bytes, text),
+        .lower => return mapCase(false, arena, bytes, text),
         .trim, .ltrim, .rtrim => {
             var lo: usize = 0;
             var hi: usize = text.len;
@@ -4282,8 +4308,19 @@ test "upper and lower map code points as DuckDB does, and leave what it leaves" 
     try expectString("ﬁ", .upper, "ﬁ", &.{});
     try expectString("😀X", .upper, "😀x", &.{});
     try expectString("", .upper, "", &.{});
+    try expectString("", .lower, "", &.{});
+    try expectString("resource/i-10000123456", .lower, "resource/i-10000123456", &.{});
+    try expectString("RESOURCE/I-10000123456", .upper, "RESOURCE/I-10000123456", &.{});
+    try expectString("prefix_abc", .lower, "prefix_ABC", &.{});
+    try expectString("PREFIX_ABC", .upper, "PREFIX_abc", &.{});
+    try expectString("日本", .lower, "日本", &.{});
+    try expectString("prefix_日本", .lower, "prefix_日本", &.{});
+    try expectString("prefix_abc_日本", .lower, "prefix_ABC_日本", &.{});
+    try expectString("ⱥⱥⱥ", .lower, "ȺȺȺ", &.{}); // 2-byte UTF-8 expanding to 3-byte UTF-8
     // Bytes that are not UTF-8 pass through, the rest still maps.
     try expectString("A\xffB", .upper, "a\xffb", &.{});
+    try expectString("a\xffb", .lower, "A\xffB", &.{});
+    try expectString("\xff", .lower, "\xff", &.{});
     // The mapping table's own spot values (stride-2 pairs, the ends).
     try std.testing.expectEqual(@as(u32, 0x101), case_map.lower(0x100));
     try std.testing.expectEqual(@as(u32, 0x100), case_map.upper(0x101));

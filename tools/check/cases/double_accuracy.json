@@ -19,6 +19,10 @@
     {
       "name": "dbl_win",
       "copy": "COPY (SELECT (i % 2)::BIGINT AS k, (i::BIGINT * 10) AS iv, (i::FLOAT) AS f32v, (i::DOUBLE) AS f64v, (i::DECIMAL(10, 2)) AS decv FROM range(8) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "dbl_win_adv",
+      "copy": "COPY (SELECT p::BIGINT AS p, ord::BIGINT AS ord, pk::BIGINT AS pk, d::DOUBLE AS d FROM (VALUES (1, 1, 1, 1e16::DOUBLE), (1, 2, 1, 1.0::DOUBLE), (1, 3, 2, -1e16::DOUBLE), (1, 4, 2, 2.5::DOUBLE), (2, 1, 1, 1e16::DOUBLE), (2, 2, 1, NULL::DOUBLE), (2, 3, 1, 1.0::DOUBLE), (2, 4, 2, -1e16::DOUBLE), (2, 5, 2, NULL::DOUBLE), (2, 6, 2, 2.5::DOUBLE), (3, 1, 1, NULL::DOUBLE), (3, 2, 1, NULL::DOUBLE), (3, 3, 2, NULL::DOUBLE), (4, 1, 1, -0.0::DOUBLE), (4, 2, 1, -0.0::DOUBLE), (4, 3, 2, -0.0::DOUBLE), (5, 1, 1, 'nan'::DOUBLE), (5, 2, 2, 1.0::DOUBLE), (5, 3, 3, 2.0::DOUBLE), (5, 4, 4, 'inf'::DOUBLE), (5, 5, 5, 4.0::DOUBLE), (5, 6, 6, '-inf'::DOUBLE), (5, 7, 7, 8.0::DOUBLE), (5, 8, 8, 16.0::DOUBLE), (6, 1, 1, 1e308::DOUBLE), (6, 2, 2, 1e308::DOUBLE)) t(p, ord, pk, d)) TO '{path}' (FORMAT PARQUET)"
     }
   ],
   "cases": [
@@ -207,42 +211,97 @@
       }
     },
     {
-      "id": "double-accuracy:window-refuse-double-sum",
+      "id": "double-accuracy:window-double-sum-prefix",
       "fixture": "dbl_win",
       "cli": [
         "query",
         "--query",
-        "SELECT k, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'",
-        "--summary=json"
+        "SELECT k, iv, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}' ORDER BY k, iv",
+        "-o",
+        "{out}"
       ],
-      "refuse": {
-        "error": "WindowFloatAggregate"
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT k, iv, SUM(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}' ORDER BY k, iv"
       }
     },
     {
-      "id": "double-accuracy:window-refuse-double-avg",
+      "id": "double-accuracy:window-double-avg-whole",
       "fixture": "dbl_win",
       "cli": [
         "query",
         "--query",
-        "SELECT k, AVG(f64v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'",
-        "--summary=json"
+        "SELECT k, iv, AVG(f64v) OVER (PARTITION BY k) AS w FROM '{path}' ORDER BY k, iv",
+        "-o",
+        "{out}"
       ],
-      "refuse": {
-        "error": "WindowFloatAggregate"
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT k, iv, AVG(f64v) OVER (PARTITION BY k) AS w FROM '{path}' ORDER BY k, iv"
       }
     },
     {
-      "id": "double-accuracy:window-refuse-float32-sum",
+      "id": "double-accuracy:window-float32-sum-avg",
       "fixture": "dbl_win",
       "cli": [
         "query",
         "--query",
-        "SELECT k, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS w FROM '{path}'",
+        "SELECT k, iv, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS ws, AVG(f32v) OVER (PARTITION BY k ORDER BY iv) AS wa FROM '{path}' ORDER BY k, iv",
+        "-o",
+        "{out}"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "written_sql",
+        "sql": "SELECT k, iv, SUM(f32v) OVER (PARTITION BY k ORDER BY iv) AS ws, AVG(f32v) OVER (PARTITION BY k ORDER BY iv) AS wa FROM '{path}' ORDER BY k, iv"
+      }
+    },
+    {
+      "id": "double-accuracy:window-cancel-exact-reference",
+      "fixture": "dbl_win_adv",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT p, ord, SUM(d) OVER (PARTITION BY p) AS s_whole, AVG(d) OVER (PARTITION BY p) AS a_whole, SUM(d) OVER (PARTITION BY p ORDER BY ord) AS s_pref, AVG(d) OVER (PARTITION BY p ORDER BY ord) AS a_pref, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_suf, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS s_slide, AVG(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS a_slide, SUM(d) OVER (PARTITION BY p ORDER BY pk) AS s_peer FROM '{path}' WHERE p IN (1, 2, 3) ORDER BY p, ord",
         "--summary=json"
       ],
-      "refuse": {
-        "error": "WindowFloatAggregate"
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT p, ord, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p) AS DOUBLE) AS s_whole, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p) AS DOUBLE) / NULLIF(COUNT(d) OVER (PARTITION BY p), 0) AS a_whole, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord) AS DOUBLE) AS s_pref, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord) AS DOUBLE) / NULLIF(COUNT(d) OVER (PARTITION BY p ORDER BY ord), 0) AS a_pref, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS DOUBLE) AS s_suf, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS DOUBLE) AS s_slide, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS DOUBLE) / NULLIF(COUNT(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 PRECEDING AND CURRENT ROW), 0) AS a_slide, CAST(SUM(CAST(d AS DECIMAL(38, 6))) OVER (PARTITION BY p ORDER BY pk) AS DOUBLE) AS s_peer FROM '{path}' WHERE p IN (1, 2, 3) ORDER BY p, ord"
+      }
+    },
+    {
+      "id": "double-accuracy:window-nonfinite-sliding-and-overflow",
+      "fixture": "dbl_win_adv",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT p, ord, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s_slide, AVG(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a_slide, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_empty FROM '{path}' WHERE p IN (4, 5, 6) ORDER BY p, ord",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1},
+        {"jobs": 4}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT p, ord, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s_slide, AVG(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a_slide, SUM(d) OVER (PARTITION BY p ORDER BY ord ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_empty FROM '{path}' WHERE p IN (4, 5, 6) ORDER BY p, ord"
       }
     },
     {
@@ -285,6 +344,22 @@
         {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
       ],
       "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "double-accuracy:window-budget-refusal-clean",
+      "fixture": "dbl_cancel",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, SUM(d) OVER (PARTITION BY k ORDER BY d ROWS BETWEEN 32 PRECEDING AND 32 FOLLOWING) AS ws FROM '{path}' LIMIT 10",
+        "--max-memory",
+        "1M",
+        "--summary=json"
+      ],
+      "refuse": {
+        "error": "ExceededMemoryBudget",
+        "no_output": true
+      }
     }
   ]
 }

@@ -9,7 +9,8 @@
 //!   3. Bounded ordered rule passes inspect and transform bound nodes, then emit lowered SQL
 //!      through a single typed serializer that always double-quotes logical identifiers.
 //!   4. Unbound columns, bad qualifiers, mixed tag types, wide/unbounded SUM overflow risks,
-//!      unsupported clauses, or `D23` float windows decline cleanly before emitting output.
+//!      unsupported clauses, or float SUM/AVG windows decline stage rewrites cleanly before
+//!      executing through the normal native path.
 
 const std = @import("std");
 const c = @import("liteparser_c");

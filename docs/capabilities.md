@@ -187,7 +187,11 @@ Results are DuckDB's: ranks and counts BIGINT, `percent_rank` / `cume_dist` DOUB
 `min` / `max` the argument's type, integer sums BIGINT, added exactly frame by frame (DuckDB's is a HUGEINT, which its own Parquet writer
 turns into a DOUBLE; a frame past 64 bits is `WindowSumOverflow`, as zpq's plain `sum` is `AggIntTooWide`), DECIMAL sums DECIMAL(38, s)
 (`WindowSumOverflow` past 38 digits; DuckDB errors on some frames that fit), averages
-of integers DOUBLE, finalized as DuckDB does, and averages of a DECIMAL(p, s) a nullable DECIMAL(q, s + q - p), q = min(38, p + 4):
+of integers DOUBLE, finalized as DuckDB does, sums and averages of DOUBLE or FLOAT nullable DOUBLE (widened to binary64 and
+accumulated with Neumaier-compensated `F64Sum` without subtraction across whole-partition, prefix, suffix, and bounded
+sliding frames; deterministic across repeats and worker counts at a given memory setting, with last digits possibly
+differing from DuckDB's segment-tree float sum, and frames of only `-0.0` returning `-0.0` consistently with grouped and
+scalar routes), and averages of a DECIMAL(p, s) a nullable DECIMAL(q, s + q - p), q = min(38, p + 4):
 the frame's exact sum over its count rounded once, half away from zero, as a bare `avg()` answers it (DuckDB's is a DOUBLE; a
 frame whose sum passes 128 bits still averages). A window call's argument that is a bare `avg()` of a DECIMAL reads that DECIMAL, as an outer query over a CTE
 does. Compared with DuckDB 2.0.0 on fuzzed data (ties, NULL keys and values,
@@ -214,9 +218,8 @@ Refused by name: the window functions zpq does not have (`WindowNotSupported`), 
 (`WindowRangeKey`), and an offset not written as a literal or written negatively (a column, `1e5`, `-1 PRECEDING`, each
 `WindowNotSupported`); GROUPS frames; `EXCLUDE`; a frame DuckDB's parser refuses; DISTINCT or FILTER on a window call;
 `IGNORE NULLS`; a named `WINDOW` clause; a window call in WHERE, GROUP BY or HAVING (use QUALIFY); a subquery in QUALIFY; QUALIFY
-with ROLLUP, CUBE or GROUPING SETS; `SELECT DISTINCT` or `t.*` beside a window call; a window item with no alias; `lag` / `lead` defaults that do not fit the column; a window with
-typed literals, ILIKE or GROUP BY ALL in the query; and **`sum` / `avg` of a DOUBLE or FLOAT** (`WindowFloatAggregate`): DuckDB adds a
-frame in a segment tree's order and averages with compensated sums, so the last bits would differ from a left-to-right sum.
+with ROLLUP, CUBE or GROUPING SETS; `SELECT DISTINCT` or `t.*` beside a window call; a window item with no alias; `lag` / `lead` defaults that do not fit the column; and a window with
+typed literals, ILIKE or GROUP BY ALL in the query.
 
 **Project** by column name, nested-aware: `events` resolves to every `events.list.element.*` leaf.
 

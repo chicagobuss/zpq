@@ -2218,7 +2218,15 @@ def main():
                     failures.append(err)
             for did, dsql in d23_cases:
                 checks += 1
-                err, rec = check_pair(args.binary, rdir, did, dsql, expect_dec="decline", expect_rc=1)
+                err, rec = check_pair(
+                    args.binary,
+                    rdir,
+                    did,
+                    dsql,
+                    expect_dec="decline",
+                    expect_rc=0,
+                    check_arrow=True,
+                )
                 rec["group"] = "d23"
                 records.append(rec)
                 if err:

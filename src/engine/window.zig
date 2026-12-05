@@ -68,8 +68,6 @@ pub const Error = error{
     WindowSumOverflow,
     /// A window function over a type it has no meaning for (SUM of text).
     WindowArgumentType,
-    /// SUM or AVG of a DOUBLE or FLOAT over a window.
-    WindowFloatAggregate,
     /// A RANGE offset on a key that is no integer, DECIMAL, DOUBLE, DATE or TIMESTAMP (without a time zone), or of a kind the
     /// key does not take (an INTERVAL on a number, a number on a TIMESTAMP).
     WindowRangeKey,
@@ -784,8 +782,9 @@ fn elemType(t: Table, ci: usize) schema.Type {
     return t.elems[ci].type.?;
 }
 
-/// SUM and AVG over the frame. Integers and DECIMALs sum exactly (a prefix of i128); a DOUBLE sums left to right from
-/// the frame's first row, a running total when the frame starts at the partition's.
+/// SUM and AVG over the frame. Integers and DECIMALs sum exactly (a sliding i256 total); DOUBLE and FLOAT widen to
+/// f64 and accumulate with Neumaier-compensated `F64Sum` without subtraction so sliding frames preserve cancelled bits
+/// and recover cleanly when NaN or Infinity leave the frame.
 /// The bits of the integer type DuckDB reads column `ci` as, or an error for a column it does not sum as an integer or DECIMAL.
 fn integerWidth(t: Table, ci: usize) !u8 {
     if (t.decs[ci] != null) return 128;
@@ -813,6 +812,215 @@ fn integerWidth(t: Table, ci: usize) !u8 {
 fn averageOf(total: i128, k: u32, width: u8) f64 {
     if (width <= 16) return @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(k));
     return expr_ast.longDoubleMean(total, k);
+}
+
+/// Row `i` of a FLOAT or DOUBLE column widened to f64. Caller must ensure `!nullAt(c, i)`.
+fn floatAt(c: Column, i: usize) f64 {
+    return switch (c) {
+        .f32 => |x| @floatCast(x.values[i]),
+        .f64 => |x| x.values[i],
+        else => unreachable,
+    };
+}
+
+const FloatFrameMode = enum { whole, prefix, suffix, sliding };
+
+fn classifyPartitionFrames(spans: []const Span, ps: usize, pe: usize) FloatFrameMode {
+    var all_whole = true;
+    var all_prefix = true;
+    var all_suffix = true;
+    for (ps..pe) |row| {
+        const s = spans[row];
+        if (s.lo != ps) {
+            all_whole = false;
+            all_prefix = false;
+        }
+        if (s.hi != pe) {
+            all_whole = false;
+            all_suffix = false;
+        }
+        if (!all_prefix and !all_suffix) return .sliding;
+    }
+    if (all_whole) return .whole;
+    if (all_prefix) return .prefix;
+    return .suffix;
+}
+
+/// Compensated binary64 SUM/AVG for FLOAT and DOUBLE columns across all supported window frames.
+/// Uses `expr_agg.F64Sum` with zero subtraction:
+///   - whole-partition frames: single forward pass + broadcast (O(N) time, O(1) scratch)
+///   - prefix frames (`lo == ps`): single forward pass advancing `hi` (O(N) time, O(1) scratch)
+///   - suffix frames (`hi == pe`): single backward pass retreating `lo` (O(N) time, O(1) scratch)
+///   - general sliding frames: two-stack monoid queue (SWAG) over `F64Sum` with a single global
+///     `front_suf` buffer sized to `max(span.hi - span.lo)` across sliding partitions, charged to `a`
+///     (O(N) total work, deterministic across worker counts, exact peer identity, clean NaN/Inf exit,
+///     and `-0.0`-only frames returning `-0.0`).
+fn sumOrAvgFloat(
+    a: std.mem.Allocator,
+    n: usize,
+    r: Runs,
+    spans: []const Span,
+    cnt: []const u32,
+    c: Column,
+    def: []u32,
+    any_null: *bool,
+    is_avg: bool,
+) !Out {
+    const out = try a.alloc(f64, n);
+
+    // Pre-scan sliding partitions once to bound the shared two-stack suffix buffer.
+    var max_w: usize = 0;
+    {
+        var at: usize = 0;
+        while (at < n) {
+            const ps: usize = r.pstart[at];
+            const pe: usize = r.pend[at];
+            if (classifyPartitionFrames(spans, ps, pe) == .sliding) {
+                for (ps..pe) |row| {
+                    const s = spans[row];
+                    const w: usize = @intCast(s.hi - s.lo);
+                    if (w > max_w) max_w = w;
+                }
+            }
+            at = pe;
+        }
+    }
+
+    const front_suf: []expr_agg.F64Sum = if (max_w > 0) try a.alloc(expr_agg.F64Sum, max_w) else &.{};
+    defer if (front_suf.len > 0) a.free(front_suf);
+
+    var at: usize = 0;
+    while (at < n) {
+        const ps: usize = r.pstart[at];
+        const pe: usize = r.pend[at];
+        switch (classifyPartitionFrames(spans, ps, pe)) {
+            .whole => {
+                const k = cnt[pe] - cnt[ps];
+                if (k == 0) {
+                    @memset(def[ps..pe], 0);
+                    @memset(out[ps..pe], 0.0);
+                    any_null.* = true;
+                } else {
+                    var acc = expr_agg.F64Sum.identity;
+                    for (ps..pe) |i| {
+                        if (!nullAt(c, i)) acc.add(floatAt(c, i));
+                    }
+                    const s = acc.result();
+                    const val = if (is_avg) s / @as(f64, @floatFromInt(k)) else s;
+                    @memset(def[ps..pe], 1);
+                    @memset(out[ps..pe], val);
+                }
+            },
+            .prefix => {
+                var acc = expr_agg.F64Sum.identity;
+                var hi_p: usize = ps;
+                for (ps..pe) |row| {
+                    const hi: usize = spans[row].hi;
+                    while (hi_p < hi) : (hi_p += 1) {
+                        if (!nullAt(c, hi_p)) acc.add(floatAt(c, hi_p));
+                    }
+                    const k = cnt[hi] - cnt[ps];
+                    if (k == 0) {
+                        def[row] = 0;
+                        out[row] = 0.0;
+                        any_null.* = true;
+                    } else {
+                        def[row] = 1;
+                        const s = acc.result();
+                        out[row] = if (is_avg) s / @as(f64, @floatFromInt(k)) else s;
+                    }
+                }
+            },
+            .suffix => {
+                var acc = expr_agg.F64Sum.identity;
+                var lo_p: usize = pe;
+                var row = pe;
+                while (row > ps) {
+                    row -= 1;
+                    const lo: usize = spans[row].lo;
+                    while (lo_p > lo) {
+                        lo_p -= 1;
+                        if (!nullAt(c, lo_p)) acc.add(floatAt(c, lo_p));
+                    }
+                    const k = cnt[pe] - cnt[lo];
+                    if (k == 0) {
+                        def[row] = 0;
+                        out[row] = 0.0;
+                        any_null.* = true;
+                    } else {
+                        def[row] = 1;
+                        const s = acc.result();
+                        out[row] = if (is_avg) s / @as(f64, @floatFromInt(k)) else s;
+                    }
+                }
+            },
+            .sliding => {
+                var lo_p: usize = ps;
+                var mid: usize = ps;
+                var hi_p: usize = ps;
+                var front_base: usize = ps;
+                var back_sum = expr_agg.F64Sum.identity;
+                for (ps..pe) |row| {
+                    const span = spans[row];
+                    const lo: usize = span.lo;
+                    const hi: usize = span.hi;
+                    std.debug.assert(lo >= lo_p and hi >= hi_p and lo <= hi);
+
+                    if (lo >= hi_p) {
+                        lo_p = lo;
+                        mid = lo;
+                        hi_p = lo;
+                        front_base = lo;
+                        back_sum = expr_agg.F64Sum.identity;
+                    }
+
+                    while (hi_p < hi) : (hi_p += 1) {
+                        if (!nullAt(c, hi_p)) back_sum.add(floatAt(c, hi_p));
+                    }
+
+                    if (lo > mid) {
+                        const len = hi_p - lo;
+                        var acc = expr_agg.F64Sum.identity;
+                        var idx = len;
+                        while (idx > 0) {
+                            idx -= 1;
+                            if (!nullAt(c, lo + idx)) acc.add(floatAt(c, lo + idx));
+                            front_suf[idx] = acc;
+                        }
+                        front_base = lo;
+                        mid = hi_p;
+                        back_sum = expr_agg.F64Sum.identity;
+                    }
+                    lo_p = lo;
+
+                    const k = cnt[hi] - cnt[lo];
+                    if (k == 0) {
+                        def[row] = 0;
+                        out[row] = 0.0;
+                        any_null.* = true;
+                        continue;
+                    }
+                    def[row] = 1;
+                    const has_front = lo < mid and cnt[mid] > cnt[lo];
+                    const has_back = mid < hi and cnt[hi] > cnt[mid];
+                    var total = expr_agg.F64Sum.identity;
+                    if (has_front) total = front_suf[lo - front_base];
+                    if (has_back) {
+                        if (has_front) total.merge(back_sum) else total = back_sum;
+                    }
+                    const s = total.result();
+                    out[row] = if (is_avg) s / @as(f64, @floatFromInt(k)) else s;
+                }
+            },
+        }
+        at = pe;
+    }
+
+    return .{
+        .col = .{ .f64 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = any_null.* } },
+        .physical = .DOUBLE,
+        .nullable = true,
+    };
 }
 
 /// Row `i` of an integer or DECIMAL column as a 256-bit integer, 0 for NULL.
@@ -910,9 +1118,7 @@ fn sumOrAvg(a: std.mem.Allocator, t: Table, r: Runs, spec: Spec, call: Call) !Ou
             }
             return .{ .col = .{ .i64 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = any_null } }, .physical = .INT64, .nullable = true };
         },
-        // DuckDB adds a frame of DOUBLEs in the order of a segment tree (blocks of 16 rows, then their blocks), and AVG with
-        // compensated sums; neither is a left-to-right sum, and the last bits differ from one in a partition of 32 rows.
-        .f32, .f64 => return error.WindowFloatAggregate,
+        .f32, .f64 => return sumOrAvgFloat(a, n, r, spans, cnt, c, def, &any_null, is_avg),
         else => return error.WindowArgumentType,
     }
 }
@@ -3405,6 +3611,279 @@ test "window: runToMem funded-worker budget fallback and clean rollback on Excee
     var store_low = mem_stage.Store.init(T.allocator, 180 * 1024);
     defer store_low.deinit();
     try makeInput(&store_low);
+    const used_after_in = store_low.budget.used.load(.monotonic);
+    try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4));
+    try T.expect(store_low.get("out.parquet") == null);
+    try T.expectEqual(used_after_in, store_low.budget.used.load(.monotonic));
+    store_low.remove("in.parquet");
+    try T.expectEqual(@as(usize, 0), store_low.budget.used.load(.monotonic));
+}
+
+test "window: DOUBLE and FLOAT SUM/AVG use Neumaier F64Sum across whole, prefix, suffix, sliding, peers, NULLs, -0.0, NaN/Inf exit, and overflow" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Catastrophic cancellation across whole, prefix, suffix, sliding (two-stack), and RANGE peers.
+    // Partition 1 (0..4): [1e16, 1.0, -1e16, 2.5], order keys [1, 1, 2, 2]
+    // Partition 2 (4..8): [1e16, NULL, 1.0, -1e16] (with NULL)
+    // Partition 3 (8..10): [NULL, NULL] (all-NULL)
+    // Partition 4 (10..13): [-0.0, -0.0, -0.0] (all negative zero)
+    // Partition 5 (13..15): [-0.0, 0.0] (mixed zero -> +0.0)
+    const p = [_]i64{ 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 4, 5, 5 };
+    const o = [_]i64{ 1, 1, 2, 2, 1, 2, 3, 4, 1, 2, 1, 2, 3, 1, 2 };
+    const d = [_]f64{ 1e16, 1.0, -1e16, 2.5, 1e16, 0.0, 1.0, -1e16, 0.0, 0.0, -0.0, -0.0, -0.0, -0.0, 0.0 };
+    const defs = [_]u32{ 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1 };
+    var f64_elem = intElem();
+    f64_elem.type = .DOUBLE;
+    f64_elem.repetition_type = .OPTIONAL;
+    const cols = [_]Column{
+        .{ .i64 = .{ .values = &p } },
+        .{ .i64 = .{ .values = &o } },
+        .{ .f64 = .{ .values = &d, .def_levels = &defs, .max_def = 1, .has_nulls = true } },
+    };
+    const elems = [_]schema.SchemaElement{ intElem(), intElem(), f64_elem };
+    const tbl: Table = .{ .rows = p.len, .cols = &cols, .elems = &elems, .decs = &.{ null, null, null } };
+    const calls = [_]Call{
+        // 0: whole partition SUM
+        .{ .func = .sum, .arg = 2, .frame = .{ .end = .unbounded_following } },
+        // 1: whole partition AVG
+        .{ .func = .avg, .arg = 2, .frame = .{ .end = .unbounded_following } },
+        // 2: default RANGE prefix SUM (peers share answer)
+        .{ .func = .sum, .arg = 2 },
+        // 3: ROWS suffix SUM
+        .{ .func = .sum, .arg = 2, .frame = .{ .rows = true, .start = .current_row, .end = .unbounded_following } },
+        // 4: bounded sliding ROWS BETWEEN 3 PRECEDING AND CURRENT ROW (triggers two-stack queue)
+        .{ .func = .sum, .arg = 2, .frame = .{ .rows = true, .start = .{ .preceding = 3 }, .end = .current_row } },
+        // 5: bounded sliding AVG
+        .{ .func = .avg, .arg = 2, .frame = .{ .rows = true, .start = .{ .preceding = 3 }, .end = .current_row } },
+        // 6: empty frame past partition end
+        .{ .func = .sum, .arg = 2, .frame = .{ .rows = true, .start = .{ .following = 10 }, .end = .{ .following = 12 } } },
+    };
+    const out = try columns(a, tbl, .{ .partition = &.{0}, .order = &.{1}, .calls = &calls });
+
+    for (out) |res| {
+        try T.expectEqual(schema.Type.DOUBLE, res.physical);
+        try T.expect(res.nullable);
+    }
+
+    // Whole partition SUM & AVG: exact 3.5 / 0.875 on p=1, exact 1.0 / (1/3) on p=2 (3 non-NULLs), NULL on p=3,
+    // exact -0.0 bit pattern on p=4, +0.0 on p=5.
+    const neg_zero_bits: u64 = @bitCast(@as(f64, -0.0));
+    const pos_zero_bits: u64 = @bitCast(@as(f64, 0.0));
+    for (0..4) |i| {
+        try T.expectEqual(@as(f64, 3.5), out[0].col.f64.values[i]);
+        try T.expectEqual(@as(f64, 0.875), out[1].col.f64.values[i]);
+    }
+    for (4..8) |i| {
+        try T.expectEqual(@as(f64, 1.0), out[0].col.f64.values[i]);
+        try T.expectEqual(@as(f64, 1.0 / 3.0), out[1].col.f64.values[i]);
+    }
+    try T.expectEqual(@as(u32, 0), out[0].col.f64.def_levels.?[8]);
+    try T.expectEqual(@as(u32, 0), out[0].col.f64.def_levels.?[9]);
+    try T.expectEqual(@as(u32, 0), out[1].col.f64.def_levels.?[8]);
+    try T.expectEqual(@as(u32, 0), out[1].col.f64.def_levels.?[9]);
+    for (10..13) |i| {
+        try T.expectEqual(neg_zero_bits, @as(u64, @bitCast(out[0].col.f64.values[i])));
+        try T.expectEqual(neg_zero_bits, @as(u64, @bitCast(out[1].col.f64.values[i])));
+        try T.expectEqual(neg_zero_bits, @as(u64, @bitCast(out[2].col.f64.values[i])));
+        try T.expectEqual(neg_zero_bits, @as(u64, @bitCast(out[3].col.f64.values[i])));
+        try T.expectEqual(neg_zero_bits, @as(u64, @bitCast(out[4].col.f64.values[i])));
+        try T.expectEqual(neg_zero_bits, @as(u64, @bitCast(out[5].col.f64.values[i])));
+    }
+    try T.expectEqual(pos_zero_bits, @as(u64, @bitCast(out[0].col.f64.values[13])));
+    try T.expectEqual(pos_zero_bits, @as(u64, @bitCast(out[0].col.f64.values[14])));
+
+    // Default RANGE peers on p=1: rows 0,1 share [0..2) -> 1e16; rows 2,3 share [0..4) -> 3.5!
+    try T.expectEqual(@as(f64, 1e16), out[2].col.f64.values[0]);
+    try T.expectEqual(@as(f64, 1e16), out[2].col.f64.values[1]);
+    try T.expectEqual(@as(f64, 3.5), out[2].col.f64.values[2]);
+    try T.expectEqual(@as(f64, 3.5), out[2].col.f64.values[3]);
+
+    // Suffix SUM on p=1 row 0 covers all 4 rows -> 3.5!
+    try T.expectEqual(@as(f64, 3.5), out[3].col.f64.values[0]);
+    try T.expectEqual(@as(f64, 2.5), out[3].col.f64.values[3]);
+
+    // Sliding SUM & AVG on p=1 row 3 covers [0..4) -> 3.5 / 0.875; p=2 row 7 covers [4..8) -> 1.0 / (1/3).
+    try T.expectEqual(@as(f64, 3.5), out[4].col.f64.values[3]);
+    try T.expectEqual(@as(f64, 0.875), out[5].col.f64.values[3]);
+    try T.expectEqual(@as(f64, 1.0), out[4].col.f64.values[7]);
+    try T.expectEqual(@as(f64, 1.0 / 3.0), out[5].col.f64.values[7]);
+
+    // Empty frame -> all NULL.
+    for (out[6].col.f64.def_levels.?) |dv| try T.expectEqual(@as(u32, 0), dv);
+
+    // 2. Non-finite (NaN, +Inf, -Inf) entering AND leaving a bounded sliding window + overflow (1e308 + 1e308).
+    const sp = [_]i64{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2 };
+    const so = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2 };
+    const sd = [_]f64{
+        std.math.nan(f64),
+        1.0,
+        2.0,
+        std.math.inf(f64),
+        4.0,
+        -std.math.inf(f64),
+        8.0,
+        16.0,
+        1e308,
+        1e308,
+    };
+    const scols = [_]Column{
+        .{ .i64 = .{ .values = &sp } },
+        .{ .i64 = .{ .values = &so } },
+        .{ .f64 = .{ .values = &sd } },
+    };
+    const stbl: Table = .{ .rows = sp.len, .cols = &scols, .elems = &elems, .decs = &.{ null, null, null } };
+    const slide2 = [_]Call{
+        .{ .func = .sum, .arg = 2, .frame = .{ .rows = true, .start = .{ .preceding = 1 }, .end = .current_row } },
+        .{ .func = .avg, .arg = 2, .frame = .{ .rows = true, .start = .{ .preceding = 1 }, .end = .current_row } },
+    };
+    const sout = try columns(a, stbl, .{ .partition = &.{0}, .order = &.{1}, .calls = &slide2 });
+    const sv = sout[0].col.f64.values;
+    const av = sout[1].col.f64.values;
+    try T.expect(std.math.isNan(sv[0]));
+    try T.expect(std.math.isNan(sv[1]));
+    // NaN left the 2-row window at row 2 ([1.0, 2.0]) -> recovers cleanly to 3.0 / 1.5!
+    try T.expectEqual(@as(f64, 3.0), sv[2]);
+    try T.expectEqual(@as(f64, 1.5), av[2]);
+    try T.expect(std.math.isPositiveInf(sv[3]));
+    try T.expect(std.math.isPositiveInf(sv[4]));
+    try T.expect(std.math.isNegativeInf(sv[5]));
+    try T.expect(std.math.isNegativeInf(sv[6]));
+    // -Inf left the 2-row window at row 7 ([8.0, 16.0]) -> recovers cleanly to 24.0 / 12.0!
+    try T.expectEqual(@as(f64, 24.0), sv[7]);
+    try T.expectEqual(@as(f64, 12.0), av[7]);
+    // Overflow: 1e308 + 1e308 -> +Inf for SUM and AVG.
+    try T.expectEqual(@as(f64, 1e308), sv[8]);
+    try T.expect(std.math.isPositiveInf(sv[9]));
+    try T.expect(std.math.isPositiveInf(av[9]));
+
+    // 3. FLOAT (f32) widens to nullable DOUBLE.
+    const fp = [_]i64{ 1, 1, 1 };
+    const fv = [_]f32{ 1.5, 2.5, -0.0 };
+    const fdefs = [_]u32{ 1, 1, 0 };
+    var f32_elem = intElem();
+    f32_elem.type = .FLOAT;
+    f32_elem.repetition_type = .OPTIONAL;
+    const fcols = [_]Column{
+        .{ .i64 = .{ .values = &fp } },
+        .{ .f32 = .{ .values = &fv, .def_levels = &fdefs, .max_def = 1, .has_nulls = true } },
+    };
+    const felems = [_]schema.SchemaElement{ intElem(), f32_elem };
+    const ftbl: Table = .{ .rows = 3, .cols = &fcols, .elems = &felems, .decs = &.{ null, null } };
+    const fcalls = [_]Call{
+        .{ .func = .sum, .arg = 1, .frame = .{ .end = .unbounded_following } },
+        .{ .func = .avg, .arg = 1, .frame = .{ .end = .unbounded_following } },
+    };
+    const fout = try columns(a, ftbl, .{ .partition = &.{0}, .order = &.{}, .calls = &fcalls });
+    try T.expectEqual(schema.Type.DOUBLE, fout[0].physical);
+    try T.expectEqual(schema.Type.DOUBLE, fout[1].physical);
+    try T.expectEqualSlices(f64, &.{ 4.0, 4.0, 4.0 }, fout[0].col.f64.values);
+    try T.expectEqualSlices(f64, &.{ 2.0, 2.0, 2.0 }, fout[1].col.f64.values);
+}
+
+test "window: DOUBLE sliding SUM/AVG worker determinism, budget fallback, and clean rollback on ExceededMemoryBudget" {
+    const T = std.testing;
+    const n: usize = 4096;
+    const calls = [_]plan_types.Call{
+        .{
+            .func = .sum,
+            .arg = "d",
+            .frame = .{ .rows = true, .start = .{ .preceding = 3 }, .end = .current_row },
+        },
+        .{
+            .func = .avg,
+            .arg = "d",
+            .frame = .{ .rows = true, .start = .{ .preceding = 3 }, .end = .current_row },
+        },
+    };
+    const pass: plan_types.Pass = .{
+        .partition = &.{"p"},
+        .order = &.{"o"},
+        .sort = &.{
+            .{ .column = "p", .descending = false, .nulls_first = false },
+            .{ .column = "o", .descending = false, .nulls_first = false },
+        },
+        .calls = &calls,
+        .results = &.{ "ws", "wa" },
+    };
+
+    var f64_elem = intElem();
+    f64_elem.type = .DOUBLE;
+
+    const makeInput = struct {
+        fn build(store: *mem_stage.Store, fe: schema.SchemaElement) !void {
+            const o0 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const o1 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const o2 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const pv = try o0.allocator().alloc(i64, n);
+            const ov = try o1.allocator().alloc(i64, n);
+            const dv = try o2.allocator().alloc(f64, n);
+            const pat = [_]f64{ 1e16, 1.0, -1e16, 2.5 };
+            for (0..n) |i| {
+                pv[i] = @intCast(i / 64);
+                ov[i] = @intCast(i % 64);
+                dv[i] = pat[i % 4];
+            }
+            var ma = std.heap.ArenaAllocator.init(T.allocator);
+            const e0 = try mem_stage.cloneSchemaElem(ma.allocator(), intElem(), "p");
+            const e1 = try mem_stage.cloneSchemaElem(ma.allocator(), intElem(), "o");
+            const e2 = try mem_stage.cloneSchemaElem(ma.allocator(), fe, "d");
+            const tbl = try T.allocator.create(mem_stage.MemTable);
+            tbl.* = .{
+                .gpa = T.allocator,
+                .rows = n,
+                .cols = try T.allocator.dupe(Column, &.{
+                    .{ .i64 = .{ .values = pv } },
+                    .{ .i64 = .{ .values = ov } },
+                    .{ .f64 = .{ .values = dv } },
+                }),
+                .elems = try T.allocator.dupe(schema.SchemaElement, &.{ e0, e1, e2 }),
+                .decs = try T.allocator.dupe(?expr_ast.Dec, &.{ null, null, null }),
+                .names = try T.allocator.dupe([]const u8, &.{ e0.name, e1.name, e2.name }),
+                .owners = try T.allocator.dupe(*mem_stage.ColOwner, &.{ o0, o1, o2 }),
+                .meta_arena = ma,
+            };
+            try store.put("in.parquet", tbl);
+        }
+    }.build;
+
+    // 1. Worker determinism across -j 1, 2, 4, 8 and exact 3.5 / 0.875 on every 4th row of every partition.
+    var ref_sum: ?[]f64 = null;
+    defer if (ref_sum) |s| T.allocator.free(s);
+    var ref_avg: ?[]f64 = null;
+    defer if (ref_avg) |s| T.allocator.free(s);
+
+    for ([_]usize{ 1, 2, 4, 8 }) |workers| {
+        var store = mem_stage.Store.init(T.allocator, 64 << 20);
+        defer store.deinit();
+        try makeInput(&store, f64_elem);
+        try runToMem(T.allocator, &store, "in.parquet", "out.parquet", pass, workers);
+        const out_tbl = store.get("out.parquet").?;
+        const got_s = out_tbl.cols[3].f64.values;
+        const got_a = out_tbl.cols[4].f64.values;
+        var row: usize = 3;
+        while (row < n) : (row += 4) {
+            try T.expectEqual(@as(f64, 3.5), got_s[row]);
+            try T.expectEqual(@as(f64, 0.875), got_a[row]);
+        }
+        if (ref_sum == null) {
+            ref_sum = try T.allocator.dupe(f64, got_s);
+            ref_avg = try T.allocator.dupe(f64, got_a);
+        } else {
+            for (ref_sum.?, got_s) |w, g| try T.expectEqual(@as(u64, @bitCast(w)), @as(u64, @bitCast(g)));
+            for (ref_avg.?, got_a) |w, g| try T.expectEqual(@as(u64, @bitCast(w)), @as(u64, @bitCast(g)));
+        }
+        store.remove("in.parquet");
+        store.remove("out.parquet");
+        try T.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+    }
+
+    // 2. Impossible budget -> ExceededMemoryBudget with clean rollback and zero output.
+    var store_low = mem_stage.Store.init(T.allocator, 128 * 1024);
+    defer store_low.deinit();
+    try makeInput(&store_low, f64_elem);
     const used_after_in = store_low.budget.used.load(.monotonic);
     try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4));
     try T.expect(store_low.get("out.parquet") == null);

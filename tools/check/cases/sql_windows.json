@@ -800,33 +800,108 @@
    }
   },
   {
-   "id": "sql_windows:refuse:double-sum",
+   "id": "sql_windows:double-sum-prefix",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
-    "SELECT id, sum(d) OVER (PARTITION BY g ORDER BY id) AS f FROM '{fixture:wn}'",
-    "--summary=json"
+    "SELECT id, sum(d) OVER (PARTITION BY g ORDER BY id) AS f FROM '{fixture:wn}' ORDER BY id"
    ],
-   "refuse": {
-    "error": "WindowFloatAggregate",
-    "diag": "SUM and AVG of a DOUBLE",
-    "exit": 1
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d) OVER (PARTITION BY g ORDER BY id) AS f FROM '{fixture:wn}' ORDER BY id"
    }
   },
   {
-   "id": "sql_windows:refuse:double-avg",
+   "id": "sql_windows:double-avg-whole",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
-    "SELECT id, avg(d) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "--summary=json"
+    "SELECT id, sum(d) OVER (PARTITION BY g) AS s, avg(d) OVER (PARTITION BY g) AS a FROM '{fixture:wn}' ORDER BY id"
    ],
-   "refuse": {
-    "error": "WindowFloatAggregate",
-    "diag": "SUM and AVG of a DOUBLE",
-    "exit": 1
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d) OVER (PARTITION BY g) AS s, fsum(d) OVER (PARTITION BY g) / NULLIF(count(d) OVER (PARTITION BY g), 0) AS a FROM '{fixture:wn}' ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:double-frames-sliding-suffix-empty",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s_slide, avg(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS a_slide, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_suf, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_fwd, sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 500 FOLLOWING AND 510 FOLLOWING) AS s_empty FROM '{fixture:wn}' ORDER BY id"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS s_slide, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) / NULLIF(count(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), 0) AS a_slide, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s_suf, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 9 FOLLOWING) AS s_fwd, fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 500 FOLLOWING AND 510 FOLLOWING) AS s_empty FROM '{fixture:wn}' ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:double-range-peers-and-offset",
+   "fixture": "wr",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(x) OVER (PARTITION BY g ORDER BY i) AS s_peer, avg(x) OVER (PARTITION BY g ORDER BY i) AS a_peer, sum(x) OVER (PARTITION BY g ORDER BY i RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS s_rng, avg(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) AS a_xrng FROM '{fixture:wr}' ORDER BY id"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(x) OVER (PARTITION BY g ORDER BY i) AS s_peer, fsum(x) OVER (PARTITION BY g ORDER BY i) / NULLIF(count(x) OVER (PARTITION BY g ORDER BY i), 0) AS a_peer, fsum(x) OVER (PARTITION BY g ORDER BY i RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS s_rng, fsum(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) / NULLIF(count(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING), 0) AS a_xrng FROM '{fixture:wr}' ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:double-expr-and-qualify",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(d * 2.0) OVER (PARTITION BY g ORDER BY id) AS s2, avg(d + 1.0) OVER (PARTITION BY g) AS a1 FROM '{fixture:wn}' QUALIFY sum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0.0 ORDER BY id"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, fsum(d * 2.0) OVER (PARTITION BY g ORDER BY id) AS s2, fsum(d + 1.0) OVER (PARTITION BY g) / NULLIF(count(d + 1.0) OVER (PARTITION BY g), 0) AS a1 FROM '{fixture:wn}' QUALIFY fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0.0 ORDER BY id"
    }
   },
   {

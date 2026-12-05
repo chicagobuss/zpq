@@ -7066,7 +7066,230 @@
    ],
    "refuse": {
     "error": "exit 1",
+    "diag": "this build joins N:1 only"
+   }
+  },
+  {
+   "id": "join:right:basic",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT d.kind, count(*) AS n, count(d.pk) AS matched, sum(f.amt) AS s FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON d.pk = f.fk AND d.grp < 2 GROUP BY d.kind ORDER BY d.kind NULLS FIRST"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT d.kind, count(*) AS n, count(d.pk) AS matched, sum(f.amt) AS s FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON d.pk = f.fk AND d.grp < 2 GROUP BY d.kind ORDER BY d.kind NULLS FIRST"
+   }
+  },
+  {
+   "id": "join:right:outer-alias-ordinal",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT d.w AS seg, count(*) AS n FROM '{fixture:dim_nullkey}' d RIGHT OUTER JOIN '{fixture:fact}' f ON f.q = d.pk WHERE f.id < 5000 GROUP BY 1 ORDER BY 2 DESC, 1 NULLS LAST"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT d.w AS seg, count(*) AS n FROM '{fixture:dim_nullkey}' d RIGHT OUTER JOIN '{fixture:fact}' f ON f.q = d.pk WHERE f.id < 5000 GROUP BY 1 ORDER BY 2 DESC, 1 NULLS LAST"
+   }
+  },
+  {
+   "id": "join:right:composite-key",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, count(d.pk) AS m, sum(d.w) AS w FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND f.q = d.grp"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, count(d.pk) AS m, sum(d.w) AS w FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND f.q = d.grp"
+   }
+  },
+  {
+   "id": "join:right:empty-build",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT e.ekind, count(*) AS n FROM '{fixture:empty_dim}' e RIGHT JOIN '{fixture:fact}' f ON f.fk = e.epk AND e.ew > 1 GROUP BY e.ekind ORDER BY e.ekind NULLS FIRST"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT e.ekind, count(*) AS n FROM '{fixture:empty_dim}' e RIGHT JOIN '{fixture:fact}' f ON f.fk = e.epk AND e.ew > 1 GROUP BY e.ekind ORDER BY e.ekind NULLS FIRST"
+   }
+  },
+  {
+   "id": "join:right:rows-named",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT d.kind, d.w, f.id FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND d.grp = 0 WHERE f.id < 60 OR f.id > 19990 ORDER BY f.id"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT d.kind, d.w, f.id FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND d.grp = 0 WHERE f.id < 60 OR f.id > 19990 ORDER BY f.id"
+   }
+  },
+  {
+   "id": "join:explain:right-as-left",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT d.kind, count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk GROUP BY d.kind ORDER BY d.kind",
+    "--explain"
+   ],
+   "oracle": {
+    "compare": "plan",
+    "holds": {
+     "join": {
+      "kind": "left",
+      "group_join": null
+     }
+    }
+   }
+  },
+  {
+   "id": "join:refuse:right-duplicate-keys",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:dim_dup}' x RIGHT JOIN '{fixture:fact}' f ON f.fk = x.pk"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "refuse": {
+    "error": "exit 1",
+    "diag": "this build joins N:1 only"
+   }
+  },
+  {
+   "id": "join:refuse:right-using",
+   "fixture": "using_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT k, count(*) AS n FROM '{fixture:using_dim}' d RIGHT JOIN '{fixture:using_fact}' f USING (k) GROUP BY k ORDER BY k"
+   ],
+   "refuse": {
+    "error": "exit 1",
     "diag": "a join is a tree of N:1 tables"
+   }
+  },
+  {
+   "id": "join:refuse:right-natural",
+   "fixture": "using_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:using_dim}' d NATURAL RIGHT JOIN '{fixture:using_fact}' f"
+   ],
+   "refuse": {
+    "error": "exit 1",
+    "diag": "a join is a tree of N:1 tables"
+   }
+  },
+  {
+   "id": "join:refuse:right-compound-left",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM ('{fixture:dim}' d JOIN '{fixture:dim_nullkey}' z ON d.pk = z.pk) RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk"
+   ],
+   "refuse": {
+    "error": "exit 1",
+    "diag": "a join is a tree of N:1 tables"
+   }
+  },
+  {
+   "id": "join:refuse:right-three-tables",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk"
+   ],
+   "refuse": {
+    "error": "exit 1",
+    "diag": "a join is a tree of N:1 tables"
+   }
+  },
+  {
+   "id": "join:refuse:right-on-cross",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND d.w < f.amt"
+   ],
+   "refuse": {
+    "error": "exit 1",
+    "diag": "a LEFT JOIN's ON is one key equality"
+   }
+  },
+  {
+   "id": "join:refuse:right-where-null-side",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk WHERE d.pk IS NULL"
+   ],
+   "refuse": {
+    "error": "exit 1",
+    "diag": "a condition outside a LEFT JOIN's ON reads its table"
    }
   },
   {

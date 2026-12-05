@@ -1,14 +1,15 @@
 //! The join binder: an N:1 star of equi-joins written as `FROM a, b, ... WHERE a.k = b.k ...` or `FROM a JOIN b ON
-//! a.k = b.k ...` (INNER) or `FROM a LEFT JOIN b ON a.k = b.k ...` (LEFT), or as `WHERE a.k [NOT] IN (SELECT b.k FROM b
-//! WHERE ...)` (SEMI, ANTI), becomes one single-table query over the probe (the largest table a LEFT JOIN keeps) and a
-//! build spec per other table, each joined to the probe by one key. A table only its own conjuncts read reduces to an
-//! IN first (`reduce`), onto the table it joins. The probe query reads build columns by name; the frontend binds them as
-//! virtual leaves (`join/lookup.zig`), a LEFT JOIN's NULL on a miss.
+//! a.k = b.k ...` (INNER), `FROM a LEFT JOIN b ON a.k = b.k ...` (LEFT), a standalone two-table
+//! `FROM a RIGHT [OUTER] JOIN b ON a.k = b.k ...` (normalized to `b` preserved and `a` as a LEFT build), or
+//! `WHERE a.k [NOT] IN (SELECT b.k FROM b WHERE ...)` (SEMI, ANTI), becomes one single-table query over the probe (the
+//! largest table an outer join keeps) and a build spec per other table, each joined to the probe by one key. A table
+//! only its own conjuncts read reduces to an IN first (`reduce`), onto the table it joins. The probe query reads build
+//! columns by name; the frontend binds them as virtual leaves (`join/lookup.zig`), an outer join's NULL on a miss.
 //!
 //! Every WHERE/ON conjunct must read one side only, apart from the one key equality: build-side conjuncts become the
-//! build's filter, the rest stay in the probe query. A LEFT JOIN's table is read by its own ON alone (`NullSide`).
-//! Anything else (residuals across sides, OR across sides, a second equality, RIGHT and FULL joins) refuses rather
-//! than guess.
+//! build's filter, the rest stay in the probe query. An outer join's null-supplying table is read by its own ON alone
+//! (`NullSide`). Anything else (residuals across sides, OR across sides, a second equality, RIGHT USING/NATURAL,
+//! multi-table RIGHT and FULL joins) refuses rather than guess.
 const std = @import("std");
 const c = @import("liteparser_c");
 const spells = @import("syntax.zig").spells;
@@ -262,14 +263,38 @@ pub fn tablesAdmit(a: std.mem.Allocator, sql: [:0]const u8, admit: ?sql_parser.A
     return out;
 }
 
-/// A LEFT JOIN's null-supplying table, by its place in the FROM list, and its ON conjuncts: they decide which of its
+/// An outer join's null-supplying table, by its place in the FROM list, and its ON conjuncts: they decide which of its
 /// rows match a probe row, never which probe rows exist, so they stay apart from the WHERE.
 const NullSide = struct { table: usize, on: std.ArrayList(*c.LpNode) = .empty };
 
-/// The FROM tables of a join tree in order, the INNER ON conditions into `on` and each LEFT JOIN's into `nulls`.
-/// Comma, INNER and LEFT joins, a LEFT JOIN's right side one table: NATURAL and USING name no key, and RIGHT and FULL
-/// joins keep the rows of a side this binder does not probe.
+/// Whether `n` is the bounded two-table `a RIGHT [OUTER] JOIN b ON ...` shape: two base tables, no USING or NATURAL,
+/// and no enclosing join. Normalized in `flattenFrom` to `b` preserved (probe) and `a` null-supplying (LEFT build).
+fn isBoundedRightJoin(n: *c.LpNode) bool {
+    if (n.kind != c.LP_JOIN_CLAUSE) return false;
+    const j = n.u.join;
+    const allowed: c_int = c.LP_JOIN_RIGHT | c.LP_JOIN_OUTER;
+    if (j.join_type & c.LP_JOIN_RIGHT == 0 or j.join_type & ~allowed != 0) return false;
+    if (j.using_columns.count != 0) return false;
+    const left = j.left orelse return false;
+    const right = j.right orelse return false;
+    return fromTable(left) != null and fromTable(right) != null;
+}
+
+/// The FROM tables of a join tree in order, the INNER ON conditions into `on` and each outer join's into `nulls`.
+/// Comma, INNER and LEFT joins (a LEFT JOIN's right side one table), plus a standalone two-table RIGHT [OUTER] JOIN
+/// ... ON (its left side the null-supplying table): NATURAL, RIGHT USING, multi-table RIGHT and FULL joins refuse.
 fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), a: std.mem.Allocator) Error!void {
+    if (isBoundedRightJoin(n)) {
+        const j = n.u.join;
+        try out.append(a, j.left.?);
+        try out.append(a, j.right.?);
+        if (nulls) |list| {
+            var side: NullSide = .{ .table = 0 };
+            try flatten(j.on_expr, &side.on, a);
+            try list.append(a, side);
+        }
+        return;
+    }
     var seen: usize = 1; // the leftmost table; every join below adds the one on its right
     return flattenTree(n, out, on, nulls, &seen, a);
 }
@@ -814,6 +839,8 @@ fn lowerUsing(a: std.mem.Allocator, root: *c.LpNode, t: Tables) Error!void {
     if (from.*.kind != c.LP_JOIN_CLAUSE) return;
     const j = &from.*.u.join;
     if (j.using_columns.count == 0) return;
+    // Only INNER and LEFT two-table USING lower here; RIGHT, FULL and NATURAL USING stay refused as UnsupportedJoin.
+    if (j.join_type & (c.LP_JOIN_RIGHT | c.LP_JOIN_FULL | c.LP_JOIN_NATURAL) != 0) return error.UnsupportedJoin;
     if (j.using_columns.count != 1 or t.paths.len != 2) return error.UsingJoinNotSupported;
     const left = j.left orelse return error.UsingJoinNotSupported;
     const right = j.right orelse return error.UsingJoinNotSupported;
@@ -1206,7 +1233,7 @@ const Tree = struct {
 };
 
 /// The probe, as a position in `live`: the largest table by footer rows (a star's fact), the first of equals, of the
-/// tables outside `skip` (original indices: LEFT JOINs' null-supplying ones). The FROM's first table is never skipped.
+/// tables outside `skip` (original indices: outer joins' null-supplying ones). At least one table stays outside `skip`.
 fn largest(t: Tables, live: []const usize, skip: u64) usize {
     var at: ?usize = null;
     for (live, 0..) |ti, i| {
@@ -1758,4 +1785,106 @@ test "a join with thousands of ON conditions plans them in written order" {
     }
     const got = try plan(a, try a.dupeSentinel(u8, sql.items, 0), t);
     try std.testing.expectEqualStrings(want.items, got.build_where.?);
+}
+
+test "bounded two-table RIGHT [OUTER] JOIN ... ON normalizes to the LEFT executor and keeps out-of-scope forms refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Cols = struct {
+        const of = [_][]const []const u8{
+            &.{ "pk", "grp", "w", "seg", "k" },
+            &.{ "fk", "q", "amt", "w", "k" },
+            &.{ "ck", "cv", "k" },
+        };
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+            return false;
+        }
+    };
+    const t2: Tables = .{ .paths = &.{ "d.parquet", "f.parquet" }, .has = Cols.has, .rows = &.{ 100, 1000 }, .ctx = undefined };
+    const t2_big_left: Tables = .{ .paths = &.{ "d.parquet", "f.parquet" }, .has = Cols.has, .rows = &.{ 5000, 100 }, .ctx = undefined };
+    const t3: Tables = .{ .paths = &.{ "d.parquet", "f.parquet", "c.parquet" }, .has = Cols.has, .rows = &.{ 100, 1000, 50 }, .ctx = undefined };
+
+    // Two-table RIGHT JOIN and RIGHT OUTER JOIN normalize to LEFT with right as probe and left as null-supplying build.
+    for ([_][:0]const u8{
+        "SELECT d.seg AS s, count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON f.fk = d.pk AND d.grp > 1 WHERE f.amt > 0 GROUP BY d.seg ORDER BY n DESC, s LIMIT 20",
+        "SELECT d.seg AS s, count(*) AS n FROM 'd.parquet' d right outer join 'f.parquet' f ON d.pk = f.fk AND d.grp > 1 WHERE f.amt > 0 GROUP BY d.seg ORDER BY n DESC, s LIMIT 20",
+    }) |sql| {
+        const paths = (try tables(a, sql)).?;
+        try std.testing.expectEqual(@as(usize, 2), paths.len);
+        try std.testing.expectEqualStrings("d.parquet", paths[0]);
+        try std.testing.expectEqualStrings("f.parquet", paths[1]);
+        const p = try plan(a, sql, t2);
+        try std.testing.expectEqual(Kind.left, p.kind);
+        try std.testing.expectEqualStrings("f.parquet", p.probe_path);
+        try std.testing.expectEqualStrings("d.parquet", p.build_path);
+        try std.testing.expectEqualStrings("fk", p.fk);
+        try std.testing.expectEqualStrings("pk", p.build_key);
+        try std.testing.expectEqualStrings("grp > 1", p.build_where.?);
+        try std.testing.expectEqual(@as(usize, 1), p.build_columns.len);
+        try std.testing.expectEqualStrings("seg", p.build_columns[0]);
+        try std.testing.expectEqual(@as(usize, 0), p.dims.len);
+        try std.testing.expect(std.mem.indexOf(u8, p.probe_sql, "WHERE amt > 0") != null);
+    }
+
+    // Preserved right side stays the probe even when the null-supplying left table has more rows.
+    const big_left = try plan(a, "SELECT d.seg, count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON f.fk = d.pk GROUP BY d.seg", t2_big_left);
+    try std.testing.expectEqual(Kind.left, big_left.kind);
+    try std.testing.expectEqualStrings("f.parquet", big_left.probe_path);
+    try std.testing.expectEqualStrings("d.parquet", big_left.build_path);
+
+    // Composite key, shared column name renaming, unaliased SELECT name preservation, and GROUP BY / ORDER BY ordinals.
+    const ord = try plan(a, "SELECT d.k, d.w AS dw, f.w, count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk AND d.grp = f.q GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1, d.w", t2);
+    try std.testing.expectEqual(Kind.left, ord.kind);
+    try std.testing.expectEqualStrings("q", ord.fk_more[0]);
+    try std.testing.expectEqualStrings("grp", ord.build_key_more[0]);
+    try std.testing.expectEqual(@as(usize, 2), ord.build_columns.len);
+    try std.testing.expectEqualStrings("k", ord.build_columns[0]);
+    try std.testing.expectEqualStrings("w", ord.build_columns[1]);
+    try std.testing.expectEqualStrings("d_k", ord.build_columns_as[0]);
+    try std.testing.expectEqualStrings("d_w", ord.build_columns_as[1]);
+    try std.testing.expect(std.mem.startsWith(u8, ord.probe_sql, "SELECT d_k AS k, d_w AS dw, w, count(*) AS n FROM "));
+    try std.testing.expect(std.mem.endsWith(u8, ord.probe_sql, " GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1, d_w"));
+
+    // Alias shadowing in ORDER BY keeps qualified right-side columns bound to the probe.
+    const shadow = try plan(a, "SELECT d.seg AS amt, f.amt AS seg FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk GROUP BY d.seg, f.amt ORDER BY f.amt, amt", t2);
+    try std.testing.expect(std.mem.endsWith(u8, shadow.probe_sql, " ORDER BY \"f\".amt, amt"));
+
+    // Out-of-scope RIGHT shapes refuse in both `tables` and `plan` with baseline first-fault parity.
+    for ([_][:0]const u8{
+        "SELECT k, count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f USING (k) GROUP BY k",
+        "SELECT count(*) AS n FROM 'd.parquet' d RIGHT OUTER JOIN 'f.parquet' f USING (k)",
+        "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f USING (k, w)",
+        "SELECT count(*) AS n FROM 'd.parquet' d NATURAL RIGHT JOIN 'f.parquet' f",
+        "SELECT count(*) AS n FROM 'd.parquet' d NATURAL RIGHT OUTER JOIN 'f.parquet' f",
+    }) |sql| {
+        try std.testing.expectError(error.UnsupportedJoin, tables(a, sql));
+        try std.testing.expectError(error.UnsupportedJoin, plan(a, sql, t2));
+    }
+
+    // Compound subtrees and 3+ table RIGHT joins refuse as UnsupportedJoin.
+    for ([_][:0]const u8{
+        "SELECT count(*) AS n FROM ('d.parquet' d JOIN 'c.parquet' c ON d.k = c.k) RIGHT JOIN 'f.parquet' f ON f.fk = d.pk",
+        "SELECT count(*) AS n FROM 'd.parquet' d JOIN 'c.parquet' c ON d.k = c.k RIGHT JOIN 'f.parquet' f ON f.fk = d.pk",
+        "SELECT count(*) AS n FROM 'd.parquet' d LEFT JOIN 'c.parquet' c ON d.k = c.k RIGHT JOIN 'f.parquet' f ON f.fk = d.pk",
+        "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON f.fk = d.pk JOIN 'c.parquet' c ON f.k = c.k",
+        "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON f.fk = d.pk LEFT JOIN 'c.parquet' c ON f.k = c.k",
+        "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON f.fk = d.pk RIGHT JOIN 'c.parquet' c ON f.k = c.k",
+        "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN ('f.parquet' f JOIN 'c.parquet' c ON f.k = c.k) ON f.fk = d.pk",
+    }) |sql| {
+        try std.testing.expectError(error.UnsupportedJoin, tables(a, sql));
+        try std.testing.expectError(error.UnsupportedJoin, plan(a, sql, t3));
+    }
+
+    // Unsupported ON / WHERE / missing ON / retry root match LEFT JOIN refusal rules.
+    try std.testing.expectError(error.JoinKeyNotFound, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.grp > 1", t2));
+    try std.testing.expectError(error.LeftJoinOn, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk AND f.amt > 0", t2));
+    try std.testing.expectError(error.LeftJoinOn, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk AND d.w < f.amt", t2));
+    try std.testing.expectError(error.LeftJoinWhere, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk WHERE d.pk IS NULL", t2));
+    try std.testing.expectError(error.LeftJoinWhere, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk WHERE d.grp > 1", t2));
+    try std.testing.expectError(error.LeftJoinWhere, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk WHERE NOT EXISTS (SELECT 1 FROM 'c.parquet' c WHERE c.ck = d.pk)", t2));
+    var rooted = t2;
+    rooted.root = 0;
+    try std.testing.expectError(error.UnsupportedJoin, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk", rooted));
 }

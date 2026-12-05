@@ -361,8 +361,31 @@ pub const F64Sum = extern struct {
     /// including `-0.0` and `+0.0`).
     pub const identity: F64Sum = .{ .sum = -0.0, .comp = 0.0 };
 
+    /// Value magnitude bound for the branchless finite Neumaier fast path (`2^900 ~= 8.45e270`).
+    /// Starting from `isSafeFinite()` (`|sum|, |comp| < 2^960`), up to `2^30` additions of values with
+    /// `|v| < 2^900` satisfy `|sum|, |comp| < 2^961 << 2^1024`, so `t = s + v` and `(big - t) + small`
+    /// are guaranteed finite with zero overflow or NaN.
+    pub const safe_val_bound: f64 = 0x1.0p900;
+    pub const safe_acc_bound: f64 = 0x1.0p960;
+
     pub inline fn init(v: f64) F64Sum {
         return .{ .sum = v, .comp = 0.0 };
+    }
+
+    pub inline fn isSafeFinite(self: F64Sum) bool {
+        return (@abs(self.sum) < safe_acc_bound) and (@abs(self.comp) < safe_acc_bound);
+    }
+
+    /// Branchless Neumaier step when caller has proven `self.isSafeFinite()` and `|v| < safe_val_bound`.
+    /// Bit-for-bit identical to `add` on all finite non-overflowing inputs, including `-0.0`.
+    pub inline fn addFinite(self: *F64Sum, v: f64) void {
+        const s = self.sum;
+        const t = s + v;
+        const cond = @abs(s) >= @abs(v);
+        const big = if (cond) s else v;
+        const small = if (cond) v else s;
+        self.comp += (big - t) + small;
+        self.sum = t;
     }
 
     pub inline fn add(self: *F64Sum, v: f64) void {
@@ -393,6 +416,27 @@ pub const F64Sum = extern struct {
         return self.sum + self.comp;
     }
 };
+
+/// `W`-lane SIMD Neumaier compensated binary64 accumulator (`sum` + `comp` per lane).
+/// Each lane is an independent `F64Sum` state; `addFinite` is bit-for-bit identical to calling
+/// `F64Sum.add` on each lane when all lanes satisfy `safe_acc_bound` and inputs satisfy `safe_val_bound`.
+pub fn VecF64Sum(comptime W: comptime_int) type {
+    return struct {
+        pub const V = @Vector(W, f64);
+        sum: V,
+        comp: V,
+
+        pub inline fn addFinite(self: *@This(), v: V) void {
+            const s = self.sum;
+            const t = s + v;
+            const cond = @abs(s) >= @abs(v);
+            const big = @select(f64, cond, s, v);
+            const small = @select(f64, cond, v, s);
+            self.comp += (big - t) + small;
+            self.sum = t;
+        }
+    };
+}
 
 /// avg over a non-DECIMAL argument: integer values summed exactly in `i128`, float values in Neumaier-compensated
 /// `F64Sum`. An integer avg therefore never rounds before its one division, whatever order its partials merge in, so

@@ -48,6 +48,7 @@ pub const avgDecMean = types.avgDecMean;
 pub const meanOf = types.meanOf;
 pub const DecSum = types.DecSum;
 pub const F64Sum = types.F64Sum;
+pub const VecF64Sum = types.VecF64Sum;
 
 pub const avgMean = types.avgMean;
 

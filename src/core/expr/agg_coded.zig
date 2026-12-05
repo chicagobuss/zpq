@@ -1234,6 +1234,13 @@ pub fn foldFloatBatches(
     var scratch = @import("../row_group_arena.zig").RowGroupArena.init(ra);
     defer scratch.deinit();
     const share_rows = try seedable(ra, gid_of);
+    const expr_fused = try pa.alloc(bool, calls.len);
+    const expr_roots = try pa.alloc(FloatRoot, calls.len);
+    const pers_node = try pa.alloc(usize, calls.len);
+    const pers_ai = try pa.alloc(usize, calls.len);
+    var pers: ?FloatPartialAccum = null;
+    var pers_count: usize = 0;
+    var pers_initialized = false;
     var off: usize = 0;
     while (off < batch.num_rows) {
         scratch.nextRowGroup();
@@ -1243,30 +1250,58 @@ pub fn foldFloatBatches(
         const sel = try outer.alignedWindow(off, n);
         const win: filter_eval.Batch = .{ .cols = cols, .num_rows = n, .sel = &sel };
         const values = try plan.evaluate(a, &win, lookup);
-        const expr_fused = try a.alloc(bool, calls.len);
         @memset(expr_fused, false);
         if (share_rows) {
-            const expr_roots = try a.alloc(FloatRoot, calls.len);
-            var nexpr: usize = 0;
-            for (calls, roots, 0..) |call, root, ai| if (root) |r| {
-                const slice = exprFloatValues(call, values[r], table, ai) orelse continue;
-                if (slice.len != n) continue;
-                expr_roots[nexpr] = .{ .ai = ai, .values = slice, .is_avg = call.func == .avg };
-                nexpr += 1;
-            };
-            if (nexpr >= 2) {
-                try foldFloatPartials(
-                    a,
-                    table.accumulators.items,
-                    gid_of,
-                    comp[off..][0..n],
-                    space,
-                    calls.len,
-                    &sel,
-                    table,
-                    expr_roots[0..nexpr],
-                );
-                for (expr_roots[0..nexpr]) |root| expr_fused[root.ai] = true;
+            if (!pers_initialized) {
+                pers_initialized = true;
+                var nexpr: usize = 0;
+                for (calls, roots, 0..) |call, root, ai| if (root) |r| {
+                    const slice = exprFloatValues(call, values[r], table, ai) orelse continue;
+                    if (slice.len != n) continue;
+                    expr_roots[nexpr] = .{ .ai = ai, .values = slice, .is_avg = call.func == .avg };
+                    pers_node[nexpr] = r;
+                    pers_ai[nexpr] = ai;
+                    nexpr += 1;
+                };
+                if (nexpr >= 1) {
+                    pers = try FloatPartialAccum.init(
+                        pa,
+                        table.accumulators.items,
+                        gid_of,
+                        space,
+                        calls.len,
+                        batch.num_rows,
+                        expr_roots[0..nexpr],
+                    );
+                    pers_count = nexpr;
+                    if (comptime @import("builtin").is_test) {
+                        if (nexpr >= 2) fuse_probe.passes += 1;
+                    }
+                }
+            }
+            if (pers) |*p_acc| {
+                var all_ok = true;
+                for (0..pers_count) |k| {
+                    const ai = pers_ai[k];
+                    const r = pers_node[k];
+                    const slice = exprFloatValues(calls[ai], values[r], table, ai) orelse {
+                        all_ok = false;
+                        break;
+                    };
+                    if (slice.len != n) {
+                        all_ok = false;
+                        break;
+                    }
+                    expr_roots[k] = .{ .ai = ai, .values = slice, .is_avg = calls[ai].func == .avg };
+                }
+                if (all_ok) {
+                    p_acc.foldWindow(comp[off..][0..n], &sel, expr_roots[0..pers_count]);
+                    for (0..pers_count) |k| expr_fused[pers_ai[k]] = true;
+                } else {
+                    try p_acc.flush(table, table.accumulators.items, gid_of, calls.len);
+                    pers = null;
+                    pers_count = 0;
+                }
             }
         }
         for (calls, roots, 0..) |call, root, ai| if (root) |r| {
@@ -1290,6 +1325,9 @@ pub fn foldFloatBatches(
             );
         };
         off += n;
+    }
+    if (pers) |*p_acc| {
+        try p_acc.flush(table, table.accumulators.items, gid_of, calls.len);
     }
     return true;
 }
@@ -1374,6 +1412,589 @@ pub const fuse_probe = if (@import("builtin").is_test) struct {
     pub threadlocal var passes: usize = 0;
 } else struct {};
 
+/// AVX2-friendly 64-row magnitude & finiteness check: returns true iff every value in `vals` is finite
+/// and satisfies `|v| < F64Sum.safe_val_bound` (`2^900`). In IEEE-754, `@abs(v) < bound` is false for NaN,
+/// `+-Inf`, and any `|v| >= bound`.
+inline fn block64IsSafeFinite(vals: *const [64]f64) bool {
+    const V4 = @Vector(4, f64);
+    const V4m = @Vector(4, u1);
+    const bound: V4 = @splat(agg.F64Sum.safe_val_bound);
+    var ok: V4m = @splat(1);
+    inline for (0..16) |i| {
+        const v: V4 = vals[i * 4 ..][0..4].*;
+        ok &= @as(V4m, @bitCast(@abs(v) < bound));
+    }
+    return @as(u4, @bitCast(ok)) == 0b1111;
+}
+
+fn sliceIsSafeFinite(vals: []const f64) bool {
+    var i: usize = 0;
+    while (i + 64 <= vals.len) : (i += 64) {
+        if (!block64IsSafeFinite(vals[i..][0..64])) return false;
+    }
+    while (i < vals.len) : (i += 1) {
+        if (!(@abs(vals[i]) < agg.F64Sum.safe_val_bound)) return false;
+    }
+    return true;
+}
+
+/// Seed one composite partial array from `accs` without copying 16-byte `F64Sum` values through a stack
+/// temporary (which triggers store-to-load forwarding stalls on x86_64). Returns true iff every seeded slot
+/// satisfies `F64Sum.isSafeFinite()`.
+fn seedFloatPartial(
+    p: []agg.F64Sum,
+    accs: []const Accumulator,
+    gid_of: []const u32,
+    ai: usize,
+    agg_len: usize,
+    is_avg: bool,
+) bool {
+    var safe = true;
+    if (!is_avg) {
+        for (p, gid_of) |*slot, g| {
+            if (g != unresolved) {
+                const idx = @as(usize, g) * agg_len + ai;
+                if (idx < accs.len) {
+                    if (accs[idx] == .sum_f) {
+                        if (accs[idx].sum_f) |t| {
+                            slot.sum = t.sum;
+                            slot.comp = t.comp;
+                            if (!t.isSafeFinite()) safe = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+            slot.sum = -0.0;
+            slot.comp = 0.0;
+        }
+    } else {
+        for (p, gid_of) |*slot, g| {
+            if (g != unresolved) {
+                const idx = @as(usize, g) * agg_len + ai;
+                if (idx < accs.len) {
+                    if (accs[idx] == .avg and accs[idx].avg.count != 0) {
+                        const t = accs[idx].avg.floatSum();
+                        slot.sum = t.sum;
+                        slot.comp = t.comp;
+                        if (!t.isSafeFinite()) safe = false;
+                        continue;
+                    }
+                }
+            }
+            slot.sum = -0.0;
+            slot.comp = 0.0;
+        }
+    }
+    return safe;
+}
+
+inline fn readSeedAt(accs: []const Accumulator, g: u32, ai: usize, agg_len: usize, is_avg: bool) agg.F64Sum {
+    if (g != unresolved) {
+        const idx = @as(usize, g) * agg_len + ai;
+        if (idx < accs.len) {
+            if (!is_avg) {
+                if (accs[idx] == .sum_f) if (accs[idx].sum_f) |t| return t;
+            } else {
+                if (accs[idx] == .avg and accs[idx].avg.count != 0) return accs[idx].avg.floatSum();
+            }
+        }
+    }
+    return agg.F64Sum.identity;
+}
+
+inline fn f64SumBitEql(a: agg.F64Sum, b: agg.F64Sum) bool {
+    return @as(u64, @bitCast(a.sum)) == @as(u64, @bitCast(b.sum)) and
+        @as(u64, @bitCast(a.comp)) == @as(u64, @bitCast(b.comp));
+}
+
+fn rootsShareInputAndSeed(
+    a: FloatRoot,
+    b: FloatRoot,
+    accs: []const Accumulator,
+    gid_of: []const u32,
+    agg_len: usize,
+) bool {
+    if (a.values.ptr != b.values.ptr or a.values.len != b.values.len) return false;
+    if (a.codes == null and b.codes != null) return false;
+    if (a.codes != null and b.codes == null) return false;
+    if (a.codes) |ca| if (ca.ptr != b.codes.?.ptr or ca.len != b.codes.?.len) return false;
+    for (gid_of) |g| {
+        if (!f64SumBitEql(
+            readSeedAt(accs, g, a.ai, agg_len, a.is_avg),
+            readSeedAt(accs, g, b.ai, agg_len, b.is_avg),
+        )) return false;
+    }
+    return true;
+}
+
+/// Persistent per-composite compensated float accumulator shared across `foldFloatPartials` (single row group)
+/// and `foldFloatBatches` (one seed before all L2 expression windows, one flush after all windows).
+/// Packs 2..4 unique plain roots into SIMD `VecF64Sum` lanes (`sum` + `comp` per lane) and uses a proven
+/// overflow-free 64-row block `addFinite` fast path, staying bit-for-bit identical to per-root `F64Sum.add`.
+const FloatPartialAccum = struct {
+    const Storage = union(enum) {
+        one: []agg.F64Sum,
+        vec2: []agg.VecF64Sum(2),
+        vec4: []agg.VecF64Sum(4),
+        general: [][]agg.F64Sum,
+    };
+
+    const RootMeta = struct {
+        ai: usize,
+        is_avg: bool,
+        uniq_idx: usize,
+    };
+
+    space: usize,
+    any_avg: bool,
+    safe_finite: bool,
+    uniq_count: usize,
+    uniq_first_root: []usize,
+    meta: []RootMeta,
+    storage: Storage,
+    touched: []u8,
+    seen: []u32,
+
+    fn init(
+        ra: std.mem.Allocator,
+        accs: []const Accumulator,
+        gid_of: []const u32,
+        space: usize,
+        agg_len: usize,
+        total_rows: usize,
+        roots: []const FloatRoot,
+    ) !FloatPartialAccum {
+        var any_avg = false;
+        var all_plain = true;
+        for (roots) |root| {
+            if (root.is_avg) any_avg = true;
+            if (root.codes != null) all_plain = false;
+        }
+        const meta = try ra.alloc(RootMeta, roots.len);
+        const uniq_first = try ra.alloc(usize, roots.len);
+        var uniq_count: usize = 0;
+        for (roots, 0..) |root, i| {
+            var found: ?usize = null;
+            if (roots.len >= 2 and space <= 65536) {
+                for (0..uniq_count) |u| {
+                    if (rootsShareInputAndSeed(roots[uniq_first[u]], root, accs, gid_of, agg_len)) {
+                        found = u;
+                        break;
+                    }
+                }
+            }
+            const u_idx = found orelse blk: {
+                const idx = uniq_count;
+                uniq_first[idx] = i;
+                uniq_count += 1;
+                break :blk idx;
+            };
+            meta[i] = .{ .ai = root.ai, .is_avg = root.is_avg, .uniq_idx = u_idx };
+        }
+
+        var safe_finite = total_rows <= (@as(usize, 1) << 28);
+        const storage: Storage = if (uniq_count == 1) blk: {
+            const p = try ra.alloc(agg.F64Sum, space);
+            const r0 = roots[uniq_first[0]];
+            if (!seedFloatPartial(p, accs, gid_of, r0.ai, agg_len, r0.is_avg)) safe_finite = false;
+            break :blk .{ .one = p };
+        } else if (all_plain and uniq_count == 2) blk: {
+            const p = try ra.alloc(agg.VecF64Sum(2), space);
+            const r0 = roots[uniq_first[0]];
+            const r1 = roots[uniq_first[1]];
+            for (p, gid_of) |*slot, g| {
+                const s0 = readSeedAt(accs, g, r0.ai, agg_len, r0.is_avg);
+                const s1 = readSeedAt(accs, g, r1.ai, agg_len, r1.is_avg);
+                if (!s0.isSafeFinite() or !s1.isSafeFinite()) safe_finite = false;
+                slot.sum = .{ s0.sum, s1.sum };
+                slot.comp = .{ s0.comp, s1.comp };
+            }
+            break :blk .{ .vec2 = p };
+        } else if (all_plain and (uniq_count == 3 or uniq_count == 4)) blk: {
+            const p = try ra.alloc(agg.VecF64Sum(4), space);
+            const r0 = roots[uniq_first[0]];
+            const r1 = roots[uniq_first[1]];
+            const r2 = roots[uniq_first[2]];
+            const r3 = if (uniq_count == 4) roots[uniq_first[3]] else r2;
+            for (p, gid_of) |*slot, g| {
+                const s0 = readSeedAt(accs, g, r0.ai, agg_len, r0.is_avg);
+                const s1 = readSeedAt(accs, g, r1.ai, agg_len, r1.is_avg);
+                const s2 = readSeedAt(accs, g, r2.ai, agg_len, r2.is_avg);
+                const s3 = if (uniq_count == 4) readSeedAt(accs, g, r3.ai, agg_len, r3.is_avg) else agg.F64Sum.identity;
+                if (!s0.isSafeFinite() or !s1.isSafeFinite() or !s2.isSafeFinite() or !s3.isSafeFinite()) safe_finite = false;
+                slot.sum = .{ s0.sum, s1.sum, s2.sum, s3.sum };
+                slot.comp = .{ s0.comp, s1.comp, s2.comp, s3.comp };
+            }
+            break :blk .{ .vec4 = p };
+        } else blk: {
+            const parts = try ra.alloc([]agg.F64Sum, uniq_count);
+            for (0..uniq_count) |u| {
+                const p = try ra.alloc(agg.F64Sum, space);
+                const ru = roots[uniq_first[u]];
+                if (!seedFloatPartial(p, accs, gid_of, ru.ai, agg_len, ru.is_avg)) safe_finite = false;
+                parts[u] = p;
+            }
+            break :blk .{ .general = parts };
+        };
+
+        var touched: []u8 = &.{};
+        var seen: []u32 = &.{};
+        if (!any_avg) {
+            touched = try ra.alloc(u8, space);
+            @memset(touched, 0);
+        } else {
+            seen = try ra.alloc(u32, space);
+            @memset(seen, 0);
+        }
+
+        return .{
+            .space = space,
+            .any_avg = any_avg,
+            .safe_finite = safe_finite,
+            .uniq_count = uniq_count,
+            .uniq_first_root = uniq_first[0..uniq_count],
+            .meta = meta,
+            .storage = storage,
+            .touched = touched,
+            .seen = seen,
+        };
+    }
+
+    inline fn markGroup(self: *FloatPartialAccum, comptime track_seen: bool, cp: usize) void {
+        if (track_seen) {
+            self.seen[cp] += 1;
+        } else {
+            self.touched[cp] = 1;
+        }
+    }
+
+    fn foldOnePlain(self: *FloatPartialAccum, comptime track_seen: bool, part: []agg.F64Sum, comp: []const u32, sel: *const Sel, vals: []const f64) void {
+        const n = comp.len;
+        const bound = agg.F64Sum.safe_val_bound;
+        var w: usize = 0;
+        while (w * 64 < n) : (w += 1) {
+            const word = sel.mask[w];
+            if (word == 0) continue;
+            const base = w * 64;
+            if (word == std.math.maxInt(u64) and base + 64 <= n) {
+                if (self.safe_finite and block64IsSafeFinite(vals[base..][0..64])) {
+                    for (base..base + 64) |r| {
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        part[cp].addFinite(vals[r]);
+                    }
+                } else {
+                    self.safe_finite = false;
+                    for (base..base + 64) |r| {
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        part[cp].add(vals[r]);
+                    }
+                }
+            } else {
+                var bits = word;
+                if (self.safe_finite) {
+                    while (bits != 0) {
+                        const r = base + @ctz(bits);
+                        bits &= bits - 1;
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        const v = vals[r];
+                        if (@abs(v) < bound) {
+                            part[cp].addFinite(v);
+                        } else {
+                            self.safe_finite = false;
+                            part[cp].add(v);
+                        }
+                    }
+                } else {
+                    while (bits != 0) {
+                        const r = base + @ctz(bits);
+                        bits &= bits - 1;
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        part[cp].add(vals[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn foldOneCoded(self: *FloatPartialAccum, comptime track_seen: bool, part: []agg.F64Sum, comp: []const u32, sel: *const Sel, dict: []const f64, codes: []const u32) void {
+        if (self.safe_finite and sliceIsSafeFinite(dict)) {
+            forEachActive(sel, comp.len, struct {
+                fn f(ctx: anytype, r: usize) void {
+                    const cp = ctx.comp[r];
+                    if (track_seen) ctx.seen[cp] += 1 else ctx.touched[cp] = 1;
+                    ctx.part[cp].addFinite(ctx.dict[ctx.codes[r]]);
+                }
+            }.f, .{ .comp = comp, .seen = self.seen, .touched = self.touched, .part = part, .dict = dict, .codes = codes });
+        } else {
+            self.safe_finite = false;
+            forEachActive(sel, comp.len, struct {
+                fn f(ctx: anytype, r: usize) void {
+                    const cp = ctx.comp[r];
+                    if (track_seen) ctx.seen[cp] += 1 else ctx.touched[cp] = 1;
+                    ctx.part[cp].add(ctx.dict[ctx.codes[r]]);
+                }
+            }.f, .{ .comp = comp, .seen = self.seen, .touched = self.touched, .part = part, .dict = dict, .codes = codes });
+        }
+    }
+
+    inline fn addVecFallback(comptime W: comptime_int, slot: *agg.VecF64Sum(W), v: [W]f64) void {
+        inline for (0..W) |lane| {
+            var s: agg.F64Sum = .{ .sum = slot.sum[lane], .comp = slot.comp[lane] };
+            s.add(v[lane]);
+            slot.sum[lane] = s.sum;
+            slot.comp[lane] = s.comp;
+        }
+    }
+
+    fn foldVec2Plain(self: *FloatPartialAccum, comptime track_seen: bool, part: []agg.VecF64Sum(2), comp: []const u32, sel: *const Sel, v0: []const f64, v1: []const f64) void {
+        const n = comp.len;
+        const bound = agg.F64Sum.safe_val_bound;
+        var w: usize = 0;
+        while (w * 64 < n) : (w += 1) {
+            const word = sel.mask[w];
+            if (word == 0) continue;
+            const base = w * 64;
+            if (word == std.math.maxInt(u64) and base + 64 <= n) {
+                if (self.safe_finite and block64IsSafeFinite(v0[base..][0..64]) and block64IsSafeFinite(v1[base..][0..64])) {
+                    for (base..base + 64) |r| {
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        part[cp].addFinite(.{ v0[r], v1[r] });
+                    }
+                } else {
+                    self.safe_finite = false;
+                    for (base..base + 64) |r| {
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        addVecFallback(2, &part[cp], .{ v0[r], v1[r] });
+                    }
+                }
+            } else {
+                var bits = word;
+                if (self.safe_finite) {
+                    while (bits != 0) {
+                        const r = base + @ctz(bits);
+                        bits &= bits - 1;
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        const x0 = v0[r];
+                        const x1 = v1[r];
+                        if ((@abs(x0) < bound) and (@abs(x1) < bound)) {
+                            part[cp].addFinite(.{ x0, x1 });
+                        } else {
+                            self.safe_finite = false;
+                            addVecFallback(2, &part[cp], .{ x0, x1 });
+                        }
+                    }
+                } else {
+                    while (bits != 0) {
+                        const r = base + @ctz(bits);
+                        bits &= bits - 1;
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        addVecFallback(2, &part[cp], .{ v0[r], v1[r] });
+                    }
+                }
+            }
+        }
+    }
+
+    fn foldVec4Plain(
+        self: *FloatPartialAccum,
+        comptime track_seen: bool,
+        comptime has_lane3: bool,
+        part: []agg.VecF64Sum(4),
+        comp: []const u32,
+        sel: *const Sel,
+        v0: []const f64,
+        v1: []const f64,
+        v2: []const f64,
+        v3: []const f64,
+    ) void {
+        const n = comp.len;
+        const bound = agg.F64Sum.safe_val_bound;
+        var w: usize = 0;
+        while (w * 64 < n) : (w += 1) {
+            const word = sel.mask[w];
+            if (word == 0) continue;
+            const base = w * 64;
+            if (word == std.math.maxInt(u64) and base + 64 <= n) {
+                const ok = self.safe_finite and
+                    block64IsSafeFinite(v0[base..][0..64]) and
+                    block64IsSafeFinite(v1[base..][0..64]) and
+                    block64IsSafeFinite(v2[base..][0..64]) and
+                    (!has_lane3 or block64IsSafeFinite(v3[base..][0..64]));
+                if (ok) {
+                    for (base..base + 64) |r| {
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        part[cp].addFinite(.{ v0[r], v1[r], v2[r], if (has_lane3) v3[r] else 0.0 });
+                    }
+                } else {
+                    self.safe_finite = false;
+                    for (base..base + 64) |r| {
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        addVecFallback(4, &part[cp], .{ v0[r], v1[r], v2[r], if (has_lane3) v3[r] else 0.0 });
+                    }
+                }
+            } else {
+                var bits = word;
+                if (self.safe_finite) {
+                    while (bits != 0) {
+                        const r = base + @ctz(bits);
+                        bits &= bits - 1;
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        const x0 = v0[r];
+                        const x1 = v1[r];
+                        const x2 = v2[r];
+                        const x3 = if (has_lane3) v3[r] else 0.0;
+                        if ((@abs(x0) < bound) and (@abs(x1) < bound) and (@abs(x2) < bound) and (!has_lane3 or (@abs(x3) < bound))) {
+                            part[cp].addFinite(.{ x0, x1, x2, x3 });
+                        } else {
+                            self.safe_finite = false;
+                            addVecFallback(4, &part[cp], .{ x0, x1, x2, x3 });
+                        }
+                    }
+                } else {
+                    while (bits != 0) {
+                        const r = base + @ctz(bits);
+                        bits &= bits - 1;
+                        const cp = comp[r];
+                        self.markGroup(track_seen, cp);
+                        addVecFallback(4, &part[cp], .{ v0[r], v1[r], v2[r], if (has_lane3) v3[r] else 0.0 });
+                    }
+                }
+            }
+        }
+    }
+
+    fn foldWindow(self: *FloatPartialAccum, comp: []const u32, sel: *const Sel, roots: []const FloatRoot) void {
+        switch (self.storage) {
+            .one => |part| {
+                const r0 = roots[self.uniq_first_root[0]];
+                if (r0.codes) |codes| {
+                    if (self.any_avg) {
+                        self.foldOneCoded(true, part, comp, sel, r0.values, codes);
+                    } else {
+                        self.foldOneCoded(false, part, comp, sel, r0.values, codes);
+                    }
+                } else {
+                    if (self.any_avg) {
+                        self.foldOnePlain(true, part, comp, sel, r0.values);
+                    } else {
+                        self.foldOnePlain(false, part, comp, sel, r0.values);
+                    }
+                }
+            },
+            .vec2 => |part| {
+                const v0 = roots[self.uniq_first_root[0]].values;
+                const v1 = roots[self.uniq_first_root[1]].values;
+                if (self.any_avg) {
+                    self.foldVec2Plain(true, part, comp, sel, v0, v1);
+                } else {
+                    self.foldVec2Plain(false, part, comp, sel, v0, v1);
+                }
+            },
+            .vec4 => |part| {
+                const v0 = roots[self.uniq_first_root[0]].values;
+                const v1 = roots[self.uniq_first_root[1]].values;
+                const v2 = roots[self.uniq_first_root[2]].values;
+                if (self.uniq_count == 4) {
+                    const v3 = roots[self.uniq_first_root[3]].values;
+                    if (self.any_avg) {
+                        self.foldVec4Plain(true, true, part, comp, sel, v0, v1, v2, v3);
+                    } else {
+                        self.foldVec4Plain(false, true, part, comp, sel, v0, v1, v2, v3);
+                    }
+                } else {
+                    if (self.any_avg) {
+                        self.foldVec4Plain(true, false, part, comp, sel, v0, v1, v2, v2);
+                    } else {
+                        self.foldVec4Plain(false, false, part, comp, sel, v0, v1, v2, v2);
+                    }
+                }
+            },
+            .general => |parts| {
+                if (!self.any_avg) {
+                    forEachActive(sel, comp.len, struct {
+                        fn f(ctx: anytype, r: usize) void {
+                            const cp = ctx.comp[r];
+                            ctx.touched[cp] = 1;
+                            for (ctx.uniq, ctx.parts) |ri, part| part[cp].add(ctx.roots[ri].at(r));
+                        }
+                    }.f, .{ .comp = comp, .touched = self.touched, .uniq = self.uniq_first_root, .parts = parts, .roots = roots });
+                } else {
+                    forEachActive(sel, comp.len, struct {
+                        fn f(ctx: anytype, r: usize) void {
+                            const cp = ctx.comp[r];
+                            ctx.seen[cp] += 1;
+                            for (ctx.uniq, ctx.parts) |ri, part| part[cp].add(ctx.roots[ri].at(r));
+                        }
+                    }.f, .{ .comp = comp, .seen = self.seen, .uniq = self.uniq_first_root, .parts = parts, .roots = roots });
+                }
+            },
+        }
+    }
+
+    inline fn valueAt(self: *const FloatPartialAccum, u_idx: usize, cp: usize) agg.F64Sum {
+        return switch (self.storage) {
+            .one => |p| p[cp],
+            .vec2 => |p| .{ .sum = @as([2]f64, p[cp].sum)[u_idx], .comp = @as([2]f64, p[cp].comp)[u_idx] },
+            .vec4 => |p| .{ .sum = @as([4]f64, p[cp].sum)[u_idx], .comp = @as([4]f64, p[cp].comp)[u_idx] },
+            .general => |parts| parts[u_idx][cp],
+        };
+    }
+
+    fn flush(
+        self: *const FloatPartialAccum,
+        table: ?*agg.GroupTable,
+        accs: []Accumulator,
+        gid_of: []const u32,
+        agg_len: usize,
+    ) !void {
+        if (!self.any_avg) {
+            for (self.meta) |m| {
+                for (0..self.space) |cp| {
+                    if (self.touched[cp] == 0) continue;
+                    var local: Accumulator = undefined;
+                    const st = statePtr(table, accs, gid_of[cp], m.ai, agg_len, &local);
+                    switch (st.*) {
+                        .sum_f => |*s| s.* = self.valueAt(m.uniq_idx, cp),
+                        else => return error.UnsupportedAggType,
+                    }
+                    if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], m.ai, agg_len, st.*);
+                }
+            }
+            return;
+        }
+        for (self.meta) |m| {
+            for (0..self.space) |cp| {
+                if (self.seen[cp] == 0) continue;
+                var local: Accumulator = undefined;
+                const st = statePtr(table, accs, gid_of[cp], m.ai, agg_len, &local);
+                const val = self.valueAt(m.uniq_idx, cp);
+                switch (st.*) {
+                    .sum_f => |*s| s.* = val,
+                    .avg => |*a| {
+                        a.setFloatSum(val);
+                        a.is_int = false;
+                        a.count += self.seen[cp];
+                    },
+                    else => return error.UnsupportedAggType,
+                }
+                if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], m.ai, agg_len, st.*);
+            }
+        }
+    }
+};
+
 /// Float SUM/AVG roots that share a selection. One walk visits rows in `forEachActive` order; each root folds
 /// into its own Neumaier-compensated partial (`F64Sum`), starting from that group's running compensated sum (or
 /// `F64Sum.identity` when no value has been folded yet), so the bits match a separate pass per root and preserve
@@ -1392,113 +2013,9 @@ fn foldFloatPartials(
     if (comptime @import("builtin").is_test) {
         if (roots.len >= 2) fuse_probe.passes += 1;
     }
-    var any_avg = false;
-    for (roots) |root| {
-        if (root.is_avg) {
-            any_avg = true;
-            break;
-        }
-    }
-    const parts = try ra.alloc([]agg.F64Sum, roots.len);
-    for (roots, parts) |root, *part| {
-        const p = try ra.alloc(agg.F64Sum, space);
-        // An id past the state has no selected row, so its partial is never written back.
-        for (p, gid_of) |*slot, g| {
-            slot.* = if (g == unresolved or g * agg_len + root.ai >= accs.len) agg.F64Sum.identity else switch (accs[g * agg_len + root.ai]) {
-                .sum_f => |t| t orelse agg.F64Sum.identity,
-                .avg => |a| if (a.count == 0) agg.F64Sum.identity else a.floatSum(),
-                else => agg.F64Sum.identity,
-            };
-        }
-        part.* = p;
-    }
-    if (!any_avg) {
-        // Pure SUM(f64/f32): store-only u8 touched flag (8x smaller than u64 counts, zero RMW dependency).
-        const touched = try ra.alloc(u8, space);
-        @memset(touched, 0);
-        if (roots.len == 1 and roots[0].codes == null) {
-            forEachActive(sel, comp.len, struct {
-                fn f(ctx: anytype, r: usize) void {
-                    const cp = ctx.comp[r];
-                    ctx.touched[cp] = 1;
-                    ctx.part[cp].add(ctx.vals[r]);
-                }
-            }.f, .{ .comp = comp, .touched = touched, .part = parts[0], .vals = roots[0].values });
-        } else if (roots.len == 1) {
-            forEachActive(sel, comp.len, struct {
-                fn f(ctx: anytype, r: usize) void {
-                    const cp = ctx.comp[r];
-                    ctx.touched[cp] = 1;
-                    ctx.part[cp].add(ctx.dict[ctx.codes[r]]);
-                }
-            }.f, .{ .comp = comp, .touched = touched, .part = parts[0], .dict = roots[0].values, .codes = roots[0].codes.? });
-        } else {
-            forEachActive(sel, comp.len, struct {
-                fn f(ctx: anytype, r: usize) void {
-                    const cp = ctx.comp[r];
-                    ctx.touched[cp] = 1;
-                    for (ctx.roots, ctx.parts) |root, part| part[cp].add(root.at(r));
-                }
-            }.f, .{ .comp = comp, .touched = touched, .roots = roots, .parts = parts });
-        }
-        for (roots, parts) |root, part| {
-            for (0..space) |cp| {
-                if (touched[cp] == 0) continue;
-                var local: Accumulator = undefined;
-                const st = statePtr(table, accs, gid_of[cp], root.ai, agg_len, &local);
-                switch (st.*) {
-                    .sum_f => |*s| s.* = part[cp],
-                    else => return error.UnsupportedAggType,
-                }
-                if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], root.ai, agg_len, st.*);
-            }
-        }
-        return;
-    }
-    const seen = try ra.alloc(u32, space);
-    @memset(seen, 0);
-    if (roots.len == 1 and roots[0].codes == null) {
-        forEachActive(sel, comp.len, struct {
-            fn f(ctx: anytype, r: usize) void {
-                const cp = ctx.comp[r];
-                ctx.seen[cp] += 1;
-                ctx.part[cp].add(ctx.vals[r]);
-            }
-        }.f, .{ .comp = comp, .seen = seen, .part = parts[0], .vals = roots[0].values });
-    } else if (roots.len == 1) {
-        forEachActive(sel, comp.len, struct {
-            fn f(ctx: anytype, r: usize) void {
-                const cp = ctx.comp[r];
-                ctx.seen[cp] += 1;
-                ctx.part[cp].add(ctx.dict[ctx.codes[r]]);
-            }
-        }.f, .{ .comp = comp, .seen = seen, .part = parts[0], .dict = roots[0].values, .codes = roots[0].codes.? });
-    } else {
-        forEachActive(sel, comp.len, struct {
-            fn f(ctx: anytype, r: usize) void {
-                const cp = ctx.comp[r];
-                ctx.seen[cp] += 1;
-                for (ctx.roots, ctx.parts) |root, part| part[cp].add(root.at(r));
-            }
-        }.f, .{ .comp = comp, .seen = seen, .roots = roots, .parts = parts });
-    }
-    for (roots, parts) |root, part| {
-        for (0..space) |cp| {
-            if (seen[cp] == 0) continue;
-            var local: Accumulator = undefined;
-            const st = statePtr(table, accs, gid_of[cp], root.ai, agg_len, &local);
-            switch (st.*) {
-                .sum_f => |*s| s.* = part[cp],
-                .avg => |*a| {
-                    a.setFloatSum(part[cp]);
-                    a.is_int = false;
-                    a.count += seen[cp];
-                },
-                else => return error.UnsupportedAggType,
-            }
-            if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], root.ai, agg_len, st.*);
-        }
-    }
+    var acc = try FloatPartialAccum.init(ra, accs, gid_of, space, agg_len, comp.len, roots);
+    acc.foldWindow(comp, sel, roots);
+    try acc.flush(table, accs, gid_of, agg_len);
 }
 
 fn floatFoldSkipped(table: *agg.GroupTable, ai: usize) bool {

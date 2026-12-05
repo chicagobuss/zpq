@@ -150,10 +150,10 @@ fn fullBlockF64Sum(block: *const [64]f64) F64Sum {
         vsum = step.s;
         vcomp = step.c;
     }
-    const inf8: VF8 = @splat(std.math.inf(f64));
-    // Any non-finite intermediate (NaN, +/-Inf, overflow) leaves vsum or vcomp non-finite
-    // permanently under IEEE-754 arithmetic; fall back to exact scalar order when triggered.
-    if (!@reduce(.And, (@abs(vsum) < inf8) & (@abs(vcomp) < inf8))) {
+    const bound8: VF8 = @splat(F64Sum.safe_val_bound);
+    // Any non-finite intermediate (NaN, +/-Inf) or huge magnitude (>= 2^900) falls back to exact scalar order.
+    // Otherwise every lane satisfies |vsum|, |vcomp| < 2^900, guaranteeing the 8 -> 4 -> 2 -> 1 reduction is finite.
+    if (!@reduce(.And, (@abs(vsum) < bound8) & (@abs(vcomp) < bound8))) {
         @branchHint(.unlikely);
         var acc = F64Sum.init(block[0]);
         for (block[1..]) |v| acc.add(v);
@@ -173,13 +173,8 @@ fn fullBlockF64Sum(block: *const [64]f64) F64Sum {
     const r2 = neumaierVec(2, s2_lo, c2_lo + c2_hi, s2_hi);
 
     var acc: F64Sum = .{ .sum = r2.s[0], .comp = r2.c[0] };
-    acc.merge(.{ .sum = r2.s[1], .comp = r2.c[1] });
-    if (!std.math.isFinite(acc.sum) or !std.math.isFinite(acc.comp)) {
-        @branchHint(.unlikely);
-        var fb = F64Sum.init(block[0]);
-        for (block[1..]) |v| fb.add(v);
-        return fb;
-    }
+    acc.addFinite(r2.s[1]);
+    if (r2.c[1] != 0.0) acc.addFinite(r2.c[1]);
     return acc;
 }
 

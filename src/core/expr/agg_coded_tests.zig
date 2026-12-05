@@ -1605,3 +1605,143 @@ test "INT96 calendar keys decline an entry TRY_CAST makes NULL, which would spli
     try testing.expect(!try groupedCoded(a, testing.allocator, &Int96Key.calls, &.{Int96Key.try_cast}, &table, 0, &b, &lookup, &sel, null, null));
     try testing.expectEqual(@as(usize, 0), table.groupCount());
 }
+
+test "persistent float batches and SIMD VecF64Sum preserve cancellation, -0.0, >2^900 fallback, overflow, Inf and NaN" {
+    const testing = std.testing;
+    const old = expr_eval.forced_batch_rows;
+    defer expr_eval.forced_batch_rows = old;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ra = arena.allocator();
+
+    const space: usize = 128;
+    const n: usize = 512;
+    const vals_a = try ra.alloc(f64, n);
+    const vals_b = try ra.alloc(f64, n);
+    const vals_c = try ra.alloc(f64, n);
+    const comp = try ra.alloc(u32, n);
+    for (0..n) |r| {
+        const grp: u32 = @intCast(r % space);
+        comp[r] = grp;
+        const occ = r / space; // 0..3
+        vals_a[r] = switch (grp) {
+            // Ten cancellation groups: [1e16, 1.0, -1e16, 2.5] -> SUM=3.5, AVG=0.875
+            0...9 => switch (occ) {
+                0 => 1e16,
+                1 => 1.0,
+                2 => -1e16,
+                else => 2.5,
+            },
+            // All -0.0 group -> -0.0
+            10 => -0.0,
+            // Huge >2^900 cancellation forcing safe_finite cold fallback -> 7.25
+            11 => switch (occ) {
+                0 => 1e280,
+                1 => -1e280,
+                2 => 7.25,
+                else => 0.0,
+            },
+            // Overflow to +Inf
+            12 => 1e308,
+            // +Inf, -Inf, NaN
+            13 => std.math.inf(f64),
+            14 => -std.math.inf(f64),
+            15 => std.math.nan(f64),
+            else => @as(f64, @floatFromInt(@as(i64, @intCast(r % 19)) - 9)) * 0.25,
+        };
+        vals_b[r] = vals_a[r];
+        vals_c[r] = vals_a[r];
+    }
+
+    const cols = [_]Column{
+        .{ .f64 = .{ .values = vals_a } },
+        .{ .f64 = .{ .values = vals_b } },
+        .{ .f64 = .{ .values = vals_c } },
+    };
+    const batch: filter_eval.Batch = .{ .cols = &cols, .num_rows = n };
+    const lookup = [_]?usize{ 0, 1, 2 };
+    var ca: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var cb: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var cc: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var one: expr_ast.Expr = .{ .literal = .{ .f64 = 1.0 } };
+    const ea: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &ca, .right = &one, .result_type = .f64, .depth = 2 } };
+    const eb: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &cb, .right = &one, .result_type = .f64, .depth = 2 } };
+    const ec: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &cc, .right = &one, .result_type = .f64, .depth = 2 } };
+
+    // Exercises 1-root persistent, 2-root VecF64Sum(2), and 3-root + CSE alias VecF64Sum(4) across 8x 64-row windows.
+    const calls = [_]AggCall{
+        .{ .func = .sum, .arg = ea, .result = .f64, .where = null, .alias = "sa" },
+        .{ .func = .avg, .arg = ea, .result = .avg_f64, .where = null, .alias = "aa" },
+        .{ .func = .sum, .arg = eb, .result = .f64, .where = null, .alias = "sb" },
+        .{ .func = .sum, .arg = ec, .result = .f64, .where = null, .alias = "sc" },
+        .{ .func = .sum, .arg = ca, .result = .f64, .where = null, .alias = "ba" },
+        .{ .func = .avg, .arg = ca, .result = .avg_f64, .where = null, .alias = "baa" },
+        .{ .func = .sum, .arg = cb, .result = .f64, .where = null, .alias = "bb" },
+    };
+
+    var sel = try Sel.init(ra, n);
+    const gids = try ra.alloc(u32, space);
+    var want = agg.GroupTable.init(testing.allocator, 1 << 24);
+    defer want.deinit();
+    for (0..space) |g| {
+        const key = try std.fmt.allocPrint(ra, "g{d}", .{g});
+        gids[g] = try want.getOrInsert(key, &calls, 0);
+    }
+    for (calls, 0..) |call, ai| try foldGroupedCall(
+        ra,
+        testing.allocator,
+        want.accumulators.items,
+        gids,
+        comp,
+        space,
+        ai,
+        calls.len,
+        call,
+        &batch,
+        &lookup,
+        &sel,
+        &want,
+    );
+
+    for ([_]usize{ 64, 512 }) |brows| {
+        expr_eval.forced_batch_rows = brows;
+        var got = agg.GroupTable.init(testing.allocator, 1 << 24);
+        defer got.deinit();
+        for (0..space) |g| {
+            const key = try std.fmt.allocPrint(ra, "g{d}", .{g});
+            _ = try got.getOrInsert(key, &calls, 0);
+        }
+        try testing.expect(try foldFloatBatches(ra, testing.allocator, &got, gids, comp, space, &calls, &batch, &lookup, &sel));
+        for (0..space) |g| {
+            for (0..calls.len) |ai| {
+                const w = want.accumulators.items[g * calls.len + ai];
+                const x = got.accumulators.items[g * calls.len + ai];
+                switch (w) {
+                    .sum_f => |ws| {
+                        const wb: u64 = @bitCast(ws.?.result());
+                        const xb: u64 = @bitCast(x.sum_f.?.result());
+                        try testing.expectEqual(wb, xb);
+                    },
+                    .avg => |wa| {
+                        try testing.expectEqual(wa.count, x.avg.count);
+                        const wb: u64 = @bitCast(wa.floatSum().result());
+                        const xb: u64 = @bitCast(x.avg.floatSum().result());
+                        try testing.expectEqual(wb, xb);
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+        // Direct ground-truth spot checks
+        for (0..10) |g| {
+            try testing.expectEqual(@as(f64, 3.5), got.accumulators.items[g * calls.len + 0].sum_f.?.result());
+            try testing.expectEqual(@as(f64, 0.875), got.accumulators.items[g * calls.len + 1].avg.floatSum().result() / 4.0);
+        }
+        try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(got.accumulators.items[10 * calls.len + 0].sum_f.?.result())));
+        try testing.expectEqual(@as(f64, 7.25), got.accumulators.items[11 * calls.len + 0].sum_f.?.result());
+        try testing.expect(std.math.isPositiveInf(got.accumulators.items[12 * calls.len + 0].sum_f.?.result()));
+        try testing.expect(std.math.isPositiveInf(got.accumulators.items[13 * calls.len + 0].sum_f.?.result()));
+        try testing.expect(std.math.isNegativeInf(got.accumulators.items[14 * calls.len + 0].sum_f.?.result()));
+        try testing.expect(std.math.isNan(got.accumulators.items[15 * calls.len + 0].sum_f.?.result()));
+    }
+}

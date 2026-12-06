@@ -139,12 +139,13 @@ to write PLAIN / PLAIN_DICTIONARY encodings with a version 1 footer.
 ## What zpq isn't
 
 zpq isn't a general SQL database or a dataframe library: there are no transactions, DDL or mutable tables. Its joins
-cover N:1 star and snowflake equi-joins over local or S3 Parquet (`INNER`, `LEFT [OUTER]`, `SEMI`, `ANTI`, `USING`,
-self-joins, and standalone two-base-table `RIGHT [OUTER] JOIN ... ON`, normalized to an N:1 `LEFT` join with the right
-table preserved as the probe and the left table as the null-supplying unique build side), up to 64 tables. Each lookup
-(build) table must be a single Parquet file with unique join keys and fit in `--max-memory`. Multi-table or compound
-`RIGHT JOIN`, `RIGHT USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN`, and non-tree/M:N shapes are refused by name.
-For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do the Parquet part.
+cover N:1 star and snowflake equi-joins over local or S3 Parquet (`INNER`, `LEFT [OUTER]`, `SEMI`, `ANTI`,
+single-column two-table `INNER`/`LEFT` `USING`, self-joins, and standalone two-base-table `RIGHT [OUTER] JOIN ... ON`,
+normalized to an N:1 `LEFT` join with the right table preserved as the probe and the left table as the null-supplying
+unique build side), up to 64 tables. Each lookup (build) table must be a single Parquet file with unique join keys and
+fit in `--max-memory`. Multi-table or compound `RIGHT JOIN`, `RIGHT USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN`,
+and non-tree/M:N shapes are refused by name. For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do
+the Parquet part.
 
 ## How fast
 
@@ -169,11 +170,17 @@ where zpq is still behind.
   `JoinTooManyTables` bounds). Unsupported SQL refuses by name with exit 2 before execution starts, or exit 1 for join
   shape/build refusals and queries refused after execution starts (`zpq --help`,
   [docs/cli-output-contract.md](docs/cli-output-contract.md)).
-- The SQL parser defaults to expression depth 1,000 (`--max-expression-depth N`, `libzpq` `max_expression_depth`, or
-  `ZPQ_MAX_EXPRESSION_DEPTH` raises constant-foldable chains only; CTE, derived-table, set-operation and parser nesting
-  stay capped at 1,000, `QueryTooDeep`). Lowered/bound computed expressions, `WHERE`/`HAVING` filter grouping and
-  post-aggregate arithmetic stay capped at 32 levels (`ExpressionTooDeep`, `FilterTooDeep`, `PostAggregateTooDeep`, not
-  raised by `--max-expression-depth`); unaliased column names, grouping sets and join table counts cap at 64.
+- The SQL parser defaults to expression depth 1,000 (`QueryTooDeep`, exit 2). `--max-expression-depth N` (libzpq
+  `max_expression_depth`, or `ZPQ_MAX_EXPRESSION_DEPTH` for service/Lambda) lengthens only a constant chain on the
+  value side of a `WHERE` or join `ON` comparison (`WHERE id < 1 + 1 + ...`: 992 operators answer at the default and
+  993 refuse; `ON`: 991 answer and 992 refuse), which zpq folds to a literal; CTE, derived-table, set-operation and
+  parser nesting stay capped at 1,000 (`QueryTooDeep`). Every other computed expression—in `SELECT`, `GROUP BY`,
+  `ORDER BY`, `QUALIFY` or non-constant expressions—stays capped at 32 levels (`ExpressionTooDeep`, exit 2, not raised
+  by `--max-expression-depth`), while 994 operators (993 in a `QUALIFY` or `HAVING` comparison) are refused as
+  `QueryTooDeep` at the parser ceiling. `--filter` and `HAVING` grouping cap at 32 levels (`FilterTooDeep`, exit 2),
+  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 96 bound nodes,
+  `FilterTooDeep`), post-aggregate arithmetic caps at 32 levels (`PostAggregateTooDeep`, exit 2), and unaliased column
+  names, grouping sets and join table counts cap at 64.
 - JSON prints DATE and TIMESTAMP as their stored integers; CSV prints ISO text.
 - On Windows, only the x86_64 CLI is built. libzpq is not built for Windows (see [docs/libzpq.md](docs/libzpq.md)).
 

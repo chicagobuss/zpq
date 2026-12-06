@@ -111,21 +111,23 @@ yet, a refusal of the query after its CTEs ran exits 1 (as does any refusal afte
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a
-run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions do. On the tested constant-foldable chain (`1 + 1 + ...`), 993 operators answer
-and 994 is refused as `QueryTooDeep` (exit 2), as DuckDB refuses it, in a select list, GROUP BY and ORDER BY; a WHERE or QUALIFY
-comparison over the chain is a level of its own, so it holds 992, and a join's `ON a.id = b.id AND b.id < chain` holds 991. A subquery held by an expression (`IN (SELECT ...)`,
+run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions do. At the parser ceiling, 994 operators in a
+`SELECT`, `GROUP BY` or `ORDER BY` chain—and 993 in a `WHERE`, `QUALIFY` or `HAVING` comparison, or 992 in a join's
+`ON a.id = b.id AND b.id < chain`—are refused as `QueryTooDeep` (exit 2), matching DuckDB. A constant chain on the value side
+of a `WHERE` or join `ON` comparison (`WHERE id < 1 + 1 + ...`) is folded to a literal, so at the default limit 992 operators
+answer in `WHERE` (991 in `ON`). A subquery held by an expression (`IN (SELECT ...)`,
 `EXISTS`, a scalar subquery) costs six levels, as it does DuckDB; a derived table, a CTE and the branch of a set operation start
 afresh. The refusal gives the query's own depth. `--max-expression-depth N` raises the limit to N, any whole number from 1; libzpq takes
 it as the `max_expression_depth` option of `zpq_open`, and the service and the Lambda as the operator's `ZPQ_MAX_EXPRESSION_DEPTH`,
 never as a request field (a request that named it could raise its own admission limit); the WASM build keeps the default. It lengthens
-chains only. Parentheses, calls, CASE, subqueries, CTEs, derived tables and parenthesized set operations are held to what the parser reads (1000 levels, `QueryTooDeep`, exit 2) and to the thread's stack
+only a constant chain on the value side of a `WHERE` or join `ON` comparison (which zpq folds to a literal). Parentheses, calls, CASE, subqueries, CTEs, derived tables and parenthesized set operations are held to what the parser reads (1000 levels, `QueryTooDeep`, exit 2) and to the thread's stack
 whatever N is, so raising it cannot overflow a stack, where DuckDB's setting can; the refusal of a nesting says so and names no flag.
 A long chain is bounded by memory: its text and its tree are drawn from the query's `--max-memory` as it is parsed, and past that it is
 refused with the memory diagnostic before the tree is built. Every entry names that budget: the CLI's `--max-memory` (the available memory when it names none), the request's
 `max_memory` in libzpq and the service, and the request's `max_memory` in the browser build; the unit tests' own two-argument entries alone
 name none, and a parse there is unbounded. A CTE's or a derived table's outer query and a set operation's trailing clauses are the user's own
 text, and are held to both the limit and the budget before the first stage runs.
-Remaining limits are not raised by `--max-expression-depth`: lowered/bound computed expressions cap at 32 levels (`ExpressionTooDeep`, exit 2) and share that 32-level budget with filter grouping parentheses across `--filter`, SQL `WHERE` and `CASE` conditions (`FilterTooDeep`, exit 2), so past 32 only a constant-folded chain answers; `HAVING` nesting caps at 32 levels (`FilterTooDeep`, exit 2); arithmetic over aggregates caps at 32 levels (`PostAggregateTooDeep`, exit 2); default unaliased column-name printing caps at 64 levels (`SelectAliasRequired`, exit 2; add an `AS` alias); joins cap at 64 tables (`JoinTooManyTables`, exit 1); and grouping sets cap at 64 (`GroupingSetsTooMany`, exit 2). `a // b // c` is written as nested calls and so is
+Remaining limits are not raised by `--max-expression-depth`: every other computed expression—in `SELECT`, `GROUP BY`, `ORDER BY`, `QUALIFY` (even a constant chain such as `SELECT 1 + 1 + ...`), and any non-constant expression in `WHERE` or `CASE`—remains capped at 32 levels in the binder (`ExpressionTooDeep`, exit 2; 31 operators answer, 32 refuse); `--filter` and `HAVING` grouping parentheses cap at 32 levels (`FilterTooDeep`, exit 2), while SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 96 bound nodes; `FilterTooDeep`, exit 2); arithmetic over aggregates caps at 32 levels (`PostAggregateTooDeep`, exit 2); default unaliased column-name printing caps at 64 levels (`SelectAliasRequired`, exit 2; add an `AS` alias); joins cap at 64 tables (`JoinTooManyTables`, exit 1); and grouping sets cap at 64 (`GroupingSetsTooMany`, exit 2). `a // b // c` is written as nested calls and so is
 refused as nesting, well below the limit. Past 1000, results are checked against DuckDB with its limit and stack raised, against
 PostgreSQL 16 and against exact arithmetic.
 

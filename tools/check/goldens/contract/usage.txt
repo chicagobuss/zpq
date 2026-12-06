@@ -212,13 +212,16 @@ usage:
                  how deep a SQL query's expressions may nest, counted as
                  DuckDB counts them: its max_expression_depth, default
                  1000. A deeper query is refused (exit 2), with its own
-                 depth in the message. 993 operators in a chain fit the
-                 default and 994 do not; a run of one AND or of one OR
-                 counts once. N lengthens chains only: nesting
-                 (parentheses, calls, CASE, subqueries) stays bounded by
-                 what the parser reads, so a larger N cannot overflow
-                 the stack. A long chain's tree is drawn from
-                 --max-memory. Example: --max-expression-depth 20000.
+                 depth in the message. N lengthens only a constant chain
+                 on the value side of a WHERE or join ON comparison
+                 (WHERE id < 1 + 1 + ...: 992 operators fit the default
+                 in WHERE, 991 in ON; 994 operators in a clause refuse
+                 as QueryTooDeep); a run of one AND or one OR counts
+                 once. Nesting (parentheses, calls, CASE, subqueries)
+                 stays capped at 1000, and other computed expressions
+                 stay capped at 32 levels (ExpressionTooDeep). A long
+                 chain's tree is drawn from --max-memory.
+                 Example: --max-expression-depth 20000.
   --cache        read through the page cache so the next query runs warm.
   --explain      print an aggregate plan as JSON from file metadata;
                  accepts SQL or --aggregate / --group-by, then exits.

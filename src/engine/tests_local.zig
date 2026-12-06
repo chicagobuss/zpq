@@ -2432,6 +2432,7 @@ test "footers parsed on several threads draw on a charged budget as one thread's
         defer local_fs.close(fd);
         try local_fs.writeAll(fd, bytes);
     }
+    const before_fds = countOpenFds();
     // A query arena over a charged budget, as a fan-out plan's is (`fanout_plan.prepare`).
     const Run = struct { peak: usize, parallel: bool };
     const run = struct {
@@ -2485,4 +2486,108 @@ test "footers parsed on several threads draw on a charged budget as one thread's
         try std.testing.expectError(error.OutOfMemory, run(.empty, paths, j, want.peak / 20, &got));
         try std.testing.expectEqualStrings(at.input.?, got.input.?);
     }
+    try std.testing.expectEqual(before_fds, countOpenFds());
+}
+
+fn countOpenFds() usize {
+    const posix = std.posix;
+    const cap: usize = if (posix.rlimit_resource != void) blk: {
+        const lim = posix.getrlimit(.NOFILE) catch break :blk 1024;
+        break :blk @intCast(@min(lim.cur, 4096));
+    } else 1024;
+    var count: usize = 0;
+    for (0..cap) |i| {
+        const fd: posix.fd_t = @intCast(i);
+        const rc = posix.system.fcntl(fd, posix.F.GETFD, @as(c_int, 0));
+        if (posix.errno(rc) == .SUCCESS) count += 1;
+    }
+    return count;
+}
+
+test "openInputs closes mapped descriptors on mid-loop open failure" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const fixture = "ci/fixtures/parquet/many_tiny.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var setup_arena = std.heap.ArenaAllocator.init(gpa);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const bytes = try metadata.readFileSlice(fixture, sa);
+    const n = 8;
+    var with_empty: [n + 1][]const u8 = undefined;
+    for (with_empty[0..n], 0..) |*p, i| {
+        p.* = try std.fmt.allocPrint(sa, "{s}/f{d:0>2}.parquet", .{ tmp.path, i });
+        const fd = try local_fs.createFile(p.*);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, bytes);
+    }
+    const empty_path = try std.fmt.allocPrint(sa, "{s}/empty.parquet", .{tmp.path});
+    {
+        const fd = try local_fs.createFile(empty_path);
+        defer local_fs.close(fd);
+    }
+    with_empty[n] = empty_path;
+    const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
+    const before_fds = countOpenFds();
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var diag: Diag = .{};
+    try std.testing.expectError(
+        error.EmptyFile,
+        openInputs(ctx, arena_state.allocator(), .{ .inputs = &with_empty, .diag = &diag }, .{ .limit = 1 << 30 }),
+    );
+    try std.testing.expectEqualStrings(empty_path, diag.input.?);
+    try std.testing.expectEqual(before_fds, countOpenFds());
+}
+
+test "openInputs closes mapped descriptors on post-map allocation failure and transfers ownership on success" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const fixture = "ci/fixtures/parquet/many_tiny.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var setup_arena = std.heap.ArenaAllocator.init(gpa);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const bytes = try metadata.readFileSlice(fixture, sa);
+    const n = 8;
+    const paths = try sa.alloc([]const u8, n);
+    for (paths, 0..) |*p, i| {
+        p.* = try std.fmt.allocPrint(sa, "{s}/f{d:0>2}.parquet", .{ tmp.path, i });
+        const fd = try local_fs.createFile(p.*);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, bytes);
+    }
+    const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
+    const before_fds = countOpenFds();
+
+    // Exhaustive arena OOM sweep covers post-map allocations (footer_arenas, toOwnedSlice),
+    // verifying cleanup on every error arm and clean ownership transfer without double-close on success.
+    var fail_index: usize = 0;
+    var post_map_ooms: usize = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(gpa);
+        defer backing.deinit();
+        var fa = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = fail_index });
+        const result = openInputs(ctx, fa.allocator(), .{ .inputs = paths }, .{ .limit = 1 << 30 });
+        if (result) |opened_val| {
+            var opened = opened_val;
+            try std.testing.expect(opened.descriptorsHeld());
+            try std.testing.expectEqual(before_fds + n, countOpenFds());
+            try opened.intact();
+            opened.deinit();
+            try std.testing.expectEqual(before_fds, countOpenFds());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(before_fds, countOpenFds());
+            // The last failure before success is post-map (`footer_arenas` after all local files mapped).
+            if (fail_index >= 6) post_map_ooms += 1;
+        }
+    }
+    try std.testing.expect(post_map_ooms > 0);
 }

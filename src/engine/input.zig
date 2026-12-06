@@ -383,6 +383,9 @@ pub fn openInputs(
     @memset(meta_ready, false);
     var mmaps = try arena.alloc(?local_fs.Mapped, paths.len);
     @memset(mmaps, null);
+    // On success the returned `OpenedInputs` owns every local mapping (and its descriptor and SIGBUS slot);
+    // until then, any failure — a later local open, remote open, or post-map arena allocation — unmaps them.
+    errdefer for (mmaps) |m_opt| if (m_opt) |m| m.unmap();
 
     // First pass: classify and group s3 URLs by bucket so we can build
     // one pool per bucket (lambda's PersistentPool already does this;

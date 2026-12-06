@@ -1594,84 +1594,147 @@ fn exactNonAggFloatEqual(
     return try compare.exactDecimalEqual(arena, g, w);
 }
 
+const CanonicalType = union(enum) {
+    f64,
+    f32,
+    i128,
+    i64,
+    i32,
+    i16,
+    i8,
+    u64,
+    u32,
+    u16,
+    u8,
+    varchar,
+    boolean,
+    date,
+    ts_s,
+    ts_ms,
+    ts_us,
+    ts_ns,
+    decimal: struct { precision: u16, scale: u16 },
+};
+
+fn parseDecimalParams(s: []const u8) ?CanonicalType {
+    const lparen = std.mem.indexOfScalar(u8, s, '(') orelse return null;
+    if (s.len == 0 or s[s.len - 1] != ')') return null;
+    const head = std.mem.trim(u8, s[0..lparen], " \t");
+    const is_sql_dec = std.ascii.eqlIgnoreCase(head, "DECIMAL") or std.ascii.eqlIgnoreCase(head, "NUMERIC");
+    const is_arrow_dec = std.mem.eql(u8, head, "decimal128") or std.mem.eql(u8, head, "decimal256");
+    const is_polars_dec = std.mem.eql(u8, head, "Decimal");
+    if (!is_sql_dec and !is_arrow_dec and !is_polars_dec) return null;
+
+    const inner = s[lparen + 1 .. s.len - 1];
+    const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return null;
+    var p_part = std.mem.trim(u8, inner[0..comma], " \t");
+    var s_part = std.mem.trim(u8, inner[comma + 1 ..], " \t");
+    if (std.mem.indexOfScalar(u8, s_part, ',') != null) return null;
+    if (is_polars_dec) {
+        if (std.mem.startsWith(u8, p_part, "precision=")) p_part = std.mem.trim(u8, p_part["precision=".len..], " \t");
+        if (std.mem.startsWith(u8, s_part, "scale=")) s_part = std.mem.trim(u8, s_part["scale=".len..], " \t");
+    }
+    const p = std.fmt.parseInt(u16, p_part, 10) catch return null;
+    const sc = std.fmt.parseInt(u16, s_part, 10) catch return null;
+    return .{ .decimal = .{ .precision = p, .scale = sc } };
+}
+
+/// Canonicalize only genuinely identical cross-engine SQL/Arrow/Polars type aliases.
+/// Preserves signedness, bit width, timestamp unit, and decimal precision/scale strictly.
+fn parseCanonicalType(raw: []const u8) ?CanonicalType {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0) return null;
+
+    // Floating point (strict binary32 vs binary64).
+    if (std.ascii.eqlIgnoreCase(t, "DOUBLE") or std.ascii.eqlIgnoreCase(t, "DOUBLE PRECISION") or
+        std.ascii.eqlIgnoreCase(t, "FLOAT8") or std.mem.eql(u8, t, "Float64"))
+    {
+        return .f64;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "FLOAT") or std.ascii.eqlIgnoreCase(t, "REAL") or
+        std.ascii.eqlIgnoreCase(t, "FLOAT4") or std.mem.eql(u8, t, "Float32"))
+    {
+        return .f32;
+    }
+
+    // Signed integers (exact width; no cross-width or signed/unsigned collapsing).
+    if (std.ascii.eqlIgnoreCase(t, "HUGEINT") or std.mem.eql(u8, t, "int128") or std.mem.eql(u8, t, "Int128")) {
+        return .i128;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "BIGINT") or std.mem.eql(u8, t, "int64") or std.mem.eql(u8, t, "Int64")) {
+        return .i64;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "INTEGER") or std.ascii.eqlIgnoreCase(t, "INT") or
+        std.ascii.eqlIgnoreCase(t, "INT4") or std.mem.eql(u8, t, "int32") or std.mem.eql(u8, t, "Int32"))
+    {
+        return .i32;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "SMALLINT") or std.ascii.eqlIgnoreCase(t, "INT2") or
+        std.mem.eql(u8, t, "int16") or std.mem.eql(u8, t, "Int16"))
+    {
+        return .i16;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "TINYINT") or std.ascii.eqlIgnoreCase(t, "INT1") or
+        std.mem.eql(u8, t, "int8") or std.mem.eql(u8, t, "Int8"))
+    {
+        return .i8;
+    }
+
+    // Unsigned integers (exact width and signedness).
+    if (std.ascii.eqlIgnoreCase(t, "UBIGINT") or std.mem.eql(u8, t, "uint64") or std.mem.eql(u8, t, "UInt64")) {
+        return .u64;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "UINTEGER") or std.mem.eql(u8, t, "uint32") or std.mem.eql(u8, t, "UInt32")) {
+        return .u32;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "USMALLINT") or std.mem.eql(u8, t, "uint16") or std.mem.eql(u8, t, "UInt16")) {
+        return .u16;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "UTINYINT") or std.mem.eql(u8, t, "uint8") or std.mem.eql(u8, t, "UInt8")) {
+        return .u8;
+    }
+
+    // Strings, booleans, dates.
+    if (isVarcharType(t) or std.mem.eql(u8, t, "large_string") or std.mem.eql(u8, t, "utf8") or
+        std.mem.eql(u8, t, "large_utf8") or std.mem.eql(u8, t, "Utf8"))
+    {
+        return .varchar;
+    }
+    if (isBoolType(t)) return .boolean;
+    if (std.ascii.eqlIgnoreCase(t, "DATE") or std.mem.eql(u8, t, "date32") or std.mem.eql(u8, t, "date32[day]")) {
+        return .date;
+    }
+
+    // Timestamps (unit-exact).
+    if (std.ascii.eqlIgnoreCase(t, "TIMESTAMP") or std.ascii.eqlIgnoreCase(t, "TIMESTAMP_US") or
+        std.mem.eql(u8, t, "timestamp[us]") or std.mem.eql(u8, t, "Datetime(time_unit='us', time_zone=None)"))
+    {
+        return .ts_us;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "TIMESTAMP_MS") or std.mem.eql(u8, t, "timestamp[ms]") or
+        std.mem.eql(u8, t, "Datetime(time_unit='ms', time_zone=None)"))
+    {
+        return .ts_ms;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "TIMESTAMP_NS") or std.mem.eql(u8, t, "timestamp[ns]") or
+        std.mem.eql(u8, t, "Datetime(time_unit='ns', time_zone=None)"))
+    {
+        return .ts_ns;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "TIMESTAMP_S") or std.mem.eql(u8, t, "timestamp[s]") or
+        std.mem.eql(u8, t, "Datetime(time_unit='s', time_zone=None)"))
+    {
+        return .ts_s;
+    }
+
+    // Decimals (exact precision and scale).
+    return parseDecimalParams(t);
+}
+
 fn engineTypeMatchesSql(got_ty: []const u8, sql_ty: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(sql_ty, "DOUBLE")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "DOUBLE") or std.mem.eql(u8, got_ty, "Float64");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "FLOAT") or std.ascii.eqlIgnoreCase(sql_ty, "REAL")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "FLOAT") or std.ascii.eqlIgnoreCase(got_ty, "REAL") or
-            std.mem.eql(u8, got_ty, "Float32");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "BIGINT")) {
-        // Exact integer family across DuckDB logical DESCRIBE (BIGINT/HUGEINT/TINYINT/etc.), Arrow/Parquet
-        // (int8..int64, uint8..uint64, decimal(..., 0)), and Polars (Int8..Int128, UInt8..UInt64).
-        // Rejects floating-point types (including lossy DuckDB COPY HUGEINT->DOUBLE conversions).
-        return isIntegerType(got_ty) or
-            std.mem.eql(u8, got_ty, "int64") or std.mem.eql(u8, got_ty, "int32") or
-            std.mem.eql(u8, got_ty, "int16") or std.mem.eql(u8, got_ty, "int8") or
-            std.mem.eql(u8, got_ty, "uint64") or std.mem.eql(u8, got_ty, "uint32") or
-            std.mem.eql(u8, got_ty, "uint16") or std.mem.eql(u8, got_ty, "uint8") or
-            std.mem.eql(u8, got_ty, "Int64") or std.mem.eql(u8, got_ty, "Int32") or
-            std.mem.eql(u8, got_ty, "Int16") or std.mem.eql(u8, got_ty, "Int8") or
-            std.mem.eql(u8, got_ty, "Int128") or
-            std.mem.eql(u8, got_ty, "UInt64") or std.mem.eql(u8, got_ty, "UInt32") or
-            std.mem.eql(u8, got_ty, "UInt16") or std.mem.eql(u8, got_ty, "UInt8") or
-            (std.mem.startsWith(u8, got_ty, "decimal") and std.mem.endsWith(u8, got_ty, ", 0)")) or
-            (std.mem.startsWith(u8, got_ty, "Decimal(") and std.mem.endsWith(u8, got_ty, "scale=0)"));
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "INTEGER") or std.ascii.eqlIgnoreCase(sql_ty, "INT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "INTEGER") or std.ascii.eqlIgnoreCase(got_ty, "INT") or
-            std.mem.eql(u8, got_ty, "int32") or std.mem.eql(u8, got_ty, "Int32");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "SMALLINT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "SMALLINT") or std.mem.eql(u8, got_ty, "int16") or
-            std.mem.eql(u8, got_ty, "Int16");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "TINYINT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "TINYINT") or std.mem.eql(u8, got_ty, "int8") or
-            std.mem.eql(u8, got_ty, "Int8");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "UBIGINT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "UBIGINT") or std.mem.eql(u8, got_ty, "uint64") or
-            std.mem.eql(u8, got_ty, "UInt64");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "UINTEGER")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "UINTEGER") or std.mem.eql(u8, got_ty, "uint32") or
-            std.mem.eql(u8, got_ty, "UInt32");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "USMALLINT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "USMALLINT") or std.mem.eql(u8, got_ty, "uint16") or
-            std.mem.eql(u8, got_ty, "UInt16");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "UTINYINT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "UTINYINT") or std.mem.eql(u8, got_ty, "uint8") or
-            std.mem.eql(u8, got_ty, "UInt8");
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "HUGEINT")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "HUGEINT") or std.mem.eql(u8, got_ty, "int64") or
-            std.mem.eql(u8, got_ty, "Int128") or
-            (std.mem.startsWith(u8, got_ty, "decimal128(") and std.mem.endsWith(u8, got_ty, ", 0)"));
-    }
-    if (isVarcharType(sql_ty)) {
-        return isVarcharType(got_ty) or std.mem.eql(u8, got_ty, "large_string") or
-            std.mem.eql(u8, got_ty, "Utf8");
-    }
-    if (isBoolType(sql_ty)) {
-        return isBoolType(got_ty);
-    }
-    if (std.ascii.eqlIgnoreCase(sql_ty, "DATE")) {
-        return std.ascii.eqlIgnoreCase(got_ty, "DATE") or
-            std.mem.startsWith(u8, got_ty, "date32") or std.mem.startsWith(u8, got_ty, "date64");
-    }
-    if (timestampUnit(sql_ty) != null) {
-        return timestampUnit(got_ty) != null or std.mem.startsWith(u8, got_ty, "timestamp[") or
-            std.mem.startsWith(u8, got_ty, "Datetime");
-    }
-    if (std.ascii.startsWithIgnoreCase(sql_ty, "DECIMAL")) {
-        return std.ascii.startsWithIgnoreCase(got_ty, "DECIMAL") or
-            std.mem.startsWith(u8, got_ty, "decimal128(") or std.mem.startsWith(u8, got_ty, "decimal256(");
-    }
-    return false;
+    const got = parseCanonicalType(got_ty) orelse return false;
+    const want = parseCanonicalType(sql_ty) orelse return false;
+    return std.meta.eql(got, want);
 }
 
 fn unwrapReadbackCell(v: std.json.Value) std.json.Value {

@@ -159,7 +159,14 @@ class Lane:
     def note(self, r):
         self.done[(r["case"], r["engine"], r["rep"], r["round"])] = r
         if r.get("answer_sha256") and r.get("method") == "full" and r.get("validation") in ("ok", "wrong"):
-            key = (r["answer_sha256"], r.get("schema_sha256"))
+            s_sha = r.get("schema_sha256")
+            s_src = r.get("schema_source")
+            obs = r.get("observed_schema")
+            if obs is not None and s_sha != schema_digest(obs):
+                return
+            if s_sha is not None and (not s_src or obs is None):
+                return
+            key = (r["answer_sha256"], s_sha, s_src)
             self.verdicts.setdefault((r["case"], r["engine"]), {})[key] = (r["validation"], r["check"])
 
     def write(self, r):
@@ -238,15 +245,15 @@ class Lane:
                 if not ok_vals:
                     return "wrong", "full", reason_vals or "", digest, rows
                 return "unjudged", "full", f"schema evidence unavailable: {schema_err}", digest, rows
-            cache_key = (digest, cur_schema_sha)
+            cache_key = (digest, cur_schema_sha, schema_source)
             if cache_key in known:
                 return known[cache_key][0], "hash", known[cache_key][1], digest, rows
             ok, reason = self.judge(
                 case, answer, parquet, kind, observed_schema=obs_schema, require_schema=True,
             )
             return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
-        if (digest, None) in known:
-            return known[(digest, None)][0], "hash", known[(digest, None)][1], digest, rows
+        if (digest, None, None) in known:
+            return known[(digest, None, None)][0], "hash", known[(digest, None, None)][1], digest, rows
         ok, reason = self.judge(case, answer, parquet, kind)
         return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
 

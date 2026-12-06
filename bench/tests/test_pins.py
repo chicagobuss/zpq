@@ -67,8 +67,10 @@ class Pins(unittest.TestCase):
                         self.assertLessEqual(len(v.as_tuple().digits), precision, (id_, name))
                     elif ty == "DOUBLE":
                         self.assertEqual(str(v), repr(float(v)), (id_, name))  # the shortest text of one binary64
-                    elif ty in ("BIGINT", "TIMESTAMP"):
+                    elif ty in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "TIMESTAMP"):
                         self.assertIsInstance(v, int, (id_, name))
+                        if ty == "TINYINT":
+                            self.assertTrue(-128 <= v <= 127, (id_, name, v))
                     else:
                         self.assertEqual((ty, type(v)), ("VARCHAR", str), (id_, name))
 
@@ -988,6 +990,16 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     ok_pq, why_pq = judge(case_exact, good_pq, True, "zpq")
                     self.assertTrue(ok_pq, why_pq)
 
+                    bad_pq_i32 = td_path / "bad_bigint_i32.parquet"
+                    pq.write_table(pa.table({
+                        "id": pa.array([1], type=pa.int32()),  # int32 instead of declared BIGINT (int64)
+                        "fk": pa.array([1.0], type=pa.float32()),
+                        "agg": pa.array([2.0], type=pa.float64()),
+                    }), bad_pq_i32)
+                    ok_bpq0, reason_bpq0 = judge(case_exact, bad_pq_i32, True, "zpq")
+                    self.assertFalse(ok_bpq0)
+                    self.assertIn("physical type", reason_bpq0 or "")
+
                     bad_pq_double = td_path / "bad_bigint_double.parquet"
                     pq.write_table(pa.table({
                         "id": pa.array([1.0], type=pa.float64()),  # lossy double instead of declared BIGINT
@@ -1178,9 +1190,51 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 ])
                 judge2 = lane.Judge(zpq_check, str(duckdb_bin), py_bin, cpus, None)
                 try:
-                    ok_desc, why_desc = judge2(real_case, good_ans, False, "duckdb", observed_schema=probed["schema"])
-                    self.assertTrue(ok_desc, why_desc)
+                    # Strict width/signedness: DuckDB logical DESCRIBE returns HUGEINT for sum(BIGINT),
+                    # which MUST BE REJECTED against declared BIGINT and ACCEPTED against declared HUGEINT!
+                    ok_huge_vs_big, why_huge_vs_big = judge2(real_case, good_ans, False, "duckdb", observed_schema=probed["schema"])
+                    self.assertFalse(ok_huge_vs_big)
+                    self.assertIn("has type HUGEINT, want BIGINT", why_huge_vs_big or "")
+
+                    huge_case = {
+                        **real_case,
+                        "pin": {
+                            **real_case["pin"],
+                            "column_types": [
+                                {"name": "s_int", "type": "HUGEINT"},
+                                {"name": "s_dbl", "type": "DOUBLE"},
+                            ],
+                        },
+                    }
+                    ok_desc_huge, why_desc_huge = judge2(huge_case, good_ans, False, "duckdb", observed_schema=probed["schema"])
+                    self.assertTrue(ok_desc_huge, why_desc_huge)
+
+                    # Real compatible-width DuckDB DESCRIBE positive hit: count(*) is BIGINT, sum(f) is DOUBLE.
+                    sql_cnt = f"SELECT count(*) AS s_int, sum(f) AS s_dbl FROM read_parquet('{real_pq}')"
+                    cnt_case = {
+                        **real_case,
+                        "duckdb": {"setup": "", "sql": sql_cnt},
+                        "pin": {
+                            **real_case["pin"],
+                            "rows": suites.dumps([{"s_int": 2, "s_dbl": 2.5}]),
+                        },
+                    }
+                    cnt_ans = td_path / "cnt.jsonl"
+                    cnt_ans.write_text(json.dumps({"s_int": 2, "s_dbl": 2.5}) + "\n")
+                    probed_cnt = engines.probe_schema(
+                        "duckdb20", {"kind": "duckdb", "path": str(duckdb_bin)},
+                        cnt_case, py_bin, td_path, cpus=cpus,
+                    )
+                    self.assertTrue(probed_cnt["ok"], probed_cnt)
+                    self.assertEqual(probed_cnt["schema"], [
+                        {"name": "s_int", "type": "BIGINT"},
+                        {"name": "s_dbl", "type": "DOUBLE"},
+                    ])
+                    ok_cnt, why_cnt = judge2(cnt_case, cnt_ans, False, "duckdb", observed_schema=probed_cnt["schema"])
+                    self.assertTrue(ok_cnt, why_cnt)
+
                     # Contrast with lossy COPY-to-Parquet schema where DuckDB converts HUGEINT -> double:
+                    # rejected against BOTH BIGINT and HUGEINT!
                     copy_pq = td_path / "duckdb_copy.parquet"
                     import subprocess
                     subprocess.run(
@@ -1193,6 +1247,9 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     ok_copy, why_copy = judge2(real_case, good_ans, False, "duckdb", observed_schema=copy_schema)
                     self.assertFalse(ok_copy)
                     self.assertIn("observed schema:", why_copy or "")
+                    ok_copy_h, why_copy_h = judge2(huge_case, good_ans, False, "duckdb", observed_schema=copy_schema)
+                    self.assertFalse(ok_copy_h)
+                    self.assertIn("observed schema:", why_copy_h or "")
                 finally:
                     judge2.close()
 
@@ -1316,6 +1373,117 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 vl, ml, cl, dl, _ = ln_leg.judge_answer(float_case, "zpq", ans_f32, False)
                 self.assertEqual(dl, d1)
                 self.assertEqual((vl, ml), ("ok", "full"), cl)
+
+                # 5b. Previous unjudged OR previous wrong (mismatched schema) journal entry MUST NOT prevent
+                #     a valid new full judgment when schema evidence changes to a matching schema!
+                for prev_label, prev_probe, want_prev in (
+                    ("unjudged", probe_unavail, "unjudged"),
+                    ("wrong", probe_f64, "wrong"),
+                ):
+                    rec_dir = td_path / f"recover_from_{prev_label}"
+                    rec_dir.mkdir()
+                    ln_prev = lane.Lane(rec_dir, head, [float_case], None, judge, td_path, schema_probe=prev_probe)
+                    vp, mp, cp, dp, np_ = ln_prev.judge_answer(float_case, "zpq", ans_f32, False)
+                    self.assertEqual((vp, mp), (want_prev, "full"), cp)
+                    ln_prev.record(
+                        float_case, "zpq", 1, 0,
+                        status=("ok" if vp == "unjudged" else "wrong"),
+                        validation=vp, method=mp, check=cp, answer_sha256=dp, rows=np_,
+                    )
+                    # Resume with valid matching FLOAT schema on the SAME JSON bytes: must succeed with ok/full!
+                    ln_rec = lane.Lane(rec_dir, head, [float_case], None, judge, td_path, schema_probe=probe_f32)
+                    vr, mr, cr, dr, _ = ln_rec.judge_answer(float_case, "zpq", ans_f32, False)
+                    self.assertEqual(dr, dp)
+                    self.assertEqual((vr, mr), ("ok", "full"), (prev_label, cr))
+
+                # 5c. Strict exact SQL result types: signedness, width, timestamp unit, and decimal precision/scale
+                #     matter; reject UInt32, HUGEINT, int32, int8, UInt64, and scale-zero DECIMAL against BIGINT!
+                strict_case = {
+                    "id": "synthetic/strict_types",
+                    "suite": "synthetic",
+                    "inputs": [str(fixture)],
+                    "output": "rows",
+                    "truth": {"ranks": []},
+                    "pin": {
+                        "rows": suites.dumps([{"i": 42, "d": 1.0}]),
+                        "why": "strict canonical type test",
+                        "column_types": [{"name": "i", "type": "BIGINT"}, {"name": "d", "type": "DOUBLE"}],
+                        "float_agg": {"columns": ["d"], "exact_rows": [{"d": "1"}], "max_ulps": 4},
+                    },
+                }
+                strict_ans = td_path / "strict_int.jsonl"
+                strict_ans.write_text('{"i": 42, "d": 1.0}\n')
+                for good_i in ("BIGINT", "int64", "Int64"):
+                    ok_g, why_g = judge(
+                        strict_case, strict_ans, False, "zpq",
+                        observed_schema=[{"name": "i", "type": good_i}, {"name": "d", "type": "Float64"}],
+                    )
+                    self.assertTrue(ok_g, (good_i, why_g))
+                for bad_i in (
+                    "UInt32", "uint32", "UINTEGER", "HUGEINT", "Int128",
+                    "INTEGER", "int32", "Int32", "TINYINT", "int8", "Int8",
+                    "UBIGINT", "uint64", "UInt64",
+                    "DECIMAL(38, 0)", "decimal128(38, 0)", "Decimal(precision=38, scale=0)",
+                    "DOUBLE", "double", "Float64",
+                ):
+                    ok_b, why_b = judge(
+                        strict_case, strict_ans, False, "zpq",
+                        observed_schema=[{"name": "i", "type": bad_i}, {"name": "d", "type": "double"}],
+                    )
+                    self.assertFalse(ok_b, f"{bad_i} unexpectedly matched BIGINT")
+                    self.assertIn("observed schema:", why_b or "")
+
+                # Exact decimal precision/scale and timestamp unit matching.
+                dec_case = {
+                    "id": "synthetic/strict_dec_ts",
+                    "suite": "synthetic",
+                    "inputs": [str(fixture)],
+                    "output": "rows",
+                    "truth": {"ranks": []},
+                    "pin": {
+                        "rows": suites.dumps([{"dec": 12.34, "ts": 1769321930362132, "v": 1.0}]),
+                        "why": "decimal precision/scale and timestamp unit test",
+                        "column_types": [
+                            {"name": "dec", "type": "DECIMAL(18, 2)"},
+                            {"name": "ts", "type": "TIMESTAMP"},
+                            {"name": "v", "type": "DOUBLE"},
+                        ],
+                        "float_agg": {"columns": ["v"], "exact_rows": [{"v": "1"}], "max_ulps": 4},
+                    },
+                }
+                dec_ans = td_path / "strict_dec.jsonl"
+                dec_ans.write_text('{"dec": 12.34, "ts": 1769321930362132, "v": 1.0}\n')
+                for good_dec, good_ts in (
+                    ("DECIMAL(18,2)", "TIMESTAMP"),
+                    ("decimal128(18, 2)", "timestamp[us]"),
+                    ("Decimal(precision=18, scale=2)", "Datetime(time_unit='us', time_zone=None)"),
+                ):
+                    ok_dt, why_dt = judge(
+                        dec_case, dec_ans, False, "zpq",
+                        observed_schema=[
+                            {"name": "dec", "type": good_dec},
+                            {"name": "ts", "type": good_ts},
+                            {"name": "v", "type": "double"},
+                        ],
+                    )
+                    self.assertTrue(ok_dt, (good_dec, good_ts, why_dt))
+                for bad_dec, bad_ts in (
+                    ("DECIMAL(18, 3)", "TIMESTAMP"),
+                    ("DECIMAL(19, 2)", "TIMESTAMP"),
+                    ("decimal128(18, 0)", "TIMESTAMP"),
+                    ("DECIMAL(18, 2)", "timestamp[ns]"),
+                    ("DECIMAL(18, 2)", "Datetime(time_unit='ms', time_zone=None)"),
+                ):
+                    ok_bdt, why_bdt = judge(
+                        dec_case, dec_ans, False, "zpq",
+                        observed_schema=[
+                            {"name": "dec", "type": bad_dec},
+                            {"name": "ts", "type": bad_ts},
+                            {"name": "v", "type": "double"},
+                        ],
+                    )
+                    self.assertFalse(ok_bdt, (bad_dec, bad_ts))
+                    self.assertIn("observed schema:", why_bdt or "")
 
                 # 6. Subnormal diagnostics around exact zero (subnormal.py):
                 #    ±4 min subnormal steps pass; ±5 min subnormal steps fail cleanly;

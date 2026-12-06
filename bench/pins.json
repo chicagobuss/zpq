@@ -216,7 +216,7 @@
               "footer_sha256": "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
               "columns": {"bool": "BOOLEAN", "int8": "TINYINT", "uint8": "UTINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64_sorted": "BIGINT", "int64_random": "BIGINT", "float32": "FLOAT", "float64": "DOUBLE", "float64_nullable": "DOUBLE", "string_dict_low": "VARCHAR", "string_dict_high": "VARCHAR", "string_random": "VARCHAR", "timestamp_sorted": "TIMESTAMP"}},
     "query_sha256": "93a8908bf370c6467b937436c7b609e526b62fa92d42c0403cce9cd25e5ff3c7",
-    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "BIGINT", "a3": "BIGINT", "a4": "DOUBLE"},
+    "types": {"a0": "BIGINT", "a1": "BIGINT", "a2": "TINYINT", "a3": "TINYINT", "a4": "DOUBLE"},
     "rows": [
       {"a0": 2097152, "a1": 109970093891514, "a2": -128, "a3": 127, "a4": 0.0007673478091335466}],
     "float_agg": {

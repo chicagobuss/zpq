@@ -43,7 +43,15 @@ def canonical_hash(path, ordered):
     return hashlib.sha256("\n".join(rows).encode()).hexdigest(), len(rows)
 
 
-def spec(case, kind, observed_schema=None):
+def schema_digest(schema):
+    """Canonical SHA-256 of an observed typed column schema, or None if unavailable."""
+    if not schema:
+        return None
+    canon = [{"name": str(c["name"]), "type": str(c["type"])} for c in schema]
+    return hashlib.sha256(json.dumps(canon, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
+def spec(case, kind, observed_schema=None, require_schema=False):
     """What `zpq-check compare` is asked of one engine's answer. An exact-reference float-aggregate pin judges every
     measured engine against the same independent exact truth (ruling 15781940); a legacy zpq-only pin (DECIMAL
     contract) judges zpq arms while rival arms keep the case's truth."""
@@ -54,6 +62,8 @@ def spec(case, kind, observed_schema=None):
                "text_numbers": kind == "duckdb"}
         if observed_schema is not None:
             out["observed_schema"] = observed_schema
+        if require_schema:
+            out["require_observed_schema"] = True
         return out
     if pin and kind == "zpq":
         return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"]}
@@ -73,9 +83,11 @@ class Judge:
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT,
                                      preexec_fn=preexec)
 
-    def __call__(self, case, answer, parquet, kind="zpq", observed_schema=None):
+    def __call__(self, case, answer, parquet, kind="zpq", observed_schema=None, require_schema=None):
+        if require_schema is None:
+            require_schema = bool(case.get("pin", {}).get("float_agg")) and not parquet
         req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet,
-               "spec": spec(case, kind, observed_schema=observed_schema)}
+               "spec": spec(case, kind, observed_schema=observed_schema, require_schema=require_schema)}
         self.proc.stdin.write(suites.dumps(req) + "\n")
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
@@ -135,9 +147,10 @@ class Lane:
         self.smoke = header.get("smoke", False)
         self.journal = self.dir / "journal.jsonl"
         self.done = {}
-        self.verdicts = {}  # (case, engine) -> {answer hash: (validation, check)}
+        self.verdicts = {}  # (case, engine) -> {(answer hash, schema hash): (validation, check)}
         self.schema_probe = schema_probe or engines.probe_schema
         self.schemas = {}  # (case, engine) -> probe result dict
+        self.last_schema = {}  # (case, engine) -> metadata for next journal record
         if self.journal.exists():
             for line in self.journal.read_text().splitlines():
                 r = json.loads(line)
@@ -145,8 +158,9 @@ class Lane:
 
     def note(self, r):
         self.done[(r["case"], r["engine"], r["rep"], r["round"])] = r
-        if r.get("answer_sha256") and r.get("method") == "full":
-            self.verdicts.setdefault((r["case"], r["engine"]), {})[r["answer_sha256"]] = (r["validation"], r["check"])
+        if r.get("answer_sha256") and r.get("method") == "full" and r.get("validation") in ("ok", "wrong"):
+            key = (r["answer_sha256"], r.get("schema_sha256"))
+            self.verdicts.setdefault((r["case"], r["engine"]), {})[key] = (r["validation"], r["check"])
 
     def write(self, r):
         with self.journal.open("a") as f:
@@ -169,20 +183,32 @@ class Lane:
                          "mem_available": available}
 
     def observed_schema(self, case, engine):
-        """Actual engine-result schema collected once per (case, engine) outside timed work."""
+        """Actual engine-result schema collected once per (case, engine) outside timed work.
+
+        Returns `(schema, schema_sha256, source, error)`.
+        """
         key = (case["id"], engine)
         if key not in self.schemas:
-            self.schemas[key] = self.schema_probe(
-                engine, self.header["engines"][engine], case, self.header["pyarrow_python"],
-                self.tmp, cpus=self.housekeeping,
-            )
+            if self.schema_probe is engines.probe_schema:
+                res = self.schema_probe(
+                    engine, self.header["engines"][engine], case, self.header["pyarrow_python"],
+                    self.tmp, cpus=self.housekeeping, threads=self.threads,
+                )
+            else:
+                res = self.schema_probe(
+                    engine, self.header["engines"][engine], case, self.header["pyarrow_python"],
+                    self.tmp, cpus=self.housekeeping,
+                )
+            self.schemas[key] = res
         res = self.schemas[key]
-        if res.get("ok"):
-            return res["schema"], None
-        return None, res.get("reason") or "schema evidence unavailable"
+        if res.get("ok") and isinstance(res.get("schema"), list) and res["schema"]:
+            schema = res["schema"]
+            return schema, schema_digest(schema), res.get("source") or "probe", None
+        return None, None, None, res.get("reason") or "schema evidence unavailable"
 
     def judge_answer(self, case, engine, answer, parquet):
         """(validation, method, check, answer hash, rows)."""
+        self.last_schema.pop((case["id"], engine), None)
         if parquet:
             rows, why = decodes(self.header["pyarrow_python"], answer)
             if rows is None:
@@ -194,24 +220,47 @@ class Lane:
             except (ValueError, AttributeError) as error:
                 return "wrong", "full", f"answer is not JSON rows: {error}"[:300], None, None
         known = self.verdicts.get((case["id"], engine), {})
-        if digest in known:
-            return known[digest][0], "hash", known[digest][1], digest, rows
         kind = self.header["engines"][engine]["kind"]
         needs_schema = bool(case.get("pin", {}).get("float_agg")) and not parquet
         if needs_schema:
-            obs_schema, schema_err = self.observed_schema(case, engine)
-            ok, reason = self.judge(case, answer, parquet, kind, observed_schema=obs_schema)
-            if not ok:
-                return "wrong", "full", reason or "", digest, rows
+            obs_schema, cur_schema_sha, schema_source, schema_err = self.observed_schema(case, engine)
+            self.last_schema[(case["id"], engine)] = {
+                "schema_sha256": cur_schema_sha,
+                "schema_source": schema_source,
+                "observed_schema": obs_schema,
+            }
             if obs_schema is None:
+                # Never reuse cached verdicts without observed schema evidence; still distinguish
+                # proven value failure ("wrong") from unavailable schema evidence ("unjudged").
+                ok_vals, reason_vals = self.judge(
+                    case, answer, parquet, kind, observed_schema=None, require_schema=False,
+                )
+                if not ok_vals:
+                    return "wrong", "full", reason_vals or "", digest, rows
                 return "unjudged", "full", f"schema evidence unavailable: {schema_err}", digest, rows
-            return "ok", "full", "", digest, rows
+            cache_key = (digest, cur_schema_sha)
+            if cache_key in known:
+                return known[cache_key][0], "hash", known[cache_key][1], digest, rows
+            ok, reason = self.judge(
+                case, answer, parquet, kind, observed_schema=obs_schema, require_schema=True,
+            )
+            return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
+        if (digest, None) in known:
+            return known[(digest, None)][0], "hash", known[(digest, None)][1], digest, rows
         ok, reason = self.judge(case, answer, parquet, kind)
         return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
 
     def record(self, case, engine, rep, rnd, **fields):
         base = {"case": case["id"], "suite": case["suite"], "engine": engine, "lane": self.lane, "rep": rep,
                 "round": rnd, "at_ns": time.time_ns(), "status": "failed", "validation": "unchecked"}
+        meta = self.last_schema.get((case["id"], engine))
+        if meta and "schema_sha256" not in fields:
+            if meta["schema_sha256"] is not None:
+                fields["schema_sha256"] = meta["schema_sha256"]
+            if meta["schema_source"] is not None:
+                fields["schema_source"] = meta["schema_source"]
+            if meta["observed_schema"] is not None:
+                fields["observed_schema"] = meta["observed_schema"]
         self.write({**base, **fields})
 
     def fresh(self, case, engine, rep, rnd):

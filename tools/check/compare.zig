@@ -270,7 +270,7 @@ pub fn laneOf(type_name: []const u8) Lane {
     return if (startsWithIgnoreCase(type_name, "DOUBLE")) .binary64 else .binary32;
 }
 
-/// `unscaled` with the point `scale` digits from the right.
+/// `unscaled` with the point `scale` digits from the right into a caller-provided slice.
 pub fn decText(buf: []u8, d: Dec) []const u8 {
     var digits_buf: [180]u8 = undefined;
     const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
@@ -294,6 +294,52 @@ pub fn decText(buf: []u8, d: Dec) []const u8 {
     n += 1;
     @memcpy(buf[n..][0..d.scale], digits[whole..]);
     return buf[0 .. n + d.scale];
+}
+
+/// Write `unscaled` with the decimal point `scale` digits from the right, supporting any `u16` scale.
+pub fn writeDec(w: anytype, d: Dec) !void {
+    var digits_buf: [180]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
+    if (d.unscaled < 0) try w.writeByte('-');
+    if (digits.len <= d.scale) {
+        try w.writeAll("0.");
+        var zeros: usize = d.scale - digits.len;
+        const z64: [64]u8 = @splat('0');
+        while (zeros >= z64.len) : (zeros -= z64.len) try w.writeAll(&z64);
+        if (zeros > 0) try w.writeAll(z64[0..zeros]);
+        try w.writeAll(digits);
+        return;
+    }
+    const whole = digits.len - d.scale;
+    try w.writeAll(digits[0..whole]);
+    try w.writeByte('.');
+    try w.writeAll(digits[whole..]);
+}
+
+/// Allocate the exact decimal text for any supported `u16` scale (no fixed buffer limit).
+pub fn decTextAlloc(arena: std.mem.Allocator, d: Dec) ![]const u8 {
+    var digits_buf: [180]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
+    const sign: usize = if (d.unscaled < 0) 1 else 0;
+    const need: usize = if (digits.len <= d.scale)
+        sign + 2 + @as(usize, d.scale)
+    else
+        sign + digits.len + 1;
+    const buf = try arena.alloc(u8, need);
+    return decText(buf, d);
+}
+
+/// Convert any `Dec` to `f64` via scientific notation (bounded to <=163 bytes for all i512 + u16 scale).
+pub fn decToFloat(d: Dec) f64 {
+    var digits_buf: [180]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{@abs(d.unscaled)}) catch unreachable;
+    var sci_buf: [200]u8 = undefined;
+    const sci = std.fmt.bufPrint(&sci_buf, "{s}{s}e-{d}", .{
+        if (d.unscaled < 0) "-" else "",
+        digits,
+        d.scale,
+    }) catch unreachable;
+    return std.fmt.parseFloat(f64, sci) catch unreachable;
 }
 
 /// Whether zpq's `got` equals the oracle's `want` under the policy.
@@ -837,6 +883,28 @@ test "exact rational ULP bound handles exact 4 pass, 5 fail, FLOAT vs DOUBLE, an
     try testing.expect(try exactDecimalEqual(a, "5e-324", "5.0e-324"));
     try testing.expect(!try exactDecimalEqual(a, "5e-324", "1e-323"));
     try testing.expect(try exactDecimalEqual(a, "1e308", "1.0E+308"));
+
+    // Arbitrary-scale decimal formatting must never overflow a fixed stack buffer (subnormals & beyond).
+    const sub_neg = try exactNumber("-2.5e-323");
+    const sub_pos = try exactNumber("2.5e-323");
+    const c_neg = try canon(a, sub_neg);
+    const c_pos = try canon(a, sub_pos);
+    try testing.expect(std.mem.startsWith(u8, c_neg, "d-0.0000"));
+    try testing.expect(std.mem.endsWith(u8, c_neg, "25"));
+    try testing.expectEqual(@as(usize, 1 + 1 + 2 + 324), c_neg.len);
+    try testing.expect(std.mem.startsWith(u8, c_pos, "d0.0000"));
+    try testing.expectEqual(@as(usize, 1 + 2 + 324), c_pos.len);
+
+    // Beyond subnormal scale (scale=1024 and scale=4096) formats cleanly via decTextAlloc/canon/exactKey/decToFloat.
+    const tiny_1024: Val = .{ .dec = .{ .unscaled = -7, .scale = 1024 } };
+    const t1024 = try decTextAlloc(a, tiny_1024.dec);
+    try testing.expectEqual(@as(usize, 1 + 2 + 1024), t1024.len);
+    try testing.expect(std.mem.endsWith(u8, t1024, "0007"));
+    var nan_idx: usize = 0;
+    const x1024 = try exactKey(a, tiny_1024, &nan_idx);
+    try testing.expectEqual(@as(usize, 1 + t1024.len), x1024.len);
+    try testing.expectEqual(@as(f64, -2.5e-323), decToFloat(sub_neg.dec));
+    try testing.expectEqual(@as(f64, 0.0), decToFloat(tiny_1024.dec));
 }
 
 /// A key under which equal values compare equal and sort together.
@@ -845,10 +913,7 @@ pub fn canon(arena: std.mem.Allocator, v: Val) ![]const u8 {
         .null => "n",
         .boolean => |b| if (b) "b1" else "b0",
         .int => |n| std.fmt.allocPrint(arena, "i{d}", .{n}),
-        .dec => |d| blk: {
-            var buf: [200]u8 = undefined;
-            break :blk std.fmt.allocPrint(arena, "d{s}", .{decText(&buf, d)});
-        },
+        .dec => |d| std.fmt.allocPrint(arena, "d{s}", .{try decTextAlloc(arena, d)}),
         .float => |f| std.fmt.allocPrint(arena, "f{e}", .{f}),
         .text => |s| std.fmt.allocPrint(arena, "s{s}", .{s}),
         .nested => |j| blk: {
@@ -890,10 +955,7 @@ fn canonJson(w: *std.Io.Writer, v: std.json.Value) !void {
                 .null => try w.writeAll("null"),
                 .boolean => |b| try w.writeAll(if (b) "true" else "false"),
                 .int => |n| try w.print("{d}", .{n}),
-                .dec => |d| {
-                    var buf: [200]u8 = undefined;
-                    try w.writeAll(decText(&buf, d));
-                },
+                .dec => |d| try writeDec(w, d),
                 .float => |f| try w.print("{e}", .{f}),
                 .text => |t| try w.print("\"{s}\"", .{t}),
                 .special => |x| try w.print("\"{s}\"", .{x.token()}),
@@ -977,10 +1039,7 @@ pub fn sameOrdered(arena: std.mem.Allocator, got: []const []const Val, want: []c
 pub fn exactKey(arena: std.mem.Allocator, v: Val, nan: *usize) ![]const u8 {
     return switch (v) {
         .int => |n| std.fmt.allocPrint(arena, "x{d}", .{n}),
-        .dec => |d| blk: {
-            var buf: [200]u8 = undefined;
-            break :blk std.fmt.allocPrint(arena, "x{s}", .{decText(&buf, d)});
-        },
+        .dec => |d| std.fmt.allocPrint(arena, "x{s}", .{try decTextAlloc(arena, d)}),
         .float => |f| std.fmt.allocPrint(arena, "x{s}", .{try exactFloatText(arena, f)}),
         .special => |x| switch (x) {
             .nan => blk: {

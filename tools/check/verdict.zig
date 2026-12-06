@@ -63,6 +63,7 @@ pub const Spec = struct {
     column_types: ?[]const ColumnType = null,
     float_agg: ?FloatAggPolicy = null,
     observed_schema: ?[]const ColumnType = null,
+    require_observed_schema: bool = false,
     /// `tied_rows`: the positions of the ORDER BY columns in the answer. A tie at the cut may pick other rows, never
     /// other ranks: when rows differ by position these columns must still match row by row.
     ranks: ?[]const usize = null,
@@ -1943,6 +1944,8 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
                     .{ want_ct.name, got_ct.type, want_ct.type },
                 );
             }
+        } else if (spec.require_observed_schema) {
+            return fail(in, "missing observed schema evidence for float_agg JSON answer", .{});
         }
         z = zpqRows(in) catch return fail(in, "observed output is not valid JSON objects", .{});
     }
@@ -2279,10 +2282,7 @@ fn isNumber(v: Val) bool {
 fn atWidth(v: Val, width: u8) u64 {
     const f: f64 = switch (v) {
         .int => |n| compare.bigToFloat(n),
-        .dec => |d| blk: {
-            var buf: [200]u8 = undefined;
-            break :blk std.fmt.parseFloat(f64, compare.decText(&buf, d)) catch unreachable;
-        },
+        .dec => |d| compare.decToFloat(d),
         .float => |x| x,
         else => unreachable,
     };
@@ -2513,7 +2513,6 @@ fn timestampIn(v: Val, per_second: i64) !Val {
 /// A zpq value as a DuckDB literal of the oracle's column type. DATEs arrive as days since 1970-01-01, timestamps
 /// as integers in their type's unit.
 fn sqlLiteral(arena: Allocator, q: *std.ArrayList(u8), v: Val, ty: []const u8) !void {
-    var buf: [200]u8 = undefined;
     switch (v) {
         .null => return q.print(arena, "CAST(NULL AS {s})", .{ty}),
         .int => |n| if (std.ascii.eqlIgnoreCase(ty, "DATE"))
@@ -2524,7 +2523,7 @@ fn sqlLiteral(arena: Allocator, q: *std.ArrayList(u8), v: Val, ty: []const u8) !
             1_000_000 => q.print(arena, "CAST(make_timestamp(CAST({d} AS BIGINT)) AS {s})", .{ n, ty }),
             else => q.print(arena, "CAST(make_timestamp_ns(CAST({d} AS BIGINT)) AS {s})", .{ n, ty }),
         } else return q.print(arena, "CAST({d} AS {s})", .{ n, ty }),
-        .dec => |d| return q.print(arena, "CAST('{s}' AS {s})", .{ compare.decText(&buf, d), ty }),
+        .dec => |d| return q.print(arena, "CAST('{s}' AS {s})", .{ try compare.decTextAlloc(arena, d), ty }),
         .float => |f| return q.print(arena, "CAST('{e}' AS {s})", .{ f, ty }),
         .special => |sp| return q.print(arena, "CAST('{s}' AS {s})", .{ sp.token(), ty }),
         .boolean => |b| return q.print(arena, "CAST({} AS {s})", .{ b, ty }),

@@ -97,8 +97,9 @@ def split_session(stdout_text, answers):
     return times
 
 
-def probe_schema(engine, spec, case, pyarrow_python, tmp_dir, cpus=None, timeout_s=120):
-    """Collect actual engine-result schema outside timed work (housekeeping CPUs).
+def probe_schema(engine, spec, case, pyarrow_python, tmp_dir, cpus=None, timeout_s=120, threads=1):
+    """Collect actual engine-result schema outside timed work (housekeeping CPUs) using the same query, inputs, and
+    thread configuration as the timed run.
 
     - DuckDB: logical `DESCRIBE` schema (preserves HUGEINT instead of lossy COPY-to-Parquet DOUBLE conversion).
     - Polars: logical `collect_schema()` / `schema` via `polars_run.py` (`schema_only`).
@@ -119,7 +120,7 @@ def probe_schema(engine, spec, case, pyarrow_python, tmp_dir, cpus=None, timeout
     try:
         if kind == "duckdb":
             sql = case["duckdb"]["sql"].strip().rstrip(";")
-            script = f"SET threads=1;\n{case['duckdb']['setup']}\nDESCRIBE {sql};"
+            script = f"SET threads={threads};\n{case['duckdb']['setup']}\nDESCRIBE {sql};"
             argv = [str(path), "-no-agent", "-init", "/dev/null", "-json", "-c", script]
             done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, preexec_fn=preexec)
             if done.returncode != 0:
@@ -134,7 +135,7 @@ def probe_schema(engine, spec, case, pyarrow_python, tmp_dir, cpus=None, timeout
             req = {**polars_request(case, 1, [], None), "schema_only": True}
             argv = [str(path), str(ROOT / "bench/polars_run.py"), json.dumps(req)]
             done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s,
-                                  env={**os.environ, "POLARS_MAX_THREADS": "1"}, preexec_fn=preexec)
+                                  env={**os.environ, "POLARS_MAX_THREADS": str(threads)}, preexec_fn=preexec)
             if done.returncode != 0:
                 err = (done.stderr or done.stdout or f"exit {done.returncode}").strip().splitlines()
                 return {"ok": False, "reason": f"polars schema_only failed: {(err[-1] if err else done.returncode)}"[:240]}
@@ -146,7 +147,7 @@ def probe_schema(engine, spec, case, pyarrow_python, tmp_dir, cpus=None, timeout
             work = Path(tempfile.mkdtemp(prefix="zpq-schema-", dir=tmp_dir))
             try:
                 sink = work / "schema.parquet"
-                argv = [str(path), *case["zpq"], "--threads", "1", "-o", str(sink), "--codec", "snappy"]
+                argv = [str(path), *case["zpq"], "--threads", str(threads), "-o", str(sink), "--codec", "snappy"]
                 done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, preexec_fn=preexec)
                 if done.returncode != 0 or not sink.is_file():
                     err = (done.stderr or f"exit {done.returncode}").strip().splitlines()

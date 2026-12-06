@@ -426,58 +426,59 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
             }
 
             judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
+            obs = case["pin"]["column_types"]
             try:
                 base = {"k": "A", "cnt": 42, "ts": 1769321930362132, "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0}
                 # Pass at exactly +4 ULP (f64) and +4 ULP (f32)
-                ok4, why4 = judge(case, write_ans("ok4", [{**base, "agg_d": f64_step(1.0, 4), "agg_f": f32_step(1.0, 4)}]), False, "zpq")
+                ok4, why4 = judge(case, write_ans("ok4", [{**base, "agg_d": f64_step(1.0, 4), "agg_f": f32_step(1.0, 4)}]), False, "zpq", observed_schema=obs)
                 self.assertTrue(ok4, why4)
 
                 # Fail at +5 ULP (f64)
-                ok5d, _ = judge(case, write_ans("ok5d", [{**base, "agg_d": f64_step(1.0, 5)}]), False, "zpq")
+                ok5d, _ = judge(case, write_ans("ok5d", [{**base, "agg_d": f64_step(1.0, 5)}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok5d)
 
                 # Fail at +5 ULP (f32)
-                ok5f, _ = judge(case, write_ans("ok5f", [{**base, "agg_f": f32_step(1.0, 5)}]), False, "zpq")
+                ok5f, _ = judge(case, write_ans("ok5f", [{**base, "agg_f": f32_step(1.0, 5)}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok5f)
 
                 # Exact-rational midpoint boundary: 1.0 - 4*2^-52 is 4.4 ULP from exact_mid -> MUST FAIL
                 # whereas 1.0 - 3.5*2^-52 is 3.9 ULP from exact_mid -> MUST PASS.
-                ok_mid_fail, _ = judge(case, write_ans("mid_fail", [{**base, "agg_d": f64_step(1.0, -8)}]), False, "zpq")
+                ok_mid_fail, _ = judge(case, write_ans("mid_fail", [{**base, "agg_d": f64_step(1.0, -8)}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_mid_fail)
-                ok_mid_pass, why_mp = judge(case, write_ans("mid_pass", [{**base, "agg_d": f64_step(1.0, -7)}]), False, "zpq")
+                ok_mid_pass, why_mp = judge(case, write_ans("mid_pass", [{**base, "agg_d": f64_step(1.0, -7)}]), False, "zpq", observed_schema=obs)
                 self.assertTrue(ok_mid_pass, why_mp)
 
                 # Declared FLOAT value (+4 f32 ULP) MUST FAIL if tested against a DOUBLE column
-                ok_prec, _ = judge(case, write_ans("prec", [{**base, "agg_d": f32_step(1.0, 4)}]), False, "zpq")
+                ok_prec, _ = judge(case, write_ans("prec", [{**base, "agg_d": f32_step(1.0, 4)}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_prec)
 
                 # Non-aggregate float column MUST stay exact (1 ULP fails)
-                ok_nonagg, _ = judge(case, write_ans("nonagg", [{**base, "nonagg_d": math.nextafter(2.0, 3.0)}]), False, "zpq")
+                ok_nonagg, _ = judge(case, write_ans("nonagg", [{**base, "nonagg_d": math.nextafter(2.0, 3.0)}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_nonagg)
 
                 # Exact non-float failures: BIGINT, VARCHAR, TIMESTAMP
-                ok_int, _ = judge(case, write_ans("int", [{**base, "cnt": 43}]), False, "zpq")
+                ok_int, _ = judge(case, write_ans("int", [{**base, "cnt": 43}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_int)
-                ok_str, _ = judge(case, write_ans("str", [{**base, "k": "B"}]), False, "zpq")
+                ok_str, _ = judge(case, write_ans("str", [{**base, "k": "B"}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_str)
-                ok_ts, _ = judge(case, write_ans("ts", [{**base, "ts": 1769321930362133}]), False, "zpq")
+                ok_ts, _ = judge(case, write_ans("ts", [{**base, "ts": 1769321930362133}]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_ts)
 
                 # DuckDB HUGEINT string & ISO timestamp pass for kind="duckdb"; string int FAILS for kind="zpq"
                 duck_row = {**base, "cnt": "42", "ts": "2026-01-25 06:18:50.362132"}
-                ok_duck, why_duck = judge(case, write_ans("duck", [duck_row]), False, "duckdb")
+                ok_duck, why_duck = judge(case, write_ans("duck", [duck_row]), False, "duckdb", observed_schema=obs)
                 self.assertTrue(ok_duck, why_duck)
-                ok_zpq_str_int, _ = judge(case, write_ans("zpq_str_int", [duck_row]), False, "zpq")
+                ok_zpq_str_int, _ = judge(case, write_ans("zpq_str_int", [duck_row]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_zpq_str_int)
 
                 # Schema failures: wrong column order, renamed column, extra/missing column, wrong row count
                 reordered = {"cnt": 42, "k": "A", "ts": 1769321930362132, "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0}
-                ok_col_order, _ = judge(case, write_ans("col_order", [reordered]), False, "zpq")
+                ok_col_order, _ = judge(case, write_ans("col_order", [reordered]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_col_order)
                 renamed = {"key": "A", "cnt": 42, "ts": 1769321930362132, "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0}
-                ok_col_name, _ = judge(case, write_ans("col_name", [renamed]), False, "zpq")
+                ok_col_name, _ = judge(case, write_ans("col_name", [renamed]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_col_name)
-                ok_row_cnt, _ = judge(case, write_ans("row_cnt", [base, base]), False, "zpq")
+                ok_row_cnt, _ = judge(case, write_ans("row_cnt", [base, base]), False, "zpq", observed_schema=obs)
                 self.assertFalse(ok_row_cnt)
             finally:
                 judge.close()
@@ -564,34 +565,35 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
 
             case_sec = make_case(True)
             case_nosec = make_case(False)
+            obs_topn = case_sec["pin"]["column_types"]
             judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
             try:
                 # 1. Exact top-4 passes
-                ok, why = judge(case_sec, write_ans("exact", want_rows), False, "zpq")
+                ok, why = judge(case_sec, write_ans("exact", want_rows), False, "zpq", observed_schema=obs_topn)
                 self.assertTrue(ok, why)
 
                 # 2. Authorized cutoff substitution: k=50 replaces k=40 (3 ULP apart) -> PASS
                 sub_ok = want_rows[:3] + [{"k": 50, "s": f64_step(1.5, -3)}]
-                ok_sub, why_sub = judge(case_sec, write_ans("sub_ok", sub_ok), False, "zpq")
+                ok_sub, why_sub = judge(case_sec, write_ans("sub_ok", sub_ok), False, "zpq", observed_schema=obs_topn)
                 self.assertTrue(ok_sub, why_sub)
 
                 # 3. Unauthorized cutoff substitution: k=60 (5 ULP below cutoff) -> FAIL
                 sub_far = want_rows[:3] + [{"k": 60, "s": f64_step(1.5, -5)}]
-                ok_far, _ = judge(case_sec, write_ans("sub_far", sub_far), False, "zpq")
+                ok_far, _ = judge(case_sec, write_ans("sub_far", sub_far), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_far)
 
                 # 4. Transitive widening blocked: k=50 (1.5 - 3 ULP) replacing k=30 (1.5 + 3 ULP) -> 6 ULP apart -> FAIL
                 sub_wide = [want_rows[0], want_rows[1], {"k": 40, "s": 1.5}, {"k": 50, "s": f64_step(1.5, -3)}]
-                ok_wide, _ = judge(case_sec, write_ans("sub_wide", sub_wide), False, "zpq")
+                ok_wide, _ = judge(case_sec, write_ans("sub_wide", sub_wide), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_wide)
 
                 # 5. Interior exact tie reorder WITH secondary key (k=20 before k=10) -> FAIL
                 int_tie = [want_rows[1], want_rows[0], want_rows[2], want_rows[3]]
-                ok_int_sec, _ = judge(case_sec, write_ans("int_sec", int_tie), False, "zpq")
+                ok_int_sec, _ = judge(case_sec, write_ans("int_sec", int_tie), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_int_sec)
 
                 # 6. Interior exact tie reorder WITHOUT secondary key -> PASS
-                ok_int_nosec, why_in = judge(case_nosec, write_ans("int_nosec", int_tie), False, "zpq")
+                ok_int_nosec, why_in = judge(case_nosec, write_ans("int_nosec", int_tie), False, "zpq", observed_schema=obs_topn)
                 self.assertTrue(ok_int_nosec, why_in)
 
                 # 7. Interior non-tie swap (even 1 ULP apart above cutoff) -> FAIL even without secondary key
@@ -618,22 +620,22 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     },
                 }
                 swapped_int = [{"k": 2, "s": f64_step(1.5, 1)}, {"k": 1, "s": 1.5}, {"k": 3, "s": 1.0}]
-                ok_swapped_int, _ = judge(int_nontie_case, write_ans("swapped_int", swapped_int), False, "zpq")
+                ok_swapped_int, _ = judge(int_nontie_case, write_ans("swapped_int", swapped_int), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_swapped_int)
 
                 # 8. Displayed SQL order violation (ascending in a DESC query) -> FAIL
                 bad_disp = [want_rows[0], want_rows[1], {"k": 40, "s": 1.5}, {"k": 30, "s": f64_step(1.5, 3)}]
-                ok_disp, _ = judge(case_sec, write_ans("bad_disp", bad_disp), False, "zpq")
+                ok_disp, _ = judge(case_sec, write_ans("bad_disp", bad_disp), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_disp)
 
                 # 9. Substituted peer whose observed value exceeds 4 ULP of its OWN exact rational -> FAIL
                 bad_peer_val = want_rows[:3] + [{"k": 50, "s": f64_step(1.5, -8)}]
-                ok_bpv, _ = judge(case_sec, write_ans("bad_peer_val", bad_peer_val), False, "zpq")
+                ok_bpv, _ = judge(case_sec, write_ans("bad_peer_val", bad_peer_val), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_bpv)
 
                 # 10. Duplicate key -> FAIL
                 dup_key = [want_rows[0], want_rows[1], want_rows[2], want_rows[2]]
-                ok_dup, _ = judge(case_sec, write_ans("dup_key", dup_key), False, "zpq")
+                ok_dup, _ = judge(case_sec, write_ans("dup_key", dup_key), False, "zpq", observed_schema=obs_topn)
                 self.assertFalse(ok_dup)
             finally:
                 judge.close()
@@ -838,7 +840,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         {"k": "A", "s": f64_step(1.0, 1)},
                         {"k": "C", "s": 1.0},
                     ]
-                    ok_inv, reason_inv = judge(case_abc, write_ans(f"inv_{sec}", inv_abc), False, "zpq")
+                    ok_inv, reason_inv = judge(case_abc, write_ans(f"inv_{sec}", inv_abc), False, "zpq", observed_schema=case_abc["pin"]["column_types"])
                     self.assertFalse(ok_inv, f"near-cutoff interior inversion unexpectedly passed (sec={sec})")
                     self.assertIn("retained top-N order inverted", reason_inv or "")
 
@@ -863,9 +865,10 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         },
                     },
                 }
-                ok_fk, _ = judge(case_exact, write_ans("fk_drift", [{"id": 1, "fk": 1.00000001, "agg": 2.0}]), False, "zpq")
+                obs_exact = case_exact["pin"]["column_types"]
+                ok_fk, _ = judge(case_exact, write_ans("fk_drift", [{"id": 1, "fk": 1.00000001, "agg": 2.0}]), False, "zpq", observed_schema=obs_exact)
                 self.assertFalse(ok_fk)
-                ok_xt, _ = judge(case_exact, write_ans("xt_bigint", [{"id": 1.0, "fk": 1.0, "agg": 2.0}]), False, "zpq")
+                ok_xt, _ = judge(case_exact, write_ans("xt_bigint", [{"id": 1.0, "fk": 1.0, "agg": 2.0}]), False, "zpq", observed_schema=obs_exact)
                 self.assertFalse(ok_xt)
 
                 # 3. Malformed pin (exact_rows:[7]) must fail safely without killing the judge daemon,
@@ -880,7 +883,8 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         "float_agg": {"max_ulps": 4, "columns": ["v"], "exact_rows": [7]},
                     },
                 }
-                ok_mal, reason_mal = judge(bad_shape_case, write_ans("v1", [{"v": 1.0}]), False, "zpq")
+                obs_v = [{"name": "v", "type": "DOUBLE"}]
+                ok_mal, reason_mal = judge(bad_shape_case, write_ans("v1", [{"v": 1.0}]), False, "zpq", observed_schema=obs_v)
                 self.assertFalse(ok_mal)
                 self.assertIn("malformed pin", reason_mal or "")
 
@@ -894,7 +898,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         "float_agg": {"max_ulps": 4, "columns": ["v"], "exact_rows": [{"v": "2"}]},
                     },
                 }
-                ok_con, reason_con = judge(contradictory_case, write_ans("v2", [{"v": 2.0}]), False, "zpq")
+                ok_con, reason_con = judge(contradictory_case, write_ans("v2", [{"v": 2.0}]), False, "zpq", observed_schema=obs_v)
                 self.assertFalse(ok_con)
                 self.assertIn("contradicts exact", reason_con or "")
 
@@ -909,7 +913,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         "float_agg": {"max_ulps": 100, "columns": ["v"], "exact_rows": [{"v": "1/1"}]},
                     },
                 }
-                ok_wide, reason_wide = judge(wide_bound_case, write_ans("v_5ulp", [{"v": f64_step(1.0, 5)}]), False, "zpq")
+                ok_wide, reason_wide = judge(wide_bound_case, write_ans("v_5ulp", [{"v": f64_step(1.0, 5)}]), False, "zpq", observed_schema=obs_v)
                 self.assertFalse(ok_wide)
                 self.assertIn("max_ulps", reason_wide or "")
 
@@ -923,13 +927,12 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         "float_agg": {"max_ulps": 4, "columns": ["v", "v"], "exact_rows": [{"v": "1/1"}]},
                     },
                 }
-                ok_dup, reason_dup = judge(dup_col_case, write_ans("v1_dup", [{"v": 1.0}]), False, "zpq")
+                ok_dup, reason_dup = judge(dup_col_case, write_ans("v1_dup", [{"v": 1.0}]), False, "zpq", observed_schema=obs_v)
                 self.assertFalse(ok_dup)
                 self.assertIn("duplicate", reason_dup or "")
 
-                # 5. Subnormal, zero, and binade-boundary ULP checks (reviewer ulp.py 28-case matrix):
-                #    exact abs(observed - exact) <= 4 * ULP(exact) passes; 5 * ULP(exact) fails cleanly
-                #    without panicking on subnormals (e.g. base=0.0, obs=2.5e-323).
+                # 5. Subnormal, zero, and binade-boundary ULP checks (reviewer ulp.py 28-case matrix
+                #    + subnormal.py ±4/±5 min subnormal steps from exact zero in one persistent checker).
                 import math
                 from fractions import Fraction
                 ulp_cases = 0
@@ -956,7 +959,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                                     },
                                 },
                             }
-                            ok_u, why_u = judge(ulp_case, write_ans(f"ulp_{ulp_cases}", [{"v": obs}]), False, "zpq")
+                            ok_u, why_u = judge(ulp_case, write_ans(f"ulp_{ulp_cases}", [{"v": obs}]), False, "zpq", observed_schema=obs_v)
                             self.assertEqual(
                                 ok_u,
                                 want_ok,
@@ -966,7 +969,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 self.assertEqual(ulp_cases, 28)
 
                 # Verify the long-lived judge daemon survived every malformed & subnormal request above cleanly!
-                ok_alive, why_alive = judge(case_exact, write_ans("alive", [{"id": 1, "fk": 1.0, "agg": 2.0}]), False, "zpq")
+                ok_alive, why_alive = judge(case_exact, write_ans("alive", [{"id": 1, "fk": 1.0, "agg": 2.0}]), False, "zpq", observed_schema=obs_exact)
                 self.assertTrue(ok_alive, why_alive)
 
                 # Physical Parquet schema verification via parquet=True when pyarrow is available.
@@ -1084,13 +1087,15 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                         val, method, chk, dig, nrows = ln.judge_answer(case_a, arm, good_ans, parquet=False)
                         if arm == "zpq":
                             self.assertEqual(val, "ok", chk)
+                            self.assertEqual(method, "full" if rep == 1 else "hash")
                         elif arm == "polars":
                             self.assertEqual(val, "unjudged", chk)
                             self.assertIn("schema evidence unavailable", chk)
+                            self.assertEqual(method, "full")
                         else:
                             self.assertEqual(val, "wrong", chk)
                             self.assertIn("observed schema:", chk)
-                        self.assertEqual(method, "full" if rep == 1 else "hash")
+                            self.assertEqual(method, "full" if rep == 1 else "hash")
                         ln.record(
                             case_a, arm, rep, 0,
                             status=("ok" if val in ("ok", "unjudged") else "wrong"),
@@ -1190,6 +1195,154 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     self.assertIn("observed schema:", why_copy or "")
                 finally:
                     judge2.close()
+
+    def test_schema_journal_binding_invalidation_cache_hit_and_subnormal_diagnostics(self):
+        """Regression for REVIEW-NATIVE-FLOAT-JUDGE-070 BLOCK 6a7737a1 (schema_repro.py + subnormal.py):
+        - Direct Judge rejects missing or mismatching observed_schema on JSON float_agg answers.
+        - Lane binds journal/hash reuse and resume to (answer_sha256, schema_sha256):
+          * Matching JSON + matching schema -> valid hash cache hit.
+          * Identical JSON bytes + changed schema on resume -> cache invalidated and rejected.
+          * Legacy journal entry lacking schema_sha256 -> cache invalidated.
+          * Unavailable schema on resume -> cache invalidated, marked unjudged (never ok/hash).
+        - Both ±5 minimum subnormal steps from exact zero fail cleanly and leave the persistent checker healthy.
+        """
+        import os
+        import sys
+        import tempfile
+        from bench import engines, lane
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+        venv_py = root / ".venv/bin/python"
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "f.parquet"
+            fixture.write_bytes(b"PAR1")
+
+            # Identical JSON bytes {"v": 1.0} originating from FLOAT vs DOUBLE (schema_repro.py).
+            ans_f32 = td_path / "f32.jsonl"
+            ans_f64 = td_path / "f64.jsonl"
+            ans_f32.write_text('{"v": 1.0}\n')
+            ans_f64.write_text('{"v": 1.0}\n')
+
+            float_case = {
+                "id": "synthetic/float_schema_binding",
+                "suite": "synthetic",
+                "inputs": [str(fixture)],
+                "output": "rows",
+                "truth": {"ranks": []},
+                "pin": {
+                    "rows": suites.dumps([{"v": 1.0}]),
+                    "why": "schema binding control",
+                    "column_types": [{"name": "v", "type": "FLOAT"}],
+                    "float_agg": {"columns": ["v"], "exact_rows": [{"v": "1"}], "max_ulps": 4},
+                },
+            }
+            head = {
+                "lane": "hot", "reps": 2,
+                "placement": {"timing": cpus, "housekeeping": cpus},
+                "engines": {"zpq": {"kind": "zpq"}},
+                "pyarrow_python": py_bin,
+            }
+
+            judge = lane.Judge(zpq_check, "missing-duckdb", py_bin, cpus, None)
+            try:
+                # 1. Direct Judge rejects missing observed_schema AND mismatching DOUBLE schema on JSON.
+                ok_miss, why_miss = judge(float_case, ans_f64, False, "zpq")
+                self.assertFalse(ok_miss)
+                self.assertIn("missing observed schema", why_miss or "")
+
+                ok_dbl, why_dbl = judge(
+                    float_case, ans_f64, False, "zpq",
+                    observed_schema=[{"name": "v", "type": "double"}],
+                )
+                self.assertFalse(ok_dbl)
+                self.assertIn("observed schema:", why_dbl or "")
+
+                # 2. Valid cache hit when BOTH JSON digest AND observed FLOAT schema match.
+                run_dir = td_path / "journal_bind"
+                run_dir.mkdir()
+                probe_f32 = lambda *a, **kw: {
+                    "ok": True, "schema": [{"name": "v", "type": "float"}], "source": "zpq-parquet",
+                }
+                ln1 = lane.Lane(run_dir, head, [float_case], None, judge, td_path, schema_probe=probe_f32)
+                v1, m1, c1, d1, n1 = ln1.judge_answer(float_case, "zpq", ans_f32, False)
+                self.assertEqual((v1, m1), ("ok", "full"), c1)
+                ln1.record(float_case, "zpq", 1, 0, status="ok", validation=v1, method=m1, check=c1, answer_sha256=d1, rows=n1)
+
+                v2, m2, c2, d2, n2 = ln1.judge_answer(float_case, "zpq", ans_f32, False)
+                self.assertEqual((v2, m2), ("ok", "hash"), c2)
+                self.assertEqual(d1, d2)
+                ln1.record(float_case, "zpq", 2, 0, status="ok", validation=v2, method=m2, check=c2, answer_sha256=d2, rows=n2)
+
+                journal_rows = [json.loads(line) for line in (run_dir / "journal.jsonl").read_text().splitlines()]
+                self.assertEqual(len(journal_rows), 2)
+                self.assertTrue(journal_rows[0].get("schema_sha256"))
+                self.assertEqual(journal_rows[0]["schema_sha256"], journal_rows[1]["schema_sha256"])
+
+                # 3. Resume on same journal with CHANGED observed schema (DOUBLE) + IDENTICAL JSON bytes:
+                #    cache MUST invalidate (method="full") and REJECT (validation="wrong").
+                probe_f64 = lambda *a, **kw: {
+                    "ok": True, "schema": [{"name": "v", "type": "double"}], "source": "zpq-parquet",
+                }
+                ln_changed = lane.Lane(run_dir, head, [float_case], None, judge, td_path, schema_probe=probe_f64)
+                vc, mc, cc, dc, _ = ln_changed.judge_answer(float_case, "zpq", ans_f64, False)
+                self.assertEqual(dc, d1)  # identical JSON digest!
+                self.assertEqual((vc, mc), ("wrong", "full"), cc)
+                self.assertIn("observed schema:", cc)
+
+                # 4. Resume on same journal when schema evidence becomes unavailable:
+                #    cache MUST invalidate (never ok/hash) and return unjudged/full.
+                probe_unavail = lambda *a, **kw: {"ok": False, "reason": "binary missing"}
+                ln_unavail = lane.Lane(run_dir, head, [float_case], None, judge, td_path, schema_probe=probe_unavail)
+                vu, mu, cu, du, _ = ln_unavail.judge_answer(float_case, "zpq", ans_f32, False)
+                self.assertEqual(du, d1)
+                self.assertEqual((vu, mu), ("unjudged", "full"), cu)
+                self.assertIn("schema evidence unavailable", cu)
+
+                # 5. Resume from a legacy pre-schema journal entry (lacking schema_sha256):
+                #    cache MUST invalidate and run full validation with observed schema.
+                legacy_dir = td_path / "journal_legacy"
+                legacy_dir.mkdir()
+                legacy_row = {k: v for k, v in journal_rows[0].items()
+                              if k not in ("schema_sha256", "schema_source", "observed_schema")}
+                (legacy_dir / "journal.jsonl").write_text(json.dumps(legacy_row) + "\n")
+                ln_leg = lane.Lane(legacy_dir, head, [float_case], None, judge, td_path, schema_probe=probe_f32)
+                vl, ml, cl, dl, _ = ln_leg.judge_answer(float_case, "zpq", ans_f32, False)
+                self.assertEqual(dl, d1)
+                self.assertEqual((vl, ml), ("ok", "full"), cl)
+
+                # 6. Subnormal diagnostics around exact zero (subnormal.py):
+                #    ±4 min subnormal steps pass; ±5 min subnormal steps fail cleanly;
+                #    follow-up valid request in the SAME persistent checker succeeds.
+                sub_case = {
+                    "id": "synthetic/subnormal_zero",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([{"v": 0.0}]),
+                        "why": "subnormal zero bound",
+                        "column_types": [{"name": "v", "type": "DOUBLE"}],
+                        "float_agg": {"columns": ["v"], "exact_rows": [{"v": "0"}], "max_ulps": 4},
+                    },
+                }
+                obs_dbl = [{"name": "v", "type": "DOUBLE"}]
+                for v, want in ((-2e-323, True), (2e-323, True), (-2.5e-323, False), (2.5e-323, False)):
+                    p = td_path / f"sub_{v}.jsonl"
+                    p.write_text(json.dumps({"v": v}) + "\n")
+                    ok_s, why_s = judge(sub_case, p, False, "zpq", observed_schema=obs_dbl)
+                    self.assertEqual(ok_s, want, (v, why_s))
+                # Persistent checker remains healthy immediately after both ±5 subnormal failures.
+                p_ok = td_path / "sub_followup.jsonl"
+                p_ok.write_text(json.dumps({"v": 0.0}) + "\n")
+                ok_follow, why_follow = judge(sub_case, p_ok, False, "zpq", observed_schema=obs_dbl)
+                self.assertTrue(ok_follow, why_follow)
+            finally:
+                judge.close()
 
 
 if __name__ == "__main__":

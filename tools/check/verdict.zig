@@ -260,7 +260,10 @@ fn zpqRows(in: Inputs) ![]std.json.ObjectMap {
     if (text[0] == '[' or (text[0] == '{' and std.mem.indexOfScalar(u8, text, '\n') == null)) {
         const v = try compare.parse(in.arena, text);
         switch (v) {
-            .array => |xs| for (xs.items) |x| try out.append(in.arena, x.object),
+            .array => |xs| for (xs.items) |x| {
+                if (x != .object) return error.BadZpqJson;
+                try out.append(in.arena, x.object);
+            },
             .object => |o| try out.append(in.arena, o),
             else => return error.BadZpqJson,
         }
@@ -269,7 +272,9 @@ fn zpqRows(in: Inputs) ![]std.json.ObjectMap {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
-        try out.append(in.arena, (try compare.parse(in.arena, line)).object);
+        const parsed = try compare.parse(in.arena, line);
+        if (parsed != .object) return error.BadZpqJson;
+        try out.append(in.arena, parsed.object);
     }
     return out.items;
 }
@@ -1402,6 +1407,7 @@ fn modePinned(in: Inputs, spec: Spec) !Reason {
     const z = try zpqRows(in);
     if (z.len != want_rows.len) return fail(in, "zpq={d} rows pinned={d}", .{ z.len, want_rows.len });
     for (z, want_rows, 0..) |row, w, i| {
+        if (w != .object) return fail(in, "malformed pin: row {d} is not an object", .{i});
         const names = w.object.keys();
         if (row.count() != names.len) return fail(
             in,
@@ -1431,35 +1437,221 @@ fn modePinned(in: Inputs, spec: Spec) !Reason {
     return null;
 }
 
+const fixed_float_agg_ulps: u32 = 4;
+
+fn isStrictIntText(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var i: usize = 0;
+    if (s[0] == '-') {
+        if (s.len == 1) return false;
+        i = 1;
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] < '0' or s[i] > '9') return false;
+    }
+    return true;
+}
+
+fn isNonFiniteToken(s: []const u8) bool {
+    return std.mem.eql(u8, s, "NaN") or std.mem.eql(u8, s, "Infinity") or std.mem.eql(u8, s, "-Infinity");
+}
+
+fn isVarcharType(ty: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(ty, "VARCHAR") or std.ascii.eqlIgnoreCase(ty, "TEXT") or
+        std.ascii.eqlIgnoreCase(ty, "STRING");
+}
+
+fn isBoolType(ty: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(ty, "BOOLEAN") or std.ascii.eqlIgnoreCase(ty, "BOOL");
+}
+
+/// Strictly parse an exact (non-float-aggregate) cell under its declared SQL type.
+/// Rejects cross-type JSON literals (e.g. `1.0` for `BIGINT`, number for `VARCHAR`) and preserves
+/// non-aggregate `FLOAT`/`DOUBLE` values without binary32/binary64 rounding loss.
 fn parsePinnedExactCell(raw: std.json.Value, ty: []const u8, text_numbers: bool) !Val {
     if (raw == .null) return .null;
-    var val: Val = undefined;
-    if (compare.isFloatType(ty)) {
-        if (raw == .string) {
-            if (text_numbers or std.mem.eql(u8, raw.string, "NaN") or std.mem.eql(u8, raw.string, "Infinity") or
-                std.mem.eql(u8, raw.string, "-Infinity"))
-            {
-                val = try compare.fromOracle(raw, ty);
-            } else {
-                val = .{ .text = raw.string };
-            }
-        } else {
-            val = try compare.fromZpq(raw, compare.laneOf(ty));
-        }
-    } else if (raw == .string and text_numbers and
-        (isIntegerType(ty) or std.ascii.startsWithIgnoreCase(ty, "DECIMAL")))
-    {
-        val = try compare.fromOracle(raw, ty);
-    } else {
-        val = try compare.fromZpq(raw, .exact);
+    if (isIntegerType(ty)) {
+        return switch (raw) {
+            .integer => |n| .{ .int = n },
+            .number_string => |s| {
+                if (!isStrictIntText(s)) return error.CrossTypeInteger;
+                return .{ .int = try std.fmt.parseInt(compare.Big, s, 10) };
+            },
+            .string => |s| {
+                if (!text_numbers or !isStrictIntText(s)) return error.CrossTypeInteger;
+                return .{ .int = try std.fmt.parseInt(compare.Big, s, 10) };
+            },
+            else => error.CrossTypeInteger,
+        };
+    }
+    if (isVarcharType(ty)) {
+        return switch (raw) {
+            .string => |s| .{ .text = s },
+            else => error.CrossTypeString,
+        };
+    }
+    if (isBoolType(ty)) {
+        return switch (raw) {
+            .bool => |b| .{ .boolean = b },
+            else => error.CrossTypeBool,
+        };
     }
     if (std.ascii.eqlIgnoreCase(ty, "DATE")) {
-        return toEpoch(val, ty) catch val;
+        return switch (raw) {
+            .integer => |n| .{ .int = n },
+            .number_string => |s| {
+                if (!isStrictIntText(s)) return error.CrossTypeDate;
+                return .{ .int = try std.fmt.parseInt(compare.Big, s, 10) };
+            },
+            .string => |s| {
+                if (s.len < 10) return error.CrossTypeDate;
+                return .{ .int = try epochDays(s[0..10]) };
+            },
+            else => error.CrossTypeDate,
+        };
     }
     if (timestampUnit(ty)) |per_second| {
-        return timestampIn(val, per_second) catch val;
+        return switch (raw) {
+            .integer => |n| .{ .int = n },
+            .number_string => |s| {
+                if (!isStrictIntText(s)) return error.CrossTypeTimestamp;
+                return .{ .int = try std.fmt.parseInt(compare.Big, s, 10) };
+            },
+            .string => |s| {
+                if (s.len < 19) return error.CrossTypeTimestamp;
+                return try timestampIn(.{ .text = s }, per_second);
+            },
+            else => error.CrossTypeTimestamp,
+        };
     }
-    return val;
+    if (std.ascii.startsWithIgnoreCase(ty, "DECIMAL")) {
+        return switch (raw) {
+            .integer => |n| .{ .int = n },
+            .number_string => |s| try compare.exactNumber(s),
+            .string => |s| {
+                if (!text_numbers) return error.CrossTypeDecimal;
+                return try compare.exactNumber(s);
+            },
+            else => error.CrossTypeDecimal,
+        };
+    }
+    if (compare.isFloatType(ty)) {
+        // Non-aggregate FLOAT/DOUBLE columns stay exact (no binary32/binary64 rounding loss).
+        return switch (raw) {
+            .integer => |n| .{ .int = n },
+            .number_string => |s| try compare.exactNumber(s),
+            .float => |f| compare.fromFloat(f),
+            .string => |s| {
+                if (isNonFiniteToken(s)) return try compare.fromOracle(raw, ty);
+                if (text_numbers) return try compare.exactNumber(s);
+                return error.CrossTypeFloat;
+            },
+            else => error.CrossTypeFloat,
+        };
+    }
+    return try compare.fromZpq(raw, .exact);
+}
+
+fn arrowTypeMatchesSql(arrow_ty: []const u8, sql_ty: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(sql_ty, "DOUBLE")) return std.mem.eql(u8, arrow_ty, "double");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "FLOAT") or std.ascii.eqlIgnoreCase(sql_ty, "REAL"))
+        return std.mem.eql(u8, arrow_ty, "float");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "BIGINT")) return std.mem.eql(u8, arrow_ty, "int64");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "INTEGER") or std.ascii.eqlIgnoreCase(sql_ty, "INT"))
+        return std.mem.eql(u8, arrow_ty, "int32");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "SMALLINT")) return std.mem.eql(u8, arrow_ty, "int16");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "TINYINT")) return std.mem.eql(u8, arrow_ty, "int8");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "UBIGINT")) return std.mem.eql(u8, arrow_ty, "uint64");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "UINTEGER")) return std.mem.eql(u8, arrow_ty, "uint32");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "USMALLINT")) return std.mem.eql(u8, arrow_ty, "uint16");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "UTINYINT")) return std.mem.eql(u8, arrow_ty, "uint8");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "HUGEINT"))
+        return std.mem.eql(u8, arrow_ty, "int64") or std.mem.startsWith(u8, arrow_ty, "decimal128(");
+    if (isVarcharType(sql_ty)) return std.mem.eql(u8, arrow_ty, "string") or std.mem.eql(u8, arrow_ty, "large_string");
+    if (isBoolType(sql_ty)) return std.mem.eql(u8, arrow_ty, "bool");
+    if (std.ascii.eqlIgnoreCase(sql_ty, "DATE"))
+        return std.mem.startsWith(u8, arrow_ty, "date32") or std.mem.startsWith(u8, arrow_ty, "date64");
+    if (timestampUnit(sql_ty) != null) return std.mem.startsWith(u8, arrow_ty, "timestamp[");
+    if (std.ascii.startsWithIgnoreCase(sql_ty, "DECIMAL"))
+        return std.mem.startsWith(u8, arrow_ty, "decimal128(") or std.mem.startsWith(u8, arrow_ty, "decimal256(");
+    return false;
+}
+
+fn unwrapReadbackCell(v: std.json.Value) std.json.Value {
+    if (v == .object and v.object.count() == 1) {
+        if (v.object.get("$dec")) |s| if (s == .string) return .{ .number_string = s.string };
+        if (v.object.get("$float")) |s| if (s == .string) return .{ .string = s.string };
+        if (v.object.get("$ts")) |s| if (s == .string) return .{ .string = s.string };
+        if (v.object.get("$date")) |s| if (s == .string) return .{ .string = s.string };
+    }
+    return v;
+}
+
+fn validatePinRowAndExact(
+    in: Inputs,
+    row_v: std.json.Value,
+    exact_v: std.json.Value,
+    col_types: []const ColumnType,
+    is_float_agg: []const bool,
+    float_prec: []const ?compare.FloatPrecision,
+    label: []const u8,
+    idx: usize,
+) !Reason {
+    if (row_v != .object) return fail(in, "malformed pin: {s} {d} row is not an object", .{ label, idx });
+    if (exact_v != .object) return fail(in, "malformed pin: {s} {d} exact_row is not an object", .{ label, idx });
+    const row_obj = row_v.object;
+    const exact_obj = exact_v.object;
+    if (row_obj.count() != col_types.len) return fail(in, "malformed pin: {s} {d} has {d} columns, schema {d}", .{
+        label, idx, row_obj.count(), col_types.len,
+    });
+    for (row_obj.keys(), col_types) |k, ct| {
+        if (!std.mem.eql(u8, k, ct.name)) return fail(in, "malformed pin: {s} {d} column {s}, schema {s}", .{
+            label, idx, k, ct.name,
+        });
+    }
+    // Reject unexpected keys in exact_row.
+    for (exact_obj.keys()) |ek| {
+        const known = for (col_types, 0..) |ct, c| {
+            if (is_float_agg[c] and std.mem.eql(u8, ct.name, ek)) break true;
+        } else false;
+        if (!known) return fail(in, "malformed pin: {s} {d} exact_row has non-aggregate column {s}", .{ label, idx, ek });
+    }
+    for (col_types, 0..) |ct, c| {
+        const cell_raw = row_obj.get(ct.name).?;
+        if (is_float_agg[c]) {
+            const ex_cell = exact_obj.get(ct.name) orelse return fail(in, "malformed pin: {s} {d} lacks exact {s}", .{
+                label, idx, ct.name,
+            });
+            if (ex_cell == .null) {
+                if (cell_raw != .null) return fail(in, "malformed pin: {s} {d} {s} row non-null vs exact null", .{
+                    label, idx, ct.name,
+                });
+                continue;
+            }
+            if (ex_cell != .string) return fail(in, "malformed pin: {s} {d} {s} exact ref must be string or null", .{
+                label, idx, ct.name,
+            });
+            const ex_text = ex_cell.string;
+            if (isNonFiniteToken(ex_text)) {
+                const g = parsePinnedExactCell(cell_raw, ct.type, false) catch
+                    return fail(in, "malformed pin: {s} {d} {s} bad non-finite pin value", .{ label, idx, ct.name });
+                const e = try compare.fromOracle(.{ .string = ex_text }, ct.type);
+                if (!compare.same(g, e)) return fail(in, "malformed pin: {s} {d} {s} contradicts exact {s}", .{
+                    label, idx, ct.name, ex_text,
+                });
+                continue;
+            }
+            const consistent = compare.observedMatchesExactRounded(in.arena, cell_raw, ex_text, float_prec[c].?) catch
+                return fail(in, "malformed pin: {s} {d} {s} invalid exact rational {s}", .{ label, idx, ct.name, ex_text });
+            if (!consistent) return fail(in, "malformed pin: {s} {d} {s} pinned display contradicts exact {s}", .{
+                label, idx, ct.name, ex_text,
+            });
+        } else {
+            _ = parsePinnedExactCell(cell_raw, ct.type, false) catch
+                return fail(in, "malformed pin: {s} {d} {s} invalid value for {s}", .{ label, idx, ct.name, ct.type });
+        }
+    }
+    return null;
 }
 
 fn checkPinnedFloatAggRow(
@@ -1480,16 +1672,14 @@ fn checkPinnedFloatAggRow(
             const exact_v = exact_row.object.get(ct.name) orelse return error.MissingExactRef;
             if (exact_v == .null) {
                 if (got_raw != .null) {
-                    const g = try compare.fromZpq(got_raw, compare.laneOf(ct.type));
+                    const g = compare.fromZpq(got_raw, compare.laneOf(ct.type)) catch Val{ .text = "<bad>" };
                     return fail(in, "row {d} {s}: got={s} exact=null", .{ row_idx, ct.name, compare.show(in.arena, g) });
                 }
                 continue;
             }
             if (exact_v != .string) return error.BadExactRef;
             const exact_text = exact_v.string;
-            if (std.mem.eql(u8, exact_text, "NaN") or std.mem.eql(u8, exact_text, "Infinity") or
-                std.mem.eql(u8, exact_text, "-Infinity"))
-            {
+            if (isNonFiniteToken(exact_text)) {
                 const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch
                     return fail(in, "row {d} {s}: bad non-finite value", .{ row_idx, ct.name });
                 const e = try compare.fromOracle(.{ .string = exact_text }, ct.type);
@@ -1515,7 +1705,7 @@ fn checkPinnedFloatAggRow(
         } else {
             const want_raw = want_row.object.get(ct.name) orelse return error.MissingPinnedColumn;
             const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch
-                return fail(in, "row {d} {s}: bad value for {s}", .{ row_idx, ct.name, ct.type });
+                return fail(in, "row {d} {s}: bad or cross-type value for {s}", .{ row_idx, ct.name, ct.type });
             const e = try parsePinnedExactCell(want_raw, ct.type, false);
             if (!compare.same(g, e)) return fail(in, "row {d} {s}: got={s} pinned={s}", .{
                 row_idx, ct.name, compare.show(in.arena, g), compare.show(in.arena, e),
@@ -1561,9 +1751,26 @@ fn sortCandidatesByExactAsc(arena: Allocator, items: []*const TopNCandidate) !vo
 }
 
 fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value, policy: FloatAggPolicy) !Reason {
-    const col_types = spec.column_types orelse return error.MissingColumnTypes;
-    if (col_types.len == 0) return error.MissingColumnTypes;
-    if (policy.exact_rows.len != want_rows.len) return error.ExactRowsLengthMismatch;
+    if (policy.max_ulps != fixed_float_agg_ulps) return fail(
+        in,
+        "invalid pin: max_ulps={d}, ruling fixes {d}",
+        .{ policy.max_ulps, fixed_float_agg_ulps },
+    );
+    const col_types = spec.column_types orelse return fail(in, "malformed pin: missing column_types", .{});
+    if (col_types.len == 0) return fail(in, "malformed pin: empty column_types", .{});
+    if (policy.columns.len == 0) return fail(in, "malformed pin: empty float_agg.columns", .{});
+    if (policy.exact_rows.len != want_rows.len) return fail(
+        in,
+        "malformed pin: exact_rows={d}, rows={d}",
+        .{ policy.exact_rows.len, want_rows.len },
+    );
+
+    // Reject duplicate column_types names.
+    var seen_cols = std.StringHashMap(void).init(in.arena);
+    for (col_types) |ct| {
+        if (seen_cols.contains(ct.name)) return fail(in, "malformed pin: duplicate column_types {s}", .{ct.name});
+        try seen_cols.put(ct.name, {});
+    }
 
     const is_float_agg = try in.arena.alloc(bool, col_types.len);
     const float_prec = try in.arena.alloc(?compare.FloatPrecision, col_types.len);
@@ -1573,12 +1780,47 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
     for (policy.columns) |col_name| {
         const idx = for (col_types, 0..) |ct, c| {
             if (std.mem.eql(u8, ct.name, col_name)) break c;
-        } else return error.UnknownFloatAggColumn;
-        if (float_prec[idx] == null) return error.NonFloatAggColumn;
+        } else return fail(in, "malformed pin: unknown float_agg column {s}", .{col_name});
+        if (float_prec[idx] == null) return fail(in, "malformed pin: non-float column {s} in float_agg", .{col_name});
+        if (is_float_agg[idx]) return fail(in, "malformed pin: duplicate float_agg column {s}", .{col_name});
         is_float_agg[idx] = true;
     }
 
-    const z = try zpqRows(in);
+    // Validate every pinned row and exact_row up front (rejects malformed or contradictory pins safely).
+    for (want_rows, policy.exact_rows, 0..) |w, ex, i| {
+        if (try validatePinRowAndExact(in, w, ex, col_types, is_float_agg, float_prec, "row", i)) |why| return why;
+    }
+
+    // Read observed rows from Parquet (with physical Arrow schema verification) or JSONL.
+    var z: []std.json.ObjectMap = undefined;
+    if (in.path.len != 0) {
+        const rb = readback(in, in.path, &.{}) catch return fail(in, "parquet readback failed: {s}", .{last_refusal});
+        if (rb.names.len != col_types.len) return fail(in, "parquet schema: {d} columns, want {d}", .{
+            rb.names.len, col_types.len,
+        });
+        for (rb.names, rb.types, col_types) |got_name, got_ty, ct| {
+            if (!std.mem.eql(u8, got_name, ct.name)) return fail(in, "parquet schema: column {s}, want {s}", .{
+                got_name, ct.name,
+            });
+            if (!arrowTypeMatchesSql(got_ty, ct.type)) return fail(
+                in,
+                "parquet schema: column {s} has physical type {s}, want {s}",
+                .{ ct.name, got_ty, ct.type },
+            );
+        }
+        z = try in.arena.alloc(std.json.ObjectMap, rb.rows.len);
+        for (rb.rows, 0..) |rb_row, r| {
+            if (rb_row != .array or rb_row.array.items.len != rb.names.len) return fail(in, "bad readback row {d}", .{r});
+            var obj: std.json.ObjectMap = .empty;
+            for (rb.names, rb_row.array.items) |name, cell| {
+                try obj.put(in.arena, name, unwrapReadbackCell(cell));
+            }
+            z[r] = obj;
+        }
+    } else {
+        z = zpqRows(in) catch return fail(in, "observed output is not valid JSON objects", .{});
+    }
+
     if (z.len != want_rows.len) return fail(in, "zpq={d} rows pinned={d}", .{ z.len, want_rows.len });
 
     // Strict schema check: exact column count, names, and column order on every row.
@@ -1604,7 +1846,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
                 col_types,
                 is_float_agg,
                 float_prec,
-                policy.max_ulps,
+                fixed_float_agg_ulps,
                 spec.text_numbers,
                 i,
             )) |why| return why;
@@ -1617,26 +1859,31 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
 
     const key_idx = for (col_types, 0..) |ct, c| {
         if (std.mem.eql(u8, ct.name, top_n.key_column)) break c;
-    } else return error.UnknownTopNKeyColumn;
+    } else return fail(in, "malformed pin: unknown top_n key_column {s}", .{top_n.key_column});
     const val_idx = for (col_types, 0..) |ct, c| {
         if (std.mem.eql(u8, ct.name, top_n.value_column)) break c;
-    } else return error.UnknownTopNValueColumn;
-    if (!is_float_agg[val_idx]) return error.TopNValueMustBeFloatAgg;
+    } else return fail(in, "malformed pin: unknown top_n value_column {s}", .{top_n.value_column});
+    if (!is_float_agg[val_idx]) return fail(in, "malformed pin: top_n value_column {s} must be float_agg", .{top_n.value_column});
     const val_prec = float_prec[val_idx].?;
     const key_ty = col_types[key_idx].type;
+
+    for (top_n.peers, 0..) |peer, pi| {
+        if (try validatePinRowAndExact(in, peer.row, peer.exact, col_types, is_float_agg, float_prec, "peer", pi)) |why|
+            return why;
+    }
 
     var cand_map = std.StringHashMap(*TopNCandidate).init(in.arena);
     const want_cands = try in.arena.alloc(*TopNCandidate, want_rows.len);
 
     for (want_rows, policy.exact_rows, 0..) |w, ex, i| {
-        const key_raw = w.object.get(top_n.key_column) orelse return error.MissingPinnedColumn;
-        const key_val = try parsePinnedExactCell(key_raw, key_ty, false);
+        const key_val = try parsePinnedExactCell(w.object.get(top_n.key_column).?, key_ty, false);
         const key_canon = try compare.canon(in.arena, key_val);
-        const ex_val_raw = ex.object.get(top_n.value_column) orelse return error.MissingExactRef;
+        if (cand_map.contains(key_canon)) return fail(in, "malformed pin: duplicate top_n key {s}", .{key_canon});
+        const ex_val_raw = ex.object.get(top_n.value_column).?;
         const exact_val: ?compare.Rational = switch (ex_val_raw) {
             .null => null,
             .string => |s| try compare.parseRational(in.arena, s),
-            else => return error.BadExactRef,
+            else => return fail(in, "malformed pin: bad exact value at row {d}", .{i}),
         };
         const cand = try in.arena.create(TopNCandidate);
         cand.* = .{
@@ -1649,21 +1896,40 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
         };
         want_cands[i] = cand;
         try cand_map.put(key_canon, cand);
+
+        if (i > 0) {
+            const prev_ev = want_cands[i - 1].exact_val orelse return fail(in, "malformed pin: null exact rank", .{});
+            const cur_ev = cand.exact_val orelse return fail(in, "malformed pin: null exact rank", .{});
+            const ord = try compare.rationalCmp(in.arena, prev_ev, cur_ev);
+            const bad_order = if (top_n.descending) ord == .lt else ord == .gt;
+            if (bad_order) return fail(in, "malformed pin: want_rows not sorted at row {d}", .{i});
+            if (top_n.secondary_key_asc and ord == .eq) {
+                if ((try compareKeyOrder(want_cands[i - 1].key_val, cand.key_val)) != .lt) {
+                    return fail(in, "malformed pin: want_rows tie key order violated at row {d}", .{i});
+                }
+            }
+        }
     }
 
-    const cutoff_exact = want_cands[want_cands.len - 1].exact_val orelse return error.MissingCutoffExact;
+    const cutoff_exact = want_cands[want_cands.len - 1].exact_val orelse
+        return fail(in, "malformed pin: null cutoff exact value", .{});
 
-    // Register authorized independent peer candidates.
-    for (top_n.peers) |peer| {
-        const key_raw = peer.row.object.get(top_n.key_column) orelse return error.MissingPinnedColumn;
-        const key_val = try parsePinnedExactCell(key_raw, key_ty, false);
+    // Register authorized independent outside peer candidates.
+    for (top_n.peers, 0..) |peer, pi| {
+        const key_val = try parsePinnedExactCell(peer.row.object.get(top_n.key_column).?, key_ty, false);
         const key_canon = try compare.canon(in.arena, key_val);
-        if (cand_map.contains(key_canon)) continue;
-        const ex_val_raw = peer.exact.object.get(top_n.value_column) orelse return error.MissingExactRef;
+        if (cand_map.contains(key_canon)) {
+            const existing = cand_map.get(key_canon).?;
+            if (!compare.jsonEqual(existing.row, peer.row) or !compare.jsonEqual(existing.exact, peer.exact)) {
+                return fail(in, "malformed pin: peer {d} conflicts with existing candidate {s}", .{ pi, key_canon });
+            }
+            continue;
+        }
+        const ex_val_raw = peer.exact.object.get(top_n.value_column).?;
         const exact_val: ?compare.Rational = switch (ex_val_raw) {
             .null => null,
             .string => |s| try compare.parseRational(in.arena, s),
-            else => return error.BadExactRef,
+            else => return fail(in, "malformed pin: bad exact value at peer {d}", .{pi}),
         };
         const cand = try in.arena.create(TopNCandidate);
         cand.* = .{
@@ -1677,7 +1943,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
         try cand_map.put(key_canon, cand);
     }
 
-    // Mark boundary peers: exact value within `max_ulps` of the exact cutoff.
+    // Mark boundary peers: exact value within fixed 4 ULP of the exact cutoff.
     var cand_it = cand_map.valueIterator();
     while (cand_it.next()) |cand_ptr| {
         const cand = cand_ptr.*;
@@ -1687,7 +1953,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
                 ev,
                 cutoff_exact,
                 val_prec,
-                policy.max_ulps,
+                fixed_float_agg_ulps,
             );
         }
     }
@@ -1699,7 +1965,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
         if (cand.is_boundary_peer) {
             seen_peer = true;
         } else {
-            if (seen_peer) return error.NonContiguousBoundaryBand;
+            if (seen_peer) return fail(in, "malformed pin: non-contiguous boundary band", .{});
             try mandatory.append(in.arena, cand);
         }
     }
@@ -1713,7 +1979,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
     for (z, 0..) |row, i| {
         const key_raw = row.get(top_n.key_column).?;
         const key_val = parsePinnedExactCell(key_raw, key_ty, spec.text_numbers) catch
-            return fail(in, "row {d} {s}: bad key value", .{ i, top_n.key_column });
+            return fail(in, "row {d} {s}: bad or cross-type key value", .{ i, top_n.key_column });
         const key_canon = try compare.canon(in.arena, key_val);
         if (seen_keys.contains(key_canon)) return fail(in, "row {d}: duplicate key {s}", .{ i, key_canon });
         try seen_keys.put(key_canon, {});
@@ -1726,7 +1992,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
         if (!cand.in_want and !cand.is_boundary_peer) return fail(
             in,
             "row {d}: non-boundary peer {s} outside {d} ULP of cutoff",
-            .{ i, compare.show(in.arena, key_val), policy.max_ulps },
+            .{ i, compare.show(in.arena, key_val), fixed_float_agg_ulps },
         );
         if (try checkPinnedFloatAggRow(
             in,
@@ -1736,7 +2002,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
             col_types,
             is_float_agg,
             float_prec,
-            policy.max_ulps,
+            fixed_float_agg_ulps,
             spec.text_numbers,
             i,
         )) |why| return why;
@@ -1764,7 +2030,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
         }
     }
 
-    // Check mandatory interior prefix placement and strict interior order (no interior swaps).
+    // Check mandatory interior prefix placement and strict interior order.
     for (0..m_len) |i| {
         if (obs_cands[i].is_boundary_peer) return fail(in, "row {d}: boundary peer placed ahead of mandatory interior", .{i});
         if (top_n.secondary_key_asc) {
@@ -1784,15 +2050,13 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
         }
     }
 
-    // Every mandatory group must be present (since keys are unique and obs[0..m_len] are all non-boundary-peers,
-    // verify none are missing).
     for (mandatory.items) |mc| {
         if (!seen_keys.contains(mc.key_canon)) return fail(in, "missing mandatory group {s}", .{
             compare.show(in.arena, mc.key_val),
         });
     }
 
-    // Check boundary peer swaps (direct pairwise <= max_ulps, preventing transitive widening) and boundary order.
+    // Check boundary peer swaps (direct pairwise <= 4 ULP, preventing transitive widening).
     var entered: std.ArrayList(*const TopNCandidate) = .empty;
     var displaced: std.ArrayList(*const TopNCandidate) = .empty;
     for (obs_cands[m_len..]) |cand| {
@@ -1813,15 +2077,18 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
             inc.exact_val.?,
             out.exact_val.?,
             val_prec,
-            policy.max_ulps,
+            fixed_float_agg_ulps,
         );
         if (!ok) return fail(in, "boundary swap {s} <-> {s} exceeds {d} ULP", .{
-            compare.show(in.arena, inc.key_val), compare.show(in.arena, out.key_val), policy.max_ulps,
+            compare.show(in.arena, inc.key_val), compare.show(in.arena, out.key_val), fixed_float_agg_ulps,
         });
     }
 
-    // Pairwise order within the boundary suffix: inversions permitted only for direct <= max_ulps peers,
-    // and exact ties must still respect secondary_key_asc when declared.
+    // Pairwise order within the boundary suffix:
+    // - Two retained top-N members (both `in_want`) NEVER invert their exact reference order, even within 4 ULP of
+    //   cutoff (the ruling permits near-tie swaps only for an actual cutoff membership exchange).
+    // - Pairs involving an incoming cutoff substitution (`!in_want`) may invert only if directly <= 4 ULP apart.
+    // - Exact ties always obey `secondary_key_asc` when declared.
     for (m_len..z.len) |i| {
         for (i + 1..z.len) |j| {
             const x = obs_cands[i].exact_val.?;
@@ -1829,11 +2096,17 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
             const ord = try compare.rationalCmp(in.arena, x, y);
             const inverted = if (top_n.descending) ord == .lt else ord == .gt;
             if (inverted) {
-                if (!try compare.rationalsWithinUlps(in.arena, x, y, val_prec, policy.max_ulps)) {
+                if (obs_cands[i].in_want and obs_cands[j].in_want) {
+                    return fail(in, "retained top-N order inverted: {s} before {s}", .{
+                        compare.show(in.arena, obs_cands[i].key_val),
+                        compare.show(in.arena, obs_cands[j].key_val),
+                    });
+                }
+                if (!try compare.rationalsWithinUlps(in.arena, x, y, val_prec, fixed_float_agg_ulps)) {
                     return fail(in, "boundary order inversion {s} before {s} exceeds {d} ULP", .{
                         compare.show(in.arena, obs_cands[i].key_val),
                         compare.show(in.arena, obs_cands[j].key_val),
-                        policy.max_ulps,
+                        fixed_float_agg_ulps,
                     });
                 }
             }

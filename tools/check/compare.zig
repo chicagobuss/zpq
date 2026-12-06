@@ -574,6 +574,60 @@ pub fn parseObservedFloat(raw: std.json.Value, precision: FloatPrecision, text_n
     return f;
 }
 
+/// Round an exact rational to the nearest-even finite IEEE-754 float at `precision` (returned widened to f64).
+pub fn rationalToNearestEven(arena: std.mem.Allocator, exact: Rational, precision: FloatPrecision) !f64 {
+    if (exact.num.eqlZero()) return 0.0;
+    const neg = !exact.num.isPositive();
+    const u = try ulpExponent(arena, exact, precision);
+
+    var num_scaled = try exact.num.clone();
+    num_scaled.abs();
+    var den_scaled = try exact.den.clone();
+    if (u < 0) {
+        try num_scaled.shiftLeft(&num_scaled, @intCast(-u));
+    } else if (u > 0) {
+        try den_scaled.shiftLeft(&den_scaled, @intCast(u));
+    }
+
+    var q = try std.math.big.int.Managed.init(arena);
+    var r = try std.math.big.int.Managed.init(arena);
+    try q.divFloor(&r, &num_scaled, &den_scaled);
+
+    var two_r = try r.clone();
+    try two_r.shiftLeft(&two_r, 1);
+    const cmp = two_r.orderAbs(den_scaled);
+    var q_u64: u64 = q.toInt(u64) catch return if (neg) -std.math.inf(f64) else std.math.inf(f64);
+    if (cmp == .gt or (cmp == .eq and (q_u64 & 1) == 1)) {
+        q_u64 += 1;
+    }
+
+    const out: f64 = switch (precision) {
+        .binary32 => @as(f64, std.math.ldexp(@as(f32, @floatFromInt(q_u64)), u)),
+        .binary64 => std.math.ldexp(@as(f64, @floatFromInt(q_u64)), u),
+    };
+    return if (neg) -out else out;
+}
+
+/// True iff the pinned displayed float value in `raw` equals the exact nearest-even rounding of `exact_text` at
+/// `precision` (rejects contradictory pins where displayed rows and exact rationals disagree).
+pub fn observedMatchesExactRounded(
+    arena: std.mem.Allocator,
+    raw: std.json.Value,
+    exact_text: []const u8,
+    precision: FloatPrecision,
+) !bool {
+    const exact = try parseRational(arena, exact_text);
+    const got = parseObservedFloat(raw, precision, false) catch return false;
+    const got_f64 = got orelse return false;
+    const want_f64 = try rationalToNearestEven(arena, exact, precision);
+    if (!std.math.isFinite(want_f64)) return false;
+    if (got_f64 == 0.0 and want_f64 == 0.0) return true;
+    return switch (precision) {
+        .binary32 => @as(u32, @bitCast(@as(f32, @floatCast(got_f64)))) == @as(u32, @bitCast(@as(f32, @floatCast(want_f64)))),
+        .binary64 => @as(u64, @bitCast(got_f64)) == @as(u64, @bitCast(want_f64)),
+    };
+}
+
 /// Canonical exact-reference float-aggregate test (ruling 15781940):
 /// True iff `|observed - exact| <= max_ulps * ulp(exact, precision)` evaluated in exact rational arithmetic.
 pub fn observedWithinUlps(
@@ -733,6 +787,16 @@ test "exact rational ULP bound handles exact 4 pass, 5 fail, FLOAT vs DOUBLE, an
     const r5 = try parseRational(a, "4503599627370501/4503599627370496"); // 1 + 5 * 2^-52
     try testing.expect(try rationalsWithinUlps(a, r0, r4, .binary64, 4));
     try testing.expect(!try rationalsWithinUlps(a, r0, r5, .binary64, 4));
+
+    // Exact nearest-even pin consistency check (catches contradictory pins like row=1.0 vs exact=2).
+    try testing.expect(try observedMatchesExactRounded(a, .{ .number_string = "0.0500010247865981" }, "320079215903470933709309/6401453115602194281791488", .binary64));
+    try testing.expect(!try observedMatchesExactRounded(a, .{ .number_string = "0.050001024786598104" }, "320079215903470933709309/6401453115602194281791488", .binary64));
+    try testing.expect(!try observedMatchesExactRounded(a, .{ .number_string = "1.0" }, "2", .binary64));
+    // Halfway tie to even: 1 + 0.5*2^-52 rounds to 1.0 (even); 1 + 1.5*2^-52 rounds to 1 + 2*2^-52 (even).
+    try testing.expect(try observedMatchesExactRounded(a, .{ .float = 1.0 }, "9007199254740993/9007199254740992", .binary64));
+    try testing.expect(try observedMatchesExactRounded(a, .{ .float = @as(f64, @bitCast(one_bits + 2)) }, "9007199254740995/9007199254740992", .binary64));
+    // Binade rollover: 1 - 0.25*2^-53 rounds up to 1.0.
+    try testing.expect(try observedMatchesExactRounded(a, .{ .float = 1.0 }, "36028797018963967/36028797018963968", .binary64));
 }
 
 /// A key under which equal values compare equal and sort together.

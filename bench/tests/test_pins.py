@@ -768,6 +768,194 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
             self.assertEqual(scored["ship_bar"]["comparable"]["duckdb20"], 0)
             self.assertEqual(len(scored["ship_bar"]["rival_incorrect"]), 3)
 
+    def test_review_regressions_near_cutoff_inversion_exact_float_key_malformed_and_fixed_bound(self):
+        import os
+        import struct
+        import sys
+        import tempfile
+        from bench import lane
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+        venv_py = root / ".venv/bin/python"
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+
+        def f64_step(x, steps):
+            bits = struct.unpack(">Q", struct.pack(">d", x))[0]
+            return struct.unpack(">d", struct.pack(">Q", bits + steps))[0]
+
+        def rat_1_step(steps):
+            d = 1 << 52
+            return f"{d + steps}/{d}"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "f.parquet"
+            fixture.write_bytes(b"PAR1")
+
+            def write_ans(name, rows):
+                p = td_path / f"{name}.jsonl"
+                p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+                return p
+
+            judge = lane.Judge(zpq_check, "missing-duckdb", py_bin, cpus, None)
+            try:
+                # 1. Near-cutoff interior inversion when membership is unchanged (review finding #1):
+                #    A=1+2 ULP, B=1+1 ULP, C=1; observed B=1+2 ULP, A=1+1 ULP, C=1 -> MUST FAIL!
+                want_abc = [
+                    {"k": "A", "s": f64_step(1.0, 2)},
+                    {"k": "B", "s": f64_step(1.0, 1)},
+                    {"k": "C", "s": 1.0},
+                ]
+                exact_abc = [{"s": rat_1_step(2)}, {"s": rat_1_step(1)}, {"s": "1/1"}]
+                for sec in (False, True):
+                    case_abc = {
+                        "id": f"rev/interior_{sec}",
+                        "inputs": [str(fixture)],
+                        "pin": {
+                            "rows": suites.dumps(want_abc),
+                            "why": "near-cutoff interior inversion test",
+                            "column_types": [{"name": "k", "type": "VARCHAR"}, {"name": "s", "type": "DOUBLE"}],
+                            "float_agg": {
+                                "max_ulps": 4,
+                                "columns": ["s"],
+                                "exact_rows": exact_abc,
+                                "top_n": {
+                                    "key_column": "k", "value_column": "s",
+                                    "descending": True, "secondary_key_asc": sec, "peers": [],
+                                },
+                            },
+                        },
+                    }
+                    inv_abc = [
+                        {"k": "B", "s": f64_step(1.0, 2)},
+                        {"k": "A", "s": f64_step(1.0, 1)},
+                        {"k": "C", "s": 1.0},
+                    ]
+                    ok_inv, reason_inv = judge(case_abc, write_ans(f"inv_{sec}", inv_abc), False, "zpq")
+                    self.assertFalse(ok_inv, f"near-cutoff interior inversion unexpectedly passed (sec={sec})")
+                    self.assertIn("retained top-N order inverted", reason_inv or "")
+
+                # 2. Non-aggregate FLOAT key precision & cross-type BIGINT literal (review finding #2):
+                #    key=1.0 (FLOAT) vs observed 1.00000001 -> MUST FAIL!
+                #    id=1 (BIGINT) vs observed 1.0 -> MUST FAIL!
+                case_exact = {
+                    "id": "rev/exact_types",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([{"id": 1, "fk": 1.0, "agg": 2.0}]),
+                        "why": "exact non-agg float & cross-type test",
+                        "column_types": [
+                            {"name": "id", "type": "BIGINT"},
+                            {"name": "fk", "type": "FLOAT"},
+                            {"name": "agg", "type": "DOUBLE"},
+                        ],
+                        "float_agg": {
+                            "max_ulps": 4,
+                            "columns": ["agg"],
+                            "exact_rows": [{"agg": "2/1"}],
+                        },
+                    },
+                }
+                ok_fk, _ = judge(case_exact, write_ans("fk_drift", [{"id": 1, "fk": 1.00000001, "agg": 2.0}]), False, "zpq")
+                self.assertFalse(ok_fk)
+                ok_xt, _ = judge(case_exact, write_ans("xt_bigint", [{"id": 1.0, "fk": 1.0, "agg": 2.0}]), False, "zpq")
+                self.assertFalse(ok_xt)
+
+                # 3. Malformed pin (exact_rows:[7]) must fail safely without killing the judge daemon,
+                #    and contradictory pin (rows v=1.0 vs exact_rows v="2") must reject observed 2 (finding #3).
+                bad_shape_case = {
+                    "id": "rev/malformed_shape",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([{"v": 1.0}]),
+                        "why": "malformed shape test",
+                        "column_types": [{"name": "v", "type": "DOUBLE"}],
+                        "float_agg": {"max_ulps": 4, "columns": ["v"], "exact_rows": [7]},
+                    },
+                }
+                ok_mal, reason_mal = judge(bad_shape_case, write_ans("v1", [{"v": 1.0}]), False, "zpq")
+                self.assertFalse(ok_mal)
+                self.assertIn("malformed pin", reason_mal or "")
+
+                contradictory_case = {
+                    "id": "rev/contradictory_pin",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([{"v": 1.0}]),
+                        "why": "contradictory pin test",
+                        "column_types": [{"name": "v", "type": "DOUBLE"}],
+                        "float_agg": {"max_ulps": 4, "columns": ["v"], "exact_rows": [{"v": "2"}]},
+                    },
+                }
+                ok_con, reason_con = judge(contradictory_case, write_ans("v2", [{"v": 2.0}]), False, "zpq")
+                self.assertFalse(ok_con)
+                self.assertIn("contradicts exact", reason_con or "")
+
+                # 4. Fixed 4-ULP bound: max_ulps=100 and duplicate float_agg columns must be rejected (finding #4).
+                wide_bound_case = {
+                    "id": "rev/wide_bound",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([{"v": 1.0}]),
+                        "why": "mutable bound test",
+                        "column_types": [{"name": "v", "type": "DOUBLE"}],
+                        "float_agg": {"max_ulps": 100, "columns": ["v"], "exact_rows": [{"v": "1/1"}]},
+                    },
+                }
+                ok_wide, reason_wide = judge(wide_bound_case, write_ans("v_5ulp", [{"v": f64_step(1.0, 5)}]), False, "zpq")
+                self.assertFalse(ok_wide)
+                self.assertIn("max_ulps", reason_wide or "")
+
+                dup_col_case = {
+                    "id": "rev/dup_col",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([{"v": 1.0}]),
+                        "why": "duplicate column test",
+                        "column_types": [{"name": "v", "type": "DOUBLE"}],
+                        "float_agg": {"max_ulps": 4, "columns": ["v", "v"], "exact_rows": [{"v": "1/1"}]},
+                    },
+                }
+                ok_dup, reason_dup = judge(dup_col_case, write_ans("v1_dup", [{"v": 1.0}]), False, "zpq")
+                self.assertFalse(ok_dup)
+                self.assertIn("duplicate", reason_dup or "")
+
+                # Verify the long-lived judge daemon survived every malformed request above cleanly!
+                ok_alive, why_alive = judge(case_exact, write_ans("alive", [{"id": 1, "fk": 1.0, "agg": 2.0}]), False, "zpq")
+                self.assertTrue(ok_alive, why_alive)
+
+                # Physical Parquet schema verification via parquet=True when pyarrow is available.
+                try:
+                    import pyarrow as pa
+                    import pyarrow.parquet as pq
+                except ImportError:
+                    pa = None
+                if pa is not None:
+                    good_pq = td_path / "good.parquet"
+                    pq.write_table(pa.table({
+                        "id": pa.array([1], type=pa.int64()),
+                        "fk": pa.array([1.0], type=pa.float32()),
+                        "agg": pa.array([f64_step(2.0, 4)], type=pa.float64()),
+                    }), good_pq)
+                    ok_pq, why_pq = judge(case_exact, good_pq, True, "zpq")
+                    self.assertTrue(ok_pq, why_pq)
+
+                    bad_pq = td_path / "bad_type.parquet"
+                    pq.write_table(pa.table({
+                        "id": pa.array([1], type=pa.int32()),  # int32 instead of declared BIGINT (int64)
+                        "fk": pa.array([1.0], type=pa.float32()),
+                        "agg": pa.array([2.0], type=pa.float64()),
+                    }), bad_pq)
+                    ok_bpq, reason_bpq = judge(case_exact, bad_pq, True, "zpq")
+                    self.assertFalse(ok_bpq)
+                    self.assertIn("physical type", reason_bpq or "")
+            finally:
+                judge.close()
+
 
 if __name__ == "__main__":
     unittest.main()

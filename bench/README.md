@@ -215,12 +215,12 @@ judged again. `--resume RUN` continues a run whose pins are unchanged.
 `pins.json` holds the exact typed result of a cell whose DuckDB answer is not the reference: a DOUBLE or FLOAT
 `SUM`/`AVG` reduction pinned to its independently derived exact rational reference, a DECIMAL `AVG`
 (DuckDB returns a DOUBLE; zpq's is a DECIMAL by the 0.7.0 contract) and a DECIMAL product sum the judge's DuckDB query
-casts to DOUBLE. A pin is derived from the file without zpq, and its `why` says the arithmetic. For floating-point
-`SUM`/`AVG` exact-reference pins, `zpq-check compare`'s `pinned` mode judges every measured engine independently
-within `|observed − exact| ≤ 4 ULP` of the exact rational at declared `FLOAT`/`DOUBLE` precision while keeping
-non-aggregate floats, keys, non-floats, schemas, row counts, and order exact (allowing near-tie swaps only at a
-top-N cutoff between directly ≤4-ULP peers); legacy exact pins keep zero-ULP equality for `zpq` arms while rivals
-keep the case's truth. A pin binds to its input's size and Parquet footer digest and to its zpq query's digest, and
+casts to DOUBLE. A pin is derived from the file without zpq, and its `why` says the arithmetic. For floating-point `SUM`/`AVG` exact-reference pins, `zpq-check compare`'s `pinned` mode judges every measured engine
+independently within `|observed − exact| ≤ 4 ULP` of the exact rational at declared `FLOAT`/`DOUBLE` precision while
+keeping non-aggregate floats, keys, non-floats, column names/order, JSON scalar types (and physical Arrow/Parquet types
+on Parquet outputs), row counts, and order exact (allowing near-tie swaps only for actual top-N cutoff membership
+exchanges between directly ≤4-ULP peers); legacy exact pins keep zero-ULP equality for `zpq` arms while rivals keep the
+case's truth. A pin binds to its input's size and Parquet footer digest and to its zpq query's digest, and
 `suites.cases` refuses to plan a case that has drifted from either. `input.sha256` is the whole file's, checked by
 hand, since a scan would warm a cold lane.
 

@@ -225,7 +225,7 @@
       "exact_rows": [
         {"a4": "30397778463498659763269685/39614081257132168796771975168"}]
     },
-    "why": "0.7.0 compensated summation; pins re-derived. Simple aggregate over bench100 (2097152 rows): exact count (a0), exact integer sum/min/max (a1..a3), and exact binary64-accumulated DOUBLE avg(float64) divided by exact non-null count and rounded once (a4). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
+    "why": "0.7.0 compensated summation; pins re-derived. Simple aggregate over bench100 (2097152 rows): exact BIGINT count (a0) and sum(int64_sorted) (a1), exact TINYINT min(int8)/max(int8) (a2..a3, input column int8 declared TINYINT), and exact binary64-accumulated DOUBLE avg(float64) divided by exact non-null count and rounded once (a4). Derived independently from the Parquet file with PyArrow, NumPy, and Python Fraction, without zpq."
   },
   "neighbours/parts/sibling_type": {
     "input": {"path": "neighbours/keys.parquet", "bytes": 739206794, "sha256": "d0071df8f37ec09f2ffa1c526cea72ef89d5b6c5da6cdf0f50d2d673e5040895",

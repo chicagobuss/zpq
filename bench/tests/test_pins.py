@@ -1512,6 +1512,146 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
             finally:
                 judge.close()
 
+    def test_b5_simple_agg_tinyint_min_max_schema_regression_and_q1_bigint(self):
+        """Regression for B5_simple_agg MIN(int8)/MAX(int8) declared TINYINT and PDS-H Q1 canonical BIGINT."""
+        import os
+        import sys
+        import tempfile
+        from bench import engines, lane
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+        venv_py = root / ".venv/bin/python"
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+
+        b5_pin = json.loads(suites.PINS.read_text())["reads-sf1/bench100/B5_simple_agg"]
+        self.assertEqual(
+            b5_pin["types"],
+            {"a0": "BIGINT", "a1": "BIGINT", "a2": "TINYINT", "a3": "TINYINT", "a4": "DOUBLE"},
+        )
+        self.assertEqual(b5_pin["input"]["columns"]["int8"], "TINYINT")
+        self.assertEqual(b5_pin["input"]["bytes"], 174756546)
+        self.assertEqual(
+            b5_pin["input"]["footer_sha256"],
+            "cdca1929e36c1b81059d627cf39d9d32d38d8b317b2a9e01e0ea1ab98904c549",
+        )
+        self.assertEqual(
+            b5_pin["query_sha256"],
+            "93a8908bf370c6467b937436c7b609e526b62fa92d42c0403cce9cd25e5ff3c7",
+        )
+        self.assertEqual(
+            b5_pin["rows"],
+            [{"a0": 2097152, "a1": 109970093891514, "a2": -128, "a3": 127, "a4": 0.0007673478091335466}],
+        )
+        self.assertEqual(
+            b5_pin["float_agg"]["exact_rows"],
+            [{"a4": "30397778463498659763269685/39614081257132168796771975168"}],
+        )
+
+        # PDS-H Q1 keeps canonical BIGINT for sum_qty and count_order.
+        q1_pin = json.loads(suites.PINS.read_text())["pdsh/publisher-sf1/1"]
+        self.assertEqual(q1_pin["types"]["sum_qty"], "BIGINT")
+        self.assertEqual(q1_pin["types"]["count_order"], "BIGINT")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "bench100.parquet"
+            fixture.write_bytes(b"PAR1")
+            b5_case = {
+                "id": "reads-sf1/bench100/B5_simple_agg",
+                "suite": "reads-sf1",
+                "inputs": [str(fixture)],
+                "output": "rows",
+                "truth": {"ranks": []},
+                "pin": {
+                    "rows": suites.dumps(b5_pin["rows"]),
+                    "why": b5_pin["why"],
+                    "column_types": [{"name": k, "type": v} for k, v in b5_pin["types"].items()],
+                    "float_agg": b5_pin["float_agg"],
+                },
+            }
+            b5_ans = td_path / "b5.jsonl"
+            b5_ans.write_text(json.dumps(b5_pin["rows"][0]) + "\n")
+
+            judge = lane.Judge(zpq_check, "missing-duckdb", py_bin, cpus, None)
+            try:
+                # zpq / zpq_prev (int8) and Polars (Int8) PASS against declared TINYINT a2/a3.
+                for eng_kind, obs in (
+                    ("zpq", [
+                        {"name": "a0", "type": "int64"}, {"name": "a1", "type": "int64"},
+                        {"name": "a2", "type": "int8"}, {"name": "a3", "type": "int8"},
+                        {"name": "a4", "type": "double"},
+                    ]),
+                    ("polars", [
+                        {"name": "a0", "type": "Int64"}, {"name": "a1", "type": "Int64"},
+                        {"name": "a2", "type": "Int8"}, {"name": "a3", "type": "Int8"},
+                        {"name": "a4", "type": "Float64"},
+                    ]),
+                ):
+                    ok, why = judge(b5_case, b5_ans, False, eng_kind, observed_schema=obs)
+                    self.assertTrue(ok, (eng_kind, why))
+
+                # DuckDB DESCRIBE emits TINYINT for a2/a3 (matching) and HUGEINT for a1 (rejected vs BIGINT).
+                ok_d, why_d = judge(b5_case, b5_ans, False, "duckdb", observed_schema=[
+                    {"name": "a0", "type": "BIGINT"}, {"name": "a1", "type": "HUGEINT"},
+                    {"name": "a2", "type": "TINYINT"}, {"name": "a3", "type": "TINYINT"},
+                    {"name": "a4", "type": "DOUBLE"},
+                ])
+                self.assertFalse(ok_d)
+                self.assertIn("column a1 has type HUGEINT, want BIGINT", why_d or "")
+
+                # Wrong width or unsignedness on a2/a3 (BIGINT/int64, int16, uint8/UTINYINT) MUST FAIL.
+                for bad_a2 in ("BIGINT", "int64", "Int64", "SMALLINT", "uint8", "UTINYINT"):
+                    ok_bad, why_bad = judge(b5_case, b5_ans, False, "zpq", observed_schema=[
+                        {"name": "a0", "type": "int64"}, {"name": "a1", "type": "int64"},
+                        {"name": "a2", "type": bad_a2}, {"name": "a3", "type": "int8"},
+                        {"name": "a4", "type": "double"},
+                    ])
+                    self.assertFalse(ok_bad, bad_a2)
+                    self.assertIn("column a2 has type", why_bad or "")
+                    self.assertIn("want TINYINT", why_bad or "")
+
+                # Live local fixture verification when bench100.parquet + DuckDB/Polars exist.
+                real_b100 = suites.DATA / "reads-sf1/bench100.parquet"
+                duckdb_bin = Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb"
+                if real_b100.is_file() and duckdb_bin.is_file():
+                    real_b5 = suites.cases(suites=["reads-sf1"], only=["reads-sf1/bench100/B5_simple_agg"])[0]
+                    d_probe = engines.probe_schema(
+                        "duckdb20", {"kind": "duckdb", "path": str(duckdb_bin)},
+                        real_b5, py_bin, td_path, cpus=cpus,
+                    )
+                    self.assertTrue(d_probe["ok"], d_probe)
+                    self.assertEqual(
+                        d_probe["schema"],
+                        [
+                            {"name": "a0", "type": "BIGINT"}, {"name": "a1", "type": "HUGEINT"},
+                            {"name": "a2", "type": "TINYINT"}, {"name": "a3", "type": "TINYINT"},
+                            {"name": "a4", "type": "DOUBLE"},
+                        ],
+                    )
+                    polars_py = Path.home() / "bench/zpq-fair/venv-polars2/bin/python"
+                    if polars_py.is_file():
+                        p_probe = engines.probe_schema(
+                            "polars", {"kind": "polars", "path": str(polars_py)},
+                            real_b5, py_bin, td_path, cpus=cpus,
+                        )
+                        self.assertTrue(p_probe["ok"], p_probe)
+                        self.assertEqual(
+                            p_probe["schema"],
+                            [
+                                {"name": "a0", "type": "Int64"}, {"name": "a1", "type": "Int64"},
+                                {"name": "a2", "type": "Int8"}, {"name": "a3", "type": "Int8"},
+                                {"name": "a4", "type": "Float64"},
+                            ],
+                        )
+                        ok_p_live, why_p_live = judge(real_b5, b5_ans, False, "polars", observed_schema=p_probe["schema"])
+                        self.assertTrue(ok_p_live, why_p_live)
+            finally:
+                judge.close()
+
 
 if __name__ == "__main__":
     unittest.main()

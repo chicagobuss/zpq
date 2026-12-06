@@ -556,8 +556,25 @@ fn addTiers(b: *std.Build, cfg: Config) void {
     // The Linux release binaries are static musl, whose main-thread stack bounds glibc's tests would never see: the
     // guard's own tests run as one, on this host's architecture.
     if (tier != .edit and b.graph.host.result.os.tag == .linux) if (add(b, &stages, wanted, runner, dir, tier_name, "stack-musl", "plain", 600)) |r| {
+        const wf = b.addWriteFiles();
+        _ = wf.addCopyFile(b.path("src/test_skip.zig"), "test_skip.zig");
+        _ = wf.addCopyFile(b.path("src/core/stack_guard.zig"), "core/stack_guard.zig");
+        const entry = wf.add("entry.zig", "test {\n    _ = @import(\"core/stack_guard.zig\");\n}\n");
+        const musl_target = b.resolveTargetQuery(std.Target.Query.parse(.{
+            .arch_os_abi = b.fmt("{s}-linux-musl", .{@tagName(b.graph.host.result.cpu.arch)}),
+        }) catch @panic("musl target"));
+        const musl_test = b.addTest(.{
+            .name = "stack-musl-test",
+            .root_module = b.createModule(.{
+                .root_source_file = entry,
+                .target = musl_target,
+                .optimize = .ReleaseSafe,
+                .link_libc = true,
+            }),
+        });
         // Once as the host has it, and once with no stack rlimit, where only a fixed cap bounds the main thread's.
-        r.addArgs(&.{ "--", "sh", "-ec", "\"$0\" test \"$@\"; if ulimit -s unlimited 2>/dev/null; then \"$0\" test \"$@\"; fi", b.graph.zig_exe, "src/core/stack_guard.zig", "-lc", "-OReleaseSafe", "-target", b.fmt("{s}-linux-musl", .{@tagName(b.graph.host.result.cpu.arch)}) });
+        r.addArgs(&.{ "--", "sh", "-ec", "\"$1\"; if ulimit -s unlimited 2>/dev/null; then \"$1\"; fi", "stack-musl" });
+        r.addArtifactArg(musl_test);
     };
     // The shipped Macs still compile (nothing runs): the Linux gate is where a Linux-only std call must fail.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "cross-macos", "plain", 900)) |r| {

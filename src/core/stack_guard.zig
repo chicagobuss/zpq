@@ -6,6 +6,7 @@
 //! are no bounds: `stackLeft` is null and a `Guard` takes a fixed budget below where it starts.
 const std = @import("std");
 const builtin = @import("builtin");
+const test_skip = @import("../test_skip.zig");
 
 extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attr: *std.c.pthread_attr_t) c_int;
 extern "c" fn pthread_attr_getstack(attr: *const std.c.pthread_attr_t, addr: *?*anyopaque, size: *usize) c_int;
@@ -248,7 +249,9 @@ fn diveFrom(out: *usize, left: *?usize) void {
 }
 
 test "a walk stops at the stack the thread has, read from the thread, and leaves the margin" {
-    if (!builtin.link_libc or builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "pthread thread stack bounds");
+    if (comptime !builtin.link_libc) return error.SkipZigTest;
+    if (comptime builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     // Each guard stops its walk by refusal, within the stack its own thread reports, whatever size was requested.
     for ([_]usize{ 1 << 20, 4 << 20, 16 << 20 }) |size| {
         var depth: usize = 0;
@@ -274,7 +277,9 @@ test "a walk stops at the stack the thread has, read from the thread, and leaves
 }
 
 test "the high-water mark reads a walk's depth as the stack it used" {
-    if (!builtin.link_libc or builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "pthread thread stack bounds");
+    if (comptime !builtin.link_libc) return error.SkipZigTest;
+    if (comptime builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const Run = struct {
         fn marks(out: *[2]?usize) void {
             out[0] = highWater(diveTo, .{100});
@@ -331,7 +336,8 @@ const AltStack = struct {
 };
 
 test "a main thread on a stack of its own (a signal stack, a fiber) is not given the main stack's bounds" {
-    if (!builtin.link_libc or builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "/proc/self/maps main-thread stack bounds");
+    if (comptime !builtin.link_libc) return error.SkipZigTest;
     if (std.os.linux.gettid() != std.os.linux.getpid()) return error.SkipZigTest;
     const posix = std.posix;
     // A 64 KiB mapping, with nothing mapped right below it, as a signal stack.

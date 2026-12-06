@@ -137,7 +137,7 @@ test "device abandon unregisters credits before destroy" {
 
 test "device credits resume an admitted row group after submission fallback" {
     if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "device admission");
-    if (!uringAvailable()) return error.SkipZigTest;
+    if (!uringAvailable()) return test_skip.skipNeeding(.io_uring, "ring setup");
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const page = pageLen();

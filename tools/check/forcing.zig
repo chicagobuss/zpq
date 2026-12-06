@@ -19,17 +19,34 @@ pub fn isForced(name: []const u8) bool {
 pub const Proof = struct {
     events: [@typeInfo(profile.Kind).@"enum".field_names.len]u64 = @splat(0),
     event_names: []const [:0]const u8 = @typeInfo(profile.Kind).@"enum".field_names,
+    paths: []const []const u8 = &.{},
     dropped: u64 = 0,
     explain: []const u8 = "",
+    @"error": ?[]const u8 = null,
+    diag: []const u8 = "",
 };
 pub var last_proof: Proof = .{};
 
 pub fn deinit(gpa: std.mem.Allocator) void {
     if (last_proof.explain.len > 0) gpa.free(last_proof.explain);
+    if (last_proof.paths.len > 0) gpa.free(last_proof.paths);
+    if (last_proof.diag.len > 0) gpa.free(last_proof.diag);
     last_proof = .{};
 }
 
-fn collect(ctx: Context, p: *profile.Profiler, args: engine.QueryArgs) !void {
+pub fn recordError(gpa: std.mem.Allocator, err_name: []const u8, diag: []const u8) !void {
+    if (last_proof.diag.len > 0) gpa.free(last_proof.diag);
+    last_proof.@"error" = err_name;
+    last_proof.diag = if (diag.len > 0) try gpa.dupe(u8, diag) else "";
+}
+
+fn collect(
+    ctx: Context,
+    p: *profile.Profiler,
+    args: engine.QueryArgs,
+    taken: zpq.core.path_registry.Taken,
+    with_explain: bool,
+) !void {
     p.finish();
     deinit(ctx.gpa);
     last_proof.dropped = p.dropped();
@@ -41,7 +58,13 @@ fn collect(ctx: Context, p: *profile.Profiler, args: engine.QueryArgs) !void {
             last_proof.events[@backingInt(event.kind)] += 1;
         };
     }
-    if (args.aggregate != null or args.group_by != null) {
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(ctx.gpa);
+    for (std.enums.values(zpq.core.path_registry.Path)) |path| if (taken.has(path)) {
+        try paths.append(ctx.gpa, @tagName(path));
+    };
+    last_proof.paths = try paths.toOwnedSlice(ctx.gpa);
+    if (with_explain and (args.aggregate != null or args.group_by != null)) {
         var arena = std.heap.ArenaAllocator.init(ctx.gpa);
         defer arena.deinit();
         const explanation = try engine.explainAggregate(ctx, arena.allocator(), args);
@@ -58,9 +81,16 @@ pub fn runQuery(ctx: Context, args: engine.QueryArgs) !engine.QueryResult {
     defer p.destroy();
     var observed = args;
     observed.profiler = p;
-    var result = try engine.runQuery(ctx, observed);
+    var result = engine.runQuery(ctx, observed) catch |err| {
+        collect(ctx, p, args, .{}, false) catch {};
+        return err;
+    };
     errdefer result.deinit(ctx.gpa);
-    try collect(ctx, p, args);
+    const taken = switch (result) {
+        .aggregate => |ar| ar.timings.core.paths,
+        .write => |wr| wr.timings.core.paths,
+    };
+    try collect(ctx, p, args, taken, true);
     return result;
 }
 
@@ -77,8 +107,11 @@ pub fn runPrintTo(
     defer p.destroy();
     var observed = args;
     observed.profiler = p;
-    const result = try engine.runPrintTo(ctx, observed, format, limit, fd, offset);
-    try collect(ctx, p, args);
+    const result = engine.runPrintTo(ctx, observed, format, limit, fd, offset) catch |err| {
+        collect(ctx, p, args, .{}, false) catch {};
+        return err;
+    };
+    try collect(ctx, p, args, result.timings.core.paths, true);
     return result;
 }
 

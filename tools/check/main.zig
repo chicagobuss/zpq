@@ -1716,9 +1716,18 @@ fn runParity(
         }
     }
     at.emit = if (aggregate) .answer else .rows;
+    forcing.deinit(run.gpa);
+    diag_len = 0;
     var diag: zpq.core.diag.Diag = .{};
-    const bytes = try execute(run, arena, fixture, at, json_path, &diag);
-    if (aggregate) try std.Io.Dir.cwd().writeFile(run.io, .{ .sub_path = json_path, .data = bytes });
+    if (execute(run, arena, fixture, at, json_path, &diag)) |bytes| {
+        if (aggregate) try std.Io.Dir.cwd().writeFile(run.io, .{ .sub_path = json_path, .data = bytes });
+    } else |err| {
+        if (std.Io.Dir.cwd().statFile(run.io, json_path, .{})) |st| {
+            if (st.size == 0) std.Io.Dir.cwd().deleteFile(run.io, json_path) catch {};
+        } else |_| {}
+        if (diag_len == 0) zpq.frontend.queryError(err, &diag);
+        try forcing.recordError(run.gpa, @errorName(err), diagText());
+    }
     const json_proof = try std.json.Stringify.valueAlloc(arena, forcing.last_proof, .{});
     try std.Io.Dir.cwd().writeFile(
         run.io,
@@ -1729,8 +1738,17 @@ fn runParity(
         ), .data = json_proof },
     );
     at.emit = if (aggregate) .answer_parquet else .rows_parquet;
-    _ = try execute(run, arena, fixture, at, parquet_path, &diag);
-    const proof = try std.json.Stringify.valueAlloc(arena, .{ .case_id = c.id, .parquet = forcing.last_proof }, .{});
+    forcing.deinit(run.gpa);
+    diag_len = 0;
+    diag = .{};
+    if (execute(run, arena, fixture, at, parquet_path, &diag)) |_| {} else |err| {
+        if (std.Io.Dir.cwd().statFile(run.io, parquet_path, .{})) |st| {
+            if (st.size == 0) std.Io.Dir.cwd().deleteFile(run.io, parquet_path) catch {};
+        } else |_| {}
+        if (diag_len == 0) zpq.frontend.queryError(err, &diag);
+        try forcing.recordError(run.gpa, @errorName(err), diagText());
+    }
+    const proof = try std.json.Stringify.valueAlloc(arena, .{ .case_id = c.id, .fixture = fixture, .parquet = forcing.last_proof }, .{});
     try std.Io.Dir.cwd().writeFile(
         run.io,
         .{ .sub_path = try std.fmt.allocPrint(

@@ -235,5 +235,20 @@
     "alternate": "0",
     "pair_kind": "tree_plans",
     "note": "FloatPlan, ExactPlan and the exact tiles planned from the query's program must print the JSON and Parquet bytes of the ones flattened from its tree; cases/expr_program_plans.json asserts each route (took) and the reference (avoided)"
+  },
+  {
+    "name": "ZPQ_ROWS_RUN",
+    "off": "0",
+    "cases": [
+      "rows:parity:auto-bounded",
+      "rows:parity:auto-error",
+      "rows:parity:budget-recovery"
+    ],
+    "case_modes": {
+      "rows:parity:auto-error": "error_parity",
+      "rows:parity:budget-recovery": "budget_recovery"
+    },
+    "evidence": "rows_run",
+    "note": "automatic plain-row ORDER BY worker-run (`row_auto`) must match ZPQ_ROWS_RUN=0 JSON and Parquet bytes on eligible bounded sorts, match first error and zero output on damaged inputs after worker-run replay, and only turn a tight-budget legacy ExceededMemoryBudget refusal into an oracle-verified recovered answer"
   }
 ]

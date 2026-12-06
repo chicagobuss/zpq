@@ -58,36 +58,89 @@ def assert_no_rows_written(output, fmt, label):
     raise AssertionError(f"PARTIAL OUTPUT ON ERROR: {label}: {output} ({output.stat().st_size} bytes)")
 
 
+def validate_event_evidence(proof, label):
+    assert isinstance(proof, dict), f"{label}: proof is not an object"
+    dropped = proof.get("dropped")
+    assert type(dropped) is int and dropped == 0, (
+        f"{label}: missing or truncated event evidence (dropped={dropped!r})"
+    )
+    names = proof.get("event_names")
+    counts = proof.get("events")
+    assert isinstance(names, list) and len(names) > 0, f"{label}: missing or empty event_names"
+    assert isinstance(counts, list) and len(counts) == len(names), (
+        f"{label}: malformed events list (len={len(counts) if isinstance(counts, list) else None} "
+        f"vs event_names len={len(names)})"
+    )
+    events = {}
+    for name, count in zip(names, counts):
+        assert isinstance(name, str) and name, f"{label}: invalid event name {name!r}"
+        assert name not in events, f"{label}: duplicate event name {name!r}"
+        assert type(count) is int and count >= 0, f"{label}: invalid event count for {name!r}: {count!r}"
+        events[name] = count
+    assert events.get("query", 0) >= 1, f"{label}: incomplete event evidence (missing query event)"
+    return events
+
+
+def validate_paths(proof, label):
+    assert isinstance(proof, dict), f"{label}: proof is not an object"
+    paths = proof.get("paths")
+    assert isinstance(paths, list), f"{label}: missing or non-list route paths"
+    out = set()
+    for p in paths:
+        assert isinstance(p, str) and p, f"{label}: invalid route path mark {p!r}"
+        out.add(p)
+    return out
+
+
 def check_evidence(kind, before, after, case_mode="answer"):
     if kind == "unavailable":
         return "no existing trace/EXPLAIN assertion; follow-up"
+    if kind == "error_parity_only":
+        assert case_mode == "error_parity", (
+            f"error_parity_only evidence requires case_mode='error_parity', got {case_mode!r}"
+        )
+        validate_event_evidence(before, "default")
+        validate_event_evidence(after, "disabled")
+        return (
+            "declared error parity verified; failure path emits no route-specific marks "
+            "(routes verified by positive twin controls)"
+        )
     if kind == "rows_run":
+        validate_event_evidence(before, "default")
+        validate_event_evidence(after, "disabled")
+        bpaths = validate_paths(before, "default")
+        apaths = validate_paths(after, "disabled")
         if case_mode == "answer":
-            bpaths, apaths = set(before.get("paths", [])), set(after.get("paths", []))
-            assert "row_run" in bpaths and not {"row_heap", "row_full"} & bpaths, (
+            assert "row_run" in bpaths and not {"row_heap", "row_full", "row_gather"} & bpaths, (
                 f"default did not take row_run: {sorted(bpaths)}"
             )
-            assert "row_heap" in apaths and "row_run" not in apaths, (
+            assert "row_heap" in apaths and not {"row_run", "row_gather"} & apaths, (
                 f"ZPQ_ROWS_RUN=0 did not take row_heap: {sorted(apaths)}"
             )
             return "default took row_run and ZPQ_ROWS_RUN=0 took row_heap"
         if case_mode == "error_parity":
-            assert before["dropped"] == after["dropped"] == 0, "truncated row_run error evidence"
-            a = dict(zip(before["event_names"], before["events"]))
-            b = dict(zip(after["event_names"], after["events"]))
-            assert a.get("scan_worker", 0) > 0, f"default did not execute worker-run before replay: {a}"
-            assert b.get("scan_worker", 0) == 0, f"ZPQ_ROWS_RUN=0 unexpectedly ran scan_worker: {b}"
-            return "default ran worker-run before replaying legacy first error; ZPQ_ROWS_RUN=0 took serial heap directly"
+            assert "row_run_fallback" in bpaths and "row_gather" not in bpaths, (
+                f"default error path lacks affirmative row_run_fallback route mark: {sorted(bpaths)}"
+            )
+            assert ({"row_heap", "row_full"} & apaths) and not (
+                {"row_run", "row_run_fallback", "row_gather"} & apaths
+            ), f"ZPQ_ROWS_RUN=0 error path lacks affirmative serial route mark: {sorted(apaths)}"
+            return "default marked row_run_fallback and ZPQ_ROWS_RUN=0 marked serial heap/full"
         if case_mode == "budget_recovery":
-            bpaths = set(before.get("paths", []))
             assert {"row_run", "row_run_full", "row_run_recovered"} <= bpaths, (
                 f"default did not mark budget recovery: {sorted(bpaths)}"
             )
-            assert not {"row_full", "row_heap"} & bpaths, (
+            assert not {"row_full", "row_heap", "row_gather"} & bpaths, (
                 f"default unexpectedly marked legacy route alongside recovery: {sorted(bpaths)}"
             )
             assert after.get("error") == "ExceededMemoryBudget", (
                 f"ZPQ_ROWS_RUN=0 did not refuse with ExceededMemoryBudget: {after.get('error')}"
+            )
+            assert "--max-memory" in (after.get("diag") or ""), (
+                f"ZPQ_ROWS_RUN=0 refusal diagnostic lacks --max-memory: {after.get('diag')!r}"
+            )
+            assert not ({"row_run", "row_run_recovered"} & apaths), (
+                f"ZPQ_ROWS_RUN=0 unexpectedly marked row_run on refusal: {sorted(apaths)}"
             )
             return "default recovered via row_run_recovered while ZPQ_ROWS_RUN=0 refused ExceededMemoryBudget"
         raise AssertionError(f"unsupported case_mode for rows_run: {case_mode}")
@@ -98,11 +151,12 @@ def check_evidence(kind, before, after, case_mode="answer"):
         "msd_owner": ["msd_fold"],
     }
     if kind in owner:
-        assert before["dropped"] == after["dropped"] == 0, "truncated owner evidence"
-        a = dict(zip(before["event_names"], before["events"]))
-        b = dict(zip(after["event_names"], after["events"]))
-        assert sum(a.get(k, 0) for k in owner[kind]) > 0, "default owner did not complete"
-        assert sum(b.get(k, 0) for k in owner[kind]) == 0, "disabled owner completed"
+        a = validate_event_evidence(before, "default")
+        b = validate_event_evidence(after, "disabled")
+        for k in owner[kind]:
+            assert k in a and k in b, f"missing expected owner event {k!r}"
+        assert sum(a[k] for k in owner[kind]) > 0, "default owner did not complete"
+        assert sum(b[k] for k in owner[kind]) == 0, "disabled owner completed"
         return "owner completed by default and was avoided when disabled"
     a, b = (json.loads(p["explain"]) for p in (before, after))
     if kind == "encoded":
@@ -179,11 +233,15 @@ def run(args):
         case_modes = knob.get("case_modes", {})
         unknown_mode_cases = set(case_modes) - set(knob["cases"])
         assert not unknown_mode_cases, f"{knob['name']}: case_modes references unknown cases: {unknown_mode_cases}"
+        case_evidence = knob.get("case_evidence", {})
+        unknown_ev_cases = set(case_evidence) - set(knob["cases"])
+        assert not unknown_ev_cases, f"{knob['name']}: case_evidence references unknown cases: {unknown_ev_cases}"
         for index, case_id in enumerate(knob["cases"]):
             case_mode = case_modes.get(case_id, "answer")
             assert case_mode in ("answer", "error_parity", "budget_recovery"), (
                 f"{knob['name']} {case_id}: unknown case_mode {case_mode!r}"
             )
+            evidence_kind = case_evidence.get(case_id, knob["evidence"])
             alternate = "alternate" if "alternate" in knob else "off"
             modes = [("default", None), (alternate, knob[alternate])]
             folders = {}
@@ -198,8 +256,14 @@ def run(args):
                     proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
                 assert proc.returncode == 0, f"{knob['name']} {mode}: see {work.name}.log"
                 folders[mode] = work
-            status = "unverified" if knob["evidence"] == "unavailable" else "pass"
-            record = {"knob": knob["name"], "case": case_id, "case_mode": case_mode, "status": status, "formats": {},
+            if evidence_kind == "unavailable":
+                status = "unverified"
+            elif evidence_kind == "error_parity_only":
+                status = "parity_only"
+            else:
+                status = "pass"
+            record = {"knob": knob["name"], "case": case_id, "case_mode": case_mode, "status": status,
+                      "route_verified": status == "pass", "formats": {},
                       "pair_kind": knob.get("pair_kind", "disable"), "note": knob.get("note"),
                       "alternate_value": knob[alternate]}
             recovered_rows = {}
@@ -223,31 +287,63 @@ def run(args):
                             assert normalized(arrow.to_pylist()) == normalized(other.to_pylist()), output
                         else:
                             read_json_rows(output)
-                    proof = check_evidence(knob["evidence"], before, after, case_mode=case_mode)
+                    proof = check_evidence(evidence_kind, before, after, case_mode=case_mode)
                     record["formats"][fmt] = {"sha256": hashlib.sha256(reference).hexdigest(),
                                               "status": status, "byte_parity": "pass", "evidence": proof}
                 elif case_mode == "error_parity":
-                    assert before.get("error"), f"{knob['name']} {case_id} default {fmt} unexpectedly succeeded"
+                    refuse = case_specs.get(case_id, {}).get("refuse")
+                    assert isinstance(refuse, dict), f"{knob['name']} {case_id}: error_parity requires declared refuse"
+                    expected_error = refuse.get("error")
+                    expected_diag = refuse.get("diag")
+                    assert isinstance(expected_error, str) and expected_error, (
+                        f"{knob['name']} {case_id}: error_parity requires non-empty refuse.error"
+                    )
+                    assert isinstance(expected_diag, str) and expected_diag, (
+                        f"{knob['name']} {case_id}: error_parity requires non-empty refuse.diag"
+                    )
+                    also_diag = refuse.get("also")
+                    arm_diags = {}
+                    for mode, arm_proof in (("default", before), (alternate, after)):
+                        work = folders[mode]
+                        got_err = arm_proof.get("error")
+                        assert got_err == expected_error, (
+                            f"WRONG ERROR CLASS: {knob['name']} {case_id} {mode} {fmt}: "
+                            f"got={got_err!r}, expected={expected_error!r}"
+                        )
+                        raw_diag = arm_proof.get("diag")
+                        assert isinstance(raw_diag, str) and raw_diag, (
+                            f"{knob['name']} {case_id} {mode} {fmt} missing diagnostic"
+                        )
+                        clean_diag = unpathed(raw_diag, work)
+                        assert expected_diag in clean_diag, (
+                            f"WRONG DIAGNOSTIC: {knob['name']} {case_id} {mode} {fmt}: "
+                            f"got={clean_diag!r}, want substring={expected_diag!r}"
+                        )
+                        if also_diag:
+                            assert also_diag in clean_diag, (
+                                f"WRONG DIAGNOSTIC: {knob['name']} {case_id} {mode} {fmt}: "
+                                f"got={clean_diag!r}, want substring={also_diag!r}"
+                            )
+                        arm_diags[mode] = clean_diag
+                        output = work / f"parity.{fmt}"
+                        assert_no_rows_written(output, fmt, f"{knob['name']} {case_id} {mode} {fmt}")
                     assert after.get("error") == before["error"], (
                         f"ERROR DIVERGENCE: {knob['name']} {case_id} {fmt}: "
                         f"default={before.get('error')!r} vs {alternate}={after.get('error')!r}"
                     )
-                    assert before.get("diag"), f"{knob['name']} {case_id} default {fmt} missing diagnostic"
-                    before_diag = unpathed(before["diag"], folders["default"])
-                    after_diag = unpathed(after.get("diag", ""), folders[alternate])
+                    before_diag, after_diag = arm_diags["default"], arm_diags[alternate]
                     assert after_diag == before_diag, (
                         f"DIAGNOSTIC DIVERGENCE: {knob['name']} {case_id} {fmt}: "
                         f"default={before_diag!r} vs {alternate}={after_diag!r}"
                     )
-                    for mode, work in folders.items():
-                        output = work / f"parity.{fmt}"
-                        assert_no_rows_written(output, fmt, f"{knob['name']} {case_id} {mode} {fmt}")
-                    proof = check_evidence(knob["evidence"], before, after, case_mode=case_mode)
+                    proof = check_evidence(evidence_kind, before, after, case_mode=case_mode)
                     record["formats"][fmt] = {
                         "error": before["error"],
+                        "expected_error": expected_error,
                         "diag_sha256": hashlib.sha256(before_diag.encode()).hexdigest(),
                         "status": status,
                         "error_parity": "pass",
+                        "route_verified": status == "pass",
                         "evidence": proof,
                     }
                 else:  # budget_recovery
@@ -257,7 +353,9 @@ def run(args):
                     assert after.get("error") == "ExceededMemoryBudget", (
                         f"{knob['name']} {case_id} {alternate} {fmt} expected ExceededMemoryBudget, got {after.get('error')!r}"
                     )
-                    assert after.get("diag"), f"{knob['name']} {case_id} {alternate} {fmt} missing refusal diagnostic"
+                    assert isinstance(after.get("diag"), str) and "--max-memory" in after["diag"], (
+                        f"{knob['name']} {case_id} {alternate} {fmt} missing expected budget refusal diagnostic: {after.get('diag')!r}"
+                    )
                     legacy_out = folders[alternate] / f"parity.{fmt}"
                     assert_no_rows_written(legacy_out, fmt, f"{knob['name']} {case_id} {alternate} {fmt}")
                     output = folders["default"] / f"parity.{fmt}"
@@ -270,7 +368,7 @@ def run(args):
                         recovered_rows[fmt] = pq_rows
                     else:
                         recovered_rows[fmt] = read_json_rows(output)
-                    proof = check_evidence(knob["evidence"], before, after, case_mode=case_mode)
+                    proof = check_evidence(evidence_kind, before, after, case_mode=case_mode)
                     record["formats"][fmt] = {
                         "sha256": hashlib.sha256(reference).hexdigest(),
                         "status": status,
@@ -293,23 +391,46 @@ def run(args):
                 record["oracle_parity"] = "pass"
             records.append(record)
             (args.out / "results.json").write_text(json.dumps(records, indent=2) + "\n")
-            label = "UNVERIFIED" if status == "unverified" else "VERIFIED"
+            label = {"pass": "VERIFIED", "parity_only": "PARITY-ONLY", "unverified": "UNVERIFIED"}[status]
             summary_msg = {
                 "answer": "JSON+Parquet bytes identical",
-                "error_parity": "JSON+Parquet errors & diagnostics identical (zero output)",
+                "error_parity": "JSON+Parquet declared errors & diagnostics identical (zero output)",
                 "budget_recovery": "default recovered (JSON==Parquet==oracle); disabled refused ExceededMemoryBudget",
             }[case_mode]
             print(f"{label} {knob['name']} {case_id}: {summary_msg}", flush=True)
+    verified = [r for r in records if r["status"] == "pass"]
+    parity_only = [r for r in records if r["status"] == "parity_only"]
     missing = [r["knob"] for r in records if r["status"] == "unverified"]
-    counts = {"verified": len(records) - len(missing), "unverified": len(missing),
-              "format_checks": len(records) * 2, "unverified_knobs": missing}
+    counts = {
+        "verified": len(verified),
+        "parity_only": len(parity_only),
+        "unverified": len(missing),
+        "format_checks": len(records) * 2,
+        "parity_only_cases": [f"{r['knob']}:{r['case']}" for r in parity_only],
+        "unverified_knobs": missing,
+    }
     (args.out / "summary.json").write_text(json.dumps(counts, indent=2) + "\n")
     print("PATH_PARITY_SUMMARY " + json.dumps(counts), flush=True)
 
 
+def run_self_tests():
+    import unittest
+
+    suite = unittest.defaultTestLoader.discover(str(Path(__file__).resolve().parent), pattern="test_path_parity.py")
+    assert suite.countTestCases() > 0, "no path_parity self-tests discovered"
+    res = unittest.TextTestRunner(verbosity=1).run(suite)
+    assert res.wasSuccessful(), "path_parity self-tests failed"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", type=Path, required=True)
-    parser.add_argument("--duckdb", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    run(parser.parse_args())
+    parser.add_argument("--check", type=Path)
+    parser.add_argument("--duckdb", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--self-test", action="store_true", help="Run automated harness self-tests only")
+    parsed = parser.parse_args()
+    run_self_tests()
+    if not parsed.self_test:
+        if not (parsed.check and parsed.duckdb and parsed.out):
+            parser.error("--check, --duckdb, and --out are required unless --self-test is set")
+        run(parsed)

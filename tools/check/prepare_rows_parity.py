@@ -1,12 +1,13 @@
 """Fixtures for automatic plain-row ORDER BY worker-run (`ZPQ_ROWS_RUN`) path parity.
 
-Creates two 240,000-row fixtures (10 row groups of 24,000 rows, safely inside the `row_auto` region
+Creates three 240,000-row fixtures (10 row groups of 24,000 rows, safely inside the `row_auto` region
 for `LIMIT 100000` with `rows_per_keep = 2`):
   - `rows_auto`: unsorted keys with NULLs, ties, and plain-encoded nullable strings so `row_auto`
     has sufficient footer metadata and picks `row_run` by default while `ZPQ_ROWS_RUN=0` takes `row_heap`.
-  - `rows_auto_evicted`: descending keys per row group with statistics off and a damaged `v` data page
-    in row group 0 so `row_auto` starts `row_run`, hits the fault, replays the serial heap, and raises
-    the exact same `UnexpectedPage` error as `ZPQ_ROWS_RUN=0`.
+  - `rows_auto_evicted_clean`: descending keys per row group with statistics off and undamaged `v` pages,
+    the positive route-verification twin of `rows_auto_evicted` (`row_run` default vs `row_heap` disabled).
+  - `rows_auto_evicted`: identical to `rows_auto_evicted_clean` except `v` data page 3 in row group 0 is
+    damaged so default and `ZPQ_ROWS_RUN=0` both refuse with the exact declared `UnexpectedPage` error.
 """
 import pathlib
 import sys
@@ -36,7 +37,7 @@ def make_clean(path):
                    use_dictionary=False, **PAGES)
 
 
-def make_evicted(path):
+def make_evicted_clean(path):
     ids = list(range(ROWS))
     keys = [(GROUPS - 1 - (i // GROUP_ROWS)) * 1_000_000 + (i % GROUP_ROWS) for i in ids]
     vals = [i * 3 for i in ids]
@@ -47,6 +48,10 @@ def make_evicted(path):
     })
     pq.write_table(table, path, row_group_size=GROUP_ROWS, write_statistics=False,
                    use_dictionary=False, **PAGES)
+
+
+def make_evicted(path):
+    make_evicted_clean(path)
     meta = pq.ParquetFile(path).metadata
     data = bytearray(pathlib.Path(path).read_bytes())
     damage.corrupt(data, meta, "1.0", 0, meta.schema.names.index("v"), 3)
@@ -54,7 +59,8 @@ def make_evicted(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: prepare_rows_parity.py CLEAN_PATH EVICTED_PATH")
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: prepare_rows_parity.py CLEAN_PATH EVICTED_CLEAN_PATH EVICTED_PATH")
     make_clean(sys.argv[1])
-    make_evicted(sys.argv[2])
+    make_evicted_clean(sys.argv[2])
+    make_evicted(sys.argv[3])

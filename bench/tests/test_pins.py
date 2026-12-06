@@ -13,9 +13,15 @@ from pathlib import Path
 
 from bench import lane, suites
 
-HELD = ["pdsh/publisher-sf1/1", "pdsh/publisher-sf1/6", "pdsh/publisher-sf10/1", "pdsh/publisher-sf10/6",
-        "pdsh/ours-snappy-sf10/1", "pdsh/ours-snappy-sf30/1", "pdsh/ours-snappy-sf30/6",
-        "reads-sf1/li_snappy/LS2_q6", "reads-sf1/li_zstd/LZ2_q6"]
+LEGACY_DECIMAL_PINS = ["pdsh/ours-snappy-sf10/1", "reads-sf1/li_snappy/LS2_q6", "reads-sf1/li_zstd/LZ2_q6"]
+FLOAT_AGG_PINS = [
+    "pdsh/publisher-sf1/1", "pdsh/publisher-sf1/6", "pdsh/publisher-sf10/1", "pdsh/publisher-sf10/6",
+    "pdsh/ours-snappy-sf30/1", "pdsh/ours-snappy-sf30/6",
+    "reads-sf1/bench100/B1_fullscan", "reads-sf1/bench100/B2_proj3", "reads-sf1/bench100/B3_filter_broad",
+    "reads-sf1/bench100/B4_filter_selective", "reads-sf1/bench100/B5_simple_agg",
+    "neighbours/parts/sibling_type", "neighbours/parts/function", "neighbours/owner/sibling_type",
+]
+HELD = FLOAT_AGG_PINS + LEGACY_DECIMAL_PINS
 
 
 def pins():
@@ -23,7 +29,7 @@ def pins():
 
 
 def planned():
-    return {c["id"]: c for c in suites.pdsh() + suites.reads()}
+    return {c["id"]: c for c in suites.pdsh() + suites.reads() + suites.neighbours()}
 
 
 def fake_parquet(path, footer):
@@ -31,9 +37,13 @@ def fake_parquet(path, footer):
 
 
 class Pins(unittest.TestCase):
-    def test_the_nine_held_cells_are_pinned_and_the_tile_control_is_not(self):
+    def test_the_seventeen_held_cells_are_pinned_and_controls_are_not(self):
         self.assertEqual(sorted(pins()), sorted(HELD))
-        self.assertIn("pdsh/ours-snappy-sf10/6", planned())
+        all_planned = planned()
+        self.assertIn("pdsh/ours-snappy-sf10/6", all_planned)
+        self.assertIn("neighbours/owner/limit_5000", all_planned)
+        self.assertNotIn("pdsh/ours-snappy-sf10/6", pins())
+        self.assertNotIn("neighbours/owner/limit_5000", pins())
 
     def test_each_pin_names_the_fixture_and_the_query_of_its_case(self):
         for id_, p in pins().items():
@@ -57,7 +67,7 @@ class Pins(unittest.TestCase):
                         self.assertLessEqual(len(v.as_tuple().digits), precision, (id_, name))
                     elif ty == "DOUBLE":
                         self.assertEqual(str(v), repr(float(v)), (id_, name))  # the shortest text of one binary64
-                    elif ty == "BIGINT":
+                    elif ty in ("BIGINT", "TIMESTAMP"):
                         self.assertIsInstance(v, int, (id_, name))
                     else:
                         self.assertEqual((ty, type(v)), ("VARCHAR", str), (id_, name))
@@ -93,8 +103,8 @@ class Pins(unittest.TestCase):
 
     def test_float_agg_pins_carry_exact_rationals_consistent_with_typed_rows(self):
         all_pins = pins()
-        float_ids = {"pdsh/publisher-sf1/1", "pdsh/publisher-sf1/6", "pdsh/publisher-sf10/1",
-                     "pdsh/publisher-sf10/6", "pdsh/ours-snappy-sf30/1", "pdsh/ours-snappy-sf30/6"}
+        all_planned = planned()
+        float_ids = set(FLOAT_AGG_PINS)
         for id_, p in all_pins.items():
             if id_ not in float_ids:
                 self.assertNotIn("float_agg", p, id_)
@@ -107,6 +117,15 @@ class Pins(unittest.TestCase):
             for row, er in zip(p["rows"], fa["exact_rows"], strict=True):
                 for col in fa["columns"]:
                     self.assertEqual(float(Fraction(er[col])), float(row[col]), (id_, col))
+            if id_.startswith("neighbours/"):
+                tn = fa["top_n"]
+                self.assertIn(tn["key_column"], p["types"], id_)
+                self.assertIn(tn["value_column"], fa["columns"], id_)
+                self.assertTrue(tn["descending"], id_)
+                self.assertEqual(tn["secondary_key_asc"], all_planned[id_]["truth"]["ranks"] == [1, 0], id_)
+                self.assertIsInstance(tn["peers"], list, id_)
+            else:
+                self.assertNotIn("top_n", fa, id_)
 
     def test_the_request_to_the_judge_keeps_every_digit_of_a_pinned_decimal(self):
         digits = Decimal("559276670892.116819")  # eighteen digits: a float holds fifteen to seventeen
@@ -618,6 +637,136 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 self.assertFalse(ok_dup)
             finally:
                 judge.close()
+
+    def test_stock_suite_discovery_binds_all_14_float_agg_pins_and_ordinary_lane_journaling(self):
+        import os
+        import sys
+        import tempfile
+        from unittest.mock import patch
+        from bench import engines, lane, score
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+        all_pins = pins()
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            data_dir = td_path / "data"
+            size_by_path, footer_by_path = {}, {}
+            for sel in HELD:
+                inp = all_pins[sel]["input"]
+                p = data_dir / inp["path"]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"PAR1")
+                size_by_path[str(p)] = inp["bytes"]
+                footer_by_path[str(p)] = inp["footer_sha256"]
+
+            orig_stat = Path.stat
+
+            class FakeStat:
+                def __init__(self, real, size):
+                    self._real = real
+                    self.st_size = size
+                    self.st_mode = real.st_mode
+
+                def __getattr__(self, k):
+                    return getattr(self._real, k)
+
+            def fake_stat(self_path, *a, **kw):
+                real = orig_stat(self_path, *a, **kw)
+                return FakeStat(real, size_by_path[str(self_path)]) if str(self_path) in size_by_path else real
+
+            with patch.object(suites, "DATA", data_dir), \
+                 patch.object(Path, "stat", fake_stat), \
+                 patch.object(suites, "footer_sha256", lambda path: footer_by_path[str(path)]):
+                discovered = suites.cases(suites=["pdsh", "reads-sf1", "neighbours"], only=HELD)
+
+                # Integrity regression: footer drift on B1 or neighbour refuses planning.
+                bad_footers = dict(footer_by_path)
+                bad_footers[str(data_dir / "reads-sf1/bench100.parquet")] = "0" * 64
+                with patch.object(suites, "footer_sha256", lambda path: bad_footers[str(path)]):
+                    with self.assertRaises(SystemExit):
+                        suites.cases(suites=["reads-sf1"], only=["reads-sf1/bench100/B1_fullscan"])
+
+                bad_footers2 = dict(footer_by_path)
+                bad_footers2[str(data_dir / "neighbours/keys.parquet")] = "0" * 64
+                with patch.object(suites, "footer_sha256", lambda path: bad_footers2[str(path)]):
+                    with self.assertRaises(SystemExit):
+                        suites.cases(suites=["neighbours"], only=["neighbours/parts/sibling_type"])
+
+            by_id = {c["id"]: c for c in discovered}
+            self.assertEqual(set(by_id), set(HELD))
+
+            # All 14 float_agg cases bind without injection and judge every engine against the same exact truth.
+            for sel in FLOAT_AGG_PINS:
+                c = by_id[sel]
+                self.assertIn("float_agg", c["pin"], sel)
+                for arm in ("zpq", "zpq_prev", "duckdb20", "polars"):
+                    sp = lane.spec(c, engines.KINDS[arm])
+                    self.assertEqual(sp["compare"], "pinned", (sel, arm))
+                    self.assertEqual(sp["text_numbers"], engines.KINDS[arm] == "duckdb", (sel, arm))
+                    self.assertIn("float_agg", sp, (sel, arm))
+
+            # Legacy DECIMAL pins remain zpq-only (rivals keep case["truth"]).
+            for sel in LEGACY_DECIMAL_PINS:
+                c = by_id[sel]
+                self.assertNotIn("float_agg", c["pin"], sel)
+                self.assertEqual(lane.spec(c, "zpq")["compare"], "pinned", sel)
+                self.assertNotEqual(lane.spec(c, "duckdb")["compare"], "pinned", sel)
+                self.assertNotEqual(lane.spec(c, "polars")["compare"], "pinned", sel)
+
+            # Ordinary Lane journaling + score.score() on stock-discovered PDS-H, B1, and neighbour cases.
+            sample_ids = ["pdsh/publisher-sf1/6", "reads-sf1/bench100/B1_fullscan", "neighbours/parts/sibling_type"]
+            sample_cases = [by_id[s] for s in sample_ids]
+            run_dir = td_path / "run"
+            run_dir.mkdir()
+            head = {
+                "schema": "zpq-bench-v1", "lane": "cold", "reps": 2, "timeout_s": 60, "host": "t",
+                "sha": "abc1234567890", "psi": True, "smoke": False,
+                "placement": {"timing": cpus, "housekeeping": cpus, "shared": True},
+                "pyarrow_python": sys.executable,
+                "engines": {e: {"kind": engines.KINDS[e], "version": e, "sha256": "0" * 64}
+                            for e in ("zpq", "duckdb20", "polars")},
+            }
+            judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
+            ln = lane.Lane(run_dir, head, sample_cases, None, judge, td_path)
+            try:
+                for sel in sample_ids:
+                    c = by_id[sel]
+                    good_rows = json.loads(c["pin"]["rows"])
+                    good_file = td_path / f"{sel.replace('/', '_')}_ok.jsonl"
+                    good_file.write_text("\n".join(json.dumps(r) for r in good_rows) + "\n")
+
+                    # Construct an engine failure specific to each case (exact nonfloat / schema / interior tie).
+                    if sel == "reads-sf1/bench100/B1_fullscan":
+                        bad_rows = [dict(good_rows[0], a0=good_rows[0]["a0"] + 1)]  # exact non-float failure
+                    elif sel == "neighbours/parts/sibling_type":
+                        bad_rows = [good_rows[1], good_rows[0]] + good_rows[2:]  # interior exact-tie reorder
+                    else:
+                        bad_rows = [{"wrong_col": good_rows[0]["revenue"]}]  # schema failure
+                    bad_file = td_path / f"{sel.replace('/', '_')}_bad.jsonl"
+                    bad_file.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n")
+
+                    for rep in (1, 2):
+                        for arm, path in (("zpq", good_file), ("polars", good_file), ("duckdb20", bad_file)):
+                            val, method, chk, dig, nrows = ln.judge_answer(c, arm, path, parquet=False)
+                            self.assertEqual(method, "full" if rep == 1 else "hash", (sel, arm, rep))
+                            ln.record(c, arm, rep, 0, status=("ok" if val == "ok" else "wrong"),
+                                      validation=val, method=method, check=chk, answer_sha256=dig, rows=nrows,
+                                      elapsed_ns=100, wall_ns=100, cpu_ns=100, rss_kib=10, read_bytes=0, rc=0,
+                                      psi={}, foreign={"contended": False}, conditioning={})
+            finally:
+                judge.close()
+
+            records = [json.loads(line) for line in (run_dir / "journal.jsonl").read_text().splitlines()]
+            scored = score.score(head, records, sample_ids)
+            self.assertEqual(scored["ship_bar"]["zpq_failed"], [])
+            self.assertEqual(scored["ship_bar"]["comparable"]["polars"], 3)
+            self.assertEqual(scored["ship_bar"]["comparable"]["duckdb20"], 0)
+            self.assertEqual(len(scored["ship_bar"]["rival_incorrect"]), 3)
 
 
 if __name__ == "__main__":

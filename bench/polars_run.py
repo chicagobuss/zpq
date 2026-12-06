@@ -94,6 +94,12 @@ def main():
     import polars as pl
 
     pl.Config.set_engine_affinity("streaming")
+    if req.get("schema_only"):
+        query = plan(pl, req)
+        schema = query.collect_schema() if isinstance(query, pl.LazyFrame) else query.schema
+        cols = req.get("columns") or list(schema.keys())
+        print(json.dumps([{"name": k, "type": str(schema[k])} for k in cols]))
+        return
     times = []
     for i in range(req["runs"]):
         sink = req.get("sink")

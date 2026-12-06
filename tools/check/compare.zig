@@ -410,7 +410,8 @@ fn parseBigIntStrict(arena: std.mem.Allocator, text: []const u8, allow_sign: boo
     return out;
 }
 
-/// Parse an exact rational ("num/den"), integer ("num"), or decimal ("12.34") string without binary rounding.
+/// Parse an exact rational ("num/den"), integer ("num"), decimal ("12.34"), or scientific decimal ("5e-324")
+/// string without binary rounding or fixed-width overflow.
 pub fn parseRational(arena: std.mem.Allocator, text: []const u8) !Rational {
     if (text.len == 0) return error.BadRational;
     if (std.mem.indexOfScalar(u8, text, '/')) |slash| {
@@ -419,27 +420,59 @@ pub fn parseRational(arena: std.mem.Allocator, text: []const u8) !Rational {
         if (den.eqlZero() or !den.isPositive()) return error.BadRational;
         return .{ .num = num, .den = den };
     }
-    if (std.mem.indexOfScalar(u8, text, '.')) |dot| {
-        const negative = text[0] == '-';
-        const start: usize = if (text[0] == '-' or text[0] == '+') 1 else 0;
-        const int_part = text[start..dot];
-        const frac_part = text[dot + 1 ..];
-        if (int_part.len == 0 or frac_part.len == 0) return error.BadRational;
-        if (!isAsciiDigits(int_part) or !isAsciiDigits(frac_part)) return error.BadRational;
-        var combined = try arena.alloc(u8, int_part.len + frac_part.len);
+    var exp10: i32 = 0;
+    var mantissa_text = text;
+    if (std.mem.indexOfAny(u8, text, "eE")) |e_idx| {
+        mantissa_text = text[0..e_idx];
+        const exp_str = text[e_idx + 1 ..];
+        if (exp_str.len == 0) return error.BadRational;
+        exp10 = std.fmt.parseInt(i32, exp_str, 10) catch return error.BadRational;
+        if (exp10 > 2000 or exp10 < -2000) return error.BadRational;
+    }
+    if (mantissa_text.len == 0) return error.BadRational;
+    const negative = mantissa_text[0] == '-';
+    const start: usize = if (mantissa_text[0] == '-' or mantissa_text[0] == '+') 1 else 0;
+    const body = mantissa_text[start..];
+    var frac_len: i32 = 0;
+    var digits_buf: []const u8 = body;
+    if (std.mem.indexOfScalar(u8, body, '.')) |dot| {
+        const int_part = body[0..dot];
+        const frac_part = body[dot + 1 ..];
+        if (int_part.len == 0 and frac_part.len == 0) return error.BadRational;
+        if (int_part.len != 0 and !isAsciiDigits(int_part)) return error.BadRational;
+        if (frac_part.len != 0 and !isAsciiDigits(frac_part)) return error.BadRational;
+        const combined = try arena.alloc(u8, int_part.len + frac_part.len);
         @memcpy(combined[0..int_part.len], int_part);
         @memcpy(combined[int_part.len..], frac_part);
-        var num = try std.math.big.int.Managed.init(arena);
-        try num.setString(10, combined);
-        if (negative and !num.eqlZero()) num.negate();
-        var den = try std.math.big.int.Managed.initSet(arena, 10);
-        try den.pow(&den, @intCast(frac_part.len));
-        return .{ .num = num, .den = den };
+        digits_buf = combined;
+        frac_len = @intCast(frac_part.len);
+    } else {
+        if (!isAsciiDigits(body)) return error.BadRational;
     }
-    return .{
-        .num = try parseBigIntStrict(arena, text, true),
-        .den = try std.math.big.int.Managed.initSet(arena, 1),
-    };
+    var num = try std.math.big.int.Managed.init(arena);
+    try num.setString(10, digits_buf);
+    if (negative and !num.eqlZero()) num.negate();
+    var den = try std.math.big.int.Managed.initSet(arena, 1);
+    const net_exp = exp10 - frac_len;
+    if (!num.eqlZero()) {
+        if (net_exp > 0) {
+            var p10 = try std.math.big.int.Managed.initSet(arena, 10);
+            try p10.pow(&p10, @intCast(net_exp));
+            try num.mul(&num, &p10);
+        } else if (net_exp < 0) {
+            try den.set(10);
+            try den.pow(&den, @intCast(-net_exp));
+        }
+    }
+    return .{ .num = num, .den = den };
+}
+
+/// Exact decimal equality between two numeric strings (supports scientific notation like `5e-324` and `1e308`
+/// with zero binary narrowing and zero fixed-width overflow).
+pub fn exactDecimalEqual(arena: std.mem.Allocator, a_text: []const u8, b_text: []const u8) !bool {
+    const a = try parseRational(arena, a_text);
+    const b = try parseRational(arena, b_text);
+    return (try rationalCmp(arena, a, b)) == .eq;
 }
 
 /// Exact integer `u` such that 1 ULP of `r` at `precision` equals `2^u`.
@@ -797,6 +830,13 @@ test "exact rational ULP bound handles exact 4 pass, 5 fail, FLOAT vs DOUBLE, an
     try testing.expect(try observedMatchesExactRounded(a, .{ .float = @as(f64, @bitCast(one_bits + 2)) }, "9007199254740995/9007199254740992", .binary64));
     // Binade rollover: 1 - 0.25*2^-53 rounds up to 1.0.
     try testing.expect(try observedMatchesExactRounded(a, .{ .float = 1.0 }, "36028797018963967/36028797018963968", .binary64));
+
+    // Exact decimal equality without narrowing (handles subnormals and extreme exponents safely).
+    try testing.expect(try exactDecimalEqual(a, "1.0", "1.00"));
+    try testing.expect(!try exactDecimalEqual(a, "1.00000001", "1.0"));
+    try testing.expect(try exactDecimalEqual(a, "5e-324", "5.0e-324"));
+    try testing.expect(!try exactDecimalEqual(a, "5e-324", "1e-323"));
+    try testing.expect(try exactDecimalEqual(a, "1e308", "1.0E+308"));
 }
 
 /// A key under which equal values compare equal and sort together.

@@ -43,15 +43,18 @@ def canonical_hash(path, ordered):
     return hashlib.sha256("\n".join(rows).encode()).hexdigest(), len(rows)
 
 
-def spec(case, kind):
+def spec(case, kind, observed_schema=None):
     """What `zpq-check compare` is asked of one engine's answer. An exact-reference float-aggregate pin judges every
     measured engine against the same independent exact truth (ruling 15781940); a legacy zpq-only pin (DECIMAL
     contract) judges zpq arms while rival arms keep the case's truth."""
     pin = case.get("pin")
     if pin and pin.get("float_agg"):
-        return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"],
-                "column_types": pin["column_types"], "float_agg": pin["float_agg"],
-                "text_numbers": kind == "duckdb"}
+        out = {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"],
+               "column_types": pin["column_types"], "float_agg": pin["float_agg"],
+               "text_numbers": kind == "duckdb"}
+        if observed_schema is not None:
+            out["observed_schema"] = observed_schema
+        return out
     if pin and kind == "zpq":
         return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"]}
     truth = case["truth"]
@@ -70,8 +73,9 @@ class Judge:
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT,
                                      preexec_fn=preexec)
 
-    def __call__(self, case, answer, parquet, kind="zpq"):
-        req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet, "spec": spec(case, kind)}
+    def __call__(self, case, answer, parquet, kind="zpq", observed_schema=None):
+        req = {"fixture": case["inputs"][0], "answer": str(answer), "parquet": parquet,
+               "spec": spec(case, kind, observed_schema=observed_schema)}
         self.proc.stdin.write(suites.dumps(req) + "\n")
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
@@ -122,15 +126,18 @@ def decodes(python, path):
 
 
 class Lane:
-    def __init__(self, run_dir, header, cases, spawner, judge, tmp):
+    def __init__(self, run_dir, header, cases, spawner, judge, tmp, schema_probe=None):
         self.dir, self.header, self.spawn, self.judge, self.tmp = Path(run_dir), header, spawner, judge, Path(tmp)
         self.cases = {c["id"]: c for c in cases}
         self.lane, self.reps, self.threads = header["lane"], header["reps"], len(header["placement"]["timing"])
         self.timing = header["placement"]["timing"]
+        self.housekeeping = header["placement"].get("housekeeping", self.timing)
         self.smoke = header.get("smoke", False)
         self.journal = self.dir / "journal.jsonl"
         self.done = {}
         self.verdicts = {}  # (case, engine) -> {answer hash: (validation, check)}
+        self.schema_probe = schema_probe or engines.probe_schema
+        self.schemas = {}  # (case, engine) -> probe result dict
         if self.journal.exists():
             for line in self.journal.read_text().splitlines():
                 r = json.loads(line)
@@ -161,6 +168,19 @@ class Lane:
         return reasons, {"resident_fraction": round(resident, 6), "busy_cores": round(quiet["busy_cores"], 3),
                          "mem_available": available}
 
+    def observed_schema(self, case, engine):
+        """Actual engine-result schema collected once per (case, engine) outside timed work."""
+        key = (case["id"], engine)
+        if key not in self.schemas:
+            self.schemas[key] = self.schema_probe(
+                engine, self.header["engines"][engine], case, self.header["pyarrow_python"],
+                self.tmp, cpus=self.housekeeping,
+            )
+        res = self.schemas[key]
+        if res.get("ok"):
+            return res["schema"], None
+        return None, res.get("reason") or "schema evidence unavailable"
+
     def judge_answer(self, case, engine, answer, parquet):
         """(validation, method, check, answer hash, rows)."""
         if parquet:
@@ -176,7 +196,17 @@ class Lane:
         known = self.verdicts.get((case["id"], engine), {})
         if digest in known:
             return known[digest][0], "hash", known[digest][1], digest, rows
-        ok, reason = self.judge(case, answer, parquet, self.header["engines"][engine]["kind"])
+        kind = self.header["engines"][engine]["kind"]
+        needs_schema = bool(case.get("pin", {}).get("float_agg")) and not parquet
+        if needs_schema:
+            obs_schema, schema_err = self.observed_schema(case, engine)
+            ok, reason = self.judge(case, answer, parquet, kind, observed_schema=obs_schema)
+            if not ok:
+                return "wrong", "full", reason or "", digest, rows
+            if obs_schema is None:
+                return "unjudged", "full", f"schema evidence unavailable: {schema_err}", digest, rows
+            return "ok", "full", "", digest, rows
+        ok, reason = self.judge(case, answer, parquet, kind)
         return ("ok" if ok else "wrong"), "full", reason or "", digest, rows
 
     def record(self, case, engine, rep, rnd, **fields):
@@ -220,7 +250,7 @@ class Lane:
         validation, method, check, digest, rows = self.judge_answer(case, engine, target, parquet)
         if self.lane == "cold":
             env.evict(case["inputs"], attempts=1)
-        status = "ok" if validation == "ok" else "wrong"
+        status = "ok" if validation in ("ok", "unjudged") else "wrong"
         if status == "ok" and foreign["contended"] and not self.smoke:
             status, fields["reasons"] = "disturbed", ["contention-during"]
         self.record(case, engine, rep, rnd, status=status, validation=validation, method=method, check=check,

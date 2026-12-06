@@ -58,9 +58,11 @@ pub const Spec = struct {
     rows: ?[]const std.json.Value = null,
     why: ?[]const u8 = null,
     /// `pinned` exact-reference policy for floating-point SUM/AVG aggregates (ruling 15781940):
-    /// ordered declared column schema and optional float-aggregate tolerance policy.
+    /// ordered declared column schema, optional float-aggregate tolerance policy, and optional off-clock
+    /// observed engine schema (DuckDB logical DESCRIBE, Polars schema, or zpq Parquet/Arrow schema).
     column_types: ?[]const ColumnType = null,
     float_agg: ?FloatAggPolicy = null,
+    observed_schema: ?[]const ColumnType = null,
     /// `tied_rows`: the positions of the ORDER BY columns in the answer. A tie at the cut may pick other rows, never
     /// other ranks: when rows differ by position these columns must still match row by row.
     ranks: ?[]const usize = null,
@@ -1552,28 +1554,122 @@ fn parsePinnedExactCell(raw: std.json.Value, ty: []const u8, text_numbers: bool)
     return try compare.fromZpq(raw, .exact);
 }
 
-fn arrowTypeMatchesSql(arrow_ty: []const u8, sql_ty: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(sql_ty, "DOUBLE")) return std.mem.eql(u8, arrow_ty, "double");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "FLOAT") or std.ascii.eqlIgnoreCase(sql_ty, "REAL"))
-        return std.mem.eql(u8, arrow_ty, "float");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "BIGINT")) return std.mem.eql(u8, arrow_ty, "int64");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "INTEGER") or std.ascii.eqlIgnoreCase(sql_ty, "INT"))
-        return std.mem.eql(u8, arrow_ty, "int32");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "SMALLINT")) return std.mem.eql(u8, arrow_ty, "int16");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "TINYINT")) return std.mem.eql(u8, arrow_ty, "int8");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "UBIGINT")) return std.mem.eql(u8, arrow_ty, "uint64");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "UINTEGER")) return std.mem.eql(u8, arrow_ty, "uint32");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "USMALLINT")) return std.mem.eql(u8, arrow_ty, "uint16");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "UTINYINT")) return std.mem.eql(u8, arrow_ty, "uint8");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "HUGEINT"))
-        return std.mem.eql(u8, arrow_ty, "int64") or std.mem.startsWith(u8, arrow_ty, "decimal128(");
-    if (isVarcharType(sql_ty)) return std.mem.eql(u8, arrow_ty, "string") or std.mem.eql(u8, arrow_ty, "large_string");
-    if (isBoolType(sql_ty)) return std.mem.eql(u8, arrow_ty, "bool");
-    if (std.ascii.eqlIgnoreCase(sql_ty, "DATE"))
-        return std.mem.startsWith(u8, arrow_ty, "date32") or std.mem.startsWith(u8, arrow_ty, "date64");
-    if (timestampUnit(sql_ty) != null) return std.mem.startsWith(u8, arrow_ty, "timestamp[");
-    if (std.ascii.startsWithIgnoreCase(sql_ty, "DECIMAL"))
-        return std.mem.startsWith(u8, arrow_ty, "decimal128(") or std.mem.startsWith(u8, arrow_ty, "decimal256(");
+fn showJsonScalar(arena: Allocator, v: std.json.Value) []const u8 {
+    return switch (v) {
+        .null => "null",
+        .bool => |b| if (b) "true" else "false",
+        .integer => |n| std.fmt.allocPrint(arena, "{d}", .{n}) catch "?",
+        .float => |f| std.fmt.allocPrint(arena, "{e}", .{f}) catch "?",
+        .number_string => |s| s,
+        .string => |s| s,
+        .array => "[...]",
+        .object => "{...}",
+    };
+}
+
+fn exactFloatTextOf(arena: Allocator, raw: std.json.Value, text_numbers: bool) !?[]const u8 {
+    return switch (raw) {
+        .null => null,
+        .integer => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
+        .number_string => |s| s,
+        .float => |f| try std.fmt.allocPrint(arena, "{e}", .{f}),
+        .string => |s| if (isNonFiniteToken(s) or text_numbers) s else error.CrossTypeFloat,
+        else => error.CrossTypeFloat,
+    };
+}
+
+fn exactNonAggFloatEqual(
+    arena: Allocator,
+    got_raw: std.json.Value,
+    want_raw: std.json.Value,
+    text_numbers: bool,
+) !bool {
+    const g_opt = try exactFloatTextOf(arena, got_raw, text_numbers);
+    const w_opt = try exactFloatTextOf(arena, want_raw, false);
+    if (g_opt == null or w_opt == null) return g_opt == null and w_opt == null;
+    const g = g_opt.?;
+    const w = w_opt.?;
+    if (isNonFiniteToken(g) or isNonFiniteToken(w)) return std.mem.eql(u8, g, w);
+    return try compare.exactDecimalEqual(arena, g, w);
+}
+
+fn engineTypeMatchesSql(got_ty: []const u8, sql_ty: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(sql_ty, "DOUBLE")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "DOUBLE") or std.mem.eql(u8, got_ty, "Float64");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "FLOAT") or std.ascii.eqlIgnoreCase(sql_ty, "REAL")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "FLOAT") or std.ascii.eqlIgnoreCase(got_ty, "REAL") or
+            std.mem.eql(u8, got_ty, "Float32");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "BIGINT")) {
+        // Exact integer family across DuckDB logical DESCRIBE (BIGINT/HUGEINT/TINYINT/etc.), Arrow/Parquet
+        // (int8..int64, uint8..uint64, decimal(..., 0)), and Polars (Int8..Int128, UInt8..UInt64).
+        // Rejects floating-point types (including lossy DuckDB COPY HUGEINT->DOUBLE conversions).
+        return isIntegerType(got_ty) or
+            std.mem.eql(u8, got_ty, "int64") or std.mem.eql(u8, got_ty, "int32") or
+            std.mem.eql(u8, got_ty, "int16") or std.mem.eql(u8, got_ty, "int8") or
+            std.mem.eql(u8, got_ty, "uint64") or std.mem.eql(u8, got_ty, "uint32") or
+            std.mem.eql(u8, got_ty, "uint16") or std.mem.eql(u8, got_ty, "uint8") or
+            std.mem.eql(u8, got_ty, "Int64") or std.mem.eql(u8, got_ty, "Int32") or
+            std.mem.eql(u8, got_ty, "Int16") or std.mem.eql(u8, got_ty, "Int8") or
+            std.mem.eql(u8, got_ty, "Int128") or
+            std.mem.eql(u8, got_ty, "UInt64") or std.mem.eql(u8, got_ty, "UInt32") or
+            std.mem.eql(u8, got_ty, "UInt16") or std.mem.eql(u8, got_ty, "UInt8") or
+            (std.mem.startsWith(u8, got_ty, "decimal") and std.mem.endsWith(u8, got_ty, ", 0)")) or
+            (std.mem.startsWith(u8, got_ty, "Decimal(") and std.mem.endsWith(u8, got_ty, "scale=0)"));
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "INTEGER") or std.ascii.eqlIgnoreCase(sql_ty, "INT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "INTEGER") or std.ascii.eqlIgnoreCase(got_ty, "INT") or
+            std.mem.eql(u8, got_ty, "int32") or std.mem.eql(u8, got_ty, "Int32");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "SMALLINT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "SMALLINT") or std.mem.eql(u8, got_ty, "int16") or
+            std.mem.eql(u8, got_ty, "Int16");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "TINYINT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "TINYINT") or std.mem.eql(u8, got_ty, "int8") or
+            std.mem.eql(u8, got_ty, "Int8");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "UBIGINT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "UBIGINT") or std.mem.eql(u8, got_ty, "uint64") or
+            std.mem.eql(u8, got_ty, "UInt64");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "UINTEGER")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "UINTEGER") or std.mem.eql(u8, got_ty, "uint32") or
+            std.mem.eql(u8, got_ty, "UInt32");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "USMALLINT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "USMALLINT") or std.mem.eql(u8, got_ty, "uint16") or
+            std.mem.eql(u8, got_ty, "UInt16");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "UTINYINT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "UTINYINT") or std.mem.eql(u8, got_ty, "uint8") or
+            std.mem.eql(u8, got_ty, "UInt8");
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "HUGEINT")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "HUGEINT") or std.mem.eql(u8, got_ty, "int64") or
+            std.mem.eql(u8, got_ty, "Int128") or
+            (std.mem.startsWith(u8, got_ty, "decimal128(") and std.mem.endsWith(u8, got_ty, ", 0)"));
+    }
+    if (isVarcharType(sql_ty)) {
+        return isVarcharType(got_ty) or std.mem.eql(u8, got_ty, "large_string") or
+            std.mem.eql(u8, got_ty, "Utf8");
+    }
+    if (isBoolType(sql_ty)) {
+        return isBoolType(got_ty);
+    }
+    if (std.ascii.eqlIgnoreCase(sql_ty, "DATE")) {
+        return std.ascii.eqlIgnoreCase(got_ty, "DATE") or
+            std.mem.startsWith(u8, got_ty, "date32") or std.mem.startsWith(u8, got_ty, "date64");
+    }
+    if (timestampUnit(sql_ty) != null) {
+        return timestampUnit(got_ty) != null or std.mem.startsWith(u8, got_ty, "timestamp[") or
+            std.mem.startsWith(u8, got_ty, "Datetime");
+    }
+    if (std.ascii.startsWithIgnoreCase(sql_ty, "DECIMAL")) {
+        return std.ascii.startsWithIgnoreCase(got_ty, "DECIMAL") or
+            std.mem.startsWith(u8, got_ty, "decimal128(") or std.mem.startsWith(u8, got_ty, "decimal256(");
+    }
     return false;
 }
 
@@ -1646,6 +1742,13 @@ fn validatePinRowAndExact(
             if (!consistent) return fail(in, "malformed pin: {s} {d} {s} pinned display contradicts exact {s}", .{
                 label, idx, ct.name, ex_text,
             });
+        } else if (compare.isFloatType(ct.type)) {
+            const txt_opt = exactFloatTextOf(in.arena, cell_raw, false) catch
+                return fail(in, "malformed pin: {s} {d} {s} invalid float value", .{ label, idx, ct.name });
+            if (txt_opt) |txt| if (!isNonFiniteToken(txt)) {
+                _ = compare.parseRational(in.arena, txt) catch
+                    return fail(in, "malformed pin: {s} {d} {s} invalid float value {s}", .{ label, idx, ct.name, txt });
+            };
         } else {
             _ = parsePinnedExactCell(cell_raw, ct.type, false) catch
                 return fail(in, "malformed pin: {s} {d} {s} invalid value for {s}", .{ label, idx, ct.name, ct.type });
@@ -1697,11 +1800,17 @@ fn checkPinnedFloatAggRow(
                 text_numbers,
             );
             if (!ok) {
-                const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch Val{ .text = "<bad>" };
                 return fail(in, "row {d} {s}: got={s} outside {d} ULP of exact={s}", .{
-                    row_idx, ct.name, compare.show(in.arena, g), max_ulps, exact_text,
+                    row_idx, ct.name, showJsonScalar(in.arena, got_raw), max_ulps, exact_text,
                 });
             }
+        } else if (compare.isFloatType(ct.type)) {
+            const want_raw = want_row.object.get(ct.name) orelse return error.MissingPinnedColumn;
+            const eq = exactNonAggFloatEqual(in.arena, got_raw, want_raw, text_numbers) catch
+                return fail(in, "row {d} {s}: bad or cross-type value for {s}", .{ row_idx, ct.name, ct.type });
+            if (!eq) return fail(in, "row {d} {s}: got={s} pinned={s}", .{
+                row_idx, ct.name, showJsonScalar(in.arena, got_raw), showJsonScalar(in.arena, want_raw),
+            });
         } else {
             const want_raw = want_row.object.get(ct.name) orelse return error.MissingPinnedColumn;
             const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch
@@ -1802,7 +1911,7 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
             if (!std.mem.eql(u8, got_name, ct.name)) return fail(in, "parquet schema: column {s}, want {s}", .{
                 got_name, ct.name,
             });
-            if (!arrowTypeMatchesSql(got_ty, ct.type)) return fail(
+            if (!engineTypeMatchesSql(got_ty, ct.type)) return fail(
                 in,
                 "parquet schema: column {s} has physical type {s}, want {s}",
                 .{ ct.name, got_ty, ct.type },
@@ -1818,6 +1927,23 @@ fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value,
             z[r] = obj;
         }
     } else {
+        if (spec.observed_schema) |obs_schema| {
+            if (obs_schema.len != col_types.len) return fail(in, "observed schema: {d} columns, want {d}", .{
+                obs_schema.len, col_types.len,
+            });
+            for (obs_schema, col_types) |got_ct, want_ct| {
+                if (!std.mem.eql(u8, got_ct.name, want_ct.name)) return fail(
+                    in,
+                    "observed schema: column {s}, want {s}",
+                    .{ got_ct.name, want_ct.name },
+                );
+                if (!engineTypeMatchesSql(got_ct.type, want_ct.type)) return fail(
+                    in,
+                    "observed schema: column {s} has type {s}, want {s}",
+                    .{ want_ct.name, got_ct.type, want_ct.type },
+                );
+            }
+        }
         z = zpqRows(in) catch return fail(in, "observed output is not valid JSON objects", .{});
     }
 

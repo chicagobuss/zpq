@@ -731,8 +731,11 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 "engines": {e: {"kind": engines.KINDS[e], "version": e, "sha256": "0" * 64}
                             for e in ("zpq", "duckdb20", "polars")},
             }
+            def mock_schema_probe(engine, spec, case, py_bin, tmp_dir, cpus=None):
+                return {"ok": True, "schema": case["pin"]["column_types"], "source": "test-schema"}
+
             judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
-            ln = lane.Lane(run_dir, head, sample_cases, None, judge, td_path)
+            ln = lane.Lane(run_dir, head, sample_cases, None, judge, td_path, schema_probe=mock_schema_probe)
             try:
                 for sel in sample_ids:
                     c = by_id[sel]
@@ -924,7 +927,45 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 self.assertFalse(ok_dup)
                 self.assertIn("duplicate", reason_dup or "")
 
-                # Verify the long-lived judge daemon survived every malformed request above cleanly!
+                # 5. Subnormal, zero, and binade-boundary ULP checks (reviewer ulp.py 28-case matrix):
+                #    exact abs(observed - exact) <= 4 * ULP(exact) passes; 5 * ULP(exact) fails cleanly
+                #    without panicking on subnormals (e.g. base=0.0, obs=2.5e-323).
+                import math
+                from fractions import Fraction
+                ulp_cases = 0
+                for base in (1.0, -1.0, 2.0, -2.0, 0.0, math.ldexp(1.0, -1022), -math.ldexp(1.0, -1022)):
+                    unit = Fraction.from_float(math.ulp(base))
+                    reference = Fraction.from_float(base)
+                    ex_str = f"{reference.numerator}/{reference.denominator}"
+                    for sign in (-1, 1):
+                        for count in (4, 5):
+                            obs = float(reference + sign * count * unit)
+                            actual = Fraction.from_float(obs)
+                            want_ok = abs(actual - reference) <= 4 * unit
+                            ulp_case = {
+                                "id": f"rev/ulp_{ulp_cases}",
+                                "inputs": [str(fixture)],
+                                "pin": {
+                                    "rows": suites.dumps([{"v": base}]),
+                                    "why": "exact 4-ULP boundary test",
+                                    "column_types": [{"name": "v", "type": "DOUBLE"}],
+                                    "float_agg": {
+                                        "max_ulps": 4,
+                                        "columns": ["v"],
+                                        "exact_rows": [{"v": ex_str}],
+                                    },
+                                },
+                            }
+                            ok_u, why_u = judge(ulp_case, write_ans(f"ulp_{ulp_cases}", [{"v": obs}]), False, "zpq")
+                            self.assertEqual(
+                                ok_u,
+                                want_ok,
+                                f"ulp mismatch base={base!r} sign={sign} count={count} obs={obs!r}: {why_u}",
+                            )
+                            ulp_cases += 1
+                self.assertEqual(ulp_cases, 28)
+
+                # Verify the long-lived judge daemon survived every malformed & subnormal request above cleanly!
                 ok_alive, why_alive = judge(case_exact, write_ans("alive", [{"id": 1, "fk": 1.0, "agg": 2.0}]), False, "zpq")
                 self.assertTrue(ok_alive, why_alive)
 
@@ -944,17 +985,211 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                     ok_pq, why_pq = judge(case_exact, good_pq, True, "zpq")
                     self.assertTrue(ok_pq, why_pq)
 
-                    bad_pq = td_path / "bad_type.parquet"
+                    bad_pq_double = td_path / "bad_bigint_double.parquet"
                     pq.write_table(pa.table({
-                        "id": pa.array([1], type=pa.int32()),  # int32 instead of declared BIGINT (int64)
+                        "id": pa.array([1.0], type=pa.float64()),  # lossy double instead of declared BIGINT
                         "fk": pa.array([1.0], type=pa.float32()),
                         "agg": pa.array([2.0], type=pa.float64()),
-                    }), bad_pq)
-                    ok_bpq, reason_bpq = judge(case_exact, bad_pq, True, "zpq")
+                    }), bad_pq_double)
+                    ok_bpq, reason_bpq = judge(case_exact, bad_pq_double, True, "zpq")
                     self.assertFalse(ok_bpq)
                     self.assertIn("physical type", reason_bpq or "")
+
+                    bad_pq_f32 = td_path / "bad_double_f32.parquet"
+                    pq.write_table(pa.table({
+                        "id": pa.array([1], type=pa.int64()),
+                        "fk": pa.array([1.0], type=pa.float32()),
+                        "agg": pa.array([2.0], type=pa.float32()),  # float32 instead of declared DOUBLE
+                    }), bad_pq_f32)
+                    ok_bpq2, reason_bpq2 = judge(case_exact, bad_pq_f32, True, "zpq")
+                    self.assertFalse(ok_bpq2)
+                    self.assertIn("physical type", reason_bpq2 or "")
             finally:
                 judge.close()
+
+    def test_off_clock_schema_evidence_unjudged_vs_wrong_and_duckdb_describe_vs_copy(self):
+        import os
+        import sys
+        import tempfile
+        from bench import engines, lane, score
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+        venv_py = root / ".venv/bin/python"
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "sum.parquet"
+            fixture.write_bytes(b"PAR1")
+
+            case_a = {
+                "id": "schema/test_case",
+                "suite": "pdsh",
+                "inputs": [str(fixture)],
+                "output": "rows",
+                "truth": {"setup": "", "sql": "SELECT 1", "mode": "tied_rows", "ranks": []},
+                "pin": {
+                    "rows": suites.dumps([{"s_int": 10, "s_dbl": 2.5}]),
+                    "why": "schema evidence test",
+                    "column_types": [
+                        {"name": "s_int", "type": "BIGINT"},
+                        {"name": "s_dbl", "type": "DOUBLE"},
+                    ],
+                    "float_agg": {
+                        "max_ulps": 4,
+                        "columns": ["s_dbl"],
+                        "exact_rows": [{"s_dbl": "5/2"}],
+                    },
+                },
+            }
+
+            good_ans = td_path / "good.jsonl"
+            good_ans.write_text(json.dumps({"s_int": 10, "s_dbl": 2.5}) + "\n")
+            bad_ans = td_path / "bad.jsonl"
+            bad_ans.write_text(json.dumps({"s_int": 11, "s_dbl": 2.5}) + "\n")
+
+            probe_map = {
+                # Valid logical DuckDB DESCRIBE schema (HUGEINT for SUM(BIGINT), DOUBLE for SUM(DOUBLE)).
+                "zpq": {"ok": True, "schema": [{"name": "s_int", "type": "int64"}, {"name": "s_dbl", "type": "double"}], "source": "zpq-parquet"},
+                # Unavailable schema evidence -> must yield unjudged (NOT wrong!) when values pass.
+                "polars": {"ok": False, "reason": "polars binary missing"},
+                # Lossy DuckDB COPY conversion (HUGEINT->double) -> must yield wrong (engine schema mismatch)!
+                "duckdb20": {"ok": True, "schema": [{"name": "s_int", "type": "double"}, {"name": "s_dbl", "type": "double"}], "source": "lossy-copy"},
+            }
+            calls = []
+
+            def fake_probe(engine, spec, case, pyarrow_python, tmp_dir, cpus=None):
+                calls.append((case["id"], engine))
+                return probe_map[engine]
+
+            run_dir = td_path / "run"
+            run_dir.mkdir()
+            head = {
+                "schema": "zpq-bench-v1", "lane": "cold", "reps": 2, "timeout_s": 60, "host": "t",
+                "sha": "abc1234567890", "psi": True, "smoke": False,
+                "placement": {"timing": cpus, "housekeeping": cpus, "shared": True},
+                "pyarrow_python": py_bin,
+                "engines": {e: {"kind": engines.KINDS[e], "version": e, "sha256": "0" * 64}
+                            for e in ("zpq", "polars", "duckdb20")},
+            }
+            judge = lane.Judge(zpq_check, "missing-duckdb", py_bin, cpus, None)
+            ln = lane.Lane(run_dir, head, [case_a], None, judge, td_path, schema_probe=fake_probe)
+            try:
+                for rep in (1, 2):
+                    for arm in ("zpq", "polars", "duckdb20"):
+                        val, method, chk, dig, nrows = ln.judge_answer(case_a, arm, good_ans, parquet=False)
+                        if arm == "zpq":
+                            self.assertEqual(val, "ok", chk)
+                        elif arm == "polars":
+                            self.assertEqual(val, "unjudged", chk)
+                            self.assertIn("schema evidence unavailable", chk)
+                        else:
+                            self.assertEqual(val, "wrong", chk)
+                            self.assertIn("observed schema:", chk)
+                        self.assertEqual(method, "full" if rep == 1 else "hash")
+                        ln.record(
+                            case_a, arm, rep, 0,
+                            status=("ok" if val in ("ok", "unjudged") else "wrong"),
+                            validation=val, method=method, check=chk, answer_sha256=dig, rows=nrows,
+                            elapsed_ns=100, wall_ns=100, cpu_ns=100, rss_kib=10, read_bytes=0, rc=0,
+                            psi={}, foreign={"contended": False}, conditioning={},
+                        )
+
+                # Invalid values MUST remain validation="wrong" even when schema evidence is unavailable.
+                val_bad, _, chk_bad, _, _ = ln.judge_answer(case_a, "polars", bad_ans, parquet=False)
+                self.assertEqual(val_bad, "wrong", chk_bad)
+                self.assertNotIn("schema evidence unavailable", chk_bad)
+
+                # Off-clock probe is memoized once per (case, engine), not re-run per rep or per digest.
+                self.assertEqual(sorted(calls), [
+                    ("schema/test_case", "duckdb20"),
+                    ("schema/test_case", "polars"),
+                    ("schema/test_case", "zpq"),
+                ])
+            finally:
+                judge.close()
+
+            records = [json.loads(line) for line in (run_dir / "journal.jsonl").read_text().splitlines()]
+            scored = score.score(head, records, ["schema/test_case"])
+            self.assertEqual(scored["ship_bar"]["zpq_failed"], [])
+            self.assertEqual(scored["cells"]["schema/test_case"]["polars"], {"unjudged": "2/2 reps unjudged"})
+            self.assertTrue(scored["cells"]["schema/test_case"]["duckdb20"]["failed"].startswith("wrong: "))
+            self.assertEqual(len(scored["ship_bar"]["rival_unjudged"]), 1)
+            self.assertEqual(scored["ship_bar"]["rival_unjudged"][0]["engine"], "polars")
+            self.assertEqual(scored["ship_bar"]["rival_unjudged"][0]["status"], "unjudged")
+            self.assertEqual(len(scored["ship_bar"]["rival_incorrect"]), 1)
+            self.assertEqual(scored["ship_bar"]["rival_incorrect"][0]["engine"], "duckdb20")
+            self.assertEqual(scored["ship_bar"]["beats"]["polars"], 0)
+            self.assertEqual(scored["ship_bar"]["comparable"]["duckdb20"], 0)
+
+            # When zpq's own schema evidence is unavailable, zpq is also marked unjudged (never a median/pass).
+            zpq_unjudged_records = [
+                {**r, "validation": "unjudged", "check": "schema evidence unavailable: missing"}
+                if r["engine"] == "zpq" else r
+                for r in records
+            ]
+            scored_zu = score.score(head, zpq_unjudged_records, ["schema/test_case"])
+            self.assertEqual(scored_zu["cells"]["schema/test_case"]["zpq"], {"unjudged": "2/2 reps unjudged"})
+            self.assertEqual(scored_zu["ship_bar"]["zpq_failed"], ["schema/test_case"])
+
+            # Real DuckDB logical DESCRIBE probe vs lossy COPY-to-Parquet HUGEINT->double conversion.
+            duckdb_bin = next(
+                (p for p in (
+                    Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb",
+                    Path.home() / ".cache/zpq-duckdb2/bin-2.0.0/duckdb",
+                ) if p.is_file()),
+                None,
+            )
+            try:
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+            except ImportError:
+                pa = None
+            if duckdb_bin is not None and pa is not None:
+                real_pq = td_path / "real.parquet"
+                pq.write_table(pa.table({
+                    "i": pa.array([4, 6], type=pa.int64()),
+                    "f": pa.array([1.0, 1.5], type=pa.float64()),
+                }), real_pq)
+                sql = f"SELECT sum(i) AS s_int, sum(f) AS s_dbl FROM read_parquet('{real_pq}')"
+                real_case = {
+                    **case_a,
+                    "inputs": [str(real_pq)],
+                    "duckdb": {"setup": "", "sql": sql},
+                }
+                probed = engines.probe_schema(
+                    "duckdb20", {"kind": "duckdb", "path": str(duckdb_bin)},
+                    real_case, py_bin, td_path, cpus=cpus,
+                )
+                self.assertTrue(probed["ok"], probed)
+                self.assertEqual(probed["source"], "duckdb-describe")
+                self.assertEqual(probed["schema"], [
+                    {"name": "s_int", "type": "HUGEINT"},
+                    {"name": "s_dbl", "type": "DOUBLE"},
+                ])
+                judge2 = lane.Judge(zpq_check, str(duckdb_bin), py_bin, cpus, None)
+                try:
+                    ok_desc, why_desc = judge2(real_case, good_ans, False, "duckdb", observed_schema=probed["schema"])
+                    self.assertTrue(ok_desc, why_desc)
+                    # Contrast with lossy COPY-to-Parquet schema where DuckDB converts HUGEINT -> double:
+                    copy_pq = td_path / "duckdb_copy.parquet"
+                    import subprocess
+                    subprocess.run(
+                        [str(duckdb_bin), "-no-agent", "-init", "/dev/null", "-c",
+                         f"COPY ({sql}) TO '{copy_pq}' (FORMAT PARQUET);"],
+                        check=True, capture_output=True, text=True,
+                    )
+                    copy_schema = [{"name": f.name, "type": str(f.type)} for f in pq.ParquetFile(copy_pq).schema_arrow]
+                    self.assertEqual(copy_schema[0]["type"], "double")
+                    ok_copy, why_copy = judge2(real_case, good_ans, False, "duckdb", observed_schema=copy_schema)
+                    self.assertFalse(ok_copy)
+                    self.assertIn("observed schema:", why_copy or "")
+                finally:
+                    judge2.close()
 
 
 if __name__ == "__main__":

@@ -788,18 +788,51 @@ test "under a tight ledger a plan from the program answers or refuses as the led
     const peak = open.budget.peak.load(.monotonic);
     try testing.expect(peak > 256 * 8);
 
-    // Every limit under the peak refuses it as the ledger's own out-of-memory, with nothing held after.
+    // Zero and structurally impossible budgets (below one output column) must refuse via the ledger.
+    for ([_]usize{ 0, want.len - 1 }) |impossible| {
+        var ledger: Ledger = .init(impossible);
+        if (ledgerRun(&ledger, &batch, root)) |got| {
+            defer testing.allocator.free(got);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(ledger.charged.refused.load(.monotonic));
+            try testing.expectEqual(error.ExceededMemoryBudget, ledger.charged.refusal(err));
+        }
+        try testing.expectEqual(@as(usize, 0), ledger.used());
+        try testing.expect(ledger.budget.peak.load(.monotonic) <= impossible);
+    }
+
+    // Sweep budgets below the open peak. Arena node growth depends on whether the backing allocator resizes in place
+    // or allocates a fresh block, so a tighter run can legitimately answer at a lower peak than the open run. Either
+    // outcome must obey the cap and release everything on return: answers must match the reference bytes, and refusals
+    // must be ledger-originated out-of-memory.
+    var refused: usize = 0;
     var limit: usize = 0;
     while (limit < peak) : (limit += @max(1, peak / 61)) {
         var ledger: Ledger = .init(limit);
-        try testing.expectError(error.OutOfMemory, ledgerRun(&ledger, &batch, root));
+        if (ledgerRun(&ledger, &batch, root)) |got| {
+            defer testing.allocator.free(got);
+            try testing.expectEqualSlices(u8, want, got);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(ledger.charged.refused.load(.monotonic));
+            try testing.expectEqual(error.ExceededMemoryBudget, ledger.charged.refusal(err));
+            refused += 1;
+        }
         try testing.expectEqual(@as(usize, 0), ledger.used());
+        try testing.expect(ledger.budget.peak.load(.monotonic) <= limit);
     }
-    var enough: Ledger = .init(peak);
+    try testing.expect(refused > 0);
+
+    // An ample budget answers with the exact reference bytes, stays within cap, and retains nothing after.
+    const ample = peak * 4;
+    var enough: Ledger = .init(ample);
     const got = try ledgerRun(&enough, &batch, root);
     defer testing.allocator.free(got);
     try testing.expectEqualSlices(u8, want, got);
     try testing.expectEqual(@as(usize, 0), enough.used());
+    try testing.expect(enough.budget.peak.load(.monotonic) <= ample);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

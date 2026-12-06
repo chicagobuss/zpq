@@ -1,7 +1,8 @@
 # zpq
 
-zpq is a small Unix tool for Parquet. It queries, filters, aggregates and rewrites Parquet files on your disk or
-straight from S3. Output is NDJSON, CSV or Parquet, ready for the next tool in the pipe.
+zpq is a small Unix tool for Parquet. It queries, joins, filters, aggregates, windows and rewrites Parquet or CSV files
+on your disk or straight from S3. Output is NDJSON, JSON, CSV, Arrow IPC or Parquet, ready for the next tool in the
+pipe.
 
 zpq does the least work a query needs for an exact answer. It checks footers and statistics first, then reads only the
 pages that matter. DECIMAL values stay in exact integers. Queries return the same rows in the same order at any thread
@@ -127,8 +128,8 @@ to write PLAIN / PLAIN_DICTIONARY encodings with a version 1 footer.
   [docs/getting-started.md](docs/getting-started.md) for a walkthrough and
   [docs/output-format.md](docs/output-format.md) for the output contract.
 - **`zpq-lambda`** is a static AWS Lambda bootstrap for `provided.al2023`. It starts cold in tens of milliseconds and
-  reads and writes S3 natively, with no AWS SDK. `tools/serverless/fanout.py` fans one query out across many workers by
-  row group ([docs/lambda-and-s3.md](docs/lambda-and-s3.md)).
+  reads and writes S3 natively, with no AWS SDK. `zpq fanout` (and coordinator Lambda `"operation": "fanout"`) fans one
+  query out across many workers by row group ([docs/lambda-and-s3.md](docs/lambda-and-s3.md)).
 - **libzpq** is a C library ([docs/libzpq.md](docs/libzpq.md)) with a Python binding, `python/zpq.py`, that needs no
   compiled extension. SQL through libzpq is experimental. libzpq can also return answers as Arrow C Data streams
   (experimental). `python/zpq_arrow.py` reads those streams into PyArrow. A Spark DataSource V2,
@@ -137,11 +138,12 @@ to write PLAIN / PLAIN_DICTIONARY encodings with a version 1 footer.
 
 ## What zpq isn't
 
-zpq isn't a general SQL database or a dataframe library. Its joins cover star and snowflake queries over local or S3
-Parquet. A star query joins one large table of facts, such as sales or page views, to smaller lookup tables, such as
-products, customers or dates, and each fact row matches at most one row in each lookup table (an N:1 join). A snowflake
-query is the same shape with lookup tables that join further lookup tables, such as a product to its category. Each
-lookup (build) table must have unique keys and fit in `--max-memory`. zpq refuses other join shapes by name.
+zpq isn't a general SQL database or a dataframe library: there are no transactions, DDL or mutable tables. Its joins
+cover N:1 star and snowflake equi-joins over local or S3 Parquet (`INNER`, `LEFT [OUTER]`, `SEMI`, `ANTI`, `USING`,
+self-joins, and standalone two-base-table `RIGHT [OUTER] JOIN ... ON`, normalized to an N:1 `LEFT` join with the right
+table preserved as the probe and the left table as the null-supplying unique build side), up to 64 tables. Each lookup
+(build) table must be a single Parquet file with unique join keys and fit in `--max-memory`. Multi-table or compound
+`RIGHT JOIN`, `RIGHT USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN`, and non-tree/M:N shapes are refused by name.
 For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do the Parquet part.
 
 ## How fast
@@ -159,11 +161,24 @@ where zpq is still behind.
   binary, thread stacks or mapped input pages. Because of that, a query can go somewhat past the budget (a 256 MiB
   budget peaked at about 284 MiB in testing). The answer stays exact, or the query refuses cleanly. For a hard ceiling,
   run zpq under a cgroup `memory.max` or `ulimit -v`.
-- Window functions work (see docs/capabilities.md). zpq refuses some other SQL with a message and exit 2, or exit 1 when the query had already started to run (`zpq --help`, exit codes).
+- SQL covers filters, CTEs, derived tables, `GROUP BY` / `ROLLUP` / `CUBE` / `GROUPING SETS`, set operations (`UNION`,
+  `UNION ALL`, `INTERSECT`, `EXCEPT`; `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused), `SELECT`
+  window functions and frames (including `FLOAT`/`DOUBLE` `SUM`/`AVG` and `QUALIFY`; `GROUPS`, `EXCLUDE`, `IGNORE NULLS`,
+  named `WINDOW` and `DISTINCT`/`FILTER` on windows are refused), and N:1 joins including bounded two-base-table
+  `RIGHT [OUTER] JOIN ... ON` (with `DuplicateBuildKey`, `LeftJoinOn`, `LeftJoinWhere`, `UnsupportedJoin` and 64-table
+  `JoinTooManyTables` bounds). Unsupported SQL refuses by name with exit 2 before execution starts, or exit 1 for join
+  shape/build refusals and queries refused after execution starts (`zpq --help`,
+  [docs/cli-output-contract.md](docs/cli-output-contract.md)).
+- The SQL parser defaults to expression depth 1,000 (`--max-expression-depth N`, `libzpq` `max_expression_depth`, or
+  `ZPQ_MAX_EXPRESSION_DEPTH` raises constant-foldable chains only; CTE, derived-table, set-operation and parser nesting
+  stay capped at 1,000, `QueryTooDeep`). Lowered/bound computed expressions, `WHERE`/`HAVING` filter grouping and
+  post-aggregate arithmetic stay capped at 32 levels (`ExpressionTooDeep`, `FilterTooDeep`, `PostAggregateTooDeep`, not
+  raised by `--max-expression-depth`); unaliased column names, grouping sets and join table counts cap at 64.
 - JSON prints DATE and TIMESTAMP as their stored integers; CSV prints ISO text.
-- On Windows, only the x86_64 CLI is built. libzpq is not built for Windows (see docs/libzpq.md).
+- On Windows, only the x86_64 CLI is built. libzpq is not built for Windows (see [docs/libzpq.md](docs/libzpq.md)).
 
-The full list is under "Known limits" in [CHANGELOG.md](CHANGELOG.md).
+The full SQL surface and refusal list are in [docs/capabilities.md](docs/capabilities.md) (see
+[CHANGELOG.md](CHANGELOG.md) for release notes and history).
 
 ## Learn more
 
@@ -174,8 +189,8 @@ The full list is under "Known limits" in [CHANGELOG.md](CHANGELOG.md).
 
 ## Reference
 
-- [What zpq can do](docs/capabilities.md): reading, filtering, computing, aggregating, writing, ordering, local reads
-  and S3 streaming.
+- [What zpq can do](docs/capabilities.md): reading, filtering, joins, set operations, CTEs, windows, expression depth
+  limits, computing, aggregating, writing, ordering, local reads and S3 streaming.
 - [CLI output contract](docs/cli-output-contract.md) and the full [output format](docs/output-format.md).
 - [Statistics: trust is opt-in](docs/statistics-trust.md).
 - [Bloom filters and dictionaries](docs/bloom-filters-and-dictionaries.md).

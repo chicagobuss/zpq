@@ -50,7 +50,9 @@ the comparison nor its NOT. A side is evaluated only over the rows earlier conju
 divides no zero. No statistic prunes such a comparison yet. LIKE, IN and BETWEEN still take literals on their value
 side, as do FILTER clauses and CASE conditions.
 
-**Set operations** (`zpq query --query`): `UNION [ALL]`, `INTERSECT` and `EXCEPT` of two or more SELECTs, each an ordinary
+**Joins** (`zpq query --query`): N:1 star and snowflake equi-joins over local or S3 Parquet files (`INNER`, `LEFT [OUTER]`, comma join), standalone two-base-table `RIGHT [OUTER] JOIN ... ON`, `SEMI` (`IN (SELECT ...)`, `EXISTS`), `ANTI` (`NOT IN (SELECT ...)`, `NOT EXISTS`), single-column `USING` (two-table `INNER` and `LEFT` joins only), self-joins, composite join keys, and joins over single-table CTEs or derived tables. The probe (fact) side may be a glob or file list; each build (dimension) table is a single Parquet file that must fit in `--max-memory` (`JoinBuildExceedsBudget`, exit 1) and be unique on its join key (`DuplicateBuildKey`, exit 1; for an `INNER` join whose build side has duplicate keys while the probe side is unique, zpq flips the build, refusing `JoinNonUnique`, exit 1, when neither side is unique). A standalone two-base-table `RIGHT [OUTER] JOIN ... ON` normalizes to an N:1 `LEFT` join with the right table preserved as the probe and the left table as the null-supplying unique N:1 build side, under the same single-side `ON`/`WHERE` rules as `LEFT JOIN`: cross-side or preserved-side `ON` predicates refuse as `LeftJoinOn` (exit 1), `WHERE` predicates reading the null-supplying side refuse as `LeftJoinWhere` (exit 1), and duplicate build keys on the left side refuse as `DuplicateBuildKey` (exit 1). Joins read at most 64 tables (`JoinTooManyTables`, exit 1). Refused as `UnsupportedJoin` (exit 1): multi-table or compound `RIGHT JOIN`, `RIGHT JOIN ... USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN`, and non-tree/M:N join shapes. CSV inputs do not join directly (write Parquet first). Non-aggregated row-output joins run as grouped rows held in memory: rows past `--max-memory` refuse as `JoinRowsExceedBudget` (exit 1), `FLOAT` or `DOUBLE` columns among them refuse as `JoinRowsFloat` (exit 1), and `SELECT *` or an unaliased expression refuses as `JoinRowsShape` (exit 2).
+
+**Set operations** (`zpq query --query`): `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` of two or more SELECTs, each an ordinary
 query of its own (a scan, an aggregate, a GROUP BY, a DISTINCT, `SELECT *`), grouped as DuckDB groups them (INTERSECT
 first, then UNION and EXCEPT left to right, parentheses honoured), with the trailing ORDER BY, LIMIT and OFFSET applying to the whole
 result and a parenthesized SELECT keeping its own. The result is named by the first SELECT. NULLs are equal in UNION,
@@ -62,9 +64,9 @@ may not be a file any branch reads, as for a plain query (`BadArgs`, a hard link
 two sides' column types must be equal, or integers of any width (BIGINT), or an integer with a DOUBLE (DOUBLE): any other
 difference is `SetOperationTypes` (a FLOAT with a DOUBLE, DECIMALs of different scales, a DATE with a TIMESTAMP, text with a
 number), a different column count is `SetOperationColumns`, and a BOOLEAN, FLOAT, unsigned-integer or non-microsecond TIMESTAMP column that is
-nullable on one side only, or of another unsigned width, is `SetOperationNullability` or `SetOperationTypes`. `INTERSECT ALL`, `EXCEPT ALL` and `UNION BY NAME` are refused
-(`SetOperationAll`, `SetOperationByName`), as are an ORDER BY or LIMIT before an operator without parentheses
-(`SetOperationOrder`) and a parenthesized combination with its own ORDER BY or LIMIT (`SetOperationNesting`). `--explain`
+nullable on one side only, or of another unsigned width, is `SetOperationNullability` or `SetOperationTypes` (exit 1 once branches have run). `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused
+(`SetOperationAll`, `SetOperationByName`, exit 2), as are an ORDER BY or LIMIT before an operator without parentheses
+(`SetOperationOrder`, exit 2) and a parenthesized combination with its own ORDER BY or LIMIT (`SetOperationNesting`, exit 2). `--explain`
 is not available for them, the in-process SQL requests (libzpq, the service, Lambda) do not carry them yet, and
 `--summary=json` describes the last query. Integers of different widths come out as INT64.
 
@@ -109,21 +111,21 @@ yet, a refusal of the query after its CTEs ran exits 1 (as does any refusal afte
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a
-run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions do. A chain of 993 operators (`a + b + ...`) answers
+run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions do. On the tested constant-foldable chain (`1 + 1 + ...`), 993 operators answer
 and 994 is refused as `QueryTooDeep` (exit 2), as DuckDB refuses it, in a select list, GROUP BY and ORDER BY; a WHERE or QUALIFY
 comparison over the chain is a level of its own, so it holds 992, and a join's `ON a.id = b.id AND b.id < chain` holds 991. A subquery held by an expression (`IN (SELECT ...)`,
 `EXISTS`, a scalar subquery) costs six levels, as it does DuckDB; a derived table, a CTE and the branch of a set operation start
 afresh. The refusal gives the query's own depth. `--max-expression-depth N` raises the limit to N, any whole number from 1; libzpq takes
 it as the `max_expression_depth` option of `zpq_open`, and the service and the Lambda as the operator's `ZPQ_MAX_EXPRESSION_DEPTH`,
 never as a request field (a request that named it could raise its own admission limit); the WASM build keeps the default. It lengthens
-chains only. Parentheses, calls, CASE, subqueries and CTEs are held to what the parser reads (1000 levels) and to the thread's stack
+chains only. Parentheses, calls, CASE, subqueries, CTEs, derived tables and parenthesized set operations are held to what the parser reads (1000 levels, `QueryTooDeep`, exit 2) and to the thread's stack
 whatever N is, so raising it cannot overflow a stack, where DuckDB's setting can; the refusal of a nesting says so and names no flag.
 A long chain is bounded by memory: its text and its tree are drawn from the query's `--max-memory` as it is parsed, and past that it is
 refused with the memory diagnostic before the tree is built. Every entry names that budget: the CLI's `--max-memory` (the available memory when it names none), the request's
 `max_memory` in libzpq and the service, and the request's `max_memory` in the browser build; the unit tests' own two-argument entries alone
 name none, and a parse there is unbounded. A CTE's or a derived table's outer query and a set operation's trailing clauses are the user's own
-text, and are held to both the limit and the budget before the first stage runs. A computed expression is still held to 32 levels until the expression
-core lifts that (`ExpressionTooDeep`), so past 32 only a chain of constants answers. `a // b // c` is written as nested calls and so is
+text, and are held to both the limit and the budget before the first stage runs.
+Remaining limits are not raised by `--max-expression-depth`: lowered/bound computed expressions cap at 32 levels (`ExpressionTooDeep`, exit 2) and share that 32-level budget with filter grouping parentheses across `--filter`, SQL `WHERE` and `CASE` conditions (`FilterTooDeep`, exit 2), so past 32 only a constant-folded chain answers; `HAVING` nesting caps at 32 levels (`FilterTooDeep`, exit 2); arithmetic over aggregates caps at 32 levels (`PostAggregateTooDeep`, exit 2); default unaliased column-name printing caps at 64 levels (`SelectAliasRequired`, exit 2; add an `AS` alias); joins cap at 64 tables (`JoinTooManyTables`, exit 1); and grouping sets cap at 64 (`GroupingSetsTooMany`, exit 2). `a // b // c` is written as nested calls and so is
 refused as nesting, well below the limit. Past 1000, results are checked against DuckDB with its limit and stack raised, against
 PostgreSQL 16 and against exact arithmetic.
 
@@ -189,9 +191,9 @@ turns into a DOUBLE; a frame past 64 bits is `WindowSumOverflow`, as zpq's plain
 (`WindowSumOverflow` past 38 digits; DuckDB errors on some frames that fit), averages
 of integers DOUBLE, finalized as DuckDB does, sums and averages of DOUBLE or FLOAT nullable DOUBLE (widened to binary64 and
 accumulated with Neumaier-compensated `F64Sum` without subtraction across whole-partition, prefix, suffix, and bounded
-sliding frames; deterministic across repeats and worker counts at a given memory setting, with last digits possibly
-differing from DuckDB's segment-tree float sum, and frames of only `-0.0` returning `-0.0` consistently with grouped and
-scalar routes), and averages of a DECIMAL(p, s) a nullable DECIMAL(q, s + q - p), q = min(38, p + 4):
+sliding `ROWS`/`RANGE` frames, including peer ties and `RANGE` offsets; deterministic across repeats and worker counts at a given memory setting for a given execution route, with last digits possibly
+differing across memory settings, routes, or against DuckDB's segment-tree float sum, frames of only `-0.0` returning `-0.0` consistently with grouped and
+scalar routes, and an intermediate-overflow order caveat where identical frame contents can return `Infinity` when summed forward vs a finite sum when summed backward, e.g. `[1e308, 1e308, -1e308]`), and averages of a DECIMAL(p, s) a nullable DECIMAL(q, s + q - p), q = min(38, p + 4):
 the frame's exact sum over its count rounded once, half away from zero, as a bare `avg()` answers it (DuckDB's is a DOUBLE; a
 frame whose sum passes 128 bits still averages). A window call's argument that is a bare `avg()` of a DECIMAL reads that DECIMAL, as an outer query over a CTE
 does. Compared with DuckDB 2.0.0 on fuzzed data (ties, NULL keys and values,
@@ -450,6 +452,8 @@ passes 38 digits answers in JSON and errors with `-o`; avg itself never does. A 
 digits stops the query with an error rather than wrapping or rounding, but only in rows the filter keeps. Filters
 compare a DECIMAL column with a literal exactly, at the column's scale. Arithmetic over a NULL is NULL, for every type,
 as in SQL: `x * 2` is NULL where `x` is, aggregates skip it, and a NULL row raises no overflow or division by zero.
+
+**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (up to 65,536 rows per batch) to stdout or a local `-o` file over the same flat column types as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, and binary); repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and unsupported types refuse before writing. See [output-format.md](output-format.md).
 
 **Parquet version.** `--parquet-version v1|v2` chooses a value-encoding profile; v2 is the default.
 v2 writes a version 2 footer, V1 data pages, PLAIN dictionary pages and RLE_DICTIONARY dictionary data pages;

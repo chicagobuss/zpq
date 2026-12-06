@@ -4,8 +4,8 @@ Moved from the README for 0.5.0. The full output contract is [output-format.md](
 
 Every query emits answer rows as NDJSON by default, including scans, projections, scalar aggregates and grouped
 aggregates. Each line is a row object; scalar aggregates produce one row. `jsonl` remains an alias for `ndjson`.
-`--format json` emits an array of row objects, `--format csv` RFC 4180 CSV, and `--format parquet` Parquet. These
-flags apply to SQL and flag queries alike.
+`--format json` emits an array of row objects, `--format csv` RFC 4180 CSV, `--format arrow` an uncompressed Arrow IPC
+stream, and `--format parquet` Parquet. These flags apply to SQL and flag queries alike.
 
 CSV has a header row, then one row per answer row, for scans and aggregates alike. A NULL is an empty, unquoted field
 and an empty string `""`; a field is quoted when it holds a comma, a quote or a line break. BOOLEAN prints `true` /

@@ -49,7 +49,7 @@ The ranges are checked twice: one that is not two non-negative integers with `st
 `0 < of` and `end <= of`), or an array whose length is not the number of inputs, is `bad_json`/`BadFieldType`
 naming `row_groups`; an `end` past the input's row groups is `engine`/`RowGroupOutOfRange` naming the input.
 The field cannot be combined with `sql`. Statistics pruning,
-Bloom filters and the response's `rows_in`/`row_groups_in` all see only the slice. `tools/serverless/fanout.py`
+Bloom filters and the response's `rows_in`/`row_groups_in` all see only the slice. `zpq fanout`
 splits inputs this way and merges the answers.
 
 ### Partial aggregates for a fan-out coordinator

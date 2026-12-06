@@ -53,7 +53,7 @@ The same `zpq-lambda` binary coordinates events containing `"operation":"fanout"
 
 Events also accept `endpoints`, `sign_endpoints`, `region`, `counts` (or `row_group_counts`), `concurrency`, `order_by` and `limit`. The CLI accepts a complete
 worker request as `--request JSON`. `zig build test-fanout -Doptimize=ReleaseSafe` exercises real worker processes
-behind localhost Runtime and Invoke APIs and compares answers with whole-query execution and DuckDB 2.0.0.
+behind localhost Runtime and Invoke APIs and compares answers with whole-query execution and DuckDB 2.0.
 
 Each response reports planning, scatter, decoding and merge time, transport connection counts and wait time, and
 per-worker issue offsets, Invoke time and request/response bytes. Worker statistics contain execution metadata;

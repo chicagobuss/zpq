@@ -102,8 +102,8 @@ def check_evidence(kind, before, after, case_mode="answer"):
         validate_event_evidence(before, "default")
         validate_event_evidence(after, "disabled")
         return (
-            "declared error parity verified; failure path emits no route-specific marks "
-            "(routes verified by positive twin controls)"
+            "The error and diagnostic matched. The failing query emitted no route-specific marks; "
+            "its execution routes are unverified."
         )
     if kind == "rows_run":
         validate_event_evidence(before, "default")

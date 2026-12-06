@@ -191,6 +191,11 @@ class PathParityControlsTest(unittest.TestCase):
 
     def test_accepts_valid_error_parity_only_as_distinct_parity_only_status(self):
         # Allows the 4-byte PAR1 writer-init header on Parquet error and reports parity_only (NOT verified).
+        expected_evidence = (
+            "The error and diagnostic matched. The failing query emitted no route-specific marks; "
+            "its execution routes are unverified."
+        )
+
         def make_arm(work, is_off):
             ev = VALID_EVENTS if is_off else WORKER_EVENTS
             p = {**ev, "paths": [], "error": "UnexpectedPage", "diag": DECLARED_DIAG_TMPL.format(work=work)}
@@ -199,6 +204,15 @@ class PathParityControlsTest(unittest.TestCase):
         results, summary, stdout = self._run_synthetic(self._error_knob(), make_arm)
         self.assertEqual(results[0]["status"], "parity_only")
         self.assertFalse(results[0]["route_verified"])
+        for fmt in ("json", "parquet"):
+            fmt_rec = results[0]["formats"][fmt]
+            self.assertEqual(fmt_rec["status"], "parity_only")
+            self.assertFalse(fmt_rec["route_verified"])
+            self.assertEqual(fmt_rec["error_parity"], "pass")
+            self.assertEqual(fmt_rec["error"], "UnexpectedPage")
+            self.assertEqual(fmt_rec["expected_error"], "UnexpectedPage")
+            self.assertEqual(fmt_rec["evidence"], expected_evidence)
+            self.assertNotIn("twin", fmt_rec["evidence"].lower())
         self.assertEqual(summary["verified"], 0)
         self.assertEqual(summary["parity_only"], 1)
         self.assertEqual(summary["unverified"], 0)

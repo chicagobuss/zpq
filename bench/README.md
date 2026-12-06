@@ -212,13 +212,17 @@ placement, every engine's sha256 and version, zpq-check's sha256, the cases' has
 A rep whose answer hashes like a validated answer of the same case and engine takes its verdict; anything else is
 judged again. `--resume RUN` continues a run whose pins are unchanged.
 
-`pins.json` holds the exact typed result of a cell whose DuckDB answer is not the reference: a DOUBLE reduction whose
-last bits follow the order it is added in (zpq's order is the one `tools/check/README.md` documents), a DECIMAL `AVG`
+`pins.json` holds the exact typed result of a cell whose DuckDB answer is not the reference: a DOUBLE or FLOAT
+`SUM`/`AVG` reduction pinned to its independently derived exact rational reference, a DECIMAL `AVG`
 (DuckDB returns a DOUBLE; zpq's is a DECIMAL by the 0.7.0 contract) and a DECIMAL product sum the judge's DuckDB query
-casts to DOUBLE. A pin is derived from the file without zpq, and its `why` says the arithmetic. zpq's own arms (the
-control included) answer to the pin through `zpq-check compare`'s `pinned` mode; rival arms keep the case's truth. A pin
-binds to its input's size and Parquet footer digest and to its zpq query's digest, and `suites.cases` refuses to plan a
-case that has drifted from either. `input.sha256` is the whole file's, checked by hand, since a scan would warm a cold lane.
+casts to DOUBLE. A pin is derived from the file without zpq, and its `why` says the arithmetic. For floating-point
+`SUM`/`AVG` exact-reference pins, `zpq-check compare`'s `pinned` mode judges every measured engine independently
+within `|observed − exact| ≤ 4 ULP` of the exact rational at declared `FLOAT`/`DOUBLE` precision while keeping
+non-aggregate floats, keys, non-floats, schemas, row counts, and order exact (allowing near-tie swaps only at a
+top-N cutoff between directly ≤4-ULP peers); legacy exact pins keep zero-ULP equality for `zpq` arms while rivals
+keep the case's truth. A pin binds to its input's size and Parquet footer digest and to its zpq query's digest, and
+`suites.cases` refuses to plan a case that has drifted from either. `input.sha256` is the whole file's, checked by
+hand, since a scan would warm a cold lane.
 
 zpq has no views, so its ClickBench SQL is the query in DuckDB's fair form: create.sql's view and macro written in
 place (`EventDate` as `make_date(EventDate)`, `toDateTime(t)` as `epoch_ms(t * 1000)`); DuckDB and the oracle read

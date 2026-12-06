@@ -57,6 +57,10 @@ pub const Spec = struct {
     /// answer where it is the reference (`pinnedByOracle`).
     rows: ?[]const std.json.Value = null,
     why: ?[]const u8 = null,
+    /// `pinned` exact-reference policy for floating-point SUM/AVG aggregates (ruling 15781940):
+    /// ordered declared column schema and optional float-aggregate tolerance policy.
+    column_types: ?[]const ColumnType = null,
+    float_agg: ?FloatAggPolicy = null,
     /// `tied_rows`: the positions of the ORDER BY columns in the answer. A tie at the cut may pick other rows, never
     /// other ranks: when rows differ by position these columns must still match row by row.
     ranks: ?[]const usize = null,
@@ -67,6 +71,34 @@ pub const Spec = struct {
     decode_status: ?[]const u8 = null,
     /// `conform`: PyArrow cannot read the file (its error holds this), so only zpq's side is checked.
     py_refuses: ?[]const u8 = null,
+};
+
+pub const ColumnType = struct {
+    name: []const u8,
+    type: []const u8,
+};
+
+pub const FloatAggPolicy = struct {
+    max_ulps: u32 = 4,
+    /// Explicitly named FLOAT/DOUBLE SUM/AVG aggregate columns eligible for the ULP bound.
+    columns: []const []const u8,
+    /// Exact rational strings per row for each column in `columns` (parallel to `spec.rows`).
+    exact_rows: []const std.json.Value,
+    /// Optional top-N cutoff policy permitting near-tie substitution only at the top-N boundary.
+    top_n: ?TopNCutoff = null,
+};
+
+pub const TopNCutoff = struct {
+    key_column: []const u8,
+    value_column: []const u8,
+    descending: bool = true,
+    secondary_key_asc: bool = false,
+    peers: []const TopNPeer,
+};
+
+pub const TopNPeer = struct {
+    row: std.json.Value,
+    exact: std.json.Value,
 };
 
 pub const Mean = struct { scale: u16, sum: ?[]const u8 = null, count: ?[]const u8 = null, alias: ?[]const u8 = null };
@@ -1360,10 +1392,13 @@ pub const pinned_by_oracle = builtin.cpu.arch == .x86_64 and builtin.os.tag == .
 
 /// Rows pinned in the case, where the rival readers are known to be wrong (`why` says how). A case with `sql` as well
 /// is also checked as `ordered` against the oracle where that is the reference (`pinned_by_oracle`), so a pin that
-/// stops equalling the reference engine fails there.
+/// stops equalling the reference engine fails there. When `float_agg` is set (ruling 15781940), explicitly named
+/// FLOAT/DOUBLE SUM/AVG aggregate columns are checked against exact rational references within `max_ulps` of exact at
+/// their declared precision, while every other column, key, schema, row count, and ordering remain strictly exact.
 fn modePinned(in: Inputs, spec: Spec) !Reason {
     if (spec.why == null) return error.PinnedRowsNeedAReason;
     const want_rows = spec.rows orelse return error.MissingRows;
+    if (spec.float_agg) |policy| return modePinnedFloatAgg(in, spec, want_rows, policy);
     const z = try zpqRows(in);
     if (z.len != want_rows.len) return fail(in, "zpq={d} rows pinned={d}", .{ z.len, want_rows.len });
     for (z, want_rows, 0..) |row, w, i| {
@@ -1373,6 +1408,16 @@ fn modePinned(in: Inputs, spec: Spec) !Reason {
             "row {d}: {d} columns, pinned {d}",
             .{ i, row.count(), names.len },
         );
+        if (spec.column_types) |cts| {
+            if (cts.len != row.count()) return fail(in, "row {d}: {d} columns, schema {d}", .{ i, row.count(), cts.len });
+            for (row.keys(), cts) |got_name, ct| {
+                if (!std.mem.eql(u8, got_name, ct.name)) return fail(
+                    in,
+                    "row {d}: column {s}, want {s}",
+                    .{ i, got_name, ct.name },
+                );
+            }
+        }
         for (names) |n| {
             const g = try compare.fromZpq(row.get(n) orelse return fail(in, "row {d} lacks {s}", .{ i, n }), .exact);
             const e = try compare.fromZpq(w.object.get(n).?, .exact);
@@ -1383,6 +1428,426 @@ fn modePinned(in: Inputs, spec: Spec) !Reason {
         }
     }
     if (spec.sql != null and pinned_by_oracle) if (try modeOrdered(in, spec)) |why| return fail(in, "oracle: {s}", .{why});
+    return null;
+}
+
+fn parsePinnedExactCell(raw: std.json.Value, ty: []const u8, text_numbers: bool) !Val {
+    if (raw == .null) return .null;
+    var val: Val = undefined;
+    if (compare.isFloatType(ty)) {
+        if (raw == .string) {
+            if (text_numbers or std.mem.eql(u8, raw.string, "NaN") or std.mem.eql(u8, raw.string, "Infinity") or
+                std.mem.eql(u8, raw.string, "-Infinity"))
+            {
+                val = try compare.fromOracle(raw, ty);
+            } else {
+                val = .{ .text = raw.string };
+            }
+        } else {
+            val = try compare.fromZpq(raw, compare.laneOf(ty));
+        }
+    } else if (raw == .string and text_numbers and
+        (isIntegerType(ty) or std.ascii.startsWithIgnoreCase(ty, "DECIMAL")))
+    {
+        val = try compare.fromOracle(raw, ty);
+    } else {
+        val = try compare.fromZpq(raw, .exact);
+    }
+    if (std.ascii.eqlIgnoreCase(ty, "DATE")) {
+        return toEpoch(val, ty) catch val;
+    }
+    if (timestampUnit(ty)) |per_second| {
+        return timestampIn(val, per_second) catch val;
+    }
+    return val;
+}
+
+fn checkPinnedFloatAggRow(
+    in: Inputs,
+    row: std.json.ObjectMap,
+    want_row: std.json.Value,
+    exact_row: std.json.Value,
+    col_types: []const ColumnType,
+    is_float_agg: []const bool,
+    float_prec: []const ?compare.FloatPrecision,
+    max_ulps: u32,
+    text_numbers: bool,
+    row_idx: usize,
+) !Reason {
+    for (col_types, 0..) |ct, c| {
+        const got_raw = row.get(ct.name) orelse return fail(in, "row {d} lacks {s}", .{ row_idx, ct.name });
+        if (is_float_agg[c]) {
+            const exact_v = exact_row.object.get(ct.name) orelse return error.MissingExactRef;
+            if (exact_v == .null) {
+                if (got_raw != .null) {
+                    const g = try compare.fromZpq(got_raw, compare.laneOf(ct.type));
+                    return fail(in, "row {d} {s}: got={s} exact=null", .{ row_idx, ct.name, compare.show(in.arena, g) });
+                }
+                continue;
+            }
+            if (exact_v != .string) return error.BadExactRef;
+            const exact_text = exact_v.string;
+            if (std.mem.eql(u8, exact_text, "NaN") or std.mem.eql(u8, exact_text, "Infinity") or
+                std.mem.eql(u8, exact_text, "-Infinity"))
+            {
+                const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch
+                    return fail(in, "row {d} {s}: bad non-finite value", .{ row_idx, ct.name });
+                const e = try compare.fromOracle(.{ .string = exact_text }, ct.type);
+                if (!compare.same(g, e)) return fail(in, "row {d} {s}: got={s} exact={s}", .{
+                    row_idx, ct.name, compare.show(in.arena, g), exact_text,
+                });
+                continue;
+            }
+            const ok = try compare.observedWithinUlps(
+                in.arena,
+                got_raw,
+                exact_text,
+                float_prec[c].?,
+                max_ulps,
+                text_numbers,
+            );
+            if (!ok) {
+                const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch Val{ .text = "<bad>" };
+                return fail(in, "row {d} {s}: got={s} outside {d} ULP of exact={s}", .{
+                    row_idx, ct.name, compare.show(in.arena, g), max_ulps, exact_text,
+                });
+            }
+        } else {
+            const want_raw = want_row.object.get(ct.name) orelse return error.MissingPinnedColumn;
+            const g = parsePinnedExactCell(got_raw, ct.type, text_numbers) catch
+                return fail(in, "row {d} {s}: bad value for {s}", .{ row_idx, ct.name, ct.type });
+            const e = try parsePinnedExactCell(want_raw, ct.type, false);
+            if (!compare.same(g, e)) return fail(in, "row {d} {s}: got={s} pinned={s}", .{
+                row_idx, ct.name, compare.show(in.arena, g), compare.show(in.arena, e),
+            });
+        }
+    }
+    return null;
+}
+
+fn compareKeyOrder(a: Val, b: Val) !std.math.Order {
+    if (a == .null and b == .null) return .eq;
+    if (a == .null) return .gt; // NULLS LAST
+    if (b == .null) return .lt;
+    if (a == .int and b == .int) return std.math.order(a.int, b.int);
+    if (a == .text and b == .text) return std.mem.order(u8, a.text, b.text);
+    if (a == .boolean and b == .boolean) return std.math.order(@intFromBool(a.boolean), @intFromBool(b.boolean));
+    return error.UnsupportedSecondaryKeyType;
+}
+
+const TopNCandidate = struct {
+    key_canon: []const u8,
+    key_val: Val,
+    row: std.json.Value,
+    exact: std.json.Value,
+    exact_val: ?compare.Rational,
+    in_want: bool,
+    is_boundary_peer: bool = false,
+};
+
+fn sortCandidatesByExactAsc(arena: Allocator, items: []*const TopNCandidate) !void {
+    // Insertion sort (small boundary peer sets); avoids hiding allocator errors in std.mem.sort comparator.
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const cur = items[i];
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const ord = try compare.rationalCmp(arena, items[j - 1].exact_val.?, cur.exact_val.?);
+            if (ord != .gt) break;
+            items[j] = items[j - 1];
+        }
+        items[j] = cur;
+    }
+}
+
+fn modePinnedFloatAgg(in: Inputs, spec: Spec, want_rows: []const std.json.Value, policy: FloatAggPolicy) !Reason {
+    const col_types = spec.column_types orelse return error.MissingColumnTypes;
+    if (col_types.len == 0) return error.MissingColumnTypes;
+    if (policy.exact_rows.len != want_rows.len) return error.ExactRowsLengthMismatch;
+
+    const is_float_agg = try in.arena.alloc(bool, col_types.len);
+    const float_prec = try in.arena.alloc(?compare.FloatPrecision, col_types.len);
+    @memset(is_float_agg, false);
+    for (col_types, 0..) |ct, c| float_prec[c] = compare.floatPrecisionOf(ct.type);
+
+    for (policy.columns) |col_name| {
+        const idx = for (col_types, 0..) |ct, c| {
+            if (std.mem.eql(u8, ct.name, col_name)) break c;
+        } else return error.UnknownFloatAggColumn;
+        if (float_prec[idx] == null) return error.NonFloatAggColumn;
+        is_float_agg[idx] = true;
+    }
+
+    const z = try zpqRows(in);
+    if (z.len != want_rows.len) return fail(in, "zpq={d} rows pinned={d}", .{ z.len, want_rows.len });
+
+    // Strict schema check: exact column count, names, and column order on every row.
+    for (z, 0..) |row, i| {
+        const keys = row.keys();
+        if (keys.len != col_types.len) return fail(in, "row {d}: {d} columns, want {d}", .{ i, keys.len, col_types.len });
+        for (keys, col_types) |got_name, ct| {
+            if (!std.mem.eql(u8, got_name, ct.name)) return fail(
+                in,
+                "row {d}: column {s}, want {s}",
+                .{ i, got_name, ct.name },
+            );
+        }
+    }
+
+    if (policy.top_n == null) {
+        for (z, want_rows, policy.exact_rows, 0..) |row, w, ex, i| {
+            if (try checkPinnedFloatAggRow(
+                in,
+                row,
+                w,
+                ex,
+                col_types,
+                is_float_agg,
+                float_prec,
+                policy.max_ulps,
+                spec.text_numbers,
+                i,
+            )) |why| return why;
+        }
+        return null;
+    }
+
+    const top_n = policy.top_n.?;
+    if (want_rows.len == 0) return null;
+
+    const key_idx = for (col_types, 0..) |ct, c| {
+        if (std.mem.eql(u8, ct.name, top_n.key_column)) break c;
+    } else return error.UnknownTopNKeyColumn;
+    const val_idx = for (col_types, 0..) |ct, c| {
+        if (std.mem.eql(u8, ct.name, top_n.value_column)) break c;
+    } else return error.UnknownTopNValueColumn;
+    if (!is_float_agg[val_idx]) return error.TopNValueMustBeFloatAgg;
+    const val_prec = float_prec[val_idx].?;
+    const key_ty = col_types[key_idx].type;
+
+    var cand_map = std.StringHashMap(*TopNCandidate).init(in.arena);
+    const want_cands = try in.arena.alloc(*TopNCandidate, want_rows.len);
+
+    for (want_rows, policy.exact_rows, 0..) |w, ex, i| {
+        const key_raw = w.object.get(top_n.key_column) orelse return error.MissingPinnedColumn;
+        const key_val = try parsePinnedExactCell(key_raw, key_ty, false);
+        const key_canon = try compare.canon(in.arena, key_val);
+        const ex_val_raw = ex.object.get(top_n.value_column) orelse return error.MissingExactRef;
+        const exact_val: ?compare.Rational = switch (ex_val_raw) {
+            .null => null,
+            .string => |s| try compare.parseRational(in.arena, s),
+            else => return error.BadExactRef,
+        };
+        const cand = try in.arena.create(TopNCandidate);
+        cand.* = .{
+            .key_canon = key_canon,
+            .key_val = key_val,
+            .row = w,
+            .exact = ex,
+            .exact_val = exact_val,
+            .in_want = true,
+        };
+        want_cands[i] = cand;
+        try cand_map.put(key_canon, cand);
+    }
+
+    const cutoff_exact = want_cands[want_cands.len - 1].exact_val orelse return error.MissingCutoffExact;
+
+    // Register authorized independent peer candidates.
+    for (top_n.peers) |peer| {
+        const key_raw = peer.row.object.get(top_n.key_column) orelse return error.MissingPinnedColumn;
+        const key_val = try parsePinnedExactCell(key_raw, key_ty, false);
+        const key_canon = try compare.canon(in.arena, key_val);
+        if (cand_map.contains(key_canon)) continue;
+        const ex_val_raw = peer.exact.object.get(top_n.value_column) orelse return error.MissingExactRef;
+        const exact_val: ?compare.Rational = switch (ex_val_raw) {
+            .null => null,
+            .string => |s| try compare.parseRational(in.arena, s),
+            else => return error.BadExactRef,
+        };
+        const cand = try in.arena.create(TopNCandidate);
+        cand.* = .{
+            .key_canon = key_canon,
+            .key_val = key_val,
+            .row = peer.row,
+            .exact = peer.exact,
+            .exact_val = exact_val,
+            .in_want = false,
+        };
+        try cand_map.put(key_canon, cand);
+    }
+
+    // Mark boundary peers: exact value within `max_ulps` of the exact cutoff.
+    var cand_it = cand_map.valueIterator();
+    while (cand_it.next()) |cand_ptr| {
+        const cand = cand_ptr.*;
+        if (cand.exact_val) |ev| {
+            cand.is_boundary_peer = try compare.rationalsWithinUlps(
+                in.arena,
+                ev,
+                cutoff_exact,
+                val_prec,
+                policy.max_ulps,
+            );
+        }
+    }
+
+    // Mandatory interior prefix: all exact top-N rows strictly outside the cutoff peer band.
+    var mandatory: std.ArrayList(*const TopNCandidate) = .empty;
+    var seen_peer = false;
+    for (want_cands) |cand| {
+        if (cand.is_boundary_peer) {
+            seen_peer = true;
+        } else {
+            if (seen_peer) return error.NonContiguousBoundaryBand;
+            try mandatory.append(in.arena, cand);
+        }
+    }
+    const m_len = mandatory.items.len;
+
+    // Validate observed rows: membership, uniqueness, per-cell values, and displayed SQL order.
+    var seen_keys = std.StringHashMap(void).init(in.arena);
+    const obs_cands = try in.arena.alloc(*const TopNCandidate, z.len);
+    const obs_disp_vals = try in.arena.alloc(?f64, z.len);
+
+    for (z, 0..) |row, i| {
+        const key_raw = row.get(top_n.key_column).?;
+        const key_val = parsePinnedExactCell(key_raw, key_ty, spec.text_numbers) catch
+            return fail(in, "row {d} {s}: bad key value", .{ i, top_n.key_column });
+        const key_canon = try compare.canon(in.arena, key_val);
+        if (seen_keys.contains(key_canon)) return fail(in, "row {d}: duplicate key {s}", .{ i, key_canon });
+        try seen_keys.put(key_canon, {});
+
+        const cand = cand_map.get(key_canon) orelse return fail(
+            in,
+            "row {d}: unauthorized group {s}",
+            .{ i, compare.show(in.arena, key_val) },
+        );
+        if (!cand.in_want and !cand.is_boundary_peer) return fail(
+            in,
+            "row {d}: non-boundary peer {s} outside {d} ULP of cutoff",
+            .{ i, compare.show(in.arena, key_val), policy.max_ulps },
+        );
+        if (try checkPinnedFloatAggRow(
+            in,
+            row,
+            cand.row,
+            cand.exact,
+            col_types,
+            is_float_agg,
+            float_prec,
+            policy.max_ulps,
+            spec.text_numbers,
+            i,
+        )) |why| return why;
+
+        obs_cands[i] = cand;
+        obs_disp_vals[i] = compare.parseObservedFloat(row.get(top_n.value_column).?, val_prec, spec.text_numbers) catch
+            return fail(in, "row {d} {s}: non-finite displayed rank value", .{ i, top_n.value_column });
+
+        if (i > 0) {
+            const prev_v = obs_disp_vals[i - 1];
+            const cur_v = obs_disp_vals[i];
+            if (prev_v == null and cur_v != null) return fail(in, "row {d}: NULL ranked before finite value", .{i});
+            if (prev_v != null and cur_v != null) {
+                const a_f = prev_v.?;
+                const b_f = cur_v.?;
+                const bad_val_order = if (top_n.descending) a_f < b_f else a_f > b_f;
+                if (bad_val_order) return fail(in, "row {d}: displayed order violated on {s}", .{ i, top_n.value_column });
+                if (top_n.secondary_key_asc and a_f == b_f) {
+                    const kord = try compareKeyOrder(obs_cands[i - 1].key_val, obs_cands[i].key_val);
+                    if (kord != .lt) return fail(in, "row {d}: displayed secondary key order violated on {s}", .{
+                        i, top_n.key_column,
+                    });
+                }
+            }
+        }
+    }
+
+    // Check mandatory interior prefix placement and strict interior order (no interior swaps).
+    for (0..m_len) |i| {
+        if (obs_cands[i].is_boundary_peer) return fail(in, "row {d}: boundary peer placed ahead of mandatory interior", .{i});
+        if (top_n.secondary_key_asc) {
+            if (!std.mem.eql(u8, obs_cands[i].key_canon, mandatory.items[i].key_canon)) {
+                return fail(in, "row {d}: interior key {s}, want {s}", .{
+                    i, compare.show(in.arena, obs_cands[i].key_val), compare.show(in.arena, mandatory.items[i].key_val),
+                });
+            }
+        } else {
+            const got_ev = obs_cands[i].exact_val orelse return fail(in, "row {d}: missing exact rank value", .{i});
+            const want_ev = mandatory.items[i].exact_val orelse return fail(in, "row {d}: missing exact rank value", .{i});
+            if ((try compare.rationalCmp(in.arena, got_ev, want_ev)) != .eq) {
+                return fail(in, "row {d}: interior rank mismatch for key {s}", .{
+                    i, compare.show(in.arena, obs_cands[i].key_val),
+                });
+            }
+        }
+    }
+
+    // Every mandatory group must be present (since keys are unique and obs[0..m_len] are all non-boundary-peers,
+    // verify none are missing).
+    for (mandatory.items) |mc| {
+        if (!seen_keys.contains(mc.key_canon)) return fail(in, "missing mandatory group {s}", .{
+            compare.show(in.arena, mc.key_val),
+        });
+    }
+
+    // Check boundary peer swaps (direct pairwise <= max_ulps, preventing transitive widening) and boundary order.
+    var entered: std.ArrayList(*const TopNCandidate) = .empty;
+    var displaced: std.ArrayList(*const TopNCandidate) = .empty;
+    for (obs_cands[m_len..]) |cand| {
+        if (!cand.is_boundary_peer) return fail(in, "boundary suffix contains non-peer {s}", .{
+            compare.show(in.arena, cand.key_val),
+        });
+        if (!cand.in_want) try entered.append(in.arena, cand);
+    }
+    for (want_cands[m_len..]) |cand| {
+        if (!seen_keys.contains(cand.key_canon)) try displaced.append(in.arena, cand);
+    }
+    if (entered.items.len != displaced.items.len) return fail(in, "boundary swap count mismatch", .{});
+    try sortCandidatesByExactAsc(in.arena, entered.items);
+    try sortCandidatesByExactAsc(in.arena, displaced.items);
+    for (entered.items, displaced.items) |inc, out| {
+        const ok = try compare.rationalsWithinUlps(
+            in.arena,
+            inc.exact_val.?,
+            out.exact_val.?,
+            val_prec,
+            policy.max_ulps,
+        );
+        if (!ok) return fail(in, "boundary swap {s} <-> {s} exceeds {d} ULP", .{
+            compare.show(in.arena, inc.key_val), compare.show(in.arena, out.key_val), policy.max_ulps,
+        });
+    }
+
+    // Pairwise order within the boundary suffix: inversions permitted only for direct <= max_ulps peers,
+    // and exact ties must still respect secondary_key_asc when declared.
+    for (m_len..z.len) |i| {
+        for (i + 1..z.len) |j| {
+            const x = obs_cands[i].exact_val.?;
+            const y = obs_cands[j].exact_val.?;
+            const ord = try compare.rationalCmp(in.arena, x, y);
+            const inverted = if (top_n.descending) ord == .lt else ord == .gt;
+            if (inverted) {
+                if (!try compare.rationalsWithinUlps(in.arena, x, y, val_prec, policy.max_ulps)) {
+                    return fail(in, "boundary order inversion {s} before {s} exceeds {d} ULP", .{
+                        compare.show(in.arena, obs_cands[i].key_val),
+                        compare.show(in.arena, obs_cands[j].key_val),
+                        policy.max_ulps,
+                    });
+                }
+            }
+            if (top_n.secondary_key_asc and ord == .eq) {
+                if ((try compareKeyOrder(obs_cands[i].key_val, obs_cands[j].key_val)) != .lt) {
+                    return fail(in, "boundary exact tie violates secondary key order: {s} before {s}", .{
+                        compare.show(in.arena, obs_cands[i].key_val),
+                        compare.show(in.arena, obs_cands[j].key_val),
+                    });
+                }
+            }
+        }
+    }
+
     return null;
 }
 

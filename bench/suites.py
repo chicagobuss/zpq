@@ -458,7 +458,11 @@ def pin(planned):
         if c["inputs"] != [str(path)] or (path.stat().st_size, footer_sha256(path), query_sha256(c)) != (
                 p["input"]["bytes"], p["input"]["footer_sha256"], p["query_sha256"]):
             raise SystemExit(f"bench: the pin for {c['id']} no longer describes its input file or query")
-        c["pin"] = {"rows": dumps(p["rows"]), "why": p["why"]}
+        entry = {"rows": dumps(p["rows"]), "why": p["why"]}
+        if "float_agg" in p:
+            entry["column_types"] = [{"name": k, "type": v} for k, v in p["types"].items()]
+            entry["float_agg"] = p["float_agg"]
+        c["pin"] = entry
     return planned
 
 

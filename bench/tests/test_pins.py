@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from bench import lane, suites
@@ -62,16 +63,50 @@ class Pins(unittest.TestCase):
                         self.assertEqual((ty, type(v)), ("VARCHAR", str), (id_, name))
 
     def test_a_zpq_arm_of_a_pinned_cell_answers_to_the_pin_and_every_other_arm_to_the_truth(self):
-        case = planned()["pdsh/publisher-sf1/6"]
-        truth = case["truth"]
+        # Legacy exact DECIMAL pin: zpq arms answer to the pin, rivals keep the case's truth.
+        legacy_case = planned()["reads-sf1/li_snappy/LS2_q6"]
+        truth = legacy_case["truth"]
         old = {"compare": truth["mode"], "sql": truth["sql"], "setup": truth["setup"], "ranks": truth["ranks"]}
-        self.assertEqual(lane.spec(case, "zpq"), {**old, "text_numbers": False})  # no pin attached: nothing changes
-        case["pin"] = {"rows": suites.dumps(pins()[case["id"]]["rows"]), "why": "w"}
-        pinned = lane.spec(case, "zpq")
+        self.assertEqual(lane.spec(legacy_case, "zpq"), {**old, "text_numbers": False})
+        legacy_case["pin"] = {"rows": suites.dumps(pins()[legacy_case["id"]]["rows"]), "why": "w"}
+        pinned = lane.spec(legacy_case, "zpq")
         self.assertEqual((pinned["compare"], pinned["why"], "sql" in pinned), ("pinned", "w", False))
-        self.assertEqual(json.loads(pinned["rows"], parse_float=Decimal), pins()[case["id"]]["rows"])
-        self.assertEqual(lane.spec(case, "duckdb"), {**old, "text_numbers": True})
-        self.assertEqual(lane.spec(case, "polars"), {**old, "text_numbers": False})
+        self.assertEqual(json.loads(pinned["rows"], parse_float=Decimal), pins()[legacy_case["id"]]["rows"])
+        self.assertEqual(lane.spec(legacy_case, "duckdb"), {**old, "text_numbers": True})
+        self.assertEqual(lane.spec(legacy_case, "polars"), {**old, "text_numbers": False})
+
+        # Exact-reference float-aggregate pin: every measured engine answers to the same independent exact truth.
+        float_case = planned()["pdsh/publisher-sf1/6"]
+        p = pins()[float_case["id"]]
+        float_case["pin"] = {
+            "rows": suites.dumps(p["rows"]),
+            "why": p["why"],
+            "column_types": [{"name": k, "type": v} for k, v in p["types"].items()],
+            "float_agg": p["float_agg"],
+        }
+        for kind, expect_text_numbers in (("zpq", False), ("duckdb", True), ("polars", False)):
+            sp = lane.spec(float_case, kind)
+            self.assertEqual(sp["compare"], "pinned", kind)
+            self.assertEqual(sp["text_numbers"], expect_text_numbers, kind)
+            self.assertEqual(sp["float_agg"], p["float_agg"], kind)
+            self.assertNotIn("sql", sp, kind)
+
+    def test_float_agg_pins_carry_exact_rationals_consistent_with_typed_rows(self):
+        all_pins = pins()
+        float_ids = {"pdsh/publisher-sf1/1", "pdsh/publisher-sf1/6", "pdsh/publisher-sf10/1",
+                     "pdsh/publisher-sf10/6", "pdsh/ours-snappy-sf30/1", "pdsh/ours-snappy-sf30/6"}
+        for id_, p in all_pins.items():
+            if id_ not in float_ids:
+                self.assertNotIn("float_agg", p, id_)
+                continue
+            fa = p["float_agg"]
+            self.assertEqual(fa["max_ulps"], 4, id_)
+            self.assertEqual(len(fa["exact_rows"]), len(p["rows"]), id_)
+            for col in fa["columns"]:
+                self.assertIn(p["types"][col], ("DOUBLE", "FLOAT", "REAL"), (id_, col))
+            for row, er in zip(p["rows"], fa["exact_rows"], strict=True):
+                for col in fa["columns"]:
+                    self.assertEqual(float(Fraction(er[col])), float(row[col]), (id_, col))
 
     def test_the_request_to_the_judge_keeps_every_digit_of_a_pinned_decimal(self):
         digits = Decimal("559276670892.116819")  # eighteen digits: a float holds fifteen to seventeen
@@ -309,6 +344,278 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                 ok_dec, reason_dec = judge(case, ans_dec_float, parquet=False, kind="zpq")
                 self.assertFalse(ok_dec)
                 self.assertTrue(reason_dec)
+            finally:
+                judge.close()
+
+    def test_float_agg_exact_reference_boundaries_types_schema_and_nonfloats(self):
+        import math
+        import os
+        import struct
+        import sys
+        import tempfile
+        from bench import lane
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+
+        def f64_step(x, steps):
+            bits = struct.unpack(">Q", struct.pack(">d", x))[0]
+            return struct.unpack(">d", struct.pack(">Q", bits + steps))[0]
+
+        def f32_step(x, steps):
+            bits = struct.unpack(">I", struct.pack(">f", x))[0]
+            return struct.unpack(">f", struct.pack(">I", bits + steps))[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "f.parquet"
+            fixture.write_bytes(b"PAR1")
+
+            def write_ans(name, rows):
+                p = td_path / f"{name}.jsonl"
+                p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+                return p
+
+            # 1. Exact 4-ULP pass / 5-ULP fail on DOUBLE + exact non-aggregate DOUBLE + exact BIGINT/VARCHAR/TIMESTAMP
+            exact_mid = "22517998136852482/22517998136852480"  # 1 + 0.4 * 2^-52 (rounds to 1.0)
+            case = {
+                "id": "float_agg/basic",
+                "inputs": [str(fixture)],
+                "pin": {
+                    "rows": suites.dumps([{
+                        "k": "A", "cnt": 42, "ts": 1769321930362132,
+                        "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0,
+                    }]),
+                    "why": "ruling 15781940 test",
+                    "column_types": [
+                        {"name": "k", "type": "VARCHAR"},
+                        {"name": "cnt", "type": "BIGINT"},
+                        {"name": "ts", "type": "TIMESTAMP"},
+                        {"name": "agg_d", "type": "DOUBLE"},
+                        {"name": "agg_f", "type": "FLOAT"},
+                        {"name": "nonagg_d", "type": "DOUBLE"},
+                    ],
+                    "float_agg": {
+                        "max_ulps": 4,
+                        "columns": ["agg_d", "agg_f"],
+                        "exact_rows": [{"agg_d": exact_mid, "agg_f": "1/1"}],
+                    },
+                },
+            }
+
+            judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
+            try:
+                base = {"k": "A", "cnt": 42, "ts": 1769321930362132, "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0}
+                # Pass at exactly +4 ULP (f64) and +4 ULP (f32)
+                ok4, why4 = judge(case, write_ans("ok4", [{**base, "agg_d": f64_step(1.0, 4), "agg_f": f32_step(1.0, 4)}]), False, "zpq")
+                self.assertTrue(ok4, why4)
+
+                # Fail at +5 ULP (f64)
+                ok5d, _ = judge(case, write_ans("ok5d", [{**base, "agg_d": f64_step(1.0, 5)}]), False, "zpq")
+                self.assertFalse(ok5d)
+
+                # Fail at +5 ULP (f32)
+                ok5f, _ = judge(case, write_ans("ok5f", [{**base, "agg_f": f32_step(1.0, 5)}]), False, "zpq")
+                self.assertFalse(ok5f)
+
+                # Exact-rational midpoint boundary: 1.0 - 4*2^-52 is 4.4 ULP from exact_mid -> MUST FAIL
+                # whereas 1.0 - 3.5*2^-52 is 3.9 ULP from exact_mid -> MUST PASS.
+                ok_mid_fail, _ = judge(case, write_ans("mid_fail", [{**base, "agg_d": f64_step(1.0, -8)}]), False, "zpq")
+                self.assertFalse(ok_mid_fail)
+                ok_mid_pass, why_mp = judge(case, write_ans("mid_pass", [{**base, "agg_d": f64_step(1.0, -7)}]), False, "zpq")
+                self.assertTrue(ok_mid_pass, why_mp)
+
+                # Declared FLOAT value (+4 f32 ULP) MUST FAIL if tested against a DOUBLE column
+                ok_prec, _ = judge(case, write_ans("prec", [{**base, "agg_d": f32_step(1.0, 4)}]), False, "zpq")
+                self.assertFalse(ok_prec)
+
+                # Non-aggregate float column MUST stay exact (1 ULP fails)
+                ok_nonagg, _ = judge(case, write_ans("nonagg", [{**base, "nonagg_d": math.nextafter(2.0, 3.0)}]), False, "zpq")
+                self.assertFalse(ok_nonagg)
+
+                # Exact non-float failures: BIGINT, VARCHAR, TIMESTAMP
+                ok_int, _ = judge(case, write_ans("int", [{**base, "cnt": 43}]), False, "zpq")
+                self.assertFalse(ok_int)
+                ok_str, _ = judge(case, write_ans("str", [{**base, "k": "B"}]), False, "zpq")
+                self.assertFalse(ok_str)
+                ok_ts, _ = judge(case, write_ans("ts", [{**base, "ts": 1769321930362133}]), False, "zpq")
+                self.assertFalse(ok_ts)
+
+                # DuckDB HUGEINT string & ISO timestamp pass for kind="duckdb"; string int FAILS for kind="zpq"
+                duck_row = {**base, "cnt": "42", "ts": "2026-01-25 06:18:50.362132"}
+                ok_duck, why_duck = judge(case, write_ans("duck", [duck_row]), False, "duckdb")
+                self.assertTrue(ok_duck, why_duck)
+                ok_zpq_str_int, _ = judge(case, write_ans("zpq_str_int", [duck_row]), False, "zpq")
+                self.assertFalse(ok_zpq_str_int)
+
+                # Schema failures: wrong column order, renamed column, extra/missing column, wrong row count
+                reordered = {"cnt": 42, "k": "A", "ts": 1769321930362132, "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0}
+                ok_col_order, _ = judge(case, write_ans("col_order", [reordered]), False, "zpq")
+                self.assertFalse(ok_col_order)
+                renamed = {"key": "A", "cnt": 42, "ts": 1769321930362132, "agg_d": 1.0, "agg_f": 1.0, "nonagg_d": 2.0}
+                ok_col_name, _ = judge(case, write_ans("col_name", [renamed]), False, "zpq")
+                self.assertFalse(ok_col_name)
+                ok_row_cnt, _ = judge(case, write_ans("row_cnt", [base, base]), False, "zpq")
+                self.assertFalse(ok_row_cnt)
+            finally:
+                judge.close()
+
+    def test_float_agg_top_n_cutoff_vs_interior_ties_and_order(self):
+        import os
+        import struct
+        import sys
+        import tempfile
+        from bench import lane
+
+        root = Path(__file__).resolve().parents[2]
+        env_bin = os.environ.get("ZPQ_CHECK_BIN")
+        zpq_check = Path(env_bin) if env_bin else root / "zig-out/bin/zpq-check"
+        self.assertTrue(zpq_check.is_file(), f"missing zpq-check binary: {zpq_check}")
+        cpus = sorted(os.sched_getaffinity(0))[:1] if hasattr(os, "sched_getaffinity") else [0]
+
+        def f64_step(x, steps):
+            bits = struct.unpack(">Q", struct.pack(">d", x))[0]
+            return struct.unpack(">d", struct.pack(">Q", bits + steps))[0]
+
+        def rat_1_5_step(steps):
+            # 1.5 + steps * 2^-52 (strictly inside binade [1.0, 2.0), so ulp = 2^-52 on both sides).
+            d = 1 << 52
+            return f"{(3 * d) // 2 + steps}/{d}"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture = td_path / "f.parquet"
+            fixture.write_bytes(b"PAR1")
+
+            def write_ans(name, rows):
+                p = td_path / f"{name}.jsonl"
+                p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+                return p
+
+            # Top-4 descending:
+            #   row 0: k=10, exact = 2.0 (exact tie with k=20)
+            #   row 1: k=20, exact = 2.0 (exact tie with k=10)
+            #   row 2: k=30, exact = 1.5 + 3 ULP (within 4 ULP of cutoff 1.5)
+            #   row 3: k=40, exact = 1.5 (CUTOFF)
+            # Outside peers:
+            #   k=50: exact = 1.5 - 3 ULP (within 4 ULP of cutoff 1.5 -> direct peer of k=40, NOT direct peer of k=30 [6 ULP]!)
+            #   k=60: exact = 1.5 - 5 ULP (> 4 ULP from cutoff -> NEVER eligible!)
+            want_rows = [
+                {"k": 10, "s": 2.0},
+                {"k": 20, "s": 2.0},
+                {"k": 30, "s": f64_step(1.5, 3)},
+                {"k": 40, "s": 1.5},
+            ]
+            exact_rows = [
+                {"s": "2/1"},
+                {"s": "2/1"},
+                {"s": rat_1_5_step(3)},
+                {"s": "3/2"},
+            ]
+            peers = [
+                {"row": {"k": 50, "s": f64_step(1.5, -3)}, "exact": {"s": rat_1_5_step(-3)}},
+                {"row": {"k": 60, "s": f64_step(1.5, -5)}, "exact": {"s": rat_1_5_step(-5)}},
+            ]
+
+            def make_case(secondary):
+                return {
+                    "id": f"topn/sec_{secondary}",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps(want_rows),
+                        "why": "top-N cutoff vs interior tie test",
+                        "column_types": [{"name": "k", "type": "BIGINT"}, {"name": "s", "type": "DOUBLE"}],
+                        "float_agg": {
+                            "max_ulps": 4,
+                            "columns": ["s"],
+                            "exact_rows": exact_rows,
+                            "top_n": {
+                                "key_column": "k",
+                                "value_column": "s",
+                                "descending": True,
+                                "secondary_key_asc": secondary,
+                                "peers": peers,
+                            },
+                        },
+                    },
+                }
+
+            case_sec = make_case(True)
+            case_nosec = make_case(False)
+            judge = lane.Judge(zpq_check, "missing-duckdb", sys.executable, cpus, None)
+            try:
+                # 1. Exact top-4 passes
+                ok, why = judge(case_sec, write_ans("exact", want_rows), False, "zpq")
+                self.assertTrue(ok, why)
+
+                # 2. Authorized cutoff substitution: k=50 replaces k=40 (3 ULP apart) -> PASS
+                sub_ok = want_rows[:3] + [{"k": 50, "s": f64_step(1.5, -3)}]
+                ok_sub, why_sub = judge(case_sec, write_ans("sub_ok", sub_ok), False, "zpq")
+                self.assertTrue(ok_sub, why_sub)
+
+                # 3. Unauthorized cutoff substitution: k=60 (5 ULP below cutoff) -> FAIL
+                sub_far = want_rows[:3] + [{"k": 60, "s": f64_step(1.5, -5)}]
+                ok_far, _ = judge(case_sec, write_ans("sub_far", sub_far), False, "zpq")
+                self.assertFalse(ok_far)
+
+                # 4. Transitive widening blocked: k=50 (1.5 - 3 ULP) replacing k=30 (1.5 + 3 ULP) -> 6 ULP apart -> FAIL
+                sub_wide = [want_rows[0], want_rows[1], {"k": 40, "s": 1.5}, {"k": 50, "s": f64_step(1.5, -3)}]
+                ok_wide, _ = judge(case_sec, write_ans("sub_wide", sub_wide), False, "zpq")
+                self.assertFalse(ok_wide)
+
+                # 5. Interior exact tie reorder WITH secondary key (k=20 before k=10) -> FAIL
+                int_tie = [want_rows[1], want_rows[0], want_rows[2], want_rows[3]]
+                ok_int_sec, _ = judge(case_sec, write_ans("int_sec", int_tie), False, "zpq")
+                self.assertFalse(ok_int_sec)
+
+                # 6. Interior exact tie reorder WITHOUT secondary key -> PASS
+                ok_int_nosec, why_in = judge(case_nosec, write_ans("int_nosec", int_tie), False, "zpq")
+                self.assertTrue(ok_int_nosec, why_in)
+
+                # 7. Interior non-tie swap (even 1 ULP apart above cutoff) -> FAIL even without secondary key
+                int_nontie_case = {
+                    "id": "topn/int_nontie",
+                    "inputs": [str(fixture)],
+                    "pin": {
+                        "rows": suites.dumps([
+                            {"k": 1, "s": f64_step(1.5, 1)},
+                            {"k": 2, "s": 1.5},
+                            {"k": 3, "s": 1.0},
+                        ]),
+                        "why": "interior near-tie cannot swap",
+                        "column_types": [{"name": "k", "type": "BIGINT"}, {"name": "s", "type": "DOUBLE"}],
+                        "float_agg": {
+                            "max_ulps": 4,
+                            "columns": ["s"],
+                            "exact_rows": [{"s": rat_1_5_step(1)}, {"s": "3/2"}, {"s": "1/1"}],
+                            "top_n": {
+                                "key_column": "k", "value_column": "s",
+                                "descending": True, "secondary_key_asc": False, "peers": [],
+                            },
+                        },
+                    },
+                }
+                swapped_int = [{"k": 2, "s": f64_step(1.5, 1)}, {"k": 1, "s": 1.5}, {"k": 3, "s": 1.0}]
+                ok_swapped_int, _ = judge(int_nontie_case, write_ans("swapped_int", swapped_int), False, "zpq")
+                self.assertFalse(ok_swapped_int)
+
+                # 8. Displayed SQL order violation (ascending in a DESC query) -> FAIL
+                bad_disp = [want_rows[0], want_rows[1], {"k": 40, "s": 1.5}, {"k": 30, "s": f64_step(1.5, 3)}]
+                ok_disp, _ = judge(case_sec, write_ans("bad_disp", bad_disp), False, "zpq")
+                self.assertFalse(ok_disp)
+
+                # 9. Substituted peer whose observed value exceeds 4 ULP of its OWN exact rational -> FAIL
+                bad_peer_val = want_rows[:3] + [{"k": 50, "s": f64_step(1.5, -8)}]
+                ok_bpv, _ = judge(case_sec, write_ans("bad_peer_val", bad_peer_val), False, "zpq")
+                self.assertFalse(ok_bpv)
+
+                # 10. Duplicate key -> FAIL
+                dup_key = [want_rows[0], want_rows[1], want_rows[2], want_rows[2]]
+                ok_dup, _ = judge(case_sec, write_ans("dup_key", dup_key), False, "zpq")
+                self.assertFalse(ok_dup)
             finally:
                 judge.close()
 

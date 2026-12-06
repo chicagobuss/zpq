@@ -44,9 +44,14 @@ def canonical_hash(path, ordered):
 
 
 def spec(case, kind):
-    """What `zpq-check compare` is asked of one engine's answer. A zpq arm of a pinned case answers to the pinned rows,
-    which no rival reader is the oracle for; every other arm, the rivals included, answers to the case's truth."""
+    """What `zpq-check compare` is asked of one engine's answer. An exact-reference float-aggregate pin judges every
+    measured engine against the same independent exact truth (ruling 15781940); a legacy zpq-only pin (DECIMAL
+    contract) judges zpq arms while rival arms keep the case's truth."""
     pin = case.get("pin")
+    if pin and pin.get("float_agg"):
+        return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"],
+                "column_types": pin["column_types"], "float_agg": pin["float_agg"],
+                "text_numbers": kind == "duckdb"}
     if pin and kind == "zpq":
         return {"compare": "pinned", "rows": suites.Raw(pin["rows"]), "why": pin["why"]}
     truth = case["truth"]

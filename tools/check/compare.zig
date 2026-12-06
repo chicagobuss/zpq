@@ -359,6 +359,283 @@ fn scalarOf(v: std.json.Value) !Val {
     };
 }
 
+pub const FloatPrecision = enum {
+    binary32,
+    binary64,
+
+    pub fn sigMinus1(self: FloatPrecision) i32 {
+        return switch (self) {
+            .binary32 => 23,
+            .binary64 => 52,
+        };
+    }
+
+    pub fn minSubnormalExp(self: FloatPrecision) i32 {
+        return switch (self) {
+            .binary32 => -149,
+            .binary64 => -1074,
+        };
+    }
+};
+
+pub fn floatPrecisionOf(type_name: []const u8) ?FloatPrecision {
+    if (!isFloatType(type_name)) return null;
+    return if (startsWithIgnoreCase(type_name, "DOUBLE")) .binary64 else .binary32;
+}
+
+pub const Rational = struct {
+    num: std.math.big.int.Managed,
+    /// Strictly positive denominator.
+    den: std.math.big.int.Managed,
+};
+
+fn isAsciiDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c < '0' or c > '9') return false;
+    return true;
+}
+
+fn parseBigIntStrict(arena: std.mem.Allocator, text: []const u8, allow_sign: bool) !std.math.big.int.Managed {
+    if (text.len == 0) return error.BadRational;
+    var negative = false;
+    var digits = text;
+    if (allow_sign and (text[0] == '-' or text[0] == '+')) {
+        negative = text[0] == '-';
+        digits = text[1..];
+    }
+    if (!isAsciiDigits(digits)) return error.BadRational;
+    var out = try std.math.big.int.Managed.init(arena);
+    try out.setString(10, digits);
+    if (negative and !out.eqlZero()) out.negate();
+    return out;
+}
+
+/// Parse an exact rational ("num/den"), integer ("num"), or decimal ("12.34") string without binary rounding.
+pub fn parseRational(arena: std.mem.Allocator, text: []const u8) !Rational {
+    if (text.len == 0) return error.BadRational;
+    if (std.mem.indexOfScalar(u8, text, '/')) |slash| {
+        const num = try parseBigIntStrict(arena, text[0..slash], true);
+        const den = try parseBigIntStrict(arena, text[slash + 1 ..], false);
+        if (den.eqlZero() or !den.isPositive()) return error.BadRational;
+        return .{ .num = num, .den = den };
+    }
+    if (std.mem.indexOfScalar(u8, text, '.')) |dot| {
+        const negative = text[0] == '-';
+        const start: usize = if (text[0] == '-' or text[0] == '+') 1 else 0;
+        const int_part = text[start..dot];
+        const frac_part = text[dot + 1 ..];
+        if (int_part.len == 0 or frac_part.len == 0) return error.BadRational;
+        if (!isAsciiDigits(int_part) or !isAsciiDigits(frac_part)) return error.BadRational;
+        var combined = try arena.alloc(u8, int_part.len + frac_part.len);
+        @memcpy(combined[0..int_part.len], int_part);
+        @memcpy(combined[int_part.len..], frac_part);
+        var num = try std.math.big.int.Managed.init(arena);
+        try num.setString(10, combined);
+        if (negative and !num.eqlZero()) num.negate();
+        var den = try std.math.big.int.Managed.initSet(arena, 10);
+        try den.pow(&den, @intCast(frac_part.len));
+        return .{ .num = num, .den = den };
+    }
+    return .{
+        .num = try parseBigIntStrict(arena, text, true),
+        .den = try std.math.big.int.Managed.initSet(arena, 1),
+    };
+}
+
+/// Exact integer `u` such that 1 ULP of `r` at `precision` equals `2^u`.
+pub fn ulpExponent(arena: std.mem.Allocator, r: Rational, precision: FloatPrecision) !i32 {
+    const e_min = precision.minSubnormalExp();
+    if (r.num.eqlZero()) return e_min;
+    const k: i32 = @as(i32, @intCast(r.num.bitCountAbs())) - @as(i32, @intCast(r.den.bitCountAbs()));
+    var lhs = try r.num.clone();
+    lhs.abs();
+    var rhs = try r.den.clone();
+    if (k < 0) {
+        try lhs.shiftLeft(&lhs, @intCast(-k));
+    } else if (k > 0) {
+        try rhs.shiftLeft(&rhs, @intCast(k));
+    }
+    const e: i32 = if (lhs.orderAbs(rhs) == .lt) k - 1 else k;
+    _ = arena;
+    return @max(e - precision.sigMinus1(), e_min);
+}
+
+pub fn rationalCmp(arena: std.mem.Allocator, a: Rational, b: Rational) !std.math.Order {
+    var lhs = try std.math.big.int.Managed.init(arena);
+    try lhs.mul(&a.num, &b.den);
+    var rhs = try std.math.big.int.Managed.init(arena);
+    try rhs.mul(&b.num, &a.den);
+    return lhs.order(rhs);
+}
+
+/// True iff |a - b| <= max_ulps * min(ulp(a, precision), ulp(b, precision)).
+pub fn rationalsWithinUlps(
+    arena: std.mem.Allocator,
+    a: Rational,
+    b: Rational,
+    precision: FloatPrecision,
+    max_ulps: u32,
+) !bool {
+    const ua = try ulpExponent(arena, a, precision);
+    const ub = try ulpExponent(arena, b, precision);
+    const u = @min(ua, ub);
+
+    var lhs = try std.math.big.int.Managed.init(arena);
+    try lhs.mul(&a.num, &b.den);
+    var rhs = try std.math.big.int.Managed.init(arena);
+    try rhs.mul(&b.num, &a.den);
+    var diff = try std.math.big.int.Managed.init(arena);
+    try diff.sub(&lhs, &rhs);
+    diff.abs();
+
+    var bound = try std.math.big.int.Managed.initSet(arena, max_ulps);
+    try bound.mul(&bound, &a.den);
+    try bound.mul(&bound, &b.den);
+
+    if (u < 0) {
+        try diff.shiftLeft(&diff, @intCast(-u));
+    } else if (u > 0) {
+        try bound.shiftLeft(&bound, @intCast(u));
+    }
+    return diff.orderAbs(bound) != .gt;
+}
+
+const Dyadic = struct {
+    /// Exact value is `mantissa * 2^exp`.
+    mantissa: i128,
+    exp: i32,
+};
+
+fn dyadicFromF64(f: f64) Dyadic {
+    const bits: u64 = @bitCast(f);
+    if ((bits & 0x7fff_ffff_ffff_ffff) == 0) return .{ .mantissa = 0, .exp = 0 };
+    const neg = (bits >> 63) != 0;
+    const biased: i32 = @intCast((bits >> 52) & 0x7ff);
+    var mag: u64 = bits & ((@as(u64, 1) << 52) - 1);
+    const exp: i32 = if (biased == 0) -1074 else blk: {
+        mag |= (@as(u64, 1) << 52);
+        break :blk biased - 1075;
+    };
+    const signed: i128 = if (neg) -@as(i128, mag) else @as(i128, mag);
+    return .{ .mantissa = signed, .exp = exp };
+}
+
+fn dyadicFromF32(f: f32) Dyadic {
+    const bits: u32 = @bitCast(f);
+    if ((bits & 0x7fff_ffff) == 0) return .{ .mantissa = 0, .exp = 0 };
+    const neg = (bits >> 31) != 0;
+    const biased: i32 = @intCast((bits >> 23) & 0xff);
+    var mag: u32 = bits & ((@as(u32, 1) << 23) - 1);
+    const exp: i32 = if (biased == 0) -149 else blk: {
+        mag |= (@as(u32, 1) << 23);
+        break :blk biased - 150;
+    };
+    const signed: i128 = if (neg) -@as(i128, mag) else @as(i128, mag);
+    return .{ .mantissa = signed, .exp = exp };
+}
+
+fn parseObservedText(raw: std.json.Value, text_numbers: bool) ?[]const u8 {
+    return switch (raw) {
+        .number_string => |s| s,
+        .string => |s| if (text_numbers) s else null,
+        else => null,
+    };
+}
+
+/// Parse an observed JSON float at its declared precision (f32 for FLOAT/REAL, f64 for DOUBLE), returning null for
+/// JSON null and error.NonFiniteOrBadFloat for non-numeric or non-finite values.
+pub fn parseObservedFloat(raw: std.json.Value, precision: FloatPrecision, text_numbers: bool) !?f64 {
+    if (raw == .null) return null;
+    switch (raw) {
+        .integer => |n| {
+            const f: f64 = switch (precision) {
+                .binary32 => @as(f64, @as(f32, @floatFromInt(n))),
+                .binary64 => @floatFromInt(n),
+            };
+            if (!std.math.isFinite(f)) return error.NonFiniteOrBadFloat;
+            return f;
+        },
+        .float => |f_in| {
+            const f: f64 = switch (precision) {
+                .binary32 => @as(f64, @as(f32, @floatCast(f_in))),
+                .binary64 => f_in,
+            };
+            if (!std.math.isFinite(f)) return error.NonFiniteOrBadFloat;
+            return f;
+        },
+        else => {},
+    }
+    const text = parseObservedText(raw, text_numbers) orelse return error.NonFiniteOrBadFloat;
+    const f: f64 = switch (precision) {
+        .binary32 => @as(f64, std.fmt.parseFloat(f32, text) catch return error.NonFiniteOrBadFloat),
+        .binary64 => std.fmt.parseFloat(f64, text) catch return error.NonFiniteOrBadFloat,
+    };
+    if (!std.math.isFinite(f)) return error.NonFiniteOrBadFloat;
+    return f;
+}
+
+/// Canonical exact-reference float-aggregate test (ruling 15781940):
+/// True iff `|observed - exact| <= max_ulps * ulp(exact, precision)` evaluated in exact rational arithmetic.
+pub fn observedWithinUlps(
+    arena: std.mem.Allocator,
+    raw: std.json.Value,
+    exact_text: []const u8,
+    precision: FloatPrecision,
+    max_ulps: u32,
+    text_numbers: bool,
+) !bool {
+    const exact = try parseRational(arena, exact_text);
+    const observed_opt = parseObservedFloat(raw, precision, text_numbers) catch return false;
+    const observed_f64 = observed_opt orelse return false;
+    const dyadic: Dyadic = switch (precision) {
+        .binary32 => dyadicFromF32(@floatCast(observed_f64)),
+        .binary64 => dyadicFromF64(observed_f64),
+    };
+    const u = try ulpExponent(arena, exact, precision);
+
+    if (dyadic.mantissa == 0) {
+        var abs_p = try exact.num.clone();
+        abs_p.abs();
+        var bound = try std.math.big.int.Managed.initSet(arena, max_ulps);
+        try bound.mul(&bound, &exact.den);
+        if (u < 0) {
+            try abs_p.shiftLeft(&abs_p, @intCast(-u));
+        } else if (u > 0) {
+            try bound.shiftLeft(&bound, @intCast(u));
+        }
+        return abs_p.orderAbs(bound) != .gt;
+    }
+
+    // Short-circuit gross exponent mismatches so extreme values never shift giant BigInts.
+    const mag_u128: u128 = @abs(dyadic.mantissa);
+    const obs_bits: i32 = @intCast(128 - @clz(mag_u128));
+    const e_obs: i32 = dyadic.exp + obs_bits - 1;
+    const e_exact_hi: i32 = u + precision.sigMinus1();
+    if (e_obs > @max(e_exact_hi, u + 4) + 3) return false;
+    if (!exact.num.eqlZero() and e_exact_hi > u + 4 and e_obs < e_exact_hi - 3) return false;
+
+    const w: i32 = @min(@min(dyadic.exp, u), 0);
+    var a_val = try std.math.big.int.Managed.initSet(arena, dyadic.mantissa);
+    try a_val.mul(&a_val, &exact.den);
+    const shift_a: usize = @intCast(dyadic.exp - w);
+    if (shift_a > 0) try a_val.shiftLeft(&a_val, shift_a);
+
+    var b_val = try exact.num.clone();
+    const shift_b: usize = @intCast(-w);
+    if (shift_b > 0) try b_val.shiftLeft(&b_val, shift_b);
+
+    var diff = try std.math.big.int.Managed.init(arena);
+    try diff.sub(&a_val, &b_val);
+    diff.abs();
+
+    var bound = try std.math.big.int.Managed.initSet(arena, max_ulps);
+    try bound.mul(&bound, &exact.den);
+    const shift_c: usize = @intCast(u - w);
+    if (shift_c > 0) try bound.shiftLeft(&bound, shift_c);
+
+    return diff.orderAbs(bound) != .gt;
+}
+
 /// Finite binary64 values in numerical order, with both zeros at rank zero.
 fn floatRank(x: f64) i65 {
     const magnitude: i65 = @as(u64, @bitCast(@abs(x)));
@@ -380,6 +657,82 @@ test "ULP distance spans binade and zero boundaries" {
     try std.testing.expect(!withinUlps(-tiny, tiny, 1));
     try std.testing.expect(!withinUlps(std.math.inf(f64), std.math.floatMax(f64), 1));
     try std.testing.expect(!withinUlps(1.0, 1.0000001, 32));
+}
+
+test "exact rational ULP bound handles exact 4 pass, 5 fail, FLOAT vs DOUBLE, and binade boundaries" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1.0 in binary64: ulp(1.0) = 2^-52. Exactly +4/-4 ULP pass; +5/-5 ULP fail.
+    const one_bits: u64 = @bitCast(@as(f64, 1.0));
+    const plus4_f64: f64 = @bitCast(one_bits + 4);
+    const plus5_f64: f64 = @bitCast(one_bits + 5);
+    try testing.expect(try observedWithinUlps(a, .{ .float = plus4_f64 }, "1/1", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = plus5_f64 }, "1/1", .binary64, 4, false));
+
+    // Exact-rational midpoint boundary: exact = 1 + 2/5 * 2^-52 (rounds to 1.0).
+    // 1.0 - 4*2^-53? Wait: below 1.0, step is 2^-53; 1.0 - 8*2^-53 = 1 - 4*2^-52 is 4.4 ULP from exact -> MUST FAIL!
+    // (Whereas naive rounded-pin 1.0 ± 4 steps would have misclassified it.)
+    const exact_above = "22517998136852482/22517998136852480"; // 1 + 0.4 * 2^-52
+    const minus4_steps: f64 = @bitCast(one_bits - 8); // 1 - 4 * 2^-52 -> distance 4.4 * 2^-52 > 4 ULP
+    const minus3_steps: f64 = @bitCast(one_bits - 7); // 1 - 3.5 * 2^-52 -> distance 3.9 * 2^-52 <= 4 ULP
+    try testing.expect(!try observedWithinUlps(a, .{ .float = minus4_steps }, exact_above, .binary64, 4, false));
+    try testing.expect(try observedWithinUlps(a, .{ .float = minus3_steps }, exact_above, .binary64, 4, false));
+
+    // Binade crossing just below 1.0: exact = 1 - 3/8 * 2^-53 (ulp(exact) = 2^-53, rounds to 1.0).
+    // 1.0 + 1*2^-52 = 1 + 2*2^-53 (distance 2.375 ulp -> PASS);
+    // 1.0 + 2*2^-52 = 1 + 4*2^-53 (distance 4.375 ulp -> FAIL, even though only 2 f64 steps above rounded 1.0!).
+    const just_below_one = "72057594037927933/72057594037927936"; // 1 - 3/8 * 2^-53
+    const one_plus_1f64: f64 = @bitCast(one_bits + 1);
+    const one_plus_2f64: f64 = @bitCast(one_bits + 2);
+    try testing.expect(try observedWithinUlps(a, .{ .float = one_plus_1f64 }, just_below_one, .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = one_plus_2f64 }, just_below_one, .binary64, 4, false));
+
+    // Typed binary32 (FLOAT) precision: ulp(1.0f32) = 2^-23.
+    const one_f32_bits: u32 = @bitCast(@as(f32, 1.0));
+    const f32_plus4: f32 = @bitCast(one_f32_bits + 4);
+    const f32_plus5: f32 = @bitCast(one_f32_bits + 5);
+    try testing.expect(try observedWithinUlps(a, .{ .float = @as(f64, f32_plus4) }, "1/1", .binary32, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = @as(f64, f32_plus5) }, "1/1", .binary32, 4, false));
+    // A value 4 f32-ULP away MUST FAIL when declared DOUBLE (binary64).
+    try testing.expect(!try observedWithinUlps(a, .{ .float = @as(f64, f32_plus4) }, "1/1", .binary64, 4, false));
+
+    // Zero, subnormal, non-finite, null, and text_numbers handling.
+    const sub4: f64 = @bitCast(@as(u64, 4));
+    const sub5: f64 = @bitCast(@as(u64, 5));
+    try testing.expect(try observedWithinUlps(a, .{ .float = sub4 }, "0", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = sub5 }, "0", .binary64, 4, false));
+    try testing.expect(try observedWithinUlps(a, .{ .float = -0.0 }, "0", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .float = std.math.inf(f64) }, "1/1", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .null, "1/1", .binary64, 4, false));
+    try testing.expect(!try observedWithinUlps(a, .{ .string = "1.0" }, "1/1", .binary64, 4, false));
+    try testing.expect(try observedWithinUlps(a, .{ .string = "1.0" }, "1/1", .binary64, 4, true));
+
+    // Sealed PDS-H Q1 candidate value (0.9396 ULP from exact): PASS under 4 ULP, FAIL under 0 ULP.
+    try testing.expect(try observedWithinUlps(
+        a,
+        .{ .number_string = "0.050001024786598104" },
+        "320079215903470933709309/6401453115602194281791488",
+        .binary64,
+        4,
+        false,
+    ));
+    try testing.expect(!try observedWithinUlps(
+        a,
+        .{ .number_string = "0.050001024786598104" },
+        "320079215903470933709309/6401453115602194281791488",
+        .binary64,
+        0,
+        false,
+    ));
+
+    // Direct rational peer comparison: 4 ULP pass, 5 ULP fail.
+    const r0 = try parseRational(a, "1/1");
+    const r4 = try parseRational(a, "4503599627370500/4503599627370496"); // 1 + 4 * 2^-52
+    const r5 = try parseRational(a, "4503599627370501/4503599627370496"); // 1 + 5 * 2^-52
+    try testing.expect(try rationalsWithinUlps(a, r0, r4, .binary64, 4));
+    try testing.expect(!try rationalsWithinUlps(a, r0, r5, .binary64, 4));
 }
 
 /// A key under which equal values compare equal and sort together.

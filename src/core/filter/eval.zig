@@ -953,6 +953,7 @@ fn compareColumns(x: ast.ExprCompare, batch: *const Batch, sel: *selection.Selec
     const lc = x.left.col_ref;
     const rc = x.right.col_ref;
     if (lc.expr_type == .dec and rc.expr_type == .dec) return compareDecimals(x, batch, sel, column_lookup, arena);
+    if (lc.expr_type == .str and rc.expr_type == .str) return compareStrings(x, batch, sel, column_lookup, arena);
     if (lc.expr_type != rc.expr_type or (lc.expr_type != .i64 and lc.expr_type != .f64)) return false;
     // An unsigned column's lane holds raw bits a signed compare would misorder.
     if (lc.unsigned_32 or rc.unsigned_32 or lc.unsigned_64 or rc.unsigned_64) return false;
@@ -977,6 +978,74 @@ fn compareColumns(x: ast.ExprCompare, batch: *const Batch, sel: *selection.Selec
         },
         else => return false,
     }
+}
+
+/// Two string columns compared at the selected rows by their bytes, in place, as `ast.applyOpStr` orders them: a coded
+/// side reads its dictionary entry, nothing is copied per row. Coded on both sides, `=` and `<>` compare codes: the
+/// left dictionary maps onto the right's codes once (one dictionary is its own map), where both together are no
+/// longer than the batch. False, for the general path, where either side is nested or holds only its lengths.
+fn compareStrings(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!bool {
+    const l = batch.cols[column_lookup[x.left.col_ref.col_idx] orelse return error.BadColumn];
+    const r = batch.cols[column_lookup[x.right.col_ref.col_idx] orelse return error.BadColumn];
+    if (l != .string or r != .string) return false;
+    const lv = l.string;
+    const rv = r.string;
+    if (lv.max_rep > 0 or rv.max_rep > 0) return false;
+    for ([_]@TypeOf(lv){ lv, rv }) |c| {
+        if (c.levels_only_rows != 0 or c.hist != null) return false;
+        if (c.codes == null and c.values.len < sel.len) return false;
+    }
+    if ((x.op == .Eq or x.op == .NotEq) and lv.codes != null and rv.codes != null and
+        lv.dict.len + rv.dict.len <= sel.len)
+    {
+        if (try codeMap(arena, lv.dict, rv.dict)) |map| {
+            const lcodes = lv.codes.?;
+            const rcodes = rv.codes.?;
+            const eq = x.op == .Eq;
+            for (sel.mask, 0..) |*w, wi| {
+                var bits = w.*;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const row = wi * 64 + @ctz(bits);
+                    const keep = !rowIsNull(lv.def_levels, lv.max_def, row) and !rowIsNull(rv.def_levels, rv.max_def, row) and
+                        (map[lcodes[row]] == rcodes[row]) == eq;
+                    if (!keep) w.* &= ~(@as(u64, 1) << @intCast(row & 63));
+                }
+            }
+            return true;
+        }
+    }
+    for (sel.mask, 0..) |*w, wi| {
+        var bits = w.*;
+        while (bits != 0) : (bits &= bits - 1) {
+            const row = wi * 64 + @ctz(bits);
+            const keep = !rowIsNull(lv.def_levels, lv.max_def, row) and !rowIsNull(rv.def_levels, rv.max_def, row) and
+                ast.applyOpStr(if (lv.codes) |c| lv.dict[c[row]] else lv.values[row], x.op, if (rv.codes) |c| rv.dict[c[row]] else rv.values[row]);
+            if (!keep) w.* &= ~(@as(u64, 1) << @intCast(row & 63));
+        }
+    }
+    return true;
+}
+
+/// Each `left` entry's code in `right`, or `maxInt(u32)` for a string `right` lacks; null when `right` holds a string
+/// twice, whose two codes would compare unequal.
+fn codeMap(arena: std.mem.Allocator, left: []const []const u8, right: []const []const u8) Error!?[]const u32 {
+    const map = try arena.alloc(u32, left.len);
+    if (left.ptr == right.ptr and left.len == right.len) {
+        var index: std.StringHashMapUnmanaged(void) = .empty;
+        try index.ensureTotalCapacity(arena, @intCast(right.len));
+        for (right) |v| if (index.getOrPutAssumeCapacity(v).found_existing) return null;
+        for (map, 0..) |*m, i| m.* = @intCast(i);
+        return map;
+    }
+    var index: std.StringHashMapUnmanaged(u32) = .empty;
+    try index.ensureTotalCapacity(arena, @intCast(right.len));
+    for (right, 0..) |v, i| {
+        const got = index.getOrPutAssumeCapacity(v);
+        if (got.found_existing) return null;
+        got.value_ptr.* = @intCast(i);
+    }
+    for (left, map) |v, *m| m.* = index.get(v) orelse std.math.maxInt(u32);
+    return map;
 }
 
 /// A DECIMAL column's exact unscaled integers as `compareDecimals` reads them: row for row, or by code into a dictionary.
@@ -1871,6 +1940,68 @@ test "column comparisons read independent codes-only string dictionaries" {
             try std.testing.expectEqual(want, sel.isActive(i));
         }
     }
+}
+
+test "two string columns compare in place as the general path does: codes, dictionaries, values, NULLs" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var prng = std.Random.DefaultPrng.init(0x57C0DE);
+    const rng = prng.random();
+    const rows = 203;
+    const words = [_][]const u8{ "", "a", "ab", "b", "Boston", "boston", "Chicago", "zz" };
+    // Layouts per side: plain values, coded through a dictionary of its own, or coded through the other side's.
+    const Layout = enum { plain, own, shared };
+    var coded_pairs: usize = 0;
+    for (0..24) |round| for ([_]Layout{ .plain, .own }) |left_layout| for ([_]Layout{ .plain, .own, .shared }) |right_layout| {
+        // Dictionaries draw a subset of the words, so either side can hold strings the other lacks; every eighth
+        // round repeats a string inside one of them (the shared one too), which must not compare codes.
+        var dicts: [2][]const []const u8 = undefined;
+        for (&dicts, 0..) |*d, side| {
+            var list: std.ArrayList([]const u8) = .empty;
+            for (words) |word| if (rng.boolean()) try list.append(a, word);
+            if (list.items.len == 0) try list.append(a, words[side]);
+            if ((side == 1 and round % 8 == 0) or (side == 0 and round % 8 == 4)) try list.append(a, list.items[0]);
+            d.* = list.items;
+        }
+        var cols: [2]Batch.Column = undefined;
+        for (&cols, [_]Layout{ left_layout, right_layout }, 0..) |*col, layout, side| {
+            const dict = if (layout == .shared) dicts[0] else dicts[side];
+            const def = try a.alloc(u32, rows);
+            for (def) |*d| d.* = @intFromBool(rng.uintLessThan(u8, 9) != 0);
+            const codes = try a.alloc(u32, rows);
+            for (codes, def) |*c, d| c.* = if (d == 1) rng.uintLessThan(u32, @intCast(dict.len)) else 0;
+            if (layout == .plain) {
+                const values = try a.alloc([]const u8, rows);
+                for (values, codes) |*v, c| v.* = dict[c];
+                col.* = .{ .string = .{ .values = values, .def_levels = def, .max_def = 1, .has_nulls = true } };
+            } else col.* = .{ .string = .{ .values = &.{}, .codes = codes, .dict = dict, .def_levels = def, .max_def = 1, .has_nulls = true } };
+        }
+        if (left_layout != .plain and right_layout != .plain) coded_pairs += 1;
+        const batch: Batch = .{ .cols = &cols, .num_rows = rows };
+        var l: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+        var r: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+        for ([_]ast.Operator{ .Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq }) |op| {
+            const x: ast.ExprCompare = .{ .op = op, .left = &l, .right = &r };
+            var fast = try selection.SelectionVector.init(a, rows);
+            for (0..rows) |i| if (i % 5 == 3) fast.set(i, false);
+            var general = try selection.SelectionVector.init(a, rows);
+            @memcpy(general.mask, fast.mask);
+            try std.testing.expect(try compareColumns(x, &batch, &fast, &.{ 0, 1 }, a));
+            try evalExprCompareRows(x, &batch, &general, &.{ 0, 1 }, a);
+            try std.testing.expectEqualSlices(u64, general.mask, fast.mask);
+        }
+    };
+    try std.testing.expect(coded_pairs > 0);
+    // A column with only its lengths, or a nested one, is left to the general path.
+    const lengths: Batch.Column = .{ .string = .{ .values = &.{}, .byte_lengths = &.{ 1, 0 } } };
+    const plain: Batch.Column = .{ .string = .{ .values = &.{ "a", "" } } };
+    var l: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    var r: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    var sel = try selection.SelectionVector.init(a, 2);
+    const x: ast.ExprCompare = .{ .op = .Eq, .left = &l, .right = &r };
+    try std.testing.expect(!try compareColumns(x, &.{ .cols = &.{ lengths, plain }, .num_rows = 2 }, &sel, &.{ 0, 1 }, a));
+    try std.testing.expect(sel.isActive(0) and sel.isActive(1));
 }
 
 test "join residual reuses only the current capture and filters coded payloads" {

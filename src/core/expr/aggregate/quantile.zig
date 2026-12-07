@@ -5,12 +5,31 @@ const std = @import("std");
 const testing = std.testing;
 
 const Pair = struct { lo: f64, hi: f64 };
-const Scan = struct { m: usize, sorted: bool };
+const Scan = struct { m: usize, sorted: bool, fallback: bool };
+
+fn lessNanLast(_: void, a: f64, b: f64) bool {
+    if (std.math.isNan(a)) return false;
+    if (std.math.isNan(b)) return true;
+    return a < b;
+}
+
+/// Original full-sort path, kept as the bit-exact fallback when `values` mixes `+0.0` and `-0.0` or distinct NaN
+/// bit patterns (where unstable ordering chooses which equal-comparing bit pattern lands at `frn`/`crn`).
+fn contPdq(values: []f64, q: f64) f64 {
+    std.sort.pdq(f64, values, {}, lessNanLast);
+    const rn = @as(f64, @floatFromInt(values.len - 1)) * q;
+    const frn: usize = @intFromFloat(@floor(rn));
+    const crn: usize = @intFromFloat(@ceil(rn));
+    if (frn == crn) return values[frn];
+    const d = rn - @as(f64, @floatFromInt(frn));
+    return @mulAdd(f64, values[frn], 1.0 - d, values[crn] * d);
+}
 
 /// The quantile `q` (0 to 1) of `values`, partitioned in place; null over none.
 pub fn cont(values: []f64, q: f64) ?f64 {
     if (values.len == 0) return null;
     const scan = partitionNans(values);
+    if (scan.fallback) return contPdq(values, q);
     const rn = @as(f64, @floatFromInt(values.len - 1)) * q;
     const frn: usize = @intFromFloat(@floor(rn));
     const crn: usize = @intFromFloat(@ceil(rn));
@@ -21,13 +40,18 @@ pub fn cont(values: []f64, q: f64) ?f64 {
         return @mulAdd(f64, values[frn], 1.0 - d, values[crn] * d);
     }
     const m = scan.m;
-    if (crn >= m) {
+    if (frn >= m) {
         if (frn == crn) return values[frn];
         const d = rn - @as(f64, @floatFromInt(frn));
-        // `values[crn]` is NaN, so the interpolated result is NaN without needing `values[frn]`.
-        return @mulAdd(f64, 0.0, 1.0 - d, values[crn] * d);
+        return @mulAdd(f64, values[frn], 1.0 - d, values[crn] * d);
     }
     const xs = values[0..m];
+    if (crn >= m) {
+        // `frn == m - 1` and `crn == m` (all NaNs share one bit pattern); interpolate with the exact max non-NaN.
+        const lo = maxSlice(xs);
+        const d = rn - @as(f64, @floatFromInt(frn));
+        return @mulAdd(f64, lo, 1.0 - d, values[crn] * d);
+    }
     if (frn == crn) {
         if (frn == 0) return minSlice(xs);
         if (frn == m - 1) return maxSlice(xs);
@@ -38,29 +62,57 @@ pub fn cont(values: []f64, q: f64) ?f64 {
     return @mulAdd(f64, pair.lo, 1.0 - d, pair.hi * d);
 }
 
-/// Moves every non-NaN to `values[0..m]` and leaves NaNs in `values[m..]`. Read-only when no NaNs exist, and detects
-/// already non-decreasing NaN-free inputs in one pass so sorted columns need no partitioning.
+/// Scans `values` read-only first to detect mixed zero signs (`+0.0` and `-0.0`) or distinct NaN bit patterns; if
+/// either occurs, returns `.fallback = true` leaving `values` untouched for `contPdq`. Otherwise detects already
+/// non-decreasing NaN-free inputs in one pass, or compacts non-NaNs to `values[0..m]` with NaNs in `values[m..]`.
 fn partitionNans(values: []f64) Scan {
     var m: usize = 0;
     var prev = -std.math.inf(f64);
+    var zero_mask: u2 = 0;
     while (m < values.len) : (m += 1) {
         const x = values[m];
+        const bits: u64 = @bitCast(x);
+        if ((bits << 1) == 0) {
+            zero_mask |= @as(u2, 1) << @intCast(bits >> 63);
+            if (zero_mask == 3) return .{ .m = 0, .sorted = false, .fallback = true };
+        }
         if (std.math.isNan(x) or x < prev) break;
         prev = x;
     }
-    if (m == values.len) return .{ .m = m, .sorted = true };
-    while (m < values.len and !std.math.isNan(values[m])) : (m += 1) {}
-    if (m == values.len) return .{ .m = m, .sorted = false };
-    var i = m + 1;
-    while (i < values.len) : (i += 1) {
-        const x = values[i];
-        if (!std.math.isNan(x)) {
-            values[i] = values[m];
-            values[m] = x;
-            m += 1;
+    if (m == values.len) return .{ .m = m, .sorted = true, .fallback = false };
+
+    while (m < values.len) : (m += 1) {
+        const x = values[m];
+        if (std.math.isNan(x)) break;
+        const bits: u64 = @bitCast(x);
+        if ((bits << 1) == 0) {
+            zero_mask |= @as(u2, 1) << @intCast(bits >> 63);
+            if (zero_mask == 3) return .{ .m = 0, .sorted = false, .fallback = true };
         }
     }
-    return .{ .m = m, .sorted = false };
+    if (m == values.len) return .{ .m = m, .sorted = false, .fallback = false };
+
+    // Finish scanning read-only before mutating `values` so a fallback sees the original input order.
+    const first_nan_bits: u64 = @bitCast(values[m]);
+    for (values[m + 1 ..]) |x| {
+        const bits: u64 = @bitCast(x);
+        if (std.math.isNan(x)) {
+            if (bits != first_nan_bits) return .{ .m = 0, .sorted = false, .fallback = true };
+        } else if ((bits << 1) == 0) {
+            zero_mask |= @as(u2, 1) << @intCast(bits >> 63);
+            if (zero_mask == 3) return .{ .m = 0, .sorted = false, .fallback = true };
+        }
+    }
+
+    var dst = m;
+    for (values[m + 1 ..], m + 1..) |x, i| {
+        if (!std.math.isNan(x)) {
+            values[i] = values[dst];
+            values[dst] = x;
+            dst += 1;
+        }
+    }
+    return .{ .m = dst, .sorted = false, .fallback = false };
 }
 
 fn minSlice(xs: []const f64) f64 {
@@ -302,38 +354,13 @@ fn partitionEqual(xs: []f64, lo: usize, hi: usize, pivot_idx: usize) usize {
     return i;
 }
 
-fn refLessNanLast(_: void, a: f64, b: f64) bool {
-    if (std.math.isNan(a)) return false;
-    if (std.math.isNan(b)) return true;
-    return a < b;
-}
-
-fn refCont(values: []f64, q: f64) ?f64 {
-    if (values.len == 0) return null;
-    std.sort.pdq(f64, values, {}, refLessNanLast);
-    const rn = @as(f64, @floatFromInt(values.len - 1)) * q;
-    const frn: usize = @intFromFloat(@floor(rn));
-    const crn: usize = @intFromFloat(@ceil(rn));
-    if (frn == crn) return values[frn];
-    const d = rn - @as(f64, @floatFromInt(frn));
-    return @mulAdd(f64, values[frn], 1.0 - d, values[crn] * d);
-}
-
-fn expectSameResult(want: ?f64, got: ?f64) !void {
+fn expectBitEqual(want: ?f64, got: ?f64) !void {
     if (want == null) {
         try testing.expectEqual(@as(?f64, null), got);
         return;
     }
-    const w = want.?;
-    const g = got.?;
-    if (std.math.isNan(w)) {
-        try testing.expect(std.math.isNan(g));
-    } else if (w == 0.0 and g == 0.0) {
-        // Both pdq and quickselect treat -0.0 and +0.0 as equal; sign matches when only one sign is present.
-        return;
-    } else {
-        try testing.expectEqual(@as(u64, @bitCast(w)), @as(u64, @bitCast(g)));
-    }
+    try testing.expect(got != null);
+    try testing.expectEqual(@as(u64, @bitCast(want.?)), @as(u64, @bitCast(got.?)));
 }
 
 test "quantile_cont is DuckDB 2.0.0's" {
@@ -352,24 +379,27 @@ test "quantile_cont is DuckDB 2.0.0's" {
     try T.expectEqual(@as(?f64, null), cont(&none, 0.5));
 }
 
-test "quantile_cont quickselect matches full sort across randomized and boundary inputs" {
+test "quantile_cont quickselect is bit-identical to full sort across randomized and boundary inputs" {
     var prng = std.Random.DefaultPrng.init(7);
     const r = prng.random();
+    const pos_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    const neg_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+    const payload_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0001));
     var buf: [2048]f64 = undefined;
     var ref_buf: [2048]f64 = undefined;
     var det_buf: [2048]f64 = undefined;
 
-    for (0..400) |round| {
+    for (0..600) |round| {
         const n: usize = switch (round % 5) {
             0 => 1 + r.uintLessThan(usize, 32),
             1 => 25 + r.uintLessThan(usize, 64),
             else => 1 + r.uintLessThan(usize, buf.len),
         };
-        const mode = round % 8;
+        const mode = round % 10;
         for (buf[0..n], 0..) |*x, idx| {
             x.* = switch (mode) {
                 0 => switch (r.uintLessThan(u8, 10)) {
-                    0 => std.math.nan(f64),
+                    0 => pos_nan,
                     1 => @floatFromInt(r.uintLessThan(u8, 4)),
                     else => r.float(f64) * 100 - 50,
                 },
@@ -379,8 +409,21 @@ test "quantile_cont quickselect matches full sort across randomized and boundary
                 4 => @floatFromInt(idx), // sorted ascending
                 5 => @floatFromInt(n - idx), // sorted descending
                 6 => @floatFromInt(@min(idx, n - 1 - idx)), // organ-pipe
+                7 => switch (r.uintLessThan(u8, 5)) { // mixed ±0.0 with ±1 and ±NaN
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => -1.0,
+                    3 => 1.0,
+                    else => neg_nan,
+                },
+                8 => switch (r.uintLessThan(u8, 6)) { // distinct NaN bit patterns
+                    0 => pos_nan,
+                    1 => neg_nan,
+                    2 => payload_nan,
+                    else => r.float(f64) * 10 - 5,
+                },
                 else => switch (r.uintLessThan(u8, 8)) { // infinities, zeros, NaNs
-                    0 => std.math.nan(f64),
+                    0 => pos_nan,
                     1 => -std.math.inf(f64),
                     2 => std.math.inf(f64),
                     3 => -0.0,
@@ -392,55 +435,84 @@ test "quantile_cont quickselect matches full sort across randomized and boundary
         @memcpy(ref_buf[0..n], buf[0..n]);
         @memcpy(det_buf[0..n], buf[0..n]);
 
-        const q: f64 = switch (round % 6) {
+        const q: f64 = switch (round % 8) {
             0 => 0.5,
             1 => 0.0,
             2 => 1.0,
             3 => 0.95,
             4 => 0.05,
+            5 => 0.0001,
+            6 => 1.0 / 3.0,
             else => r.float(f64),
         };
-        const want = refCont(ref_buf[0..n], q);
+        const want = contPdq(ref_buf[0..n], q);
         const got = cont(buf[0..n], q);
         const det = cont(det_buf[0..n], q);
-        try expectSameResult(want, got);
-        // Determinism: identical inputs yield bit-identical outputs.
-        try testing.expectEqual(@as(u64, @bitCast(got.?)), @as(u64, @bitCast(det.?)));
+        try expectBitEqual(want, got);
+        try expectBitEqual(got, det);
 
-        // Permutation invariant: partitioning never drops or corrupts elements.
-        std.sort.pdq(f64, buf[0..n], {}, refLessNanLast);
-        for (ref_buf[0..n], buf[0..n]) |a, b| {
-            if (std.math.isNan(a)) {
-                try testing.expect(std.math.isNan(b));
-            } else if (a == 0.0) {
-                try testing.expectEqual(@as(f64, 0.0), b);
-            } else {
-                try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
-            }
-        }
+        // Permutation invariant: exact multiset of 64-bit patterns is preserved.
+        const got_bits: []u64 = @ptrCast(buf[0..n]);
+        const ref_bits: []u64 = @ptrCast(ref_buf[0..n]);
+        std.sort.pdq(u64, got_bits, {}, std.sort.asc(u64));
+        std.sort.pdq(u64, ref_bits, {}, std.sort.asc(u64));
+        try testing.expectEqualSlices(u64, ref_bits, got_bits);
     }
 }
 
-test "quantile_cont NaN boundaries, all-NaN, signed zero, and adversarial patterns" {
-    // All NaN.
-    var all_nan = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
-    for ([_]f64{ 0.0, 0.25, 0.5, 0.75, 1.0 }) |q| {
-        try testing.expect(std.math.isNan(cont(&all_nan, q).?));
+test "quantile_cont NaN boundaries, mixed zero signs, distinct NaNs, and adversarial patterns" {
+    const pos_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    const neg_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+    const payload_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0001));
+
+    // All NaN (same pattern and mixed patterns).
+    for ([_][4]f64{
+        .{ pos_nan, pos_nan, pos_nan, pos_nan },
+        .{ neg_nan, pos_nan, payload_nan, neg_nan },
+    }) |case| {
+        for ([_]f64{ 0.0, 0.25, 0.5, 0.75, 1.0 }) |q| {
+            var a = case;
+            var b = case;
+            try expectBitEqual(contPdq(&b, q), cont(&a, q));
+        }
     }
 
-    // Interpolation straddling the last non-NaN and first NaN (`frn = 1 < m = 2 <= crn = 2`), plus trailing NaN.
-    var boundary = [_]f64{ std.math.nan(f64), 10.0, 20.0 };
-    try testing.expectEqual(@as(?f64, 20.0), cont(&boundary, 0.5));
-    try testing.expect(std.math.isNan(cont(&boundary, 0.75).?));
-    var trailing_nan = [_]f64{ 1.0, 2.0, 3.0, std.math.nan(f64) };
-    try testing.expectEqual(@as(?f64, 2.5), cont(&trailing_nan, 0.5));
-    try testing.expect(std.math.isNan(cont(&trailing_nan, 0.75).?));
-    try testing.expect(std.math.isNan(cont(&trailing_nan, 1.0).?));
+    // Interpolation straddling `frn = m - 1, crn = m` with single-sign `-NaN` and trailing NaN.
+    for ([_][4]f64{
+        .{ neg_nan, 10.0, 20.0, 30.0 },
+        .{ 1.0, 2.0, 3.0, neg_nan },
+        .{ -std.math.inf(f64), 0.0, std.math.inf(f64), neg_nan },
+    }) |case| {
+        for ([_]f64{ 0.0, 0.5, 0.75, 0.9, 1.0 }) |q| {
+            var a = case;
+            var b = case;
+            try expectBitEqual(contPdq(&b, q), cont(&a, q));
+        }
+    }
 
-    // Only -0.0 preserves its sign.
+    // Mixed `+0.0` and `-0.0` (sorted, reverse, unsorted, and combined with `-NaN`) stay bit-identical to pdq.
+    const zero_cases = [_][]const f64{
+        &.{ -0.0, 0.0 },
+        &.{ 0.0, -0.0 },
+        &.{ -1.0, -0.0, 0.0, 1.0 },
+        &.{ 0.0, -0.0, 0.0, -0.0, 1.0, 2.0, neg_nan },
+        &.{ neg_nan, 0.0, -0.0, 1.0 },
+        &.{ 0.0, neg_nan, -0.0, 1.0 },
+    };
+    var tmp_a: [16]f64 = undefined;
+    var tmp_b: [16]f64 = undefined;
+    for (zero_cases) |src| {
+        for ([_]f64{ 0.0, 0.0001, 0.17, 1.0 / 3.0, 0.5, 0.75, 1.0 }) |q| {
+            @memcpy(tmp_a[0..src.len], src);
+            @memcpy(tmp_b[0..src.len], src);
+            try expectBitEqual(contPdq(tmp_b[0..src.len], q), cont(tmp_a[0..src.len], q));
+        }
+    }
+
+    // Only -0.0 stays on the fast path and preserves its sign.
     var neg_zeros = [_]f64{ -0.0, -0.0, -0.0, -0.0 };
     for ([_]f64{ 0.0, 0.5, 1.0 }) |q| {
-        try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(cont(&neg_zeros, q).?)));
+        try expectBitEqual(-0.0, cont(&neg_zeros, q));
     }
 
     // Unsorted two-value split right at the median boundary (`hi` invariant across partitionEqual).
@@ -448,7 +520,7 @@ test "quantile_cont NaN boundaries, all-NaN, signed zero, and adversarial patter
     var split_ref: [4096]f64 = undefined;
     for (&split, 0..) |*x, i| x.* = if (i % 2 == 0) 5.0 else 1.0;
     @memcpy(&split_ref, &split);
-    try expectSameResult(refCont(&split_ref, 0.5), cont(&split, 0.5));
+    try expectBitEqual(contPdq(&split_ref, 0.5), cont(&split, 0.5));
 
     // Sawtooth + duplicate mix at large size exercising multi-block partitioning.
     var saw: [4096]f64 = undefined;
@@ -458,6 +530,6 @@ test "quantile_cont NaN boundaries, all-NaN, signed zero, and adversarial patter
     for ([_]f64{ 0.0, 0.1, 0.5, 0.9, 0.99, 1.0 }) |q| {
         var a = saw;
         var b = saw_ref;
-        try expectSameResult(refCont(&b, q), cont(&a, q));
+        try expectBitEqual(contPdq(&b, q), cont(&a, q));
     }
 }

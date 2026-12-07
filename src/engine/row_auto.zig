@@ -20,20 +20,20 @@
 //! this decision can waste work but cannot change an answer or turn one into a refusal.
 const std = @import("std");
 const rank = @import("rank.zig");
+const scan = @import("../core/scan.zig");
 const schema = @import("../core/schema.zig");
+const thrift = @import("../core/thrift.zig");
 const consumer = @import("../core/consumer.zig");
 const decimal_mod = @import("../core/parquet/decimal.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_prune = @import("../core/filter/prune.zig");
 
-/// The smallest and largest keep (OFFSET + LIMIT) admitted by W2 lifted bounded admission.
-/// `baseline_*` retain the original measured bounds when `ZPQ_ROW_AUTO_BASELINE=1` is set.
-pub const keep_min: usize = 100_000;
+/// The smallest and largest keep (OFFSET + LIMIT) admitted by bounded parallel-run admission,
+/// starting immediately above `rank.max_gather_rows`.
+pub const keep_min: usize = rank.max_gather_rows + 1;
 pub const keep_max: usize = std.math.maxInt(usize);
-pub const baseline_keep_max: usize = 1_000_000;
-/// The fewest input rows per kept row admitted by W2 lifted bounded admission (and baseline 10x).
+/// The fewest heap-read rows per kept row required when footer cuts prune >half the input.
 pub const rows_per_keep: usize = 2;
-pub const baseline_rows_per_keep: usize = 10;
 /// The fewest non-pruned input rows admitted for an unlimited plain-row ORDER BY (`row_full`).
 pub const full_rows_min: usize = 10_000;
 /// The fewest workers of a win in the map (jobs 2). One worker was never timed.
@@ -131,8 +131,35 @@ fn isDeltaByteArray(cm: *const schema.ColumnMetaData) bool {
     return false;
 }
 
-/// Expanded per-row and chunk sizing for column `ci` in `rg` using footer metadata alone.
-fn colSize(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize) ColSize {
+const DictHeaderInfo = struct {
+    uncomp_bytes: usize,
+    num_values: usize,
+};
+
+/// Reads the ~16-byte uncompressed Parquet `PageHeader` at `cm.dictionary_page_offset` from resident
+/// file bytes so dictionary-encoded columns without footer `distinct_count` can bound entry width.
+fn readDictPageHeader(file_bytes: []const u8, cm: *const schema.ColumnMetaData) ?DictHeaderInfo {
+    if (file_bytes.len == 0) return null;
+    const off_i64 = cm.dictionary_page_offset orelse return null;
+    if (off_i64 < 0) return null;
+    const off = std.math.cast(usize, off_i64) orelse return null;
+    if (off >= file_bytes.len) return null;
+    const end = @min(file_bytes.len, off +| 512);
+    var reader = thrift.Reader.init(file_bytes[off..end]);
+    const hdr = schema.PageHeader.read(&reader) catch return null;
+    if (hdr.type != .DICTIONARY_PAGE) return null;
+    if (hdr.uncompressed_page_size < 0) return null;
+    const dph = hdr.dictionary_page_header orelse return null;
+    if (dph.num_values <= 0) return null;
+    return .{
+        .uncomp_bytes = @intCast(hdr.uncompressed_page_size),
+        .num_values = @intCast(dph.num_values),
+    };
+}
+
+/// Expanded per-row and chunk sizing for column `ci` in `rg` using footer metadata and optional resident
+/// dictionary page headers.
+fn colSize(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize, file_bytes: []const u8) ColSize {
     if (rg.num_rows <= 0) return .{};
     const rows: usize = nonNegToUsize(rg.num_rows);
     if (rows == 0) return .{};
@@ -237,7 +264,8 @@ fn colSize(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usi
                 };
             }
             const trusted_distinct: ?usize = if (cm.writer_stats == .trust) distinct else null;
-            if (trusted_distinct == null) {
+            const dict_hdr = if (trusted_distinct == null) readDictPageHeader(file_bytes, cm) else null;
+            const d: usize = trusted_distinct orelse (if (dict_hdr) |h| h.num_values else {
                 return .{
                     .fixed = 16,
                     .payload = dict_upper,
@@ -246,10 +274,10 @@ fn colSize(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usi
                     .is_string = true,
                     .insufficient = true,
                 };
-            }
-            const d = trusted_distinct.?;
+            });
+            const dict_bytes: usize = if (dict_hdr) |h| h.uncomp_bytes else dict_upper;
             const from_stats: usize = if (trusted_bounds) stat_len else 0;
-            const from_distinct = std.math.divCeil(usize, dict_upper, d) catch dict_upper;
+            const from_distinct = std.math.divCeil(usize, dict_bytes, d) catch dict_bytes;
             const from_rows: usize = if (non_null > 0)
                 (std.math.divCeil(usize, uncomp, non_null) catch uncomp)
             else
@@ -303,6 +331,20 @@ pub fn geometry(
     keys: []const rank.RowSortKey,
     keep: usize,
 ) Geometry {
+    return geometryWithInputs(&.{}, items, metas, filter, prune, fetch, specs, keys, keep);
+}
+
+pub fn geometryWithInputs(
+    inputs: []const scan.Input,
+    items: []const rank.RankedRG,
+    metas: []const schema.FileMetaData,
+    filter: ?filter_ast.Filter,
+    prune: bool,
+    fetch: []const bool,
+    specs: []const consumer.OutputCol,
+    keys: []const rank.RowSortKey,
+    keep: usize,
+) Geometry {
     var g: Geometry = .{ .out_cols = specs.len };
     var filter_buf: [2048]u8 = undefined;
     var filter_fba = std.heap.FixedBufferAllocator.init(&filter_buf);
@@ -320,6 +362,10 @@ pub fn geometry(
     var cut_known = true;
     for (items) |item| {
         const meta = &metas[item.file];
+        const file_bytes: []const u8 = if (item.file < inputs.len and inputs[item.file].gate == null)
+            inputs[item.file].bytes
+        else
+            "";
         const rg = &meta.row_groups.items[item.rg];
         if (prune) if (filter) |f| if (filter_prune.pruneRowGroup(rg, f, meta) == .skip) continue;
         const rows: usize = nonNegToUsize(rg.num_rows);
@@ -339,7 +385,7 @@ pub fn geometry(
                         if (k.spec == .passthrough and k.spec.passthrough.ci == ci) break true;
                     } else false;
                     if (is_key) continue;
-                    const c = colSize(meta, rg, ci);
+                    const c = colSize(meta, rg, ci, file_bytes);
                     if (c.is_delta) g.insufficient = true;
                     const raw = rows *| (c.fixed +| 4) +| (if (c.is_delta) rows *| c.payload else c.chunk_bytes);
                     bump +|= raw +| raw / 2;
@@ -351,7 +397,7 @@ pub fn geometry(
             var rg_key_encoded: usize = 0;
             for (keys) |key| switch (key.spec) {
                 .passthrough => |pt| {
-                    const c = colSize(meta, rg, pt.ci);
+                    const c = colSize(meta, rg, pt.ci, file_bytes);
                     if (c.insufficient) g.insufficient = true;
                     const late_raw = rows *| (c.fixed +| 4) +|
                         (if (c.is_delta) rows *| c.payload else c.chunk_bytes);
@@ -376,7 +422,7 @@ pub fn geometry(
             var rg_out_payload: usize = 0;
             for (specs) |spec| switch (spec) {
                 .passthrough => |pt| {
-                    const c = colSize(meta, rg, pt.ci);
+                    const c = colSize(meta, rg, pt.ci, file_bytes);
                     if (c.insufficient) g.insufficient = true;
                     const task_raw = rows *| (c.fixed +| 4) +|
                         (if (c.is_delta) rows *| c.payload else c.chunk_bytes);
@@ -413,6 +459,10 @@ pub fn geometry(
 /// worker decode regions, entries and tails via `run.release()` and `order.deinit()` before Pass 2 (`gather`) runs,
 /// so peak is `max(pass1_scan, pass1_merge, pass2_gather)`.
 pub fn runBytes(g: Geometry, keep: usize, workers: usize, threads: usize) usize {
+    return runBytesOffset(g, keep, 0, workers, threads);
+}
+
+pub fn runBytesOffset(g: Geometry, keep: usize, offset: usize, workers: usize, threads: usize) usize {
     const w = @max(workers, 1);
     const region = roundUp(g.max_scan_bytes) +| map_unit;
     // One worker may take a row group more than its share.
@@ -425,16 +475,17 @@ pub fn runBytes(g: Geometry, keep: usize, workers: usize, threads: usize) usize 
     const tail_rows_merge = @min(own_rows *| 3 / 2, keep *| 3);
     const worker_tails_merge = @max(tail_rows_merge *| g.max_key_tail, tail_floor);
     const retained = @min(g.rows, w *| @min(keep, own_rows));
-    const winners = @min(keep, g.rows);
+    // `rank.zig` slices `entries[start..winners_keep]` (dropping `offset` rows) before allocating `r.entries` and Pass 2.
+    const emitted = @min(keep -| offset, g.rows -| offset);
 
     const pass1_scan = w *| (region +| worker_entries +| worker_tails_scan);
     const pass1_merge = w *| (region +| worker_tails_merge) +|
-        @max(w *| worker_entries +| retained *| entry_bytes, retained *| (2 * entry_bytes) +| winners *| 64);
+        @max(w *| worker_entries +| retained *| entry_bytes, retained *| (2 * entry_bytes) +| emitted *| 64);
 
     const gather_tasks = g.groups *| @max(g.out_cols, 1);
     const runners = @min(@max(threads, 1), gather_tasks);
     const gather = runners *| g.max_gather_bytes;
-    const answer = winners *| (64 +| 2 *| g.max_out_fixed +| g.max_out_payload +| g.max_out_payload / 2);
+    const answer = emitted *| (64 +| 2 *| g.max_out_fixed +| g.max_out_payload +| g.max_out_payload / 2);
     const pass2_gather = gather +| answer;
     return @max(@max(pass1_scan, pass1_merge), pass2_gather);
 }
@@ -445,9 +496,13 @@ fn roundUp(n: usize) usize {
 
 /// The most workers, up to `want`, whose run fits `budget`; 0 when not even one does.
 pub fn fundedWorkers(g: Geometry, keep: usize, want: usize, threads: usize, budget: usize) usize {
+    return fundedWorkersOffset(g, keep, 0, want, threads, budget);
+}
+
+pub fn fundedWorkersOffset(g: Geometry, keep: usize, offset: usize, want: usize, threads: usize, budget: usize) usize {
     var w = want;
     while (w >= 1) : (w -= 1) {
-        if (runBytes(g, keep, w, @min(threads, w)) <= budget) return w;
+        if (runBytesOffset(g, keep, offset, w, @min(threads, w)) <= budget) return w;
     }
     return 0;
 }
@@ -455,15 +510,14 @@ pub fn fundedWorkers(g: Geometry, keep: usize, want: usize, threads: usize, budg
 pub const Input = struct {
     /// A force knob or the legacy switch is set: the executor chooses nothing.
     disabled: bool,
-    /// Restore original bounded-only admission (`baseline_keep_max` = 1M, `baseline_rows_per_keep` = 10x, no unlimited
-    /// `row_full` admission) when `ZPQ_ROW_AUTO_BASELINE=1` is set.
-    baseline_admission: bool = false,
     /// The default would run the parallel gather for this query.
     legacy_gather: bool,
     /// `rank.runEligible`: bare columns, no gated input, no repeated output.
     eligible: bool,
     /// OFFSET + LIMIT, `maxInt` without a LIMIT.
     keep: usize,
+    /// Leading rows dropped by OFFSET before Pass-2 gather.
+    offset: usize = 0,
     limited: bool,
     threads: usize,
     /// The query's budget (`rank.topnLimit`).
@@ -476,19 +530,22 @@ pub fn choose(in: Input) ?usize {
     if (in.disabled or in.legacy_gather or !in.eligible) return null;
     if (in.geo.insufficient) return null;
     const groups = if (in.limited) blk: {
-        const max_keep = if (in.baseline_admission) baseline_keep_max else keep_max;
-        const min_ratio = if (in.baseline_admission) baseline_rows_per_keep else rows_per_keep;
-        if (in.keep < keep_min or in.keep > max_keep) return null;
-        if (in.geo.heap_rows / min_ratio < in.keep) return null;
+        if (in.keep < keep_min or in.keep > keep_max) return null;
+        if (in.geo.heap_rows < in.geo.rows / 2) {
+            // Sorted input where the serial heap prunes >half the row groups via footer cuts:
+            // require enough heap-read rows per kept row before starting workers across all groups.
+            if (in.geo.heap_rows / rows_per_keep < in.keep) return null;
+        } else if (in.geo.heap_rows < full_rows_min) {
+            return null;
+        }
         break :blk in.geo.heap_groups;
     } else blk: {
-        if (in.baseline_admission) return null;
         if (in.geo.rows < full_rows_min) return null;
         break :blk in.geo.groups;
     };
     const want = @min(in.threads, groups);
     if (want < workers_min) return null;
-    const funded = fundedWorkers(in.geo, in.keep, want, in.threads, in.budget);
+    const funded = fundedWorkersOffset(in.geo, in.keep, in.offset, want, in.threads, in.budget);
     return if (funded >= workers_min) funded else null;
 }
 
@@ -497,13 +554,13 @@ pub fn choose(in: Input) ?usize {
 pub fn recoveryWorkers(in: Input) usize {
     if (in.geo.insufficient) return 1;
     const want = @max(@min(in.threads, in.geo.groups), 1);
-    return @max(fundedWorkers(in.geo, in.keep, want, in.threads, in.budget), 1);
+    return @max(fundedWorkersOffset(in.geo, in.keep, in.offset, want, in.threads, in.budget), 1);
 }
 
 fn input(keep: usize) Input {
     return .{
         .disabled = false,
-        .legacy_gather = keep <= 65_536,
+        .legacy_gather = keep <= rank.max_gather_rows,
         .eligible = true,
         .keep = keep,
         .limited = true,
@@ -527,11 +584,11 @@ test "the cost region is the measured keeps, both sides of each bound" {
     const t = std.testing;
     // The gather's own range, whatever its width: the default stands.
     for ([_]usize{ 10, 1_000, 10_000, 65_535, 65_536 }) |keep| try t.expect(choose(input(keep)) == null);
-    // The sampled gap: nothing is inferred there.
-    for ([_]usize{ 65_537, 80_000, 99_999 }) |keep| {
+    // Keeps starting at `keep_min` (`rank.max_gather_rows + 1`) are admitted when funded.
+    for ([_]usize{ keep_min, 80_000, 99_999 }) |keep| {
         var in = input(keep);
         in.legacy_gather = false;
-        try t.expect(choose(in) == null);
+        try t.expect(choose(in) != null);
     }
     // The measured keeps, and between them.
     for ([_]usize{ 100_000, 100_001, 500_000, 999_999, 1_000_000 }) |keep| {
@@ -539,24 +596,24 @@ test "the cost region is the measured keeps, both sides of each bound" {
         in.legacy_gather = false;
         try t.expect(choose(in) != null);
     }
-    // Lifted admission admits keeps past 1M (e.g. OFFSET 1M LIMIT 10 -> keep 1,000,010) while still requiring
-    // `heap_rows / 2 >= keep` and funded workers; baseline admission restores the 1M / 10x cap.
+    // Unsorted inputs admit keeps past 1M and past half the input (e.g. OFFSET 6M LIMIT 50k -> keep 6,050,000).
     var big = input(1_000_010);
     big.legacy_gather = false;
     try t.expect(choose(big) != null);
-    big.baseline_admission = true;
-    try t.expect(choose(big) == null);
-    // Past the 2x ratio bound (5,000,001 > 10M / 2): stays on the serial heap.
     var over_half = input(5_000_001);
     over_half.legacy_gather = false;
-    try t.expect(choose(over_half) == null);
-    // Unlimited plain-row ORDER BY is admitted at >= full_rows_min when funded, and declined under baseline_admission.
+    try t.expect(choose(over_half) != null);
+    // Sorted input where the serial heap prunes >half the row groups still enforces the 2x heap_rows/keep guard.
+    var sorted_cut = input(1_600_000);
+    sorted_cut.legacy_gather = false;
+    sorted_cut.geo.heap_groups = 3;
+    sorted_cut.geo.heap_rows = 3_000_000;
+    try t.expect(choose(sorted_cut) == null);
+    // Unlimited plain-row ORDER BY is admitted at >= full_rows_min when funded.
     var full = input(std.math.maxInt(usize));
     full.legacy_gather = false;
     full.limited = false;
     try t.expectEqual(@as(?usize, 10), choose(full));
-    full.baseline_admission = true;
-    try t.expect(choose(full) == null);
 }
 
 test "unlimited plain-row ORDER BY admission respects row floor, workers, metadata, and ledger funding" {
@@ -652,11 +709,8 @@ test "the cost region needs rows enough beyond the keep and two funded workers" 
         .out_cols = 2,
     };
     try t.expect(choose(in) != null);
-    // Under baseline admission (10x ratio), 999,999 rows for keep 100,000 stays on the heap; lifted (2x) admits down to 200,000.
-    in.geo.heap_rows = 999_999;
-    in.baseline_admission = true;
-    try t.expect(choose(in) == null);
-    in.baseline_admission = false;
+    // When the heap prunes >half the input (heap_rows < rows / 2), admission requires 2x heap_rows/keep.
+    in.geo.heap_rows = 200_000;
     try t.expect(choose(in) != null);
     in.geo.heap_rows = 199_999;
     try t.expect(choose(in) == null);
@@ -696,7 +750,6 @@ test "funding picks the most workers the ledger holds, and none when two do not 
 test "the heap's reads are what its statistics leave once it holds the keep: sorted input leaves it one row group" {
     const t = std.testing;
     const fixtures = @import("../core/parquet/test_fixtures.zig");
-    const scan = @import("../core/scan.zig");
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1222,4 +1275,69 @@ test "alignment, arena growth, and dictionary page-offset arithmetic saturate at
     };
     try t.expect(choose(huge_in) == null);
     try t.expectEqual(@as(usize, 1), recoveryWorkers(huge_in));
+}
+
+test "deep-offset emitted count and resident DictionaryPageHeader bound funding accurately" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Deep OFFSET with small LIMIT charges only emitted rows in Pass 2 / merge instead of offset + limit.
+    var deep = input(16_050_000);
+    deep.legacy_gather = false;
+    deep.geo.groups = 29;
+    deep.geo.rows = 30_000_000;
+    deep.geo.max_rows = 1_034_483;
+    deep.geo.heap_groups = 29;
+    deep.geo.heap_rows = 30_000_000;
+    deep.geo.max_out_fixed = 36;
+    deep.geo.max_out_payload = 256;
+    deep.geo.out_cols = 3;
+    const no_off_bytes = runBytesOffset(deep.geo, deep.keep, 0, 16, 16);
+    const with_off_bytes = runBytesOffset(deep.geo, deep.keep, 16_000_000, 16, 16);
+    try t.expect(with_off_bytes < no_off_bytes);
+    deep.offset = 16_000_000;
+    deep.budget = with_off_bytes;
+    try t.expectEqual(@as(?usize, 16), choose(deep));
+    try t.expectEqual(@as(usize, 16), recoveryWorkers(deep));
+
+    // Resident DictionaryPageHeader resolves missing footer distinct_count (e.g. PyArrow dictionary columns).
+    var tw = thrift.Writer.init(a);
+    const ph: schema.PageHeader = .{
+        .type = .DICTIONARY_PAGE,
+        .uncompressed_page_size = 73_728,
+        .compressed_page_size = 19_000,
+        .crc = null,
+        .data_page_header = null,
+        .dictionary_page_header = .{ .num_values = 2048, .encoding = .PLAIN, .is_sorted = null },
+        .data_page_header_v2 = null,
+    };
+    try ph.write(&tw);
+    const fake_file = try a.alloc(u8, 4 + tw.bytes().len);
+    @memcpy(fake_file[0..4], "PAR1");
+    @memcpy(fake_file[4..], tw.bytes());
+
+    const meta = try buildTestMeta(a, &.{1_000_000}, &.{&.{.{
+        .phys = .BYTE_ARRAY,
+        .uncomp = 36_053_205,
+        .codec = .ZSTD,
+        .dict_off = 4,
+        .data_off = 19_050,
+        .encodings = &.{ .PLAIN, .RLE, .RLE_DICTIONARY },
+        .stats = .{ .min_value = "aa", .max_value = "zz", .is_min_value_exact = true, .is_max_value_exact = true },
+    }}});
+    const metas = [_]schema.FileMetaData{meta};
+    const items = [_]rank.RankedRG{.{ .file = 0, .rg = 0, .best = null }};
+    const fetch1 = [_]bool{true};
+    const specs1 = [_]consumer.OutputCol{.{ .passthrough = .{ .ci = 0 } }};
+    const keys1 = [_]rank.RowSortKey{.{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false }};
+    // Footer-only (no resident bytes): still classified insufficient.
+    const g_footer = geometry(&items, &metas, null, false, &fetch1, &specs1, &keys1, 100_000);
+    try t.expect(g_footer.insufficient);
+    // Resident input bytes: DictionaryPageHeader resolves exact width (37 B) and clears insufficient.
+    const inputs = [_]scan.Input{.{ .name = "dict.parquet", .bytes = fake_file }};
+    const g_res = geometryWithInputs(&inputs, &items, &metas, null, false, &fetch1, &specs1, &keys1, 100_000);
+    try t.expect(!g_res.insufficient);
+    try t.expectEqual(@as(usize, 37), g_res.max_out_payload);
 }

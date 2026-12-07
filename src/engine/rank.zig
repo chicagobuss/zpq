@@ -1247,7 +1247,7 @@ test "an evicted key's string block is reused up to its size, not its last key's
 
 /// The most rows the parallel plain-row Top-N keeps (OFFSET + LIMIT); past it, or without a LIMIT, `TopRows` runs.
 /// Every worker holds a heap of that many keys, so it bounds the heaps as well as the gather.
-const max_gather_rows = 1 << 16;
+pub const max_gather_rows: usize = 1 << 16;
 
 /// Bytes the parallel plain-row Top-N may hold at once: its heaps and their key copies, the merge, and the winners'
 /// gathered columns. Each is reserved before it is allocated and given back when freed, so a refusal comes before the

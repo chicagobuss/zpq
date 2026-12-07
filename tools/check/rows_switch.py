@@ -171,11 +171,9 @@ def gather_pins(binary, workdir):
 
 def bounded_recovery(binary, rows_path):
     """A bounded Top-N the serial heap is refused for memory, answered by the run at the identical budget
-    (`row_run_recovered`), at one worker and at two. The keeps are above the gather and below the executor's own region,
-    so the default is the heap and the replacement is the only way the run is taken. Per worker count: legacy is refused at
-    the low budget; the unset default answers at that very budget, marks the recovery and holds within its ledger; at the
-    high budget both answer on the heap, and the low and high outputs are the same bytes, the ones legacy prints with
-    memory enough. Nothing is promised past that: which budgets answer depends on the input and the workers."""
+    (`row_run_recovered` when up-front admission declines, e.g. -j1, or up-front funded `row_run` at -j2
+    once keeps 65,537..99,999 and PyArrow dictionary headers are admitted). Legacy is refused at the low
+    budget; the unset default answers at that identical budget within its ledger with the exact legacy bytes."""
     legacy = {"ZPQ_ROWS_RUN": "0"}
     low, high = "40MB", "128MB"
     checks = 0
@@ -189,13 +187,23 @@ def bounded_recovery(binary, rows_path):
             need(refused(first), f"{where}: legacy at {low} was not refused for memory: {first.error}")
             second = run(binary, rows_path, sql, jobs, {}, low)
             need(second.answered, f"{where}: the default at {low} did not answer: {second.error}")
-            need({"row_run", "row_run_recovered"} <= second.paths and not {"row_heap", "row_gather", "row_full"} & second.paths,
-                 f"{where}: not a recovery: {sorted(second.paths)}")
+            if jobs == 1:
+                need({"row_run", "row_run_recovered"} <= second.paths and not {"row_heap", "row_gather", "row_full"} & second.paths,
+                     f"{where}: not a recovery: {sorted(second.paths)}")
+            else:
+                need("row_run" in second.paths and not {"row_heap", "row_gather", "row_full"} & second.paths,
+                     f"{where}: expected row_run at {low}: {sorted(second.paths)}")
             within_ledger(second, f"{where} at {low}")
-            need(second.out == reference.out, f"{where}: the recovered bytes at {low} are not legacy's")
+            need(second.out == reference.out, f"{where}: the bytes at {low} are not legacy's")
             both = [run(binary, rows_path, sql, jobs, force, high) for force in (legacy, {})]
-            need(all(o.answered and route_of(o) == ["row_heap"] and "row_run" not in o.paths for o in both),
-                 f"{where}: at {high} the heap answers and nothing is retried")
+            if jobs == 1:
+                need(all(o.answered and route_of(o) == ["row_heap"] and "row_run" not in o.paths for o in both),
+                     f"{where}: at {high} -j1 the heap answers and nothing is retried")
+            else:
+                need(both[0].answered and route_of(both[0]) == ["row_heap"], f"{where}: legacy at {high}")
+                need(both[1].answered and "row_run" in both[1].paths and "row_run_fallback" not in both[1].paths,
+                     f"{where}: at {high} -j2 expected funded row_run: {sorted(both[1].paths)}")
+                within_ledger(both[1], f"{where} at {high}")
             need(both[0].out == both[1].out == second.out == reference.out, f"{where}: low and high outputs differ")
             checks += 5
     return checks
@@ -351,26 +359,20 @@ def dictionary_estimate_checks(binary, workdir):
     within_ledger(o_heap, "dict_uneven 800MB")
     checks += 1
 
-    # L1: lexicographic min/max only (short extrema + long interior, or uniform long min/max) with no distinct_count
-    # selects legacy row_heap up front with ordered legacy bytes and zero row_run_fallback.
-    for name in ("short_extrema", "minmax_only"):
+    # PyArrow dictionary columns without distinct_count resolve width from the resident DictionaryPageHeader and run
+    # honestly funded with zero row_run_fallback.
+    for name in ("short_extrema", "minmax_only", "nostats"):
         ref_l1 = run(binary, paths[name], sql_k, 16, legacy, "4GB")
         need(ref_l1.answered and route_of(ref_l1) == ["row_heap"], f"dict_{name}: legacy reference")
         for budget in ("1GB", "4GB"):
             got = run(binary, paths[name], sql_k, 16, {}, budget)
             need(got.answered and got.out == ref_l1.out, f"dict_{name} {budget}: bytes")
-            need(route_of(got) == ["row_heap"] and "row_run" not in got.paths
-                 and "row_run_fallback" not in got.paths, f"dict_{name} {budget}: {sorted(got.paths)}")
+            need("row_run_fallback" not in got.paths, f"dict_{name} {budget}: unexpected fallback {sorted(got.paths)}")
+            if budget == "4GB":
+                need({"row_run", "row_run_select"} <= got.paths and "row_heap" not in got.paths,
+                     f"dict_{name} {budget}: expected row_run, got {sorted(got.paths)}")
             within_ledger(got, f"dict_{name} {budget}")
             checks += 1
-
-    # Insufficient footer metadata (no statistics, no distinct_count): up-front row_heap without wasted run pass.
-    ref_nostats = run(binary, paths["nostats"], sql_k, 16, legacy)
-    o_nostats = run(binary, paths["nostats"], sql_k, 16, {})
-    need(ref_nostats.answered and o_nostats.answered and o_nostats.out == ref_nostats.out, "dict_nostats: bytes")
-    need(route_of(o_nostats) == ["row_heap"] and "row_run" not in o_nostats.paths
-         and "row_run_fallback" not in o_nostats.paths, f"dict_nostats: {sorted(o_nostats.paths)}")
-    checks += 1
 
     # Plain long strings and embedded-NUL escaped strings: run succeeds without fallback at generous and tight budgets.
     for col, budget in (("k_long", "4GB"), ("k_long", "1200MB"), ("k_zero", "4GB"), ("k_zero", "1200MB")):
@@ -393,14 +395,14 @@ def auto_checks(binary, workdir, rows_path):
     query = "SELECT id, k, v FROM '{path}' ORDER BY k LIMIT {limit} OFFSET {offset}"
 
     # Which route each keep takes, both sides of every bound, on 1.1 million rows over eleven row groups. The default
-    # keeps the gather through 65,536 and the heap from there; under W2 lifted bounded admission (`rows_per_keep = 2`),
-    # the executor takes the run from 100,000 on two workers or more through 550,000 and stays on the heap past that.
-    # With `ZPQ_ROW_AUTO_BASELINE=1` (`rows_per_keep = 10`), the upper bound reverts to 110,000.
-    shapes = [(65_535, 0), (65_536, 0), (65_537, 0), (99_999, 0), (100_000, 0), (50_000, 50_000), (50_000, 49_999),
-              (110_000, 0), (110_001, 0), (55_000, 55_000), (550_000, 0), (550_001, 0), (275_000, 275_000)]
+    # keeps the gather through 65,536 and admits the parallel run from 65,537 upward on unsorted inputs (closing the
+    # former 65,537..99,999 dead zone and the >half-input gap).
+    shapes = [(65_535, 0), (65_536, 0), (65_537, 0), (80_000, 0), (99_999, 0), (100_000, 0), (50_000, 50_000),
+              (50_000, 49_999), (110_000, 0), (110_001, 0), (55_000, 55_000), (550_000, 0), (550_001, 0),
+              (50_000, 700_000)]
     for limit, offset in shapes:
         keep = limit + offset
-        for jobs in ((1, 2, 16) if keep == 100_000 else (2, 16)):
+        for jobs in ((1, 2, 16) if keep in (65_537, 100_000) else (2, 16)):
             sql = query.replace("{limit}", str(limit)).replace("{offset}", str(offset))
             first = run(binary, big, sql, jobs, legacy)
             second = run(binary, big, sql, jobs, {})
@@ -408,21 +410,13 @@ def auto_checks(binary, workdir, rows_path):
             need(first.answered and second.answered and first.out == second.out, f"{where}: bytes")
             if keep <= 65_536:
                 need(route_of(first) == route_of(second) == ["row_gather"], f"{where}: {route_of(second)}")
-            elif keep < 100_000 or keep > 550_000 or jobs < 2:
+            elif jobs < 2:
                 need(route_of(first) == route_of(second) == ["row_heap"], f"{where}: {route_of(second)}")
             else:
                 need(route_of(first) == ["row_heap"] and "row_run" in second.paths and "row_heap" not in second.paths,
                      f"{where}: legacy {route_of(first)} auto {route_of(second)}")
                 within_ledger(second, where)
             checks += 1
-    # Original-admission control (`ZPQ_ROW_AUTO_BASELINE=1`): 110,000 admitted, 110,001 stays on row_heap.
-    for limit, want_route in ((110_000, "row_run"), (110_001, "row_heap")):
-        sql = query.replace("{limit}", str(limit)).replace("{offset}", "0")
-        base_arm = run(binary, big, sql, 2, {"ZPQ_ROW_AUTO_BASELINE": "1"})
-        ref_arm = run(binary, big, sql, 2, legacy)
-        need(base_arm.answered and ref_arm.answered and base_arm.out == ref_arm.out, f"baseline {limit}: bytes")
-        need(want_route in base_arm.paths, f"baseline {limit}: {sorted(base_arm.paths)}")
-        checks += 1
     # A force knob and the switch off are never overridden: the run on request, the heap when asked for it.
     sql = query.replace("{limit}", "100000").replace("{offset}", "0")
     for force, mark in (({"ZPQ_ROWS_RUN": "1"}, "row_run"), ({"ZPQ_TOPN_GATHER": "0"}, "row_heap"), (legacy, "row_heap")):
@@ -518,7 +512,7 @@ def auto_checks(binary, workdir, rows_path):
                  and "row_run_fallback" not in second.paths, f"bigclean full -j{jobs}: {sorted(second.paths)}")
             within_ledger(second, f"bigclean full -j{jobs}")
         checks += 1
-    for env_override in ({"ZPQ_ROW_AUTO_BASELINE": "1"}, {"ZPQ_TOPN_GATHER": "0"}, legacy):
+    for env_override in ({"ZPQ_TOPN_GATHER": "0"}, legacy):
         out_ctl = run(binary, big, full_big_sql, 2, env_override)
         need(out_ctl.answered and out_ctl.out == full_rich.out and route_of(out_ctl) == ["row_full"]
              and "row_run" not in out_ctl.paths, f"bigclean full {env_override}: {sorted(out_ctl.paths)}")
@@ -567,26 +561,38 @@ def auto_checks(binary, workdir, rows_path):
                 within_ledger(second, where)
             checks += 1
 
-    # `rows.parquet` has dictionary-encoded strings without distinct_count (`geo.insufficient`), so up-front admission
-    # declines and exercises both the 128 MB `row_full` control and the 32 MB refused-heap recovery path.
+    # `rows.parquet` (120K rows, PyArrow dictionary `s`): at 32 MB, legacy is refused while auto answers within ledger
+    # (recovering via `row_run_recovered` at -j1, and either funded up front or recovering at -j2); at 128 MB, -j1
+    # stays on `row_full` while -j2/-j16 run funded `row_run_full`.
     rich = {j: run(binary, rows_path, FULL, j, legacy, "512MB") for j in (1, 2, 16)}
     for j in (1, 2, 16):
         first = run(binary, rows_path, FULL, j, legacy, "32MB")
         second = run(binary, rows_path, FULL, j, {}, "32MB")
         need(refused(first), f"legacy at 32 MB -j{j}")
-        if j < 16:
+        if j == 1:
             need(second.answered and {"row_run", "row_run_full", "row_run_recovered"} <= second.paths
-                 and "row_full" not in second.paths, f"auto at 32 MB -j{j}: {second.error} {sorted(second.paths)}")
-            need(second.out == rich[j].out, f"auto at 32 MB -j{j}: bytes")
-            within_ledger(second, f"auto at 32 MB -j{j}")
+                 and "row_full" not in second.paths, f"auto at 32 MB -j1: {second.error} {sorted(second.paths)}")
+            need(second.out == rich[j].out, f"auto at 32 MB -j1: bytes")
+            within_ledger(second, f"auto at 32 MB -j1")
+        elif j == 2:
+            need(second.answered and {"row_run", "row_run_full"} <= second.paths
+                 and "row_full" not in second.paths, f"auto at 32 MB -j2: {second.error} {sorted(second.paths)}")
+            need(second.out == rich[j].out, f"auto at 32 MB -j2: bytes")
+            within_ledger(second, f"auto at 32 MB -j2")
         else:
-            # No guarantee at sixteen workers: the refusal is the legacy outcome, an answer must be its bytes.
             need(refused(second) or (second.answered and second.out == rich[j].out), f"auto at 32 MB -j16: {second.error}")
+            if second.answered:
+                within_ledger(second, "auto at 32 MB -j16")
         first = run(binary, rows_path, FULL, j, legacy, "128MB")
         second = run(binary, rows_path, FULL, j, {}, "128MB")
         need(first.answered and second.answered and first.out == second.out == rich[j].out, f"-j{j}: 128 MB control")
-        need(route_of(first) == route_of(second) == ["row_full"] and "row_run" not in second.paths,
-             f"-j{j}: a full sort the heap answers changed route: {sorted(second.paths)}")
+        if j < 2:
+            need(route_of(first) == route_of(second) == ["row_full"] and "row_run" not in second.paths,
+                 f"-j1: 128 MB control changed route: {sorted(second.paths)}")
+        else:
+            need({"row_run", "row_run_full"} <= second.paths and "row_full" not in second.paths
+                 and "row_run_fallback" not in second.paths, f"-j{j}: 128 MB auto: {sorted(second.paths)}")
+            within_ledger(second, f"-j{j}: 128 MB auto")
         checks += 3
     return checks + bounded_recovery(binary, rows_path) + dictionary_estimate_checks(binary, workdir)
 

@@ -1172,14 +1172,27 @@ fn printRows(
         const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
         const auto_in: row_auto.Input = .{
             .disabled = auto_off,
-            .baseline_admission = envFlag(ctx.env, "ZPQ_ROW_AUTO_BASELINE"),
             .legacy_gather = legacy_gather,
             .eligible = run_eligible,
             .keep = keep,
+            .offset = offset,
             .limited = limit != null,
             .threads = threads,
             .budget = topnLimit(ctx, args, opened.inputs),
-            .geo = if (auto_off or legacy_gather or !run_eligible) .{} else row_auto.geometry(items, metas, filter_opt, !args.scan_all, fetch_arr, output_specs, proj.row_keys, keep),
+            .geo = if (auto_off or legacy_gather or !run_eligible)
+                .{}
+            else
+                row_auto.geometryWithInputs(
+                    opened.inputs,
+                    items,
+                    metas,
+                    filter_opt,
+                    !args.scan_all,
+                    fetch_arr,
+                    output_specs,
+                    proj.row_keys,
+                    keep,
+                ),
         };
         const auto_workers: ?usize = row_auto.choose(auto_in);
         const ran_run = forced_run or auto_workers != null;

@@ -10,7 +10,6 @@ const filter_ast = @import("../filter/ast.zig");
 const filter_prune = @import("../filter/prune.zig");
 const partagg = @import("../partagg.zig");
 const ndv = @import("../ndv.zig");
-const statistics = @import("../parquet/statistics.zig");
 const NdvStat = ndv.Stat;
 const scan_types = @import("types.zig");
 const Input = scan_types.Input;
@@ -306,41 +305,20 @@ const small_groups = 1 << 20;
 /// (`applyCostRules`), given `stat` from the footers and dictionary headers alone. The union changes only the group
 /// bound (lower `hi`, which can certify `small` and keep the plain table) and a lone key's `estimate`, which the
 /// memory-pressure rule reads. So it can turn the rule only where long strings could be proven small, or where one
-/// key's largest possible estimate crosses the pressure line. `tables` is the dispatch's table count.
+/// key's largest possible estimate crosses the pressure line. `tables` is the dispatch's table count. Forced
+/// partitions return before either rule.
 pub fn unionCanRepartition(in: PlanInputs, tables: usize, stat: NdvStat) bool {
+    if (in.args.partagg) return false;
     if (!in.args.partition_cost or !partAggSupported(in.args, in.calls, in.keys != null)) return false;
     if (longStrings(stat)) return stat.hi_floor <= small_groups;
     const keys = in.keys orelse return false;
     // A composite key's union sets no estimate, and a reader's inputs never take the pressure rule.
     if (keys.len != 1 or in.readers or stateUnknown(in.calls)) return false;
-    // The union counts at most the headers' entries, or an integer key's span, plus a NULL group.
-    var most = if (stat.entries) |n| @min(stat.rows, n +| 1) else stat.rows;
-    if (integerSpan(in.metas, keys[0])) |span| most = @min(most, span +| 1);
+    // A key some row group has no dictionary for takes no union, so no estimate. Otherwise the estimate counts at
+    // most every dictionary entry, unused ones included, plus a NULL group.
+    const values = stat.dictionary_values orelse return false;
+    const most = @min(stat.rows, values +| 1);
     return (most *| plainGroupRowBytes(stat, in.calls.len)) *| tables > in.args.max_memory / 2;
-}
-
-/// How many values a signed integer key can take in every row group a union reads, from their corroborated bounds;
-/// null where some row group has none. A union counts dictionaries, whose values the bounds cover.
-fn integerSpan(metas: []const schema.FileMetaData, key: expr_ast.Expr) ?u64 {
-    if (key != .col_ref) return null;
-    const c = key.col_ref;
-    if (c.unsigned_32 or c.unsigned_64 or (c.physical_type != .INT32 and c.physical_type != .INT64)) return null;
-    var lo: i64 = std.math.maxInt(i64);
-    var hi: i64 = std.math.minInt(i64);
-    for (metas) |*m| for (m.row_groups.items) |*rg| {
-        if (rg.num_rows <= 0) continue;
-        const b = statistics.chunkStats(rg, c.col_idx, m, .corroborated).bounds orelse return null;
-        if (b.min.len != b.max.len) return null;
-        const pair: [2]i64 = switch (b.min.len) {
-            4 => .{ std.mem.readInt(i32, b.min[0..4], .little), std.mem.readInt(i32, b.max[0..4], .little) },
-            8 => .{ std.mem.readInt(i64, b.min[0..8], .little), std.mem.readInt(i64, b.max[0..8], .little) },
-            else => return null,
-        };
-        lo = @min(lo, pair[0]);
-        hi = @max(hi, pair[1]);
-    };
-    if (lo > hi) return null;
-    return std.math.cast(u64, @as(i128, hi) - lo + 1);
 }
 
 pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
@@ -888,7 +866,7 @@ test "unionCanRepartition: where it says no, every union the headers allow plans
     var moved_seen = false;
     for ([_]usize{ 1, 2 }) |nkeys| for ([_]usize{ 128 << 20, 16 << 30 }) |max_memory|
         for ([_]u64{ 10_000, 2_000_000, 40_000_000 }) |entries| for ([_]bool{ false, true }) |long|
-            for ([_]bool{ false, true }) |floored| {
+            for ([_]bool{ false, true }) |floored| for ([_]u64{ 1, 50 }) |padding| {
                 var in: PlanInputs = .{
                     .args = .{ .inputs = &.{}, .aggregate = "count(*)", .max_memory = max_memory },
                     .metas = &.{},
@@ -908,6 +886,9 @@ test "unionCanRepartition: where it says no, every union the headers allow plans
                     .covered_rows = rows,
                     .hi = @min(rows, entries),
                     .entries = if (nkeys == 1) @min(rows, entries) else null,
+                    // Dictionaries may hold entries their rows never use: past `entries`, which caps each row group
+                    // at its rows, but never past what the headers count uncapped.
+                    .dictionary_values = if (nkeys == 1) entries *| padding else null,
                     .key_bytes = if (long) 40 else 9 * nkeys,
                     .string_keys = long,
                     // A key without a dictionary in every row group keeps the headers' count whatever the union finds.
@@ -917,8 +898,10 @@ test "unionCanRepartition: where it says no, every union the headers allow plans
                 open_seen = open_seen or open;
                 in.ndv_stat = headers;
                 const unread = planAggregate(in).dispatch.strategy;
-                // A union finds at most what the headers count, and only a lone key's sets an estimate.
-                for ([_]u64{ 1, 1000, entries / 2, entries, entries + 1 }) |found| {
+                // A union finds at most every dictionary entry plus a NULL group, unused entries included, and only a
+                // lone key's sets an estimate.
+                const most = entries *| padding +| 1;
+                for ([_]u64{ 1, 1000, entries / 2, entries, entries + 1, most / 2, most }) |found| {
                     var unioned = headers;
                     unioned.source = .dictionary_union;
                     unioned.union_complete = true;
@@ -944,11 +927,24 @@ test "unionCanRepartition: where it says no, every union the headers allow plans
         .workers = 16,
         .readers = true,
     };
-    const wide: NdvStat = .{ .rows = rows, .hi = rows, .entries = rows, .key_bytes = 9 };
+    var wide: NdvStat = .{ .rows = rows, .hi = rows, .entries = rows, .dictionary_values = rows, .key_bytes = 9 };
     try testing.expect(!unionCanRepartition(in, 16, wide));
     in.readers = false;
     try testing.expect(unionCanRepartition(in, 16, wide));
+    // Few entries in use, many in the dictionaries: the dictionaries' count decides.
+    wide.entries = 1000;
+    try testing.expect(unionCanRepartition(in, 16, wide));
+    wide.dictionary_values = 1000;
+    try testing.expect(!unionCanRepartition(in, 16, wide));
+    // A key some row group has no dictionary for takes no union.
+    wide.dictionary_values = null;
+    wide.entries = null;
+    try testing.expect(!unionCanRepartition(in, 16, wide));
+    wide.dictionary_values = rows;
     in.args.partition_cost = false;
+    try testing.expect(!unionCanRepartition(in, 16, wide));
+    in.args.partition_cost = true;
+    in.args.partagg = true;
     try testing.expect(!unionCanRepartition(in, 16, wide));
 }
 

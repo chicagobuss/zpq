@@ -40,6 +40,10 @@ pub const Stat = struct {
     /// The least `hi` a union could leave: it only counts keys with a dictionary in every row group, so the others
     /// keep the headers' count. Set with the headers' facts.
     hi_floor: u64 = 0,
+    /// A lone key's dictionary entries summed over row groups as their headers count them, not capped at a row
+    /// group's rows as `entries` is: a dictionary may hold more entries than its rows use, and a union counts them
+    /// all. With `entries`; null where it is.
+    dictionary_values: ?u64 = null,
     /// A lone key's dictionary entries summed over row groups (one more where nulls may be, at most the row group's
     /// rows), when every row group is covered: from the headers, and what grouping by codes resolves, entry by entry.
     /// Null otherwise.
@@ -324,6 +328,8 @@ pub fn collectRetaining(
     const dict_sizes = try arena.alloc(u64, keys.len);
     const col_sizes = try arena.alloc(u64, keys.len);
     const nulls = try arena.alloc(u64, keys.len);
+    const values = try arena.alloc(u64, keys.len);
+    @memset(values, 0);
     @memset(sums, 0);
     @memset(full, true);
     @memset(dict_sizes, 0);
@@ -377,6 +383,7 @@ pub fn collectRetaining(
                     known = true;
                     widest = @max(widest, @as(u64, @intCast(h.dictionary_page_header.?.num_values)));
                     const entries: u64 = @intCast(h.dictionary_page_header.?.num_values);
+                    values[ki] +|= entries;
                     break :blk @min(rows, entries + nullBound(rg, ci, m));
                 };
                 covered = false;
@@ -405,7 +412,10 @@ pub fn collectRetaining(
         floor *|= n;
     };
     stat.hi_floor = @min(stat.hi, floor);
-    if (known and keys.len == 1 and stat.covered_rows == stat.rows) stat.entries = sums[0];
+    if (known and keys.len == 1 and stat.covered_rows == stat.rows) {
+        stat.entries = sums[0];
+        stat.dictionary_values = values[0];
+    }
     if (known) {
         stat.source = .dictionary_headers;
         stat.confidence = .upper_bound;

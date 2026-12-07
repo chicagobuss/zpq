@@ -908,6 +908,22 @@ fn tryEarlyOwners(
     )) |result| return .{ .answer = result };
 
     var integer_needs_union = false;
+    // Explain asks the integer owner too, so it reads the union for the queries execution reads it for.
+    if (explain) _ = try inlineIntegerAnswer(
+        gpa,
+        arena,
+        args,
+        metas,
+        plan,
+        work_items,
+        agg_calls,
+        group_by_keys,
+        group_outputs,
+        n_workers,
+        t,
+        .{ .pending = &integer_needs_union },
+        true,
+    );
     if (!explain) if (try inlineIntegerAnswer(
         gpa,
         arena,
@@ -1251,20 +1267,24 @@ fn prepareAggregateWithMetas(
     var domain: ?agg_dense.Domain = null;
     defer if (domain) |*d| d.deinit(gpa);
     // After the probe, these choices read the union's group bound over mapped inputs: the integer owner's refined
-    // bound, the MSD layout's decline, the selected count owner's cost rule and the direct fold's incumbent guards.
-    const later_union_choice = integer_needs_union or (msd_candidate and args.msd_records_min_rows != 0) or
-        (args.integer_records and group_outputs != null and
-            owner_packed.ranksByCount(args, agg_calls, group_outputs.?)) or
-        (args.direct_hash_fold == .auto and if (try direct_hash_fold.admit(
-            arena,
-            args,
-            metas,
-            &plan,
-            work_items.items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-        )) |layout| layout.rows >= direct_hash_fold.auto_min_rows else false);
+    // bound, the MSD layout's decline, the selected count owner's cost rule, the direct fold's incumbent guards, and
+    // a budget refusal's one-worker plan (`oneWorkerCuts`), which the cost rules can move off a cut. Only mapped
+    // inputs ask, so a reader's plan reads none of them.
+    const later_union_choice = !plan_inputs.readers and args.ndv_policy and args.ndv_union and group_by_keys != null and
+        (integer_needs_union or (msd_candidate and args.msd_records_min_rows != 0) or
+            (args.integer_records and group_outputs != null and
+                owner_packed.ranksByCount(args, agg_calls, group_outputs.?)) or
+            try oneWorkerCuts(arena, plan_inputs) or
+            (args.direct_hash_fold == .auto and if (try direct_hash_fold.admit(
+                arena,
+                args,
+                metas,
+                &plan,
+                work_items.items,
+                agg_calls,
+                group_by_keys,
+                group_outputs,
+            )) |layout| layout.rows >= direct_hash_fold.auto_min_rows else false));
     const probe = try probeAggregateInputs(
         explain,
         gpa,

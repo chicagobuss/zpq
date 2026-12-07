@@ -495,25 +495,143 @@ test "round 4: copy merge keeps an installed destination budget" {
 /// What a query's string min/max winners hold, drawn from the query's ledger: each work item keeps an owned
 /// copy of its winner until the merge, and a value can be any size. A copy is drawn before it is made and given back
 /// when the value it replaces is freed; the merge frees losers uncounted, so `settle` sets what the survivors hold.
+///
+/// Parallel scans attach one cache-line-isolated child per worker (`initWorkers`) so hot string updates draw and
+/// return bytes against local prepaid slack instead of contending on `SharedBudget.used`/`peak` and `held`. Every
+/// byte in a child's `slack` is already drawn from `ledger` and counted in the root's `held`, so the ledger is never
+/// over-committed and `peak` stays recorded: a winner draw reclaims peer slack before refusing; other holders see at
+/// most `limit/20` (<= `n*128 KiB`) of winner slack.
 pub const WinnerCharge = struct {
-    ledger: ?*SharedBudget,
-    held: std.atomic.Value(usize) = .init(0),
+    ledger: ?*SharedBudget align(std.atomic.cache_line),
+    state: union(enum) {
+        root: struct {
+            held: std.atomic.Value(usize) = .init(0),
+            peers: []WinnerCharge = &.{},
+        },
+        worker: struct {
+            parent: *WinnerCharge,
+            slack: std.atomic.Value(usize) = .init(0),
+            batch: usize,
+        },
+    } = .{ .root = .{} },
+
+    pub fn initWorkers(
+        self: *WinnerCharge,
+        arena: std.mem.Allocator,
+        n_workers: usize,
+    ) std.mem.Allocator.Error![]WinnerCharge {
+        const l = self.ledger orelse return &.{};
+        if (n_workers == 0) return &.{};
+        const slots = try arena.alloc(WinnerCharge, n_workers);
+        // Half of `SharedBudget.blockFor` per worker keeps the 2*batch high-water slack under 5% of `limit` overall.
+        const batch = SharedBudget.blockFor(l.limit, n_workers * 2);
+        for (slots) |*slot| slot.* = .{
+            .ledger = l,
+            .state = .{ .worker = .{ .parent = self, .batch = batch } },
+        };
+        self.state.root.peers = slots;
+        return slots;
+    }
 
     pub fn adjust(self: *WinnerCharge, before: usize, after: usize) error{ExceededMemoryBudget}!void {
         const l = self.ledger orelse return;
         if (after > before) {
-            if (l.drawExact(after - before) == null) return error.ExceededMemoryBudget;
-            _ = self.held.fetchAdd(after - before, .monotonic);
+            const delta = after - before;
+            switch (self.state) {
+                .worker => |*w| {
+                    var s = w.slack.load(.monotonic);
+                    while (s >= delta) {
+                        s = w.slack.cmpxchgWeak(s, s - delta, .monotonic, .monotonic) orelse return;
+                    }
+                    const rem = w.slack.swap(0, .acquire);
+                    const deficit = delta - rem;
+                    const root = &w.parent.state.root;
+                    // Keep batching past `tight()` while headroom exists; taper as available room nears the cap.
+                    const step = if (l.tight())
+                        @min(w.batch, l.available() / @max(1, root.peers.len * 2))
+                    else
+                        w.batch;
+                    const want = @max(deficit, step);
+                    const got = l.drawExact(want) orelse
+                        (if (want > deficit) l.drawExact(deficit) else null) orelse
+                        blk: {
+                            if (w.parent.reclaimPeers() > 0) {
+                                if (l.drawExact(deficit)) |exact| break :blk exact;
+                            }
+                            if (rem > 0) {
+                                l.release(rem);
+                                _ = root.held.fetchSub(rem, .monotonic);
+                            }
+                            return error.ExceededMemoryBudget;
+                        };
+                    _ = root.held.fetchAdd(got, .monotonic);
+                    const leftover = got - deficit;
+                    // Release ordering publishes `drawExact` and `held` before any peer can observe and reclaim.
+                    if (leftover > 0) _ = w.slack.fetchAdd(leftover, .release);
+                },
+                .root => |*r| {
+                    if (l.drawExact(delta) == null) return error.ExceededMemoryBudget;
+                    _ = r.held.fetchAdd(delta, .monotonic);
+                },
+            }
         } else if (before > after) {
-            l.release(before - after);
-            _ = self.held.fetchSub(before - after, .monotonic);
+            const delta = before - after;
+            switch (self.state) {
+                .worker => |*w| {
+                    const prev = w.slack.fetchAdd(delta, .release);
+                    if (prev +| delta > w.batch *| 2) {
+                        const root = &w.parent.state.root;
+                        var cur = w.slack.load(.monotonic);
+                        while (cur > w.batch) {
+                            const drop = cur - w.batch;
+                            cur = w.slack.cmpxchgWeak(cur, w.batch, .acquire, .monotonic) orelse {
+                                l.release(drop);
+                                _ = root.held.fetchSub(drop, .monotonic);
+                                break;
+                            };
+                        }
+                    }
+                },
+                .root => |*r| {
+                    l.release(delta);
+                    _ = r.held.fetchSub(delta, .monotonic);
+                },
+            }
         }
+    }
+
+    pub fn releaseSlack(self: *WinnerCharge) void {
+        const l = self.ledger orelse return;
+        const w = switch (self.state) {
+            .worker => |*w| w,
+            .root => return,
+        };
+        const s = w.slack.swap(0, .acquire);
+        if (s > 0) {
+            l.release(s);
+            _ = w.parent.state.root.held.fetchSub(s, .monotonic);
+        }
+    }
+
+    fn reclaimPeers(self: *WinnerCharge) usize {
+        const l = self.ledger orelse return 0;
+        const r = &self.state.root;
+        var reclaimed: usize = 0;
+        for (r.peers) |*p| reclaimed += p.state.worker.slack.swap(0, .acquire);
+        if (reclaimed > 0) {
+            l.release(reclaimed);
+            _ = r.held.fetchSub(reclaimed, .monotonic);
+        }
+        return reclaimed;
     }
 
     /// The merge has freed the losers: what is drawn is what `keep` bytes of winners hold.
     pub fn settle(self: *WinnerCharge, keep: usize) void {
         const l = self.ledger orelse return;
-        const held = self.held.swap(keep, .monotonic);
+        const r = &self.state.root;
+        // Peer slack is already counted in `held`; zeroing it keeps slots consistent if settled directly.
+        for (r.peers) |*p| p.state.worker.slack.store(0, .monotonic);
+        const held = r.held.swap(keep, .monotonic);
         if (held > keep) l.release(held - keep) else l.force(keep - held);
     }
 };
@@ -548,4 +666,124 @@ pub fn persistWinnerWithCharge(persist: std.mem.Allocator, slot: *?[]const u8, c
         if (charge) |c| c.adjust(winnerBytes(cur.len), 0) catch unreachable;
     }
     slot.* = owned;
+}
+
+test "WinnerCharge worker batches reclaim peer slack, record peak, and settle cleanly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ledger: SharedBudget = .{ .limit = 160_000 };
+    var root: WinnerCharge = .{ .ledger = &ledger };
+    const workers = try root.initWorkers(arena.allocator(), 4);
+    try testing.expectEqual(@as(usize, 4), workers.len);
+    try testing.expect(workers[0].state.worker.batch > 100);
+
+    // Two workers draw small amounts and retain prepaid slack well above 100 bytes each.
+    try workers[0].adjust(0, 100);
+    try workers[1].adjust(0, 100);
+    try testing.expect(workers[0].state.worker.slack.load(.monotonic) > 0);
+    try testing.expect(workers[1].state.worker.slack.load(.monotonic) > 0);
+    try testing.expectEqual(ledger.used.load(.monotonic), root.state.root.held.load(.monotonic));
+    try testing.expect(ledger.used.load(.monotonic) <= ledger.limit);
+
+    // A third worker demanding the exact remaining room must reclaim peer slack and succeed.
+    try workers[2].adjust(0, ledger.limit - 200);
+    try testing.expectEqual(ledger.limit, ledger.used.load(.monotonic));
+    try testing.expectEqual(ledger.limit, ledger.peak.load(.monotonic));
+    try testing.expectEqual(ledger.limit, root.state.root.held.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), workers[0].state.worker.slack.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), workers[1].state.worker.slack.load(.monotonic));
+
+    // One byte past the limit refuses on both a worker and the root without leaking or over-committing.
+    try testing.expectError(error.ExceededMemoryBudget, workers[3].adjust(0, 1));
+    try testing.expectError(error.ExceededMemoryBudget, root.adjust(0, 1));
+    try testing.expectEqual(ledger.limit, ledger.used.load(.monotonic));
+    try testing.expectEqual(ledger.limit, root.state.root.held.load(.monotonic));
+
+    root.settle(0);
+    try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), root.state.root.held.load(.monotonic));
+    try testing.expectEqual(ledger.limit, ledger.peak.load(.monotonic));
+}
+
+test "WinnerCharge trims large freed winners instead of hoarding excess slack" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ledger: SharedBudget = .{ .limit = 64 << 20 };
+    var root: WinnerCharge = .{ .ledger = &ledger };
+    const workers = try root.initWorkers(arena.allocator(), 4);
+    const batch = workers[0].state.worker.batch;
+    const big = batch * 4;
+
+    try workers[0].adjust(0, big);
+    try testing.expect(ledger.used.load(.monotonic) >= big);
+    try testing.expect(ledger.peak.load(.monotonic) >= big);
+
+    try workers[0].adjust(big, 0);
+    try testing.expect(ledger.used.load(.monotonic) <= batch);
+    try testing.expectEqual(ledger.used.load(.monotonic), root.state.root.held.load(.monotonic));
+
+    workers[0].releaseSlack();
+    try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), root.state.root.held.load(.monotonic));
+}
+
+test "WinnerCharge concurrent workers never over-commit and return every byte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ledger: SharedBudget = .{ .limit = 256 << 10 };
+    var root: WinnerCharge = .{ .ledger = &ledger };
+    const n_threads = 8;
+    const workers = try root.initWorkers(arena.allocator(), n_threads);
+
+    const Runner = struct {
+        wc: *WinnerCharge,
+        ledger: *SharedBudget,
+        over_committed: *std.atomic.Value(bool),
+        refusals: *std.atomic.Value(usize),
+        seed: u64,
+
+        fn run(self: *@This()) void {
+            defer self.wc.releaseSlack();
+            var prng = std.Random.DefaultPrng.init(self.seed);
+            const rng = prng.random();
+            var live: [64]usize = @splat(0);
+            defer for (live) |b| if (b > 0) self.wc.adjust(b, 0) catch unreachable;
+            for (0..4000) |_| {
+                const idx = rng.uintLessThan(usize, live.len);
+                const next = 48 + rng.uintLessThan(usize, 4096);
+                self.wc.adjust(0, next) catch {
+                    _ = self.refusals.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (self.ledger.used.load(.monotonic) > self.ledger.limit) {
+                    self.over_committed.store(true, .monotonic);
+                }
+                if (live[idx] > 0) self.wc.adjust(live[idx], 0) catch unreachable;
+                live[idx] = next;
+            }
+        }
+    };
+
+    var over_committed = std.atomic.Value(bool).init(false);
+    var refusals = std.atomic.Value(usize).init(0);
+    var runners: [n_threads]Runner = undefined;
+    var threads: [n_threads]std.Thread = undefined;
+    for (0..n_threads) |i| {
+        runners[i] = .{
+            .wc = &workers[i],
+            .ledger = &ledger,
+            .over_committed = &over_committed,
+            .refusals = &refusals,
+            .seed = 0x9e3779b97f4a7c15 +% i,
+        };
+        threads[i] = try std.Thread.spawn(.{}, Runner.run, .{&runners[i]});
+    }
+    for (&threads) |*t| t.join();
+
+    try testing.expect(!over_committed.load(.monotonic));
+    try testing.expect(refusals.load(.monotonic) > 0);
+    try testing.expect(ledger.peak.load(.monotonic) > 0);
+    try testing.expect(ledger.peak.load(.monotonic) <= ledger.limit);
+    try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), root.state.root.held.load(.monotonic));
 }

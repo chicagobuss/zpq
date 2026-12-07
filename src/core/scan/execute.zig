@@ -2005,6 +2005,7 @@ fn prepareAggregateWithMetas(
     var winners: WinnerCharge = .{ .ledger = if (group_by_keys == null) args.ledger else group_budget };
     errdefer winners.settle(0);
     defer if (group_by_keys != null and !leave_tables) winners.settle(0);
+    const worker_winners = try winners.initWorkers(arena, n_workers);
     var work_cursor = std.atomic.Value(usize).init(0);
     // Mapped inputs read ahead of the workers; gated ones are read ahead by their own reader.
     var read_ahead_state = try read_ahead.ReadAhead.forScan(arena, args.read_ahead, args.inputs, worker_work, metas, &plan, n_workers, args.ledger);
@@ -2056,7 +2057,7 @@ fn prepareAggregateWithMetas(
             .ledger = if (private_decode.held > 0)
                 &private_decode.workers[wi]
             else if (args.charge_decode or args.ledger == null) args.ledger else &lean_budget,
-            .winners = if (winners.ledger != null) &winners else null,
+            .winners = if (worker_winners.len > 0) &worker_winners[wi] else null,
         };
     }
 

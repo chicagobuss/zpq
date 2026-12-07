@@ -191,6 +191,7 @@ fn workerRun(w: *Worker) void {
     // Holding a drawn block until teardown let a barely-grouping worker strand a small budget and fail the worker
     // doing the real work. (Ordered blocks release theirs as each finishes.)
     if (w.blocks == null and w.group_tables.len > 0) w.group_tables[w.index].releaseSlack();
+    if (w.winners) |wc| wc.releaseSlack();
 }
 
 pub fn ownedWinnerBytes(accs: []const expr_agg.Accumulator) usize {
@@ -371,6 +372,7 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
             .selected => |arm| arm.start(w.record_starts[idx], idx),
             else => records.start(w.record_starts[idx], idx),
         };
+        defer if (w.winners) |wc| wc.releaseSlack();
         const matched = consumer.scanRGForAgg(w.gpa, .{
             .subgroup = item.subgroup,
             .rg = rg,

@@ -280,89 +280,24 @@ fn evalLeafStrOp(
     mask: []u64,
 ) void {
     const n = values.len;
-    const full_words = n / 64;
-    if (def_levels) |dl| {
-        for (0..full_words) |w| {
-            const active = mask[w];
-            if (active == 0) continue;
-            const base = w * 64;
-            var keep: u64 = 0;
-            if (active == ~@as(u64, 0)) {
-                for (values[base..][0..64], dl[base..][0..64], 0..) |v, d, b| {
-                    if (d >= max_def and ast.applyOpStrComptime(op, v, needle)) {
-                        keep |= @as(u64, 1) << @intCast(b);
-                    }
-                }
-            } else {
-                var rem = active;
-                while (rem != 0) : (rem &= rem - 1) {
-                    const b: u6 = @intCast(@ctz(rem));
-                    const i = base + b;
-                    if (dl[i] >= max_def and ast.applyOpStrComptime(op, values[i], needle)) {
-                        keep |= @as(u64, 1) << b;
-                    }
-                }
-            }
-            mask[w] = keep;
-        }
-        if (full_words * 64 < n) {
-            const w = full_words;
-            const base = w * 64;
-            const tail_mask = (@as(u64, 1) << @intCast(n - base)) - 1;
-            const active = mask[w];
-            var rem = active & tail_mask;
-            if (rem != 0) {
-                var keep = active & ~tail_mask;
-                while (rem != 0) : (rem &= rem - 1) {
-                    const b: u6 = @intCast(@ctz(rem));
-                    const i = base + b;
-                    if (dl[i] >= max_def and ast.applyOpStrComptime(op, values[i], needle)) {
-                        keep |= @as(u64, 1) << b;
-                    }
-                }
-                mask[w] = keep;
+    const words = (n + 63) / 64;
+    for (0..words) |w| {
+        const base = w * 64;
+        const count = @min(n - base, 64);
+        const valid: u64 = if (count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(count)) - 1;
+        const active = mask[w];
+        var rem = active & valid;
+        if (rem == 0) continue;
+        var keep = active & ~valid;
+        while (rem != 0) : (rem &= rem - 1) {
+            const b: u6 = @intCast(@ctz(rem));
+            const i = base + b;
+            if (def_levels) |dl| if (dl[i] < max_def) continue;
+            if (ast.applyOpStrComptime(op, values[i], needle)) {
+                keep |= @as(u64, 1) << b;
             }
         }
-    } else {
-        for (0..full_words) |w| {
-            const active = mask[w];
-            if (active == 0) continue;
-            const base = w * 64;
-            var keep: u64 = 0;
-            if (active == ~@as(u64, 0)) {
-                for (values[base..][0..64], 0..) |v, b| {
-                    if (ast.applyOpStrComptime(op, v, needle)) {
-                        keep |= @as(u64, 1) << @intCast(b);
-                    }
-                }
-            } else {
-                var rem = active;
-                while (rem != 0) : (rem &= rem - 1) {
-                    const b: u6 = @intCast(@ctz(rem));
-                    if (ast.applyOpStrComptime(op, values[base + b], needle)) {
-                        keep |= @as(u64, 1) << b;
-                    }
-                }
-            }
-            mask[w] = keep;
-        }
-        if (full_words * 64 < n) {
-            const w = full_words;
-            const base = w * 64;
-            const tail_mask = (@as(u64, 1) << @intCast(n - base)) - 1;
-            const active = mask[w];
-            var rem = active & tail_mask;
-            if (rem != 0) {
-                var keep = active & ~tail_mask;
-                while (rem != 0) : (rem &= rem - 1) {
-                    const b: u6 = @intCast(@ctz(rem));
-                    if (ast.applyOpStrComptime(op, values[base + b], needle)) {
-                        keep |= @as(u64, 1) << b;
-                    }
-                }
-                mask[w] = keep;
-            }
-        }
+        mask[w] = keep;
     }
 }
 

@@ -414,6 +414,7 @@ pub fn narrowed(
     // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
     if (taken.contains(.direct_hash_fold)) {
         next.direct_hash_fold = .off;
+        next.keyed_records = false;
         return next;
     }
     if (taken.contains(.ordered_parts)) {
@@ -1180,21 +1181,31 @@ fn prepareAggregateWithMetas(
     plan_span.end(.plan, profile.args(.{ work_items.items.len, n_workers, total_rgs }));
 
     // Forced direct hash-group fold over decoded batches (testing / explicit route selection).
-    if (!explain and args.direct_hash_fold == .force) if (try direct_hash_fold.run(
-        gpa,
-        arena,
-        args,
-        metas,
-        &plan,
-        work_items.items,
-        agg_calls,
-        agg_sources,
-        group_by_keys,
-        group_outputs,
-        n_workers,
-        membership_stats,
-        t,
-    )) |result| return result;
+    if (!explain and args.direct_hash_fold == .force) {
+        var consumed_reads = false;
+        if (try direct_hash_fold.run(
+            gpa,
+            arena,
+            args,
+            metas,
+            &plan,
+            work_items.items,
+            agg_calls,
+            agg_sources,
+            group_by_keys,
+            group_outputs,
+            n_workers,
+            membership_stats,
+            t,
+            &consumed_reads,
+        )) |result| return result;
+        if (args.start_reads != null and consumed_reads) {
+            if (args.taken) |taken| {
+                taken.insert(.direct_hash_fold);
+                return error.ExceededMemoryBudget;
+            }
+        }
+    }
     // Forced K2 byte-record scatter/fold: superseded fixed-width numeric shapes redirect to direct_hash_fold;
     // residual uncovered shapes (string keys, DECIMALs, multi-column float SUM/AVG, HAVING/offset) remain on K2.
     if (!explain and args.keyed_records) {
@@ -1211,21 +1222,31 @@ fn prepareAggregateWithMetas(
             if (args.keyed_probe) |p| {
                 p.outcome = .declined;
                 p.reason = .calls;
-            } else if (try direct_hash_fold.run(
-                gpa,
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                agg_sources,
-                group_by_keys,
-                group_outputs,
-                n_workers,
-                membership_stats,
-                t,
-            )) |result| return result;
+            } else {
+                var consumed_reads = false;
+                if (try direct_hash_fold.run(
+                    gpa,
+                    arena,
+                    args,
+                    metas,
+                    &plan,
+                    work_items.items,
+                    agg_calls,
+                    agg_sources,
+                    group_by_keys,
+                    group_outputs,
+                    n_workers,
+                    membership_stats,
+                    t,
+                    &consumed_reads,
+                )) |result| return result;
+                if (args.start_reads != null and consumed_reads) {
+                    if (args.taken) |taken| {
+                        taken.insert(.direct_hash_fold);
+                        return error.ExceededMemoryBudget;
+                    }
+                }
+            }
         } else if (try keyed_scatter.run(
             gpa,
             arena,
@@ -1560,8 +1581,8 @@ fn prepareAggregateWithMetas(
             if (dropped_domain) {
                 if (domain) |*d| d.deinit(gpa);
                 domain = null;
-                if (args.taken) |taken| taken.insert(.direct_hash_fold);
             }
+            var consumed_reads = false;
             if (try direct_hash_fold.run(
                 gpa,
                 arena,
@@ -1576,9 +1597,14 @@ fn prepareAggregateWithMetas(
                 n_workers,
                 membership_stats,
                 t,
+                &consumed_reads,
             )) |result| return result;
-            // If we released a pre-probed dense domain before refusal, replay cleanly with direct_hash_fold off.
-            if (dropped_domain) return error.ExceededMemoryBudget;
+            // If we released a pre-probed dense domain or consumed gated local reads before refusal/fallback,
+            // replay cleanly with direct_hash_fold off and inputs rewound.
+            if (dropped_domain or (args.start_reads != null and consumed_reads)) {
+                if (args.taken) |taken| taken.insert(.direct_hash_fold);
+                return error.ExceededMemoryBudget;
+            }
         }
     }
     scan_plan.facts.probe_ranges = probe_facts.probe_ranges;

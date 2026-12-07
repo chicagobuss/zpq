@@ -2393,3 +2393,180 @@ test "a CSV cell prints DuckDB's infinite DATE and TIMESTAMP as infinity, and an
     try std.testing.expectEqualStrings("infinity,-infinity,5881580-07-10,infinity,-infinity,infinity,-infinity," ++
         "infinity,-infinity,2262-04-11 23:47:16.854775807", out.written());
 }
+
+test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, and tight budget under gated pread and uring" {
+    if (comptime @import("../test_skip.zig").lacks(.linux))
+        return @import("../test_skip.zig").skipNeeding(.linux, "gated local pread/io_uring reader");
+    const gpa = std.testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const FileSink = struct {
+        fd: local_fs.fd_t,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const sink: *@This() = @ptrCast(@alignCast(ctx));
+            try local_fs.writeAll(sink.fd, bytes);
+        }
+    };
+
+    const rg_rows = 70_000;
+    const n_rgs = 8; // 560,000 rows >= direct_hash_fold.auto_min_rows (500,000)
+    const k = try a.alloc(i64, rg_rows);
+    const v = try a.alloc(i64, rg_rows);
+    const v_ovf = try a.alloc(i64, rg_rows);
+    const defs = try a.alloc(u32, rg_rows);
+    @memset(defs, 1);
+
+    // 1. OPTIONAL zero-null 560k file (exercises auto direct_hash_fold + gated reader in ReleaseSafe).
+    var opt_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const opt_path = try std.fmt.bufPrintSentinel(&opt_buf, "{s}/opt_560k.parquet", .{tmp.path}, 0);
+    const opt_fd = try local_fs.createFile(opt_path);
+    defer local_fs.close(opt_fd);
+    {
+        var sink: FileSink = .{ .fd = opt_fd };
+        var file = try consumer.AggregateFile.init(a, .{ .ctx = &sink, .write_fn = FileSink.write });
+        defer file.deinit();
+        const cols = [_]@import("../core/expr/agg.zig").OutputCol{
+            .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = k, .def_levels = defs, .max_def = 1 } } },
+            .{ .name = "v", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = v, .def_levels = defs, .max_def = 1 } } },
+        };
+        for (0..n_rgs) |rg| {
+            for (k, v, 0..) |*key, *val, i| {
+                const h = @import("../core/expr/aggregate/census.zig").splitMix64(rg * rg_rows + i + 1);
+                key.* = @intCast(h % 180_000);
+                val.* = @as(i64, @intCast((h >> 16) % 1000)) - 500;
+            }
+            try file.append(&cols, rg_rows, .SNAPPY, .{}, .{ .workers = 1 });
+        }
+        _ = try file.finish(&cols);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fsync(opt_fd)));
+    }
+
+    // 2. Overflow 560k file (sums exceed i64 -> DirectFoldFallback on auto, force, and keyed_records redirect).
+    var ovf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const ovf_path = try std.fmt.bufPrintSentinel(&ovf_buf, "{s}/ovf_560k.parquet", .{tmp.path}, 0);
+    const ovf_fd = try local_fs.createFile(ovf_path);
+    defer local_fs.close(ovf_fd);
+    {
+        var sink: FileSink = .{ .fd = ovf_fd };
+        var file = try consumer.AggregateFile.init(a, .{ .ctx = &sink, .write_fn = FileSink.write });
+        defer file.deinit();
+        @memset(v_ovf, @as(i64, 1) << 62);
+        const cols = [_]@import("../core/expr/agg.zig").OutputCol{
+            .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+            .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = v_ovf } } },
+        };
+        for (0..n_rgs) |rg| {
+            for (k, 0..) |*key, i| {
+                const h = @import("../core/expr/aggregate/census.zig").splitMix64(rg * rg_rows + i + 1);
+                key.* = @intCast(h % 180_000);
+            }
+            try file.append(&cols, rg_rows, .SNAPPY, .{}, .{ .workers = 1 });
+        }
+        _ = try file.finish(&cols);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fsync(ovf_fd)));
+    }
+
+    const order: expr_ast.ResultOrder = .{
+        .keys = &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } },
+        .limit = 10,
+    };
+    const opt_args: QueryArgs = .{
+        .inputs = &.{opt_path},
+        .group_by = "k",
+        .aggregate = "sum(v) AS s",
+        .parallelism = 4,
+        .max_memory = 1 << 30,
+        .result_order = order,
+    };
+    const ovf_args: QueryArgs = .{
+        .inputs = &.{ovf_path},
+        .group_by = "k",
+        .aggregate = "sum(v) AS s",
+        .parallelism = 4,
+        .max_memory = 1 << 30,
+        .result_order = order,
+    };
+
+    // Stock mmap baselines (direct_hash_fold disabled).
+    const base_env = [_:null]?[*:0]const u8{ "ZPQ_IO_PROFILE=mmap", "ZPQ_DIRECT_HASH_FOLD=0" };
+    var want_opt = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = &base_env } }, .io = std.testing.io }, opt_args);
+    defer want_opt.deinit(gpa);
+    var want_ovf = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = &base_env } }, .io = std.testing.io }, ovf_args);
+    defer want_ovf.deinit(gpa);
+
+    for ([_][*:0]const u8{ "ZPQ_IO_PROFILE=pread", "ZPQ_IO_PROFILE=uring" }) |io_mode| {
+        // A. Default auto on >=500k OPTIONAL zero-null under gated reader: must take direct_hash_fold and match baseline.
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fadvise(opt_fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED)));
+        const auto_env = [_:null]?[*:0]const u8{io_mode};
+        var got_auto = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = &auto_env } }, .io = std.testing.io }, opt_args);
+        defer got_auto.deinit(gpa);
+        try std.testing.expect(got_auto.aggregate.timings.core.paths.has(.direct_hash_fold));
+        try std.testing.expectEqualDeep(want_opt.aggregate.output.group_rows, got_auto.aggregate.output.group_rows);
+
+        // B. Overflow fallback across ALL three direct_hash_fold entries: auto, force, and keyed_records redirect.
+        const fallback_envs = [_][3:null]?[*:0]const u8{
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto", "ZPQ_KEYED_RECORDS=0" },
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1", "ZPQ_KEYED_RECORDS=0" },
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=0", "ZPQ_KEYED_RECORDS=1" },
+        };
+        for (&fallback_envs) |*env_lines| {
+            try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fadvise(ovf_fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED)));
+            var got_ovf = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = env_lines } }, .io = std.testing.io }, ovf_args);
+            defer got_ovf.deinit(gpa);
+            try std.testing.expect(!got_ovf.aggregate.timings.core.paths.has(.direct_hash_fold));
+            try std.testing.expectEqualDeep(want_ovf.aggregate.output.group_rows, got_ovf.aggregate.output.group_rows);
+        }
+
+        // C. Tight-budget refusal/fallback under gated reader: never panics or corrupts pages, releases all buffers.
+        for ([_]usize{ 8 << 20, 2 << 20 }) |budget| {
+            var tight = opt_args;
+            tight.max_memory = budget;
+            for (&fallback_envs) |*env_lines| {
+                const res = runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = env_lines } }, .io = std.testing.io }, tight) catch |e| {
+                    try std.testing.expectEqual(error.ExceededMemoryBudget, e);
+                    continue;
+                };
+                var owned = res;
+                defer owned.deinit(gpa);
+                try std.testing.expectEqualDeep(want_opt.aggregate.output.group_rows, owned.aggregate.output.group_rows);
+            }
+        }
+    }
+
+    // D. Partial read / corrupt-page fallback parity: corrupting RG 1's data page produces identical error under
+    //    gated pread/uring force & keyed_records redirect as stock mmap, with zero leaked buffers.
+    var bad_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bad_path = try std.fmt.bufPrintSentinel(&bad_buf, "{s}/corrupt_560k.parquet", .{tmp.path}, 0);
+    const opt_bytes = try metadata.readFileSlice(opt_path, a);
+    const meta = try metadata.open(a, opt_bytes);
+    const rg1_v = meta.row_groups.items[1].columns.items[1].meta_data.?;
+    const off: usize = @intCast(rg1_v.data_page_offset);
+    const bad_bytes = try a.dupe(u8, opt_bytes);
+    // Flip bytes inside RG 1 column `v` page payload (keeping footer valid so scan starts and hits a mid-scan fault).
+    for (bad_bytes[off + 4 .. @min(bad_bytes.len - 8, off + 64)]) |*b| b.* ^= 0xff;
+    {
+        const bad_fd = try local_fs.createFile(bad_path);
+        defer local_fs.close(bad_fd);
+        try local_fs.writeAll(bad_fd, bad_bytes);
+    }
+    var bad_args = opt_args;
+    bad_args.inputs = &.{bad_path};
+    const want_err = if (runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = &base_env } }, .io = std.testing.io }, bad_args)) |_|
+        return error.TestExpectedError
+    else |e|
+        e;
+    for ([_][*:0]const u8{ "ZPQ_IO_PROFILE=pread", "ZPQ_IO_PROFILE=uring" }) |io_mode| {
+        const bad_envs = [_][3:null]?[*:0]const u8{
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto", "ZPQ_KEYED_RECORDS=0" },
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1", "ZPQ_KEYED_RECORDS=0" },
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=0", "ZPQ_KEYED_RECORDS=1" },
+        };
+        for (&bad_envs) |*env_lines| {
+            try std.testing.expectError(want_err, runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = env_lines } }, .io = std.testing.io }, bad_args));
+        }
+    }
+}

@@ -23,6 +23,7 @@ const profile = @import("../../profile.zig");
 const hw = @import("../hw.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
+const statistics = @import("../parquet/statistics.zig");
 const consumer = @import("../consumer.zig");
 const membership = @import("../filter/membership.zig");
 const agg_plan = @import("../agg_plan.zig");
@@ -89,6 +90,8 @@ pub const LaneOp = enum {
     count_val,
     sum_i,
     avg_i,
+    sum_d,
+    avg_d,
     sum_f,
     avg_f,
     min_i,
@@ -113,6 +116,7 @@ pub const CallMeta = struct {
 pub const Layout = struct {
     keys: []const KeyMeta,
     calls: []const CallMeta,
+    calls_raw: []const expr_agg.AggCall,
     key_stride_fixed: u8,
     rows: usize,
     fast_mode: FastMode,
@@ -136,15 +140,28 @@ pub const FastMode = enum {
 
 const TableKind = enum { fast_int, fast_f64, wide };
 
-fn isColumnNullable(metas: []const schema.FileMetaData, col_idx: usize) ?bool {
-    var nullable = false;
+/// Returns `false` iff every scanned work item's chunk is guaranteed null-free either by REQUIRED schema
+/// (`max_def == 0`) or by corroborated Parquet footer statistics (`null_count == 0`). Missing/uncorroborated
+/// statistics or any chunk with `null_count > 0` conservatively return `true`.
+fn isColumnNullable(metas: []const schema.FileMetaData, work: []const WorkItem, col_idx: usize) ?bool {
+    var any_optional = false;
     var walk: schema.LeafIterator = undefined;
     for (metas) |*m| {
         const leaf = m.leafAt(col_idx, &walk) orelse return null;
         if (leaf.max_rep != 0) return null;
-        if (leaf.max_def != 0) nullable = true;
+        if (leaf.max_def != 0) any_optional = true;
     }
-    return nullable;
+    if (!any_optional) return false;
+    for (work) |item| {
+        const meta = &metas[item.file];
+        const leaf = meta.leafAt(col_idx, &walk) orelse return null;
+        if (leaf.max_def == 0) continue;
+        const rg = &meta.row_groups.items[item.rg];
+        if (rg.num_rows == 0) continue;
+        const cs = statistics.chunkStats(rg, col_idx, meta, .corroborated);
+        if ((cs.null_count orelse return true) != 0) return true;
+    }
+    return false;
 }
 
 /// Admit queries whose fixed-width numeric keys and aggregates can be folded directly from decoded batches.
@@ -158,11 +175,12 @@ pub fn admit(
     keys_opt: ?[]const expr_ast.Expr,
     outputs_opt: ?[]const BoundOutputColumn,
 ) !?Layout {
-    if (work.len == 0 or args.start_reads != null or args.result_order.repeat != null) return null;
+    if (work.len == 0 or args.result_order.repeat != null) return null;
+    if (args.start_reads != null and args.taken == null) return null;
     if (args.result_order.having != null or args.result_order.post or args.result_order.hidden.len != 0) return null;
     // Group-joins fold inside `GroupJoin` and overwrite `group_rows`; decline cleanly so `GroupJoin` answers once.
     if (join_lookup.ofFilter(plan.query.filter)) |j| if (j.group != null) return null;
-    for (args.inputs) |in| if (in.gate != null or !in.rescannable()) return null;
+    for (args.inputs) |in| if (!in.rescannable()) return null;
     for (work) |item| if (item.subgroup != null or item.position != null) return null;
 
     var tally: position_counts.Tally = .{};
@@ -201,7 +219,7 @@ pub fn admit(
             .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => {},
             else => return null,
         }
-        const nullable = isColumnNullable(metas, c.col_idx) orelse return null;
+        const nullable = isColumnNullable(metas, work, c.col_idx) orelse return null;
         if (nullable) any_nullable = true;
         km.* = .{ .col = c, .nullable = nullable };
     }
@@ -210,6 +228,7 @@ pub fn admit(
     var fast_lanes: u8 = 0;
     var fast_lane_cols: [max_fast_lanes]expr_ast.ColRef = undefined;
     var has_f64_agg = false;
+    var has_dec_agg = false;
     var f64_col_opt: ?expr_ast.ColRef = null;
     const rows_fit_fast = tally.rows < fast_row_limit;
     var f64_fast_ok = rows_fit_fast and (key_metas.len == 1 or
@@ -238,12 +257,14 @@ pub fn admit(
         };
         if (arg != .col_ref) return null;
         const c = arg.col_ref;
-        const nullable = isColumnNullable(metas, c.col_idx) orelse return null;
+        const nullable = isColumnNullable(metas, work, c.col_idx) orelse return null;
         if (nullable) any_nullable = true;
         const op: LaneOp = switch (call.func) {
             .count => .count_val,
             .sum => if (call.result == .i64)
                 .sum_i
+            else if (call.result == .dec and c.expr_type == .dec and c.dec != null)
+                .sum_d
             else if (call.result == .f64 and c.expr_type == .f64 and
                 (c.physical_type == .DOUBLE or c.physical_type == .FLOAT))
                 .sum_f
@@ -251,6 +272,8 @@ pub fn admit(
                 return null,
             .avg => if (c.expr_type == .i64)
                 .avg_i
+            else if (call.result == .avg_dec and c.expr_type == .dec and c.dec != null)
+                .avg_d
             else if (c.expr_type == .f64 and
                 (c.physical_type == .DOUBLE or c.physical_type == .FLOAT))
                 .avg_f
@@ -260,7 +283,13 @@ pub fn admit(
             .max => if (c.expr_type == .i64) .max_i else if (c.expr_type == .f64) .max_f else return null,
             else => return null,
         };
-        if (op != .count_val) switch (c.physical_type) {
+        if (op == .sum_d or op == .avg_d) {
+            has_dec_agg = true;
+            switch (c.physical_type) {
+                .INT32, .INT64, .FIXED_LEN_BYTE_ARRAY, .BYTE_ARRAY => {},
+                else => return null,
+            }
+        } else if (op != .count_val) switch (c.physical_type) {
             .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => {},
             else => return null,
         };
@@ -290,11 +319,15 @@ pub fn admit(
                 fast_ok = false;
             } else if (op == .count_val) {
                 // Non-null count shares the single u32 group count.
-            } else if ((op == .sum_i or op == .avg_i) and c.physical_type == .INT32) {
+            } else if (((op == .sum_i or op == .avg_i) and (c.physical_type == .INT32 or c.physical_type == .INT64)) or
+                op == .sum_d or op == .avg_d)
+            {
                 var found: ?u8 = null;
                 for (0..fast_lanes) |li| {
                     if (fast_lane_cols[li].col_idx == c.col_idx and
-                        fast_lane_cols[li].unsigned_32 == c.unsigned_32)
+                        fast_lane_cols[li].unsigned_32 == c.unsigned_32 and
+                        fast_lane_cols[li].unsigned_64 == c.unsigned_64 and
+                        fast_lane_cols[li].expr_type == c.expr_type)
                     {
                         found = @intCast(li);
                         break;
@@ -317,6 +350,7 @@ pub fn admit(
     }
 
     if (has_f64_agg and (!f64_fast_ok or f64_col_opt == null)) return null;
+    if (has_dec_agg and (!fast_ok or has_f64_agg)) return null;
 
     const fast_mode: FastMode = if (has_f64_agg)
         (if (key_metas.len == 1) .one_u64_f64 else .two_i32_f64)
@@ -330,6 +364,7 @@ pub fn admit(
     return .{
         .keys = key_metas,
         .calls = call_metas,
+        .calls_raw = calls,
         .key_stride_fixed = key_stride_fixed,
         .rows = tally.rows,
         .fast_mode = fast_mode,
@@ -352,6 +387,7 @@ pub fn coversK2Shape(
     keys_opt: ?[]const expr_ast.Expr,
     outputs_opt: ?[]const BoundOutputColumn,
 ) !bool {
+    for (calls) |c| if (c.result == .dec or c.result == .avg_dec) return false;
     return (try admit(arena, args, metas, plan, work, calls, keys_opt, outputs_opt)) != null;
 }
 
@@ -713,10 +749,13 @@ const WorkerState = struct {
             }
             const e = &w.local_fast[cur - 1];
             if (e.key == key) {
+                const r0 = @addWithOverflow(e.lane0, l0);
+                const r1 = @addWithOverflow(e.lane1, l1);
+                if (r0[1] != 0 or r1[1] != 0) return error.DirectFoldFallback;
                 e.first = @min(e.first, ord);
                 e.count += 1;
-                e.lane0 += l0;
-                e.lane1 += l1;
+                e.lane0 = r0[0];
+                e.lane1 = r1[0];
                 return;
             }
             slot = (slot + 1) & mask;
@@ -905,9 +944,15 @@ inline fn mergeWideEntry(dst: *WideEntry, src: *const WideEntry, calls: []const 
                     dst.vals[ci] = @as(i128, @as(u64, @bitCast(contracts.maxTotal(dv, sv))));
                 }
             },
-            .sum_f, .avg_f => unreachable,
+            .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
         }
     }
+}
+
+inline fn allNonNull(def_levels: ?[]const u32, max_def: u32) bool {
+    const levels = def_levels orelse return true;
+    for (levels) |d| if (d < max_def) return false;
+    return true;
 }
 
 const I32ColReader = struct {
@@ -916,12 +961,12 @@ const I32ColReader = struct {
     dict_len: usize,
     values: [*]const i32,
 
-    inline fn init(col: eval.Batch.Column) error{BadColumn}!I32ColReader {
+    inline fn init(col: eval.Batch.Column) error{ BadColumn, DirectFoldFallback }!I32ColReader {
         const c = switch (col) {
             .i32 => |ic| ic,
             else => return error.BadColumn,
         };
-        if (c.def_levels != null) return error.BadColumn;
+        if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
         return .{
             .codes = if (c.codes) |cs| cs.ptr else null,
             .dict = c.dict.ptr,
@@ -937,6 +982,106 @@ const I32ColReader = struct {
             return self.dict[code];
         }
         return self.values[row];
+    }
+};
+
+const FastLaneReader = union(enum) {
+    i32_plain: struct { values: [*]const i32, unsigned_32: bool },
+    i32_dict: struct { codes: [*]const u32, dict: [*]const i32, dict_len: usize, unsigned_32: bool },
+    i64_plain: struct { values: [*]const i64, unsigned_64: bool },
+    i64_dict: struct { codes: [*]const u32, dict: [*]const i64, dict_len: usize, unsigned_64: bool },
+    i128_plain: struct { values: [*]const i128 },
+    i128_dict: struct { codes: [*]const u32, dict: [*]const i128, dict_len: usize },
+
+    fn init(col: eval.Batch.Column, col_ref: expr_ast.ColRef, num_rows: usize) error{ BadColumn, DirectFoldFallback }!FastLaneReader {
+        if (col_ref.expr_type == .dec) {
+            switch (col) {
+                .i128 => |c| {
+                    if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                    if (c.codes) |cs| {
+                        return .{ .i128_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len } };
+                    }
+                    return .{ .i128_plain = .{ .values = c.values.ptr } };
+                },
+                inline .f64, .i32, .i64 => |c| {
+                    if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                    if (c.codes) |cs| {
+                        const du = c.dict_unscaled orelse return error.DirectFoldFallback;
+                        return switch (du) {
+                            .i32 => |d| .{ .i32_dict = .{ .codes = cs.ptr, .dict = d.ptr, .dict_len = d.len, .unsigned_32 = false } },
+                            .i64 => |d| .{ .i64_dict = .{ .codes = cs.ptr, .dict = d.ptr, .dict_len = d.len, .unsigned_64 = false } },
+                            .i128 => |d| .{ .i128_dict = .{ .codes = cs.ptr, .dict = d.ptr, .dict_len = d.len } },
+                        };
+                    }
+                    const u = c.unscaled orelse return error.DirectFoldFallback;
+                    return switch (u) {
+                        .i32 => |v| blk: {
+                            if (v.len < num_rows) return error.BadColumn;
+                            break :blk .{ .i32_plain = .{ .values = v.ptr, .unsigned_32 = false } };
+                        },
+                        .i64 => |v| blk: {
+                            if (v.len < num_rows) return error.BadColumn;
+                            break :blk .{ .i64_plain = .{ .values = v.ptr, .unsigned_64 = false } };
+                        },
+                        .i128 => |v| blk: {
+                            if (v.len < num_rows) return error.BadColumn;
+                            break :blk .{ .i128_plain = .{ .values = v.ptr } };
+                        },
+                    };
+                },
+                else => return error.DirectFoldFallback,
+            }
+        }
+        return switch (col) {
+            .i32 => |c| blk: {
+                if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                if (c.codes) |cs| {
+                    break :blk .{ .i32_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_32 = col_ref.unsigned_32 } };
+                }
+                break :blk .{ .i32_plain = .{ .values = c.values.ptr, .unsigned_32 = col_ref.unsigned_32 } };
+            },
+            .i64 => |c| blk: {
+                if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                if (c.codes) |cs| {
+                    break :blk .{ .i64_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_64 = col_ref.unsigned_64 } };
+                }
+                break :blk .{ .i64_plain = .{ .values = c.values.ptr, .unsigned_64 = col_ref.unsigned_64 } };
+            },
+            else => error.BadColumn,
+        };
+    }
+
+    inline fn read(self: FastLaneReader, row: usize) error{ BadColumn, DirectFoldFallback }!i64 {
+        return switch (self) {
+            .i32_plain => |p| blk: {
+                const v = p.values[row];
+                break :blk if (p.unsigned_32) @as(i64, @as(u32, @bitCast(v))) else v;
+            },
+            .i32_dict => |d| blk: {
+                const code = d.codes[row];
+                if (code >= d.dict_len) return error.BadColumn;
+                const v = d.dict[code];
+                break :blk if (d.unsigned_32) @as(i64, @as(u32, @bitCast(v))) else v;
+            },
+            .i64_plain => |p| blk: {
+                const v = p.values[row];
+                if (p.unsigned_64 and v < 0) return error.DirectFoldFallback;
+                break :blk v;
+            },
+            .i64_dict => |d| blk: {
+                const code = d.codes[row];
+                if (code >= d.dict_len) return error.BadColumn;
+                const v = d.dict[code];
+                if (d.unsigned_64 and v < 0) return error.DirectFoldFallback;
+                break :blk v;
+            },
+            .i128_plain => |p| std.math.cast(i64, p.values[row]) orelse error.DirectFoldFallback,
+            .i128_dict => |d| blk: {
+                const code = d.codes[row];
+                if (code >= d.dict_len) return error.BadColumn;
+                break :blk std.math.cast(i64, d.dict[code]) orelse error.DirectFoldFallback;
+            },
+        };
     }
 };
 
@@ -1175,14 +1320,16 @@ const Sink = struct {
         const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
         const has_l0 = s.layout.fast_lanes >= 1;
         const has_l1 = s.layout.fast_lanes >= 2;
-        const c0 = if (has_l0) try I32ColReader.init(
+        const c0 = if (has_l0) try FastLaneReader.init(
             try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
+            s.layout.fast_lane_cols[0],
+            n,
         ) else undefined;
-        const c1 = if (has_l1) try I32ColReader.init(
+        const c1 = if (has_l1) try FastLaneReader.init(
             try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
+            s.layout.fast_lane_cols[1],
+            n,
         ) else undefined;
-        const unsig0 = has_l0 and s.layout.fast_lane_cols[0].unsigned_32;
-        const unsig1 = has_l1 and s.layout.fast_lane_cols[1].unsigned_32;
         const base_pos = s.worker.item_row_base + sb.input_base;
 
         if (sb.selected) |sel| {
@@ -1194,28 +1341,16 @@ const Sink = struct {
                     word &= word - 1;
                     const r = row_base + bit;
                     const key = packTwoI32(try k0.read(r), try k1.read(r));
-                    const l0: i64 = if (has_l0) blk: {
-                        const v = try c0.read(r);
-                        break :blk if (unsig0) @as(i64, @as(u32, @bitCast(v))) else v;
-                    } else 0;
-                    const l1: i64 = if (has_l1) blk: {
-                        const v = try c1.read(r);
-                        break :blk if (unsig1) @as(i64, @as(u32, @bitCast(v))) else v;
-                    } else 0;
+                    const l0: i64 = if (has_l0) try c0.read(r) else 0;
+                    const l1: i64 = if (has_l1) try c1.read(r) else 0;
                     try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
                 }
             }
         } else {
             for (0..n) |r| {
                 const key = packTwoI32(try k0.read(r), try k1.read(r));
-                const l0: i64 = if (has_l0) blk: {
-                    const v = try c0.read(r);
-                    break :blk if (unsig0) @as(i64, @as(u32, @bitCast(v))) else v;
-                } else 0;
-                const l1: i64 = if (has_l1) blk: {
-                    const v = try c1.read(r);
-                    break :blk if (unsig1) @as(i64, @as(u32, @bitCast(v))) else v;
-                } else 0;
+                const l0: i64 = if (has_l0) try c0.read(r) else 0;
+                const l1: i64 = if (has_l1) try c1.read(r) else 0;
                 try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
             }
         }
@@ -1229,14 +1364,16 @@ const Sink = struct {
         const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
         const has_l0 = s.layout.fast_lanes >= 1;
         const has_l1 = s.layout.fast_lanes >= 2;
-        const c0 = if (has_l0) try I32ColReader.init(
+        const c0 = if (has_l0) try FastLaneReader.init(
             try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
+            s.layout.fast_lane_cols[0],
+            n,
         ) else undefined;
-        const c1 = if (has_l1) try I32ColReader.init(
+        const c1 = if (has_l1) try FastLaneReader.init(
             try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
+            s.layout.fast_lane_cols[1],
+            n,
         ) else undefined;
-        const unsig0 = has_l0 and s.layout.fast_lane_cols[0].unsigned_32;
-        const unsig1 = has_l1 and s.layout.fast_lane_cols[1].unsigned_32;
         const base_pos = s.worker.item_row_base + sb.input_base;
 
         if (sb.selected) |sel| {
@@ -1247,29 +1384,17 @@ const Sink = struct {
                     const bit: usize = @ctz(word);
                     word &= word - 1;
                     const r = row_base + bit;
-                    const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.BadColumn;
-                    const l0: i64 = if (has_l0) blk: {
-                        const v = try c0.read(r);
-                        break :blk if (unsig0) @as(i64, @as(u32, @bitCast(v))) else v;
-                    } else 0;
-                    const l1: i64 = if (has_l1) blk: {
-                        const v = try c1.read(r);
-                        break :blk if (unsig1) @as(i64, @as(u32, @bitCast(v))) else v;
-                    } else 0;
+                    const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
+                    const l0: i64 = if (has_l0) try c0.read(r) else 0;
+                    const l1: i64 = if (has_l1) try c1.read(r) else 0;
                     try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
                 }
             }
         } else {
             for (0..n) |r| {
-                const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.BadColumn;
-                const l0: i64 = if (has_l0) blk: {
-                    const v = try c0.read(r);
-                    break :blk if (unsig0) @as(i64, @as(u32, @bitCast(v))) else v;
-                } else 0;
-                const l1: i64 = if (has_l1) blk: {
-                    const v = try c1.read(r);
-                    break :blk if (unsig1) @as(i64, @as(u32, @bitCast(v))) else v;
-                } else 0;
+                const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
+                const l0: i64 = if (has_l0) try c0.read(r) else 0;
+                const l1: i64 = if (has_l1) try c1.read(r) else 0;
                 try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
             }
         }
@@ -1328,7 +1453,7 @@ const Sink = struct {
                             cand.vals[ci] = @as(i128, @as(u64, @bitCast(fv)));
                         }
                     },
-                    .sum_f, .avg_f => unreachable,
+                    .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
                 }
             }
             try s.worker.pushWideRow(s.layout.keys.len, s.layout.calls, cand);
@@ -1362,6 +1487,17 @@ fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: 
                     const sum: i64 = if (cm.fast_lane == 0) e.lane0 else e.lane1;
                     return .{ .f = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(e.count)) };
                 },
+                .sum_d => {
+                    const sum: i64 = if (cm.fast_lane == 0) e.lane0 else e.lane1;
+                    return .{ .dec = .{ .v = sum, .spec = expr_agg.resultDec(layout.calls_raw[a_idx]) } };
+                },
+                .avg_d => {
+                    var ds: expr_agg.DecSum = .{};
+                    ds.add(if (cm.fast_lane == 0) e.lane0 else e.lane1, e.count);
+                    const call = layout.calls_raw[a_idx];
+                    const mean = (expr_agg.avgDecMean(call, ds) catch unreachable).?;
+                    return .{ .dec = .{ .v = mean, .spec = expr_agg.resultDec(call) } };
+                },
                 else => unreachable,
             }
         },
@@ -1390,7 +1526,7 @@ fn wideOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: 
                     .{ .f = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(e.vals[a_idx]))))) }
                 else
                     .null_val,
-                .sum_f, .avg_f => unreachable,
+                .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
             };
         },
     }
@@ -1560,6 +1696,16 @@ fn fastEntryAcc(layout: *const Layout, e: FastEntry, ci: usize) expr_agg.Accumul
         .count_star, .count_val => .{ .count = e.count },
         .sum_i => .{ .sum_i = if (cm.fast_lane == 0) e.lane0 else e.lane1 },
         .avg_i => .{ .avg = expr_agg.AvgState.fromInt(if (cm.fast_lane == 0) e.lane0 else e.lane1, e.count) },
+        .sum_d => blk: {
+            var ds: expr_agg.DecSum = .{};
+            ds.add(if (cm.fast_lane == 0) e.lane0 else e.lane1, e.count);
+            break :blk .{ .sum_d = ds };
+        },
+        .avg_d => blk: {
+            var ds: expr_agg.DecSum = .{};
+            ds.add(if (cm.fast_lane == 0) e.lane0 else e.lane1, e.count);
+            break :blk .{ .avg_d = ds };
+        },
         else => unreachable,
     };
 }
@@ -1593,7 +1739,7 @@ fn wideEntryAcc(layout: *const Layout, e: WideEntry, ci: usize) expr_agg.Accumul
             @as(f64, @bitCast(@as(u64, @truncate(@as(u128, @bitCast(e.vals[ci]))))))
         else
             null },
-        .sum_f, .avg_f => unreachable,
+        .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
     };
 }
 
@@ -1625,10 +1771,13 @@ fn mergeFastPartition(
                     }
                     const dst = &entries.*[idx1 - 1];
                     if (dst.key == item.key) {
+                        const r0 = @addWithOverflow(dst.lane0, item.lane0);
+                        const r1 = @addWithOverflow(dst.lane1, item.lane1);
+                        if (r0[1] != 0 or r1[1] != 0) return error.DirectFoldFallback;
                         dst.first = @min(dst.first, item.first);
                         dst.count += item.count;
-                        dst.lane0 += item.lane0;
-                        dst.lane1 += item.lane1;
+                        dst.lane0 = r0[0];
+                        dst.lane1 = r1[0];
                         break;
                     }
                     slot = (slot + 1) & mask;
@@ -1851,17 +2000,23 @@ pub fn run(
     requested_workers: usize,
     membership_stats: membership.Stats,
     timings: Timings,
+    consumed_reads: ?*bool,
 ) !?MultiAggResult {
     var private: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private;
     const before = ledger.used.load(.monotonic);
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    // Isolate direct_hash_fold's own allocations and worker decode draws in a child budget attached to
+    // `ledger`. This enforces `ledger.limit`, updates `ledger.peak`, and catches any internal leak on
+    // every exit even while a gated local reader concurrently charges/releases its read window on `ledger`.
+    var fold_budget: core_memory.SharedBudget = .{ .limit = ledger.limit, .parent = ledger };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = &fold_budget };
     var answer_charge: usize = 0;
 
     const out = runCharged(
         gpa,
         caller_arena,
         &charged,
+        &fold_budget,
         ledger,
         args,
         metas,
@@ -1875,26 +2030,31 @@ pub fn run(
         membership_stats,
         timings,
         &answer_charge,
+        consumed_reads,
     ) catch |e| switch (charged.refusal(e)) {
-        error.ExceededMemoryBudget => {
-            std.debug.assert(ledger.used.load(.monotonic) == before);
+        error.ExceededMemoryBudget, error.DirectFoldFallback => {
+            std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+            if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
             core_memory.trimHeap();
             return null;
         },
         else => |other| {
-            std.debug.assert(ledger.used.load(.monotonic) == before);
+            std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+            if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
             return other;
         },
     };
     if (out == null) {
-        std.debug.assert(ledger.used.load(.monotonic) == before);
+        std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+        if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
         return null;
     }
     if (args.ledger == null and answer_charge != 0) {
         ledger.release(answer_charge);
         answer_charge = 0;
     }
-    std.debug.assert(ledger.used.load(.monotonic) == before + answer_charge);
+    std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+    if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before + answer_charge);
     return out;
 }
 
@@ -1902,6 +2062,7 @@ fn runCharged(
     gpa: std.mem.Allocator,
     caller_arena: std.mem.Allocator,
     charged: *core_memory.Charged,
+    fold_budget: *core_memory.SharedBudget,
     ledger: *core_memory.SharedBudget,
     args: MultiAggArgs,
     metas: []const schema.FileMetaData,
@@ -1915,6 +2076,7 @@ fn runCharged(
     membership_stats: membership.Stats,
     timings: Timings,
     answer_charge_out: *usize,
+    consumed_reads: ?*bool,
 ) !?MultiAggResult {
     const ca = charged.allocator();
     var scratch_arena = std.heap.ArenaAllocator.init(ca);
@@ -1971,12 +2133,13 @@ fn runCharged(
     pass.taken = null;
     pass.diag = null;
     pass.failure_probe = null;
-    pass.ledger = ledger;
+    pass.ledger = fold_budget;
     pass.direct_hash_fold = .off;
     pass.keyed_records = false;
 
     const prof = profile.threadOf(args.profiler, .main);
     const t0 = nowMonoNs();
+    if (consumed_reads) |cr| cr.* = true;
     const scan = record_workers.runRecordWorkers(
         gpa,
         scratch,
@@ -2547,6 +2710,7 @@ pub const AutoDecision = struct {
     join_dict_len: ?u64 = null,
     sample_rows: u64 = 0,
     sample_distinct: u64 = 0,
+    disjoint_rgs: usize = 0,
     local_groups_per_row: ?f64 = null,
     top_k_share: ?f64 = null,
     sketch_strategy: bool = false,
@@ -2677,9 +2841,13 @@ fn sampleFirstRg(
     layout: *const Layout,
 ) !SampleOutcome {
     const before = ledger.used.load(.monotonic);
-    defer std.debug.assert(ledger.used.load(.monotonic) == before);
+    var sample_budget: core_memory.SharedBudget = .{ .limit = ledger.limit, .parent = ledger };
+    defer {
+        std.debug.assert(sample_budget.used.load(.monotonic) == 0);
+        if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
+    }
 
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = &sample_budget };
     const ca = charged.allocator();
 
     const state = ca.create(SampleSink) catch |e| switch (charged.refusal(e)) {
@@ -2731,7 +2899,7 @@ fn sampleFirstRg(
         if (decision == .skip or rg.num_rows <= 0) continue;
         const in = args.inputs[item.file];
         const bytes = in.plan_bytes orelse in.bytes;
-        if (in.gate != null or (in.logical_size != 0 and in.logical_size != bytes.len)) return .unknown;
+        if ((in.gate != null and in.plan_bytes == null) or (in.logical_size != 0 and in.logical_size != bytes.len)) return .unknown;
 
         scanned_rgs += 1;
         @memset(consumed, false);
@@ -2772,7 +2940,7 @@ fn sampleFirstRg(
                 .budget = &budget,
                 .charged = ca,
                 .planning_charged = ca,
-                .ledger = ledger,
+                .ledger = &sample_budget,
             },
         ) catch |e| switch (charged.refusal(e)) {
             error.SampleDone => break,
@@ -2928,6 +3096,83 @@ fn estimateLivePeakBytes(
     return worker_tables_bytes +| partials_bytes +| @max(decode_headroom, merge_tables_bytes +| output_groups_bytes);
 }
 
+fn statOrderKeyU64(col: expr_ast.ColRef, bytes: []const u8) ?u64 {
+    return switch (col.physical_type) {
+        .INT32 => blk: {
+            if (bytes.len != 4) break :blk null;
+            const raw = std.mem.readInt(u32, bytes[0..4], .little);
+            break :blk if (col.unsigned_32) raw else (raw ^ 0x8000_0000);
+        },
+        .INT64 => blk: {
+            if (bytes.len != 8) break :blk null;
+            const raw = std.mem.readInt(u64, bytes[0..8], .little);
+            break :blk if (col.unsigned_64) raw else (raw ^ (@as(u64, 1) << 63));
+        },
+        .FLOAT => blk: {
+            if (bytes.len != 4) break :blk null;
+            const f: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
+            if (std.math.isNan(f)) break :blk null;
+            const norm: f32 = if (f == 0.0) 0.0 else f;
+            const bits: u32 = @bitCast(norm);
+            break :blk if ((bits & 0x8000_0000) != 0) ~bits else (bits ^ 0x8000_0000);
+        },
+        .DOUBLE => blk: {
+            if (bytes.len != 8) break :blk null;
+            const f: f64 = @bitCast(std.mem.readInt(u64, bytes[0..8], .little));
+            if (std.math.isNan(f)) break :blk null;
+            const norm: f64 = if (f == 0.0) 0.0 else f;
+            const bits: u64 = @bitCast(norm);
+            break :blk if ((bits & (@as(u64, 1) << 63)) != 0) ~bits else (bits ^ (@as(u64, 1) << 63));
+        },
+        else => null,
+    };
+}
+
+/// Maximum number of non-overlapping row-group key intervals (`lo < hi`, `lo[i] >= hi[i-1]`) from corroborated
+/// footer statistics. Returns 0 whenever any scanned row group lacks usable bounds or has fewer than 2 intervals.
+fn rgDisjointRunCount(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    key_col: expr_ast.ColRef,
+) !usize {
+    if (work.len < 8) return 0;
+    const Interval = struct {
+        lo: u64,
+        hi: u64,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return if (a.lo != b.lo) a.lo < b.lo else a.hi < b.hi;
+        }
+    };
+    var ivs: std.ArrayList(Interval) = .empty;
+    try ivs.ensureTotalCapacity(arena, work.len);
+    for (work) |item| {
+        const meta = &metas[item.file];
+        const rg = &meta.row_groups.items[item.rg];
+        if (rg.num_rows <= 0) continue;
+        const cs = statistics.chunkStats(rg, key_col.col_idx, meta, .corroborated);
+        const bounds = cs.bounds orelse return 0;
+        const lo = statOrderKeyU64(key_col, bounds.min) orelse return 0;
+        const hi = statOrderKeyU64(key_col, bounds.max) orelse return 0;
+        if (lo > hi) return 0;
+        if (lo == hi) continue;
+        ivs.appendAssumeCapacity(.{ .lo = lo, .hi = hi });
+    }
+    if (ivs.items.len < 2) return 0;
+    std.mem.sort(Interval, ivs.items, {}, Interval.lessThan);
+    var runs: usize = 1;
+    var cur_hi = ivs.items[0].hi;
+    for (ivs.items[1..]) |iv| {
+        if (iv.lo >= cur_hi) {
+            runs += 1;
+            cur_hi = iv.hi;
+        } else if (iv.hi < cur_hi) {
+            cur_hi = iv.hi;
+        }
+    }
+    return runs;
+}
+
 fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     if (!args.probe_diag) return;
     var ndv_buf: [32]u8 = undefined;
@@ -2943,7 +3188,7 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     const lg_s = if (d.local_groups_per_row) |v| std.fmt.bufPrint(&lg_buf, "{d:.4}", .{v}) catch "null" else "null";
     const tk_s = if (d.top_k_share) |v| std.fmt.bufPrint(&tk_buf, "{d:.4}", .{v}) catch "null" else "null";
     std.debug.print(
-        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"top_k_share\":{s},\"sketch_strategy\":{},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
+        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"disjoint_rgs\":{d},\"local_groups_per_row\":{s},\"top_k_share\":{s},\"sketch_strategy\":{},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
         .{
             d.incumbent,
             d.use_direct,
@@ -2960,6 +3205,7 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
             jd_s,
             d.sample_rows,
             d.sample_distinct,
+            d.disjoint_rgs,
             lg_s,
             tk_s,
             d.sketch_strategy,
@@ -3113,13 +3359,22 @@ pub fn selectForAuto(
     dec.top_k_share = stats.top_k_share;
 
     // 8. Prequalified win region check.
+    if (layout.keys.len == 1) {
+        dec.disjoint_rgs = try rgDisjointRunCount(arena, metas, work, layout.keys[0].col);
+    }
     const win_reason: []const u8 = if (dec.is_f64) blk: {
-        // Uncovered/PLAIN DOUBLE wins over `hash_group_by+ordered_parts` only in the high-cardinality regime.
-        if (lg < 0.50 or stats.distinct <= 256 or stats.top_k_share > 0.25) {
+        // Uncovered/PLAIN DOUBLE wins over `hash_group_by+ordered_parts` in the high-cardinality regime,
+        // including range-partitioned/sorted high-cardinality keys whose first-RG sample repeats adjacent keys
+        // (`lg` < 0.50) despite many disjoint row-group key ranges and low heavy-hitter skew.
+        const sorted_high_card = dec.disjoint_rgs >= 8 and
+            stats.distinct >= 128 and
+            stats.top_k_share <= 0.25 and
+            lg * @as(f64, @floatFromInt(est_sel)) >= 200_000.0;
+        if (!sorted_high_card and (lg < 0.50 or stats.distinct <= 256 or stats.top_k_share > 0.25)) {
             dec.reason = "skewed_or_low_f64";
             return dec;
         }
-        break :blk "direct_f64_det";
+        break :blk if (sorted_high_card and lg < 0.50) "direct_f64_sorted" else "direct_f64_det";
     } else blk: {
         if (stats.distinct <= 64 or lg < 0.05) {
             dec.reason = "low_local_groups";
@@ -3794,4 +4049,269 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         try testing.expectEqual(@as(usize, 0), roomy.used.load(.monotonic));
         try testing.expect(roomy.peak.load(.monotonic) > 0);
     }
+}
+
+test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, INT64/DECIMAL SUM/AVG overflow, and disjoint RG bounds" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 1. OPTIONAL zero-null INT64 + DECIMAL(18,2) file (PyArrow/Polars style): fast lane admitted, exact parity.
+    {
+        const n = 256;
+        const k = try a.alloc(i64, n);
+        const k_def = try a.alloc(u32, n);
+        const v64 = try a.alloc(i64, n);
+        const v64_def = try a.alloc(u32, n);
+        const vd = try a.alloc(i128, n);
+        const vd_def = try a.alloc(u32, n);
+        const big = try a.alloc(i64, n);
+        const big_d = try a.alloc(i128, n);
+        for (0..n) |i| {
+            k[i] = @intCast(i % 17);
+            k_def[i] = 1;
+            v64[i] = @as(i64, @intCast(i)) * 1_000_000_000 - 50_000_000_000;
+            v64_def[i] = 1;
+            vd[i] = @as(i128, @intCast(i % 41)) * 123 - 1000;
+            vd_def[i] = 1;
+            // Repeated large values whose group sum overflows i64 (> 9.22e18) -> must fall back to i128 cleanly!
+            big[i] = std.math.maxInt(i64) / 2;
+            big_d[i] = @divTrunc(@as(i128, std.math.maxInt(i64)), 2);
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = k, .def_levels = k_def, .max_def = 1 } }, .parquet_type = .INT64, .nullable = true },
+            .{ .name = "v64", .col = .{ .i64 = .{ .values = v64, .def_levels = v64_def, .max_def = 1 } }, .parquet_type = .INT64, .nullable = true },
+            .{
+                .name = "vd",
+                .col = .{ .i128 = .{ .values = vd, .def_levels = vd_def, .max_def = 1 } },
+                .parquet_type = .FIXED_LEN_BYTE_ARRAY,
+                .type_length = 8,
+                .nullable = true,
+                .dec = .{ .precision = 18, .scale = 2 },
+            },
+            .{ .name = "big", .col = .{ .i64 = .{ .values = big } }, .parquet_type = .INT64, .nullable = false },
+            .{
+                .name = "big_d",
+                .col = .{ .i128 = .{ .values = big_d } },
+                .parquet_type = .FIXED_LEN_BYTE_ARRAY,
+                .type_length = 8,
+                .nullable = false,
+                .dec = .{ .precision = 18, .scale = 2 },
+            },
+        };
+        const sink = try a.create(streaming.MemorySink);
+        sink.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, n, .SNAPPY, .{}, .{});
+        const meta = try metadata.open(a, sink.buffer.items);
+        const work = [_]WorkItem{.{ .file = 0, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} }};
+
+        // Corroborated zero-null OPTIONAL columns must report nullable == false.
+        try testing.expectEqual(@as(?bool, false), isColumnNullable(&.{meta}, &work, 0));
+        try testing.expectEqual(@as(?bool, false), isColumnNullable(&.{meta}, &work, 1));
+        try testing.expectEqual(@as(?bool, false), isColumnNullable(&.{meta}, &work, 2));
+
+        // Stripping null_count stats (unknown nulls) must conservatively report nullable == true.
+        var stripped_meta = meta;
+        const stripped_rgs = try a.dupe(schema.RowGroup, meta.row_groups.items);
+        const stripped_cols = try a.dupe(schema.ColumnChunk, stripped_rgs[0].columns.items);
+        stripped_cols[0].meta_data.?.statistics.?.null_count = null;
+        stripped_rgs[0].columns.items = stripped_cols;
+        stripped_meta.row_groups.items = stripped_rgs;
+        try testing.expectEqual(@as(?bool, true), isColumnNullable(&.{stripped_meta}, &work, 0));
+
+        // Exact parity between forced direct_hash_fold and default executor on OPTIONAL INT64 + DECIMAL SUM/AVG + overflow!
+        const inputs = [_]types.Input{.{ .name = "le12_opt.parquet", .bytes = sink.buffer.items }};
+        const queries = [_]struct { agg: []const u8, order_col: usize }{
+            .{ .agg = "count(*) AS c, sum(v64) AS s, avg(v64) AS m", .order_col = 2 },
+            .{ .agg = "sum(vd) AS sd, avg(vd) AS ad", .order_col = 1 },
+            .{ .agg = "sum(vd) AS sd, avg(vd) AS ad", .order_col = 2 },
+            .{ .agg = "sum(big) AS sb", .order_col = 1 },
+            .{ .agg = "sum(big_d) AS sbd", .order_col = 1 },
+        };
+        for (queries) |q| {
+            var base: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = q.agg,
+                .group_by = "k",
+                .parallelism = 4,
+                .result_order = .{
+                    .keys = &.{ .{ .column = q.order_col, .descending = true }, .{ .column = 0, .descending = false } },
+                    .limit = 10,
+                },
+            };
+            base.direct_hash_fold = .off;
+            var want = try scan_execute.runMultiAggregate(gpa, a, base);
+            defer freeResult(want);
+            try want.output.applyResultOrder(gpa, base.result_order);
+
+            var forced = base;
+            forced.direct_hash_fold = .force;
+            var got = try scan_execute.runMultiAggregate(gpa, a, forced);
+            defer freeResult(got);
+            try got.output.applyResultOrder(gpa, base.result_order);
+
+            try expectSameAnswer(want, got);
+            // Verify exact DECIMAL result types/scales match default executor.
+            const wcols = want.state.group_col_types.?;
+            const gcols = got.state.group_col_types.?;
+            try testing.expectEqual(wcols.len, gcols.len);
+            for (wcols, gcols) |wc, gc| {
+                try testing.expectEqual(wc.lane, gc.lane);
+                try testing.expectEqual(wc.dec, gc.dec);
+            }
+        }
+    }
+
+    // 2. Mixed RGs (RG 0 zero-null, RG 1 with real nulls) -> isColumnNullable == true, exact answer parity!
+    {
+        const n = 64;
+        const k0 = try a.alloc(i64, n);
+        const d0 = try a.alloc(u32, n);
+        const k1 = try a.alloc(i64, n);
+        const d1 = try a.alloc(u32, n);
+        const v = try a.alloc(i64, n);
+        for (0..n) |i| {
+            k0[i] = @intCast(i % 7);
+            d0[i] = 1;
+            k1[i] = @intCast(i % 7);
+            d1[i] = if (i % 5 == 0) 0 else 1;
+            v[i] = @intCast(i + 1);
+        }
+        const cols0 = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = k0, .def_levels = d0, .max_def = 1 } }, .parquet_type = .INT64, .nullable = true },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = v } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const cols1 = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = k1, .def_levels = d1, .max_def = 1 } }, .parquet_type = .INT64, .nullable = true },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = v } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const s0 = try a.create(streaming.MemorySink);
+        s0.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, s0.sink(), &cols0, n, .SNAPPY, .{}, .{});
+        const s1 = try a.create(streaming.MemorySink);
+        s1.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, s1.sink(), &cols1, n, .SNAPPY, .{}, .{});
+        const m0 = try metadata.open(a, s0.buffer.items);
+        const m1 = try metadata.open(a, s1.buffer.items);
+        const metas = [_]schema.FileMetaData{ m0, m1 };
+        const work = [_]WorkItem{
+            .{ .file = 0, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} },
+            .{ .file = 1, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} },
+        };
+        try testing.expectEqual(@as(?bool, true), isColumnNullable(&metas, &work, 0));
+
+        const inputs = [_]types.Input{
+            .{ .name = "rg0.parquet", .bytes = s0.buffer.items },
+            .{ .name = "rg1.parquet", .bytes = s1.buffer.items },
+        };
+        var base: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c, sum(v) AS s",
+            .group_by = "k",
+            .parallelism = 2,
+            .result_order = .{ .keys = &.{ .{ .column = 2, .descending = true }, .{ .column = 0, .descending = false } } },
+        };
+        base.direct_hash_fold = .off;
+        var want = try scan_execute.runMultiAggregate(gpa, a, base);
+        defer freeResult(want);
+        try want.output.applyResultOrder(gpa, base.result_order);
+        var forced = base;
+        forced.direct_hash_fold = .force;
+        var got = try scan_execute.runMultiAggregate(gpa, a, forced);
+        defer freeResult(got);
+        try got.output.applyResultOrder(gpa, base.result_order);
+        try expectSameAnswer(want, got);
+    }
+
+    // 3. Disjoint row-group bounds: sorted/boundary-straddling monotonic RGs vs overlapping RGs.
+    {
+        const rows_per_rg = 32;
+        const k = try a.alloc(i64, rows_per_rg);
+        for (0..rows_per_rg) |i| k[i] = @intCast(i);
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const sink = try a.create(streaming.MemorySink);
+        sink.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, rows_per_rg, .SNAPPY, .{}, .{});
+        var meta = try metadata.open(a, sink.buffer.items);
+        const rgs = try a.alloc(schema.RowGroup, 12);
+        const work = try a.alloc(WorkItem, 12);
+        for (0..12) |ri| {
+            rgs[ri] = meta.row_groups.items[0];
+            const ccs = try a.dupe(schema.ColumnChunk, meta.row_groups.items[0].columns.items);
+            const lo_b = try a.alloc(u8, 8);
+            const hi_b = try a.alloc(u8, 8);
+            // Boundary-straddling sorted intervals: [0, 100], [100, 200], ...
+            std.mem.writeInt(i64, lo_b[0..8], @intCast(ri * 100), .little);
+            std.mem.writeInt(i64, hi_b[0..8], @intCast((ri + 1) * 100), .little);
+            ccs[0].meta_data.?.statistics.?.min_value = lo_b;
+            ccs[0].meta_data.?.statistics.?.max_value = hi_b;
+            rgs[ri].columns.items = ccs;
+            work[ri] = .{ .file = 0, .rg = ri, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} };
+        }
+        meta.row_groups.items = rgs;
+        const key_col: expr_ast.ColRef = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 };
+        try testing.expectEqual(@as(usize, 12), try rgDisjointRunCount(a, &.{meta}, work, key_col));
+
+        // Overlapping RGs: every RG spans [0, 999] -> disjoint run count drops to 1.
+        for (0..12) |ri| {
+            const lo_b = try a.alloc(u8, 8);
+            const hi_b = try a.alloc(u8, 8);
+            std.mem.writeInt(i64, lo_b[0..8], 0, .little);
+            std.mem.writeInt(i64, hi_b[0..8], 999, .little);
+            rgs[ri].columns.items[0].meta_data.?.statistics.?.min_value = lo_b;
+            rgs[ri].columns.items[0].meta_data.?.statistics.?.max_value = hi_b;
+        }
+        try testing.expectEqual(@as(usize, 1), try rgDisjointRunCount(a, &.{meta}, work, key_col));
+    }
+}
+
+test "direct_hash_fold: child fold_budget isolates concurrent parent ledger traffic and narrowed disables keyed redirect" {
+    // 1. Child budget attached to parent ledger enforces limit, updates peak, stays at 0 across concurrent
+    //    parent traffic (e.g. gated local reader windows), and still catches unreleased fold allocations.
+    var parent: core_memory.SharedBudget = .{ .limit = 64 << 10 };
+    _ = parent.drawExact(8 << 10).?;
+    defer parent.release(8 << 10);
+
+    var fold_budget: core_memory.SharedBudget = .{ .limit = parent.limit, .parent = &parent };
+    var charged: core_memory.Charged = .{ .child = testing.allocator, .budget = &fold_budget };
+    const ca = charged.allocator();
+
+    const a1 = try ca.alloc(u8, 16 << 10);
+    // Simulate concurrent gated reader charging & releasing on the parent ledger while fold is live.
+    _ = parent.drawExact(12 << 10).?;
+    try testing.expectEqual(@as(usize, 36 << 10), parent.used.load(.monotonic));
+    try testing.expectEqual(@as(usize, 16 << 10), fold_budget.used.load(.monotonic));
+    // Over-limit draw through child is refused against parent's remaining headroom.
+    try testing.expectError(error.OutOfMemory, ca.alloc(u8, 40 << 10));
+    try testing.expect(charged.refused.load(.monotonic));
+
+    // Real leak check: before freeing `a1`, `fold_budget.used` reports the exact unreleased byte count.
+    try testing.expectEqual(@as(usize, 16 << 10), fold_budget.used.load(.monotonic));
+    ca.free(a1);
+    // After freeing `a1`, `fold_budget.used == 0` even while parent still holds the concurrent reader's draw.
+    try testing.expectEqual(@as(usize, 0), fold_budget.used.load(.monotonic));
+    try testing.expectEqual(@as(usize, 20 << 10), parent.used.load(.monotonic));
+    parent.release(12 << 10);
+    try testing.expect(parent.peak.load(.monotonic) >= 36 << 10);
+
+    // 2. Narrowing after a `direct_hash_fold` refusal/fallback clears BOTH `direct_hash_fold` and `keyed_records`
+    //    so a `ZPQ_KEYED_RECORDS=1` redirect rewinds at most once and cannot loop.
+    const inputs = [_]types.Input{.{ .name = "t.parquet", .bytes = "PAR1" }};
+    const attempt: MultiAggArgs = .{
+        .inputs = &inputs,
+        .aggregate = "sum(v) AS s",
+        .group_by = "k",
+        .direct_hash_fold = .off,
+        .keyed_records = true,
+    };
+    var taken: std.EnumSet(types.FastPath) = .{};
+    taken.insert(.direct_hash_fold);
+    var chain: scan_execute.Chain = .{ .parts_tried = false };
+    const next = scan_execute.narrowed(attempt, attempt, taken, &chain, false).?;
+    try testing.expect(next.direct_hash_fold == .off);
+    try testing.expect(!next.keyed_records);
 }

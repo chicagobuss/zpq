@@ -23,6 +23,7 @@ const selection = @import("../filter/selection.zig");
 const column_mod = @import("../parquet/column.zig");
 const metadata = @import("../parquet/metadata.zig");
 const decimal = @import("../parquet/decimal.zig");
+const hw = @import("../hw.zig");
 const Column = filter_eval.Batch.Column;
 const Selection = selection.SelectionVector;
 
@@ -192,6 +193,14 @@ const Dense = struct {
 const Hash = struct {
     keys: []i64,
     slots: []u32,
+    /// A blocked Bloom filter over the keys, four bits of a word per key: most probes of a large build miss, and a
+    /// miss here costs a cached word instead of the table's lines. Built from the build alone (`build`), so the
+    /// memory it holds never depends on the host; empty where the budget leaves no room for it.
+    bloom: []u64 = &.{},
+    bloom_shift: u6 = 0,
+    /// Whether probes read `bloom`: where the table outgrows a worker's L2, or as forced. Speed only: a probe the
+    /// filter passes still finds its key in the table, so the answer is the same either way.
+    use_bloom: bool = false,
 
     fn home(h: *const Hash, k: i64) usize {
         // Capacity is at least 16, so the shift stays below 64.
@@ -199,11 +208,35 @@ const Hash = struct {
         return @intCast((@as(u64, @bitCast(k)) *% 0x9E3779B97F4A7C15) >> shift);
     }
 
-    fn slot(h: *const Hash, k: i64) ?u32 {
+    /// The word of `k` and the bits it sets there: a second mix, so the bits do not follow the table's home.
+    fn bloomWord(h: *const Hash, k: i64) usize {
+        return @intCast((@as(u64, @bitCast(k)) *% 0xD6E8FEB86659FD93) >> h.bloom_shift);
+    }
+
+    /// Four bit positions from the product's top 24 bits: its low bits repeat for keys that differ only high up.
+    fn bloomBits(k: i64) u64 {
+        const x = (@as(u64, @bitCast(k)) ^ (@as(u64, @bitCast(k)) >> 29)) *% 0xBF58476D1CE4E5B9;
+        var bits: u64 = 0;
+        inline for (0..4) |b| bits |= @as(u64, 1) << @intCast((x >> (40 + 6 * b)) & 63);
+        return bits;
+    }
+
+    /// False only for a key the build does not hold.
+    fn mayHold(h: *const Hash, k: i64) bool {
+        if (!h.use_bloom) return true;
+        const bits = bloomBits(k);
+        return h.bloom[h.bloomWord(k)] & bits == bits;
+    }
+
+    fn find(h: *const Hash, k: i64) ?u32 {
         const mask = h.keys.len - 1;
         var i = h.home(k);
         while (h.slots[i] != EMPTY) : (i = (i + 1) & mask) if (h.keys[i] == k) return h.slots[i];
         return null;
+    }
+
+    fn slot(h: *const Hash, k: i64) ?u32 {
+        return if (h.mayHold(k)) h.find(k) else null;
     }
 };
 
@@ -496,19 +529,29 @@ fn slotsOfComposite(j: *const Join, fk: Column, more: []const Column, sel: *cons
         },
         else => return error.BadColumn,
     };
-    // A hash's slots lie far apart in memory: each window of rows has its home slots requested before any is read.
+    // A hash's positions lie far apart in memory: each window of rows has its keys the Bloom filter passes requested
+    // before any is read, and the keys it refuses read nothing.
     var it = sel.iterator();
     var window: [32]usize = undefined;
     while (true) {
         var n: usize = 0;
         while (n < window.len) : (n += 1) window[n] = it.next() orelse break;
         if (n == 0) break;
-        if (j.keys == .hash) for (window[0..n]) |r| if (keys[r] != none) {
-            const home = j.keys.hash.home(@intCast(keys[r]));
-            @prefetch(&j.keys.hash.slots[home], .{});
-            @prefetch(&j.keys.hash.keys[home], .{});
-        };
-        for (window[0..n]) |r| out[r] = if (keys[r] == none) EMPTY else j.slot(@intCast(keys[r])) orelse EMPTY;
+        if (j.keys == .hash) {
+            const h = &j.keys.hash;
+            for (window[0..n]) |r| if (keys[r] != none) {
+                if (!h.mayHold(@intCast(keys[r]))) {
+                    keys[r] = none;
+                    continue;
+                }
+                const home = h.home(@intCast(keys[r]));
+                @prefetch(&h.slots[home], .{});
+                @prefetch(&h.keys[home], .{});
+            };
+            for (window[0..n]) |r| out[r] = if (keys[r] == none) EMPTY else h.find(@intCast(keys[r])) orelse EMPTY;
+        } else for (window[0..n]) |r| {
+            out[r] = if (keys[r] == none) EMPTY else j.slot(@intCast(keys[r])) orelse EMPTY;
+        }
     }
 }
 
@@ -719,6 +762,12 @@ pub const Spec = struct {
     threads: usize,
     /// Bytes the build may hold; null when the query has no `--max-memory`.
     budget: ?usize,
+    /// Whether a hash's probes read its Bloom filter: `auto` where its table outgrows a worker's L2. Tests force
+    /// either way. The filter is built either way, so the build holds the same memory on every host.
+    bloom: enum { auto, on, off } = .auto,
+    /// Where the Bloom filter is drawn: exactly its bytes, freed with the build. An arena's next block grows with
+    /// what it already holds, so a small filter there could draw a block many times its size. Null draws on `a`.
+    exact: ?std.mem.Allocator = null,
 
     fn defers(s: Spec, p: usize) bool {
         return p < s.deferred.len and s.deferred[p];
@@ -1337,21 +1386,92 @@ fn packKeys(a: std.mem.Allocator, c: *Ctx, domains: []const KeyDomain) ![]const 
         weight = std.math.mul(u64, weight, @max(kc.span, 1)) catch return error.JoinKeyRange;
         if (weight > std.math.maxInt(i64)) return error.JoinKeyRange;
     }
-    for (c.parts) |*part| {
-        const keys = try c.gpa.alloc(i64, part.key_cols[0].ints.len);
-        defer c.gpa.free(keys);
+    try parallel(c.parts.len, c.spec.threads, PackPart{ .c = c, .cols = cols }, PackPart.run);
+    return cols;
+}
+
+/// One part's key columns packed into its keys at their weights (`packKeys`).
+const PackPart = struct {
+    c: *Ctx,
+    cols: []const KeyColumn,
+
+    fn run(self: @This(), _: usize, i: usize) !void {
+        const part = &self.c.parts[i];
+        const keys = try self.c.gpa.alloc(i64, part.key_cols[0].ints.len);
+        defer self.c.gpa.free(keys);
         @memset(keys, 0);
-        for (cols, part.key_cols) |kc, kv| for (keys, kv.ints) |*k, v| {
+        for (self.cols, part.key_cols) |kc, kv| for (keys, kv.ints) |*k, v| {
             k.* += @intCast(@as(u64, @bitCast(v -% kc.lo)) * kc.weight);
         };
         for (keys) |k| {
             part.lo = @min(part.lo, k);
             part.hi = @max(part.hi, k);
         }
-        part.keys = try Keys.from(c.gpa, keys, part.lo, part.hi);
+        part.keys = try Keys.from(self.c.gpa, keys, part.lo, part.hi);
     }
-    return cols;
+};
+
+/// A part's keys into the hash, by compare-and-swap on each position's slot: a claim (`busy`) while its key is
+/// written, then the slot. A probe of a claimed position waits for its key; a key found twice keeps its least slot.
+const ParInsert = struct {
+    h: *const Hash,
+    parts: []const Part,
+    bases: []const u32,
+    dup: *std.atomic.Value(bool),
+
+    const busy: u32 = EMPTY - 1;
+
+    fn run(c: @This(), _: usize, pi: usize) !void {
+        const part = c.parts[pi];
+        const mask = c.h.keys.len - 1;
+        var dup = false;
+        switch (part.keys) {
+            inline else => |keys| for (keys, 0..) |raw, row| {
+                const k = Keys.of(raw, part.lo);
+                const s = c.bases[pi] + @as(u32, @intCast(row));
+                var i = c.h.home(k);
+                while (true) : (i = (i + 1) & mask) {
+                    const slot = &c.h.slots[i];
+                    var seen = @atomicLoad(u32, slot, .acquire);
+                    if (seen == EMPTY) {
+                        seen = @cmpxchgStrong(u32, slot, EMPTY, busy, .acquire, .acquire) orelse {
+                            @atomicStore(i64, &c.h.keys[i], k, .monotonic);
+                            @atomicStore(u32, slot, s, .release);
+                            break;
+                        };
+                    }
+                    while (seen == busy) : (seen = @atomicLoad(u32, slot, .acquire)) std.atomic.spinLoopHint();
+                    if (@atomicLoad(i64, &c.h.keys[i], .monotonic) == k) {
+                        dup = true;
+                        _ = @atomicRmw(u32, slot, .Min, s, .acq_rel);
+                        break;
+                    }
+                }
+            },
+        }
+        if (dup) c.dup.store(true, .monotonic);
+    }
+};
+
+/// Words for `n` keys at a word per 8 of them (a power of two), about 3% false positives at four bits a key.
+fn bloomWords(n: usize) usize {
+    return std.math.ceilPowerOfTwoAssert(usize, @max(64, n / 8 + 1));
 }
+
+const FillBloom = struct {
+    h: *const Hash,
+    parts: []const Part,
+
+    fn run(c: @This(), _: usize, pi: usize) !void {
+        const part = c.parts[pi];
+        switch (part.keys) {
+            inline else => |keys| for (keys) |raw| {
+                const k = Keys.of(raw, part.lo);
+                _ = @atomicRmw(u64, &c.h.bloom[c.h.bloomWord(k)], .Or, Hash.bloomBits(k), .monotonic);
+            },
+        }
+    }
+};
 
 /// Each part's keys into the dense map's bits, flagging a key set twice. With `disjoint` (no two parts' key ranges
 /// overlap, as in a file sorted by its key) a word strictly inside a part's own range is that part's alone and takes
@@ -1409,6 +1529,8 @@ const FillCodes = struct {
     plain: []const Plain,
     deferred: []const bool,
     locators: []Payload.Locator,
+    /// A unique hash's slots by part: a key's slot is its part's base plus its row, with no probe of the table.
+    bases: []const u32 = &.{},
 
     /// `values` is the payload's own dictionary, written here; a string's bytes copy into `blob`.
     const Plain = struct { on: bool = false, values: Dict = .{ .i64 = &.{} }, blob: []u8 = &.{}, starts: []usize = &.{} };
@@ -1425,7 +1547,7 @@ const FillCodes = struct {
         var source_row: usize = 0;
         switch (part.keys) {
             inline else => |keys| for (keys, 0..) |raw, row| {
-                const s = c.j.slot(Keys.of(raw, part.lo)).?;
+                const s = if (c.bases.len != 0) c.bases[i] + @as(u32, @intCast(row)) else c.j.slot(Keys.of(raw, part.lo)).?;
                 if (c.locators.len != 0) {
                     while (part.kept[source_row / 64] & (@as(u64, 1) << @intCast(source_row % 64)) == 0)
                         source_row += 1;
@@ -1566,7 +1688,7 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
         j.hi = hi;
     }
     // Bytes per structure, from the survivors' own domain: a bit per possible key plus a rank per 64, against two
-    // slots per key of an 8-byte key and a 4-byte slot.
+    // positions per key of an entry each, and past a worker's L2 a Bloom word per key.
     const span: u128 = if (n == 0) 0 else @as(u128, @intCast(@as(i128, hi) - lo)) + 1;
     const dense_bytes: u128 = (span / 64 + 1) * 12;
     const hash_cap: usize = std.math.ceilPowerOfTwoAssert(usize, @max(16, n * 2));
@@ -1575,6 +1697,16 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     const key_bytes: usize = @intCast(@min(dense_bytes, hash_bytes));
     j.bytes = key_bytes + payload_bytes;
     if (spec.budget) |b| if (j.bytes > b) return error.JoinBuildExceedsBudget;
+    // Slots are u32, and `ParInsert` claims a position with the one value below `EMPTY`.
+    if (n >= ParInsert.busy) return error.JoinBuildExceedsBudget;
+    // A hash's Bloom filter where the budget leaves room past the table's estimate: from the build and the query's
+    // budget alone, never the host or the probes' choice to read it, so neither the structure, the memory held nor a
+    // refusal changes with them.
+    const bloom_words: usize = if (dense_bytes <= hash_bytes) 0 else bloomWords(n);
+    const bloomed = bloom_words != 0 and if (spec.budget) |b| j.bytes +| bloom_words * @sizeOf(u64) <= b else true;
+    // A hash's slots by part (`ParInsert`); FillCodes reads a unique key's slot from them instead of the table.
+    const slot_bases = try gpa.alloc(u32, if (dense_bytes <= hash_bytes) 0 else parts.len);
+    defer gpa.free(slot_bases);
     try parallel(parts.len * late.items.len, spec.threads, LateLocal{ .c = &ctx }, LateLocal.run);
     if (trace) t = lap("payloads' local dictionaries", t);
     if (dense_bytes <= hash_bytes) {
@@ -1594,27 +1726,31 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
         j.keys = .{ .dense = d };
         if (trace) t = lap("dense map", t);
     } else {
-        const h: Hash = .{ .keys = try a.alloc(i64, hash_cap), .slots = try a.alloc(u32, hash_cap) };
+        var h: Hash = .{ .keys = try a.alloc(i64, hash_cap), .slots = try a.alloc(u32, hash_cap) };
         @memset(h.slots, EMPTY);
-        const mask = hash_cap - 1;
-        var next: u32 = 0;
-        for (parts) |p| switch (p.keys) {
-            inline else => |keys| for (keys) |raw| {
-                const k = Keys.of(raw, p.lo);
-                var i = h.home(k);
-                const dup = while (h.slots[i] != EMPTY) : (i = (i + 1) & mask) {
-                    if (h.keys[i] == k) break true;
-                } else false;
-                if (dup) {
-                    if (spec.kind.unique()) return error.DuplicateBuildKey;
-                    continue;
-                }
-                h.keys[i] = k;
-                h.slots[i] = next;
-                next += 1;
-            },
-        };
+        // Each part inserts its own keys, a key's slot its part's base plus its row: (row group, row) order, the
+        // order one thread would number unique keys in, whatever the threads. A key twice keeps its least slot.
+        var base: u32 = 0;
+        for (parts, slot_bases) |p, *b| {
+            b.* = base;
+            base += @intCast(p.keys.len());
+        }
+        var dup = std.atomic.Value(bool).init(false);
+        try parallel(parts.len, spec.threads, ParInsert{ .h = &h, .parts = parts, .bases = slot_bases, .dup = &dup }, ParInsert.run);
+        if (dup.load(.monotonic) and spec.kind.unique()) return error.DuplicateBuildKey;
+        if (bloomed) {
+            h.bloom = try (spec.exact orelse a).alloc(u64, bloom_words);
+            @memset(h.bloom, 0);
+            h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, bloom_words)));
+            try parallel(parts.len, spec.threads, FillBloom{ .h = &h, .parts = parts }, FillBloom.run);
+            h.use_bloom = switch (spec.bloom) {
+                .on => true,
+                .off => false,
+                .auto => hash_cap * 12 > hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker),
+            };
+        }
         j.keys = .{ .hash = h };
+        if (trace) t = lap("hash table", t);
     }
     const has_deferred = for (spec.deferred) |d| {
         if (d) break true;
@@ -1690,10 +1826,12 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     };
     j.payloads = payloads;
     if (trace) t = lap("unify dictionaries", t);
-    try parallel(parts.len, spec.threads, FillCodes{ .j = j, .gpa = gpa, .parts = parts, .codes = codes, .plain = fill_plain, .deferred = spec.deferred, .locators = locators }, FillCodes.run);
+    const bases: []const u32 = if (spec.kind.unique()) slot_bases else &.{};
+    // With no payload (a SEMI or ANTI build, or one the query reads no column of) nothing is filled.
+    if (spec.payload.len != 0) try parallel(parts.len, spec.threads, FillCodes{ .j = j, .gpa = gpa, .parts = parts, .codes = codes, .plain = fill_plain, .deferred = spec.deferred, .locators = locators, .bases = bases }, FillCodes.run);
     if (trace) _ = lap("codes by slot", t);
     // An estimate, now that each payload's code width is known; the caller measures what `a` holds.
-    j.bytes = key_bytes;
+    j.bytes = key_bytes + if (j.keys == .hash) j.keys.hash.bloom.len * @sizeOf(u64) else 0;
     for (payloads) |p| j.bytes += p.codes.bytes() + p.dict.len() * 16;
     return j;
 }
@@ -2729,7 +2867,7 @@ test "a composite key probes the same slots through a hash as through a dense ma
         .{ .domain = .signed, .lo = 0, .span = 100 },
         .{ .domain = .signed, .lo = 0, .span = 50, .weight = 100 },
     };
-    // Slots are the keys' places in ascending order, in both structures.
+    // Slots are the keys' places in ascending order, in every structure; one hash also takes a Bloom filter.
     const cap = std.math.ceilPowerOfTwoAssert(usize, packed_keys.items.len * 2);
     const hash: Hash = .{ .keys = try a.alloc(i64, cap), .slots = try a.alloc(u32, cap) };
     defer a.free(hash.keys);
@@ -2741,9 +2879,17 @@ test "a composite key probes the same slots through a hash as through a dense ma
         hash.keys[i] = k;
         hash.slots[i] = @intCast(slot);
     }
-    const words = 5000 / 64 + 1;
-    var bits: [words]u64 = @splat(0);
-    var rank: [words]u32 = undefined;
+    var filtered = hash;
+    filtered.use_bloom = true;
+    const words = bloomWords(packed_keys.items.len);
+    filtered.bloom = try a.alloc(u64, words);
+    defer a.free(filtered.bloom);
+    @memset(filtered.bloom, 0);
+    filtered.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, words)));
+    for (packed_keys.items) |k| filtered.bloom[filtered.bloomWord(k)] |= Hash.bloomBits(k);
+    const dense_words = 5000 / 64 + 1;
+    var bits: [dense_words]u64 = @splat(0);
+    var rank: [dense_words]u32 = undefined;
     for (packed_keys.items) |k| bits[@intCast(k >> 6)] |= @as(u64, 1) << @intCast(k & 63);
     var seen: u32 = 0;
     for (bits, &rank) |w, *rk| {
@@ -2766,7 +2912,11 @@ test "a composite key probes the same slots through a hash as through a dense ma
     const fk: Column = .{ .i64 = .{ .values = &xs, .def_levels = &defs, .max_def = 1 } };
     const more: Column = .{ .i64 = .{ .values = &ys } };
     for ([_]Kind{ .inner, .left }) |kind| {
-        const structures = [_]@FieldType(Join, "keys"){ .{ .hash = hash }, .{ .dense = .{ .lo = 0, .bits = &bits, .rank = &rank } } };
+        const structures = [_]@FieldType(Join, "keys"){
+            .{ .hash = hash },
+            .{ .hash = filtered },
+            .{ .dense = .{ .lo = 0, .bits = &bits, .rank = &rank } },
+        };
         for (structures) |keys| {
             const j: Join = .{ .kind = kind, .build_name = "dim", .key_name = "pk", .n = packed_keys.items.len, .keys = keys, .cols = &cols, .payloads = &.{}, .bytes = 0 };
             // Every row, then every row but each third (a sparse selection feeds the windows from a gapped iterator).
@@ -2786,5 +2936,56 @@ test "a composite key probes the same slots through a hash as through a dense ma
                 }
             }
         }
+    }
+}
+
+test "a hash built on any number of threads numbers its keys in (row group, row) order, a key twice at its least slot" {
+    const a = std.testing.allocator;
+    // Ten parts of 1,000 keys, sparse enough for the hash; with `twice`, each part repeats a key of the part before it.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |twice| {
+        var parts: [10]Part = @splat(.{});
+        for (&parts, 0..) |*p, pi| {
+            const keys = try arena.allocator().alloc(i64, 1000);
+            for (keys, 0..) |*k, r| k.* = @intCast((pi * 1000 + r) * 7919);
+            if (twice and pi > 0) keys[500] = @intCast(((pi - 1) * 1000 + 3) * 7919);
+            p.keys = .{ .wide = keys };
+            p.lo = 0;
+        }
+        var bases: [10]u32 = undefined;
+        for (&bases, 0..) |*b, pi| b.* = @intCast(pi * 1000);
+        for ([_]usize{ 1, 3, 8 }) |threads| {
+            const h: Hash = .{ .keys = try a.alloc(i64, 1 << 15), .slots = try a.alloc(u32, 1 << 15) };
+            defer a.free(h.keys);
+            defer a.free(h.slots);
+            @memset(h.slots, EMPTY);
+            var dup = std.atomic.Value(bool).init(false);
+            try parallel(parts.len, threads, ParInsert{ .h = &h, .parts = &parts, .bases = &bases, .dup = &dup }, ParInsert.run);
+            try std.testing.expectEqual(twice, dup.load(.monotonic));
+            for (parts, 0..) |p, pi| for (p.keys.wide, 0..) |k, r| {
+                // A repeated key keeps the slot of its first appearance, in the part before.
+                const want: u32 = if (twice and pi > 0 and r == 500) @intCast((pi - 1) * 1000 + 3) else bases[pi] + @as(u32, @intCast(r));
+                try std.testing.expectEqual(@as(?u32, want), h.find(k));
+            };
+            try std.testing.expectEqual(@as(?u32, null), h.find(1));
+        }
+    }
+}
+
+test "a Bloom filter never refuses a key its build holds" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 1, 100, 10_000 }) |n| {
+        const words = bloomWords(n);
+        var h: Hash = .{ .keys = &.{}, .slots = &.{}, .bloom = try a.alloc(u64, words), .use_bloom = true };
+        defer a.free(h.bloom);
+        @memset(h.bloom, 0);
+        h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, words)));
+        for (0..n) |i| h.bloom[h.bloomWord(@intCast(i * 31))] |= Hash.bloomBits(@intCast(i * 31));
+        var refused: usize = 0;
+        for (0..n) |i| try std.testing.expect(h.mayHold(@intCast(i * 31)));
+        // Keys it does not hold: most are refused (about 3% pass at a word per 8 keys).
+        for (0..n) |i| refused += @intFromBool(!h.mayHold(@intCast(i * 31 + 7)));
+        if (n >= 100) try std.testing.expect(refused * 100 >= n * 90);
     }
 }

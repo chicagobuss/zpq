@@ -1871,6 +1871,76 @@ fn boundJoin(
     return .{ .prepared = p, .query = query };
 }
 
+test "a hashed join build answers and refuses alike whether its probes read its Bloom filter or not" {
+    // `(ts, n)` spans 1600 x 4795 values for 1600 unique keys: too sparse for the dense map, so the build hashes.
+    const fact = "ci/fixtures/parquet/full_match.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fact, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const sql_parser = @import("../core/expr/sql_parser.zig");
+    const engine_join = @import("join.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().copyFile(fact, tmp.dir, "dim.parquet", std.testing.io, .{});
+    var dim_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dim = try std.fmt.bufPrint(&dim_buf, "{s}/dim.parquet", .{tmp.path});
+    var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const out = try std.fmt.bufPrint(&out_buf, "{s}/out.parquet", .{tmp.path});
+    // Unordered, the group-join emits its groups in slot order: a build that changed structure would show.
+    var sql_buf: [1024]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&sql_buf, "SELECT f.ts, sum(f.b) AS s FROM '{s}' f JOIN '{s}' d " ++
+        "ON f.ts = d.ts AND f.n = d.n GROUP BY f.ts", .{ fact, dim });
+    const modes = [_]?[*:0]const u8{ null, "ZPQ_JOIN_BLOOM=0", "ZPQ_JOIN_BLOOM=1" };
+    var answered: usize = 0;
+    var refused: usize = 0;
+    var budget: usize = 16 << 10;
+    while (budget <= 4 << 20) : (budget += budget / 2) {
+        var first: ?[]u8 = null;
+        defer if (first) |b| gpa.free(b);
+        var first_err: ?anyerror = null;
+        for (modes, 0..) |mode, mi| {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var schemas: engine_join.LocalSchemas = .{ .arena = arena };
+            defer schemas.deinit();
+            const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
+            const lines = [_:null]?[*:0]const u8{mode};
+            const env: std.process.Environ = if (mode == null) .empty else .{ .block = .{ .slice = &lines } };
+            std.Io.Dir.cwd().deleteFile(std.testing.io, out) catch {};
+            var got: ?[]u8 = null;
+            var got_err: ?anyerror = null;
+            if (runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
+                .inputs = &.{fact},
+                .output = out,
+                .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+                .aggregate = pq.aggregate_str,
+                .filter = pq.filter_str,
+                .group_by = pq.group_by_str,
+                .select = pq.select_str,
+                .select_cols = pq.select_cols,
+                .result_order = pq.result_order,
+                .parallelism = 1,
+                .max_memory = budget,
+                .max_memory_explicit = budget,
+            })) |r| {
+                var done = r;
+                done.deinit(gpa);
+                got = try metadata.readFileSlice(out, gpa);
+            } else |err| got_err = err;
+            if (mi == 0) {
+                first = got;
+                first_err = got_err;
+                if (got_err == null) answered += 1 else refused += 1;
+                continue;
+            }
+            defer if (got) |b| gpa.free(b);
+            try std.testing.expectEqual(first_err, got_err);
+            if (first) |b| try std.testing.expectEqualSlices(u8, b, got.?);
+        }
+    }
+    try std.testing.expect(answered > 0 and refused > 0);
+}
+
 test "a join's program is built from its final trees: trust, fetches and the group-join's copied calls" {
     const fact = "ci/fixtures/parquet/full_match.parquet"; // `ts` unique, `b` INT32, `n` INT64
     std.Io.Dir.cwd().access(std.testing.io, fact, .{}) catch return error.SkipZigTest;

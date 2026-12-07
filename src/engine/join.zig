@@ -214,9 +214,20 @@ const Store = struct {
         return null;
     }
 
+    /// Every request takes an allocation of its own, whatever its size: it draws exactly what it asks for, and so
+    /// never sizes the arena's next block.
+    fn exactAllocator(s: *Store) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = allocExact, .resize = resize, .remap = remap, .free = free } };
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const s: *Store = @ptrCast(@alignCast(ctx));
         if (len < large_bytes) return s.arena.allocator().rawAlloc(len, alignment, ret);
+        return allocExact(ctx, len, alignment, ret);
+    }
+
+    fn allocExact(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const s: *Store = @ptrCast(@alignCast(ctx));
         s.large.ensureUnusedCapacity(s.child, 1) catch return null;
         const ptr = s.child.rawAlloc(len, alignment, ret) orelse return null;
         s.large.appendAssumeCapacity(.{ .ptr = ptr, .len = len, .alignment = alignment });
@@ -781,6 +792,15 @@ const Edge = struct {
 
 /// Read one build side (its own SEMI joins first) into the lookup conjunct on its edge's FK, charged to the ledger as
 /// it is read.
+/// `ZPQ_JOIN_BLOOM=1` gives every hashed build a Bloom filter and `=0` none, for tests of either path; by default a
+/// build takes one where its table outgrows a worker's L2.
+fn bloomFromEnv(env: std.process.Environ) @FieldType(lookup.Spec, "bloom") {
+    const env_mod = @import("env.zig");
+    if (env_mod.envFlag(env, "ZPQ_JOIN_BLOOM")) return .on;
+    if (env_mod.envDisables(env, "ZPQ_JOIN_BLOOM")) return .off;
+    return .auto;
+}
+
 fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, aligned: ?types.AlignedJoin) !Leaf {
     var b = build_syntax;
     if (b.key_more.len == 0) b.key_more = edge.key_more;
@@ -845,6 +865,8 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
         .filter = filter,
         .threads = t.threads,
         .budget = p.ledger.available(),
+        .bloom = bloomFromEnv(t.ctx.env),
+        .exact = store.exactAllocator(),
     };
     var demoted: []Leaf.Demoted = &.{};
     const j = lookup.build(store.allocator(), p.charge.allocator(), file.bytes, meta, spec) catch |packed_err| blk: {
@@ -1005,6 +1027,16 @@ fn runTasks(tasks: []Task) void {
     }
     tasks[0].run();
     for (threads) |th| if (th) |x| x.join();
+}
+
+test "a build store's exact allocator draws just what it is asked for, outside the arena, and frees it with the store" {
+    var s: Store = .init(std.testing.allocator);
+    defer s.deinit();
+    const arena_before = s.arena.queryCapacity();
+    const filter = try s.exactAllocator().alloc(u64, 4096);
+    @memset(filter, 0);
+    try std.testing.expectEqual(arena_before, s.arena.queryCapacity());
+    try std.testing.expectEqual(arena_before + 4096 * @sizeOf(u64), s.capacity());
 }
 
 test "a build store gives each large array its own allocation and frees it all" {

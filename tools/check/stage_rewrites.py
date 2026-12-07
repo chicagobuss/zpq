@@ -1222,11 +1222,25 @@ def reviewer_cases(f: Path):
             "R2_multikey_limit_pushdown",
             (
                 f"WITH u AS (SELECT 'a' AS src, k, v FROM '{a}' UNION ALL SELECT 'b' AS src, k, v FROM '{b}') "
-                f"SELECT src, k, count(*) AS n, max(v) AS hi FROM u GROUP BY src, k "
-                f"ORDER BY n DESC, src, k LIMIT 6 OFFSET 2"
+                f"SELECT src, k, count(*) AS n, sum(v) AS s FROM u GROUP BY src, k "
+                f"ORDER BY s DESC, src, k LIMIT 6 OFFSET 2"
             ),
             "admit",
             "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R2_multikey_count_topk_decline",
+            (
+                f"WITH u AS (SELECT 'a' AS src, k, v FROM '{a}' UNION ALL SELECT 'b' AS src, k, v FROM '{b}') "
+                f"SELECT src, k, count(*) AS n, max(v) AS hi FROM u GROUP BY src, k "
+                f"ORDER BY n DESC, src, k LIMIT 6 OFFSET 2"
+            ),
+            "decline",
+            None,
             0,
             True,
             True,

@@ -2535,6 +2535,19 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         return decline("multi_key_limit_not_pushable");
     }
 
+    // Without HAVING, an outer `ORDER BY COUNT(...) DESC ... LIMIT k` lets the scan engine run global `sketch_topk`
+    // over the combined union; splitting per branch can collapse a skewed branch's cutoff into its tail and abort the
+    // sketch into a full sort. Decline so global `sketch_topk` runs directly.
+    if (non_tag_gb.items.len > 0 and os_having == null and os_limit != null and os_limit.?.limit > 0 and
+        os_order.len > 0 and os_order[0].direction == c.LP_SORT_DESC)
+    {
+        for (aggs.items, agg_subst) |ac, asub| {
+            if (std.ascii.eqlIgnoreCase(ac.func.name, "count") and boundExprEqual(asub.bound_node, os_order[0].expr)) {
+                return decline("multi_key_count_topk_sketch_preferred");
+            }
+        }
+    }
+
     // For tag-only grouping over non-empty files, ungrouped branch aggregates always emit 1 row even when filtered
     // to empty; guard filtered branches with `WHERE <count_col> > 0`. Physically 0-row files use `GROUP BY 1` directly.
     var count_col_opt: ?[]const u8 = null;
@@ -3587,8 +3600,8 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         a,
         "WITH u AS (SELECT 'a' AS src, k_nn, v_small FROM 'a.parquet' UNION ALL " ++
             "SELECT 'b' AS src, k_nn, v_small FROM 'b.parquet') " ++
-            "SELECT src, k_nn, COUNT(*) AS n, MAX(v_small) AS hi FROM u " ++
-            "GROUP BY src, k_nn ORDER BY n DESC, src, k_nn LIMIT 10 OFFSET 5",
+            "SELECT src, k_nn, COUNT(*) AS n, SUM(v_small) AS s FROM u " ++
+            "GROUP BY src, k_nn ORDER BY s DESC, src, k_nn LIMIT 10 OFFSET 5",
         prov,
         .{},
     );
@@ -3596,6 +3609,17 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
     try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "GROUP BY 1 ORDER BY ") != null);
     try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "GROUP BY 1, 2") == null);
     try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "LIMIT 15)") != null);
+
+    // Multi-key Rule 2 with `ORDER BY COUNT(...) DESC ... LIMIT k` and no HAVING declines for global sketch_topk.
+    try T.expectEqualStrings("multi_key_count_topk_sketch_preferred", analyze(
+        a,
+        "WITH u AS (SELECT 'a' AS src, k_nn, v_small FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS src, k_nn, v_small FROM 'b.parquet') " ++
+            "SELECT src, k_nn, COUNT(*) AS n, MAX(v_small) AS hi FROM u " ++
+            "GROUP BY src, k_nn ORDER BY n DESC, src, k_nn LIMIT 10",
+        prov,
+        .{},
+    ).reason);
 
     // Multi-key Rule 2 with non-tag HAVING + deterministic ORDER BY ... LIMIT pushes both HAVING and LIMIT.
     const r2_hav_lim = analyze(

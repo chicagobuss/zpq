@@ -54,6 +54,20 @@ const AggOutput = scan_output.AggOutput;
 const output_values = @import("output_values.zig");
 const AggValue = output_values.AggValue;
 
+/// The result order a selected count owns: one `count(*)` output, descending or not, cut at 1 to 1,024 rows, with no
+/// HAVING or hidden key. The planner reads it before the dictionaries' union, whose group bound this owner's cost
+/// rule compares against (`selectedGroupBytes`).
+pub fn ranksByCount(args: MultiAggArgs, calls: []const expr_agg.AggCall, outputs: []const BoundOutputColumn) bool {
+    const order = args.result_order;
+    if (order.keys.len != 1 or order.having != null or order.hidden.len != 0) return false;
+    if (order.keys[0].column >= outputs.len or outputs[order.keys[0].column].source != .agg) return false;
+    const rank_call = calls[outputs[order.keys[0].column].source.agg];
+    if (rank_call.func != .count or rank_call.arg != null) return false;
+    const limit = order.limit orelse return false;
+    const k = std.math.cast(usize, limit +| order.offset) orelse return false;
+    return limit != 0 and k != 0 and k <= 1024;
+}
+
 pub fn inlineSelectedCount(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -90,13 +104,8 @@ pub fn inlineSelectedCount(
     // Preserve P1's nullable INT64 sidecar and 16-byte producer for bare COUNT while extending INT32 and tuples.
     if (program.len == 0 and signed_int64) return null;
     const order = args.result_order;
-    if (order.keys.len != 1 or order.having != null or order.hidden.len != 0) return null;
-    if (order.keys[0].column >= outputs.len or outputs[order.keys[0].column].source != .agg) return null;
-    const rank_call = calls[outputs[order.keys[0].column].source.agg];
-    if (rank_call.func != .count or rank_call.arg != null) return null;
-    const limit = order.limit orelse return null;
-    const k = std.math.cast(usize, limit +| order.offset) orelse return null;
-    if (limit == 0 or k == 0 or k > 1024 or work.len == 0) return null;
+    if (!ranksByCount(args, calls, outputs) or work.len == 0) return null;
+    const k: usize = @intCast(order.limit.? +| order.offset);
     const input_rows = RecordOrdinals.rows(metas) orelse return null;
     if (input_rows >= @as(usize, 1) << 31) return null;
     var rows: usize = 0;

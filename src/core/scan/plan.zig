@@ -10,6 +10,7 @@ const filter_ast = @import("../filter/ast.zig");
 const filter_prune = @import("../filter/prune.zig");
 const partagg = @import("../partagg.zig");
 const ndv = @import("../ndv.zig");
+const statistics = @import("../parquet/statistics.zig");
 const NdvStat = ndv.Stat;
 const scan_types = @import("types.zig");
 const Input = scan_types.Input;
@@ -287,6 +288,61 @@ pub fn selectedGroupBytes(stat: NdvStat, calls: usize, workers: usize, share: f6
     return @min(selected, stat.hi *| workers) *| plainGroupRowBytes(stat, calls);
 }
 
+/// Group state the cost rules cannot size: a count(DISTINCT)'s sets, or a result of bytes.
+fn stateUnknown(calls: []const expr_agg.AggCall) bool {
+    for (calls) |call| if (call.func == .count_distinct or call.result == .bytes) return true;
+    return false;
+}
+
+/// Keys long enough that grouping them plainly in every worker's table costs more than partitioning them.
+fn longStrings(stat: NdvStat) bool {
+    return stat.string_keys and stat.key_bytes >= 32 and stat.rows >= 65536;
+}
+
+/// A group bound at most this proves a small table (`applyCostRules`).
+const small_groups = 1 << 20;
+
+/// Whether a dictionary union could still move this plan between the plain and the partitioned table
+/// (`applyCostRules`), given `stat` from the footers and dictionary headers alone. The union changes only the group
+/// bound (lower `hi`, which can certify `small` and keep the plain table) and a lone key's `estimate`, which the
+/// memory-pressure rule reads. So it can turn the rule only where long strings could be proven small, or where one
+/// key's largest possible estimate crosses the pressure line. `tables` is the dispatch's table count.
+pub fn unionCanRepartition(in: PlanInputs, tables: usize, stat: NdvStat) bool {
+    if (!in.args.partition_cost or !partAggSupported(in.args, in.calls, in.keys != null)) return false;
+    if (longStrings(stat)) return stat.hi_floor <= small_groups;
+    const keys = in.keys orelse return false;
+    // A composite key's union sets no estimate, and a reader's inputs never take the pressure rule.
+    if (keys.len != 1 or in.readers or stateUnknown(in.calls)) return false;
+    // The union counts at most the headers' entries, or an integer key's span, plus a NULL group.
+    var most = if (stat.entries) |n| @min(stat.rows, n +| 1) else stat.rows;
+    if (integerSpan(in.metas, keys[0])) |span| most = @min(most, span +| 1);
+    return (most *| plainGroupRowBytes(stat, in.calls.len)) *| tables > in.args.max_memory / 2;
+}
+
+/// How many values a signed integer key can take in every row group a union reads, from their corroborated bounds;
+/// null where some row group has none. A union counts dictionaries, whose values the bounds cover.
+fn integerSpan(metas: []const schema.FileMetaData, key: expr_ast.Expr) ?u64 {
+    if (key != .col_ref) return null;
+    const c = key.col_ref;
+    if (c.unsigned_32 or c.unsigned_64 or (c.physical_type != .INT32 and c.physical_type != .INT64)) return null;
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    for (metas) |*m| for (m.row_groups.items) |*rg| {
+        if (rg.num_rows <= 0) continue;
+        const b = statistics.chunkStats(rg, c.col_idx, m, .corroborated).bounds orelse return null;
+        if (b.min.len != b.max.len) return null;
+        const pair: [2]i64 = switch (b.min.len) {
+            4 => .{ std.mem.readInt(i32, b.min[0..4], .little), std.mem.readInt(i32, b.max[0..4], .little) },
+            8 => .{ std.mem.readInt(i64, b.min[0..8], .little), std.mem.readInt(i64, b.max[0..8], .little) },
+            else => return null,
+        };
+        lo = @min(lo, pair[0]);
+        hi = @max(hi, pair[1]);
+    };
+    if (lo > hi) return null;
+    return std.math.cast(u64, @as(i128, hi) - lo + 1);
+}
+
 pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
     plan.ndv_stat = stat;
     if (stat.union_complete) {
@@ -295,10 +351,7 @@ pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
         plan.reasons.insert(.dictionary_union_incomplete);
     }
     if (stat.union_budget_exceeded) plan.reasons.insert(.dictionary_union_budget);
-    var state_unknown = false;
-    for (in.calls) |call| {
-        state_unknown = state_unknown or call.func == .count_distinct or call.result == .bytes;
-    }
+    const state_unknown = stateUnknown(in.calls);
     const per_group = plainGroupRowBytes(stat, in.calls.len);
     const single = stat.hi *| per_group;
     const copies = single *| plan.dispatch.tables;
@@ -314,9 +367,9 @@ pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
     }
     const group_bytes = if (in.args.plain_rules) in.dense_bytes orelse copies else copies;
     if (!state_unknown) plan.group_bytes = group_bytes;
-    const small = stat.confidence == .upper_bound and stat.hi <= 1 << 20 and
+    const small = stat.confidence == .upper_bound and stat.hi <= small_groups and
         !state_unknown and group_bytes <= in.args.max_memory / 8;
-    const bounded_census = stat.confidence == .upper_bound and stat.hi <= 1 << 20;
+    const bounded_census = stat.confidence == .upper_bound and stat.hi <= small_groups;
     const tiny = bounded_census and stat.hi <= 1 << 14;
     const keys = in.keys orelse &.{};
     // Few local dictionary entries make clustered/skewed R1 scans cheap. Composite marginal bounds cannot
@@ -421,7 +474,7 @@ pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
             plan.dispatch.strategy == .sketch and !((short_composite or short_payload) and bail_census))
             plainDispatch(plan, .plain_hash);
     }
-    const long_strings = stat.string_keys and stat.key_bytes >= 32 and stat.rows >= 65536;
+    const long_strings = longStrings(stat);
     // Upper bounds can certify small tables, but cannot establish pressure. A single-key union is a cost hint;
     // composite products remain bounds only. Execution still enforces the budget on either path.
     const pressure_groups = @max(stat.lo, stat.estimate orelse 0);
@@ -824,6 +877,79 @@ test "planAggregate: NDV precedence, census evidence and worker-copy pressure" {
     in.args.max_memory = 16 << 30;
     // A composite dictionary product is only an upper bound, even when every union completed.
     try testing.expectEqual(.sketch, planAggregate(in).dispatch.strategy);
+}
+
+test "unionCanRepartition: where it says no, every union the headers allow plans alike" {
+    const calls = [_]expr_agg.AggCall{.{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 }};
+    const key: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    const two = [_]expr_ast.Expr{ key, .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } } };
+    const rows: u64 = 30_000_000;
+    var open_seen = false;
+    var moved_seen = false;
+    for ([_]usize{ 1, 2 }) |nkeys| for ([_]usize{ 128 << 20, 16 << 30 }) |max_memory|
+        for ([_]u64{ 10_000, 2_000_000, 40_000_000 }) |entries| for ([_]bool{ false, true }) |long|
+            for ([_]bool{ false, true }) |floored| {
+                var in: PlanInputs = .{
+                    .args = .{ .inputs = &.{}, .aggregate = "count(*)", .max_memory = max_memory },
+                    .metas = &.{},
+                    .work = &.{},
+                    .calls = &calls,
+                    .keys = two[0..nkeys],
+                    .outputs = null,
+                    .filter_cols = &.{ false, false },
+                    .workers = 16,
+                };
+                const tables = planAggregate(in).dispatch.tables;
+                // The headers' facts: an upper bound from every row group's dictionary entries.
+                const headers: NdvStat = .{
+                    .source = .dictionary_headers,
+                    .confidence = .upper_bound,
+                    .rows = rows,
+                    .covered_rows = rows,
+                    .hi = @min(rows, entries),
+                    .entries = if (nkeys == 1) @min(rows, entries) else null,
+                    .key_bytes = if (long) 40 else 9 * nkeys,
+                    .string_keys = long,
+                    // A key without a dictionary in every row group keeps the headers' count whatever the union finds.
+                    .hi_floor = if (floored) @min(rows, entries) else 0,
+                };
+                const open = unionCanRepartition(in, tables, headers);
+                open_seen = open_seen or open;
+                in.ndv_stat = headers;
+                const unread = planAggregate(in).dispatch.strategy;
+                // A union finds at most what the headers count, and only a lone key's sets an estimate.
+                for ([_]u64{ 1, 1000, entries / 2, entries, entries + 1 }) |found| {
+                    var unioned = headers;
+                    unioned.source = .dictionary_union;
+                    unioned.union_complete = true;
+                    unioned.hi = @max(headers.hi_floor, @min(headers.hi, found));
+                    unioned.estimate = if (nkeys == 1) @min(rows, found) else null;
+                    in.ndv_stat = unioned;
+                    const read = planAggregate(in).dispatch.strategy;
+                    if (!open) try testing.expectEqual(unread, read);
+                    moved_seen = moved_seen or read != unread;
+                }
+            };
+    // The check is not vacuous: some headers leave the rule open, and some union then moves the plan.
+    try testing.expect(open_seen and moved_seen);
+    // A reader never takes the pressure rule; long strings still can.
+    var in: PlanInputs = .{
+        .args = .{ .inputs = &.{}, .aggregate = "count(*)", .max_memory = 128 << 20 },
+        .metas = &.{},
+        .work = &.{},
+        .calls = &calls,
+        .keys = two[0..1],
+        .outputs = null,
+        .filter_cols = &.{false},
+        .workers = 16,
+        .readers = true,
+    };
+    const wide: NdvStat = .{ .rows = rows, .hi = rows, .entries = rows, .key_bytes = 9 };
+    try testing.expect(!unionCanRepartition(in, 16, wide));
+    in.readers = false;
+    try testing.expect(unionCanRepartition(in, 16, wide));
+    in.args.partition_cost = false;
+    try testing.expect(!unionCanRepartition(in, 16, wide));
 }
 
 test "planAggregate: a plain-width key may fuse a census but never sketch through a wide filter" {

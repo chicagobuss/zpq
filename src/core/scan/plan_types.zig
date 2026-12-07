@@ -110,8 +110,9 @@ pub const PlanFacts = struct {
     admissible: std.EnumSet(@FieldType(AggregateDispatch, "strategy")) = .{},
 };
 
-/// The facts a GROUP BY was planned from: the dictionaries' union, their headers, or the footers alone, and why. A plan
-/// can differ by read mode (`--explain` says which it made): a reader's input unions only where a choice turns on it.
+/// The facts a GROUP BY was planned from: the dictionaries' union, their headers, or the footers alone, and why. The
+/// union is read only where a choice can turn on it; mapped inputs hand it to more choices than a reader's, so a plan
+/// can still differ by read mode (`--explain` says which it made).
 pub const Planning = struct {
     source: enum { footers, dictionary_headers, dictionary_union },
     why: enum {
@@ -123,8 +124,9 @@ pub const Planning = struct {
         union_disabled,
         /// A first-keys cut whose footers say its codes resolve many entries: no bound can change it.
         prefix_cut,
-        /// Beside a reader, no choice turns on the union (no count cut, dense fold or count(DISTINCT)).
-        reader_no_choice,
+        /// No choice turns on the union: no count cut, dense fold or count(DISTINCT), and mapped, no first-keys
+        /// rule, integer or selected-count owner, MSD layout, direct fold, or partition rule its headers leave open.
+        no_choice,
         /// The union was wanted for the dense fold alone, which the footers or headers say would decline it.
         fold_declines,
         /// The reader's probe of the dictionaries passed its cap.

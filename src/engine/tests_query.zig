@@ -209,7 +209,8 @@ test "explainAggregate: local IO and environment knobs preserve dispatch, and ev
             });
             try std.testing.expectEqual(.plain_hash, explained.aggregate.plan.dispatch.strategy);
             // Selected dictionary COUNT domains need the exact union beside readers too. With dense disabled,
-            // headers suffice. Off Linux every mode uses the mapping, which always collects the exact union.
+            // headers suffice. Off Linux every mode uses the mapping, where the count cut and the selected count
+            // owner read the union.
             const mapped = i == 0 or @import("builtin").os.tag != .linux;
             const reasons = explained.aggregate.plan.reasons;
             try std.testing.expect(reasons.contains(.small_ndv));
@@ -222,10 +223,47 @@ test "explainAggregate: local IO and environment knobs preserve dispatch, and ev
                 try std.testing.expectEqual(why, planning.why);
             } else {
                 try std.testing.expectEqual(.dictionary_headers, planning.source);
-                try std.testing.expectEqual(.reader_no_choice, planning.why);
+                try std.testing.expectEqual(.no_choice, planning.why);
             }
             try std.testing.expect(!explained.encoded);
         };
+}
+
+test "explainAggregate: a mapped plain plan reads the union only where the partition rule could turn on it" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    const lines = [_:null]?[*:0]const u8{ "ZPQ_IO_PROFILE=mmap", "ZPQ_SKETCH_TOPK=0", "ZPQ_DENSE=0", "ZPQ_ENCODED=0" };
+    const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
+    // `group_by`, `max_memory`, then whether the union is asked for: a composite key's union sets no estimate, and a
+    // lone key's can cross the pressure line only when its dictionaries' entries could. Asked for, it runs as far as
+    // its own gates allow, as it did before any check (here to its budget at 4 KiB, and past its values at 1 MiB).
+    const cases = [_]struct { []const u8, usize, bool }{
+        .{ "k, n", 1 << 30, false },
+        .{ "k, n", 4096, false },
+        .{ "k", 1 << 30, false },
+        .{ "k", 1 << 20, true },
+        .{ "k", 4096, true },
+    };
+    for (cases) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const explained = try explainAggregate(ctx, arena_state.allocator(), .{
+            .inputs = &.{"ci/fixtures/parquet/topk_skew.parquet"},
+            .group_by = c[0],
+            .aggregate = "count(*) AS c",
+            .max_memory = c[1],
+        });
+        try std.testing.expectEqual(.mmap, explained.io_mode);
+        const planning = explained.aggregate.plan.facts.planning.?;
+        if (c[2]) {
+            try std.testing.expect(planning.why != .no_choice);
+            try std.testing.expect(explained.aggregate.plan.reasons.contains(.dictionary_union_incomplete) or
+                explained.aggregate.plan.reasons.contains(.dictionary_union_budget));
+        } else {
+            try std.testing.expectEqual(.dictionary_headers, planning.source);
+            try std.testing.expectEqual(.no_choice, planning.why);
+        }
+    }
 }
 
 test "a row group past half the query's budget is read through the mapping, whatever read mode is asked for" {

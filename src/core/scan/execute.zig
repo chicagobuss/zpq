@@ -507,9 +507,12 @@ fn joinPaths(args: MultiAggArgs) MultiAggArgs {
     out.dense = false;
     // A group-join folds in every pass that reaches a row group, so its query takes the one established pass. The
     // hot certificate samples its keys from the probe's own chunks, where a build column has none.
+    // Its rows fold into the build's slots, so no group table holds them, plain or partitioned: the table choice,
+    // the last one the dictionaries' union could turn, is moot, and the union is not read for it.
     if (join_lookup.ofFilter(bound_filter)) |j| if (j.group != null) {
         out.sketch_topk = null;
         out.direct_hash_fold = .off;
+        out.partition_cost = false;
     };
     if (out.sketch_topk) |*cfg| cfg.hot = false;
     return out;
@@ -975,6 +978,8 @@ fn probeAggregateInputs(
     n_workers: usize,
     plan_inputs: *const PlanInputs,
     msd_probe: ?u64,
+    /// Some choice made after the probe reads the union over mapped inputs (`prepareAggregateWithMetas`).
+    later_union_choice: bool,
     domain: *?agg_dense.Domain,
 ) !ProbePhase {
     var planning_released = false;
@@ -983,21 +988,29 @@ fn probeAggregateInputs(
     var planning_why: ?@FieldType(Planning, "why") = null;
     if (args.ndv_policy) if (group_by_keys) |keys| {
         // Prefix discovery takes precedence; refining a global group bound cannot improve that decision.
-        const first = planAggregate(plan_inputs.*).dispatch.strategy;
+        const dispatch = planAggregate(plan_inputs.*).dispatch;
+        const first = dispatch.strategy;
         const want = args.dense and agg_dense.shapeOk(agg_calls, keys);
-        // A reader's union is read before its scan can start: only where some choice can turn on it (a cut the bound
-        // can drop, the dense fold's domain, count(DISTINCT) pairs). Mapped inputs union as they always have.
+        // The union is read only where some choice can turn on it: a cut the bound can drop, the dense fold's domain,
+        // count(DISTINCT) pairs. A reader's must be read before its scan can start. Mapped inputs also hand it to
+        // the first-keys plain rule (`fewEntries`), to the later choices `later_union_choice` names, and to the
+        // partition rule, checked once the headers are in. Elsewhere it changed no path and cost a pass over every
+        // dictionary.
         const union_matters = first == .sketch or want or for (agg_calls) |c| {
             if (c.func == .count_distinct) break true;
         } else false;
+        const mapped_matters = union_matters or first == .first_keys or later_union_choice;
         // A global group bound refines nothing for prefix discovery, unless the footers say the codes may resolve few
         // entries in all: the cost rules may then group plainly (`fewEntries`), and the union decides it.
         const guess = ndv.footerEntries(metas, keys) orelse std.math.maxInt(u64);
         const prefix = first == .first_keys and guess > few_entries;
-        const allow_union = args.ndv_union and !prefix and (!plan_inputs.readers or union_matters);
+        const matters = if (plan_inputs.readers) union_matters else mapped_matters;
+        const allow_union = args.ndv_union and !prefix and matters;
+        // Mapped, the headers decide whether the partition rule could still turn on the union.
+        const recheck = args.ndv_union and !prefix and !plan_inputs.readers and !matters;
         planning_why = if (!args.ndv_union)
             .union_disabled
-        else if (prefix) .prefix_cut else if (!allow_union) .reader_no_choice else null;
+        else if (prefix) .prefix_cut else if (!allow_union) .no_choice else null;
         // Beside a reader the union may be read for the fold alone: then not where the fold would decline it.
         const fold_only = plan_inputs.readers and first != .sketch and for (agg_calls) |c| {
             if (c.func == .count_distinct) break false;
@@ -1053,6 +1066,11 @@ fn probeAggregateInputs(
             // A prefix plan reads the union only for `fewEntries`: none past its entries, and none past its values.
             .{ .fold_only = fold_only, .limit = if (first == .first_keys) few_union else null },
         );
+        if (recheck) if (scan_plan_impl.unionCanRepartition(plan_inputs.*, dispatch.tables, ndv_stat.?)) {
+            const max = args.max_memory;
+            ndv_stat = try ndv.collectRetaining(gpa, arena, files, metas, keys, n_workers, max, true, true, null, .{});
+            planning_why = null;
+        };
         if (!explain) if (args.start_reads) |s| if (s.planned) |planned| {
             planned(s.ctx);
             planning_released = true;
@@ -1232,7 +1250,35 @@ fn prepareAggregateWithMetas(
     // The retained domain belongs to the outer execution phase, including failures during probing.
     var domain: ?agg_dense.Domain = null;
     defer if (domain) |*d| d.deinit(gpa);
-    const probe = try probeAggregateInputs(explain, gpa, arena, args, metas, agg_calls, group_by_keys, n_workers, &plan_inputs, msd_probe, &domain);
+    // After the probe, these choices read the union's group bound over mapped inputs: the integer owner's refined
+    // bound, the MSD layout's decline, the selected count owner's cost rule and the direct fold's incumbent guards.
+    const later_union_choice = integer_needs_union or (msd_candidate and args.msd_records_min_rows != 0) or
+        (args.integer_records and group_outputs != null and
+            owner_packed.ranksByCount(args, agg_calls, group_outputs.?)) or
+        (args.direct_hash_fold == .auto and if (try direct_hash_fold.admit(
+            arena,
+            args,
+            metas,
+            &plan,
+            work_items.items,
+            agg_calls,
+            group_by_keys,
+            group_outputs,
+        )) |layout| layout.rows >= direct_hash_fold.auto_min_rows else false);
+    const probe = try probeAggregateInputs(
+        explain,
+        gpa,
+        arena,
+        args,
+        metas,
+        agg_calls,
+        group_by_keys,
+        n_workers,
+        &plan_inputs,
+        msd_probe,
+        later_union_choice,
+        &domain,
+    );
     const ndv_stat = probe.ndv_stat;
     const probe_facts = probe.facts;
     const planning_released = probe.planning_released;

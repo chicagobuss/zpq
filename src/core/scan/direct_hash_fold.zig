@@ -2972,6 +2972,9 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
 /// Frozen Production G2 Selector: gives eligible `dense_fold`, `coded_group_by`, `ordered_parts`, and join
 /// coded-dictionary incumbents first claim; permits direct hash only in the prequalified high-cardinality /
 /// skewed win region with funded live-peak headroom.
+/// Fewer selected rows than this never take the direct fold in auto mode: it reads no group bound below it.
+pub const auto_min_rows = 500_000;
+
 pub fn selectForAuto(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -3035,7 +3038,7 @@ pub fn selectForAuto(
     }
     const frac = std.math.clamp(pass_share, 0.0, 1.0);
     const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
-    if (est_sel < 500_000) {
+    if (est_sel < auto_min_rows) {
         dec.reason = "too_few_rows";
         return dec;
     }

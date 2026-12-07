@@ -37,6 +37,9 @@ pub const Stat = struct {
     union_budget_exceeded: bool = false,
     /// The union was wanted for the dense fold alone, and the footers or headers say the fold would decline it.
     fold_declined: bool = false,
+    /// The least `hi` a union could leave: it only counts keys with a dictionary in every row group, so the others
+    /// keep the headers' count. Set with the headers' facts.
+    hi_floor: u64 = 0,
     /// A lone key's dictionary entries summed over row groups (one more where nulls may be, at most the row group's
     /// rows), when every row group is covered: from the headers, and what grouping by codes resolves, entry by entry.
     /// Null otherwise.
@@ -397,6 +400,11 @@ pub fn collectRetaining(
     stat.run_key_bytes = stat.key_bytes +| (run_key_extra / @max(1, stat.rows) +
         @intFromBool(run_key_extra % @max(1, stat.rows) != 0));
     stat.hi = @min(stat.rows, sum_products);
+    var floor: u64 = 1;
+    for (full, sums) |f, n| if (!f) {
+        floor *|= n;
+    };
+    stat.hi_floor = @min(stat.hi, floor);
     if (known and keys.len == 1 and stat.covered_rows == stat.rows) stat.entries = sums[0];
     if (known) {
         stat.source = .dictionary_headers;

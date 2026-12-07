@@ -6,7 +6,9 @@
 //! Surface: =, !=, <, <=, >, >= with AND/OR.
 
 const std = @import("std");
-const keyEql = @import("../bytes.zig").keyEql;
+const bytes = @import("../bytes.zig");
+const keyEql = bytes.keyEql;
+const keyOrder = bytes.keyOrder;
 
 pub const Operator = enum {
     Eq,
@@ -59,16 +61,23 @@ pub inline fn floatOp(op: Operator, comptime T: type, a: T, b: T) @TypeOf(a == b
     };
 }
 
+/// String comparison via lexicographic byte order, with length-checked vector equality for `=` / `!=`
+/// and 8-byte word-wise prefix skipping for range comparisons.
+pub inline fn applyOpStrComptime(comptime op: Operator, a: []const u8, b: []const u8) bool {
+    return switch (op) {
+        .Eq => keyEql(a, b),
+        .NotEq => !keyEql(a, b),
+        .Lt => keyOrder(a, b) == .lt,
+        .LtEq => keyOrder(a, b) != .gt,
+        .Gt => keyOrder(a, b) == .gt,
+        .GtEq => keyOrder(a, b) != .lt,
+    };
+}
+
 /// String comparison via lexicographic byte order.
 pub fn applyOpStr(a: []const u8, op: Operator, b: []const u8) bool {
-    const cmp = std.mem.order(u8, a, b);
     return switch (op) {
-        .Eq => cmp == .eq,
-        .NotEq => cmp != .eq,
-        .Lt => cmp == .lt,
-        .LtEq => cmp != .gt,
-        .Gt => cmp == .gt,
-        .GtEq => cmp != .lt,
+        inline else => |o| applyOpStrComptime(o, a, b),
     };
 }
 

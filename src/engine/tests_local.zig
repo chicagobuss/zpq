@@ -2132,6 +2132,93 @@ test "a LIKE the empty string satisfies does not blank the rows it rejects" {
         defer gpa.free(got);
         try std.testing.expectEqualStrings("", got);
     }
+    // Same invariant for `s = ''`: rejected rows left blank must not match `= ''`.
+    for ([_][]const u8{ "count(*) AS c", "min(s) AS lo, count(*) AS c" }) |aggregate| {
+        const got = try sortedGroupText(gpa, ctx, .{
+            .inputs = &.{fixture},
+            .filter = "f >= 0 AND s = ''",
+            .aggregate = aggregate,
+            .group_by = "f",
+            .parallelism = 1,
+        });
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("", got);
+    }
+}
+
+test "exact string equality prefilters streamed strings and replays shared matches unchanged" {
+    const fixture = "ci/fixtures/parquet/fusion_ilike.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const slice_reader = @import("../core/consumer/slice_reader.zig");
+    const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
+    // Filter-only exact equality on a PLAIN string column, plus shared-fold exact equality (replayed from first pass),
+    // and empty-string exact equality (which must keep actual '' rows and never accept blanked non-matching rows).
+    const eq_only = try sortedGroupText(gpa, ctx, .{
+        .inputs = &.{fixture},
+        .filter = "s = 'Alpha'",
+        .aggregate = "count(*) AS n",
+        .group_by = "v",
+        .parallelism = 1,
+    });
+    defer gpa.free(eq_only);
+    const replays_before = slice_reader.test_replays.load(.monotonic);
+    const eq_shared = try sortedGroupText(gpa, ctx, .{
+        .inputs = &.{fixture},
+        .filter = "v > -100000 AND s = 'Alpha'",
+        .aggregate = "min(s) AS lo, count(*) AS n",
+        .group_by = "v",
+        .parallelism = 1,
+    });
+    defer gpa.free(eq_shared);
+    try std.testing.expect(slice_reader.test_replays.load(.monotonic) != replays_before);
+    const eq_whole = try sortedGroupText(gpa, ctx, .{
+        .inputs = &.{fixture},
+        .filter = "v > -100000 AND s = 'Alpha'",
+        .aggregate = "min(s) AS lo, count(*) AS n, sum(strlen(s)) AS l",
+        .group_by = "v",
+        .parallelism = 1,
+    });
+    defer gpa.free(eq_whole);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    var rows = std.mem.splitScalar(u8, eq_whole, ';');
+    while (rows.next()) |row| {
+        if (row.len == 0) continue;
+        const body = row[0 .. row.len - 1];
+        try want.appendSlice(gpa, body[0 .. std.mem.lastIndexOfScalar(u8, body, ',').? + 1]);
+        try want.append(gpa, ';');
+    }
+    try std.testing.expect(eq_only.len > 0);
+    try std.testing.expectEqualStrings(want.items, eq_shared);
+    // `s = ''` matches only the actual empty-string rows in `fusion_ilike`, matching the non-fused `strlen(s)` path.
+    const empty_only = try sortedGroupText(gpa, ctx, .{
+        .inputs = &.{fixture},
+        .filter = "s = ''",
+        .aggregate = "count(*) AS n",
+        .group_by = "v",
+        .parallelism = 1,
+    });
+    defer gpa.free(empty_only);
+    const empty_ref_full = try sortedGroupText(gpa, ctx, .{
+        .inputs = &.{fixture},
+        .filter = "s = ''",
+        .aggregate = "count(*) AS n, sum(strlen(s)) AS l",
+        .group_by = "v",
+        .parallelism = 1,
+    });
+    defer gpa.free(empty_ref_full);
+    var empty_ref: std.ArrayList(u8) = .empty;
+    defer empty_ref.deinit(gpa);
+    var erows = std.mem.splitScalar(u8, empty_ref_full, ';');
+    while (erows.next()) |row| {
+        if (row.len == 0) continue;
+        const body = row[0 .. row.len - 1];
+        try empty_ref.appendSlice(gpa, body[0 .. std.mem.lastIndexOfScalar(u8, body, ',').? + 1]);
+        try empty_ref.append(gpa, ';');
+    }
+    try std.testing.expect(empty_only.len > 0);
+    try std.testing.expectEqualStrings(empty_ref.items, empty_only);
 }
 
 test "a NULL that survives the filter comes back NULL from the replay, whatever the parallelism" {

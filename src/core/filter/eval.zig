@@ -256,7 +256,7 @@ fn evalLengths(
     }
 }
 
-/// String predicate: byte-comparison.
+/// String predicate: byte-comparison, specialized per operator and evaluated a 64-row selection word at a time.
 pub fn evalLeafStr(
     values: []const []const u8,
     def_levels: ?[]const u32,
@@ -266,15 +266,102 @@ pub fn evalLeafStr(
     sel: *selection.SelectionVector,
 ) void {
     std.debug.assert(values.len == sel.len);
-    var i: usize = 0;
-    while (i < values.len) : (i += 1) {
-        if (!sel.isActive(i)) continue;
-        if (rowIsNull(def_levels, max_def, i)) {
-            sel.set(i, false);
-            continue;
+    switch (op) {
+        inline else => |o| evalLeafStrOp(o, values, def_levels, max_def, needle, sel.mask),
+    }
+}
+
+fn evalLeafStrOp(
+    comptime op: ast.Operator,
+    values: []const []const u8,
+    def_levels: ?[]const u32,
+    max_def: u32,
+    needle: []const u8,
+    mask: []u64,
+) void {
+    const n = values.len;
+    const full_words = n / 64;
+    if (def_levels) |dl| {
+        for (0..full_words) |w| {
+            const active = mask[w];
+            if (active == 0) continue;
+            const base = w * 64;
+            var keep: u64 = 0;
+            if (active == ~@as(u64, 0)) {
+                for (values[base..][0..64], dl[base..][0..64], 0..) |v, d, b| {
+                    if (d >= max_def and ast.applyOpStrComptime(op, v, needle)) {
+                        keep |= @as(u64, 1) << @intCast(b);
+                    }
+                }
+            } else {
+                var rem = active;
+                while (rem != 0) : (rem &= rem - 1) {
+                    const b: u6 = @intCast(@ctz(rem));
+                    const i = base + b;
+                    if (dl[i] >= max_def and ast.applyOpStrComptime(op, values[i], needle)) {
+                        keep |= @as(u64, 1) << b;
+                    }
+                }
+            }
+            mask[w] = keep;
         }
-        if (!ast.applyOpStr(values[i], op, needle)) {
-            sel.set(i, false);
+        if (full_words * 64 < n) {
+            const w = full_words;
+            const base = w * 64;
+            const tail_mask = (@as(u64, 1) << @intCast(n - base)) - 1;
+            const active = mask[w];
+            var rem = active & tail_mask;
+            if (rem != 0) {
+                var keep = active & ~tail_mask;
+                while (rem != 0) : (rem &= rem - 1) {
+                    const b: u6 = @intCast(@ctz(rem));
+                    const i = base + b;
+                    if (dl[i] >= max_def and ast.applyOpStrComptime(op, values[i], needle)) {
+                        keep |= @as(u64, 1) << b;
+                    }
+                }
+                mask[w] = keep;
+            }
+        }
+    } else {
+        for (0..full_words) |w| {
+            const active = mask[w];
+            if (active == 0) continue;
+            const base = w * 64;
+            var keep: u64 = 0;
+            if (active == ~@as(u64, 0)) {
+                for (values[base..][0..64], 0..) |v, b| {
+                    if (ast.applyOpStrComptime(op, v, needle)) {
+                        keep |= @as(u64, 1) << @intCast(b);
+                    }
+                }
+            } else {
+                var rem = active;
+                while (rem != 0) : (rem &= rem - 1) {
+                    const b: u6 = @intCast(@ctz(rem));
+                    if (ast.applyOpStrComptime(op, values[base + b], needle)) {
+                        keep |= @as(u64, 1) << b;
+                    }
+                }
+            }
+            mask[w] = keep;
+        }
+        if (full_words * 64 < n) {
+            const w = full_words;
+            const base = w * 64;
+            const tail_mask = (@as(u64, 1) << @intCast(n - base)) - 1;
+            const active = mask[w];
+            var rem = active & tail_mask;
+            if (rem != 0) {
+                var keep = active & ~tail_mask;
+                while (rem != 0) : (rem &= rem - 1) {
+                    const b: u6 = @intCast(@ctz(rem));
+                    if (ast.applyOpStrComptime(op, values[base + b], needle)) {
+                        keep |= @as(u64, 1) << b;
+                    }
+                }
+                mask[w] = keep;
+            }
         }
     }
 }
@@ -2067,4 +2154,69 @@ test "compareDecimals answers as the general path does, or leaves the selection 
     // Both outcomes were reached; most draws are answered by the fast path.
     try std.testing.expect(taken > 100);
     try std.testing.expect(refused > 0);
+}
+
+test "evalLeafStr word-wise evaluation matches scalar byte order across all operators, masks, nulls and long strings" {
+    const a = std.testing.allocator;
+    const prefix = "https://example.org/victor/papa/";
+    const needle = prefix ++ "accb?q=bravo-papa-victor-lima-echo-echo-alpha-delta-juliet-kilo-a";
+    const near_end = prefix ++ "accb?q=bravo-papa-victor-lima-echo-echo-alpha-delta-juliet-kilo-b";
+    const near_mid = prefix ++ "accc?q=bravo-papa-victor-lima-echo-echo-alpha-delta-juliet-kilo-a";
+    const shorter = prefix ++ "accb";
+    const longer = needle ++ "-extra";
+    const pool = [_][]const u8{ "", "a", "z", shorter, needle, near_end, near_mid, longer, "https://example.org/alpha" };
+
+    // Span multiple full 64-row words plus a partial tail word.
+    const n: usize = 64 * 3 + 19;
+    var vals: [n][]const u8 = undefined;
+    var defs: [n]u32 = undefined;
+    for (0..n) |i| {
+        vals[i] = pool[(i * 7 + 3) % pool.len];
+        defs[i] = if (i % 11 == 0) 0 else 1;
+    }
+
+    const mask_modes = [_]u8{ 0, 1, 2 }; // all-active, sparse-active, all-zero middle word
+    for ([_]?[]const u32{ null, &defs }) |def_slice| {
+        for (mask_modes) |mode| {
+            for ([_][]const u8{ "", "a", needle }) |target| {
+                for ([_]ast.Operator{ .Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq }) |op| {
+                    var got = try selection.SelectionVector.init(a, n);
+                    defer got.deinit();
+                    var want = try selection.SelectionVector.init(a, n);
+                    defer want.deinit();
+                    if (mode == 1) {
+                        for (0..n) |i| if (i % 3 == 0) {
+                            got.set(i, false);
+                            want.set(i, false);
+                        };
+                    } else if (mode == 2) {
+                        got.mask[1] = 0;
+                        want.mask[1] = 0;
+                        got.set(5, false);
+                        want.set(5, false);
+                    }
+
+                    evalLeafStr(&vals, def_slice, 1, op, target, &got);
+                    for (0..n) |i| {
+                        if (!want.isActive(i)) continue;
+                        if (def_slice) |dl| if (dl[i] < 1) {
+                            want.set(i, false);
+                            continue;
+                        };
+                        const ord = std.mem.order(u8, vals[i], target);
+                        const pass = switch (op) {
+                            .Eq => ord == .eq,
+                            .NotEq => ord != .eq,
+                            .Lt => ord == .lt,
+                            .LtEq => ord != .gt,
+                            .Gt => ord == .gt,
+                            .GtEq => ord != .lt,
+                        };
+                        if (!pass) want.set(i, false);
+                    }
+                    try std.testing.expectEqualSlices(u64, want.mask, got.mask);
+                }
+            }
+        }
+    }
 }

@@ -249,12 +249,20 @@ pub fn hashOnlyByteArray(target: AggTarget, ci: usize) bool {
     }
 }
 
-/// The LIKE that every surviving row must satisfy on `ci`: the filter itself, or a conjunct of its top-level AND.
+/// The LIKE or non-empty exact-equality predicate that every surviving row must satisfy on `ci`: the filter itself,
+/// or a conjunct of its top-level AND.
 fn mandatoryLike(f: filter_ast.Filter, ci: usize) ?filter_ast.LikeMatch {
     switch (f) {
-        // A row the prefilter leaves empty must fail the filter again, so the empty string must fail the LIKE: for
-        // `s LIKE ''` it would not, and every rejected row would come back accepted.
+        // A row the prefilter leaves empty must fail the filter again, so the empty string must fail the predicate:
+        // for `s LIKE ''` or `s = ''` it would not, and every rejected row would come back accepted.
         .like => |l| return if (l.col_idx == ci and !l.negate and !filter_ast.leafMatches(l, "")) l else null,
+        .string => |s| return if (s.col_idx == ci and s.op == .Eq and s.value.len > 0) .{
+            .col_idx = ci,
+            .kind = .exact,
+            .operand = s.value,
+            .negate = false,
+            .fold = false,
+        } else null,
         .and_filter => |c| {
             if (c.in_set != null or c.null_member) return null;
             for (c.children) |child| if (mandatoryLike(child, ci)) |l| return l;

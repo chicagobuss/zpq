@@ -6,6 +6,7 @@ const column_mod = @import("../parquet/column.zig");
 const filter_eval = @import("../filter/eval.zig");
 const filter_ast = @import("../filter/ast.zig");
 const filter_selection = @import("../filter/selection.zig");
+const keyEql = @import("../bytes.zig").keyEql;
 const decimal_mod = @import("../parquet/decimal.zig");
 const int96_mod = @import("../parquet/int96.zig");
 const core_memory = @import("../memory.zig");
@@ -827,16 +828,38 @@ pub const SliceReader = struct {
         var total: usize = 0;
         var entries: usize = 0;
         var null_rows: usize = 0;
-        for (vals, 0..) |*v, i| {
-            const present = if (def) |d| d[i] >= max_def else true;
-            const alive = if (f.active) |s| row0 + i < s.len and s.isActive(row0 + i) else true;
-            if (track_nulls and !present and alive) null_rows += 1;
-            const wanted = present and alive and (if (f.prefilter) |pf| filter_ast.leafMatches(pf, v.*) else true);
-            if (wanted) {
-                total += v.len;
-                entries += @intFromBool(v.len != 0);
-            } else v.* = "";
+        const exact_only = f.active == null and if (f.prefilter) |pf| !pf.fold and pf.kind == .exact else false;
+        if (exact_only) {
+            const needle = f.prefilter.?.operand;
+            if (def) |d| {
+                for (vals, d) |*v, dl| {
+                    if (dl >= max_def and keyEql(v.*, needle)) {
+                        total += v.len;
+                        entries += @intFromBool(v.len != 0);
+                    } else v.* = "";
+                }
+            } else {
+                for (vals) |*v| {
+                    if (keyEql(v.*, needle)) {
+                        total += v.len;
+                        entries += @intFromBool(v.len != 0);
+                    } else v.* = "";
+                }
+            }
+        } else {
+            for (vals, 0..) |*v, i| {
+                const present = if (def) |d| d[i] >= max_def else true;
+                const alive = if (f.active) |s| row0 + i < s.len and s.isActive(row0 + i) else true;
+                if (track_nulls and !present and alive) null_rows += 1;
+                const wanted = present and alive and (if (f.prefilter) |pf| filter_ast.leafMatches(pf, v.*) else true);
+                if (wanted) {
+                    total += v.len;
+                    entries += @intFromBool(v.len != 0);
+                } else v.* = "";
+            }
         }
+        // `total == 0` implies `entries == 0`, so nothing is copied or recorded when no nulls need tracking either.
+        if (total == 0 and null_rows == 0) return;
         var into = a;
         const keep: ?*Kept = if (f.keep) |k| if (k.overflow) null else k else null;
         if (keep) |k| {

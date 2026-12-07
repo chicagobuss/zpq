@@ -62,8 +62,8 @@ test readUleb128 {
 /// vector-insert loop for slices longer than 64 bytes. `keyEql` compares in 32-byte `@Vector` chunks with
 /// overlapping tails for lengths >= 32, and unaligned 64-bit integer loads for lengths >= 8.
 pub inline fn keyEql(a: []const u8, b: []const u8) bool {
-    if (a.ptr == b.ptr and a.len == b.len) return true;
     if (a.len != b.len) return false;
+    if (a.ptr == b.ptr) return true;
     const n = a.len;
     if (n >= 32) {
         const V = @Vector(32, u8);
@@ -89,6 +89,24 @@ pub inline fn keyEql(a: []const u8, b: []const u8) bool {
     }
     for (a, b) |x, y| if (x != y) return false;
     return true;
+}
+
+/// Fast lexicographic byte-order comparison for byte slices / string keys.
+///
+/// Compares 8-byte big-endian words (matching unsigned byte order) before a short byte tail, avoiding the
+/// layout-sensitive scalar byte-by-byte loop emitted for `std.mem.order` on long shared prefixes.
+pub inline fn keyOrder(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const x = std.mem.bigToNative(u64, @as(*align(1) const u64, @ptrCast(a[i..][0..8])).*);
+        const y = std.mem.bigToNative(u64, @as(*align(1) const u64, @ptrCast(b[i..][0..8])).*);
+        if (x != y) return std.math.order(x, y);
+    }
+    while (i < n) : (i += 1) {
+        if (a[i] != b[i]) return std.math.order(a[i], b[i]);
+    }
+    return std.math.order(a.len, b.len);
 }
 
 pub const KeyContext = struct {
@@ -141,6 +159,33 @@ test "keyEql: exhaustive equality vs std.mem.eql over lengths 0..200" {
             try std.testing.expect(!keyEql(buf2[0..len], buf1[0..len]));
             try std.testing.expectEqual(std.mem.eql(u8, buf1[0..len], buf2[0..len]), keyEql(buf1[0..len], buf2[0..len]));
             buf2[pos] ^= 0x5a; // restore
+        }
+    }
+}
+
+test "keyOrder: exhaustive ordering vs std.mem.order over lengths 0..80" {
+    var prng = std.Random.DefaultPrng.init(0xfeedface);
+    var buf1: [96]u8 = undefined;
+    var buf2: [96]u8 = undefined;
+    prng.random().bytes(&buf1);
+
+    for (0..81) |len| {
+        @memcpy(buf2[0..len], buf1[0..len]);
+        try std.testing.expectEqual(std.math.Order.eq, keyOrder(buf1[0..len], buf2[0..len]));
+        if (len > 0) {
+            try std.testing.expectEqual(std.math.Order.gt, keyOrder(buf1[0..len], buf2[0 .. len - 1]));
+            try std.testing.expectEqual(std.math.Order.lt, keyOrder(buf1[0 .. len - 1], buf2[0..len]));
+        }
+        for (0..len) |pos| {
+            const orig = buf2[pos];
+            for ([_]u8{ 0x00, orig -% 1, orig +% 1, 0xff }) |cand| {
+                buf2[pos] = cand;
+                try std.testing.expectEqual(
+                    std.mem.order(u8, buf1[0..len], buf2[0..len]),
+                    keyOrder(buf1[0..len], buf2[0..len]),
+                );
+            }
+            buf2[pos] = orig;
         }
     }
 }

@@ -1288,6 +1288,149 @@ def reviewer_cases(f: Path):
             True,
             ("n",),
         ),
+        # Rule 7: COUNT(*) over single-column SELECT DISTINCT -> COUNT(DISTINCT k)
+        (
+            "R7_cd_derived_aliased",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_unaliased_lower",
+            f"SELECT count(*) FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            ("count",),
+        ),
+        (
+            "R7_cd_unaliased_upper",
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            ("COUNT",),
+        ),
+        (
+            "R7_cd_unaliased_mixed_space",
+            f"SELECT Count( * ) FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            ("Count",),
+        ),
+        (
+            "R7_cd_cte_with_where",
+            (
+                f"WITH d AS (SELECT DISTINCT alpha_grp FROM '{f / 'r2_feed_alpha.parquet'}' WHERE alpha_flag < 50) "
+                f'SELECT count(*) AS "DistinctCnt" FROM d'
+            ),
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            ("DistinctCnt",),
+        ),
+        (
+            "R7_cd_empty_file",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT gamma_n FROM '{f / 'r2_feed_empty.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_mixed_null",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_i64 FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_allnull",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT beta_qty FROM '{f / 'r2_feed_allnull.parquet'}')",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_multi_col",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_grp, alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_outer_where",
+            (
+                f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}') s "
+                f"WHERE alpha_flag > 10"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_outer_having",
+            (
+                f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}') "
+                f"HAVING count(*) > 0"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_outer_group_by",
+            (
+                f"SELECT alpha_flag, count(*) AS n FROM "
+                f"(SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}') GROUP BY alpha_flag"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R7_cd_decline_outer_limit",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}') LIMIT 0",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
     ]
 
 

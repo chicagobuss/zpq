@@ -5,7 +5,6 @@
   "known_red": {
     "neighbours:owner:avg": "KEYED-1",
     "neighbours:owner:count_having": "KEYED-1",
-    "neighbours:owner:distinct": "KEYED-1",
     "neighbours:owner:filter": "KEYED-1",
     "neighbours:owner:limit_5000": "KEYED-1",
     "neighbours:owner:min": "KEYED-1",

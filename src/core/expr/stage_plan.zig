@@ -2141,6 +2141,88 @@ fn synthColName(
     }
 }
 
+fn havingPushableToBranch(
+    expr: *const BoundExpr,
+    non_tag_gb: []const ColOrdinal,
+    agg_subst: []const AggSubst,
+) bool {
+    for (agg_subst) |am| if (boundExprEqual(am.bound_node, expr)) return true;
+    return switch (expr.*) {
+        .lit => true,
+        .col_ref => |r| blk: {
+            for (non_tag_gb) |gk| if (gk == r.ordinal) break :blk true;
+            break :blk false;
+        },
+        .unary => |u| havingPushableToBranch(u.operand, non_tag_gb, agg_subst),
+        .binary => |b| havingPushableToBranch(b.left, non_tag_gb, agg_subst) and
+            havingPushableToBranch(b.right, non_tag_gb, agg_subst),
+        else => false,
+    };
+}
+
+fn canPushRule2BranchLimit(
+    non_tag_gb: []const ColOrdinal,
+    tag_ord: ColOrdinal,
+    having_unpushed: bool,
+    os_order: []const BoundOrderTerm,
+    os_limit: ?BoundLimit,
+    agg_subst: []const AggSubst,
+    covered_buf: []bool,
+) ?i64 {
+    if (non_tag_gb.len == 0 or having_unpushed or os_order.len == 0) return null;
+    const lm = os_limit orelse return null;
+    const keep: i64 = if (lm.limit == 0) 0 else (std.math.add(i64, lm.limit, lm.offset) catch return null);
+    @memset(covered_buf, false);
+    for (os_order) |ot| {
+        if (ot.expr.* == .col_ref) {
+            const ord = ot.expr.col_ref.ordinal;
+            if (ord == tag_ord) continue;
+            var found = false;
+            for (non_tag_gb, 0..) |gk, gi| {
+                if (gk == ord) {
+                    covered_buf[gi] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return null;
+        } else {
+            var found = false;
+            for (agg_subst) |am| {
+                if (boundExprEqual(am.bound_node, ot.expr)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return null;
+        }
+    }
+    // Require every non-tag group key in ORDER BY so branch top-K is strictly unique with zero tie ambiguity.
+    for (covered_buf) |c_ok| if (!c_ok) return null;
+    return keep;
+}
+
+fn writeRule2BranchWhere(
+    w: anytype,
+    br_where: ?*const BoundExpr,
+    os_where: ?*const BoundExpr,
+    br_map: RefMapping,
+) anyerror!void {
+    if (br_where == null and os_where == null) return;
+    try w.writeAll(" WHERE ");
+    if (br_where != null and os_where != null) {
+        try w.writeByte('(');
+        try writeBoundExpr(w, br_where.?, .{});
+        try w.writeAll(") AND (");
+        try writeBoundExpr(w, os_where.?, br_map);
+        try w.writeByte(')');
+    } else if (br_where) |bw| {
+        try writeBoundExpr(w, bw, .{});
+    } else {
+        try writeBoundExpr(w, os_where.?, br_map);
+    }
+}
+
 fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, provider: SchemaProvider) ?Decision {
     const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
     if (env.inner.kind != c.LP_COMPOUND_SELECT) return null;
@@ -2428,76 +2510,222 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     writeBoundTail(aw(arena, &outer_tail_buf), os_order, os_limit, outer_map) catch
         return decline("unsupported_syntax");
 
-    // Emit partial-agg UNION ALL branches using positional GROUP BY (`GROUP BY 1, 2, ...`).
-    var inner_buf: std.ArrayList(u8) = .empty;
-    const iw = aw(arena, &inner_buf);
+    if (branches[0].items[tag_ord].expr.lit == .bool_val) return decline("bool_branch_tag");
+
+    var non_tag_gb: std.ArrayList(ColOrdinal) = .empty;
+    for (gb_ordinals.items) |ord| {
+        if (ord != tag_ord) non_tag_gb.append(arena, ord) catch return decline("out_of_memory");
+    }
+
+    const push_having = non_tag_gb.items.len > 0 and os_having != null and
+        havingPushableToBranch(os_having.?, non_tag_gb.items, agg_subst);
+    const covered_buf = arena.alloc(bool, non_tag_gb.items.len) catch return decline("out_of_memory");
+    const branch_keep = canPushRule2BranchLimit(
+        non_tag_gb.items,
+        tag_ord,
+        os_having != null and !push_having,
+        os_order,
+        os_limit,
+        agg_subst,
+        covered_buf,
+    );
+
+    // Decline multi-key Rule 2 when an outer LIMIT cannot be pushed into each branch, avoiding staging large groups.
+    if (non_tag_gb.items.len > 0 and os_limit != null and branch_keep == null) {
+        return decline("multi_key_limit_not_pushable");
+    }
+
+    // For tag-only grouping over non-empty files, ungrouped branch aggregates always emit 1 row even when filtered
+    // to empty; guard filtered branches with `WHERE <count_col> > 0`. Physically 0-row files use `GROUP BY 1` directly.
+    var count_col_opt: ?[]const u8 = null;
+    var need_extra_count = false;
+    if (non_tag_gb.items.len == 0) {
+        var any_filtered = false;
+        for (branches) |br| {
+            if (br.src.meta.num_rows > 0 and (br.where != null or os_where != null)) {
+                any_filtered = true;
+                break;
+            }
+        }
+        for (aggs.items, agg_subst) |ac, asub| {
+            if (isBoundCountStar(ac)) {
+                count_col_opt = asub.synth_col;
+                break;
+            }
+        }
+        if (any_filtered and count_col_opt == null) {
+            const cn = synthColName(arena, "__zpq_c", 0, branches, used_names.items) catch
+                return decline("out_of_memory");
+            used_names.append(arena, cn) catch return decline("out_of_memory");
+            count_col_opt = cn;
+            need_extra_count = true;
+        }
+    }
+
+    // Pick a column from each branch CTE to keep the CASE tag projection OPTIONAL (matching GROUP BY key nullability).
+    var ref_col: []const u8 = agg_subst[0].synth_col;
+    for (aggs.items, agg_subst) |ac, asub| {
+        if (std.ascii.eqlIgnoreCase(ac.func.name, "count")) {
+            ref_col = asub.synth_col;
+            break;
+        }
+    }
+
+    var cte_forbidden: std.ArrayList([]const u8) = .empty;
+    if (env.cte_name) |cname| cte_forbidden.append(arena, cname) catch return decline("out_of_memory");
+    if (env.sub_alias) |al| cte_forbidden.append(arena, al) catch return decline("out_of_memory");
+    const branch_ctes = arena.alloc(?[]const u8, branches.len) catch return decline("out_of_memory");
     for (branches, 0..) |br, bi| {
-        if (bi > 0) iw.writeAll(" UNION ALL ") catch return decline("out_of_memory");
+        if (non_tag_gb.items.len == 0 and br.src.meta.num_rows == 0) {
+            branch_ctes[bi] = null;
+            continue;
+        }
+        const bn = synthColName(arena, "__zpq_b", bi, &.{}, cte_forbidden.items) catch return decline("out_of_memory");
+        branch_ctes[bi] = bn;
+        cte_forbidden.append(arena, bn) catch return decline("out_of_memory");
+    }
+    const union_cte = env.cte_name orelse (synthColName(arena, "__zpq_u", 0, &.{}, cte_forbidden.items) catch
+        return decline("out_of_memory"));
+
+    var branch_order: std.ArrayList(BoundOrderTerm) = .empty;
+    if (branch_keep != null) {
+        for (os_order) |t| {
+            if (t.expr.* == .col_ref and t.expr.col_ref.ordinal == tag_ord) continue;
+            branch_order.append(arena, t) catch return decline("out_of_memory");
+        }
+    }
+
+    // Hoist each non-empty branch's aggregation into its own CTE without the constant tag in GROUP BY (omitting
+    // GROUP BY for tag-only so metadata COUNT(*) fires, and pushing HAVING + ORDER BY ... LIMIT for multi-key).
+    var sql_buf: std.ArrayList(u8) = .empty;
+    const sw = aw(arena, &sql_buf);
+    sw.writeAll("WITH ") catch return decline("out_of_memory");
+    var wrote_ctes: usize = 0;
+    for (branches, 0..) |br, bi| {
+        const bname = branch_ctes[bi] orelse continue;
+        if (wrote_ctes > 0) sw.writeAll(", ") catch return decline("out_of_memory");
+        wrote_ctes += 1;
         const br_exprs = arena.alloc(*const BoundExpr, arity) catch return decline("out_of_memory");
         for (br.items, 0..) |bit, ci| br_exprs[ci] = bit.expr;
         const br_map: RefMapping = .{ .col_expr_map = br_exprs };
 
-        iw.writeAll("SELECT ") catch return decline("out_of_memory");
-        writeBoundExpr(iw, br.items[tag_ord].expr, .{}) catch return decline("unsupported_syntax");
-        iw.writeAll(" AS ") catch return decline("out_of_memory");
-        writeQuotedIdent(iw, gb_synth[tag_ord]) catch return decline("out_of_memory");
-
-        var gb_count: usize = 1;
-        for (gb_ordinals.items) |ord| {
-            if (ord == tag_ord) continue;
-            gb_count += 1;
-            iw.writeAll(", ") catch return decline("out_of_memory");
-            writeBoundExpr(iw, br.items[ord].expr, .{}) catch return decline("unsupported_syntax");
-            iw.writeAll(" AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(iw, gb_synth[ord]) catch return decline("out_of_memory");
+        writeQuotedIdent(sw, bname) catch return decline("out_of_memory");
+        sw.writeAll(" AS (SELECT ") catch return decline("out_of_memory");
+        var wrote_sel: usize = 0;
+        for (non_tag_gb.items) |ord| {
+            if (wrote_sel > 0) sw.writeAll(", ") catch return decline("out_of_memory");
+            writeBoundExpr(sw, br.items[ord].expr, .{}) catch return decline("unsupported_syntax");
+            sw.writeAll(" AS ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, gb_synth[ord]) catch return decline("out_of_memory");
+            wrote_sel += 1;
         }
         for (aggs.items, agg_subst) |ac, asub| {
-            iw.writeAll(", ") catch return decline("out_of_memory");
-            iw.writeAll(ac.func.name) catch return decline("out_of_memory");
-            iw.writeByte('(') catch return decline("out_of_memory");
-            writeBoundExpr(iw, ac.func.args[0], br_map) catch return decline("unsupported_syntax");
-            iw.writeAll(") AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(iw, asub.synth_col) catch return decline("out_of_memory");
+            if (wrote_sel > 0) sw.writeAll(", ") catch return decline("out_of_memory");
+            sw.writeAll(ac.func.name) catch return decline("out_of_memory");
+            sw.writeByte('(') catch return decline("out_of_memory");
+            writeBoundExpr(sw, ac.func.args[0], br_map) catch return decline("unsupported_syntax");
+            sw.writeAll(") AS ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, asub.synth_col) catch return decline("out_of_memory");
+            wrote_sel += 1;
+        }
+        if (non_tag_gb.items.len == 0 and (br.where != null or os_where != null) and need_extra_count) {
+            sw.writeAll(", COUNT(*) AS ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, count_col_opt.?) catch return decline("out_of_memory");
         }
 
-        iw.writeAll(" FROM ") catch return decline("out_of_memory");
-        writeSingleQuoted(iw, br.src.path) catch return decline("out_of_memory");
+        sw.writeAll(" FROM ") catch return decline("out_of_memory");
+        writeSingleQuoted(sw, br.src.path) catch return decline("out_of_memory");
+        writeRule2BranchWhere(sw, br.where, os_where, br_map) catch return decline("unsupported_syntax");
 
-        if (br.where != null or os_where != null) {
-            iw.writeAll(" WHERE ") catch return decline("out_of_memory");
-            if (br.where != null and os_where != null) {
-                iw.writeByte('(') catch return decline("out_of_memory");
-                writeBoundExpr(iw, br.where.?, .{}) catch return decline("unsupported_syntax");
-                iw.writeAll(") AND (") catch return decline("out_of_memory");
-                writeBoundExpr(iw, os_where.?, br_map) catch return decline("unsupported_syntax");
-                iw.writeByte(')') catch return decline("out_of_memory");
-            } else if (br.where) |bw| {
-                writeBoundExpr(iw, bw, .{}) catch return decline("unsupported_syntax");
-            } else {
-                writeBoundExpr(iw, os_where.?, br_map) catch return decline("unsupported_syntax");
+        if (non_tag_gb.items.len > 0) {
+            sw.writeAll(" GROUP BY ") catch return decline("out_of_memory");
+            for (0..non_tag_gb.items.len) |pos| {
+                if (pos > 0) sw.writeAll(", ") catch return decline("out_of_memory");
+                sw.print("{d}", .{pos + 1}) catch return decline("out_of_memory");
+            }
+            if (push_having) {
+                sw.writeAll(" HAVING ") catch return decline("out_of_memory");
+                writeBoundExpr(sw, os_having.?, br_map) catch return decline("unsupported_syntax");
+            }
+            if (branch_keep) |bk| {
+                sw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
+                writeBoundOrderTerms(sw, branch_order.items, outer_map) catch return decline("unsupported_syntax");
+                sw.print(" LIMIT {d}", .{bk}) catch return decline("out_of_memory");
             }
         }
-
-        iw.writeAll(" GROUP BY ") catch return decline("out_of_memory");
-        for (0..gb_count) |pos| {
-            if (pos > 0) iw.writeAll(", ") catch return decline("out_of_memory");
-            iw.print("{d}", .{pos + 1}) catch return decline("out_of_memory");
-        }
+        sw.writeByte(')') catch return decline("out_of_memory");
     }
 
-    const rewritten = emitEnvelope(
-        arena,
-        env,
-        inner_buf.items,
-        outer_sel_buf.items,
-        if (outer_wh_buf.items.len > 0) outer_wh_buf.items else null,
-        outer_tail_buf.items,
-    ) catch return decline("out_of_memory");
+    if (wrote_ctes > 0) sw.writeAll(", ") catch return decline("out_of_memory");
+    writeQuotedIdent(sw, union_cte) catch return decline("out_of_memory");
+    sw.writeAll(" AS (") catch return decline("out_of_memory");
+    for (branches, 0..) |br, bi| {
+        if (bi > 0) sw.writeAll(" UNION ALL ") catch return decline("out_of_memory");
+        if (branch_ctes[bi]) |bname| {
+            sw.writeAll("SELECT CASE WHEN ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, ref_col) catch return decline("out_of_memory");
+            sw.writeAll(" IS NOT NULL OR ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, ref_col) catch return decline("out_of_memory");
+            sw.writeAll(" IS NULL THEN ") catch return decline("out_of_memory");
+            writeBoundExpr(sw, br.items[tag_ord].expr, .{}) catch return decline("unsupported_syntax");
+            sw.writeAll(" ELSE NULL END AS ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, gb_synth[tag_ord]) catch return decline("out_of_memory");
+            for (non_tag_gb.items) |ord| {
+                sw.writeAll(", ") catch return decline("out_of_memory");
+                writeQuotedIdent(sw, gb_synth[ord]) catch return decline("out_of_memory");
+            }
+            for (agg_subst) |asub| {
+                sw.writeAll(", ") catch return decline("out_of_memory");
+                writeQuotedIdent(sw, asub.synth_col) catch return decline("out_of_memory");
+            }
+            sw.writeAll(" FROM ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, bname) catch return decline("out_of_memory");
+            if (non_tag_gb.items.len == 0 and (br.where != null or os_where != null)) {
+                sw.writeAll(" WHERE ") catch return decline("out_of_memory");
+                writeQuotedIdent(sw, count_col_opt.?) catch return decline("out_of_memory");
+                sw.writeAll(" > 0") catch return decline("out_of_memory");
+            }
+        } else {
+            // Physically 0-row tag-only branch: GROUP BY 1 emits 0 rows with exact column schema.
+            const br_exprs = arena.alloc(*const BoundExpr, arity) catch return decline("out_of_memory");
+            for (br.items, 0..) |bit, ci| br_exprs[ci] = bit.expr;
+            const br_map: RefMapping = .{ .col_expr_map = br_exprs };
+            sw.writeAll("SELECT ") catch return decline("out_of_memory");
+            writeBoundExpr(sw, br.items[tag_ord].expr, .{}) catch return decline("unsupported_syntax");
+            sw.writeAll(" AS ") catch return decline("out_of_memory");
+            writeQuotedIdent(sw, gb_synth[tag_ord]) catch return decline("out_of_memory");
+            for (aggs.items, agg_subst) |ac, asub| {
+                sw.writeAll(", ") catch return decline("out_of_memory");
+                sw.writeAll(ac.func.name) catch return decline("out_of_memory");
+                sw.writeByte('(') catch return decline("out_of_memory");
+                writeBoundExpr(sw, ac.func.args[0], br_map) catch return decline("unsupported_syntax");
+                sw.writeAll(") AS ") catch return decline("out_of_memory");
+                writeQuotedIdent(sw, asub.synth_col) catch return decline("out_of_memory");
+            }
+            sw.writeAll(" FROM ") catch return decline("out_of_memory");
+            writeSingleQuoted(sw, br.src.path) catch return decline("out_of_memory");
+            writeRule2BranchWhere(sw, br.where, os_where, br_map) catch return decline("unsupported_syntax");
+            sw.writeAll(" GROUP BY 1") catch return decline("out_of_memory");
+        }
+    }
+    sw.writeAll(") SELECT ") catch return decline("out_of_memory");
+    sw.writeAll(outer_sel_buf.items) catch return decline("out_of_memory");
+    sw.writeAll(" FROM ") catch return decline("out_of_memory");
+    writeQuotedIdent(sw, union_cte) catch return decline("out_of_memory");
+    if (env.sub_alias) |al| {
+        sw.writeAll(" AS ") catch return decline("out_of_memory");
+        writeQuotedIdent(sw, al) catch return decline("out_of_memory");
+    }
+    if (outer_wh_buf.items.len > 0 and !push_having) {
+        sw.writeAll(" WHERE ") catch return decline("out_of_memory");
+        sw.writeAll(outer_wh_buf.items) catch return decline("out_of_memory");
+    }
+    sw.writeAll(outer_tail_buf.items) catch return decline("out_of_memory");
 
     return .{
         .rule = .disjoint_tagged_union_partial_agg,
         .reason = "pushed_partial_agg_to_disjoint_tagged_branches",
-        .action = .{ .rewritten_sql = .{ .sql = rewritten, .preserve_required_i64 = true } },
+        .action = .{ .rewritten_sql = .{ .sql = sql_buf.items, .preserve_required_i64 = true } },
     };
 }
 
@@ -3340,7 +3568,7 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
     try T.expect(std.mem.indexOf(u8, r1_q.action.?.rewritten_sql.sql, "\"\"\"") == null);
     try T.expect(std.mem.indexOf(u8, r1_q.action.?.rewritten_sql.sql, "AS \"rn\"") != null);
 
-    // B2: tag alias matching base column (`kind`) emits positional GROUP BY and collision-free alias.
+    // B2: tag alias matching base column (`kind`) omits GROUP BY for tag-only and emits collision-free alias.
     const r2_shadow = analyze(
         a,
         "SELECT kind, COUNT(*) AS \"order\", SUM(x_col) AS si FROM " ++
@@ -3350,9 +3578,56 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         .{},
     );
     try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_shadow.rule.?);
-    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "GROUP BY 1") != null);
+    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "GROUP BY") == null);
     try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "\"order\"") != null);
     try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "\"\"\"") == null);
+
+    // Multi-key Rule 2 omits constant tag from GROUP BY (`GROUP BY 1`, not `1, 2`) and pushes ORDER BY ... LIMIT.
+    const r2_lim = analyze(
+        a,
+        "WITH u AS (SELECT 'a' AS src, k_nn, v_small FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS src, k_nn, v_small FROM 'b.parquet') " ++
+            "SELECT src, k_nn, COUNT(*) AS n, MAX(v_small) AS hi FROM u " ++
+            "GROUP BY src, k_nn ORDER BY n DESC, src, k_nn LIMIT 10 OFFSET 5",
+        prov,
+        .{},
+    );
+    try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_lim.rule.?);
+    try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "GROUP BY 1 ORDER BY ") != null);
+    try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "GROUP BY 1, 2") == null);
+    try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "LIMIT 15)") != null);
+
+    // Multi-key Rule 2 with non-tag HAVING + deterministic ORDER BY ... LIMIT pushes both HAVING and LIMIT.
+    const r2_hav_lim = analyze(
+        a,
+        "WITH u AS (SELECT 'a' AS src, k_nn, v_small FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS src, k_nn, v_small FROM 'b.parquet') " ++
+            "SELECT src, k_nn, COUNT(*) AS n FROM u GROUP BY src, k_nn HAVING COUNT(*) > 1 " ++
+            "ORDER BY n DESC, src, k_nn LIMIT 10",
+        prov,
+        .{},
+    );
+    try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_hav_lim.rule.?);
+    try T.expect(std.mem.indexOf(u8, r2_hav_lim.action.?.rewritten_sql.sql, "HAVING (COUNT(*) > 1) ORDER BY ") != null);
+
+    // Multi-key Rule 2 with an outer LIMIT that cannot be pushed (missing tie-breaker or tag in HAVING) declines.
+    try T.expectEqualStrings("multi_key_limit_not_pushable", analyze(
+        a,
+        "WITH u AS (SELECT 'a' AS src, k_nn, v_small FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS src, k_nn, v_small FROM 'b.parquet') " ++
+            "SELECT src, k_nn, COUNT(*) AS n FROM u GROUP BY src, k_nn ORDER BY n DESC LIMIT 10",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("multi_key_limit_not_pushable", analyze(
+        a,
+        "WITH u AS (SELECT 'a' AS src, k_nn, v_small FROM 'a.parquet' UNION ALL " ++
+            "SELECT 'b' AS src, k_nn, v_small FROM 'b.parquet') " ++
+            "SELECT src, k_nn, COUNT(*) AS n FROM u GROUP BY src, k_nn HAVING src = 'a' " ++
+            "ORDER BY n DESC, src, k_nn LIMIT 10",
+        prov,
+        .{},
+    ).reason);
 
     // B3: equivalent typed tag literals (`1` vs `01`, `-1` vs `-01`) decline, mixed kind declines, `-1` vs `1` admits.
     try T.expectEqualStrings("duplicate_branch_tags", analyze(

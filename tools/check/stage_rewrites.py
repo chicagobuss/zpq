@@ -1190,6 +1190,90 @@ def reviewer_cases(f: Path):
             False,
             (),
         ),
+        # Rule 2 tag-hoist & per-branch ORDER BY ... LIMIT pushdown (tag-only, multi-key, empty/filtered, unpushable)
+        (
+            "R2_tag_only_having_count",
+            (
+                f"WITH u AS (SELECT 'a' AS src, v FROM '{a}' UNION ALL SELECT 'b' AS src, v FROM '{b}') "
+                f"SELECT src, count(*) AS n FROM u GROUP BY src HAVING count(*) > 200 ORDER BY src"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R2_tag_only_no_count_empty_filter",
+            (
+                f"WITH u AS (SELECT 'a' AS src, v FROM '{a}' WHERE x < 0 UNION ALL "
+                f"SELECT 'b' AS src, v FROM '{b}' WHERE x < 5) "
+                f"SELECT src, sum(v) AS s, max(v) AS hi FROM u GROUP BY src ORDER BY src"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_multikey_limit_pushdown",
+            (
+                f"WITH u AS (SELECT 'a' AS src, k, v FROM '{a}' UNION ALL SELECT 'b' AS src, k, v FROM '{b}') "
+                f"SELECT src, k, count(*) AS n, max(v) AS hi FROM u GROUP BY src, k "
+                f"ORDER BY n DESC, src, k LIMIT 6 OFFSET 2"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R2_multikey_limit_zero",
+            (
+                f"WITH u AS (SELECT 1 AS src, k, v FROM '{a}' UNION ALL SELECT 2 AS src, k, v FROM '{b}') "
+                f"SELECT src, k, count(*) AS n, sum(v) AS s FROM u GROUP BY src, k "
+                f"ORDER BY s DESC, src ASC, k ASC LIMIT 0"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R2_multikey_having_limit_pushdown",
+            (
+                f"WITH u AS (SELECT 'a' AS src, k, v FROM '{a}' UNION ALL SELECT 'b' AS src, k, v FROM '{b}') "
+                f"SELECT src, k, count(*) AS n FROM u GROUP BY src, k HAVING count(*) > 5 "
+                f"ORDER BY n DESC, src, k LIMIT 5"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            ("n",),
+        ),
+        (
+            "R2_multikey_unpushable_limit_tag_having",
+            (
+                f"WITH u AS (SELECT 'a' AS src, k, v FROM '{a}' UNION ALL SELECT 'b' AS src, k, v FROM '{b}') "
+                f"SELECT src, k, count(*) AS n FROM u GROUP BY src, k HAVING src = 'a' AND count(*) > 5 "
+                f"ORDER BY n DESC, src, k LIMIT 5"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            ("n",),
+        ),
     ]
 
 

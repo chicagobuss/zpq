@@ -82,7 +82,12 @@ pub fn inlineSharedStrings(
     const as_is = order.keys.len == 0 and order.limit == null and order.offset == 0;
     // A ranked LIMIT keeps each partition's exact winners, then the global cut; any other order stays on the
     // generic path, which sorts every group.
-    const cut = if (scalar or as_is) null else resultCut(outputs_opt.?, calls, order, args.unordered);
+    const key_types_cut = [_]KeyType{.string};
+    var cut = if (scalar or as_is) null else resultCut(outputs_opt.?, calls, order, args.unordered);
+    if (cut) |*c| {
+        c.key_types = &key_types_cut;
+        c.fixed_keys = false;
+    }
     if (!as_is and cut == null) return null;
     const key = if (keys_opt) |keys| blk: {
         if (keys.len != 1) return null;
@@ -255,7 +260,7 @@ pub fn inlineSharedStrings(
         outputs,
         order,
         args.unordered,
-        null,
+        cut,
         workers,
         &slots,
         &accs,

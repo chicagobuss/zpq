@@ -78,6 +78,7 @@ const local_slots_len = 4096;
 const local_cap = 2048;
 const merge_init_slots = 32768;
 const max_pushdown_keep = 4096;
+const max_scaled_pushdown_keep = 131_072;
 const fast_row_limit: u64 = 1 << 31;
 const null_key_bit: u32 = 1 << 31;
 const ord_mask: u32 = null_key_bit - 1;
@@ -179,7 +180,9 @@ pub fn admit(
     var keep_limit: ?usize = null;
     if (args.result_order.limit) |lim| {
         const keep_u64 = args.result_order.offset +| lim;
-        if (args.result_order.keys.len > 0 and keep_u64 <= max_pushdown_keep) {
+        const keep_fits = keep_u64 <= max_pushdown_keep or
+            (keep_u64 <= max_scaled_pushdown_keep and keep_u64 *| 4 <= tally.rows);
+        if (args.result_order.keys.len > 0 and keep_fits) {
             for (args.result_order.keys) |ok| if (ok.column >= outputs.len) return null;
             keep_limit = @intCast(keep_u64);
         }

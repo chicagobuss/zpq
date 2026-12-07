@@ -10,6 +10,7 @@ const MergedSlot = @import("count_cut.zig").MergedSlot;
 const rank_cut = @import("rank_cut.zig");
 const ResultCut = rank_cut.ResultCut;
 const resultLimitGroups = rank_cut.resultLimitGroups;
+const resultLimitGroupsWithCut = rank_cut.resultLimitGroupsWithCut;
 const detachOwned = @import("owned_merge.zig").detachOwned;
 
 /// Move each partition's groups into `slots` / `accs`. Keys stay borrowed from the partition tables.
@@ -45,6 +46,7 @@ pub fn fillFromPartitions(
         outputs: []const BoundOutputColumn,
         order: expr_ast.ResultOrder,
         unordered: bool,
+        result_cut: ?ResultCut,
         slots: []MergedSlot = &.{},
         accs: []expr_agg.Accumulator = &.{},
         copy: bool = false,
@@ -57,7 +59,14 @@ pub fn fillFromPartitions(
                 const gt = &t.parts[p].table;
                 const piece = &t.pieces[p];
                 if (!t.copy) {
-                    piece.ids = resultLimitGroups(t.ma, gt, t.outputs, t.calls, t.order, t.unordered, t.ma) catch |e| {
+                    piece.ids = if (t.result_cut) |rc_in| blk: {
+                        var rc = rc_in;
+                        rc.memory = t.ma;
+                        break :blk resultLimitGroupsWithCut(t.ma, gt, t.calls, rc) catch |e| {
+                            t.err = e;
+                            return;
+                        };
+                    } else resultLimitGroups(t.ma, gt, t.outputs, t.calls, t.order, t.unordered, t.ma) catch |e| {
                         t.err = e;
                         return;
                     };
@@ -85,6 +94,7 @@ pub fn fillFromPartitions(
         .outputs = outputs,
         .order = order,
         .unordered = unordered,
+        .result_cut = result_cut,
         .cursor = &cursor,
     };
     const config: std.Thread.SpawnConfig = .{ .stack_size = WORKER_STACK_SIZE };

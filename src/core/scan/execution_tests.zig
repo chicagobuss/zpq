@@ -391,8 +391,8 @@ test "runMultiAggregate: a COUNT-descending cut merges only groups that can make
         // No ORDER BY: the first groups to appear.
         .{ .order = .{ .limit = 10 }, .prunes = true },
         .{ .order = .{ .limit = 4, .offset = 7 }, .prunes = true },
-        // Not a COUNT-descending cut: merged in full.
-        .{ .order = .{ .keys = &.{.{ .column = 1, .descending = false }}, .limit = 10 }, .prunes = false },
+        // Ascending COUNT also cuts via ResultCut; string aggregates and unlimited orders merge in full.
+        .{ .order = .{ .keys = &.{.{ .column = 1, .descending = false }}, .limit = 10 }, .prunes = true },
         .{ .order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 10 }, .prunes = false },
         .{ .order = .{ .keys = &.{.{ .column = 1, .descending = true }} }, .prunes = false },
     };
@@ -420,9 +420,8 @@ test "runMultiAggregate: a COUNT-descending cut merges only groups that can make
 
                 const all_groups = whole.output.group_rows.?.len;
                 const merged = cut_res.output.group_rows.?.len;
-                // On unique keys only a cut by the COUNT alone shrinks the merge: a second key needs every tie.
-                const prunes = cut.prunes and !(std.mem.eql(u8, key, "v") and cut.order.keys.len > 1);
-                if (prunes) try testing.expect(merged < all_groups / 10) else try testing.expectEqual(all_groups, merged);
+                // Key-ordered tie-breaks prune during the cut even when every group ties at count = 1.
+                if (cut.prunes) try testing.expect(merged < all_groups / 10) else try testing.expectEqual(all_groups, merged);
                 try whole.output.applyResultOrder(testing.allocator, cut.order);
                 try cut_res.output.applyResultOrder(testing.allocator, cut.order);
                 const want = whole.output.group_rows.?;

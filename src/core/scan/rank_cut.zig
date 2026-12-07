@@ -5,9 +5,13 @@ const expr_agg = @import("../expr/agg.zig");
 const expr_ast = @import("../expr/ast.zig");
 const BoundOutputColumn = @import("types.zig").BoundOutputColumn;
 const Reason = @import("plan_types.zig").Reason;
-const SortKey = @import("output_values.zig").SortKey;
-const orderSortKeys = @import("output_values.zig").orderSortKeys;
-const sortKey = @import("output_values.zig").sortKey;
+const key_decode = @import("key_decode.zig");
+const KeyType = key_decode.KeyType;
+const output_values = @import("output_values.zig");
+const SortKey = output_values.SortKey;
+const orderSortKeys = output_values.orderSortKeys;
+const orderByKey = output_values.orderByKey;
+const sortKey = output_values.sortKey;
 const materializeOne = @import("materialize.zig").materializeOne;
 const freeOwnedAccumulatorStrings = @import("owned_merge.zig").freeOwnedAccumulatorStrings;
 const count_cut = @import("count_cut.zig");
@@ -15,12 +19,45 @@ const MergedSlot = count_cut.MergedSlot;
 const countCut = count_cut.countCut;
 const countLimitGroups = count_cut.countLimitGroups;
 
+pub const max_tie_keys = 4;
+
+pub const TieKey = struct {
+    key_idx: usize,
+    descending: bool = false,
+    nulls_first: bool = false,
+};
+
+pub const RankContext = struct {
+    descending: bool = true,
+    nulls_first: bool = false,
+    tie_len: u8 = 0,
+    tie_keys: [max_tie_keys]TieKey = undefined,
+    key_types: []const KeyType = &.{},
+    fixed_keys: bool = false,
+};
+
 pub const ResultCut = struct {
     a_idx: usize,
     k: usize,
     descending: bool = true,
+    nulls_first: bool = false,
     ranking_first: bool = false,
+    tie_len: u8 = 0,
+    tie_keys: [max_tie_keys]TieKey = undefined,
+    key_types: []const KeyType = &.{},
+    fixed_keys: bool = false,
     memory: ?std.mem.Allocator = null,
+
+    pub fn rankContext(self: ResultCut) RankContext {
+        return .{
+            .descending = self.descending,
+            .nulls_first = self.nulls_first,
+            .tie_len = self.tie_len,
+            .tie_keys = self.tie_keys,
+            .key_types = self.key_types,
+            .fixed_keys = self.fixed_keys,
+        };
+    }
 };
 
 pub fn resultCutReason(
@@ -31,7 +68,13 @@ pub fn resultCutReason(
 ) Reason {
     if (countCut(outputs, calls, order) != null) return .result_cut;
     if (unordered) return .result_cut_unordered;
-    if (order.keys.len != 1) return .result_cut_secondary_keys;
+    if (order.keys.len == 0 or order.keys.len > 1 + max_tie_keys) return .result_cut_secondary_keys;
+    for (order.keys[1..]) |ok| {
+        if (ok.column >= outputs.len) return .result_cut_secondary_keys;
+        const out = outputs[ok.column];
+        if (out.source != .key or out.derived != null) return .result_cut_secondary_keys;
+    }
+    if (order.keys[0].column >= outputs.len) return .result_cut_unsupported;
     const a = switch (outputs[order.keys[0].column].source) {
         .agg => |a| a,
         .key => return .result_cut_unsupported,
@@ -40,6 +83,7 @@ pub fn resultCutReason(
     if (call.result == .f64 or (call.result == .avg_f64 and
         (call.arg == null or call.arg.?.typeOf() != .i64))) return .result_cut_float;
     const numeric = switch (call.func) {
+        .count => call.result == .i64,
         .sum, .min, .max => call.result == .i64 or call.result == .dec,
         .avg => call.result == .avg_dec or (call.result == .avg_f64 and call.arg != null and
             call.arg.?.typeOf() == .i64),
@@ -59,20 +103,32 @@ pub fn resultCut(
     order: expr_ast.ResultOrder,
     unordered: bool,
 ) ?ResultCut {
-    // COUNT's established paths, including unordered mode, remain unchanged.
+    // COUNT's established single-key descending paths, including unordered mode, remain unchanged.
     if (countCut(outputs, calls, order)) |c| return .{ .a_idx = c.a_idx, .k = c.k };
     const limit = order.limit orelse return null;
     if (order.keys.len == 0 or resultCutReason(outputs, calls, order, unordered) != .result_cut) return null;
-    return .{
+    var cut: ResultCut = .{
         .a_idx = outputs[order.keys[0].column].source.agg,
         .k = std.math.cast(usize, order.offset +| limit) orelse return null,
         .descending = order.keys[0].descending,
+        .nulls_first = order.keys[0].nulls_first,
         .ranking_first = true,
     };
+    for (order.keys[1..], 0..) |ok, ti| {
+        cut.tie_keys[ti] = .{
+            .key_idx = outputs[ok.column].source.key,
+            .descending = ok.descending,
+            .nulls_first = ok.nulls_first,
+        };
+    }
+    cut.tie_len = @intCast(order.keys.len - 1);
+    return cut;
 }
 
 pub fn rankValue(acc: expr_agg.Accumulator, call: expr_agg.AggCall) !SortKey {
     return switch (acc) {
+        .count => |c| .{ .int = @intCast(c) },
+        .distinct => |d| .{ .int = @intCast(d.count()) },
         .sum_i, .min_i, .max_i => |v| if (v) |i| .{ .int = i } else .none,
         // Match sortKey(.avg): rounding the exact integer sum once, then dividing, also defines its ties.
         .avg => |a| if (expr_agg.avgSum(a)) |sum|
@@ -94,12 +150,32 @@ fn decimalRank(v: ?i128, call: expr_agg.AggCall) SortKey {
     return if (v) |i| .{ .dec = .{ .v = i, .spec = expr_agg.resultDec(call) } } else .none;
 }
 
-const RankItem = struct { value: SortKey, first: u64, g: u32 };
-fn worseRank(descending: bool, a: RankItem, b: RankItem) std.math.Order {
-    const ord = orderSortKeys(a.value, b.value, descending);
-    return top_n.worstFirst(ord, std.math.order(a.first, b.first));
+pub const RankItem = struct { value: SortKey, key: []const u8 = &.{}, first: u64, g: u32 };
+
+fn orderPrimaryKey(a: SortKey, b: SortKey, descending: bool, nulls_first: bool) std.math.Order {
+    const ord = orderSortKeys(a, b, descending);
+    if (!nulls_first or (a == .none) == (b == .none)) return ord;
+    return ord.invert();
 }
-pub const RankHeap = std.PriorityQueue(RankItem, bool, worseRank);
+
+fn worseRank(ctx: RankContext, a: RankItem, b: RankItem) std.math.Order {
+    const ord = orderPrimaryKey(a.value, b.value, ctx.descending, ctx.nulls_first);
+    if (ord != .eq) return top_n.worstFirst(ord, .eq);
+    if (ctx.tie_len > 0 and ctx.key_types.len > 0) {
+        var abuf: [48]u8 = undefined;
+        var bbuf: [48]u8 = undefined;
+        const ab = if (ctx.fixed_keys) expr_agg.canonicalKey(a.key, &abuf) else a.key;
+        const bb = if (ctx.fixed_keys) expr_agg.canonicalKey(b.key, &bbuf) else b.key;
+        for (ctx.tie_keys[0..ctx.tie_len]) |tk| {
+            const va = key_decode.deserializeKeyColumnMode(undefined, ab, tk.key_idx, ctx.key_types, true) catch .null_val;
+            const vb = key_decode.deserializeKeyColumnMode(undefined, bb, tk.key_idx, ctx.key_types, true) catch .null_val;
+            const tord = orderByKey(va, vb, tk);
+            if (tord != .eq) return top_n.worstFirst(tord, .eq);
+        }
+    }
+    return top_n.worstFirst(.eq, std.math.order(a.first, b.first));
+}
+pub const RankHeap = std.PriorityQueue(RankItem, RankContext, worseRank);
 
 pub fn pushRank(heap: *RankHeap, allocator: std.mem.Allocator, k: usize, item: RankItem) void {
     const compared = if (k != 0 and heap.count() == k) worseRank(heap.context, item, heap.peek().?) else .eq;
@@ -166,8 +242,27 @@ pub fn resultLimitGroups(
     memory: ?std.mem.Allocator,
 ) !?[]u32 {
     var cut = resultCut(outputs, calls, order, unordered) orelse return null;
+    if (cut.tie_len > 0) return null;
     if (!cut.ranking_first) return countLimitGroups(arena, table, outputs, calls, order);
     cut.memory = memory;
+    return resultLimitGroupsWithCut(arena, table, calls, cut);
+}
+
+pub fn resultLimitGroupsWithCut(
+    arena: std.mem.Allocator,
+    table: *const expr_agg.GroupTable,
+    calls: []const expr_agg.AggCall,
+    cut: ResultCut,
+) !?[]u32 {
+    if (cut.tie_len > 0 and cut.key_types.len == 0) return null;
+    if (!cut.ranking_first) {
+        // Single-key descending COUNT cut: preserve exact fast integer heap.
+        if (cut.k == 0) return &.{};
+        if (table.groupCount() <= cut.k) return null;
+        var scratch_c: CutScratch = .{ .parent = table.allocator, .shared = null };
+        return rankLimitGroups(arena, table, calls, cut, &scratch_c) catch |e|
+            return if (scratch_c.denied.load(.monotonic)) error.ExceededMemoryBudget else e;
+    }
     var scratch: CutScratch = .{ .parent = table.allocator, .shared = null };
     return rankLimitGroups(arena, table, calls, cut, &scratch) catch |e|
         return if (scratch.denied.load(.monotonic)) error.ExceededMemoryBudget else e;
@@ -184,14 +279,19 @@ fn rankLimitGroups(
     // A caller's charged allocator (`memory`) funds the heap beside the ids, so a partition cut running on many
     // workers draws the query ledger for both; its refusal is the caller's to translate.
     const sa = cut.memory orelse scratch.allocator();
-    var heap = RankHeap.initContext(cut.descending);
+    var heap = RankHeap.initContext(cut.rankContext());
     defer heap.deinit(sa);
     const k = @min(cut.k, table.groupCount());
     try heap.ensureTotalCapacity(sa, k);
     for (0..table.groupCount()) |g| {
         // Validate every rank, including losers and LIMIT 0, before dropping groups.
         const value = try rankValue(table.readAcc(g, cut.a_idx, calls.len), calls[cut.a_idx]);
-        pushRank(&heap, sa, k, .{ .value = value, .first = table.first.items[g], .g = @intCast(g) });
+        pushRank(&heap, sa, k, .{
+            .value = value,
+            .key = if (cut.tie_len > 0) table.keyAt(g) else &.{},
+            .first = table.first.items[g],
+            .g = @intCast(g),
+        });
     }
     const ids = try (cut.memory orelse arena).alloc(u32, heap.count());
     for (ids, heap.items) |*id, item| id.* = item.g;
@@ -207,12 +307,14 @@ pub fn keepResultTop(
     accs: *std.ArrayList(expr_agg.Accumulator),
 ) !void {
     if (slots.items.len <= cut.k) return;
+    if (cut.tie_len > 0 and cut.key_types.len == 0) return;
     const ma = cut.memory orelse lists;
-    var heap = RankHeap.initContext(cut.descending);
+    var heap = RankHeap.initContext(cut.rankContext());
     defer heap.deinit(ma);
     try heap.ensureTotalCapacity(ma, cut.k);
     for (slots.items, 0..) |s, i| pushRank(&heap, ma, cut.k, .{
         .value = try rankValue(accs.items[s.idx + cut.a_idx], calls[cut.a_idx]),
+        .key = if (cut.tie_len > 0) s.key else &.{},
         .first = s.first,
         .g = @intCast(i),
     });
@@ -332,4 +434,140 @@ test "result cut extrema AVG DECIMAL: typed final ranks equal emitted sort keys 
     const pair = try rankValue(states[8], state_call);
     try testing.expectEqual(@as(i128, -25000), pair.dec.v);
     try testing.expectEqual(@as(u8, 8), pair.dec.spec.scale);
+}
+
+test "LE7 key-ordered tie-break cut: all-counts=1 strings, NULLS LAST/FIRST, ASC/DESC, and DECIMAL keys" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. All counts = 1 over serialized STRING keys (including NULL key): ORDER BY c DESC, k ASC/DESC LIMIT 2.
+    {
+        const calls = [_]expr_agg.AggCall{.{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 }};
+        const outputs = [_]BoundOutputColumn{
+            .{ .source = .{ .key = 0 }, .name = "k" },
+            .{ .source = .{ .agg = 0 }, .name = "c" },
+        };
+        var table = expr_agg.GroupTable.init(a, 1 << 20);
+        defer table.deinit();
+
+        const raw_keys = [_]?[]const u8{ "delta", null, "alpha", "charlie", "bravo" };
+        for (raw_keys, 0..) |rk, i| {
+            var kb: std.ArrayList(u8) = .empty;
+            defer kb.deinit(a);
+            if (rk) |s| {
+                try kb.append(a, 1);
+                try kb.appendSlice(a, &std.mem.toBytes(@as(u32, @intCast(s.len))));
+                try kb.appendSlice(a, s);
+            } else {
+                try kb.append(a, 0);
+            }
+            const g = try table.getOrInsert(kb.items, &calls, i);
+            table.accumulators.items[g].count = 1;
+        }
+
+        // ASC NULLS LAST -> keeps "alpha" (2) and "bravo" (4)
+        const order_asc: expr_ast.ResultOrder = .{
+            .keys = &.{
+                .{ .column = 1, .descending = true },
+                .{ .column = 0, .descending = false, .nulls_first = false },
+            },
+            .limit = 2,
+        };
+        var cut_asc = resultCut(&outputs, &calls, order_asc, false).?;
+        cut_asc.key_types = &.{.string};
+        const ids_asc = (try resultLimitGroupsWithCut(arena, &table, &calls, cut_asc)).?;
+        try testing.expectEqual(@as(usize, 2), ids_asc.len);
+        var saw_alpha = false;
+        var saw_bravo = false;
+        for (ids_asc) |g| {
+            if (g == 2) saw_alpha = true;
+            if (g == 4) saw_bravo = true;
+        }
+        try testing.expect(saw_alpha and saw_bravo);
+
+        // DESC NULLS LAST -> keeps "delta" (0) and "charlie" (3)
+        const order_desc: expr_ast.ResultOrder = .{
+            .keys = &.{
+                .{ .column = 1, .descending = true },
+                .{ .column = 0, .descending = true, .nulls_first = false },
+            },
+            .limit = 2,
+        };
+        var cut_desc = resultCut(&outputs, &calls, order_desc, false).?;
+        cut_desc.key_types = &.{.string};
+        const ids_desc = (try resultLimitGroupsWithCut(arena, &table, &calls, cut_desc)).?;
+        try testing.expectEqual(@as(usize, 2), ids_desc.len);
+        var saw_delta = false;
+        var saw_charlie = false;
+        for (ids_desc) |g| {
+            if (g == 0) saw_delta = true;
+            if (g == 3) saw_charlie = true;
+        }
+        try testing.expect(saw_delta and saw_charlie);
+
+        // ASC NULLS FIRST -> keeps NULL (1) and "alpha" (2)
+        const order_nf: expr_ast.ResultOrder = .{
+            .keys = &.{
+                .{ .column = 1, .descending = true },
+                .{ .column = 0, .descending = false, .nulls_first = true },
+            },
+            .limit = 2,
+        };
+        var cut_nf = resultCut(&outputs, &calls, order_nf, false).?;
+        cut_nf.key_types = &.{.string};
+        const ids_nf = (try resultLimitGroupsWithCut(arena, &table, &calls, cut_nf)).?;
+        try testing.expectEqual(@as(usize, 2), ids_nf.len);
+        var saw_null = false;
+        saw_alpha = false;
+        for (ids_nf) |g| {
+            if (g == 1) saw_null = true;
+            if (g == 2) saw_alpha = true;
+        }
+        try testing.expect(saw_null and saw_alpha);
+    }
+
+    // 2. DECIMAL(18,4) keys with ties at the cutoff (`g/dec_key` shape): fixed_keys = false serialized i128.
+    {
+        const calls = [_]expr_agg.AggCall{.{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 }};
+        const outputs = [_]BoundOutputColumn{
+            .{ .source = .{ .key = 0 }, .name = "dec" },
+            .{ .source = .{ .agg = 0 }, .name = "c" },
+        };
+        var table = expr_agg.GroupTable.init(a, 1 << 20);
+        defer table.deinit();
+        const spec: expr_ast.Dec = .{ .precision = 18, .scale = 4 };
+        const entries = [_]struct { v: i128, c: u64 }{
+            .{ .v = 50000, .c = 5 }, // 5.0000, count 5 (clear winner)
+            .{ .v = 30000, .c = 2 }, // 3.0000, tied at 2
+            .{ .v = -10000, .c = 2 }, // -1.0000, tied at 2 (wins tie ASC!)
+            .{ .v = 10000, .c = 2 }, // 1.0000, tied at 2
+        };
+        for (entries, 0..) |e, i| {
+            var kb: [17]u8 = undefined;
+            kb[0] = 1;
+            std.mem.writeInt(i128, kb[1..17], e.v, .little);
+            const g = try table.getOrInsert(&kb, &calls, i);
+            table.accumulators.items[g].count = e.c;
+        }
+        const order: expr_ast.ResultOrder = .{
+            .keys = &.{
+                .{ .column = 1, .descending = true },
+                .{ .column = 0, .descending = false },
+            },
+            .limit = 2,
+        };
+        var cut = resultCut(&outputs, &calls, order, false).?;
+        cut.key_types = &.{.{ .dec = spec }};
+        const ids = (try resultLimitGroupsWithCut(arena, &table, &calls, cut)).?;
+        try testing.expectEqual(@as(usize, 2), ids.len);
+        var saw0 = false;
+        var saw2 = false;
+        for (ids) |g| {
+            if (g == 0) saw0 = true;
+            if (g == 2) saw2 = true;
+        }
+        try testing.expect(saw0 and saw2);
+    }
 }

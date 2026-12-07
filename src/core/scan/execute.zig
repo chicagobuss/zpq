@@ -75,6 +75,7 @@ const keepCountTop = scan_count_cut.keepCountTop;
 const scan_rank_cut = @import("rank_cut.zig");
 const resultCut = scan_rank_cut.resultCut;
 const resultLimitGroups = scan_rank_cut.resultLimitGroups;
+const resultLimitGroupsWithCut = scan_rank_cut.resultLimitGroupsWithCut;
 const keepResultTop = scan_rank_cut.keepResultTop;
 const scan_result = @import("result.zig");
 const Timings = scan_result.Timings;
@@ -2269,13 +2270,22 @@ fn prepareAggregateWithMetas(
         // the merge it stands in for answers; the accumulators' own values stay on `gpa`. A refusal here is the
         // merge's, which the one-worker rerun goes without.
         const lists = if (args.merge_memory) |m| m.allocator() else gpa;
-        const result_cut = resultCut(group_outputs.?, agg_calls, args.result_order, args.unordered);
         const out_tables: []expr_agg.GroupTable = if (use_blocks)
             merged_parts
         else if (dense_merged) blk: {
             for (group_tables) |gt| if (gt.groupCount() > 0) break :blk all_tables;
             break :blk all_tables[n_tables..];
         } else group_tables;
+        var key_types = try gpa.alloc(KeyType, keys.len);
+        defer gpa.free(key_types);
+        for (keys, 0..) |key_expr, idx| {
+            key_types[idx] = keyTypeFromExpr(key_expr);
+        }
+        var result_cut = resultCut(group_outputs.?, agg_calls, args.result_order, args.unordered);
+        if (result_cut) |*rc| {
+            rc.key_types = key_types;
+            rc.fixed_keys = if (spilled) fixed_stride != 0 else out_tables[0].fixed_stride != 0;
+        }
         // An answer cut to its first rows by a COUNT, descending, merges only the groups that could make the cut.
         if (result_cut == null or !result_cut.?.ranking_first)
             try premergeLargeDistinctSets(gpa, arena, lists, out_tables, agg_calls, n_workers);
@@ -2302,15 +2312,10 @@ fn prepareAggregateWithMetas(
         else if (dense_direct) |d|
             try agg_dense.reached(arena, d, dense_cut)
         else if (n_workers == 1 and candidates == null and out_tables.len == 1)
-            try resultLimitGroups(
-                arena,
-                &out_tables[0],
-                group_outputs.?,
-                agg_calls,
-                args.result_order,
-                args.unordered,
-                null,
-            )
+            if (result_cut) |rc|
+                try resultLimitGroupsWithCut(arena, &out_tables[0], agg_calls, rc)
+            else
+                null
         else
             null;
         var total_group_refs: usize = 0;
@@ -2347,12 +2352,6 @@ fn prepareAggregateWithMetas(
         const group_refs = group_refs_buf[0..ref_i];
 
         const outputs = group_outputs.?;
-
-        var key_types = try gpa.alloc(KeyType, keys.len);
-        defer gpa.free(key_types);
-        for (keys, 0..) |key_expr, idx| {
-            key_types[idx] = keyTypeFromExpr(key_expr);
-        }
 
         const col_types = try arena.alloc(GroupColType, outputs.len);
         for (outputs, col_types) |out, *ct| ct.* = switch (out.source) {

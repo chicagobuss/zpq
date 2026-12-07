@@ -361,13 +361,18 @@ fn mergeResultCutInner(
         gi.* = gop.value.*;
     }
 
-    var heap = RankHeap.initContext(cut.descending);
+    var heap = RankHeap.initContext(cut.rankContext());
     defer heap.deinit(sa);
     const k = @min(cut.k, groups.items.len);
     try heap.ensureTotalCapacity(sa, k);
     for (groups.items, 0..) |g, gi| {
         const value = try rankValue(g.rank, calls[cut.a_idx]);
-        pushRank(&heap, sa, k, .{ .value = value, .first = g.first, .g = @intCast(gi) });
+        pushRank(&heap, sa, k, .{
+            .value = value,
+            .key = if (cut.tie_len > 0) g.key else &.{},
+            .first = g.first,
+            .g = @intCast(gi),
+        });
     }
 
     // The kept groups' state, merged from just their refs.

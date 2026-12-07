@@ -6,10 +6,14 @@
 //! the route the default chose, the gather above all: its answers differ from the serial heap's on damaged input, and
 //! that is fixed for 0.7.0.
 //!
-//! The measured support (the granite map of the forced route, 168 cells at keeps 10 to 1,000,000, jobs 2 and 16, OFFSET
-//! none and half the keep, six key and projection families, a 10M-row input, 8 GB): a strict win at every one of the 48
-//! cells at keep 100,000 and 1,000,000, none at or below 65,536, nothing sampled between. Those are the bounds below; a
-//! keep in the unsampled band stays on the heap, and no crossover is inferred in it.
+//! The measured support covers two regimes over the serial routes:
+//! - Bounded keeps (`LIMIT` set): the granite map of the forced route (168 cells at keeps 10 to 1,000,000, jobs 2 and
+//!   16, OFFSET none and half the keep, six key and projection families, a 10M-row input, 8 GB) showed a strict win at
+//!   every one of the 48 cells at keep 100,000 and 1,000,000, none at or below 65,536, nothing sampled between. Those
+//!   are the bounds below; a keep in the unsampled band stays on the heap, and no crossover is inferred in it.
+//! - Unlimited plain-row `ORDER BY` (no `LIMIT`, replacing `row_full`): crossover sweeps from 100 to 10M rows (filtered
+//!   and unfiltered, numeric and string keys, jobs 2 and 16) cross over near 500 rows and win cleanly by 10,000 rows
+//!   (`full_rows_min`) across all tested shapes with at least two row-group workers.
 //!
 //! Funding comes second, not first: the run is chosen only for as many workers as the ledger funds (`fundedWorkers`),
 //! and not at all with fewer than two. A run that still fails replays the serial heap (`rank.rankAndGatherWith`), so
@@ -30,6 +34,8 @@ pub const baseline_keep_max: usize = 1_000_000;
 /// The fewest input rows per kept row admitted by W2 lifted bounded admission (and baseline 10x).
 pub const rows_per_keep: usize = 2;
 pub const baseline_rows_per_keep: usize = 10;
+/// The fewest non-pruned input rows admitted for an unlimited plain-row ORDER BY (`row_full`).
+pub const full_rows_min: usize = 10_000;
 /// The fewest workers of a win in the map (jobs 2). One worker was never timed.
 pub const workers_min: usize = 2;
 
@@ -449,7 +455,8 @@ pub fn fundedWorkers(g: Geometry, keep: usize, want: usize, threads: usize, budg
 pub const Input = struct {
     /// A force knob or the legacy switch is set: the executor chooses nothing.
     disabled: bool,
-    /// Restore original `baseline_keep_max` (1M) and `baseline_rows_per_keep` (10x) admission (`ZPQ_ROW_AUTO_BASELINE=1`).
+    /// Restore original bounded-only admission (`baseline_keep_max` = 1M, `baseline_rows_per_keep` = 10x, no unlimited
+    /// `row_full` admission) when `ZPQ_ROW_AUTO_BASELINE=1` is set.
     baseline_admission: bool = false,
     /// The default would run the parallel gather for this query.
     legacy_gather: bool,
@@ -466,13 +473,20 @@ pub const Input = struct {
 
 /// The workers to run on when the cost region admits the run, else null (the default's route stands).
 pub fn choose(in: Input) ?usize {
-    if (in.disabled or in.legacy_gather or !in.eligible or !in.limited) return null;
+    if (in.disabled or in.legacy_gather or !in.eligible) return null;
     if (in.geo.insufficient) return null;
-    const max_keep = if (in.baseline_admission) baseline_keep_max else keep_max;
-    const min_ratio = if (in.baseline_admission) baseline_rows_per_keep else rows_per_keep;
-    if (in.keep < keep_min or in.keep > max_keep) return null;
-    if (in.geo.heap_rows / min_ratio < in.keep) return null;
-    const want = @min(in.threads, in.geo.heap_groups);
+    const groups = if (in.limited) blk: {
+        const max_keep = if (in.baseline_admission) baseline_keep_max else keep_max;
+        const min_ratio = if (in.baseline_admission) baseline_rows_per_keep else rows_per_keep;
+        if (in.keep < keep_min or in.keep > max_keep) return null;
+        if (in.geo.heap_rows / min_ratio < in.keep) return null;
+        break :blk in.geo.heap_groups;
+    } else blk: {
+        if (in.baseline_admission) return null;
+        if (in.geo.rows < full_rows_min) return null;
+        break :blk in.geo.groups;
+    };
+    const want = @min(in.threads, groups);
     if (want < workers_min) return null;
     const funded = fundedWorkers(in.geo, in.keep, want, in.threads, in.budget);
     return if (funded >= workers_min) funded else null;
@@ -536,10 +550,73 @@ test "the cost region is the measured keeps, both sides of each bound" {
     var over_half = input(5_000_001);
     over_half.legacy_gather = false;
     try t.expect(choose(over_half) == null);
+    // Unlimited plain-row ORDER BY is admitted at >= full_rows_min when funded, and declined under baseline_admission.
     var full = input(std.math.maxInt(usize));
     full.legacy_gather = false;
     full.limited = false;
+    try t.expectEqual(@as(?usize, 10), choose(full));
+    full.baseline_admission = true;
     try t.expect(choose(full) == null);
+}
+
+test "unlimited plain-row ORDER BY admission respects row floor, workers, metadata, and ledger funding" {
+    const t = std.testing;
+    var full = input(std.math.maxInt(usize));
+    full.legacy_gather = false;
+    full.limited = false;
+    full.geo = .{
+        .groups = 4,
+        .rows = full_rows_min,
+        .max_rows = full_rows_min / 4,
+        .heap_groups = 4,
+        .heap_rows = full_rows_min,
+        .max_scan_bytes = 2 << 20,
+        .max_gather_bytes = 2 << 20,
+        .max_out_fixed = 16,
+        .out_cols = 2,
+    };
+    try t.expectEqual(@as(?usize, 4), choose(full));
+
+    // Below full_rows_min stays on row_full.
+    var tiny = full;
+    tiny.geo.rows = full_rows_min - 1;
+    try t.expect(choose(tiny) == null);
+
+    // Single thread or single non-pruned row group stays on row_full.
+    var one_thread = full;
+    one_thread.threads = 1;
+    try t.expect(choose(one_thread) == null);
+    var one_rg = full;
+    one_rg.geo.groups = 1;
+    try t.expect(choose(one_rg) == null);
+
+    // Insufficient footer metadata, disabled knob, legacy_gather, or ineligible query stay on row_full.
+    var insuff = full;
+    insuff.geo.insufficient = true;
+    try t.expect(choose(insuff) == null);
+    var off = full;
+    off.disabled = true;
+    try t.expect(choose(off) == null);
+    var inelig = full;
+    inelig.eligible = false;
+    try t.expect(choose(inelig) == null);
+
+    // Funding caps workers to what the ledger holds and declines when fewer than 2 workers fit.
+    var big = input(std.math.maxInt(usize));
+    big.legacy_gather = false;
+    big.limited = false;
+    const two = runBytes(big.geo, big.keep, 2, 2);
+    const ten = runBytes(big.geo, big.keep, 10, 10);
+    try t.expect(two > 0 and ten > two);
+    big.budget = ten;
+    try t.expectEqual(@as(?usize, 10), choose(big));
+    big.budget = ten - 1;
+    const mid = choose(big);
+    try t.expect(mid != null and mid.? < 10 and mid.? >= 2);
+    big.budget = two;
+    try t.expectEqual(@as(?usize, 2), choose(big));
+    big.budget = two - 1;
+    try t.expect(choose(big) == null);
 }
 
 test "the cost region keeps the default's route, the force knobs and ineligible shapes out" {

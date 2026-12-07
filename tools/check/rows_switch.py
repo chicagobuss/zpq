@@ -478,9 +478,97 @@ def auto_checks(binary, workdir, rows_path):
                 within_ledger(second, where)
             checks += 1
 
-    # The full sort has no region of its own, only the refused heap's replacement: the 32 MB case, three runs, on the
-    # executor's own choice. Legacy is refused; the run answers at the identical budget with its ledger within the
-    # limit; legacy with memory enough prints the same bytes. Where the heap answers, nothing changes.
+    # Unlimited plain-row ORDER BY (no LIMIT) is admitted from full_rows_min (10,000) non-pruned rows on >= 2 funded
+    # row-group workers. Verify both sides of full_rows_min, thread/RG floors, baseline rollback, damaged-input error
+    # parity, and tight-budget behavior.
+    for n_rows, want_run in ((9_999, False), (10_000, True)):
+        p_edge = workdir / f"full_edge_{n_rows}.parquet"
+        if not p_edge.exists():
+            tbl = pa.table({
+                "id": pa.array(range(n_rows), type=pa.int64()),
+                "k": pa.array([(i * 2654435761) % 100_000 for i in range(n_rows)], type=pa.int64()),
+            })
+            pq.write_table(tbl, p_edge, row_group_size=2500)
+        edge_sql = "SELECT id, k FROM '{path}' ORDER BY k"
+        for jobs in (2, 16):
+            first = run(binary, p_edge, edge_sql, jobs, legacy)
+            second = run(binary, p_edge, edge_sql, jobs, {})
+            need(first.answered and second.answered and first.out == second.out, f"full_edge {n_rows} -j{jobs}: bytes")
+            if want_run:
+                need({"row_run", "row_run_full"} <= second.paths and "row_full" not in second.paths
+                     and "row_run_fallback" not in second.paths, f"full_edge {n_rows} -j{jobs}: {sorted(second.paths)}")
+                within_ledger(second, f"full_edge {n_rows} -j{jobs}")
+            else:
+                need(route_of(first) == route_of(second) == ["row_full"] and "row_run" not in second.paths,
+                     f"full_edge {n_rows} -j{jobs}: {sorted(second.paths)}")
+            checks += 1
+
+    full_big_sql = "SELECT id, k, v FROM '{path}' ORDER BY k"
+    full_rich = run(binary, big, full_big_sql, 2, legacy, "4GB")
+    need(full_rich.answered and route_of(full_rich) == ["row_full"], "bigclean full legacy at 4 GB")
+    for jobs in (1, 2, 16):
+        first = run(binary, big, full_big_sql, jobs, legacy)
+        second = run(binary, big, full_big_sql, jobs, {})
+        need(first.answered and second.answered and first.out == second.out == full_rich.out, f"bigclean full -j{jobs}: bytes")
+        if jobs < 2:
+            need(route_of(second) == ["row_full"] and "row_run" not in second.paths,
+                 f"bigclean full -j1: {sorted(second.paths)}")
+        else:
+            need({"row_run", "row_run_full"} <= second.paths and "row_full" not in second.paths
+                 and "row_run_fallback" not in second.paths, f"bigclean full -j{jobs}: {sorted(second.paths)}")
+            within_ledger(second, f"bigclean full -j{jobs}")
+        checks += 1
+    for env_override in ({"ZPQ_ROW_AUTO_BASELINE": "1"}, {"ZPQ_TOPN_GATHER": "0"}, legacy):
+        out_ctl = run(binary, big, full_big_sql, 2, env_override)
+        need(out_ctl.answered and out_ctl.out == full_rich.out and route_of(out_ctl) == ["row_full"]
+             and "row_run" not in out_ctl.paths, f"bigclean full {env_override}: {sorted(out_ctl.paths)}")
+        checks += 1
+
+    # Single non-pruned RG stays on row_full; unfiltered multi-RG (even sorted) admits row_run_full.
+    full_stats_sql = "SELECT id, k, v FROM '{path}'{where} ORDER BY k"
+    for name, where, want_run in (("bigstats", "", True), ("bigstats", " WHERE id < 100000", False), ("bigsorted", "", True)):
+        statistics = made(workdir, name, big=True)
+        for jobs in (2, 16):
+            first = run(binary, statistics, full_stats_sql.replace("{where}", where), jobs, legacy)
+            second = run(binary, statistics, full_stats_sql.replace("{where}", where), jobs, {})
+            need(first.answered and second.answered and first.out == second.out, f"full {name}{where} -j{jobs}: bytes")
+            if want_run:
+                need({"row_run", "row_run_full"} <= second.paths and "row_full" not in second.paths,
+                     f"full {name}{where} -j{jobs}: {sorted(second.paths)}")
+                within_ledger(second, f"full {name}{where} -j{jobs}")
+            else:
+                need(route_of(second) == ["row_full"] and "row_run" not in second.paths,
+                     f"full {name}{where} -j{jobs}: {sorted(second.paths)}")
+            checks += 1
+
+    # Damaged-input first-error parity on unlimited ORDER BY.
+    for name, column in (("bigevicted", "v"), ("bigdecimal", "d")):
+        dmg_sql = f"SELECT id, {column} FROM '{{path}}' ORDER BY k"
+        damaged = made(workdir, name, big=True)
+        for jobs in (2, 16):
+            first = run(binary, damaged, dmg_sql, jobs, legacy)
+            second = run(binary, damaged, dmg_sql, jobs, {})
+            need(first.error is not None and not first.out, f"full {name}: legacy did not raise")
+            need(fingerprint(first) == fingerprint(second), f"full {name} -j{jobs}: {first.error} against {second.error}")
+            checks += 1
+
+    # Tight-budget sweep on unlimited ORDER BY: legacy answer never becomes refusal, bytes match, ledger within limit.
+    for budget in ("32MB", "64MB", "128MB", "256MB", "512MB"):
+        for jobs in (2, 16):
+            first = run(binary, big, full_big_sql, jobs, legacy, budget)
+            second = run(binary, big, full_big_sql, jobs, {}, budget)
+            where = f"full auto at {budget} -j{jobs}"
+            if first.answered:
+                need(second.answered and second.out == first.out == full_rich.out, f"{where}: a legacy answer became {second.error}")
+            else:
+                need(refused(first), f"{where}: legacy failed for another reason: {first.error}")
+                need(refused(second) or (second.answered and second.out == full_rich.out), f"{where}: {second.error}")
+            if second.answered:
+                within_ledger(second, where)
+            checks += 1
+
+    # `rows.parquet` has dictionary-encoded strings without distinct_count (`geo.insufficient`), so up-front admission
+    # declines and exercises both the 128 MB `row_full` control and the 32 MB refused-heap recovery path.
     rich = {j: run(binary, rows_path, FULL, j, legacy, "512MB") for j in (1, 2, 16)}
     for j in (1, 2, 16):
         first = run(binary, rows_path, FULL, j, legacy, "32MB")

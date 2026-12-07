@@ -16,6 +16,7 @@ const std = @import("std");
 const c = @import("liteparser_c");
 const sql_parser = @import("sql_parser.zig");
 const sql_setops = @import("sql_setops.zig");
+const sql_windows = @import("sql_windows.zig");
 const stack_guard = @import("../stack_guard.zig");
 
 pub const RelationId = u16;
@@ -245,6 +246,44 @@ pub fn analyze(
     defer c.arena_destroy(lp);
 
     var error_msg: [*c]const u8 = null;
+    const whole = sql_windows.clauses(parser_text);
+    if (whole.qualify) |q_at| {
+        if ((whole.order orelse q_at) < q_at or (whole.tail orelse q_at) < q_at) {
+            return decline("unsupported_top_level_clause");
+        }
+        const q_end = whole.order orelse whole.tail orelse parser_text.len;
+        const qualify_text = std.mem.trim(u8, parser_text[q_at + "qualify".len .. q_end], " \t\r\n;");
+        if (qualify_text.len == 0) return decline("unsupported_syntax");
+        const stripped_sql = std.fmt.allocPrintSentinel(
+            arena,
+            "{s} {s}",
+            .{ parser_text[0..q_at], parser_text[q_end..] },
+            0,
+        ) catch return decline("out_of_memory");
+        const stmts = sql_parser.parseAll(stripped_sql.ptr, lp, &error_msg, admit) catch
+            return decline("parse_refused");
+        if (stmts == null or stmts.*.count != 1) return decline("not_single_select");
+        const root: *c.LpNode = stmts.*.items[0] orelse return decline("not_single_select");
+        if (root.kind != c.LP_STMT_SELECT) return decline("not_select_stmt");
+
+        const wrapped = std.fmt.allocPrintSentinel(arena, "SELECT {s} FROM t", .{qualify_text}, 0) catch
+            return decline("out_of_memory");
+        const pstmts = sql_parser.parseAll(wrapped.ptr, lp, &error_msg, admit) catch
+            return decline("parse_refused");
+        if (pstmts == null or pstmts.*.count != 1) return decline("unsupported_syntax");
+        const proot: *c.LpNode = pstmts.*.items[0] orelse return decline("unsupported_syntax");
+        if (proot.kind != c.LP_STMT_SELECT or proot.u.select.result_columns.count != 1) {
+            return decline("unsupported_syntax");
+        }
+        const prc: *c.LpNode = proot.u.select.result_columns.items[0] orelse return decline("unsupported_syntax");
+        const qualify_node: *c.LpNode = if (prc.kind == c.LP_RESULT_COLUMN)
+            prc.u.result_column.expr orelse return decline("unsupported_syntax")
+        else
+            prc;
+        return tryRule1Qualify(arena, root, qualify_node, provider) orelse
+            decline("no_applicable_stage_boundary_pattern");
+    }
+
     const stmts = sql_parser.parseAll(parser_text.ptr, lp, &error_msg, admit) catch
         return decline("parse_refused");
     if (stmts == null or stmts.*.count != 1) return decline("not_single_select");
@@ -290,7 +329,7 @@ fn hasExcludedTopKeyword(sql: []const u8) bool {
         }
         if (sql_setops.startsWord(sql, i)) {
             const w = sql_setops.wordAt(sql, i);
-            if (depth == 0 and (sql_setops.eql(w, "qualify") or sql_setops.eql(w, "rollup") or
+            if (depth == 0 and (sql_setops.eql(w, "rollup") or
                 sql_setops.eql(w, "cube") or sql_setops.eql(w, "grouping") or sql_setops.eql(w, "returning")))
             {
                 return true;
@@ -638,10 +677,25 @@ fn findOrderAlias(
     return null;
 }
 
+const QualifyAliasScope = struct {
+    meta: TableMeta,
+    items: []const BoundSelectItem,
+};
+
 fn bindExpr(
     arena: std.mem.Allocator,
     node: *const c.LpNode,
     schema: BoundSchema,
+    guard: stack_guard.Guard,
+) BindError!*const BoundExpr {
+    return bindExprWith(arena, node, schema, null, guard);
+}
+
+fn bindExprWith(
+    arena: std.mem.Allocator,
+    node: *const c.LpNode,
+    schema: BoundSchema,
+    qualify_scope: ?QualifyAliasScope,
     guard: stack_guard.Guard,
 ) BindError!*const BoundExpr {
     if (!guard.ok()) return error.QueryTooDeep;
@@ -659,6 +713,24 @@ fn bindExpr(
             const col_name = spanOrEmpty(cr.column);
             if (col_name.len == 0) return error.UnboundColumn;
             const tbl_opt: ?[]const u8 = if (cr.table != null) spanOrEmpty(cr.table) else null;
+
+            // In QUALIFY, a base table column wins over a SELECT alias (matching sql_windows.substituteAliases);
+            // otherwise bind the last matching SELECT explicit alias by exact case.
+            if (qualify_scope) |qs| {
+                if (tbl_opt == null and !qs.meta.hasColIgnoreCase(col_name)) {
+                    var at = qs.items.len;
+                    while (at > 0) {
+                        at -= 1;
+                        const it = qs.items[at];
+                        if (it.explicit_alias and std.ascii.eqlIgnoreCase(it.out_name, col_name)) {
+                            if (std.mem.indexOfScalar(u8, it.out_name, '"') != null) return error.UnsupportedSyntax;
+                            if (!std.mem.eql(u8, it.out_name, col_name)) return error.UnboundColumn;
+                            return it.expr;
+                        }
+                    }
+                    return error.UnboundColumn;
+                }
+            }
 
             const ord = try findColStrict(schema, tbl_opt, col_name);
             const cmeta = schema.cols[ord];
@@ -681,7 +753,7 @@ fn bindExpr(
             const opd: *const c.LpNode = uo.operand orelse return error.UnsupportedSyntax;
             out.* = .{ .unary = .{
                 .op = uo.op,
-                .operand = try bindExpr(arena, opd, schema, guard),
+                .operand = try bindExprWith(arena, opd, schema, qualify_scope, guard),
             } };
             return out;
         },
@@ -690,13 +762,13 @@ fn bindExpr(
             const ln: *const c.LpNode = b.left orelse return error.UnsupportedSyntax;
             const rn: *const c.LpNode = b.right orelse return error.UnsupportedSyntax;
             const esc: ?*const BoundExpr = if (b.escape != null)
-                try bindExpr(arena, b.escape, schema, guard)
+                try bindExprWith(arena, b.escape, schema, qualify_scope, guard)
             else
                 null;
             out.* = .{ .binary = .{
                 .op = b.op,
-                .left = try bindExpr(arena, ln, schema, guard),
-                .right = try bindExpr(arena, rn, schema, guard),
+                .left = try bindExprWith(arena, ln, schema, qualify_scope, guard),
+                .right = try bindExprWith(arena, rn, schema, qualify_scope, guard),
                 .escape = esc,
             } };
             return out;
@@ -708,9 +780,9 @@ fn bindExpr(
             const hi: *const c.LpNode = bt.high orelse return error.UnsupportedSyntax;
             out.* = .{ .between = .{
                 .is_not = bt.is_not != 0,
-                .expr = try bindExpr(arena, en, schema, guard),
-                .low = try bindExpr(arena, lo, schema, guard),
-                .high = try bindExpr(arena, hi, schema, guard),
+                .expr = try bindExprWith(arena, en, schema, qualify_scope, guard),
+                .low = try bindExprWith(arena, lo, schema, qualify_scope, guard),
+                .high = try bindExprWith(arena, hi, schema, qualify_scope, guard),
             } };
             return out;
         },
@@ -722,11 +794,11 @@ fn bindExpr(
             const vals = try arena.alloc(*const BoundExpr, cnt);
             for (0..cnt) |i| {
                 const vn: *const c.LpNode = iv.values.items[i] orelse return error.UnsupportedSyntax;
-                vals[i] = try bindExpr(arena, vn, schema, guard);
+                vals[i] = try bindExprWith(arena, vn, schema, qualify_scope, guard);
             }
             out.* = .{ .in_list = .{
                 .is_not = iv.is_not != 0,
-                .expr = try bindExpr(arena, en, schema, guard),
+                .expr = try bindExprWith(arena, en, schema, qualify_scope, guard),
                 .values = vals,
             } };
             return out;
@@ -734,7 +806,7 @@ fn bindExpr(
         c.LP_EXPR_CAST => {
             const en: *const c.LpNode = node.u.cast.expr orelse return error.UnsupportedSyntax;
             out.* = .{ .cast = .{
-                .expr = try bindExpr(arena, en, schema, guard),
+                .expr = try bindExprWith(arena, en, schema, qualify_scope, guard),
                 .type_name = spanOrEmpty(node.u.cast.type_name),
             } };
             return out;
@@ -742,17 +814,17 @@ fn bindExpr(
         c.LP_EXPR_CASE => {
             const cs = node.u.case_;
             const opd: ?*const BoundExpr = if (cs.operand != null)
-                try bindExpr(arena, cs.operand, schema, guard)
+                try bindExprWith(arena, cs.operand, schema, qualify_scope, guard)
             else
                 null;
             const wcnt: usize = @intCast(cs.when_exprs.count);
             const whens = try arena.alloc(*const BoundExpr, wcnt);
             for (0..wcnt) |i| {
                 const wn: *const c.LpNode = cs.when_exprs.items[i] orelse return error.UnsupportedSyntax;
-                whens[i] = try bindExpr(arena, wn, schema, guard);
+                whens[i] = try bindExprWith(arena, wn, schema, qualify_scope, guard);
             }
             const els: ?*const BoundExpr = if (cs.else_expr != null)
-                try bindExpr(arena, cs.else_expr, schema, guard)
+                try bindExprWith(arena, cs.else_expr, schema, qualify_scope, guard)
             else
                 null;
             out.* = .{ .case_ = .{ .operand = opd, .when_exprs = whens, .else_expr = els } };
@@ -764,7 +836,7 @@ fn bindExpr(
             const args = try arena.alloc(*const BoundExpr, acnt);
             for (0..acnt) |i| {
                 const an: *const c.LpNode = f.args.items[i] orelse return error.UnsupportedSyntax;
-                args[i] = try bindExpr(arena, an, schema, guard);
+                args[i] = try bindExprWith(arena, an, schema, qualify_scope, guard);
             }
             var win_opt: ?BoundWinSpec = null;
             if (f.over != null) {
@@ -775,7 +847,7 @@ fn bindExpr(
                 const pby = try arena.alloc(*const BoundExpr, pcnt);
                 for (0..pcnt) |pi| {
                     const pn: *const c.LpNode = wd.partition_by.items[pi] orelse return error.UnsupportedSyntax;
-                    pby[pi] = try bindExpr(arena, pn, schema, guard);
+                    pby[pi] = try bindExprWith(arena, pn, schema, qualify_scope, guard);
                 }
                 const ocnt: usize = @intCast(wd.order_by.count);
                 const oby = try arena.alloc(BoundOrderTerm, ocnt);
@@ -785,7 +857,7 @@ fn bindExpr(
                     const ot = ot_n.u.order_term;
                     const oe: *const c.LpNode = ot.expr orelse return error.UnsupportedSyntax;
                     oby[oi] = .{
-                        .expr = try bindExpr(arena, oe, schema, guard),
+                        .expr = try bindExprWith(arena, oe, schema, qualify_scope, guard),
                         .direction = ot.direction,
                         .nulls = ot.nulls,
                     };
@@ -999,16 +1071,57 @@ fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColType {
 }
 
 fn winExprMayFault(expr: *const BoundExpr, src: TableSource) bool {
-    if (expr.* == .func) {
-        const f = expr.func;
-        if (f.win != null and std.ascii.eqlIgnoreCase(f.name, "sum")) {
-            if (f.has_filter or f.distinct or f.args.len != 1 or f.args[0].* != .col_ref) return true;
-            const cm = src.meta.cols[f.args[0].col_ref.ordinal];
-            if (!winSumSafe(cm, src.meta.num_rows)) return true;
-            for (f.win.?.partition_by) |p| if (boundExprMayFault(p, false)) return true;
-            for (f.win.?.order_by) |o| if (boundExprMayFault(o.expr, false)) return true;
+    switch (expr.*) {
+        .unary => |u| {
+            if (u.op == c.LP_UOP_MINUS and u.operand.* != .lit) return true;
+            if (u.op != c.LP_UOP_NOT and u.op != c.LP_UOP_PLUS and u.op != c.LP_UOP_MINUS) return true;
+            return winExprMayFault(u.operand, src);
+        },
+        .binary => |b| {
+            switch (b.op) {
+                c.LP_OP_AND,
+                c.LP_OP_OR,
+                c.LP_OP_EQ,
+                c.LP_OP_NE,
+                c.LP_OP_LT,
+                c.LP_OP_LE,
+                c.LP_OP_GT,
+                c.LP_OP_GE,
+                c.LP_OP_IS,
+                c.LP_OP_ISNOT,
+                => return winExprMayFault(b.left, src) or winExprMayFault(b.right, src),
+                else => {},
+            }
+        },
+        .between => |bt| return winExprMayFault(bt.expr, src) or
+            winExprMayFault(bt.low, src) or
+            winExprMayFault(bt.high, src),
+        .in_list => |iv| {
+            if (winExprMayFault(iv.expr, src)) return true;
+            for (iv.values) |v| if (winExprMayFault(v, src)) return true;
             return false;
-        }
+        },
+        .func => |f| {
+            if (f.win != null and std.ascii.eqlIgnoreCase(f.name, "sum")) {
+                if (f.has_filter or f.distinct or f.args.len != 1 or f.args[0].* != .col_ref) return true;
+                const cm = src.meta.cols[f.args[0].col_ref.ordinal];
+                if (!winSumSafe(cm, src.meta.num_rows)) return true;
+                for (f.win.?.partition_by) |p| if (boundExprMayFault(p, false)) return true;
+                for (f.win.?.order_by) |o| if (boundExprMayFault(o.expr, false)) return true;
+                return false;
+            }
+            if (f.win != null and std.ascii.eqlIgnoreCase(f.name, "avg")) {
+                if (f.has_filter or f.distinct or f.args.len != 1 or f.args[0].* != .col_ref) return true;
+                const cm = src.meta.cols[f.args[0].col_ref.ordinal];
+                const ok_type = (cm.col_type.isSignedInt() and src.meta.num_rows <= std.math.maxInt(u32) - 1) or
+                    cm.col_type == .float32 or cm.col_type == .float64;
+                if (!ok_type) return true;
+                for (f.win.?.partition_by) |p| if (boundExprMayFault(p, false)) return true;
+                for (f.win.?.order_by) |o| if (boundExprMayFault(o.expr, false)) return true;
+                return false;
+            }
+        },
+        else => {},
     }
     return boundExprMayFault(expr, false);
 }
@@ -1034,6 +1147,11 @@ fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
                 c.LP_OP_IS,
                 c.LP_OP_ISNOT,
                 => {},
+                c.LP_OP_MOD => {
+                    if (b.left.* != .col_ref or !b.left.col_ref.col_type.isSignedInt()) break :blk true;
+                    if (b.right.* != .lit or b.right.lit != .int_val) break :blk true;
+                    if (b.right.lit.int_val == 0 or b.right.lit.int_val == -1) break :blk true;
+                },
                 c.LP_OP_LIKE => {
                     if (b.right.* != .lit or b.right.lit != .str_val) break :blk true;
                     if (b.escape != null) break :blk true;
@@ -1775,6 +1893,171 @@ fn bindErrorReason(err: anyerror) []const u8 {
 // Rule 1: Partition-constant predicate pushdown (D19)
 // ---------------------------------------------------------------------------
 
+fn intersectWindowPartitions(
+    arena: std.mem.Allocator,
+    win_nodes: []const *const BoundExpr,
+    out: *std.ArrayList(*const BoundExpr),
+) ?[]const u8 {
+    for (win_nodes, 0..) |wn, wi| {
+        const win = wn.func.win orelse return "unsupported_syntax";
+        if (win.has_named_spec) return "unsupported_syntax";
+        if (win.partition_by.len == 0) return "unpartitioned_live_window";
+        if (wi == 0) {
+            for (win.partition_by) |pe| out.append(arena, pe) catch return "out_of_memory";
+        } else {
+            var k: usize = out.items.len;
+            while (k > 0) {
+                k -= 1;
+                var found = false;
+                for (win.partition_by) |pe| {
+                    if (boundExprEqual(out.items[k], pe)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) _ = out.orderedRemove(k);
+            }
+        }
+    }
+    if (out.items.len == 0) return "incompatible_live_window_partitions";
+    return null;
+}
+
+fn tryRule1Qualify(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    qualify_node: *c.LpNode,
+    provider: SchemaProvider,
+) ?Decision {
+    if (root.kind != c.LP_STMT_SELECT) return null;
+    const guard = stack_guard.Guard.start();
+    const sel = root.u.select;
+
+    if (sel.with != null or sel.group_by.count > 0 or sel.having != null or
+        sel.distinct != 0 or sel.window_defs.count > 0)
+    {
+        return decline("outer_has_grouping_or_distinct");
+    }
+
+    const src = bindBaseSource(arena, root, null, 0, provider) orelse
+        return decline("inner_source_not_base_table");
+
+    const in_where: ?*const BoundExpr = if (sel.where != null)
+        bindExpr(arena, sel.where, src.schema, guard) catch |e| return decline(bindErrorReason(e))
+    else
+        null;
+    if (in_where != null) {
+        if (boundContainsWindow(in_where.?)) return decline("unsupported_syntax");
+        if (boundExprMayFault(in_where.?, false)) return decline("inner_expr_may_fault");
+    }
+
+    const sel_items = bindSelectList(arena, sel.result_columns, src.schema, guard, false, true) catch |e|
+        return decline(bindErrorReason(e));
+    if (hasDuplicateOutputNames(sel_items)) return decline("duplicate_output_column");
+
+    var win_nodes: std.ArrayList(*const BoundExpr) = .empty;
+    for (sel_items) |it| {
+        if (winExprMayFault(it.expr, src)) return decline("inner_expr_may_fault");
+        collectBoundWindows(arena, it.expr, &win_nodes) catch return decline("out_of_memory");
+    }
+
+    const q_scope: QualifyAliasScope = .{ .meta = src.meta, .items = sel_items };
+    const qualify_bound = bindExprWith(arena, qualify_node, src.schema, q_scope, guard) catch |e|
+        return decline(bindErrorReason(e));
+    collectBoundWindows(arena, qualify_bound, &win_nodes) catch return decline("out_of_memory");
+
+    const os_als = buildBoundAliasesFromOuter(arena, sel_items, .bare_window_all) catch return decline("out_of_memory");
+    const os_order = bindOrderByList(arena, sel.order_by, src.schema, os_als, .bare_window_all, guard) catch |e|
+        return decline(bindErrorReason(e));
+    for (os_order) |ot| {
+        if (winExprMayFault(ot.expr, src)) return decline("inner_expr_may_fault");
+        collectBoundWindows(arena, ot.expr, &win_nodes) catch return decline("out_of_memory");
+    }
+    const os_limit = parseLimitClause(sel.limit) catch return decline("unsupported_syntax");
+
+    if (win_nodes.items.len == 0) return null;
+    for (win_nodes.items) |wn| {
+        if (winExprMayFault(wn, src)) return decline("inner_expr_may_fault");
+    }
+
+    var common_part: std.ArrayList(*const BoundExpr) = .empty;
+    if (intersectWindowPartitions(arena, win_nodes.items, &common_part)) |reason| return decline(reason);
+
+    var conjuncts: std.ArrayList(*const BoundExpr) = .empty;
+    splitBoundAnd(arena, qualify_bound, &conjuncts) catch return decline("out_of_memory");
+
+    var pushed: std.ArrayList(*const BoundExpr) = .empty;
+    var residual: std.ArrayList(*const BoundExpr) = .empty;
+
+    for (conjuncts.items) |conj| {
+        if (boundContainsWindow(conj) or boundExprMayFault(conj, false)) {
+            residual.append(arena, conj) catch return decline("out_of_memory");
+            continue;
+        }
+        var refs: std.ArrayList(BoundRef) = .empty;
+        collectBoundRefs(arena, conj, &refs) catch return decline("out_of_memory");
+        if (refs.items.len == 0) {
+            residual.append(arena, conj) catch return decline("out_of_memory");
+            continue;
+        }
+        var ok_part = true;
+        for (refs.items) |r| {
+            const ref_expr: BoundExpr = .{ .col_ref = r };
+            var in_common = false;
+            for (common_part.items) |cp| {
+                if (boundExprEqual(&ref_expr, cp)) {
+                    in_common = true;
+                    break;
+                }
+            }
+            if (!in_common) {
+                ok_part = false;
+                break;
+            }
+        }
+        if (ok_part) {
+            pushed.append(arena, conj) catch return decline("out_of_memory");
+        } else {
+            residual.append(arena, conj) catch return decline("out_of_memory");
+        }
+    }
+    if (pushed.items.len == 0) return decline("no_partition_constant_conjunct");
+    for (residual.items) |rcj| {
+        if (winExprMayFault(rcj, src)) return decline("outer_where_may_fault_reorder");
+    }
+
+    var out_buf: std.ArrayList(u8) = .empty;
+    const ow = aw(arena, &out_buf);
+    ow.writeAll("SELECT ") catch return decline("out_of_memory");
+    writeBoundSelectItems(ow, sel_items, .{}, false) catch return decline("unsupported_syntax");
+    ow.writeAll(" FROM ") catch return decline("out_of_memory");
+    writeSingleQuoted(ow, src.path) catch return decline("out_of_memory");
+    ow.writeAll(" WHERE ") catch return decline("out_of_memory");
+    if (in_where) |iwh| {
+        ow.writeByte('(') catch return decline("out_of_memory");
+        writeBoundExpr(ow, iwh, .{}) catch return decline("unsupported_syntax");
+        ow.writeAll(") AND ") catch return decline("out_of_memory");
+    }
+    for (pushed.items, 0..) |pc, i| {
+        if (i > 0) ow.writeAll(" AND ") catch return decline("out_of_memory");
+        writeBoundExpr(ow, pc, .{}) catch return decline("unsupported_syntax");
+    }
+    if (residual.items.len > 0) {
+        ow.writeAll(" QUALIFY ") catch return decline("out_of_memory");
+        for (residual.items, 0..) |rcj, i| {
+            if (i > 0) ow.writeAll(" AND ") catch return decline("out_of_memory");
+            writeBoundExpr(ow, rcj, .{}) catch return decline("unsupported_syntax");
+        }
+    }
+    writeBoundTail(ow, os_order, os_limit, .{}) catch return decline("unsupported_syntax");
+
+    return .{
+        .rule = .window_partition_constant_predicate_pushdown,
+        .reason = "pushed_partition_constant_qualify_predicate_below_windows",
+        .action = .{ .rewritten_sql = .{ .sql = out_buf.items, .preserve_required_i64 = false } },
+    };
+}
+
 fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, provider: SchemaProvider) ?Decision {
     const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
     if (env.inner.kind != c.LP_STMT_SELECT) return null;
@@ -1845,27 +2128,7 @@ fn tryRule1(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
 
     // Compute intersection of all live window PARTITION BY bound expression sets.
     var common_part: std.ArrayList(*const BoundExpr) = .empty;
-    for (win_nodes.items, 0..) |wn, wi| {
-        const win = wn.func.win orelse return decline("unsupported_syntax");
-        if (win.partition_by.len == 0) return decline("unpartitioned_live_window");
-        if (wi == 0) {
-            for (win.partition_by) |pe| common_part.append(arena, pe) catch return decline("out_of_memory");
-        } else {
-            var k: usize = common_part.items.len;
-            while (k > 0) {
-                k -= 1;
-                var found = false;
-                for (win.partition_by) |pe| {
-                    if (boundExprEqual(common_part.items[k], pe)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) _ = common_part.orderedRemove(k);
-            }
-        }
-    }
-    if (common_part.items.len == 0) return decline("incompatible_live_window_partitions");
+    if (intersectWindowPartitions(arena, win_nodes.items, &common_part)) |reason| return decline(reason);
 
     // Partition outer WHERE conjuncts: push conjuncts whose outer column refs all resolve into `common_part`.
     var conjuncts: std.ArrayList(*const BoundExpr) = .empty;
@@ -3661,6 +3924,71 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
     try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, r1_q.rule.?);
     try T.expect(std.mem.indexOf(u8, r1_q.action.?.rewritten_sql.sql, "\"\"\"") == null);
     try T.expect(std.mem.indexOf(u8, r1_q.action.?.rewritten_sql.sql, "AS \"rn\"") != null);
+
+    // Top-level QUALIFY Rule 1: pushes partition-constant conjuncts (incl. avg(), IN, %, IS NULL OR, inline window).
+    const q_avg = analyze(
+        a,
+        "SELECT k_nn, v_small, avg(v_small) OVER (PARTITION BY k_nn) AS m, " ++
+            "row_number() OVER (PARTITION BY k_nn ORDER BY x_col DESC) AS rn " ++
+            "FROM 't.parquet' QUALIFY rn = 1 AND k_nn < 100 ORDER BY k_nn",
+        prov,
+        .{},
+    );
+    try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, q_avg.rule.?);
+    try T.expect(std.mem.indexOf(u8, q_avg.action.?.rewritten_sql.sql, "WHERE (\"k_nn\" < 100) QUALIFY ") != null);
+
+    const q_mod = analyze(
+        a,
+        "SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+            "FROM 't.parquet' QUALIFY rn = 1 AND k_nn % 100 = 7 ORDER BY k_nn",
+        prov,
+        .{},
+    );
+    try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, q_mod.rule.?);
+    try T.expect(std.mem.indexOf(u8, q_mod.action.?.rewritten_sql.sql, "WHERE ((\"k_nn\" % 100) = 7)") != null);
+
+    const q_inline = analyze(
+        a,
+        "SELECT k_nn, x_col FROM 't.parquet' " ++
+            "QUALIFY row_number() OVER (PARTITION BY k_nn ORDER BY x_col DESC) = 1 AND (k_nn IS NULL OR k_nn = 1)",
+        prov,
+        .{},
+    );
+    try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, q_inline.rule.?);
+    try T.expect(std.mem.indexOf(
+        u8,
+        q_inline.action.?.rewritten_sql.sql,
+        "WHERE ((\"k_nn\" IS NULL) OR (\"k_nn\" = 1))",
+    ) != null);
+
+    // Top-level QUALIFY declines: unpartitioned window, mod by zero, column-over-alias shadowing, fault reorder.
+    try T.expectEqualStrings("unpartitioned_live_window", analyze(
+        a,
+        "SELECT k_nn, row_number() OVER (ORDER BY x_col) AS rn FROM 't.parquet' QUALIFY rn = 1 AND k_nn = 1",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("no_partition_constant_conjunct", analyze(
+        a,
+        "SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+            "FROM 't.parquet' QUALIFY rn = 1 AND k_nn % 0 = 0",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("no_partition_constant_conjunct", analyze(
+        a,
+        "SELECT k_nn AS x_col, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+            "FROM 't.parquet' QUALIFY rn = 1 AND x_col = 1",
+        prov,
+        .{},
+    ).reason);
+    try T.expectEqualStrings("outer_where_may_fault_reorder", analyze(
+        a,
+        "SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+            "FROM 't.parquet' QUALIFY k_nn = 1 AND 100 // zero_denom > 0",
+        prov,
+        .{},
+    ).reason);
 
     // B2: tag alias matching base column (`kind`) omits GROUP BY for tag-only and emits collision-free alias.
     const r2_shadow = analyze(

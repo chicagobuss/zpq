@@ -677,9 +677,9 @@ fn hasWindow(node: *c.LpNode) !bool {
 
 /// Where the main clauses start in `text`, at the top level (outside parentheses and quoted text): the FROM, the
 /// ORDER BY and the LIMIT / OFFSET after it.
-const Clauses = struct { from: ?usize = null, order: ?usize = null, tail: ?usize = null, qualify: ?usize = null };
+pub const Clauses = struct { from: ?usize = null, order: ?usize = null, tail: ?usize = null, qualify: ?usize = null };
 
-fn clauses(text: []const u8) Clauses {
+pub fn clauses(text: []const u8) Clauses {
     var out: Clauses = .{};
     var depth: usize = 0;
     var i: usize = 0;

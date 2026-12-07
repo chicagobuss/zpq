@@ -1431,6 +1431,100 @@ def reviewer_cases(f: Path):
             True,
             ("n",),
         ),
+        # Rule 1 top-level QUALIFY partition-constant predicate pushdown (admits + declines)
+        (
+            "R1_qualify_avg_and_range",
+            (
+                f"SELECT k, v, avg(v) OVER (PARTITION BY k) AS mean_v, "
+                f"row_number() OVER (PARTITION BY k ORDER BY f DESC, id ASC) AS rn "
+                f"FROM '{t1}' QUALIFY rn = 1 AND k < 4 ORDER BY k ASC"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_qualify_in_and_mod",
+            (
+                f"SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY id ASC) AS rn "
+                f"FROM '{t1}' QUALIFY rn <= 2 AND k IN (1, 2, 3, 7) AND k % 3 = 1 ORDER BY k, rn"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_qualify_inline_win_null_or",
+            (
+                f"SELECT kn, v, id FROM '{t1}' "
+                f"QUALIFY row_number() OVER (PARTITION BY kn ORDER BY v DESC NULLS LAST, id) <= 2 "
+                f"AND (kn IS NULL OR kn = 1) ORDER BY kn NULLS FIRST, id"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_qualify_all_pushed_no_residual",
+            (
+                f"SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}' WHERE id < 500 QUALIFY k = 2 ORDER BY id"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_qualify_decline_col_over_alias",
+            (
+                f"SELECT k AS x, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}' QUALIFY rn = 1 AND x > 0 ORDER BY id"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_qualify_decline_unpart",
+            (
+                f"SELECT k, id, row_number() OVER (ORDER BY id) AS rn "
+                f"FROM '{t1}' QUALIFY rn <= 3 AND k = 1 ORDER BY id"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_qualify_decline_fault_reorder",
+            (
+                f"SELECT tenant_shard, row_seq, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) AS rn "
+                f"FROM '{f / 'r1_fault.parquet'}' QUALIFY tenant_shard = 7 AND 1000 // zero_denom > 0 ORDER BY row_seq"
+            ),
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
     ]
 
 

@@ -93,6 +93,15 @@ def build_reviewer_fixtures(fdir: Path):
     )
     pq.write_table(big_tbl, fdir / "big.parquet", row_group_size=49)
 
+    abc_tbl = pa.table(
+        {
+            "a": pa.array([3, 1, 2, 5, 4] * 20, type=pa.int64()),
+            "b": pa.array([10, 50, 30, 20, 40] * 20, type=pa.int64()),
+            "c": pa.array(list(range(100)), type=pa.int64()),
+        }
+    )
+    pq.write_table(abc_tbl, fdir / "abc.parquet", row_group_size=50)
+
     # Extra reserved/edge column fixture for randomized differential checks.
     n_res = 240
     res_tbl = pa.table(
@@ -613,6 +622,7 @@ def check_pair(
 
 def reviewer_cases(f: Path):
     t1, a, b, big = str(f / "t1.parquet"), str(f / "a.parquet"), str(f / "b.parquet"), str(f / "big.parquet")
+    abc = str(f / "abc.parquet")
     cc = str(f / "case_cols.parquet")
     r4_12 = str(f / "r4_tiny_12rows.parquet")
     r4_ev = str(f / "r4_events.parquet")
@@ -1591,6 +1601,169 @@ def reviewer_cases(f: Path):
             1,
             False,
             False,
+            (),
+        ),
+        # Rules 5/6: targets + reviewer Findings 1, 2, 3 differential repros
+        (
+            "R56_sort_all_int",
+            f"SELECT count(*), sum(x) FROM (SELECT id * 1 AS x FROM '{t1}' ORDER BY k)",
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_agg_of_proj",
+            f"SELECT count(*), sum(a) FROM (SELECT f * 2 + f AS a FROM '{t1}' WHERE k < 5)",
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_cte_proj_grouped",
+            (
+                f"WITH p AS (SELECT k AS g, f * 2 AS val FROM '{t1}') "
+                f"SELECT g, count(*) AS n, sum(val) AS s FROM p GROUP BY g ORDER BY g"
+            ),
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_cte_proj_grouped_unaliased_agg_decline",
+            (
+                f"WITH p AS (SELECT k AS g, f * 2 AS val FROM '{t1}') "
+                f"SELECT g, count(*), sum(val) FROM p GROUP BY g ORDER BY g"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        # Finding 1 (P0): outer alias matching a different source column must decline (avoid ORDER BY capture)
+        (
+            "R56_F1_alias_capture_order",
+            f"SELECT x AS b, y FROM (SELECT a AS x, b AS y FROM '{abc}') ORDER BY y LIMIT 6",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_F1_alias_capture_grouped",
+            f"SELECT x AS b, y FROM (SELECT a AS x, b AS y FROM '{abc}') GROUP BY x, y ORDER BY y",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_F1_alias_capture_swapped",
+            f"SELECT y AS a, x AS b FROM (SELECT a AS x, b AS y FROM '{abc}') ORDER BY x, y",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        # Finding 2 (P0): verbatim decimal literals and exponent refusal parity through Rule 6
+        (
+            "R56_F2_lit_150",
+            f"SELECT c FROM (SELECT 1.50 AS c FROM '{t1}') LIMIT 2",
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_F2_lit_long_decimal",
+            f"SELECT c FROM (SELECT 12345678901234567890.123 AS c FROM '{t1}') LIMIT 2",
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_F2_lit_neg010",
+            f"SELECT c FROM (SELECT -0.10 AS c FROM '{t1}') LIMIT 2",
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
+        # The plan keeps the user's `1e10` token, so it refuses as the staged query does, with the same message.
+        (
+            "R56_F2_lit_1e10_refusal",
+            f"SELECT c FROM (SELECT 1e10 AS c FROM '{t1}') LIMIT 2",
+            "admit",
+            "inline_projection_derived_table",
+            2,
+            False,
+            False,
+            (),
+        ),
+        # Finding 3 (P1): unread overflowing decimal projection must decline and preserve baseline error
+        (
+            "R56_F3_unread_decimal_overflow",
+            f"SELECT count(*) AS n FROM (SELECT x, v * 99999999999999999999.9 AS q FROM '{big}')",
+            "decline",
+            None,
+            1,
+            False,
+            False,
+            (),
+        ),
+        # Negative controls: float sum under inner ORDER BY, inner LIMIT, FILTER
+        (
+            "R56_NEG_float_sum_ordered",
+            f"SELECT sum(f) AS s FROM (SELECT f FROM '{t1}' ORDER BY id)",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R56_NEG_inner_limit",
+            f"SELECT count(*), sum(x) FROM (SELECT id * 1 AS x FROM '{t1}' ORDER BY k LIMIT 50)",
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        # A FILTER clause is a node like any other: its column is substituted with the rest.
+        (
+            "R56_filter_clause",
+            f"SELECT count(*) FILTER (WHERE g > 3) AS n FROM (SELECT k AS g FROM '{t1}')",
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
             (),
         ),
     ]

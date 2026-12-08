@@ -1234,6 +1234,47 @@ def gen_crash_and_parser_stress(rng: random.Random) -> Tuple[str, str]:
     )
 
 
+def gen_rule56_derived(rng: random.Random) -> Tuple[str, str]:
+    """A projection-only derived table or CTE (Rules 5 and 6), with the shapes that trap an inliner: outer names that
+    are source columns, items that fault (overflow, division by zero) read once, twice or not at all, decimal
+    literals, an inner ORDER BY under consumers that can and cannot see order, and outer WHERE, HAVING and LIMIT."""
+    fpath = rng.choice(MAIN_FILES)
+    exprs = ["id", "k_nn", "v_small", "v_opt", "k_opt", "dec_nn", "f64_nn", "s_nn", "id * 1", "v_small + 1",
+             "k_nn * 2 + v_small", "v_huge * 3", "id / zero_denom", "dec_nn * 1.10", "f64_nn * 2", "1.50", "-0.10",
+             "coalesce(v_opt, 0)", "CASE WHEN k_nn > 2 THEN v_small ELSE 0 END", "s_nn || 'x'"]
+    names = ["x", "y", '"Z z"', "id", "k_nn", "v_small", '"K_NN"']
+    picked = rng.sample(exprs, rng.randint(1, 3))
+    items = [(e, rng.choice(names) if (rng.random() < 0.7 or " " in e or "(" in e or not e.isidentifier()) else None)
+             for e in picked]
+    if len({(a or e).strip('"').lower() for e, a in items}) < len(items):
+        items = items[:1]
+    outs = [a or e for e, a in items]
+    inner = "SELECT " + ", ".join(f"{e} AS {a}" if a else e for e, a in items) + f" FROM '{fpath}'"
+    if rng.random() < 0.4:
+        inner += f" WHERE {make_pred(rng, 'k_nn', 'int')}"
+    if rng.random() < 0.4:
+        inner += f" ORDER BY {rng.choice(['id', 'k_nn', 'v_small DESC', 'f64_nn'])}"
+    o = rng.choice(outs)
+    shape = rng.random()
+    where = f"{o} > 1" if rng.random() < 0.25 else ""
+    if shape < 0.4:
+        aggs = [rng.choice(["count(*)", "COUNT(*)"]), f"sum({o})", f"min({o})", f"max({o})", f"avg({o})",
+                f"count(DISTINCT {o})", f"count({o})"]
+        sel = ", ".join(f"{a} AS {rng.choice(['n', 's', 'k_nn', 'id', 'm' + str(i)])}" if rng.random() < 0.5 else a
+                        for i, a in enumerate(rng.sample(aggs, rng.randint(1, 3))))
+        sel = ", ".join(dict.fromkeys(sel.split(", ")))
+        tail = f" HAVING count(*) > {rng.choice([0, 5])}" if rng.random() < 0.15 else ""
+    elif shape < 0.7:
+        sel = ", ".join(f"{c} AS {rng.choice(['b', 'id', 'k_nn', 'q' + str(i)])}" if rng.random() < 0.4 else c
+                        for i, c in enumerate(outs))
+        tail = f" ORDER BY {rng.choice(outs)}" + (", " + rng.choice(outs) if rng.random() < 0.3 else "")
+        tail += f" LIMIT {rng.choice([3, 20])}" if rng.random() < 0.5 else ""
+    else:
+        sel = f"{o}, count(*) AS n, sum({rng.choice(outs)}) AS s"
+        tail = f" GROUP BY {o} ORDER BY {o}"
+    return "gen_r56_derived", wrap_envelope(rng, inner, sel, where, tail)
+
+
 RULES = {
     "r1": gen_rule1_derived,
     "r1q": gen_rule1_qualify,
@@ -1241,6 +1282,7 @@ RULES = {
     "r3": gen_rule3_prefix,
     "r4": gen_rule4_ntile,
     "r7": gen_rule7_count_distinct,
+    "r56": gen_rule56_derived,
     "special": gen_special_literals,
     "crash": gen_crash_and_parser_stress,
 }

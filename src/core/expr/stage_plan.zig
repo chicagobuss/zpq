@@ -18,6 +18,7 @@ const sql_parser = @import("sql_parser.zig");
 const sql_setops = @import("sql_setops.zig");
 const sql_windows = @import("sql_windows.zig");
 const sql_names = @import("sql_names.zig");
+const expr_parser = @import("parser.zig");
 const stack_guard = @import("../stack_guard.zig");
 
 pub const RelationId = u16;
@@ -113,6 +114,7 @@ pub const RuleKind = enum {
     window_order_prefix_bound,
     count_only_single_partition_ntile,
     count_distinct_fold,
+    inline_projection_derived_table,
 };
 
 pub const Action = union(enum) {
@@ -294,12 +296,15 @@ pub fn analyze(
     const root: *c.LpNode = stmts.*.items[0] orelse return decline("not_single_select");
     if (root.kind != c.LP_STMT_SELECT) return decline("not_select_stmt");
 
-    if (tryRule2(arena, root, parser_text, provider)) |d| return d;
-    if (tryRule7CountDistinct(arena, root, parser_text, provider, lp)) |d| return d;
-    if (tryRule4(arena, root, parser_text, provider)) |d| return d;
-    if (tryRule1(arena, root, parser_text, provider)) |d| return d;
-    if (tryRule3(arena, root, parser_text, provider)) |d| return d;
-    return decline("no_applicable_stage_boundary_pattern");
+    const first: ?Decision = tryRule2(arena, root, parser_text, provider) orelse
+        tryRule7CountDistinct(arena, root, parser_text, provider, lp) orelse
+        tryRule4(arena, root, parser_text, provider) orelse
+        tryRule1(arena, root, parser_text, provider) orelse
+        tryRule3(arena, root, parser_text, provider);
+    if (first) |d| if (d.rule != null) return d;
+    // Rules 5 and 6 come last: they admit what an earlier rule declined, but never replace its reason with theirs.
+    if (tryRule56(arena, root, parser_text, provider, lp)) |d| if (d.rule != null or first == null) return d;
+    return first orelse decline("no_applicable_stage_boundary_pattern");
 }
 
 fn hasExcludedTopKeyword(sql: []const u8) bool {
@@ -3857,6 +3862,263 @@ fn oneNode(lp: *c.arena_t, node: *c.LpNode) ?c.LpNodeList {
 }
 
 // ---------------------------------------------------------------------------
+// Rules 5 and 6: a projection-only derived table or CTE inlined into its outer query, and its ORDER BY dropped when
+// the outer query cannot see order
+// ---------------------------------------------------------------------------
+
+/// `SELECT <outer> FROM (SELECT <items> FROM 'f' [WHERE w] [ORDER BY o])` planned as one single-table query: each
+/// derived column the outer query reads becomes a clone of the inner item it names. The staged answer must stay the
+/// answer, its names and its errors included:
+///   - An outer name (an alias, or the column an unaliased item reads) must not be another source column: a bare
+///     ORDER BY or GROUP BY name resolves to an alias first, so an inlined `b` would read the alias `b` (capture).
+///   - The stage computes every item for every row, so an item that may fault must stay computed for every row: it
+///     is read by an outer select item directly or as an aggregate's argument, and no outer WHERE, LIMIT or HAVING
+///     skips rows. An unread item that may fault declines; at most one item may fault, so errors keep their order.
+///   - Rule 5: an inner ORDER BY is dropped only under an ungrouped aggregate whose result no input order can change.
+fn tryRule56(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    parser_text: []const u8,
+    provider: SchemaProvider,
+    lp: *c.arena_t,
+) ?Decision {
+    const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
+    if (env.inner.kind != c.LP_STMT_SELECT) return null;
+    const os = env.outer.u.select;
+    const ins = env.inner.u.select;
+    if (ins.group_by.count > 0 or ins.having != null or ins.distinct != 0 or ins.window_defs.count > 0) return null;
+    if (ins.limit != null) return decline("inner_has_limit_or_offset");
+    if (os.distinct != 0 or os.window_defs.count > 0) return decline("outer_distinct_or_window_def");
+    const guard = stack_guard.Guard.start();
+    const src = bindBaseSource(arena, env.inner, env.cte_name, 0, provider) orelse
+        return decline("inner_source_not_parquet_file");
+    const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false, false) catch |e|
+        return decline(bindErrorReason(e));
+    if (hasDuplicateOutputNames(in_items)) return decline("duplicate_output_column");
+    var constant_item = false;
+    for (in_items, 0..) |it, i| {
+        if (boundContainsWindow(it.expr) or boundContainsAgg(it.expr)) return null;
+        var refs: std.ArrayList(BoundRef) = .empty;
+        collectBoundRefs(arena, it.expr, &refs) catch return decline("out_of_memory");
+        constant_item = constant_item or refs.items.len == 0;
+        // An aggregate's argument and a projection disagree on x / 0 (NaN against Infinity): keep the stage's answer.
+        const text = std.mem.span(c.lp_ast_to_sql(ins.result_columns.items[i].*.u.result_column.expr, lp) orelse
+            return decline("out_of_memory"));
+        if (std.mem.indexOfAny(u8, text, "/%") != null or std.ascii.findIgnoreCase(text, "intdiv") != null)
+            return decline("division_in_inner_item");
+    }
+    const in_where = bindOpt(arena, ins.where, src.schema, guard) catch |e| return decline(bindErrorReason(e));
+    for (0..@intCast(ins.order_by.count)) |i| {
+        const oe = (ins.order_by.items[i] orelse return decline("unsupported_syntax")).*.u.order_term.expr;
+        const o = bindExpr(arena, oe, src.schema, guard) catch |e| return decline(bindErrorReason(e));
+        if (boundExprMayFault(o, false)) return decline("inner_order_may_fault");
+    }
+    const derived = buildOutputSchemaAndAliases(arena, in_items, src.schema, 1, env.outer_qualifier) catch
+        return decline("out_of_memory");
+    const ds = derived.schema;
+    const os_where = bindOpt(arena, os.where, ds, guard) catch |e| return decline(bindErrorReason(e));
+    const os_having = bindOpt(arena, os.having, ds, guard) catch |e| return decline(bindErrorReason(e));
+    const grouped = os.group_by.count > 0;
+    const may_skip_rows = os_where != null or os_having != null or os.limit != null;
+    // The inner and outer WHERE become one, which the planner may evaluate in either order.
+    if (os_where) |w| if (boundExprMayFault(w, false) or boundContainsWindow(w) or
+        (in_where != null and boundExprMayFault(in_where.?, false))) return decline("fault_suppression_risk");
+
+    // The outer items: their names, how each derived column is read, and whether the result can see input order.
+    const n_out: usize = @intCast(os.result_columns.count);
+    const names = arena.alloc(?[]const u8, n_out) catch return decline("out_of_memory");
+    const by_function = arena.alloc(bool, n_out) catch return decline("out_of_memory");
+    const direct = arena.alloc(bool, in_items.len) catch return decline("out_of_memory");
+    @memset(direct, false);
+    var any_agg = false;
+    var order_free = true;
+    for (0..n_out) |i| {
+        const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
+        if (rc.kind != c.LP_RESULT_COLUMN) return decline("unsupported_syntax");
+        const e = bindExpr(arena, rc.u.result_column.expr, ds, guard) catch |err| return decline(bindErrorReason(err));
+        if (boundContainsWindow(e)) return null;
+        any_agg = any_agg or boundContainsAgg(e);
+        order_free = order_free and orderFree(e, ds);
+        const agg_arg = e.* == .func and e.func.win == null and !e.func.has_filter and e.func.args.len > 0;
+        const top = if (agg_arg) e.func.args[0] else e;
+        if (top.* == .col_ref) direct[top.col_ref.ordinal] = true;
+        names[i] = if (rc.u.result_column.alias != null)
+            parseSqlAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch return decline("unsupported_syntax")
+        else if (e.* == .col_ref) e.col_ref.name else null;
+        // An ungrouped unaliased SUM, MIN, MAX or AVG is named for its function; COUNT and the rest by their text.
+        by_function[i] = !grouped and e.* == .func and expr_parser.isSqlAggName(e.func.name) and !e.func.distinct and
+            !e.func.has_filter and !std.ascii.eqlIgnoreCase(e.func.name, "count");
+        const name = names[i] orelse continue;
+        for (src.schema.cols, 0..) |col, s| if (std.ascii.eqlIgnoreCase(name, col.name)) {
+            const same = e.* == .col_ref and in_items[e.col_ref.ordinal].expr.* == .col_ref and
+                in_items[e.col_ref.ordinal].expr.col_ref.ordinal == s;
+            if (!same) return decline("outer_alias_shadows_source_column");
+        };
+    }
+    if (os_having) |h| order_free = order_free and orderFree(h, ds);
+    if (ins.order_by.count > 0 and (grouped or !any_agg or !order_free))
+        return decline("outer_consumer_requires_order");
+    // The engine folds an aggregate of a constant on its own path, which a HAVING sends astray at one thread.
+    if (any_agg and constant_item) return decline("aggregate_of_constant");
+
+    // Inline into a clone of the outer query.
+    const q: *c.LpNode = c.lp_node_clone(lp, env.outer) orelse return decline("out_of_memory");
+    const uses = arena.alloc(u32, in_items.len) catch return decline("out_of_memory");
+    @memset(uses, 0);
+    var sub: Substitute = .{ .lp = lp, .schema = ds, .items = ins.result_columns, .uses = uses };
+    const qs = &q.u.select;
+    for (0..n_out) |i| {
+        const rc: *c.LpNode = qs.result_columns.items[i] orelse return decline("unsupported_syntax");
+        if (rc.u.result_column.alias == null and names[i] != null)
+            rc.u.result_column.alias = quotedIdentZ(arena, lp, names[i].?) orelse return decline("out_of_memory");
+        const before = if (names[i] == null) std.mem.span(c.lp_ast_to_sql(rc.u.result_column.expr, lp) orelse
+            return decline("out_of_memory")) else "";
+        if (!sub.run(rc.u.result_column.expr)) return decline("out_of_memory");
+        // An item named by its text keeps its name only if inlining leaves the text as it was.
+        if (names[i] == null and !by_function[i] and !std.mem.eql(u8, before, std.mem.span(
+            c.lp_ast_to_sql(rc.u.result_column.expr, lp) orelse return decline("out_of_memory"),
+        ))) return decline("unaliased_outer_expression");
+    }
+    for (0..@intCast(qs.group_by.count)) |i| {
+        const g: *c.LpNode = qs.group_by.items[i] orelse return decline("unsupported_syntax");
+        const b = bindExpr(arena, g, ds, guard) catch |e| return decline(bindErrorReason(e));
+        if (b.* != .col_ref or in_items[b.col_ref.ordinal].expr.* != .col_ref) return decline("computed_group_by");
+        if (!sub.run(g)) return decline("out_of_memory");
+    }
+    for (0..@intCast(qs.order_by.count)) |i| {
+        const term: *c.LpNode = qs.order_by.items[i] orelse return decline("unsupported_syntax");
+        const oe: *c.LpNode = term.u.order_term.expr orelse return decline("unsupported_syntax");
+        // A bare name that is an outer name reads that item, as the planner resolves it, and stays.
+        if (oe.kind == c.LP_EXPR_COLUMN_REF and oe.u.column_ref.table == null and outerName(names, oe)) continue;
+        const b = bindExpr(arena, oe, ds, guard) catch |e| return decline(bindErrorReason(e));
+        // `ORDER BY 2` is a position, not the constant.
+        if (b.* == .col_ref and in_items[b.col_ref.ordinal].expr.* == .lit)
+            return decline("inline_literal_in_order_by");
+        if (!sub.run(oe)) return decline("out_of_memory");
+    }
+    if (!sub.run(qs.having) or !sub.run(qs.where)) return decline("out_of_memory");
+    var faulting: usize = 0;
+    for (in_items, uses, direct) |it, n, read_whole| {
+        // An unread item is not computed: an error it would raise would vanish.
+        if (n == 0) return decline("unreferenced_inner_item");
+        if (!boundExprMayFault(it.expr, false)) {
+            // A copy of a computed item is computed again: only a column or a constant may be read twice.
+            if (n > 1 and it.expr.* != .col_ref and it.expr.* != .lit) return decline("inline_expansion_duplicates");
+            continue;
+        }
+        faulting += 1;
+        if (n > 1 or !read_whole or may_skip_rows or faulting > 1) return decline("fault_suppression_risk");
+    }
+    qs.with = null;
+    qs.from = c.lp_node_clone(lp, ins.from) orelse return decline("out_of_memory");
+    const in_w: ?*c.LpNode = if (ins.where == null) null else c.lp_node_clone(lp, ins.where) orelse
+        return decline("out_of_memory");
+    qs.where = andNodes(lp, in_w, qs.where) catch return decline("out_of_memory");
+    const plan = arena.create(sql_parser.ParsedQuery) catch return decline("out_of_memory");
+    plan.* = sql_parser.planBoundSelect(arena, q, lp) catch return decline("bound_plan_refused");
+    return .{
+        .rule = .inline_projection_derived_table,
+        .reason = if (ins.order_by.count > 0)
+            "dropped_derived_order_by_and_inlined_projection"
+        else
+            "inlined_projection_derived_table",
+        .action = .{ .bound = plan },
+    };
+}
+
+fn bindOpt(
+    arena: std.mem.Allocator,
+    node: [*c]c.LpNode,
+    schema: BoundSchema,
+    guard: stack_guard.Guard,
+) BindError!?*const BoundExpr {
+    return if (node != null) try bindExpr(arena, node, schema, guard) else null;
+}
+
+/// Whether `e` reads derived columns only through aggregates no input order can change: COUNT, MIN, MAX, a quantile,
+/// and SUM or AVG of an exact number (a float sum rounds in the order it adds).
+fn orderFree(e: *const BoundExpr, schema: BoundSchema) bool {
+    return switch (e.*) {
+        .col_ref => false,
+        .lit, .star => true,
+        .unary => |u| orderFree(u.operand, schema),
+        .binary => |b| orderFree(b.left, schema) and orderFree(b.right, schema),
+        .cast => |ct| orderFree(ct.expr, schema),
+        .func => |f| blk: {
+            if (f.win != null or f.has_filter) break :blk false;
+            const func = expr_parser.resolveAggFunc(f.name) orelse {
+                for (f.args) |a| if (!orderFree(a, schema)) break :blk false;
+                break :blk true;
+            };
+            break :blk switch (func) {
+                .count, .count_distinct, .min, .max, .quantile_cont => true,
+                .sum, .avg => f.args.len == 1 and switch (inferBoundType(f.args[0], schema)) {
+                    .int, .decimal => true,
+                    else => false,
+                },
+                else => false,
+            };
+        },
+        else => false,
+    };
+}
+
+/// Replaces each column reference to a derived column with a clone of the inner item it names, counting its uses.
+const Substitute = struct {
+    lp: *c.arena_t,
+    schema: BoundSchema,
+    items: c.LpNodeList,
+    uses: []u32,
+    failed: bool = false,
+
+    fn run(self: *Substitute, node: [*c]c.LpNode) bool {
+        if (node == null) return true;
+        var visitor: c.LpVisitor = .{ .user_data = self, .enter = enter, .leave = null };
+        return c.lp_ast_walk(node, &visitor) == 0 and !self.failed;
+    }
+
+    fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
+        const self: *Substitute = @ptrCast(@alignCast(v.*.user_data));
+        if (node.*.kind != c.LP_EXPR_COLUMN_REF or node.*.u.column_ref.schema != null) return 0;
+        const ref = node.*.u.column_ref;
+        const tbl: ?[]const u8 = if (ref.table != null) std.mem.span(ref.table) else null;
+        const ord = self.schema.findCol(tbl, spanOrEmpty(ref.column)) orelse return 0;
+        const item: *c.LpNode = self.items.items[ord];
+        const copy: *c.LpNode = c.lp_node_clone(self.lp, item.u.result_column.expr) orelse {
+            self.failed = true;
+            return 2;
+        };
+        node.* = copy.*;
+        self.uses[ord] += 1;
+        return 1;
+    }
+};
+
+fn outerName(names: []const ?[]const u8, ref: *const c.LpNode) bool {
+    for (names) |n| if (n != null and std.ascii.eqlIgnoreCase(n.?, spanOrEmpty(ref.u.column_ref.column))) return true;
+    return false;
+}
+
+fn andNodes(lp: *c.arena_t, left: ?*c.LpNode, right: [*c]c.LpNode) error{OutOfMemory}![*c]c.LpNode {
+    const l = left orelse return right;
+    if (right == null) return l;
+    const r: *c.LpNode = right;
+    const n: *c.LpNode = c.lp_node_alloc(lp, c.LP_EXPR_BINARY_OP) orelse return error.OutOfMemory;
+    n.u.binary.op = c.LP_OP_AND;
+    n.u.binary.left = l;
+    n.u.binary.right = r;
+    return n;
+}
+
+/// `name` as a double-quoted identifier, in `lp`.
+fn quotedIdentZ(arena: std.mem.Allocator, lp: *c.arena_t, name: []const u8) ?[*c]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    writeQuotedIdent(aw(arena, &buf), name) catch return null;
+    buf.append(arena, 0) catch return null;
+    return c.lp_strdup(lp, @ptrCast(buf.items.ptr));
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -4468,6 +4730,141 @@ test "ntileBucketCount exact arithmetic across empty, exact, remainder, and B>N"
     try T.expectEqual(@as(i64, 0), try ntileBucketCount(7, 25, 8));
     try T.expectEqual(@as(i64, 20001), try ntileBucketCount(2_000_037, 100, 37));
     try T.expectEqual(@as(i64, 20000), try ntileBucketCount(2_000_037, 100, 38));
+}
+
+/// What Rules 5/6 alone decide for `sql`, parsed as `analyze` parses it (an earlier rule's decline would mask it).
+fn rule56Reason(a: std.mem.Allocator, sql: []const u8, prov: SchemaProvider) ![]const u8 {
+    const text = (try sql_parser.parserText(a, sql)).?;
+    const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp);
+    var msg: [*c]const u8 = null;
+    const stmts = try sql_parser.parseAll(text.ptr, lp, &msg, null);
+    const d = tryRule56(a, stmts.*.items[0], text, prov, lp) orelse return "none";
+    return d.reason;
+}
+
+test "Rules 5/6 inline projection-only derived tables and drop an order-free inner ORDER BY, and guard LE1's traps" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ctx: u8 = 0;
+    const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
+    const Case = struct { sql: []const u8, reason: []const u8 };
+    for ([_]Case{
+        // The three measured shapes.
+        .{
+            .sql = "SELECT count(*), sum(x) FROM (SELECT k_nn * 1 AS x FROM 't.parquet' ORDER BY x_col)",
+            .reason = "dropped_derived_order_by_and_inlined_projection",
+        },
+        .{
+            .sql = "SELECT count(*), sum(a) FROM (SELECT v_flt * 2 + v_flt AS a FROM 't.parquet' WHERE x_col < 50)",
+            .reason = "inlined_projection_derived_table",
+        },
+        .{
+            .sql = "WITH p AS (SELECT k_nn AS g, v_flt * 2 AS val FROM 't.parquet') " ++
+                "SELECT g, count(*) AS n, sum(val) AS s FROM p GROUP BY g ORDER BY g",
+            .reason = "inlined_projection_derived_table",
+        },
+        // A grouped unaliased aggregate is named by its text, which inlining changes.
+        .{
+            .sql = "WITH p AS (SELECT k_nn AS g, v_flt * 2 AS val FROM 't.parquet') " ++
+                "SELECT g, count(*), sum(val) FROM p GROUP BY g ORDER BY g",
+            .reason = "unaliased_outer_expression",
+        },
+        // Name capture: an outer name that is another source column would capture a bare ORDER BY or GROUP BY.
+        .{
+            .sql = "SELECT x AS x_col, y FROM (SELECT k_nn AS x, x_col AS y FROM 't.parquet') ORDER BY y LIMIT 6",
+            .reason = "outer_alias_shadows_source_column",
+        },
+        .{
+            .sql = "SELECT x AS X_COL, y FROM (SELECT k_nn AS x, x_col AS y FROM 't.parquet') GROUP BY x, y ORDER BY y",
+            .reason = "outer_alias_shadows_source_column",
+        },
+        .{
+            .sql = "SELECT y AS k_nn, x AS x_col FROM (SELECT k_nn AS x, x_col AS y FROM 't.parquet') ORDER BY x, y",
+            .reason = "outer_alias_shadows_source_column",
+        },
+        .{
+            .sql = "SELECT k_nn, x_col FROM (SELECT k_nn, x_col FROM 't.parquet') ORDER BY x_col LIMIT 6",
+            .reason = "inlined_projection_derived_table",
+        },
+        // Decimal literals are the user's tokens, never reprinted.
+        .{
+            .sql = "SELECT c FROM (SELECT 1.50 AS c FROM 't.parquet') LIMIT 2",
+            .reason = "inlined_projection_derived_table",
+        },
+        .{
+            .sql = "SELECT c FROM (SELECT 12345678901234567890.123 AS c FROM 't.parquet') LIMIT 2",
+            .reason = "inlined_projection_derived_table",
+        },
+        // Errors: an unread item that may fault would not be computed; a read one must be read for every row.
+        .{
+            .sql = "SELECT count(*) AS n FROM (SELECT k_nn, v_huge * 99999999999999999999.9 AS q FROM 't.parquet')",
+            .reason = "unreferenced_inner_item",
+        },
+        .{
+            .sql = "SELECT sum(q) AS s FROM (SELECT v_huge * 2 AS q FROM 't.parquet') HAVING sum(q) > 0",
+            .reason = "fault_suppression_risk",
+        },
+        .{
+            .sql = "SELECT CASE WHEN k_nn > 1 THEN q ELSE 0 END AS c FROM (SELECT k_nn, v_huge * 2 AS q FROM " ++
+                "'t.parquet')",
+            .reason = "fault_suppression_risk",
+        },
+        // Rule 5 only drops an order nothing can see.
+        .{
+            .sql = "SELECT sum(v_flt) AS s FROM (SELECT v_flt FROM 't.parquet' ORDER BY x_col)",
+            .reason = "outer_consumer_requires_order",
+        },
+        .{
+            .sql = "SELECT string_agg(kind, ',') AS s FROM (SELECT kind FROM 't.parquet' ORDER BY x_col)",
+            .reason = "outer_consumer_requires_order",
+        },
+        .{
+            .sql = "SELECT g, count(*) AS n FROM (SELECT k_nn AS g FROM 't.parquet' ORDER BY x_col) GROUP BY g " ++
+                "ORDER BY g",
+            .reason = "outer_consumer_requires_order",
+        },
+        .{
+            .sql = "SELECT x FROM (SELECT k_nn AS x FROM 't.parquet' ORDER BY x_col)",
+            .reason = "outer_consumer_requires_order",
+        },
+        .{
+            .sql = "SELECT count(*), sum(x) FROM (SELECT k_nn AS x FROM 't.parquet' ORDER BY x_col LIMIT 5)",
+            .reason = "inner_has_limit_or_offset",
+        },
+        .{ .sql = "SELECT * FROM (SELECT k_nn FROM 't.parquet')", .reason = "unsupported_syntax" },
+        .{
+            .sql = "SELECT DISTINCT k_nn FROM (SELECT k_nn FROM 't.parquet')",
+            .reason = "outer_distinct_or_window_def",
+        },
+        .{
+            .sql = "SELECT k_nn FROM (SELECT 2 AS c, k_nn FROM 't.parquet') ORDER BY c, k_nn",
+            .reason = "inline_literal_in_order_by",
+        },
+    }) |case| try T.expectEqualStrings(case.reason, try rule56Reason(a, case.sql, prov));
+
+    // The admitted plan reads the file, inner WHERE and outer WHERE together, and keeps each output name.
+    const d = analyze(
+        a,
+        "SELECT x AS \"Total\", y FROM (SELECT k_nn AS x, x_col AS y FROM 't.parquet' WHERE x_col > 1) s WHERE s.x < 5",
+        prov,
+        .{},
+    );
+    const q = d.action.?.bound.syntax.?;
+    try T.expectEqualStrings("t.parquet", d.action.?.bound.table_name);
+    try T.expect(q.filter != null);
+    try T.expectEqualStrings("Total", q.columns[0].alias.?);
+    try T.expectEqualStrings("y", q.columns[1].alias.?);
+
+    // An earlier rule's decline keeps its reason when Rules 5/6 cannot admit either.
+    try T.expectEqualStrings("nullable_distinct_key", analyze(
+        a,
+        "SELECT count(*) AS n FROM (SELECT DISTINCT v_flt FROM 't.parquet')",
+        prov,
+        .{},
+    ).reason);
 }
 
 /// Rule 7's plan: one COUNT(DISTINCT) over `t.parquet`, named `header`, read through the inner WHERE if `filtered`.

@@ -25,8 +25,22 @@ Three classes are accepted, named and counted apart from the findings. Each is n
   `count_nullability`  Rule 4 arithmetic over `count(*)` is REQUIRED where the baseline says OPTIONAL
   `literal_format`     NDJSON that differs only in text: every value has the same type and bits
 
-Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR]
-Needs PyArrow and DuckDB (the Python modules).
+`--oracle duckdb` is the other mode. It sees what the differential one cannot, the code both paths share (windows,
+QUALIFY, UNION / INTERSECT / EXCEPT, CTEs, derived tables): every query runs once per cell through zpq at its defaults
+and is judged against DuckDB 2.0.1's answer, with the same classes. Its generators make the answers deterministic at the
+source, so the judge is an exact comparison: a window that numbers rows, takes a neighbour or an end of its frame, or runs
+a ROWS frame orders by `id` too, and a top-level ORDER BY ends in a unique key (the rows are then compared in order; with
+no total ORDER BY, as a multiset). Ties stay covered by the windows that do not depend on them (rank, dense_rank,
+percent_rank, cume_dist, RANGE frames) and by the differential mode. What stays open is a LIMIT no total ORDER BY fixes:
+the same number of rows, each one of DuckDB's answer without the LIMIT, is ACCEPTED `unordered_limit`. A cell where zpq
+refuses and DuckDB answers is P2 `refusal_vs_duckdb`; where zpq answers and DuckDB refuses, P2 `refusal_drift_on_ok`.
+Also accepted, and counted: an unaliased aggregate's header (`header_naming_by_design`: zpq names `COUNT(*)` `COUNT`,
+DuckDB `count_star()`), a DECIMAL equal to DuckDB's DOUBLE at its scale (`decimal_vs_double`, `avg` over a DECIMAL), and
+the case_cols fixture (`oracle_skipped`: DuckDB folds case). A harness exception is counted, not a finding, and fails the
+run with exit 2.
+
+Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR] [--oracle diff|duckdb]
+Needs PyArrow and DuckDB (the Python modules; `--oracle duckdb` needs duckdb 2.0.1).
 """
 
 import argparse
@@ -46,7 +60,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import duckdb
 import pyarrow as pa
@@ -62,6 +76,10 @@ WIDEN_FILES: List[str] = []
 EXTRA_FILES: List[str] = []
 CASE_FILE = ""
 SPECIAL_FILE = ""
+# `--oracle duckdb` asks the generators for answers DuckDB must give the same way: a tie-sensitive window orders by a
+# unique key as well, and a top-level ORDER BY ends in one (the query is then in TOTAL), so the judge compares exactly.
+ORACLE = False
+TOTAL: set = set()
 
 
 FIXTURES = ["main_a", "main_b", "skew_ties", "no_stats", "tiny_1row", "empty_a", "empty_0rg", "main_c_widen", "empty_c",
@@ -77,6 +95,13 @@ def configure(fix_dir: str) -> None:
     EXTRA_FILES = [path("extra_dict"), path("extra_plain"), path("extra_empty")]
     CASE_FILE = path("case_cols")
     SPECIAL_FILE = path("special_bin")
+
+
+def total(tag: str, sql: str, ordered: bool = True) -> Tuple[str, str]:
+    """`(tag, sql)`, noting for the judge that `sql`'s top-level ORDER BY, when it has one (`ordered`), is a total order."""
+    if ORACLE and ordered:
+        TOTAL.add(sql)
+    return tag, sql
 
 
 ALL_MAIN_COLS = [
@@ -140,10 +165,13 @@ def classify_err(rc: int, stderr_clean: str, timed_out: bool) -> str:
     return f"exit_{rc}:{first_line}"
 
 
-def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, rewrite_on: bool, timeout_s: int = 60) -> RunResult:
+def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, rewrite_on: Optional[bool], timeout_s: int = 60) -> RunResult:
+    """One query through `zpq`. `rewrite_on` forces the stage rewrites on or off; None leaves the binary's defaults."""
     env = dict(os.environ)
-    env["ZPQ_STAGE_REWRITE"] = "1" if rewrite_on else "0"
+    env.pop("ZPQ_STAGE_REWRITE", None)
     env.pop("ZPQ_STAGE_TRACE", None)
+    if rewrite_on is not None:
+        env["ZPQ_STAGE_REWRITE"] = "1" if rewrite_on else "0"
     if rewrite_on:
         env["ZPQ_STAGE_TRACE"] = "1"
     cmd = [zpq_bin, "query", "--query", sql, "--format", fmt, "-j", str(threads)]
@@ -307,6 +335,7 @@ def is_count_nullability(rule: Optional[str], kind: str, detail: str, sql: str) 
 
 _duck = threading.local()
 DUCK_SECONDS = 60
+DUCKDB_VERSION = "2.0.1"  # the oracle `--oracle duckdb` is pinned to
 
 
 def duck_table(sql: str) -> Optional[pa.Table]:
@@ -327,9 +356,10 @@ def duck_table(sql: str) -> Optional[pa.Table]:
         timer.cancel()
 
 
-def canon(v: Any, floating: bool) -> Any:
+def canon(v: Any, floating: bool, coarse: bool = False) -> Any:
     """A cell as a key equal across the two engines' Python types. In a floating column numbers compare to 12
-    digits, whatever Python type the engine printed; elsewhere they compare exactly."""
+    digits (to 5 places when `coarse`: NDJSON cannot tell a DECIMAL that rounds from a DOUBLE), whatever Python type
+    the engine printed; elsewhere they compare exactly."""
     if v is None:
         return ("N",)
     if isinstance(v, bool):
@@ -341,6 +371,8 @@ def canon(v: Any, floating: bool) -> Any:
             v = float(v)
             if math.isnan(v) or math.isinf(v):
                 return ("X", str(v))
+            if coarse:
+                return ("X", decimal.Decimal("%.12g" % round(v, 5)).normalize())
             return ("X", decimal.Decimal("%.12g" % v).normalize())
         # NDJSON prints a DECIMAL as a JSON float: its shortest text is the exact decimal value.
         return ("X", decimal.Decimal(repr(v) if isinstance(v, float) else v).normalize())
@@ -354,14 +386,15 @@ def canon(v: Any, floating: bool) -> Any:
 def answer_table(fmt: str, data: bytes) -> Tuple[Optional[List[str]], List[tuple]]:
     """The names and rows of an answer. NDJSON names a column only in a row, so a 0-row answer has None."""
     if fmt == "ndjson":
-        rows = [json.loads(x) for x in data.splitlines()]
+        # A number keeps its digits: a DECIMAL past 15 of them is not a Python float.
+        rows = [json.loads(x, parse_float=decimal.Decimal) for x in data.splitlines()]
         return (list(rows[0].keys()) if rows else None), [tuple(r.values()) for r in rows]
     t = read_table(fmt, data)
     return t.schema.names, list(zip(*[c.to_pylist() for c in t.columns]))
 
 
-def top_level_keywords(sql: str) -> set:
-    """`ORDER BY` and `LIMIT` outside every parenthesis and quote."""
+def top_level_text(sql: str) -> str:
+    """`sql` with every quoted string and parenthesised part blanked to spaces, so an index into it is one into `sql`."""
     out, depth, quote = [], 0, None
     for ch in sql:
         if quote:
@@ -379,8 +412,19 @@ def top_level_keywords(sql: str) -> set:
             out.append(" ")
         else:
             out.append(ch if depth == 0 else " ")
-    flat = re.sub(r"\s+", " ", "".join(out).upper())
-    return {k for k in ("ORDER BY", "LIMIT") if re.search(r"\b%s\b" % k, flat)}
+    return "".join(out)
+
+
+def top_level_keywords(sql: str) -> set:
+    """`ORDER BY`, `LIMIT` and `OFFSET` outside every parenthesis and quote."""
+    flat = re.sub(r"\s+", " ", top_level_text(sql).upper())
+    return {k for k in ("ORDER BY", "LIMIT", "OFFSET") if re.search(r"\b%s\b" % k, flat)}
+
+
+def without_limit(sql: str) -> str:
+    """`sql` without its top-level LIMIT and OFFSET, which close a query: DuckDB's whole answer to it."""
+    m = re.search(r"\b(LIMIT|OFFSET)\b", top_level_text(sql), re.I)
+    return sql[: m.start()] if m else sql
 
 
 ORDER_SENSITIVE = {"row_number", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"}
@@ -392,6 +436,7 @@ def tie_risk(sql: str) -> bool:
 
     A window whose ORDER BY has no unique key (`id`) is at risk when it numbers rows, takes a neighbour or an end of
     the frame, or runs a ROWS frame; a window with no ORDER BY at all is at risk when it numbers rows or takes one.
+    The differential mode's DuckDB judge needs this; `--oracle duckdb` makes its answers deterministic at the source.
     """
     for m in re.finditer(r"(\w+)\s*\([^()]*\)\s+OVER\s*\(([^()]*)\)", sql, re.I):
         func, spec = m.group(1).lower(), m.group(2)
@@ -420,31 +465,135 @@ def judge_by_duckdb(sql: str, fmt: str, r_on: RunResult, r_off: RunResult) -> Tu
       same names and rows                     accepted refusal_to_answer, with names and rows from DuckDB's
     """
     drift = ("refusal_drift_on_ok", "P2", f"rewrite answered (rc=0) but baseline failed ({r_off.err_class})")
-    try:
-        names, rows = answer_table(fmt, r_on.stdout)
-    except Exception as e:
-        return f"{fmt}_corrupt_on", "P1", f"the rewrite's {fmt} does not parse: {e}"
     # DuckDB reads `"V"` and `"v"` as one column, so the case_cols fixture cannot be checked against it.
     ref = None if CASE_FILE in sql else duck_table(sql)
+    if ref is None:
+        return judge_rows(sql, fmt, r_on.stdout, None, drift)
+    cls, sev, detail = judge_rows(sql, fmt, r_on.stdout, ref, drift)
+    return ("refusal_to_answer", "ACCEPTED", f"off={r_off.err_class}") if sev == "OK" else (cls, sev, detail)
+
+
+def same_to_decimal_scale(rows: List[tuple], raw_want: List[tuple], floating: List[bool], ordered: bool) -> bool:
+    """Whether zpq's rows and DuckDB's agree once DuckDB's DOUBLEs are rounded to the scale of the DECIMAL zpq answered
+    with, in the columns where zpq says DECIMAL and DuckDB DOUBLE (`avg` over a DECIMAL)."""
+    exps = {}
+    for i, fl in enumerate(floating):
+        if fl:
+            for row in rows:
+                if isinstance(row[i], decimal.Decimal):
+                    exps[i] = row[i].as_tuple().exponent
+                    break
+    if not exps:
+        return False
+
+    def key(row: tuple) -> tuple:
+        out = []
+        for i, v in enumerate(row):
+            if i in exps and v is not None and not (isinstance(v, float) and not math.isfinite(v)):
+                q = decimal.Decimal(1).scaleb(exps[i])
+                out.append(("X", decimal.Decimal(repr(v) if isinstance(v, float) else v).quantize(q, rounding=decimal.ROUND_HALF_UP).normalize()))
+            else:
+                out.append(canon(v, floating[i]))
+        return tuple(out)
+
+    try:
+        a, b = [key(r) for r in rows], [key(r) for r in raw_want]
+    except decimal.InvalidOperation:
+        return False
+    return a == b if ordered else collections.Counter(a) == collections.Counter(b)
+
+
+AGGREGATES = {"count", "sum", "min", "max", "avg", "stddev", "variance", "median", "first", "last", "any_value"}
+
+
+def named_by_design(names: List[str], want_names: List[str]) -> bool:
+    """Whether the names differ only where zpq names an unaliased aggregate by its function (`COUNT`, `sum`) and DuckDB
+    by the call (`count_star()`, `sum(x)`). zpq's own naming is the contract, as with the rewrites off."""
+    if len(names) != len(want_names):
+        return False
+    differing = [(g, w) for g, w in zip(names, want_names) if g != w]
+    for got, want in differing:
+        m = re.match(r"([a-z_]+)\(", want)
+        # One call: the parenthesis its name opens closes at the end, not before.
+        depth, closes_at = 0, -1
+        for k in range(len(m.group(1)), len(want)) if m else ():
+            depth += (want[k] == "(") - (want[k] == ")")
+            if depth == 0:
+                closes_at = k
+                break
+        fn = "" if not m or closes_at != len(want) - 1 else ("count" if m.group(1) == "count_star" else m.group(1))
+        if fn not in AGGREGATES or got.lower() != fn:
+            return False
+    return bool(differing)
+
+
+def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift: Tuple[str, str, str],
+               settled: bool = False) -> Tuple[str, str, str]:
+    """An answer against DuckDB's. Returns (class, severity, detail); severity `OK` is the same names and rows.
+
+      corrupt output                          P1  {fmt}_corrupt_on
+      DuckDB has no answer                    `drift`, the caller's P2
+      other column names or count             P1  {fmt}_schema_diff; names that differ only in an unaliased
+                                              aggregate's header (`COUNT` for `count_star()`): ACCEPTED
+                                              header_naming_by_design
+      rows equal at the scale of a DECIMAL zpq
+      answers where DuckDB answers a DOUBLE     ACCEPTED decimal_vs_double (`avg` over a DECIMAL)
+      rows differ                             P0  {fmt}_row_diff, or {fmt}_order_diff if only the order differs
+
+    Rows are compared as DuckDB gives them, in order where the query's ORDER BY is total. `settled` is `--oracle duckdb`,
+    whose generators make every answer deterministic: the ORDER BY of a query in `TOTAL` ends in a unique key, and a window
+    that ties orders by one too. What stays open there is a LIMIT no total ORDER BY fixes: the same number of rows, each
+    one of DuckDB's whole answer without the LIMIT, is ACCEPTED `unordered_limit`. Without `settled` (the differential
+    mode's judge of a refusal) a LIMIT with no ORDER BY, or a window whose result depends on ties, is `drift`.
+    """
+    try:
+        names, rows = answer_table(fmt, stdout)
+    except Exception as e:
+        return f"{fmt}_corrupt_on", "P1", f"the {fmt} answer does not parse: {e}"
     if ref is None:
         return drift
     want_names = ref.schema.names
     ncols = len(rows[0]) if rows else None
+    renamed = False
     if (names is not None and names != want_names) or (ncols is not None and ncols != len(want_names)):
-        return f"{fmt}_schema_diff", "P1", f"columns {names} vs DuckDB {want_names}"
+        if names is None or not named_by_design(names, want_names):
+            return f"{fmt}_schema_diff", "P1", f"columns {names} vs DuckDB {want_names}"
+        renamed = True
     floating = [pa.types.is_floating(f.type) for f in ref.schema]
-    got = [tuple(canon(v, floating[i]) for i, v in enumerate(row)) for row in rows]
-    want = [tuple(canon(v, floating[i]) for i, v in enumerate(row)) for row in zip(*[c.to_pylist() for c in ref.columns])]
+    raw_want = list(zip(*[c.to_pylist() for c in ref.columns]))
+    if fmt == "ndjson":
+        # NDJSON prints a DATE as days and a TIMESTAMP as a count of its unit, so Arrow and Parquet judge those columns.
+        keep = [i for i, f in enumerate(ref.schema) if not pa.types.is_temporal(f.type)]
+        rows = [tuple(r[i] for i in keep) for r in rows]
+        raw_want = [tuple(r[i] for i in keep) for r in raw_want]
+        floating = [floating[i] for i in keep]
+    coarse = fmt == "ndjson"
+    got = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(row)) for row in rows]
+    want = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(row)) for row in raw_want]
     keywords = top_level_keywords(sql)
-    ordered = "ORDER BY" in keywords
+    ordered = sql in TOTAL if settled else "ORDER BY" in keywords
     if (got == want) if ordered else (collections.Counter(got) == collections.Counter(want)):
-        return "refusal_to_answer", "ACCEPTED", f"off={r_off.err_class}"
-    if ("LIMIT" in keywords and not ordered) or tie_risk(sql):
-        return drift
+        return ("header_naming_by_design", "ACCEPTED", f"columns {names} vs DuckDB {want_names}") if renamed else ("match", "OK", "")
+    if not coarse and same_to_decimal_scale(rows, raw_want, floating, ordered):
+        return "decimal_vs_double", "ACCEPTED", "DECIMAL answer equals DuckDB's DOUBLE at the DECIMAL's scale"
     detail = f"rows {len(got)} vs DuckDB {len(want)}"
+    if settled:
+        if ("LIMIT" in keywords or "OFFSET" in keywords) and not ordered and len(got) == len(want):
+            # Which rows the cut keeps is open; how many, and from where, is not.
+            t = None if CASE_FILE and CASE_FILE in sql else duck_table(without_limit(sql))
+            if t is None or t.schema.names != want_names:
+                return drift
+            whole = list(zip(*[c.to_pylist() for c in t.columns]))
+            if fmt == "ndjson":
+                whole = [tuple(r[i] for i in keep) for r in whole]
+            whole = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(r)) for r in whole]
+            if not collections.Counter(got) - collections.Counter(whole):
+                return "unordered_limit", "ACCEPTED", f"{detail}; each row is one of DuckDB's whole answer"
+    elif ("LIMIT" in keywords and not ordered) or tie_risk(sql):
+        return drift
     if ordered and collections.Counter(got) == collections.Counter(want):
         return f"{fmt}_order_diff", "P0", f"same rows as DuckDB, other order ({detail})"
-    return f"{fmt}_row_diff", "P0", f"rewrite answer differs from DuckDB ({detail})"
+    return f"{fmt}_row_diff", "P0", f"answer differs from DuckDB ({detail})"
 
 
 def crashed(r: RunResult) -> bool:
@@ -666,13 +815,12 @@ def rand_win_call(rng: random.Random, part_cols: List[str], ord_cols: List[str],
     parts = []
     if part_cols:
         parts.append("PARTITION BY " + ", ".join(part_cols))
-    if ord_cols:
-        oterms = []
-        for oc in ord_cols:
-            d = rng.choice(["", " ASC", " DESC"])
-            nl = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.25 else ""
-            oterms.append(f"{oc}{d}{nl}")
-        parts.append("ORDER BY " + ", ".join(oterms))
+    oterms = []
+    for oc in ord_cols:
+        d = rng.choice(["", " ASC", " DESC"])
+        nl = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.25 else ""
+        oterms.append(f"{oc}{d}{nl}")
+    frame = ""
     if allow_frame and fn in ("sum", "count", "min", "max", "avg", "first_value", "last_value", "nth_value") and rng.random() < 0.35:
         frame = rng.choice([
             "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
@@ -681,6 +829,13 @@ def rand_win_call(rng: random.Random, part_cols: List[str], ord_cols: List[str],
             "ROWS BETWEEN CURRENT ROW AND CURRENT ROW",
             "ROWS UNBOUNDED PRECEDING",
         ])
+    if ORACLE and (fn in ORDER_SENSITIVE or frame.startswith("ROWS")) and "id" not in ord_cols:
+        # Which of tied rows a numbering, a neighbour, an end of the frame or a ROWS frame takes is open: `id` closes it.
+        # Now and then it is the only key, as a rule's own shape (a prefix, an NTILE) is.
+        oterms = ["id" + rng.choice(["", " ASC", " DESC"])] if rng.random() < 0.3 else oterms + ["id"]
+    if oterms:
+        parts.append("ORDER BY " + ", ".join(oterms))
+    if frame:
         parts.append(frame)
     return f"{call} OVER ({' '.join(parts)})"
 
@@ -746,6 +901,8 @@ def gen_rule1_derived(rng: random.Random) -> Tuple[str, str]:
         else:
             in_where = f" WHERE {p1}"
 
+    if ORACLE and tkind != "case" and "id" not in {x.strip('"').lower() for x in inner_items}:
+        inner_items.append("id")  # the derived table keeps the unique key the outer ORDER BY ends in
     inner = f"SELECT {', '.join(inner_items)} FROM '{fpath}'{in_where}"
 
     p_kind = "int" if use_part_expr else col_kind_of(p0)
@@ -769,22 +926,25 @@ def gen_rule1_derived(rng: random.Random) -> Tuple[str, str]:
         outer_sel = ", ".join(out_names)
 
     tail = ""
-    if rng.random() < 0.8:
+    ordered = rng.random() < 0.8
+    if ordered:
         ord_items = [f"{out_names[0]} {rng.choice(['ASC', 'DESC'])}"]
         if len(out_names) > 1:
             ord_items.append(f"{out_names[1]} ASC")
         ord_items.append(f"{win_aliases[0]} ASC")
+        if ORACLE and tkind != "case":
+            ord_items.append("id")
         tail += " ORDER BY " + ", ".join(ord_items)
     if rng.random() < 0.45:
         tail += f" LIMIT {rng.choice([0, 1, 5, 10])}"
         if rng.random() < 0.35:
             tail += f" OFFSET {rng.choice([0, 1, 3])}"
 
-    return "gen_r1_derived", wrap_envelope(rng, inner, outer_sel, outer_where, tail)
+    return total("gen_r1_derived", wrap_envelope(rng, inner, outer_sel, outer_where, tail), ordered and tkind != "case")
 
 
 def gen_rule1_qualify(rng: random.Random) -> Tuple[str, str]:
-    fpath, p_pool, o_pool, v_pool, _ = pick_table_and_cols(rng)
+    fpath, p_pool, o_pool, v_pool, tkind = pick_table_and_cols(rng)
     p0 = rng.choice(p_pool)
     o0 = rng.choice(o_pool)
 
@@ -813,11 +973,14 @@ def gen_rule1_qualify(rng: random.Random) -> Tuple[str, str]:
     qualify = " AND ".join(q_conjs)
 
     tail = ""
-    if rng.random() < 0.8:
+    ordered = rng.random() < 0.8
+    if ordered:
         if not use_inline and rng.random() < 0.35:
             tail += f" ORDER BY {w_alias} {rng.choice(['ASC', 'DESC'])}, {p0}, {o0}"
         else:
             tail += f" ORDER BY {p0} {rng.choice(['ASC', 'DESC'])}, {o0}"
+        if ORACLE and tkind != "case":
+            tail += ", id"
     if rng.random() < 0.45:
         tail += f" LIMIT {rng.choice([0, 1, 5, 10])}"
         if rng.random() < 0.3:
@@ -825,7 +988,7 @@ def gen_rule1_qualify(rng: random.Random) -> Tuple[str, str]:
 
     semi = ";" if rng.random() < 0.1 else ""
     cmt = "/* q */ " if rng.random() < 0.1 else ""
-    return "gen_r1_qualify", f"{cmt}SELECT {', '.join(sel_items)} FROM '{fpath}'{in_where} QUALIFY {qualify}{tail}{semi}"
+    return total("gen_r1_qualify", f"{cmt}SELECT {', '.join(sel_items)} FROM '{fpath}'{in_where} QUALIFY {qualify}{tail}{semi}", ordered and tkind != "case")
 
 
 def gen_rule2_union(rng: random.Random) -> Tuple[str, str]:
@@ -940,7 +1103,8 @@ def gen_rule2_union(rng: random.Random) -> Tuple[str, str]:
         if h_parts:
             tail += " HAVING " + " AND ".join(h_parts)
 
-    if rng.random() < 0.85:
+    ordered = rng.random() < 0.85
+    if ordered:
         ord_parts = []
         if rng.random() < 0.45:
             ord_parts.append(f"{agg_aliases[0][1]} {rng.choice(['ASC', 'DESC'])}")
@@ -954,7 +1118,7 @@ def gen_rule2_union(rng: random.Random) -> Tuple[str, str]:
         if rng.random() < 0.4:
             tail += f" OFFSET {rng.choice([0, 1, 2, 5])}"
 
-    return "gen_r2_union", wrap_envelope(rng, inner, outer_sel, outer_where, tail)
+    return total("gen_r2_union", wrap_envelope(rng, inner, outer_sel, outer_where, tail), ordered)
 
 
 def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
@@ -1004,6 +1168,8 @@ def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
                 "ROWS UNBOUNDED PRECEDING",
             ])
         ord_clause = f"{lead} {dir_s}" + (f", {tie} ASC" if tie != lead and rng.random() < 0.7 else "")
+        if ORACLE and (fn in ORDER_SENSITIVE or "ROWS" in frame) and not re.search(r"\bid\b", ord_clause):
+            ord_clause += ", id"
         win = f"{call} OVER (ORDER BY {ord_clause}{frame})"
 
     in_where = ""
@@ -1012,6 +1178,7 @@ def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
 
     w_alias = rng.choice(["w1", '"rn"', '"Rank"'])
     sel_cols = [lead] + ([tie] if tie != lead else []) + [f"{win} AS {w_alias}"]
+    unique = ORACLE and fpath != CASE_FILE and "id" not in (lead, tie)  # a key the ORDER BY ends in
     if rng.random() < 0.25 and partitioned:
         win2 = rand_win_call(rng, [lead], [tie], vcols, allow_frame=False)
         sel_cols.append(f"{win2} AS w2")
@@ -1021,16 +1188,23 @@ def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
     lim_s = f" LIMIT {lim}" + (f" OFFSET {off}" if off > 0 else "")
     nl_s = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.2 else ""
 
-    if rng.random() < 0.18:
+    # The prefix rule's own shape, ORDER BY the lead alone, stays in; its LIMIT cut is checked by what it must hold.
+    lead_only = rng.random() < 0.18
+    if lead_only:
         ord_tail = f" ORDER BY {lead} {dir_s}{nl_s}{lim_s}"
     else:
-        ord_tail = f" ORDER BY {lead} {dir_s}{nl_s}" + (f", {tie} ASC" if tie != lead else "") + f", {w_alias} ASC{lim_s}"
-
+        ord_tail = f" ORDER BY {lead} {dir_s}{nl_s}" + (f", {tie} ASC" if tie != lead else "") + f", {w_alias} ASC"
+        if unique:
+            ord_tail += ", id"
+        ord_tail += lim_s
+    is_total = ORACLE and fpath != CASE_FILE and (not lead_only) and ("id" in (lead, tie) or unique)
     if wrapped:
+        if unique and not lead_only:
+            sel_cols.insert(0, "id")
         inner = f"SELECT {', '.join(sel_cols)} FROM '{fpath}'{in_where}"
         out_cols = [lead] + ([tie] if tie != lead else []) + [w_alias]
-        return "gen_r3_wrapped", wrap_envelope(rng, inner, ", ".join(out_cols), "", ord_tail)
-    return "gen_r3_bare", f"SELECT {', '.join(sel_cols)} FROM '{fpath}'{in_where}{ord_tail}"
+        return total("gen_r3_wrapped", wrap_envelope(rng, inner, ", ".join(out_cols), "", ord_tail), is_total)
+    return total("gen_r3_bare", f"SELECT {', '.join(sel_cols)} FROM '{fpath}'{in_where}{ord_tail}", is_total)
 
 
 def gen_rule4_ntile(rng: random.Random) -> Tuple[str, str]:
@@ -1079,7 +1253,8 @@ def gen_rule4_ntile(rng: random.Random) -> Tuple[str, str]:
     tail = f" GROUP BY {b_alias}"
     if rng.random() < 0.45:
         tail += f" HAVING COUNT(*) {rng.choice(['>', '>=', '<', '=', '<>'])} {rng.choice(['0', '1', '5', '15', '100', '2'])}"
-    if rng.random() < 0.85:
+    ordered = rng.random() < 0.85
+    if ordered:
         o_first = rng.choice([cnt_alias, b_alias])
         tail += f" ORDER BY {o_first} {rng.choice(['ASC', 'DESC'])}"
         if o_first != b_alias:
@@ -1089,7 +1264,7 @@ def gen_rule4_ntile(rng: random.Random) -> Tuple[str, str]:
         if rng.random() < 0.4:
             tail += f" OFFSET {rng.choice([0, 1, 2])}"
 
-    return "gen_r4_ntile", wrap_envelope(rng, inner, ", ".join(sel_items), outer_where, tail)
+    return total("gen_r4_ntile", wrap_envelope(rng, inner, ", ".join(sel_items), outer_where, tail), ordered)
 
 
 def gen_rule7_count_distinct(rng: random.Random) -> Tuple[str, str]:
@@ -1138,11 +1313,11 @@ def gen_special_literals(rng: random.Random) -> Tuple[str, str]:
     op = rng.choice(["<", ">", "<=", ">=", "<>"])
     inner = f"SELECT inf, ROW_NUMBER() OVER (PARTITION BY inf ORDER BY id) AS rn FROM '{SPECIAL_FILE}'"
     if rng.random() < 0.7:
-        return "gen_special_lit", f"SELECT inf, rn FROM ({inner}) s WHERE inf {op} {lit} ORDER BY inf, rn LIMIT 5"
-    return "gen_special_lit", (
+        return total("gen_special_lit", f"SELECT inf, rn FROM ({inner}) s WHERE inf {op} {lit} ORDER BY inf, rn LIMIT 5")
+    return total("gen_special_lit", (
         f"SELECT inf, ROW_NUMBER() OVER (PARTITION BY inf ORDER BY id) AS rn FROM '{SPECIAL_FILE}' "
         f"QUALIFY inf {op} {lit} ORDER BY inf, rn LIMIT 5"
-    )
+    ))
 
 
 def gen_crash_and_parser_stress(rng: random.Random) -> Tuple[str, str]:
@@ -1156,29 +1331,29 @@ def gen_crash_and_parser_stress(rng: random.Random) -> Tuple[str, str]:
         # Many AND conjuncts in QUALIFY
         n = rng.choice([5, 15, 30])
         ps = " AND ".join(f"k_nn >= {-i}" for i in range(n))
-        return "gen_crash_many_and", f"SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' QUALIFY {ps} AND rn = 1 ORDER BY k_nn"
+        return total("gen_crash_many_and", f"SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' QUALIFY {ps} AND rn = 1 ORDER BY k_nn")
     if choice == 2:
         # Many UNION ALL branches (5..10)
         nb = rng.randint(5, 10)
         brs = [f"SELECT {i} AS tag, k_nn, v_small FROM '{rng.choice(MAIN_FILES)}'" for i in range(nb)]
-        return "gen_crash_many_union", f"SELECT tag, COUNT(*) AS n, SUM(v_small) AS s FROM ({' UNION ALL '.join(brs)}) u GROUP BY tag ORDER BY tag"
+        return total("gen_crash_many_union", f"SELECT tag, COUNT(*) AS n, SUM(v_small) AS s FROM ({' UNION ALL '.join(brs)}) u GROUP BY tag ORDER BY tag")
     if choice == 3:
         # Comments everywhere (inline, block, inside strings)
-        return "gen_crash_comments", (
+        return total("gen_crash_comments", (
             f"/* c1 */ WITH -- c2\n u AS (/* c3 */ SELECT 'a--b' AS tag, k_nn FROM '{MAIN_FILES[0]}' "
             f"/* c4 */ UNION ALL SELECT 'c/*d*/e' AS tag, k_nn FROM '{MAIN_FILES[1]}') "
             f"SELECT tag, COUNT(*) AS n FROM u -- c5\n GROUP BY tag ORDER BY tag /* c6 */"
-        )
+        ))
     if choice == 4:
         # Derived table with inner ORDER BY / LIMIT / OFFSET
         lim = rng.choice([0, 1, 5, 20])
         off = rng.choice([0, 2, 10])
         inner = f"SELECT id, k_nn, v_small FROM '{MAIN_FILES[0]}' ORDER BY k_nn DESC, id ASC LIMIT {lim} OFFSET {off}"
-        return "gen_crash_derived_lim", wrap_envelope(rng, inner, "k_nn, COUNT(*) AS n, SUM(v_small) AS s", "v_small > -50", " GROUP BY k_nn ORDER BY k_nn")
+        return total("gen_crash_derived_lim", wrap_envelope(rng, inner, "k_nn, COUNT(*) AS n, SUM(v_small) AS s", "v_small > -50", " GROUP BY k_nn ORDER BY k_nn"))
     if choice == 5:
         # Aggregates with FILTER
         inner = f"SELECT 'a' AS tag, k_nn, v_small FROM '{MAIN_FILES[0]}' UNION ALL SELECT 'b' AS tag, k_nn, v_small FROM '{MAIN_FILES[1]}'"
-        return "gen_crash_filter", wrap_envelope(rng, inner, "tag, COUNT(*) FILTER (WHERE v_small > 0) AS p, SUM(v_small) FILTER (WHERE k_nn >= 0) AS s", "", " GROUP BY tag ORDER BY tag")
+        return total("gen_crash_filter", wrap_envelope(rng, inner, "tag, COUNT(*) FILTER (WHERE v_small > 0) AS p, SUM(v_small) FILTER (WHERE k_nn >= 0) AS s", "", " GROUP BY tag ORDER BY tag"))
     if choice == 6:
         # Weird / near-invalid syntax & huge literals
         bad = rng.choice([
@@ -1204,22 +1379,22 @@ def gen_crash_and_parser_stress(rng: random.Random) -> Tuple[str, str]:
     if choice == 8:
         # Setops + ROLLUP/CUBE/GROUPING SETS
         op = rng.choice(["UNION", "INTERSECT", "EXCEPT"])
-        return "gen_crash_setop", f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, k_nn FROM '{MAIN_FILES[0]}' {op} SELECT 'b' AS tag, k_nn FROM '{MAIN_FILES[1]}') u GROUP BY tag ORDER BY tag"
+        return total("gen_crash_setop", f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, k_nn FROM '{MAIN_FILES[0]}' {op} SELECT 'b' AS tag, k_nn FROM '{MAIN_FILES[1]}') u GROUP BY tag ORDER BY tag")
     if choice == 9:
         # Rule 1 with multiple windows + frames + QUALIFY
-        return "gen_crash_multi_win_q", (
+        return total("gen_crash_multi_win_q", (
             f"SELECT k_nn, id, sum(v_small) OVER (PARTITION BY k_nn ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s1, "
             f"avg(v_small) OVER (PARTITION BY k_nn) AS a1, "
             f"lag(v_small, 2, -1) OVER (PARTITION BY k_nn ORDER BY id) AS l1 "
             f"FROM '{rng.choice(MAIN_FILES)}' QUALIFY k_nn IN (-1, 0, 1) AND row_number() OVER (PARTITION BY k_nn ORDER BY id) <= 3 ORDER BY k_nn, id"
-        )
+        ))
     if choice == 10:
         # Rule 3 with multiple windows (1 partitioned + 1 unpartitioned!)
-        return "gen_crash_r3_mixed_wins", (
+        return total("gen_crash_r3_mixed_wins", (
             f"SELECT k_nn, id, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS r1, "
             f"sum(v_small) OVER (ORDER BY k_nn ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s2 "
             f"FROM '{rng.choice(MAIN_FILES)}' ORDER BY k_nn ASC, id ASC LIMIT {rng.choice([1, 5, 20])} OFFSET {rng.choice([0, 3, 50])}"
-        )
+        ))
     if choice == 11:
         # Named WINDOW clause (near-miss: must decline!)
         return "gen_crash_named_win", (
@@ -1227,11 +1402,11 @@ def gen_crash_and_parser_stress(rng: random.Random) -> Tuple[str, str]:
             f"WINDOW w AS (PARTITION BY k_nn ORDER BY id) QUALIFY k_nn = 1"
         )
     # 12: Multi-CTE where CTE 2 references CTE 1
-    return "gen_crash_multi_cte", (
+    return total("gen_crash_multi_cte", (
         f"WITH a AS (SELECT k_nn, v_small, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{rng.choice(MAIN_FILES)}'), "
         f"b AS (SELECT k_nn, v_small FROM a WHERE k_nn >= 0 AND rn <= 2) "
         f"SELECT k_nn, COUNT(*) AS n, SUM(v_small) AS s FROM b GROUP BY k_nn ORDER BY k_nn"
-    )
+    ))
 
 
 def gen_rule56_derived(rng: random.Random) -> Tuple[str, str]:
@@ -1347,6 +1522,144 @@ def eval_query(args_tuple) -> Dict[str, Any]:
     }
 
 
+def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table], skipped: bool) -> Tuple[str, str, str]:
+    """One zpq cell against DuckDB's answer (`ref`, None when DuckDB has none). Returns (class, severity, detail):
+
+      zpq crashed or timed out                 P1  crash
+      both refuse                              OK
+      zpq answers, DuckDB has no answer        P2  refusal_drift_on_ok
+      zpq refuses, DuckDB answers              P2  refusal_vs_duckdb
+      zpq answers: names and rows are judged as `judge_rows` does, with the same accepted classes
+      the case_cols fixture (DuckDB folds case) is `oracle_skipped`, ACCEPTED, and counted
+    """
+    if crashed(r):
+        return "crash", "P1", f"zpq crashed or timed out: {r.err_class}"
+    if skipped:
+        return "oracle_skipped", "ACCEPTED", "DuckDB folds case, so it cannot judge this fixture"
+    if r.rc != 0:
+        if ref is None:
+            return "match", "OK", ""
+        return "refusal_vs_duckdb", "P2", f"zpq refused ({r.err_class}) where DuckDB answers"
+    drift = ("refusal_drift_on_ok", "P2", "zpq answered where DuckDB refused or ran out of time")
+    return judge_rows(sql, fmt, r.stdout, ref, drift, settled=True)
+
+
+def eval_query_duckdb(args_tuple) -> Dict[str, Any]:
+    """`eval_query` for `--oracle duckdb`: zpq at its defaults, in every cell, against DuckDB's one answer."""
+    idx, tag, sql, zpq_bin, timeout_s = args_tuple
+    skipped = CASE_FILE in sql
+    ref = None if skipped else duck_table(sql)
+    cells, runs = [], {}
+    for fmt, threads in CELLS:
+        r = runs[(fmt, threads)] = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=None, timeout_s=timeout_s)
+        cls, sev, detail = compare_to_duckdb(sql, fmt, r, ref, skipped)
+        cells.append({"fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail,
+                      "rc_on": r.rc, "rc_off": None, "err_on": r.err_class, "err_off": None})
+    thread_mismatch = None
+    for fmt in ("ndjson", "arrow", "parquet"):
+        if not same_answer(fmt, runs[(fmt, 1)], runs[(fmt, 16)]):
+            thread_mismatch = f"{fmt}: -j1 (rc={runs[(fmt, 1)].rc}) vs -j16 (rc={runs[(fmt, 16)].rc})"
+            break
+    return {"idx": idx, "tag": tag, "sql": sql, "decision": "default", "rule": "none", "reason": "none",
+            "thread_mismatch": thread_mismatch, "cells": cells}
+
+
+def self_test() -> None:
+    """The accepted classes against answers made wrong on purpose: each must stay a finding, and each right one pass."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = f"{d}/t.parquet"
+        pq.write_table(pa.table({"k": [1, 1, 1, 2, 3, 4], "v": [10, 20, 30, 40, 50, 60], "id": [1, 2, 3, 4, 5, 6]}), path)
+        decs = pa.table({"x": pa.array([1, 2, 3], pa.int64()), "d": pa.array([decimal.Decimal("1.10"), decimal.Decimal("2.20"), decimal.Decimal("4.40")], pa.decimal128(10, 2))})
+        pq.write_table(decs, f"{d}/d.parquet")
+
+        def judge(sql: str, rows: List[tuple], names=("k", "v"), is_total: bool = False) -> tuple:
+            out = b"".join(json.dumps(dict(zip(names, r))).encode() + b"\n" for r in rows)
+            ref = duck_table(sql)
+            assert ref is not None, sql
+            TOTAL.discard(sql)
+            if is_total:
+                TOTAL.add(sql)
+            return judge_rows(sql, "ndjson", out, ref, ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+
+        ROW_DIFF, ORDER_DIFF, P0 = "ndjson_row_diff", "ndjson_order_diff", "P0"
+        # A total ORDER BY is compared in order and exactly.
+        q = f"SELECT k, v FROM '{path}' ORDER BY k, v"
+        rows = [(1, 10), (1, 20), (1, 30), (2, 40), (3, 50), (4, 60)]
+        assert judge(q, rows, is_total=True) == ("match", "OK")
+        assert judge(q, rows[:5] + [(4, 999)], is_total=True) == (ROW_DIFF, P0)  # the last row invented
+        assert judge(q, [(999, 999)] + rows[1:], is_total=True) == (ROW_DIFF, P0)
+        assert judge(q, rows[:5], is_total=True) == (ROW_DIFF, P0)  # a row short
+        assert judge(q, rows + [(4, 60)], is_total=True) == (ROW_DIFF, P0)  # a row too many
+        assert judge(q, [rows[1], rows[0]] + rows[2:], is_total=True) == (ORDER_DIFF, P0)
+        assert judge(q + " LIMIT 4", rows[:4], is_total=True) == ("match", "OK")
+        assert judge(q + " LIMIT 4", rows[:3] + [(2, 999)], is_total=True) == (ROW_DIFF, P0)
+        assert judge(q + " LIMIT 2 OFFSET 1", rows[1:3], is_total=True) == ("match", "OK")
+        assert judge(q + " LIMIT 2 OFFSET 1", [rows[0], rows[2]], is_total=True) == (ROW_DIFF, P0)
+        assert judge(q + " LIMIT 3", [(1, 10), (1, 10), (1, 20)], is_total=True) == (ROW_DIFF, P0)  # a valid row twice
+        # Without a total ORDER BY the rows are a multiset.
+        assert judge(q, rows[::-1]) == ("match", "OK")
+        assert judge(q, rows[:5] + [(4, 999)]) == (ROW_DIFF, P0)
+        # A LIMIT no total ORDER BY fixes: how many, and from where, is not open.
+        for tail in (" LIMIT 3", f" ORDER BY k LIMIT 3", " LIMIT 2 OFFSET 1"):
+            u = f"SELECT k FROM '{path}'{tail}"
+            n = 2 if "OFFSET" in tail else 3
+            assert judge(u, [(1,)] * n, ("k",)) == ("unordered_limit", "ACCEPTED") or judge(u, [(1,)] * n, ("k",)) == ("match", "OK")
+            assert judge(u, [], ("k",)) == (ROW_DIFF, P0)
+            assert judge(u, [(999,)] * n, ("k",)) == (ROW_DIFF, P0)
+            assert judge(u, [(1,)] * (n + 1), ("k",)) == (ROW_DIFF, P0)
+            assert judge(u, [(2,)] * n, ("k",)) == (ROW_DIFF, P0)  # a valid row past its multiplicity
+        # The header an unaliased aggregate gets is zpq's own; the value is still judged.
+        c = f"SELECT count(*) FROM '{path}'"
+        assert judge(c, [(6,)], ("count",)) == ("header_naming_by_design", "ACCEPTED")
+        assert judge(c, [(7,)], ("count",)) == (ROW_DIFF, P0)
+        assert judge(c, [(6,)], ("total",))[1] == "P1"
+        # avg over a DECIMAL answers a DECIMAL where DuckDB answers a DOUBLE; equal at the scale, nothing else, passes.
+        dsql = f"SELECT avg(d) AS a FROM '{d}/d.parquet'"
+        ref = duck_table(dsql)
+        for fmt in ("arrow", "parquet"):
+            for value, want in ((decimal.Decimal("2.566667"), ("decimal_vs_double", "ACCEPTED")), (decimal.Decimal("2.5"), None)):
+                table = pa.table({"a": pa.array([value], pa.decimal128(18, 6))})
+                sink = pa.BufferOutputStream()
+                if fmt == "arrow":
+                    with pa_ipc.new_stream(sink, table.schema) as w_:
+                        w_.write_table(table)
+                else:
+                    pq.write_table(table, sink)
+                got = judge_rows(dsql, fmt, sink.getvalue().to_pybytes(), ref, ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+                assert (got == want) if want else got[1] == "P0", (fmt, value, got)
+        assert top_level_keywords(f"SELECT * FROM (SELECT * FROM t LIMIT 1 OFFSET 2) ORDER BY k") == {"ORDER BY"}
+    assert named_by_design(["COUNT"], ["count_star()"]) and named_by_design(["Sum"], ["sum(x)"])
+    assert not named_by_design(["sum"], ["sum(x) + min(y)"]) and not named_by_design(["sum"], ["sum(x) + sum(y)"])
+    # What the generators make deterministic: a window that depends on ties orders by `id` too, and one that does not
+    # does not.
+    global ORACLE
+    saved, ORACLE = ORACLE, True
+    try:
+        rng = random.Random(7)
+        sensitive = ("row_number(", "ntile(", "lag(", "lead(", "first_value(", "last_value(", "nth_value(")
+        for _ in range(400):
+            call = rand_win_call(rng, ["k_nn"], ["v_small"], ["v_opt"])
+            if call.startswith(sensitive) or "ROWS" in call:
+                assert re.search(r"\bid\b", call), call
+            else:
+                assert " id" not in call and "id " not in call.replace("OVER", ""), call
+    finally:
+        ORACLE = saved
+    print("[fuzz_r] self-test ok")
+
+
+def guarded(evaluate):
+    """`evaluate` that reports its own failure as a record instead of ending the run: a harness error is not a finding."""
+    def run(task):
+        try:
+            return evaluate(task)
+        except Exception as e:
+            return {"idx": task[0], "tag": task[1], "sql": task[2], "decision": "none", "rule": "none", "reason": "none",
+                    "thread_mismatch": None, "cells": [], "harness_error": f"{type(e).__name__}: {e}"[:300]}
+    return run
+
+
 def is_finding(sev: str) -> bool:
     return sev in ("P0", "P1", "P2")
 
@@ -1362,20 +1675,35 @@ def ensure_fixtures(fix_dir: str, timeout_s: int) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--zpq", default=os.path.join(HERE, "../../zig-out/bin/zpq"), help="the zpq binary under test")
-    ap.add_argument("--out", required=True, help="directory for all.jsonl, findings.jsonl and summary.json")
+    ap.add_argument("--out", help="directory for all.jsonl, findings.jsonl and summary.json")
+    ap.add_argument("--self-test", action="store_true", help="check the accepted classes against wrong answers and exit")
     ap.add_argument("--queries", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--rule", choices=["all", *RULES], default="all", help="restrict to one generator")
     ap.add_argument("--fixtures", help="fixture directory (default: OUT/fixtures, built by fuzz_r_fixtures.py)")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--timeout", type=int, default=60, help="seconds each zpq child may run")
+    ap.add_argument("--oracle", choices=["diff", "duckdb"], default="diff",
+                    help="diff: stage rewrites on vs off (default); duckdb: zpq at its defaults against DuckDB %s"
+                    % DUCKDB_VERSION)
     args = ap.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if not args.out:
+        ap.error("--out is required")
+    if args.oracle == "duckdb" and duckdb.__version__ != DUCKDB_VERSION:
+        print(f"[fuzz_r] --oracle duckdb needs the duckdb module at {DUCKDB_VERSION}, found {duckdb.__version__}",
+              file=sys.stderr)
+        return 2
 
     os.makedirs(args.out, exist_ok=True)
     fix_dir = os.path.abspath(args.fixtures or os.path.join(args.out, "fixtures"))
     ensure_fixtures(fix_dir, 300)
     configure(fix_dir)
 
+    global ORACLE
+    ORACLE = args.oracle == "duckdb"
     t0 = time.time()
     queries = generate_batch(args.seed, args.queries, args.rule)
     total_q = len(queries)
@@ -1385,15 +1713,19 @@ def main() -> int:
     classes = collections.Counter()
     finding_queries = 0
     thread_mismatches = 0
+    harness_errors: List[str] = []
     examples: Dict[str, Dict[str, Any]] = {}
 
+    evaluate = guarded(eval_query_duckdb if args.oracle == "duckdb" else eval_query)
     tasks = [(i, tag, sql, os.path.abspath(args.zpq), args.timeout) for i, (tag, sql) in enumerate(queries)]
     with open(os.path.join(args.out, "all.jsonl"), "w") as fout, \
             open(os.path.join(args.out, "findings.jsonl"), "w") as ffind, \
             concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-        for done_i, res in enumerate(ex.map(eval_query, tasks), 1):
+        for done_i, res in enumerate(ex.map(evaluate, tasks), 1):
             fout.write(json.dumps(res) + "\n")
             rules[res["rule"]] += 1
+            if "harness_error" in res:
+                harness_errors.append(f"{res['idx']}: {res['harness_error']}")
             found = False
             if res["thread_mismatch"]:
                 thread_mismatches += 1
@@ -1415,9 +1747,9 @@ def main() -> int:
     elapsed = time.time() - t0
     findings = {k: v for k, v in classes.items() if is_finding(k.split(":")[0])}
     summary = {
-        "queries": total_q, "seed": args.seed, "rule": args.rule, "seconds": round(elapsed, 1),
+        "queries": total_q, "seed": args.seed, "rule": args.rule, "oracle": args.oracle, "seconds": round(elapsed, 1),
         "rules": dict(rules), "classes": dict(classes), "finding_queries": finding_queries,
-        "thread_mismatches": thread_mismatches, "examples": examples,
+        "thread_mismatches": thread_mismatches, "harness_errors": harness_errors, "examples": examples,
     }
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, sort_keys=True)
@@ -1426,7 +1758,10 @@ def main() -> int:
     for key, n in sorted(classes.items()):
         print(f"  {key:44s} {n:8d}" + ("   <- finding" if key in findings else ""))
     print(f"  thread_mismatches {thread_mismatches}")
+    print(f"  harness_errors {len(harness_errors)}" + "".join(f"\n    {e}" for e in harness_errors[:5]))
     # Findings and nondeterminism fail the run; accepted classes and matches do not.
+    if harness_errors:
+        return 2
     return 1 if findings or thread_mismatches else 0
 
 

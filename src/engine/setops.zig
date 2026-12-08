@@ -8,7 +8,7 @@
 //! The branches' types are unified as DuckDB does for the combinations zpq knows (integers of any width are BIGINT,
 //! integers with a DOUBLE are DOUBLE); any other difference between two branches' column types is refused by name.
 const std = @import("std");
-const zpq = @import("zpq");
+const zpq = @import("../zpq.zig");
 const sql_setops = zpq.core.expr.sql_setops;
 const metadata = zpq.core.parquet.metadata;
 const schema = zpq.core.schema;
@@ -686,7 +686,7 @@ test "a column name is quoted as an identifier" {
 }
 
 test "scratch files do not go in a directory a branch reads from" {
-    var tmp = @import("zpq").test_scratch.tmpDir(.{});
+    var tmp = @import("../zpq.zig").test_scratch.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const here = try std.fmt.bufPrint(&buf, "{s}", .{tmp.path});
@@ -709,7 +709,7 @@ extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
 
 test "scratch goes in TMPDIR, not beside a read-only input, when there is no output directory" {
     if (comptime @import("builtin").os.tag == .windows) return;
-    var tmp = @import("zpq").test_scratch.tmpDir(.{});
+    var tmp = @import("../zpq.zig").test_scratch.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -772,7 +772,7 @@ test "review_windows: scratch uses the Windows temporary directory" {
     const parent = try scratchParentWindows(arena.allocator(), &.{}, null);
     try std.testing.expect(!std.mem.eql(u8, parent, "/tmp"));
     const a = arena.allocator();
-    var tmp = @import("zpq").test_scratch.tmpDir(.{});
+    var tmp = @import("../zpq.zig").test_scratch.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(a, "{s}", .{tmp.path});
     const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}\\no_extension'", .{dir});

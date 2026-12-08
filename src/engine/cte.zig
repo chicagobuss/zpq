@@ -1,7 +1,7 @@
 //! A query with CTEs or derived tables, for the CLI: the stages `sql_cte.zig` planned, each an ordinary query into a
 //! scratch Parquet file, and then the user's own query, with their output and flags, over those files.
 const std = @import("std");
-const zpq = @import("zpq");
+const zpq = @import("../zpq.zig");
 const sql_cte = zpq.core.expr.sql_cte;
 const setops = @import("setops.zig");
 

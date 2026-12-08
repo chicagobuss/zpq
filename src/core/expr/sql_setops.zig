@@ -1,6 +1,6 @@
 //! Splits `SELECT ... UNION [ALL] | INTERSECT | EXCEPT SELECT ...` into its SELECTs and the tree DuckDB combines them
 //! with, as text: each branch then goes through the ordinary one-SELECT frontend, and the CLI combines their results
-//! (`cli/setops.zig`). The text carries no comments (`stripComments` ran first), so a keyword is a word outside quotes
+//! (`engine/setops.zig`). The text carries no comments (`stripComments` ran first), so a keyword is a word outside quotes
 //! and parentheses.
 //!
 //! DuckDB's grammar: INTERSECT binds tighter than UNION and EXCEPT, which associate to the left; a trailing

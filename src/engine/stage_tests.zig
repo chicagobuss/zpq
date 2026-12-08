@@ -10,7 +10,7 @@
 //! stages the plan names run once each, in order, and the user's query is finished once, as the user's.
 const std = @import("std");
 const builtin = @import("builtin");
-const zpq = @import("zpq");
+const zpq = @import("../zpq.zig");
 const stack_guard = zpq.core.stack_guard;
 const sql_cte = zpq.core.expr.sql_cte;
 const sql_setops = zpq.core.expr.sql_setops;

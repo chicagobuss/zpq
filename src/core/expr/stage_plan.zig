@@ -1,6 +1,6 @@
 //! Bound, typed stage-boundary planner for multi-stage SQL queries (slice R: rules 1-7).
 //!
-//! Operates directly above the `cte`, `setops`, and `windows` runners in `src/cli/stages.zig`:
+//! Operates directly above the `cte`, `setops`, and `windows` runners in `src/engine/stages.zig`:
 //!   1. `scanSyntaxHints` runs in O(N) with zero heap allocations so ordinary single-stage
 //!      queries bypass stage parsing and planning completely.
 //!   2. Candidate stage queries are parsed with `liteparser_c` (diagnostics muted) and bound

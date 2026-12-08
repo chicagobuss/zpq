@@ -9,7 +9,7 @@
 //! answer, or the refusal by name) and, where the plan shows it, how much of the query reached the plan and in what
 //! form: every link of an OR chain in one flat list, a constant chain folded to its exact value, a QUALIFY chain
 //! written as a chain, one stage a level. That is the matrix of STACK-SAFETY-070 §3.2, read at the planner entries;
-//! `cli/stage_tests.zig` reads the staging walks beside them.
+//! `engine/stage_tests.zig` reads the staging walks beside them.
 //!
 //! Every mark is taken through the entry points with the depth limit raised as far as it goes (`raised`), so what is
 //! measured is the walks, not the limit's refusal; a second test reads the chains that the limit counts at 10,000 and

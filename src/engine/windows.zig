@@ -2,7 +2,7 @@
 //! Parquet file, each pass reads the file before it, sorts a view of the rows for its own PARTITION BY / ORDER BY, and writes
 //! one with its columns added (`engine/window.zig`), and the user's own query, with their output and flags, reads the last.
 const std = @import("std");
-const zpq = @import("zpq");
+const zpq = @import("../zpq.zig");
 const wp = zpq.core.expr.window_plan;
 const sql_windows = zpq.core.expr.sql_windows;
 const setops = @import("setops.zig");

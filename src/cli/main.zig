@@ -33,8 +33,8 @@ const local_fs = zpq.local_fs;
 const Diag = zpq.core.diag.Diag;
 
 const usage_text = @embedFile("help.txt");
-const setops = @import("setops.zig");
-const stages = @import("stages.zig");
+const setops = engine.setops;
+const stages = engine.stages;
 
 var machine_diagnostics = false;
 var diagnostic_buffer: [16 * 1024]u8 = undefined;

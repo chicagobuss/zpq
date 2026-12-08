@@ -28,6 +28,11 @@ pub const syntax_plan = @import("engine/syntax_plan.zig");
 pub const join = @import("engine/join.zig");
 pub const window = @import("engine/window.zig");
 pub const mem_stage = @import("engine/mem_stage.zig");
+/// Multi-stage SQL: the stage-rewrite dispatcher and the CTE, set-operation and window runners it hands to.
+pub const stages = @import("engine/stages.zig");
+pub const setops = @import("engine/setops.zig");
+pub const cte = @import("engine/cte.zig");
+pub const windows = @import("engine/windows.zig");
 pub const fanout_plan = @import("engine/fanout_plan.zig");
 pub const fanout = @import("engine/fanout.zig");
 pub const s3_rebase = @import("engine/s3_rebase.zig");

@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const zpq = @import("zpq");
+const zpq = @import("../zpq.zig");
 const nowMonoNs = zpq.clock.monoNs;
 
 const local_fs = zpq.local_fs;

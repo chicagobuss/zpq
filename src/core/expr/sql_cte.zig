@@ -1,6 +1,6 @@
 //! Non-recursive `WITH` CTEs and subqueries in FROM (derived tables), as text. Each CTE a query reads and each derived
 //! table becomes a stage: a query of its own, which names neither, whose rows the CLI writes to a scratch Parquet file
-//! (`cli/cte.zig`); the query itself then reads those files where it named them. Every stage and the final query go
+//! (`engine/cte.zig`); the query itself then reads those files where it named them. Every stage and the final query go
 //! through the ordinary frontend, so a CTE's body may be anything a query may be (a join, a set operation, windows),
 //! and nothing downstream knows a CTE was there.
 //!

@@ -1,5 +1,5 @@
 //! `GROUP BY ROLLUP (...)`, `CUBE (...)` and `GROUPING SETS (...)` as the UNION ALL of one ordinary GROUP BY query per
-//! grouping set, which the set-operation driver (`cli/setops.zig`) already runs. Text in, text out: the query is cut at
+//! grouping set, which the set-operation driver (`engine/setops.zig`) already runs. Text in, text out: the query is cut at
 //! its top-level clauses, the sets are worked out as DuckDB works them out (the elements of a GROUP BY multiply), and
 //! each set gets its own SELECT:
 //!

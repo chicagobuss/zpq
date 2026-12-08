@@ -2488,6 +2488,30 @@ def generated_cases(f: Path, count: int = 72):
 CORPUS = Path(__file__).resolve().parents[2] / "src/core/expr/testdata/stage_rewrite_queries.jsonl"
 
 
+# Queries and what `prepareForUnparse` makes of them (`unparse_tests.zig` holds it to this file): each unparse must
+# answer as its query does with rewrites off, column names and types included, so no pinned header is made up.
+PARITY = CORPUS.with_name("unparse_parity.jsonl")
+
+
+def check_unparse_parity(binary: str, fdir: Path, rdir: Path) -> list:
+    failures = []
+    for n, line in enumerate(PARITY.read_text().splitlines()):
+        case = json.loads(line)
+        if "unparsed" not in case:
+            continue
+        got = []
+        for side, sql in (("sql", case["sql"]), ("unparsed", case["unparsed"])):
+            out = rdir / f"parity_{n}_{side}.parquet"
+            rc, _, err, _ = run_cli(binary, sql.replace("/fx/", f"{fdir}/"), str(out), False, False)
+            table = pq.read_table(out) if rc == 0 else None
+            rows = sorted(map(repr, table.to_pylist())) if table is not None else error_tag(err)
+            got.append((rc, schema_sig(table.schema) if table is not None else None, rows))
+        if got[0] != got[1]:
+            failures.append(f"unparse parity {n}: {case['sql']!r} -> {case['unparsed']!r}: "
+                            f"{got[0][:2]} vs {got[1][:2]}")
+    return failures
+
+
 def corpus_text() -> str:
     f = Path("/fx")
     m_cases, d23_cases = portable_61_plus_3_cases(f)
@@ -2528,6 +2552,10 @@ def main():
         rdir = Path(rtmp)
 
         if args.only in ("reviewer", "all"):
+            parity = check_unparse_parity(args.binary, fdir, rdir)
+            checks += 1
+            failures.extend(parity)
+
             for cid, sql, dec, rule, rc, arrow, ndj, nn in reviewer_cases(fdir):
                 checks += 1
                 extra = ["--max-memory", "16384"] if cid == "NB_ntile_budget" else None

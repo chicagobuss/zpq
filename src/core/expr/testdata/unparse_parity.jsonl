@@ -1,0 +1,18 @@
+{"sql":"SELECT COUNT(*) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","unparsed":"SELECT COUNT(*) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s"}
+{"sql":"SELECT count(*) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","unparsed":"SELECT count(*) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s"}
+{"sql":"SELECT SUM(v), MIN(v), MAX(v), AVG(v), COUNT(v) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","unparsed":"SELECT SUM(v), MIN(v), MAX(v), AVG(v), COUNT(v) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s"}
+{"sql":"SELECT COUNT(*), sum(v)+1 FROM (SELECT v+1 AS v FROM '/fx/t1.parquet') s","unparsed":"SELECT COUNT(*), sum(v) + 1 FROM (SELECT v + 1 AS v FROM '/fx/t1.parquet') AS s"}
+{"sql":"SELECT k, count(*), sum(v) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s GROUP BY k ORDER BY k","unparsed":"SELECT k, count(*), sum(v) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s GROUP BY k ORDER BY k"}
+{"sql":"SELECT DISTINCT k, k + 1 FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s ORDER BY k","unparsed":"SELECT DISTINCT k, k + 1 FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s ORDER BY k"}
+{"sql":"SELECT k, k+1, ABS(v), v * 2 - 1, 7, 'x' FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s ORDER BY k, v LIMIT 20","unparsed":"SELECT k, k + 1 AS \"(k + 1)\", ABS(v) AS \"abs(v)\", v * 2 - 1 AS \"((v * 2) - 1)\", 7 AS \"7\", 'x' AS \"'x'\" FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s ORDER BY k, v LIMIT 20"}
+{"sql":"SELECT CASE WHEN k > 1 THEN 1 ELSE 0 END FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","declines":"SelectAliasRequired"}
+{"sql":"SELECT s.k + 1 FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","declines":"SelectAliasRequired"}
+{"sql":"SELECT v // 3 FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","declines":"SelectAliasRequired"}
+{"sql":"SELECT POSITION('a' IN kind) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","declines":"SelectAliasRequired"}
+{"sql":"SELECT row_number() OVER (ORDER BY k) FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","declines":"SelectAliasRequired"}
+{"sql":"SELECT \"s\".* FROM (SELECT k, v FROM '/fx/t1.parquet') AS \"s\" ORDER BY k, v LIMIT 20","unparsed":"SELECT s.* FROM (SELECT k, v FROM '/fx/t1.parquet') AS s ORDER BY k, v LIMIT 20"}
+{"sql":"SELECT k AS \"Mixed Case\", v AS \"a\"\"b\" FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s ORDER BY 1, 2 LIMIT 20","unparsed":"SELECT k AS \"Mixed Case\", v AS \"a\"\"b\" FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') AS s ORDER BY 1, 2 LIMIT 20"}
+{"sql":"WITH \"T\"(\"K k\") AS (SELECT k FROM '/fx/t1.parquet') SELECT \"K k\" FROM \"T\" ORDER BY 1 LIMIT 5","unparsed":"WITH T(\"K k\") AS (SELECT k FROM '/fx/t1.parquet') SELECT \"K k\" FROM T ORDER BY 1 LIMIT 5"}
+{"sql":"SELECT k + 1 FROM '/fx/t1.parquet' UNION ALL SELECT k FROM '/fx/t1.parquet'","unparsed":"SELECT k + 1 AS \"(k + 1)\" FROM '/fx/t1.parquet' UNION ALL SELECT k FROM '/fx/t1.parquet'"}
+{"sql":"SELECT k, row_number() OVER w AS rn FROM '/fx/t1.parquet' WINDOW \"w\" AS (PARTITION BY k ORDER BY id) ORDER BY k, rn LIMIT 20","unparsed":"SELECT k, row_number() OVER w AS rn FROM '/fx/t1.parquet' WINDOW w AS (PARTITION BY k ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ORDER BY k, rn LIMIT 20"}
+{"sql":"SELECT k AS [n] FROM (SELECT k, v, kind, f FROM '/fx/t1.parquet') s","declines":"UnsupportedSyntax"}

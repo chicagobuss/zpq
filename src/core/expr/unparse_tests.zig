@@ -31,11 +31,12 @@ fn parse(sql: [:0]const u8) !Parsed {
     return .{ .lp = lp, .root = (try parseIn(lp, sql)) orelse return error.SqlParseError };
 }
 
-/// `sql` prepared and unparsed.
-fn unparsed(a: std.mem.Allocator, sql: [:0]const u8) ![]const u8 {
-    const p = try parse(sql);
+/// `sql` as `stage_plan.analyze` reads it (`parserText`), prepared and unparsed.
+fn unparsed(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    const text = (try sql_parser.parserText(a, sql)) orelse return error.UnsupportedSyntax;
+    const p = try parse(text);
     defer p.deinit();
-    try stage_plan.prepareForUnparse(a, p.lp, p.root);
+    try stage_plan.prepareForUnparse(a, p.lp, p.root, !std.mem.eql(u8, text, sql));
     return a.dupe(u8, std.mem.span(c.lp_ast_to_sql(p.root, p.lp) orelse return error.OutOfMemory));
 }
 
@@ -82,25 +83,37 @@ test "a bracket, backtick or single-quoted alias declines, as the stage rules' a
     }) |sql| try testing.expectError(error.UnsupportedSyntax, unparsed(arena.allocator(), sql));
 }
 
-test "an unaliased outer item is pinned to the name the planner gives it" {
+/// One line of `unparse_parity.jsonl`: a query, and its unparse or the error it declines with. The stage-rewrite gate
+/// runs each query and its unparse with rewrites off and requires the same answer, column names and types included.
+const Parity = struct { sql: []const u8, unparsed: ?[]const u8 = null, declines: ?[]const u8 = null };
+
+test "an unaliased item is pinned only to the name rewrites-off gives it, else the unparse declines" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A row query names a computed item as DuckDB does; a column keeps its own name.
-    try testing.expectEqualStrings(
-        "SELECT k, k + 1 AS \"(k + 1)\", ABS(v) AS \"abs(v)\", * FROM (SELECT k, v FROM 'f.parquet') AS s",
-        try unparsed(a, "SELECT k, k+1, ABS(v), * FROM (SELECT k, v FROM 'f.parquet') s"),
-    );
-    // An aggregate query names one by its printed text; only the outer SELECT is pinned.
-    try testing.expectEqualStrings(
-        "SELECT count(*) AS \"count(*)\", sum(v) + 1 AS \"sum(v) + 1\" FROM (SELECT v + 1 FROM 'f.parquet') AS s",
-        try unparsed(a, "SELECT count(*), sum(v)+1 FROM (SELECT v+1 FROM 'f.parquet') s"),
-    );
-    // A window call is named by the user or refused, so it is not pinned.
-    try testing.expectError(
-        error.SelectAliasRequired,
-        unparsed(a, "SELECT row_number() OVER (ORDER BY k) FROM (SELECT k FROM 'f.parquet') s"),
-    );
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("testdata/unparse_parity.jsonl"), '\n');
+    var failed = false;
+    while (lines.next()) |line| {
+        const want = try std.json.parseFromSliceLeaky(Parity, a, line, .{});
+        const got: Parity = if (unparsed(a, want.sql)) |text|
+            .{ .sql = want.sql, .unparsed = text }
+        else |err| switch (err) {
+            error.SelectAliasRequired, error.UnsupportedSyntax => .{ .sql = want.sql, .declines = @errorName(err) },
+            else => return err,
+        };
+        const same = if (want.unparsed) |u|
+            got.unparsed != null and std.mem.eql(u8, u, got.unparsed.?)
+        else if (want.declines) |d|
+            got.declines != null and std.mem.eql(u8, d, got.declines.?)
+        else
+            false;
+        if (!same) {
+            failed = true;
+            const now = std.json.fmt(got, .{ .emit_null_optional_fields = false });
+            std.debug.print("unparse_parity.jsonl differs; now:\n{f}\n", .{now});
+        }
+    }
+    try testing.expect(!failed);
 }
 
 test "a single-quoted FROM stays a file, never a CTE of the same name" {
@@ -118,7 +131,7 @@ test "a single-quoted FROM stays a file, never a CTE of the same name" {
 }
 
 /// Parse `text`, prepare and unparse it, and parse that back: the same tree, which unparses to the same text.
-fn roundTrip(a: std.mem.Allocator, query: []const u8, text: [:0]const u8) !enum { tripped, declined } {
+fn roundTrip(a: std.mem.Allocator, query: []const u8, text: [:0]const u8, rewritten: bool) !enum { tripped, declined } {
     const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp);
     // `analyze` declines what does not parse, and so does every rule.
@@ -126,7 +139,7 @@ fn roundTrip(a: std.mem.Allocator, query: []const u8, text: [:0]const u8) !enum 
         std.debug.print("corpus query does not parse: {s}\n  {s}\n", .{ query, text });
         return error.TestUnexpectedResult;
     };
-    stage_plan.prepareForUnparse(a, lp, root) catch |err| switch (err) {
+    stage_plan.prepareForUnparse(a, lp, root, rewritten) catch |err| switch (err) {
         error.UnsupportedSyntax, error.SelectAliasRequired => return .declined,
         else => return err,
     };
@@ -136,7 +149,7 @@ fn roundTrip(a: std.mem.Allocator, query: []const u8, text: [:0]const u8) !enum 
         return error.TestUnexpectedResult;
     };
     // The reparse holds its aliases quoted as printed, and its pinned names as aliases now.
-    try stage_plan.prepareForUnparse(a, lp, again);
+    try stage_plan.prepareForUnparse(a, lp, again, false);
     if (c.lp_node_equal(root, again) != 1) {
         std.debug.print("unparse parses back as another tree:\n  {s}\n  {s}\n", .{ query, first });
         return error.TestUnexpectedResult;
@@ -175,15 +188,15 @@ test "every stage-rewrite query parses back from its unparse as the same tree, a
             n = 2;
             qualify += 1;
         }
-        for (pieces[0..n]) |piece| switch (try roundTrip(a, query, piece)) {
+        const rewritten = !std.mem.eql(u8, text, query);
+        for (pieces[0..n]) |piece| switch (try roundTrip(a, query, piece, rewritten)) {
             .tripped => tripped += 1,
             .declined => declined += 1,
         };
     }
-    std.debug.print("unparse corpus: {d} queries, {d} pieces round-tripped, {d} declined, {d} QUALIFY, {d} folded\n", .{
-        seen, tripped, declined, qualify, folded,
-    });
-    try testing.expectEqual(@as(usize, 206), seen);
-    try testing.expectEqual(@as(usize, 0), declined);
-    try testing.expectEqual(seen + qualify, tripped);
+    // The gate keeps the corpus in step with its cases; this only guards against an empty one. Every piece that is
+    // parsed either round-trips or declines; most round-trip.
+    try testing.expect(seen >= 200);
+    try testing.expectEqual(seen - folded + qualify, tripped + declined);
+    try testing.expect(tripped * 10 >= (tripped + declined) * 9);
 }

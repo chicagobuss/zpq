@@ -1022,7 +1022,11 @@ fn runParsedOnce(
         // Zig skips analysis of the untaken branch for a comptime-known
         // condition, which is what keeps the minimal build compiling.
         if (comptime build_options.enable_sql) {
-            if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str, admission(options, env))) |up| {
+            // A prebuilt plan is a SELECT a rule built: there is no UPDATE to look for in its text.
+            const update = if (options.prebuilt != null) null else update: {
+                break :update try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str, admission(options, env));
+            };
+            if (update) |up| {
                 if (format != null or limit != null or explain or codec != null or bloom_filters.items.len > 0 or profile_out.wanted()) {
                     diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});
                     return error.BadArgs;

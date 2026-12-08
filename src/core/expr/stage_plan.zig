@@ -418,40 +418,65 @@ fn parseSqlAlias(arena: std.mem.Allocator, raw: []const u8) BindError![]const u8
 
 pub const PrepareError = error{ OutOfMemory, UnsupportedSyntax, SelectAliasRequired, QueryTooDeep };
 
-/// Make `root`, a clone a rule may rewrite, safe for `lp_ast_to_sql`: the text it prints must parse back to the same
-/// query with the same output names.
-///   - The grammar keeps an alias (and a CTE's name) in its source quotes, `AS "foo"` held as `"foo"`, which the
-///     unparser would quote again, naming a column `"foo"`. A double-quoted one becomes the name it spells; a `[n]`,
-///     `` `n` `` or `'n'` one declines, as `parseSqlAlias` does: re-quoted it would name `n`, where it names `[n]`.
-///   - An unaliased outer item is named from its text, which unparsing reformats, so it is pinned to the name the
-///     planner gives it: DuckDB's (`sql_names.of`) in a row query, its printed text in an aggregate one. A window call
-///     must be named by the user (`sql_windows` refuses it), so pinning one would answer where the query refuses.
-pub fn prepareForUnparse(arena: std.mem.Allocator, lp: *c.arena_t, root: *c.LpNode) PrepareError!void {
+/// Make `root`, a clone a rule may rewrite, safe for `lp_ast_to_sql`: the text it prints must answer as the query does
+/// with rewrites off, with the same output names, or the call declines.
+///   - The grammar keeps a name it does not resolve in its source quotes (an alias, a CTE and its columns, a star's
+///     qualifier, a window's name): `AS "foo"` is held as `"foo"`, which the unparser would quote again, naming a
+///     column `"foo"`. A double-quoted one becomes the name it spells; a `[n]`, `` `n` `` or `'n'` one declines, as
+///     `parseSqlAlias` does: re-quoted it would name `n`, where it names `[n]`.
+///   - An unaliased outer item in a row query is named from its text, which unparsing reformats: it is pinned to the
+///     name DuckDB gives it (`sql_names.of`), as the planner names it. Where that name is not exact, or a text rewrite
+///     (`text_rewritten`: POSITION, EXTRACT, `//`, ...) changed the query, the planner refuses the item unnamed, so
+///     this declines rather than make a name up. An aggregate, grouped or DISTINCT query names an item by its call or
+///     its printed text, which the round trip keeps as they are, so nothing there is pinned.
+pub fn prepareForUnparse(
+    arena: std.mem.Allocator,
+    lp: *c.arena_t,
+    root: *c.LpNode,
+    text_rewritten: bool,
+) PrepareError!void {
     const Visit = struct {
         lp: *c.arena_t,
         err: ?PrepareError = null,
 
         fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
-            const name: *[*c]u8 = switch (node.*.kind) {
-                c.LP_RESULT_COLUMN => &node.*.u.result_column.alias,
-                c.LP_FROM_TABLE => &node.*.u.from_table.alias,
-                c.LP_FROM_SUBQUERY => &node.*.u.from_subquery.alias,
-                c.LP_CTE => &node.*.u.cte.name,
-                else => return 0,
+            const n = &node.*.u;
+            const ok = switch (node.*.kind) {
+                c.LP_RESULT_COLUMN => self.unquote(&n.result_column.alias),
+                c.LP_FROM_TABLE => self.unquote(&n.from_table.alias),
+                c.LP_FROM_SUBQUERY => self.unquote(&n.from_subquery.alias),
+                c.LP_EXPR_STAR => self.unquote(&n.star.table),
+                c.LP_WINDOW_DEF => self.unquote(&n.window_def.name) and self.unquote(&n.window_def.base_name),
+                c.LP_CTE => cte: {
+                    if (!self.unquote(&n.cte.name)) break :cte false;
+                    // Its column names are bare name nodes, held as written.
+                    for (0..@intCast(n.cte.columns.count)) |i| {
+                        const col: *c.LpNode = n.cte.columns.items[i] orelse continue;
+                        if (col.kind != c.LP_EXPR_COLUMN_REF) continue;
+                        if (!self.unquote(&col.u.column_ref.column)) break :cte false;
+                    }
+                    break :cte true;
+                },
+                else => true,
             };
-            if (name.* == null) return 0;
-            const raw = std.mem.span(name.*);
-            if (raw.len < 2) return 0;
-            if (raw[0] == '[' or raw[0] == '`' or raw[0] == '\'') return self.fail(error.UnsupportedSyntax);
-            if (raw[0] != '"' or raw[raw.len - 1] != '"') return 0;
-            name.* = unquoteZ(self.lp, raw) orelse return self.fail(error.OutOfMemory);
-            return 0;
+            return if (ok) 0 else 2;
         }
 
-        fn fail(self: *@This(), err: PrepareError) c_int {
-            self.err = err;
-            return 2;
+        fn unquote(self: *@This(), name: *[*c]u8) bool {
+            if (name.* == null) return true;
+            const raw = std.mem.span(name.*);
+            if (raw.len < 2) return true;
+            if (raw[0] == '[' or raw[0] == '`' or raw[0] == '\'') {
+                self.err = error.UnsupportedSyntax;
+                return false;
+            }
+            if (raw[0] != '"' or raw[raw.len - 1] != '"') return true;
+            name.* = unquoteZ(self.lp, raw) orelse {
+                self.err = error.OutOfMemory;
+                return false;
+            };
+            return true;
         }
     };
     var state: Visit = .{ .lp = lp };
@@ -464,27 +489,27 @@ pub fn prepareForUnparse(arena: std.mem.Allocator, lp: *c.arena_t, root: *c.LpNo
     var outer: *c.LpNode = root;
     while (outer.kind == c.LP_COMPOUND_SELECT) outer = outer.u.compound.left orelse return error.UnsupportedSyntax;
     if (outer.kind != c.LP_STMT_SELECT) return error.UnsupportedSyntax;
-    const items = outer.u.select.result_columns;
-    var aggregate = outer.u.select.group_by.count > 0 or outer.u.select.having != null;
-    for (0..@intCast(items.count)) |i| {
-        const rc: *c.LpNode = items.items[i] orelse continue;
+    const sel = outer.u.select;
+    // DISTINCT plans as a GROUP BY (`distinctAsGroupBy`), which names items as an aggregate query does.
+    if (sel.group_by.count > 0 or sel.having != null or sel.distinct != 0) return;
+    for (0..@intCast(sel.result_columns.count)) |i| {
+        const rc: *c.LpNode = sel.result_columns.items[i] orelse continue;
         const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse continue else rc;
-        aggregate = aggregate or (try sql_parser.analyzeExpr(expr)).has_agg;
+        if ((try sql_parser.analyzeExpr(expr)).has_agg) return;
     }
-    for (0..@intCast(items.count)) |i| {
-        const rc: *c.LpNode = items.items[i] orelse continue;
+    for (0..@intCast(sel.result_columns.count)) |i| {
+        const rc: *c.LpNode = sel.result_columns.items[i] orelse continue;
         if (rc.kind != c.LP_RESULT_COLUMN or rc.u.result_column.alias != null) continue;
         const expr: *c.LpNode = rc.u.result_column.expr orelse continue;
         // A star names its columns, and a column reference is named by the column it reads, however it is printed.
         if (expr.kind == c.LP_EXPR_STAR or expr.kind == c.LP_EXPR_COLUMN_REF) continue;
-        if ((try sql_parser.analyzeExpr(expr)).has_window) return error.SelectAliasRequired;
-        const duck: ?[]const u8 = if (aggregate) null else sql_names.of(arena, expr) catch |err| switch (err) {
-            error.Unnameable => null,
+        if (text_rewritten or (try sql_parser.analyzeExpr(expr)).has_window) return error.SelectAliasRequired;
+        const name = sql_names.of(arena, expr) catch |err| switch (err) {
+            error.Unnameable => return error.SelectAliasRequired,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        const header = duck orelse std.mem.span(c.lp_ast_to_sql(expr, lp) orelse return error.OutOfMemory);
-        const header_z = try arena.dupeSentinel(u8, header, 0);
-        rc.u.result_column.alias = c.lp_strdup(lp, header_z.ptr) orelse return error.OutOfMemory;
+        const name_z = try arena.dupeSentinel(u8, name, 0);
+        rc.u.result_column.alias = c.lp_strdup(lp, name_z.ptr) orelse return error.OutOfMemory;
     }
 }
 

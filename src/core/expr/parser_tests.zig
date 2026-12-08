@@ -1052,8 +1052,8 @@ test "a float token is accepted or refused the same way wherever the SQL lexer w
     try testing.expectEqual(@as(i128, 5), half.literal.dec.unscaled);
     const dot = try bindSyntax(a, .{ .number = .{ .token = "1.", .floating = true } }, &file, null);
     try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 0 }, dot.literal.dec.spec);
-    // What no lexer writes as a float stays refused, an integer token as a float included.
-    for ([_][]const u8{ "", ".", "e5", "1e", "1e+", "1.5.5", "-1.5", "+1", "inf", "nan", "1_0.5", "0x1p3" }) |bad| {
+    // What no lexer writes as a float stays refused: an integer token (no point, no exponent) included.
+    for ([_][]const u8{ "", "123", ".", "e5", "1e", "1e+", "1.5.5", "-1.5", "+1", "inf", "nan", "1_0.5", "0x1p3" }) |bad| {
         try testing.expectError(error.BadNumber, bindSyntax(a, .{ .number = .{ .token = bad, .floating = true } }, &file, null));
     }
 }
@@ -1067,4 +1067,31 @@ test "bindNumber refuses what is not a number's digits instead of reading a char
     // An exponent is a DOUBLE and never a DECIMAL of its letters.
     try testing.expectEqual(@as(f64, 1e5), (try ac.bindNumber("1e5", true)).literal.f64);
     try testing.expectEqual(@as(i128, 314), (try ac.bindNumber("3.14", true)).literal.dec.unscaled);
+}
+
+test "the fragment lexer reads the float tokens the SQL lexer writes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{}, &.{});
+    for ([_]struct { text: []const u8, want: f64 }{
+        .{ .text = "1e10", .want = 1e10 },
+        .{ .text = "2E3", .want = 2e3 },
+        .{ .text = "1e-7", .want = 1e-7 },
+        .{ .text = "1e+2", .want = 100 },
+        .{ .text = "1.e2", .want = 100 },
+        .{ .text = "2.5e1", .want = 25 },
+        .{ .text = "1e400", .want = std.math.inf(f64) },
+    }) |c| {
+        const e = try parseExprOnly(a, c.text, &file, null);
+        try testing.expectEqual(ast.Type.f64, e.typeOf());
+        try testing.expectEqual(c.want, e.literal.f64);
+    }
+    const half = try parseExprOnly(a, ".5", &file, null);
+    try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 1 }, half.literal.dec.spec);
+    const sum = try parseExprOnly(a, "1 + .5 * 2e0", &file, null);
+    try testing.expectEqual(ast.Type.f64, sum.typeOf());
+    // An `e` that starts no exponent ends the number: `2e` is the integer 2 and a name.
+    try testing.expectError(error.TrailingTokens, parseExprOnly(a, "2e", &file, null));
+    try testing.expectError(error.TrailingTokens, parseExprOnly(a, "2e+", &file, null));
 }

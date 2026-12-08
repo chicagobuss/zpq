@@ -212,7 +212,7 @@ const Lexer = struct {
             },
             else => {},
         }
-        if (isDigit(c)) {
+        if (isDigit(c) or (c == '.' and self.pos + 1 < self.src.len and isDigit(self.src[self.pos + 1]))) {
             const start = self.pos;
             var saw_dot = false;
             while (self.pos < self.src.len) {
@@ -224,8 +224,20 @@ const Lexer = struct {
                     self.pos += 1;
                 } else break;
             }
+            // An exponent is `e`, an optional sign and digits, as the SQL lexer writes one; an `e` without them ends
+            // the number (`1else`).
+            var saw_exp = false;
+            if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
+                var at = self.pos + 1;
+                if (at < self.src.len and (self.src[at] == '+' or self.src[at] == '-')) at += 1;
+                if (at < self.src.len and isDigit(self.src[at])) {
+                    while (at < self.src.len and isDigit(self.src[at])) at += 1;
+                    self.pos = at;
+                    saw_exp = true;
+                }
+            }
             return .{
-                .kind = if (saw_dot) .number_float else .number_int,
+                .kind = if (saw_dot or saw_exp) .number_float else .number_int,
                 .text = self.src[start..self.pos],
             };
         }
@@ -1454,24 +1466,27 @@ fn temporalConstant(arena: std.mem.Allocator, file: *const schema.FileMetaData, 
 }
 
 /// Whether `t` is a float literal as SQL writes one: digits with at most one `.` (and a digit on one side of it), then
-/// an optional exponent of digits with a sign.
+/// an optional exponent of digits with a sign, and a point or an exponent at all: digits alone are an integer token.
 fn isFloatToken(t: []const u8) bool {
     var i: usize = 0;
     var mantissa: usize = 0;
+    var float = false;
     while (i < t.len and isDigit(t[i])) : (i += 1) mantissa += 1;
     if (i < t.len and t[i] == '.') {
+        float = true;
         i += 1;
         while (i < t.len and isDigit(t[i])) : (i += 1) mantissa += 1;
     }
     if (mantissa == 0) return false;
     if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+        float = true;
         i += 1;
         if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
         const first = i;
         while (i < t.len and isDigit(t[i])) : (i += 1) {}
         if (i == first) return false;
     }
-    return i == t.len;
+    return float and i == t.len;
 }
 
 /// `text` (digits with one `.`) as the exact DECIMAL SQL gives it: every digit counts toward the precision and those

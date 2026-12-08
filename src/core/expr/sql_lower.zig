@@ -713,20 +713,55 @@ pub const Lower = struct {
             c.LP_EXPR_IN => blk: {
                 const list = node.u.in;
                 const values = try self.arena.alloc([]const u8, @intCast(list.values.count));
-                for (values, 0..) |*out, i| out.* = try self.literal(list.values.items[i] orelse return error.BadValue);
+                for (values, 0..) |*out, i| {
+                    const member = list.values.items[i] orelse return error.BadValue;
+                    // A member that is no literal (arithmetic on an exponent literal): the list is its comparisons.
+                    out.* = (try self.literalOrNull(member)) orelse
+                        break :blk try self.comparisons(list.expr orelse return error.BadOperator, list.values, list.is_not != 0, depth);
+                }
                 break :blk .{ .in_list = .{ .operand = try self.operand(list.expr orelse return error.BadOperator), .values = values, .negate = list.is_not != 0 } };
             },
             c.LP_EXPR_BETWEEN => blk: {
                 const b = node.u.between;
+                const low_node = b.low orelse return error.BadValue;
+                const high_node = b.high orelse return error.BadValue;
+                const low = try self.literalOrNull(low_node);
+                const high = try self.literalOrNull(high_node);
+                if (low == null or high == null) {
+                    // A bound that is no literal: `x >= low AND x <= high`, or for NOT the other way round.
+                    const sides = try self.arena.alloc(syntax.Expr, 3);
+                    sides[0] = try self.expression(b.expr orelse return error.BadOperator, depth + 1);
+                    sides[1] = try self.expression(low_node, depth + 1);
+                    sides[2] = try self.expression(high_node, depth + 1);
+                    const not = b.is_not != 0;
+                    const terms = try self.arena.alloc(syntax.Predicate, 2);
+                    terms[0] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Lt else .GtEq, .right = &sides[1] } };
+                    terms[1] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Gt else .LtEq, .right = &sides[2] } };
+                    break :blk if (not) .{ .or_ = terms } else .{ .and_ = terms };
+                }
                 break :blk .{ .between = .{
                     .operand = try self.operand(b.expr orelse return error.BadOperator),
-                    .low = try self.literal(b.low orelse return error.BadValue),
-                    .high = try self.literal(b.high orelse return error.BadValue),
+                    .low = low.?,
+                    .high = high.?,
                     .negate = b.is_not != 0,
                 } };
             },
             else => error.BadOperator,
         };
+    }
+
+    /// `x IN (m, ...)` as comparisons of expressions, for a list with a member no filter literal spells: an OR of `x = m`,
+    /// or for NOT IN an AND of `x <> m`, which is NULL where DuckDB's list is.
+    fn comparisons(self: *Lower, x: *const c.LpNode, members: anytype, not: bool, depth: u32) Error!syntax.Predicate {
+        const n: usize = @intCast(members.count);
+        const sides = try self.arena.alloc(syntax.Expr, 1 + n);
+        sides[0] = try self.expression(x, depth + 1);
+        const terms = try self.arena.alloc(syntax.Predicate, n);
+        for (terms, 0..) |*term, i| {
+            sides[1 + i] = try self.expression(members.items[i] orelse return error.BadValue, depth + 1);
+            term.* = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .NotEq else .Eq, .right = &sides[1 + i] } };
+        }
+        return if (not) .{ .and_ = terms } else .{ .or_ = terms };
     }
 
     fn chain(self: *Lower, root: *const c.LpNode, op: c.LpBinOp, depth: u32) Error!syntax.Predicate {

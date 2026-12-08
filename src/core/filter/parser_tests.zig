@@ -503,6 +503,10 @@ test "parse compares an integer column with a fraction or an out-of-range intege
         .{ .text = "id < 1e10", .op = .LtEq, .value = max32 },
         .{ .text = "id > 1e10", .op = .Gt, .value = max32 },
         .{ .text = "id > 1e300", .op = .Gt, .value = max32 },
+        // Past the double range a literal is infinity, as DuckDB reads `1e400`: every value is below it.
+        .{ .text = "id < 1e400", .op = .LtEq, .value = max32 },
+        .{ .text = "id > 1e400", .op = .Gt, .value = max32 },
+        .{ .text = "id > -1e400", .op = .LtEq, .value = max32 },
     };
     for (cases) |c| {
         const f = try parse(a, c.text, &meta, null);

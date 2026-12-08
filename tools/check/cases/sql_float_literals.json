@@ -727,6 +727,402 @@
     "compare": "ordered",
     "sql": "SELECT count(*) AS c FROM '{path}' WHERE a = 1.5e0"
    }
+  },
+  {
+   "id": "sql_float_literals:inf-int-lt",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a < 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a < 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-int-gt",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a > 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a > 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-int-neg",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a > -1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a > -1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-bigint",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE b <= 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE b <= 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-bigint-neg",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE b >= -1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE b >= -1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-int-eq",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a = 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a = 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-double",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE d < 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE d < 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-dec",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE c < 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE c < 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-expr",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a + 0 < 1e400 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a + 0 < 1e400 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:inf-select",
+   "fixture": "fl",
+   "sql": "SELECT id, CASE WHEN a < 1e400 THEN 1 ELSE 0 END AS lt, CASE WHEN d > -1e400 THEN 1 ELSE 0 END AS gt FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, CASE WHEN a < 1e400 THEN 1 ELSE 0 END AS lt, CASE WHEN d > -1e400 THEN 1 ELSE 0 END AS gt FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:in-arith",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a IN (1e1 * 3, 2e0) ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a IN (1e1 * 3, 2e0) ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:in-arith-2",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a IN (1e0 * 2, 1e0 * -3, 7) ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a IN (1e0 * 2, 1e0 * -3, 7) ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:notin-arith",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a NOT IN (1e0 * 2, 3e0) ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a NOT IN (1e0 * 2, 3e0) ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:in-arith-big",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE b IN (1e0 * 4, 2.5e1 * 2) ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE b IN (1e0 * 4, 2.5e1 * 2) ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:between-arith",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a BETWEEN 1e0 * 0 AND 1e1 * 3 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a BETWEEN 1e0 * 0 AND 1e1 * 3 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:between-arith-lo",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a BETWEEN 1e0 * -2 AND 5 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a BETWEEN 1e0 * -2 AND 5 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:notbetween-arith",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE a NOT BETWEEN -1e0 * 2 AND 2.5e0 * 1 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE a NOT BETWEEN -1e0 * 2 AND 2.5e0 * 1 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:between-arith-big",
+   "fixture": "fl",
+   "sql": "SELECT id FROM '{path}' WHERE b BETWEEN -1e1 * 2 AND 1e1 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE b BETWEEN -1e1 * 2 AND 1e1 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_float_literals:cli-select-exp",
+   "fixture": "fl",
+   "cli": [
+    "query",
+    "{path}",
+    "-o",
+    "{out}",
+    "--select",
+    "id, a + 1e1 AS x, d * 2E0 AS y, c + 1e-1 AS z"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, a + 1e1 AS x, d * 2E0 AS y, c + 1e-1 AS z FROM '{path}'"
+   }
+  },
+  {
+   "id": "sql_float_literals:cli-select-point",
+   "fixture": "fl",
+   "cli": [
+    "query",
+    "{path}",
+    "-o",
+    "{out}",
+    "--select",
+    "id, a + .5 AS x, d * 1. AS y"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, a + .5 AS x, d * 1. AS y FROM '{path}'"
+   }
+  },
+  {
+   "id": "sql_float_literals:cli-select-pointexp",
+   "fixture": "fl",
+   "cli": [
+    "query",
+    "{path}",
+    "-o",
+    "{out}",
+    "--select",
+    "id, d + 1.e1 AS x, a * 2.5e+0 AS y"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, d + 1.e1 AS x, a * 2.5e+0 AS y FROM '{path}'"
+   }
   }
  ]
 }

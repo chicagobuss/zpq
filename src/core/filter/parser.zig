@@ -1131,7 +1131,10 @@ fn buildUnsignedLeaf(col_idx: usize, op: ast.Operator, val_str: []const u8) Erro
 fn integerLiteral(text: []const u8, wide: bool) Error!ScaledLiteral {
     if (std.mem.indexOfAny(u8, text, "eE") == null) return scaledLiteral(text, 0);
     const d = std.fmt.parseFloat(f64, text) catch return error.BadValue;
-    if (!std.math.isFinite(d) or (wide and @abs(d) >= 9007199254740992.0)) return error.BadValue;
+    // A literal past the double range is infinity, as DuckDB reads `1e400`: every value is below it (or above `-1e400`),
+    // whatever the column's width, as past 10^40 below.
+    if (!std.math.isFinite(d)) return .{ .floor = if (d < 0) -pow10Wide(40) else pow10Wide(40), .inexact = false };
+    if (wide and @abs(d) >= 9007199254740992.0) return error.BadValue;
     const fl = @floor(d);
     // As `scaledLiteral` has a magnitude no DECIMAL holds (and a float converts to an i128 where it is one).
     if (@abs(fl) >= 1e38) return .{ .floor = if (fl < 0) -pow10Wide(40) else pow10Wide(40), .inexact = false };

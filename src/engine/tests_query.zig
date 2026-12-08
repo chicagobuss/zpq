@@ -2486,6 +2486,12 @@ test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under g
         .result_order = order,
     };
 
+    // Auto routes by cache residency. Pin a cache smaller than the incumbent's merge state (about 10 MB here), so auto
+    // takes the direct fold on every host.
+    const hw = @import("../core/hw.zig");
+    hw.test_cpu = .{ .l2 = .{ .bytes = 256 << 10, .max_sharing = 1 }, .l3 = .{ .bytes = 1 << 20 } };
+    defer hw.test_cpu = null;
+
     // Stock mmap baselines (direct_hash_fold disabled).
     const base_env = [_:null]?[*:0]const u8{ "ZPQ_IO_PROFILE=mmap", "ZPQ_DIRECT_HASH_FOLD=0" };
     var want_opt = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = &base_env } }, .io = std.testing.io }, opt_args);

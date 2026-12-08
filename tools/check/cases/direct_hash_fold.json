@@ -15,6 +15,10 @@
     {
       "name": "g2dim",
       "copy": "COPY (SELECT i::INTEGER AS k, (i % 8)::INTEGER AS grp FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1024)"
+    },
+    {
+      "name": "g2hw",
+      "copy": "COPY (SELECT ((i // 16) % 20000) * 7919 AS k, (i % 97)::INTEGER AS v FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
     }
   ],
   "cases": [
@@ -206,6 +210,42 @@
         {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
       ],
       "safe": ["ExceededMemoryBudget"]
+    },
+    {
+      "id": "direct-hash-fold:hw-resident",
+      "fixture": "g2hw",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 10",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4, "force": {"ZPQ_HW_L2_BYTES": "64M", "ZPQ_HW_L3_BYTES": "64M"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 10",
+        "avoided": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:hw-past-cache",
+      "fixture": "g2hw",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 10",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 4, "force": {"ZPQ_HW_L2_BYTES": "64K", "ZPQ_HW_L3_BYTES": "64K"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 10",
+        "took": ["direct_hash_fold"]
+      }
     }
   ]
 }

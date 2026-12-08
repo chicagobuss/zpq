@@ -74,8 +74,9 @@ const max_calls = 8;
 const max_fast_lanes = 2;
 const max_parts = 512;
 const min_parts = 64;
-const local_slots_len = 4096;
-const local_cap = 2048;
+/// DOUBLE partials carry Neumaier sums whose bits depend on which rows pre-aggregate together, so the DOUBLE local
+/// table keeps one capacity on every host. Exact integer lanes size theirs from the cache (`cachedLocalCap`).
+const canonical_local_cap = 2048;
 const merge_init_slots = 32768;
 const max_pushdown_keep = 4096;
 const max_scaled_pushdown_keep = 131_072;
@@ -581,7 +582,7 @@ fn WorkerState(comptime S: type) type {
 
         pool: SlabPool,
         parts: []S.Chunks = &.{},
-        local_slots: [local_slots_len]u32 = @splat(0),
+        local_slots: []u32 = &.{},
         local: []S.Entry = &.{},
         local_len: usize = 0,
         use_local: bool = true,
@@ -602,7 +603,11 @@ fn WorkerState(comptime S: type) type {
             errdefer w.pool.deinit();
             w.parts = try w.pool.allocSlice(S.Chunks, n_parts);
             @memset(w.parts, .{});
-            w.local = try w.pool.allocSlice(S.Entry, local_cap);
+            const cap = S.localCap();
+            w.local = try w.pool.allocSlice(S.Entry, cap);
+            // Twice the entries keeps linear probing short; a power of two keeps the slot mask.
+            w.local_slots = try w.pool.allocSlice(u32, 2 * cap);
+            @memset(w.local_slots, 0);
         }
 
         fn deinit(w: *W) void {
@@ -626,7 +631,7 @@ fn WorkerState(comptime S: type) type {
             }
             w.local_len = 0;
             w.rows_since_flush = 0;
-            @memset(&w.local_slots, 0);
+            @memset(w.local_slots, 0);
         }
 
         /// Folds one row's entry into the local table, or, while probing is bypassed, appends it to its partition.
@@ -644,13 +649,13 @@ fn WorkerState(comptime S: type) type {
                 return;
             }
             w.rows_since_flush += 1;
-            const mask = local_slots_len - 1;
+            const mask = w.local_slots.len - 1;
             const h = S.hash(row);
             var slot: usize = @intCast(h & mask);
             while (true) {
                 const cur = w.local_slots[slot];
                 if (cur == 0) {
-                    if (w.local_len == local_cap) {
+                    if (w.local_len == w.local.len) {
                         try w.flush();
                         slot = @intCast(h & mask);
                         continue;
@@ -1174,6 +1179,10 @@ const IntSpec = struct {
     const ordered = false;
     /// Partials may span work items; a new item only re-arms the local table's bypass heuristic.
     const flush_per_item = false;
+
+    fn localCap() usize {
+        return cachedLocalCap(@sizeOf(Entry));
+    }
     const orderValue = fastOrderValue;
     const acc = fastEntryAcc;
 
@@ -1232,6 +1241,10 @@ const F64Spec = struct {
     const ordered = true;
     /// The local table flushes when the work item changes, so no partial spans two items and `ordered` can sort them.
     const flush_per_item = true;
+
+    fn localCap() usize {
+        return canonical_local_cap;
+    }
     const orderValue = fastF64OrderValue;
     const acc = fastF64EntryAcc;
     const writeKey = writeFastF64FixedKey;
@@ -1536,8 +1549,20 @@ fn runPhase2(
     return out;
 }
 
+/// A quarter of the worker's L2 holds the local table (each entry plus its two u32 slots); the rest stays for the
+/// decode batch and the partition tails that flushes stream into.
+fn cachedLocalCap(entry_bytes: usize) usize {
+    const budget = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker) / 4;
+    return std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
+}
+
+/// Cache one worker can keep resident: its L2, or its share of the shared L3 when that is larger.
+fn residentCacheBytes(workers: usize) u64 {
+    return @max(hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker), hw.l3BytesPerActiveWorker(workers));
+}
+
 fn partitionCount(rows: usize, entry_bytes: usize) usize {
-    const l2 = hw.l2BytesPerWorkerOr(640 << 10);
+    const l2 = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
     const want = std.math.divCeil(usize, rows *| entry_bytes, @max(1, l2)) catch max_parts;
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(want, min_parts, max_parts)) catch max_parts;
 }
@@ -1850,9 +1875,9 @@ pub const AutoDecision = struct {
     join_dict_len: ?u64 = null,
     sample_rows: u64 = 0,
     sample_distinct: u64 = 0,
-    disjoint_rgs: usize = 0,
     local_groups_per_row: ?f64 = null,
-    top_k_share: ?f64 = null,
+    incumbent_bytes: u64 = 0,
+    cache_bytes: u64 = 0,
     sketch_strategy: bool = false,
     dense_active: bool = false,
     effective_workers: usize = 0,
@@ -1868,7 +1893,6 @@ const sample_slots_len = 8192;
 const SampleStats = struct {
     sampled: u64,
     distinct: u64,
-    top_k_share: f64,
 };
 
 const SampleOutcome = union(enum) {
@@ -1882,7 +1906,6 @@ const SampleSink = struct {
     slots: [sample_slots_len]u32 = @splat(0),
     keys: [sample_row_limit]u64 = undefined,
     nulls: [sample_row_limit]u8 = undefined,
-    counts: [sample_row_limit]u32 = undefined,
     distinct: usize = 0,
     sampled: usize = 0,
 
@@ -1898,15 +1921,11 @@ const SampleSink = struct {
                 const idx = self.distinct;
                 self.keys[idx] = key;
                 self.nulls[idx] = null_u8;
-                self.counts[idx] = 1;
                 self.slots[slot] = @intCast(idx + 1);
                 self.distinct = idx + 1;
                 break;
             }
-            if (self.keys[cur - 1] == key and self.nulls[cur - 1] == null_u8) {
-                self.counts[cur - 1] += 1;
-                break;
-            }
+            if (self.keys[cur - 1] == key and self.nulls[cur - 1] == null_u8) break;
             slot = (slot + 1) & mask;
         }
         if (self.sampled >= sample_row_limit) return error.SampleDone;
@@ -2093,27 +2112,9 @@ fn sampleFirstRg(
     }
 
     if (state.sampled < sample_min_rows) return .unknown;
-    const k = @min(state.distinct, @min(layout.keep_limit orelse 10, 32));
-    var used: [sample_row_limit]bool = @splat(false);
-    var top_sum: u64 = 0;
-    for (0..k) |_| {
-        var best_idx: ?usize = null;
-        var best_cnt: u32 = 0;
-        for (0..state.distinct) |i| {
-            if (!used[i] and state.counts[i] > best_cnt) {
-                best_cnt = state.counts[i];
-                best_idx = i;
-            }
-        }
-        if (best_idx) |idx| {
-            used[idx] = true;
-            top_sum += best_cnt;
-        } else break;
-    }
     return .{ .ok = .{
         .sampled = @intCast(state.sampled),
         .distinct = @intCast(state.distinct),
-        .top_k_share = @as(f64, @floatFromInt(top_sum)) / @as(f64, @floatFromInt(state.sampled)),
     } };
 }
 
@@ -2203,9 +2204,8 @@ fn estimateLivePeakBytes(
     const part_header_bytes: u64 = if (is_f64) @sizeOf(FastF64Chunks) else @sizeOf(FastChunks);
 
     // Worker local open-addressed tables + per-worker partition heads.
-    const per_worker_table: u64 = (local_slots_len * @sizeOf(u32)) +
-        (local_cap * entry_bytes) +
-        (n_parts * part_header_bytes);
+    const cap: u64 = if (is_f64) canonical_local_cap else cachedLocalCap(@intCast(entry_bytes));
+    const per_worker_table: u64 = cap * (entry_bytes + 2 * @sizeOf(u32)) + n_parts * part_header_bytes;
     const worker_tables_bytes: u64 = @as(u64, eff_workers) *| per_worker_table;
 
     // Live Phase 1 partials held across all workers until Phase 2 merge finishes.
@@ -2236,83 +2236,6 @@ fn estimateLivePeakBytes(
     return worker_tables_bytes +| partials_bytes +| @max(decode_headroom, merge_tables_bytes +| output_groups_bytes);
 }
 
-fn statOrderKeyU64(col: expr_ast.ColRef, bytes: []const u8) ?u64 {
-    return switch (col.physical_type) {
-        .INT32 => blk: {
-            if (bytes.len != 4) break :blk null;
-            const raw = std.mem.readInt(u32, bytes[0..4], .little);
-            break :blk if (col.unsigned_32) raw else (raw ^ 0x8000_0000);
-        },
-        .INT64 => blk: {
-            if (bytes.len != 8) break :blk null;
-            const raw = std.mem.readInt(u64, bytes[0..8], .little);
-            break :blk if (col.unsigned_64) raw else (raw ^ (@as(u64, 1) << 63));
-        },
-        .FLOAT => blk: {
-            if (bytes.len != 4) break :blk null;
-            const f: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
-            if (std.math.isNan(f)) break :blk null;
-            const norm: f32 = if (f == 0.0) 0.0 else f;
-            const bits: u32 = @bitCast(norm);
-            break :blk if ((bits & 0x8000_0000) != 0) ~bits else (bits ^ 0x8000_0000);
-        },
-        .DOUBLE => blk: {
-            if (bytes.len != 8) break :blk null;
-            const f: f64 = @bitCast(std.mem.readInt(u64, bytes[0..8], .little));
-            if (std.math.isNan(f)) break :blk null;
-            const norm: f64 = if (f == 0.0) 0.0 else f;
-            const bits: u64 = @bitCast(norm);
-            break :blk if ((bits & (@as(u64, 1) << 63)) != 0) ~bits else (bits ^ (@as(u64, 1) << 63));
-        },
-        else => null,
-    };
-}
-
-/// Maximum number of non-overlapping row-group key intervals (`lo < hi`, `lo[i] >= hi[i-1]`) from corroborated
-/// footer statistics. Returns 0 whenever any scanned row group lacks usable bounds or has fewer than 2 intervals.
-fn rgDisjointRunCount(
-    arena: std.mem.Allocator,
-    metas: []const schema.FileMetaData,
-    work: []const WorkItem,
-    key_col: expr_ast.ColRef,
-) !usize {
-    if (work.len < 8) return 0;
-    const Interval = struct {
-        lo: u64,
-        hi: u64,
-        fn lessThan(_: void, a: @This(), b: @This()) bool {
-            return if (a.lo != b.lo) a.lo < b.lo else a.hi < b.hi;
-        }
-    };
-    var ivs: std.ArrayList(Interval) = .empty;
-    try ivs.ensureTotalCapacity(arena, work.len);
-    for (work) |item| {
-        const meta = &metas[item.file];
-        const rg = &meta.row_groups.items[item.rg];
-        if (rg.num_rows <= 0) continue;
-        const cs = statistics.chunkStats(rg, key_col.col_idx, meta, .corroborated);
-        const bounds = cs.bounds orelse return 0;
-        const lo = statOrderKeyU64(key_col, bounds.min) orelse return 0;
-        const hi = statOrderKeyU64(key_col, bounds.max) orelse return 0;
-        if (lo > hi) return 0;
-        if (lo == hi) continue;
-        ivs.appendAssumeCapacity(.{ .lo = lo, .hi = hi });
-    }
-    if (ivs.items.len < 2) return 0;
-    std.mem.sort(Interval, ivs.items, {}, Interval.lessThan);
-    var runs: usize = 1;
-    var cur_hi = ivs.items[0].hi;
-    for (ivs.items[1..]) |iv| {
-        if (iv.lo >= cur_hi) {
-            runs += 1;
-            cur_hi = iv.hi;
-        } else if (iv.hi < cur_hi) {
-            cur_hi = iv.hi;
-        }
-    }
-    return runs;
-}
-
 fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     if (!args.probe_diag) return;
     var ndv_buf: [32]u8 = undefined;
@@ -2320,15 +2243,13 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     var dr_buf: [32]u8 = undefined;
     var jd_buf: [32]u8 = undefined;
     var lg_buf: [32]u8 = undefined;
-    var tk_buf: [32]u8 = undefined;
     const ndv_s = if (d.ndv_hi) |v| std.fmt.bufPrint(&ndv_buf, "{d}", .{v}) catch "null" else "null";
     const ent_s = if (d.entries) |v| std.fmt.bufPrint(&ent_buf, "{d}", .{v}) catch "null" else "null";
     const dr_s = if (d.dict_entries_per_row) |v| std.fmt.bufPrint(&dr_buf, "{d:.4}", .{v}) catch "null" else "null";
     const jd_s = if (d.join_dict_len) |v| std.fmt.bufPrint(&jd_buf, "{d}", .{v}) catch "null" else "null";
     const lg_s = if (d.local_groups_per_row) |v| std.fmt.bufPrint(&lg_buf, "{d:.4}", .{v}) catch "null" else "null";
-    const tk_s = if (d.top_k_share) |v| std.fmt.bufPrint(&tk_buf, "{d:.4}", .{v}) catch "null" else "null";
     std.debug.print(
-        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"disjoint_rgs\":{d},\"local_groups_per_row\":{s},\"top_k_share\":{s},\"sketch_strategy\":{},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
+        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"incumbent_bytes\":{d},\"cache_bytes\":{d},\"sketch_strategy\":{},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
         .{
             d.incumbent,
             d.use_direct,
@@ -2345,9 +2266,9 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
             jd_s,
             d.sample_rows,
             d.sample_distinct,
-            d.disjoint_rgs,
             lg_s,
-            tk_s,
+            d.incumbent_bytes,
+            d.cache_bytes,
             d.sketch_strategy,
             d.dense_active,
             d.effective_workers,
@@ -2358,9 +2279,9 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     );
 }
 
-/// Frozen Production G2 Selector: gives eligible `dense_fold`, `coded_group_by`, `ordered_parts`, and join
-/// coded-dictionary incumbents first claim; permits direct hash only in the prequalified high-cardinality /
-/// skewed win region with funded live-peak headroom.
+/// Auto route choice. An incumbent whose per-row state stays in cache keeps the query. Past cache, a probing
+/// incumbent (coded or hash) loses to the direct fold's L1 table and cache-friendly partitions; a dense incumbent
+/// loses only when the sampled rows repeat enough for the local table to absorb what the dense state misses.
 /// Fewer selected rows than this never take the direct fold in auto mode: it reads no group bound below it.
 pub const auto_min_rows = 500_000;
 
@@ -2429,46 +2350,27 @@ pub fn selectForAuto(
     }
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
-    // 1. Protect admitted `dense_fold` incumbents before any sampling.
-    if (dense_active and
-        (ndv_hi <= 16_384 or work.len <= 64 or (dec.dict_entries_per_row orelse 1.0) <= 0.06))
-    {
-        dec.reason = "dense_protected";
+    // The groups one incumbent worker keeps hot: a join-published dictionary, or the dense domain, or its own merge
+    // table, which holds at most the groups the footers prove and at most what its share of the input brings (rows,
+    // or for a coded fold the dictionary entries it merges, plus the current row group's codes).
+    const proven_groups: u64 = if (ndv_stat) |s| if (s.confidence == .upper_bound) s.hi else est_sel else est_sel;
+    const incumbent_groups: u64 = if (join_info.coded)
+        join_info.max_dict_len
+    else if (dense_active)
+        ndv_hi
+    else if (dict_covered and dec.entries != null)
+        @min(proven_groups, dec.entries.? / eff_workers) +| dec.entries.? / @max(1, work.len)
+    else
+        @min(proven_groups, est_sel / eff_workers);
+    const group_bytes: u64 = @sizeOf(u64) + @as(u64, calls.len) * @sizeOf(expr_agg.Accumulator);
+    dec.incumbent_bytes = incumbent_groups *| group_bytes;
+    dec.cache_bytes = residentCacheBytes(eff_workers);
+    if (dec.incumbent_bytes <= dec.cache_bytes) {
+        dec.reason = "incumbent_fits_cache";
         return dec;
     }
 
-    // 2. Protect join-published coded-dictionary incumbents (`j/fact_dim2m_grp`, `j/big_big_pk_grp`) before sampling.
-    if (join_info.coded and (dec.is_f64 or join_info.max_dict_len <= 65_536)) {
-        dec.reason = "join_coded_incumbent";
-        return dec;
-    }
-
-    // 3. Protect proven tiny-NDV incumbents (`ndv_hi <= 16_384`) for both integer and DOUBLE queries.
-    if (ndv_stat) |s| {
-        if (s.confidence == .upper_bound and s.hi <= 16_384) {
-            dec.reason = "tiny_ndv_bound";
-            return dec;
-        }
-    }
-
-    // 4. Protect coded-dictionary DOUBLE incumbents (`w/cte_two_aggs`, `g/i32_mid_sum`, `g/null_key`,
-    //    `ho_dbl_zipf125_c3m_rg128k`): `coded_group_by + ordered_parts` wins on wall time and/or 4x lower RSS.
-    if (dec.is_f64 and dict_covered) {
-        dec.reason = "coded_f64_incumbent";
-        return dec;
-    }
-
-    // 5. Protect cheap coded-dictionary integer incumbents (`ctrl_fast_clustzipf`, dict/row <= 0.05).
-    if (!dec.is_f64) if (ndv_stat) |s| {
-        if (layout.keys.len == 1 and s.covered_rows == layout.rows) {
-            if (dec.dict_entries_per_row) |ratio| if (ratio <= 0.05) {
-                dec.reason = "cheap_coded_dict";
-                return dec;
-            };
-        }
-    };
-
-    // 6. Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
+    // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, eff_workers, work.len);
     dec.est_live_peak = min_peak;
     if (min_peak > (avail *| 6) / 10) {
@@ -2476,7 +2378,7 @@ pub fn selectForAuto(
         return dec;
     }
 
-    // 7. Bounded ledger-charged first-RG observation (4096 rows, sliced decode).
+    // Bounded ledger-charged first-RG observation (4096 rows, sliced decode).
     const stats = switch (try sampleFirstRg(gpa, ledger, args, metas, plan, work, keys_opt.?, &layout)) {
         .ok => |s| s,
         .budget => {
@@ -2492,34 +2394,18 @@ pub fn selectForAuto(
     dec.sample_distinct = stats.distinct;
     const lg = @as(f64, @floatFromInt(stats.distinct)) / @as(f64, @floatFromInt(stats.sampled));
     dec.local_groups_per_row = lg;
-    dec.top_k_share = stats.top_k_share;
 
-    // 8. Prequalified win region check.
-    if (layout.keys.len == 1) {
-        dec.disjoint_rgs = try rgDisjointRunCount(arena, metas, work, layout.keys[0].col);
+    // A dense fold spends one indexed access per row, so the local table must absorb (`1 - lg` of the rows) at least
+    // the share whose dense state misses cache (`1 - resident`).
+    if (dense_active) {
+        const resident = @as(f64, @floatFromInt(dec.cache_bytes)) / @as(f64, @floatFromInt(dec.incumbent_bytes));
+        if (lg > resident) {
+            dec.reason = "dense_misses_less";
+            return dec;
+        }
     }
-    const win_reason: []const u8 = if (dec.is_f64) blk: {
-        // Uncovered/PLAIN DOUBLE wins over `hash_group_by+ordered_parts` in the high-cardinality regime,
-        // including range-partitioned/sorted high-cardinality keys whose first-RG sample repeats adjacent keys
-        // (`lg` < 0.50) despite many disjoint row-group key ranges and low heavy-hitter skew.
-        const sorted_high_card = dec.disjoint_rgs >= 8 and
-            stats.distinct >= 128 and
-            stats.top_k_share <= 0.25 and
-            lg * @as(f64, @floatFromInt(est_sel)) >= 200_000.0;
-        if (!sorted_high_card and (lg < 0.50 or stats.distinct <= 256 or stats.top_k_share > 0.25)) {
-            dec.reason = "skewed_or_low_f64";
-            return dec;
-        }
-        break :blk if (sorted_high_card and lg < 0.50) "direct_f64_sorted" else "direct_f64_det";
-    } else blk: {
-        if (stats.distinct <= 64 or lg < 0.05) {
-            dec.reason = "low_local_groups";
-            return dec;
-        }
-        break :blk if (lg >= 0.35) "high_card_direct" else "skew_l1_direct";
-    };
 
-    // 9. Full live-peak funding check (worker tables + partitions + partials + merge peak <= 60% of available credit).
+    // Full live-peak funding check (worker tables + partitions + partials + merge peak <= 60% of available credit).
     const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, eff_workers, work.len);
     dec.est_live_peak = est_peak;
     if (est_peak > (avail *| 6) / 10) {
@@ -2528,7 +2414,7 @@ pub fn selectForAuto(
     }
 
     dec.use_direct = true;
-    dec.reason = win_reason;
+    dec.reason = "incumbent_exceeds_cache";
     return dec;
 }
 
@@ -3089,78 +2975,85 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         .accumulators = &.{},
     };
 
-    // 1. Dense incumbent protected before sampling.
-    {
-        var budget: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+    // Per-row incumbent state is 8 + 2 * 48 = 104 bytes a group. A worker keeps 1 MiB resident on the roomy host and
+    // 64 KiB on the tight one (no L3), so the same footers move across the route boundary with the cache alone.
+    const roomy_cpu: hw.Cpu = .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 1 } };
+    const tight_cpu: hw.Cpu = .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 } };
+    defer hw.test_cpu = null;
+    const Case = struct {
+        cpu: hw.Cpu = roomy_cpu,
+        dense: bool = false,
+        stat: ndv.Stat,
+        limit: usize = 512 << 20,
+        reason: []const u8,
+        sampled: usize,
+    };
+    const dense_stat: ndv.Stat = .{
+        .lo = 4096,
+        .hi = 4096,
+        .confidence = .upper_bound,
+        .covered_rows = @intCast(meta.num_rows),
+        .entries = 4096 * 200,
+    };
+    // 20,000 dictionary entries over 200 row groups and 4 workers: a 5,000-group merge table plus 100 codes (530 KB).
+    const coded_stat: ndv.Stat = .{
+        .lo = 5_000,
+        .hi = 50_000,
+        .confidence = .upper_bound,
+        .covered_rows = @intCast(meta.num_rows),
+        .entries = 20_000,
+    };
+    // Unproven NDV: every selected row may be a group, so only the live-peak funding check can refuse.
+    const unknown_stat: ndv.Stat = .{
+        .lo = 4096,
+        .hi = 819_200,
+        .confidence = .unknown,
+        .covered_rows = 0,
+        .entries = 0,
+    };
+    const cases = [_]Case{
+        // A 4,096-group dense domain (426 KB) stays resident in 1 MiB without sampling.
+        .{ .dense = true, .stat = dense_stat, .reason = "incumbent_fits_cache", .sampled = 0 },
+        // In 64 KiB it misses; every sampled key is new, so the local table would absorb nothing.
+        .{ .cpu = tight_cpu, .dense = true, .stat = dense_stat, .reason = "dense_misses_less", .sampled = 4096 },
+        .{ .stat = coded_stat, .reason = "incumbent_fits_cache", .sampled = 0 },
+        // The same coded footers past a 64 KiB cache: the probing incumbent hands the query to the direct fold.
+        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = "incumbent_exceeds_cache", .sampled = 4096 },
+        .{ .stat = unknown_stat, .limit = 2 << 20, .reason = "insufficient_headroom", .sampled = 0 },
+        .{ .stat = unknown_stat, .limit = 1 << 30, .reason = "incumbent_exceeds_cache", .sampled = 4096 },
+    };
+    for (cases) |c| {
+        hw.test_cpu = c.cpu;
+        var budget: core_memory.SharedBudget = .{ .limit = c.limit };
         var args = dbl_args;
+        args.max_memory = c.limit;
         args.ledger = &budget;
-        const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, .{
-            .lo = 4096,
-            .hi = 4096,
-            .confidence = .upper_bound,
-            .covered_rows = @intCast(meta.num_rows),
-            .entries = 4096 * 200,
-        }, 1.0, true, 4);
-        try testing.expect(!dec.use_direct);
-        try testing.expectEqualStrings("dense_protected", dec.reason);
-        try testing.expectEqual(@as(usize, 0), dec.sample_rows);
+        const dec = try selectForAuto(
+            gpa,
+            a,
+            args,
+            &.{meta},
+            &plan,
+            sp,
+            work,
+            calls,
+            keys,
+            &outputs,
+            c.stat,
+            1.0,
+            c.dense,
+            4,
+        );
+        try testing.expectEqualStrings(c.reason, dec.reason);
+        try testing.expectEqual(std.mem.eql(u8, c.reason, "incumbent_exceeds_cache"), dec.use_direct);
+        try testing.expectEqual(c.sampled, dec.sample_rows);
+        // Sampling draws on the ledger and gives every byte back.
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-    }
-
-    // 2. Coded DOUBLE incumbent protected before sampling.
-    {
-        var budget: core_memory.SharedBudget = .{ .limit = 512 << 20 };
-        var args = dbl_args;
-        args.ledger = &budget;
-        const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, .{
-            .lo = 50_000,
-            .hi = 500_000,
-            .confidence = .upper_bound,
-            .covered_rows = @intCast(meta.num_rows),
-            .entries = 500_000,
-        }, 1.0, false, 4);
-        try testing.expect(!dec.use_direct);
-        try testing.expectEqualStrings("coded_f64_incumbent", dec.reason);
-        try testing.expectEqual(@as(usize, 0), dec.sample_rows);
-        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-    }
-
-    // 3. Uncovered high-card DOUBLE samples cleanly, releases sampling budget, and respects tight headroom.
-    {
-        var tight: core_memory.SharedBudget = .{ .limit = 2 << 20 };
-        var args = dbl_args;
-        args.max_memory = 2 << 20;
-        args.ledger = &tight;
-        const dec_tight = try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, .{
-            .lo = 4096,
-            .hi = 819_200,
-            .confidence = .unknown,
-            .covered_rows = 0,
-            .entries = 0,
-        }, 1.0, false, 4);
-        try testing.expect(!dec_tight.use_direct);
-        try testing.expectEqualStrings("insufficient_headroom", dec_tight.reason);
-        try testing.expectEqual(@as(usize, 0), tight.used.load(.monotonic));
-
-        var roomy: core_memory.SharedBudget = .{ .limit = 1 << 30 };
-        args.max_memory = 1 << 30;
-        args.ledger = &roomy;
-        const dec_ok = try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, .{
-            .lo = 4096,
-            .hi = 819_200,
-            .confidence = .unknown,
-            .covered_rows = 0,
-            .entries = 0,
-        }, 1.0, false, 4);
-        try testing.expect(dec_ok.use_direct);
-        try testing.expectEqualStrings("direct_f64_det", dec_ok.reason);
-        try testing.expectEqual(@as(usize, 4096), dec_ok.sample_rows);
-        try testing.expectEqual(@as(usize, 0), roomy.used.load(.monotonic));
-        try testing.expect(roomy.peak.load(.monotonic) > 0);
+        try testing.expectEqual(c.sampled > 0, budget.peak.load(.monotonic) > 0);
     }
 }
 
-test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, INT64/DECIMAL SUM/AVG overflow, and disjoint RG bounds" {
+test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMAL SUM/AVG overflow" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -3332,49 +3225,6 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, INT64/DECIMAL SU
         defer freeResult(got);
         try got.output.applyResultOrder(gpa, base.result_order);
         try expectSameAnswer(want, got);
-    }
-
-    // 3. Disjoint row-group bounds: sorted/boundary-straddling monotonic RGs vs overlapping RGs.
-    {
-        const rows_per_rg = 32;
-        const k = try a.alloc(i64, rows_per_rg);
-        for (0..rows_per_rg) |i| k[i] = @intCast(i);
-        const cols = [_]expr_agg.OutputCol{
-            .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
-        };
-        const sink = try a.create(streaming.MemorySink);
-        sink.* = .{ .arena = a };
-        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, rows_per_rg, .SNAPPY, .{}, .{});
-        var meta = try metadata.open(a, sink.buffer.items);
-        const rgs = try a.alloc(schema.RowGroup, 12);
-        const work = try a.alloc(WorkItem, 12);
-        for (0..12) |ri| {
-            rgs[ri] = meta.row_groups.items[0];
-            const ccs = try a.dupe(schema.ColumnChunk, meta.row_groups.items[0].columns.items);
-            const lo_b = try a.alloc(u8, 8);
-            const hi_b = try a.alloc(u8, 8);
-            // Boundary-straddling sorted intervals: [0, 100], [100, 200], ...
-            std.mem.writeInt(i64, lo_b[0..8], @intCast(ri * 100), .little);
-            std.mem.writeInt(i64, hi_b[0..8], @intCast((ri + 1) * 100), .little);
-            ccs[0].meta_data.?.statistics.?.min_value = lo_b;
-            ccs[0].meta_data.?.statistics.?.max_value = hi_b;
-            rgs[ri].columns.items = ccs;
-            work[ri] = .{ .file = 0, .rg = ri, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} };
-        }
-        meta.row_groups.items = rgs;
-        const key_col: expr_ast.ColRef = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 };
-        try testing.expectEqual(@as(usize, 12), try rgDisjointRunCount(a, &.{meta}, work, key_col));
-
-        // Overlapping RGs: every RG spans [0, 999] -> disjoint run count drops to 1.
-        for (0..12) |ri| {
-            const lo_b = try a.alloc(u8, 8);
-            const hi_b = try a.alloc(u8, 8);
-            std.mem.writeInt(i64, lo_b[0..8], 0, .little);
-            std.mem.writeInt(i64, hi_b[0..8], 999, .little);
-            rgs[ri].columns.items[0].meta_data.?.statistics.?.min_value = lo_b;
-            rgs[ri].columns.items[0].meta_data.?.statistics.?.max_value = hi_b;
-        }
-        try testing.expectEqual(@as(usize, 1), try rgDisjointRunCount(a, &.{meta}, work, key_col));
     }
 }
 

@@ -6,7 +6,6 @@ const records = @import("owner_records.zig");
 const memory = @import("memory.zig");
 const spawn = @import("spawn.zig");
 const hw = @import("hw.zig");
-const keyed = @import("owner_keyed.zig");
 const stack_size = 1 << 20;
 
 pub fn Owner(comptime Bits: type, comptime kinds: []const lanes.Lane, comptime Ordinal: type) type {
@@ -14,34 +13,19 @@ pub fn Owner(comptime Bits: type, comptime kinds: []const lanes.Lane, comptime O
     return Framework(L, Ordinal, L.hashRecord);
 }
 
-/// The owner whose records are variable-length bytes in block-tagged segments (`owner_keyed`): the same shell as every
-/// packed owner, with byte storage selected.
-pub const Keyed = Framework(keyed.Layout, u64, {});
-
 /// DISTINCT pairs specialize the identity policy and partition hash, retaining this same producer/fold machinery.
-///
-/// A layout with `byte_storage` selects the other storage policy: rows become variable-length byte records in
-/// per-worker chains of block-tagged segments (`owner_keyed.Writer`), and a partition's reader is an ordered cursor
-/// over those segments (`State.reader`), not a fold table. What the policies share is this shell: the ledger quote,
-/// the locals, the partition fanout, the parallel finish with its funded scratch, and teardown. Byte storage has no
-/// pre-scatter combining cache and no weights: a cache would add a key's rows in runs and change the association of an
-/// ordered floating-point sum, so it keeps every row, in input order.
 pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHash: anytype) type {
-    const bytes = @hasDecl(L, "byte_storage");
-    const Scatter = if (bytes) void else records.Writer(L.Record, Ordinal);
+    const Scatter = records.Writer(L.Record, Ordinal);
     // Equal row capacity also shrinks each reserved producer/partition tail; equal byte-size blocks would
     // erase the payload saving at high partition counts before any input was decoded.
-    const Small = if (bytes) void else records.WriterRows(lanes.SharedRecord, Ordinal, Scatter.block_rows);
-    const small_eligible = if (bytes) false else if (@hasDecl(L, "sharedEligible")) L.sharedEligible else false;
-    const Cache = if (bytes) void else cache.Local(L.CachePolicy);
-    const Fold = if (bytes) void else @import("owner_fold.zig").Table(L);
-    const Frontier = if (bytes) void else Scatter.Frontier;
+    const Small = records.WriterRows(lanes.SharedRecord, Ordinal, Scatter.block_rows);
+    const small_eligible = if (@hasDecl(L, "sharedEligible")) L.sharedEligible else false;
+    const Cache = cache.Local(L.CachePolicy);
+    const Fold = @import("owner_fold.zig").Table(L);
+    const Frontier = Scatter.Frontier;
     return struct {
         pub const Record = L.Record;
         pub const Group = L.Group;
-        /// Whether rows may be combined before the scatter, or every row is kept in order.
-        pub const storage: enum { combining_records, ordered_bytes } =
-            if (bytes) .ordered_bytes else .combining_records;
 
         const SmallStorage = struct {
             frontiers: []Small.Frontier = &.{},
@@ -58,42 +42,19 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
 
         pub const Local = struct {
             state: *State,
-            frontier: Frontier = if (bytes) {} else .{},
-            hot: Cache = if (bytes) {} else .{},
-            small: if (bytes) void else ?*Small.Frontier = if (bytes) {} else null,
+            frontier: Frontier = .{},
+            hot: Cache = .{},
+            small: ?*Small.Frontier = null,
             accepted: usize = 0,
             seen: usize = 0,
             hits: usize = 0,
             bypass: bool = false,
-            /// Byte storage: this worker's chains, inside `State.writers`.
-            writer: if (bytes) *keyed.Writer else void = if (bytes) undefined else {},
 
             pub fn start(l: *Local) void {
                 l.seen = 0;
                 l.hits = 0;
                 l.bypass = false;
-                if (!bytes) l.hot.last = null;
-            }
-
-            /// Byte storage: the rows written from here on belong to `block`.
-            pub fn setBlock(l: *Local, block: u32) void {
-                comptime std.debug.assert(bytes);
-                l.writer.setBlock(block);
-            }
-
-            /// Byte storage: one row. Every row is kept and none is combined. A refusal leaves earlier rows readable.
-            pub fn appendRow(
-                l: *Local,
-                hash: u64,
-                position: u64,
-                nulls: u32,
-                key: []const u8,
-                values: []const u128,
-            ) keyed.Error!void {
-                comptime std.debug.assert(bytes);
-                if (l.accepted >= l.state.weight_rows) return error.BadRecord;
-                try l.writer.append(hash, position, nulls, key, values);
-                l.accepted += 1;
+                l.hot.last = null;
             }
 
             pub inline fn append(l: *Local, r: Record) !void {
@@ -186,16 +147,10 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
             shift: u6,
             trial_rows: usize,
             locals: []Local = &.{},
-            blocks: if (bytes) void else []Scatter.Block = if (bytes) {} else &.{},
-            entries: if (bytes) void else []Record = if (bytes) {} else &.{},
-            cursor: if (bytes) void else std.atomic.Value(u32) = if (bytes) {} else .init(0),
-            small: if (bytes) void else ?*SmallStorage = if (bytes) {} else null,
-            /// Byte storage: the record shape, every worker's chains, how many were initialized, and whether blocks
-            /// were claimed whole (so no two workers may hold segments of one block).
-            shape: if (bytes) keyed.Shape else void = if (bytes) undefined else {},
-            writers: if (bytes) []keyed.Writer else void = if (bytes) &.{} else {},
-            ready: if (bytes) usize else void = if (bytes) 0 else {},
-            ordered: if (bytes) bool else void = if (bytes) false else {},
+            blocks: []Scatter.Block = &.{},
+            entries: []Record = &.{},
+            cursor: std.atomic.Value(u32) = .init(0),
+            small: ?*SmallStorage = null,
             const TaskStorage = struct {
                 state: *State,
                 cursor: *std.atomic.Value(usize),
@@ -324,93 +279,12 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                 return s;
             }
 
-            /// Byte storage: the shell's own bytes, drawn before anything is made. Each writer's chains, slabs and
-            /// segment lists draw from the ledger as they are made; a partition's reader draws at the finish.
-            pub fn chargeBytes(workers: usize) usize {
-                return workers *| (stack_size +| @sizeOf(Local) +| @sizeOf(keyed.Writer) +| @sizeOf(TaskStorage)) +|
-                    @sizeOf(State);
-            }
-
-            /// Byte storage, for at most `rows` rows. Null, with nothing drawn, when the ledger cannot fund the shell
-            /// or the fanout is not stored. The ledger is the one the scan's decode and every worker draw from.
-            pub fn initBytes(
-                a: std.mem.Allocator,
-                ledger: *memory.SharedBudget,
-                shape: keyed.Shape,
-                rows: usize,
-                workers: usize,
-                parts: usize,
-                ordered: bool,
-            ) !?*State {
-                comptime std.debug.assert(bytes);
-                if (!shape.valid() or workers == 0 or workers > 64 or parts < 2 or parts > 16384 or
-                    !std.math.isPowerOfTwo(parts)) return null;
-                const quote = chargeBytes(workers);
-                _ = ledger.drawExact(quote) orelse return null;
-                const s = a.create(State) catch |e| {
-                    ledger.release(quote);
-                    return e;
-                };
-                s.* = .{
-                    .gpa = a,
-                    .ledger = ledger,
-                    .charged = quote,
-                    .input_rows = rows,
-                    .record_rows = rows,
-                    .weight_rows = rows,
-                    .parts = parts,
-                    .shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, parts)),
-                    .trial_rows = 0,
-                    .shape = shape,
-                    .ordered = ordered,
-                };
-                errdefer s.deinit();
-                s.locals = try a.alloc(Local, workers);
-                s.writers = try a.alloc(keyed.Writer, workers);
-                for (s.locals) |*l| l.* = .{ .state = s };
-                for (s.writers, s.locals) |*w, *l| {
-                    try w.init(a, ledger, shape, parts);
-                    l.writer = w;
-                    s.ready += 1;
-                }
-                return s;
-            }
-
-            /// Byte storage: a reader of partition `p`'s rows, segments in block order. `a` should be funded: the
-            /// finish draws `readerBytes` for the largest partitions before any worker makes one.
-            pub fn reader(s: *const State, a: std.mem.Allocator, p: usize) keyed.Error!keyed.Cursor {
-                comptime std.debug.assert(bytes);
-                return keyed.Cursor.init(a, s.shape, s.writers[0..s.ready], p, s.ordered);
-            }
-
-            /// Byte storage: rows and segments in partition `p`.
-            pub fn recordsIn(s: *const State, p: usize) u64 {
-                return keyed.recordsIn(s.writers[0..s.ready], p);
-            }
-
-            pub fn segmentsIn(s: *const State, p: usize) usize {
-                return keyed.segmentsIn(s.writers[0..s.ready], p);
-            }
-
-            /// Bytes the readers of the `workers` largest partitions hold at once, at most.
-            fn readerBytes(s: *const State) usize {
-                var most: usize = 0;
-                for (0..s.parts) |p| most = @max(most, keyed.Cursor.bytes(s.writers[0..s.ready], p));
-                return s.locals.len *| most;
-            }
-
             pub fn deinit(s: *State) void {
-                if (comptime bytes) {
-                    for (s.writers[0..s.ready]) |*w| w.deinit();
-                    s.gpa.free(s.writers);
-                    s.gpa.free(s.locals);
-                } else {
-                    if (s.small) |extra| extra.deinit(s.gpa);
-                    for (s.locals) |l| l.frontier.deinit(s.gpa);
-                    s.gpa.free(s.locals);
-                    s.gpa.free(s.entries);
-                    s.gpa.free(s.blocks);
-                }
+                if (s.small) |extra| extra.deinit(s.gpa);
+                for (s.locals) |l| l.frontier.deinit(s.gpa);
+                s.gpa.free(s.locals);
+                s.gpa.free(s.entries);
+                s.gpa.free(s.blocks);
                 s.ledger.release(s.charged);
                 s.gpa.destroy(s);
             }
@@ -421,11 +295,11 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                 std.debug.assert(receivers.len == s.locals.len);
                 var accepted: usize = 0;
                 for (s.locals) |*l| {
-                    if (!bytes) try l.hot.flush(l, Local.emit);
+                    try l.hot.flush(l, Local.emit);
                     accepted = std.math.add(usize, accepted, l.accepted) catch return error.BadPartial;
                 }
                 if (accepted > s.weight_rows) return error.BadPartial;
-                if (!bytes and s.weight_rows != s.record_rows) {
+                if (s.weight_rows != s.record_rows) {
                     var physical: usize = 0;
                     for (s.locals) |l| {
                         for (l.frontier.histogram) |n| physical += n;
@@ -438,10 +312,7 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                     // decoded partial: replay without the owner before any receiver publishes output.
                     if (physical > s.record_rows) return error.ExceededMemoryBudget;
                 }
-                const scratch = if (bytes)
-                    s.readerBytes()
-                else
-                    Fold.concurrentBytes(s, s.parts, s.locals.len, partitionRows);
+                const scratch = Fold.concurrentBytes(s, s.parts, s.locals.len, partitionRows);
                 if (scratch == std.math.maxInt(usize)) return error.ExceededMemoryBudget;
                 // Refusal discards private records and requests the established stable-input replay, before any
                 // receiver can publish a group. Never reserve all raw rows as concurrently live fold tables.
@@ -454,8 +325,8 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                     receiver: *Receiver,
                     err: ?anyerror = null,
                     fn run(t: *@This()) void {
-                        var table: if (bytes) void else Fold = if (bytes) {} else .{};
-                        defer if (!bytes) table.deinit(t.state.gpa);
+                        var table: Fold = .{};
+                        defer table.deinit(t.state.gpa);
                         while (true) {
                             const p = t.cursor.fetchAdd(1, .monotonic);
                             if (p >= t.state.parts) return;
@@ -465,14 +336,8 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                             };
                         }
                     }
-                    fn partition(t: *@This(), table: *if (bytes) void else Fold, p: usize) !void {
+                    fn partition(t: *@This(), table: *Fold, p: usize) !void {
                         const a = t.state.gpa;
-                        if (comptime bytes) {
-                            if (t.state.recordsIn(p) == 0) return;
-                            var rows = try t.state.reader(a, p);
-                            defer rows.deinit(a);
-                            return receive(t.receiver, p, &rows);
-                        }
                         const rows = partitionRows(t.state, p);
                         if (rows == 0) return;
                         const l2 = hw.l2BytesPerWorkerOr(640 << 10);
@@ -512,7 +377,6 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
             }
 
             fn partitionRows(s: *const State, p: usize) usize {
-                if (comptime bytes) return std.math.cast(usize, s.recordsIn(p)) orelse std.math.maxInt(usize);
                 var n: usize = 0;
                 for (s.locals) |l| n += @intCast(l.frontier.histogram[p]);
                 if (s.small) |extra| for (extra.frontiers) |f| {

@@ -375,22 +375,6 @@ pub fn admit(
     };
 }
 
-/// True when `direct_hash_fold` covers this grouped shape with equivalent semantics (superseding K2 byte-record
-/// scatter/fold for fixed-width numeric keys without string/DECIMAL/multi-float/HAVING/offset).
-pub fn coversK2Shape(
-    arena: std.mem.Allocator,
-    args: MultiAggArgs,
-    metas: []const schema.FileMetaData,
-    plan: *const agg_plan.Plan,
-    work: []const WorkItem,
-    calls: []const expr_agg.AggCall,
-    keys_opt: ?[]const expr_ast.Expr,
-    outputs_opt: ?[]const BoundOutputColumn,
-) !bool {
-    for (calls) |c| if (c.result == .dec or c.result == .avg_dec) return false;
-    return (try admit(arena, args, metas, plan, work, calls, keys_opt, outputs_opt)) != null;
-}
-
 inline fn mix64(k: u64) u64 {
     var x = k;
     x ^= x >> 30;
@@ -2135,7 +2119,6 @@ fn runCharged(
     pass.failure_probe = null;
     pass.ledger = fold_budget;
     pass.direct_hash_fold = .off;
-    pass.keyed_records = false;
 
     const prof = profile.threadOf(args.profiler, .main);
     const t0 = nowMonoNs();
@@ -3452,7 +3435,6 @@ test "direct_hash_fold: exact parity with default executor on multi-key top-K an
         try got.output.applyResultOrder(a, base.result_order);
 
         try testing.expectEqual(tc.expect_direct, got.timings.core.paths.has(.direct_hash_fold));
-        try testing.expect(!got.timings.core.paths.has(.keyed_fold));
         try expectSameAnswer(want, got);
 
         base.direct_hash_fold = .auto;
@@ -3828,33 +3810,7 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
     defer gpa.free(bytes);
     const meta = try metadata.open(a, bytes);
 
-    // 1. K2 covered fixed-width shape redirects to direct_hash_fold instead of keyed_fold.
-    {
-        const clean_inputs = [_]types.Input{.{ .name = "clean.parquet", .bytes = bytes }};
-        const base: MultiAggArgs = .{
-            .inputs = &clean_inputs,
-            .metas = &.{meta},
-            .aggregate = "count(*) AS c, sum(f) AS sf",
-            .group_by = "k,f",
-            .parallelism = 2,
-            .min_bytes_per_worker = 1,
-            .direct_hash_fold = .off,
-        };
-        const want = try scan_execute.runMultiAggregate(gpa, a, base);
-        defer freeResult(want);
-
-        var k2 = base;
-        k2.direct_hash_fold = .auto;
-        k2.keyed_records = true;
-        const got = try scan_execute.runMultiAggregate(gpa, a, k2);
-        defer freeResult(got);
-
-        try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
-        try testing.expect(!got.timings.core.paths.has(.keyed_fold));
-        try expectSameAnswer(want, got);
-    }
-
-    // 2. Corrupt page fails identically to unforced scan at every worker count with zero ledger leak.
+    // Corrupt page fails identically to unforced scan at every worker count with zero ledger leak.
     const chunk = meta.row_groups.items[0].columns.items[0];
     var index_reader = thrift_mod.Reader.init(bytes[@intCast(chunk.offset_index_offset.?)..]);
     const index = try schema.OffsetIndex.read(a, &index_reader);
@@ -4269,7 +4225,7 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, INT64/DECIMAL SU
     }
 }
 
-test "direct_hash_fold: child fold_budget isolates concurrent parent ledger traffic and narrowed disables keyed redirect" {
+test "direct_hash_fold: child fold_budget isolates concurrent parent ledger traffic" {
     // 1. Child budget attached to parent ledger enforces limit, updates peak, stays at 0 across concurrent
     //    parent traffic (e.g. gated local reader windows), and still catches unreleased fold allocations.
     var parent: core_memory.SharedBudget = .{ .limit = 64 << 10 };
@@ -4297,21 +4253,4 @@ test "direct_hash_fold: child fold_budget isolates concurrent parent ledger traf
     try testing.expectEqual(@as(usize, 20 << 10), parent.used.load(.monotonic));
     parent.release(12 << 10);
     try testing.expect(parent.peak.load(.monotonic) >= 36 << 10);
-
-    // 2. Narrowing after a `direct_hash_fold` refusal/fallback clears BOTH `direct_hash_fold` and `keyed_records`
-    //    so a `ZPQ_KEYED_RECORDS=1` redirect rewinds at most once and cannot loop.
-    const inputs = [_]types.Input{.{ .name = "t.parquet", .bytes = "PAR1" }};
-    const attempt: MultiAggArgs = .{
-        .inputs = &inputs,
-        .aggregate = "sum(v) AS s",
-        .group_by = "k",
-        .direct_hash_fold = .off,
-        .keyed_records = true,
-    };
-    var taken: std.EnumSet(types.FastPath) = .{};
-    taken.insert(.direct_hash_fold);
-    var chain: scan_execute.Chain = .{ .parts_tried = false };
-    const next = scan_execute.narrowed(attempt, attempt, taken, &chain, false).?;
-    try testing.expect(next.direct_hash_fold == .off);
-    try testing.expect(!next.keyed_records);
 }

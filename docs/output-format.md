@@ -229,10 +229,8 @@ is 100,000 to 1,000,000 over an input of at least ten times the keep, on at leas
 funds. It never replaces `row_gather`, which a keep through 65,536 takes. `row_run_recovered` marks a sort the serial
 heap was refused memory for, which the worker-run path answered under the identical `--max-memory`: it says that this
 answer was recovered, and promises nothing about which other budgets answer.
-When `ZPQ_KEYED_RECORDS=1` runs on a residual uncovered shape, `keyed_fold` (the forced keyed partition fold over
-framework-owned byte records) appears after all earlier paths in declaration order. When adaptive or forced direct
-grouping runs, `direct_hash_fold` (and `direct_hash_fold_f64` for deterministic compensated DOUBLE `SUM`/`AVG`) appears
-after `keyed_fold` in declaration order. Every grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier
+When adaptive or forced direct grouping runs, `direct_hash_fold` (and `direct_hash_fold_f64` for deterministic
+compensated DOUBLE `SUM`/`AVG`) appears after earlier paths in declaration order. Every grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier
 compensated binary64 summation. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given
 memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A
 `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes. The list is empty when no registered path serves a query. Names are registered in `src/core/path_registry.zig`;

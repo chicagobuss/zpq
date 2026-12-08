@@ -234,7 +234,6 @@ const owner_integer = @import("owner_integer.zig");
 const IntegerCountBounds = owner_integer.IntegerCountBounds;
 const inlineIntegerAnswer = owner_integer.inlineIntegerAnswer;
 const direct_hash_fold = @import("direct_hash_fold.zig");
-const keyed_scatter = @import("keyed_scatter.zig");
 const owner_pair = @import("owner_pair.zig");
 const inlinePairAnswer = owner_pair.inlinePairAnswer;
 const countedCalls = owner_pair.countedCalls;
@@ -414,7 +413,6 @@ pub fn narrowed(
     // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
     if (taken.contains(.direct_hash_fold)) {
         next.direct_hash_fold = .off;
-        next.keyed_records = false;
         return next;
     }
     if (taken.contains(.ordered_parts)) {
@@ -1205,63 +1203,6 @@ fn prepareAggregateWithMetas(
                 return error.ExceededMemoryBudget;
             }
         }
-    }
-    // Forced K2 byte-record scatter/fold: superseded fixed-width numeric shapes redirect to direct_hash_fold;
-    // residual uncovered shapes (string keys, DECIMALs, multi-column float SUM/AVG, HAVING/offset) remain on K2.
-    if (!explain and args.keyed_records) {
-        if (try direct_hash_fold.coversK2Shape(
-            arena,
-            args,
-            metas,
-            &plan,
-            work_items.items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-        )) {
-            if (args.keyed_probe) |p| {
-                p.outcome = .declined;
-                p.reason = .calls;
-            } else {
-                var consumed_reads = false;
-                if (try direct_hash_fold.run(
-                    gpa,
-                    arena,
-                    args,
-                    metas,
-                    &plan,
-                    work_items.items,
-                    agg_calls,
-                    agg_sources,
-                    group_by_keys,
-                    group_outputs,
-                    n_workers,
-                    membership_stats,
-                    t,
-                    &consumed_reads,
-                )) |result| return result;
-                if (args.start_reads != null and consumed_reads) {
-                    if (args.taken) |taken| {
-                        taken.insert(.direct_hash_fold);
-                        return error.ExceededMemoryBudget;
-                    }
-                }
-            }
-        } else if (try keyed_scatter.run(
-            gpa,
-            arena,
-            args,
-            metas,
-            &plan,
-            work_items.items,
-            agg_calls,
-            agg_sources,
-            group_by_keys,
-            group_outputs,
-            n_workers,
-            membership_stats,
-            t,
-        )) |result| return result;
     }
     const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t);
     if (!explain) if (early.answer) |result| return result;

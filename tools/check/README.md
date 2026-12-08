@@ -251,50 +251,14 @@ comparison maps) never comes from a query's ledger, so a checked bind refuses wh
 ## Grouped-answer comparisons
 
 Ordered GROUP BY gives the same bits at every `-j`: a group's rows are added block by block in input order, over blocks
-cut from the work list alone (`plan.blockCount`, `plan.blockStart`). Three layers hold that, from cheapest to most
-independent.
+cut from the work list alone (`plan.blockCount`, `plan.blockStart`).
 
 **In the commit tier (`keyed-k0`, `keyed_k0.py`).** Generates its own inputs and runs the CLI at `-j` 1, 2, 16 and 64:
 printed and typed answers (floating-point raw bits and validity, read back by PyArrow and DuckDB) equal across worker
 counts, encodings and disabled families; the routes the summary reports; competing faults across files, row groups,
-calls and subtrees (including admitted K2 filter faults); budgets and the terminal refusal; a 72-row-group fixture
-whose cancellation keys sit on block boundaries, with raw-bit goldens computed independently of zpq (`keyed_special.py`),
-so 48, 63, 65 or 72 blocks or ceiling bounds fail; and an exhaustive 2,049-group both-NaN probe (`sum`/`avg` treat two
-NaNs as equivalent regardless of sign or payload, while finite values, signed zero, infinities, `min`/`max` payloads,
-types and NULLs match bit-for-bit). Each comparator has a self-test that it rejects a missing route, a one-bit change,
-a later error, an absent record pass, a lost row, NaN vs finite/infinity/NULL, signed-zero or infinity mismatch, and type
-mismatch. The stage owns `wide-*`, `special-*`, `exh-*` and `fault-*` in its workdir and deletes earlier copies before generating.
-
-**The forced keyed fold.** `ZPQ_KEYED_RECORDS=1` scatters a grouped query's rows live, through the real workers, into
-funded, block-tagged owned records (the byte storage of the packed owner framework, `src/core/owner_packed.zig`, over
-`src/core/owner_keyed.zig`; the pass itself is `src/core/scan/keyed_scatter.zig`) and folds each partition in parallel
-into typed state rows with per-partition key arenas and block-ordered DOUBLE partials (`src/core/owner_keyed_fold.zig`),
-answering with the `keyed_fold` path mark. Unsupported shapes or budget refusals roll back completely and fall back to
-the established executor; a profile trace carries one `keyed_scatter` event (records, segments, partitions, blocks,
-workers) and one `keyed_fold` event (records, groups, flushes, arena_bytes, partitions) when it ran, and none when
-declined. `require_pass` in `keyed_k0.py` asserts every row was folded, blocks match the scan's, and ordered queries
-flushed partials.
-
-**Against the release and the reviewed pin (`keyed_reference.py`).** The v0.6.3 release answers every ordered FLOAT and
-DOUBLE cell the way the block order defines it; the reviewed pin is the reference where DECIMAL semantics changed.
-`keyed_reference.json` records each reference's commit, the pinned compiler and flags, and the SHA-256 of the binary
-they produce; `compare` refuses a binary that is not that one. Reference binaries are built as recorded:
-
-    flock /mnt/fast/.zpq-build.lock systemd-run --user --scope -p MemoryMax=16G taskset -c 8-15,24-31 \
-        python tools/check/keyed_reference.py build release --worktree /path/to/release-tree --prefix /path/to/release-out
-
-(and `pin`), and a candidate is built with the same flags (`zig build cli -Doptimize=ReleaseFast
--Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 -Dstrip=true`, compiler `~/.zvm/0.17.1/zig`). The comparison runs the matrix
-(`float_blocks.json` cases, 4 worker counts), the neighbours (`neighbours:owner:*` and `neighbours:parts:*`), the census
-cells (`bench/suites.py` `KEYED_CENSUS_QUERIES`, whose ten-aggregate query is compared to the release with its DECIMAL
-lane removed, so every FLOAT and DOUBLE lane is judged without DECIMAL semantics, and in full to the pin) and
-`keyed_k0.py` against the release, and keeps each log and `summary.json` (hashes, cell counts) in the evidence directory:
-
-    python tools/check/keyed_reference.py compare --binary CANDIDATE --release release-out/bin/zpq \
-        --pin pin-out/bin/zpq --check zig-out/bin/zpq-check --workdir WORK --evidence EVIDENCE
-
-It exits non-zero unless every comparison passed and every expected cell ran. A change that alters how a floating
-accumulator is added, merged or flushed is accepted only with a `compare` run on the exact candidate, its evidence kept.
+calls and subtrees; and budgets and the terminal refusal. Each comparator has a self-test that it rejects a missing
+route, a one-bit change, and a later error. The stage owns `wide-*` and `fault-*` in its workdir and deletes earlier
+copies before generating.
 
 ## Tiers
 

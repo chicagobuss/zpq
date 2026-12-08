@@ -183,17 +183,11 @@ pub const MultiAggArgs = struct {
     typed_answer: bool = false,
     /// A synchronous text consumer can drain full owners without narrowing their exact SUMs to Parquet lanes.
     record_answer: bool = false,
-    /// Forces admitted grouped queries through byte-record scatter and parallel typed partition fold (`keyed_fold`),
-    /// falling back cleanly to the established executor on decline or budget refusal. The CLI sets it from
-    /// `ZPQ_KEYED_RECORDS=1`.
-    keyed_records: bool = false,
     /// Adaptive direct hash-group fold over decoded batches (`.auto` default at planner entry, `.force` for testing,
     /// `.off` to keep incumbent routes). Controlled by `ZPQ_DIRECT_HASH_FOLD`.
     direct_hash_fold: DirectFoldMode = .auto,
     /// Emit structured JSON selector & execution diagnostics to stderr (`ZPQ_PROBE_DIAG=1` or `ZPQ_G2_DIAG=1`).
     probe_diag: bool = false,
-    /// Receives what that pass observed, and takes its partition count when set (`owner_keyed.Probe`).
-    keyed_probe: ?*@import("../owner_keyed.zig").Probe = null,
     /// Exact inline records for integer COUNT/SUM answers, SUM/DISTINCT cuts, and scalar distinct, when prepaid.
     integer_records: bool = true,
     /// Stream ordered COUNT top-H runs; false retains the materialized run owner.

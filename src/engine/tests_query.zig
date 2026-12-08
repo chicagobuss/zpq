@@ -2389,7 +2389,7 @@ test "a CSV cell prints DuckDB's infinite DATE and TIMESTAMP as infinity, and an
         "infinity,-infinity,2262-04-11 23:47:16.854775807", out.written());
 }
 
-test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, and tight budget under gated pread and uring" {
+test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under gated pread and uring" {
     if (comptime @import("../test_skip.zig").lacks(.linux))
         return @import("../test_skip.zig").skipNeeding(.linux, "gated local pread/io_uring reader");
     const gpa = std.testing.allocator;
@@ -2440,7 +2440,7 @@ test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, 
         try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fsync(opt_fd)));
     }
 
-    // 2. Overflow 560k file (sums exceed i64 -> DirectFoldFallback on auto, force, and keyed_records redirect).
+    // 2. Overflow 560k file (sums exceed i64 -> DirectFoldFallback on auto and force).
     var ovf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const ovf_path = try std.fmt.bufPrintSentinel(&ovf_buf, "{s}/ovf_560k.parquet", .{tmp.path}, 0);
     const ovf_fd = try local_fs.createFile(ovf_path);
@@ -2502,11 +2502,10 @@ test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, 
         try std.testing.expect(got_auto.aggregate.timings.core.paths.has(.direct_hash_fold));
         try std.testing.expectEqualDeep(want_opt.aggregate.output.group_rows, got_auto.aggregate.output.group_rows);
 
-        // B. Overflow fallback across ALL three direct_hash_fold entries: auto, force, and keyed_records redirect.
-        const fallback_envs = [_][3:null]?[*:0]const u8{
-            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto", "ZPQ_KEYED_RECORDS=0" },
-            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1", "ZPQ_KEYED_RECORDS=0" },
-            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=0", "ZPQ_KEYED_RECORDS=1" },
+        // B. Overflow fallback across direct_hash_fold auto and force entries.
+        const fallback_envs = [_][2:null]?[*:0]const u8{
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto" },
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1" },
         };
         for (&fallback_envs) |*env_lines| {
             try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fadvise(ovf_fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED)));
@@ -2533,7 +2532,7 @@ test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, 
     }
 
     // D. Partial read / corrupt-page fallback parity: corrupting RG 1's data page produces identical error under
-    //    gated pread/uring force & keyed_records redirect as stock mmap, with zero leaked buffers.
+    //    gated pread/uring auto & force as stock mmap, with zero leaked buffers.
     var bad_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const bad_path = try std.fmt.bufPrintSentinel(&bad_buf, "{s}/corrupt_560k.parquet", .{tmp.path}, 0);
     const opt_bytes = try metadata.readFileSlice(opt_path, a);
@@ -2555,10 +2554,9 @@ test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, 
     else |e|
         e;
     for ([_][*:0]const u8{ "ZPQ_IO_PROFILE=pread", "ZPQ_IO_PROFILE=uring" }) |io_mode| {
-        const bad_envs = [_][3:null]?[*:0]const u8{
-            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto", "ZPQ_KEYED_RECORDS=0" },
-            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1", "ZPQ_KEYED_RECORDS=0" },
-            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=0", "ZPQ_KEYED_RECORDS=1" },
+        const bad_envs = [_][2:null]?[*:0]const u8{
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto" },
+            .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1" },
         };
         for (&bad_envs) |*env_lines| {
             try std.testing.expectError(want_err, runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = env_lines } }, .io = std.testing.io }, bad_args));

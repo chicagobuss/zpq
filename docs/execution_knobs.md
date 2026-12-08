@@ -23,20 +23,8 @@ finalization. Grouped DOUBLE SUM and AVG are deterministic across repeats and wo
 for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only
 `-0.0` values returns `-0.0` consistently across zpq routes.
 
-`ZPQ_KEYED_RECORDS=1` forces residual admitted grouped queries not covered by `direct_hash_fold` (string keys, DECIMAL
-aggregates, multi-column float `SUM`/`AVG`, `HAVING`/offset shapes) through the real workers into memory-funded, owned
-records (a key of any length, one slot per aggregate argument, a 64-bit source position, tagged with the ordered block
-that produced them) and folds each partition in parallel into typed state rows with per-partition key arenas and
-block-ordered DOUBLE partials (`keyed_fold` in `--summary=json` `paths`); fixed-width numeric shapes covered by
-`direct_hash_fold` redirect to `direct_hash_fold` instead of K2 byte-record scatter/fold. Shapes neither path admits
-decline and fall back to the established executor. Preserves group identity, output order, block-ordered floating-point
-summation on `keyed_fold`, and exact bits for finite values, signed zero, infinities, `min`/`max` (including NaN
-payload), integers, DECIMALs, and NULL validity; for FLOAT/DOUBLE `sum` and `avg`, two NaNs match regardless of sign or
-payload. A `--profile` trace carries a `keyed_scatter` and a `keyed_fold` event when `keyed_fold` ran.
-
 The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
 its overrides are in the catalog too.
 
 None of these settings changes group identity, output order, block-ordered summation, integer/DECIMAL results, or any
-non-NaN float bits; under `ZPQ_KEYED_RECORDS=1`, two NaNs in FLOAT/DOUBLE `sum` or `avg` match regardless of sign or
-payload.
+non-NaN float bits.

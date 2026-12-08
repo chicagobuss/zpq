@@ -43,7 +43,6 @@
         {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ORDERED_PARTS": "0"}},
         {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "0", "ZPQ_ENCODED": "0"}},
         {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
-        {"jobs": 4, "force": {"ZPQ_KEYED_RECORDS": "1"}},
         {"jobs": 4, "max_memory": "64M"}
       ],
       "oracle": {
@@ -143,14 +142,13 @@
         "--summary=json"
       ],
       "axes": [
-        {"jobs": 1, "force": {"ZPQ_KEYED_RECORDS": "1"}},
-        {"jobs": 4, "force": {"ZPQ_KEYED_RECORDS": "1"}},
-        {"jobs": 16, "force": {"ZPQ_KEYED_RECORDS": "1"}}
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT sk, COUNT(*) AS c, fsum(d1) AS s1, fsum(d1) / COUNT(d1) AS a1, fsum(d2) AS s2, fsum(d2) / COUNT(d2) AS a2 FROM '{path}' GROUP BY sk ORDER BY sk",
-        "took": ["keyed_fold"]
+        "sql": "SELECT sk, COUNT(*) AS c, fsum(d1) AS s1, fsum(d1) / COUNT(d1) AS a1, fsum(d2) AS s2, fsum(d2) / COUNT(d2) AS a2 FROM '{path}' GROUP BY sk ORDER BY sk"
       }
     },
     {

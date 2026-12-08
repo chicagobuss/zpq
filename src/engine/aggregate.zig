@@ -747,7 +747,6 @@ inline fn aggregateScanArgs(
         .record_answer = (args.text_output != null or args.aggregate_sink != null) and args.output == null and
             args.result_order.repeat == null,
         .integer_records = !envDisables(ctx.env, "ZPQ_INTEGER_RECORDS"),
-        .keyed_records = envFlag(ctx.env, "ZPQ_KEYED_RECORDS"),
         .direct_hash_fold = blk: {
             const v = vars.getPosix("ZPQ_DIRECT_HASH_FOLD") orelse break :blk .auto;
             if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) break :blk .off;

@@ -35,8 +35,7 @@
       "oracle": {
         "compare": "ordered",
         "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
-        "took": ["direct_hash_fold"],
-        "avoided": ["keyed_fold"]
+        "took": ["direct_hash_fold"]
       }
     },
     {
@@ -68,8 +67,7 @@
       "oracle": {
         "compare": "ordered",
         "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
-        "took": ["direct_hash_fold"],
-        "avoided": ["keyed_fold"]
+        "took": ["direct_hash_fold"]
       }
     },
     {
@@ -147,26 +145,6 @@
       "oracle": {
         "compare": "ordered",
         "sql": "SELECT k, count(*) AS c, count(d) AS cd, fsum(d) AS sd, fsum(d) / NULLIF(count(d), 0) AS ad FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST"
-      }
-    },
-    {
-      "id": "direct-hash-fold:k2-redirect",
-      "fixture": "g2int",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY k ASC LIMIT 20",
-        "--summary=json"
-      ],
-      "axes": [
-        {"jobs": 2, "force": {"ZPQ_KEYED_RECORDS": "1"}},
-        {"jobs": 8, "force": {"ZPQ_KEYED_RECORDS": "1"}}
-      ],
-      "oracle": {
-        "compare": "ordered",
-        "sql": "SELECT k, count(*) AS c, sum(v1) AS s FROM '{path}' GROUP BY k ORDER BY k ASC LIMIT 20",
-        "took": ["direct_hash_fold"],
-        "avoided": ["keyed_fold"]
       }
     },
     {

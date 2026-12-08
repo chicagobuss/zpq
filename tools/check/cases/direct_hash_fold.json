@@ -28,14 +28,13 @@
         "--summary=json"
       ],
       "axes": [
-        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
-        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 1},
+        {"jobs": 4},
+        {"jobs": 16}
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
-        "took": ["direct_hash_fold"]
+        "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20"
       }
     },
     {
@@ -43,7 +42,7 @@
       "fixture": "g2int",
       "sql": "SELECT k, count(*) AS c, sum(v1) AS s, avg(v2) AS av, min(v1) AS mn, max(v2) AS mx FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
       "axes": [
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 4}
       ],
       "oracle": {
         "compare": "ordered",
@@ -61,13 +60,12 @@
         "--summary=json"
       ],
       "axes": [
-        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 1},
+        {"jobs": 4}
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
-        "took": ["direct_hash_fold"]
+        "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20"
       }
     },
     {
@@ -75,7 +73,7 @@
       "fixture": "g2u64",
       "sql": "SELECT uk, count(*) AS c, sum(uv) AS su FROM '{path}' GROUP BY uk ORDER BY uk ASC NULLS FIRST LIMIT 20",
       "axes": [
-        {"jobs": 4, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+        {"jobs": 4}
       ],
       "oracle": {
         "compare": "ordered",

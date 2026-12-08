@@ -67,7 +67,6 @@ const scan_result = @import("result.zig");
 const Timings = scan_result.Timings;
 const MultiAggResult = scan_result.MultiAggResult;
 const position_counts = @import("position_counts.zig");
-const contracts = @import("../expr/aggregate/contracts.zig");
 const ndv = @import("../ndv.zig");
 
 const max_keys = 4;
@@ -94,10 +93,6 @@ pub const LaneOp = enum {
     avg_d,
     sum_f,
     avg_f,
-    min_i,
-    max_i,
-    min_f,
-    max_f,
 };
 
 pub const KeyMeta = struct {
@@ -109,7 +104,7 @@ pub const CallMeta = struct {
     op: LaneOp,
     col: ?expr_ast.ColRef,
     nullable: bool,
-    /// Index into fast payload lanes (`0..1`) for `FastEntry`, or `call_idx` for `WideEntry`.
+    /// Index into fast payload lanes (`0..1`) for `FastEntry`.
     fast_lane: u8 = 0xff,
 };
 
@@ -138,7 +133,7 @@ pub const FastMode = enum {
     }
 };
 
-const TableKind = enum { fast_int, fast_f64, wide };
+const TableKind = enum { fast_int, fast_f64 };
 
 /// Returns `false` iff every scanned work item's chunk is guaranteed null-free either by REQUIRED schema
 /// (`max_def == 0`) or by corroborated Parquet footer statistics (`null_count == 0`). Missing/uncorroborated
@@ -279,8 +274,6 @@ pub fn admit(
                 .avg_f
             else
                 return null,
-            .min => if (c.expr_type == .i64) .min_i else if (c.expr_type == .f64) .min_f else return null,
-            .max => if (c.expr_type == .i64) .max_i else if (c.expr_type == .f64) .max_f else return null,
             else => return null,
         };
         if (op == .sum_d or op == .avg_d) {
@@ -351,11 +344,10 @@ pub fn admit(
 
     if (has_f64_agg and (!f64_fast_ok or f64_col_opt == null)) return null;
     if (has_dec_agg and (!fast_ok or has_f64_agg)) return null;
+    if (!has_f64_agg and !fast_ok) return null;
 
     const fast_mode: FastMode = if (has_f64_agg)
         (if (key_metas.len == 1) .one_u64_f64 else .two_i32_f64)
-    else if (!fast_ok)
-        .none
     else if (key_metas.len == 1)
         .one_u64
     else
@@ -383,12 +375,6 @@ inline fn mix64(k: u64) u64 {
     x *%= 0x94d049bb133111eb;
     x ^= x >> 31;
     return x;
-}
-
-inline fn hashWide(keys: []const u64, null_mask: u8) u64 {
-    var h: u64 = mix64(@as(u64, null_mask) ^ 0x9e3779b97f4a7c15);
-    for (keys) |k| h = mix64(h ^ k);
-    return h;
 }
 
 inline fn packTwoI32(a: i32, b: i32) u64 {
@@ -444,16 +430,6 @@ comptime {
     std.debug.assert(@sizeOf(FastEntry) == 32);
     std.debug.assert(@sizeOf(FastF64Entry) == 40);
 }
-
-const WideEntry = struct {
-    keys: [max_keys]u64 = @splat(0),
-    null_mask: u8 = 0,
-    agg_present: u8 = 0,
-    first: u64 = std.math.maxInt(u64),
-    count: u64 = 0,
-    agg_counts: [max_calls]u64 = @splat(0),
-    vals: [max_calls]i128 = @splat(0),
-};
 
 /// Fixed-size 64 KiB slab bump pool backed by a ledger-charged allocator: eliminates `ArenaAllocator`'s 1.5x
 /// geometric overshoot so live ledger usage tracks physical partial-chunk storage within one slab per worker.
@@ -551,7 +527,6 @@ fn ChunkList(comptime Entry: type, comptime cap: usize) type {
 }
 
 const FastChunks = ChunkList(FastEntry, 128);
-const WideChunks = ChunkList(WideEntry, 32);
 
 /// Dense ordered chunk list keyed by `(item, sub)`. Because each `work_item` is claimed by at most one worker
 /// and processed sequentially from first batch to last batch, breaking chunks only on `work_item` transitions
@@ -604,11 +579,9 @@ const WorkerState = struct {
     pool: SlabPool,
     fast_parts: []FastChunks = &.{},
     f64_parts: []FastF64Chunks = &.{},
-    wide_parts: []WideChunks = &.{},
     local_slots: [local_slots_len]u32 = @splat(0),
     local_fast: []FastEntry = &.{},
     local_f64: []FastF64Entry = &.{},
-    local_wide: []WideEntry = &.{},
     local_len: usize = 0,
     use_local: bool = true,
     rows_since_flush: usize = 0,
@@ -642,11 +615,6 @@ const WorkerState = struct {
                 @memset(w.f64_parts, .{});
                 w.local_f64 = try w.pool.allocSlice(FastF64Entry, local_cap);
             },
-            .wide => {
-                w.wide_parts = try w.pool.allocSlice(WideChunks, n_parts);
-                @memset(w.wide_parts, .{});
-                w.local_wide = try w.pool.allocSlice(WideEntry, local_cap);
-            },
         }
     }
 
@@ -667,20 +635,6 @@ const WorkerState = struct {
         if (w.rows_since_flush < w.local_len + (w.local_len >> 2)) {
             w.use_local = false;
             w.direct_rows = 0;
-        }
-        w.local_len = 0;
-        w.rows_since_flush = 0;
-        @memset(&w.local_slots, 0);
-    }
-
-    fn flushWide(w: *WorkerState, n_keys: usize) !void {
-        if (w.local_len == 0) return;
-        w.partials_flushed += 1;
-        w.entries_flushed += w.local_len;
-        const mask = w.wide_parts.len - 1;
-        for (w.local_wide[0..w.local_len]) |e| {
-            const pid: usize = @intCast((hashWide(e.keys[0..n_keys], e.null_mask) >> w.part_shift) & mask);
-            try w.wide_parts[pid].append(&w.pool, e);
         }
         w.local_len = 0;
         w.rows_since_flush = 0;
@@ -740,38 +694,6 @@ const WorkerState = struct {
                 e.count += 1;
                 e.lane0 = r0[0];
                 e.lane1 = r1[0];
-                return;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    fn pushWideRow(
-        w: *WorkerState,
-        n_keys: usize,
-        calls: []const CallMeta,
-        candidate: WideEntry,
-    ) !void {
-        const mask = local_slots_len - 1;
-        const h = hashWide(candidate.keys[0..n_keys], candidate.null_mask);
-        var slot: usize = @intCast(h & mask);
-        while (true) {
-            const cur = w.local_slots[slot];
-            if (cur == 0) {
-                if (w.local_len == local_cap) {
-                    try w.flushWide(n_keys);
-                    slot = @intCast(h & mask);
-                    continue;
-                }
-                const idx = w.local_len;
-                w.local_wide[idx] = candidate;
-                w.local_slots[slot] = @intCast(idx + 1);
-                w.local_len = idx + 1;
-                return;
-            }
-            const dst = &w.local_wide[cur - 1];
-            if (wideKeyEql(dst, &candidate, n_keys)) {
-                mergeWideEntry(dst, &candidate, calls);
                 return;
             }
             slot = (slot + 1) & mask;
@@ -863,75 +785,6 @@ const WorkerState = struct {
         }
     }
 };
-
-inline fn wideKeyEql(a: *const WideEntry, b: *const WideEntry, n_keys: usize) bool {
-    if (a.null_mask != b.null_mask) return false;
-    for (0..n_keys) |i| {
-        if (a.keys[i] != b.keys[i]) return false;
-    }
-    return true;
-}
-
-inline fn mergeWideEntry(dst: *WideEntry, src: *const WideEntry, calls: []const CallMeta) void {
-    dst.first = @min(dst.first, src.first);
-    dst.count +|= src.count;
-    for (calls, 0..) |c, ci| {
-        const bit = @as(u8, 1) << @intCast(ci);
-        switch (c.op) {
-            .count_star => {},
-            .count_val => dst.agg_counts[ci] += src.agg_counts[ci],
-            .sum_i => if (src.agg_present & bit != 0) {
-                if (dst.agg_present & bit == 0) {
-                    dst.agg_present |= bit;
-                    dst.vals[ci] = src.vals[ci];
-                } else {
-                    dst.vals[ci] += src.vals[ci];
-                }
-            },
-            .avg_i => {
-                dst.agg_counts[ci] += src.agg_counts[ci];
-                dst.vals[ci] += src.vals[ci];
-            },
-            .min_i => if (src.agg_present & bit != 0) {
-                if (dst.agg_present & bit == 0) {
-                    dst.agg_present |= bit;
-                    dst.vals[ci] = src.vals[ci];
-                } else {
-                    dst.vals[ci] = @min(dst.vals[ci], src.vals[ci]);
-                }
-            },
-            .max_i => if (src.agg_present & bit != 0) {
-                if (dst.agg_present & bit == 0) {
-                    dst.agg_present |= bit;
-                    dst.vals[ci] = src.vals[ci];
-                } else {
-                    dst.vals[ci] = @max(dst.vals[ci], src.vals[ci]);
-                }
-            },
-            .min_f => if (src.agg_present & bit != 0) {
-                const sv: f64 = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(src.vals[ci])))));
-                if (dst.agg_present & bit == 0) {
-                    dst.agg_present |= bit;
-                    dst.vals[ci] = src.vals[ci];
-                } else {
-                    const dv: f64 = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(dst.vals[ci])))));
-                    dst.vals[ci] = @as(i128, @as(u64, @bitCast(contracts.minTotal(dv, sv))));
-                }
-            },
-            .max_f => if (src.agg_present & bit != 0) {
-                const sv: f64 = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(src.vals[ci])))));
-                if (dst.agg_present & bit == 0) {
-                    dst.agg_present |= bit;
-                    dst.vals[ci] = src.vals[ci];
-                } else {
-                    const dv: f64 = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(dst.vals[ci])))));
-                    dst.vals[ci] = @as(i128, @as(u64, @bitCast(contracts.maxTotal(dv, sv))));
-                }
-            },
-            .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
-        }
-    }
-}
 
 inline fn allNonNull(def_levels: ?[]const u32, max_def: u32) bool {
     const levels = def_levels orelse return true;
@@ -1141,36 +994,6 @@ fn readNumericKeyBits(col: eval.Batch.Column, row: usize, unsigned_32: bool) err
     };
 }
 
-fn readIntVal(col: eval.Batch.Column, row: usize, unsigned_32: bool, unsigned_64: bool) error{BadColumn}!i128 {
-    return switch (col) {
-        .i32 => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
-                if (code >= c.dict.len) return error.BadColumn;
-                break :blk2 c.dict[code];
-            } else c.values[row];
-            break :blk if (unsigned_32) @as(i128, @as(u32, @bitCast(v))) else @as(i128, v);
-        },
-        .i64 => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
-                if (code >= c.dict.len) return error.BadColumn;
-                break :blk2 c.dict[code];
-            } else c.values[row];
-            break :blk if (unsigned_64) @as(i128, @as(u64, @bitCast(v))) else @as(i128, v);
-        },
-        .boolean => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
-                if (code >= c.dict.len) return error.BadColumn;
-                break :blk2 c.dict[code];
-            } else c.values[row];
-            break :blk @intFromBool(v);
-        },
-        else => error.BadColumn,
-    };
-}
-
 fn readFloatVal(col: eval.Batch.Column, row: usize) error{BadColumn}!f64 {
     return switch (col) {
         .f32 => |c| blk: {
@@ -1217,7 +1040,7 @@ const Sink = struct {
             .two_i32 => s.batchFastTwoI32(sb, lookup),
             .one_u64 => s.batchFastOneU64(sb, lookup),
             .one_u64_f64, .two_i32_f64 => s.batchFastF64(sb, lookup),
-            .none => s.batchWide(sb, lookup),
+            .none => unreachable,
         };
     }
 
@@ -1383,66 +1206,6 @@ const Sink = struct {
             }
         }
     }
-
-    fn batchWide(s: *Sink, sb: SelectedBatch, lookup: []const ?usize) !void {
-        const view = sb.batch;
-        const n = view.num_rows;
-        if (n == 0) return;
-        var kcols: [max_keys]eval.Batch.Column = undefined;
-        for (s.layout.keys, 0..) |km, ki| {
-            kcols[ki] = try validateBatchCol(view, lookup, km.col.col_idx, true);
-        }
-        var ccols: [max_calls]eval.Batch.Column = undefined;
-        for (s.layout.calls, 0..) |cm, ci| {
-            if (cm.col) |col_ref| {
-                ccols[ci] = try validateBatchCol(view, lookup, col_ref.col_idx, cm.op != .count_val);
-            }
-        }
-        const base_pos = s.worker.item_row_base + sb.input_base;
-
-        var row: usize = 0;
-        while (row < n) : (row += 1) {
-            if (sb.selected) |sel| if (!sel.isActive(row)) continue;
-            var cand: WideEntry = .{ .first = base_pos + row, .count = 1 };
-            for (s.layout.keys, 0..) |km, ki| {
-                if (try readNumericKeyBits(kcols[ki], row, km.col.unsigned_32)) |bits| {
-                    cand.keys[ki] = bits;
-                } else {
-                    cand.null_mask |= @as(u8, 1) << @intCast(ki);
-                }
-            }
-            for (s.layout.calls, 0..) |cm, ci| {
-                const bit = @as(u8, 1) << @intCast(ci);
-                switch (cm.op) {
-                    .count_star => {},
-                    .count_val => {
-                        if (!expr_agg.isRowNull(ccols[ci], row)) cand.agg_counts[ci] = 1;
-                    },
-                    .sum_i, .min_i, .max_i => {
-                        if (!expr_agg.isRowNull(ccols[ci], row)) {
-                            cand.agg_present |= bit;
-                            cand.vals[ci] = try readIntVal(ccols[ci], row, cm.col.?.unsigned_32, cm.col.?.unsigned_64);
-                        }
-                    },
-                    .avg_i => {
-                        if (!expr_agg.isRowNull(ccols[ci], row)) {
-                            cand.agg_counts[ci] = 1;
-                            cand.vals[ci] = try readIntVal(ccols[ci], row, cm.col.?.unsigned_32, cm.col.?.unsigned_64);
-                        }
-                    },
-                    .min_f, .max_f => {
-                        if (!expr_agg.isRowNull(ccols[ci], row)) {
-                            cand.agg_present |= bit;
-                            const fv = try readFloatVal(ccols[ci], row);
-                            cand.vals[ci] = @as(i128, @as(u64, @bitCast(fv)));
-                        }
-                    },
-                    .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
-                }
-            }
-            try s.worker.pushWideRow(s.layout.keys.len, s.layout.calls, cand);
-        }
-    }
 };
 
 fn keyBitsToOrderValue(km: KeyMeta, bits: u64) AggValue {
@@ -1484,34 +1247,6 @@ fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: 
                 },
                 else => unreachable,
             }
-        },
-    }
-}
-
-fn wideOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: WideEntry, col_idx: usize) AggValue {
-    const out = outputs[col_idx];
-    switch (out.source) {
-        .key => |k_idx| {
-            if (e.null_mask & (@as(u8, 1) << @intCast(k_idx)) != 0) return .null_val;
-            return keyBitsToOrderValue(layout.keys[k_idx], e.keys[k_idx]);
-        },
-        .agg => |a_idx| {
-            const cm = layout.calls[a_idx];
-            const bit = @as(u8, 1) << @intCast(a_idx);
-            return switch (cm.op) {
-                .count_star => .{ .i = @intCast(e.count) },
-                .count_val => .{ .i = @intCast(e.agg_counts[a_idx]) },
-                .sum_i, .min_i, .max_i => if (e.agg_present & bit != 0) .{ .i = e.vals[a_idx] } else .null_val,
-                .avg_i => if (e.agg_counts[a_idx] != 0)
-                    .{ .f = @as(f64, @floatFromInt(e.vals[a_idx])) / @as(f64, @floatFromInt(e.agg_counts[a_idx])) }
-                else
-                    .null_val,
-                .min_f, .max_f => if (e.agg_present & bit != 0)
-                    .{ .f = @bitCast(@as(u64, @truncate(@as(u128, @bitCast(e.vals[a_idx]))))) }
-                else
-                    .null_val,
-                .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
-            };
         },
     }
 }
@@ -1576,22 +1311,6 @@ fn fastF64Before(
     return a.first() < b.first();
 }
 
-fn wideBefore(
-    layout: *const Layout,
-    outputs: []const BoundOutputColumn,
-    order_keys: []const expr_ast.OrderKey,
-    a: WideEntry,
-    b: WideEntry,
-) bool {
-    for (order_keys) |ok| {
-        const va = wideOrderValue(layout, outputs, a, ok.column);
-        const vb = wideOrderValue(layout, outputs, b, ok.column);
-        const ord = orderByKey(va, vb, ok);
-        if (ord != .eq) return ord == .lt;
-    }
-    return a.first < b.first;
-}
-
 fn FastHeap(comptime Entry: type) type {
     return struct {
         items: std.ArrayList(Entry) = .empty,
@@ -1602,8 +1321,7 @@ fn FastHeap(comptime Entry: type) type {
 
         fn before(self: *const @This(), a: Entry, b: Entry) bool {
             if (Entry == FastEntry) return fastBefore(self.layout, self.outputs, self.order_keys, a, b);
-            if (Entry == FastF64Entry) return fastF64Before(self.layout, self.outputs, self.order_keys, a, b);
-            return wideBefore(self.layout, self.outputs, self.order_keys, a, b);
+            return fastF64Before(self.layout, self.outputs, self.order_keys, a, b);
         }
 
         fn offer(self: *@This(), a: std.mem.Allocator, item: Entry) !void {
@@ -1662,18 +1380,6 @@ fn writeFastF64FixedKey(layout: *const Layout, e: FastF64Entry, dst: []u8) void 
     writeFastFixedKey(layout, e.key, dst);
 }
 
-fn writeWideFixedKey(layout: *const Layout, e: *const WideEntry, dst: []u8) void {
-    for (layout.keys, 0..) |_, ki| {
-        const base = ki * 9;
-        if (e.null_mask & (@as(u8, 1) << @intCast(ki)) != 0) {
-            @memset(dst[base..][0..9], 0);
-        } else {
-            dst[base] = 1;
-            std.mem.writeInt(u64, dst[base + 1 ..][0..8], e.keys[ki], .little);
-        }
-    }
-}
-
 fn fastEntryAcc(layout: *const Layout, e: FastEntry, ci: usize) expr_agg.Accumulator {
     const cm = layout.calls[ci];
     return switch (cm.op) {
@@ -1702,28 +1408,6 @@ fn fastF64EntryAcc(layout: *const Layout, e: FastF64Entry, ci: usize) expr_agg.A
         .sum_f => .{ .sum_f = if (e.agg_count == 0) null else e.fsum },
         .avg_f => .{ .avg = if (e.agg_count == 0) .{} else expr_agg.AvgState.fromFloat(e.fsum, e.agg_count) },
         else => unreachable,
-    };
-}
-
-fn wideEntryAcc(layout: *const Layout, e: WideEntry, ci: usize) expr_agg.Accumulator {
-    const cm = layout.calls[ci];
-    const bit = @as(u8, 1) << @intCast(ci);
-    return switch (cm.op) {
-        .count_star => .{ .count = e.count },
-        .count_val => .{ .count = e.agg_counts[ci] },
-        .sum_i => .{ .sum_i = if (e.agg_present & bit != 0) e.vals[ci] else null },
-        .avg_i => .{ .avg = expr_agg.AvgState.fromInt(e.vals[ci], e.agg_counts[ci]) },
-        .min_i => .{ .min_i = if (e.agg_present & bit != 0) e.vals[ci] else null },
-        .max_i => .{ .max_i = if (e.agg_present & bit != 0) e.vals[ci] else null },
-        .min_f => .{ .min_f = if (e.agg_present & bit != 0)
-            @as(f64, @bitCast(@as(u64, @truncate(@as(u128, @bitCast(e.vals[ci]))))))
-        else
-            null },
-        .max_f => .{ .max_f = if (e.agg_present & bit != 0)
-            @as(f64, @bitCast(@as(u64, @truncate(@as(u128, @bitCast(e.vals[ci]))))))
-        else
-            null },
-        .sum_f, .avg_f, .sum_d, .avg_d => unreachable,
     };
 }
 
@@ -1792,75 +1476,6 @@ fn growFastMergeTable(
     const mask = new_slots_len - 1;
     for (entries.*[0..len], 0..) |e, i| {
         var slot: usize = @intCast(mix64(e.key) & mask);
-        while (new_slots[slot] != 0) slot = (slot + 1) & mask;
-        new_slots[slot] = @intCast(i + 1);
-    }
-    a.free(slots.*);
-    slots.* = new_slots;
-}
-
-fn mergeWidePartition(
-    a: std.mem.Allocator,
-    layout: *const Layout,
-    slots: *[]u32,
-    entries: *[]WideEntry,
-    worker_states: []const WorkerState,
-    part_idx: usize,
-) !usize {
-    var len: usize = 0;
-    @memset(slots.*, 0);
-    const n_keys = layout.keys.len;
-    for (worker_states) |*ws| {
-        var cur = ws.wide_parts[part_idx].head;
-        while (cur) |node| {
-            for (node.items[0..node.len]) |item| {
-                if (len * 2 >= slots.*.len) {
-                    try growWideMergeTable(a, n_keys, slots, entries, len);
-                }
-                const mask = slots.*.len - 1;
-                var slot: usize = @intCast(hashWide(item.keys[0..n_keys], item.null_mask) & mask);
-                while (true) {
-                    const idx1 = slots.*[slot];
-                    if (idx1 == 0) {
-                        entries.*[len] = item;
-                        slots.*[slot] = @intCast(len + 1);
-                        len += 1;
-                        break;
-                    }
-                    const dst = &entries.*[idx1 - 1];
-                    if (wideKeyEql(dst, &item, n_keys)) {
-                        mergeWideEntry(dst, &item, layout.calls);
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
-            }
-            cur = node.next;
-        }
-    }
-    return len;
-}
-
-fn growWideMergeTable(
-    a: std.mem.Allocator,
-    n_keys: usize,
-    slots: *[]u32,
-    entries: *[]WideEntry,
-    len: usize,
-) !void {
-    const new_slots_len = slots.*.len * 2;
-    const new_slots = try a.alloc(u32, new_slots_len);
-    errdefer a.free(new_slots);
-    @memset(new_slots, 0);
-    if (new_slots_len / 2 > entries.*.len) {
-        const new_entries = try a.alloc(WideEntry, new_slots_len / 2);
-        @memcpy(new_entries[0..len], entries.*[0..len]);
-        a.free(entries.*);
-        entries.* = new_entries;
-    }
-    const mask = new_slots_len - 1;
-    for (entries.*[0..len], 0..) |e, i| {
-        var slot: usize = @intCast(hashWide(e.keys[0..n_keys], e.null_mask) & mask);
         while (new_slots[slot] != 0) slot = (slot + 1) & mask;
         new_slots[slot] = @intCast(i + 1);
     }
@@ -2070,16 +1685,10 @@ fn runCharged(
     const layout = (try admit(scratch, args, metas, plan, work, calls, keys_opt, outputs_opt)) orelse return null;
     const keys = keys_opt.?;
     const outputs = outputs_opt.?;
-    const table_kind: TableKind = if (layout.fast_mode.isFloatFast())
-        .fast_f64
-    else if (layout.fast_mode != .none)
-        .fast_int
-    else
-        .wide;
+    const table_kind: TableKind = if (layout.fast_mode.isFloatFast()) .fast_f64 else .fast_int;
     const entry_bytes: usize = switch (table_kind) {
         .fast_int => @sizeOf(FastEntry),
         .fast_f64 => @sizeOf(FastF64Entry),
-        .wide => @sizeOf(WideEntry),
     };
     const n_parts = partitionCount(layout.rows, entry_bytes);
     const workers = @max(1, @min(requested_workers, work.len));
@@ -2151,7 +1760,6 @@ fn runCharged(
         switch (table_kind) {
             .fast_int => try ws.flushFast(),
             .fast_f64 => try ws.flushFastF64(),
-            .wide => try ws.flushWide(layout.keys.len),
         }
     }
 
@@ -2304,7 +1912,7 @@ fn runCharged(
             }
             if (!args.unordered) try sortSlotsByFirst(scratch, kept_slots, workers);
         }
-    } else if (table_kind == .fast_f64) {
+    } else {
         const Task = struct {
             layout: *const Layout,
             outputs: []const BoundOutputColumn,
@@ -2430,136 +2038,6 @@ fn runCharged(
                     const acc_base = gi * calls.len;
                     for (0..calls.len) |ci| accs[acc_base + ci] = fastF64EntryAcc(&layout, e, ci);
                     kept_slots[gi] = .{ .key = kb, .first = e.first(), .idx = acc_base };
-                    gi += 1;
-                }
-                t.deinit();
-            }
-            if (!args.unordered) try sortSlotsByFirst(scratch, kept_slots, workers);
-        }
-    } else {
-        const Task = struct {
-            layout: *const Layout,
-            outputs: []const BoundOutputColumn,
-            order_keys: []const expr_ast.OrderKey,
-            worker_states: []const WorkerState,
-            n_parts: usize,
-            cursor: *std.atomic.Value(usize),
-            child_alloc: std.mem.Allocator,
-            keep_limit: ?usize,
-            heap_items: std.ArrayList(WideEntry) = .empty,
-            all_groups: std.ArrayList(WideEntry) = .empty,
-            groups_seen: usize = 0,
-            err: ?anyerror = null,
-
-            fn deinit(t: *@This()) void {
-                t.heap_items.deinit(t.child_alloc);
-                t.heap_items = .empty;
-                t.all_groups.deinit(t.child_alloc);
-                t.all_groups = .empty;
-            }
-
-            fn runTask(t: *@This()) void {
-                var slots = t.child_alloc.alloc(u32, merge_init_slots) catch |e| {
-                    t.err = e;
-                    return;
-                };
-                defer t.child_alloc.free(slots);
-                var entries = t.child_alloc.alloc(WideEntry, merge_init_slots / 2) catch |e| {
-                    t.err = e;
-                    return;
-                };
-                defer t.child_alloc.free(entries);
-                var heap: FastHeap(WideEntry) = .{
-                    .cap = t.keep_limit orelse 0,
-                    .layout = t.layout,
-                    .outputs = t.outputs,
-                    .order_keys = t.order_keys,
-                };
-                defer heap.items.deinit(t.child_alloc);
-                while (true) {
-                    const pid = t.cursor.fetchAdd(1, .monotonic);
-                    if (pid >= t.n_parts) break;
-                    const len = mergeWidePartition(t.child_alloc, t.layout, &slots, &entries, t.worker_states, pid) catch |e| {
-                        t.err = e;
-                        return;
-                    };
-                    t.groups_seen += len;
-                    if (t.keep_limit != null) {
-                        for (entries[0..len]) |item| {
-                            heap.offer(t.child_alloc, item) catch |e| {
-                                t.err = e;
-                                return;
-                            };
-                        }
-                    } else {
-                        t.all_groups.appendSlice(t.child_alloc, entries[0..len]) catch |e| {
-                            t.err = e;
-                            return;
-                        };
-                    }
-                }
-                t.heap_items = heap.items;
-                heap.items = .empty;
-            }
-        };
-
-        const tasks = try scratch.alloc(Task, merge_workers);
-        for (tasks) |*t| t.* = .{
-            .layout = &layout,
-            .outputs = outputs,
-            .order_keys = args.result_order.keys,
-            .worker_states = w_states,
-            .n_parts = n_parts,
-            .cursor = &cursor,
-            .child_alloc = ca,
-            .keep_limit = layout.keep_limit,
-        };
-        defer for (tasks) |*t| t.deinit();
-        if (tasks.len == 1 or !spawn_util.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.runTask)) {
-            for (tasks) |*t| t.runTask();
-        }
-        for (tasks) |t| if (t.err) |e| return e;
-
-        for (w_states[0..ready]) |*ws| ws.deinit();
-        ready = 0;
-
-        var total_groups: usize = 0;
-        for (tasks) |t| total_groups += t.groups_seen;
-
-        if (layout.keep_limit) |keep_lim| {
-            var final_heap: FastHeap(WideEntry) = .{
-                .cap = keep_lim,
-                .layout = &layout,
-                .outputs = outputs,
-                .order_keys = args.result_order.keys,
-            };
-            defer final_heap.items.deinit(ca);
-            for (tasks) |t| for (t.heap_items.items) |item| try final_heap.offer(ca, item);
-            const winners = final_heap.items.items;
-            std.mem.sortUnstable(WideEntry, winners, &final_heap, FastHeap(WideEntry).before);
-
-            kept_slots = try scratch.alloc(MergedSlot, winners.len);
-            accs = try scratch.alloc(expr_agg.Accumulator, winners.len * calls.len);
-            const key_bytes = try scratch.alloc(u8, winners.len * layout.key_stride_fixed);
-            for (winners, kept_slots, 0..) |e, *slot, gi| {
-                const kb = key_bytes[gi * layout.key_stride_fixed ..][0..layout.key_stride_fixed];
-                writeWideFixedKey(&layout, &e, kb);
-                const acc_base = gi * calls.len;
-                for (0..calls.len) |ci| accs[acc_base + ci] = wideEntryAcc(&layout, e, ci);
-                slot.* = .{ .key = kb, .first = e.first, .idx = acc_base };
-            }
-        } else {
-            kept_slots = try scratch.alloc(MergedSlot, total_groups);
-            accs = try scratch.alloc(expr_agg.Accumulator, total_groups * calls.len);
-            const key_bytes = try scratch.alloc(u8, total_groups * layout.key_stride_fixed);
-            var gi: usize = 0;
-            for (tasks) |*t| {
-                for (t.all_groups.items) |e| {
-                    const kb = key_bytes[gi * layout.key_stride_fixed ..][0..layout.key_stride_fixed];
-                    writeWideFixedKey(&layout, &e, kb);
-                    const acc_base = gi * calls.len;
-                    for (0..calls.len) |ci| accs[acc_base + ci] = wideEntryAcc(&layout, e, ci);
-                    kept_slots[gi] = .{ .key = kb, .first = e.first, .idx = acc_base };
                     gi += 1;
                 }
                 t.deinit();
@@ -3264,10 +2742,6 @@ pub fn selectForAuto(
     const dict_covered = layout.rows > 0 and dec.covered_rows *| 4 >= layout.rows *| 3;
     dec.incumbent = classifyIncumbent(scan_plan, dense_active, dict_covered, join_info.coded);
 
-    if (layout.fast_mode == .none) {
-        dec.reason = "wide_entry";
-        return dec;
-    }
     const frac = std.math.clamp(pass_share, 0.0, 1.0);
     const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
     if (est_sel < auto_min_rows) {
@@ -3403,8 +2877,8 @@ test "direct_hash_fold: exact parity with default executor on multi-key top-K an
         expect_direct: bool = true,
     };
     const cases = [_]Case{
-        .{ .agg = "count(*) AS c, sum(ts) AS sm, avg(ts) AS av", .group = "b, n", .limit = 3 },
-        .{ .agg = "count(*) AS c, count(ts) AS ct, min(x) AS mn, max(x) AS mx", .group = "b, ts", .limit = 5, .desc = false },
+        .{ .agg = "count(*) AS c, sum(ts) AS sm, avg(ts) AS av", .group = "b, n", .limit = 3, .expect_direct = false },
+        .{ .agg = "count(*) AS c, count(ts) AS ct, min(x) AS mn, max(x) AS mx", .group = "b, ts", .limit = 5, .desc = false, .expect_direct = false },
         .{ .agg = "count(*) AS c, sum(ts) AS sm", .group = "b", .where = "s <> ''" },
         .{ .agg = "sum(x) AS sx, avg(x) AS ax, count(x) AS cx", .group = "b", .expect_direct = true },
         .{ .agg = "count(DISTINCT ts) AS d", .group = "b", .expect_direct = false },
@@ -3638,7 +3112,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
         defer freeResult(got);
         try got.output.applyResultOrder(gpa, base.result_order);
 
-        try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+        try testing.expect(!got.timings.core.paths.has(.direct_hash_fold));
         try expectSameAnswer(want, got);
     }
 
@@ -3737,8 +3211,8 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
             var base: MultiAggArgs = .{
                 .inputs = &inputs,
                 .metas = &.{meta},
-                .aggregate = "count(*) AS c, sum(uv) AS su",
-                .group_by = "uk",
+                .aggregate = "count(*) AS c, sum(denom) AS sd",
+                .group_by = "uv",
                 .max_memory = limit,
                 .ledger = &base_ledger,
                 .parallelism = 4,

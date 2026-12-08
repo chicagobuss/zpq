@@ -464,8 +464,16 @@ pub fn main(init: std.process.Init) !void {
         const file = try loadFile(arena, text);
         for (file.cases) |c| try run.contracts.add(c.id, if (c.refuse) |r| .{ .refuses = r.@"error" } else .answers);
     };
+    // A file's fixtures carry its name, not its position in the list: a position shifts whenever a file is added, and a
+    // stale file left at an old position would match a new file's glob. The names share one directory, so they differ.
+    var keys = std.StringHashMap(void).init(arena);
+    for (case_files.items) |path| if ((try keys.getOrPut(std.fs.path.stem(path))).found_existing) {
+        std.debug.print("two case files are named {s}; their fixtures would share files\n", .{std.fs.path.stem(path)});
+        return error.DuplicateCaseFile;
+    };
     var ids = std.StringHashMap(void).init(arena);
-    for (case_files.items, 0..) |path, file_i| {
+    for (case_files.items) |path| {
+        const key = std.fs.path.stem(path);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32 << 20));
         const file = loadFile(arena, text) catch |err| {
             std.debug.print("{s}: {s}\n", .{ path, @errorName(err) });
@@ -480,7 +488,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (parity_case) |want| {
             for (file.cases) |c| if (std.mem.eql(u8, c.id, want)) {
-                const fixtures = try prepareFixtures(&run, arena, file, file_i);
+                const fixtures = try prepareFixtures(&run, arena, file, key);
                 try runParity(&run, arena, fixtures, fixtures.get(c.fixture) orelse return error.MissingFixture, file, c);
                 std.debug.print("check: path-parity case {s}\n", .{c.id});
                 return;
@@ -492,13 +500,13 @@ pub fn main(init: std.process.Init) !void {
             for (file.cases) |c| any = any or std.mem.eql(u8, c.id, want);
             if (!any) continue;
         }
-        const fixtures = try prepareFixtures(&run, arena, file, file_i);
+        const fixtures = try prepareFixtures(&run, arena, file, key);
         for (file.cases) |c| {
             if (only) |want| if (!std.mem.eql(u8, c.id, want)) continue;
             if (run.limit) |n| if (run.total >= n) break;
             var case_arena = std.heap.ArenaAllocator.init(gpa);
             defer case_arena.deinit();
-            try runCase(&run, case_arena.allocator(), file, file_i, fixtures, c);
+            try runCase(&run, case_arena.allocator(), file, key, fixtures, c);
         }
     }
     if (parity_case) |want| {
@@ -739,17 +747,17 @@ fn holdWorkDir(arena: std.mem.Allocator, io: std.Io, work: []const u8) !std.Io.F
 
 // ---- fixtures
 
-fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, file_i: usize) !std.StringHashMap([]const u8) {
+fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, key: []const u8) !std.StringHashMap([]const u8) {
     var out = std.StringHashMap([]const u8).init(arena);
     for (file.fixtures) |f| {
         if (f.copy) |sql| {
-            const path = try std.fmt.allocPrint(arena, "{s}/f{d}-{s}.parquet", .{ run.work, file_i, f.name.? });
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.parquet", .{ run.work, key, f.name.? });
             if (!(run.reuse_fixtures and exists(run, path))) try run.oracle.exec(try replace(arena, sql, "{path}", path));
             try out.put(f.name.?, path);
         } else if (f.path) |path| {
             try out.put(f.name.?, path);
         } else if (f.zpq) |args| {
-            const path = try std.fmt.allocPrint(arena, "{s}/f{d}-{s}.parquet", .{ run.work, file_i, f.name.? });
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.parquet", .{ run.work, key, f.name.? });
             std.Io.Dir.cwd().deleteFile(run.io, path) catch {};
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.append(arena, run.zpq);
@@ -763,19 +771,19 @@ fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, file_i: usiz
             }
             try out.put(f.name.?, path);
         } else if (f.glob) |pattern| {
-            try out.put(f.name.?, try std.fmt.allocPrint(arena, "{s}/f{d}-{s}", .{ run.work, file_i, pattern }));
+            try out.put(f.name.?, try std.fmt.allocPrint(arena, "{s}/{s}-{s}", .{ run.work, key, pattern }));
         } else {
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.append(arena, run.python);
             const names = f.files orelse return error.BadFixture;
             if (f.recipe) |recipe| {
-                const dir = try std.fmt.allocPrint(arena, "{s}/f{d}-recipe", .{ run.work, file_i });
+                const dir = try std.fmt.allocPrint(arena, "{s}/{s}-recipe", .{ run.work, key });
                 try argv.appendSlice(arena, &.{ "tools/zpq-gen", recipe, "--out", dir });
                 for (names) |n| try out.put(n, try std.fmt.allocPrint(arena, "{s}/{s}.parquet", .{ dir, n }));
             } else {
                 try argv.append(arena, f.script orelse return error.BadFixture);
                 for (names) |n| {
-                    const path = try std.fmt.allocPrint(arena, "{s}/f{d}-{s}.{s}", .{ run.work, file_i, n, f.ext });
+                    const path = try std.fmt.allocPrint(arena, "{s}/{s}-{s}.{s}", .{ run.work, key, n, f.ext });
                     try argv.append(arena, path);
                     try out.put(n, path);
                 }
@@ -857,7 +865,7 @@ fn runCase(
     run: *Run,
     arena: std.mem.Allocator,
     file: File,
-    file_i: usize,
+    key: []const u8,
     fixtures: std.StringHashMap([]const u8),
     c: Case,
 ) !void {
@@ -883,7 +891,7 @@ fn runCase(
     } else if (run.contracts_only) return;
     const checks = points.len + @intFromBool(c.typed != null);
     run.total += checks;
-    const why = checkCase(run, arena, file, file_i, fixtures, fixture, c, points) catch |err|
+    const why = checkCase(run, arena, file, key, fixtures, fixture, c, points) catch |err|
         try std.fmt.allocPrint(arena, "{s}", .{@errorName(err)});
     if (why) |text| {
         run.failed += checks;
@@ -924,7 +932,7 @@ fn checkCase(
     run: *Run,
     arena: std.mem.Allocator,
     file: File,
-    file_i: usize,
+    key: []const u8,
     fixtures: std.StringHashMap([]const u8),
     fixture: []const u8,
     raw: Case,
@@ -950,7 +958,7 @@ fn checkCase(
         .rows => "jsonl",
         else => "parquet",
     };
-    const out_path = try std.fmt.allocPrint(arena, "{s}/f{d}-out.{s}", .{ run.work, file_i, extension });
+    const out_path = try std.fmt.allocPrint(arena, "{s}/{s}-out.{s}", .{ run.work, key, extension });
     var first: ?Outcome = null;
     for (points, 0..) |point, i| {
         const got = try executeAt(run, arena, fixture, c, point, out_path);
@@ -1119,7 +1127,7 @@ fn checkCase(
         );
     }
     if (c.typed) |typed| {
-        const path = try std.fmt.allocPrint(arena, "{s}/f{d}-typed.parquet", .{ run.work, file_i });
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}-typed.parquet", .{ run.work, key });
         var as_parquet = c;
         as_parquet.emit = .answer_parquet;
         as_parquet.force = null;
@@ -1786,8 +1794,8 @@ fn selfCaseOver(
     const text = try std.fmt.allocPrint(arena, "{{{s}{s}, \"cases\": [{s}]}}", .{ fixture, extra, cases });
     const file = try loadFile(arena, text);
     const before = run.*;
-    const fixtures = try prepareFixtures(run, arena, file, 99);
-    for (file.cases) |c| try runCase(run, arena, file, 99, fixtures, c);
+    const fixtures = try prepareFixtures(run, arena, file, "self");
+    for (file.cases) |c| try runCase(run, arena, file, "self", fixtures, c);
     return .{
         .failed = run.failed - before.failed,
         .matched = run.matched - before.matched,
@@ -1805,6 +1813,12 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
             }
         }
     }.ok;
+    // A glob fixture reaches only its own file's fixtures: a stale file another file left under the same position or
+    // name does not match, whatever order the files run in.
+    const glob_file = try loadFile(arena, "{\"fixtures\": [{\"name\": \"g\", \"glob\": \"t_*.parquet\"}], \"cases\": [{\"id\": \"glob\", \"same\": \"only its fixtures are read\"}]}");
+    const own = (try prepareFixtures(run, arena, glob_file, "alpha")).get("g").?;
+    const stale = try std.fmt.allocPrint(arena, "{s}/beta-t_us.parquet", .{run.work});
+    expect(!std.mem.startsWith(u8, stale, own[0..std.mem.indexOfScalar(u8, own, '*').?]), "a glob fixture ignores another file's stale files", &problems);
     expect((try selfCase(run, arena, "", "{\"id\":\"row-path\",\"cli\":[\"query\",\"--query\",\"SELECT id FROM '{path}' ORDER BY id LIMIT 1\",\"--summary=json\"]," ++
         "\"axes\":[{\"row_route\":\"old\",\"took\":[\"row_heap\"]},{\"took\":[\"row_full\"]}]," ++
         "\"same\":\"per-point path check\"}")).failed == 2, "each comparison point asserts its own path", &problems);

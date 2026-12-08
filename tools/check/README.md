@@ -57,9 +57,7 @@ and `force` (environment overrides) apply at every point.
 none, the file's `jobs` are the points. Every point must produce identical bytes, or the same refusal and message.
 For CLI cases with `--summary=json`, a point may add `took: ["path"]` to assert the route at that point, independent
 of the first point's oracle. `row_route: "old"` forces the serial heap and requires such an assertion; `"gather"`
-requires an assertion and checks the observed route, while `"new"` forces the sample-sort candidate and requires
-`row_sample_sort`. The forced candidate declines unsupported shapes explicitly and reports budget fallback separately.
-The budget cases check that a forced candidate which cannot reserve its storage replays the old route.
+requires an assertion and checks the observed route.
 `force: {"ZPQ_ROWS_RUN": "1"}` forces the worker-run route over a query with an ORDER BY (it refuses one without):
 `row_run` and the mode its workers stored rows in, `row_run_heap`, `row_run_select` or `row_run_full` (`ZPQ_HW_L2_BYTES`
 sets the cache that chooses between the first two), or `row_run_unsupported` for a shape it declines and

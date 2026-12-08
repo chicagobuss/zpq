@@ -533,13 +533,8 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
             var arena = std.heap.ArenaAllocator.init(fa);
             defer arena.deinit();
             var t: Timings = .{};
-            const sort_lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_SORT=1"};
             const run_lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
-            const env: std.process.Environ = switch (mode) {
-                1 => .{ .block = .{ .slice = &sort_lines } },
-                2 => .{ .block = .{ .slice = &run_lines } },
-                else => .empty,
-            };
+            const env: std.process.Environ = if (mode == 2) .{ .block = .{ .slice = &run_lines } } else .empty;
             const ctx: Context = .{ .gpa = fa, .env = env, .io = std.testing.io };
             // The run route answers or declines, whatever allocation fails, setup included: an error out of it would
             // reach the user in place of the serial heap's answer.
@@ -556,7 +551,7 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
             try std.testing.expectEqualSlices(i64, expected, g.out.cols[0].i64.values.items);
         }
     };
-    for ([_]u8{ 0, 1, 2 }) |mode| try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
+    for ([_]u8{ 0, 2 }) |mode| try std.testing.checkAllAllocationFailures(gpa, Run.run, .{
         args, @as([]const scan.Input, &inputs), @as([]const schema.FileMetaData, &metas), proj, items, expected_ids, mode, @as(usize, 4),
     });
     // Every row sorted, on the run: it keeps all of them, and each allocation of its whole route may fail.
@@ -967,7 +962,7 @@ test "the run's funded estimate is never below what its ledger held, whatever th
         run_args.profiler = p;
         var t: Timings = .{};
         const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
-        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, keep, items, &t, false, true, workers)) orelse return error.RunDeclined;
+        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, keep, items, &t, true, workers)) orelse return error.RunDeclined;
         defer g.deinit();
         const estimate = row_auto.runBytes(geo, keep, workers, workers);
         errdefer std.debug.print("{s} limit {?d} workers {d}: held {d}, estimate {d}\n", .{ shape.key, shape.limit, workers, p.ledger_peak, estimate });
@@ -1070,7 +1065,7 @@ test "funded estimate covers uneven dictionary strings, escaped zero-byte keys, 
             run_args.profiler = p;
             var t: Timings = .{};
             const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
-            var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, keep, items, &t, false, true, workers)) orelse return error.RunDeclined;
+            var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, keep, items, &t, true, workers)) orelse return error.RunDeclined;
             defer g.deinit();
             const estimate = row_auto.runBytes(geo, keep, workers, workers);
             errdefer std.debug.print("{s} limit {?d} workers {d}: held {d}, estimate {d}\n", .{ s.name, limit, workers, p.ledger_peak, estimate });
@@ -1182,7 +1177,7 @@ test "live string estimate exceeds mapping floor and fails when string expansion
         run_args.profiler = p;
         var t: Timings = .{};
         const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
-        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, limit, items, &t, false, true, workers)) orelse return error.RunDeclined;
+        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, limit, items, &t, true, workers)) orelse return error.RunDeclined;
         defer g.deinit();
 
         const estimate = row_auto.runBytes(geo, limit, workers, workers);
@@ -1248,7 +1243,7 @@ test "live string estimate exceeds mapping floor and fails when string expansion
         run_args.profiler = p;
         var t: Timings = .{};
         const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
-        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, limit, items, &t, false, true, workers)) orelse return error.RunDeclined;
+        var g = (try engine_rank.rankAndGatherWith(ctx, sa, run_args, &inputs, &metas, proj.filter, proj.fetch, proj.output_specs, proj.row_keys, limit, items, &t, true, workers)) orelse return error.RunDeclined;
         defer g.deinit();
 
         const estimate = row_auto.runBytes(geo, limit, workers, workers);

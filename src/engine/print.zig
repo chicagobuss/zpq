@@ -1139,8 +1139,7 @@ fn printRows(
     var rgs_in: usize = 0;
     var rgs_pruned: usize = 0;
     const forced_run = envFlag(ctx.env, "ZPQ_ROWS_RUN");
-    if ((envFlag(ctx.env, "ZPQ_ROWS_SORT") or forced_run) and proj.row_keys.len == 0) return error.ForcedRowSortUnsupported;
-    if (forced_run and envFlag(ctx.env, "ZPQ_ROWS_SORT")) return error.ForcedRowSortUnsupported;
+    if (forced_run and proj.row_keys.len == 0) return error.ForcedRowSortUnsupported;
     if (proj.row_keys.len > 0) {
         // Without a LIMIT every row is kept and sorted, within half the memory budget (as decoded rows are).
         const keep = if (limit) |l| offset +| l else std.math.maxInt(usize);
@@ -1165,10 +1164,8 @@ fn printRows(
         const legacy_gather = gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
         const run_eligible = limit != 0 and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys);
         const eligible = if (forced_run) run_eligible else legacy_gather;
-        const forced_sort = envFlag(ctx.env, "ZPQ_ROWS_SORT");
-        if (forced_sort and !eligible) return error.ForcedRowSortUnsupported;
         // A knob that names a route, or the switch off (`ZPQ_ROWS_RUN=0`), leaves the default's choice alone.
-        const auto_off = forced_run or forced_sort or envDisables(ctx.env, "ZPQ_ROWS_RUN") or envDisables(ctx.env, "ZPQ_TOPN_GATHER");
+        const auto_off = forced_run or envDisables(ctx.env, "ZPQ_ROWS_RUN") or envDisables(ctx.env, "ZPQ_TOPN_GATHER");
         const threads = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
         const auto_in: row_auto.Input = .{
             .disabled = auto_off,
@@ -1197,9 +1194,9 @@ fn printRows(
         const auto_workers: ?usize = row_auto.choose(auto_in);
         const ran_run = forced_run or auto_workers != null;
         var gathered = if (auto_workers) |w|
-            try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, offset, items, t, false, true, w)
+            try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, offset, items, t, true, w)
         else if (eligible)
-            try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, if (forced_run) offset else 0, items, t, forced_sort, forced_run, null)
+            try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, if (forced_run) offset else 0, items, t, forced_run, null)
         else
             null;
         defer if (gathered) |*g| g.deinit();
@@ -1208,8 +1205,6 @@ fn printRows(
                 (if (g.sort_did_work) .row_run else .row_run_trivial)
             else
                 .row_run_fallback
-        else if (forced_sort)
-            if (gathered) |g| (if (g.sort_did_work) .row_sample_sort else .row_sort_trivial) else .row_sort_fallback
         else if (gathered != null)
             .row_gather
         else if (eligible)
@@ -1270,7 +1265,7 @@ fn printRows(
             if (serial == null) {
                 // The same budget, the same rows: counted once, and every route mark the run's.
                 t.core = saved;
-                gathered = try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, offset, items, t, false, true, row_auto.recoveryWorkers(auto_in));
+                gathered = try rankAndGatherWithOffset(ctx, arena, args, opened.inputs, metas, filter_opt, fetch_arr, output_specs, proj.row_keys, keep, offset, items, t, true, row_auto.recoveryWorkers(auto_in));
                 // Whatever the run met, the answer is the one the heap gave.
                 if (gathered == null) return error.ExceededMemoryBudget;
                 t.core.paths.mark(if (gathered.?.sort_did_work) .row_run else .row_run_trivial);

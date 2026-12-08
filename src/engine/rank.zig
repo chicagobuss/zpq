@@ -1543,140 +1543,6 @@ fn boundKind(col: consumer.OutputAggregator.ColumnBuf, unsigned: bool) KeyKind {
     };
 }
 
-/// Sort the survivors only after the old workers have established their error and cutoff semantics.
-fn sortRankEntries(
-    mem: *ReservedMem,
-    entries: []RankEntry,
-    keys: []const RowSortKey,
-    metas: []const schema.FileMetaData,
-    workers: usize,
-) ![]RankEntry {
-    if (entries.len == 0) return entries;
-    var sort_mem: ReservedMem = .{ .gpa = mem.gpa, .res = mem.res };
-    defer sort_mem.deinit();
-    var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
-    var temporary = std.heap.ArenaAllocator.init(charged.allocator());
-    defer temporary.deinit();
-    const a = temporary.allocator();
-    const specs = a.alloc(consumer.OutputCol, keys.len) catch return error.ExceededMemoryBudget;
-    const bound = a.alloc(BoundKey, keys.len) catch return error.ExceededMemoryBudget;
-    for (keys, specs) |key, *spec| spec.* = key.spec;
-    for (metas, 0..) |*meta, file| {
-        const cols = consumer.initOutputAggregator(a, meta, specs) catch return error.SortDeclined;
-        for (cols.cols, keys, 0..) |col, key, i| {
-            const kind = boundKind(col, key.unsigned);
-            if (kind == .i32 or kind == .i64 or kind == .u32 or kind == .u64) {
-                var walk: schema.LeafIterator = undefined;
-                const leaf = meta.leafAt(key.spec.passthrough.ci, &walk) orelse return error.SortDeclined;
-                if (schema.isUnsignedInt(leaf.element.*) != key.unsigned) return error.SortDeclined;
-            }
-            if (file == 0) {
-                bound[i] = .{ .kind = kind, .nullable = true, .descending = key.descending, .nulls_first = key.nulls_first };
-            } else if (bound[i].kind != kind) return error.SortDeclined;
-        }
-    }
-    var max_key: usize = 0;
-    var tail_capacity: usize = 0;
-    for (entries) |entry| {
-        var n: usize = 0;
-        for (entry.cells, bound) |cell, b| {
-            const width = if (b.valueWidth()) |v| v + 1 else if (cell == .str)
-                std.math.add(usize, std.math.mul(usize, cell.str.len, 2) catch return error.SortDeclined, 3) catch return error.SortDeclined
-            else
-                1;
-            n = std.math.add(usize, n, width) catch return error.SortDeclined;
-        }
-        max_key = @max(max_key, n);
-        tail_capacity = std.math.add(usize, tail_capacity, n -| 16) catch return error.SortDeclined;
-    }
-    if (tail_capacity > std.math.maxInt(u32)) return error.SortDeclined;
-    const scratch = try sort_mem.alloc(u8, max_key);
-    const tails = try sort_mem.alloc(u8, tail_capacity);
-    const normalized = try sort_mem.alloc(row_sample_sort.Entry, entries.len);
-    var tail_at: usize = 0;
-    for (entries, normalized, 0..) |entry, *out, i| {
-        var writer: std.Io.Writer = .fixed(scratch);
-        for (bound, entry.cells) |b, cell| encodeBoundCell(&writer, b, cell) catch return error.SortDeclined;
-        const bytes = writer.buffered();
-        const prefix_len = @min(bytes.len, 16);
-        const tail = bytes[prefix_len..];
-        var key: InlineEntry = .{ .prefix = @splat(0), .prefix_len = @intCast(prefix_len), .tail_offset = @intCast(tail_at), .tail_len = @intCast(tail.len), .position = encodeRowPos(entry.pos), .run_id = 0 };
-        @memcpy(key.prefix[0..prefix_len], bytes[0..prefix_len]);
-        @memcpy(tails[tail_at..][0..tail.len], tail);
-        tail_at += tail.len;
-        out.* = .{ .key = key, .index = i };
-    }
-    const arenas = [_][]const u8{tails[0..tail_at]};
-    row_sample_sort.sortBudgeted(mem.gpa, &mem.res.ledger, normalized, &arenas, workers) catch return error.ExceededMemoryBudget;
-    const sorted = try sort_mem.alloc(RankEntry, entries.len);
-    for (normalized, sorted) |entry, *dst| dst.* = entries[entry.index];
-    @memcpy(entries, sorted);
-    return entries;
-}
-
-test "row sort scratch ledger at gather boundary" {
-    const t = std.testing;
-    var elements = [_]schema.SchemaElement{
-        .{ .type = null, .type_length = null, .repetition_type = null, .name = "root", .num_children = 1, .scale = null, .precision = null, .field_id = null },
-        .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .OPTIONAL, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null },
-    };
-    var schema_list: std.ArrayList(schema.SchemaElement) = .initBuffer(&elements);
-    schema_list.items.len = elements.len;
-    const meta: schema.FileMetaData = .{ .version = 1, .schema = schema_list, .num_rows = 128, .created_by = null, .row_groups = .empty };
-    const keys = [_]RowSortKey{.{ .spec = .{ .passthrough = .{ .ci = 0 } }, .descending = false, .unsigned = false }};
-    var cells: [128]SortCell = @splat(.{ .str = "abcdefghijklmnop-shared-tail" });
-    var entries: [128]RankEntry = undefined;
-    for (&entries, 0..) |*e, i| e.* = .{ .cells = cells[i .. i + 1], .pos = .{ .file = 0, .rg = 0, .ord = @intCast(127 - i) }, .block = &.{} };
-    const input = entries;
-    var reservation: Reservation = .{ .ledger = .{ .limit = 16 << 20 } };
-    var mem: ReservedMem = .{ .gpa = t.allocator, .res = &reservation };
-    defer mem.deinit();
-    const before = reservation.ledger.used.load(.monotonic);
-    const sorted = try sortRankEntries(&mem, &entries, &keys, &.{meta}, 4);
-    const held = reservation.ledger.used.load(.monotonic);
-    const peak = reservation.ledger.peak.load(.monotonic);
-    std.debug.print("row sort gather boundary before={d} held={d} peak={d}\n", .{ before, held, peak });
-    try t.expectEqual(@as(u32, 0), sorted[0].pos.ord);
-    try t.expect(peak > before);
-    try t.expectEqual(before, held);
-
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
-        var fail_res: Reservation = .{ .ledger = .{ .limit = 16 << 20 } };
-        var fail_mem: ReservedMem = .{ .gpa = failing.allocator(), .res = &fail_res };
-        var attempt = input;
-        const result = sortRankEntries(&fail_mem, &attempt, &keys, &.{meta}, 4);
-        if (result) |got| {
-            try t.expectEqual(@as(u32, 0), got[0].pos.ord);
-            fail_mem.deinit();
-            try t.expectEqual(@as(usize, 0), fail_res.ledger.used.load(.monotonic));
-            try t.expect(!failing.has_induced_failure);
-            break;
-        } else |err| {
-            try t.expect(err == error.OutOfMemory or err == error.ExceededMemoryBudget or err == error.SortDeclined);
-            for (input, attempt) |original, actual| try t.expectEqual(original.pos, actual.pos);
-            std.mem.sortUnstable(RankEntry, &attempt, @as([]const RowSortKey, &keys), RankEntry.lessThan);
-            for (attempt, 0..) |actual, i| try t.expectEqual(@as(u32, @intCast(i)), actual.pos.ord);
-            fail_mem.deinit();
-            try t.expectEqual(@as(usize, 0), fail_res.ledger.used.load(.monotonic));
-            try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-        }
-    }
-    try t.expect(fail_index > 6);
-    std.debug.print("row sort allocation failures checked={d}\n", .{fail_index});
-    var other_elements = elements;
-    other_elements[1].type = .INT64;
-    var other_schema: std.ArrayList(schema.SchemaElement) = .initBuffer(&other_elements);
-    other_schema.items.len = other_elements.len;
-    var other_meta = meta;
-    other_meta.schema = other_schema;
-    var mixed = input;
-    try t.expectError(error.SortDeclined, sortRankEntries(&mem, &mixed, &keys, &.{ meta, other_meta }, 4));
-    try t.expectEqual(before, reservation.ledger.used.load(.monotonic));
-    for (input, mixed) |original, actual| try t.expectEqual(original.pos, actual.pos);
-}
-
 const RankWorker = struct {
     shared: *RankShared,
     index: usize,
@@ -2438,7 +2304,6 @@ const RankRun = struct {
         args: QueryArgs,
         threads: usize,
         t: *Timings,
-        forced_sort: bool,
         forced_run: bool,
     ) !void {
         const s = &r.shared;
@@ -2629,11 +2494,7 @@ const RankRun = struct {
             @memcpy(r.entries[at..][0..w.heap.count()], w.heap.items);
             at += w.heap.count();
         }
-        if (forced_sort) {
-            r.entries = sortRankEntries(mem, r.entries, s.keys, s.metas, n_workers) catch return error.SortDeclined;
-        } else {
-            std.mem.sortUnstable(RankEntry, r.entries, s.keys, RankEntry.lessThan);
-        }
+        std.mem.sortUnstable(RankEntry, r.entries, s.keys, RankEntry.lessThan);
         profile.record(prof, .merge, t_merge, nowMonoNs(), profile.args(.{ n_entries, @min(s.h, n_entries) }));
     }
 
@@ -2872,7 +2733,7 @@ pub fn kthKey(
         const pass_items = rest[0..if (pass == 0) 1 else rest.len];
         var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, pass_items, res, seed);
         defer run.deinit();
-        try run.go(&mem, args, threads, t, false, false);
+        try run.go(&mem, args, threads, t, false);
         for (run.entries[0..@min(h, run.entries.len)]) |e| try best.append(arena, e.cells[0]);
         std.mem.sort(SortCell, best.items, key, struct {
             fn lt(k: RowSortKey, a: SortCell, b: SortCell) bool {
@@ -2912,9 +2773,8 @@ pub fn rankAndGather(
     items: []RankedRG,
     t: *Timings,
 ) !?Gathered {
-    const forced_sort = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_SORT");
     const forced_run = @import("env.zig").envFlag(ctx.env, "ZPQ_ROWS_RUN");
-    return rankAndGatherWith(ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_sort, forced_run, null);
+    return rankAndGatherWith(ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, items, t, forced_run, null);
 }
 
 /// `rankAndGather` with its route given: `forced_run` runs the worker-run route whoever chose it, on `cap` workers
@@ -2933,11 +2793,10 @@ pub fn rankAndGatherWith(
     h: usize,
     items: []RankedRG,
     t: *Timings,
-    forced_sort: bool,
     forced_run: bool,
     cap: ?usize,
 ) !?Gathered {
-    return rankAndGatherWithOffset(ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, 0, items, t, forced_sort, forced_run, cap);
+    return rankAndGatherWithOffset(ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, 0, items, t, forced_run, cap);
 }
 
 pub fn rankAndGatherWithOffset(
@@ -2954,7 +2813,6 @@ pub fn rankAndGatherWithOffset(
     offset: usize,
     items: []RankedRG,
     t: *Timings,
-    forced_sort: bool,
     forced_run: bool,
     cap: ?usize,
 ) !?Gathered {
@@ -2969,7 +2827,7 @@ pub fn rankAndGatherWithOffset(
         .out = consumer.initOutputAggregator(arena, &metas[0], specs) catch |e| return if (forced_run) null else e,
         .mem = .{ .gpa = ctx.gpa, .res = res },
     };
-    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, offset, items, t, forced_sort, forced_run, cap) catch |e| {
+    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, offset, items, t, forced_run, cap) catch |e| {
         g.deinit();
         if (forced_run) {
             // Whatever the run met (a fault in a chunk it read, a refused reservation, a failed allocation), the serial
@@ -3157,7 +3015,6 @@ fn gatherInto(
     offset: usize,
     items: []RankedRG,
     t: *Timings,
-    forced_sort: bool,
     forced_run: bool,
     cap: ?usize,
 ) !void {
@@ -3178,9 +3035,9 @@ fn gatherInto(
     var run = try RankRun.init(ctx, arena, args, inputs, metas, filter, fetch, keys, h, items, res, null);
     run.shared.offset = if (forced_run) offset else 0;
     defer run.deinit();
-    try run.go(pm, args, threads, t, forced_sort, forced_run);
+    try run.go(pm, args, threads, t, forced_run);
     const entries = run.entries;
-    g.sort_did_work = (forced_sort or forced_run) and run.retained > 1;
+    g.sort_did_work = forced_run and run.retained > 1;
     if (forced_run and g.sort_did_work) {
         g.run_mode = if (run.workers[0].normalized) |n| n.mode else if (h == std.math.maxInt(usize)) .full else .select;
     }
@@ -3500,16 +3357,16 @@ test "radix rank gather matches serial heap across Top-K, offsets, and multi-wor
     const args: QueryArgs = .{ .inputs = &.{}, .max_memory = 32 << 20, .parallelism = 4 };
     var tm: Timings = .{};
 
-    var heap = (try rankAndGatherWith(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, items, &tm, false, false, null)).?;
+    var heap = (try rankAndGatherWith(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, items, &tm, false, null)).?;
     defer heap.deinit();
-    var radix = (try rankAndGatherWith(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, items, &tm, false, true, 4)).?;
+    var radix = (try rankAndGatherWith(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, items, &tm, true, 4)).?;
     defer radix.deinit();
     try t.expectEqual(heap.out.num_rows, radix.out.num_rows);
     for (0..heap.out.num_rows) |row| {
         try t.expectEqual(std.math.Order.eq, SortCell.order(sortCell(heap.out.cols[0], row, false), sortCell(radix.out.cols[0], row, false)));
     }
 
-    var off = (try rankAndGatherWithOffset(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, 5, items, &tm, false, true, 4)).?;
+    var off = (try rankAndGatherWithOffset(ctx, a, args, &inputs, &metas, null, fetch, &specs, &keys, 12, 5, items, &tm, true, 4)).?;
     defer off.deinit();
     try t.expectEqual(@as(usize, 5), off.applied_offset);
     try t.expectEqual(heap.out.num_rows - 5, off.out.num_rows);

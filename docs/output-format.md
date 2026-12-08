@@ -219,8 +219,6 @@ DECIMAL argument planned from the query's program rather than flattened from its
 folded). A scan path appears when any row group took it. Ordered row output also records the route that
 produced its answer: `row_gather` for parallel ranking and gather, `row_heap` for the serial bounded heap,
 `row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
-The forced sample-sort candidate records `row_sample_sort` when it orders at least two survivors, `row_sort_trivial`
-when fewer survive, and `row_sort_fallback` when its ranking, sort or gather declines and the serial heap answers.
 The normalized worker-run path records `row_run` when it orders at least two rows, `row_run_trivial` when fewer
 survive, `row_run_fallback` when its reservation or sort declines and the serial path answers, and
 `row_run_unsupported` when a forced query's shape uses the existing path.

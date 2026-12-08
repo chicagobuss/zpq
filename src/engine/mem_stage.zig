@@ -1572,7 +1572,10 @@ pub fn tryExecuteScalarAgg(
     }
 
     var output: scan.AggOutput = .{};
-    errdefer output.deinit(ctx.gpa);
+    // Until `r` takes it: `answerAggregate` frees `r.output` itself when it fails, so freeing it here too would free
+    // it twice (a sum past INT64 refused as AggIntTooWide aborted the process).
+    var output_owned = true;
+    errdefer if (output_owned) output.deinit(ctx.gpa);
     const items = try ctx.gpa.alloc(scan.AggOutputItem, n_calls);
     @memset(items, .{ .alias = "", .value = .null_val });
     output.aggs = items;
@@ -1607,6 +1610,7 @@ pub fn tryExecuteScalarAgg(
         },
     };
     accs_owned = false;
+    output_owned = false;
 
     const NoopCheck = struct {
         fn check(_: *const anyopaque) anyerror!void {}

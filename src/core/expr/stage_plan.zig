@@ -1398,7 +1398,8 @@ fn intFits(w: IntWidth, v: i128) bool {
         .i64 => .{ std.math.minInt(i64), std.math.maxInt(i64) },
         .u8 => .{ 0, std.math.maxInt(u8) },
         .u16 => .{ 0, std.math.maxInt(u16) },
-        .u32 => .{ 0, std.math.maxInt(u32) },
+        // UINT_32 rides the INT32 lane.
+        .u32 => .{ 0, std.math.maxInt(i32) },
         // The default rides the INT64 lane.
         .u64 => .{ 0, std.math.maxInt(i64) },
     };
@@ -2190,8 +2191,7 @@ fn tryRule1Qualify(
     var residual: ?*c.LpNode = null;
     var residual_faults = false;
     // SELECT aliases a pushed conjunct reads become the items they name: WHERE cannot see an alias.
-    const uses = arena.alloc(u32, sel_items.len) catch return decline("out_of_memory");
-    var sub: Substitute = .{ .lp = lp, .schema = src.schema, .items = sel.result_columns, .uses = uses };
+    var sub: Substitute = .{ .lp = lp, .schema = src.schema, .items = sel.result_columns };
     sub.qualify = q_scope;
     for (conj_nodes.items, conjuncts) |node, conj| {
         const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return decline("out_of_memory");
@@ -2322,8 +2322,7 @@ fn tryRule1(
         q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
     else
         q.u.select.from.*.u.from_subquery.select;
-    const uses = arena.alloc(u32, in_items.len) catch return decline("out_of_memory");
-    var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns, .uses = uses };
+    var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns };
     var residual: ?*c.LpNode = null;
     var residual_faults = false;
     var any_pushed = false;
@@ -4122,7 +4121,8 @@ const Substitute = struct {
     lp: *c.arena_t,
     schema: BoundSchema,
     items: c.LpNodeList,
-    uses: []u32,
+    /// Uses of each item, counted for a caller that passes zeroed counters.
+    uses: ?[]u32 = null,
     /// In QUALIFY, a bare name a base column does not take reads the SELECT item it aliases; base columns stay.
     qualify: ?QualifyAliasScope = null,
     failed: bool = false,
@@ -4148,7 +4148,7 @@ const Substitute = struct {
             return 2;
         };
         node.* = copy.*;
-        self.uses[ord] += 1;
+        if (self.uses) |u| u[ord] += 1;
         return 1;
     }
 };
@@ -4651,6 +4651,54 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         r4_having.action.?.ntile_cardinality.outer_sql_suffix,
         "LIMIT 15 OFFSET 5",
     ) != null);
+}
+
+test "Rules 1 and 1Q read no memory they did not write: they rewrite over an arena of poisoned pages" {
+    const T = std.testing;
+    // Each fresh page reads as all ones, so a counter bumped without zeroing overflows. Debug fills undefined bytes
+    // with 0xaa first, which hides it; ReleaseSafe, the tier's mode for these tests, does not.
+    const Poison = struct {
+        child: std.mem.Allocator,
+
+        fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.vtable.alloc(self.child.ptr, len, al, ra) orelse return null;
+            @memset(p[0..len], 0xff);
+            return p;
+        }
+        fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.vtable.resize(self.child.ptr, m, al, n, ra);
+        }
+        fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.vtable.remap(self.child.ptr, m, al, n, ra);
+        }
+        fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.vtable.free(self.child.ptr, m, al, ra);
+        }
+    };
+    var poison: Poison = .{ .child = T.allocator };
+    const poisoned: std.mem.Allocator = .{ .ptr = &poison, .vtable = &.{
+        .alloc = Poison.alloc,
+        .resize = Poison.resize,
+        .remap = Poison.remap,
+        .free = Poison.free,
+    } };
+    var arena_state = std.heap.ArenaAllocator.init(poisoned);
+    defer arena_state.deinit();
+    var ctx: u8 = 0;
+    const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
+    for ([_][]const u8{
+        "SELECT k_nn, rn FROM (SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+            "FROM 't.parquet') s WHERE k_nn = 7 AND rn = 1",
+        "SELECT k_nn AS kk, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
+            "FROM 't.parquet' QUALIFY kk = 7 AND rn = 1",
+    }) |sql| {
+        const d = analyze(arena_state.allocator(), sql, prov, .{});
+        try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, d.rule.?);
+    }
 }
 
 test "stage_plan B7 exact-case binding, case-distinct collisions, and keyword case insensitivity" {

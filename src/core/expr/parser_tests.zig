@@ -1028,3 +1028,43 @@ test "bind: a binary node never carries `neg`, the binder's own unary negation, 
         _ = try bindSyntax(a, .{ .negate = &operand }, &file, null);
     }
 }
+
+test "a float token is accepted or refused the same way wherever the SQL lexer writes it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{}, &.{});
+    // Exponent forms are DOUBLE, a point with a digit on one side is a DECIMAL, as DuckDB types them.
+    for ([_]struct { token: []const u8, want: f64 }{
+        .{ .token = "1e10", .want = 1e10 },
+        .{ .token = "1E3", .want = 1e3 },
+        .{ .token = "1e-7", .want = 1e-7 },
+        .{ .token = "2.5e1", .want = 25 },
+        .{ .token = "1.e2", .want = 100 },
+        .{ .token = "1e+2", .want = 100 },
+    }) |c| {
+        const e = try bindSyntax(a, .{ .number = .{ .token = c.token, .floating = true } }, &file, null);
+        try testing.expectEqual(ast.Type.f64, e.typeOf());
+        try testing.expectEqual(c.want, e.literal.f64);
+    }
+    const half = try bindSyntax(a, .{ .number = .{ .token = ".5", .floating = true } }, &file, null);
+    try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 1 }, half.literal.dec.spec);
+    try testing.expectEqual(@as(i128, 5), half.literal.dec.unscaled);
+    const dot = try bindSyntax(a, .{ .number = .{ .token = "1.", .floating = true } }, &file, null);
+    try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 0 }, dot.literal.dec.spec);
+    // What no lexer writes as a float stays refused, an integer token as a float included.
+    for ([_][]const u8{ "", ".", "e5", "1e", "1e+", "1.5.5", "-1.5", "+1", "inf", "nan", "1_0.5", "0x1p3" }) |bad| {
+        try testing.expectError(error.BadNumber, bindSyntax(a, .{ .number = .{ .token = bad, .floating = true } }, &file, null));
+    }
+}
+
+test "bindNumber refuses what is not a number's digits instead of reading a character as one" {
+    // `c - '0'` of a non-digit was read as a digit of the DECIMAL (or overflowed).
+    for ([_][]const u8{ "-1.5", "+1.5", "1_0.5", "inf", "nan", "1.5x", "1e", "e1", "..", "1..5" }) |bad| {
+        try testing.expectError(error.BadNumber, ac.bindNumber(bad, true));
+    }
+    try testing.expectError(error.BadNumber, ac.bindNumber("x", false));
+    // An exponent is a DOUBLE and never a DECIMAL of its letters.
+    try testing.expectEqual(@as(f64, 1e5), (try ac.bindNumber("1e5", true)).literal.f64);
+    try testing.expectEqual(@as(i128, 314), (try ac.bindNumber("3.14", true)).literal.dec.unscaled);
+}

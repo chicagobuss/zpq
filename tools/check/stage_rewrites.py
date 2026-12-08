@@ -2229,15 +2229,16 @@ def reviewer_cases(f: Path):
             True,
             (),
         ),
-        # The plan keeps the user's `1e10` token, so it refuses as the staged query does, with the same message.
+        # The plan keeps the user's `1e10` token, so it answers as the staged query does: an exponent literal is a DOUBLE
+        # (it was refused while the expression binder knew no exponent).
         (
-            "R56_F2_lit_1e10_refusal",
+            "R56_F2_lit_1e10",
             f"SELECT c FROM (SELECT 1e10 AS c FROM '{t1}') LIMIT 2",
             "admit",
             "inline_projection_derived_table",
-            2,
-            False,
-            False,
+            0,
+            True,
+            True,
             (),
         ),
         # Finding 3 (P1): unread overflowing decimal projection must decline and preserve baseline error

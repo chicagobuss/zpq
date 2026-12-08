@@ -493,12 +493,22 @@ test "parse compares an integer column with a fraction or an out-of-range intege
         // A digit separator between digits, as `parseInt` read it.
         .{ .text = "id > 1_000", .op = .Gt, .value = 1000 },
         .{ .text = "id < 1_000.5", .op = .LtEq, .value = 1000 },
+        // An exponent is a DOUBLE and DuckDB compares the column as one: the literal's floor, and a fraction as above.
+        .{ .text = "id > 1e0", .op = .Gt, .value = 1 },
+        .{ .text = "id = -1e0", .op = .Eq, .value = -1 },
+        .{ .text = "id = 1E1", .op = .Eq, .value = 10 },
+        .{ .text = "id < 2.5e0", .op = .LtEq, .value = 2 },
+        .{ .text = "id > 1e-7", .op = .Gt, .value = 0 },
+        .{ .text = "id = 1e-7", .op = .Gt, .value = max32 },
+        .{ .text = "id < 1e10", .op = .LtEq, .value = max32 },
+        .{ .text = "id > 1e10", .op = .Gt, .value = max32 },
+        .{ .text = "id > 1e300", .op = .Gt, .value = max32 },
     };
     for (cases) |c| {
         const f = try parse(a, c.text, &meta, null);
         try expectLeaf(i32, f, c.op, c.value);
     }
-    for ([_][]const u8{ "id > 1e0", "id > 1__0", "id > _10", "id > 10_", "id > 5.5.5", "id > 5x" }) |text|
+    for ([_][]const u8{ "id > 1e", "id > 1e+", "id > e5", "id > 1__0", "id > _10", "id > 10_", "id > 5.5.5", "id > 5x" }) |text|
         try testing.expectError(error.BadValue, parse(a, text, &meta, null));
 }
 
@@ -1512,7 +1522,12 @@ test "parse unsigned literals: in-range compares as u64, out-of-range folds to a
         try testing.expectEqual(c.op, f.uint64.op);
         try testing.expectEqual(c.value, f.uint64.value);
     }
-    try testing.expectError(error.BadValue, parse(a, "u = 1e0", &fm, null));
+    // An exponent is a DOUBLE and DuckDB compares the column as one: `u = 1e0` is `u = 1`. Past 2^53 a 64-bit column
+    // converts with rounding, which no leaf holds.
+    const exponent = try parse(a, "u = 1e0", &fm, null);
+    try testing.expectEqual(ast.Operator.Eq, exponent.uint64.op);
+    try testing.expectEqual(@as(u64, 1), exponent.uint64.value);
+    try testing.expectError(error.BadValue, parse(a, "u = 1e20", &fm, null));
 }
 
 test "parse binds a bare name to the top-level column, not a nested leaf sharing it" {
@@ -1696,11 +1711,11 @@ test "regression: a SQL predicate handed on as text selects the rows it was writ
         .{ .where = "(x = 1 AND y = 2) OR z = 3", .want = "x = 1 AND y = 2 OR z = 3" },
         .{ .where = "x BETWEEN 1 AND 2 OR s = 'a or b'", .want = "x BETWEEN 1 AND 2 OR s = 'a or b'" },
         .{ .where = "x > -5 AND z IN (-1, 2)", .want = "x > -5 AND z IN (-1, 2)" },
-        .{ .where = "x BETWEEN -1 AND 1e0 OR s = ''", .err = error.BadValue }, // an INT32 takes no exponent literal
+        .{ .where = "x BETWEEN -1 AND 1e0 OR s = ''", .want = "x BETWEEN -1 AND 1e0 OR s = ''" },
         .{ .where = "d >= '2020-06-01' AND s IS NOT NULL", .want = "d >= '2020-06-01' AND s IS NOT NULL" },
-        // An exponent against an INT32 column is refused, a fraction is not.
-        .{ .where = "x > -5 AND y < +2.5e3 AND z IN (-1, 2)", .err = error.BadValue },
-        .{ .where = "x BETWEEN -1.5 AND 1e2 OR s = ''", .err = error.BadValue },
+        // An exponent against an INT32 column is a DOUBLE comparison, as a fraction is.
+        .{ .where = "x > -5 AND y < +2.5e3 AND z IN (-1, 2)", .want = "x > -5 AND y < +2.5e3 AND z IN (-1, 2)" },
+        .{ .where = "x BETWEEN -1.5 AND 1e2 OR s = ''", .want = "x BETWEEN -1.5 AND 1e2 OR s = ''" },
         // Groups that are not an OR of ANDs.
         .{ .where = "NOT ((x > 5 AND y < 3) OR z = 1)" },
         .{ .where = "x = 1 AND (y = 2 OR z = 3)" },

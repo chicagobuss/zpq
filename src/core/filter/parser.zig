@@ -1104,7 +1104,7 @@ fn markStored(f: ast.Filter) ast.Filter {
 /// for every non-null row (`u > -1` holds, `u = -1` never does); fold it into a leaf that is always true (`>= 0`) or
 /// always false (`< 0`) so evaluation and pruning need no out-of-range case.
 fn buildUnsignedLeaf(col_idx: usize, op: ast.Operator, val_str: []const u8) Error!ast.Filter {
-    const lit = try integerLiteral(val_str);
+    const lit = try integerLiteral(val_str, true);
     // A fraction lies between two integers, so no value equals it, and `>` / `<=` the integer below it say the rest.
     if (lit.inexact and (op == .Eq or op == .NotEq))
         return .{ .uint64 = .{ .col_idx = col_idx, .op = if (op == .NotEq) .GtEq else .Lt, .value = 0 } };
@@ -1125,17 +1125,25 @@ fn buildUnsignedLeaf(col_idx: usize, op: ast.Operator, val_str: []const u8) Erro
 }
 
 /// An integer column's literal: whole digits or a decimal fraction, read exactly (`scaledLiteral`, which reads `1_000`
-/// as `parseInt` did). An exponent is a DOUBLE and is not read as a number here.
-fn integerLiteral(text: []const u8) Error!ScaledLiteral {
-    for (text) |ch| if (ch == 'e' or ch == 'E') return error.BadValue;
-    return scaledLiteral(text, 0);
+/// as `parseInt` did). An exponent makes a DOUBLE, and DuckDB compares the column as one: an INT32 converts exactly, and
+/// so does a wider column up to 2^53, so the literal read as the double it is (its floor and whether a fraction fell)
+/// answers alike. Past 2^53 a wide column's conversion rounds, which an exact comparison does not do: refused.
+fn integerLiteral(text: []const u8, wide: bool) Error!ScaledLiteral {
+    if (std.mem.indexOfAny(u8, text, "eE") == null) return scaledLiteral(text, 0);
+    const d = std.fmt.parseFloat(f64, text) catch return error.BadValue;
+    if (!std.math.isFinite(d) or (wide and @abs(d) >= 9007199254740992.0)) return error.BadValue;
+    const fl = @floor(d);
+    // As `scaledLiteral` has a magnitude no DECIMAL holds (and a float converts to an i128 where it is one).
+    if (@abs(fl) >= 1e38) return .{ .floor = if (fl < 0) -pow10Wide(40) else pow10Wide(40), .inexact = false };
+    const whole: i128 = @intFromFloat(fl);
+    return .{ .floor = whole, .inexact = fl != d };
 }
 
 /// A comparison of an integer column of type `T` with a literal that is exact or has a fraction, or lies past `T`'s
 /// range: the integer comparison with the same answer for every stored value (`ast.exactLeaf`), as DuckDB compares the
 /// column with the DECIMAL the literal is.
 fn integerLeaf(comptime T: type, col_idx: usize, op: ast.Operator, val_str: []const u8) Error!ast.Leaf(T) {
-    const lit = try integerLiteral(val_str);
+    const lit = try integerLiteral(val_str, @bitSizeOf(T) > 32);
     return ast.exactLeaf(T, col_idx, op, lit.floor, lit.inexact);
 }
 

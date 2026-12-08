@@ -483,6 +483,9 @@ pub const Lower = struct {
                     _ = waiting.pop();
                 },
                 c.LP_EXPR_LITERAL_FLOAT => {
+                    // An exponent makes a DOUBLE, whose arithmetic this does not fold: the comparison binds as the
+                    // expression it is, which computes it as DuckDB does.
+                    if (std.mem.indexOfAny(u8, std.mem.span(node.u.literal.value), "eE") != null) return error.NullConstant;
                     value = .{ .dec = lits.Dec.parse(std.mem.span(node.u.literal.value), false) orelse return error.BadValue };
                     _ = waiting.pop();
                 },

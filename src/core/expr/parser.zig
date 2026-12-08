@@ -386,12 +386,14 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
 }
 
 fn bindSyntaxNumber(token: []const u8, floating: bool) Error!ast.Expr {
-    // Wire values are literal tokens, not an alternate route for signs, expressions or unsupported exponents.
+    // Wire values are literal tokens, not an alternate route for signs or expressions. A float token is whatever the
+    // SQL lexer writes as one (`1e10`, `1e-7`, `.5`, `1.`), which the filter parser takes alike.
+    if (floating) return if (isFloatToken(token)) bindNumber(token, true) else error.BadNumber;
     var lex: Lexer = .{ .src = token };
     const number = try lex.next();
-    if (number.kind != (if (floating) TokenKind.number_float else .number_int)) return error.BadNumber;
+    if (number.kind != .number_int) return error.BadNumber;
     if ((try lex.next()).kind != .eof) return error.TrailingTokens;
-    return bindNumber(number.text, floating);
+    return bindNumber(number.text, false);
 }
 
 fn bindNullableSyntax(arena: std.mem.Allocator, node: ?*const syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!?*ast.Expr {
@@ -1451,9 +1453,31 @@ fn temporalConstant(arena: std.mem.Allocator, file: *const schema.FileMetaData, 
     return e;
 }
 
+/// Whether `t` is a float literal as SQL writes one: digits with at most one `.` (and a digit on one side of it), then
+/// an optional exponent of digits with a sign.
+fn isFloatToken(t: []const u8) bool {
+    var i: usize = 0;
+    var mantissa: usize = 0;
+    while (i < t.len and isDigit(t[i])) : (i += 1) mantissa += 1;
+    if (i < t.len and t[i] == '.') {
+        i += 1;
+        while (i < t.len and isDigit(t[i])) : (i += 1) mantissa += 1;
+    }
+    if (mantissa == 0) return false;
+    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+        i += 1;
+        if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+        const first = i;
+        while (i < t.len and isDigit(t[i])) : (i += 1) {}
+        if (i == first) return false;
+    }
+    return i == t.len;
+}
+
 /// `text` (digits with one `.`) as the exact DECIMAL SQL gives it: every digit counts toward the precision and those
-/// after the point are the scale, so `0.05` is DECIMAL(3,2). Past 38 digits it stays DOUBLE, as DuckDB has it.
-fn decimalLiteral(text: []const u8, f: f64) ?ast.DecLit {
+/// after the point are the scale, so `0.05` is DECIMAL(3,2). Past 38 digits it stays DOUBLE, as DuckDB has it. Anything
+/// but digits and the point is no number: `BadNumber`.
+fn decimalLiteral(text: []const u8, f: f64) Error!?ast.DecLit {
     var unscaled: i128 = 0;
     var digits: u8 = 0;
     var scale: u8 = 0;
@@ -1463,6 +1487,7 @@ fn decimalLiteral(text: []const u8, f: f64) ?ast.DecLit {
             after_point = true;
             continue;
         }
+        if (!isDigit(c)) return error.BadNumber;
         if (digits == ast.Dec.max_precision) return null;
         unscaled = unscaled * 10 + (c - '0');
         digits += 1;
@@ -1801,8 +1826,10 @@ pub fn negate(arena: std.mem.Allocator, inner: ast.Expr) Error!ast.Expr {
 
 pub fn bindNumber(text: []const u8, floating: bool) Error!ast.Expr {
     if (!floating) return .{ .literal = .{ .i64 = std.fmt.parseInt(i64, text, 10) catch return error.BadNumber } };
+    if (!isFloatToken(text)) return error.BadNumber;
     const value = std.fmt.parseFloat(f64, text) catch return error.BadNumber;
-    if (decimalLiteral(text, value)) |d| return .{ .literal = .{ .dec = d } };
+    // An exponent makes a DOUBLE, as DuckDB has it; without one the digits are an exact DECIMAL.
+    if (std.mem.indexOfAny(u8, text, "eE") == null) if (try decimalLiteral(text, value)) |d| return .{ .literal = .{ .dec = d } };
     return .{ .literal = .{ .f64 = value } };
 }
 

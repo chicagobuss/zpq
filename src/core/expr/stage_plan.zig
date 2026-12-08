@@ -484,7 +484,7 @@ pub fn prepareForUnparse(
                 return false;
             };
             if (logical.ptr == raw.ptr) return true;
-            const z = self.arena.dupeZ(u8, logical) catch {
+            const z = self.arena.dupeSentinel(u8, logical, 0) catch {
                 self.err = error.OutOfMemory;
                 return false;
             };
@@ -5018,12 +5018,12 @@ test "stage_plan Rule 7 plans from the user's nodes: alias delimiters, literal t
     const a = arena_state.allocator();
     var ctx: u8 = 0;
     const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
-    // P1-1: an alias names the column as written, delimiters and all, as the unrewritten query names it.
-    for ([_][]const u8{ "[n]", "`n`", "'n'" }) |alias| {
+    // P1-1: an alias names the column by its text, whatever its delimiters, as the unrewritten query names it.
+    for ([_][]const u8{ "[n]", "`n`", "'n'", "\"n\"" }) |alias| {
         const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS {s} FROM (SELECT DISTINCT k_nn FROM 't.parquet')", .{
             alias,
         });
-        try expectCountDistinctPlan(analyze(a, sql, prov, .{}), alias, false);
+        try expectCountDistinctPlan(analyze(a, sql, prov, .{}), "n", false);
     }
     // P0-5: `1e309` is the user's token, never printed back as `inf`.
     try expectCountDistinctPlan(analyze(

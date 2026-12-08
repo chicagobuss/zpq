@@ -928,19 +928,24 @@ test "an allocation that fails in the check's own memory stops the bind and give
     defer files.deinit();
     const file = try testFile(files.allocator());
     const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't' WHERE a * 2 > b";
-    var failures: usize = 0;
+    // The check makes some number of allocations of its own, and how many is the heap's and the arena's business, not
+    // this test's: fail each in turn until the bind finishes. Every failure before that stops the bind with nothing
+    // drawn, the one that finishes it failed nothing, and the check did draw from its memory at least once.
     var fail_at: usize = 0;
     while (true) : (fail_at += 1) {
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
         const got = bindOutcome(&file, sql, 1 << 20, true, failing.allocator());
-        if (got) |_| break else |err| {
+        if (got) |_| {
+            try testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| {
             // The helper asserts the ledger is back at zero whenever it returns; here it never got that far, so the
             // bind itself must have left nothing drawn.
             try testing.expectEqual(error.OutOfMemory, err);
-            failures += 1;
+            try testing.expect(failing.has_induced_failure);
         }
     }
-    try testing.expect(failures > 2);
+    try testing.expect(fail_at > 0);
 }
 
 /// Roots that were never added: a query that says it expects `want` of them and a builder given none.

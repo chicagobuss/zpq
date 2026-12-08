@@ -2109,6 +2109,17 @@ def reviewer_cases(f: Path):
             True,
             (),
         ),
+        # Rules 5/6 name an unaliased outer column by a delimited alias: a `"` in the name doubles.
+        (
+            "R56_quote_in_inlined_name",
+            f'SELECT "x""y", v FROM (SELECT k AS "x""y", v FROM \'{t1}\') s ORDER BY 1, 2 LIMIT 5',
+            "admit",
+            "inline_projection_derived_table",
+            0,
+            True,
+            True,
+            (),
+        ),
         # Rules 5/6: targets + reviewer Findings 1, 2, 3 differential repros
         (
             "R56_sort_all_int",

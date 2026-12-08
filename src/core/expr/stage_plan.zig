@@ -1,4 +1,4 @@
-//! Bound, typed stage-boundary planner for multi-stage SQL queries (slice R: rules 1-4).
+//! Bound, typed stage-boundary planner for multi-stage SQL queries (slice R: rules 1-7).
 //!
 //! Operates directly above the `cte`, `setops`, and `windows` runners in `src/cli/stages.zig`:
 //!   1. `scanSyntaxHints` runs in O(N) with zero heap allocations so ordinary single-stage
@@ -6,8 +6,8 @@
 //!   2. Candidate stage queries are parsed with `liteparser_c` (diagnostics muted) and bound
 //!      against Parquet footer metadata into resolved relations, ordinals, `ColType`s,
 //!      canonical `TypedLit` values, logical (unquoted) identifiers, and `BoundExpr` nodes.
-//!   3. Bounded ordered rule passes inspect and transform bound nodes, then emit lowered SQL
-//!      through a single typed serializer that always double-quotes logical identifiers.
+//!   3. Bounded ordered rule passes inspect bound nodes, then rewrite a clone of the user's parse tree: a
+//!      single-stage result is planned from it (`Action.bound`), any other is printed by `lp_ast_to_sql`.
 //!   4. Unbound columns, bad qualifiers, mixed tag types, wide/unbounded SUM overflow risks,
 //!      unsupported clauses, or float SUM/AVG windows decline stage rewrites cleanly before
 //!      executing through the normal native path.
@@ -360,29 +360,8 @@ fn hasExcludedTopKeyword(sql: []const u8) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Identifier, Writer, and Typed Literal Helpers
+// Identifier and Typed Literal Helpers
 // ---------------------------------------------------------------------------
-
-const ArenaWriter = struct {
-    arena: std.mem.Allocator,
-    buf: *std.ArrayList(u8),
-
-    pub fn writeAll(self: ArenaWriter, bytes: []const u8) error{OutOfMemory}!void {
-        try self.buf.appendSlice(self.arena, bytes);
-    }
-
-    pub fn writeByte(self: ArenaWriter, b: u8) error{OutOfMemory}!void {
-        try self.buf.append(self.arena, b);
-    }
-
-    pub fn print(self: ArenaWriter, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
-        try self.buf.print(self.arena, fmt, args);
-    }
-};
-
-fn aw(arena: std.mem.Allocator, buf: *std.ArrayList(u8)) ArenaWriter {
-    return .{ .arena = arena, .buf = buf };
-}
 
 fn spanOrEmpty(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
@@ -562,23 +541,6 @@ fn unquoteZ(lp: *c.arena_t, raw: []const u8) ?[*c]u8 {
     return out;
 }
 
-/// Always double-quote SQL identifiers (`"name"` with `"` -> `""`), preventing reserved-word syntax errors.
-fn writeQuotedIdent(w: anytype, logical_name: []const u8) !void {
-    try w.writeByte('"');
-    for (logical_name) |ch| {
-        if (ch == '"') try w.writeAll("\"\"") else try w.writeByte(ch);
-    }
-    try w.writeByte('"');
-}
-
-fn writeSingleQuoted(w: anytype, text: []const u8) !void {
-    try w.writeByte('\'');
-    for (text) |ch| {
-        if (ch == '\'') try w.writeAll("''") else try w.writeByte(ch);
-    }
-    try w.writeByte('\'');
-}
-
 fn tableQualifierFromPath(path: []const u8, alias_opt: ?[]const u8) []const u8 {
     if (alias_opt) |a| return a;
     const base = std.fs.path.basename(path);
@@ -617,16 +579,6 @@ pub const TypedLit = union(enum) {
             .bool_val => |v| v == b.bool_val,
             .null_val => true,
         };
-    }
-
-    pub fn writeSql(self: TypedLit, w: anytype) !void {
-        switch (self) {
-            .int_val => |v| try w.print("{d}", .{v}),
-            .float_val => |f| try w.print("{d}", .{f}),
-            .str_val => |s| try writeSingleQuoted(w, s),
-            .bool_val => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
-            .null_val => try w.writeAll("NULL"),
-        }
     }
 };
 
@@ -1511,213 +1463,11 @@ fn collectBoundWindows(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bound Expression & Clause Emission (Operates Exclusively on Bound Nodes)
-// ---------------------------------------------------------------------------
-
-const RefMapping = struct {
-    /// Indexed by ColOrdinal in target relation scope: optional replacement bound expr or column name.
-    col_expr_map: ?[]const *const BoundExpr = null,
-    col_name_map: ?[]const []const u8 = null,
-    agg_map: []const AggSubst = &.{},
-    agg_passthrough_names: []const []const u8 = &.{},
-};
-
+/// An aggregate of the user's outer query and the synthetic column that holds it.
 const AggSubst = struct {
     bound_node: *const BoundExpr,
     synth_col: []const u8,
 };
-
-fn frameBoundWrite(w: anytype, btype: c_uint, is_end: bool) !void {
-    switch (btype) {
-        c.LP_BOUND_UNBOUNDED_PRECEDING => try w.writeAll("UNBOUNDED PRECEDING"),
-        c.LP_BOUND_UNBOUNDED_FOLLOWING => try w.writeAll("UNBOUNDED FOLLOWING"),
-        c.LP_BOUND_CURRENT_ROW => try w.writeAll("CURRENT ROW"),
-        else => if (is_end) return error.UnsupportedSyntax else return error.UnsupportedSyntax,
-    }
-}
-
-fn writeBoundExpr(w: anytype, expr: *const BoundExpr, map: RefMapping) anyerror!void {
-    for (map.agg_map) |am| {
-        if (boundExprEqual(am.bound_node, expr)) {
-            try writeQuotedIdent(w, am.synth_col);
-            return;
-        }
-    }
-
-    switch (expr.*) {
-        .col_ref => |r| {
-            if (map.col_expr_map) |cm| {
-                // Re-map outer ordinal reference directly to its bound inner expression.
-                const sub_map: RefMapping = .{};
-                try writeBoundExpr(w, cm[r.ordinal], sub_map);
-                return;
-            }
-            if (map.col_name_map) |nm| {
-                try writeQuotedIdent(w, nm[r.ordinal]);
-                return;
-            }
-            try writeQuotedIdent(w, r.name);
-        },
-        .lit => |l| try l.writeSql(w),
-        .star => try w.writeByte('*'),
-        .unary => |u| {
-            const op: []const u8 = switch (u.op) {
-                c.LP_UOP_MINUS => "-",
-                c.LP_UOP_PLUS => "+",
-                c.LP_UOP_NOT => "NOT ",
-                c.LP_UOP_BITNOT => "~",
-                else => return error.UnsupportedSyntax,
-            };
-            try w.writeByte('(');
-            try w.writeAll(op);
-            try writeBoundExpr(w, u.operand, map);
-            try w.writeByte(')');
-        },
-        .binary => |b| {
-            const op: []const u8 = switch (b.op) {
-                c.LP_OP_ADD => " + ",
-                c.LP_OP_SUB => " - ",
-                c.LP_OP_MUL => " * ",
-                c.LP_OP_DIV => " / ",
-                c.LP_OP_MOD => " % ",
-                c.LP_OP_AND => " AND ",
-                c.LP_OP_OR => " OR ",
-                c.LP_OP_EQ => " = ",
-                c.LP_OP_NE => " <> ",
-                c.LP_OP_LT => " < ",
-                c.LP_OP_LE => " <= ",
-                c.LP_OP_GT => " > ",
-                c.LP_OP_GE => " >= ",
-                c.LP_OP_IS => " IS ",
-                c.LP_OP_ISNOT => " IS NOT ",
-                c.LP_OP_LIKE => " LIKE ",
-                c.LP_OP_CONCAT => " || ",
-                c.LP_OP_BITAND => " & ",
-                c.LP_OP_BITOR => " | ",
-                c.LP_OP_LSHIFT => " << ",
-                c.LP_OP_RSHIFT => " >> ",
-                else => return error.UnsupportedSyntax,
-            };
-            try w.writeByte('(');
-            try writeBoundExpr(w, b.left, map);
-            try w.writeAll(op);
-            try writeBoundExpr(w, b.right, map);
-            if (b.escape) |esc| {
-                try w.writeAll(" ESCAPE ");
-                try writeBoundExpr(w, esc, map);
-            }
-            try w.writeByte(')');
-        },
-        .between => |bt| {
-            try w.writeByte('(');
-            try writeBoundExpr(w, bt.expr, map);
-            if (bt.is_not) try w.writeAll(" NOT");
-            try w.writeAll(" BETWEEN ");
-            try writeBoundExpr(w, bt.low, map);
-            try w.writeAll(" AND ");
-            try writeBoundExpr(w, bt.high, map);
-            try w.writeByte(')');
-        },
-        .in_list => |iv| {
-            try w.writeByte('(');
-            try writeBoundExpr(w, iv.expr, map);
-            if (iv.is_not) try w.writeAll(" NOT");
-            try w.writeAll(" IN (");
-            for (iv.values, 0..) |v, i| {
-                if (i > 0) try w.writeAll(", ");
-                try writeBoundExpr(w, v, map);
-            }
-            try w.writeAll("))");
-        },
-        .cast => |ct| {
-            try w.writeAll("CAST(");
-            try writeBoundExpr(w, ct.expr, map);
-            try w.writeAll(" AS ");
-            try w.writeAll(ct.type_name);
-            try w.writeByte(')');
-        },
-        .case_ => |cs| {
-            try w.writeAll("CASE");
-            if (cs.operand) |opd| {
-                try w.writeByte(' ');
-                try writeBoundExpr(w, opd, map);
-            }
-            var i: usize = 0;
-            while (i + 1 < cs.when_exprs.len) : (i += 2) {
-                try w.writeAll(" WHEN ");
-                try writeBoundExpr(w, cs.when_exprs[i], map);
-                try w.writeAll(" THEN ");
-                try writeBoundExpr(w, cs.when_exprs[i + 1], map);
-            }
-            if (cs.else_expr) |el| {
-                try w.writeAll(" ELSE ");
-                try writeBoundExpr(w, el, map);
-            }
-            try w.writeAll(" END");
-        },
-        .func => |f| {
-            try w.writeAll(f.name);
-            try w.writeByte('(');
-            if (f.distinct) try w.writeAll("DISTINCT ");
-            for (f.args, 0..) |a, i| {
-                if (i > 0) try w.writeAll(", ");
-                try writeBoundExpr(w, a, map);
-            }
-            try w.writeByte(')');
-            if (f.win) |win| {
-                try w.writeAll(" OVER (");
-                var wrote_part = false;
-                if (win.partition_by.len > 0) {
-                    try w.writeAll("PARTITION BY ");
-                    for (win.partition_by, 0..) |p, pi| {
-                        if (pi > 0) try w.writeAll(", ");
-                        try writeBoundExpr(w, p, map);
-                    }
-                    wrote_part = true;
-                }
-                if (win.order_by.len > 0) {
-                    if (wrote_part) try w.writeByte(' ');
-                    try w.writeAll("ORDER BY ");
-                    try writeBoundOrderTerms(w, win.order_by, map);
-                    wrote_part = true;
-                }
-                if (win.frame_explicit) {
-                    if (wrote_part) try w.writeByte(' ');
-                    const kw = if (win.frame_type == c.LP_FRAME_RANGE) "RANGE " else "ROWS ";
-                    if (win.frame_end) |fe| {
-                        try w.writeAll(kw);
-                        try w.writeAll("BETWEEN ");
-                        try frameBoundWrite(w, win.frame_start.?, false);
-                        try w.writeAll(" AND ");
-                        try frameBoundWrite(w, fe, true);
-                    } else if (win.frame_start) |fs| {
-                        try w.writeAll(kw);
-                        try frameBoundWrite(w, fs, false);
-                    }
-                }
-                try w.writeByte(')');
-            }
-        },
-    }
-}
-
-fn writeBoundOrderTerms(w: anytype, terms: []const BoundOrderTerm, map: RefMapping) anyerror!void {
-    for (terms, 0..) |t, i| {
-        if (i > 0) try w.writeAll(", ");
-        try writeBoundExpr(w, t.expr, map);
-        if (t.direction == c.LP_SORT_DESC) {
-            try w.writeAll(" DESC");
-        } else if (t.direction == c.LP_SORT_ASC) {
-            try w.writeAll(" ASC");
-        }
-        if (t.nulls == c.LP_SORT_ASC) {
-            try w.writeAll(" NULLS FIRST");
-        } else if (t.nulls == c.LP_SORT_DESC) {
-            try w.writeAll(" NULLS LAST");
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Envelope, Schema Binding & Result Column Helpers
@@ -1950,38 +1700,6 @@ fn parseLimitClause(limit_node: [*c]c.LpNode) !?BoundLimit {
         if (offset_m < 0) return error.UnsupportedSyntax;
     }
     return .{ .limit = limit_k, .offset = offset_m };
-}
-
-fn writeBoundTail(
-    w: anytype,
-    order_terms: []const BoundOrderTerm,
-    limit: ?BoundLimit,
-    map: RefMapping,
-) !void {
-    if (order_terms.len > 0) {
-        try w.writeAll(" ORDER BY ");
-        try writeBoundOrderTerms(w, order_terms, map);
-    }
-    if (limit) |lm| {
-        try w.print(" LIMIT {d}", .{lm.limit});
-        if (lm.offset > 0) try w.print(" OFFSET {d}", .{lm.offset});
-    }
-}
-
-fn writeBoundSelectItems(
-    w: anytype,
-    items: []const BoundSelectItem,
-    map: RefMapping,
-    force_alias: bool,
-) !void {
-    for (items, 0..) |it, i| {
-        if (i > 0) try w.writeAll(", ");
-        try writeBoundExpr(w, it.expr, map);
-        if (force_alias or it.explicit_alias) {
-            try w.writeAll(" AS ");
-            try writeQuotedIdent(w, it.out_name);
-        }
-    }
 }
 
 fn buildOutputSchemaAndAliases(
@@ -4155,12 +3873,10 @@ fn nodeList(lp: *c.arena_t, nodes: []const *c.LpNode) ?c.LpNodeList {
     return .{ .items = items, .count = @intCast(nodes.len), .capacity = @intCast(nodes.len) };
 }
 
-/// `name` as a double-quoted identifier, in `lp`.
+/// `name` as a double-quoted identifier (`"` doubled), in `lp`: the planner reads a delimited alias as the name it spells.
 fn quotedIdentZ(arena: std.mem.Allocator, lp: *c.arena_t, name: []const u8) ?[*c]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    writeQuotedIdent(aw(arena, &buf), name) catch return null;
-    buf.append(arena, 0) catch return null;
-    return c.lp_strdup(lp, @ptrCast(buf.items.ptr));
+    const inner = std.mem.replaceOwned(u8, arena, name, "\"", "\"\"") catch return null;
+    return lpStr(arena, lp, std.fmt.allocPrint(arena, "\"{s}\"", .{inner}) catch return null);
 }
 
 // ---------------------------------------------------------------------------

@@ -1279,52 +1279,25 @@ fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, 
     }
 }
 
-fn fastBefore(
-    layout: *const Layout,
-    outputs: []const BoundOutputColumn,
-    order_keys: []const expr_ast.OrderKey,
-    a: FastEntry,
-    b: FastEntry,
-) bool {
-    for (order_keys) |ok| {
-        const va = fastOrderValue(layout, outputs, a, ok.column);
-        const vb = fastOrderValue(layout, outputs, b, ok.column);
-        const ord = orderByKey(va, vb, ok);
-        if (ord != .eq) return ord == .lt;
-    }
-    return a.first < b.first;
-}
-
-fn fastF64Before(
-    layout: *const Layout,
-    outputs: []const BoundOutputColumn,
-    order_keys: []const expr_ast.OrderKey,
-    a: FastF64Entry,
-    b: FastF64Entry,
-) bool {
-    for (order_keys) |ok| {
-        const va = fastF64OrderValue(layout, outputs, a, ok.column);
-        const vb = fastF64OrderValue(layout, outputs, b, ok.column);
-        const ord = orderByKey(va, vb, ok);
-        if (ord != .eq) return ord == .lt;
-    }
-    return a.first() < b.first();
-}
-
-fn FastHeap(comptime Entry: type) type {
+fn FastHeap(comptime S: type) type {
     return struct {
-        items: std.ArrayList(Entry) = .empty,
+        items: std.ArrayList(S.Entry) = .empty,
         cap: usize,
         layout: *const Layout,
         outputs: []const BoundOutputColumn,
         order_keys: []const expr_ast.OrderKey,
 
-        fn before(self: *const @This(), a: Entry, b: Entry) bool {
-            if (Entry == FastEntry) return fastBefore(self.layout, self.outputs, self.order_keys, a, b);
-            return fastF64Before(self.layout, self.outputs, self.order_keys, a, b);
+        fn before(self: *const @This(), a: S.Entry, b: S.Entry) bool {
+            for (self.order_keys) |ok| {
+                const va = S.orderValue(self.layout, self.outputs, a, ok.column);
+                const vb = S.orderValue(self.layout, self.outputs, b, ok.column);
+                const ord = orderByKey(va, vb, ok);
+                if (ord != .eq) return ord == .lt;
+            }
+            return S.first(a) < S.first(b);
         }
 
-        fn offer(self: *@This(), a: std.mem.Allocator, item: Entry) !void {
+        fn offer(self: *@This(), a: std.mem.Allocator, item: S.Entry) !void {
             if (self.cap == 0) return;
             if (self.items.items.len < self.cap) {
                 try self.items.append(a, item);
@@ -1333,7 +1306,7 @@ fn FastHeap(comptime Entry: type) type {
                     const p = (i - 1) >> 1;
                     // Max-heap by rank (worst at root) so root is evicted cleanly.
                     if (!self.before(self.items.items[p], self.items.items[i])) break;
-                    std.mem.swap(Entry, &self.items.items[p], &self.items.items[i]);
+                    std.mem.swap(S.Entry, &self.items.items[p], &self.items.items[i]);
                     i = p;
                 }
                 return;
@@ -1349,7 +1322,7 @@ fn FastHeap(comptime Entry: type) type {
                 if (l < n and self.before(self.items.items[worst], self.items.items[l])) worst = l;
                 if (r < n and self.before(self.items.items[worst], self.items.items[r])) worst = r;
                 if (worst == i) break;
-                std.mem.swap(Entry, &self.items.items[i], &self.items.items[worst]);
+                std.mem.swap(S.Entry, &self.items.items[i], &self.items.items[worst]);
                 i = worst;
             }
         }
@@ -1411,71 +1384,132 @@ fn fastF64EntryAcc(layout: *const Layout, e: FastF64Entry, ci: usize) expr_agg.A
     };
 }
 
-fn mergeFastPartition(
+/// Phase-2 entry specs. `mergePartition`, `FastHeap` and `runPhase2` monomorphize per spec, so the merge probe
+/// loop carries no runtime entry-layout switch.
+const IntSpec = struct {
+    const Entry = FastEntry;
+    const Chunks = FastChunks;
+    /// Integer lanes are exact, so partials may merge in any order.
+    const ordered = false;
+    const orderValue = fastOrderValue;
+    const acc = fastEntryAcc;
+
+    inline fn parts(ws: *const WorkerState) []const Chunks {
+        return ws.fast_parts;
+    }
+    inline fn hash(e: Entry) u64 {
+        return mix64(e.key);
+    }
+    inline fn sameKey(a: Entry, b: Entry) bool {
+        return a.key == b.key;
+    }
+    inline fn first(e: Entry) u32 {
+        return e.first;
+    }
+    inline fn merge(dst: *Entry, src: Entry) error{DirectFoldFallback}!void {
+        const r0 = @addWithOverflow(dst.lane0, src.lane0);
+        const r1 = @addWithOverflow(dst.lane1, src.lane1);
+        if (r0[1] != 0 or r1[1] != 0) return error.DirectFoldFallback;
+        dst.first = @min(dst.first, src.first);
+        dst.count += src.count;
+        dst.lane0 = r0[0];
+        dst.lane1 = r1[0];
+    }
+    fn writeKey(layout: *const Layout, e: Entry, dst: []u8) void {
+        writeFastFixedKey(layout, e.key, dst);
+    }
+};
+
+const F64Spec = struct {
+    const Entry = FastF64Entry;
+    const Chunks = FastF64Chunks;
+    /// Neumaier sums depend on merge order: partials fold in `(work_item, sub)` order, identical for every `-j`.
+    const ordered = true;
+    const orderValue = fastF64OrderValue;
+    const acc = fastF64EntryAcc;
+    const writeKey = writeFastF64FixedKey;
+
+    inline fn parts(ws: *const WorkerState) []const Chunks {
+        return ws.f64_parts;
+    }
+    inline fn hash(e: Entry) u64 {
+        return hashF64Key(e.key, e.isNull());
+    }
+    inline fn sameKey(a: Entry, b: Entry) bool {
+        return a.key == b.key and a.isNull() == b.isNull();
+    }
+    inline fn first(e: Entry) u32 {
+        return e.first();
+    }
+    inline fn merge(dst: *Entry, src: Entry) error{DirectFoldFallback}!void {
+        dst.first_and_null = Entry.packFirstNull(@min(dst.first(), src.first()), src.isNull());
+        dst.count += src.count;
+        if (src.agg_count == 0) return;
+        if (dst.agg_count == 0) dst.fsum = src.fsum else dst.fsum.merge(src.fsum);
+        dst.agg_count += src.agg_count;
+    }
+};
+
+/// Folds every worker's partials for partition `part_idx` into `entries`; returns the group count.
+fn mergePartition(
+    comptime S: type,
     a: std.mem.Allocator,
     slots: *[]u32,
-    entries: *[]FastEntry,
+    entries: *[]S.Entry,
+    nodes: *std.ArrayList(*const S.Chunks.Node),
     worker_states: []const WorkerState,
     part_idx: usize,
 ) !usize {
+    const Node = S.Chunks.Node;
+    nodes.clearRetainingCapacity();
+    for (worker_states) |*ws| {
+        var cur = S.parts(ws)[part_idx].head;
+        while (cur) |node| : (cur = node.next) try nodes.append(a, node);
+    }
+    if (S.ordered) std.mem.sort(*const Node, nodes.items, {}, struct {
+        fn lessThan(_: void, x: *const Node, y: *const Node) bool {
+            return if (x.item != y.item) x.item < y.item else x.sub < y.sub;
+        }
+    }.lessThan);
+
     var len: usize = 0;
     @memset(slots.*, 0);
-    for (worker_states) |*ws| {
-        var cur = ws.fast_parts[part_idx].head;
-        while (cur) |node| {
-            for (node.items[0..node.len]) |item| {
-                if (len * 2 >= slots.*.len) {
-                    try growFastMergeTable(a, slots, entries, len);
-                }
-                const mask = slots.*.len - 1;
-                var slot: usize = @intCast(mix64(item.key) & mask);
-                while (true) {
-                    const idx1 = slots.*[slot];
-                    if (idx1 == 0) {
-                        entries.*[len] = item;
-                        slots.*[slot] = @intCast(len + 1);
-                        len += 1;
-                        break;
-                    }
-                    const dst = &entries.*[idx1 - 1];
-                    if (dst.key == item.key) {
-                        const r0 = @addWithOverflow(dst.lane0, item.lane0);
-                        const r1 = @addWithOverflow(dst.lane1, item.lane1);
-                        if (r0[1] != 0 or r1[1] != 0) return error.DirectFoldFallback;
-                        dst.first = @min(dst.first, item.first);
-                        dst.count += item.count;
-                        dst.lane0 = r0[0];
-                        dst.lane1 = r1[0];
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
+    for (nodes.items) |node| for (node.items[0..node.len]) |item| {
+        if (len * 2 >= slots.*.len) try growMergeTable(S, a, slots, entries, len);
+        const mask = slots.*.len - 1;
+        var slot: usize = @intCast(S.hash(item) & mask);
+        while (true) : (slot = (slot + 1) & mask) {
+            const idx1 = slots.*[slot];
+            if (idx1 == 0) {
+                entries.*[len] = item;
+                slots.*[slot] = @intCast(len + 1);
+                len += 1;
+                break;
             }
-            cur = node.next;
+            const dst = &entries.*[idx1 - 1];
+            if (S.sameKey(dst.*, item)) {
+                try S.merge(dst, item);
+                break;
+            }
         }
-    }
+    };
     return len;
 }
 
-fn growFastMergeTable(
-    a: std.mem.Allocator,
-    slots: *[]u32,
-    entries: *[]FastEntry,
-    len: usize,
-) !void {
+fn growMergeTable(comptime S: type, a: std.mem.Allocator, slots: *[]u32, entries: *[]S.Entry, len: usize) !void {
     const new_slots_len = slots.*.len * 2;
     const new_slots = try a.alloc(u32, new_slots_len);
     errdefer a.free(new_slots);
     @memset(new_slots, 0);
     if (new_slots_len / 2 > entries.*.len) {
-        const new_entries = try a.alloc(FastEntry, new_slots_len / 2);
+        const new_entries = try a.alloc(S.Entry, new_slots_len / 2);
         @memcpy(new_entries[0..len], entries.*[0..len]);
         a.free(entries.*);
         entries.* = new_entries;
     }
     const mask = new_slots_len - 1;
     for (entries.*[0..len], 0..) |e, i| {
-        var slot: usize = @intCast(mix64(e.key) & mask);
+        var slot: usize = @intCast(S.hash(e) & mask);
         while (new_slots[slot] != 0) slot = (slot + 1) & mask;
         new_slots[slot] = @intCast(i + 1);
     }
@@ -1483,95 +1517,129 @@ fn growFastMergeTable(
     slots.* = new_slots;
 }
 
-fn fastF64NodeLessThan(_: void, a: *const FastF64Chunks.Node, b: *const FastF64Chunks.Node) bool {
-    if (a.item != b.item) return a.item < b.item;
-    return a.sub < b.sub;
-}
+const Phase2 = struct { slots: []MergedSlot, accs: []expr_agg.Accumulator };
 
-fn mergeFastF64Partition(
-    a: std.mem.Allocator,
-    slots: *[]u32,
-    entries: *[]FastF64Entry,
-    nodes_buf: *std.ArrayList(*const FastF64Chunks.Node),
-    worker_states: []const WorkerState,
-    part_idx: usize,
-) !usize {
-    nodes_buf.clearRetainingCapacity();
-    for (worker_states) |*ws| {
-        var cur = ws.f64_parts[part_idx].head;
-        while (cur) |node| {
-            try nodes_buf.append(a, node);
-            cur = node.next;
+/// Phase 2: tasks claim partitions, merge each across workers, and keep either a top-k heap or every group.
+/// The survivors become fixed-width keys plus accumulators for the shared row builder.
+fn runPhase2(
+    comptime S: type,
+    scratch: std.mem.Allocator,
+    ca: std.mem.Allocator,
+    layout: *const Layout,
+    outputs: []const BoundOutputColumn,
+    args: MultiAggArgs,
+    w_states: []WorkerState,
+    ready: *usize,
+    merge_workers: usize,
+) !Phase2 {
+    const Heap = FastHeap(S);
+    const heap_init: Heap = .{
+        .cap = layout.keep_limit orelse 0,
+        .layout = layout,
+        .outputs = outputs,
+        .order_keys = args.result_order.keys,
+    };
+    const Task = struct {
+        heap: Heap,
+        worker_states: []const WorkerState,
+        n_parts: usize,
+        cursor: *std.atomic.Value(usize),
+        child_alloc: std.mem.Allocator,
+        all_groups: std.ArrayList(S.Entry) = .empty,
+        groups_seen: usize = 0,
+        err: ?anyerror = null,
+
+        fn deinit(t: *@This()) void {
+            t.heap.items.deinit(t.child_alloc);
+            t.heap.items = .empty;
+            t.all_groups.deinit(t.child_alloc);
+            t.all_groups = .empty;
         }
-    }
-    // Sort partial chunk nodes into deterministic (work_item, sub) order across all -j values.
-    std.mem.sort(*const FastF64Chunks.Node, nodes_buf.items, {}, fastF64NodeLessThan);
 
-    var len: usize = 0;
-    @memset(slots.*, 0);
-    for (nodes_buf.items) |node| {
-        for (node.items[0..node.len]) |item| {
-            if (len * 2 >= slots.*.len) {
-                try growFastF64MergeTable(a, slots, entries, len);
-            }
-            const mask = slots.*.len - 1;
-            const item_null = item.isNull();
-            var slot: usize = @intCast(hashF64Key(item.key, item_null) & mask);
+        fn runTask(t: *@This()) void {
+            t.mergeClaimed() catch |e| {
+                t.err = e;
+            };
+        }
+
+        fn mergeClaimed(t: *@This()) !void {
+            const a = t.child_alloc;
+            var slots = try a.alloc(u32, merge_init_slots);
+            defer a.free(slots);
+            var entries = try a.alloc(S.Entry, merge_init_slots / 2);
+            defer a.free(entries);
+            var nodes: std.ArrayList(*const S.Chunks.Node) = .empty;
+            defer nodes.deinit(a);
             while (true) {
-                const idx1 = slots.*[slot];
-                if (idx1 == 0) {
-                    entries.*[len] = item;
-                    slots.*[slot] = @intCast(len + 1);
-                    len += 1;
-                    break;
-                }
-                const dst = &entries.*[idx1 - 1];
-                if (dst.key == item.key and dst.isNull() == item_null) {
-                    const new_first = @min(dst.first(), item.first());
-                    dst.first_and_null = FastF64Entry.packFirstNull(new_first, item_null);
-                    dst.count += item.count;
-                    if (item.agg_count > 0) {
-                        if (dst.agg_count == 0) {
-                            dst.fsum = item.fsum;
-                            dst.agg_count = item.agg_count;
-                        } else {
-                            dst.fsum.merge(item.fsum);
-                            dst.agg_count += item.agg_count;
-                        }
-                    }
-                    break;
-                }
-                slot = (slot + 1) & mask;
+                const pid = t.cursor.fetchAdd(1, .monotonic);
+                if (pid >= t.n_parts) return;
+                const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid);
+                t.groups_seen += len;
+                if (t.heap.layout.keep_limit == null) {
+                    try t.all_groups.appendSlice(a, entries[0..len]);
+                } else for (entries[0..len]) |item| try t.heap.offer(a, item);
             }
         }
-    }
-    return len;
-}
+    };
 
-fn growFastF64MergeTable(
-    a: std.mem.Allocator,
-    slots: *[]u32,
-    entries: *[]FastF64Entry,
-    len: usize,
-) !void {
-    const new_slots_len = slots.*.len * 2;
-    const new_slots = try a.alloc(u32, new_slots_len);
-    errdefer a.free(new_slots);
-    @memset(new_slots, 0);
-    if (new_slots_len / 2 > entries.*.len) {
-        const new_entries = try a.alloc(FastF64Entry, new_slots_len / 2);
-        @memcpy(new_entries[0..len], entries.*[0..len]);
-        a.free(entries.*);
-        entries.* = new_entries;
+    var cursor = std.atomic.Value(usize).init(0);
+    const tasks = try scratch.alloc(Task, merge_workers);
+    for (tasks) |*t| t.* = .{
+        .heap = heap_init,
+        .worker_states = w_states,
+        .n_parts = S.parts(&w_states[0]).len,
+        .cursor = &cursor,
+        .child_alloc = ca,
+    };
+    defer for (tasks) |*t| t.deinit();
+    if (tasks.len == 1 or !spawn_util.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.runTask)) {
+        for (tasks) |*t| t.runTask();
     }
-    const mask = new_slots_len - 1;
-    for (entries.*[0..len], 0..) |e, i| {
-        var slot: usize = @intCast(hashF64Key(e.key, e.isNull()) & mask);
-        while (new_slots[slot] != 0) slot = (slot + 1) & mask;
-        new_slots[slot] = @intCast(i + 1);
+    for (tasks) |t| if (t.err) |e| return e;
+
+    // Release Phase 1 partial slabs before materializing the merged output buffers.
+    for (w_states[0..ready.*]) |*ws| ws.deinit();
+    ready.* = 0;
+
+    var final_heap = heap_init;
+    defer final_heap.items.deinit(ca);
+    var n_groups: usize = 0;
+    if (layout.keep_limit != null) {
+        for (tasks) |t| for (t.heap.items.items) |item| try final_heap.offer(ca, item);
+        std.mem.sortUnstable(S.Entry, final_heap.items.items, &final_heap, Heap.before);
+        n_groups = final_heap.items.items.len;
+    } else for (tasks) |t| {
+        n_groups += t.groups_seen;
     }
-    a.free(slots.*);
-    slots.* = new_slots;
+
+    const out: Phase2 = .{
+        .slots = try scratch.alloc(MergedSlot, n_groups),
+        .accs = try scratch.alloc(expr_agg.Accumulator, n_groups * layout.calls.len),
+    };
+    const key_bytes = try scratch.alloc(u8, n_groups * layout.key_stride_fixed);
+    const Emit = struct {
+        fn groups(lay: *const Layout, o: Phase2, kb: []u8, start: usize, src: []const S.Entry) void {
+            const calls_len = lay.calls.len;
+            for (src, start..) |e, gi| {
+                const key = kb[gi * lay.key_stride_fixed ..][0..lay.key_stride_fixed];
+                S.writeKey(lay, e, key);
+                for (o.accs[gi * calls_len ..][0..calls_len], 0..) |*acc, ci| acc.* = S.acc(lay, e, ci);
+                o.slots[gi] = .{ .key = key, .first = S.first(e), .idx = gi * calls_len };
+            }
+        }
+    };
+    if (layout.keep_limit != null) {
+        Emit.groups(layout, out, key_bytes, 0, final_heap.items.items);
+    } else {
+        var gi: usize = 0;
+        for (tasks) |*t| {
+            Emit.groups(layout, out, key_bytes, gi, t.all_groups.items);
+            gi += t.all_groups.items.len;
+            t.deinit();
+        }
+        if (!args.unordered) try sortSlotsByFirst(scratch, out.slots, w_states.len);
+    }
+    return out;
 }
 
 fn partitionCount(rows: usize, entry_bytes: usize) usize {
@@ -1776,275 +1844,12 @@ fn runCharged(
     const rem_avail = ledger.available();
     const budget_merge_cap = @max(@as(usize, 1), rem_avail / @max(@as(usize, 1), per_merge *| 2));
     const merge_workers = @max(1, @min(@min(requested_workers, n_parts), budget_merge_cap));
-    var cursor = std.atomic.Value(usize).init(0);
-
-    var kept_slots: []MergedSlot = &.{};
-    var accs: []expr_agg.Accumulator = &.{};
-
-    if (table_kind == .fast_int) {
-        const Task = struct {
-            layout: *const Layout,
-            outputs: []const BoundOutputColumn,
-            order_keys: []const expr_ast.OrderKey,
-            worker_states: []const WorkerState,
-            n_parts: usize,
-            cursor: *std.atomic.Value(usize),
-            child_alloc: std.mem.Allocator,
-            keep_limit: ?usize,
-            heap_items: std.ArrayList(FastEntry) = .empty,
-            all_groups: std.ArrayList(FastEntry) = .empty,
-            groups_seen: usize = 0,
-            err: ?anyerror = null,
-
-            fn deinit(t: *@This()) void {
-                t.heap_items.deinit(t.child_alloc);
-                t.heap_items = .empty;
-                t.all_groups.deinit(t.child_alloc);
-                t.all_groups = .empty;
-            }
-
-            fn runTask(t: *@This()) void {
-                var slots = t.child_alloc.alloc(u32, merge_init_slots) catch |e| {
-                    t.err = e;
-                    return;
-                };
-                defer t.child_alloc.free(slots);
-                var entries = t.child_alloc.alloc(FastEntry, merge_init_slots / 2) catch |e| {
-                    t.err = e;
-                    return;
-                };
-                defer t.child_alloc.free(entries);
-                var heap: FastHeap(FastEntry) = .{
-                    .cap = t.keep_limit orelse 0,
-                    .layout = t.layout,
-                    .outputs = t.outputs,
-                    .order_keys = t.order_keys,
-                };
-                defer heap.items.deinit(t.child_alloc);
-                while (true) {
-                    const pid = t.cursor.fetchAdd(1, .monotonic);
-                    if (pid >= t.n_parts) break;
-                    const len = mergeFastPartition(t.child_alloc, &slots, &entries, t.worker_states, pid) catch |e| {
-                        t.err = e;
-                        return;
-                    };
-                    t.groups_seen += len;
-                    if (t.keep_limit != null) {
-                        for (entries[0..len]) |item| {
-                            heap.offer(t.child_alloc, item) catch |e| {
-                                t.err = e;
-                                return;
-                            };
-                        }
-                    } else {
-                        t.all_groups.appendSlice(t.child_alloc, entries[0..len]) catch |e| {
-                            t.err = e;
-                            return;
-                        };
-                    }
-                }
-                t.heap_items = heap.items;
-                heap.items = .empty;
-            }
-        };
-
-        const tasks = try scratch.alloc(Task, merge_workers);
-        for (tasks) |*t| t.* = .{
-            .layout = &layout,
-            .outputs = outputs,
-            .order_keys = args.result_order.keys,
-            .worker_states = w_states,
-            .n_parts = n_parts,
-            .cursor = &cursor,
-            .child_alloc = ca,
-            .keep_limit = layout.keep_limit,
-        };
-        defer for (tasks) |*t| t.deinit();
-        if (tasks.len == 1 or !spawn_util.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.runTask)) {
-            for (tasks) |*t| t.runTask();
-        }
-        for (tasks) |t| if (t.err) |e| return e;
-
-        // Release Phase 1 partial slabs before materializing the merged output buffers.
-        for (w_states[0..ready]) |*ws| ws.deinit();
-        ready = 0;
-
-        var total_groups: usize = 0;
-        for (tasks) |t| total_groups += t.groups_seen;
-
-        if (layout.keep_limit) |keep_lim| {
-            var final_heap: FastHeap(FastEntry) = .{
-                .cap = keep_lim,
-                .layout = &layout,
-                .outputs = outputs,
-                .order_keys = args.result_order.keys,
-            };
-            defer final_heap.items.deinit(ca);
-            for (tasks) |t| for (t.heap_items.items) |item| try final_heap.offer(ca, item);
-            const winners = final_heap.items.items;
-            std.mem.sortUnstable(FastEntry, winners, &final_heap, FastHeap(FastEntry).before);
-
-            kept_slots = try scratch.alloc(MergedSlot, winners.len);
-            accs = try scratch.alloc(expr_agg.Accumulator, winners.len * calls.len);
-            const key_bytes = try scratch.alloc(u8, winners.len * layout.key_stride_fixed);
-            for (winners, kept_slots, 0..) |e, *slot, gi| {
-                const kb = key_bytes[gi * layout.key_stride_fixed ..][0..layout.key_stride_fixed];
-                writeFastFixedKey(&layout, e.key, kb);
-                const acc_base = gi * calls.len;
-                for (0..calls.len) |ci| accs[acc_base + ci] = fastEntryAcc(&layout, e, ci);
-                slot.* = .{ .key = kb, .first = e.first, .idx = acc_base };
-            }
-        } else {
-            kept_slots = try scratch.alloc(MergedSlot, total_groups);
-            accs = try scratch.alloc(expr_agg.Accumulator, total_groups * calls.len);
-            const key_bytes = try scratch.alloc(u8, total_groups * layout.key_stride_fixed);
-            var gi: usize = 0;
-            for (tasks) |*t| {
-                for (t.all_groups.items) |e| {
-                    const kb = key_bytes[gi * layout.key_stride_fixed ..][0..layout.key_stride_fixed];
-                    writeFastFixedKey(&layout, e.key, kb);
-                    const acc_base = gi * calls.len;
-                    for (0..calls.len) |ci| accs[acc_base + ci] = fastEntryAcc(&layout, e, ci);
-                    kept_slots[gi] = .{ .key = kb, .first = e.first, .idx = acc_base };
-                    gi += 1;
-                }
-                t.deinit();
-            }
-            if (!args.unordered) try sortSlotsByFirst(scratch, kept_slots, workers);
-        }
-    } else {
-        const Task = struct {
-            layout: *const Layout,
-            outputs: []const BoundOutputColumn,
-            order_keys: []const expr_ast.OrderKey,
-            worker_states: []const WorkerState,
-            n_parts: usize,
-            cursor: *std.atomic.Value(usize),
-            child_alloc: std.mem.Allocator,
-            keep_limit: ?usize,
-            heap_items: std.ArrayList(FastF64Entry) = .empty,
-            all_groups: std.ArrayList(FastF64Entry) = .empty,
-            groups_seen: usize = 0,
-            err: ?anyerror = null,
-
-            fn deinit(t: *@This()) void {
-                t.heap_items.deinit(t.child_alloc);
-                t.heap_items = .empty;
-                t.all_groups.deinit(t.child_alloc);
-                t.all_groups = .empty;
-            }
-
-            fn runTask(t: *@This()) void {
-                var slots = t.child_alloc.alloc(u32, merge_init_slots) catch |e| {
-                    t.err = e;
-                    return;
-                };
-                defer t.child_alloc.free(slots);
-                var entries = t.child_alloc.alloc(FastF64Entry, merge_init_slots / 2) catch |e| {
-                    t.err = e;
-                    return;
-                };
-                defer t.child_alloc.free(entries);
-                var nodes_buf: std.ArrayList(*const FastF64Chunks.Node) = .empty;
-                defer nodes_buf.deinit(t.child_alloc);
-                var heap: FastHeap(FastF64Entry) = .{
-                    .cap = t.keep_limit orelse 0,
-                    .layout = t.layout,
-                    .outputs = t.outputs,
-                    .order_keys = t.order_keys,
-                };
-                defer heap.items.deinit(t.child_alloc);
-                while (true) {
-                    const pid = t.cursor.fetchAdd(1, .monotonic);
-                    if (pid >= t.n_parts) break;
-                    const len = mergeFastF64Partition(t.child_alloc, &slots, &entries, &nodes_buf, t.worker_states, pid) catch |e| {
-                        t.err = e;
-                        return;
-                    };
-                    t.groups_seen += len;
-                    if (t.keep_limit != null) {
-                        for (entries[0..len]) |item| {
-                            heap.offer(t.child_alloc, item) catch |e| {
-                                t.err = e;
-                                return;
-                            };
-                        }
-                    } else {
-                        t.all_groups.appendSlice(t.child_alloc, entries[0..len]) catch |e| {
-                            t.err = e;
-                            return;
-                        };
-                    }
-                }
-                t.heap_items = heap.items;
-                heap.items = .empty;
-            }
-        };
-
-        const tasks = try scratch.alloc(Task, merge_workers);
-        for (tasks) |*t| t.* = .{
-            .layout = &layout,
-            .outputs = outputs,
-            .order_keys = args.result_order.keys,
-            .worker_states = w_states,
-            .n_parts = n_parts,
-            .cursor = &cursor,
-            .child_alloc = ca,
-            .keep_limit = layout.keep_limit,
-        };
-        defer for (tasks) |*t| t.deinit();
-        if (tasks.len == 1 or !spawn_util.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.runTask)) {
-            for (tasks) |*t| t.runTask();
-        }
-        for (tasks) |t| if (t.err) |e| return e;
-
-        for (w_states[0..ready]) |*ws| ws.deinit();
-        ready = 0;
-
-        var total_groups: usize = 0;
-        for (tasks) |t| total_groups += t.groups_seen;
-
-        if (layout.keep_limit) |keep_lim| {
-            var final_heap: FastHeap(FastF64Entry) = .{
-                .cap = keep_lim,
-                .layout = &layout,
-                .outputs = outputs,
-                .order_keys = args.result_order.keys,
-            };
-            defer final_heap.items.deinit(ca);
-            for (tasks) |t| for (t.heap_items.items) |item| try final_heap.offer(ca, item);
-            const winners = final_heap.items.items;
-            std.mem.sortUnstable(FastF64Entry, winners, &final_heap, FastHeap(FastF64Entry).before);
-
-            kept_slots = try scratch.alloc(MergedSlot, winners.len);
-            accs = try scratch.alloc(expr_agg.Accumulator, winners.len * calls.len);
-            const key_bytes = try scratch.alloc(u8, winners.len * layout.key_stride_fixed);
-            for (winners, kept_slots, 0..) |e, *slot, gi| {
-                const kb = key_bytes[gi * layout.key_stride_fixed ..][0..layout.key_stride_fixed];
-                writeFastF64FixedKey(&layout, e, kb);
-                const acc_base = gi * calls.len;
-                for (0..calls.len) |ci| accs[acc_base + ci] = fastF64EntryAcc(&layout, e, ci);
-                slot.* = .{ .key = kb, .first = e.first(), .idx = acc_base };
-            }
-        } else {
-            kept_slots = try scratch.alloc(MergedSlot, total_groups);
-            accs = try scratch.alloc(expr_agg.Accumulator, total_groups * calls.len);
-            const key_bytes = try scratch.alloc(u8, total_groups * layout.key_stride_fixed);
-            var gi: usize = 0;
-            for (tasks) |*t| {
-                for (t.all_groups.items) |e| {
-                    const kb = key_bytes[gi * layout.key_stride_fixed ..][0..layout.key_stride_fixed];
-                    writeFastF64FixedKey(&layout, e, kb);
-                    const acc_base = gi * calls.len;
-                    for (0..calls.len) |ci| accs[acc_base + ci] = fastF64EntryAcc(&layout, e, ci);
-                    kept_slots[gi] = .{ .key = kb, .first = e.first(), .idx = acc_base };
-                    gi += 1;
-                }
-                t.deinit();
-            }
-            if (!args.unordered) try sortSlotsByFirst(scratch, kept_slots, workers);
-        }
-    }
+    const merged = switch (table_kind) {
+        .fast_int => try runPhase2(IntSpec, scratch, ca, &layout, outputs, args, w_states, &ready, merge_workers),
+        .fast_f64 => try runPhase2(F64Spec, scratch, ca, &layout, outputs, args, w_states, &ready, merge_workers),
+    };
+    const kept_slots = merged.slots;
+    const accs = merged.accs;
     const t2 = nowMonoNs();
 
     const key_types = try scratch.alloc(KeyType, keys.len);

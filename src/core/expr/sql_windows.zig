@@ -90,18 +90,6 @@ const PassB = struct {
     calls: std.ArrayList(usize) = .empty,
 };
 
-/// A binary operator as written, and how tightly it binds, by the C unparser's own table (`binop_prec`).
-const Operator = struct { text: []const u8, prec: u8 };
-
-/// The precedence of what binds to nothing: a name, a literal, a call, anything already in parentheses.
-const atom: u8 = std.math.maxInt(u8);
-
-/// Lowered text and how tightly its outermost operator binds.
-const Piece = struct { text: []const u8, prec: u8 = atom };
-
-/// One operator of a chain and its right operand.
-const Link = struct { op: Operator, right: Piece };
-
 const Builder = struct {
     arena: std.mem.Allocator,
     lp: *c.arena_t,
@@ -172,114 +160,93 @@ const Builder = struct {
         return self.windowed.contains(root);
     }
 
-    /// `node` for the final query: a window call its column, a window-free expression its input column, and an
-    /// operation on those rebuilt around them.
-    fn lower(self: *Builder, node: *c.LpNode) Error!Piece {
+    /// `node`, a clone marked by `mark`, rewritten in place for the final query: a window call becomes its column, a
+    /// window-free expression its input column, and an operation on those keeps its shape around them.
+    fn lower(self: *Builder, node: *c.LpNode) Error!void {
         if (!self.guard.ok()) return sql_parser.stackRefusal();
         if (node.kind == c.LP_RESULT_COLUMN) return self.lower(node.u.result_column.expr orelse return error.SqlParseError);
         if (node.kind == c.LP_EXPR_FUNCTION and node.u.function.over != null) {
             for (self.planned.items) |p| {
                 const equal = c.lp_node_equal(p.node, node);
                 if (equal < 0) return error.OutOfMemory;
-                if (equal != 0) return .{ .text = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{p.name}) };
+                if (equal != 0) return self.become(node, p.name);
             }
+            // Kept as written: a later call of the same window is compared with it.
+            const kept = c.lp_node_clone(self.lp, node) orelse return error.OutOfMemory;
             const name = try self.window(node);
-            try self.planned.append(self.arena, .{ .node = node, .name = name });
-            return .{ .text = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{name}) };
+            try self.planned.append(self.arena, .{ .node = kept, .name = name });
+            return self.become(node, name);
         }
-        if (!self.windowed.contains(node)) return .{ .text = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{try self.input(try self.unparse(node))}) };
+        if (!self.windowed.contains(node)) return self.become(node, try self.input(try self.unparse(node)));
         switch (node.kind) {
-            c.LP_EXPR_BINARY_OP => return self.arithmetic(node),
+            c.LP_EXPR_BINARY_OP => {
+                for ((try self.spine(node, false)).items) |n| switch (n.u.binary.op) {
+                    c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_DIV, c.LP_OP_MOD, c.LP_OP_CONCAT => {},
+                    else => return self.why.set("a window function inside this operation is not supported", .{}),
+                };
+                return self.chain(node, false);
+            },
             c.LP_EXPR_UNARY_OP => {
                 if (node.u.unary.op != c.LP_UOP_MINUS) return self.why.set("a window function inside this operation is not supported", .{});
-                const inner = try self.operand(node.u.unary.operand orelse return error.SqlParseError);
-                return .{ .text = try std.fmt.allocPrint(self.arena, "(-{s})", .{try self.within(inner, atom)}) };
+                return self.operand(node.u.unary.operand orelse return error.SqlParseError);
             },
             c.LP_EXPR_FUNCTION => {
                 const f = node.u.function;
                 if (f.distinct != 0 or f.filter != null or f.order_by.count != 0) return self.why.set("a window function inside this call is not supported", .{});
-                var args: std.ArrayList(u8) = .empty;
-                for (0..@intCast(f.args.count)) |i| {
-                    if (i > 0) try args.appendSlice(self.arena, ", ");
-                    try args.appendSlice(self.arena, (try self.operand(f.args.items[i] orelse return error.SqlParseError)).text);
-                }
-                return .{ .text = try std.fmt.allocPrint(self.arena, "{s}({s})", .{ std.mem.span(f.name), args.items }) };
+                for (0..@intCast(f.args.count)) |i| try self.operand(f.args.items[i] orelse return error.SqlParseError);
             },
-            c.LP_EXPR_CAST => return .{ .text = try std.fmt.allocPrint(self.arena, "CAST({s} AS {s})", .{
-                (try self.operand(node.u.cast.expr orelse return error.SqlParseError)).text,
-                std.mem.span(node.u.cast.type_name),
-            }) },
+            c.LP_EXPR_CAST => return self.operand(node.u.cast.expr orelse return error.SqlParseError),
             else => return self.why.set("a window function inside this expression is not supported", .{}),
         }
     }
 
     /// An operand of an operation: a literal stays in place, anything else is lowered.
-    fn operand(self: *Builder, node: *c.LpNode) Error!Piece {
+    fn operand(self: *Builder, node: *c.LpNode) Error!void {
         switch (node.kind) {
-            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => return .{ .text = try self.unparse(node) },
-            else => return self.lower(node),
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => {},
+            else => try self.lower(node),
         }
     }
 
-    /// `piece` as an operand of an operator that binds as tightly as `prec`: in parentheses where it binds looser.
-    fn within(self: *Builder, piece: Piece, prec: u8) Error![]const u8 {
-        return if (piece.prec < prec) std.fmt.allocPrint(self.arena, "({s})", .{piece.text}) else piece.text;
+    /// `node` replaced by a reference to the column `name` of the last file.
+    fn become(self: *Builder, node: *c.LpNode, name: []const u8) Error!void {
+        const ref: *c.LpNode = c.lp_node_alloc(self.lp, c.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+        const z = try self.arena.dupeSentinel(u8, name, 0);
+        ref.u.column_ref.column = c.lp_strdup(self.lp, z.ptr) orelse return error.OutOfMemory;
+        ref.u.column_ref.quoted = c.LP_QUOTED_COLUMN;
+        node.* = ref.*;
     }
 
-    /// An operation with a window call in it: `a + b * c + ...`. The parser builds a chain of operators left-deep without
-    /// growing its own stack, so the left spine is followed in a loop (each operation's own checks first, as a recursion
-    /// makes them), and each right operand is lowered where its turn comes. The text is written once, front to back.
-    fn arithmetic(self: *Builder, top: *c.LpNode) Error!Piece {
-        var spine: std.ArrayList(*c.LpNode) = .empty;
-        var links: std.ArrayList(Link) = .empty;
+    /// The operators of the chain `top` heads: the parser builds a run of operators left-deep without growing its own
+    /// stack, so its left spine is followed in a loop. `logic`: the run is of AND and OR; else of windowed operations.
+    fn spine(self: *Builder, top: *c.LpNode, logic: bool) Error!std.ArrayList(*c.LpNode) {
+        var out: std.ArrayList(*c.LpNode) = .empty;
         var node = top;
-        const bottom: *c.LpNode = while (true) {
-            const b = node.u.binary;
-            const op: Operator = switch (b.op) {
-                c.LP_OP_ADD => .{ .text = "+", .prec = 8 },
-                c.LP_OP_SUB => .{ .text = "-", .prec = 8 },
-                c.LP_OP_MUL => .{ .text = "*", .prec = 9 },
-                c.LP_OP_DIV => .{ .text = "/", .prec = 9 },
-                c.LP_OP_MOD => .{ .text = "%", .prec = 9 },
-                c.LP_OP_CONCAT => .{ .text = "||", .prec = 10 },
-                else => return self.why.set("a window function inside this operation is not supported", .{}),
-            };
-            try spine.append(self.arena, node);
-            try links.append(self.arena, .{ .op = op, .right = undefined });
-            const left: *c.LpNode = b.left orelse return error.SqlParseError;
-            if (left.kind == c.LP_EXPR_BINARY_OP and self.windowed.contains(left)) node = left else break left;
-        };
-        const base = try self.operand(bottom);
-        var i = spine.items.len;
+        while (true) {
+            try out.append(self.arena, node);
+            const left: *c.LpNode = node.u.binary.left orelse return error.SqlParseError;
+            if (left.kind != c.LP_EXPR_BINARY_OP) break;
+            const more = if (logic)
+                left.u.binary.op == c.LP_OP_AND or left.u.binary.op == c.LP_OP_OR
+            else
+                self.windowed.contains(left);
+            if (!more) break;
+            node = left;
+        }
+        return out;
+    }
+
+    /// The chain `top` heads lowered front to back, as it is read: its first operand, then each right operand.
+    fn chain(self: *Builder, top: *c.LpNode, logic: bool) Error!void {
+        const nodes = (try self.spine(top, logic)).items;
+        const first = nodes[nodes.len - 1].u.binary.left orelse return error.SqlParseError;
+        if (logic) try self.predicate(first) else try self.operand(first);
+        var i = nodes.len;
         while (i > 0) {
             i -= 1;
-            links.items[i].right = try self.operand(spine.items[i].u.binary.right orelse return error.SqlParseError);
+            const right = nodes[i].u.binary.right orelse return error.SqlParseError;
+            if (logic) try self.predicate(right) else try self.operand(right);
         }
-        std.mem.reverse(Link, links.items);
-        return self.flat(base, links.items);
-    }
-
-    /// `base`, then each link's operator and right operand in turn, with parentheses only where an operand binds looser
-    /// than the operator it meets: a left operand looser than its operator, a right one no tighter. That is the C
-    /// unparser's rule, so a run of one operator is a chain in the text, not one group of parentheses a link.
-    fn flat(self: *Builder, base: Piece, links: []const Link) Error!Piece {
-        var out: std.ArrayList(u8) = .empty;
-        // Which left operands wait in parentheses is known before anything is written: each opens at the front.
-        var opens: usize = 0;
-        var left = base.prec;
-        for (links) |link| {
-            if (left < link.op.prec) opens += 1;
-            left = link.op.prec;
-        }
-        try out.appendNTimes(self.arena, '(', opens);
-        try out.appendSlice(self.arena, base.text);
-        left = base.prec;
-        for (links) |link| {
-            if (left < link.op.prec) try out.append(self.arena, ')');
-            try out.print(self.arena, " {s} {s}", .{ link.op.text, try self.within(link.right, link.op.prec + 1) });
-            left = link.op.prec;
-        }
-        return .{ .text = out.items, .prec = left };
     }
 
     /// QUALIFY reads a name as DuckDB does: a column of the table first, else the last select item with that alias, whatever it is
@@ -325,81 +292,48 @@ const Builder = struct {
         }
     }
 
-    /// A QUALIFY predicate for the final query's WHERE: comparisons, AND / OR / NOT, IS NULL, BETWEEN and IN over lowered
-    /// operands. A window call, or a column the query reads, is a column of the last file.
-    fn predicate(self: *Builder, node: *c.LpNode) Error!Piece {
+    /// A QUALIFY predicate for the final query's WHERE, rewritten in place: comparisons, AND / OR / NOT, IS NULL,
+    /// BETWEEN and IN over lowered operands. A window call, or a column the query reads, is a column of the last file.
+    fn predicate(self: *Builder, node: *c.LpNode) Error!void {
         if (!self.guard.ok()) return sql_parser.stackRefusal();
         switch (node.kind) {
-            c.LP_EXPR_BINARY_OP => {
-                const b = node.u.binary;
-                const op: Operator = switch (b.op) {
-                    c.LP_OP_EQ => .{ .text = "=", .prec = 4 },
-                    c.LP_OP_NE => .{ .text = "<>", .prec = 4 },
-                    c.LP_OP_LT => .{ .text = "<", .prec = 4 },
-                    c.LP_OP_LE => .{ .text = "<=", .prec = 4 },
-                    c.LP_OP_GT => .{ .text = ">", .prec = 4 },
-                    c.LP_OP_GE => .{ .text = ">=", .prec = 4 },
-                    c.LP_OP_IS => .{ .text = "IS", .prec = 3 },
-                    c.LP_OP_ISNOT => .{ .text = "IS NOT", .prec = 3 },
-                    c.LP_OP_AND, c.LP_OP_OR => return self.logical(node),
-                    else => return self.operand(node),
-                };
-                const l = try self.operand(b.left orelse return error.SqlParseError);
-                const r = try self.operand(b.right orelse return error.SqlParseError);
-                return self.flat(l, &.{.{ .op = op, .right = r }});
+            c.LP_EXPR_BINARY_OP => switch (node.u.binary.op) {
+                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_IS, c.LP_OP_ISNOT => {
+                    try self.operand(node.u.binary.left orelse return error.SqlParseError);
+                    try self.operand(node.u.binary.right orelse return error.SqlParseError);
+                },
+                c.LP_OP_AND, c.LP_OP_OR => try self.chain(node, true),
+                else => try self.operand(node),
             },
             c.LP_EXPR_UNARY_OP => {
                 if (node.u.unary.op != c.LP_UOP_NOT) return self.operand(node);
-                const inner = try self.predicate(node.u.unary.operand orelse return error.SqlParseError);
-                return .{ .text = try std.fmt.allocPrint(self.arena, "(NOT {s})", .{try self.within(inner, atom)}) };
+                try self.predicate(node.u.unary.operand orelse return error.SqlParseError);
             },
             c.LP_EXPR_BETWEEN => {
                 const t = node.u.between;
-                return .{ .text = try std.fmt.allocPrint(self.arena, "({s} {s}BETWEEN {s} AND {s})", .{
-                    (try self.operand(t.expr orelse return error.SqlParseError)).text,
-                    if (t.is_not != 0) "NOT " else "",
-                    (try self.operand(t.low orelse return error.SqlParseError)).text,
-                    (try self.operand(t.high orelse return error.SqlParseError)).text,
-                }) };
+                try self.operand(t.expr orelse return error.SqlParseError);
+                try self.operand(t.low orelse return error.SqlParseError);
+                try self.operand(t.high orelse return error.SqlParseError);
             },
             c.LP_EXPR_IN => {
                 const t = node.u.in;
                 if (t.select != null) return self.why.set("a subquery in QUALIFY is not supported", .{});
-                var list: std.ArrayList(u8) = .empty;
-                for (0..@intCast(t.values.count)) |i| {
-                    if (i > 0) try list.appendSlice(self.arena, ", ");
-                    try list.appendSlice(self.arena, (try self.operand(t.values.items[i] orelse return error.SqlParseError)).text);
-                }
-                return .{ .text = try std.fmt.allocPrint(self.arena, "({s} {s}IN ({s}))", .{
-                    (try self.operand(t.expr orelse return error.SqlParseError)).text,
-                    if (t.is_not != 0) "NOT " else "",
-                    list.items,
-                }) };
+                for (0..@intCast(t.values.count)) |i| try self.operand(t.values.items[i] orelse return error.SqlParseError);
+                try self.operand(t.expr orelse return error.SqlParseError);
             },
-            else => return self.operand(node),
+            else => try self.operand(node),
         }
     }
 
-    /// A run of AND and OR: the left spine in a loop, as `arithmetic` follows an operator's.
-    fn logical(self: *Builder, top: *c.LpNode) Error!Piece {
-        var spine: std.ArrayList(*c.LpNode) = .empty;
-        var links: std.ArrayList(Link) = .empty;
-        var node = top;
-        const bottom: *c.LpNode = while (true) {
-            const b = node.u.binary;
-            try spine.append(self.arena, node);
-            try links.append(self.arena, .{ .op = if (b.op == c.LP_OP_AND) .{ .text = "AND", .prec = 2 } else .{ .text = "OR", .prec = 1 }, .right = undefined });
-            const left: *c.LpNode = b.left orelse return error.SqlParseError;
-            if (left.kind == c.LP_EXPR_BINARY_OP and (left.u.binary.op == c.LP_OP_AND or left.u.binary.op == c.LP_OP_OR)) node = left else break left;
-        };
-        const base = try self.predicate(bottom);
-        var i = spine.items.len;
-        while (i > 0) {
-            i -= 1;
-            links.items[i].right = try self.predicate(spine.items[i].u.binary.right orelse return error.SqlParseError);
+    /// `node` rewritten for the final query, unparsed; the user's own tree, which QUALIFY's aliases read, stays.
+    fn lowered(self: *Builder, node: *c.LpNode, comptime how: enum { value, predicate }) Error![]const u8 {
+        const copy: *c.LpNode = c.lp_node_clone(self.lp, node) orelse return error.OutOfMemory;
+        _ = try self.mark(copy);
+        switch (how) {
+            .value => try self.lower(copy),
+            .predicate => try self.predicate(copy),
         }
-        std.mem.reverse(Link, links.items);
-        return self.flat(base, links.items);
+        return self.unparse(copy);
     }
 
     fn literalInt(self: *Builder, node: ?*c.LpNode, what: []const u8) Error!u32 {
@@ -788,7 +722,7 @@ pub fn buildWith(
             null;
         const windowed = try b.mark(expr);
         any_window = any_window or windowed;
-        const lowered = (try b.lower(expr)).text;
+        const lowered = try b.lowered(expr, .value);
         const shown: []const u8 = if (alias) |al| al else if (windowed) return error.SelectAliasRequired else if (expr.kind == c.LP_EXPR_COLUMN_REF and
             expr.u.column_ref.table == null and expr.u.column_ref.schema == null)
             try quoteName(arena, std.mem.span(expr.u.column_ref.column))
@@ -821,7 +755,7 @@ pub fn buildWith(
         // DuckDB asks for a window function in the select list or in QUALIFY, one of them.
         const qualified = try b.mark(pexpr);
         if (!any_window and !qualified) return why.set("a window function must appear in the select list or in QUALIFY", .{});
-        where_text = (try b.predicate(pexpr)).text;
+        where_text = try b.lowered(pexpr, .predicate);
     }
 
     // The outer ORDER BY: a position or an output name stays, any other expression is read like a select item.
@@ -849,8 +783,7 @@ pub fn buildWith(
                 }
             }
             if (!named) {
-                _ = try b.mark(expr);
-                try tail.appendSlice(arena, (try b.lower(expr)).text);
+                try tail.appendSlice(arena, try b.lowered(expr, .value));
             }
             if (t.direction == c.LP_SORT_DESC) try tail.appendSlice(arena, " DESC");
             if (t.nulls == c.LP_SORT_ASC) try tail.appendSlice(arena, " NULLS FIRST") else if (t.nulls == c.LP_SORT_DESC) try tail.appendSlice(arena, " NULLS LAST");
@@ -910,7 +843,7 @@ test "QUALIFY is the final query's WHERE over the window columns, and a column o
     var why: Refusal = .{};
     const text: [:0]const u8 = "SELECT id, rank() OVER (PARTITION BY g ORDER BY v) AS r FROM t QUALIFY r <= 2 AND row_number() OVER (ORDER BY id) BETWEEN 1 AND 9 ORDER BY id LIMIT 3";
     const plan = try build(a, text, &why, &.{ "id", "g", "v" });
-    try std.testing.expectEqualStrings("\"w0\" <= 2 AND (\"w1\" BETWEEN 1 AND 9)", plan.final_where);
+    try std.testing.expectEqualStrings("\"w0\" <= 2 AND \"w1\" BETWEEN 1 AND 9", plan.final_where);
     try std.testing.expectEqual(@as(usize, 2), plan.passes.len);
     try std.testing.expect(std.mem.indexOf(u8, plan.final_tail, "LIMIT 3") != null);
     // `r` is a column of this table: QUALIFY reads the column, not the window call that is called `r`.
@@ -1063,8 +996,8 @@ test "operations on window calls are written with parentheses only where precede
         .{ sum ++ " - (" ++ rank ++ " - 1)", "\"w0\" - (\"w1\" - 1)" },
         .{ sum ++ " || " ++ rank ++ " + 1", "\"w0\" || \"w1\" + 1" },
         .{ sum ++ " + (" ++ rank ++ " + 1)", "\"w0\" + (\"w1\" + 1)" },
-        .{ "-(" ++ sum ++ " + 1)", "(-(\"w0\" + 1))" },
-        .{ "-" ++ sum ++ " * 2", "(-\"w0\") * 2" },
+        .{ "-(" ++ sum ++ " + 1)", "-(\"w0\" + 1)" },
+        .{ "-" ++ sum ++ " * 2", "-\"w0\" * 2" },
         .{ "abs(" ++ sum ++ " + 1) + " ++ rank, "abs(\"w0\" + 1) + \"w1\"" },
         .{ "CAST(" ++ sum ++ " + 1 AS DOUBLE) / " ++ rank, "CAST(\"w0\" + 1 AS DOUBLE) / \"w1\"" },
     }) |case| {
@@ -1077,8 +1010,8 @@ test "operations on window calls are written with parentheses only where precede
         .{ rank ++ " = 1 OR " ++ sum ++ " > 2 AND i < 5", "\"w1\" = 1 OR \"w0\" > 2 AND \"c0\" < 5" },
         .{ "(" ++ rank ++ " = 1 OR " ++ sum ++ " > 2) AND i < 5", "(\"w1\" = 1 OR \"w0\" > 2) AND \"c0\" < 5" },
         .{ rank ++ " = 1 AND (" ++ sum ++ " > 2 AND (i < 5 OR i > 9))", "\"w1\" = 1 AND (\"w0\" > 2 AND (\"c0\" < 5 OR \"c0\" > 9))" },
-        .{ "NOT (" ++ rank ++ " = 1 OR " ++ sum ++ " > 2)", "(NOT (\"w1\" = 1 OR \"w0\" > 2))" },
-        .{ rank ++ " BETWEEN 1 AND 3 OR " ++ rank ++ " + 1 > 2", "(\"w1\" BETWEEN 1 AND 3) OR \"w1\" + 1 > 2" },
+        .{ "NOT (" ++ rank ++ " = 1 OR " ++ sum ++ " > 2)", "NOT (\"w1\" = 1 OR \"w0\" > 2)" },
+        .{ rank ++ " BETWEEN 1 AND 3 OR " ++ rank ++ " + 1 > 2", "\"w1\" BETWEEN 1 AND 3 OR \"w1\" + 1 > 2" },
     }) |case| {
         var why: Refusal = .{};
         const plan = try build(a, try std.fmt.allocPrintSentinel(a, "SELECT i, " ++ sum ++ " AS t FROM t QUALIFY {s}", .{case[0]}, 0), &why, columns);

@@ -131,16 +131,15 @@ pub const Action = union(enum) {
     ntile_cardinality: struct {
         count_sql: []const u8,
         buckets: u32,
+        /// The outer query over the counts table, whose quoted path goes between these.
         outer_sql_prefix: []const u8,
         outer_sql_suffix: []const u8,
     },
     prefix_cutoff: struct {
         cutoff_sql: []const u8,
-        lead_col: []const u8,
-        lead_desc: bool,
-        sql_before_where: []const u8,
-        existing_where: []const u8,
-        sql_after_where: []const u8,
+        /// The query, filtered to its prefix: the cutoff's literal goes between these.
+        sql_before: []const u8,
+        sql_after: []const u8,
     },
 };
 
@@ -302,9 +301,9 @@ pub fn analyze(
 
     const first: ?Decision = tryRule2(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule7CountDistinct(arena, root, parser_text, provider, lp) orelse
-        tryRule4(arena, root, parser_text, provider) orelse
+        tryRule4(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule1(arena, root, parser_text, provider, lp, text_rewritten) orelse
-        tryRule3(arena, root, parser_text, provider);
+        tryRule3(arena, root, parser_text, provider, lp, text_rewritten);
     if (first) |d| if (d.rule != null) return d;
     // Rules 5 and 6 come last: they admit what an earlier rule declined, but never replace its reason with theirs.
     if (tryRule56(arena, root, parser_text, provider, lp)) |d| if (d.rule != null or first == null) return d;
@@ -2349,7 +2348,7 @@ fn tryRule1(
     if (!any_pushed) return decline("no_partition_constant_conjunct");
     if (residual_faults) return decline("outer_where_may_fault_reorder");
     q.u.select.where = residual;
-    const rewritten = std.mem.span(c.lp_ast_to_sql(q, lp) orelse return decline("out_of_memory"));
+    const rewritten = unparsed(arena, lp, q) orelse return decline("out_of_memory");
 
     return .{
         .rule = .window_partition_constant_predicate_pushdown,
@@ -3000,24 +2999,7 @@ fn tryRule2(
     var outer: Rule2Outer = .{ .arena = arena, .lp = lp, .schema = union_schema, .gb_synth = gb_synth };
     outer.aggs = agg_subst;
     outer.agg_nodes = agg_nodes;
-    for (os_items, 0..) |it, i| {
-        const rc: *c.LpNode = qs.result_columns.items[i];
-        if (rc.u.result_column.alias == null)
-            rc.u.result_column.alias = lpStr(arena, lp, it.out_name) orelse return oom;
-        if (!outer.run(rc.u.result_column.expr)) return decline("unsupported_syntax");
-    }
-    for (0..@intCast(qs.order_by.count)) |i| {
-        const oe: *c.LpNode = qs.order_by.items[i].*.u.order_term.expr;
-        // A bare name that is an outer alias reads that item, as the planner resolves it, and stays.
-        if (oe.kind == c.LP_EXPR_COLUMN_REF and oe.u.column_ref.table == null) {
-            const name = spanOrEmpty(oe.u.column_ref.column);
-            if (for (os_items) |it| {
-                if (it.explicit_alias and std.ascii.eqlIgnoreCase(it.out_name, name)) break true;
-            } else false) continue;
-        }
-        if (!outer.run(oe)) return decline("unsupported_syntax");
-    }
-    if (!outer.run(qs.having)) return decline("unsupported_syntax");
+    if (!mapOuter(arena, lp, &outer, qs, os_items)) return decline("unsupported_syntax");
     var outer_where: ?*c.LpNode = if (push_having) null else qs.having;
     for (over_union.items) |n| {
         const copy: *c.LpNode = c.lp_node_clone(lp, n) orelse return oom;
@@ -3029,11 +3011,7 @@ fn tryRule2(
     qs.having = null;
     qs.group_by.count = 0;
     qs.with = null;
-    const from = nameNode(arena, lp, c.LP_FROM_TABLE, union_cte) orelse return oom;
-    from.u.from_table.alias = if (qs.from.*.kind == c.LP_FROM_SUBQUERY)
-        qs.from.*.u.from_subquery.alias
-    else if (qs.from.*.u.from_table.alias != null) qs.from.*.u.from_table.alias else qs.from.*.u.from_table.name;
-    qs.from = from;
+    qs.from = fromNode(arena, lp, qs.from, union_cte) orelse return oom;
 
     // A pushed ORDER BY reads each branch's own synthetic columns.
     var branch_order: std.ArrayList(*c.LpNode) = .empty;
@@ -3202,7 +3180,14 @@ fn checkBoundFilterOnlyBucket(expr: *const BoundExpr, bkt_ord: ColOrdinal) bool 
     };
 }
 
-fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, provider: SchemaProvider) ?Decision {
+fn tryRule4(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    parser_text: []const u8,
+    provider: SchemaProvider,
+    lp: *c.arena_t,
+    text_rewritten: bool,
+) ?Decision {
     const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
     if (env.inner.kind != c.LP_STMT_SELECT) return null;
     const guard = stack_guard.Guard.start();
@@ -3221,7 +3206,7 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         return decline("inner_source_not_parquet_file");
 
     // Bind inner WHERE and ALL inner select items (even unreferenced ones!) so missing columns error accurately.
-    const in_where: ?*const BoundExpr = if (ins.where != null) blk: {
+    _ = if (ins.where != null) blk: {
         const w = bindExpr(arena, ins.where, src.schema, guard) catch |e| return decline(bindErrorReason(e));
         if (boundExprMayFault(w, false)) return decline("fault_suppression_risk");
         break :blk w;
@@ -3267,14 +3252,14 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     if (b_val == 0) return decline("invalid_ntile_bucket_arg");
 
     // Bind outer WHERE, HAVING, SELECT, ORDER BY against `derived.schema`.
-    const os_where: ?*const BoundExpr = if (os.where != null) blk: {
+    _ = if (os.where != null) blk: {
         const w = bindExpr(arena, os.where, derived.schema, guard) catch |e| return decline(bindErrorReason(e));
         if (boundExprMayFault(w, false)) return decline("fault_suppression_risk");
         if (!checkBoundFilterOnlyBucket(w, bkt_ord)) return decline("post_ntile_non_bucket_filter");
         break :blk w;
     } else null;
 
-    const os_having: ?*const BoundExpr = if (os.having != null) blk: {
+    _ = if (os.having != null) blk: {
         const hv = bindExpr(arena, os.having, derived.schema, guard) catch |e| return decline(bindErrorReason(e));
         if (boundExprMayFault(hv, true)) return decline("fault_suppression_risk");
         var dummy_cnt = false;
@@ -3329,174 +3314,52 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
             else => return decline("row_observing_aggregate"),
         };
     }
-    const os_limit = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
+    _ = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
     // Unordered, the baseline lists buckets as they first appear, which the counts table does not (P0-4).
     if (os.order_by.count == 0) return decline("unordered_ntile_groups");
 
-    // Emit cardinality count SQL + rewritten counts table query preserving exact quoted logical names.
-    var cnt_sql: std.ArrayList(u8) = .empty;
-    const cw = aw(arena, &cnt_sql);
-    cw.writeAll("SELECT COUNT(*) AS \"__zpq_n\" FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(cw, src.path) catch return decline("out_of_memory");
-    if (in_where) |iwh| {
-        cw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        writeBoundExpr(cw, iwh, .{}) catch return decline("unsupported_syntax");
-    }
+    // The count, over the user's own FROM and WHERE.
+    const oom = decline("out_of_memory");
+    const count_q: *c.LpNode = c.lp_node_alloc(lp, c.LP_STMT_SELECT) orelse return oom;
+    const count = resultNode(arena, lp, countStar(arena, lp) orelse return oom, "__zpq_n") orelse return oom;
+    count_q.u.select.result_columns = oneNode(lp, count) orelse return oom;
+    count_q.u.select.from = c.lp_node_clone(lp, ins.from) orelse return oom;
+    if (ins.where != null) count_q.u.select.where = c.lp_node_clone(lp, ins.where) orelse return oom;
+    prepareForUnparse(arena, lp, count_q, text_rewritten) catch |e| return decline(prepareErrorReason(e));
+    const count_sql = unparsed(arena, lp, count_q) orelse return oom;
 
-    var col_map = arena.alloc([]const u8, derived.schema.cols.len) catch return decline("out_of_memory");
-    for (derived.schema.cols, 0..) |col, idx| {
-        col_map[idx] = if (idx == bkt_ord) "__zpq_bkt" else col.name;
-    }
-    var dummy_cnt_expr: BoundExpr = undefined;
-    var count_subst: [1]AggSubst = undefined;
-    const map_slice: []const AggSubst = if (count_node_opt) |cn| blk: {
-        count_subst[0] = .{ .bound_node = cn, .synth_col = "__zpq_cnt" };
-        break :blk count_subst[0..1];
-    } else blk: {
-        _ = &dummy_cnt_expr;
-        break :blk &.{};
-    };
-    const r4_map: RefMapping = .{ .col_name_map = col_map, .agg_map = map_slice };
-
-    var prefix: std.ArrayList(u8) = .empty;
-    const pw = aw(arena, &prefix);
-    pw.writeAll("SELECT ") catch return decline("out_of_memory");
-    for (os_items, 0..) |it, i| {
-        if (i > 0) pw.writeAll(", ") catch return decline("out_of_memory");
-        writeBoundCountExpr(pw, it.expr, r4_map) catch return decline("unsupported_syntax");
-        pw.writeAll(" AS ") catch return decline("out_of_memory");
-        writeQuotedIdent(pw, it.out_name) catch return decline("out_of_memory");
-    }
-    pw.writeAll(" FROM ") catch return decline("out_of_memory");
-
-    var suffix: std.ArrayList(u8) = .empty;
-    const sw = aw(arena, &suffix);
-    if (os_where != null or os_having != null) {
-        sw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        if (os_where != null and os_having != null) {
-            sw.writeByte('(') catch return decline("out_of_memory");
-            writeBoundCountExpr(sw, os_where.?, r4_map) catch return decline("unsupported_syntax");
-            sw.writeAll(") AND (") catch return decline("out_of_memory");
-            writeBoundCountExpr(sw, os_having.?, r4_map) catch return decline("unsupported_syntax");
-            sw.writeByte(')') catch return decline("out_of_memory");
-        } else if (os_where) |ow| {
-            writeBoundCountExpr(sw, ow, r4_map) catch return decline("unsupported_syntax");
-        } else {
-            writeBoundCountExpr(sw, os_having.?, r4_map) catch return decline("unsupported_syntax");
-        }
-    }
-    if (os_order.len > 0) {
-        sw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
-        for (os_order, 0..) |ot, i| {
-            if (i > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-            writeBoundCountExpr(sw, ot.expr, r4_map) catch return decline("unsupported_syntax");
-            if (ot.direction == c.LP_SORT_DESC) {
-                sw.writeAll(" DESC") catch return decline("out_of_memory");
-            } else if (ot.direction == c.LP_SORT_ASC) {
-                sw.writeAll(" ASC") catch return decline("out_of_memory");
-            }
-            if (ot.nulls == c.LP_SORT_ASC) {
-                sw.writeAll(" NULLS FIRST") catch return decline("out_of_memory");
-            } else if (ot.nulls == c.LP_SORT_DESC) {
-                sw.writeAll(" NULLS LAST") catch return decline("out_of_memory");
-            }
-        }
-    }
-    if (os_limit) |lm| {
-        sw.print(" LIMIT {d}", .{lm.limit}) catch return decline("out_of_memory");
-        if (lm.offset > 0) sw.print(" OFFSET {d}", .{lm.offset}) catch return decline("out_of_memory");
-    }
+    // The user's outer query over the counts table, one row a bucket: the bucket reads `__zpq_bkt`, COUNT(*) reads
+    // `__zpq_cnt`, and the outer WHERE and HAVING filter those rows.
+    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return oom;
+    prepareForUnparse(arena, lp, q, text_rewritten) catch |e| return decline(prepareErrorReason(e));
+    const qs = &q.u.select;
+    const names = arena.alloc([]const u8, derived.schema.cols.len) catch return oom;
+    @memset(names, "");
+    names[bkt_ord] = "__zpq_bkt";
+    var count_slot: [1]?*c.LpNode = .{null};
+    const count_node = count_node_opt orelse return decline("no_count_star");
+    const count_agg = [1]AggSubst{.{ .bound_node = count_node, .synth_col = "__zpq_cnt" }};
+    var outer: Rule2Outer = .{ .arena = arena, .lp = lp, .schema = derived.schema, .gb_synth = names };
+    outer.aggs = &count_agg;
+    outer.agg_nodes = &count_slot;
+    if (!mapOuter(arena, lp, &outer, qs, os_items) or !outer.run(qs.where)) return decline("unsupported_syntax");
+    qs.where = andNodes(lp, qs.where, qs.having) catch return oom;
+    qs.having = null;
+    qs.group_by.count = 0;
+    qs.with = null;
+    qs.from = fromNode(arena, lp, qs.from, "__zpq_counts") orelse return oom;
+    const outer_sql = splitAt(arena, lp, q, "__zpq_counts") orelse return decline("synthetic_name_in_query");
 
     return .{
         .rule = .count_only_single_partition_ntile,
         .reason = "folded_single_partition_ntile_from_cardinality",
         .action = .{ .ntile_cardinality = .{
-            .count_sql = cnt_sql.items,
+            .count_sql = count_sql,
             .buckets = b_val,
-            .outer_sql_prefix = prefix.items,
-            .outer_sql_suffix = suffix.items,
+            .outer_sql_prefix = outer_sql[0],
+            .outer_sql_suffix = outer_sql[1],
         } },
     };
-}
-
-/// Write a Rule 4 expression referencing `__zpq_bkt` and `__zpq_cnt` directly (no `SUM(__zpq_cnt)` wrapper).
-fn writeBoundCountExpr(w: anytype, expr: *const BoundExpr, map: RefMapping) anyerror!void {
-    if (isBoundCountStar(expr)) {
-        try writeQuotedIdent(w, "__zpq_cnt");
-        return;
-    }
-    var stripped = map;
-    stripped.agg_map = &.{};
-    switch (expr.*) {
-        .col_ref, .lit => try writeBoundExpr(w, expr, stripped),
-        .unary => |u| {
-            const op: []const u8 = switch (u.op) {
-                c.LP_UOP_MINUS => "-",
-                c.LP_UOP_PLUS => "+",
-                c.LP_UOP_NOT => "NOT ",
-                c.LP_UOP_BITNOT => "~",
-                else => return error.UnsupportedSyntax,
-            };
-            try w.writeByte('(');
-            try w.writeAll(op);
-            try writeBoundCountExpr(w, u.operand, map);
-            try w.writeByte(')');
-        },
-        .binary => |b| {
-            const op: []const u8 = switch (b.op) {
-                c.LP_OP_ADD => " + ",
-                c.LP_OP_SUB => " - ",
-                c.LP_OP_MUL => " * ",
-                c.LP_OP_DIV => " / ",
-                c.LP_OP_MOD => " % ",
-                c.LP_OP_AND => " AND ",
-                c.LP_OP_OR => " OR ",
-                c.LP_OP_EQ => " = ",
-                c.LP_OP_NE => " <> ",
-                c.LP_OP_LT => " < ",
-                c.LP_OP_LE => " <= ",
-                c.LP_OP_GT => " > ",
-                c.LP_OP_GE => " >= ",
-                c.LP_OP_IS => " IS ",
-                c.LP_OP_ISNOT => " IS NOT ",
-                else => return error.UnsupportedSyntax,
-            };
-            try w.writeByte('(');
-            try writeBoundCountExpr(w, b.left, map);
-            try w.writeAll(op);
-            try writeBoundCountExpr(w, b.right, map);
-            try w.writeByte(')');
-        },
-        .between => |bt| {
-            try w.writeByte('(');
-            try writeBoundCountExpr(w, bt.expr, map);
-            if (bt.is_not) try w.writeAll(" NOT");
-            try w.writeAll(" BETWEEN ");
-            try writeBoundCountExpr(w, bt.low, map);
-            try w.writeAll(" AND ");
-            try writeBoundCountExpr(w, bt.high, map);
-            try w.writeByte(')');
-        },
-        .in_list => |iv| {
-            try w.writeByte('(');
-            try writeBoundCountExpr(w, iv.expr, map);
-            if (iv.is_not) try w.writeAll(" NOT");
-            try w.writeAll(" IN (");
-            for (iv.values, 0..) |v, i| {
-                if (i > 0) try w.writeAll(", ");
-                try writeBoundCountExpr(w, v, map);
-            }
-            try w.writeAll("))");
-        },
-        .cast => |ct| {
-            try w.writeAll("CAST(");
-            try writeBoundCountExpr(w, ct.expr, map);
-            try w.writeAll(" AS ");
-            try w.writeAll(ct.type_name);
-            try w.writeByte(')');
-        },
-        else => return error.UnsupportedSyntax,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3543,7 +3406,14 @@ fn unpartitionedWinPrefixSafe(fname: []const u8, win: BoundWinSpec) bool {
     return false;
 }
 
-fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, provider: SchemaProvider) ?Decision {
+fn tryRule3(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    parser_text: []const u8,
+    provider: SchemaProvider,
+    lp: *c.arena_t,
+    text_rewritten: bool,
+) ?Decision {
     if (root.kind != c.LP_STMT_SELECT) return null;
     const guard = stack_guard.Guard.start();
     const os = root.u.select;
@@ -3615,8 +3485,6 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     if (win_nodes.items.len == 0) return null;
 
     // Bind outer projections and ORDER BY against derived or base schema.
-    var final_items: []BoundSelectItem = in_items;
-    var final_order: []BoundOrderTerm = &.{};
     var lead_base_ref: BoundRef = undefined;
     var lead_desc = false;
 
@@ -3638,8 +3506,6 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         if (inner_mapped.* != .col_ref) return decline("non_column_leading_order_key");
         lead_base_ref = inner_mapped.col_ref;
         lead_desc = os_order[0].direction == c.LP_SORT_DESC;
-        final_items = os_items;
-        final_order = os_order;
     } else {
         const os_als = buildBoundAliasesFromOuter(arena, in_items, .bare_window_all) catch return decline("out_of_memory");
         const os_order = bindOrderByList(arena, os.order_by, src.schema, os_als, .bare_window_all, guard) catch |e|
@@ -3647,7 +3513,6 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         if (os_order[0].expr.* != .col_ref) return decline("non_column_leading_order_key");
         lead_base_ref = os_order[0].expr.col_ref;
         lead_desc = os_order[0].direction == c.LP_SORT_DESC;
-        final_order = os_order;
     }
 
     if (in_where) |iw_e| {
@@ -3699,84 +3564,51 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         }
     }
 
-    // Build scalar cutoff query + prefix-filtered window query template without a semi-join
-    // so `REQUIRED` columns stay `NOT NULL` in both Parquet and Arrow IPC.
-    var cutoff_buf: std.ArrayList(u8) = .empty;
-    const cw = aw(arena, &cutoff_buf);
-    cw.writeAll("SELECT ") catch return decline("out_of_memory");
-    writeQuotedIdent(cw, lead_cm.name) catch return decline("out_of_memory");
-    cw.writeAll(" AS \"__zpq_k\" FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(cw, src.path) catch return decline("out_of_memory");
-    if (in_where) |iw_e| {
-        cw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        writeBoundExpr(cw, iw_e, .{}) catch return decline("unsupported_syntax");
-    }
-    cw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
-    writeQuotedIdent(cw, lead_cm.name) catch return decline("out_of_memory");
-    if (lead_desc) cw.writeAll(" DESC") catch return decline("out_of_memory");
-    cw.print(" LIMIT 1 OFFSET {d}", .{prefix_bound - 1}) catch return decline("out_of_memory");
+    // The cutoff probe: the leading key of the prefix's last row, over the user's own FROM and WHERE.
+    const oom = decline("out_of_memory");
+    const probe: *c.LpNode = c.lp_node_alloc(lp, c.LP_STMT_SELECT) orelse return oom;
+    const key: *c.LpNode = c.lp_node_alloc(lp, c.LP_RESULT_COLUMN) orelse return oom;
+    key.u.result_column.expr = columnNode(arena, lp, lead_cm.name) orelse return oom;
+    probe.u.select.result_columns = oneNode(lp, key) orelse return oom;
+    probe.u.select.from = c.lp_node_clone(lp, ins.from) orelse return oom;
+    if (ins.where != null) probe.u.select.where = c.lp_node_clone(lp, ins.where) orelse return oom;
+    const term: *c.LpNode = c.lp_node_alloc(lp, c.LP_ORDER_TERM) orelse return oom;
+    term.u.order_term = .{
+        .expr = columnNode(arena, lp, lead_cm.name) orelse return oom,
+        .direction = if (lead_desc) c.LP_SORT_DESC else c.LP_SORT_UNDEFINED,
+        .nulls = c.LP_SORT_UNDEFINED,
+    };
+    probe.u.select.order_by = oneNode(lp, term) orelse return oom;
+    const limit: *c.LpNode = c.lp_node_alloc(lp, c.LP_LIMIT) orelse return oom;
+    limit.u.limit.count = nameNode(arena, lp, c.LP_EXPR_LITERAL_INT, "1") orelse return oom;
+    const skip = std.fmt.allocPrint(arena, "{d}", .{prefix_bound - 1}) catch return oom;
+    limit.u.limit.offset = nameNode(arena, lp, c.LP_EXPR_LITERAL_INT, skip) orelse return oom;
+    probe.u.select.limit = limit;
+    prepareForUnparse(arena, lp, probe, text_rewritten) catch |e| return decline(prepareErrorReason(e));
+    const cutoff_sql = unparsed(arena, lp, probe) orelse return oom;
 
-    var existing_wh_buf: std.ArrayList(u8) = .empty;
-    if (in_where) |iw_e| {
-        writeBoundExpr(aw(arena, &existing_wh_buf), iw_e, .{}) catch return decline("unsupported_syntax");
-    }
-
-    var before_buf: std.ArrayList(u8) = .empty;
-    const bw = aw(arena, &before_buf);
-    var after_buf: std.ArrayList(u8) = .empty;
-    const afw = aw(arena, &after_buf);
-
-    if (env_opt) |env| {
-        if (env.cte_name) |cname| {
-            bw.writeAll("WITH ") catch return decline("out_of_memory");
-            writeQuotedIdent(bw, cname) catch return decline("out_of_memory");
-            bw.writeAll(" AS (SELECT ") catch return decline("out_of_memory");
-            writeBoundSelectItems(bw, in_items, .{}, true) catch return decline("unsupported_syntax");
-            bw.writeAll(" FROM ") catch return decline("out_of_memory");
-            writeSingleQuoted(bw, src.path) catch return decline("out_of_memory");
-
-            afw.writeAll(") SELECT ") catch return decline("out_of_memory");
-            writeBoundSelectItems(afw, final_items, .{}, false) catch return decline("unsupported_syntax");
-            afw.writeAll(" FROM ") catch return decline("out_of_memory");
-            writeQuotedIdent(afw, cname) catch return decline("out_of_memory");
-            if (env.sub_alias) |al| {
-                afw.writeAll(" AS ") catch return decline("out_of_memory");
-                writeQuotedIdent(afw, al) catch return decline("out_of_memory");
-            }
-            writeBoundTail(afw, final_order, os_limit, .{}) catch return decline("unsupported_syntax");
-        } else {
-            bw.writeAll("SELECT ") catch return decline("out_of_memory");
-            writeBoundSelectItems(bw, final_items, .{}, false) catch return decline("unsupported_syntax");
-            bw.writeAll(" FROM (SELECT ") catch return decline("out_of_memory");
-            writeBoundSelectItems(bw, in_items, .{}, true) catch return decline("unsupported_syntax");
-            bw.writeAll(" FROM ") catch return decline("out_of_memory");
-            writeSingleQuoted(bw, src.path) catch return decline("out_of_memory");
-
-            afw.writeByte(')') catch return decline("out_of_memory");
-            if (env.sub_alias) |al| {
-                afw.writeAll(" AS ") catch return decline("out_of_memory");
-                writeQuotedIdent(afw, al) catch return decline("out_of_memory");
-            }
-            writeBoundTail(afw, final_order, os_limit, .{}) catch return decline("unsupported_syntax");
-        }
-    } else {
-        bw.writeAll("SELECT ") catch return decline("out_of_memory");
-        writeBoundSelectItems(bw, final_items, .{}, false) catch return decline("unsupported_syntax");
-        bw.writeAll(" FROM ") catch return decline("out_of_memory");
-        writeSingleQuoted(bw, src.path) catch return decline("out_of_memory");
-        writeBoundTail(afw, final_order, os_limit, .{}) catch return decline("unsupported_syntax");
-    }
+    // The user's query, its window input filtered to the prefix by `<key> <= <cutoff>` (`>=` descending), with no
+    // semi-join so REQUIRED columns stay NOT NULL.
+    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return oom;
+    prepareForUnparse(arena, lp, q, text_rewritten) catch |e| return decline(prepareErrorReason(e));
+    const target: *c.LpNode = if (env_opt) |env| (if (env.cte_name != null)
+        q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
+    else
+        q.u.select.from.*.u.from_subquery.select) else q;
+    const bound: *c.LpNode = c.lp_node_alloc(lp, c.LP_EXPR_BINARY_OP) orelse return oom;
+    bound.u.binary.op = if (lead_desc) c.LP_OP_GE else c.LP_OP_LE;
+    bound.u.binary.left = columnNode(arena, lp, lead_cm.name) orelse return oom;
+    bound.u.binary.right = nameNode(arena, lp, c.LP_EXPR_COLUMN_REF, "__zpq_cutoff") orelse return oom;
+    target.u.select.where = andNodes(lp, target.u.select.where, bound) catch return oom;
+    const filtered = splitAt(arena, lp, q, "__zpq_cutoff") orelse return decline("synthetic_name_in_query");
 
     return .{
         .rule = .window_order_prefix_bound,
         .reason = "bounded_window_input_by_leading_order_prefix",
         .action = .{ .prefix_cutoff = .{
-            .cutoff_sql = cutoff_buf.items,
-            .lead_col = lead_cm.name,
-            .lead_desc = lead_desc,
-            .sql_before_where = before_buf.items,
-            .existing_where = existing_wh_buf.items,
-            .sql_after_where = after_buf.items,
+            .cutoff_sql = cutoff_sql,
+            .sql_before = filtered[0],
+            .sql_after = filtered[1],
         } },
     };
 }
@@ -4260,6 +4092,64 @@ const Rule2Outer = struct {
         return 1;
     }
 };
+
+/// Map an outer query's select items, ORDER BY and HAVING with `outer`, naming each unaliased item as rewrites-off
+/// names it. A bare ORDER BY name that is an explicit outer alias reads that item, as the planner resolves it.
+fn mapOuter(
+    arena: std.mem.Allocator,
+    lp: *c.arena_t,
+    outer: *Rule2Outer,
+    qs: anytype,
+    items: []const BoundSelectItem,
+) bool {
+    for (items, 0..) |it, i| {
+        const rc: *c.LpNode = qs.result_columns.items[i];
+        if (rc.u.result_column.alias == null)
+            rc.u.result_column.alias = lpStr(arena, lp, it.out_name) orelse return false;
+        if (!outer.run(rc.u.result_column.expr)) return false;
+    }
+    for (0..@intCast(qs.order_by.count)) |i| {
+        const oe: *c.LpNode = qs.order_by.items[i].*.u.order_term.expr;
+        if (oe.kind == c.LP_EXPR_COLUMN_REF and oe.u.column_ref.table == null) {
+            const name = spanOrEmpty(oe.u.column_ref.column);
+            if (for (items) |it| {
+                if (it.explicit_alias and std.ascii.eqlIgnoreCase(it.out_name, name)) break true;
+            } else false) continue;
+        }
+        if (!outer.run(oe)) return false;
+    }
+    return outer.run(qs.having);
+}
+
+/// A FROM of the synthetic table `name`, under the alias the user's FROM gives its rows.
+fn fromNode(arena: std.mem.Allocator, lp: *c.arena_t, old: [*c]c.LpNode, name: []const u8) ?*c.LpNode {
+    const from = nameNode(arena, lp, c.LP_FROM_TABLE, name) orelse return null;
+    from.u.from_table.alias = if (old.*.kind == c.LP_FROM_SUBQUERY)
+        old.*.u.from_subquery.alias
+    else if (old.*.u.from_table.alias != null) old.*.u.from_table.alias else old.*.u.from_table.name;
+    return from;
+}
+
+/// `node` unparsed, in `arena`: `analyze` frees `lp`, and with it the unparser's own copy, before a rule's text runs.
+fn unparsed(arena: std.mem.Allocator, lp: *c.arena_t, node: *c.LpNode) ?[]const u8 {
+    return arena.dupe(u8, std.mem.span(c.lp_ast_to_sql(node, lp) orelse return null)) catch null;
+}
+
+/// `q` unparsed, cut around its one `sentinel`, where the executor puts what Stage 1 found. Null if the user's query
+/// spells the sentinel too.
+fn splitAt(arena: std.mem.Allocator, lp: *c.arena_t, q: *c.LpNode, sentinel: []const u8) ?[2][]const u8 {
+    const text = unparsed(arena, lp, q) orelse return null;
+    const at = std.mem.indexOf(u8, text, sentinel) orelse return null;
+    if (std.mem.indexOfPos(u8, text, at + 1, sentinel) != null) return null;
+    return .{ text[0..at], text[at + sentinel.len ..] };
+}
+
+/// A column reference by its exact name, quoted so the unparse keeps its case.
+fn columnNode(arena: std.mem.Allocator, lp: *c.arena_t, name: []const u8) ?*c.LpNode {
+    const n = nameNode(arena, lp, c.LP_EXPR_COLUMN_REF, name) orelse return null;
+    n.u.column_ref.quoted = c.LP_QUOTED_COLUMN;
+    return n;
+}
 
 /// A node list holding `nodes`, in `lp`.
 fn nodeList(lp: *c.arena_t, nodes: []const *c.LpNode) ?c.LpNodeList {
@@ -4756,7 +4646,19 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         .{},
     );
     try T.expectEqual(RuleKind.window_order_prefix_bound, r3_ok.rule.?);
-    try T.expectEqualStrings("k_nn", r3_ok.action.?.prefix_cutoff.lead_col);
+    try T.expectEqualStrings(
+        "SELECT \"k_nn\" FROM 't.parquet' ORDER BY \"k_nn\" LIMIT 1 OFFSET 9",
+        r3_ok.action.?.prefix_cutoff.cutoff_sql,
+    );
+    try T.expectEqualStrings(
+        "SELECT k_nn, x_col, SUM(v_small) OVER (PARTITION BY k_nn ORDER BY x_col RANGE BETWEEN " ++
+            "UNBOUNDED PRECEDING AND CURRENT ROW) AS rs FROM 't.parquet' WHERE \"k_nn\" <= ",
+        r3_ok.action.?.prefix_cutoff.sql_before,
+    );
+    try T.expectEqualStrings(
+        " ORDER BY k_nn LIMIT 10",
+        r3_ok.action.?.prefix_cutoff.sql_after,
+    );
     try T.expect(analyze(
         a,
         "SELECT k_nn, SUM(v_flt) OVER (PARTITION BY k_nn ORDER BY x_col) AS sf FROM 't.parquet' ORDER BY k_nn LIMIT 10",
@@ -4772,6 +4674,13 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         .{},
     );
     try T.expectEqual(RuleKind.count_only_single_partition_ntile, r4_having.rule.?);
+    const r4_act = r4_having.action.?.ntile_cardinality;
+    try T.expectEqualStrings("SELECT __zpq_bkt AS bkt_out, __zpq_cnt AS cnt FROM ", r4_act.outer_sql_prefix);
+    try T.expectEqualStrings(
+        " AS w WHERE __zpq_bkt <= 40 AND __zpq_cnt > 43 ORDER BY \"cnt\" DESC LIMIT 15 OFFSET 5",
+        r4_act.outer_sql_suffix,
+    );
+    try T.expectEqualStrings("SELECT COUNT(*) AS __zpq_n FROM 't.parquet' WHERE x_col < 35", r4_act.count_sql);
     try T.expect(std.mem.indexOf(
         u8,
         r4_having.action.?.ntile_cardinality.outer_sql_suffix,
@@ -4934,7 +4843,19 @@ test "stage_plan B7 exact-case binding, case-distinct collisions, and keyword ca
         .{},
     );
     try T.expectEqual(RuleKind.window_order_prefix_bound, cc_r3.rule.?);
-    try T.expectEqualStrings("K", cc_r3.action.?.prefix_cutoff.lead_col);
+    try T.expectEqualStrings(
+        "SELECT \"K\" FROM 'case_cols.parquet' ORDER BY \"K\" LIMIT 1 OFFSET 4",
+        cc_r3.action.?.prefix_cutoff.cutoff_sql,
+    );
+    try T.expectEqualStrings(
+        "SELECT \"K\", RoW_NuMbEr() OVER (PARTITION BY \"K\" ORDER BY \"ID\" RANGE BETWEEN UNBOUNDED " ++
+            "PRECEDING AND CURRENT ROW) AS rn FROM 'case_cols.parquet' WHERE \"K\" <= ",
+        cc_r3.action.?.prefix_cutoff.sql_before,
+    );
+    try T.expectEqualStrings(
+        " ORDER BY \"K\", \"ID\" LIMIT 5",
+        cc_r3.action.?.prefix_cutoff.sql_after,
+    );
 
     const cc_r4 = analyze(
         a,

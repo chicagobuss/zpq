@@ -431,20 +431,8 @@ fn readScalarCutoffLiteral(arena: std.mem.Allocator, path: []const u8) !?[]const
     }
 }
 
-fn appendQuotedIdent(buf: *std.ArrayList(u8), a: std.mem.Allocator, ident: []const u8) !void {
-    try buf.append(a, '"');
-    for (ident) |ch| {
-        if (ch == '"') {
-            try buf.appendSlice(a, "\"\"");
-        } else {
-            try buf.append(a, ch);
-        }
-    }
-    try buf.append(a, '"');
-}
-
-/// False when the cutoff cannot be written back as a literal: the query then runs unrewritten, and nothing has
-/// reached the output (P2-1).
+/// False when there is no cutoff, or it cannot be written back as a literal: the query then runs unrewritten, and
+/// nothing has reached the output (P2-1).
 fn executePrefixCutoffAction(
     req: Request,
     act: @FieldType(stage_plan.Action, "prefix_cutoff"),
@@ -463,31 +451,15 @@ fn executePrefixCutoffAction(
 
     const cutoff_path = try std.fs.path.join(req.arena, &.{ dir, "cutoff.parquet" });
     try req.stager.stage(req.stager.ptr, act.cutoff_sql, cutoff_path, true);
-    const cutoff_lit = readScalarCutoffLiteral(req.arena, cutoff_path) catch |err| switch (err) {
+    // No row before the cutoff leaves nothing to bound: the query runs as written.
+    const cutoff_lit = (readScalarCutoffLiteral(req.arena, cutoff_path) catch |err| switch (err) {
         error.UnsupportedCutoffValue => return false,
         else => return err,
-    };
+    }) orelse return false;
     if (req.diag) |d| d.execution_started = true;
 
-    var sql_buf: std.ArrayList(u8) = .empty;
-    try sql_buf.appendSlice(req.arena, act.sql_before_where);
-    if (cutoff_lit) |lit| {
-        try sql_buf.appendSlice(req.arena, " WHERE ");
-        if (act.existing_where.len > 0) {
-            try sql_buf.append(req.arena, '(');
-            try sql_buf.appendSlice(req.arena, act.existing_where);
-            try sql_buf.appendSlice(req.arena, ") AND ");
-        }
-        try appendQuotedIdent(&sql_buf, req.arena, act.lead_col);
-        try sql_buf.appendSlice(req.arena, if (act.lead_desc) " >= " else " <= ");
-        try sql_buf.appendSlice(req.arena, lit);
-    } else if (act.existing_where.len > 0) {
-        try sql_buf.appendSlice(req.arena, " WHERE ");
-        try sql_buf.appendSlice(req.arena, act.existing_where);
-    }
-    try sql_buf.appendSlice(req.arena, act.sql_after_where);
-
-    try req.host.run_rewritten(req.host.ctx, sql_buf.items, false);
+    const sql = try std.mem.concat(req.arena, u8, &.{ act.sql_before, cutoff_lit, act.sql_after });
+    try req.host.run_rewritten(req.host.ctx, sql, false);
     return true;
 }
 

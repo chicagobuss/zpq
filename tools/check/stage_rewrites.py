@@ -2061,6 +2061,34 @@ def reviewer_cases(f: Path):
             True,
             (),
         ),
+        # Rules 3 and 4 from the user's nodes: ORDER BY reads the user's own names (P0-3d, P0-3e).
+        (
+            "R3_P0_3d_alias_swap",
+            (
+                f"SELECT id AS k, k AS id, row_number() OVER (PARTITION BY id ORDER BY k) AS rn "
+                f"FROM '{t1}' ORDER BY k, rn LIMIT 5"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R4_P0_3e_synthetic_aliases",
+            (
+                f"SELECT bkt AS \"__zpq_cnt\", COUNT(*) AS \"__zpq_bkt\" "
+                f"FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '{t1}') s "
+                f"GROUP BY bkt ORDER BY \"__zpq_cnt\" DESC LIMIT 2"
+            ),
+            "admit",
+            "count_only_single_partition_ntile",
+            0,
+            True,
+            True,
+            (),
+        ),
         # Rules 5/6: targets + reviewer Findings 1, 2, 3 differential repros
         (
             "R56_sort_all_int",

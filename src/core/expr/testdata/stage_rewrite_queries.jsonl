@@ -106,6 +106,8 @@
 "SELECT bkt, COUNT(*) AS n FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt LIMIT 2 OFFSET 1"
 "SELECT bkt, COUNT(*) AS n FROM (SELECT ntile(4) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY bkt"
 "SELECT bkt, COUNT(*) * 2 AS n2 FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY bkt"
+"SELECT id AS k, k AS id, row_number() OVER (PARTITION BY id ORDER BY k) AS rn FROM '/fx/t1.parquet' ORDER BY k, rn LIMIT 5"
+"SELECT bkt AS \"__zpq_cnt\", COUNT(*) AS \"__zpq_bkt\" FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY \"__zpq_cnt\" DESC LIMIT 2"
 "SELECT count(*), sum(x) FROM (SELECT id * 1 AS x FROM '/fx/t1.parquet' ORDER BY k)"
 "SELECT count(*), sum(a) FROM (SELECT f * 2 + f AS a FROM '/fx/t1.parquet' WHERE k < 5)"
 "WITH p AS (SELECT k AS g, f * 2 AS val FROM '/fx/t1.parquet') SELECT g, count(*) AS n, sum(val) AS s FROM p GROUP BY g ORDER BY g"

@@ -88,8 +88,9 @@ pub const Error = error{
 const Batch = filter_eval.Batch;
 const ColumnT = filter_eval.ColumnT;
 
-/// Batch-local DAG for fault-free DOUBLE arithmetic. Checked integer/DECIMAL operations, CASE and functions keep
-/// their established expression-major error precedence in the general evaluator. No reassociation occurs here.
+/// Batch-local DAG for windowed DOUBLE and checked INT32/INT64 arithmetic. Checked integer operations keep exact
+/// expression-major error precedence (`evalExpr`) across windows using O(1) fault state (`PlanFault`) with no
+/// full-batch replay. CASE, functions, DECIMAL and unsigned 64-bit operands stay on the general evaluator.
 ///
 /// A root tied to the query's program is read from it (`program.Walk`): its nodes in the order the tree flattens them,
 /// a node two roots share found by its program index. A root with no program, or asked for as the reference
@@ -106,28 +107,49 @@ pub const FloatPlan = struct {
     /// A node came from a program, which the route mark says.
     from_program: bool = false,
 
-    const Node = struct { src: Src, children: ?[2]usize };
+    pub const Lane = enum { f64, i64 };
 
-    /// What a node is: a tree node, compared with a later tree by `Expr.eql`, or the parts of a program node the
-    /// evaluation reads: a literal's value in DOUBLE arithmetic, a column, an operator.
-    const Src = union(enum) {
-        tree: *const ast.Expr,
-        lit: f64,
-        col: *const ast.ColRef,
-        op: ast.Op,
+    pub const PlanFault = struct {
+        node: usize,
+        /// 0 = narrowMinOverflow, 1 = kernel (overflow / div0), 2 = narrowRange.
+        phase: u8,
+        err: Error,
+
+        pub fn earlierThan(self: PlanFault, other: PlanFault) bool {
+            return if (self.node != other.node) self.node < other.node else self.phase < other.phase;
+        }
     };
 
+    pub const WindowResult = union(enum) {
+        cols: []Batch.Column,
+        fault: PlanFault,
+    };
+
+    const Node = struct { src: Src, lane: Lane, children: ?[2]usize };
+
+    const Src = union(enum) {
+        tree: *const ast.Expr,
+        lit_f64: f64,
+        lit_i64: i64,
+        col: *const ast.ColRef,
+        op: struct { op: ast.Op, int: ?ast.IntType },
+    };
+
+    pub fn nodeLane(self: *const FloatPlan, idx: usize) Lane {
+        return self.nodes.items[idx].lane;
+    }
+
     pub fn liveBytesPerRow(self: *const FloatPlan) usize {
-        // Group IDs and selection included. A nullable result needs levels; FLOAT inputs need both their narrow
+        // Group IDs and selection included. A nullable result needs levels; narrow inputs need both their narrow
         // source and widened lane. Counting borrowed inputs too leaves headroom for the whole expression tree.
         var bytes: usize = 8;
         for (self.nodes.items) |node| bytes += switch (node.src) {
-            .lit => 8,
-            .col => |c| if (c.physical_type == .FLOAT) 16 else 12,
+            .lit_f64, .lit_i64 => 8,
+            .col => |c| if (c.physical_type == .FLOAT or c.physical_type == .INT32) 16 else 12,
             .op => 12,
             .tree => |e| switch (e.*) {
                 .literal => 8,
-                .col_ref => |c| if (c.physical_type == .FLOAT) 16 else 12,
+                .col_ref => |c| if (c.physical_type == .FLOAT or c.physical_type == .INT32) 16 else 12,
                 else => 12,
             },
         };
@@ -158,6 +180,28 @@ pub const FloatPlan = struct {
         return self.at.contains(node);
     }
 
+    fn isIntOp(op: ast.Op) bool {
+        return op == .add or op == .sub or op == .mul or op == .intdiv or op == .mod;
+    }
+
+    fn isLiteralNode(node: Node) bool {
+        return switch (node.src) {
+            .lit_f64, .lit_i64 => true,
+            .tree => |e| e.* == .literal,
+            else => false,
+        };
+    }
+
+    fn binopLane(kind: ast.Type, op: ast.Op, ln: Node, rn: Node) ?Lane {
+        if (kind == .f64) {
+            if (op == .concat) return null;
+            if ((ln.lane != .f64 and !isLiteralNode(ln)) or (rn.lane != .f64 and !isLiteralNode(rn))) return null;
+            return .f64;
+        }
+        if (kind == .i64 and isIntOp(op) and ln.lane == .i64 and rn.lane == .i64) return .i64;
+        return null;
+    }
+
     /// The node that reads column `idx`, from whichever source: a bare column root and a tree that reads the same
     /// column share one, as the tree's flattener shares them.
     fn leafColumn(self: *const FloatPlan, idx: usize) ?usize {
@@ -185,44 +229,56 @@ pub const FloatPlan = struct {
         while (walk.next(self, isAt)) |k| {
             const n = prog.nodes[k];
             var children: ?[2]usize = null;
+            var lane: Lane = .f64;
             const src: Src = switch (n.tag) {
-                .lit => .{ .lit = switch (prog.attrs[n.aux].lit) {
+                .lit => switch (prog.attrs[n.aux].lit) {
                     .str => return null,
-                    .i64 => |x| @floatFromInt(x),
-                    .f64 => |x| x,
-                    .dec => |x| x.f,
-                } },
+                    .i64 => |x| blk: {
+                        lane = .i64;
+                        break :blk .{ .lit_i64 = x };
+                    },
+                    .f64 => |x| .{ .lit_f64 = x },
+                    .dec => |x| .{ .lit_f64 = x.f },
+                },
                 .col => blk: {
                     const c = &prog.attrs[n.aux].col;
                     if (self.leafColumn(c.col_idx)) |i| {
                         try self.at.put(a, k, @intCast(i));
                         continue;
                     }
-                    if (!self.leafAdmits(batch, lookup, c)) return null;
+                    lane = self.leafAdmits(batch, lookup, c) orelse return null;
                     break :blk .{ .col = c };
                 },
                 .binop => blk: {
-                    const op = prog.attrs[n.aux].bin.op;
-                    if (n.kind != .f64 or op == .concat) return null;
-                    children = .{ self.at.get(n.a).?, self.at.get(n.b).? };
-                    break :blk .{ .op = op };
+                    const bin = prog.attrs[n.aux].bin;
+                    const kind: ast.Type = switch (n.kind) {
+                        .f64 => .f64,
+                        .i64 => .i64,
+                        else => return null,
+                    };
+                    const li = self.at.get(n.a).?;
+                    const ri = self.at.get(n.b).?;
+                    lane = binopLane(kind, bin.op, self.nodes.items[li], self.nodes.items[ri]) orelse return null;
+                    children = .{ li, ri };
+                    break :blk .{ .op = .{ .op = bin.op, .int = bin.int } };
                 },
                 else => return null,
             };
-            try self.nodes.append(a, .{ .src = src, .children = children });
+            try self.nodes.append(a, .{ .src = src, .lane = lane, .children = children });
             try self.at.put(a, k, @intCast(self.nodes.items.len - 1));
         }
         self.from_program = true;
         return self.at.get(r.node).?;
     }
 
-    /// A DOUBLE column this batch holds flat and unnested, in the lane its values were decoded to.
-    fn leafAdmits(_: *const FloatPlan, batch: *const Batch, lookup: []const ?usize, c: *const ast.ColRef) bool {
-        if (c.expr_type != .f64) return false;
-        const p = lookup[c.col_idx] orelse return false;
+    /// A DOUBLE or signed INT32/INT64/BOOLEAN column this batch holds flat and unnested.
+    fn leafAdmits(_: *const FloatPlan, batch: *const Batch, lookup: []const ?usize, c: *const ast.ColRef) ?Lane {
+        const p = lookup[c.col_idx] orelse return null;
         const col = batch.cols[p];
-        if (col.nullInfo().max_rep != 0 or col.codes() != null or col.levelsOnly()) return false;
-        return col == .f64 or col == .f32;
+        if (col.nullInfo().max_rep != 0 or col.codes() != null or col.levelsOnly()) return null;
+        if (c.expr_type == .f64 and (col == .f64 or col == .f32)) return .f64;
+        if (c.expr_type == .i64 and !c.unsigned_64 and (col == .i32 or col == .i64 or col == .boolean)) return .i64;
+        return null;
     }
 
     fn addTree(
@@ -237,72 +293,142 @@ pub const FloatPlan = struct {
             else => {},
         };
         if (e.* == .col_ref) if (self.leafColumn(e.col_ref.col_idx)) |i| return i;
+        var lane: Lane = .f64;
         const children: ?[2]usize = switch (e.*) {
-            .literal => |l| if (l == .str) return null else null,
+            .literal => |l| switch (l) {
+                .str => return null,
+                .i64 => blk: {
+                    lane = .i64;
+                    break :blk null;
+                },
+                .f64, .dec => null,
+            },
             .col_ref => |*c| blk: {
-                if (!self.leafAdmits(batch, lookup, c)) return null;
+                lane = self.leafAdmits(batch, lookup, c) orelse return null;
                 break :blk null;
             },
             .binop => |b| blk: {
-                if (b.result_type != .f64 or b.op == .concat) return null;
                 const left = (try self.addTree(a, batch, lookup, b.left)) orelse return null;
                 const right = (try self.addTree(a, batch, lookup, b.right)) orelse return null;
+                lane = binopLane(b.result_type, b.op, self.nodes.items[left], self.nodes.items[right]) orelse return null;
                 break :blk .{ left, right };
             },
             .call, .case_ => return null,
         };
-        try self.nodes.append(a, .{ .src = .{ .tree = e }, .children = children });
+        try self.nodes.append(a, .{ .src = .{ .tree = e }, .lane = lane, .children = children });
         return self.nodes.items.len - 1;
     }
 
+    fn asF64Operand(a: std.mem.Allocator, col: Batch.Column, node: Node, num_rows: usize) Error!Batch.Column {
+        if (node.lane == .f64) return col;
+        const v: f64 = switch (node.src) {
+            .lit_i64 => |x| @floatFromInt(x),
+            .tree => |e| @floatFromInt(e.literal.i64),
+            else => return error.TypeMismatch,
+        };
+        return literalAsColumn(a, .{ .f64 = v }, num_rows);
+    }
+
+    fn evalKernel(comptime T: type, a: std.mem.Allocator, op: ast.Op, l: Batch.Column, r: Batch.Column, consumed: Consumed) Error!Batch.Column {
+        if (columnHasNullRows(l) or columnHasNullRows(r)) return evalGroupKeyNumericBinOp(T, a, op, l, r, consumed);
+        const lv = if (T == i64) l.i64.values else l.f64.values;
+        const rv = if (T == i64) r.i64.values else r.f64.values;
+        const vals = try applyKernel(T, a, op, lv, rv, consumed);
+        return if (T == i64) .{ .i64 = .{ .values = vals } } else .{ .f64 = .{ .values = vals } };
+    }
+
+    /// Evaluate one window of the DAG, stopping once `limit_fault` cannot be beaten. A fault returns `.fault` with
+    /// `(node, phase, err)` so callers resolve competing faults across remaining windows in O(1) extra memory.
+    pub fn evaluateWindow(
+        self: *const FloatPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        limit_fault: ?PlanFault,
+    ) Error!WindowResult {
+        if (self.from_program) path_registry.note(.float_plan_program);
+        const stop_at = if (limit_fault) |lf| @min(lf.node + 1, self.nodes.items.len) else self.nodes.items.len;
+        const values = try a.alloc(Batch.Column, stop_at);
+        const consumed: Consumed = .{ .sel = batch.sel };
+        for (self.nodes.items[0..stop_at], values, 0..) |node, *out, ni| {
+            const at_limit = if (limit_fault) |lf| ni == lf.node else false;
+            if (node.children) |ch| {
+                const op: ast.Op = switch (node.src) {
+                    .op => |o| o.op,
+                    .tree => |e| e.binop.op,
+                    else => unreachable,
+                };
+                const int_ty: ?ast.IntType = switch (node.src) {
+                    .op => |o| o.int,
+                    .tree => |e| e.binop.int,
+                    else => unreachable,
+                };
+                if (node.lane == .f64) {
+                    if (at_limit and limit_fault.?.phase <= 1) break;
+                    const l = try asF64Operand(a, values[ch[0]], self.nodes.items[ch[0]], batch.num_rows);
+                    const r = try asF64Operand(a, values[ch[1]], self.nodes.items[ch[1]], batch.num_rows);
+                    out.* = evalKernel(f64, a, op, l, r, consumed) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return .{ .fault = .{ .node = ni, .phase = 1, .err = err } };
+                    };
+                } else {
+                    if (at_limit and limit_fault.?.phase == 0) break;
+                    const l = values[ch[0]];
+                    const r = values[ch[1]];
+                    if (op == .intdiv) if (int_ty) |t| switch (t) {
+                        .i8, .i16, .i32 => narrowMinOverflow(@intCast(t.minValue()), l, r, consumed) catch |err| {
+                            if (err == error.OutOfMemory) return err;
+                            return .{ .fault = .{ .node = ni, .phase = 0, .err = err } };
+                        },
+                        else => {},
+                    };
+                    if (at_limit and limit_fault.?.phase <= 1) break;
+                    const res = evalKernel(i64, a, op, l, r, consumed) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return .{ .fault = .{ .node = ni, .phase = 1, .err = err } };
+                    };
+                    if (at_limit and limit_fault.?.phase <= 2) break;
+                    narrowRangeValues(op, int_ty, res.i64.values, consumed, l, r) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return .{ .fault = .{ .node = ni, .phase = 2, .err = err } };
+                    };
+                    out.* = res;
+                }
+            } else switch (node.src) {
+                .lit_f64 => |v| out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows),
+                .lit_i64 => |v| out.* = try literalAsColumn(a, .{ .i64 = v }, batch.num_rows),
+                .col => |c| out.* = if (node.lane == .i64)
+                    try colRefAsColumn(a, batch, lookup, c.*)
+                else
+                    try evalAs(a, batch, lookup, .{ .col_ref = c.* }, .f64),
+                .tree => |e| out.* = if (e.* == .literal) switch (e.literal) {
+                    .i64 => |x| try literalAsColumn(a, .{ .i64 = x }, batch.num_rows),
+                    .f64 => |x| try literalAsColumn(a, .{ .f64 = x }, batch.num_rows),
+                    .dec => |x| try literalAsColumn(a, .{ .f64 = x.f }, batch.num_rows),
+                    .str => unreachable,
+                } else if (node.lane == .i64)
+                    try colRefAsColumn(a, batch, lookup, e.col_ref)
+                else
+                    try evalAs(a, batch, lookup, e.*, .f64),
+                .op => unreachable,
+            }
+        }
+        if (limit_fault) |lf| return .{ .fault = lf };
+        return .{ .cols = values };
+    }
+
     /// Retaining all DAG results bounds scratch by nodes x rows. Inputs are borrowed; literals and arithmetic use
-    /// the same conversion and kernels as evalAs/evalBinOp, including NULL propagation and IEEE division.
+    /// the same conversion and kernels as evalAs/evalBinOp, including NULL propagation, IEEE division and checked int.
     pub fn evaluate(
         self: *const FloatPlan,
         a: std.mem.Allocator,
         batch: *const Batch,
         lookup: []const ?usize,
     ) Error![]Batch.Column {
-        if (self.from_program) path_registry.note(.float_plan_program);
-        const values = try a.alloc(Batch.Column, self.nodes.items.len);
-        for (self.nodes.items, values) |node, *out| {
-            if (node.children) |ch| {
-                const op: ast.Op = switch (node.src) {
-                    .op => |o| o,
-                    .tree => |e| e.binop.op,
-                    else => unreachable,
-                };
-                const l = values[ch[0]];
-                const r = values[ch[1]];
-                out.* = if (columnHasNullRows(l) or columnHasNullRows(r))
-                    try evalGroupKeyNumericBinOp(f64, a, op, l, r, .{ .sel = batch.sel })
-                else
-                    .{ .f64 = .{ .values = try applyKernel(
-                        f64,
-                        a,
-                        op,
-                        l.f64.values,
-                        r.f64.values,
-                        .{ .sel = batch.sel },
-                    ) } };
-            } else switch (node.src) {
-                .lit => |v| out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows),
-                .col => |c| out.* = try evalAs(a, batch, lookup, .{ .col_ref = c.* }, .f64),
-                .tree => |e| if (e.* == .literal) {
-                    const v: f64 = switch (e.literal) {
-                        .i64 => |x| @floatFromInt(x),
-                        .f64 => |x| x,
-                        .dec => |x| x.f,
-                        .str => unreachable,
-                    };
-                    out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows);
-                } else {
-                    out.* = try evalAs(a, batch, lookup, e.*, .f64);
-                },
-                .op => unreachable,
-            }
-        }
-        return values;
+        return switch (try self.evaluateWindow(a, batch, lookup, null)) {
+            .cols => |v| v,
+            .fault => |f| f.err,
+        };
     }
 };
 

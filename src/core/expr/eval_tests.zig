@@ -1343,3 +1343,414 @@ test "regexp_replace replaces a coded column once per entry, and keeps NULL and 
         evalExpr(a, &.{ .cols = &.{lengths_only}, .num_rows = 4 }, &lookup, call),
     );
 }
+
+fn evalPlanWindows(
+    gpa: std.mem.Allocator,
+    plan: *const FloatPlan,
+    roots: []const usize,
+    batch: *const Batch,
+    lookup: []const ?usize,
+    win_rows: usize,
+    out_a: std.mem.Allocator,
+) ac.Error![]Batch.Column {
+    const RowGroupArena = @import("../row_group_arena.zig").RowGroupArena;
+    var scratch = RowGroupArena.init(gpa);
+    defer scratch.deinit();
+    const win_cols = try out_a.alloc(Batch.Column, batch.cols.len);
+    const results = try out_a.alloc(Batch.Column, roots.len);
+    for (roots, results) |r, *res| {
+        const lane = plan.nodeLane(r);
+        res.* = if (lane == .i64)
+            .{ .i64 = .{ .values = try out_a.alloc(i64, batch.num_rows) } }
+        else
+            .{ .f64 = .{ .values = try out_a.alloc(f64, batch.num_rows) } };
+    }
+    const defs = try out_a.alloc(?[]u32, roots.len);
+    @memset(defs, null);
+
+    var best_fault: ?FloatPlan.PlanFault = null;
+    var off: usize = 0;
+    while (off < batch.num_rows) {
+        scratch.nextRowGroup();
+        const len = @min(win_rows, batch.num_rows - off);
+        for (batch.cols, win_cols) |col, *dst| dst.* = try col.sliceRows(off, len);
+        var win_sel: selection.SelectionVector = undefined;
+        const sel_ptr: ?*const selection.SelectionVector = if (batch.sel) |s| blk: {
+            win_sel = s.alignedWindow(off, len) catch unreachable;
+            break :blk &win_sel;
+        } else null;
+        const win: Batch = .{ .cols = win_cols, .num_rows = len, .sel = sel_ptr };
+        const cols = switch (try plan.evaluateWindow(scratch.allocator(), &win, lookup, best_fault)) {
+            .cols => |v| v,
+            .fault => |f| {
+                if (best_fault == null or f.earlierThan(best_fault.?)) best_fault = f;
+                off += len;
+                continue;
+            },
+        };
+        for (roots, results, defs) |r, *res, *def| {
+            const src = cols[r];
+            if (src.nullInfo().def_levels) |sdl| {
+                if (def.* == null) {
+                    const dl = try out_a.alloc(u32, batch.num_rows);
+                    @memset(dl[0..off], 1);
+                    def.* = dl;
+                }
+                @memcpy(def.*.?[off..][0..len], sdl);
+            } else if (def.*) |dl| {
+                @memset(dl[off..][0..len], 1);
+            }
+            switch (res.*) {
+                .i64 => |*c| @memcpy(@constCast(c.values)[off..][0..len], src.i64.values),
+                .f64 => |*c| @memcpy(@constCast(c.values)[off..][0..len], src.f64.values),
+                else => unreachable,
+            }
+        }
+        off += len;
+    }
+    if (best_fault) |f| return f.err;
+    for (results, defs) |*res, def| if (def) |dl| {
+        const any = std.mem.indexOfScalar(u32, dl, 0) != null;
+        switch (res.*) {
+            .i64 => |*c| {
+                c.def_levels = dl;
+                c.max_def = 1;
+                c.has_nulls = any;
+            },
+            .f64 => |*c| {
+                c.def_levels = dl;
+                c.max_def = 1;
+                c.has_nulls = any;
+            },
+            else => unreachable,
+        }
+    };
+    return results;
+}
+
+test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, selection and NULL parity cases" {
+    const agg = @import("agg.zig");
+    const program = @import("program.zig");
+    const program_check = @import("program_check.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n = 4096;
+    const win_rows = 64;
+    const av = try a.alloc(i64, n);
+    const bv = try a.alloc(i64, n);
+    const dv = try a.alloc(i64, n);
+    const mv = try a.alloc(i64, n);
+    const n32v = try a.alloc(i32, n);
+    const d32v = try a.alloc(i32, n);
+    const nulv = try a.alloc(i64, n);
+    const nul_def = try a.alloc(u32, n);
+    const fv = try a.alloc(f64, n);
+    @memset(av, 1);
+    @memset(bv, 1);
+    @memset(dv, 1);
+    @memset(mv, 1);
+    @memset(n32v, 1);
+    @memset(d32v, 1);
+    @memset(nulv, 1);
+    @memset(nul_def, 1);
+    for (fv, 0..) |*x, i| x.* = @floatFromInt(i % 13);
+
+    var sel = try selection.SelectionVector.init(a, n);
+    // Row 2 (Window 0): b*b overflows i64, nul is NULL (masks fault on nul * b).
+    bv[2] = std.math.maxInt(i64);
+    nul_def[2] = 0;
+    // Row 10 (Window 0): unselected row holds div0 and overflow; must never fault under `sel`.
+    sel.set(10, false);
+    dv[10] = 0;
+    av[10] = std.math.maxInt(i64);
+    // Row 1900 (Window 29): d = 0 -> DivisionByZero on a // d and a % d.
+    dv[1900] = 0;
+    // Row 2500 (Window 39): m = minInt(i64) -> IntegerOverflowSub on m - 1, IntegerOverflowDiv on m // -1, 0 on m % -1.
+    mv[2500] = std.math.minInt(i64);
+    // Narrow i32 competing phases: Window 0 (row 5) has d32 = 0 (phase 1 Div0);
+    // Window 30 (row 1950) has n32 = minInt(i32), d32 = -1 (phase 0 narrowMinOverflow -> IntegerOverflowDiv).
+    d32v[5] = 0;
+    n32v[1950] = std.math.minInt(i32);
+    d32v[1950] = -1;
+
+    const cols = [_]Batch.Column{
+        .{ .i64 = .{ .values = av } },
+        .{ .i64 = .{ .values = bv } },
+        .{ .i64 = .{ .values = dv } },
+        .{ .i64 = .{ .values = mv } },
+        .{ .i32 = .{ .values = n32v } },
+        .{ .i32 = .{ .values = d32v } },
+        .{ .i64 = .{ .values = nulv, .def_levels = nul_def, .max_def = 1, .has_nulls = true } },
+        .{ .f64 = .{ .values = fv } },
+    };
+    const lookup = [_]?usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const full_batch: Batch = .{ .cols = &cols, .num_rows = n };
+    const sel_batch: Batch = .{ .cols = &cols, .num_rows = n, .sel = &sel };
+
+    const H = struct {
+        fn expr(al: std.mem.Allocator, e: ast.Expr) !*ast.Expr {
+            const p = try al.create(ast.Expr);
+            p.* = e;
+            return p;
+        }
+        fn col(al: std.mem.Allocator, idx: usize, pt: @import("../schema.zig").Type, et: ast.Type) !*ast.Expr {
+            return expr(al, .{ .col_ref = .{ .col_idx = idx, .physical_type = pt, .expr_type = et } });
+        }
+        fn ilit(al: std.mem.Allocator, v: i64) !*ast.Expr {
+            return expr(al, .{ .literal = .{ .i64 = v } });
+        }
+        fn flit(al: std.mem.Allocator, v: f64) !*ast.Expr {
+            return expr(al, .{ .literal = .{ .f64 = v } });
+        }
+        fn ibin(al: std.mem.Allocator, op: ast.Op, l: *ast.Expr, r: *ast.Expr, int_ty: ?ast.IntType) !*ast.Expr {
+            return expr(al, .{ .binop = .{
+                .op = op,
+                .left = l,
+                .right = r,
+                .result_type = .i64,
+                .int = int_ty,
+                .depth = 1 + @max(l.depth(), r.depth()),
+            } });
+        }
+        fn fbin(al: std.mem.Allocator, op: ast.Op, l: *ast.Expr, r: *ast.Expr) !*ast.Expr {
+            return expr(al, .{ .binop = .{
+                .op = op,
+                .left = l,
+                .right = r,
+                .result_type = .f64,
+                .depth = 1 + @max(l.depth(), r.depth()),
+            } });
+        }
+        fn clone(al: std.mem.Allocator, e: *const ast.Expr) !*ast.Expr {
+            return switch (e.*) {
+                .binop => |b| expr(al, .{ .binop = .{
+                    .op = b.op,
+                    .left = try clone(al, b.left),
+                    .right = try clone(al, b.right),
+                    .result_type = b.result_type,
+                    .int = b.int,
+                    .depth = b.depth,
+                } }),
+                else => expr(al, e.*),
+            };
+        }
+    };
+
+    const ca = try H.col(a, 0, .INT64, .i64);
+    const cb = try H.col(a, 1, .INT64, .i64);
+    const cd = try H.col(a, 2, .INT64, .i64);
+    const cm = try H.col(a, 3, .INT64, .i64);
+    const cn32 = try H.col(a, 4, .INT32, .i64);
+    const cd32 = try H.col(a, 5, .INT32, .i64);
+    const cnul = try H.col(a, 6, .INT64, .i64);
+    const cf = try H.col(a, 7, .DOUBLE, .f64);
+    const one = try H.ilit(a, 1);
+    const neg_one = try H.ilit(a, -1);
+    const two = try H.ilit(a, 2);
+    const three = try H.ilit(a, 3);
+
+    // Unsigned 64-bit column must still decline cleanly to the tree.
+    var u64_col: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64, .unsigned_64 = true } };
+    var u64_add: ast.Expr = .{ .binop = .{ .op = .add, .left = &u64_col, .right = one, .result_type = .i64, .depth = 2 } };
+    var decl_plan: FloatPlan = .{};
+    defer decl_plan.deinit(a);
+    try std.testing.expectEqual(@as(?usize, null), try decl_plan.add(a, &full_batch, &lookup, &u64_add));
+
+    const Case = struct {
+        roots: []const *ast.Expr,
+        use_sel: bool,
+        want_err: ?ac.Error,
+    };
+    const a_div_d = try H.ibin(a, .intdiv, ca, cd, .i64);
+    const b_mul_b = try H.ibin(a, .mul, cb, cb, .i64);
+    const cases = [_]Case{
+        // 1–5: i64 +, -, *, //, min//-1
+        .{ .roots = &.{try H.ibin(a, .add, cb, cb, .i64)}, .use_sel = false, .want_err = error.IntegerOverflowAdd },
+        .{ .roots = &.{try H.ibin(a, .sub, cm, one, .i64)}, .use_sel = false, .want_err = error.IntegerOverflowSub },
+        .{ .roots = &.{b_mul_b}, .use_sel = false, .want_err = error.IntegerOverflowMul },
+        .{ .roots = &.{a_div_d}, .use_sel = true, .want_err = error.DivisionByZero },
+        .{ .roots = &.{try H.ibin(a, .intdiv, cm, neg_one, .i64)}, .use_sel = false, .want_err = error.IntegerOverflowDiv },
+        // 6–7: % div0 and min%-1 == 0
+        .{ .roots = &.{try H.ibin(a, .mod, ca, cd, .i64)}, .use_sel = true, .want_err = error.DivisionByZero },
+        .{ .roots = &.{try H.ibin(a, .mod, cm, neg_one, .i64)}, .use_sel = false, .want_err = null },
+        // 8–11: narrow i32 +, -, *, min//-1
+        .{ .roots = &.{try H.ibin(a, .add, cn32, cn32, .i32)}, .use_sel = false, .want_err = error.IntegerOverflowAdd },
+        .{ .roots = &.{try H.ibin(a, .sub, cn32, one, .i32)}, .use_sel = false, .want_err = error.IntegerOverflowSub },
+        .{ .roots = &.{try H.ibin(a, .mul, cn32, cn32, .i32)}, .use_sel = false, .want_err = error.IntegerOverflowMul },
+        .{ .roots = &.{try H.ibin(a, .intdiv, cn32, neg_one, .i32)}, .use_sel = false, .want_err = error.IntegerOverflowDiv },
+        // 12–15: cross-window competing subtrees, competing phases on one node, and competing roots
+        .{ .roots = &.{try H.ibin(a, .add, a_div_d, b_mul_b, .i64)}, .use_sel = true, .want_err = error.DivisionByZero },
+        .{ .roots = &.{try H.ibin(a, .add, b_mul_b, a_div_d, .i64)}, .use_sel = true, .want_err = error.IntegerOverflowMul },
+        .{ .roots = &.{try H.ibin(a, .intdiv, cn32, cd32, .i32)}, .use_sel = false, .want_err = error.IntegerOverflowDiv },
+        .{ .roots = &.{ a_div_d, b_mul_b }, .use_sel = true, .want_err = error.DivisionByZero },
+        // 16–18: unselected fault ignored, NULL-masked fault ignored, and mixed INT+DOUBLE multi-root values
+        .{ .roots = &.{try H.ibin(a, .add, ca, one, .i64)}, .use_sel = true, .want_err = null },
+        .{ .roots = &.{try H.ibin(a, .mul, cnul, cb, .i64)}, .use_sel = false, .want_err = null },
+        .{
+            .roots = &.{
+                try H.fbin(a, .add, try H.fbin(a, .mul, cf, try H.flit(a, 2.5)), one),
+                try H.ibin(a, .add, try H.ibin(a, .mul, ca, two, .i64), try H.ibin(a, .mul, cd32, three, .i64), .i64),
+            },
+            .use_sel = true,
+            .want_err = null,
+        },
+    };
+
+    for (cases) |tc| {
+        const b = if (tc.use_sel) &sel_batch else &full_batch;
+        // Reference: tree `evalExpr` in root order.
+        var ref_err: ?ac.Error = null;
+        const ref_cols = try a.alloc(Batch.Column, tc.roots.len);
+        for (tc.roots, ref_cols) |r, *dst| {
+            dst.* = evalExpr(a, b, &lookup, r.*) catch |err| {
+                ref_err = err;
+                break;
+            };
+        }
+        try std.testing.expectEqual(tc.want_err, ref_err);
+
+        // Candidate A: tree-flattened `FloatPlan`; Candidate B: `program.Program`-tied `FloatPlan`.
+        const calls = try a.alloc(agg.AggCall, tc.roots.len);
+        for (tc.roots, calls) |r, *call| {
+            const shape: agg.ResultShape = if (r.typeOf() == .i64) .i64 else .f64;
+            call.* = .{ .func = .sum, .arg = (try H.clone(a, r)).*, .result = shape, .alias = "x", .where = null };
+        }
+        var pb = program.Builder.init(a, a, null, false);
+        try (program_check.AggregateRoots{ .calls = calls }).add(&pb);
+        const prog = try pb.finish();
+        pb.attach(prog);
+
+        for ([_]bool{ false, true }) |from_prog| {
+            var plan: FloatPlan = .{};
+            defer plan.deinit(a);
+            const plan_roots = try a.alloc(usize, tc.roots.len);
+            for (tc.roots, calls, plan_roots) |tr, *call, *pr| {
+                const expr_ptr: *const ast.Expr = if (from_prog) &call.arg.? else tr;
+                pr.* = (try plan.add(a, b, &lookup, expr_ptr)).?;
+            }
+            try std.testing.expectEqual(from_prog, plan.from_program);
+
+            if (evalPlanWindows(std.testing.allocator, &plan, plan_roots, b, &lookup, win_rows, a)) |got_cols| {
+                try std.testing.expectEqual(@as(?ac.Error, null), ref_err);
+                for (ref_cols, got_cols) |rc, gc| {
+                    try std.testing.expectEqual(std.meta.activeTag(rc), std.meta.activeTag(gc));
+                    const rdef = rc.nullInfo().def_levels;
+                    const gdef = gc.nullInfo().def_levels;
+                    for (0..n) |i| {
+                        if (tc.use_sel and !sel.isActive(i)) continue;
+                        const rnull = if (rdef) |dl| dl[i] < rc.nullInfo().max_def else false;
+                        const gnull = if (gdef) |dl| dl[i] < gc.nullInfo().max_def else false;
+                        try std.testing.expectEqual(rnull, gnull);
+                        if (rnull) continue;
+                        switch (rc) {
+                            .i64 => |x| try std.testing.expectEqual(x.values[i], gc.i64.values[i]),
+                            .f64 => |x| try std.testing.expectEqual(x.values[i], gc.f64.values[i]),
+                            else => unreachable,
+                        }
+                    }
+                }
+            } else |got_err| {
+                try std.testing.expectEqual(ref_err.?, got_err);
+            }
+        }
+    }
+}
+
+test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (zero full-batch replay)" {
+    const agg = @import("agg.zig");
+    const core_memory = @import("../memory.zig");
+    const program = @import("program.zig");
+    const program_check = @import("program_check.zig");
+    const RowGroupArena = @import("../row_group_arena.zig").RowGroupArena;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n = 4096;
+    const win_rows = 128;
+    const av = try a.alloc(i64, n);
+    const dv = try a.alloc(i64, n);
+    const bv = try a.alloc(i64, n);
+    @memset(av, 7);
+    @memset(dv, 1);
+    @memset(bv, 3);
+    const cols = [_]Batch.Column{
+        .{ .i64 = .{ .values = av } },
+        .{ .i64 = .{ .values = dv } },
+        .{ .i64 = .{ .values = bv } },
+    };
+    const lookup = [_]?usize{ 0, 1, 2 };
+    const batch: Batch = .{ .cols = &cols, .num_rows = n };
+
+    // (a // d) + (b * b)
+    var ca: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    var cd: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    var cb: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    var left_div: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &ca, .right = &cd, .result_type = .i64, .depth = 2 } };
+    var right_mul: ast.Expr = .{ .binop = .{ .op = .mul, .left = &cb, .right = &cb, .result_type = .i64, .depth = 2 } };
+    var top: ast.Expr = .{ .binop = .{ .op = .add, .left = &left_div, .right = &right_mul, .result_type = .i64, .depth = 3 } };
+
+    var calls = [_]agg.AggCall{.{ .func = .sum, .arg = top, .result = .i64, .alias = "x", .where = null }};
+    var pb = program.Builder.init(a, a, null, false);
+    try (program_check.AggregateRoots{ .calls = &calls }).add(&pb);
+    const prog = try pb.finish();
+    pb.attach(prog);
+
+    const runBounded = struct {
+        fn go(p: *const FloatPlan, b: *const Batch, lk: []const ?usize, limit: usize) !struct { fault: ?ac.Error, peak: usize, refused: bool } {
+            var budget: core_memory.SharedBudget = .{ .limit = limit };
+            var charged: core_memory.Charged = .{ .child = std.testing.allocator, .budget = &budget };
+            {
+                var scratch = RowGroupArena.init(charged.allocator());
+                defer scratch.deinit();
+                var win_cols: [3]Batch.Column = undefined;
+                var best: ?FloatPlan.PlanFault = null;
+                var off: usize = 0;
+                while (off < b.num_rows) : (off += win_rows) {
+                    scratch.nextRowGroup();
+                    const len = @min(win_rows, b.num_rows - off);
+                    for (b.cols, &win_cols) |col, *out| out.* = try col.sliceRows(off, len);
+                    const win: Batch = .{ .cols = &win_cols, .num_rows = len };
+                    switch (try p.evaluateWindow(scratch.allocator(), &win, lk, best)) {
+                        .cols => {},
+                        .fault => |f| if (best == null or f.earlierThan(best.?)) {
+                            best = f;
+                        },
+                    }
+                }
+                return .{
+                    .fault = if (best) |f| f.err else null,
+                    .peak = budget.peak.load(.monotonic),
+                    .refused = charged.refused.load(.monotonic),
+                };
+            }
+        }
+    }.go;
+
+    for ([_]bool{ false, true }) |from_prog| {
+        @memset(bv, 3);
+        @memset(dv, 1);
+        var plan: FloatPlan = .{};
+        defer plan.deinit(a);
+        const expr_ptr: *const ast.Expr = if (from_prog) &calls[0].arg.? else &top;
+        _ = (try plan.add(a, &batch, &lookup, expr_ptr)).?;
+
+        const clean = try runBounded(&plan, &batch, &lookup, std.math.maxInt(usize));
+        try std.testing.expectEqual(@as(?ac.Error, null), clean.fault);
+
+        // Window 0 (row 2) right-subtree mul overflow; Window 31 (row 4000) left-subtree div0.
+        bv[2] = std.math.maxInt(i64);
+        dv[4000] = 0;
+
+        const open = try runBounded(&plan, &batch, &lookup, std.math.maxInt(usize));
+        try std.testing.expectEqual(@as(?ac.Error, error.DivisionByZero), open.fault);
+        try std.testing.expect(open.peak <= clean.peak);
+
+        // Tight ledger capped at clean windowed_peak: exact DivisionByZero with zero ledger refusal.
+        const tight = try runBounded(&plan, &batch, &lookup, clean.peak);
+        try std.testing.expectEqual(@as(?ac.Error, error.DivisionByZero), tight.fault);
+        try std.testing.expect(!tight.refused);
+    }
+}

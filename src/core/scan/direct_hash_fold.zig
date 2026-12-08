@@ -133,8 +133,6 @@ pub const FastMode = enum {
     }
 };
 
-const TableKind = enum { fast_int, fast_f64 };
-
 /// Returns `false` iff every scanned work item's chunk is guaranteed null-free either by REQUIRED schema
 /// (`max_def == 0`) or by corroborated Parquet footer statistics (`null_count == 0`). Missing/uncorroborated
 /// statistics or any chunk with `null_count > 0` conservatively return `true`.
@@ -575,216 +573,165 @@ fn OrderedChunkList(comptime Entry: type, comptime cap: usize) type {
 
 const FastF64Chunks = OrderedChunkList(FastF64Entry, 64);
 
-const WorkerState = struct {
-    pool: SlabPool,
-    fast_parts: []FastChunks = &.{},
-    f64_parts: []FastF64Chunks = &.{},
-    local_slots: [local_slots_len]u32 = @splat(0),
-    local_fast: []FastEntry = &.{},
-    local_f64: []FastF64Entry = &.{},
-    local_len: usize = 0,
-    use_local: bool = true,
-    rows_since_flush: usize = 0,
-    direct_rows: usize = 0,
-    item_row_base: u64 = 0,
-    current_item: u32 = std.math.maxInt(u32),
-    pending_item: u32 = 0,
-    part_shift: u6 = 55,
-    partials_flushed: u64 = 0,
-    entries_flushed: u64 = 0,
+/// Phase-1 per-worker state for one entry spec: a local table that folds rows in L1 and flushes the partials
+/// into per-partition chunk lists for `mergePartition`.
+fn WorkerState(comptime S: type) type {
+    return struct {
+        const W = @This();
 
-    fn init(
-        w: *WorkerState,
-        child: std.mem.Allocator,
-        n_parts: usize,
-        kind: TableKind,
-    ) !void {
-        w.* = .{
-            .pool = SlabPool.init(child),
-            .part_shift = @intCast(@min(63, 64 - @as(usize, std.math.log2_int(usize, n_parts)))),
-        };
-        errdefer w.pool.deinit();
-        switch (kind) {
-            .fast_int => {
-                w.fast_parts = try w.pool.allocSlice(FastChunks, n_parts);
-                @memset(w.fast_parts, .{});
-                w.local_fast = try w.pool.allocSlice(FastEntry, local_cap);
-            },
-            .fast_f64 => {
-                w.f64_parts = try w.pool.allocSlice(FastF64Chunks, n_parts);
-                @memset(w.f64_parts, .{});
-                w.local_f64 = try w.pool.allocSlice(FastF64Entry, local_cap);
-            },
-        }
-    }
+        pool: SlabPool,
+        parts: []S.Chunks = &.{},
+        local_slots: [local_slots_len]u32 = @splat(0),
+        local: []S.Entry = &.{},
+        local_len: usize = 0,
+        use_local: bool = true,
+        rows_since_flush: usize = 0,
+        direct_rows: usize = 0,
+        item_row_base: u64 = 0,
+        current_item: u32 = std.math.maxInt(u32),
+        pending_item: u32 = 0,
+        part_shift: u6 = 55,
+        partials_flushed: u64 = 0,
+        entries_flushed: u64 = 0,
 
-    fn deinit(w: *WorkerState) void {
-        w.pool.deinit();
-    }
-
-    fn flushFast(w: *WorkerState) !void {
-        if (w.local_len == 0) return;
-        w.partials_flushed += 1;
-        w.entries_flushed += w.local_len;
-        const mask = w.fast_parts.len - 1;
-        for (w.local_fast[0..w.local_len]) |e| {
-            const pid: usize = @intCast((mix64(e.key) >> w.part_shift) & mask);
-            try w.fast_parts[pid].append(&w.pool, e);
-        }
-        // If local aggregation reduced rows by < 1.33x, bypass probing for the current high-cardinality stretch.
-        if (w.rows_since_flush < w.local_len + (w.local_len >> 2)) {
-            w.use_local = false;
-            w.direct_rows = 0;
-        }
-        w.local_len = 0;
-        w.rows_since_flush = 0;
-        @memset(&w.local_slots, 0);
-    }
-
-    inline fn pushFastRow(w: *WorkerState, key: u64, ord: u32, l0: i64, l1: i64) !void {
-        if (!w.use_local) {
-            if (w.direct_rows == 0) w.partials_flushed += 1;
-            w.direct_rows += 1;
-            w.entries_flushed += 1;
-            const pid: usize = @intCast((mix64(key) >> w.part_shift) & (w.fast_parts.len - 1));
-            try w.fast_parts[pid].append(&w.pool, .{
-                .key = key,
-                .first = ord,
-                .count = 1,
-                .lane0 = l0,
-                .lane1 = l1,
-            });
-            if (w.direct_rows >= 8192) {
-                w.use_local = true;
-                w.direct_rows = 0;
-                w.rows_since_flush = 0;
-            }
-            return;
-        }
-        w.rows_since_flush += 1;
-        const mask = local_slots_len - 1;
-        const h = mix64(key);
-        var slot: usize = @intCast(h & mask);
-        while (true) {
-            const cur = w.local_slots[slot];
-            if (cur == 0) {
-                if (w.local_len == local_cap) {
-                    try w.flushFast();
-                    slot = @intCast(h & mask);
-                    continue;
-                }
-                const idx = w.local_len;
-                w.local_fast[idx] = .{
-                    .key = key,
-                    .first = ord,
-                    .count = 1,
-                    .lane0 = l0,
-                    .lane1 = l1,
-                };
-                w.local_slots[slot] = @intCast(idx + 1);
-                w.local_len = idx + 1;
-                return;
-            }
-            const e = &w.local_fast[cur - 1];
-            if (e.key == key) {
-                const r0 = @addWithOverflow(e.lane0, l0);
-                const r1 = @addWithOverflow(e.lane1, l1);
-                if (r0[1] != 0 or r1[1] != 0) return error.DirectFoldFallback;
-                e.first = @min(e.first, ord);
-                e.count += 1;
-                e.lane0 = r0[0];
-                e.lane1 = r1[0];
-                return;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    fn flushFastF64(w: *WorkerState) !void {
-        if (w.local_len == 0) return;
-        w.partials_flushed += 1;
-        w.entries_flushed += w.local_len;
-        const mask = w.f64_parts.len - 1;
-        const item = w.current_item;
-        for (w.local_f64[0..w.local_len]) |e| {
-            const pid: usize = @intCast((hashF64Key(e.key, e.isNull()) >> w.part_shift) & mask);
-            try w.f64_parts[pid].appendOrdered(&w.pool, e, item);
-        }
-        // Bypass L1 probing when the flush achieved < 1.33x reduction.
-        if (w.rows_since_flush < w.local_len + (w.local_len >> 2)) {
-            w.use_local = false;
-            w.direct_rows = 0;
-        }
-        w.local_len = 0;
-        w.rows_since_flush = 0;
-        @memset(&w.local_slots, 0);
-    }
-
-    inline fn pushFastF64Row(w: *WorkerState, key: u64, key_is_null: bool, ord: u32, val_present: bool, fv: f64) !void {
-        if (!w.use_local) {
-            if (w.direct_rows == 0) w.partials_flushed += 1;
-            w.direct_rows += 1;
-            w.entries_flushed += 1;
-            const pid: usize = @intCast((hashF64Key(key, key_is_null) >> w.part_shift) & (w.f64_parts.len - 1));
-            const entry: FastF64Entry = .{
-                .key = key,
-                .first_and_null = FastF64Entry.packFirstNull(ord, key_is_null),
-                .count = 1,
-                .agg_count = if (val_present) 1 else 0,
-                .fsum = if (val_present) .{ .sum = fv, .comp = 0.0 } else .{},
+        fn init(w: *W, child: std.mem.Allocator, n_parts: usize) !void {
+            w.* = .{
+                .pool = SlabPool.init(child),
+                .part_shift = @intCast(@min(63, 64 - @as(usize, std.math.log2_int(usize, n_parts)))),
             };
-            try w.f64_parts[pid].appendOrdered(&w.pool, entry, w.current_item);
-            if (w.direct_rows >= 8192) {
-                w.use_local = true;
-                w.direct_rows = 0;
-                w.rows_since_flush = 0;
-            }
-            return;
+            errdefer w.pool.deinit();
+            w.parts = try w.pool.allocSlice(S.Chunks, n_parts);
+            @memset(w.parts, .{});
+            w.local = try w.pool.allocSlice(S.Entry, local_cap);
         }
-        w.rows_since_flush += 1;
-        const mask = local_slots_len - 1;
-        const h = hashF64Key(key, key_is_null);
-        var slot: usize = @intCast(h & mask);
-        while (true) {
-            const cur = w.local_slots[slot];
-            if (cur == 0) {
-                if (w.local_len == local_cap) {
-                    try w.flushFastF64();
-                    slot = @intCast(h & mask);
-                    continue;
+
+        fn deinit(w: *W) void {
+            w.pool.deinit();
+        }
+
+        inline fn append(w: *W, e: S.Entry) !void {
+            const pid: usize = @intCast((S.hash(e) >> w.part_shift) & (w.parts.len - 1));
+            try S.append(&w.parts[pid], &w.pool, e, w.current_item);
+        }
+
+        fn flush(w: *W) !void {
+            if (w.local_len == 0) return;
+            w.partials_flushed += 1;
+            w.entries_flushed += w.local_len;
+            for (w.local[0..w.local_len]) |e| try w.append(e);
+            // If local aggregation reduced rows by < 1.33x, bypass probing for the current high-cardinality stretch.
+            if (w.rows_since_flush < w.local_len + (w.local_len >> 2)) {
+                w.use_local = false;
+                w.direct_rows = 0;
+            }
+            w.local_len = 0;
+            w.rows_since_flush = 0;
+            @memset(&w.local_slots, 0);
+        }
+
+        /// Folds one row's entry into the local table, or, while probing is bypassed, appends it to its partition.
+        inline fn push(w: *W, row: S.Entry) !void {
+            if (!w.use_local) {
+                if (w.direct_rows == 0) w.partials_flushed += 1;
+                w.direct_rows += 1;
+                w.entries_flushed += 1;
+                try w.append(row);
+                if (w.direct_rows >= 8192) {
+                    w.use_local = true;
+                    w.direct_rows = 0;
+                    w.rows_since_flush = 0;
                 }
-                const idx = w.local_len;
-                w.local_f64[idx] = .{
+                return;
+            }
+            w.rows_since_flush += 1;
+            const mask = local_slots_len - 1;
+            const h = S.hash(row);
+            var slot: usize = @intCast(h & mask);
+            while (true) {
+                const cur = w.local_slots[slot];
+                if (cur == 0) {
+                    if (w.local_len == local_cap) {
+                        try w.flush();
+                        slot = @intCast(h & mask);
+                        continue;
+                    }
+                    w.local[w.local_len] = row;
+                    w.local_len += 1;
+                    w.local_slots[slot] = @intCast(w.local_len);
+                    return;
+                }
+                const e = &w.local[cur - 1];
+                if (S.sameKey(e.*, row)) return S.merge(e, row);
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        inline fn pushFastF64Row(w: *W, key: u64, key_is_null: bool, ord: u32, val_present: bool, fv: f64) !void {
+            if (!w.use_local) {
+                if (w.direct_rows == 0) w.partials_flushed += 1;
+                w.direct_rows += 1;
+                w.entries_flushed += 1;
+                const pid: usize = @intCast((hashF64Key(key, key_is_null) >> w.part_shift) & (w.parts.len - 1));
+                const entry: FastF64Entry = .{
                     .key = key,
                     .first_and_null = FastF64Entry.packFirstNull(ord, key_is_null),
                     .count = 1,
                     .agg_count = if (val_present) 1 else 0,
                     .fsum = if (val_present) .{ .sum = fv, .comp = 0.0 } else .{},
                 };
-                w.local_slots[slot] = @intCast(idx + 1);
-                w.local_len = idx + 1;
-                return;
-            }
-            const e = &w.local_f64[cur - 1];
-            if (e.key == key and e.isNull() == key_is_null) {
-                const new_first = @min(e.first(), ord);
-                e.first_and_null = FastF64Entry.packFirstNull(new_first, key_is_null);
-                e.count += 1;
-                if (val_present) {
-                    if (e.agg_count == 0) {
-                        e.fsum = .{ .sum = fv, .comp = 0.0 };
-                        e.agg_count = 1;
-                    } else {
-                        e.fsum.add(fv);
-                        e.agg_count += 1;
-                    }
+                try w.parts[pid].appendOrdered(&w.pool, entry, w.current_item);
+                if (w.direct_rows >= 8192) {
+                    w.use_local = true;
+                    w.direct_rows = 0;
+                    w.rows_since_flush = 0;
                 }
                 return;
             }
-            slot = (slot + 1) & mask;
+            w.rows_since_flush += 1;
+            const mask = local_slots_len - 1;
+            const h = hashF64Key(key, key_is_null);
+            var slot: usize = @intCast(h & mask);
+            while (true) {
+                const cur = w.local_slots[slot];
+                if (cur == 0) {
+                    if (w.local_len == local_cap) {
+                        try w.flush();
+                        slot = @intCast(h & mask);
+                        continue;
+                    }
+                    const idx = w.local_len;
+                    w.local[idx] = .{
+                        .key = key,
+                        .first_and_null = FastF64Entry.packFirstNull(ord, key_is_null),
+                        .count = 1,
+                        .agg_count = if (val_present) 1 else 0,
+                        .fsum = if (val_present) .{ .sum = fv, .comp = 0.0 } else .{},
+                    };
+                    w.local_slots[slot] = @intCast(idx + 1);
+                    w.local_len = idx + 1;
+                    return;
+                }
+                const e = &w.local[cur - 1];
+                if (e.key == key and e.isNull() == key_is_null) {
+                    const new_first = @min(e.first(), ord);
+                    e.first_and_null = FastF64Entry.packFirstNull(new_first, key_is_null);
+                    e.count += 1;
+                    if (val_present) {
+                        if (e.agg_count == 0) {
+                            e.fsum = .{ .sum = fv, .comp = 0.0 };
+                            e.agg_count = 1;
+                        } else {
+                            e.fsum.add(fv);
+                            e.agg_count += 1;
+                        }
+                    }
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-    }
-};
+    };
+}
 
 inline fn allNonNull(def_levels: ?[]const u32, max_def: u32) bool {
     const levels = def_levels orelse return true;
@@ -1016,86 +963,100 @@ fn readFloatVal(col: eval.Batch.Column, row: usize) error{BadColumn}!f64 {
     };
 }
 
-const Sink = struct {
-    worker: *WorkerState,
-    layout: *const Layout,
-    item_bases: []const u64,
+/// Per-worker scan sink for one entry spec; the batch loops feed rows straight into `WorkerState(S)`.
+fn Sink(comptime S: type) type {
+    return struct {
+        const Self = @This();
 
-    fn startErased(ctx: *anyopaque, _: u64, item: usize) void {
-        const s: *Sink = @ptrCast(@alignCast(ctx));
-        std.debug.assert(item < s.item_bases.len);
-        s.worker.pending_item = @intCast(item);
-        s.worker.item_row_base = s.item_bases[item];
-        if (!s.layout.fast_mode.isFloatFast()) {
-            s.worker.use_local = true;
-            s.worker.direct_rows = 0;
-            s.worker.rows_since_flush = 0;
+        worker: *WorkerState(S),
+        layout: *const Layout,
+        item_bases: []const u64,
+
+        fn startErased(ctx: *anyopaque, _: u64, item: usize) void {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            std.debug.assert(item < s.item_bases.len);
+            s.worker.pending_item = @intCast(item);
+            s.worker.item_row_base = s.item_bases[item];
+            if (!S.ordered) {
+                s.worker.use_local = true;
+                s.worker.direct_rows = 0;
+                s.worker.rows_since_flush = 0;
+            }
         }
-    }
 
-    fn batchErased(ctx: *anyopaque, sb: SelectedBatch, lookup: []const ?usize) anyerror!void {
-        const s: *Sink = @ptrCast(@alignCast(ctx));
-        try sb.validate();
-        return switch (s.layout.fast_mode) {
-            .two_i32 => s.batchFastTwoI32(sb, lookup),
-            .one_u64 => s.batchFastOneU64(sb, lookup),
-            .one_u64_f64, .two_i32_f64 => s.batchFastF64(sb, lookup),
-            .none => unreachable,
-        };
-    }
-
-    fn batchFastF64(s: *Sink, sb: SelectedBatch, lookup: []const ?usize) !void {
-        const view = sb.batch;
-        const n = view.num_rows;
-        if (n == 0) return;
-        if (s.worker.current_item != s.worker.pending_item) {
-            if (s.worker.local_len > 0) try s.worker.flushFastF64();
-            s.worker.current_item = s.worker.pending_item;
-            s.worker.use_local = true;
-            s.worker.direct_rows = 0;
-            s.worker.rows_since_flush = 0;
+        fn batchErased(ctx: *anyopaque, sb: SelectedBatch, lookup: []const ?usize) anyerror!void {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            try sb.validate();
+            if (S.ordered) return s.batchFastF64(sb, lookup);
+            return switch (s.layout.fast_mode) {
+                .two_i32 => s.batchFastTwoI32(sb, lookup),
+                .one_u64 => s.batchFastOneU64(sb, lookup),
+                .one_u64_f64, .two_i32_f64, .none => unreachable,
+            };
         }
-        const vcol = try validateBatchCol(view, lookup, s.layout.f64_col.?.col_idx, true);
-        const base_pos = s.worker.item_row_base + sb.input_base;
 
-        switch (s.layout.fast_mode) {
-            .two_i32_f64 => {
-                const k0 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[0].col.col_idx, true));
-                const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
-                if (sb.selected) |sel| {
-                    for (sel.mask, 0..) |word_init, wi| {
-                        var word = word_init;
-                        const row_base = wi * 64;
-                        while (word != 0) {
-                            const bit: usize = @ctz(word);
-                            word &= word - 1;
-                            const r = row_base + bit;
+        fn batchFastF64(s: *Self, sb: SelectedBatch, lookup: []const ?usize) !void {
+            const view = sb.batch;
+            const n = view.num_rows;
+            if (n == 0) return;
+            if (s.worker.current_item != s.worker.pending_item) {
+                if (s.worker.local_len > 0) try s.worker.flush();
+                s.worker.current_item = s.worker.pending_item;
+                s.worker.use_local = true;
+                s.worker.direct_rows = 0;
+                s.worker.rows_since_flush = 0;
+            }
+            const vcol = try validateBatchCol(view, lookup, s.layout.f64_col.?.col_idx, true);
+            const base_pos = s.worker.item_row_base + sb.input_base;
+
+            switch (s.layout.fast_mode) {
+                .two_i32_f64 => {
+                    const k0 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[0].col.col_idx, true));
+                    const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
+                    if (sb.selected) |sel| {
+                        for (sel.mask, 0..) |word_init, wi| {
+                            var word = word_init;
+                            const row_base = wi * 64;
+                            while (word != 0) {
+                                const bit: usize = @ctz(word);
+                                word &= word - 1;
+                                const r = row_base + bit;
+                                const key = packTwoI32(try k0.read(r), try k1.read(r));
+                                const present = !expr_agg.isRowNull(vcol, r);
+                                const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
+                                try s.worker.pushFastF64Row(key, false, @intCast(base_pos + r), present, fv);
+                            }
+                        }
+                    } else {
+                        for (0..n) |r| {
                             const key = packTwoI32(try k0.read(r), try k1.read(r));
                             const present = !expr_agg.isRowNull(vcol, r);
                             const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
                             try s.worker.pushFastF64Row(key, false, @intCast(base_pos + r), present, fv);
                         }
                     }
-                } else {
-                    for (0..n) |r| {
-                        const key = packTwoI32(try k0.read(r), try k1.read(r));
-                        const present = !expr_agg.isRowNull(vcol, r);
-                        const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
-                        try s.worker.pushFastF64Row(key, false, @intCast(base_pos + r), present, fv);
-                    }
-                }
-            },
-            .one_u64_f64 => {
-                const km = s.layout.keys[0];
-                const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
-                if (sb.selected) |sel| {
-                    for (sel.mask, 0..) |word_init, wi| {
-                        var word = word_init;
-                        const row_base = wi * 64;
-                        while (word != 0) {
-                            const bit: usize = @ctz(word);
-                            word &= word - 1;
-                            const r = row_base + bit;
+                },
+                .one_u64_f64 => {
+                    const km = s.layout.keys[0];
+                    const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
+                    if (sb.selected) |sel| {
+                        for (sel.mask, 0..) |word_init, wi| {
+                            var word = word_init;
+                            const row_base = wi * 64;
+                            while (word != 0) {
+                                const bit: usize = @ctz(word);
+                                word &= word - 1;
+                                const r = row_base + bit;
+                                const key_opt = try readNumericKeyBits(kcol, r, km.col.unsigned_32);
+                                const key = key_opt orelse 0;
+                                const key_is_null = key_opt == null;
+                                const present = !expr_agg.isRowNull(vcol, r);
+                                const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
+                                try s.worker.pushFastF64Row(key, key_is_null, @intCast(base_pos + r), present, fv);
+                            }
+                        }
+                    } else {
+                        for (0..n) |r| {
                             const key_opt = try readNumericKeyBits(kcol, r, km.col.unsigned_32);
                             const key = key_opt orelse 0;
                             const key_is_null = key_opt == null;
@@ -1104,109 +1065,100 @@ const Sink = struct {
                             try s.worker.pushFastF64Row(key, key_is_null, @intCast(base_pos + r), present, fv);
                         }
                     }
-                } else {
-                    for (0..n) |r| {
-                        const key_opt = try readNumericKeyBits(kcol, r, km.col.unsigned_32);
-                        const key = key_opt orelse 0;
-                        const key_is_null = key_opt == null;
-                        const present = !expr_agg.isRowNull(vcol, r);
-                        const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
-                        try s.worker.pushFastF64Row(key, key_is_null, @intCast(base_pos + r), present, fv);
+                },
+                else => unreachable,
+            }
+        }
+
+        fn batchFastTwoI32(s: *Self, sb: SelectedBatch, lookup: []const ?usize) !void {
+            const view = sb.batch;
+            const n = view.num_rows;
+            if (n == 0) return;
+            const k0 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[0].col.col_idx, true));
+            const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
+            const has_l0 = s.layout.fast_lanes >= 1;
+            const has_l1 = s.layout.fast_lanes >= 2;
+            const c0 = if (has_l0) try FastLaneReader.init(
+                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
+                s.layout.fast_lane_cols[0],
+                n,
+            ) else undefined;
+            const c1 = if (has_l1) try FastLaneReader.init(
+                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
+                s.layout.fast_lane_cols[1],
+                n,
+            ) else undefined;
+            const base_pos = s.worker.item_row_base + sb.input_base;
+
+            if (sb.selected) |sel| {
+                for (sel.mask, 0..) |word_init, wi| {
+                    var word = word_init;
+                    const row_base = wi * 64;
+                    while (word != 0) {
+                        const bit: usize = @ctz(word);
+                        word &= word - 1;
+                        const r = row_base + bit;
+                        const key = packTwoI32(try k0.read(r), try k1.read(r));
+                        const l0: i64 = if (has_l0) try c0.read(r) else 0;
+                        const l1: i64 = if (has_l1) try c1.read(r) else 0;
+                        try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
                     }
                 }
-            },
-            else => unreachable,
-        }
-    }
-
-    fn batchFastTwoI32(s: *Sink, sb: SelectedBatch, lookup: []const ?usize) !void {
-        const view = sb.batch;
-        const n = view.num_rows;
-        if (n == 0) return;
-        const k0 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[0].col.col_idx, true));
-        const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
-        const has_l0 = s.layout.fast_lanes >= 1;
-        const has_l1 = s.layout.fast_lanes >= 2;
-        const c0 = if (has_l0) try FastLaneReader.init(
-            try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
-            s.layout.fast_lane_cols[0],
-            n,
-        ) else undefined;
-        const c1 = if (has_l1) try FastLaneReader.init(
-            try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
-            s.layout.fast_lane_cols[1],
-            n,
-        ) else undefined;
-        const base_pos = s.worker.item_row_base + sb.input_base;
-
-        if (sb.selected) |sel| {
-            for (sel.mask, 0..) |word_init, wi| {
-                var word = word_init;
-                const row_base = wi * 64;
-                while (word != 0) {
-                    const bit: usize = @ctz(word);
-                    word &= word - 1;
-                    const r = row_base + bit;
+            } else {
+                for (0..n) |r| {
                     const key = packTwoI32(try k0.read(r), try k1.read(r));
                     const l0: i64 = if (has_l0) try c0.read(r) else 0;
                     const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                    try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
+                    try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
                 }
             }
-        } else {
-            for (0..n) |r| {
-                const key = packTwoI32(try k0.read(r), try k1.read(r));
-                const l0: i64 = if (has_l0) try c0.read(r) else 0;
-                const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
-            }
         }
-    }
 
-    fn batchFastOneU64(s: *Sink, sb: SelectedBatch, lookup: []const ?usize) !void {
-        const view = sb.batch;
-        const n = view.num_rows;
-        if (n == 0) return;
-        const km = s.layout.keys[0];
-        const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
-        const has_l0 = s.layout.fast_lanes >= 1;
-        const has_l1 = s.layout.fast_lanes >= 2;
-        const c0 = if (has_l0) try FastLaneReader.init(
-            try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
-            s.layout.fast_lane_cols[0],
-            n,
-        ) else undefined;
-        const c1 = if (has_l1) try FastLaneReader.init(
-            try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
-            s.layout.fast_lane_cols[1],
-            n,
-        ) else undefined;
-        const base_pos = s.worker.item_row_base + sb.input_base;
+        fn batchFastOneU64(s: *Self, sb: SelectedBatch, lookup: []const ?usize) !void {
+            const view = sb.batch;
+            const n = view.num_rows;
+            if (n == 0) return;
+            const km = s.layout.keys[0];
+            const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
+            const has_l0 = s.layout.fast_lanes >= 1;
+            const has_l1 = s.layout.fast_lanes >= 2;
+            const c0 = if (has_l0) try FastLaneReader.init(
+                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
+                s.layout.fast_lane_cols[0],
+                n,
+            ) else undefined;
+            const c1 = if (has_l1) try FastLaneReader.init(
+                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
+                s.layout.fast_lane_cols[1],
+                n,
+            ) else undefined;
+            const base_pos = s.worker.item_row_base + sb.input_base;
 
-        if (sb.selected) |sel| {
-            for (sel.mask, 0..) |word_init, wi| {
-                var word = word_init;
-                const row_base = wi * 64;
-                while (word != 0) {
-                    const bit: usize = @ctz(word);
-                    word &= word - 1;
-                    const r = row_base + bit;
+            if (sb.selected) |sel| {
+                for (sel.mask, 0..) |word_init, wi| {
+                    var word = word_init;
+                    const row_base = wi * 64;
+                    while (word != 0) {
+                        const bit: usize = @ctz(word);
+                        word &= word - 1;
+                        const r = row_base + bit;
+                        const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
+                        const l0: i64 = if (has_l0) try c0.read(r) else 0;
+                        const l1: i64 = if (has_l1) try c1.read(r) else 0;
+                        try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
+                    }
+                }
+            } else {
+                for (0..n) |r| {
                     const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
                     const l0: i64 = if (has_l0) try c0.read(r) else 0;
                     const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                    try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
+                    try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
                 }
             }
-        } else {
-            for (0..n) |r| {
-                const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
-                const l0: i64 = if (has_l0) try c0.read(r) else 0;
-                const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                try s.worker.pushFastRow(key, @intCast(base_pos + r), l0, l1);
-            }
         }
-    }
-};
+    };
+}
 
 fn keyBitsToOrderValue(km: KeyMeta, bits: u64) AggValue {
     if (km.col.expr_type == .f64) return .{ .f = @bitCast(bits) };
@@ -1394,8 +1346,11 @@ const IntSpec = struct {
     const orderValue = fastOrderValue;
     const acc = fastEntryAcc;
 
-    inline fn parts(ws: *const WorkerState) []const Chunks {
-        return ws.fast_parts;
+    inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, _: u32) !void {
+        try c.append(pool, e);
+    }
+    inline fn row(key: u64, ord: u32, l0: i64, l1: i64) Entry {
+        return .{ .key = key, .first = ord, .count = 1, .lane0 = l0, .lane1 = l1 };
     }
     inline fn hash(e: Entry) u64 {
         return mix64(e.key);
@@ -1429,8 +1384,8 @@ const F64Spec = struct {
     const acc = fastF64EntryAcc;
     const writeKey = writeFastF64FixedKey;
 
-    inline fn parts(ws: *const WorkerState) []const Chunks {
-        return ws.f64_parts;
+    inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, item: u32) !void {
+        try c.appendOrdered(pool, e, item);
     }
     inline fn hash(e: Entry) u64 {
         return hashF64Key(e.key, e.isNull());
@@ -1457,13 +1412,13 @@ fn mergePartition(
     slots: *[]u32,
     entries: *[]S.Entry,
     nodes: *std.ArrayList(*const S.Chunks.Node),
-    worker_states: []const WorkerState,
+    worker_states: []const WorkerState(S),
     part_idx: usize,
 ) !usize {
     const Node = S.Chunks.Node;
     nodes.clearRetainingCapacity();
     for (worker_states) |*ws| {
-        var cur = S.parts(ws)[part_idx].head;
+        var cur = ws.parts[part_idx].head;
         while (cur) |node| : (cur = node.next) try nodes.append(a, node);
     }
     if (S.ordered) std.mem.sort(*const Node, nodes.items, {}, struct {
@@ -1517,7 +1472,57 @@ fn growMergeTable(comptime S: type, a: std.mem.Allocator, slots: *[]u32, entries
     slots.* = new_slots;
 }
 
-const Phase2 = struct { slots: []MergedSlot, accs: []expr_agg.Accumulator };
+/// Phase-1 workers of one spec and their type-erased scan sinks. Only these, the sinks and `runPhase2` are
+/// monomorphized; the scan driver and the answer build in `runCharged` stay spec-free.
+fn Workers(comptime S: type) type {
+    return struct {
+        const Spec = S;
+
+        states: []WorkerState(S) = &.{},
+        ready: usize = 0,
+
+        fn start(
+            self: *@This(),
+            scratch: std.mem.Allocator,
+            ca: std.mem.Allocator,
+            layout: *const Layout,
+            n_parts: usize,
+            item_bases: []const u64,
+            record_sinks: []consumer.RecordSink,
+        ) !void {
+            self.states = try scratch.alloc(WorkerState(S), record_sinks.len);
+            for (self.states) |*ws| {
+                try ws.init(ca, n_parts);
+                self.ready += 1;
+            }
+            const sinks = try scratch.alloc(Sink(S), record_sinks.len);
+            for (sinks, record_sinks, self.states) |*s, *rs, *ws| {
+                s.* = .{ .worker = ws, .layout = layout, .item_bases = item_bases };
+                rs.* = .{ .selected = .{
+                    .ctx = s,
+                    .startFn = Sink(S).startErased,
+                    .batchFn = Sink(S).batchErased,
+                    .gather_partial = false,
+                } };
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.states[0..self.ready]) |*ws| ws.deinit();
+            self.ready = 0;
+        }
+    };
+}
+
+const AnyWorkers = union(enum) { int: Workers(IntSpec), f64: Workers(F64Spec) };
+
+const Phase2 = struct {
+    slots: []MergedSlot,
+    accs: []expr_agg.Accumulator,
+    flushes: u64,
+    entries: u64,
+    merge_workers: usize,
+};
 
 /// Phase 2: tasks claim partitions, merge each across workers, and keep either a top-k heap or every group.
 /// The survivors become fixed-width keys plus accumulators for the shared row builder.
@@ -1528,10 +1533,24 @@ fn runPhase2(
     layout: *const Layout,
     outputs: []const BoundOutputColumn,
     args: MultiAggArgs,
-    w_states: []WorkerState,
-    ready: *usize,
-    merge_workers: usize,
+    workers: *Workers(S),
+    ledger: *core_memory.SharedBudget,
+    requested_workers: usize,
 ) !Phase2 {
+    const w_states = workers.states;
+    var flushes: u64 = 0;
+    var flushed_entries: u64 = 0;
+    for (w_states) |*ws| {
+        try ws.flush();
+        flushes += ws.partials_flushed;
+        flushed_entries += ws.entries_flushed;
+    }
+    // Derive Phase 2 merge concurrency from remaining ledger headroom so live merge tables never spike past budget.
+    const n_parts = w_states[0].parts.len;
+    const per_merge = mergeWorkerTableBytes(@sizeOf(S.Entry), layout.keep_limit);
+    const budget_merge_cap = @max(@as(usize, 1), ledger.available() / @max(@as(usize, 1), per_merge *| 2));
+    const merge_workers = @max(1, @min(@min(requested_workers, n_parts), budget_merge_cap));
+
     const Heap = FastHeap(S);
     const heap_init: Heap = .{
         .cap = layout.keep_limit orelse 0,
@@ -1541,7 +1560,7 @@ fn runPhase2(
     };
     const Task = struct {
         heap: Heap,
-        worker_states: []const WorkerState,
+        worker_states: []const WorkerState(S),
         n_parts: usize,
         cursor: *std.atomic.Value(usize),
         child_alloc: std.mem.Allocator,
@@ -1587,7 +1606,7 @@ fn runPhase2(
     for (tasks) |*t| t.* = .{
         .heap = heap_init,
         .worker_states = w_states,
-        .n_parts = S.parts(&w_states[0]).len,
+        .n_parts = n_parts,
         .cursor = &cursor,
         .child_alloc = ca,
     };
@@ -1598,8 +1617,7 @@ fn runPhase2(
     for (tasks) |t| if (t.err) |e| return e;
 
     // Release Phase 1 partial slabs before materializing the merged output buffers.
-    for (w_states[0..ready.*]) |*ws| ws.deinit();
-    ready.* = 0;
+    workers.deinit();
 
     var final_heap = heap_init;
     defer final_heap.items.deinit(ca);
@@ -1615,6 +1633,9 @@ fn runPhase2(
     const out: Phase2 = .{
         .slots = try scratch.alloc(MergedSlot, n_groups),
         .accs = try scratch.alloc(expr_agg.Accumulator, n_groups * layout.calls.len),
+        .flushes = flushes,
+        .entries = flushed_entries,
+        .merge_workers = merge_workers,
     };
     const key_bytes = try scratch.alloc(u8, n_groups * layout.key_stride_fixed);
     const Emit = struct {
@@ -1753,11 +1774,8 @@ fn runCharged(
     const layout = (try admit(scratch, args, metas, plan, work, calls, keys_opt, outputs_opt)) orelse return null;
     const keys = keys_opt.?;
     const outputs = outputs_opt.?;
-    const table_kind: TableKind = if (layout.fast_mode.isFloatFast()) .fast_f64 else .fast_int;
-    const entry_bytes: usize = switch (table_kind) {
-        .fast_int => @sizeOf(FastEntry),
-        .fast_f64 => @sizeOf(FastF64Entry),
-    };
+    const is_f64 = layout.fast_mode.isFloatFast();
+    const entry_bytes: usize = if (is_f64) @sizeOf(FastF64Entry) else @sizeOf(FastEntry);
     const n_parts = partitionCount(layout.rows, entry_bytes);
     const workers = @max(1, @min(requested_workers, work.len));
 
@@ -1768,24 +1786,14 @@ fn runCharged(
         pos_cursor += @intCast(metas[item.file].row_groups.items[item.rg].num_rows);
     }
 
-    const w_states = try scratch.alloc(WorkerState, workers);
-    var ready: usize = 0;
-    defer for (w_states[0..ready]) |*ws| ws.deinit();
-    for (w_states) |*ws| {
-        try ws.init(ca, n_parts, table_kind);
-        ready += 1;
-    }
-
-    const sinks = try scratch.alloc(Sink, workers);
+    // One spec dispatch per query, at setup and at Phase 2; the scan reaches the workers through erased sinks.
+    var fold: AnyWorkers = if (is_f64) .{ .f64 = .{} } else .{ .int = .{} };
+    defer switch (fold) {
+        inline else => |*w| w.deinit(),
+    };
     const record_sinks = try scratch.alloc(consumer.RecordSink, workers);
-    for (sinks, record_sinks, w_states) |*s, *rs, *ws| {
-        s.* = .{ .worker = ws, .layout = &layout, .item_bases = item_bases };
-        rs.* = .{ .selected = .{
-            .ctx = s,
-            .startFn = Sink.startErased,
-            .batchFn = Sink.batchErased,
-            .gather_partial = false,
-        } };
+    switch (fold) {
+        inline else => |*w| try w.start(scratch, ca, &layout, n_parts, item_bases, record_sinks),
     }
     const starts = try scratch.alloc(u32, work.len);
     @memset(starts, 0);
@@ -1824,30 +1832,23 @@ fn runCharged(
     };
     const t1 = nowMonoNs();
 
-    for (w_states) |*ws| {
-        switch (table_kind) {
-            .fast_int => try ws.flushFast(),
-            .fast_f64 => try ws.flushFastF64(),
-        }
-    }
-
-    var total_flushes: u64 = 0;
-    var total_entries_merged: u64 = 0;
-    for (w_states) |*ws| {
-        total_flushes += ws.partials_flushed;
-        total_entries_merged += ws.entries_flushed;
-    }
-    const total_bytes_merged: u64 = total_entries_merged * @as(u64, entry_bytes);
-
-    // Derive Phase 2 merge concurrency from remaining ledger headroom so live merge tables never spike past budget.
-    const per_merge = mergeWorkerTableBytes(entry_bytes, layout.keep_limit);
-    const rem_avail = ledger.available();
-    const budget_merge_cap = @max(@as(usize, 1), rem_avail / @max(@as(usize, 1), per_merge *| 2));
-    const merge_workers = @max(1, @min(@min(requested_workers, n_parts), budget_merge_cap));
-    const merged = switch (table_kind) {
-        .fast_int => try runPhase2(IntSpec, scratch, ca, &layout, outputs, args, w_states, &ready, merge_workers),
-        .fast_f64 => try runPhase2(F64Spec, scratch, ca, &layout, outputs, args, w_states, &ready, merge_workers),
+    const merged = switch (fold) {
+        inline else => |*w| try runPhase2(
+            @TypeOf(w.*).Spec,
+            scratch,
+            ca,
+            &layout,
+            outputs,
+            args,
+            w,
+            ledger,
+            requested_workers,
+        ),
     };
+    const total_flushes = merged.flushes;
+    const total_entries_merged = merged.entries;
+    const total_bytes_merged: u64 = total_entries_merged * @as(u64, entry_bytes);
+    const merge_workers = merged.merge_workers;
     const kept_slots = merged.slots;
     const accs = merged.accs;
     const t2 = nowMonoNs();
@@ -1923,7 +1924,7 @@ fn runCharged(
     var result_timings = scan.timings;
     result_timings.core.paths.unmark(.owner_groups);
     result_timings.core.paths.mark(.direct_hash_fold);
-    if (table_kind == .fast_f64) result_timings.core.paths.mark(.direct_hash_fold_f64);
+    if (is_f64) result_timings.core.paths.mark(.direct_hash_fold_f64);
     profile.record(prof, .merge, t1, t2, profile.args(.{ kept_slots.len, n_parts, total_flushes, total_bytes_merged, total_entries_merged }));
     if (args.probe_diag) {
         const peak = ledger.peak.load(.monotonic);

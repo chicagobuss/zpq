@@ -349,6 +349,82 @@
         "sql": "SELECT k, sum(v) AS s, avg(v) AS a, count(v) AS cv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
         "took": ["direct_hash_fold"]
       }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-asc-nulls-first",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS FIRST LIMIT 3",
+        "took": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-asc-nulls-last",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS LAST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k ASC NULLS LAST LIMIT 3",
+        "took": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-desc-nulls-first",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS FIRST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS FIRST LIMIT 3",
+        "took": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:null-key-topk-desc-nulls-last",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 3",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 3",
+        "took": ["direct_hash_fold"]
+      }
     }
   ]
 }

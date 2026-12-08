@@ -1103,6 +1103,8 @@ fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: 
     const out = outputs[col_idx];
     switch (out.source) {
         .key => |k_idx| {
+            // The general entry's NULL key must rank as NULL, not as its zero bits, or a top-k keeps the wrong group.
+            if (@hasField(@TypeOf(e), "first_and_null") and e.first_and_null & null_key_bit != 0) return .null_val;
             const km = layout.keys[k_idx];
             return switch (layout.fast_mode) {
                 .two_i32 => .{ .i = unpackTwoI32(e.key, k_idx, km.col.unsigned_32) },

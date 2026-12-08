@@ -171,6 +171,10 @@ pub const FloatPlan = struct {
         lookup: []const ?usize,
         e: *const ast.Expr,
     ) std.mem.Allocator.Error!?usize {
+        // A root answers in its lane, which its caller folds: a DECIMAL root (`sum(1.50)`) would hand a DECIMAL fold
+        // a double where it reads unscaled integers. A DECIMAL literal stays welcome under a DOUBLE operation.
+        const ty = e.typeOf();
+        if (ty != .f64 and ty != .i64) return null;
         const root = if (plan_facts.planFrom(e.*, .float_plan)) |r|
             if (self.prog == null or self.prog == r.program)
                 try self.addProgram(a, batch, lookup, r)

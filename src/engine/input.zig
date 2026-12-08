@@ -162,7 +162,9 @@ pub const OpenedInputs = struct {
                 m.unmap();
             }
         };
-        if (self.footer_arenas) |kept| if (!self.leave_mappings) for (kept.items) |a| a.deinit();
+        // Left for the exit with the mappings, except where leaks are checked: the arenas are heap, which a checking
+        // allocator reports at exit (a query over several files, run to the process's end, printed three to five).
+        if (self.footer_arenas) |kept| if (!self.leave_mappings or std.debug.runtime_safety) for (kept.items) |a| a.deinit();
         // Joined before its buffers go: a batch may still be landing in them.
         if (self.s3_fetcher) |f| f.stop();
         for (self.s3_mapped) |buf| s3_window.unmapBuffer(buf);

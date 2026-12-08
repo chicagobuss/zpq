@@ -2661,6 +2661,31 @@ test "a many-file aggregate answers the same with its footers parsed on one thre
     }
 }
 
+test "a query that exits right after still gives back the arenas of the footers it parsed on several threads" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const fixture = "ci/fixtures/parquet/many_tiny.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try metadata.readFileSlice(fixture, arena);
+    const paths = try arena.alloc([]const u8, 4);
+    for (paths, 0..) |*p, i| {
+        p.* = try std.fmt.allocPrint(arena, "{s}/f{d}.parquet", .{ tmp.path, i });
+        const fd = try local_fs.createFile(p.*);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, bytes);
+    }
+    var d: Diag = .{};
+    var opened = try openInputs(.{ .gpa = gpa, .env = .empty, .io = std.testing.io, .exit_after = true }, arena, .{ .inputs = paths, .parallelism = 4 }, .{ .limit = 1 << 30 });
+    defer opened.deinit();
+    _ = try materializeMetas(arena, opened, &d, null);
+    try std.testing.expect(opened.footer_arenas.?.items.len > 0);
+}
+
 test "footers parsed on several threads draw on a charged budget as one thread's do, and a refusal names the same file" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     const fixture = "ci/fixtures/parquet/many_tiny.parquet";

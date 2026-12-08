@@ -13,7 +13,6 @@ const memory = @import("../memory.zig");
 const path_registry = @import("../path_registry.zig");
 const plan_facts = @import("plan_facts.zig");
 const program = @import("program.zig");
-const program_check = @import("program_check.zig");
 const schema = @import("../schema.zig");
 const selection = @import("../filter/selection.zig");
 const testing = std.testing;
@@ -163,7 +162,7 @@ const Pair = struct {
             tc.* = callOf(try clone(a, t), .sum);
             pc.* = callOf(try clone(a, t), .sum);
         }
-        const roots: program_check.AggregateRoots = .{ .calls = tied };
+        const roots: program.AggregateRoots = .{ .calls = tied };
         var b = program.Builder.init(a, a, null, false);
         b.tree_plans = tree_plans;
         try roots.add(&b);
@@ -646,7 +645,7 @@ test "a tree of thousands of operations is read and evaluated with no recursion"
         float_root = try fbin(a, .add, float_root, try fcol(a, 1, .FLOAT));
     }
     var calls = [_]AggCall{ callOf(dec_root, .sum), callOf(float_root, .sum) };
-    const roots: program_check.AggregateRoots = .{ .calls = &calls };
+    const roots: program.AggregateRoots = .{ .calls = &calls };
     var b = program.Builder.init(a, a, null, false);
     try roots.add(&b);
     const prog = try b.finish();
@@ -945,7 +944,7 @@ test "the program's tiles property is the tree's, for every operation and type a
         const e = try randomTiles(a, rnd, 3);
         if (e.* != .binop) continue;
         var calls = [_]AggCall{callOf(e, .sum)};
-        const roots: program_check.AggregateRoots = .{ .calls = &calls };
+        const roots: program.AggregateRoots = .{ .calls = &calls };
         var b = program.Builder.init(a, a, null, false);
         try roots.add(&b);
         const prog = try b.finish();

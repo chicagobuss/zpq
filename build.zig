@@ -37,6 +37,10 @@ pub fn build(b: *std.Build) void {
     // `-Dprofile=false` compiles the span sites out entirely.
     const profile = b.option(bool, "profile", "Compile in query profiling (--profile; default true)") orelse true;
 
+    // The expression program's parity check (src/core/expr/program_check.zig) is test machinery: 880 lines of reference
+    // walks and fault injection. `zig build check` and the unit tests compile it in; a release build leaves it out.
+    const expr_parity = b.option(bool, "expr-parity", "Compile in the expression program's parity check (default false; the check tiers and unit tests always do)") orelse false;
+
     // Release artifacts ship stripped (tools/package_release.py, the release smoke and serverless/aws.sh
     // pass `-Dstrip=true`): debug info carries the builder's absolute paths into public binaries and makes their bytes
     // depend on where they were built. Off by default so local builds keep the symbols profilers and stack traces use.
@@ -65,6 +69,7 @@ pub fn build(b: *std.Build) void {
         .version = version,
         .sql = sql,
         .strip = strip,
+        .expr_parity = expr_parity,
         .revision = b.option([]const u8, "revision", "Revision recorded in the artifact manifest") orelse
             @import("tools/build_revision.zig").current(b),
         .test_filters = test_filters,
@@ -193,6 +198,7 @@ const Config = struct {
     version: []const u8,
     sql: bool,
     strip: bool,
+    expr_parity: bool,
     revision: []const u8,
     test_filters: []const []const u8,
     duckdb: []const u8,
@@ -225,7 +231,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     deps.profile = cfg.profile;
     deps.version = cfg.version;
 
-    const cli_zpq = addBinaryModules(b, deps, target, optimize, .cli, cfg.sql, cfg.strip);
+    const cli_zpq = addBinaryModules(b, deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.expr_parity);
     cli_zpq.root.addImport("arrow_data", b.createModule(.{ .root_source_file = srcFile(b, "libzpq/arrow.zig"), .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }} }));
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
@@ -248,7 +254,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     const check = b.addExecutable(.{ .name = "zpq-check", .root_module = check_module });
     declareLlvmMemory(check, optimize, .{ .x86_64 = 6.2, .aarch64 = 9.1 });
 
-    const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip);
+    const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.expr_parity);
     const lambda = b.addExecutable(.{ .name = "zpq-lambda", .root_module = lambda_zpq.root });
     addCpuStart(b, lambda, target);
     declareLlvmMemory(lambda, optimize, .{ .x86_64 = 5.8, .aarch64 = 8.3 });
@@ -263,7 +269,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     var libzpq_deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, true);
     libzpq_deps.profile = cfg.profile;
     libzpq_deps.version = cfg.version;
-    const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true });
+    const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = cfg.expr_parity });
     const libzpq_mod = b.createModule(.{
         .root_source_file = srcFile(b, "libzpq/libzpq.zig"),
         .target = target,
@@ -290,7 +296,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 
     // Tests compile the SQL frontend in, as the CLI does, and also root the Lambda's own sources.
     const filters = cfg.test_filters;
-    const test_core = addCoreModule(b, deps, target, optimize, .{ .sql = true });
+    const test_core = addCoreModule(b, deps, target, optimize, .{ .sql = true, .expr_parity = true });
     const test_service = serviceModule(b, target, optimize, test_core.zpq);
     const lambda_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -327,7 +333,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 
     // The core unit tests linked against BoringSSL built from source: the pinned prebuilt archives repeat members,
     // which lld tolerates and the self-hosted linker that incremental builds use does not.
-    const dev_core = if (target.result.os.tag == .windows) test_core else addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true });
+    const dev_core = if (target.result.os.tag == .windows) test_core else addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = true });
 
     // Lambda integration: the built zpq-lambda against an in-process fake runtime API, and the CLI for the S3 paths
     // a Lambda child can't show (in Debug its allocator reports leaks as it exits).
@@ -408,7 +414,10 @@ fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, 
 /// one after another, under its timeout, leaving a log and a receipt in zig-out/receipts; the last step's verdict
 /// passes only on a clean receipt for this SHA from every stage the tier names. The tiers build their own artifacts
 /// whatever -Doptimize says: a ReleaseSafe runner and core tests, a ReleaseFast CLI, and Debug units in full.
-fn addTiers(b: *std.Build, cfg: Config) void {
+fn addTiers(b: *std.Build, release_cfg: Config) void {
+    // The tiers hold every query to its expression program, so what they build carries the check.
+    var cfg = release_cfg;
+    cfg.expr_parity = true;
     const Tier = enum { edit, commit, full };
     const tier = b.option(Tier, "tier", "Gate to run with `check`: edit, commit (default) or full") orelse .commit;
     const shard = b.option([]const u8, "shard", "Run one full-tier shard of tools/check/shards.json");
@@ -985,6 +994,8 @@ const CoreOptions = struct {
     /// Compile the SQL frontend (`build_options.enable_sql`) and link
     /// liteparser.
     sql: bool,
+    /// Compile in the expression program's parity check (`build_options.expr_parity`).
+    expr_parity: bool = false,
     /// Register the module under this name for dependents
     /// (`b.dependency("zpq", ...).module(name)`).
     export_as: ?[]const u8 = null,
@@ -1010,6 +1021,7 @@ fn addCoreModule(
     const opts = b.addOptions();
     opts.addOption(bool, "enable_sql", options.sql);
     opts.addOption(bool, "enable_profile", deps.profile);
+    opts.addOption(bool, "expr_parity", options.expr_parity);
     opts.addOption([]const u8, "version", deps.version);
     opts.addOption(bool, "use_mimalloc", deps.mimalloc != null);
     const opts_mod = opts.createModule();
@@ -1091,6 +1103,7 @@ fn addBinaryModules(
     binary: Binary,
     sql: bool,
     strip: bool,
+    expr_parity: bool,
 ) BinaryModules {
     const is_lambda = binary == .lambda;
     // SQL frontend (liteparser) is opt-in and CLI-only: Lambda is
@@ -1099,7 +1112,7 @@ fn addBinaryModules(
     // it unless `-Dsql=false` asks for a minimal binary. Gated via
     // build_options so the sql_parser module simply isn't compiled when off.
     const enable_sql = !is_lambda and sql;
-    const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql });
+    const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity });
 
     const root_mod = b.createModule(.{
         .root_source_file = srcFile(b, if (is_lambda) "lambda/main.zig" else "cli/main.zig"),

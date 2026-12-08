@@ -8,6 +8,7 @@ const metadata = @import("../core/parquet/metadata.zig");
 const syntax = @import("../core/expr/syntax.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const filter_ast = @import("../core/filter/ast.zig");
+const program = @import("../core/expr/program.zig");
 const program_check = @import("../core/expr/program_check.zig");
 const filters = @import("../core/filter/parser.zig");
 const lookup = @import("../core/join/lookup.zig");
@@ -402,7 +403,7 @@ pub const Prepared = struct {
         if (options.trust_stats) if (a.filter) |f| {
             a.filter = try filter_ast.trustStats(arena, f);
         };
-        const roots: program_check.AggregateRoots = .{
+        const roots: program.AggregateRoots = .{
             .calls = a.calls,
             .keys = a.keys orelse &.{},
             .filter = if (a.filter) |*f| f else null,
@@ -849,7 +850,7 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
     };
     // This build's filter is read by its own scan, outside the probe's plan: it has its program, made from the trees as
     // they are now.
-    const roots: program_check.RowRoots = .{ .filter = if (filter) |*f| f else null };
+    const roots: program.RowRoots = .{ .filter = if (filter) |*f| f else null };
     // The build's filter is answered by the tree here: a task of its own, with no end to give a charge back at.
     _ = try roots.attach(arena, meta, null);
     const store = if (aligned != null) &t.aligned_store else &t.store;

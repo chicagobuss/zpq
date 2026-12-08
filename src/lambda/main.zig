@@ -50,7 +50,7 @@ const coalescer = zpq.io.coalescer;
 const filter_ast = zpq.core.filter.ast;
 const expr_parser = zpq.core.expr.parser;
 const expr_agg = zpq.core.expr.agg;
-const program_check = zpq.core.expr.program_check;
+const program = zpq.core.expr.program;
 const filter_parser = zpq.core.filter.parser;
 const filter_prune = zpq.core.filter.prune;
 const filter_selection = zpq.core.filter.selection;
@@ -274,7 +274,7 @@ fn handleS3(
                 return service.rejectResponse(allocator, "filter_parse", @errorName(err), "expr", fs);
             };
             // No ledger reaches this bind: in production the tree answers, and the check holds the program to it.
-            const roots: program_check.RowRoots = .{ .filter = &filter.? };
+            const roots: program.RowRoots = .{ .filter = &filter.? };
             _ = try roots.attach(a, &meta, null);
         }
     }

@@ -23,11 +23,14 @@
 //! checked against the tree (`program_check.zig`). The tree stays whole until the filter trees go (EC8).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const filter_ast = @import("../filter/ast.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
 const memory = @import("../memory.zig");
+const agg = @import("agg.zig");
+const program_check = @import("program_check.zig");
 
 pub const none: u32 = std.math.maxInt(u32);
 
@@ -1611,3 +1614,208 @@ fn binRange(op: ast.Op, kind: Kind, lr: ?Range, rr: ?Range) ?Range {
     if (bounds.lo < std.math.minInt(i64) or bounds.hi > std.math.maxInt(i64)) return null;
     return .{ .lo = bounds.lo, .hi = bounds.hi, .column = l.column or r.column };
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Building a query's program where it is bound
+
+/// What `attach` can stop a bind with: the budget's out-of-memory, and, in a build with `-Dexpr-parity`, the check's.
+pub const AttachError = error{ OutOfMemory, ProgramMismatch };
+
+pub const Options = struct {
+    /// The query's ledger. Null: none reaches this bind, so nothing is built in production and the tree answers; with
+    /// the check engaged a private ledger with no limit stands in, so every route is held to its trees.
+    budget: ?*memory.SharedBudget = null,
+    /// Where the scratch of building comes from, drawn through the budget first. Null: the caller's allocator, so a
+    /// bind makes no system call of its own. Tests give one that fails.
+    scratch: ?std.mem.Allocator = null,
+    /// Where the check's own memory comes from (the visits, the roots it expects, its comparison maps): never drawn
+    /// from the budget, so a checked bind refuses where an unchecked one does and leaves the ledger as it does.
+    check_scratch: std.mem.Allocator = std.heap.page_allocator,
+    /// Make the specialized plans flatten the trees, the reference, instead of planning from the program
+    /// (`Program.tree_plans`). Null: whatever the environment says (`treePlansRequested`).
+    tree_plans: ?bool = null,
+};
+
+/// Whether the environment asks for the reference plans: `ZPQ_EXPR_PROGRAM_PLANS=0`. Read where a program is made,
+/// so each bind records what it was made under.
+fn treePlansRequested() bool {
+    if (comptime builtin.os.tag == .windows or builtin.cpu.arch.isWasm() or !builtin.link_libc) return false;
+    const v = std.c.getenv("ZPQ_EXPR_PROGRAM_PLANS") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// Build the program of the roots `roots` registers (`add`), check it against the trees and the roots it `expected`
+/// when asked, and tie the trees to it. The trees must be final: whatever is copied out of them before this keeps no
+/// program, and is answered the tree's way. The program and the scratch of building it are drawn from `opts.budget`
+/// before they are allocated, and given back when the build stops or fails; a refusal, a shape the program has no node
+/// for and a tree already tied to another program all leave the query without one, which is always correct.
+///
+/// Returns the bytes of the live program that stay drawn from the budget, which the caller gives back when the query
+/// ends (`SharedBudget.release`): zero when nothing was kept. A query with no compound expression has nothing a
+/// program would answer (a column or a literal is one step) and builds none in production; the check builds it anyway.
+pub fn attach(
+    arena: std.mem.Allocator,
+    file: ?*const schema.FileMetaData,
+    opts: Options,
+    roots: anytype,
+) AttachError!usize {
+    const check = program_check.enabled and program_check.engaged();
+    if (!check and !roots.compound()) return 0;
+    var private: memory.SharedBudget = .{ .limit = std.math.maxInt(usize) / 2 };
+    const budget: *memory.SharedBudget = opts.budget orelse blk: {
+        if (!check) {
+            program_check.skipped(.unbudgeted);
+            return 0;
+        }
+        break :blk &private;
+    };
+    var charged: memory.Charged = .{ .child = opts.scratch orelse arena, .budget = budget, .grow_in_place = false };
+    var scratch = std.heap.ArenaAllocator.init(charged.allocator());
+    defer scratch.deinit();
+    var verify = std.heap.ArenaAllocator.init(opts.check_scratch);
+    defer verify.deinit();
+    var b = Builder.init(arena, scratch.allocator(), file, check);
+    b.budget = budget;
+    b.tree_plans = opts.tree_plans orelse treePlansRequested();
+    if (check) b.check_tmp = verify.allocator();
+    roots.add(&b) catch |err| return stop(err, &charged, &b);
+    if (b.nodes.items.len == 0) {
+        // No expression anywhere in the query: nothing to build, and no root a program should have held.
+        if (check) try program_check.emptyProgram((try roots.expected(verify.allocator())).len);
+        return 0;
+    }
+    const prog = b.finish() catch |err| return stop(err, &charged, &b);
+    var kept = false;
+    defer if (!kept) budget.release(prog.charged);
+    if (check) {
+        program_check.inject(prog);
+        const expected = try roots.expected(verify.allocator());
+        try program_check.run(verify.allocator(), &b, prog, file, expected);
+    }
+    b.attach(prog);
+    kept = true;
+    // What a private ledger drew is nobody's to give back.
+    return if (opts.budget != null) prog.charged else 0;
+}
+
+fn stop(err: Error, charged: *const memory.Charged, b: *const Builder) AttachError!usize {
+    switch (err) {
+        error.ProgramUnsupported => program_check.skipped(if (b.tied) .tied else .unsupported),
+        error.ProgramRefused => program_check.skipped(.refused),
+        error.OutOfMemory => {
+            if (!charged.refused.load(.monotonic)) return error.OutOfMemory;
+            program_check.skipped(.refused);
+        },
+    }
+    return 0;
+}
+
+/// Whether a filter holds an expression to compare, a CASE's conditions included: a filter of columns and literals
+/// asks no plan-time question of any program.
+fn filterHasExpression(f: *const filter_ast.Filter) bool {
+    return switch (f.*) {
+        .expr => true,
+        .and_filter, .or_filter => |c| for (c.children) |*child| {
+            if (filterHasExpression(child)) break true;
+        } else false,
+        .lookup => |l| l.residual != null,
+        else => false,
+    };
+}
+
+fn isCompound(e: *const ast.Expr) bool {
+    return e.* != .literal and e.* != .col_ref;
+}
+
+fn rootIndex(i: usize) Error!u32 {
+    return std.math.cast(u32, i) orelse error.ProgramUnsupported;
+}
+
+/// An aggregate's roots, in the order they are registered: each call's FILTER, argument and second argument (the
+/// arguments evaluate over the rows the FILTER kept, so they are keyed by it); the group keys; the WHERE; and after any
+/// filter, the residual filters of the join lookups it holds.
+pub const AggregateRoots = struct {
+    calls: []const agg.AggCall,
+    keys: []const ast.Expr = &.{},
+    filter: ?*const filter_ast.Filter = null,
+
+    pub fn add(self: AggregateRoots, b: *Builder) Error!void {
+        for (self.calls, 0..) |*call, i| {
+            const at = try rootIndex(i);
+            if (call.where) |*w| {
+                const gate = try b.addFilter(w, .agg_where, at);
+                if (call.arg) |*arg| try b.addExprFiltered(arg, .agg_arg, at, gate);
+                if (call.arg2) |*arg| try b.addExprFiltered(arg, .agg_arg2, at, gate);
+            } else {
+                if (call.arg) |*arg| try b.addExpr(arg, .agg_arg, at);
+                if (call.arg2) |*arg| try b.addExpr(arg, .agg_arg2, at);
+            }
+        }
+        for (self.keys, 0..) |*key, i| try b.addExpr(key, .key, try rootIndex(i));
+        if (self.filter) |f| _ = try b.addFilter(f, .filter, 0);
+    }
+
+    pub const expected = program_check.aggregateExpected;
+
+    /// Whether anything here is a compound expression or holds one.
+    pub fn compound(self: AggregateRoots) bool {
+        for (self.calls) |*call| {
+            if (call.arg) |*e| if (isCompound(e)) return true;
+            if (call.arg2) |*e| if (isCompound(e)) return true;
+            if (call.where) |*w| if (filterHasExpression(w)) return true;
+        }
+        for (self.keys) |*key| if (isCompound(key)) return true;
+        return if (self.filter) |f| filterHasExpression(f) else false;
+    }
+
+    pub fn attach(
+        self: AggregateRoots,
+        arena: std.mem.Allocator,
+        file: ?*const schema.FileMetaData,
+        budget: ?*memory.SharedBudget,
+    ) AttachError!usize {
+        return program_attach(arena, file, .{ .budget = budget }, self);
+    }
+
+    /// `attach` with every option, which a test or a caller that forces a route sets.
+    pub fn attachWith(
+        self: AggregateRoots,
+        arena: std.mem.Allocator,
+        file: ?*const schema.FileMetaData,
+        opts: Options,
+    ) AttachError!usize {
+        return program_attach(arena, file, opts, self);
+    }
+};
+
+/// A row query's roots: the select expressions, the WHERE (and the residuals of its lookups), the computed sort keys.
+pub const RowRoots = struct {
+    items: []const ast.SelectItem = &.{},
+    filter: ?*const filter_ast.Filter = null,
+    sort_keys: []const *const ast.Expr = &.{},
+
+    pub fn add(self: RowRoots, b: *Builder) Error!void {
+        for (self.items, 0..) |*item, i| try b.addExpr(&item.expr, .select, try rootIndex(i));
+        if (self.filter) |f| _ = try b.addFilter(f, .filter, 0);
+        for (self.sort_keys, 0..) |key, i| try b.addExpr(key, .row_key, try rootIndex(i));
+    }
+
+    pub const expected = program_check.rowExpected;
+
+    pub fn compound(self: RowRoots) bool {
+        for (self.items) |*item| if (isCompound(&item.expr)) return true;
+        for (self.sort_keys) |key| if (isCompound(key)) return true;
+        return if (self.filter) |f| filterHasExpression(f) else false;
+    }
+
+    pub fn attach(
+        self: RowRoots,
+        arena: std.mem.Allocator,
+        file: ?*const schema.FileMetaData,
+        budget: ?*memory.SharedBudget,
+    ) AttachError!usize {
+        return program_attach(arena, file, .{ .budget = budget }, self);
+    }
+};
+
+const program_attach = attach;

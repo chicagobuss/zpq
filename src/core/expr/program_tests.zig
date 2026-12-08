@@ -53,7 +53,7 @@ fn build(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8
         out.* = try filter_parser.bindSyntax(a, f, file, null);
         break :blk out;
     } else null;
-    const roots: program_check.RowRoots = .{ .items = select, .filter = filter };
+    const roots: program.RowRoots = .{ .items = select, .filter = filter };
     var b = program.Builder.init(a, a, file, true);
     try roots.add(&b);
     const prog = try b.finish();
@@ -83,7 +83,7 @@ fn buildAgg(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const
         out.* = try filter_parser.bindSyntax(a, f, file, null);
         break :blk out;
     } else null;
-    const roots: program_check.AggregateRoots = .{ .calls = calls, .keys = keys, .filter = filter };
+    const roots: program.AggregateRoots = .{ .calls = calls, .keys = keys, .filter = filter };
     var b = program.Builder.init(a, a, file, true);
     try roots.add(&b);
     const prog = try b.finish();
@@ -495,7 +495,7 @@ test "properties derive from operands: nullability, lanes, FLOAT typing and inte
 // The check, and that it can be red
 
 /// A row statement's trees, bound as the engine binds them.
-fn bindRows(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !program_check.RowRoots {
+fn bindRows(a: std.mem.Allocator, file: *const schema.FileMetaData, sql: []const u8) !program.RowRoots {
     const saved = sql_parser.diagnostic_fn;
     sql_parser.diagnostic_fn = quiet;
     defer sql_parser.diagnostic_fn = saved;
@@ -515,7 +515,7 @@ fn unchecked(
     a: std.mem.Allocator,
     file: *const schema.FileMetaData,
     sql: []const u8,
-    roots: *program_check.RowRoots,
+    roots: *program.RowRoots,
 ) !struct {
     builder: program.Builder,
     prog: *const program.Program,
@@ -530,7 +530,7 @@ fn expectMismatch(
     a: std.mem.Allocator,
     file: *const schema.FileMetaData,
     u: anytype,
-    roots: program_check.RowRoots,
+    roots: program.RowRoots,
 ) !void {
     const expected = try roots.expected(a);
     try testing.expectError(error.ProgramMismatch, program_check.run(a, &u.builder, u.prog, file, expected));
@@ -541,7 +541,7 @@ test "the check names the property when a program differs from its tree, and not
     defer arena.deinit();
     const a = arena.allocator();
     const file = try testFile(a);
-    var roots: program_check.RowRoots = undefined;
+    var roots: program.RowRoots = undefined;
     var u = try unchecked(a, &file, "SELECT a * b + c AS v FROM 't'", &roots);
     // A property the pass would never produce: the root is claimed to be exact DECIMAL arithmetic.
     u.prog.props.items(.exact)[u.prog.roots[0].node] = true;
@@ -557,27 +557,27 @@ test "the check is red for a missing root, a mis-wired operand and a corrupted p
     const sql = "SELECT a * b + c AS v, a - b AS w FROM 't' WHERE starts_with(s || t, 'x') AND a > 0";
     // Green first: the same program, unmodified, passes.
     {
-        var roots: program_check.RowRoots = undefined;
+        var roots: program.RowRoots = undefined;
         var u = try unchecked(a, &file, sql, &roots);
         try program_check.run(a, &u.builder, u.prog, &file, try roots.expected(a));
     }
     // A root the query has and the program never got.
     {
-        var roots: program_check.RowRoots = undefined;
+        var roots: program.RowRoots = undefined;
         var u = try unchecked(a, &file, sql, &roots);
         @constCast(u.prog).roots = u.prog.roots[0 .. u.prog.roots.len - 1];
         try expectMismatch(a, &file, &u, roots);
     }
     // A root registered by another kind than the query's.
     {
-        var roots: program_check.RowRoots = undefined;
+        var roots: program.RowRoots = undefined;
         var u = try unchecked(a, &file, sql, &roots);
         @constCast(u.prog.roots)[0].kind = .key;
         try expectMismatch(a, &file, &u, roots);
     }
     // An operand pointed at the wrong node.
     {
-        var roots: program_check.RowRoots = undefined;
+        var roots: program.RowRoots = undefined;
         var u = try unchecked(a, &file, sql, &roots);
         for (@constCast(u.prog.nodes)) |*n| if (n.tag == .binop) {
             std.mem.swap(u32, &n.a, &n.b);
@@ -587,7 +587,7 @@ test "the check is red for a missing root, a mis-wired operand and a corrupted p
     }
     // A predicate node: its attribute, which a tree walk of the select list never reaches.
     {
-        var roots: program_check.RowRoots = undefined;
+        var roots: program.RowRoots = undefined;
         var u = try unchecked(a, &file, sql, &roots);
         for (@constCast(u.prog.attrs)) |*attr| if (attr.* == .set) {
             attr.set.null_member = true;
@@ -597,7 +597,7 @@ test "the check is red for a missing root, a mis-wired operand and a corrupted p
     }
     // A predicate's columns: a node that reads one column fewer than its leaf does.
     {
-        var roots: program_check.RowRoots = undefined;
+        var roots: program.RowRoots = undefined;
         var u = try unchecked(a, &file, sql, &roots);
         const filter_node = rootNode(u.prog, .filter, 0);
         u.prog.props.items(.cols)[filter_node] = u.prog.props.items(.cols)[rootNode(u.prog, .select, 1)];
@@ -793,8 +793,8 @@ test "an allocation that fails while building the program stops the build and gi
         defer bind.deinit();
         const roots = try bindRows(trees.allocator(), &file, sql);
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
-        const opts: program_check.Options = .{ .budget = &ledger, .scratch = failing.allocator() };
-        _ = program_check.attach(bind.allocator(), &file, opts, roots) catch |err| {
+        const opts: program.Options = .{ .budget = &ledger, .scratch = failing.allocator() };
+        _ = program.attach(bind.allocator(), &file, opts, roots) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             for (roots.items) |item| try testing.expect(item.expr.ref() == null);
             try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
@@ -817,7 +817,7 @@ test "an allocation that fails while building the program stops the build and gi
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
         var bind = std.heap.ArenaAllocator.init(failing.allocator());
         defer bind.deinit();
-        _ = program_check.attach(bind.allocator(), &file, .{ .budget = &ledger }, roots) catch |err| {
+        _ = program.attach(bind.allocator(), &file, .{ .budget = &ledger }, roots) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             for (roots.items) |item| try testing.expect(item.expr.ref() == null);
             try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
@@ -836,9 +836,46 @@ test "a query with no expression builds no program and draws nothing" {
     const a = arena.allocator();
     const file = try testFile(a);
     var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
-    const roots: program_check.RowRoots = .{};
+    const roots: program.RowRoots = .{};
     _ = try roots.attach(a, &file, &ledger);
     try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+}
+
+test "a bind builds in the caller's allocator and makes no system allocation of its own" {
+    var files = std.heap.ArenaAllocator.init(testing.allocator);
+    defer files.deinit();
+    const file = try testFile(files.allocator());
+    const sql = "SELECT a * b + c AS v, CASE WHEN a > 1 THEN b ELSE c END AS w FROM 't'";
+    const saved = program_check.forced;
+    program_check.forced = false;
+    defer program_check.forced = saved;
+    // The check's memory is page_allocator's by default; a bind that is not checked never asks for it.
+    var untouched = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var calls: [2]usize = undefined;
+    var redirected: usize = 0;
+    for (&calls, 0..) |*seen, i| {
+        var trees = std.heap.ArenaAllocator.init(testing.allocator);
+        defer trees.deinit();
+        var backing = std.heap.ArenaAllocator.init(testing.allocator);
+        defer backing.deinit();
+        var caller = std.testing.FailingAllocator.init(backing.allocator(), .{});
+        var scratch = std.testing.FailingAllocator.init(backing.allocator(), .{});
+        const roots = try bindRows(trees.allocator(), &file, sql);
+        var ledger: memory.SharedBudget = .{ .limit = 1 << 20 };
+        const opts: program.Options = .{
+            .budget = &ledger,
+            .scratch = if (i == 0) null else scratch.allocator(),
+            .check_scratch = untouched.allocator(),
+        };
+        _ = try program.attach(caller.allocator(), &file, opts, roots);
+        try testing.expect(roots.items[0].expr.ref() != null);
+        seen.* = caller.allocations;
+        redirected = scratch.allocations;
+    }
+    // With no scratch named, the scratch of building came from the caller's allocator, not from anywhere else.
+    try testing.expect(redirected > 0);
+    try testing.expect(calls[0] > calls[1]);
+    try testing.expectEqual(@as(usize, 0), untouched.allocations);
 }
 
 /// What a bind left on the budget and whether it tied its trees, with the check off or on.
@@ -860,7 +897,7 @@ fn bindOutcome(
     defer bind.deinit();
     const roots = try bindRows(trees.allocator(), file, sql);
     var ledger: memory.SharedBudget = .{ .limit = limit };
-    _ = try program_check.attach(bind.allocator(), file, .{ .budget = &ledger, .check_scratch = check_scratch }, roots);
+    _ = try program.attach(bind.allocator(), file, .{ .budget = &ledger, .check_scratch = check_scratch }, roots);
     const tied = roots.items[0].expr.ref() != null;
     const out: Outcome = .{ .tied = tied, .used = ledger.used.load(.monotonic), .peak = ledger.peak.load(.monotonic) };
     if (tied) ledger.release(roots.items[0].expr.ref().?.program.charged);
@@ -928,11 +965,11 @@ test "a query that expects roots and builds no node fails the check; one that ex
     const saved = program_check.forced;
     program_check.forced = true;
     defer program_check.forced = saved;
-    try testing.expectError(error.ProgramMismatch, program_check.attach(a, &file, .{}, Silent{ .want = 2 }));
-    try testing.expectEqual(@as(usize, 0), try program_check.attach(a, &file, .{}, Silent{ .want = 0 }));
+    try testing.expectError(error.ProgramMismatch, program.attach(a, &file, .{}, Silent{ .want = 2 }));
+    try testing.expectEqual(@as(usize, 0), try program.attach(a, &file, .{}, Silent{ .want = 0 }));
     // A private ledger's draw is nobody's to give back: a bind with no ledger returns no charge.
     const roots = try bindRows(a, &file, "SELECT a * b + c AS v FROM 't'");
-    try testing.expectEqual(@as(usize, 0), try program_check.attach(a, &file, .{}, roots));
+    try testing.expectEqual(@as(usize, 0), try program.attach(a, &file, .{}, roots));
 }
 
 test "a column far out in a wide schema costs the columns a node reads, not the schema's width" {

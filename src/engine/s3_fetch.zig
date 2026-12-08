@@ -171,7 +171,7 @@ const filter_ast = @import("../core/filter/ast.zig");
 const filter_prune = @import("../core/filter/prune.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const expr_parser = @import("../core/expr/parser.zig");
-const program_check = @import("../core/expr/program_check.zig");
+const program = @import("../core/expr/program.zig");
 const expr_agg = @import("../core/expr/agg.zig");
 const agg_plan = @import("../core/agg_plan.zig");
 const types = @import("types.zig");
@@ -294,7 +294,7 @@ pub fn planRanges(arena: std.mem.Allocator, args: QueryArgs, metas: []const sche
         else
             try expr_parser.parseAggList(arena, agg_str, meta0, args.diag);
         // These fragments are bound here for the read plan, apart from the scan's own binding of the same text.
-        const roots: program_check.AggregateRoots = .{
+        const roots: program.AggregateRoots = .{
             .calls = calls,
             .keys = group_keys orelse &.{},
             .filter = if (filter) |*f| f else null,

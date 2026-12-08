@@ -1431,7 +1431,6 @@ fn evalPlanWindows(
 test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, selection and NULL parity cases" {
     const agg = @import("agg.zig");
     const program = @import("program.zig");
-    const program_check = @import("program_check.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1618,7 +1617,7 @@ test "FloatPlan INT lanes: 17 overflow, div0, narrow-div, mod, competing-fault, 
             call.* = .{ .func = .sum, .arg = (try H.clone(a, r)).*, .result = shape, .alias = "x", .where = null };
         }
         var pb = program.Builder.init(a, a, null, false);
-        try (program_check.AggregateRoots{ .calls = calls }).add(&pb);
+        try (program.AggregateRoots{ .calls = calls }).add(&pb);
         const prog = try pb.finish();
         pb.attach(prog);
 
@@ -1662,7 +1661,6 @@ test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (ze
     const agg = @import("agg.zig");
     const core_memory = @import("../memory.zig");
     const program = @import("program.zig");
-    const program_check = @import("program_check.zig");
     const RowGroupArena = @import("../row_group_arena.zig").RowGroupArena;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1694,7 +1692,7 @@ test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (ze
 
     var calls = [_]agg.AggCall{.{ .func = .sum, .arg = top, .result = .i64, .alias = "x", .where = null }};
     var pb = program.Builder.init(a, a, null, false);
-    try (program_check.AggregateRoots{ .calls = &calls }).add(&pb);
+    try (program.AggregateRoots{ .calls = &calls }).add(&pb);
     const prog = try pb.finish();
     pb.attach(prog);
 

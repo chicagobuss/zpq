@@ -14,7 +14,7 @@ const statistics = @import("../core/parquet/statistics.zig");
 const decimal_mod = @import("../core/parquet/decimal.zig");
 const bloom = @import("../core/parquet/bloom.zig");
 const filter_ast = @import("../core/filter/ast.zig");
-const program_check = @import("../core/expr/program_check.zig");
+const program = @import("../core/expr/program.zig");
 const filter_parser = @import("../core/filter/parser.zig");
 const syntax = @import("../core/expr/syntax.zig");
 const filter_eval = @import("../core/filter/eval.zig");
@@ -173,7 +173,7 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
 
     const filter = try filter_parser.bindSyntax(a, req.where, &meta, null);
     // No ledger reaches this bind: in production the tree answers, and the check holds the program to it all the same.
-    const roots: program_check.RowRoots = .{ .filter = &filter };
+    const roots: program.RowRoots = .{ .filter = &filter };
     _ = try roots.attach(a, &meta, null);
     // Bloom filters, then dictionaries, rule row groups out of an `=` as they do for a SELECT: `load` records what they
     // prove on the chunks, which `pruneRowGroup` reads.

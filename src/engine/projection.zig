@@ -5,7 +5,7 @@ const consumer = @import("../core/consumer.zig");
 const scan = @import("../core/scan.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const expr_parser = @import("../core/expr/parser.zig");
-const program_check = @import("../core/expr/program_check.zig");
+const program = @import("../core/expr/program.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_parser = @import("../core/filter/parser.zig");
 const Diag = @import("../core/diag.zig").Diag;
@@ -213,7 +213,7 @@ pub fn planProjection(arena: std.mem.Allocator, args: QueryArgs, meta0: *const s
             },
             .passthrough => {},
         };
-        const roots: program_check.RowRoots = .{
+        const roots: program.RowRoots = .{
             .items = select_items orelse &.{},
             .filter = if (filter) |*f| f else null,
             .sort_keys = sort_exprs[0..n],

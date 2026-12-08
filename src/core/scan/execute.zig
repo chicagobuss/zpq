@@ -18,7 +18,7 @@ const read_ahead = @import("read_ahead.zig");
 const metadata = @import("../parquet/metadata.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_parser = @import("../expr/parser.zig");
-const program_check = @import("../expr/program_check.zig");
+const program = @import("../expr/program.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
 const partagg = @import("../partagg.zig");
@@ -649,7 +649,7 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
     // drawn from the query's ledger when it has one.
     var program_charged: usize = 0;
     if (args.bound_aggregate == null) {
-        const roots: program_check.AggregateRoots = .{
+        const roots: program.AggregateRoots = .{
             .calls = agg_calls,
             .keys = group_by_keys orelse &.{},
             .filter = if (filter_opt) |*f| f else null,

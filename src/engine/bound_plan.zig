@@ -8,7 +8,7 @@ const consumer = @import("../core/consumer.zig");
 const scan_types = @import("../core/scan/types.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const syntax = @import("../core/expr/syntax.zig");
-const program_check = @import("../core/expr/program_check.zig");
+const program = @import("../core/expr/program.zig");
 const memory = @import("../core/memory.zig");
 
 pub const Kind = enum { rows, scalar, grouped };
@@ -120,7 +120,7 @@ pub const Cache = struct {
     ) !usize {
         switch (query.*) {
             .aggregate => |*a| {
-                const roots: program_check.AggregateRoots = .{
+                const roots: program.AggregateRoots = .{
                     .calls = a.calls,
                     .keys = a.keys orelse &.{},
                     .filter = if (a.filter) |*f| f else null,
@@ -137,7 +137,7 @@ pub const Cache = struct {
                     },
                     .passthrough => {},
                 };
-                const roots: program_check.RowRoots = .{
+                const roots: program.RowRoots = .{
                     .items = p.select_items orelse &.{},
                     .filter = if (p.filter) |*f| f else null,
                     .sort_keys = keys[0..n],

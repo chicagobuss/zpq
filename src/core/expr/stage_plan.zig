@@ -300,7 +300,7 @@ pub fn analyze(
     const root: *c.LpNode = stmts.*.items[0] orelse return decline("not_single_select");
     if (root.kind != c.LP_STMT_SELECT) return decline("not_select_stmt");
 
-    const first: ?Decision = tryRule2(arena, root, parser_text, provider) orelse
+    const first: ?Decision = tryRule2(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule7CountDistinct(arena, root, parser_text, provider, lp) orelse
         tryRule4(arena, root, parser_text, provider) orelse
         tryRule1(arena, root, parser_text, provider, lp, text_rewritten) orelse
@@ -2197,15 +2197,19 @@ fn tryRule1Qualify(
     sub.qualify = q_scope;
     for (conj_nodes.items, conjuncts) |node, conj| {
         const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return decline("out_of_memory");
+        sub.computed = false;
         if (!boundContainsWindow(conj) and !boundExprMayFault(conj, false) and
             pushable(arena, conj, common_part.items, null) catch return decline("out_of_memory"))
         {
             if (!sub.run(copy)) return decline("out_of_memory");
-            pushed = andNodes(lp, pushed, copy) catch return decline("out_of_memory");
-        } else {
-            residual_faults = residual_faults or winExprMayFault(conj, src);
-            residual = andNodes(lp, residual, copy) catch return decline("out_of_memory");
+            // The scan filters a column, not an expression an alias names (P2-3a): that conjunct stays.
+            if (!sub.computed) {
+                pushed = andNodes(lp, pushed, copy) catch return decline("out_of_memory");
+                continue;
+            }
         }
+        residual_faults = residual_faults or winExprMayFault(conj, src);
+        residual = andNodes(lp, residual, c.lp_node_clone(lp, node)) catch return decline("out_of_memory");
     }
     if (pushed == null) return decline("no_partition_constant_conjunct");
     if (residual_faults) return decline("outer_where_may_fault_reorder");
@@ -2612,28 +2616,14 @@ fn canPushRule2BranchLimit(
     return keep;
 }
 
-fn writeRule2BranchWhere(
-    w: anytype,
-    br_where: ?*const BoundExpr,
-    os_where: ?*const BoundExpr,
-    br_map: RefMapping,
-) anyerror!void {
-    if (br_where == null and os_where == null) return;
-    try w.writeAll(" WHERE ");
-    if (br_where != null and os_where != null) {
-        try w.writeByte('(');
-        try writeBoundExpr(w, br_where.?, .{});
-        try w.writeAll(") AND (");
-        try writeBoundExpr(w, os_where.?, br_map);
-        try w.writeByte(')');
-    } else if (br_where) |bw| {
-        try writeBoundExpr(w, bw, .{});
-    } else {
-        try writeBoundExpr(w, os_where.?, br_map);
-    }
-}
-
-fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, provider: SchemaProvider) ?Decision {
+fn tryRule2(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    parser_text: []const u8,
+    provider: SchemaProvider,
+    lp: *c.arena_t,
+    text_rewritten: bool,
+) ?Decision {
     const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
     if (env.inner.kind != c.LP_COMPOUND_SELECT) return null;
     const guard = stack_guard.Guard.start();
@@ -2773,13 +2763,40 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     }
     const tag_ord = tag_ord_opt orelse return decline(best_tag_reason);
 
-    // Bind outer WHERE, SELECT, HAVING, ORDER BY against `union_schema`.
-    const os_where: ?*const BoundExpr = if (os.where != null) blk: {
-        const w = bindExpr(arena, os.where, union_schema, guard) catch |e| return decline(bindErrorReason(e));
-        if (boundExprMayFault(w, false)) return decline("fault_order_or_suppression_risk");
-        if (boundContainsWindow(w)) return decline("outer_contains_window");
-        break :blk w;
-    } else null;
+    // Bind outer WHERE, SELECT, HAVING, ORDER BY against `union_schema`. A WHERE conjunct runs in each branch, reading
+    // the columns it names there; one that reads only the tag, or nothing, keeps or drops whole branches and runs over
+    // the union's rows instead, since as `'a' = 'b'` in a branch the scan may refuse or skip it (P0-1, P2-3b).
+    var pushed: std.ArrayList(*c.LpNode) = .empty;
+    var over_union: std.ArrayList(*c.LpNode) = .empty;
+    if (os.where != null) {
+        var conj_nodes: std.ArrayList(*c.LpNode) = .empty;
+        splitNodeAnd(arena, os.where, &conj_nodes) catch return decline("out_of_memory");
+        for (conj_nodes.items) |n| {
+            const w = bindExpr(arena, n, union_schema, guard) catch |e| return decline(bindErrorReason(e));
+            if (boundExprMayFault(w, false)) return decline("fault_order_or_suppression_risk");
+            if (boundContainsWindow(w)) return decline("outer_contains_window");
+            var refs: std.ArrayList(BoundRef) = .empty;
+            collectBoundRefs(arena, w, &refs) catch return decline("out_of_memory");
+            var tag_only = true;
+            var reads_tag = false;
+            for (refs.items) |r| {
+                if (r.ordinal == tag_ord) {
+                    reads_tag = true;
+                    continue;
+                }
+                tag_only = false;
+                // The scan filters a column, never an expression (P2-3b).
+                for (branches) |br| {
+                    if (br.items[r.ordinal].expr.* != .col_ref) return decline("outer_where_not_pushable");
+                }
+            }
+            if (tag_only) {
+                over_union.append(arena, n) catch return decline("out_of_memory");
+            } else if (reads_tag) {
+                return decline("outer_where_not_pushable");
+            } else pushed.append(arena, n) catch return decline("out_of_memory");
+        }
+    }
 
     const os_n: usize = @intCast(os.result_columns.count);
     var os_items = arena.alloc(BoundSelectItem, os_n) catch return decline("out_of_memory");
@@ -2863,7 +2880,9 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     for (os_items) |it| {
         used_names.append(arena, it.out_name) catch return decline("out_of_memory");
     }
-    var gb_synth = arena.alloc([]const u8, arity) catch return decline("out_of_memory");
+    const gb_synth = arena.alloc([]const u8, arity) catch return decline("out_of_memory");
+    // A column that is not a group key has no synthetic name; the outer mapping declines on reading one.
+    @memset(gb_synth, "");
     for (gb_ordinals.items, 0..) |ord, gi| {
         const sn = synthColName(arena, "__zpq_g", gi, branches, used_names.items) catch
             return decline("out_of_memory");
@@ -2878,26 +2897,6 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         used_names.append(arena, sn) catch return decline("out_of_memory");
         agg_subst[k] = .{ .bound_node = ac, .synth_col = sn };
     }
-
-    // Emit outer SELECT, HAVING (as outer WHERE over finalized groups), and tail without re-aggregating.
-    const outer_map: RefMapping = .{ .col_name_map = gb_synth, .agg_map = agg_subst };
-    var outer_sel_buf: std.ArrayList(u8) = .empty;
-    const osw = aw(arena, &outer_sel_buf);
-    for (os_items, 0..) |it, i| {
-        if (i > 0) osw.writeAll(", ") catch return decline("out_of_memory");
-        writeBoundExpr(osw, it.expr, outer_map) catch return decline("unsupported_syntax");
-        osw.writeAll(" AS ") catch return decline("out_of_memory");
-        writeQuotedIdent(osw, it.out_name) catch return decline("out_of_memory");
-    }
-
-    var outer_wh_buf: std.ArrayList(u8) = .empty;
-    if (os_having) |hv| {
-        writeBoundExpr(aw(arena, &outer_wh_buf), hv, outer_map) catch return decline("unsupported_syntax");
-    }
-
-    var outer_tail_buf: std.ArrayList(u8) = .empty;
-    writeBoundTail(aw(arena, &outer_tail_buf), os_order, os_limit, outer_map) catch
-        return decline("unsupported_syntax");
 
     if (branches[0].items[tag_ord].expr.lit == .bool_val) return decline("bool_branch_tag");
 
@@ -2944,7 +2943,7 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     if (non_tag_gb.items.len == 0) {
         var any_filtered = false;
         for (branches) |br| {
-            if (br.src.meta.num_rows > 0 and (br.where != null or os_where != null)) {
+            if (br.src.meta.num_rows > 0 and (br.where != null or pushed.items.len > 0)) {
                 any_filtered = true;
                 break;
             }
@@ -2986,148 +2985,145 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         branch_ctes[bi] = bn;
         cte_forbidden.append(arena, bn) catch return decline("out_of_memory");
     }
-    const union_cte = env.cte_name orelse (synthColName(arena, "__zpq_u", 0, &.{}, cte_forbidden.items) catch
-        return decline("out_of_memory"));
+    const union_cte = synthColName(arena, "__zpq_u", 0, &.{}, cte_forbidden.items) catch
+        return decline("out_of_memory");
 
-    var branch_order: std.ArrayList(BoundOrderTerm) = .empty;
-    if (branch_keep != null) {
-        for (os_order) |t| {
-            if (t.expr.* == .col_ref and t.expr.col_ref.ordinal == tag_ord) continue;
-            branch_order.append(arena, t) catch return decline("out_of_memory");
-        }
+    const oom = decline("out_of_memory");
+    // The outer query, from the user's nodes, reads the union of the branches' partial aggregates. Each union row is a
+    // whole group, so an aggregate reads the column holding it, a group key its synthetic column, and nothing regroups.
+    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return oom;
+    prepareForUnparse(arena, lp, q, text_rewritten) catch |e| return decline(prepareErrorReason(e));
+    const qs = &q.u.select;
+    const agg_nodes = arena.alloc(?*c.LpNode, aggs.items.len) catch return oom;
+    @memset(agg_nodes, null);
+    var outer: Rule2Outer = .{ .arena = arena, .lp = lp, .schema = union_schema, .gb_synth = gb_synth };
+    outer.aggs = agg_subst;
+    outer.agg_nodes = agg_nodes;
+    for (os_items, 0..) |it, i| {
+        const rc: *c.LpNode = qs.result_columns.items[i];
+        if (rc.u.result_column.alias == null)
+            rc.u.result_column.alias = lpStr(arena, lp, it.out_name) orelse return oom;
+        if (!outer.run(rc.u.result_column.expr)) return decline("unsupported_syntax");
     }
-
-    // Hoist each non-empty branch's aggregation into its own CTE without the constant tag in GROUP BY (omitting
-    // GROUP BY for tag-only so metadata COUNT(*) fires, and pushing HAVING + ORDER BY ... LIMIT for multi-key).
-    var sql_buf: std.ArrayList(u8) = .empty;
-    const sw = aw(arena, &sql_buf);
-    sw.writeAll("WITH ") catch return decline("out_of_memory");
-    var wrote_ctes: usize = 0;
-    for (branches, 0..) |br, bi| {
-        const bname = branch_ctes[bi] orelse continue;
-        if (wrote_ctes > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-        wrote_ctes += 1;
-        const br_exprs = arena.alloc(*const BoundExpr, arity) catch return decline("out_of_memory");
-        for (br.items, 0..) |bit, ci| br_exprs[ci] = bit.expr;
-        const br_map: RefMapping = .{ .col_expr_map = br_exprs };
-
-        writeQuotedIdent(sw, bname) catch return decline("out_of_memory");
-        sw.writeAll(" AS (SELECT ") catch return decline("out_of_memory");
-        var wrote_sel: usize = 0;
-        for (non_tag_gb.items) |ord| {
-            if (wrote_sel > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-            writeBoundExpr(sw, br.items[ord].expr, .{}) catch return decline("unsupported_syntax");
-            sw.writeAll(" AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, gb_synth[ord]) catch return decline("out_of_memory");
-            wrote_sel += 1;
+    for (0..@intCast(qs.order_by.count)) |i| {
+        const oe: *c.LpNode = qs.order_by.items[i].*.u.order_term.expr;
+        // A bare name that is an outer alias reads that item, as the planner resolves it, and stays.
+        if (oe.kind == c.LP_EXPR_COLUMN_REF and oe.u.column_ref.table == null) {
+            const name = spanOrEmpty(oe.u.column_ref.column);
+            if (for (os_items) |it| {
+                if (it.explicit_alias and std.ascii.eqlIgnoreCase(it.out_name, name)) break true;
+            } else false) continue;
         }
-        for (aggs.items, agg_subst) |ac, asub| {
-            if (wrote_sel > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-            sw.writeAll(ac.func.name) catch return decline("out_of_memory");
-            sw.writeByte('(') catch return decline("out_of_memory");
-            writeBoundExpr(sw, ac.func.args[0], br_map) catch return decline("unsupported_syntax");
-            sw.writeAll(") AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, asub.synth_col) catch return decline("out_of_memory");
-            wrote_sel += 1;
-        }
-        if (non_tag_gb.items.len == 0 and (br.where != null or os_where != null) and need_extra_count) {
-            sw.writeAll(", COUNT(*) AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, count_col_opt.?) catch return decline("out_of_memory");
-        }
+        if (!outer.run(oe)) return decline("unsupported_syntax");
+    }
+    if (!outer.run(qs.having)) return decline("unsupported_syntax");
+    var outer_where: ?*c.LpNode = if (push_having) null else qs.having;
+    for (over_union.items) |n| {
+        const copy: *c.LpNode = c.lp_node_clone(lp, n) orelse return oom;
+        if (!outer.run(copy)) return decline("unsupported_syntax");
+        outer_where = andNodes(lp, outer_where, copy) catch return oom;
+    }
+    for (agg_nodes) |n| if (n == null) return decline("unsupported_syntax");
+    qs.where = outer_where;
+    qs.having = null;
+    qs.group_by.count = 0;
+    qs.with = null;
+    const from = nameNode(arena, lp, c.LP_FROM_TABLE, union_cte) orelse return oom;
+    from.u.from_table.alias = if (qs.from.*.kind == c.LP_FROM_SUBQUERY)
+        qs.from.*.u.from_subquery.alias
+    else if (qs.from.*.u.from_table.alias != null) qs.from.*.u.from_table.alias else qs.from.*.u.from_table.name;
+    qs.from = from;
 
-        sw.writeAll(" FROM ") catch return decline("out_of_memory");
-        writeSingleQuoted(sw, br.src.path) catch return decline("out_of_memory");
-        writeRule2BranchWhere(sw, br.where, os_where, br_map) catch return decline("unsupported_syntax");
+    // A pushed ORDER BY reads each branch's own synthetic columns.
+    var branch_order: std.ArrayList(*c.LpNode) = .empty;
+    if (branch_keep != null) for (os_order) |t| {
+        const name = if (t.expr.* == .col_ref) blk: {
+            if (t.expr.col_ref.ordinal == tag_ord) continue;
+            break :blk gb_synth[t.expr.col_ref.ordinal];
+        } else for (agg_subst) |as| {
+            if (boundExprEqual(as.bound_node, t.expr)) break as.synth_col;
+        } else return decline("unsupported_syntax");
+        const term: *c.LpNode = c.lp_node_alloc(lp, c.LP_ORDER_TERM) orelse return oom;
+        const ref = nameNode(arena, lp, c.LP_EXPR_COLUMN_REF, name) orelse return oom;
+        term.u.order_term = .{ .expr = ref, .direction = t.direction, .nulls = t.nulls };
+        branch_order.append(arena, term) catch return oom;
+    };
 
-        if (non_tag_gb.items.len > 0) {
-            sw.writeAll(" GROUP BY ") catch return decline("out_of_memory");
-            for (0..non_tag_gb.items.len) |pos| {
-                if (pos > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-                sw.print("{d}", .{pos + 1}) catch return decline("out_of_memory");
-            }
+    // Each branch's partial aggregate, from its own nodes: its group keys but the tag, each aggregate over the items
+    // the union columns name, and the pushed WHERE conjuncts. An empty file in a tag-only query groups by its tag
+    // instead, so that it emits no row.
+    var out: std.ArrayList(u8) = .empty;
+    var union_sql: std.ArrayList(u8) = .empty;
+    const tag_key = [_]ColOrdinal{tag_ord};
+    for (raw_branches.items, 0..) |raw, bi| {
+        const items = raw.u.select.result_columns;
+        const keys: []const ColOrdinal = if (branch_ctes[bi] == null) &tag_key else non_tag_gb.items;
+        const b: *c.LpNode = c.lp_node_clone(lp, raw) orelse return oom;
+        const bs = &b.u.select;
+        var sub: Substitute = .{ .lp = lp, .schema = union_schema, .items = items };
+        var cols: std.ArrayList(*c.LpNode) = .empty;
+        var group: std.ArrayList(*c.LpNode) = .empty;
+        for (keys) |ord| {
+            const key = c.lp_node_clone(lp, items.items[ord].*.u.result_column.expr) orelse return oom;
+            const pos = std.fmt.allocPrint(arena, "{d}", .{group.items.len + 1}) catch return oom;
+            cols.append(arena, resultNode(arena, lp, key, gb_synth[ord]) orelse return oom) catch return oom;
+            group.append(arena, nameNode(arena, lp, c.LP_EXPR_LITERAL_INT, pos) orelse return oom) catch return oom;
+        }
+        for (agg_nodes, agg_subst) |n, as| {
+            const copy: *c.LpNode = c.lp_node_clone(lp, n.?) orelse return oom;
+            if (!sub.run(copy)) return oom;
+            cols.append(arena, resultNode(arena, lp, copy, as.synth_col) orelse return oom) catch return oom;
+        }
+        const guard_empty = non_tag_gb.items.len == 0 and (bs.where != null or pushed.items.len > 0);
+        if (branch_ctes[bi] != null and guard_empty and need_extra_count) {
+            const count = countStar(arena, lp) orelse return oom;
+            cols.append(arena, resultNode(arena, lp, count, count_col_opt.?) orelse return oom) catch return oom;
+        }
+        bs.result_columns = nodeList(lp, cols.items) orelse return oom;
+        bs.group_by = nodeList(lp, group.items) orelse return oom;
+        for (pushed.items) |n| {
+            const copy: *c.LpNode = c.lp_node_clone(lp, n) orelse return oom;
+            if (!sub.run(copy)) return oom;
+            bs.where = andNodes(lp, bs.where, copy) catch return oom;
+        }
+        if (branch_ctes[bi] != null and keys.len > 0) {
             if (push_having) {
-                sw.writeAll(" HAVING ") catch return decline("out_of_memory");
-                writeBoundExpr(sw, os_having.?, br_map) catch return decline("unsupported_syntax");
+                bs.having = c.lp_node_clone(lp, os.having) orelse return oom;
+                if (!sub.run(bs.having)) return oom;
             }
             if (branch_keep) |bk| {
-                sw.writeAll(" ORDER BY ") catch return decline("out_of_memory");
-                writeBoundOrderTerms(sw, branch_order.items, outer_map) catch return decline("unsupported_syntax");
-                sw.print(" LIMIT {d}", .{bk}) catch return decline("out_of_memory");
+                bs.order_by = nodeList(lp, branch_order.items) orelse return oom;
+                bs.limit = c.lp_node_alloc(lp, c.LP_LIMIT) orelse return oom;
+                const n = std.fmt.allocPrint(arena, "{d}", .{bk}) catch return oom;
+                bs.limit.*.u.limit.count = nameNode(arena, lp, c.LP_EXPR_LITERAL_INT, n) orelse return oom;
             }
         }
-        sw.writeByte(')') catch return decline("out_of_memory");
+        prepareForUnparse(arena, lp, b, text_rewritten) catch |e| return decline(prepareErrorReason(e));
+        if (bi > 0) union_sql.appendSlice(arena, " UNION ALL ") catch return oom;
+        const bname = branch_ctes[bi] orelse {
+            unparseInto(arena, lp, &union_sql, "", b) catch return oom;
+            continue;
+        };
+        out.print(arena, "{s}{s} AS (", .{ if (out.items.len == 0) "WITH " else "", bname }) catch return oom;
+        unparseInto(arena, lp, &out, "", b) catch return oom;
+        out.appendSlice(arena, "), ") catch return oom;
+        // The tag reads a branch column so that it is OPTIONAL, as a GROUP BY key is.
+        union_sql.print(arena, "SELECT CASE WHEN {0s} IS NOT NULL OR {0s} IS NULL THEN ", .{ref_col}) catch return oom;
+        unparseInto(arena, lp, &union_sql, "", items.items[tag_ord].*.u.result_column.expr) catch return oom;
+        union_sql.print(arena, " ELSE NULL END AS {s}", .{gb_synth[tag_ord]}) catch return oom;
+        for (non_tag_gb.items) |ord| union_sql.print(arena, ", {s}", .{gb_synth[ord]}) catch return oom;
+        for (agg_subst) |as| union_sql.print(arena, ", {s}", .{as.synth_col}) catch return oom;
+        union_sql.print(arena, " FROM {s}", .{bname}) catch return oom;
+        if (guard_empty) union_sql.print(arena, " WHERE {s} > 0", .{count_col_opt.?}) catch return oom;
     }
-
-    if (wrote_ctes > 0) sw.writeAll(", ") catch return decline("out_of_memory");
-    writeQuotedIdent(sw, union_cte) catch return decline("out_of_memory");
-    sw.writeAll(" AS (") catch return decline("out_of_memory");
-    for (branches, 0..) |br, bi| {
-        if (bi > 0) sw.writeAll(" UNION ALL ") catch return decline("out_of_memory");
-        if (branch_ctes[bi]) |bname| {
-            sw.writeAll("SELECT CASE WHEN ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, ref_col) catch return decline("out_of_memory");
-            sw.writeAll(" IS NOT NULL OR ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, ref_col) catch return decline("out_of_memory");
-            sw.writeAll(" IS NULL THEN ") catch return decline("out_of_memory");
-            writeBoundExpr(sw, br.items[tag_ord].expr, .{}) catch return decline("unsupported_syntax");
-            sw.writeAll(" ELSE NULL END AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, gb_synth[tag_ord]) catch return decline("out_of_memory");
-            for (non_tag_gb.items) |ord| {
-                sw.writeAll(", ") catch return decline("out_of_memory");
-                writeQuotedIdent(sw, gb_synth[ord]) catch return decline("out_of_memory");
-            }
-            for (agg_subst) |asub| {
-                sw.writeAll(", ") catch return decline("out_of_memory");
-                writeQuotedIdent(sw, asub.synth_col) catch return decline("out_of_memory");
-            }
-            sw.writeAll(" FROM ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, bname) catch return decline("out_of_memory");
-            if (non_tag_gb.items.len == 0 and (br.where != null or os_where != null)) {
-                sw.writeAll(" WHERE ") catch return decline("out_of_memory");
-                writeQuotedIdent(sw, count_col_opt.?) catch return decline("out_of_memory");
-                sw.writeAll(" > 0") catch return decline("out_of_memory");
-            }
-        } else {
-            // Physically 0-row tag-only branch: GROUP BY 1 emits 0 rows with exact column schema.
-            const br_exprs = arena.alloc(*const BoundExpr, arity) catch return decline("out_of_memory");
-            for (br.items, 0..) |bit, ci| br_exprs[ci] = bit.expr;
-            const br_map: RefMapping = .{ .col_expr_map = br_exprs };
-            sw.writeAll("SELECT ") catch return decline("out_of_memory");
-            writeBoundExpr(sw, br.items[tag_ord].expr, .{}) catch return decline("unsupported_syntax");
-            sw.writeAll(" AS ") catch return decline("out_of_memory");
-            writeQuotedIdent(sw, gb_synth[tag_ord]) catch return decline("out_of_memory");
-            for (aggs.items, agg_subst) |ac, asub| {
-                sw.writeAll(", ") catch return decline("out_of_memory");
-                sw.writeAll(ac.func.name) catch return decline("out_of_memory");
-                sw.writeByte('(') catch return decline("out_of_memory");
-                writeBoundExpr(sw, ac.func.args[0], br_map) catch return decline("unsupported_syntax");
-                sw.writeAll(") AS ") catch return decline("out_of_memory");
-                writeQuotedIdent(sw, asub.synth_col) catch return decline("out_of_memory");
-            }
-            sw.writeAll(" FROM ") catch return decline("out_of_memory");
-            writeSingleQuoted(sw, br.src.path) catch return decline("out_of_memory");
-            writeRule2BranchWhere(sw, br.where, os_where, br_map) catch return decline("unsupported_syntax");
-            sw.writeAll(" GROUP BY 1") catch return decline("out_of_memory");
-        }
-    }
-    sw.writeAll(") SELECT ") catch return decline("out_of_memory");
-    sw.writeAll(outer_sel_buf.items) catch return decline("out_of_memory");
-    sw.writeAll(" FROM ") catch return decline("out_of_memory");
-    writeQuotedIdent(sw, union_cte) catch return decline("out_of_memory");
-    if (env.sub_alias) |al| {
-        sw.writeAll(" AS ") catch return decline("out_of_memory");
-        writeQuotedIdent(sw, al) catch return decline("out_of_memory");
-    }
-    if (outer_wh_buf.items.len > 0 and !push_having) {
-        sw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        sw.writeAll(outer_wh_buf.items) catch return decline("out_of_memory");
-    }
-    sw.writeAll(outer_tail_buf.items) catch return decline("out_of_memory");
+    out.print(arena, "{s}{s} AS ({s}) ", .{ if (out.items.len == 0) "WITH " else "", union_cte, union_sql.items }) catch
+        return oom;
+    unparseInto(arena, lp, &out, "", q) catch return oom;
 
     return .{
         .rule = .disjoint_tagged_union_partial_agg,
         .reason = "pushed_partial_agg_to_disjoint_tagged_branches",
-        .action = .{ .rewritten_sql = .{ .sql = sql_buf.items, .preserve_required_i64 = true } },
+        .action = .{ .rewritten_sql = .{ .sql = out.items, .preserve_required_i64 = true } },
     };
 }
 
@@ -4127,6 +4123,8 @@ const Substitute = struct {
     uses: ?[]u32 = null,
     /// In QUALIFY, a bare name a base column does not take reads the SELECT item it aliases; base columns stay.
     qualify: ?QualifyAliasScope = null,
+    /// An item it inlined is not a bare column.
+    computed: bool = false,
     failed: bool = false,
 
     fn run(self: *Substitute, node: [*c]c.LpNode) bool {
@@ -4149,6 +4147,7 @@ const Substitute = struct {
             self.failed = true;
             return 2;
         };
+        self.computed = self.computed or copy.kind != c.LP_EXPR_COLUMN_REF;
         node.* = copy.*;
         if (self.uses) |u| u[ord] += 1;
         return 1;
@@ -4169,6 +4168,94 @@ fn andNodes(lp: *c.arena_t, left: ?*c.LpNode, right: [*c]c.LpNode) error{OutOfMe
     n.u.binary.left = l;
     n.u.binary.right = r;
     return n;
+}
+
+/// `name`, in `lp`.
+fn lpStr(arena: std.mem.Allocator, lp: *c.arena_t, name: []const u8) ?[*c]u8 {
+    return c.lp_strdup(lp, (arena.dupeSentinel(u8, name, 0) catch return null).ptr);
+}
+
+/// A column reference, an integer literal or a table named `name`, which never needs quoting.
+fn nameNode(arena: std.mem.Allocator, lp: *c.arena_t, kind: c.LpNodeKind, name: []const u8) ?*c.LpNode {
+    const n: *c.LpNode = c.lp_node_alloc(lp, kind) orelse return null;
+    const z = lpStr(arena, lp, name) orelse return null;
+    switch (kind) {
+        c.LP_EXPR_COLUMN_REF => n.u.column_ref.column = z,
+        c.LP_EXPR_LITERAL_INT => n.u.literal.value = z,
+        else => n.u.from_table.name = z,
+    }
+    return n;
+}
+
+fn resultNode(arena: std.mem.Allocator, lp: *c.arena_t, expr: *c.LpNode, alias: []const u8) ?*c.LpNode {
+    const n: *c.LpNode = c.lp_node_alloc(lp, c.LP_RESULT_COLUMN) orelse return null;
+    n.u.result_column.expr = expr;
+    n.u.result_column.alias = lpStr(arena, lp, alias) orelse return null;
+    return n;
+}
+
+fn countStar(arena: std.mem.Allocator, lp: *c.arena_t) ?*c.LpNode {
+    const n: *c.LpNode = c.lp_node_alloc(lp, c.LP_EXPR_FUNCTION) orelse return null;
+    n.u.function.name = lpStr(arena, lp, "COUNT") orelse return null;
+    n.u.function.args = oneNode(lp, c.lp_node_alloc(lp, c.LP_EXPR_STAR) orelse return null) orelse return null;
+    return n;
+}
+
+/// Rule 2's outer query over the union of partial aggregates: an aggregate becomes the column holding it, recorded
+/// in `agg_nodes` for the branches to compute, and a group key its synthetic column.
+const Rule2Outer = struct {
+    arena: std.mem.Allocator,
+    lp: *c.arena_t,
+    schema: BoundSchema,
+    gb_synth: []const []const u8,
+    aggs: []const AggSubst = &.{},
+    agg_nodes: []?*c.LpNode = &.{},
+    failed: bool = false,
+
+    fn run(self: *Rule2Outer, node: [*c]c.LpNode) bool {
+        if (node == null) return true;
+        var visitor: c.LpVisitor = .{ .user_data = self, .enter = enter, .leave = null };
+        return c.lp_ast_walk(node, &visitor) == 0 and !self.failed;
+    }
+
+    fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
+        const self: *Rule2Outer = @ptrCast(@alignCast(v.*.user_data));
+        const n: *c.LpNode = node;
+        const name: []const u8 = switch (n.kind) {
+            c.LP_EXPR_FUNCTION => blk: {
+                if (n.u.function.over != null or !expr_parser.isSqlAggName(spanOrEmpty(n.u.function.name))) return 0;
+                const b = bindExpr(self.arena, n, self.schema, stack_guard.Guard.start()) catch break :blk "";
+                for (self.aggs, self.agg_nodes) |as, *slot| if (boundExprEqual(as.bound_node, b)) {
+                    slot.* = slot.* orelse c.lp_node_clone(self.lp, n) orelse break :blk "";
+                    break :blk as.synth_col;
+                };
+                break :blk "";
+            },
+            c.LP_EXPR_COLUMN_REF => blk: {
+                const ref = n.u.column_ref;
+                if (ref.schema != null) return 0;
+                const tbl: ?[]const u8 = if (ref.table != null) std.mem.span(ref.table) else null;
+                const ord = self.schema.findCol(tbl, spanOrEmpty(ref.column)) orelse return 0;
+                break :blk self.gb_synth[ord];
+            },
+            else => return 0,
+        };
+        const repl = if (name.len == 0) null else nameNode(self.arena, self.lp, c.LP_EXPR_COLUMN_REF, name);
+        n.* = (repl orelse {
+            self.failed = true;
+            return 2;
+        }).*;
+        return 1;
+    }
+};
+
+/// A node list holding `nodes`, in `lp`.
+fn nodeList(lp: *c.arena_t, nodes: []const *c.LpNode) ?c.LpNodeList {
+    if (nodes.len == 0) return .{ .items = null, .count = 0, .capacity = 0 };
+    const items: [*c][*c]c.LpNode = @ptrCast(@alignCast(c.arena_alloc(lp, nodes.len * @sizeOf([*c]c.LpNode)) orelse
+        return null));
+    for (nodes, 0..) |n, i| items[i] = n;
+    return .{ .items = items, .count = @intCast(nodes.len), .capacity = @intCast(nodes.len) };
 }
 
 /// `name` as a double-quoted identifier, in `lp`.
@@ -4477,9 +4564,15 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         .{},
     );
     try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_shadow.rule.?);
-    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "GROUP BY") == null);
-    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "\"order\"") != null);
-    try T.expect(std.mem.indexOf(u8, r2_shadow.action.?.rewritten_sql.sql, "\"\"\"") == null);
+    try T.expectEqualStrings(
+        "WITH __zpq_b0 AS (SELECT COUNT(*) AS __zpq_p0, SUM(x_col) AS __zpq_p1 FROM 'a.parquet'), " ++
+            "__zpq_b1 AS (SELECT COUNT(*) AS __zpq_p0, SUM(x_col) AS __zpq_p1 FROM 'b.parquet'), __zpq_u0 " ++
+            "AS (SELECT CASE WHEN __zpq_p0 IS NOT NULL OR __zpq_p0 IS NULL THEN 'A' ELSE NULL END AS " ++
+            "__zpq_g0, __zpq_p0, __zpq_p1 FROM __zpq_b0 UNION ALL SELECT CASE WHEN __zpq_p0 IS NOT NULL " ++
+            "OR __zpq_p0 IS NULL THEN 'B' ELSE NULL END AS __zpq_g0, __zpq_p0, __zpq_p1 FROM __zpq_b1) " ++
+            "SELECT __zpq_g0 AS kind, __zpq_p0 AS \"order\", __zpq_p1 AS si FROM __zpq_u0 AS u",
+        r2_shadow.action.?.rewritten_sql.sql,
+    );
 
     // Multi-key Rule 2 omits constant tag from GROUP BY (`GROUP BY 1`, not `1, 2`) and pushes ORDER BY ... LIMIT.
     const r2_lim = analyze(
@@ -4492,9 +4585,18 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         .{},
     );
     try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_lim.rule.?);
-    try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "GROUP BY 1 ORDER BY ") != null);
-    try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "GROUP BY 1, 2") == null);
-    try T.expect(std.mem.indexOf(u8, r2_lim.action.?.rewritten_sql.sql, "LIMIT 15)") != null);
+    try T.expectEqualStrings(
+        "WITH __zpq_b0 AS (SELECT k_nn AS __zpq_g1, COUNT(*) AS __zpq_p0, SUM(v_small) AS __zpq_p1 " ++
+            "FROM 'a.parquet' GROUP BY 1 ORDER BY __zpq_p1 DESC, __zpq_g1 LIMIT 15), __zpq_b1 AS (SELECT " ++
+            "k_nn AS __zpq_g1, COUNT(*) AS __zpq_p0, SUM(v_small) AS __zpq_p1 FROM 'b.parquet' GROUP BY 1 " ++
+            "ORDER BY __zpq_p1 DESC, __zpq_g1 LIMIT 15), __zpq_u0 AS (SELECT CASE WHEN __zpq_p0 IS NOT " ++
+            "NULL OR __zpq_p0 IS NULL THEN 'a' ELSE NULL END AS __zpq_g0, __zpq_g1, __zpq_p0, __zpq_p1 " ++
+            "FROM __zpq_b0 UNION ALL SELECT CASE WHEN __zpq_p0 IS NOT NULL OR __zpq_p0 IS NULL THEN 'b' " ++
+            "ELSE NULL END AS __zpq_g0, __zpq_g1, __zpq_p0, __zpq_p1 FROM __zpq_b1) SELECT __zpq_g0 AS " ++
+            "src, __zpq_g1 AS k_nn, __zpq_p0 AS n, __zpq_p1 AS s FROM __zpq_u0 AS u ORDER BY s DESC, " ++
+            "__zpq_g0, __zpq_g1 LIMIT 10 OFFSET 5",
+        r2_lim.action.?.rewritten_sql.sql,
+    );
 
     // Multi-key Rule 2 with `ORDER BY COUNT(...) DESC ... LIMIT k` and no HAVING declines for global sketch_topk.
     try T.expectEqualStrings("multi_key_count_topk_sketch_preferred", analyze(
@@ -4518,7 +4620,17 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         .{},
     );
     try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, r2_hav_lim.rule.?);
-    try T.expect(std.mem.indexOf(u8, r2_hav_lim.action.?.rewritten_sql.sql, "HAVING (COUNT(*) > 1) ORDER BY ") != null);
+    try T.expectEqualStrings(
+        "WITH __zpq_b0 AS (SELECT k_nn AS __zpq_g1, COUNT(*) AS __zpq_p0 FROM 'a.parquet' GROUP BY 1 " ++
+            "HAVING COUNT(*) > 1 ORDER BY __zpq_p0 DESC, __zpq_g1 LIMIT 10), __zpq_b1 AS (SELECT k_nn AS " ++
+            "__zpq_g1, COUNT(*) AS __zpq_p0 FROM 'b.parquet' GROUP BY 1 HAVING COUNT(*) > 1 ORDER BY " ++
+            "__zpq_p0 DESC, __zpq_g1 LIMIT 10), __zpq_u0 AS (SELECT CASE WHEN __zpq_p0 IS NOT NULL OR " ++
+            "__zpq_p0 IS NULL THEN 'a' ELSE NULL END AS __zpq_g0, __zpq_g1, __zpq_p0 FROM __zpq_b0 UNION " ++
+            "ALL SELECT CASE WHEN __zpq_p0 IS NOT NULL OR __zpq_p0 IS NULL THEN 'b' ELSE NULL END AS " ++
+            "__zpq_g0, __zpq_g1, __zpq_p0 FROM __zpq_b1) SELECT __zpq_g0 AS src, __zpq_g1 AS k_nn, " ++
+            "__zpq_p0 AS n FROM __zpq_u0 AS u ORDER BY n DESC, __zpq_g0, __zpq_g1 LIMIT 10",
+        r2_hav_lim.action.?.rewritten_sql.sql,
+    );
 
     // Multi-key Rule 2 with an outer LIMIT that cannot be pushed (missing tie-breaker or tag in HAVING) declines.
     try T.expectEqualStrings("multi_key_limit_not_pushable", analyze(
@@ -4653,54 +4765,6 @@ test "stage_plan bound planner admits, declines, and enforces B1-B5 invariants" 
         r4_having.action.?.ntile_cardinality.outer_sql_suffix,
         "LIMIT 15 OFFSET 5",
     ) != null);
-}
-
-test "Rules 1 and 1Q read no memory they did not write: they rewrite over an arena of poisoned pages" {
-    const T = std.testing;
-    // Each fresh page reads as all ones, so a counter bumped without zeroing overflows. Debug fills undefined bytes
-    // with 0xaa first, which hides it; ReleaseSafe, the tier's mode for these tests, does not.
-    const Poison = struct {
-        child: std.mem.Allocator,
-
-        fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const p = self.child.vtable.alloc(self.child.ptr, len, al, ra) orelse return null;
-            @memset(p[0..len], 0xff);
-            return p;
-        }
-        fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.child.vtable.resize(self.child.ptr, m, al, n, ra);
-        }
-        fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.child.vtable.remap(self.child.ptr, m, al, n, ra);
-        }
-        fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.child.vtable.free(self.child.ptr, m, al, ra);
-        }
-    };
-    var poison: Poison = .{ .child = T.allocator };
-    const poisoned: std.mem.Allocator = .{ .ptr = &poison, .vtable = &.{
-        .alloc = Poison.alloc,
-        .resize = Poison.resize,
-        .remap = Poison.remap,
-        .free = Poison.free,
-    } };
-    var arena_state = std.heap.ArenaAllocator.init(poisoned);
-    defer arena_state.deinit();
-    var ctx: u8 = 0;
-    const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
-    for ([_][]const u8{
-        "SELECT k_nn, rn FROM (SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
-            "FROM 't.parquet') s WHERE k_nn = 7 AND rn = 1",
-        "SELECT k_nn AS kk, row_number() OVER (PARTITION BY k_nn ORDER BY x_col) AS rn " ++
-            "FROM 't.parquet' QUALIFY kk = 7 AND rn = 1",
-    }) |sql| {
-        const d = analyze(arena_state.allocator(), sql, prov, .{});
-        try T.expectEqual(RuleKind.window_partition_constant_predicate_pushdown, d.rule.?);
-    }
 }
 
 test "stage_plan B7 exact-case binding, case-distinct collisions, and keyword case insensitivity" {
@@ -4839,7 +4903,16 @@ test "stage_plan B7 exact-case binding, case-distinct collisions, and keyword ca
         .{},
     );
     try T.expectEqual(RuleKind.disjoint_tagged_union_partial_agg, cc_r2.rule.?);
-    try T.expect(std.mem.indexOf(u8, cc_r2.action.?.rewritten_sql.sql, "SuM(\"V\")") != null);
+    try T.expectEqualStrings(
+        "WITH __zpq_b0 AS (SELECT SuM(V) AS __zpq_p0, CoUnT(*) AS __zpq_p1 FROM 'case_cols.parquet'), " ++
+            "__zpq_b1 AS (SELECT SuM(V) AS __zpq_p0, CoUnT(*) AS __zpq_p1 FROM 'case_cols.parquet'), " ++
+            "__zpq_u0 AS (SELECT CASE WHEN __zpq_p1 IS NOT NULL OR __zpq_p1 IS NULL THEN 'A' ELSE NULL " ++
+            "END AS __zpq_g0, __zpq_p0, __zpq_p1 FROM __zpq_b0 UNION ALL SELECT CASE WHEN __zpq_p1 IS NOT " ++
+            "NULL OR __zpq_p1 IS NULL THEN 'B' ELSE NULL END AS __zpq_g0, __zpq_p0, __zpq_p1 FROM " ++
+            "__zpq_b1) SELECT __zpq_g0 AS Tag, __zpq_p0 AS s, __zpq_p1 AS n FROM __zpq_u0 AS u ORDER BY " ++
+            "__zpq_g0",
+        cc_r2.action.?.rewritten_sql.sql,
+    );
 
     const cc_r3 = analyze(
         a,

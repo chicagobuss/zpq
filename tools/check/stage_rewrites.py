@@ -647,7 +647,8 @@ def reviewer_cases(f: Path):
     cc = str(f / "case_cols.parquet")
     r4_12 = str(f / "r4_tiny_12rows.parquet")
     r4_ev = str(f / "r4_events.parquet")
-    f16 = str(f / "r1_f16.parquet")
+    f16, empty = str(f / "r1_f16.parquet"), str(f / "r1_empty.parquet")
+    ab = f"(SELECT 'a' AS tag, k, v FROM '{a}' UNION ALL SELECT 'b' AS tag, k, v FROM '{b}') u "
     return [
         # B1: quoted outer & inner aliases across all four rules
         (
@@ -1798,8 +1799,79 @@ def reviewer_cases(f: Path):
             True,
             (),
         ),
-        # Rule 2 declines an int/float union (P0-2), FLOAT16 (P2-2), mixed repetition or bytes against strings (P2-7),
-        # a column-free branch filter (P0-1), and a NULL-literal item (left to the baseline until the engine's fix).
+        # Rule 2 from the user's nodes: a filter on the tag runs over the union (P0-1, P2-3b). It declines an int/float
+        # union (P0-2), FLOAT16 (P2-2), a computed filter column (P2-3b), mixed repetition or bytes against strings
+        # (P2-7), a column-free branch filter, and a NULL-literal item (left to the baseline until the engine's fix).
+        (
+            "R2_P0_1_tag_where_multikey",
+            (
+                f"SELECT tag, k, COUNT(*) AS n FROM "
+                f"{ab}"
+                f"WHERE tag = 'b' GROUP BY tag, k ORDER BY tag, k"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P0_1_tag_and_pushed_where",
+            (
+                f"SELECT tag, COUNT(*) AS n, SUM(v) AS s FROM "
+                f"{ab}"
+                f"WHERE tag <> 'a' AND k > 1 GROUP BY tag ORDER BY tag"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P2_3b_tag_in",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM "
+                f"{ab}"
+                f"WHERE tag IN ('a', 'c') GROUP BY tag ORDER BY tag"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_order_alias_swap",
+            (
+                f"SELECT tag AS k, k AS tag, COUNT(*) AS n FROM "
+                f"{ab}"
+                f"GROUP BY tag, k ORDER BY k, tag, n"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P2_4_unary_plus",
+            (
+                f"SELECT tag, k, SUM(v) AS s FROM "
+                f"{ab}"
+                f"WHERE k > +1 GROUP BY tag, k ORDER BY tag, k"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
         (
             "R2_P0_1_branch_constant_filter",
             (
@@ -1818,6 +1890,19 @@ def reviewer_cases(f: Path):
             (
                 f"SELECT tag, x, COUNT(*) AS n FROM (SELECT 'a' AS tag, k AS x FROM '{a}' "
                 f"UNION ALL SELECT 'b' AS tag, f AS x FROM '{t1}') u GROUP BY tag, x ORDER BY tag, x"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P2_3b_computed_filter_column",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, k % 3 AS p FROM '{a}' "
+                f"UNION ALL SELECT 'b' AS tag, k AS p FROM '{b}') u WHERE p BETWEEN 0 AND 1 GROUP BY tag ORDER BY tag"
             ),
             "decline",
             None,
@@ -1875,6 +1960,33 @@ def reviewer_cases(f: Path):
             None,
             None,
             False,
+            True,
+            (),
+        ),
+        (
+            "R2_first_branch_empty",
+            (
+                f"SELECT tag, COUNT(*) AS n, MAX(s) AS hi FROM (SELECT 'e' AS tag, row_seq AS s FROM '{empty}' "
+                f"UNION ALL SELECT 'a' AS tag, k AS s FROM '{a}' UNION ALL SELECT 'b' AS tag, k AS s FROM '{b}') u "
+                f"WHERE s > 1 GROUP BY tag ORDER BY tag"
+            ),
+            "admit",
+            "disjoint_tagged_union_partial_agg",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1Q_computed_alias_between_stays",
+            (
+                f"SELECT k % 3 AS p, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}' QUALIFY p BETWEEN 0 AND 1 AND k = 2 AND rn = 1 ORDER BY id"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
             True,
             (),
         ),

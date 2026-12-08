@@ -186,7 +186,7 @@ fn inlineBitmapAnswer(
     const minimum = grouped_bitmap.Geometry.plan(1, range.lo, range.hi, workers, l2, l3, args.grouped_distinct_bitmap) orelse return null;
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger, .grow_in_place = false };
     var armed = false;
     return bitmapAnswer(gpa, arena, charged.allocator(), ledger, args, metas, plan, work, calls, keys, outputs, rows, workers, l2, l3, minimum, timings, &armed, explain_only) catch |e| {
         if (e == error.OutOfMemory and charged.refused.load(.monotonic)) {
@@ -940,7 +940,7 @@ fn pairAnswerBits(
         }
     }.make);
     if (!args.unordered) try sortSlotsByFirst(a, slots, workers);
-    var companion_charge: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    var companion_charge: core_memory.Charged = .{ .child = gpa, .budget = ledger, .grow_in_place = false };
     var companion_arena = std.heap.ArenaAllocator.init(companion_charge.allocator());
     defer companion_arena.deinit();
     const ca = companion_arena.allocator();
@@ -1215,7 +1215,7 @@ fn compactPairAnswer(
     if (explain_only) return .{ .layout = .pair_distinct, .reservation = peak, .partitions = parts };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger, .grow_in_place = false };
     return compactPairRun(O, F, T, gpa, arena, charged.allocator(), ledger, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut, geometry, parts, timings) catch |e| {
         if (e == error.OutOfMemory and charged.refused.load(.monotonic)) return error.ExceededMemoryBudget;
         return e;

@@ -1896,7 +1896,7 @@ pub fn run(
     // `ledger`. This enforces `ledger.limit`, updates `ledger.peak`, and catches any internal leak on
     // every exit even while a gated local reader concurrently charges/releases its read window on `ledger`.
     var fold_budget: core_memory.SharedBudget = .{ .limit = ledger.limit, .parent = ledger };
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = &fold_budget };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = &fold_budget, .grow_in_place = false };
     var answer_charge: usize = 0;
 
     var attempt = args;
@@ -2321,7 +2321,7 @@ fn sampleFirstRg(
         if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
     }
 
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = &sample_budget };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = &sample_budget, .grow_in_place = false };
     const ca = charged.allocator();
 
     const state = ca.create(SampleSink) catch |e| switch (charged.refusal(e)) {

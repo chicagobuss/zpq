@@ -1970,7 +1970,7 @@ const GatherTask = struct {
         // The column's decode (its scratch, a page, a byte-array dictionary and a run of rows) draws from the
         // reservation before it is allocated, as the heaps and the gathered values do: runners decoding at once
         // held a page or a dictionary each past it. Refused, the gather fails, and the query ranks serially.
-        var decode: core_memory.Charged = .{ .child = t.mem.gpa, .budget = &t.mem.res.ledger };
+        var decode: core_memory.Charged = .{ .child = t.mem.gpa, .budget = &t.mem.res.ledger, .grow_in_place = false };
         (if (t.whole) t.readWhole(decode.allocator()) else t.read(decode.allocator())) catch |e| {
             t.err = decode.refusal(e);
         };

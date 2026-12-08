@@ -1,4 +1,4 @@
-"""CLI Arrow IPC read-back, with an optional large-offset regression, and the output names of delimited aliases."""
+"""CLI Arrow IPC read-back, with an optional large-offset regression, and the output names of delimited aliases, and a NULL branch of a UNION ALL."""
 import argparse
 import json
 import os
@@ -98,6 +98,28 @@ def alias_headers(cli, work):
             assert duck[0] == name and names["arrow"] == duck, (sql, duck, names["arrow"])
 
 
+def union_null(cli, work):
+    """A NULL literal in any branch of a UNION ALL takes the other branches' type, in every output format, as DuckDB's."""
+    import duckdb
+
+    source = work / "union_null.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3], "d": [1.5, 2.5, None], "s": ["a", "b", "c"]}), source)
+    for column in ("d", "s"):
+        for position in range(3):
+            branches = [f"SELECT id, {i} AS b, {'NULL' if i == position else column} AS x FROM '{source}'" for i in range(3)]
+            sql = "SELECT id, b, x FROM (" + " UNION ALL ".join(branches) + ") ORDER BY id, b"
+            out = work / "union_null.out.parquet"
+            out.unlink(missing_ok=True)
+            subprocess.run([cli, "query", "--query", sql, "-o", out], check=True)
+            result = duckdb.connect().execute(sql)
+            want = (result.to_arrow_table if hasattr(result, "to_arrow_table") else result.fetch_arrow_table)().to_pylist()
+            arrow = pa.ipc.open_stream(subprocess.check_output([cli, "query", "--query", sql, "--format", "arrow"])).read_all()
+            ndjson = [json.loads(line) for line in subprocess.check_output([cli, "query", "--query", sql, "--format", "ndjson"]).splitlines()]
+            for fmt, got in (("arrow", arrow.to_pylist()), ("parquet", pq.read_table(out).to_pylist()), ("ndjson", ndjson)):
+                assert got == want, (fmt, sql, got[:3], want[:3])
+            assert arrow.schema.field("x").nullable
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True)
@@ -109,6 +131,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         smoke(args.cli, Path(tmp))
         alias_headers(args.cli, Path(tmp))
+        union_null(args.cli, Path(tmp))
         if args.wide:
             wide_batch(args.cli, Path(tmp))
         if args.lib:

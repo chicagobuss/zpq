@@ -82,7 +82,15 @@ pub const RunOptions = struct {
     preserve_required_i64: bool = false,
 };
 
-const Col = struct { name: []const u8, kind: Kind, optional: bool, required_i64: bool = false };
+const Col = struct {
+    name: []const u8,
+    kind: Kind,
+    optional: bool,
+    required_i64: bool = false,
+    /// An integer column with no value in it (a NULL literal, DuckDB's INTEGER one, or a branch with no rows): it is
+    /// whatever type its other side is, where that is a type an integer casts to.
+    all_null: bool = false,
+};
 
 /// Rows in one or more Parquet files, all with the columns `cols`.
 const Dataset = struct {
@@ -234,8 +242,13 @@ const Run = struct {
                 }
             } else if ((x.kind == .int and y.kind == .double) or (x.kind == .double and y.kind == .int)) {
                 k.* = .double;
+            } else if (x.all_null and takesNull(y.kind)) {
+                k.* = y.kind;
+            } else if (y.all_null and takesNull(x.kind)) {
+                k.* = x.kind;
             } else {
-                self.say("sql: column {d} of the set operation has different types on its two sides ({s} and {s}; zpq combines equal types, integers of any width, and an integer with a DOUBLE)\n", .{ i + 1, x.kind.label(), y.kind.label() });
+                const note = if (x.all_null or y.all_null) "; a NULL takes the other side's type only for integers, DOUBLE, VARCHAR and DECIMAL" else "";
+                self.say("sql: column {d} of the set operation has different types on its two sides ({s} and {s}; zpq combines equal types, integers of any width, and an integer with a DOUBLE{s})\n", .{ i + 1, x.kind.label(), y.kind.label(), note });
                 return error.SetOperationTypes;
             }
         }
@@ -322,6 +335,15 @@ const Run = struct {
     }
 };
 
+/// The kinds an integer column with no value in it becomes, as DuckDB gives a NULL the type of the other branch: those
+/// zpq casts an integer to (not DATE, TIMESTAMP, or a column it carries as written).
+fn takesNull(kind: Kind) bool {
+    return switch (kind) {
+        .int, .double, .varchar, .decimal => true,
+        .date, .timestamp, .plain => false,
+    };
+}
+
 fn nullability(optional: bool) []const u8 {
     return if (optional) "nullable" else "NOT NULL";
 }
@@ -345,14 +367,28 @@ pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]const Col {
     const meta = try metadata.open(arena, m.bytes);
     const tree = try schema_tree.SchemaTree.build(arena, meta.schema.items);
     const cols = try arena.alloc(Col, tree.leaves.len);
-    for (tree.leaves, cols) |leaf, *c| c.* = .{
-        .name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]),
-        .kind = try classify(arena, leaf),
-        .optional = leaf.repetition != .REQUIRED,
-        .required_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
-            leaf.logical_type == null and leaf.converted_type == null,
-    };
+    for (tree.leaves, cols, 0..) |leaf, *c, i| {
+        c.* = .{
+            .name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]),
+            .kind = try classify(arena, leaf),
+            .optional = leaf.repetition != .REQUIRED,
+            .required_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
+                leaf.logical_type == null and leaf.converted_type == null,
+        };
+        c.all_null = c.kind == .int and noValues(meta, i);
+    }
     return cols;
+}
+
+/// Whether the footer says column chunk `i` holds no value in any row group (as in a file with no rows).
+fn noValues(meta: schema.FileMetaData, i: usize) bool {
+    for (meta.row_groups.items) |rg| {
+        if (rg.num_rows == 0) continue;
+        if (i >= rg.columns.items.len) return false;
+        const stats = (rg.columns.items[i].meta_data orelse return false).statistics orelse return false;
+        if ((stats.null_count orelse return false) != rg.num_rows) return false;
+    }
+    return true;
 }
 
 /// A column zpq does not rewrite, by its physical type and whatever annotates it, so two that differ in either are two kinds.
@@ -599,6 +635,17 @@ test "two branches' column types unify as DuckDB does, or are refused by name" {
     const flag_req = [_]Col{.{ .name = "f", .kind = .{ .plain = "BOOLEAN" }, .optional = false }};
     try std.testing.expect((try state.unify(&flag_null, &flag_null))[0] == .plain);
     try std.testing.expectError(error.SetOperationNullability, state.unify(&flag_null, &flag_req));
+    // An integer column with no value in it (a NULL branch) is the other side's type where an integer casts to it.
+    const nulls = [_]Col{.{ .name = "n", .kind = .int, .optional = true, .all_null = true }};
+    try std.testing.expect((try state.unify(&nulls, &text_col))[0] == .varchar);
+    try std.testing.expect((try state.unify(&double_col, &nulls))[0] == .double);
+    try std.testing.expect((try state.unify(&dec_b, &nulls))[0] == .decimal);
+    try std.testing.expect((try state.unify(&nulls, &nulls))[0] == .int);
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&nulls, &flag_null));
+    const day = [_]Col{.{ .name = "d", .kind = .date, .optional = true }};
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&nulls, &day));
+    // An integer column that does hold values is not that.
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&int_col, &day));
 }
 
 test "a column name is quoted as an identifier" {

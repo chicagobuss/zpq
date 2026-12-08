@@ -13,6 +13,7 @@ var next_window_dir: std.atomic.Value(u32) = .init(0);
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
+    env: std.process.Environ,
     plan: wp.Plan,
     dir_hint: ?[]const u8,
     stager: setops.Stager,
@@ -36,7 +37,7 @@ pub fn run(
     );
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
-    const trace = std.c.getenv("ZPQ_WINDOW_TRACE") != null;
+    const trace = zpq.core.system.winEnvValue(env, "ZPQ_WINDOW_TRACE") != null;
     var current = if (@import("builtin").os.tag == .windows)
         try setops.windowsScratchJoin(arena, dir, "input.parquet")
     else

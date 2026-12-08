@@ -28,6 +28,8 @@ const Diag = zpq.core.diag.Diag;
 const setops = @import("setops.zig");
 const windows = @import("windows.zig");
 const cte = @import("cte.zig");
+const engine_env = @import("env.zig");
+const winEnvValue = zpq.core.system.winEnvValue;
 
 const stage_plan = zpq.core.expr.stage_plan;
 const sql_cte = zpq.core.expr.sql_cte;
@@ -255,8 +257,8 @@ fn scratchDirHint(output: ?[]const u8) ?[]const u8 {
     return std.fs.path.dirname(o) orelse ".";
 }
 
-fn emitTrace(dec: stage_plan.Decision, elapsed_ns: i64) void {
-    if (std.c.getenv("ZPQ_STAGE_TRACE") == null) return;
+fn emitTrace(env: std.process.Environ, dec: stage_plan.Decision, elapsed_ns: i64) void {
+    if (winEnvValue(env, "ZPQ_STAGE_TRACE") == null) return;
     const rule_name: []const u8 = if (dec.rule) |r| @tagName(r) else "none";
     const kind: []const u8 = if (dec.rule != null) "admit" else "decline";
     const rec_us = @divTrunc(elapsed_ns, std.time.ns_per_us);
@@ -512,14 +514,13 @@ pub fn dispatch(req: Request) !DispatchOutcome {
 
     // Attempt guarded algebraic/prefix stage rewrites before staging intermediates, unless disabled or already lowered.
     // Opt-in: the rewrites still give wrong answers on some shapes, so only `ZPQ_STAGE_REWRITE=1` runs them.
-    const rewrite_on = std.c.getenv("ZPQ_STAGE_REWRITE");
-    const enabled = rewrite_on != null and std.mem.eql(u8, std.mem.span(rewrite_on.?), "1");
+    const enabled = engine_env.envFlag(req.env, "ZPQ_STAGE_REWRITE");
     if (hints.stage and enabled and !req.explain and !req.in_stage_rewrite and !req.internal_text) {
         var fp: FooterProvider = .{ .arena = req.arena, .io = req.io, .env = req.env, .mem_store = req.mem_store };
         const prov: stage_plan.SchemaProvider = .{ .ctx = &fp, .table_meta = FooterProvider.tableMeta };
         const t0 = nowMonoNs();
         const dec = stage_plan.analyze(req.arena, clean, prov, req.admit);
-        emitTrace(dec, nowMonoNs() - t0);
+        emitTrace(req.env, dec, nowMonoNs() - t0);
         if (dec.action) |act| switch (act) {
             .bound => |plan| {
                 try req.host.run_bound(req.host.ctx, plan);
@@ -693,7 +694,7 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         mem_stager.threads = req.threads;
         req.host.set_mem_store(req.host.ctx, store_ptr);
         defer req.host.set_mem_store(req.host.ctx, req.mem_store);
-        try windows.run(req.gpa, req.io, plan, scratchDirHint(req.output), mem_stager, req.max_memory);
+        try windows.run(req.gpa, req.io, req.env, plan, scratchDirHint(req.output), mem_stager, req.max_memory);
         return .{ .handled = true, .query = expanded };
     }
 

@@ -254,5 +254,15 @@
     },
     "evidence": "rows_run",
     "note": "automatic plain-row ORDER BY worker-run (`row_auto`) must match ZPQ_ROWS_RUN=0 JSON and Parquet bytes with affirmative route marks on eligible bounded sorts (auto-bounded and the undamaged auto-error-twin control), match declared error and diagnostic with zero rows written on damaged input (reported as parity_only because failure paths emit no route-specific marks), and only turn a tight-budget legacy ExceededMemoryBudget refusal into an oracle-verified row_run_recovered answer"
+  },
+  {
+    "name": "ZPQ_JOIN_BLOOM",
+    "cases": [
+      "join:hashprobe:path-parity"
+    ],
+    "evidence": "unavailable",
+    "alternate": "1",
+    "pair_kind": "force_on",
+    "note": "the default builds no Bloom filter on this small dimension; forcing one on must not change JSON or Parquet bytes"
   }
 ]

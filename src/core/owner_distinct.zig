@@ -302,15 +302,14 @@ pub fn Compact(comptime words: usize) type {
             return W.blockCount(rows, workers, parts) *| @sizeOf(W.Block) +|
                 W.frontierBytes(workers, parts) +| workers *| @sizeOf(Local) +| @sizeOf(Self) +| repeatBytes(workers);
         }
-        pub fn init(a: std.mem.Allocator, ledger: *@import("memory.zig").SharedBudget, rows: usize, workers: usize, parts: usize) !*Self {
+        pub fn init(a: std.mem.Allocator, ledger: *@import("memory.zig").SharedBudget, rows: usize, workers: usize, parts: usize, repeat: bool) !*Self {
             const s = try a.create(Self);
             s.* = .{ .a = a, .ledger = ledger, .rows = rows, .parts = parts, .shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, parts)) };
             errdefer s.deinit();
             s.locals = try a.alloc(Local, workers);
             for (s.locals) |*l| l.* = .{ .state = s };
             for (s.locals) |*l| l.frontier = try W.Frontier.init(a, parts);
-            const enabled = if (std.c.getenv("ZPQ_CD_REPEAT")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-            if (enabled) {
+            if (repeat) {
                 const slots = repeatSlots();
                 for (s.locals) |*local| {
                     local.recent = try a.alloc(L.Record, slots);
@@ -442,7 +441,7 @@ test "compact DISTINCT owners match weighted owners on random uniform skew empty
         const P = Pipeline(u128);
         const n: usize = if (mode == 2) 0 else 4096;
         const geometry: CompactGeometry = .{ .group_bits = if (words == 2) 12 else 49, .value_null = if (words == 2) 24 else 66, .bits = if (words == 2) 25 else 67 };
-        const compact = try C.init(charge.allocator(), &budget, n, workers, 64);
+        const compact = try C.init(charge.allocator(), &budget, n, workers, 64, true);
         defer compact.deinit();
         const groups = (try C.Groups.State.init(a, &budget, n, n, workers, 64)).?;
         defer groups.deinit();

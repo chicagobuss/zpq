@@ -654,7 +654,7 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
             .keys = group_by_keys orelse &.{},
             .filter = if (filter_opt) |*f| f else null,
         };
-        program_charged = try roots.attach(arena, meta0, args.ledger);
+        program_charged = try roots.attachWith(arena, meta0, .{ .budget = args.ledger, .tree_plans = args.tuning.tree_plans });
     }
     errdefer if (args.ledger) |l| l.release(program_charged);
     try refuseRepeated(arena, meta0, agg_calls, group_by_keys, args.diag);
@@ -2529,7 +2529,7 @@ fn prepareAggregateWithMetas(
                 output.deferred_fetch = deferred;
                 row_src.defer_fetch = true;
             }
-            const trace_rows = std.c.getenv("ZPQ_JOIN_TRACE") != null;
+            const trace_rows = args.tuning.join_trace;
             const rows_start = if (trace_rows) nowMonoNs() else 0;
             try buildGroupRows(gpa, &output.slab, row_src, rows, n_workers, if (fetches and !late) .{
                 .out = &output,

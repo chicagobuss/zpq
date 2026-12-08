@@ -765,6 +765,8 @@ pub const Spec = struct {
     /// Whether a hash's probes read its Bloom filter: `auto` where its table outgrows a worker's L2. Tests force
     /// either way. The filter is built either way, so the build holds the same memory on every host.
     bloom: enum { auto, on, off } = .auto,
+    /// Time the build's phases on stderr (`Tuning.join_trace`).
+    trace: bool = false,
     /// Where the Bloom filter is drawn: exactly its bytes, freed with the build. An arena's next block grows with
     /// what it already holds, so a small filter there could draw a block many times its size. Null draws on `a`.
     exact: ?std.mem.Allocator = null,
@@ -1661,7 +1663,7 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     defer gpa.free(plain);
     for (spec.payload, plain) |leaf, *pl| pl.* = parts.len != 0 and holdsPlain(meta, leaf, filter_cols[leaf]);
     var ctx: Ctx = .{ .arenas = arenas, .gpa = gpa, .workers = &workers, .bytes = bytes, .meta = meta, .spec = spec, .parts = parts, .filter_cols = filter_cols, .late = late.items, .plain = plain };
-    const trace = std.c.getenv("ZPQ_JOIN_TRACE") != null;
+    const trace = spec.trace;
     var t = @import("../../clock.zig").monoNs();
     if (trace) t = lap("start", t);
     try parallel(parts.len, spec.threads, &ctx, struct {

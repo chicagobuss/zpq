@@ -1269,6 +1269,8 @@ pub const Request = struct {
     pass: plan_types.Pass,
     max_memory: usize = std.math.maxInt(usize),
     threads: usize = 0,
+    /// `ZPQ_WINDOW_TRACE`: report the pass's phase times on stderr.
+    trace: bool = false,
 };
 
 fn indexOf(names: []const []const u8, name: []const u8) !usize {
@@ -2014,8 +2016,8 @@ const PassTimings = struct {
     build_ns: u64 = 0,
 };
 
-fn emitWindowTrace(tm: PassTimings) void {
-    if (std.c.getenv("ZPQ_WINDOW_TRACE") == null) return;
+fn emitWindowTrace(tm: PassTimings, trace: bool) void {
+    if (!trace) return;
     std.debug.print(
         "window_trace mode={s} workers={d} rn_only={} rows={d} load_ms={d:.2} sort_ms={d:.2} eval_ms={d:.2} scatter_ms={d:.2} build_ms={d:.2}\n",
         .{
@@ -2553,8 +2555,9 @@ pub fn runToMem(
     dst_key: []const u8,
     pass: plan_types.Pass,
     threads: usize,
+    trace: bool,
 ) !void {
-    return runToMemInner(gpa, store, src_key, dst_key, pass, threads) catch |err| switch (err) {
+    return runToMemInner(gpa, store, src_key, dst_key, pass, threads, trace) catch |err| switch (err) {
         error.OutOfMemory => error.ExceededMemoryBudget,
         else => err,
     };
@@ -2567,6 +2570,7 @@ fn runToMemInner(
     dst_key: []const u8,
     pass: plan_types.Pass,
     threads: usize,
+    trace: bool,
 ) !void {
     const src = store.get(src_key) orelse return error.WindowColumnType;
     const t_table: Table = .{
@@ -2677,7 +2681,7 @@ fn runToMemInner(
     if (single_owner) |so| so.release();
 
     tm.build_ns = @intCast(nowMonoNs() - t_build);
-    emitWindowTrace(tm);
+    emitWindowTrace(tm, trace);
     try store.put(dst_key, dst);
 }
 
@@ -2710,7 +2714,7 @@ fn runLedgered(gpa: std.mem.Allocator, req: Request) !void {
     const t = loaded.table;
 
     const results = try executePass(gpa, &ledger, a, t, loaded.names, req.pass, threads, &tm);
-    emitWindowTrace(tm);
+    emitWindowTrace(tm, req.trace);
 
     const all = try a.alloc(OutputCol, t.cols.len + results.len);
     for (t.cols, 0..) |c, i| all[i] = passThrough(loaded.names[i], c, t.elems[i], t.decs[i]);
@@ -3589,7 +3593,7 @@ test "window: runToMem funded-worker budget fallback and clean rollback on Excee
     var store_hi = mem_stage.Store.init(T.allocator, 64 << 20);
     defer store_hi.deinit();
     try makeInput(&store_hi);
-    try runToMem(T.allocator, &store_hi, "in.parquet", "out.parquet", pass, 4);
+    try runToMem(T.allocator, &store_hi, "in.parquet", "out.parquet", pass, 4, false);
     const ref_rn = try T.allocator.dupe(i64, store_hi.get("out.parquet").?.cols[2].i64.values);
     defer T.allocator.free(ref_rn);
     store_hi.remove("in.parquet");
@@ -3601,7 +3605,7 @@ test "window: runToMem funded-worker budget fallback and clean rollback on Excee
     var store_mid = mem_stage.Store.init(T.allocator, 320 * 1024);
     defer store_mid.deinit();
     try makeInput(&store_mid);
-    try runToMem(T.allocator, &store_mid, "in.parquet", "out.parquet", pass, 4);
+    try runToMem(T.allocator, &store_mid, "in.parquet", "out.parquet", pass, 4, false);
     try T.expectEqualSlices(i64, ref_rn, store_mid.get("out.parquet").?.cols[2].i64.values);
     store_mid.remove("in.parquet");
     store_mid.remove("out.parquet");
@@ -3612,7 +3616,7 @@ test "window: runToMem funded-worker budget fallback and clean rollback on Excee
     defer store_low.deinit();
     try makeInput(&store_low);
     const used_after_in = store_low.budget.used.load(.monotonic);
-    try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4));
+    try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4, false));
     try T.expect(store_low.get("out.parquet") == null);
     try T.expectEqual(used_after_in, store_low.budget.used.load(.monotonic));
     store_low.remove("in.parquet");
@@ -3859,7 +3863,7 @@ test "window: DOUBLE sliding SUM/AVG worker determinism, budget fallback, and cl
         var store = mem_stage.Store.init(T.allocator, 64 << 20);
         defer store.deinit();
         try makeInput(&store, f64_elem);
-        try runToMem(T.allocator, &store, "in.parquet", "out.parquet", pass, workers);
+        try runToMem(T.allocator, &store, "in.parquet", "out.parquet", pass, workers, false);
         const out_tbl = store.get("out.parquet").?;
         const got_s = out_tbl.cols[3].f64.values;
         const got_a = out_tbl.cols[4].f64.values;
@@ -3885,7 +3889,7 @@ test "window: DOUBLE sliding SUM/AVG worker determinism, budget fallback, and cl
     defer store_low.deinit();
     try makeInput(&store_low, f64_elem);
     const used_after_in = store_low.budget.used.load(.monotonic);
-    try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4));
+    try T.expectError(error.ExceededMemoryBudget, runToMem(T.allocator, &store_low, "in.parquet", "out.parquet", pass, 4, false));
     try T.expect(store_low.get("out.parquet") == null);
     try T.expectEqual(used_after_in, store_low.budget.used.load(.monotonic));
     store_low.remove("in.parquet");

@@ -101,8 +101,12 @@ pub fn build(b: *std.Build) void {
     libzpq_step.dependOn(&b.addInstallFile(b.path("include/zpq.h"), "include/zpq.h").step);
 
     // The correctness runner alone; `zig build check -Dtier=...` builds and runs a whole tier (addTiers).
-    b.step("check-runner", "Build the correctness runner (zpq-check)").dependOn(&b.addInstallArtifact(a.check, .{}).step);
-    b.step("check-test", "Run the correctness runner's own tests").dependOn(&b.addRunArtifact(a.check_tests).step);
+    // A check build carries the expression program's parity check whatever `-Dexpr-parity` says of the release.
+    var check_cfg = cfg;
+    check_cfg.expr_parity = true;
+    const checking = artifacts(b, check_cfg, optimize);
+    b.step("check-runner", "Build the correctness runner (zpq-check)").dependOn(&b.addInstallArtifact(checking.check, .{}).step);
+    b.step("check-test", "Run the correctness runner's own tests").dependOn(&b.addRunArtifact(checking.check_tests).step);
 
     // ----- Public library module -----
     // Lets downstream projects consume the engine as a dependency:

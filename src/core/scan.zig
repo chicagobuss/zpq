@@ -79,6 +79,7 @@ pub const explainAggregate = scan_execute.explainAggregate;
 pub const integration_support = @import("scan/integration_support.zig");
 pub const scan_types = @import("scan/types.zig");
 pub const MultiAggArgs = scan_types.MultiAggArgs;
+pub const Tuning = scan_types.Tuning;
 pub const SketchTopK = scan_types.SketchTopK;
 pub const Error = scan_types.Error;
 pub const Input = scan_types.Input;

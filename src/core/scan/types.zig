@@ -104,7 +104,23 @@ pub const ReadStart = struct {
 
 pub const DirectFoldMode = enum { off, force, auto };
 
+/// Switches a query takes from its environment once, at entry (`engine/env.zig: tuningFromEnv`), so planning and
+/// execution never read the process's: a library caller's and a test's overrides reach them.
+pub const Tuning = struct {
+    /// `ZPQ_JOIN_TRACE`: time the join's build and its tail on stderr.
+    join_trace: bool = false,
+    /// `ZPQ_CD_REPEAT=0` turns off the compact count-distinct owner's recent-record cache.
+    cd_repeat: bool = true,
+    /// `ZPQ_CD_SMT=1` lets the count-distinct owner use SMT siblings.
+    cd_smt: bool = false,
+    /// `ZPQ_CD_TRACE=1` reports the owner's records, hits and bypasses.
+    cd_trace: bool = false,
+    /// `ZPQ_EXPR_PROGRAM_PLANS=0`: the specialized plans flatten the trees, the reference (`Program.tree_plans`).
+    tree_plans: bool = false,
+};
+
 pub const MultiAggArgs = struct {
+    tuning: Tuning = .{},
     /// Internal error handoff; prepareAggregate owns it until all scan state has been released.
     failure_probe: ?*FailureProbe = null,
     inputs: []const Input,

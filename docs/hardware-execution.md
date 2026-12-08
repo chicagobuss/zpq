@@ -74,7 +74,7 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_DIRECT_HASH_FOLD` | Adaptive direct decoded-batch hash-group fold (`direct_hash_fold`, `direct_hash_fold_f64`): unset/`auto` runs the fixed incumbent-protecting selector with ledger headroom check; `0`/`off` keeps incumbent routes; `1`/`force` forces eligible fixed-width numeric shapes. Every grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier compensated summation. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
 | `ZPQ_JOIN_BLOOM` | A hashed join build's Bloom filter: unset has probes read it where the table outgrows a worker's L2; `1` reads it always, `0` never. The filter is built either way, so the structure, the memory held, refusals and answers do not change |
-| `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read where the program is built |
+| `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read once per query, from the query's environment |
 
 A positive `ZPQ_DECODE_BATCH_ROWS` caps windows at that many rows, rounded down
 to a multiple of 64 with a minimum of 64. Ledger admission and its measured

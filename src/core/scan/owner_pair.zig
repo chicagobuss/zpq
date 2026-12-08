@@ -414,7 +414,7 @@ pub fn inlinePairAnswer(
     var raw = if (automatic_single) try pairRawIdentity(gpa, arena, metas, axes, args.scan_all) else null;
     errdefer if (raw) |*p| p.deinit(gpa);
     if (automatic_single and raw == null) return null;
-    const use_siblings = if (std.c.getenv("ZPQ_CD_SMT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const use_siblings = args.tuning.cd_smt;
     const owner_workers = if (use_siblings or raw == null) requested else @import("../hw.zig").independentOwnerWorkers(requested);
     const workers = @min(owner_workers, owner_groups.max_workers);
     // The retained dictionary identity cannot bind a chunk containing non-dictionary data. Decline known
@@ -1246,7 +1246,7 @@ fn compactPairRun(
     parts: usize,
     timings: Timings,
 ) !?MultiAggResult {
-    const state = try O.init(charged, ledger, rows, workers, parts);
+    const state = try O.init(charged, ledger, rows, workers, parts, args.tuning.cd_repeat);
     defer state.deinit();
     const groups = (try O.Groups.State.init(gpa, ledger, input_rows, rows, workers, parts)) orelse {
         return null;
@@ -1309,7 +1309,7 @@ fn compactPairRun(
             return x.integer(0).? > y.integer(0).?;
         }
     }.less);
-    if (std.c.getenv("ZPQ_CD_TRACE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+    if (args.tuning.cd_trace) {
         var records: usize = 0;
         var hits: usize = 0;
         var bypass: usize = 0;
@@ -1319,7 +1319,7 @@ fn compactPairRun(
             bypass += @intFromBool(local.bypass);
         }
         std.debug.print("distinct pairs: records={d} trial_hits={d} bypass_workers={d}\n", .{ records, hits, bypass });
-    };
+    }
     span.end(.merge, profile.args(.{parts}));
     var tied: std.ArrayList(u128) = .empty;
     for (candidates.items, 0..) |g, i| {

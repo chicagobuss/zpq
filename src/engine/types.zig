@@ -336,6 +336,8 @@ pub const Context = struct {
     exit_after: bool = false,
     /// The query's diagnostic, for a named S3 refusal and the request behind it.
     diag: ?*Diag = null,
+    /// What this query takes from its environment, read once (`forQuery`).
+    tuning: scan.Tuning = .{},
 
     /// The context one query runs in, for every entry point and query kind alike: only a `--max-memory` the caller
     /// set pays for promptly released buffer mappings (`memory.queryAllocator`).
@@ -345,6 +347,7 @@ pub const Context = struct {
         var ctx = self;
         ctx.gpa = core_memory.queryAllocator(self.gpa, args.max_memory_explicit != null);
         ctx.diag = args.diag;
+        ctx.tuning = @import("env.zig").tuningFromEnv(self.env);
         return ctx;
     }
 };

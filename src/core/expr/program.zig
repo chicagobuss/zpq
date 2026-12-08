@@ -23,7 +23,6 @@
 //! checked against the tree (`program_check.zig`). The tree stays whole until the filter trees go (EC8).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const filter_ast = @import("../filter/ast.zig");
 const schema = @import("../schema.zig");
@@ -175,7 +174,7 @@ pub const Program = struct {
     /// The bytes this program drew from the query's budget when it was made, held while the query is.
     charged: usize = 0,
     /// The reference: `FloatPlan`, `ExactPlan` and the exact tiles flatten the bound tree, as a tree with no program
-    /// does, instead of planning from this program (`ZPQ_EXPR_PROGRAM_PLANS=0`). Read where the program is made.
+    /// does, instead of planning from this program (`ZPQ_EXPR_PROGRAM_PLANS=0`, read once per query into `Context.tuning`).
     tree_plans: bool = false,
 
     pub fn operands(self: *const Program, node: u32) []const u32 {
@@ -1632,17 +1631,9 @@ pub const Options = struct {
     /// from the budget, so a checked bind refuses where an unchecked one does and leaves the ledger as it does.
     check_scratch: std.mem.Allocator = std.heap.page_allocator,
     /// Make the specialized plans flatten the trees, the reference, instead of planning from the program
-    /// (`Program.tree_plans`). Null: whatever the environment says (`treePlansRequested`).
-    tree_plans: ?bool = null,
+    /// (`Program.tree_plans`; `Context.tuning`).
+    tree_plans: bool = false,
 };
-
-/// Whether the environment asks for the reference plans: `ZPQ_EXPR_PROGRAM_PLANS=0`. Read where a program is made,
-/// so each bind records what it was made under.
-fn treePlansRequested() bool {
-    if (comptime builtin.os.tag == .windows or builtin.cpu.arch.isWasm() or !builtin.link_libc) return false;
-    const v = std.c.getenv("ZPQ_EXPR_PROGRAM_PLANS") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "0");
-}
 
 /// Build the program of the roots `roots` registers (`add`), check it against the trees and the roots it `expected`
 /// when asked, and tie the trees to it. The trees must be final: whatever is copied out of them before this keeps no
@@ -1676,7 +1667,7 @@ pub fn attach(
     defer verify.deinit();
     var b = Builder.init(arena, scratch.allocator(), file, check);
     b.budget = budget;
-    b.tree_plans = opts.tree_plans orelse treePlansRequested();
+    b.tree_plans = opts.tree_plans;
     if (check) b.check_tmp = verify.allocator();
     roots.add(&b) catch |err| return stop(err, &charged, &b);
     if (b.nodes.items.len == 0) {
@@ -1815,6 +1806,16 @@ pub const RowRoots = struct {
         budget: ?*memory.SharedBudget,
     ) AttachError!usize {
         return program_attach(arena, file, .{ .budget = budget }, self);
+    }
+
+    /// `attach` with every option, which a bind that plans from the trees sets.
+    pub fn attachWith(
+        self: RowRoots,
+        arena: std.mem.Allocator,
+        file: ?*const schema.FileMetaData,
+        opts: Options,
+    ) AttachError!usize {
+        return program_attach(arena, file, opts, self);
     }
 };
 

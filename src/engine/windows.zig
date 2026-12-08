@@ -63,7 +63,7 @@ pub fn run(
             try std.fmt.allocPrint(arena, "{s}/pass{d}.parquet", .{ dir, i });
         if (live_mem_key != null) {
             const store = stager.mem_store.?;
-            try window.runToMem(gpa, store, current, out, pass, stager.threads);
+            try window.runToMem(gpa, store, current, out, pass, stager.threads, trace);
             store.remove(current);
             current = out;
             live_mem_key = out;
@@ -75,6 +75,7 @@ pub fn run(
                 .pass = pass,
                 .max_memory = max_memory,
                 .threads = stager.threads,
+                .trace = trace,
             });
             current = out;
         }

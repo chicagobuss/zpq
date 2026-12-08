@@ -327,7 +327,10 @@ fn executeAggregateOver(
     var ledger: core_memory.SharedBudget = .{ .limit = args_in.max_memory };
     defer if (args_in.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), args_in.max_memory);
     // What this query binds draws its programs from the ledger, for as long as the ledger is the query's.
-    if (args_in.plan_cache) |c| c.ledger = &ledger;
+    if (args_in.plan_cache) |c| {
+        c.ledger = &ledger;
+        c.tree_plans = ctx.tuning.tree_plans;
+    }
     defer if (args_in.plan_cache) |c| {
         c.ledger = null;
     };
@@ -777,6 +780,7 @@ inline fn aggregateScanArgs(
         .diag = args.diag,
         .profiler = args.profiler,
         .sketch_topk = sketchFromEnv(ctx.env),
+        .tuning = ctx.tuning,
         .partagg = args.partagg or envFlag(ctx.env, "ZPQ_PARTAGG"),
         .spill = !envDisables(ctx.env, "ZPQ_SPILL"),
         // Tests: a small threshold makes a small input move to the runs.

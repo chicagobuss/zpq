@@ -276,6 +276,8 @@ pub const Prepared = struct {
     program_bytes: usize = 0,
     ledger: *core_memory.SharedBudget,
     gpa: std.mem.Allocator,
+    /// What the query took from its environment (`Context.tuning`).
+    tuning: @FieldType(types.Context, "tuning") = .{},
     /// Every allocation a build or the group-join makes draws from the query's ledger as it is made (`charge`): the
     /// builds' structures and dictionaries in `store`, their decode scratch beside it, the group-join's slots and
     /// partials. A build that does not fit refuses while it builds, not after.
@@ -408,7 +410,7 @@ pub const Prepared = struct {
             .keys = a.keys orelse &.{},
             .filter = if (a.filter) |*f| f else null,
         };
-        self.program_bytes += try roots.attach(arena, meta, self.ledger);
+        self.program_bytes += try roots.attachWith(arena, meta, .{ .budget = self.ledger, .tree_plans = self.tuning.tree_plans });
         if (admit) {
             const g = groupJoin(self.charge.allocator(), j, a.*, meta) catch |err| {
                 Diag.setInput(diag, j.build_name, null);
@@ -595,7 +597,7 @@ pub const Prepared = struct {
     }
 
     fn releaseBuilds(self: *Prepared) void {
-        const trace = std.c.getenv("ZPQ_JOIN_TRACE") != null;
+        const trace = self.tuning.join_trace;
         const start = if (trace) @import("../clock.zig").monoNs() else 0;
         for (self.tasks) |*t| t.release();
         self.tasks = &.{};
@@ -867,6 +869,7 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
         .threads = t.threads,
         .budget = p.ledger.available(),
         .bloom = bloomFromEnv(t.ctx.env),
+        .trace = t.ctx.tuning.join_trace,
         .exact = store.exactAllocator(),
     };
     var demoted: []Leaf.Demoted = &.{};
@@ -927,7 +930,7 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
     const sj = source.join orelse return null;
     const threads = if (args.parallelism == 0) std.Thread.getCpuCount() catch 1 else args.parallelism;
     const p = try arena.create(Prepared);
-    p.* = .{ .main = undefined, .semis = &.{}, .ledger = ledger, .gpa = gpa, .order = args.result_order, .sql = sj.sql, .single_probe = args.inputs.len == 1 };
+    p.* = .{ .main = undefined, .semis = &.{}, .ledger = ledger, .gpa = gpa, .tuning = ctx.tuning, .order = args.result_order, .sql = sj.sql, .single_probe = args.inputs.len == 1 };
     // Whether `gpa` can grow a block in place depends on what it allocated before, and the stores' arenas size their next
     // block by what they grew, so a build near its budget drew differently from one run to the next: a refusal that
     // varied with the heap's history, and across the modes of one test.

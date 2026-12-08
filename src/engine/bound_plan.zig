@@ -66,6 +66,8 @@ pub const Cache = struct {
     ledger: ?*memory.SharedBudget = null,
     /// What the programs this cache built hold on `ledger`, given back by `releaseProgram` when the query ends.
     held: usize = 0,
+    /// `Context.tuning.tree_plans`: the programs this cache builds plan from the trees.
+    tree_plans: bool = false,
     query: ?Query = null,
     schema_items: []const schema.SchemaElement = &.{},
     extra: ?*Entry = null,
@@ -106,7 +108,7 @@ pub const Cache = struct {
                 p.filter = try filter_ast.trustStats(arena, f);
             },
         };
-        self.held += try attachProgram(arena, meta, &query, self.ledger);
+        self.held += try attachProgram(arena, meta, &query, self.ledger, self.tree_plans);
         return query;
     }
 
@@ -117,7 +119,9 @@ pub const Cache = struct {
         meta: *const schema.FileMetaData,
         query: *const Query,
         ledger: ?*memory.SharedBudget,
+        tree_plans: bool,
     ) !usize {
+        const opts: program.Options = .{ .budget = ledger, .tree_plans = tree_plans };
         switch (query.*) {
             .aggregate => |*a| {
                 const roots: program.AggregateRoots = .{
@@ -125,7 +129,7 @@ pub const Cache = struct {
                     .keys = a.keys orelse &.{},
                     .filter = if (a.filter) |*f| f else null,
                 };
-                return roots.attach(arena, meta, ledger);
+                return roots.attachWith(arena, meta, opts);
             },
             .projection => |*p| {
                 const keys = try arena.alloc(*const expr_ast.Expr, p.row_keys.len);
@@ -142,7 +146,7 @@ pub const Cache = struct {
                     .filter = if (p.filter) |*f| f else null,
                     .sort_keys = keys[0..n],
                 };
-                return roots.attach(arena, meta, ledger);
+                return roots.attachWith(arena, meta, opts);
             },
         }
     }

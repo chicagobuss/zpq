@@ -87,8 +87,9 @@ const Col = struct {
     kind: Kind,
     optional: bool,
     required_i64: bool = false,
-    /// An integer column with no value in it (a NULL literal, DuckDB's INTEGER one, or a branch with no rows): it is
-    /// whatever type its other side is, where that is a type an integer casts to.
+    /// An integer column that is known to hold no value: a NULL literal item of the query (DuckDB's INTEGER NULL), or any
+    /// column of a branch with no rows. Known from the query, never from a file's statistics. It is whatever type its
+    /// other side is, where that is a type an integer casts to.
     all_null: bool = false,
 };
 
@@ -145,6 +146,9 @@ const Run = struct {
         const out = try self.path("raw");
         try self.stager.stage(self.stager.ptr, self.leaves[i], out, true);
         const cols = try readColumns(self.arena, out);
+        if (nullItems(self.arena, self.leaves[i], cols.len)) |is_null| {
+            for (cols, is_null) |*c, null_item| c.all_null = c.all_null or (null_item and c.kind == .int);
+        }
         if (i == 0) {
             const names = try self.arena.alloc([]const u8, cols.len);
             for (cols, names) |c, *n| n.* = c.name;
@@ -167,7 +171,7 @@ const Run = struct {
                 const l = try self.prepareWith(left, kinds, keep_req, null);
                 const r = try self.prepareWith(right, kinds, keep_req, null);
                 const files = try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files });
-                return .{ .files = files, .cols = l.cols, .prepared = true };
+                return .{ .files = files, .cols = try bothNull(self.arena, l.cols, r.cols), .prepared = true };
             },
             .union_distinct => {
                 const l = try self.prepareWith(left, kinds, keep_req, null);
@@ -175,7 +179,7 @@ const Run = struct {
                 const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
                 const out = try self.path("u");
                 try self.stager.stage(self.stager.ptr, try self.format("SELECT DISTINCT {s} FROM '{s}'", .{ try self.columnList(kinds.len), source }), out, false);
-                return self.single(out, l.cols);
+                return self.single(out, try bothNull(self.arena, l.cols, r.cols));
             },
             .intersect, .except => {
                 const l = try self.prepareWith(left, kinds, keep_req, 0);
@@ -205,6 +209,7 @@ const Run = struct {
                 .kind = c.kind,
                 .optional = if (keep) false else w.optional,
                 .required_i64 = keep,
+                .all_null = c.all_null,
             };
         }
         return .{ .files = files, .cols = merged, .prepared = false };
@@ -306,6 +311,7 @@ const Run = struct {
                     else => true,
                 },
                 .required_i64 = keep,
+                .all_null = was.all_null,
             };
         }
         const files = try self.arena.alloc([]const u8, ds.files.len);
@@ -344,6 +350,13 @@ fn takesNull(kind: Kind) bool {
     };
 }
 
+/// `a`'s columns, each known to hold no value when it is on both sides.
+fn bothNull(arena: std.mem.Allocator, a: []const Col, b: []const Col) ![]const Col {
+    const out = try arena.dupe(Col, a);
+    for (out, b) |*c, y| c.all_null = c.all_null and y.all_null;
+    return out;
+}
+
 fn nullability(optional: bool) []const u8 {
     return if (optional) "nullable" else "NOT NULL";
 }
@@ -361,13 +374,13 @@ pub fn quoted(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
 }
 
 /// The columns of the Parquet file at `path`.
-pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]const Col {
+pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]Col {
     const m = try local_fs.mapFile(path);
     defer m.unmap();
     const meta = try metadata.open(arena, m.bytes);
     const tree = try schema_tree.SchemaTree.build(arena, meta.schema.items);
     const cols = try arena.alloc(Col, tree.leaves.len);
-    for (tree.leaves, cols, 0..) |leaf, *c, i| {
+    for (tree.leaves, cols) |leaf, *c| {
         c.* = .{
             .name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]),
             .kind = try classify(arena, leaf),
@@ -375,20 +388,20 @@ pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]const Col {
             .required_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
                 leaf.logical_type == null and leaf.converted_type == null,
         };
-        c.all_null = c.kind == .int and noValues(meta, i);
+        c.all_null = c.kind == .int and meta.num_rows == 0;
     }
     return cols;
 }
 
-/// Whether the footer says column chunk `i` holds no value in any row group (as in a file with no rows).
-fn noValues(meta: schema.FileMetaData, i: usize) bool {
-    for (meta.row_groups.items) |rg| {
-        if (rg.num_rows == 0) continue;
-        if (i >= rg.columns.items.len) return false;
-        const stats = (rg.columns.items[i].meta_data orelse return false).statistics orelse return false;
-        if ((stats.null_count orelse return false) != rg.num_rows) return false;
-    }
-    return true;
+/// Which of the first `ncols` select items of the row query `sql` are the NULL literal, or null when that is not known
+/// (an item list that is not one query's plain SELECT, or has a star in it).
+fn nullItems(arena: std.mem.Allocator, sql: []const u8, ncols: usize) ?[]const bool {
+    const query = zpq.core.expr.sql_parser.parseSqlPlan(arena, sql) catch return null;
+    const items = (query.syntax orelse return null).select orelse return null;
+    if (items.len != ncols) return null;
+    const out = arena.alloc(bool, ncols) catch return null;
+    for (items, out) |item, *is_null| is_null.* = item.expr == .case_ and item.expr.case_.whens.len == 0 and item.expr.case_.else_ == null;
+    return out;
 }
 
 /// A column zpq does not rewrite, by its physical type and whatever annotates it, so two that differ in either are two kinds.
@@ -646,6 +659,17 @@ test "two branches' column types unify as DuckDB does, or are refused by name" {
     try std.testing.expectError(error.SetOperationTypes, state.unify(&nulls, &day));
     // An integer column that does hold values is not that.
     try std.testing.expectError(error.SetOperationTypes, state.unify(&int_col, &day));
+}
+
+test "a NULL literal item is known from the query, and a column named NULL is not one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const found = nullItems(a, "SELECT id, NULL AS x, null, \"NULL\" AS y FROM 't.parquet'", 4).?;
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, found);
+    // Anything it cannot line up with the file's columns says nothing.
+    try std.testing.expect(nullItems(a, "SELECT * FROM 't.parquet'", 2) == null);
+    try std.testing.expect(nullItems(a, "SELECT id, NULL AS x FROM 't.parquet'", 3) == null);
 }
 
 test "a column name is quoted as an identifier" {

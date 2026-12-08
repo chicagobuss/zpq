@@ -377,6 +377,7 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
             break :blk bindCall(arena, file, .cast_text, args) catch |err| noteCall(err, diag, file, "CAST", .cast_text, args);
         },
         .case_ => |c| blk: {
+            if (c.whens.len == 0 and c.else_ == null) break :blk nullConstant();
             const whens = try arena.alloc(ast.Case.When, c.whens.len);
             for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntaxIn(arena, w.cond, file, diag, depth), .then = try bindNullableSyntax(arena, w.then, file, diag, depth + 1) };
             break :blk bindCase(arena, file, diag, whens, try bindNullableSyntax(arena, c.else_, file, diag, depth + 1));
@@ -1687,28 +1688,14 @@ pub fn resolveAggFunc(name: []const u8) ?agg.AggFunc {
 }
 
 /// Shared semantic builders: SQL and structured syntax bind without recreating fragment text.
-/// The NULL literal as an expression (`SELECT NULL AS x`, `id + NULL`): the SQL frontend lowers it to the name `NULL`,
-/// which no file has a column of. It is DuckDB's untyped NULL, an INTEGER one: `CASE WHEN c IS NULL AND c IS NOT NULL
-/// THEN 0 END` over a column `c` of the file, which no row satisfies, so the engine's own CASE makes the NULL.
-fn bindNullLiteral(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?*Diag) Error!ast.Expr {
-    for (file.schema.items[1..]) |elem| {
-        if (elem.type == null or elem.num_children != null) continue;
-        _ = metadata.resolveColumn(file, elem.name) catch continue;
-        const never = try arena.alloc(syntax.Predicate, 2);
-        never[0] = .{ .null_check = .{ .column = elem.name, .is_not = false } };
-        never[1] = .{ .null_check = .{ .column = elem.name, .is_not = true } };
-        const zero = try arena.create(syntax.Expr);
-        zero.* = .{ .number = .{ .token = "0", .floating = false } };
-        const whens = try arena.alloc(syntax.Expr.When, 1);
-        whens[0] = .{ .cond = .{ .and_ = never }, .then = zero };
-        return bindSyntaxAt(arena, .{ .case_ = .{ .whens = whens, .else_ = null } }, file, diag, 0);
-    }
-    return error.UnknownColumn;
+/// SQL's NULL literal, as DuckDB types a bare one: an INTEGER NULL. The SQL frontend lowers it to a CASE with no WHEN and
+/// no ELSE, which no other query makes: every row gets the CASE's NULL, and the constant reads no column.
+fn nullConstant() ast.Expr {
+    return .{ .case_ = .{ .whens = &.{}, .else_ = null, .result_type = .i64, .depth = 1 } };
 }
 
 pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, name: []const u8, diag: ?*Diag) Error!ast.Expr {
     const col_idx = metadata.resolveColumn(file, name) catch |err| {
-        if (err == error.UnknownColumn and std.mem.eql(u8, name, "NULL")) return bindNullLiteral(arena, file, diag);
         if (err == error.AmbiguousColumn) Diag.set(diag, name, .{ .ambiguous_column = .{
             .parser = .expression,
             .hint = metadata.ambiguityHint(file, name),

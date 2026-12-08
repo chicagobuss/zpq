@@ -963,14 +963,15 @@ pub fn planCodeUses(ra: std.mem.Allocator, in: AggRowGroup, target: AggTarget) !
     return u;
 }
 
-/// Whether `f` reads column `key` and no other, with no join lookup.
+/// Whether `f` reads column `key` and no other, with no join lookup. A filter that reads no column (`WHERE 1 = 2`)
+/// does not qualify: the histogram is filtered per entry through the key, and a constant has none to filter by.
 fn keyOnlyFilter(ra: std.mem.Allocator, f: filter_ast.Filter, key: usize, n: usize) !bool {
     if (join_lookup.inFilter(f)) return false;
     const set = try ra.alloc(bool, n);
     @memset(set, false);
     markFilterSet(set, f, true);
     for (set, 0..) |read, ci| if (read and ci != key) return false;
-    return true;
+    return set[key];
 }
 
 fn markFilterSet(set: []bool, f: filter_ast.Filter, v: bool) void {

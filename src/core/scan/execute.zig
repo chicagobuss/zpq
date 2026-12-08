@@ -1247,7 +1247,10 @@ fn prepareAggregateWithMetas(
                 agg_calls,
                 group_by_keys,
                 group_outputs,
-            )) |layout| layout.rows >= direct_hash_fold.auto_min_rows else false));
+            )) |layout|
+                !direct_hash_fold.rowsFitCache(&layout, layout.rows, @min(n_workers, work_items.items.len))
+            else
+                false));
     const probe = try probeAggregateInputs(
         explain,
         gpa,

@@ -1556,9 +1556,33 @@ fn cachedLocalCap(entry_bytes: usize) usize {
     return std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
 }
 
-/// Cache one worker can keep resident: its L2, or its share of the shared L3 when that is larger.
-fn residentCacheBytes(workers: usize) u64 {
+/// The direct fold and a coded or hash incumbent sum DOUBLE in different Neumaier trees, so the host and `-j` may
+/// never move a DOUBLE query between them: DOUBLE routes price the incumbent's whole merge table against this one
+/// cache size (a typical server core complex's L3) on every host. Integer answers are exact on either route.
+const canonical_f64_cache_bytes: u64 = 32 << 20;
+
+/// The cache an incumbent worker keeps resident: its L2, or its share of the shared L3 when that is larger.
+fn incumbentCacheBytes(is_f64: bool, workers: usize) u64 {
+    if (is_f64) return canonical_f64_cache_bytes;
     return @max(hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker), hw.l3BytesPerActiveWorker(workers));
+}
+
+/// Workers splitting the incumbent's groups: one for DOUBLE, whose route may not depend on `-j`.
+fn incumbentWorkers(is_f64: bool, workers: usize) u64 {
+    return if (is_f64) 1 else @max(1, workers);
+}
+
+/// Per-group incumbent state, as `agg_dense.numericFits` prices it.
+fn incumbentGroupBytes(n_calls: usize) u64 {
+    return @sizeOf(u64) + @as(u64, n_calls) * @sizeOf(expr_agg.Accumulator);
+}
+
+/// Whether the incumbent's state would stay in cache even with every selected row its own group. No group bound can
+/// then favour the direct fold, so auto mode skips it, and the union that would bound the groups.
+pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
+    const is_f64 = layout.fast_mode.isFloatFast();
+    const per_worker = rows / incumbentWorkers(is_f64, workers);
+    return per_worker *| incumbentGroupBytes(layout.calls.len) <= incumbentCacheBytes(is_f64, workers);
 }
 
 fn partitionCount(rows: usize, entry_bytes: usize) usize {
@@ -2282,9 +2306,6 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
 /// Auto route choice. An incumbent whose per-row state stays in cache keeps the query. Past cache, a probing
 /// incumbent (coded or hash) loses to the direct fold's L1 table and cache-friendly partitions; a dense incumbent
 /// loses only when the sampled rows repeat enough for the local table to absorb what the dense state misses.
-/// Fewer selected rows than this never take the direct fold in auto mode: it reads no group bound below it.
-pub const auto_min_rows = 500_000;
-
 pub fn selectForAuto(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -2339,15 +2360,17 @@ pub fn selectForAuto(
     dec.join_coded_key = join_info.coded;
     if (join_info.coded) dec.join_dict_len = join_info.max_dict_len;
 
-    const dict_covered = layout.rows > 0 and dec.covered_rows *| 4 >= layout.rows *| 3;
+    const dict_covered = layout.rows > 0 and dec.covered_rows == layout.rows;
     dec.incumbent = classifyIncumbent(scan_plan, dense_active, dict_covered, join_info.coded);
 
     const frac = std.math.clamp(pass_share, 0.0, 1.0);
     const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
-    if (est_sel < auto_min_rows) {
-        dec.reason = "too_few_rows";
+    dec.cache_bytes = incumbentCacheBytes(dec.is_f64, eff_workers);
+    if (rowsFitCache(&layout, est_sel, eff_workers)) {
+        dec.reason = "rows_fit_cache";
         return dec;
     }
+    const state_workers = incumbentWorkers(dec.is_f64, eff_workers);
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
     // The groups one incumbent worker keeps hot: a join-published dictionary, or the dense domain, or its own merge
@@ -2359,12 +2382,10 @@ pub fn selectForAuto(
     else if (dense_active)
         ndv_hi
     else if (dict_covered and dec.entries != null)
-        @min(proven_groups, dec.entries.? / eff_workers) +| dec.entries.? / @max(1, work.len)
+        @min(proven_groups, dec.entries.? / state_workers) +| dec.entries.? / @max(1, work.len)
     else
-        @min(proven_groups, est_sel / eff_workers);
-    const group_bytes: u64 = @sizeOf(u64) + @as(u64, calls.len) * @sizeOf(expr_agg.Accumulator);
-    dec.incumbent_bytes = incumbent_groups *| group_bytes;
-    dec.cache_bytes = residentCacheBytes(eff_workers);
+        @min(proven_groups, est_sel / state_workers);
+    dec.incumbent_bytes = incumbent_groups *| incumbentGroupBytes(calls.len);
     if (dec.incumbent_bytes <= dec.cache_bytes) {
         dec.reason = "incumbent_fits_cache";
         return dec;
@@ -2928,22 +2949,22 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     meta.num_rows *= 200;
 
     const inputs = [_]types.Input{.{ .name = "sel.parquet", .bytes = sink.buffer.items }};
-    const dbl_args: MultiAggArgs = .{
+    const sel_args: MultiAggArgs = .{
         .inputs = &inputs,
         .metas = &.{meta},
-        .aggregate = "count(*) AS c, sum(d) AS sd",
+        .aggregate = "count(*) AS c, sum(v) AS sv",
         .group_by = "k",
         .parallelism = 4,
     };
     const expr_parser = @import("../expr/parser.zig");
-    const calls = try expr_parser.parseAggList(a, dbl_args.aggregate, &meta, null);
-    const key_items = try expr_parser.parseGroupByOf(a, dbl_args.group_by.?, &meta, null, &.{});
+    const calls = try expr_parser.parseAggList(a, sel_args.aggregate, &meta, null);
+    const key_items = try expr_parser.parseGroupByOf(a, sel_args.group_by.?, &meta, null, &.{});
     const keys = try a.alloc(expr_ast.Expr, key_items.len);
     for (key_items, keys) |item, *dst| dst.* = item.expr;
     const outputs = [_]BoundOutputColumn{
         .{ .source = .{ .key = 0 }, .name = "k" },
         .{ .source = .{ .agg = 0 }, .name = "c" },
-        .{ .source = .{ .agg = 1 }, .name = "sd" },
+        .{ .source = .{ .agg = 1 }, .name = "sv" },
     };
     const plan: agg_plan.Plan = try .init(a, .{
         .filter = null,
@@ -3025,7 +3046,7 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     for (cases) |c| {
         hw.test_cpu = c.cpu;
         var budget: core_memory.SharedBudget = .{ .limit = c.limit };
-        var args = dbl_args;
+        var args = sel_args;
         args.max_memory = c.limit;
         args.ledger = &budget;
         const dec = try selectForAuto(
@@ -3298,5 +3319,71 @@ test "direct_hash_fold: DOUBLE rows folded as one-row partials match F64Sum.add 
         }
         try testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.fsum.sum)));
         try testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.fsum.comp)));
+    }
+}
+
+test "direct_hash_fold: the host cache never moves a DOUBLE query between summation trees" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 640,000 rows of multi-scale cancellation in 4-row key bursts: the direct fold's partials and the incumbent's
+    // running sums round differently here, so a cache-dependent route would change answer bits.
+    const rows_per_rg = 64_000;
+    const pattern = [_]f64{ 1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15 };
+    const empty = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "d", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+    };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    for (0..10) |g| {
+        const k = try a.alloc(i64, rows_per_rg);
+        const d = try a.alloc(f64, rows_per_rg);
+        for (k, d, 0..) |*key, *val, j| {
+            const i = g * rows_per_rg + j;
+            key.* = @intCast((i / 4) % 4500);
+            val.* = pattern[i % pattern.len] * @as(f64, @floatFromInt(1 + i % 13));
+        }
+        var cols = empty;
+        cols[0].col = .{ .i64 = .{ .values = k } };
+        cols[1].col = .{ .f64 = .{ .values = d } };
+        try file.append(&cols, rows_per_rg, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&empty);
+
+    const inputs = [_]types.Input{.{ .name = "cancel_dbl.parquet", .bytes = sink.buffer.items }};
+    const base: MultiAggArgs = .{
+        .inputs = &inputs,
+        .aggregate = "sum(d) AS s",
+        .group_by = "k",
+        .parallelism = 4,
+        .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+    };
+    // The integer twin moves between routes with the cache; the DOUBLE query must not, and must keep its bits.
+    var answers: [4]MultiAggResult = undefined;
+    var n_answers: usize = 0;
+    defer for (answers[0..n_answers]) |res| freeResult(res);
+    defer hw.test_cpu = null;
+    for ([_][]const u8{ "count(*) AS s", "sum(d) AS s" }) |agg| for ([_]usize{ 64 << 20, 64 << 10 }) |bytes| {
+        hw.test_cpu = .{ .l2 = .{ .bytes = bytes, .max_sharing = 1 }, .l3 = .{ .bytes = bytes } };
+        var args = base;
+        args.aggregate = agg;
+        answers[n_answers] = try scan_execute.runMultiAggregate(gpa, a, args);
+        n_answers += 1;
+        try answers[n_answers - 1].output.applyResultOrder(gpa, args.result_order);
+    };
+    const took = struct {
+        fn direct(res: MultiAggResult) bool {
+            return res.timings.core.paths.has(.direct_hash_fold);
+        }
+    }.direct;
+    try testing.expect(took(answers[0]) != took(answers[1]));
+    try testing.expectEqual(took(answers[2]), took(answers[3]));
+    for (answers[2].output.group_rows.?, answers[3].output.group_rows.?) |x, y| {
+        try testing.expectEqual(@as(u64, @bitCast(x[1].f)), @as(u64, @bitCast(y[1].f)));
     }
 }

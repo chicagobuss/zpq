@@ -2408,7 +2408,7 @@ test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under g
     };
 
     const rg_rows = 70_000;
-    const n_rgs = 8; // 560,000 rows >= direct_hash_fold.auto_min_rows (500,000)
+    const n_rgs = 8; // 560,000 rows, more than the pinned cache below holds as groups
     const k = try a.alloc(i64, rg_rows);
     const v = try a.alloc(i64, rg_rows);
     const v_ovf = try a.alloc(i64, rg_rows);

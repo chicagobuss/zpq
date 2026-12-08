@@ -3939,6 +3939,7 @@ fn tryRule56(
         if (boundContainsWindow(e)) return null;
         any_agg = any_agg or boundContainsAgg(e);
         order_free = order_free and orderFree(e, ds);
+        if (aggOfComputed(e, in_items, true)) return decline("aggregate_of_computed_item");
         const agg_arg = e.* == .func and e.func.win == null and !e.func.has_filter and e.func.args.len > 0;
         const top = if (agg_arg) e.func.args[0] else e;
         if (top.* == .col_ref) direct[top.col_ref.ordinal] = true;
@@ -3955,7 +3956,10 @@ fn tryRule56(
             if (!same) return decline("outer_alias_shadows_source_column");
         };
     }
-    if (os_having) |h| order_free = order_free and orderFree(h, ds);
+    if (os_having) |h| {
+        order_free = order_free and orderFree(h, ds);
+        if (aggOfComputed(h, in_items, false)) return decline("aggregate_of_computed_item");
+    }
     if (ins.order_by.count > 0 and (grouped or !any_agg or !order_free))
         return decline("outer_consumer_requires_order");
     // The engine folds an aggregate of a constant on its own path, which a HAVING sends astray at one thread.
@@ -3991,6 +3995,7 @@ fn tryRule56(
         // A bare name that is an outer name reads that item, as the planner resolves it, and stays.
         if (oe.kind == c.LP_EXPR_COLUMN_REF and oe.u.column_ref.table == null and outerName(names, oe)) continue;
         const b = bindExpr(arena, oe, ds, guard) catch |e| return decline(bindErrorReason(e));
+        if (aggOfComputed(b, in_items, false)) return decline("aggregate_of_computed_item");
         // `ORDER BY 2` is a position, not the constant.
         if (b.* == .col_ref and in_items[b.col_ref.ordinal].expr.* == .lit)
             return decline("inline_literal_in_order_by");
@@ -4033,6 +4038,52 @@ fn bindOpt(
     guard: stack_guard.Guard,
 ) BindError!?*const BoundExpr {
     return if (node != null) try bindExpr(arena, node, schema, guard) else null;
+}
+
+/// Whether an aggregate in `e` that the engine cannot fold over an expression would read a computed inner item: the
+/// engine types `approx_count_distinct` and the min or max under post-aggregate arithmetic (`min(x) + 1`, HAVING,
+/// ORDER BY) only over a column, which the stage gives it and inlining would not. `top`: `e` is a whole select item.
+fn aggOfComputed(e: *const BoundExpr, items: []const BoundSelectItem, top: bool) bool {
+    return switch (e.*) {
+        .col_ref, .lit, .star => false,
+        .unary => |u| aggOfComputed(u.operand, items, false),
+        .binary => |b| aggOfComputed(b.left, items, false) or aggOfComputed(b.right, items, false),
+        .cast => |ct| aggOfComputed(ct.expr, items, false),
+        .func => |f| blk: {
+            if (f.win == null and expr_parser.isSqlAggName(f.name) and
+                (!top or std.ascii.eqlIgnoreCase(f.name, "approx_count_distinct")))
+            {
+                for (f.args) |a| if (readsComputed(a, items)) break :blk true;
+            }
+            for (f.args) |a| if (aggOfComputed(a, items, false)) break :blk true;
+            break :blk false;
+        },
+        .between => |bt| aggOfComputed(bt.expr, items, false) or aggOfComputed(bt.low, items, false) or
+            aggOfComputed(bt.high, items, false),
+        .in_list => |iv| aggOfComputed(iv.expr, items, false) or for (iv.values) |v| {
+            if (aggOfComputed(v, items, false)) break true;
+        } else false,
+        .case_ => |cs| (cs.operand != null and aggOfComputed(cs.operand.?, items, false)) or
+            (cs.else_expr != null and aggOfComputed(cs.else_expr.?, items, false)) or for (cs.when_exprs) |w|
+        {
+            if (aggOfComputed(w, items, false)) break true;
+        } else false,
+    };
+}
+
+fn readsComputed(e: *const BoundExpr, items: []const BoundSelectItem) bool {
+    return switch (e.*) {
+        .col_ref => |r| items[r.ordinal].expr.* != .col_ref,
+        .lit, .star => false,
+        .unary => |u| readsComputed(u.operand, items),
+        .binary => |b| readsComputed(b.left, items) or readsComputed(b.right, items),
+        .cast => |ct| readsComputed(ct.expr, items),
+        .func => |f| for (f.args) |a| {
+            if (readsComputed(a, items)) break true;
+        } else false,
+        // Conservative: anything else that may hold a column counts as reading a computed item.
+        else => true,
+    };
 }
 
 /// Whether `e` reads derived columns only through aggregates no input order can change: COUNT, MIN, MAX, a quantile,
@@ -4804,7 +4855,7 @@ test "Rules 5/6 inline projection-only derived tables and drop an order-free inn
             .reason = "unreferenced_inner_item",
         },
         .{
-            .sql = "SELECT sum(q) AS s FROM (SELECT v_huge * 2 AS q FROM 't.parquet') HAVING sum(q) > 0",
+            .sql = "SELECT sum(q) AS s FROM (SELECT v_huge * 2 AS q FROM 't.parquet') HAVING count(*) > 0",
             .reason = "fault_suppression_risk",
         },
         .{
@@ -4843,7 +4894,60 @@ test "Rules 5/6 inline projection-only derived tables and drop an order-free inn
             .sql = "SELECT k_nn FROM (SELECT 2 AS c, k_nn FROM 't.parquet') ORDER BY c, k_nn",
             .reason = "inline_literal_in_order_by",
         },
-    }) |case| try T.expectEqualStrings(case.reason, try rule56Reason(a, case.sql, prov));
+        // The engine folds approx_count_distinct, and a min or max under arithmetic, only over a column.
+        .{
+            .sql = "SELECT approx_count_distinct(g) AS n FROM (SELECT k_nn * 2 AS g FROM 't.parquet')",
+            .reason = "aggregate_of_computed_item",
+        },
+        .{
+            .sql = "SELECT approx_count_distinct(g) AS n " ++
+                "FROM (SELECT CASE WHEN k_nn > 2 THEN 1 ELSE 0 END AS g FROM 't.parquet')",
+            .reason = "aggregate_of_computed_item",
+        },
+        .{
+            .sql = "SELECT min(x) + 1 AS s FROM (SELECT CASE WHEN k_nn > 2 THEN 1 ELSE 0 END AS x FROM 't.parquet')",
+            .reason = "aggregate_of_computed_item",
+        },
+        .{
+            .sql = "SELECT max(x) + 1 AS s FROM (SELECT CASE WHEN k_nn > 2 THEN 1 ELSE 0 END AS x FROM 't.parquet')",
+            .reason = "aggregate_of_computed_item",
+        },
+        .{
+            .sql = "SELECT k_nn, min(x) + 1 AS s " ++
+                "FROM (SELECT k_nn, CASE WHEN k_nn > 2 THEN 1 ELSE 0 END AS x FROM 't.parquet') " ++
+                "GROUP BY k_nn ORDER BY k_nn",
+            .reason = "aggregate_of_computed_item",
+        },
+        .{
+            .sql = "SELECT max(x) AS s FROM (SELECT k_nn * 2 AS x FROM 't.parquet') HAVING max(x) > 1",
+            .reason = "aggregate_of_computed_item",
+        },
+        .{
+            .sql = "SELECT min(x) AS s FROM (SELECT CASE WHEN k_nn > 2 THEN 1 ELSE 0 END AS x FROM 't.parquet')",
+            .reason = "inlined_projection_derived_table",
+        },
+        // A divide and a constant under an aggregate answer differently once inlined: they stay staged.
+        .{
+            .sql = "SELECT sum(q) AS s FROM (SELECT k_nn / zero_denom AS q FROM 't.parquet')",
+            .reason = "division_in_inner_item",
+        },
+        // `//` reads as an intdiv call, and an inner item that calls a function is left staged before any guard.
+        .{
+            .sql = "SELECT sum(q) AS s FROM (SELECT k_nn // zero_denom AS q FROM 't.parquet')",
+            .reason = "none",
+        },
+        .{
+            .sql = "SELECT sum(q) AS s FROM (SELECT k_nn % 3 AS q FROM 't.parquet')",
+            .reason = "division_in_inner_item",
+        },
+        .{
+            .sql = "SELECT sum(c) AS s FROM (SELECT 1.50 AS c, k_nn FROM 't.parquet') HAVING count(k_nn) > 0",
+            .reason = "aggregate_of_constant",
+        },
+    }) |case| T.expectEqualStrings(case.reason, try rule56Reason(a, case.sql, prov)) catch |err| {
+        std.debug.print("case: {s}\n", .{case.sql});
+        return err;
+    };
 
     // The admitted plan reads the file, inner WHERE and outer WHERE together, and keeps each output name.
     const d = analyze(

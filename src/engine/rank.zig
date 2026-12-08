@@ -1876,7 +1876,11 @@ const RankWorker = struct {
                     TopRows.before(s.keys, scratch, pos, w.heap.peek().?.cells, w.heap.peek().?.pos)) .gt else .eq;
                 switch (top_n.admission(s.h, w.heap.count(), relation)) {
                     .skip => continue,
-                    .replace => w.free(w.heap.pop().?),
+                    .replace => {
+                        const old = w.heap.pop().?;
+                        if (w.reuse(old, scratch, pos)) continue;
+                        w.free(old);
+                    },
                     .append => {},
                 }
                 try w.admit(scratch, pos);
@@ -1907,6 +1911,30 @@ const RankWorker = struct {
         }
         std.debug.assert(w.heap.count() < w.heap.capacity());
         w.heap.push(s.gpa, .{ .cells = cells, .pos = pos, .block = block }) catch unreachable;
+    }
+
+    /// Reuse an evicted heap block in place when it has the exact byte size needed (always true for fixed-width
+    /// keys), avoiding per-row allocator and shared-budget churn on reverse-ordered inputs.
+    fn reuse(w: *RankWorker, old: RankEntry, cells_in: []const SortCell, pos: RowPos) bool {
+        const head = cells_in.len * @sizeOf(SortCell);
+        var size = head;
+        for (cells_in) |c| if (c == .str) {
+            size += c.str.len;
+        };
+        if (size != old.block.len) return false;
+        const cells: []SortCell = @alignCast(std.mem.bytesAsSlice(SortCell, old.block[0..head]));
+        var tail = old.block[head..];
+        for (cells_in, cells) |c, *d| {
+            d.* = c;
+            if (c == .str) {
+                @memcpy(tail[0..c.str.len], c.str);
+                d.* = .{ .str = tail[0..c.str.len] };
+                tail = tail[c.str.len..];
+            }
+        }
+        std.debug.assert(w.heap.count() < w.heap.capacity());
+        w.heap.push(w.shared.gpa, .{ .cells = cells, .pos = pos, .block = old.block }) catch unreachable;
+        return true;
     }
 
     fn free(w: *RankWorker, e: RankEntry) void {
@@ -2523,7 +2551,50 @@ const RankRun = struct {
             w.* = try .init(s, r.live);
             r.live += 1;
         }
-        runAll(RankWorker, r.workers, RankWorker.run);
+        // When the best-bounded row group alone proves a cutoff that prunes at least two-thirds of the remaining
+        // row groups (`pays`), run that pilot row group first on worker 0 so the shared cutoff is published before
+        // parallel workers grab doomed row groups.
+        var skip_rest = false;
+        if (!forced_run and n_workers > 1 and s.cut == null and s.h > 0 and s.cursor.items.len > 1) {
+            const first = s.cursor.items[0];
+            const fmeta = &s.metas[first.file];
+            if (rowGroupWorst(&fmeta.row_groups.items[first.rg], fmeta, s.keys[0])) |worst| {
+                var beyond: usize = 0;
+                for (s.cursor.items[1..]) |it| if (it.best) |b| if (sortsAfter(s.keys[0], b, worst)) {
+                    beyond += 1;
+                };
+                if (pays(s.cursor.items.len - beyond, s.cursor.items.len)) {
+                    if (s.cursor.next()) |pilot_item| {
+                        r.workers[0].timings.prof = prof;
+                        r.workers[0].step(pilot_item) catch |e| {
+                            r.workers[0].err = if (e == error.OutOfMemory and r.workers[0].decode.refused)
+                                error.ExceededMemoryBudget
+                            else
+                                e;
+                            r.workers[0].failure = consumer.decodeFailure();
+                            r.workers[0].err_at = 0;
+                            s.failed.store(true, .monotonic);
+                        };
+                        if (s.failed.load(.monotonic)) {
+                            skip_rest = true;
+                        } else if (s.cut) |c| {
+                            skip_rest = true;
+                            for (s.cursor.items[1..]) |it| {
+                                const b = it.best orelse {
+                                    skip_rest = false;
+                                    break;
+                                };
+                                if (!sortsAfter(s.keys[0], b, c)) {
+                                    skip_rest = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!skip_rest) runAll(RankWorker, r.workers, RankWorker.run);
         const t_merge = nowMonoNs();
         profile.record(prof, .scan, t_rank, t_merge, profile.args(.{n_workers}));
 

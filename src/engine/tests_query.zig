@@ -2570,3 +2570,126 @@ test "direct_hash_fold: >=500k auto, overflow fallback, keyed_records redirect, 
         }
     }
 }
+test "rank pilot row group and in-place heap reuse match forced serial on sorted, reverse, and corrupt-pilot inputs" {
+    const gpa = std.testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const FileSink = struct {
+        fd: local_fs.fd_t,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const sink: *@This() = @ptrCast(@alignCast(ctx));
+            try local_fs.writeAll(sink.fd, bytes);
+        }
+    };
+    const writeMultiRg = struct {
+        fn run(alloc: std.mem.Allocator, path: []const u8, reverse: bool) !void {
+            const fd = try local_fs.createFile(path);
+            defer local_fs.close(fd);
+            var sink: FileSink = .{ .fd = fd };
+            var file = try consumer.AggregateFile.init(alloc, .{ .ctx = &sink, .write_fn = FileSink.write });
+            defer file.deinit();
+            const n_rgs: usize = 12;
+            const rg_rows: usize = 256;
+            const total: usize = n_rgs * rg_rows;
+            const k = try alloc.alloc(i64, rg_rows);
+            const v = try alloc.alloc(i64, rg_rows);
+            const cols = [_]@import("../core/expr/agg.zig").OutputCol{
+                .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+                .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = v } } },
+            };
+            for (0..n_rgs) |rg| {
+                for (0..rg_rows) |i| {
+                    const ord = rg * rg_rows + i;
+                    const kv: i64 = @intCast(if (reverse) (total - 1 - ord) else ord);
+                    k[i] = kv;
+                    v[i] = kv * 3 + 7;
+                }
+                try file.append(&cols, rg_rows, .SNAPPY, .{}, .{ .workers = 1 });
+            }
+            _ = try file.finish(&cols);
+        }
+    }.run;
+
+    const sorted_path = try std.fmt.allocPrint(a, "{s}/pilot_sorted.parquet", .{tmp.path});
+    const reverse_path = try std.fmt.allocPrint(a, "{s}/pilot_reverse.parquet", .{tmp.path});
+    const corrupt_path = try std.fmt.allocPrint(a, "{s}/pilot_corrupt.parquet", .{tmp.path});
+    const out_got = try std.fmt.allocPrint(a, "{s}/got.jsonl", .{tmp.path});
+    const out_serial = try std.fmt.allocPrint(a, "{s}/serial.jsonl", .{tmp.path});
+    try writeMultiRg(a, sorted_path, false);
+    try writeMultiRg(a, reverse_path, true);
+
+    const serial_env_lines = [_:null]?[*:0]const u8{ "ZPQ_TOPN_GATHER=0", "ZPQ_ROWS_RUN=0" };
+    const serial_env: std.process.Environ = .{ .block = .{ .slice = &serial_env_lines } };
+    const asc_keys = [_]expr_ast.RowKey{.{ .expr = "k", .descending = false }};
+    const desc_keys = [_]expr_ast.RowKey{.{ .expr = "k", .descending = true }};
+
+    const Case = struct { path: []const u8, keys: []const expr_ast.RowKey, limit: usize };
+    const cases = [_]Case{
+        .{ .path = sorted_path, .keys = &asc_keys, .limit = 50 },
+        .{ .path = sorted_path, .keys = &asc_keys, .limit = 400 },
+        .{ .path = sorted_path, .keys = &desc_keys, .limit = 50 },
+        .{ .path = reverse_path, .keys = &asc_keys, .limit = 50 },
+        .{ .path = reverse_path, .keys = &asc_keys, .limit = 400 },
+    };
+    for (cases) |tc| {
+        const inputs = [_][]const u8{tc.path};
+        const topn: TopnCase = .{
+            .inputs = &inputs,
+            .select = "k, v",
+            .keys = tc.keys,
+            .limit = tc.limit,
+        };
+        for ([_]usize{ 1, 16 }) |jobs| {
+            const serial = try topnMeasured(gpa, serial_env, topn, jobs, out_serial);
+            defer if (serial.out) |buf| gpa.free(buf);
+            const got = try topnMeasured(gpa, .empty, topn, jobs, out_got);
+            defer if (got.out) |buf| gpa.free(buf);
+            try std.testing.expect(serial.err == null);
+            try std.testing.expect(got.err == null);
+            try std.testing.expectEqual(@as(usize, 0), got.leaked);
+            try std.testing.expect(serial.paths.has(.row_heap));
+            try std.testing.expect(got.paths.has(.row_gather));
+            try std.testing.expectEqualStrings(serial.out.?, got.out.?);
+        }
+    }
+
+    // Corrupt the compressed data page of RG 0 (the pilot row group for ORDER BY k LIMIT 50) while keeping the
+    // footer and remaining 11 row groups intact: both -j1 and -j16 must propagate the same decode error as serial.
+    const sorted_bytes = try metadata.readFileSlice(sorted_path, a);
+    const corrupt_bytes = try a.dupe(u8, sorted_bytes);
+    const meta = try metadata.open(a, corrupt_bytes);
+    const cm = meta.row_groups.items[0].columns.items[0].meta_data.?;
+    const page_start: usize = @intCast(cm.data_page_offset);
+    const chunk_len: usize = @intCast(cm.total_compressed_size);
+    const damage_start = page_start + @min(@as(usize, 16), chunk_len / 2);
+    const damage_end = @min(corrupt_bytes.len, page_start + chunk_len);
+    try std.testing.expect(damage_end > damage_start);
+    @memset(corrupt_bytes[damage_start..damage_end], 0xFF);
+    {
+        const fd = try local_fs.createFile(corrupt_path);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, corrupt_bytes);
+    }
+
+    const corrupt_inputs = [_][]const u8{corrupt_path};
+    const corrupt_case: TopnCase = .{
+        .inputs = &corrupt_inputs,
+        .select = "k, v",
+        .keys = &asc_keys,
+        .limit = 50,
+    };
+    for ([_]usize{ 1, 16 }) |jobs| {
+        const serial = try topnMeasured(gpa, serial_env, corrupt_case, jobs, out_serial);
+        defer if (serial.out) |buf| gpa.free(buf);
+        const got = try topnMeasured(gpa, .empty, corrupt_case, jobs, out_got);
+        defer if (got.out) |buf| gpa.free(buf);
+        try std.testing.expect(serial.err != null);
+        try std.testing.expect(got.err != null);
+        try std.testing.expectEqual(serial.err.?, got.err.?);
+        try std.testing.expectEqual(@as(usize, 0), got.leaked);
+    }
+}

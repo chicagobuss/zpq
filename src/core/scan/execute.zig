@@ -410,6 +410,11 @@ pub fn narrowed(
     // A finished windowed source may already have discarded its pages. No budget retry can read it again.
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
+    // The same DOUBLE direct fold on one worker, which every -j runs alike.
+    if (taken.contains(.direct_fold_serial)) {
+        next.direct_fold_serial = true;
+        return next;
+    }
     // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
     // The same direct fold, its footers' bounds disproved, on lanes no value can overflow.
     if (taken.contains(.direct_fold_wide)) {

@@ -76,6 +76,8 @@ pub const FastPath = enum {
     direct_hash_fold,
     /// A direct fold's i64 SUM lane overflowed because a footer understated its values: run again with i128 lanes.
     direct_fold_wide,
+    /// A budget refused a DOUBLE direct fold on several workers: run it again on one (`direct_hash_fold.run`).
+    direct_fold_serial,
 };
 
 pub const RowGroupGate = @import("contracts.zig").RowGroupGate;
@@ -190,6 +192,8 @@ pub const MultiAggArgs = struct {
     direct_hash_fold: DirectFoldMode = .auto,
     /// Give every integer SUM lane of the direct fold i128, whatever the footers say (`FastPath.direct_fold_wide`).
     direct_fold_wide: bool = false,
+    /// Run the direct fold on one worker (`FastPath.direct_fold_serial`).
+    direct_fold_serial: bool = false,
     /// Emit structured JSON selector & execution diagnostics to stderr (`ZPQ_PROBE_DIAG=1` or `ZPQ_G2_DIAG=1`).
     probe_diag: bool = false,
     /// Exact inline records for integer COUNT/SUM answers, SUM/DISTINCT cuts, and scalar distinct, when prepaid.

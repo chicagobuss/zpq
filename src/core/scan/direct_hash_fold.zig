@@ -1858,8 +1858,12 @@ pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
     return per_worker *| incumbentGroupBytes(layout.calls.len) <= incumbentCacheBytes(is_f64, workers);
 }
 
-fn partitionCount(rows: usize, entry_bytes: usize) usize {
-    const l2 = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+/// The L2 a DOUBLE fold sizes its partitions by: its memory estimate picks its route under a tight budget
+/// (`selectForAuto`), and a DOUBLE route may not depend on the host (`canonical_f64_cache_bytes`).
+const canonical_f64_l2_bytes: usize = 1 << 20;
+
+fn partitionCount(rows: usize, entry_bytes: usize, is_f64: bool) usize {
+    const l2 = if (is_f64) canonical_f64_l2_bytes else hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
     const want = std.math.divCeil(usize, rows *| entry_bytes, @max(1, l2)) catch max_parts;
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(want, min_parts, max_parts)) catch max_parts;
 }
@@ -1928,10 +1932,25 @@ pub fn run(
             attempt.direct_fold_wide = true;
             continue;
         },
-        error.ExceededMemoryBudget, error.DirectFoldFallback => {
+        error.ExceededMemoryBudget, error.DirectFoldFallback => |refused| {
             std.debug.assert(fold_budget.used.load(.monotonic) == 0);
             if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
             core_memory.trimHeap();
+            // A DOUBLE fold sums in its own tree, so a budget that refused it on several workers tries one, which every
+            // -j and host runs alike, before the incumbent (another tree) takes the query: that one run decides.
+            if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and
+                @min(requested_workers, work.len) > 1)
+            {
+                const layout = try admit(caller_arena, attempt, metas, plan, work, calls, keys_opt, outputs_opt);
+                if (layout != null and layout.?.fast_mode.isFloatFast()) {
+                    if (attempt.taken) |taken| {
+                        taken.insert(.direct_fold_serial);
+                        return error.ExceededMemoryBudget;
+                    }
+                    attempt.direct_fold_serial = true;
+                    continue;
+                }
+            }
             return null;
         },
         else => |other| {
@@ -1986,8 +2005,8 @@ fn runCharged(
     const entry_bytes: usize = switch (specKind(&layout)) {
         inline else => |k| @sizeOf(Spec(k).Entry),
     };
-    const n_parts = partitionCount(layout.rows, entry_bytes);
-    const workers = @max(1, @min(requested_workers, work.len));
+    const n_parts = partitionCount(layout.rows, entry_bytes, is_f64);
+    const workers = if (args.direct_fold_serial) 1 else @max(1, @min(requested_workers, work.len));
 
     const item_bases = try scratch.alloc(u64, work.len);
     var pos_cursor: u64 = 0;
@@ -2035,10 +2054,7 @@ fn runCharged(
         timings,
     ) catch |e| switch (e) {
         error.OutOfMemory => return e,
-        error.ExceededMemoryBudget => {
-            core_memory.trimHeap();
-            return null;
-        },
+        error.ExceededMemoryBudget => return error.ExceededMemoryBudget,
         error.LaneOverflow => return error.LaneOverflow,
         // Established scan meets the exact same data and budget and reports the canonical first fault.
         else => return null,
@@ -2508,7 +2524,7 @@ fn estimateLivePeakBytes(
         },
     };
     const entry_bytes = sizes.entry;
-    const n_parts: u64 = partitionCount(layout.rows, @intCast(entry_bytes));
+    const n_parts: u64 = partitionCount(layout.rows, @intCast(entry_bytes), layout.fast_mode.isFloatFast());
     const part_header_bytes = sizes.header;
 
     // Worker local open-addressed tables + per-worker partition heads.
@@ -2677,7 +2693,9 @@ pub fn selectForAuto(
     }
 
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
-    const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, eff_workers, work.len);
+    // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
+    const peak_workers: usize = if (dec.is_f64) 1 else eff_workers;
+    const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, peak_workers, work.len);
     dec.est_live_peak = min_peak;
     if (min_peak > (avail *| 6) / 10) {
         dec.reason = "insufficient_headroom";
@@ -2712,7 +2730,7 @@ pub fn selectForAuto(
     }
 
     // Full live-peak funding check (worker tables + partitions + partials + merge peak <= 60% of available credit).
-    const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, eff_workers, work.len);
+    const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, peak_workers, work.len);
     dec.est_live_peak = est_peak;
     if (est_peak > (avail *| 6) / 10) {
         dec.reason = "insufficient_headroom";

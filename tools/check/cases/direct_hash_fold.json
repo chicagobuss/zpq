@@ -31,6 +31,10 @@
     {
       "name": "g2hw",
       "copy": "COPY (SELECT ((i // 16) % 20000) * 7919 AS k, (i % 97)::INTEGER AS v FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
+    },
+    {
+      "name": "g2dmem",
+      "copy": "COPY (SELECT (((i // 2) * 7919) % 1099511627776)::BIGINT AS k, ([1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15][(i % 8) + 1] * (1 + i % 13))::DOUBLE AS d FROM range(1200000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 75000)"
     }
   ],
   "cases": [
@@ -257,6 +261,28 @@
         "compare": "ordered",
         "sql": "SELECT k, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY c DESC, k ASC LIMIT 10",
         "took": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:dbl-tight-budget-one-route",
+      "fixture": "g2dmem",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(d) AS s FROM '{path}' GROUP BY k ORDER BY k",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64M", "ZPQ_HW_L3_BYTES": "64M"}, "took": ["direct_hash_fold"]},
+        {"jobs": 4, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64M", "ZPQ_HW_L3_BYTES": "64M"}, "took": ["direct_hash_fold"]},
+        {"jobs": 16, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64M", "ZPQ_HW_L3_BYTES": "64M"}, "took": ["direct_hash_fold"]},
+        {"jobs": 1, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64K", "ZPQ_HW_L3_BYTES": "64K"}, "took": ["direct_hash_fold"]},
+        {"jobs": 4, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64K", "ZPQ_HW_L3_BYTES": "64K"}, "took": ["direct_hash_fold"]},
+        {"jobs": 16, "max_memory": "320M", "force": {"ZPQ_HW_L2_BYTES": "64K", "ZPQ_HW_L3_BYTES": "64K"}, "took": ["direct_hash_fold"]}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, fsum(d) AS s FROM '{path}' GROUP BY k ORDER BY k"
       }
     },
     {

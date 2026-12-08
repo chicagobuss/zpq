@@ -945,7 +945,8 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
             var count: usize = 0;
             for (std.enums.values(FastPath)) |path| {
                 // Independent executor prefixes are checked below this general-chain walk.
-                if (path == .direct_hash_fold or path == .direct_fold_wide or path == .msd_records or
+                if (path == .direct_hash_fold or path == .direct_fold_wide or path == .direct_fold_serial or
+                    path == .msd_records or
                     path == .shared_strings or
                     path == .grouped_distinct_bitmap or path == .ordered_parts) continue;
                 if (path == .integer_records and (!st.a.integer_records or !st.a.typed_answer)) continue;
@@ -998,6 +999,12 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expect(wide.direct_fold_wide and wide.direct_hash_fold == args.direct_hash_fold);
     try testing.expectEqual(args.parallelism, wide.parallelism);
     try testing.expect(!wide_chain.parts_tried and !wide_chain.lean_tried);
+    // So is a DOUBLE direct fold's one-worker rerun: only the fold's workers change.
+    var serial_chain: Chain = .{ .parts_tried = false };
+    const serial = narrowed(args, args, S.initMany(&.{.direct_fold_serial}), &serial_chain, false).?;
+    try testing.expect(serial.direct_fold_serial and serial.direct_hash_fold == args.direct_hash_fold);
+    try testing.expectEqual(args.parallelism, serial.parallelism);
+    try testing.expect(!serial_chain.parts_tried and !serial_chain.lean_tried);
     // So are ordered parts: they arm only on ordered blocks, which no other plain path takes, and the rerun is the one
     // merged table at the same parallelism, the chain from there the plain one's.
     var parts_chain: Chain = .{ .parts_tried = false };

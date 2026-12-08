@@ -74,6 +74,8 @@ pub const FastPath = enum {
     merge_memory,
     /// Adaptive direct hash-group fold (`direct_hash_fold`): its refusal falls back to the incumbent route.
     direct_hash_fold,
+    /// A direct fold's i64 SUM lane overflowed because a footer understated its values: run again with i128 lanes.
+    direct_fold_wide,
 };
 
 pub const RowGroupGate = @import("contracts.zig").RowGroupGate;
@@ -186,6 +188,8 @@ pub const MultiAggArgs = struct {
     /// Adaptive direct hash-group fold over decoded batches (`.auto` default at planner entry, `.force` for testing,
     /// `.off` to keep incumbent routes). Controlled by `ZPQ_DIRECT_HASH_FOLD`.
     direct_hash_fold: DirectFoldMode = .auto,
+    /// Give every integer SUM lane of the direct fold i128, whatever the footers say (`FastPath.direct_fold_wide`).
+    direct_fold_wide: bool = false,
     /// Emit structured JSON selector & execution diagnostics to stderr (`ZPQ_PROBE_DIAG=1` or `ZPQ_G2_DIAG=1`).
     probe_diag: bool = false,
     /// Exact inline records for integer COUNT/SUM answers, SUM/DISTINCT cuts, and scalar distinct, when prepaid.

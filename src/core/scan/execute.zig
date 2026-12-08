@@ -411,6 +411,11 @@ pub fn narrowed(
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
     // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
+    // The same direct fold, its footers' bounds disproved, on lanes no value can overflow.
+    if (taken.contains(.direct_fold_wide)) {
+        next.direct_fold_wide = true;
+        return next;
+    }
     if (taken.contains(.direct_hash_fold)) {
         next.direct_hash_fold = .off;
         return next;

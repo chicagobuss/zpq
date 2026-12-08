@@ -2389,7 +2389,7 @@ test "a CSV cell prints DuckDB's infinite DATE and TIMESTAMP as infinity, and an
         "infinity,-infinity,2262-04-11 23:47:16.854775807", out.written());
 }
 
-test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under gated pread and uring" {
+test "direct_hash_fold: >=500k auto, sums past i64, and tight budget under gated pread and uring" {
     if (comptime @import("../test_skip.zig").lacks(.linux))
         return @import("../test_skip.zig").skipNeeding(.linux, "gated local pread/io_uring reader");
     const gpa = std.testing.allocator;
@@ -2440,7 +2440,7 @@ test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under g
         try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fsync(opt_fd)));
     }
 
-    // 2. Overflow 560k file (sums exceed i64 -> DirectFoldFallback on auto and force).
+    // 2. Overflow 560k file: INT64 sums exceed i64, so the direct fold carries them in i128 lanes.
     var ovf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const ovf_path = try std.fmt.bufPrintSentinel(&ovf_buf, "{s}/ovf_560k.parquet", .{tmp.path}, 0);
     const ovf_fd = try local_fs.createFile(ovf_path);
@@ -2508,7 +2508,7 @@ test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under g
         try std.testing.expect(got_auto.aggregate.timings.core.paths.has(.direct_hash_fold));
         try std.testing.expectEqualDeep(want_opt.aggregate.output.group_rows, got_auto.aggregate.output.group_rows);
 
-        // B. Overflow fallback across direct_hash_fold auto and force entries.
+        // B. Sums past i64 on auto and force: answered on the direct fold, exactly as the stock path.
         const fallback_envs = [_][2:null]?[*:0]const u8{
             .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=auto" },
             .{ io_mode, "ZPQ_DIRECT_HASH_FOLD=1" },
@@ -2517,7 +2517,7 @@ test "direct_hash_fold: >=500k auto, overflow fallback, and tight budget under g
             try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fadvise(ovf_fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED)));
             var got_ovf = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = env_lines } }, .io = std.testing.io }, ovf_args);
             defer got_ovf.deinit(gpa);
-            try std.testing.expect(!got_ovf.aggregate.timings.core.paths.has(.direct_hash_fold));
+            try std.testing.expect(got_ovf.aggregate.timings.core.paths.has(.direct_hash_fold));
             try std.testing.expectEqualDeep(want_ovf.aggregate.output.group_rows, got_ovf.aggregate.output.group_rows);
         }
 

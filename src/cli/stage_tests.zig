@@ -24,8 +24,11 @@ const fixture = "packaging/fixtures/tiny.parquet";
 /// What a stager was asked.
 const Recorder = struct {
     io: std.Io,
-    /// The directory whose files `finish` counts: where the stages' files are when the user's query runs.
+    /// The directory whose files `finish` counts: where the stages' files are when the user's query runs. Empty for a
+    /// set operation, whose scratch directory is named by the run: the last stage's directory.
     watch: []const u8,
+    seen: [512]u8 = undefined,
+    seen_len: usize = 0,
     /// Stages run for a branch or a CTE of the user's, and stages of zpq's own over scratch files.
     leaf: usize = 0,
     over: usize = 0,
@@ -43,6 +46,9 @@ const Recorder = struct {
     fn stage(ptr: *anyopaque, _: []const u8, out: []const u8, leaf: bool) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(ptr));
         if (leaf) self.leaf += 1 else self.over += 1;
+        const parent = std.fs.path.dirname(out) orelse ".";
+        self.seen_len = @min(parent.len, self.seen.len);
+        @memcpy(self.seen[0..self.seen_len], parent[0..self.seen_len]);
         try std.Io.Dir.cwd().copyFile(fixture, std.Io.Dir.cwd(), out, self.io, .{});
     }
 
@@ -52,7 +58,7 @@ const Recorder = struct {
         self.origin = origin;
         self.final_len = @min(sql.len, self.final.len);
         @memcpy(self.final[0..self.final_len], sql[0..self.final_len]);
-        var dir = try std.Io.Dir.cwd().openDir(self.io, self.watch, .{ .iterate = true });
+        var dir = try std.Io.Dir.cwd().openDir(self.io, if (self.watch.len > 0) self.watch else self.seen[0..self.seen_len], .{ .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| if (entry.kind == .file) {
@@ -196,17 +202,14 @@ fn check(shape: Shape, sizes: [2]usize) !void {
     const a = std.testing.allocator;
     const cte_dir = try std.fmt.allocPrint(a, "{s}/cte", .{tmp.path});
     defer a.free(cte_dir);
-    const pid: u32 = @bitCast(std.posix.system.getpid());
-    const setop_dir = try std.fmt.allocPrint(a, "{s}/.zpq-setop-{d}", .{ tmp.path, pid });
-    defer a.free(setop_dir);
 
     var job: Job = .{
         .io = std.testing.io,
         .shape = shape,
         .sizes = sizes,
-        .dir = if (staged(shape)) cte_dir else setop_dir,
+        .dir = cte_dir,
         .hint = tmp.path,
-        .watch = if (staged(shape)) cte_dir else setop_dir,
+        .watch = if (staged(shape)) cte_dir else "",
     };
     const saved = zpq.core.expr.sql_parser.diagnostic_fn;
     zpq.core.expr.sql_parser.diagnostic_fn = quiet;

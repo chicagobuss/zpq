@@ -1216,6 +1216,7 @@ pub fn tryProjectToMemTable(
         var cursor: std.atomic.Value(usize) = .init(0);
         const FilterTask = struct {
             gpa: std.mem.Allocator,
+            budget: *core_memory.SharedBudget,
             src_tbl: *const MemTable,
             filter: filter_ast.Filter,
             lookup: []const ?usize,
@@ -1224,7 +1225,9 @@ pub fn tryProjectToMemTable(
             chunk_errs: []?anyerror,
             cursor: *std.atomic.Value(usize),
             fn run(t: *@This()) void {
-                var scratch = std.heap.ArenaAllocator.init(t.gpa);
+                // Per-chunk scratch is drawn from the query's ledger, so a tight `--max-memory` declines here.
+                var charged: core_memory.Charged = .{ .child = t.gpa, .budget = t.budget };
+                var scratch = std.heap.ArenaAllocator.init(charged.allocator());
                 defer scratch.deinit();
                 const col_views = scratch.allocator().alloc(Column, t.src_tbl.cols.len) catch |e| {
                     t.chunk_errs[0] = e;
@@ -1237,7 +1240,7 @@ pub fn tryProjectToMemTable(
                     const hi = @min(t.src_tbl.rows, lo + CHUNK_ROWS);
                     const n = hi - lo;
                     for (t.src_tbl.cols, col_views) |c, *dst| dst.* = sliceColumn(c, lo, hi);
-                    var eval_arena = std.heap.ArenaAllocator.init(t.gpa);
+                    var eval_arena = std.heap.ArenaAllocator.init(charged.allocator());
                     defer eval_arena.deinit();
                     var sel = filter_selection.SelectionVector.init(eval_arena.allocator(), n) catch |e| {
                         t.chunk_errs[ci] = e;
@@ -1256,6 +1259,7 @@ pub fn tryProjectToMemTable(
         const tw = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), num_chunks));
         for (tasks_buf[0..tw]) |*t| t.* = .{
             .gpa = store.gpa,
+            .budget = &store.budget,
             .src_tbl = src_tbl,
             .filter = filter,
             .lookup = lookup,
@@ -1468,8 +1472,14 @@ pub fn tryExecuteScalarAgg(
         @memset(chunk_errs, null);
 
         var cursor: std.atomic.Value(usize) = .init(0);
+        var winners: expr_agg.WinnerCharge = .{ .ledger = &store.budget };
+        // Survivors are freed by the caller once the answer is formed; give back what the winners drew.
+        defer winners.settle(0);
+        const worker_winners = try winners.initWorkers(arena, funded_w);
         const ChunkWorker = struct {
             gpa: std.mem.Allocator,
+            budget: *core_memory.SharedBudget,
+            winners: *expr_agg.WinnerCharge,
             tbl: *const MemTable,
             calls: []const expr_agg.AggCall,
             filter: ?filter_ast.Filter,
@@ -1481,13 +1491,14 @@ pub fn tryExecuteScalarAgg(
             cursor: *std.atomic.Value(usize),
 
             fn run(w: *@This()) void {
-                var scratch = std.heap.ArenaAllocator.init(w.gpa);
+                var charged: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+                var scratch = std.heap.ArenaAllocator.init(charged.allocator());
                 defer scratch.deinit();
-                const col_views = w.gpa.alloc(Column, w.tbl.cols.len) catch |e| {
-                    w.chunk_errs[0] = e;
+                const col_views = charged.allocator().alloc(Column, w.tbl.cols.len) catch |e| {
+                    w.chunk_errs[0] = charged.refusal(e);
                     return;
                 };
-                defer w.gpa.free(col_views);
+                defer charged.allocator().free(col_views);
 
                 while (true) {
                     const ch = w.cursor.fetchAdd(1, .monotonic);
@@ -1500,12 +1511,12 @@ pub fn tryExecuteScalarAgg(
                     for (w.tbl.cols, col_views) |c, *dst| dst.* = sliceColumn(c, lo, hi);
                     const batch: filter_eval.Batch = .{ .cols = col_views, .num_rows = n };
                     var sel = filter_selection.SelectionVector.init(sa, n) catch |e| {
-                        w.chunk_errs[ch] = e;
+                        w.chunk_errs[ch] = charged.refusal(e);
                         continue;
                     };
                     if (w.filter) |f| {
                         filter_eval.evaluate(f, &batch, &sel, w.lookup, sa) catch |e| {
-                            w.chunk_errs[ch] = e;
+                            w.chunk_errs[ch] = charged.refusal(e);
                             continue;
                         };
                     }
@@ -1513,8 +1524,8 @@ pub fn tryExecuteScalarAgg(
                     if (w.chunk_matched[ch] == 0) continue;
                     const base = ch * w.calls.len;
                     for (w.calls, 0..) |call, ci| {
-                        expr_agg.updateOne(sa, w.gpa, &w.chunk_accs[base + ci], call, &batch, w.lookup, &sel) catch |e| {
-                            w.chunk_errs[ch] = e;
+                        expr_agg.updateOneWithCharge(sa, w.gpa, &w.chunk_accs[base + ci], call, &batch, w.lookup, &sel, w.winners) catch |e| {
+                            w.chunk_errs[ch] = charged.refusal(e);
                             break;
                         };
                     }
@@ -1523,9 +1534,11 @@ pub fn tryExecuteScalarAgg(
         };
 
         var workers_buf: [256]ChunkWorker = undefined;
-        for (workers_buf[0..funded_w]) |*w| {
+        for (workers_buf[0..funded_w], 0..) |*w, wi| {
             w.* = .{
                 .gpa = ctx.gpa,
+                .budget = &store.budget,
+                .winners = &worker_winners[wi],
                 .tbl = tbl,
                 .calls = bound_agg.calls,
                 .filter = bound_agg.filter,
@@ -2005,4 +2018,87 @@ test "mem_stage: tryProjectToMemTable zero-copy and filtered projection plus emp
     store.remove("proj.parquet");
     store.remove("filt.parquet");
     try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+}
+
+/// A two-column table of `rows` rows: `id` and a required string `s` whose every value is `big`, borrowed.
+fn bigStringTable(store: *Store, rows: usize, big: []const u8) !*MemTable {
+    const t = std.testing;
+    const o0 = try ColOwner.create(t.allocator, &store.budget);
+    const o1 = try ColOwner.create(t.allocator, &store.budget);
+    const ids = try o0.allocator().alloc(i64, rows);
+    const strs = try o1.allocator().alloc([]const u8, rows);
+    for (ids, strs, 0..) |*id, *s, i| {
+        id.* = @intCast(i);
+        s.* = big;
+    }
+    var ma = std.heap.ArenaAllocator.init(t.allocator);
+    const e0 = try cloneSchemaElem(ma.allocator(), .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null }, null);
+    const e1 = try cloneSchemaElem(ma.allocator(), .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null }, null);
+    const tbl = try t.allocator.create(MemTable);
+    tbl.* = .{
+        .gpa = t.allocator,
+        .rows = rows,
+        .cols = try t.allocator.dupe(Column, &.{ .{ .i64 = .{ .values = ids } }, .{ .string = .{ .values = strs } } }),
+        .elems = try t.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+        .decs = try t.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+        .names = try t.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+        .owners = try t.allocator.dupe(*ColOwner, &.{ o0, o1 }),
+        .meta_arena = ma,
+    };
+    return tbl;
+}
+
+test "mem_stage: string MIN/MAX winners and chunk scratch are charged to the ledger and refused cleanly" {
+    const t = std.testing;
+    const syntax = @import("../core/expr/syntax.zig");
+    const syntax_plan = @import("syntax_plan.zig");
+    const big = try t.allocator.alloc(u8, 256 << 10);
+    defer t.allocator.free(big);
+    @memset(big, 'k');
+    var store = Store.init(t.allocator, 64 << 20);
+    defer store.deinit();
+    const tbl = try bigStringTable(&store, CHUNK_ROWS * 3, big);
+    try store.put("big.parquet", tbl);
+    const baseline = store.budget.used.load(.monotonic);
+
+    const calls = [_]syntax.Aggregate{
+        .{ .func = .min, .arg = .{ .column = "s" }, .where = null, .alias = "lo", .default_name = null },
+        .{ .func = .max, .arg = .{ .column = "s" }, .where = null, .alias = "hi", .default_name = null },
+    };
+    const sq: syntax.Query = .{ .aggregate = true, .calls = &calls };
+    const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = std.testing.io, .env = .empty };
+    var out_sink: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out_sink.deinit();
+    const qargs: engine_types.QueryArgs = .{
+        .inputs = &.{"big.parquet"},
+        .plan_source = syntax_plan.source(&sq),
+        .aggregate = "min(s) AS lo,max(s) AS hi",
+        .parallelism = 2,
+        .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
+    };
+
+    // Room for the table and scratch but not for three chunks' 256 KiB winners twice over.
+    store.budget.limit = baseline + (400 << 10);
+    try t.expectError(error.ExceededMemoryBudget, tryExecuteScalarAgg(ctx, &store, tbl, qargs));
+    try t.expectEqual(baseline, store.budget.used.load(.monotonic));
+
+    // With room the same query answers, and everything it drew is back once the result is dropped.
+    store.budget.limit = baseline + (32 << 20);
+    var res = (try tryExecuteScalarAgg(ctx, &store, tbl, qargs)).?;
+    try t.expect(std.mem.count(u8, out_sink.written(), "kkkk") > 0);
+    res.deinit(t.allocator);
+    try t.expectEqual(baseline, store.budget.used.load(.monotonic));
+
+    // A filter that keeps nothing still draws its per-chunk scratch from the ledger.
+    const none: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .Lt, .value = "0" } };
+    const proj_items = [_]syntax.SelectItem{.{ .expr = .{ .column = "id" }, .alias = "id" }};
+    const sq_f: syntax.Query = .{ .aggregate = false, .select = &proj_items, .filter = none };
+    store.budget.peak.store(baseline, .monotonic);
+    try t.expect(try tryProjectToMemTable(&store, tbl, "none.parquet", .{
+        .inputs = &.{"big.parquet"},
+        .plan_source = syntax_plan.source(&sq_f),
+    }, 2));
+    try t.expect(store.budget.peak.load(.monotonic) >= baseline + CHUNK_ROWS / 8);
+    store.remove("none.parquet");
+    try t.expectEqual(baseline, store.budget.used.load(.monotonic));
 }

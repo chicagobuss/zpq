@@ -611,6 +611,7 @@ const SetopStager = struct {
                     if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
                 }
                 o.mem_capture_key = null;
+                self.diag.* = .{};
                 try runParsed(self.init, &o, self.diag, self.arena);
             };
             return;
@@ -639,6 +640,7 @@ const SetopStager = struct {
                 if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
             };
             o.mem_capture_key = null;
+            self.diag.* = .{};
             try runParsed(self.init, &o, self.diag, self.arena);
         };
     }

@@ -390,11 +390,15 @@ fn classify(arena: std.mem.Allocator, leaf: schema_tree.PrimitiveNode) !Kind {
 }
 
 /// Where the scratch directory goes: in `dir_hint` (the output's directory, whose filesystem has room for the result) or
-/// the system's temporary one, but never in a directory a branch reads from: its files would sit among the inputs.
-pub fn scratchParent(leaves: []const []const u8, dir_hint: ?[]const u8) []const u8 {
-    const preferred = dir_hint orelse "/tmp";
-    if (!readsFrom(leaves, preferred)) return preferred;
-    return if (!readsFrom(leaves, "/tmp")) "/tmp" else preferred;
+/// the system's temporary one (`TMPDIR`, then `/tmp`), but never in a directory a branch reads from: its files would sit
+/// among the inputs. With no `dir_hint` and every temporary directory an input's, there is nowhere to go.
+pub fn scratchParent(leaves: []const []const u8, dir_hint: ?[]const u8) error{NoScratchDir}![]const u8 {
+    if (dir_hint) |hint| if (!readsFrom(leaves, hint)) return hint;
+    const env_tmp = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else "";
+    for ([_][]const u8{ env_tmp, "/tmp" }) |dir| {
+        if (dir.len > 0 and !readsFrom(leaves, dir)) return dir;
+    }
+    return dir_hint orelse error.NoScratchDir;
 }
 
 /// Resolve Windows' configured temporary directory without borrowing a process environment value.
@@ -442,6 +446,9 @@ fn readsFrom(leaves: []const []const u8, dir: []const u8) bool {
     return false;
 }
 
+/// Distinguishes the scratch directories one process names, so concurrent queries never share (or delete) one.
+var next_scratch_seq: std.atomic.Value(u32) = .init(0);
+
 /// Shared scratch-directory path builder for setops, windows, CTEs, and NTILE stage rewrites.
 pub fn scratchDirPath(
     arena: std.mem.Allocator,
@@ -453,9 +460,9 @@ pub fn scratchDirPath(
     const parent = if (is_win)
         try scratchParentWindows(arena, leaves, dir_hint)
     else
-        scratchParent(leaves, dir_hint);
+        try scratchParent(leaves, dir_hint);
     const pid: u32 = if (is_win) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
-    const name = try std.fmt.allocPrint(arena, "{s}{d}", .{ prefix, pid });
+    const name = try std.fmt.allocPrint(arena, "{s}{d}-{d}", .{ prefix, pid, next_scratch_seq.fetchAdd(1, .monotonic) });
     return if (is_win)
         windowsScratchJoin(arena, parent, name)
     else
@@ -588,15 +595,61 @@ test "scratch files do not go in a directory a branch reads from" {
     defer tmp.cleanup();
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const here = try std.fmt.bufPrint(&buf, "{s}", .{tmp.path});
+    const env_tmp = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else "";
+    const system_tmp = if (env_tmp.len > 0) env_tmp else "/tmp";
     var q1: [320]u8 = undefined;
     const reads_here = try std.fmt.bufPrint(&q1, "SELECT x FROM '{s}/in.parquet' WHERE y > 1", .{here});
-    try std.testing.expectEqualStrings("/tmp", scratchParent(&.{reads_here}, here));
+    try std.testing.expectEqualStrings(system_tmp, try scratchParent(&.{reads_here}, here));
     var q2: [320]u8 = undefined;
     const reads_glob = try std.fmt.bufPrint(&q2, "SELECT x FROM '{s}/*.parquet'", .{here});
-    try std.testing.expectEqualStrings("/tmp", scratchParent(&.{ "SELECT 1 FROM 'elsewhere/a.parquet'", reads_glob }, here));
+    try std.testing.expectEqualStrings(system_tmp, try scratchParent(&.{ "SELECT 1 FROM 'elsewhere/a.parquet'", reads_glob }, here));
     // Another directory, or a string that is no path, leaves it where the output is.
-    try std.testing.expectEqualStrings(here, scratchParent(&.{"SELECT x FROM 'elsewhere/in.parquet' WHERE s = 'a'"}, here));
-    try std.testing.expectEqualStrings("/tmp", scratchParent(&.{"SELECT x FROM 'a.parquet'"}, null));
+    try std.testing.expectEqualStrings(here, try scratchParent(&.{"SELECT x FROM 'elsewhere/in.parquet' WHERE s = 'a'"}, here));
+    try std.testing.expectEqualStrings(system_tmp, try scratchParent(&.{"SELECT x FROM 'a.parquet'"}, null));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
+
+test "scratch goes in TMPDIR, not beside a read-only input, when there is no output directory" {
+    if (comptime @import("builtin").os.tag == .windows) return;
+    var tmp = @import("zpq").test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ro = try std.fmt.allocPrintSentinel(a, "{s}/ro", .{tmp.path}, 0);
+    const work = try std.fmt.allocPrintSentinel(a, "{s}/work", .{tmp.path}, 0);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, ro);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, work);
+    try std.testing.expectEqual(@as(c_int, 0), chmod(ro, 0o555));
+    defer _ = chmod(ro, 0o755);
+    const saved = if (std.c.getenv("TMPDIR")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved) |v| {
+        _ = setenv("TMPDIR", v, 1);
+    } else {
+        _ = unsetenv("TMPDIR");
+    };
+    _ = setenv("TMPDIR", work, 1);
+
+    const reads_ro = try std.fmt.allocPrint(a, "SELECT x FROM '{s}/in.parquet'", .{ro});
+    const dir = try scratchDirPath(a, &.{reads_ro}, null, ".zpq-cte-");
+    try std.testing.expect(std.mem.startsWith(u8, dir, work));
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+    // A TMPDIR that is itself an input's directory is skipped for the next candidate.
+    _ = setenv("TMPDIR", ro, 1);
+    const other = try scratchDirPath(a, &.{reads_ro}, null, ".zpq-cte-");
+    try std.testing.expect(!std.mem.startsWith(u8, other, ro));
+}
+
+test "two scratch directories named in one process differ" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const one = try scratchDirPath(a, &.{"SELECT 1"}, null, ".zpq-cte-");
+    const two = try scratchDirPath(a, &.{"SELECT 1"}, null, ".zpq-cte-");
+    try std.testing.expect(!std.mem.eql(u8, one, two));
 }
 
 test "review_windows: scratch uses the Windows temporary directory" {

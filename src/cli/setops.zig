@@ -291,7 +291,12 @@ const Run = struct {
             } else switch (k) {
                 .int => try select.print(self.arena, "TRY_CAST({s} AS BIGINT)", .{source}),
                 .double => try select.print(self.arena, "TRY_CAST({s} AS DOUBLE)", .{source}),
-                .varchar => try select.print(self.arena, "TRY_CAST({s} AS VARCHAR)", .{source}),
+                // A cast to VARCHAR of a column that cannot be NULL is not lenient and stays as it was, REQUIRED: the files of one
+                // scan must all be OPTIONAL, so the item says it may be NULL.
+                .varchar => if (c.optional)
+                    try select.print(self.arena, "TRY_CAST({s} AS VARCHAR)", .{source})
+                else
+                    try select.print(self.arena, "CASE WHEN {s} IS NULL THEN NULL ELSE TRY_CAST({s} AS VARCHAR) END", .{ source, source }),
                 .date => try select.print(self.arena, "TRY_CAST({s} AS DATE)", .{source}),
                 .timestamp => try select.print(self.arena, "TRY_CAST({s} AS TIMESTAMP)", .{source}),
                 .decimal => |d| try select.print(self.arena, "TRY_CAST({s} AS DECIMAL({d},{d}))", .{ source, d.precision, d.scale }),

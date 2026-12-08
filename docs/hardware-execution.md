@@ -74,7 +74,6 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_DIRECT_HASH_FOLD` | Adaptive direct decoded-batch hash-group fold (`direct_hash_fold`, `direct_hash_fold_f64`): unset/`auto` runs the fixed incumbent-protecting selector with ledger headroom check; `0`/`off` keeps incumbent routes; `1`/`force` forces eligible fixed-width numeric shapes. Every grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier compensated summation. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
 | `ZPQ_JOIN_BLOOM` | A hashed join build's Bloom filter: unset has probes read it where the table outgrows a worker's L2; `1` reads it always, `0` never. The filter is built either way, so the structure, the memory held, refusals and answers do not change |
-| `ZPQ_EXPR_REGISTERS` | `1` forces the register evaluator (`src/core/expr/regs.zig`) on numeric aggregate arguments; every argument it declines stays on the tree evaluator. Read where a query's program is built, so only aggregate routes with a ledger take it |
 | `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read where the program is built |
 
 A positive `ZPQ_DECODE_BATCH_ROWS` caps windows at that many rows, rounded down
@@ -94,26 +93,9 @@ must never reach any choice that changes bytes or float bits.
 Retained-group admission, scratch headroom and override bounds are described in
 [aggregation execution overrides](execution_knobs.md).
 
-`ZPQ_EXPR_REGISTERS=1` evaluates the arguments it admits (`+ - * / % //` and DOUBLE negation over INT32, INT64, BOOLEAN,
-FLOAT and DOUBLE flat columns and literals) in windows of `ZPQ_EXPR_BATCH_ROWS` rows, or the cache's share, in a few
-registers shared by liveness. It declines a DECIMAL, a string, a function or CASE, and a nested, dictionary-coded or unsigned
-64-bit column, and the tree answers those. The route is named `register_args` in `--summary=json`.
-
-What is held, by differential tests and by cases whose first point forces the route: an argument runs its operands in the
-order the tree does for that argument (first visit, left before right), whatever nodes another aggregate's argument
-shares with it, with the tree's own kernels, so it answers what the tree answers and fails with the tree's error. A
-fault in any window discards every window's results and replays the batch as one window, because a window may meet a
-later operator's fault before an earlier operator faults in another window. A fault is raised only for a row the
-argument consumes, never for a NULL operand's placeholder or a row a filter dropped.
-
-Not held: that a query under a tight `--max-memory` succeeds or fails as the tree does. The windows' and the replay's
-registers are drawn from the query's ledger, and a replay draws registers for the whole batch, which a window does not.
-Equal budget behaviour, shown on the worker and not only on an allocator, is a gate before the route is chosen
-automatically.
-
 ### Plans read from the program
 
-`FloatPlan` (a computed DOUBLE argument), `ExactPlan` (a computed DECIMAL argument) and the exact tiles
+`FloatPlan` (computed DOUBLE and checked INT32/INT64 arguments), `ExactPlan` (a computed DECIMAL argument) and the exact tiles
 (`src/core/expr/exact_tiles.zig`) share common subtrees across a query's aggregates. An argument tied to the query's
 program (`src/core/expr/program.zig`) is planned from it; one with no program (a Lambda query, a bind with no ledger)
 or built under `ZPQ_EXPR_PROGRAM_PLANS=0` is flattened from its tree, which is the reference. Both make the same nodes

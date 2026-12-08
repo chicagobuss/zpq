@@ -3142,18 +3142,18 @@ test "avoided paths fail a case that took one, and name what it took" {
     defer state.deinit();
     var in: Inputs = undefined;
     in.arena = state.allocator();
-    in.stderr = "{\"type\":\"summary\",\"ok\":true,\"paths\":[\"hash_group_by\",\"register_args\"]}\n";
-    const why = (try takenPath(in, &.{ "dense_fold", "register_args" })).?;
+    in.stderr = "{\"type\":\"summary\",\"ok\":true,\"paths\":[\"hash_group_by\",\"float_plan_program\"]}\n";
+    const why = (try takenPath(in, &.{ "dense_fold", "float_plan_program" })).?;
     try std.testing.expectEqualStrings(
-        "took register_args, which this case declines (took hash_group_by,register_args)",
+        "took float_plan_program, which this case declines (took hash_group_by,float_plan_program)",
         why,
     );
     try std.testing.expect(try takenPath(in, &.{ "dense_fold", "entry_keys" }) == null);
     in.stderr = "{\"type\":\"summary\",\"ok\":true,\"paths\":[]}\n";
-    try std.testing.expect(try takenPath(in, &.{"register_args"}) == null);
+    try std.testing.expect(try takenPath(in, &.{"float_plan_program"}) == null);
     // No summary is no evidence either way: the case is not run with `--summary=json`.
     in.stderr = "{\"type\":\"error\",\"ok\":false}\n";
-    try std.testing.expect(try takenPath(in, &.{"register_args"}) != null);
+    try std.testing.expect(try takenPath(in, &.{"float_plan_program"}) != null);
 }
 
 /// stderr is NDJSON records whose types are exactly `names`.

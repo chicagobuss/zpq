@@ -16,7 +16,6 @@ const filter_ast = @import("../filter/ast.zig");
 const filter_selection = @import("../filter/selection.zig");
 const expr_ast = @import("ast.zig");
 const expr_eval = @import("eval.zig");
-const regs = @import("regs.zig");
 const agg = @import("agg.zig");
 const DecodeBudget = @import("../consumer.zig").DecodeBudget;
 const huge_pages = @import("../huge_pages.zig");
@@ -1187,21 +1186,25 @@ pub fn foldFloatBatches(
     const roots = try pa.alloc(?usize, calls.len);
     @memset(roots, null);
     var computed = false;
+    var has_f64 = false;
     for (calls, roots) |*call, *root| {
-        if (call.where != null or call.func == .count_distinct or call.result == .bytes) return false;
+        if (call.where != null or call.arg2 != null or call.func == .count_distinct or call.result == .bytes) return false;
         if (call.arg) |*arg| {
             if (arg.* == .col_ref) {
                 const c = arg.col_ref;
                 const p = lookup[c.col_idx] orelse return false;
                 if (c.unsigned_64 or c.expr_type == .dec or batch.cols[p].nullInfo().max_rep != 0) return false;
             } else {
-                if (arg.typeOf() != .f64) return false;
+                const ty = arg.typeOf();
+                if (ty != .f64 and ty != .i64) return false;
+                if (ty == .f64) has_f64 = true;
                 root.* = (try plan.add(pa, batch, lookup, arg)) orelse return false;
                 computed = true;
             }
         }
     }
     if (!computed) return false;
+    if (!has_f64 and outer.count() * 4 <= batch.num_rows) return false;
     // Admission before any accumulator write. A refusal here used to return after `fuseBareFloats` had already
     // folded the bare roots, and `groupedCoded` then folded them again. `floatBatchRows` is 0 when batching is
     // forced off or the worker's L2 share cannot hold one batch: the same answer as the ordinary path, so the
@@ -1241,6 +1244,7 @@ pub fn foldFloatBatches(
     var pers: ?FloatPartialAccum = null;
     var pers_count: usize = 0;
     var pers_initialized = false;
+    var best_fault: ?expr_eval.FloatPlan.PlanFault = null;
     var off: usize = 0;
     while (off < batch.num_rows) {
         scratch.nextRowGroup();
@@ -1249,7 +1253,14 @@ pub fn foldFloatBatches(
         for (batch.cols, cols) |col, *out| out.* = try col.sliceRows(off, n);
         const sel = try outer.alignedWindow(off, n);
         const win: filter_eval.Batch = .{ .cols = cols, .num_rows = n, .sel = &sel };
-        const values = try plan.evaluate(a, &win, lookup);
+        const values = switch (try plan.evaluateWindow(a, &win, lookup, best_fault)) {
+            .cols => |v| v,
+            .fault => |f| {
+                if (best_fault == null or f.earlierThan(best_fault.?)) best_fault = f;
+                off += n;
+                continue;
+            },
+        };
         @memset(expr_fused, false);
         if (share_rows) {
             if (!pers_initialized) {
@@ -1326,6 +1337,7 @@ pub fn foldFloatBatches(
         };
         off += n;
     }
+    if (best_fault) |f| return f.err;
     if (pers) |*p_acc| {
         try p_acc.flush(table, table.accumulators.items, gid_of, calls.len);
     }
@@ -2743,7 +2755,7 @@ pub inline fn forEachActive(sel: *const Sel, n: usize, comptime f: anytype, ctx:
 /// them, and the results go back to their rows. A row `sel` drops holds no value then (NULL where `e` has NULLs).
 fn evalSelected(ra: std.mem.Allocator, batch: *const filter_eval.Batch, lookup: []const ?usize, sel: *const Sel, e: expr_ast.Expr) !Column {
     const active = sel.count();
-    if (active * 4 > batch.num_rows or sel.len != batch.num_rows) return regs.evalArgument(ra, &batch.restrictedTo(sel), lookup, e);
+    if (active * 4 > batch.num_rows or sel.len != batch.num_rows) return expr_eval.evalExpr(ra, &batch.restrictedTo(sel), lookup, e);
     const refs = try ra.alloc(bool, lookup.len);
     @memset(refs, false);
     e.collectColumns(refs);
@@ -2752,7 +2764,7 @@ fn evalSelected(ra: std.mem.Allocator, batch: *const filter_eval.Batch, lookup: 
         cols[p] = try gatherSelected(ra, batch.cols[p], sel, active);
     };
     const gathered: filter_eval.Batch = .{ .cols = cols, .num_rows = active, .expr_batch_rows = batch.expr_batch_rows };
-    return switch (try regs.evalArgument(ra, &gathered, lookup, e)) {
+    return switch (try expr_eval.evalExpr(ra, &gathered, lookup, e)) {
         inline else => |c, tag| blk: {
             if (c.max_rep > 0 or c.codes != null or c.unscaled != null) return error.UnsupportedAggType;
             const T = @TypeOf(c.values[0]);

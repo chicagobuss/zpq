@@ -31,8 +31,7 @@ pub const Path = enum(u6) {
     row_heap_fallback,
     /// The serial row heap retained all rows for an unbounded ordering.
     row_full,
-    /// A numeric aggregate argument evaluated by the register evaluator (`expr/regs.zig`), which only a program forced to
-    /// registers (`ZPQ_EXPR_REGISTERS=1`) takes. Absent from a query that asked for it means the tree answered.
+    /// Reserved ordinal (was `register_args`, retired when `FloatPlan` folded INT lanes and `expr/regs.zig` was removed).
     register_args,
     /// The forced sample-sort route ordered the worker survivors and gathered the answer.
     row_sample_sort,
@@ -54,9 +53,9 @@ pub const Path = enum(u6) {
     row_run_select,
     /// Normalized workers retained complete runs.
     row_run_full,
-    /// A computed DOUBLE argument evaluated through `FloatPlan`, made from the query's program (`expr/program.zig`) and
-    /// not by flattening its tree. Absent from a query that should have taken it means the tree answered
-    /// (`ZPQ_EXPR_PROGRAM_PLANS=0`, or no program).
+    /// A computed DOUBLE or checked INT32/INT64 argument evaluated through `FloatPlan`, made from the query's program
+    /// (`expr/program.zig`) and not by flattening its tree. Absent from a query that should have taken it means the
+    /// tree answered (`ZPQ_EXPR_PROGRAM_PLANS=0`, or no program).
     float_plan_program,
     /// A computed DECIMAL argument evaluated through `ExactPlan`, made from the query's program.
     exact_plan_program,

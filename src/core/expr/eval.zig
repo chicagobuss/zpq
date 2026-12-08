@@ -125,7 +125,7 @@ pub const FloatPlan = struct {
         fault: PlanFault,
     };
 
-    const Node = struct { src: Src, lane: Lane, children: ?[2]usize };
+    const Node = struct { src: Src, lane: Lane, children: ?[2]usize, used_f64: bool = false, used_i64: bool = false };
 
     const Src = union(enum) {
         tree: *const ast.Expr,
@@ -171,9 +171,17 @@ pub const FloatPlan = struct {
         lookup: []const ?usize,
         e: *const ast.Expr,
     ) std.mem.Allocator.Error!?usize {
-        if (plan_facts.planFrom(e.*, .float_plan)) |r| if (self.prog == null or self.prog == r.program)
-            return self.addProgram(a, batch, lookup, r);
-        return self.addTree(a, batch, lookup, e);
+        const root = if (plan_facts.planFrom(e.*, .float_plan)) |r|
+            if (self.prog == null or self.prog == r.program)
+                try self.addProgram(a, batch, lookup, r)
+            else
+                try self.addTree(a, batch, lookup, e)
+        else
+            try self.addTree(a, batch, lookup, e);
+        if (root) |idx| if (self.nodes.items[idx].lane == .i64) {
+            self.nodes.items[idx].used_i64 = true;
+        };
+        return root;
     }
 
     fn isAt(self: *const FloatPlan, node: u32) bool {
@@ -190,6 +198,16 @@ pub const FloatPlan = struct {
             .tree => |e| e.* == .literal,
             else => false,
         };
+    }
+
+    fn markUse(self: *FloatPlan, lane: Lane, li: usize, ri: usize) void {
+        if (lane == .f64) {
+            self.nodes.items[li].used_f64 = true;
+            self.nodes.items[ri].used_f64 = true;
+        } else {
+            self.nodes.items[li].used_i64 = true;
+            self.nodes.items[ri].used_i64 = true;
+        }
     }
 
     fn binopLane(kind: ast.Type, op: ast.Op, ln: Node, rn: Node) ?Lane {
@@ -259,6 +277,7 @@ pub const FloatPlan = struct {
                     const li = self.at.get(n.a).?;
                     const ri = self.at.get(n.b).?;
                     lane = binopLane(kind, bin.op, self.nodes.items[li], self.nodes.items[ri]) orelse return null;
+                    self.markUse(lane, li, ri);
                     children = .{ li, ri };
                     break :blk .{ .op = .{ .op = bin.op, .int = bin.int } };
                 },
@@ -311,6 +330,7 @@ pub const FloatPlan = struct {
                 const left = (try self.addTree(a, batch, lookup, b.left)) orelse return null;
                 const right = (try self.addTree(a, batch, lookup, b.right)) orelse return null;
                 lane = binopLane(b.result_type, b.op, self.nodes.items[left], self.nodes.items[right]) orelse return null;
+                self.markUse(lane, left, right);
                 break :blk .{ left, right };
             },
             .call, .case_ => return null,
@@ -320,7 +340,7 @@ pub const FloatPlan = struct {
     }
 
     fn asF64Operand(a: std.mem.Allocator, col: Batch.Column, node: Node, num_rows: usize) Error!Batch.Column {
-        if (node.lane == .f64) return col;
+        if (col == .f64) return col;
         const v: f64 = switch (node.src) {
             .lit_i64 => |x| @floatFromInt(x),
             .tree => |e| @floatFromInt(e.literal.i64),
@@ -396,13 +416,21 @@ pub const FloatPlan = struct {
                 }
             } else switch (node.src) {
                 .lit_f64 => |v| out.* = try literalAsColumn(a, .{ .f64 = v }, batch.num_rows),
-                .lit_i64 => |v| out.* = try literalAsColumn(a, .{ .i64 = v }, batch.num_rows),
+                .lit_i64 => |v| out.* = try literalAsColumn(
+                    a,
+                    if (node.used_f64 and !node.used_i64) .{ .f64 = @floatFromInt(v) } else .{ .i64 = v },
+                    batch.num_rows,
+                ),
                 .col => |c| out.* = if (node.lane == .i64)
                     try colRefAsColumn(a, batch, lookup, c.*)
                 else
                     try evalAs(a, batch, lookup, .{ .col_ref = c.* }, .f64),
                 .tree => |e| out.* = if (e.* == .literal) switch (e.literal) {
-                    .i64 => |x| try literalAsColumn(a, .{ .i64 = x }, batch.num_rows),
+                    .i64 => |x| try literalAsColumn(
+                        a,
+                        if (node.used_f64 and !node.used_i64) .{ .f64 = @floatFromInt(x) } else .{ .i64 = x },
+                        batch.num_rows,
+                    ),
                     .f64 => |x| try literalAsColumn(a, .{ .f64 = x }, batch.num_rows),
                     .dec => |x| try literalAsColumn(a, .{ .f64 = x.f }, batch.num_rows),
                     .str => unreachable,

@@ -696,23 +696,13 @@ pub const Options = struct {
     /// Where the check's own memory comes from (the visits, the roots it expects, its comparison maps): never drawn
     /// from the budget, so a checked bind refuses where an unchecked one does and leaves the ledger as it does.
     check_scratch: std.mem.Allocator = std.heap.page_allocator,
-    /// Force the register evaluator on the program's aggregate arguments (`Program.registers`). Null: whatever the
-    /// environment says (`registersRequested`).
-    registers: ?bool = null,
     /// Make the specialized plans flatten the trees, the reference, instead of planning from the program
     /// (`Program.tree_plans`). Null: whatever the environment says (`treePlansRequested`).
     tree_plans: ?bool = null,
 };
 
-/// Whether the environment forces the register evaluator: `ZPQ_EXPR_REGISTERS` set to anything but `0`. Read where a
-/// program is made, so a process that sets it per query changes the next bind and nothing already bound.
-pub fn registersRequested() bool {
-    const v = getenv("ZPQ_EXPR_REGISTERS") orelse return false;
-    return v.len > 0 and !std.mem.eql(u8, v, "0");
-}
-
-/// Whether the environment asks for the reference plans: `ZPQ_EXPR_PROGRAM_PLANS=0`. Read where a program is made, as
-/// `registersRequested` is, so each bind records what it was made under.
+/// Whether the environment asks for the reference plans: `ZPQ_EXPR_PROGRAM_PLANS=0`. Read where a program is made,
+/// so each bind records what it was made under.
 pub fn treePlansRequested() bool {
     const v = getenv("ZPQ_EXPR_PROGRAM_PLANS") orelse return false;
     return std.mem.eql(u8, v, "0");
@@ -759,7 +749,6 @@ pub fn attach(
     defer verify.deinit();
     var b = program.Builder.init(arena, scratch.allocator(), file, check);
     b.budget = budget;
-    b.registers = opts.registers orelse registersRequested();
     b.tree_plans = opts.tree_plans orelse treePlansRequested();
     if (check) b.check_tmp = verify.allocator();
     roots.add(&b) catch |err| return stop(err, &charged, &b);

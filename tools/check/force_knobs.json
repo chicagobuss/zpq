@@ -141,12 +141,13 @@
   {
     "name": "ZPQ_EXPR_BATCH_ROWS",
     "cases": [
-      "parity:float-batches"
+      "parity:float-batches",
+      "ec3:parity:int"
     ],
     "evidence": "unavailable",
     "alternate": "0",
     "pair_kind": "sizing_override",
-    "note": "legacy batch sizing override"
+    "note": "legacy batch sizing override and windowed FloatPlan toggle (0 falls back to evalExpr)"
   },
   {
     "name": "ZPQ_DECODE_BATCH_ROWS",
@@ -216,20 +217,11 @@
     "note": "only a filesystem that clones changes the path; the CoW contract (ZPQ_TEST_COW_DIR) checks the forced write path's bytes"
   },
   {
-    "name": "ZPQ_EXPR_REGISTERS",
-    "cases": [
-      "ec3:parity:int"
-    ],
-    "evidence": "unavailable",
-    "alternate": "1",
-    "pair_kind": "enable_registers",
-    "note": "numeric aggregate arguments on the register evaluator must print the tree's JSON and Parquet bytes; cases/expr_registers.json asserts the route (took) and its declines (avoided)"
-  },
-  {
     "name": "ZPQ_EXPR_PROGRAM_PLANS",
     "cases": [
       "ec4:parity:exact",
-      "ec4:parity:float"
+      "ec4:parity:float",
+      "ec3:parity:int"
     ],
     "evidence": "unavailable",
     "alternate": "0",

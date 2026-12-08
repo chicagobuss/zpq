@@ -797,10 +797,105 @@ fn foldScalarCache(
         if (h) continue;
         if (root) |r| {
             var prepared = call;
-            prepared.arg = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
+            const is_i64 = plan.nodeLane(r) == .i64;
+            prepared.arg = .{ .col_ref = .{
+                .col_idx = 0,
+                .physical_type = if (is_i64) .INT64 else .DOUBLE,
+                .expr_type = if (is_i64) .i64 else .f64,
+            } };
             const input: filter_eval.Batch = .{ .cols = &.{values[r]}, .num_rows = batch.num_rows };
             try expr_agg.updateOne(a, persist, acc, prepared, &input, &.{0}, sel);
         } else try expr_agg.updateOne(a, persist, acc, call, batch, lookup, sel);
+    }
+    return true;
+}
+
+/// Windowed `FloatPlan` evaluation for scalar aggregates with checked INT32/INT64 arithmetic. Tracks competing
+/// faults across windows in O(1) memory (`PlanFault`) with no full-batch replay, keeping pure DOUBLE/DECIMAL
+/// queries on their existing routes.
+fn foldScalarFloatPlan(
+    ra: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    calls: []const expr_agg.AggCall,
+    accumulators: []expr_agg.Accumulator,
+    handled: []const bool,
+    batch: *const filter_eval.Batch,
+    lookup: []const ?usize,
+    sel: *const filter_selection.SelectionVector,
+    winner_charge: ?*expr_agg.WinnerCharge,
+) !bool {
+    if (batch.num_rows == 0 or sel.count() * 4 <= batch.num_rows) return false;
+    var has_int_expr = false;
+    for (calls, handled) |call, h| {
+        if (h) continue;
+        if (call.where != null or call.arg2 != null or call.func == .count_distinct or call.result == .bytes) return false;
+        if (call.arg) |arg| if (arg == .binop and arg.typeOf() == .i64) {
+            has_int_expr = true;
+        };
+    }
+    if (!has_int_expr) return false;
+    var planning = std.heap.ArenaAllocator.init(ra);
+    defer planning.deinit();
+    const pa = planning.allocator();
+    var plan: expr_eval.FloatPlan = .{};
+    const roots = try pa.alloc(?usize, calls.len);
+    @memset(roots, null);
+    for (calls, handled, roots) |*call, h, *root| {
+        if (h) continue;
+        if (call.arg) |*arg| {
+            if (arg.* == .col_ref) {
+                const c = arg.col_ref;
+                const p = lookup[c.col_idx] orelse return false;
+                if (c.unsigned_64 or c.expr_type == .dec or batch.cols[p].nullInfo().max_rep != 0) return false;
+            } else {
+                root.* = (try plan.add(pa, batch, lookup, arg)) orelse return false;
+            }
+        }
+    }
+    if (plan.nodes.items.len == 0) return false;
+    const fixed = (plan.nodes.items.len + batch.cols.len) * @sizeOf(filter_eval.Batch.Column);
+    const batch_rows = expr_eval.floatBatchRows(plan.liveBytesPerRow(), fixed, batch.expr_batch_rows);
+    if (batch_rows == 0) return false;
+
+    const win_cols = try pa.alloc(filter_eval.Batch.Column, batch.cols.len);
+    var scratch = @import("../row_group_arena.zig").RowGroupArena.init(ra);
+    defer scratch.deinit();
+    var best_fault: ?expr_eval.FloatPlan.PlanFault = null;
+    var off: usize = 0;
+    while (off < batch.num_rows) {
+        scratch.nextRowGroup();
+        const a = scratch.allocator();
+        const n = @min(batch_rows, batch.num_rows - off);
+        for (batch.cols, win_cols) |col, *out| out.* = try col.sliceRows(off, n);
+        const win_sel = try sel.alignedWindow(off, n);
+        const win: filter_eval.Batch = .{ .cols = win_cols, .num_rows = n, .sel = &win_sel };
+        const values = switch (try plan.evaluateWindow(a, &win, lookup, best_fault)) {
+            .cols => |v| v,
+            .fault => |f| {
+                if (best_fault == null or f.earlierThan(best_fault.?)) best_fault = f;
+                off += n;
+                continue;
+            },
+        };
+        for (calls, accumulators, handled, roots) |call, *acc, h, root| {
+            if (h) continue;
+            const r = root orelse continue;
+            var prepared = call;
+            const is_i64 = plan.nodeLane(r) == .i64;
+            prepared.arg = .{ .col_ref = .{
+                .col_idx = 0,
+                .physical_type = if (is_i64) .INT64 else .DOUBLE,
+                .expr_type = if (is_i64) .i64 else .f64,
+            } };
+            const input: filter_eval.Batch = .{ .cols = &.{values[r]}, .num_rows = n };
+            try expr_agg.updateOneWithCharge(a, gpa, acc, prepared, &input, &.{0}, &win_sel, winner_charge);
+        }
+        off += n;
+    }
+    if (best_fault) |f| return f.err;
+    for (calls, accumulators, handled, roots) |call, *acc, h, root| {
+        if (h or root != null) continue;
+        try expr_agg.updateOneWithCharge(ra, gpa, acc, call, batch, lookup, sel, winner_charge);
     }
     return true;
 }
@@ -1231,6 +1326,17 @@ fn foldWholeScalar(c: WholeScalar) !void {
         &batch,
         lookup,
         sel,
+    )) return;
+    if (try foldScalarFloatPlan(
+        ra,
+        gpa,
+        s.calls,
+        s.accumulators,
+        handled_via_stats,
+        &batch,
+        lookup,
+        sel,
+        c.winner_charge,
     )) return;
     for (s.calls, s.accumulators, handled_via_stats) |call, *acc, handled| {
         if (handled) continue;
@@ -2319,6 +2425,17 @@ fn scanRGSlicedExact(
                     continue;
                 if (try expr_agg.updateSharedInteger(sa, s.calls, s.accumulators, handled, window.batch, lookup, &sel))
                     continue;
+                if (try foldScalarFloatPlan(
+                    sa,
+                    gpa,
+                    s.calls,
+                    s.accumulators,
+                    handled,
+                    window.batch,
+                    lookup,
+                    &sel,
+                    ws.fold_context.winner_charge,
+                )) continue;
                 for (s.calls, s.accumulators, handled) |call, *acc, h| {
                     if (h) continue;
                     try expr_agg.updateOneWithCharge(sa, gpa, acc, call, window.batch, lookup, &sel, ws.fold_context.winner_charge);
@@ -2712,4 +2829,84 @@ fn testScalarCache(backing: std.mem.Allocator) !void {
             else => unreachable,
         };
     }
+}
+
+test "foldScalarFloatPlan enforces cross-window first-fault parity and keeps DOUBLE-only off" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n = 256; // 4 windows at expr_batch_rows = 64
+    const av = try a.alloc(i64, n);
+    const bv = try a.alloc(i64, n);
+    const dv = try a.alloc(i64, n);
+    const fv = try a.alloc(f64, n);
+    for (0..n) |i| {
+        av[i] = @intCast(i + 1);
+        bv[i] = @intCast((i % 7) + 1);
+        dv[i] = 1;
+        fv[i] = @floatFromInt(i);
+    }
+    const cols = [_]filter_eval.Batch.Column{
+        .{ .i64 = .{ .values = av } },
+        .{ .i64 = .{ .values = bv } },
+        .{ .i64 = .{ .values = dv } },
+        .{ .f64 = .{ .values = fv } },
+    };
+    const lookup = [_]?usize{ 0, 1, 2, 3 };
+    var sel = try filter_selection.SelectionVector.init(a, n);
+    const batch: filter_eval.Batch = .{ .cols = &cols, .num_rows = n, .expr_batch_rows = 64 };
+
+    var ca: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    var cb: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    var cd: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    var cf: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var lit_two: expr_ast.Expr = .{ .literal = .{ .i64 = 2 } };
+    var lit_one: expr_ast.Expr = .{ .literal = .{ .i64 = 1 } };
+    var lit_half: expr_ast.Expr = .{ .literal = .{ .f64 = 0.5 } };
+    var a_div_d: expr_ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &ca, .right = &cd, .result_type = .i64, .int = .i64, .depth = 2 } };
+    var b_mul_b: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &cb, .right = &cb, .result_type = .i64, .int = .i64, .depth = 2 } };
+    const div_plus_mul: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &a_div_d, .right = &b_mul_b, .result_type = .i64, .int = .i64, .depth = 3 } };
+    const mul_plus_div: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &b_mul_b, .right = &a_div_d, .result_type = .i64, .int = .i64, .depth = 3 } };
+    var a_mul_2: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &ca, .right = &lit_two, .result_type = .i64, .int = .i64, .depth = 2 } };
+    const int_chain: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &a_mul_2, .right = &cb, .result_type = .i64, .int = .i64, .depth = 3 } };
+    var f_mul: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &cf, .right = &lit_half, .result_type = .f64, .depth = 2 } };
+    const dbl_plus_intlit: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &f_mul, .right = &lit_one, .result_type = .f64, .depth = 3 } };
+
+    // Pure DOUBLE stays off foldScalarFloatPlan so DOUBLE routes do not change.
+    const dbl_calls = [_]expr_agg.AggCall{.{ .func = .sum, .arg = dbl_plus_intlit, .result = .f64, .where = null, .alias = "f" }};
+    var dbl_accs = [_]expr_agg.Accumulator{.init(dbl_calls[0])};
+    try testing.expect(!try foldScalarFloatPlan(a, a, &dbl_calls, &dbl_accs, &.{false}, &batch, &lookup, &sel, null));
+
+    // Clean mixed INT + DOUBLE matches updateOne bit-for-bit.
+    const mix_calls = [_]expr_agg.AggCall{
+        .{ .func = .sum, .arg = int_chain, .result = .i64, .where = null, .alias = "i" },
+        .{ .func = .sum, .arg = dbl_plus_intlit, .result = .f64, .where = null, .alias = "f" },
+    };
+    var want = [_]expr_agg.Accumulator{ .init(mix_calls[0]), .init(mix_calls[1]) };
+    var got = [_]expr_agg.Accumulator{ .init(mix_calls[0]), .init(mix_calls[1]) };
+    for (mix_calls, &want) |c, *w| try expr_agg.updateOne(a, a, w, c, &batch, &lookup, &sel);
+    try testing.expect(try foldScalarFloatPlan(a, a, &mix_calls, &got, &.{ false, false }, &batch, &lookup, &sel, null));
+    try testing.expectEqual(want[0].sum_i, got[0].sum_i);
+    try testing.expectEqual(@as(u64, @bitCast(want[1].sum_f.?.sum)), @as(u64, @bitCast(got[1].sum_f.?.sum)));
+
+    // Competing faults across windows: Window 1 (row 70) overflows b*b; Window 3 (row 200) divides by zero a//d.
+    bv[70] = std.math.maxInt(i64);
+    dv[200] = 0;
+
+    const c_div_first = [_]expr_agg.AggCall{.{ .func = .sum, .arg = div_plus_mul, .result = .i64, .where = null, .alias = "x" }};
+    var acc1 = [_]expr_agg.Accumulator{.init(c_div_first[0])};
+    try testing.expectError(error.DivisionByZero, foldScalarFloatPlan(a, a, &c_div_first, &acc1, &.{false}, &batch, &lookup, &sel, null));
+
+    const c_mul_first = [_]expr_agg.AggCall{.{ .func = .sum, .arg = mul_plus_div, .result = .i64, .where = null, .alias = "x" }};
+    var acc2 = [_]expr_agg.Accumulator{.init(c_mul_first[0])};
+    try testing.expectError(error.IntegerOverflowMul, foldScalarFloatPlan(a, a, &c_mul_first, &acc2, &.{false}, &batch, &lookup, &sel, null));
+
+    const c_two_roots = [_]expr_agg.AggCall{
+        .{ .func = .sum, .arg = a_div_d, .result = .i64, .where = null, .alias = "x" },
+        .{ .func = .sum, .arg = b_mul_b, .result = .i64, .where = null, .alias = "y" },
+    };
+    var acc3 = [_]expr_agg.Accumulator{ .init(c_two_roots[0]), .init(c_two_roots[1]) };
+    try testing.expectError(error.DivisionByZero, foldScalarFloatPlan(a, a, &c_two_roots, &acc3, &.{ false, false }, &batch, &lookup, &sel, null));
 }

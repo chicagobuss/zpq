@@ -40,7 +40,6 @@ pub const core = struct {
         pub const program = @import("core/expr/program.zig");
         pub const program_check = @import("core/expr/program_check.zig");
         pub const vec = @import("core/expr/vec.zig");
-        pub const regs = @import("core/expr/regs.zig");
         pub const parser = @import("core/expr/parser.zig");
         pub const eval = @import("core/expr/eval.zig");
         pub const agg = @import("core/expr/agg.zig");

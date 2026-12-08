@@ -1754,3 +1754,28 @@ test "FloatPlan INT lanes: O(1) fault ledger parity at limit = windowed_peak (ze
         try std.testing.expect(!tight.refused);
     }
 }
+
+test "FloatPlan folds int literal inside DOUBLE expression at plan time without extra column" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fv = try a.alloc(f64, 64);
+    for (fv, 0..) |*v, i| v.* = @floatFromInt(i);
+    const cols = [_]Batch.Column{.{ .f64 = .{ .values = fv } }};
+    const batch: Batch = .{ .cols = &cols, .num_rows = 64 };
+    const lookup = [_]?usize{0};
+
+    var cf: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var one: ast.Expr = .{ .literal = .{ .i64 = 1 } };
+    var top: ast.Expr = .{ .binop = .{ .op = .add, .left = &cf, .right = &one, .result_type = .f64, .depth = 2 } };
+
+    var plan: FloatPlan = .{};
+    defer plan.deinit(a);
+    _ = (try plan.add(a, &batch, &lookup, &top)).?;
+    const vals = try plan.evaluate(a, &batch, &lookup);
+    // Node 1 is the int literal `1`, materialized directly as `.f64` (no extra widening allocation).
+    try std.testing.expect(vals[1] == .f64);
+    try std.testing.expectEqual(@as(f64, 1.0), vals[1].f64.values[0]);
+    try std.testing.expectEqual(@as(f64, 10.0), vals[2].f64.values[9]);
+}

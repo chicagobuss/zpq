@@ -171,9 +171,6 @@ pub const Program = struct {
     refs: []const ast.Ref,
     /// The bytes this program drew from the query's budget when it was made, held while the query is.
     charged: usize = 0,
-    /// Forced: the register evaluator (`regs.zig`) answers the aggregate arguments it admits, and the tree answers the
-    /// rest. Off by default, so automatic routing stays on the tree. It is read where the program is made (`attach`).
-    registers: bool = false,
     /// The reference: `FloatPlan`, `ExactPlan` and the exact tiles flatten the bound tree, as a tree with no program
     /// does, instead of planning from this program (`ZPQ_EXPR_PROGRAM_PLANS=0`). Read where the program is made.
     tree_plans: bool = false,
@@ -575,8 +572,7 @@ pub const Builder = struct {
     stats: Stats = .{},
     /// Set when the build stopped at a tree another program already owns.
     tied: bool = false,
-    /// What the program made records as `Program.registers`, and as `Program.tree_plans`.
-    registers: bool = false,
+    /// What the program made records as `Program.tree_plans`.
     tree_plans: bool = false,
     // Scratch of one lowering: the frames, and the node indices of finished operands.
     frames: std.ArrayList(Frame) = .empty,
@@ -1550,7 +1546,6 @@ pub const Builder = struct {
             .col_sets = try self.gpa.dupe(u32, self.col_starts.items),
             .refs = refs,
             .charged = if (self.budget != null) bytes else 0,
-            .registers = self.registers,
             .tree_plans = self.tree_plans,
         };
         return prog;

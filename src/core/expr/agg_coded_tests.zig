@@ -1745,3 +1745,102 @@ test "persistent float batches and SIMD VecF64Sum preserve cancellation, -0.0, >
         try testing.expect(std.math.isNan(got.accumulators.items[15 * calls.len + 0].sum_f.?.result()));
     }
 }
+
+test "foldFloatBatches admits checked INT and enforces cross-window first-fault parity" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const ra = arena_state.allocator();
+
+    const n = 256; // 4 windows at expr_batch_rows = 64
+    const space = 4;
+    const comp = try ra.alloc(u32, n);
+    const av = try ra.alloc(i64, n);
+    const bv = try ra.alloc(i64, n);
+    const dv = try ra.alloc(i64, n);
+    const fv = try ra.alloc(f64, n);
+    for (0..n) |i| {
+        comp[i] = @intCast(i % space);
+        av[i] = @intCast(i + 1);
+        bv[i] = @intCast((i % 7) + 1);
+        dv[i] = 1;
+        fv[i] = @floatFromInt(i);
+    }
+    const gids = [_]u32{ 0, 1, 2, 3 };
+    const cols = [_]Column{
+        .{ .i64 = .{ .values = av } },
+        .{ .i64 = .{ .values = bv } },
+        .{ .i64 = .{ .values = dv } },
+        .{ .f64 = .{ .values = fv } },
+    };
+    const lookup = [_]?usize{ 0, 1, 2, 3 };
+    const sel = try Sel.init(ra, n);
+    const batch: filter_eval.Batch = .{ .cols = &cols, .num_rows = n, .expr_batch_rows = 64 };
+
+    var ca: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    var cb: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    var cd: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    var cf: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var lit_two: expr_ast.Expr = .{ .literal = .{ .i64 = 2 } };
+    var lit_one: expr_ast.Expr = .{ .literal = .{ .i64 = 1 } };
+    var lit_half: expr_ast.Expr = .{ .literal = .{ .f64 = 0.5 } };
+    var a_div_d: expr_ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &ca, .right = &cd, .result_type = .i64, .int = .i64, .depth = 2 } };
+    var b_mul_b: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &cb, .right = &cb, .result_type = .i64, .int = .i64, .depth = 2 } };
+    const div_plus_mul: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &a_div_d, .right = &b_mul_b, .result_type = .i64, .int = .i64, .depth = 3 } };
+    const mul_plus_div: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &b_mul_b, .right = &a_div_d, .result_type = .i64, .int = .i64, .depth = 3 } };
+    var a_mul_2: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &ca, .right = &lit_two, .result_type = .i64, .int = .i64, .depth = 2 } };
+    const int_chain: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &a_mul_2, .right = &cb, .result_type = .i64, .int = .i64, .depth = 3 } };
+    var f_mul: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &cf, .right = &lit_half, .result_type = .f64, .depth = 2 } };
+    const dbl_plus_intlit: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &f_mul, .right = &lit_one, .result_type = .f64, .depth = 3 } };
+
+    // Clean mixed DOUBLE + INT matches foldGroupedCall bit-for-bit.
+    const mix_calls = [_]AggCall{
+        .{ .func = .sum, .arg = dbl_plus_intlit, .result = .f64, .where = null, .alias = "f" },
+        .{ .func = .sum, .arg = int_chain, .result = .i64, .where = null, .alias = "i" },
+    };
+    var want = agg.GroupTable.init(testing.allocator, 1 << 20);
+    defer want.deinit();
+    var got = agg.GroupTable.init(testing.allocator, 1 << 20);
+    defer got.deinit();
+    for (0..space) |g| {
+        const key = try std.fmt.allocPrint(ra, "g{d}", .{g});
+        _ = try want.getOrInsert(key, &mix_calls, 0);
+        _ = try got.getOrInsert(key, &mix_calls, 0);
+    }
+    for (mix_calls, 0..) |c, ai| {
+        try foldGroupedCall(ra, testing.allocator, want.accumulators.items, &gids, comp, space, ai, mix_calls.len, c, &batch, &lookup, &sel, &want);
+    }
+    try testing.expect(try foldFloatBatches(ra, testing.allocator, &got, &gids, comp, space, &mix_calls, &batch, &lookup, &sel));
+    for (0..space) |g| {
+        const wf = want.accumulators.items[g * 2 + 0].sum_f.?.result();
+        const gf = got.accumulators.items[g * 2 + 0].sum_f.?.result();
+        try testing.expectEqual(@as(u64, @bitCast(wf)), @as(u64, @bitCast(gf)));
+        try testing.expectEqual(want.accumulators.items[g * 2 + 1].sum_i, got.accumulators.items[g * 2 + 1].sum_i);
+    }
+
+    // Competing faults across windows: Window 1 (row 70) overflows b*b; Window 3 (row 200) divides by zero a//d.
+    bv[70] = std.math.maxInt(i64);
+    dv[200] = 0;
+
+    const FaultCase = struct { calls: []const AggCall, want: agg.Error };
+    const fcases = [_]FaultCase{
+        .{ .calls = &.{.{ .func = .sum, .arg = div_plus_mul, .result = .i64, .where = null, .alias = "x" }}, .want = error.DivisionByZero },
+        .{ .calls = &.{.{ .func = .sum, .arg = mul_plus_div, .result = .i64, .where = null, .alias = "x" }}, .want = error.IntegerOverflowMul },
+        .{
+            .calls = &.{
+                .{ .func = .sum, .arg = a_div_d, .result = .i64, .where = null, .alias = "x" },
+                .{ .func = .sum, .arg = b_mul_b, .result = .i64, .where = null, .alias = "y" },
+            },
+            .want = error.DivisionByZero,
+        },
+    };
+    for (fcases) |fc| {
+        var tbl = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer tbl.deinit();
+        for (0..space) |g| {
+            const key = try std.fmt.allocPrint(ra, "g{d}", .{g});
+            _ = try tbl.getOrInsert(key, fc.calls, 0);
+        }
+        try testing.expectError(fc.want, foldFloatBatches(ra, testing.allocator, &tbl, &gids, comp, space, fc.calls, &batch, &lookup, &sel));
+    }
+}

@@ -2812,3 +2812,101 @@ test "rank pilot handles cutoff ties, NULL keys, OFFSET, and variable-width stri
         }
     }
 }
+
+test "rank pilot does not prune an earlier row group whose best key equals a later pilot's cutoff" {
+    const gpa = std.testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const FileSink = struct {
+        fd: local_fs.fd_t,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const sink: *@This() = @ptrCast(@alignCast(ctx));
+            try local_fs.writeAll(sink.fd, bytes);
+        }
+    };
+    const path = try std.fmt.allocPrint(a, "{s}/pilot_later_tie.parquet", .{tmp.path});
+    const out_got = try std.fmt.allocPrint(a, "{s}/later_tie_got.jsonl", .{tmp.path});
+    const out_serial = try std.fmt.allocPrint(a, "{s}/later_tie_serial.jsonl", .{tmp.path});
+    {
+        const fd = try local_fs.createFile(path);
+        defer local_fs.close(fd);
+        var sink: FileSink = .{ .fd = fd };
+        var file = try consumer.AggregateFile.init(a, .{ .ctx = &sink, .write_fn = FileSink.write });
+        defer file.deinit();
+        const n_rgs: usize = 12;
+        const rg_rows: usize = 256;
+        const ids = try a.alloc(i64, rg_rows);
+        const k_vals = try a.alloc(i64, rg_rows);
+        const s_vals = try a.alloc([]const u8, rg_rows);
+        const cols = [_]@import("../core/expr/agg.zig").OutputCol{
+            .{ .name = "id", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = ids } } },
+            .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k_vals } } },
+            .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .logical_type = .STRING, .col = .{ .string = .{ .values = s_vals } } },
+        };
+        for (0..n_rgs) |rg| {
+            for (0..rg_rows) |i| {
+                ids[i] = @intCast(rg * rg_rows + i);
+                if (rg == 0) {
+                    // Earlier row group: best key equals RG 1's cutoff (k=50 / s="a050_tie"), so its tied rows
+                    // must beat RG 1's tied rows by input RowPos.
+                    k_vals[i] = if (i < 40) 50 else @intCast(200 + i);
+                    s_vals[i] = if (i < 40) "a050_tie" else try std.fmt.allocPrint(a, "b{d:0>3}_earlier", .{i});
+                } else if (rg == 1) {
+                    // Later row group ranked first (pilot): best=0, worst=50 -> prunes RG 2..11 (beyond=10,
+                    // pays(2, 12)), and sets s.cut = 50 / "a050_tie" == RG 0's best key.
+                    k_vals[i] = if (i < 30) @intCast(i) else 50;
+                    s_vals[i] = if (i < 30) try std.fmt.allocPrint(a, "a{d:0>3}", .{i}) else "a050_tie";
+                } else {
+                    k_vals[i] = @intCast(rg * 1000 + i);
+                    const pfx: u8 = @intCast('c' + rg - 2);
+                    s_vals[i] = try std.fmt.allocPrint(a, "{c}{d:0>3}_tail", .{ pfx, i });
+                }
+            }
+            try file.append(&cols, rg_rows, .SNAPPY, .{}, .{ .workers = 1 });
+        }
+        _ = try file.finish(&cols);
+    }
+
+    const serial_env_lines = [_:null]?[*:0]const u8{ "ZPQ_TOPN_GATHER=0", "ZPQ_ROWS_RUN=0" };
+    const serial_env: std.process.Environ = .{ .block = .{ .slice = &serial_env_lines } };
+    const inputs = [_][]const u8{path};
+    const k_key = [_]expr_ast.RowKey{.{ .expr = "k", .descending = false }};
+    const s_key = [_]expr_ast.RowKey{.{ .expr = "s", .descending = false }};
+    const Case = struct { keys: []const expr_ast.RowKey, limit: usize, offset: usize };
+    const cases = [_]Case{
+        .{ .keys = &k_key, .limit = 60, .offset = 0 },
+        .{ .keys = &k_key, .limit = 30, .offset = 30 },
+        .{ .keys = &s_key, .limit = 60, .offset = 0 },
+        .{ .keys = &s_key, .limit = 30, .offset = 30 },
+    };
+    for (cases) |tc| {
+        const topn: TopnCase = .{
+            .inputs = &inputs,
+            .select = "id, k, s",
+            .keys = tc.keys,
+            .limit = tc.limit,
+            .offset = tc.offset,
+        };
+        for ([_]usize{ 1, 16 }) |jobs| {
+            const serial = try topnMeasured(gpa, serial_env, topn, jobs, out_serial);
+            defer if (serial.out) |buf| gpa.free(buf);
+            const got = try topnMeasured(gpa, .empty, topn, jobs, out_got);
+            defer if (got.out) |buf| gpa.free(buf);
+            try std.testing.expect(serial.err == null);
+            try std.testing.expect(got.err == null);
+            try std.testing.expectEqual(@as(usize, 0), got.leaked);
+            try std.testing.expect(serial.paths.has(.row_heap));
+            try std.testing.expect(got.paths.has(.row_gather));
+            try std.testing.expectEqualStrings(serial.out.?, got.out.?);
+            // When OFFSET 30 skips RG 1's 30 strictly-smaller rows, all 30 returned tied rows must come from RG 0 (id 0..29).
+            if (tc.offset == 30) {
+                try std.testing.expect(std.mem.indexOf(u8, got.out.?, "\"id\":0,") != null);
+                try std.testing.expect(std.mem.indexOf(u8, got.out.?, "\"id\":286,") == null);
+            }
+        }
+    }
+}

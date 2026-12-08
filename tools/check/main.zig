@@ -464,13 +464,7 @@ pub fn main(init: std.process.Init) !void {
         const file = try loadFile(arena, text);
         for (file.cases) |c| try run.contracts.add(c.id, if (c.refuse) |r| .{ .refuses = r.@"error" } else .answers);
     };
-    // A file's fixtures carry its name, not its position in the list: a position shifts whenever a file is added, and a
-    // stale file left at an old position would match a new file's glob. The names share one directory, so they differ.
-    var keys = std.StringHashMap(void).init(arena);
-    for (case_files.items) |path| if ((try keys.getOrPut(std.fs.path.stem(path))).found_existing) {
-        std.debug.print("two case files are named {s}; their fixtures would share files\n", .{std.fs.path.stem(path)});
-        return error.DuplicateCaseFile;
-    };
+    try checkStems(arena, case_files.items);
     var ids = std.StringHashMap(void).init(arena);
     for (case_files.items) |path| {
         const key = std.fs.path.stem(path);
@@ -746,6 +740,24 @@ fn holdWorkDir(arena: std.mem.Allocator, io: std.Io, work: []const u8) !std.Io.F
 }
 
 // ---- fixtures
+
+/// A file's fixtures carry its name, not its position in the list: a position shifts whenever a file is added, and a
+/// stale file left at an old position would match a new file's glob. The names share one directory, so they differ, and
+/// none holds the '-' that joins a name to its fixture's (foo-bar's files would match foo's `bar-*` glob).
+fn checkStems(arena: std.mem.Allocator, paths: []const []const u8) !void {
+    var seen = std.StringHashMap(void).init(arena);
+    for (paths) |path| {
+        const stem = std.fs.path.stem(path);
+        if (std.mem.indexOfScalar(u8, stem, '-') != null) {
+            std.debug.print("case file {s}: a name with '-' could share files with another's fixtures\n", .{stem});
+            return error.CaseFileNameHasDash;
+        }
+        if ((try seen.getOrPut(stem)).found_existing) {
+            std.debug.print("two case files are named {s}; their fixtures would share files\n", .{stem});
+            return error.DuplicateCaseFile;
+        }
+    }
+}
 
 fn prepareFixtures(run: *Run, arena: std.mem.Allocator, file: File, key: []const u8) !std.StringHashMap([]const u8) {
     var out = std.StringHashMap([]const u8).init(arena);
@@ -1813,6 +1825,9 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
             }
         }
     }.ok;
+    expect(std.meta.isError(checkStems(arena, &.{"a/foo-bar.json"})), "a case file name with '-' is refused", &problems);
+    expect(std.meta.isError(checkStems(arena, &.{ "a/same.json", "b/same.json" })), "two case files with one name are refused", &problems);
+    expect(!std.meta.isError(checkStems(arena, &.{ "a/foo.json", "a/bar.json" })), "distinct plain names are accepted", &problems);
     // A glob fixture reaches only its own file's fixtures: a stale file another file left under the same position or
     // name does not match, whatever order the files run in.
     const glob_file = try loadFile(arena, "{\"fixtures\": [{\"name\": \"g\", \"glob\": \"t_*.parquet\"}], \"cases\": [{\"id\": \"glob\", \"same\": \"only its fixtures are read\"}]}");

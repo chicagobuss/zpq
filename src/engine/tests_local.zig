@@ -1941,6 +1941,92 @@ test "a hashed join build answers and refuses alike whether its probes read its 
     try std.testing.expect(answered > 0 and refused > 0);
 }
 
+/// An allocator over `backing` that answers every request to grow a block in place the same way, for a test of what a
+/// heap that can grow a block, and one that cannot, does to a query's draws.
+const GrowPolicy = struct {
+    backing: std.mem.Allocator,
+    grows: bool,
+
+    fn allocator(s: *GrowPolicy) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
+        return s.backing.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
+        return s.grows and s.backing.rawResize(memory, alignment, new_len, ret);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
+        return if (s.grows) s.backing.rawRemap(memory, alignment, new_len, ret) else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
+        s.backing.rawFree(memory, alignment, ret);
+    }
+};
+
+test "a join build's refusals do not depend on whether its heap can grow a block in place" {
+    const fact = "ci/fixtures/parquet/full_match.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fact, .{}) catch return error.SkipZigTest;
+    const sql_parser = @import("../core/expr/sql_parser.zig");
+    const engine_join = @import("join.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().copyFile(fact, tmp.dir, "dim.parquet", std.testing.io, .{});
+    var dim_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dim = try std.fmt.bufPrint(&dim_buf, "{s}/dim.parquet", .{tmp.path});
+    var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const out = try std.fmt.bufPrint(&out_buf, "{s}/out.parquet", .{tmp.path});
+    var sql_buf: [1024]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&sql_buf, "SELECT f.ts, sum(f.b) AS s FROM '{s}' f JOIN '{s}' d " ++
+        "ON f.ts = d.ts AND f.n = d.n GROUP BY f.ts", .{ fact, dim });
+    var answered: usize = 0;
+    var refused: usize = 0;
+    var budget: usize = 16 << 10;
+    while (budget <= 4 << 20) : (budget += budget / 2) {
+        var outcome: [2]?anyerror = undefined;
+        for (&outcome, [_]bool{ true, false }) |*got, grows| {
+            var policy: GrowPolicy = .{ .backing = std.testing.allocator, .grows = grows };
+            const gpa = policy.allocator();
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var schemas: engine_join.LocalSchemas = .{ .arena = arena };
+            defer schemas.deinit();
+            const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
+            std.Io.Dir.cwd().deleteFile(std.testing.io, out) catch {};
+            got.* = null;
+            if (runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+                .inputs = &.{fact},
+                .output = out,
+                .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+                .aggregate = pq.aggregate_str,
+                .filter = pq.filter_str,
+                .group_by = pq.group_by_str,
+                .select = pq.select_str,
+                .select_cols = pq.select_cols,
+                .result_order = pq.result_order,
+                .parallelism = 1,
+                .max_memory = budget,
+                .max_memory_explicit = budget,
+            })) |r| {
+                var done = r;
+                done.deinit(gpa);
+            } else |err| got.* = err;
+        }
+        try std.testing.expectEqual(outcome[0], outcome[1]);
+        if (outcome[0] == null) answered += 1 else refused += 1;
+    }
+    try std.testing.expect(answered > 0 and refused > 0);
+}
+
 test "a join's program is built from its final trees: trust, fetches and the group-join's copied calls" {
     const fact = "ci/fixtures/parquet/full_match.parquet"; // `ts` unique, `b` INT32, `n` INT64
     std.Io.Dir.cwd().access(std.testing.io, fact, .{}) catch return error.SkipZigTest;

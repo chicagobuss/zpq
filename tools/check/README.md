@@ -341,3 +341,27 @@ timing window (its `zpq-HOST-*` units, a bench or timing unit, a held inventory 
 
 The release tier is the GitHub native matrix: each runner builds the CLI as it ships and runs `cases/release.json`
 through it, and on Linux the shipped Lambda through the fake runtime (`zig build integration-bin`).
+
+## Stage-rewrite fuzzer (`fuzz_r.py`)
+
+`fuzz_r.py` generates queries for the stage rewrites (windows over derived tables and `QUALIFY`, tagged `UNION ALL`
+prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each through one zpq binary with
+`ZPQ_STAGE_REWRITE=1` against `=0`, in six cells: ndjson, Arrow and Parquet at `-j 1` and `-j 16`. Arrow and Parquet
+answers are compared as a logical table plus schema, never as bytes; NDJSON compares typed values (`1` and `1.0`
+differ). The same binary on both sides isolates what the rewrites change and cannot see a bug both paths share. It is
+not in a tier.
+
+```
+python3 tools/check/fuzz_r.py --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r7|special|crash]
+```
+
+It needs PyArrow and DuckDB (the Python modules). It builds its 14 fixtures with `fuzz_r_fixtures.py` (deterministic)
+into `DIR/fixtures` when they are missing, and writes `all.jsonl`, `findings.jsonl` and `summary.json`. Each child runs
+under `--timeout` (60 s). 25,000 queries take about 100 s on a 20-thread host. The exit status is 1 when anything
+outside the accepted classes differs.
+
+Differences carry a class: P0 `*_row_diff` and `*_order_diff`, P1 `*_schema*`, `*_nullability*` and
+`ndjson_type_diff`, P2 `regression_on_fail`, `refusal_drift_on_ok` and `exit_class_diff`. Three narrow classes are
+accepted and counted apart: `refusal_to_answer` (the baseline refuses and the rewrite's answer equals DuckDB's),
+`count_nullability` and `literal_format` (NDJSON that differs only in text). A cell that merely resembles one of them
+stays a finding.

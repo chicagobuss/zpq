@@ -1,0 +1,1392 @@
+#!/usr/bin/env python3
+"""Differential fuzzer for the stage-rewrite layer (R).
+
+Every generated query runs through one zpq binary twice, with `ZPQ_STAGE_REWRITE=1` and `=0`, in six cells: output
+format {ndjson, arrow, parquet} x `-j {1, 16}`. The rewrites are off by default, so the "on" side forces them. Each
+child runs under a timeout. Same-binary on/off isolates what the rewrites change; it cannot see a bug both paths share.
+
+Arrow and Parquet answers are compared as a logical table plus schema (names, types, nullability), never as bytes.
+NDJSON compares typed values, so `1` and `1.0`, `true` and `1`, `-0.0` and `0.0` differ. A difference is reported
+with its class and severity:
+
+  P0  `*_row_diff`, `*_order_diff`   a different row set, values or row order
+  P1  `*_schema*`, `*_nullability*`  a different column name, type or nullability; `ndjson_type_diff`; unreadable
+                                     output; crashes
+  P2  `regression_on_fail`           the rewrite fails where the baseline answers
+      `refusal_drift_on_ok`          the rewrite answers where the baseline refuses, and DuckDB cannot settle it
+                                     (it refuses too, or the rows are an arbitrary LIMIT cut)
+      `exit_class_diff`              both fail, with different exit classes
+
+Three classes are accepted, named and counted apart from the findings. Each is narrow and positively identified:
+
+  `refusal_to_answer`  the baseline refuses and the rewrite's answer has DuckDB's column names and rows (in order
+                       under an ORDER BY). Where DuckDB disagrees the cell is a P0 row or order diff or a P1 schema
+                       diff, not a P2.
+  `count_nullability`  Rule 4 arithmetic over `count(*)` is REQUIRED where the baseline says OPTIONAL
+  `literal_format`     NDJSON that differs only in text: every value has the same type and bits
+
+Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR]
+Needs PyArrow and DuckDB (the Python modules).
+"""
+
+import argparse
+import collections
+import concurrent.futures
+import datetime
+import decimal
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import duckdb
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
+
+pa.set_cpu_count(1)
+pa.set_io_thread_count(1)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAIN_FILES: List[str] = []
+WIDEN_FILES: List[str] = []
+EXTRA_FILES: List[str] = []
+CASE_FILE = ""
+SPECIAL_FILE = ""
+
+
+FIXTURES = ["main_a", "main_b", "skew_ties", "no_stats", "tiny_1row", "empty_a", "empty_0rg", "main_c_widen", "empty_c",
+            "extra_dict", "extra_plain", "extra_empty", "case_cols", "special_bin"]
+
+
+def configure(fix_dir: str) -> None:
+    """Point the generators at the fixtures in `fix_dir` (see `fuzz_r_fixtures.py`)."""
+    global MAIN_FILES, WIDEN_FILES, EXTRA_FILES, CASE_FILE, SPECIAL_FILE
+    path = lambda n: f"{fix_dir}/{n}.parquet"
+    MAIN_FILES = [path(n) for n in ("main_a", "main_b", "skew_ties", "no_stats", "tiny_1row", "empty_a", "empty_0rg")]
+    WIDEN_FILES = [path("main_c_widen"), path("empty_c")]
+    EXTRA_FILES = [path("extra_dict"), path("extra_plain"), path("extra_empty")]
+    CASE_FILE = path("case_cols")
+    SPECIAL_FILE = path("special_bin")
+
+
+ALL_MAIN_COLS = [
+    "id", "k_nn", "k_opt", "k_opt_nonull", "i32_nn", "i32_opt", "u32_nn",
+    "v_small", "v_opt", "v_huge", "v_extreme", "dec_nn", "dec_opt",
+    "f64_nn", "f64_opt", "f32_opt", "s_nn", "s_opt", "s_nul",
+    "dt_nn", "dt_opt", "ts_nn", "ts_opt", "b_nn", "b_opt", "kind", "zero_denom",
+]
+WIDEN_COMMON_COLS = [
+    "id", "k_nn", "k_opt", "k_opt_nonull", "i32_nn", "v_small", "v_opt",
+    "dec_nn", "f64_nn", "s_nn", "kind", "zero_denom",
+]
+ALL_EXTRA_COLS = [
+    "id", "i8_nn", "i16_nn", "i32_ext", "u8_nn", "u16_nn", "u64_nn",
+    "f32_nn", "f64_inf", "dec_s", "dec_m", "dec_w", "s_weird",
+    "all_null_i64", "all_null_str", "all_null_dec", "all_null_f64",
+]
+ALL_CASE_COLS = [
+    '"id"', '"ID"', '"k"', '"K"', '"v"', '"V"', '"s"', '"S"',
+    '"order"', '"select"', '"a""b"', '"x y"',
+    '"__zpq_bkt"', '"__zpq_cnt"', '"__zpq_g0"', '"__zpq_p0"',
+]
+
+TRACE_RE = re.compile(
+    r"^stage_plan: decision=(\S+) rule=(\S+) reason=(\S+) recognize_us=(\d+)$"
+)
+
+
+@dataclass
+class RunResult:
+    rc: int
+    stdout: bytes
+    stderr_clean: str
+    stdout_sha: str
+    err_class: str
+    decision: Optional[str] = None
+    rule: Optional[str] = None
+    reason: Optional[str] = None
+    timed_out: bool = False
+
+
+def classify_err(rc: int, stderr_clean: str, timed_out: bool) -> str:
+    if timed_out or rc == 124:
+        return "timeout_124"
+    if rc == 0:
+        return "ok"
+    if rc < 0 or rc >= 128:
+        return f"crash_sig_{rc}"
+    first_line = ""
+    for line in stderr_clean.splitlines():
+        s = line.strip()
+        if s:
+            first_line = s[:140]
+            break
+    if "panic:" in stderr_clean or "reached unreachable" in stderr_clean or "Segmentation fault" in stderr_clean:
+        return f"panic_{rc}:{first_line}"
+    if rc == 2:
+        return f"refusal_2:{first_line}"
+    if rc == 1:
+        return f"error_1:{first_line}"
+    return f"exit_{rc}:{first_line}"
+
+
+def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, rewrite_on: bool, timeout_s: int = 60) -> RunResult:
+    env = dict(os.environ)
+    env["ZPQ_STAGE_REWRITE"] = "1" if rewrite_on else "0"
+    env.pop("ZPQ_STAGE_TRACE", None)
+    if rewrite_on:
+        env["ZPQ_STAGE_TRACE"] = "1"
+    cmd = [zpq_bin, "query", "--query", sql, "--format", fmt, "-j", str(threads)]
+    timed_out = False
+    try:
+        # `run` kills the child when the timeout expires, so no hung zpq outlives its cell.
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout_s)
+        rc = proc.returncode
+        stdout = proc.stdout
+        stderr_raw = proc.stderr.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        rc = 124
+        stdout = b""
+        stderr_raw = "timeout"
+
+    decision = None
+    rule = None
+    reason = None
+    clean_lines = []
+    for line in stderr_raw.splitlines():
+        m = TRACE_RE.match(line.strip())
+        if m:
+            # The first trace line is the top-level decision.
+            if decision is None:
+                decision, rule, reason = m.group(1), m.group(2), m.group(3)
+        else:
+            clean_lines.append(line)
+    stderr_clean = "\n".join(clean_lines)
+    sha = hashlib.sha256(stdout).hexdigest()[:16]
+    return RunResult(
+        rc=rc,
+        stdout=stdout,
+        stderr_clean=stderr_clean,
+        stdout_sha=sha,
+        err_class=classify_err(rc, stderr_clean, timed_out),
+        decision=decision,
+        rule=rule,
+        reason=reason,
+        timed_out=timed_out,
+    )
+
+
+def val_key(v: Any, arrow_type: pa.DataType) -> Any:
+    """A hashable key that is equal exactly when two cells hold the same value, NaN and -0.0 included."""
+    if v is None:
+        return ("N",)
+    for check, fmt in ((pa.types.is_float64, "!d"), (pa.types.is_float32, "!f"), (pa.types.is_float16, "!e")):
+        if check(arrow_type):
+            v = float(v)
+            if math.isnan(v):
+                return ("NaN",)
+            return ("F", struct.pack(fmt, v))
+    return ("V", v)
+
+
+def compare_arrow_tables(t_on: pa.Table, t_off: pa.Table) -> Tuple[str, str]:
+    s_on = t_on.schema
+    s_off = t_off.schema
+    schema_diffs = []
+    null_diffs = []
+    if len(s_on) != len(s_off):
+        return "schema_diff", f"col_count {len(s_on)} vs {len(s_off)}"
+    for i in range(len(s_on)):
+        f1, f2 = s_on.field(i), s_off.field(i)
+        if f1.name != f2.name:
+            schema_diffs.append(f"col[{i}].name {f1.name!r} vs {f2.name!r}")
+        if f1.type != f2.type:
+            schema_diffs.append(f"col[{i}]({f1.name}).type {f1.type} vs {f2.type}")
+        if f1.nullable != f2.nullable:
+            null_diffs.append(f"col[{i}]({f1.name}).nullable {f1.nullable} vs {f2.nullable}")
+
+    if t_on.num_rows != t_off.num_rows:
+        return "row_diff", f"num_rows {t_on.num_rows} vs {t_off.num_rows}" + (
+            f"; schema: {schema_diffs + null_diffs}" if (schema_diffs or null_diffs) else ""
+        )
+
+    cols_on = [t_on.column(i).to_pylist() for i in range(len(s_on))]
+    cols_off = [t_off.column(i).to_pylist() for i in range(len(s_off))]
+    types_on = [s_on.field(i).type for i in range(len(s_on))]
+    types_off = [s_off.field(i).type for i in range(len(s_off))]
+
+    rows_on = [tuple(val_key(cols_on[c][r], types_on[c]) for c in range(len(s_on))) for r in range(t_on.num_rows)]
+    rows_off = [tuple(val_key(cols_off[c][r], types_off[c]) for c in range(len(s_off))) for r in range(t_off.num_rows)]
+
+    if rows_on != rows_off:
+        if collections.Counter(rows_on) == collections.Counter(rows_off):
+            return "order_diff", f"same multiset ({t_on.num_rows} rows) but different row order"
+        for r in range(t_on.num_rows):
+            if rows_on[r] != rows_off[r]:
+                raw_on = [cols_on[c][r] for c in range(len(s_on))]
+                raw_off = [cols_off[c][r] for c in range(len(s_off))]
+                return "row_diff", f"first diff at row {r}: on={raw_on!r} vs off={raw_off!r}"
+
+    if schema_diffs:
+        return "schema_diff", "; ".join(schema_diffs + null_diffs)
+    if null_diffs:
+        return "nullability_diff", "; ".join(null_diffs)
+    return "equal", ""
+
+
+def strict_key(v: Any) -> Any:
+    """A JSON value as a key that tells `1` from `1.0`, `true` from `1` and `-0.0` from `0.0`."""
+    if isinstance(v, bool):
+        return ("bool", v)
+    if isinstance(v, int):
+        return ("int", v)
+    if isinstance(v, float):
+        return ("float", "nan" if math.isnan(v) else struct.pack("!d", v))
+    if isinstance(v, dict):
+        return ("obj", tuple((k, strict_key(x)) for k, x in v.items()))
+    if isinstance(v, list):
+        return ("arr", tuple(strict_key(x) for x in v))
+    return (type(v).__name__, v)
+
+
+def compare_ndjson(b_on: bytes, b_off: bytes) -> Tuple[str, str]:
+    """`format_diff` means the same typed values in other text; `type_diff` the same numbers in other JSON types."""
+    if b_on == b_off:
+        return "equal", ""
+    l_on = b_on.splitlines()
+    l_off = b_off.splitlines()
+    if len(l_on) != len(l_off):
+        return "row_diff", f"ndjson lines {len(l_on)} vs {len(l_off)}"
+    try:
+        j_on = [json.loads(x) for x in l_on]
+        j_off = [json.loads(x) for x in l_off]
+    except Exception as e:
+        return "row_diff", f"ndjson bytes differ (parse err {e})"
+    for a, b in zip(j_on, j_off):
+        if list(a.keys()) != list(b.keys()):
+            return "schema_diff", f"ndjson keys {list(a.keys())!r} vs {list(b.keys())!r}"
+    k_on = [strict_key(r) for r in j_on]
+    k_off = [strict_key(r) for r in j_off]
+    if k_on == k_off:
+        return "format_diff", f"same typed values, other text: {l_on[0][:100]!r} vs {l_off[0][:100]!r}"
+    if j_on == j_off:
+        return "type_diff", f"equal numbers, other JSON types: {l_on[0][:100]!r} vs {l_off[0][:100]!r}"
+    if collections.Counter(k_on) == collections.Counter(k_off):
+        return "order_diff", f"ndjson same multiset ({len(l_on)} rows) but different row order"
+    for idx, (a, b) in enumerate(zip(k_on, k_off)):
+        if a != b:
+            return "row_diff", f"first diff line {idx}: on={l_on[idx][:140]!r} vs off={l_off[idx][:140]!r}"
+    return "row_diff", "ndjson differ"
+
+
+# Accepted classes. Each is narrow and identified by a positive check, never by the shape of the SQL alone: a cell that
+# merely looks like one stays a finding.
+
+def is_count_nullability(rule: Optional[str], kind: str, detail: str, sql: str) -> bool:
+    """`count_nullability`: Rule 4 arithmetic over `count(*)` is REQUIRED where the baseline says OPTIONAL."""
+    if rule != "count_only_single_partition_ntile" or kind != "nullability_diff":
+        return False
+    parts = [p.strip() for p in detail.split(";") if p.strip()]
+    if parts and all("nullable False vs True" in p for p in parts):
+        return bool(
+            re.search(r"count\s*\(\s*\*\s*\)\s*[\+\-\*/%]|[\+\-\*/%]\s*count\s*\(\s*\*\s*\)|-\s*count\s*\(\s*\*\s*\)", sql, re.I)
+        )
+    return False
+
+
+_duck = threading.local()
+DUCK_SECONDS = 60
+
+
+def duck_table(sql: str) -> Optional[pa.Table]:
+    """The query's answer from DuckDB, or None when DuckDB refuses it or runs out of time."""
+    con = getattr(_duck, "con", None)
+    if con is None:
+        con = _duck.con = duckdb.connect()
+        con.execute("SET threads=1")
+        con.execute("SET memory_limit='1GB'")
+    timer = threading.Timer(DUCK_SECONDS, con.interrupt)
+    timer.start()
+    try:
+        res = con.execute(sql)
+        return (res.to_arrow_table if hasattr(res, "to_arrow_table") else res.fetch_arrow_table)()
+    except Exception:
+        return None
+    finally:
+        timer.cancel()
+
+
+def canon(v: Any, floating: bool) -> Any:
+    """A cell as a key equal across the two engines' Python types. In a floating column numbers compare to 12
+    digits, whatever Python type the engine printed; elsewhere they compare exactly."""
+    if v is None:
+        return ("N",)
+    if isinstance(v, bool):
+        return ("B", v)
+    if floating and isinstance(v, str) and v in ("NaN", "Infinity", "-Infinity"):
+        v = float(v)  # NDJSON prints a non-finite double as a string
+    if isinstance(v, (int, float, decimal.Decimal)) or hasattr(v, "dtype"):
+        if floating:
+            v = float(v)
+            if math.isnan(v) or math.isinf(v):
+                return ("X", str(v))
+            return ("X", decimal.Decimal("%.12g" % v).normalize())
+        # NDJSON prints a DECIMAL as a JSON float: its shortest text is the exact decimal value.
+        return ("X", decimal.Decimal(repr(v) if isinstance(v, float) else v).normalize())
+    if isinstance(v, (bytes, bytearray)):
+        return ("Y", bytes(v))
+    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
+        return ("T", v.isoformat())
+    return ("S", str(v))
+
+
+def answer_table(fmt: str, data: bytes) -> Tuple[Optional[List[str]], List[tuple]]:
+    """The names and rows of an answer. NDJSON names a column only in a row, so a 0-row answer has None."""
+    if fmt == "ndjson":
+        rows = [json.loads(x) for x in data.splitlines()]
+        return (list(rows[0].keys()) if rows else None), [tuple(r.values()) for r in rows]
+    t = read_table(fmt, data)
+    return t.schema.names, list(zip(*[c.to_pylist() for c in t.columns]))
+
+
+def top_level_keywords(sql: str) -> set:
+    """`ORDER BY` and `LIMIT` outside every parenthesis and quote."""
+    out, depth, quote = [], 0, None
+    for ch in sql:
+        if quote:
+            if ch == quote:
+                quote = None
+            out.append(" ")
+        elif ch in "'\"":
+            quote = ch
+            out.append(" ")
+        elif ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")":
+            depth -= 1
+            out.append(" ")
+        else:
+            out.append(ch if depth == 0 else " ")
+    flat = re.sub(r"\s+", " ", "".join(out).upper())
+    return {k for k in ("ORDER BY", "LIMIT") if re.search(r"\b%s\b" % k, flat)}
+
+
+ORDER_SENSITIVE = {"row_number", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"}
+UNIQUE_KEYS = {"id", '"id"'}
+
+
+def tie_risk(sql: str) -> bool:
+    """Whether a window's result can depend on how rows tie, so that two correct engines may differ.
+
+    A window whose ORDER BY has no unique key (`id`) is at risk when it numbers rows, takes a neighbour or an end of
+    the frame, or runs a ROWS frame; a window with no ORDER BY at all is at risk when it numbers rows or takes one.
+    """
+    for m in re.finditer(r"(\w+)\s*\([^()]*\)\s+OVER\s*\(([^()]*)\)", sql, re.I):
+        func, spec = m.group(1).lower(), m.group(2)
+        order = re.search(r"\bORDER\s+BY\b(.*?)(?:\b(?:ROWS|RANGE|GROUPS)\b|$)", spec, re.I | re.S)
+        sensitive = func in ORDER_SENSITIVE or re.search(r"\bROWS\b", spec, re.I) is not None
+        if order is None:
+            if func in ORDER_SENSITIVE:
+                return True
+            continue
+        keys = {re.split(r"\s+", k.strip())[0].lower() for k in order.group(1).split(",") if k.strip()}
+        if sensitive and not keys & UNIQUE_KEYS:
+            return True
+    return False
+
+
+def judge_by_duckdb(sql: str, fmt: str, r_on: RunResult, r_off: RunResult) -> Tuple[str, str, str]:
+    """The baseline refused and the rewrite answered, so DuckDB decides. Returns (class, severity, detail):
+
+      corrupt output                          P1  {fmt}_corrupt_on
+      DuckDB refuses, runs out of time, or reads
+      the case_cols fixture (it folds case)   P2  refusal_drift_on_ok
+      other column names or count             P1  {fmt}_schema_diff
+      rows differ, LIMIT without ORDER BY,
+      or a window whose result depends on ties  P2  refusal_drift_on_ok (either engine's rows may be right)
+      rows differ                             P0  {fmt}_row_diff, or {fmt}_order_diff if only the order differs
+      same names and rows                     accepted refusal_to_answer, with names and rows from DuckDB's
+    """
+    drift = ("refusal_drift_on_ok", "P2", f"rewrite answered (rc=0) but baseline failed ({r_off.err_class})")
+    try:
+        names, rows = answer_table(fmt, r_on.stdout)
+    except Exception as e:
+        return f"{fmt}_corrupt_on", "P1", f"the rewrite's {fmt} does not parse: {e}"
+    # DuckDB reads `"V"` and `"v"` as one column, so the case_cols fixture cannot be checked against it.
+    ref = None if CASE_FILE in sql else duck_table(sql)
+    if ref is None:
+        return drift
+    want_names = ref.schema.names
+    ncols = len(rows[0]) if rows else None
+    if (names is not None and names != want_names) or (ncols is not None and ncols != len(want_names)):
+        return f"{fmt}_schema_diff", "P1", f"columns {names} vs DuckDB {want_names}"
+    floating = [pa.types.is_floating(f.type) for f in ref.schema]
+    got = [tuple(canon(v, floating[i]) for i, v in enumerate(row)) for row in rows]
+    want = [tuple(canon(v, floating[i]) for i, v in enumerate(row)) for row in zip(*[c.to_pylist() for c in ref.columns])]
+    keywords = top_level_keywords(sql)
+    ordered = "ORDER BY" in keywords
+    if (got == want) if ordered else (collections.Counter(got) == collections.Counter(want)):
+        return "refusal_to_answer", "ACCEPTED", f"off={r_off.err_class}"
+    if ("LIMIT" in keywords and not ordered) or tie_risk(sql):
+        return drift
+    detail = f"rows {len(got)} vs DuckDB {len(want)}"
+    if ordered and collections.Counter(got) == collections.Counter(want):
+        return f"{fmt}_order_diff", "P0", f"same rows as DuckDB, other order ({detail})"
+    return f"{fmt}_row_diff", "P0", f"rewrite answer differs from DuckDB ({detail})"
+
+
+def crashed(r: RunResult) -> bool:
+    return r.timed_out or r.rc < 0 or r.rc >= 128 or r.err_class.startswith("panic_")
+
+
+def compare_cell(sql: str, fmt: str, r_on: RunResult, r_off: RunResult) -> Tuple[str, str, str]:
+    """Returns (class, severity, detail). Severity `OK` is a match, `ACCEPTED` a named accepted class."""
+    if crashed(r_on):
+        return "crash_on", "P1", f"rewrite side crashed or timed out: {r_on.err_class} (baseline={r_off.err_class})"
+    if crashed(r_off):
+        return "crash_off", "P1", f"baseline crashed or timed out: {r_off.err_class} (rewrite={r_on.err_class})"
+
+    if r_on.rc != r_off.rc:
+        if r_on.rc == 0:
+            return judge_by_duckdb(sql, fmt, r_on, r_off)
+        if r_off.rc == 0:
+            return "regression_on_fail", "P2", f"rewrite failed ({r_on.err_class}) but baseline answered (rc=0)"
+        return "exit_class_diff", "P2", f"both failed with different rc: on={r_on.err_class} vs off={r_off.err_class}"
+
+    if r_on.rc != 0:
+        return "match", "OK", ""
+
+    if fmt == "ndjson":
+        if r_on.stdout == r_off.stdout:
+            return "match", "OK", ""
+        kind, detail = compare_ndjson(r_on.stdout, r_off.stdout)
+        if kind == "format_diff":
+            return "literal_format", "ACCEPTED", detail
+        if kind in ("schema_diff", "type_diff"):
+            return f"ndjson_{kind}", "P1", detail
+        return f"ndjson_{kind}", "P0", detail
+
+    # Arrow and Parquet: the logical table plus schema, never the container bytes.
+    try:
+        t_on = read_table(fmt, r_on.stdout)
+    except Exception as e:
+        return f"{fmt}_corrupt_on", "P1", f"pyarrow failed reading the rewrite's {fmt}: {e}"
+    try:
+        t_off = read_table(fmt, r_off.stdout)
+    except Exception as e:
+        return f"{fmt}_corrupt_off", "P1", f"pyarrow failed reading the baseline's {fmt}: {e}"
+    kind, detail = compare_arrow_tables(t_on, t_off)
+    if kind == "equal":
+        return "match", "OK", ""
+    if is_count_nullability(r_on.rule, kind, detail, sql):
+        return "count_nullability", "ACCEPTED", detail
+    if kind in ("schema_diff", "nullability_diff"):
+        return f"{fmt}_{kind}", "P1", detail
+    return f"{fmt}_{kind}", "P0", detail
+
+
+def read_table(fmt: str, data: bytes) -> pa.Table:
+    if fmt == "arrow":
+        return pa_ipc.open_stream(pa.BufferReader(data)).read_all()
+    return pq.read_table(pa.BufferReader(data))
+
+
+# ---------------------------------------------------------------------------
+# Generators
+# ---------------------------------------------------------------------------
+
+def col_kind_of(c: str) -> str:
+    cl = c.strip('"').lower()
+    if cl.startswith("s_") or cl in ("s", "kind", "select", "all_null_str"):
+        return "str"
+    if cl.startswith("f64") or cl.startswith("f32") or cl == "all_null_f64":
+        return "float"
+    if cl.startswith("b_"):
+        return "bool"
+    if cl.startswith("dt_"):
+        return "date"
+    if cl.startswith("ts_"):
+        return "ts"
+    if cl.startswith("dec_") or cl == "all_null_dec":
+        return "dec"
+    return "int"
+
+
+def rand_lit(rng: random.Random, kind: Optional[str] = None) -> str:
+    if kind is None:
+        kind = rng.choice(["int", "neg_int", "dec", "exp", "str", "bool", "null", "double_neg", "plus"])
+    if kind == "int":
+        return str(rng.choice([0, 1, 2, 3, 5, 7, 10, 42, 100, 9999999]))
+    if kind == "neg_int":
+        return str(rng.choice([-1, -2, -5, -10, -100]))
+    if kind == "dec":
+        return rng.choice(["0.00", "1.50", "-1.50", "2.000", "10.25", "999999999999.50"])
+    if kind == "exp":
+        return rng.choice(["1e2", "1.5e1", "2.5e-1", "-1e0"])
+    if kind == "str":
+        return rng.choice(["''", "'a'", "'b'", "'A'", "'it''s'", "'shared_prefix_'", "'x'", "'café'"])
+    if kind == "bool":
+        return rng.choice(["TRUE", "FALSE"])
+    if kind == "null":
+        return "NULL"
+    if kind == "double_neg":
+        return rng.choice(["- -1", "- -1.50", "-(-2)"])
+    if kind == "plus":
+        return rng.choice(["+1", "+0", "+2"])
+    return "1"
+
+
+def make_pred(rng: random.Random, col: str, col_kind: str) -> str:
+    ops = ["=", "<>", "<", "<=", ">", ">=", "IN", "IS_NULL", "IS_NOT_NULL", "NOT"]
+    ops += ["BETWEEN", "MOD", "LIKE", "CASE", "COALESCE", "CONST"]
+    op = rng.choice(ops)
+    if op == "CONST":
+        # A predicate that reads no column: a rewrite may push it below a window or fold it into a branch.
+        return rng.choice(["1 = 2", "1 = 1", "'a' = 'b'", "1 < 0", "NULL IS NOT NULL"])
+    if col_kind == "str":
+        if op == "LIKE":
+            pat = rng.choice(["'a%'", "'shared%'", "''", "'%1'", "'it''%'"])
+            return f"{col} LIKE {pat}"
+        if op == "IN":
+            return f"{col} IN ('', 'a', 'b', 'it''s', 'café')"
+        if op == "BETWEEN":
+            return f"{col} BETWEEN '' AND 'm'"
+        if op == "IS_NULL":
+            return f"{col} IS NULL"
+        if op == "IS_NOT_NULL":
+            return f"{col} IS NOT NULL"
+        if op == "NOT":
+            return f"NOT ({col} = 'a')"
+        if op == "COALESCE":
+            return f"COALESCE({col}, 'z') <> ''"
+        cmp_op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+        rhs_s = rng.choice(["''", "'a'", "'b'", "'it''s'", "'A'", "'café'"])
+        return f"{col} {cmp_op} {rhs_s}"
+    if col_kind == "float":
+        if op == "IS_NULL":
+            return f"{col} IS NULL"
+        if op == "IS_NOT_NULL":
+            return f"{col} IS NOT NULL"
+        if op == "NOT":
+            return f"NOT ({col} = 0.0)"
+        cmp_op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+        return f"{col} {cmp_op} {rng.choice(['0.0', '-0.0', '1.5', '-1.5', '2.0'])}"
+    if col_kind == "bool":
+        return rng.choice([f"{col} = TRUE", f"{col} = FALSE", f"{col} IS NULL", f"{col} IS NOT NULL", f"NOT {col}"])
+    if col_kind in ("date", "ts"):
+        if op == "IS_NULL":
+            return f"{col} IS NULL"
+        if col_kind == "date" and rng.random() < 0.5:
+            return f"{col} {rng.choice(['=', '<', '>='])} DATE '2024-01-15'"
+        return f"{col} IS NOT NULL"
+    # numeric
+    if op == "IN":
+        vals = ", ".join(str(rng.choice([-2, -1, 0, 1, 2, 3, 5])) for _ in range(rng.randint(1, 3)))
+        if rng.random() < 0.2:
+            vals += ", NULL"
+        neg = "NOT " if rng.random() < 0.3 else ""
+        return f"{col} {neg}IN ({vals})"
+    if op == "BETWEEN":
+        lo = rng.choice([-3, -1, 0, 1])
+        hi = lo + rng.choice([0, 2, 5, 50])
+        neg = "NOT " if rng.random() < 0.25 else ""
+        return f"{col} {neg}BETWEEN {lo} AND {hi}"
+    if op == "IS_NULL":
+        return f"{col} IS NULL"
+    if op == "IS_NOT_NULL":
+        return f"{col} IS NOT NULL"
+    if op == "MOD" and col_kind == "int":
+        d = rng.choice([2, 3, 5, 0, -1])
+        return f"{col} % {d} = {rng.choice([-1, 0, 1])}"
+    if op == "NOT":
+        return f"NOT ({col} = {rng.choice([-1, 0, 1, 2])})"
+    if op == "CASE":
+        return f"(CASE WHEN {col} > 0 THEN 1 ELSE 0 END) = {rng.choice([0, 1])}"
+    if op == "COALESCE":
+        return f"COALESCE({col}, -99) >= {rng.choice([-99, 0, 1])}"
+    cmp_op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+    rhs = rng.choice(["-2", "-1", "0", "1", "2", "3", "10", "50"])
+    if rng.random() < 0.06:
+        rhs = rand_lit(rng, rng.choice(["dec", "exp", "double_neg", "plus"]))
+    return f"{col} {cmp_op} {rhs}"
+
+
+def wrap_envelope(rng: random.Random, inner: str, outer_sel: str, outer_where: str = "", outer_tail: str = "") -> str:
+    use_cte = rng.random() < 0.5
+    alias = rng.choice(["", " s", " AS u", ' AS "Sub"', " AS w"])
+    wh = f" WHERE {outer_where}" if outer_where else ""
+    if use_cte:
+        cname = rng.choice(["c", "w", "u", '"Cte"', '"select"'])
+        sub_al = rng.choice(["", " AS s", ' AS "T"']) if rng.random() < 0.35 else ""
+        return f"WITH {cname} AS ({inner}) SELECT {outer_sel} FROM {cname}{sub_al}{wh}{outer_tail}"
+    return f"SELECT {outer_sel} FROM ({inner}){alias}{wh}{outer_tail}"
+
+
+def rand_win_call(rng: random.Random, part_cols: List[str], ord_cols: List[str], val_cols: List[str], allow_frame: bool = True) -> str:
+    fn = rng.choice([
+        "row_number", "rank", "dense_rank", "ntile",
+        "sum", "count", "min", "max", "avg",
+        "lag", "lead", "first_value", "last_value", "nth_value",
+        "percent_rank", "cume_dist",
+    ])
+    if fn in ("row_number", "rank", "dense_rank", "percent_rank", "cume_dist"):
+        call = f"{fn}()"
+    elif fn == "ntile":
+        call = f"ntile({rng.choice([1, 2, 3, 4, 7])})"
+    elif fn == "count":
+        call = rng.choice(["count(*)", f"count({rng.choice(val_cols)})"])
+    elif fn in ("sum", "avg"):
+        call = f"{fn}({rng.choice(val_cols)})"
+    elif fn in ("lag", "lead"):
+        vc = rng.choice(val_cols)
+        r = rng.random()
+        if r < 0.3:
+            call = f"{fn}({vc}, {rng.choice([1, 2])}, {rng.choice(['NULL', '0', '-1'])})"
+        elif r < 0.6:
+            call = f"{fn}({vc}, {rng.choice([1, 2])})"
+        else:
+            call = f"{fn}({vc})"
+    elif fn == "nth_value":
+        call = f"nth_value({rng.choice(val_cols)}, {rng.choice([1, 2])})"
+    else:
+        call = f"{fn}({rng.choice(val_cols)})"
+
+    parts = []
+    if part_cols:
+        parts.append("PARTITION BY " + ", ".join(part_cols))
+    if ord_cols:
+        oterms = []
+        for oc in ord_cols:
+            d = rng.choice(["", " ASC", " DESC"])
+            nl = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.25 else ""
+            oterms.append(f"{oc}{d}{nl}")
+        parts.append("ORDER BY " + ", ".join(oterms))
+    if allow_frame and fn in ("sum", "count", "min", "max", "avg", "first_value", "last_value", "nth_value") and rng.random() < 0.35:
+        frame = rng.choice([
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+            "ROWS BETWEEN CURRENT ROW AND CURRENT ROW",
+            "ROWS UNBOUNDED PRECEDING",
+        ])
+        parts.append(frame)
+    return f"{call} OVER ({' '.join(parts)})"
+
+
+def pick_table_and_cols(rng: random.Random):
+    r = rng.random()
+    if r < 0.16:
+        return CASE_FILE, ['"k"', '"K"', '"order"', '"a""b"', '"s"', '"S"'], ['"id"', '"ID"', '"v"', '"V"'], ['"v"', '"V"', '"order"'], "case"
+    if r < 0.36:
+        return rng.choice(EXTRA_FILES), ["i8_nn", "i16_nn", "i32_ext", "u8_nn", "u64_nn", "f32_nn", "f64_inf", "s_weird", "all_null_i64"], ["id", "i8_nn", "i16_nn"], ["i8_nn", "i16_nn", "dec_s", "dec_m", "f32_nn", "all_null_i64"], "extra"
+    return rng.choice(MAIN_FILES), ["k_nn", "k_opt", "k_opt_nonull", "i32_nn", "s_nn", "b_nn", "f64_nn", "dt_nn"], ["id", "v_small", "s_nn", "k_opt"], ["v_small", "v_opt", "i32_nn", "k_nn", "dec_nn", "f64_opt", "v_extreme"], "main"
+
+
+def gen_rule1_derived(rng: random.Random) -> Tuple[str, str]:
+    fpath, p_pool, o_pool, v_pool, tkind = pick_table_and_cols(rng)
+    pcols = rng.sample(p_pool, rng.randint(1, 2))
+    ocols = [rng.choice(o_pool)]
+    p0 = pcols[0]
+
+    use_part_expr = tkind == "main" and col_kind_of(p0) == "int" and rng.random() < 0.12
+    if use_part_expr:
+        p0_expr = rng.choice([f"{p0} % 3", f"COALESCE({p0}, -1)", "1"])
+        p0_out = rng.choice(["p_key", '"Part"'])
+        inner_items = [f"{p0_expr} AS {p0_out}"]
+        part_target = p0_expr
+    else:
+        p0_out = p0
+        if rng.random() < 0.3:
+            p0_out = rng.choice(["pk0", '"PartKey"', '"p""k"'])
+            inner_items = [f"{p0} AS {p0_out}"]
+        else:
+            inner_items = [p0]
+        part_target = p0
+    out_names = [p0_out]
+
+    extra_col = ocols[0]
+    if extra_col.strip('"').lower() != p0_out.strip('"').lower():
+        inner_items.append(extra_col)
+        out_names.append(extra_col)
+    if len(pcols) > 1 and pcols[1].strip('"').lower() not in {x.strip('"').lower() for x in out_names}:
+        inner_items.append(pcols[1])
+        out_names.append(pcols[1])
+
+    n_wins = rng.choice([1, 1, 2])
+    win_aliases = []
+    for wi in range(n_wins):
+        w_parts = [part_target] + (pcols[1:] if wi == 0 and len(pcols) > 1 and not use_part_expr else [])
+        w_call = rand_win_call(rng, w_parts, ocols, v_pool)
+        wa = f"w{wi}" if rng.random() < 0.7 else rng.choice(['"rn"', '"Rank"', '"w""0"'])
+        if wa.strip('"').lower() in {x.strip('"').lower() for x in out_names}:
+            wa = f"win_{wi}"
+        inner_items.append(f"{w_call} AS {wa}")
+        out_names.append(wa)
+        win_aliases.append(wa)
+
+    in_where = ""
+    if rng.random() < 0.4:
+        wc = rng.choice([p0, ocols[0]])
+        p1 = make_pred(rng, wc, col_kind_of(wc))
+        if rng.random() < 0.25:
+            p2 = make_pred(rng, ocols[0], col_kind_of(ocols[0]))
+            in_where = f" WHERE ({p1} OR {p2})"
+        else:
+            in_where = f" WHERE {p1}"
+
+    inner = f"SELECT {', '.join(inner_items)} FROM '{fpath}'{in_where}"
+
+    p_kind = "int" if use_part_expr else col_kind_of(p0)
+    conjs = [make_pred(rng, p0_out, p_kind)]
+    if rng.random() < 0.55:
+        conjs.append(f"{win_aliases[0]} <= {rng.choice([1, 2, 3, 5])}")
+    if rng.random() < 0.25:
+        c2 = make_pred(rng, p0_out, p_kind)
+        conjs[0] = f"({conjs[0]} OR {c2})" if rng.random() < 0.5 else conjs[0]
+        if rng.random() < 0.5:
+            conjs.append(c2)
+    outer_where = " AND ".join(conjs)
+
+    if rng.random() < 0.05 and len(out_names) >= 2:
+        outer_sel = f"{out_names[0]} AS {out_names[1]}, {out_names[1]} AS {out_names[0]}"
+        if len(out_names) > 2:
+            outer_sel += ", " + ", ".join(out_names[2:])
+    elif rng.random() < 0.18:
+        outer_sel = ", ".join(out_names) + f", CAST({win_aliases[0]} AS DOUBLE) AS w_dbl"
+    else:
+        outer_sel = ", ".join(out_names)
+
+    tail = ""
+    if rng.random() < 0.8:
+        ord_items = [f"{out_names[0]} {rng.choice(['ASC', 'DESC'])}"]
+        if len(out_names) > 1:
+            ord_items.append(f"{out_names[1]} ASC")
+        ord_items.append(f"{win_aliases[0]} ASC")
+        tail += " ORDER BY " + ", ".join(ord_items)
+    if rng.random() < 0.45:
+        tail += f" LIMIT {rng.choice([0, 1, 5, 10])}"
+        if rng.random() < 0.35:
+            tail += f" OFFSET {rng.choice([0, 1, 3])}"
+
+    return "gen_r1_derived", wrap_envelope(rng, inner, outer_sel, outer_where, tail)
+
+
+def gen_rule1_qualify(rng: random.Random) -> Tuple[str, str]:
+    fpath, p_pool, o_pool, v_pool, _ = pick_table_and_cols(rng)
+    p0 = rng.choice(p_pool)
+    o0 = rng.choice(o_pool)
+
+    use_inline = rng.random() < 0.3
+    sel_items = [p0]
+    if o0.strip('"').lower() != p0.strip('"').lower():
+        sel_items.append(o0)
+    win1 = rand_win_call(rng, [p0], [o0], v_pool)
+    w_alias = rng.choice(["rn", '"rn"', '"Rank"'])
+    if not use_inline:
+        sel_items.append(f"{win1} AS {w_alias}")
+    if rng.random() < 0.35:
+        win2 = rand_win_call(rng, [p0], [o0], v_pool)
+        sel_items.append(f"{win2} AS w2")
+
+    in_where = ""
+    if rng.random() < 0.35:
+        in_where = f" WHERE {make_pred(rng, o0, col_kind_of(o0))}"
+
+    p_pred = make_pred(rng, p0, col_kind_of(p0))
+    if use_inline:
+        q_conjs = [f"{win1} <= {rng.choice([1, 2, 3])}", p_pred]
+    else:
+        q_conjs = [f"{w_alias} <= {rng.choice([1, 2, 3])}", p_pred] if rng.random() < 0.8 else [p_pred]
+    rng.shuffle(q_conjs)
+    qualify = " AND ".join(q_conjs)
+
+    tail = ""
+    if rng.random() < 0.8:
+        if not use_inline and rng.random() < 0.35:
+            tail += f" ORDER BY {w_alias} {rng.choice(['ASC', 'DESC'])}, {p0}, {o0}"
+        else:
+            tail += f" ORDER BY {p0} {rng.choice(['ASC', 'DESC'])}, {o0}"
+    if rng.random() < 0.45:
+        tail += f" LIMIT {rng.choice([0, 1, 5, 10])}"
+        if rng.random() < 0.3:
+            tail += f" OFFSET {rng.choice([1, 2])}"
+
+    semi = ";" if rng.random() < 0.1 else ""
+    cmt = "/* q */ " if rng.random() < 0.1 else ""
+    return "gen_r1_qualify", f"{cmt}SELECT {', '.join(sel_items)} FROM '{fpath}'{in_where} QUALIFY {qualify}{tail}{semi}"
+
+
+def gen_rule2_union(rng: random.Random) -> Tuple[str, str]:
+    n_branches = rng.choice([2, 2, 2, 3, 4])
+    r = rng.random()
+    if r < 0.15:
+        files = [CASE_FILE for _ in range(n_branches)]
+        gb_pool = ['"k"', '"K"', '"order"', '"s"']
+        agg_pool = ['"v"', '"V"', '"order"', '"a""b"']
+    elif r < 0.35:
+        files = [rng.choice(EXTRA_FILES) for _ in range(n_branches)]
+        gb_pool = ["i8_nn", "i16_nn", "u8_nn", "s_weird", "all_null_i64"]
+        agg_pool = ["i8_nn", "i16_nn", "i32_ext", "u64_nn", "f32_nn", "f64_inf", "dec_s", "dec_m", "dec_w", "all_null_i64", "all_null_dec", "all_null_str"]
+    elif r < 0.50:
+        files = [rng.choice(MAIN_FILES), rng.choice(WIDEN_FILES)] + [rng.choice(MAIN_FILES + WIDEN_FILES) for _ in range(n_branches - 2)]
+        gb_pool = ["k_nn", "k_opt", "k_opt_nonull", "s_nn", "kind"]
+        agg_pool = ["v_small", "v_opt", "i32_nn", "dec_nn", "f64_nn", "s_nn"]
+    else:
+        files = [rng.choice(MAIN_FILES) for _ in range(n_branches)]
+        gb_pool = ["k_nn", "k_opt", "k_opt_nonull", "i32_nn", "s_nn", "b_nn", "kind", "dt_nn"]
+        agg_pool = ["v_small", "v_opt", "i32_nn", "i32_opt", "dec_nn", "dec_opt", "v_huge", "f64_opt", "s_nn", "dt_opt", "ts_opt", "b_opt", "u32_nn"]
+
+    tag_kind = rng.choice(["str", "int", "neg_int", "float", "dup_near_miss"])
+    if tag_kind == "str":
+        tags = [f"'br_{i}'" for i in range(n_branches)]
+        if rng.random() < 0.2:
+            tags[0] = "''"
+            tags[1] = "'it''s'"
+    elif tag_kind == "int":
+        tags = [str(i + 1) for i in range(n_branches)]
+    elif tag_kind == "neg_int":
+        tags = [str(-(i + 1)) for i in range(n_branches)]
+    elif tag_kind == "float":
+        tags = [f"{i + 1}.5" for i in range(n_branches)]
+    else:
+        tags = rng.choice([["1", "01"], ["NULL", "'b'"], ["1", "'1'"], ["TRUE", "FALSE"]])
+        tags = (tags + ["'e1'", "'e2'"])[:n_branches]
+
+    tag_name = rng.choice(["tag", "src", "kind", '"Tag"', '"order"', '"__zpq_g0"'])
+    n_non_tag_gb = rng.choice([0, 0, 1, 1, 2])
+    gks: List[str] = []
+    used_l = {tag_name.strip('"').lower()}
+    for c in rng.sample(gb_pool, min(len(gb_pool), n_non_tag_gb + 2)):
+        if len(gks) >= n_non_tag_gb:
+            break
+        if c.strip('"').lower() not in used_l:
+            gks.append(c)
+            used_l.add(c.strip('"').lower())
+
+    val_col = rng.choice(agg_pool)
+    if val_col.strip('"').lower() in used_l:
+        val_col = "id"
+
+    tag_pos_last = rng.random() < 0.25
+    use_mod_gk = len(gks) == 1 and col_kind_of(gks[0]) == "int" and rng.random() < 0.15
+    branches = []
+    for bi in range(n_branches):
+        tag_item = f"{tags[bi]} AS {tag_name}"
+        gk_items = [f"{gks[0]} % 3 AS gkey"] if use_mod_gk else list(gks)
+        val_item = f"NULL AS {val_col}" if (rng.random() < 0.04) else val_col
+        b_items = (gk_items + [val_item, tag_item]) if tag_pos_last else ([tag_item] + gk_items + [val_item])
+        bw = ""
+        if rng.random() < 0.35:
+            wc = gks[0] if gks else "id"
+            bw = f" WHERE {make_pred(rng, wc, col_kind_of(wc))}"
+        branches.append(f"SELECT {', '.join(b_items)} FROM '{files[bi]}'{bw}")
+
+    gk_outs = ["gkey"] if use_mod_gk else list(gks)
+    inner = " UNION ALL ".join(branches)
+
+    outer_where = ""
+    if rng.random() < 0.25:
+        if rng.random() < 0.4:
+            outer_where = rng.choice([f"{tag_name} = {tags[0]}", f"{tag_name} <> {tags[0]}"])
+        elif gk_outs and not use_mod_gk:
+            outer_where = make_pred(rng, gk_outs[0], col_kind_of(gks[0]))
+        else:
+            outer_where = make_pred(rng, val_col, col_kind_of(val_col))
+
+    agg_specs = []
+    agg_aliases = []
+    chosen_aggs = rng.sample(["count_star", "count_col", "sum", "min", "max"], rng.randint(1, 3))
+    for ai, ak in enumerate(chosen_aggs):
+        al = rng.choice([f"agg{ai}", f'"Agg{ai}"', '"order"' if ai == 0 else f"m{ai}"])
+        if al.strip('"').lower() in (used_l | {g.strip('"').lower() for g in gk_outs} | {a[1].strip('"').lower() for a in agg_aliases}):
+            al = f"agg_{ai}"
+        if ak == "count_star":
+            agg_specs.append(f"COUNT(*) AS {al}")
+        elif ak == "count_col":
+            agg_specs.append(f"COUNT({val_col}) AS {al}")
+        elif ak == "sum":
+            agg_specs.append(f"SUM({val_col}) AS {al}")
+        elif ak == "min":
+            agg_specs.append(f"MIN({val_col}) AS {al}")
+        elif ak == "max":
+            agg_specs.append(f"MAX({val_col}) AS {al}")
+        agg_aliases.append((ak, al))
+
+    gb_cols = ([tag_name] + gk_outs) if rng.random() < 0.7 else (gk_outs + [tag_name])
+    proj_gb = gb_cols if rng.random() < 0.85 else gk_outs
+    outer_sel = ", ".join(proj_gb + agg_specs)
+    tail = f" GROUP BY {', '.join(gb_cols)}"
+
+    if rng.random() < 0.4:
+        h_parts = []
+        if rng.random() < 0.7:
+            h_parts.append(f"COUNT(*) > {rng.choice([0, 1, 5, 20])}")
+        if rng.random() < 0.35 and col_kind_of(val_col) in ("int", "dec"):
+            h_parts.append(f"SUM({val_col}) >= {rng.choice([-100, 0, 10])}")
+        if rng.random() < 0.2:
+            h_parts.append(f"{tag_name} = {tags[0]}")
+        if h_parts:
+            tail += " HAVING " + " AND ".join(h_parts)
+
+    if rng.random() < 0.85:
+        ord_parts = []
+        if rng.random() < 0.45:
+            ord_parts.append(f"{agg_aliases[0][1]} {rng.choice(['ASC', 'DESC'])}")
+        for gc in gb_cols:
+            d = rng.choice(["ASC", "DESC"])
+            nl = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.25 else ""
+            ord_parts.append(f"{gc} {d}{nl}")
+        tail += " ORDER BY " + ", ".join(ord_parts)
+    if rng.random() < 0.45:
+        tail += f" LIMIT {rng.choice([0, 1, 3, 8, 20])}"
+        if rng.random() < 0.4:
+            tail += f" OFFSET {rng.choice([0, 1, 2, 5])}"
+
+    return "gen_r2_union", wrap_envelope(rng, inner, outer_sel, outer_where, tail)
+
+
+def gen_rule3_prefix(rng: random.Random) -> Tuple[str, str]:
+    r = rng.random()
+    if r < 0.16:
+        fpath = CASE_FILE
+        lead = rng.choice(['"id"', '"ID"', '"k"', '"K"', '"order"', '"a""b"', '"s"'])
+        tie = rng.choice(['"id"', '"ID"', '"v"', '"V"'])
+        vcols = ['"v"', '"V"', '"order"']
+    elif r < 0.38:
+        fpath = rng.choice(EXTRA_FILES)
+        lead = rng.choice(["id", "i8_nn", "i16_nn", "i32_ext", "s_weird"])
+        tie = rng.choice(["id", "i8_nn", "i16_nn"])
+        vcols = ["i8_nn", "i16_nn", "id"]
+    else:
+        fpath = rng.choice(MAIN_FILES)
+        lead_pool = ["id", "k_nn", "k_opt_nonull", "i32_nn", "v_small", "v_extreme", "s_nn"]
+        lead_pool.append("s_nul")
+        lead = rng.choice(lead_pool)
+        tie = rng.choice(["id", "v_small", "i32_nn"])
+        vcols = ["v_small", "v_opt", "i32_nn", "k_nn"]
+
+    lead_desc = rng.random() < 0.5
+    dir_s = "DESC" if lead_desc else "ASC"
+    wrapped = rng.random() < 0.5
+    partitioned = rng.random() < 0.55
+
+    if partitioned:
+        win = rand_win_call(rng, [lead], [tie], vcols, allow_frame=True)
+    else:
+        fn = rng.choice(["row_number", "rank", "dense_rank", "first_value", "lag", "sum", "count", "min", "max"])
+        if fn in ("row_number", "rank", "dense_rank"):
+            call = f"{fn}()"
+        elif fn == "count":
+            call = rng.choice(["count(*)", f"count({rng.choice(vcols)})"])
+        elif fn == "lag":
+            call = rng.choice([f"lag({rng.choice(vcols)})", f"lag({rng.choice(vcols)}, 2, -1)"])
+        else:
+            call = f"{fn}({rng.choice(vcols)})"
+        frame = ""
+        if fn in ("sum", "count", "min", "max") and rng.random() < 0.45:
+            frame = " " + rng.choice([
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                "ROWS BETWEEN CURRENT ROW AND CURRENT ROW",
+                "RANGE BETWEEN CURRENT ROW AND CURRENT ROW",
+                "ROWS UNBOUNDED PRECEDING",
+            ])
+        ord_clause = f"{lead} {dir_s}" + (f", {tie} ASC" if tie != lead and rng.random() < 0.7 else "")
+        win = f"{call} OVER (ORDER BY {ord_clause}{frame})"
+
+    in_where = ""
+    if rng.random() < 0.4:
+        in_where = f" WHERE {make_pred(rng, tie, col_kind_of(tie))}"
+
+    w_alias = rng.choice(["w1", '"rn"', '"Rank"'])
+    sel_cols = [lead] + ([tie] if tie != lead else []) + [f"{win} AS {w_alias}"]
+    if rng.random() < 0.25 and partitioned:
+        win2 = rand_win_call(rng, [lead], [tie], vcols, allow_frame=False)
+        sel_cols.append(f"{win2} AS w2")
+
+    lim = rng.choice([1, 3, 5, 10, 25])
+    off = rng.choice([0, 0, 1, 3, 20, 200])
+    lim_s = f" LIMIT {lim}" + (f" OFFSET {off}" if off > 0 else "")
+    nl_s = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.2 else ""
+
+    if rng.random() < 0.18:
+        ord_tail = f" ORDER BY {lead} {dir_s}{nl_s}{lim_s}"
+    else:
+        ord_tail = f" ORDER BY {lead} {dir_s}{nl_s}" + (f", {tie} ASC" if tie != lead else "") + f", {w_alias} ASC{lim_s}"
+
+    if wrapped:
+        inner = f"SELECT {', '.join(sel_cols)} FROM '{fpath}'{in_where}"
+        out_cols = [lead] + ([tie] if tie != lead else []) + [w_alias]
+        return "gen_r3_wrapped", wrap_envelope(rng, inner, ", ".join(out_cols), "", ord_tail)
+    return "gen_r3_bare", f"SELECT {', '.join(sel_cols)} FROM '{fpath}'{in_where}{ord_tail}"
+
+
+def gen_rule4_ntile(rng: random.Random) -> Tuple[str, str]:
+    r = rng.random()
+    if r < 0.15:
+        fpath = CASE_FILE
+        ord_col = rng.choice(['"id"', '"ID"', '"k"', '"K"', '"order"'])
+        wc = '"k"'
+    elif r < 0.35:
+        fpath = rng.choice(EXTRA_FILES)
+        ord_col = rng.choice(["id", "i8_nn", "u64_nn", "f64_inf", "dec_w", "s_weird", "all_null_i64"])
+        wc = "i8_nn"
+    else:
+        fpath = rng.choice(MAIN_FILES)
+        ord_col = rng.choice(["id", "k_nn", "k_opt", "s_nn", "f64_opt", "dec_opt", "dt_opt", "ts_opt", "b_opt", "u32_nn"])
+        wc = rng.choice(["k_nn", "id", "v_small", "s_nn"])
+
+    buckets = rng.choice([1, 2, 3, 4, 7, 13, 64, 120, 121, 500, 100000, 2147483648])
+    b_alias = rng.choice(["bkt", "tile_b", '"Bucket"', '"__zpq_bkt"', "k_nn"])
+    dir_s = rng.choice(["", " ASC", " DESC"])
+    nl_s = rng.choice(["", " NULLS FIRST", " NULLS LAST"]) if rng.random() < 0.25 else ""
+
+    in_where = ""
+    if rng.random() < 0.45:
+        in_where = f" WHERE {make_pred(rng, wc, col_kind_of(wc))}"
+
+    inner = f"SELECT NTILE({buckets}) OVER (ORDER BY {ord_col}{dir_s}{nl_s}) AS {b_alias} FROM '{fpath}'{in_where}"
+
+    outer_where = ""
+    if rng.random() < 0.45:
+        outer_where = make_pred(rng, b_alias, "int")
+
+    cnt_alias = rng.choice(["n", '"cnt"'])
+    sel_items = []
+    if rng.random() < 0.85:
+        sel_items.append(rng.choice([b_alias, f'{b_alias} AS "b_out"']))
+    sel_items.append(f"COUNT(*) AS {cnt_alias}")
+    if rng.random() < 0.2:
+        sel_items.append(rng.choice([
+            "COUNT(*) + 1 AS c_plus",
+            "COUNT(*) * 2 AS c_mul",
+            "COUNT(*) % 3 AS c_mod",
+            f"{b_alias} + COUNT(*) AS b_plus_c",
+        ]))
+
+    tail = f" GROUP BY {b_alias}"
+    if rng.random() < 0.45:
+        tail += f" HAVING COUNT(*) {rng.choice(['>', '>=', '<', '=', '<>'])} {rng.choice(['0', '1', '5', '15', '100', '2'])}"
+    if rng.random() < 0.85:
+        o_first = rng.choice([cnt_alias, b_alias])
+        tail += f" ORDER BY {o_first} {rng.choice(['ASC', 'DESC'])}"
+        if o_first != b_alias:
+            tail += f", {b_alias} ASC"
+    if rng.random() < 0.45:
+        tail += f" LIMIT {rng.choice([0, 1, 3, 10])}"
+        if rng.random() < 0.4:
+            tail += f" OFFSET {rng.choice([0, 1, 2])}"
+
+    return "gen_r4_ntile", wrap_envelope(rng, inner, ", ".join(sel_items), outer_where, tail)
+
+
+def gen_rule7_count_distinct(rng: random.Random) -> Tuple[str, str]:
+    r = rng.random()
+    if r < 0.18:
+        fpath = CASE_FILE
+        col = rng.choice(ALL_CASE_COLS)
+        wcol = rng.choice(['"k"', '"K"', '"v"', '"order"'])
+    elif r < 0.42:
+        fpath = rng.choice(EXTRA_FILES)
+        col = rng.choice(ALL_EXTRA_COLS)
+        wcol = rng.choice(["id", "i8_nn", "s_weird"])
+    elif r < 0.55:
+        fpath = rng.choice(WIDEN_FILES)
+        col = rng.choice(WIDEN_COMMON_COLS)
+        wcol = rng.choice(["id", "k_nn", "v_small"])
+    else:
+        fpath = rng.choice(MAIN_FILES)
+        col = rng.choice(ALL_MAIN_COLS)
+        wcol = rng.choice(["id", "k_nn", "v_small", "s_nn", "b_nn", "k_opt"])
+
+    in_where = ""
+    if rng.random() < 0.5:
+        in_where = f" WHERE {make_pred(rng, wcol, col_kind_of(wcol))}"
+
+    in_al = f" AS {rng.choice(['a1', '\"A1\"', 'k_al'])}" if rng.random() < 0.25 else ""
+    tbl_al = rng.choice(["", " AS t", ' AS "T"']) if rng.random() < 0.25 else ""
+    col_ref = f"t.{col}" if tbl_al == " AS t" and rng.random() < 0.5 else col
+    inner = f"SELECT DISTINCT {col_ref}{in_al} FROM '{fpath}'{tbl_al}{in_where}"
+
+    cnt_spell = rng.choice(["count(*)", "COUNT(*)", "Count( * )"])
+    if rng.random() < 0.35:
+        outer_sel = cnt_spell
+    else:
+        al_pool = ["n", '"N"', '"order"', '"x""q"', '""', "cnt"]
+        al_pool += ["[n]", "`n`", "'n'"]
+        outer_sel = f"{cnt_spell} AS {rng.choice(al_pool)}"
+
+    tail = " LIMIT 1" if rng.random() < 0.08 else ""
+    return "gen_r7_distinct", wrap_envelope(rng, inner, outer_sel, "", tail)
+
+
+def gen_special_literals(rng: random.Random) -> Tuple[str, str]:
+    """A literal a rewrite must print back as the same number: an overflowing one became a bare identifier."""
+    lit = rng.choice(["1e309", "-1e309", "1e308", "2.5", "-0.0", "1.50"])
+    op = rng.choice(["<", ">", "<=", ">=", "<>"])
+    inner = f"SELECT inf, ROW_NUMBER() OVER (PARTITION BY inf ORDER BY id) AS rn FROM '{SPECIAL_FILE}'"
+    if rng.random() < 0.7:
+        return "gen_special_lit", f"SELECT inf, rn FROM ({inner}) s WHERE inf {op} {lit} ORDER BY inf, rn LIMIT 5"
+    return "gen_special_lit", (
+        f"SELECT inf, ROW_NUMBER() OVER (PARTITION BY inf ORDER BY id) AS rn FROM '{SPECIAL_FILE}' "
+        f"QUALIFY inf {op} {lit} ORDER BY inf, rn LIMIT 5"
+    )
+
+
+def gen_crash_and_parser_stress(rng: random.Random) -> Tuple[str, str]:
+    choice = rng.randint(0, 12)
+    if choice == 0:
+        # Deeply nested parentheses in predicate
+        d = rng.choice([5, 15, 35])
+        pred = "(" * d + "k_nn = 1" + ")" * d
+        return "gen_crash_parens", f"SELECT k_nn, rn FROM (SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}') s WHERE {pred}"
+    if choice == 1:
+        # Many AND conjuncts in QUALIFY
+        n = rng.choice([5, 15, 30])
+        ps = " AND ".join(f"k_nn >= {-i}" for i in range(n))
+        return "gen_crash_many_and", f"SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' QUALIFY {ps} AND rn = 1 ORDER BY k_nn"
+    if choice == 2:
+        # Many UNION ALL branches (5..10)
+        nb = rng.randint(5, 10)
+        brs = [f"SELECT {i} AS tag, k_nn, v_small FROM '{rng.choice(MAIN_FILES)}'" for i in range(nb)]
+        return "gen_crash_many_union", f"SELECT tag, COUNT(*) AS n, SUM(v_small) AS s FROM ({' UNION ALL '.join(brs)}) u GROUP BY tag ORDER BY tag"
+    if choice == 3:
+        # Comments everywhere (inline, block, inside strings)
+        return "gen_crash_comments", (
+            f"/* c1 */ WITH -- c2\n u AS (/* c3 */ SELECT 'a--b' AS tag, k_nn FROM '{MAIN_FILES[0]}' "
+            f"/* c4 */ UNION ALL SELECT 'c/*d*/e' AS tag, k_nn FROM '{MAIN_FILES[1]}') "
+            f"SELECT tag, COUNT(*) AS n FROM u -- c5\n GROUP BY tag ORDER BY tag /* c6 */"
+        )
+    if choice == 4:
+        # Derived table with inner ORDER BY / LIMIT / OFFSET
+        lim = rng.choice([0, 1, 5, 20])
+        off = rng.choice([0, 2, 10])
+        inner = f"SELECT id, k_nn, v_small FROM '{MAIN_FILES[0]}' ORDER BY k_nn DESC, id ASC LIMIT {lim} OFFSET {off}"
+        return "gen_crash_derived_lim", wrap_envelope(rng, inner, "k_nn, COUNT(*) AS n, SUM(v_small) AS s", "v_small > -50", " GROUP BY k_nn ORDER BY k_nn")
+    if choice == 5:
+        # Aggregates with FILTER
+        inner = f"SELECT 'a' AS tag, k_nn, v_small FROM '{MAIN_FILES[0]}' UNION ALL SELECT 'b' AS tag, k_nn, v_small FROM '{MAIN_FILES[1]}'"
+        return "gen_crash_filter", wrap_envelope(rng, inner, "tag, COUNT(*) FILTER (WHERE v_small > 0) AS p, SUM(v_small) FILTER (WHERE k_nn >= 0) AS s", "", " GROUP BY tag ORDER BY tag")
+    if choice == 6:
+        # Weird / near-invalid syntax & huge literals
+        bad = rng.choice([
+            f"SELECT k_nn, rn FROM (SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}') s WHERE k_nn = 999999999999999999999999999999",
+            f"SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' QUALIFY",
+            f"SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' ORDER BY k_nn QUALIFY k_nn = 1",
+            f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(0) OVER (ORDER BY id) AS bkt FROM '{MAIN_FILES[0]}') s GROUP BY bkt",
+            f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(-5) OVER (ORDER BY id) AS bkt FROM '{MAIN_FILES[0]}') s GROUP BY bkt",
+            f"SELECT bkt, COUNT(*) AS n FROM (SELECT NTILE(99999999999999) OVER (ORDER BY id) AS bkt FROM '{MAIN_FILES[0]}') s GROUP BY bkt",
+            f"SELECT k_nn, id, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' ORDER BY k_nn LIMIT 9223372036854775807 OFFSET 1",
+            f"SELECT k_nn, id, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' ORDER BY k_nn LIMIT 5 OFFSET 9223372036854775807",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT * FROM '{MAIN_FILES[0]}')",
+            f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag FROM '{MAIN_FILES[0]}' UNION ALL SELECT 'b' AS tag, k_nn FROM '{MAIN_FILES[1]}') u GROUP BY tag",
+            f"SELECT k_nn, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{MAIN_FILES[0]}' QUALIFY k_nn = 1 AND 100 / zero_denom > 0",
+        ])
+        return "gen_crash_invalid", bad
+    if choice == 7:
+        # Mixed-case keywords + mixed-case columns on case_cols
+        return "gen_crash_mixed_case", (
+            f'sElEcT "K", "ID", RoW_nUmBeR() oVeR (PaRtItIoN bY "K" OrDeR bY "ID" DeSc) As "Rn" '
+            f'FrOm \'{CASE_FILE}\' QuAlIfY "K" >= 100 aNd "Rn" <= 2 oRdEr By "K", "ID" LiMiT 5'
+        )
+    if choice == 8:
+        # Setops + ROLLUP/CUBE/GROUPING SETS
+        op = rng.choice(["UNION", "INTERSECT", "EXCEPT"])
+        return "gen_crash_setop", f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, k_nn FROM '{MAIN_FILES[0]}' {op} SELECT 'b' AS tag, k_nn FROM '{MAIN_FILES[1]}') u GROUP BY tag ORDER BY tag"
+    if choice == 9:
+        # Rule 1 with multiple windows + frames + QUALIFY
+        return "gen_crash_multi_win_q", (
+            f"SELECT k_nn, id, sum(v_small) OVER (PARTITION BY k_nn ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s1, "
+            f"avg(v_small) OVER (PARTITION BY k_nn) AS a1, "
+            f"lag(v_small, 2, -1) OVER (PARTITION BY k_nn ORDER BY id) AS l1 "
+            f"FROM '{rng.choice(MAIN_FILES)}' QUALIFY k_nn IN (-1, 0, 1) AND row_number() OVER (PARTITION BY k_nn ORDER BY id) <= 3 ORDER BY k_nn, id"
+        )
+    if choice == 10:
+        # Rule 3 with multiple windows (1 partitioned + 1 unpartitioned!)
+        return "gen_crash_r3_mixed_wins", (
+            f"SELECT k_nn, id, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS r1, "
+            f"sum(v_small) OVER (ORDER BY k_nn ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s2 "
+            f"FROM '{rng.choice(MAIN_FILES)}' ORDER BY k_nn ASC, id ASC LIMIT {rng.choice([1, 5, 20])} OFFSET {rng.choice([0, 3, 50])}"
+        )
+    if choice == 11:
+        # Named WINDOW clause (near-miss: must decline!)
+        return "gen_crash_named_win", (
+            f"SELECT k_nn, row_number() OVER w AS rn FROM '{MAIN_FILES[0]}' "
+            f"WINDOW w AS (PARTITION BY k_nn ORDER BY id) QUALIFY k_nn = 1"
+        )
+    # 12: Multi-CTE where CTE 2 references CTE 1
+    return "gen_crash_multi_cte", (
+        f"WITH a AS (SELECT k_nn, v_small, row_number() OVER (PARTITION BY k_nn ORDER BY id) AS rn FROM '{rng.choice(MAIN_FILES)}'), "
+        f"b AS (SELECT k_nn, v_small FROM a WHERE k_nn >= 0 AND rn <= 2) "
+        f"SELECT k_nn, COUNT(*) AS n, SUM(v_small) AS s FROM b GROUP BY k_nn ORDER BY k_nn"
+    )
+
+
+RULES = {
+    "r1": gen_rule1_derived,
+    "r1q": gen_rule1_qualify,
+    "r2": gen_rule2_union,
+    "r3": gen_rule3_prefix,
+    "r4": gen_rule4_ntile,
+    "r7": gen_rule7_count_distinct,
+    "special": gen_special_literals,
+    "crash": gen_crash_and_parser_stress,
+}
+# The mix `--rule all` draws from.
+WEIGHTS = {"r1": 20, "r1q": 18, "r2": 24, "r3": 16, "r4": 12, "r7": 12, "crash": 10, "special": 3}
+
+
+def generate_batch(seed: int, count: int, rule: str = "all") -> List[Tuple[str, str]]:
+    rng = random.Random(seed)
+    weights = WEIGHTS if rule == "all" else {rule: 1}
+    funcs = [RULES[k] for k in weights]
+    return [rng.choices(funcs, weights=list(weights.values()), k=1)[0](rng) for _ in range(count)]
+
+
+CELLS = [(fmt, threads) for fmt in ("ndjson", "arrow", "parquet") for threads in (1, 16)]
+
+
+def same_answer(fmt: str, a: RunResult, b: RunResult) -> bool:
+    """Whether two runs of one side answered alike: by logical value, not by bytes."""
+    if a.rc != b.rc:
+        return False
+    if a.rc != 0 or a.stdout == b.stdout:
+        return True
+    if fmt == "ndjson":
+        return compare_ndjson(a.stdout, b.stdout)[0] == "equal"
+    try:
+        return compare_arrow_tables(read_table(fmt, a.stdout), read_table(fmt, b.stdout))[0] == "equal"
+    except Exception:
+        return False
+
+
+def eval_query(args_tuple) -> Dict[str, Any]:
+    idx, tag, sql, zpq_bin, timeout_s = args_tuple
+    cells = []
+    first: Optional[RunResult] = None
+    on_runs: Dict[Tuple[str, int], RunResult] = {}
+    for fmt, threads in CELLS:
+        r_on = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=True, timeout_s=timeout_s)
+        on_runs[(fmt, threads)] = r_on
+        first = first or r_on
+        r_off = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=False, timeout_s=timeout_s)
+        cls, sev, detail = compare_cell(sql, fmt, r_on, r_off)
+        cells.append({"fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail,
+                      "rc_on": r_on.rc, "rc_off": r_off.rc, "err_on": r_on.err_class, "err_off": r_off.err_class})
+
+    # With the rewrite forced on, -j 1 and -j 16 must answer alike in every format.
+    thread_mismatch = None
+    for fmt in ("ndjson", "arrow", "parquet"):
+        if not same_answer(fmt, on_runs[(fmt, 1)], on_runs[(fmt, 16)]):
+            thread_mismatch = f"{fmt}: -j1 (rc={on_runs[(fmt, 1)].rc}) vs -j16 (rc={on_runs[(fmt, 16)].rc})"
+            break
+
+    return {
+        "idx": idx,
+        "tag": tag,
+        "sql": sql,
+        "decision": first.decision or "bypass",
+        "rule": first.rule or "none",
+        "reason": first.reason or "none",
+        "thread_mismatch": thread_mismatch,
+        "cells": cells,
+    }
+
+
+def is_finding(sev: str) -> bool:
+    return sev in ("P0", "P1", "P2")
+
+
+def ensure_fixtures(fix_dir: str, timeout_s: int) -> None:
+    """Build the fixtures unless every one `configure` names is already there."""
+    needed = [f"{fix_dir}/{n}.parquet" for n in FIXTURES]
+    if not all(os.path.exists(f) for f in needed):
+        subprocess.run([sys.executable, os.path.join(HERE, "fuzz_r_fixtures.py"), "--out", fix_dir],
+                       check=True, timeout=timeout_s)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--zpq", default=os.path.join(HERE, "../../zig-out/bin/zpq"), help="the zpq binary under test")
+    ap.add_argument("--out", required=True, help="directory for all.jsonl, findings.jsonl and summary.json")
+    ap.add_argument("--queries", type=int, default=5000)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--rule", choices=["all", *RULES], default="all", help="restrict to one generator")
+    ap.add_argument("--fixtures", help="fixture directory (default: OUT/fixtures, built by fuzz_r_fixtures.py)")
+    ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
+    ap.add_argument("--timeout", type=int, default=60, help="seconds each zpq child may run")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    fix_dir = os.path.abspath(args.fixtures or os.path.join(args.out, "fixtures"))
+    ensure_fixtures(fix_dir, 300)
+    configure(fix_dir)
+
+    t0 = time.time()
+    queries = generate_batch(args.seed, args.queries, args.rule)
+    total_q = len(queries)
+    print(f"[fuzz_r] {total_q} queries (rule={args.rule}, seed={args.seed}, workers={args.workers})", flush=True)
+
+    rules = collections.Counter()
+    classes = collections.Counter()
+    finding_queries = 0
+    thread_mismatches = 0
+    examples: Dict[str, Dict[str, Any]] = {}
+
+    tasks = [(i, tag, sql, os.path.abspath(args.zpq), args.timeout) for i, (tag, sql) in enumerate(queries)]
+    with open(os.path.join(args.out, "all.jsonl"), "w") as fout, \
+            open(os.path.join(args.out, "findings.jsonl"), "w") as ffind, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        for done_i, res in enumerate(ex.map(eval_query, tasks), 1):
+            fout.write(json.dumps(res) + "\n")
+            rules[res["rule"]] += 1
+            found = False
+            if res["thread_mismatch"]:
+                thread_mismatches += 1
+                found = True
+            for cell in res["cells"]:
+                key = f"{cell['sev']}:{cell['cls']}"
+                classes[key] += 1
+                if is_finding(cell["sev"]):
+                    found = True
+                    examples.setdefault(key, {"sql": res["sql"], "fmt": cell["fmt"], "threads": cell["threads"],
+                                              "detail": cell["detail"][:300]})
+            if found:
+                finding_queries += 1
+                ffind.write(json.dumps(res) + "\n")
+            if done_i % 2500 == 0 or done_i == total_q:
+                print(f"[fuzz_r] {done_i}/{total_q} ({time.time() - t0:.1f}s) finding_queries={finding_queries} "
+                      f"thread_mismatches={thread_mismatches}", flush=True)
+
+    elapsed = time.time() - t0
+    findings = {k: v for k, v in classes.items() if is_finding(k.split(":")[0])}
+    summary = {
+        "queries": total_q, "seed": args.seed, "rule": args.rule, "seconds": round(elapsed, 1),
+        "rules": dict(rules), "classes": dict(classes), "finding_queries": finding_queries,
+        "thread_mismatches": thread_mismatches, "examples": examples,
+    }
+    with open(os.path.join(args.out, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1, sort_keys=True)
+    print(f"[fuzz_r] done in {elapsed:.1f}s: {total_q} queries", flush=True)
+    print("  rules:", dict(rules))
+    for key, n in sorted(classes.items()):
+        print(f"  {key:44s} {n:8d}" + ("   <- finding" if key in findings else ""))
+    print(f"  thread_mismatches {thread_mismatches}")
+    # Findings and nondeterminism fail the run; accepted classes and matches do not.
+    return 1 if findings or thread_mismatches else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

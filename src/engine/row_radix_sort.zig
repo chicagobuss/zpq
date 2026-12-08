@@ -67,6 +67,41 @@ pub inline fn unnormF64(ordered: u64) f64 {
     return @bitCast(bits);
 }
 
+/// One integer or float cell's key bytes: the value normalized to an unsigned integer of its width (an `unsigned` column
+/// keeps its bits as they are; a float is ordered by `normF32`/`normF64`), flipped whole when `descending`, big-endian in
+/// `dst[0..@sizeOf(T)]`. Rank's bound keys, its fixed-width radix keys and the window's keys all write a cell this way.
+pub inline fn encodeOrdered(comptime T: type, raw: T, unsigned: bool, descending: bool, dst: []u8) void {
+    const U = switch (T) {
+        i32, f32 => u32,
+        i64, f64 => u64,
+        i128 => u128,
+        else => @compileError("an integer or float key cell"),
+    };
+    const bits: U = switch (T) {
+        i32 => if (unsigned) @bitCast(raw) else normI32(raw),
+        i64 => if (unsigned) @bitCast(raw) else normI64(raw),
+        i128 => normI128(raw),
+        f32 => normF32(raw),
+        f64 => normF64(raw),
+        else => unreachable,
+    };
+    const flip: U = if (descending) std.math.maxInt(U) else 0;
+    std.mem.writeInt(U, dst[0..@sizeOf(U)], bits ^ flip, .big);
+}
+
+/// A nullable column's null marker at `dst[at.*]` (advancing `at`), and for a null cell its `value_width` zero bytes
+/// too: true when the cell is null and holds nothing more.
+pub inline fn encodeNullCell(dst: []u8, at: *usize, nullable: bool, is_null: bool, nulls_first: bool, value_width: usize) bool {
+    if (nullable) {
+        dst[at.*] = if (is_null) nullMarker(nulls_first) else nonNullMarker(nulls_first);
+        at.* += 1;
+    }
+    if (!is_null) return false;
+    @memset(dst[at.*..][0..value_width], 0);
+    at.* += value_width;
+    return true;
+}
+
 /// Encodes one non-string bound key cell into normalized big-endian bytes in `dst`, returning bytes written.
 /// Null fixed-width cells still occupy `1 + valueWidth` bytes so all rows align cleanly.
 pub fn encodeFixedWidth(
@@ -1547,4 +1582,62 @@ test "selectTopK and selectTopKBudgeted match full sort across worker counts, cu
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Fail.run, .{orig[0..4200]});
+}
+
+test "encodeOrdered writes the bytes encodeFixedWidth writes for the same cell, either direction" {
+    var want: [17]u8 = undefined;
+    var got: [16]u8 = undefined;
+    for ([_]bool{ false, true }) |desc| {
+        for ([_]i32{ std.math.minInt(i32), -1, 0, 1, std.math.maxInt(i32) }) |v| {
+            const n = try encodeFixedWidth(.i32, .{ .int = v }, false, desc, false, &want);
+            encodeOrdered(i32, v, false, desc, &got);
+            try std.testing.expectEqualSlices(u8, want[0..n], got[0..4]);
+        }
+        for ([_]i64{ std.math.minInt(i64), -7, 0, 9, std.math.maxInt(i64) }) |v| {
+            const n = try encodeFixedWidth(.i64, .{ .int = v }, false, desc, false, &want);
+            encodeOrdered(i64, v, false, desc, &got);
+            try std.testing.expectEqualSlices(u8, want[0..n], got[0..8]);
+        }
+        for ([_]i128{ std.math.minInt(i128), -3, 0, 5, std.math.maxInt(i128) }) |v| {
+            const n = try encodeFixedWidth(.i128, .{ .int = v }, false, desc, false, &want);
+            encodeOrdered(i128, v, false, desc, &got);
+            try std.testing.expectEqualSlices(u8, want[0..n], got[0..16]);
+        }
+        for ([_]f64{ -std.math.inf(f64), -1.5, -0.0, 0.0, 2.25, std.math.inf(f64), std.math.nan(f64) }) |v| {
+            const n = try encodeFixedWidth(.float, .{ .float = v }, false, desc, false, &want);
+            encodeOrdered(f64, v, false, desc, &got);
+            try std.testing.expectEqualSlices(u8, want[0..n], got[0..8]);
+        }
+        // An unsigned column keeps its bits: the INT32 and INT64 lanes carry them.
+        for ([_]u32{ 0, 1, 0x8000_0000, 0xffff_ffff }) |v| {
+            const n = try encodeFixedWidth(.u32, .{ .int = v }, false, desc, false, &want);
+            encodeOrdered(i32, @bitCast(v), true, desc, &got);
+            try std.testing.expectEqualSlices(u8, want[0..n], got[0..4]);
+        }
+        for ([_]u64{ 0, 1, 1 << 63, std.math.maxInt(u64) }) |v| {
+            const n = try encodeFixedWidth(.u64, .{ .int = v }, false, desc, false, &want);
+            encodeOrdered(i64, @bitCast(v), true, desc, &got);
+            try std.testing.expectEqualSlices(u8, want[0..n], got[0..8]);
+        }
+        // A float32 is ordered at its own width.
+        var f: [4]u8 = undefined;
+        encodeOrdered(f32, -2.5, false, desc, &f);
+        const bits = std.mem.readInt(u32, &f, .big);
+        try std.testing.expectEqual(normF32(-2.5) ^ (if (desc) @as(u32, 0xffff_ffff) else 0), bits);
+    }
+}
+
+test "encodeNullCell writes the marker and a null cell's zero bytes, a value cell only its marker" {
+    var dst: [6]u8 = @splat(0xaa);
+    var at: usize = 0;
+    try std.testing.expect(encodeNullCell(&dst, &at, true, true, true, 4));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0xaa }, &dst);
+    try std.testing.expectEqual(@as(usize, 5), at);
+    at = 0;
+    try std.testing.expect(!encodeNullCell(&dst, &at, true, false, true, 4));
+    try std.testing.expectEqual(@as(u8, 1), dst[0]);
+    try std.testing.expectEqual(@as(usize, 1), at);
+    at = 0;
+    try std.testing.expect(!encodeNullCell(&dst, &at, false, false, false, 4));
+    try std.testing.expectEqual(@as(usize, 0), at);
 }

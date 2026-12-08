@@ -426,13 +426,13 @@ pub fn encodeSortCell(w: *std.Io.Writer, key: RowSortKey, cell: SortCell) !void 
         .null => unreachable,
         .int => |v| {
             var bytes: [16]u8 = undefined;
-            std.mem.writeInt(u128, &bytes, row_radix_sort.normI128(v), .big);
-            for (bytes) |b| try w.writeByte(b ^ mask);
+            row_radix_sort.encodeOrdered(i128, v, false, key.descending, &bytes);
+            try w.writeAll(&bytes);
         },
         .float => |v| {
             var bytes: [8]u8 = undefined;
-            std.mem.writeInt(u64, &bytes, row_radix_sort.normF64(v), .big);
-            for (bytes) |b| try w.writeByte(b ^ mask);
+            row_radix_sort.encodeOrdered(f64, v, false, key.descending, &bytes);
+            try w.writeAll(&bytes);
         },
         .str => |v| {
             for (v) |b| {
@@ -1390,44 +1390,15 @@ fn encodeFixedKeyAt(
         const is_null = switch (buf) {
             inline else => |tb| tb.def_levels.items.len > 0 and tb.def_levels.items[row] < tb.max_def,
         };
-        if (fc.nullable) {
-            dst[at] = if (is_null) row_radix_sort.nullMarker(fc.nulls_first) else row_radix_sort.nonNullMarker(fc.nulls_first);
-            at += 1;
-        }
-        if (is_null) {
-            @memset(dst[at..][0..vw], 0);
-            at += vw;
-            continue;
-        }
-        const desc_u32: u32 = if (fc.descending) std.math.maxInt(u32) else 0;
-        const desc_u64: u64 = if (fc.descending) std.math.maxInt(u64) else 0;
-        const desc_u128: u128 = if (fc.descending) std.math.maxInt(u128) else 0;
+        if (row_radix_sort.encodeNullCell(dst, &at, fc.nullable, is_null, fc.nulls_first, vw)) continue;
+        const out = dst[at..];
         switch (buf) {
-            .boolean => |tb| {
-                dst[at] = @intFromBool(tb.values.items[row]) ^ row_radix_sort.descMask(fc.descending);
-            },
-            .i32 => |tb| {
-                const raw = tb.values.items[row];
-                const ordered: u32 = (if (fc.unsigned) @as(u32, @bitCast(raw)) else row_radix_sort.normI32(raw)) ^ desc_u32;
-                std.mem.writeInt(u32, dst[at..][0..4], ordered, .big);
-            },
-            .i64 => |tb| {
-                const raw = tb.values.items[row];
-                const ordered: u64 = (if (fc.unsigned) @as(u64, @bitCast(raw)) else row_radix_sort.normI64(raw)) ^ desc_u64;
-                std.mem.writeInt(u64, dst[at..][0..8], ordered, .big);
-            },
-            .i128 => |tb| {
-                const ordered: u128 = row_radix_sort.normI128(tb.values.items[row]) ^ desc_u128;
-                std.mem.writeInt(u128, dst[at..][0..16], ordered, .big);
-            },
-            .f32 => |tb| {
-                const ordered: u64 = row_radix_sort.normF64(@as(f64, tb.values.items[row])) ^ desc_u64;
-                std.mem.writeInt(u64, dst[at..][0..8], ordered, .big);
-            },
-            .f64 => |tb| {
-                const ordered: u64 = row_radix_sort.normF64(tb.values.items[row]) ^ desc_u64;
-                std.mem.writeInt(u64, dst[at..][0..8], ordered, .big);
-            },
+            .boolean => |tb| out[0] = @intFromBool(tb.values.items[row]) ^ row_radix_sort.descMask(fc.descending),
+            .i32 => |tb| row_radix_sort.encodeOrdered(i32, tb.values.items[row], fc.unsigned, fc.descending, out),
+            .i64 => |tb| row_radix_sort.encodeOrdered(i64, tb.values.items[row], fc.unsigned, fc.descending, out),
+            .i128 => |tb| row_radix_sort.encodeOrdered(i128, tb.values.items[row], false, fc.descending, out),
+            .f32 => |tb| row_radix_sort.encodeOrdered(f64, @as(f64, tb.values.items[row]), false, fc.descending, out),
+            .f64 => |tb| row_radix_sort.encodeOrdered(f64, tb.values.items[row], false, fc.descending, out),
             .string => unreachable,
         }
         at += vw;

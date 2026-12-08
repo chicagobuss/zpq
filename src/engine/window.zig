@@ -1369,44 +1369,15 @@ inline fn encodeWindowFixedKey(
     for (specs) |fs| {
         const c = cols[fs.col];
         const is_null = nullAt(c, row);
-        if (fs.nullable) {
-            dst[at] = if (is_null) row_radix_sort.nullMarker(fs.nulls_first) else row_radix_sort.nonNullMarker(fs.nulls_first);
-            at += 1;
-        }
-        if (is_null) {
-            @memset(dst[at..][0..fs.value_width], 0);
-            at += fs.value_width;
-            continue;
-        }
-        const desc_u32: u32 = if (fs.descending) std.math.maxInt(u32) else 0;
-        const desc_u64: u64 = if (fs.descending) std.math.maxInt(u64) else 0;
-        const desc_u128: u128 = if (fs.descending) std.math.maxInt(u128) else 0;
+        if (row_radix_sort.encodeNullCell(dst, &at, fs.nullable, is_null, fs.nulls_first, fs.value_width)) continue;
+        const out = dst[at..];
         switch (c) {
-            .boolean => |x| {
-                dst[at] = @intFromBool(x.values[row]) ^ row_radix_sort.descMask(fs.descending);
-            },
-            .i32 => |x| {
-                const raw = x.values[row];
-                const ord: u32 = (if (fs.unsigned) @as(u32, @bitCast(raw)) else row_radix_sort.normI32(raw)) ^ desc_u32;
-                std.mem.writeInt(u32, dst[at..][0..4], ord, .big);
-            },
-            .i64 => |x| {
-                const raw = x.values[row];
-                const ord: u64 = (if (fs.unsigned) @as(u64, @bitCast(raw)) else row_radix_sort.normI64(raw)) ^ desc_u64;
-                std.mem.writeInt(u64, dst[at..][0..8], ord, .big);
-            },
-            .i128 => |x| {
-                const ord: u128 = row_radix_sort.normI128(x.values[row]) ^ desc_u128;
-                std.mem.writeInt(u128, dst[at..][0..16], ord, .big);
-            },
-            .f32 => |x| {
-                const ord: u32 = row_radix_sort.normF32(x.values[row]) ^ desc_u32;
-                std.mem.writeInt(u32, dst[at..][0..4], ord, .big);
-            },
-            .f64 => |x| {
-                const ord: u64 = row_radix_sort.normF64(x.values[row]) ^ desc_u64;
-                std.mem.writeInt(u64, dst[at..][0..8], ord, .big);
-            },
+            .boolean => |x| out[0] = @intFromBool(x.values[row]) ^ row_radix_sort.descMask(fs.descending),
+            .i32 => |x| row_radix_sort.encodeOrdered(i32, x.values[row], fs.unsigned, fs.descending, out),
+            .i64 => |x| row_radix_sort.encodeOrdered(i64, x.values[row], fs.unsigned, fs.descending, out),
+            .i128 => |x| row_radix_sort.encodeOrdered(i128, x.values[row], false, fs.descending, out),
+            .f32 => |x| row_radix_sort.encodeOrdered(f32, x.values[row], false, fs.descending, out),
+            .f64 => |x| row_radix_sort.encodeOrdered(f64, x.values[row], false, fs.descending, out),
             .string => unreachable,
         }
         at += fs.value_width;
@@ -1739,34 +1710,28 @@ fn sortViaSampleSortBudgeted(
             }
             scratch.append(ca, row_radix_sort.nonNullMarker(k.nulls_first)) catch return false;
             const mask = row_radix_sort.descMask(k.descending);
+            var cell: [16]u8 = undefined;
             switch (c) {
                 .boolean => |x| scratch.append(ca, @intFromBool(x.values[row]) ^ mask) catch return false,
                 .i32 => |x| {
-                    var b: [4]u8 = undefined;
-                    const ord = if (k.unsigned) @as(u32, @bitCast(x.values[row])) else row_radix_sort.normI32(x.values[row]);
-                    std.mem.writeInt(u32, &b, ord, .big);
-                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                    row_radix_sort.encodeOrdered(i32, x.values[row], k.unsigned, k.descending, &cell);
+                    scratch.appendSlice(ca, cell[0..4]) catch return false;
                 },
                 .i64 => |x| {
-                    var b: [8]u8 = undefined;
-                    const ord = if (k.unsigned) @as(u64, @bitCast(x.values[row])) else row_radix_sort.normI64(x.values[row]);
-                    std.mem.writeInt(u64, &b, ord, .big);
-                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                    row_radix_sort.encodeOrdered(i64, x.values[row], k.unsigned, k.descending, &cell);
+                    scratch.appendSlice(ca, cell[0..8]) catch return false;
                 },
                 .i128 => |x| {
-                    var b: [16]u8 = undefined;
-                    std.mem.writeInt(u128, &b, row_radix_sort.normI128(x.values[row]), .big);
-                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                    row_radix_sort.encodeOrdered(i128, x.values[row], false, k.descending, &cell);
+                    scratch.appendSlice(ca, cell[0..16]) catch return false;
                 },
                 .f32 => |x| {
-                    var b: [4]u8 = undefined;
-                    std.mem.writeInt(u32, &b, row_radix_sort.normF32(x.values[row]), .big);
-                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                    row_radix_sort.encodeOrdered(f32, x.values[row], false, k.descending, &cell);
+                    scratch.appendSlice(ca, cell[0..4]) catch return false;
                 },
                 .f64 => |x| {
-                    var b: [8]u8 = undefined;
-                    std.mem.writeInt(u64, &b, row_radix_sort.normF64(x.values[row]), .big);
-                    for (b) |byte| scratch.append(ca, byte ^ mask) catch return false;
+                    row_radix_sort.encodeOrdered(f64, x.values[row], false, k.descending, &cell);
+                    scratch.appendSlice(ca, cell[0..8]) catch return false;
                 },
                 .string => |x| {
                     const s = x.values[row];

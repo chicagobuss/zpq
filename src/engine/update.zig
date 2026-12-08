@@ -119,7 +119,7 @@ const ChunkEdit = struct {
 pub fn run(gpa: std.mem.Allocator, io: std.Io, req: Request, problem: *Problem) !Summary {
     // Everything UPDATE holds is drawn from the query's budget, as a SELECT's is; a refusal is the budget's error.
     var budget: memory.SharedBudget = .{ .limit = req.max_memory };
-    var charged: memory.Charged = .{ .child = gpa, .budget = &budget };
+    var charged: memory.Charged = .{ .child = gpa, .budget = &budget, .grow_in_place = false };
     return runCharged(gpa, charged.allocator(), io, req, problem) catch |err| return charged.refusal(err);
 }
 

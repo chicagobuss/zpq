@@ -931,7 +931,7 @@ pub fn tryLoadSimpleSelect(
             fast_levels: bool,
 
             fn run(w: *@This()) void {
-                var scratch_charged: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+                var scratch_charged: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget, .grow_in_place = false };
                 var scratch_arena = std.heap.ArenaAllocator.init(scratch_charged.allocator());
                 defer scratch_arena.deinit();
 
@@ -1226,7 +1226,7 @@ pub fn tryProjectToMemTable(
             cursor: *std.atomic.Value(usize),
             fn run(t: *@This()) void {
                 // Per-chunk scratch is drawn from the query's ledger, so a tight `--max-memory` declines here.
-                var charged: core_memory.Charged = .{ .child = t.gpa, .budget = t.budget };
+                var charged: core_memory.Charged = .{ .child = t.gpa, .budget = t.budget, .grow_in_place = false };
                 var scratch = std.heap.ArenaAllocator.init(charged.allocator());
                 defer scratch.deinit();
                 const col_views = scratch.allocator().alloc(Column, t.src_tbl.cols.len) catch |e| {
@@ -1491,7 +1491,7 @@ pub fn tryExecuteScalarAgg(
             cursor: *std.atomic.Value(usize),
 
             fn run(w: *@This()) void {
-                var charged: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+                var charged: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget, .grow_in_place = false };
                 var scratch = std.heap.ArenaAllocator.init(charged.allocator());
                 defer scratch.deinit();
                 const col_views = charged.allocator().alloc(Column, w.tbl.cols.len) catch |e| {

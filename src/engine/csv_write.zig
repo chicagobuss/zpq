@@ -1495,7 +1495,7 @@ fn writeOnce(
     const slots = try arena.alloc(window_mod.Slot, source.count);
     for (slots) |*s| s.* = .{ .meta_arena = std.heap.ArenaAllocator.init(ctx.gpa) };
     defer for (slots) |*s| s.meta_arena.deinit();
-    var memory: core_memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
+    var memory: core_memory.Charged = .{ .child = ctx.gpa, .budget = &ledger, .grow_in_place = false };
     var slicing: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &ledger };
     var lean_ledger: core_memory.SharedBudget = .{ .limit = core_memory.lean_decode };
     var lean: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &lean_ledger };

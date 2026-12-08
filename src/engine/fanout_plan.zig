@@ -352,7 +352,7 @@ fn keyFile(ctx: types.Context, a: std.mem.Allocator, args: types.QueryArgs, path
 /// The existing Lambda preparation seam carries footer-derived physical selections, never exchanged rows.
 pub fn prepareAligned(ctx: types.Context, args: types.QueryArgs, join: syntax.Join, workers: usize, result_limit: usize) ![]u8 {
     var ledger: memory.SharedBudget = .{ .limit = args.max_memory };
-    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
+    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger, .grow_in_place = false };
     var state = std.heap.ArenaAllocator.init(charged.allocator());
     defer state.deinit();
     const a = state.allocator();

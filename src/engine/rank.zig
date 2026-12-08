@@ -157,7 +157,7 @@ pub const TopRows = struct {
         const mem = try gpa.create(Mem);
         errdefer gpa.destroy(mem);
         mem.* = .{ .ledger = .{ .limit = @max(limit, decode_floor) }, .charged = undefined };
-        mem.charged = .{ .child = gpa, .budget = &mem.ledger };
+        mem.charged = .{ .child = gpa, .budget = &mem.ledger, .grow_in_place = false };
         const store_arena = try gpa.create(std.heap.ArenaAllocator);
         store_arena.* = .init(mem.allocator());
         errdefer {
@@ -2311,7 +2311,7 @@ const RankRun = struct {
         if (forced_run) {
             const bound = try mem.alloc(BoundKey, s.keys.len);
             const fixed = try mem.alloc(FixedColMeta, s.keys.len);
-            var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
+            var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger, .grow_in_place = false };
             var temporary = std.heap.ArenaAllocator.init(charged.allocator());
             defer temporary.deinit();
             const req_all = temporary.allocator().alloc(bool, s.keys.len) catch return error.ExceededMemoryBudget;

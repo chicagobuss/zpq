@@ -1941,10 +1941,11 @@ test "a hashed join build answers and refuses alike whether its probes read its 
     try std.testing.expect(answered > 0 and refused > 0);
 }
 
-/// An allocator over `backing` that answers every request to grow a block in place the same way, for a test of what a
-/// heap that can grow a block, and one that cannot, does to a query's draws.
+/// A heap over one fixed buffer, where `resize` grows the newest block in place (as a general-purpose heap does when
+/// nothing follows a block) unless `grows` is off. An arena over it that is allowed to grow its blocks sizes the
+/// next one by what grew, so the two heaps draw differently wherever the allocator above lets them.
 const GrowPolicy = struct {
-    backing: std.mem.Allocator,
+    fixed: std.heap.FixedBufferAllocator,
     grows: bool,
 
     fn allocator(s: *GrowPolicy) std.mem.Allocator {
@@ -1953,22 +1954,22 @@ const GrowPolicy = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
-        return s.backing.rawAlloc(len, alignment, ret);
+        return s.fixed.allocator().rawAlloc(len, alignment, ret);
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
         const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
-        return s.grows and s.backing.rawResize(memory, alignment, new_len, ret);
+        return s.grows and s.fixed.allocator().rawResize(memory, alignment, new_len, ret);
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
         const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
-        return if (s.grows) s.backing.rawRemap(memory, alignment, new_len, ret) else null;
+        return s.fixed.allocator().rawRemap(memory, alignment, new_len, ret);
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const s: *GrowPolicy = @ptrCast(@alignCast(ctx));
-        s.backing.rawFree(memory, alignment, ret);
+        s.fixed.allocator().rawFree(memory, alignment, ret);
     }
 };
 
@@ -1987,13 +1988,17 @@ test "a join build's refusals do not depend on whether its heap can grow a block
     var sql_buf: [1024]u8 = undefined;
     const sql = try std.fmt.bufPrint(&sql_buf, "SELECT f.ts, sum(f.b) AS s FROM '{s}' f JOIN '{s}' d " ++
         "ON f.ts = d.ts AND f.n = d.n GROUP BY f.ts", .{ fact, dim });
+    // The heaps' memory is one buffer each, so the runs also leave no leak for the testing allocator to find; the
+    // sibling Bloom test holds that.
+    const buffer = try std.heap.page_allocator.alloc(u8, 64 << 20);
+    defer std.heap.page_allocator.free(buffer);
     var answered: usize = 0;
     var refused: usize = 0;
     var budget: usize = 16 << 10;
-    while (budget <= 4 << 20) : (budget += budget / 2) {
+    while (budget <= 4 << 20) : (budget += budget / 16) {
         var outcome: [2]?anyerror = undefined;
         for (&outcome, [_]bool{ true, false }) |*got, grows| {
-            var policy: GrowPolicy = .{ .backing = std.testing.allocator, .grows = grows };
+            var policy: GrowPolicy = .{ .fixed = .init(buffer), .grows = grows };
             const gpa = policy.allocator();
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             defer arena_state.deinit();

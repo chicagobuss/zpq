@@ -2146,7 +2146,7 @@ fn loadTableParallel(
         jobs: []Job,
         cursor: *std.atomic.Value(usize),
         fn run(w: *@This()) void {
-            var ch: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+            var ch: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget, .grow_in_place = false };
             var scratch = std.heap.ArenaAllocator.init(ch.allocator());
             defer scratch.deinit();
             while (true) {
@@ -2315,7 +2315,7 @@ fn executePass(
     tm.rows = t.rows;
     tm.workers = threads;
 
-    var scratch_charged: core_memory.Charged = .{ .child = gpa, .budget = budget };
+    var scratch_charged: core_memory.Charged = .{ .child = gpa, .budget = budget, .grow_in_place = false };
     var scratch_arena = std.heap.ArenaAllocator.init(scratch_charged.allocator());
     defer scratch_arena.deinit();
     const sa = scratch_arena.allocator();
@@ -2583,7 +2583,7 @@ fn runToMemInner(
     var single_owner: ?*mem_stage.ColOwner = if (single_direct) try mem_stage.ColOwner.create(gpa, &store.budget) else null;
     errdefer if (single_owner) |o| o.release();
 
-    var out_charged: core_memory.Charged = .{ .child = gpa, .budget = &store.budget };
+    var out_charged: core_memory.Charged = .{ .child = gpa, .budget = &store.budget, .grow_in_place = false };
     var out_arena = std.heap.ArenaAllocator.init(out_charged.allocator());
     defer out_arena.deinit();
 
@@ -2693,7 +2693,7 @@ pub fn run(gpa: std.mem.Allocator, req: Request) !void {
 
 fn runLedgered(gpa: std.mem.Allocator, req: Request) !void {
     var ledger: core_memory.SharedBudget = .{ .limit = req.max_memory };
-    var charged: core_memory.Charged = .{ .child = gpa, .budget = &ledger };
+    var charged: core_memory.Charged = .{ .child = gpa, .budget = &ledger, .grow_in_place = false };
     var arena_state = std.heap.ArenaAllocator.init(charged.allocator());
     defer arena_state.deinit();
     const a = arena_state.allocator();

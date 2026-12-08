@@ -443,10 +443,12 @@ fn appendQuotedIdent(buf: *std.ArrayList(u8), a: std.mem.Allocator, ident: []con
     try buf.append(a, '"');
 }
 
+/// False when the cutoff cannot be written back as a literal: the query then runs unrewritten, and nothing has
+/// reached the output (P2-1).
 fn executePrefixCutoffAction(
     req: Request,
     act: @FieldType(stage_plan.Action, "prefix_cutoff"),
-) !void {
+) !bool {
     if (req.max_memory == 0) return error.ExceededMemoryBudget;
     const dir = try setops.makeScratchDir(
         req.arena,
@@ -461,7 +463,11 @@ fn executePrefixCutoffAction(
 
     const cutoff_path = try std.fs.path.join(req.arena, &.{ dir, "cutoff.parquet" });
     try req.stager.stage(req.stager.ptr, act.cutoff_sql, cutoff_path, true);
-    const cutoff_lit = try readScalarCutoffLiteral(req.arena, cutoff_path);
+    const cutoff_lit = readScalarCutoffLiteral(req.arena, cutoff_path) catch |err| switch (err) {
+        error.UnsupportedCutoffValue => return false,
+        else => return err,
+    };
+    if (req.diag) |d| d.execution_started = true;
 
     var sql_buf: std.ArrayList(u8) = .empty;
     try sql_buf.appendSlice(req.arena, act.sql_before_where);
@@ -482,6 +488,7 @@ fn executePrefixCutoffAction(
     try sql_buf.appendSlice(req.arena, act.sql_after_where);
 
     try req.host.run_rewritten(req.host.ctx, sql_buf.items, false);
+    return true;
 }
 
 fn planCte(arena: std.mem.Allocator, sql: []const u8, dir: []const u8, stager: setops.Stager) !?sql_cte.Plan {
@@ -561,14 +568,12 @@ pub fn dispatch(req: Request) !DispatchOutcome {
                 return .{ .handled = true, .query = clean };
             },
             .prefix_cutoff => |pc| {
-                if (req.diag) |d| d.execution_started = true;
                 var disk_req = req;
                 disk_req.stager.mem_store = null;
                 disk_req.mem_store = null;
                 req.host.set_mem_store(req.host.ctx, null);
                 defer req.host.set_mem_store(req.host.ctx, req.mem_store);
-                try executePrefixCutoffAction(disk_req, pc);
-                return .{ .handled = true, .query = clean };
+                if (try executePrefixCutoffAction(disk_req, pc)) return .{ .handled = true, .query = clean };
             },
         };
     }

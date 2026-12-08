@@ -214,6 +214,7 @@ def build_matrix_fixtures(fdir: Path):
                 "h": pa.array([float((i % 7) - 3) / 2 for i in range(60)], type=pa.float32()).cast(pa.float16()),
                 "s_req": pa.array([f"s{i % 5}" for i in range(60)], type=pa.string()),
                 "bin": pa.array([f"s{i % 5}".encode() for i in range(60)], type=pa.binary()),
+                "s_nul": pa.array([f"n\x00{i % 7}" for i in range(60)], type=pa.string()),
             },
             # A REQUIRED string, which a set operation will not union with an OPTIONAL one (P2-7).
             schema=pa.schema(
@@ -222,6 +223,7 @@ def build_matrix_fixtures(fdir: Path):
                     pa.field("h", pa.float16()),
                     pa.field("s_req", pa.string(), nullable=False),
                     pa.field("bin", pa.binary()),
+                    pa.field("s_nul", pa.string(), nullable=False),
                 ]
             ),
         ),
@@ -1985,6 +1987,75 @@ def reviewer_cases(f: Path):
             ),
             "admit",
             "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        # Rules 3 and 4: a NUL cutoff runs unrewritten (P2-1); an unordered (P0-4) or framed (P2-5) NTILE, a computed
+        # COUNT(*) item and a prefix of half the rows or more (LE10) decline.
+        (
+            "R3_P2_1_nul_cutoff_runs_unrewritten",
+            (
+                f"SELECT s_nul, id, row_number() OVER (PARTITION BY s_nul ORDER BY id) AS rn "
+                f"FROM '{f16}' ORDER BY s_nul, id LIMIT 3"
+            ),
+            "admit",
+            "window_order_prefix_bound",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R3_LE10_half_table_prefix",
+            (
+                f"SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}' ORDER BY k, id LIMIT 10 OFFSET 990"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R4_P0_4_unordered_groups",
+            (
+                f"SELECT bkt, COUNT(*) AS n "
+                f"FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '{t1}') s "
+                f"GROUP BY bkt LIMIT 2 OFFSET 1"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R4_P2_5_ntile_frame",
+            (
+                f"SELECT bkt, COUNT(*) AS n FROM (SELECT ntile(4) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING "
+                f"AND CURRENT ROW) AS bkt FROM '{t1}') s GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
+            (),
+        ),
+        (
+            "R4_computed_count_item",
+            (
+                f"SELECT bkt, COUNT(*) * 2 AS n2 "
+                f"FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '{t1}') s "
+                f"GROUP BY bkt ORDER BY bkt"
+            ),
+            "decline",
+            None,
             0,
             True,
             True,

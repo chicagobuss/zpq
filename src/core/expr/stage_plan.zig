@@ -2209,7 +2209,8 @@ fn tryRule1Qualify(
             }
         }
         residual_faults = residual_faults or winExprMayFault(conj, src);
-        residual = andNodes(lp, residual, c.lp_node_clone(lp, node)) catch return decline("out_of_memory");
+        const kept: *c.LpNode = c.lp_node_clone(lp, node) orelse return decline("out_of_memory");
+        residual = andNodes(lp, residual, kept) catch return decline("out_of_memory");
     }
     if (pushed == null) return decline("no_partition_constant_conjunct");
     if (residual_faults) return decline("outer_where_may_fault_reorder");
@@ -3253,7 +3254,8 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     if (n_inner_wins != 1) return decline("post_ntile_non_bucket_filter");
     if (nt.func.distinct or nt.func.has_filter) return decline("unsupported_ntile_modifier");
     const win = nt.func.win.?;
-    if (win.has_named_spec) return decline("unsupported_ntile_modifier");
+    // The baseline refuses a frame on NTILE (P2-5).
+    if (win.has_named_spec or win.frame_explicit) return decline("unsupported_ntile_modifier");
     if (win.partition_by.len > 0) return decline("partitioned_ntile_unsupported");
     // Baseline sql_windows rejects NTILE(B) OVER () (unordered window) with exit 2.
     if (win.order_by.len == 0) return decline("unordered_ntile_unsupported");
@@ -3300,6 +3302,10 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
             else => return decline("row_observing_aggregate"),
         };
         if (isBoundCountStar(be) and count_node_opt == null) count_node_opt = be;
+        // Arithmetic over COUNT(*) or a constant would take the counts table's types and nullability, not the
+        // baseline's: only the bucket and COUNT(*) themselves are read.
+        if (!isBoundCountStar(be) and !(be.* == .col_ref and be.col_ref.ordinal == bkt_ord))
+            return decline("computed_outer_select_item");
         const has_al = rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null;
         if (isBoundCountStar(be) and !has_al) return decline("outer_agg_alias_required");
         const out_name = if (has_al)
@@ -3324,6 +3330,8 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         };
     }
     const os_limit = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
+    // Unordered, the baseline lists buckets as they first appear, which the counts table does not (P0-4).
+    if (os.order_by.count == 0) return decline("unordered_ntile_groups");
 
     // Emit cardinality count SQL + rewritten counts table query preserving exact quoted logical names.
     var cnt_sql: std.ArrayList(u8) = .empty;
@@ -3572,6 +3580,9 @@ fn tryRule3(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     if (os_limit.limit <= 0) return decline("missing_or_nonpositive_limit");
     const prefix_bound = std.math.add(i64, os_limit.limit, os_limit.offset) catch
         return decline("limit_offset_overflow");
+    // A prefix of half the rows or more saves less than its cutoff probe costs.
+    if (src.meta.num_rows > 0 and prefix_bound >= @divTrunc(src.meta.num_rows + 1, 2))
+        return decline("prefix_bound_not_selective");
     if (os.order_by.count == 0) return decline("missing_outer_order_by");
 
     // Bind ALL inner projections & WHERE (rejecting any bad columns).
@@ -4235,7 +4246,8 @@ const Rule2Outer = struct {
                 const ref = n.u.column_ref;
                 if (ref.schema != null) return 0;
                 const tbl: ?[]const u8 = if (ref.table != null) std.mem.span(ref.table) else null;
-                const ord = self.schema.findCol(tbl, spanOrEmpty(ref.column)) orelse return 0;
+                // Every name the caller maps binds to the union; one that does not would read a column it lacks.
+                const ord = self.schema.findCol(tbl, spanOrEmpty(ref.column)) orelse break :blk "";
                 break :blk self.gb_synth[ord];
             },
             else => return 0,

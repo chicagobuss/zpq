@@ -73,6 +73,8 @@ pub const ColMeta = struct {
     name: []const u8,
     col_type: ColType,
     non_null: bool,
+    /// The column is REQUIRED in the file (`non_null` may also be proved from statistics).
+    required: bool = false,
     has_minmax: bool = false,
     min_i64: i64 = 0,
     max_i64: i64 = 0,
@@ -2453,13 +2455,34 @@ fn boundContainsAgg(expr: *const BoundExpr) bool {
 }
 
 fn unifyBranchColTypes(a: ColType, b: ColType) ?ColType {
-    if (a == .unknown or b == .unknown) return null;
+    // The scan cannot filter FLOAT16, which staging widens (P2-2).
+    if (a == .unknown or b == .unknown or a == .float16 or b == .float16) return null;
     if (a.isUnsignedInt() or b.isUnsignedInt()) {
         return if (a.eql(b)) a else null;
     }
+    // Signed integers widen exactly. An integer and a float do not: each branch would group and filter values the
+    // union then rounds together (P0-2).
     if (a.isSignedInt() and b.isSignedInt()) return .{ .int = .i64 };
-    if ((a.isSignedInt() and b == .float64) or (a == .float64 and b.isSignedInt())) return .float64;
     return if (a.eql(b)) a else null;
+}
+
+/// How a branch fills a union column, for a set operation that requires the same repetition in every branch: a
+/// literal, a REQUIRED column or an OPTIONAL one. Anything else is not compared.
+fn branchRepetition(br: BoundUnionBranch, ci: usize) ?u2 {
+    return switch (br.items[ci].expr.*) {
+        .lit => 2,
+        .col_ref => |r| @intFromBool(br.src.meta.cols[r.ordinal].required),
+        else => null,
+    };
+}
+
+/// Whether a conjunct of `e` reads no column: the coded GROUP BY fold skips a column-free filter (P0-1).
+fn constantConjunct(arena: std.mem.Allocator, e: *const BoundExpr) error{OutOfMemory}!bool {
+    if (e.* == .binary and e.binary.op == c.LP_OP_AND)
+        return try constantConjunct(arena, e.binary.left) or try constantConjunct(arena, e.binary.right);
+    var refs: std.ArrayList(BoundRef) = .empty;
+    try collectBoundRefs(arena, e, &refs);
+    return refs.items.len == 0;
 }
 
 fn branchSumSafe(cm: ColMeta, num_rows: i64) bool {
@@ -2640,11 +2663,15 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         if (bwhere != null and boundExprMayFault(bwhere.?, false)) {
             return decline("fault_order_or_suppression_risk");
         }
+        if (bwhere != null and (constantConjunct(arena, bwhere.?) catch return decline("out_of_memory")))
+            return decline("constant_branch_filter");
         const items = bindSelectList(arena, bs.result_columns, src.schema, guard, false, false) catch |e|
             return decline(bindErrorReason(e));
         for (items) |it| {
             if (boundContainsWindow(it.expr)) return decline("branch_contains_window");
             if (boundExprMayFault(it.expr, false)) return decline("fault_order_or_suppression_risk");
+            // The engine's UNION ALL of a NULL literal is being fixed apart; until then the baseline runs it.
+            if (it.expr.* == .lit and it.expr.lit == .null_val) return decline("null_literal_branch_item");
         }
         // Baseline `checkDistinctOutputNames` rejects case-insensitive duplicate output names in EVERY branch.
         if (hasDuplicateOutputNames(items)) return decline("duplicate_union_col_name");
@@ -2661,33 +2688,17 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     for (0..arity) |ci| {
         const name0 = branches[0].items[ci].out_name;
         var unified = inferBoundType(branches[0].items[ci].expr, branches[0].src.schema);
-        const opt0: bool = switch (branches[0].items[ci].expr.*) {
-            .col_ref => |r| !branches[0].src.schema.cols[r.ordinal].non_null,
-            else => true,
-        };
         for (branches[1..]) |br| {
             const bt = inferBoundType(br.items[ci].expr, br.src.schema);
-            if (unified == .unknown or bt == .unknown) {
-                // Allow matching NULL literal tags here (caught below if selected as tag), otherwise reject.
-                const is_null0 = branches[0].items[ci].expr.* == .lit and
-                    branches[0].items[ci].expr.lit == .null_val;
-                const is_nullb = br.items[ci].expr.* == .lit and br.items[ci].expr.lit == .null_val;
-                if (is_null0 and !is_nullb) {
-                    unified = bt;
-                    continue;
-                }
-                if (is_nullb and !is_null0) continue;
-                return decline("branch_type_mismatch");
+            unified = unifyBranchColTypes(unified, bt) orelse return decline("branch_type_mismatch");
+        }
+        // The baseline refuses a union whose string or other column is REQUIRED in one branch and OPTIONAL in
+        // another (P2-7); integers and floats widen either way.
+        if (!unified.isSignedInt() and !unified.isUnsignedInt() and unified != .float32 and unified != .float64) {
+            const rep0 = branchRepetition(branches[0], ci) orelse return decline("branch_type_mismatch");
+            for (branches[1..]) |br| {
+                if (branchRepetition(br, ci) != rep0) return decline("branch_type_mismatch");
             }
-            const next_t = unifyBranchColTypes(unified, bt) orelse return decline("branch_type_mismatch");
-            if (next_t == .other) {
-                const optb: bool = switch (br.items[ci].expr.*) {
-                    .col_ref => |r| !br.src.schema.cols[r.ordinal].non_null,
-                    else => true,
-                };
-                if (opt0 != optb) return decline("branch_type_mismatch");
-            }
-            unified = next_t;
         }
         union_cols[ci] = .{
             .name = name0,
@@ -2717,7 +2728,6 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
     var best_tag_reason: []const u8 = "non_constant_tag";
     for (0..arity) |ci| {
         var tags: std.ArrayList(TypedLit) = .empty;
-        var has_null = false;
         var has_non_const = false;
         var has_mixed_kind = false;
         var has_dup = false;
@@ -2728,10 +2738,6 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
                 break;
             }
             const tv = expr.lit;
-            if (tv == .null_val) {
-                has_null = true;
-                break;
-            }
             if (tags.items.len > 0 and !tags.items[0].sameTagType(tv)) {
                 has_mixed_kind = true;
                 break;
@@ -2744,10 +2750,6 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
             }
             if (has_dup) break;
             tags.append(arena, tv) catch return decline("out_of_memory");
-        }
-        if (has_null) {
-            best_tag_reason = "null_branch_tag";
-            continue;
         }
         if (has_mixed_kind) {
             best_tag_reason = "mixed_branch_tag_types";

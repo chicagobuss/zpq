@@ -212,7 +212,18 @@ def build_matrix_fixtures(fdir: Path):
             {
                 "id": pa.array(list(range(60)), type=pa.int64()),
                 "h": pa.array([float((i % 7) - 3) / 2 for i in range(60)], type=pa.float32()).cast(pa.float16()),
-            }
+                "s_req": pa.array([f"s{i % 5}" for i in range(60)], type=pa.string()),
+                "bin": pa.array([f"s{i % 5}".encode() for i in range(60)], type=pa.binary()),
+            },
+            # A REQUIRED string, which a set operation will not union with an OPTIONAL one (P2-7).
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int64()),
+                    pa.field("h", pa.float16()),
+                    pa.field("s_req", pa.string(), nullable=False),
+                    pa.field("bin", pa.binary()),
+                ]
+            ),
         ),
         fdir / "r1_f16.parquet",
     )
@@ -636,6 +647,7 @@ def reviewer_cases(f: Path):
     cc = str(f / "case_cols.parquet")
     r4_12 = str(f / "r4_tiny_12rows.parquet")
     r4_ev = str(f / "r4_events.parquet")
+    f16 = str(f / "r1_f16.parquet")
     return [
         # B1: quoted outer & inner aliases across all four rules
         (
@@ -1699,7 +1711,7 @@ def reviewer_cases(f: Path):
             "R1_P2_2_float16",
             (
                 f"SELECT h, rn FROM (SELECT h, row_number() OVER (PARTITION BY h ORDER BY id) AS rn "
-                f"FROM '{f / 'r1_f16.parquet'}') s WHERE h > 0 ORDER BY h, rn"
+                f"FROM '{f16}') s WHERE h > 0 ORDER BY h, rn"
             ),
             "decline",
             None,
@@ -1712,7 +1724,7 @@ def reviewer_cases(f: Path):
             "R1Q_P2_2_float16",
             (
                 f"SELECT h, id, row_number() OVER (PARTITION BY h ORDER BY id) AS rn "
-                f"FROM '{f / 'r1_f16.parquet'}' QUALIFY h > 0 AND rn = 1 ORDER BY h"
+                f"FROM '{f16}' QUALIFY h > 0 AND rn = 1 ORDER BY h"
             ),
             "decline",
             None,
@@ -1778,6 +1790,86 @@ def reviewer_cases(f: Path):
             (
                 f"SELECT k, lg FROM (SELECT k, lag(x, 1, 3000000000) OVER (PARTITION BY k ORDER BY id) AS lg "
                 f"FROM '{t1}') s WHERE k = 9999"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
+            (),
+        ),
+        # Rule 2 declines an int/float union (P0-2), FLOAT16 (P2-2), mixed repetition or bytes against strings (P2-7),
+        # a column-free branch filter (P0-1), and a NULL-literal item (left to the baseline until the engine's fix).
+        (
+            "R2_P0_1_branch_constant_filter",
+            (
+                f"SELECT tag, k, COUNT(*) AS n FROM (SELECT 'a' AS tag, k FROM '{a}' WHERE 1 = 2 "
+                f"UNION ALL SELECT 'b' AS tag, k FROM '{b}') u GROUP BY tag, k ORDER BY tag, k"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P0_2_int_float",
+            (
+                f"SELECT tag, x, COUNT(*) AS n FROM (SELECT 'a' AS tag, k AS x FROM '{a}' "
+                f"UNION ALL SELECT 'b' AS tag, f AS x FROM '{t1}') u GROUP BY tag, x ORDER BY tag, x"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P2_2_float16",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, h FROM '{f16}' "
+                f"UNION ALL SELECT 'b' AS tag, h FROM '{f16}') u WHERE h > 0 GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R2_P2_7_required_vs_optional",
+            (
+                f"SELECT tag, COUNT(*) AS n, MIN(s) AS lo FROM (SELECT 'a' AS tag, s_req AS s FROM '{f16}' "
+                f"UNION ALL SELECT 'b' AS tag, kind AS s FROM '{t1}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
+            (),
+        ),
+        (
+            "R2_P2_7_bytes_vs_string",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, bin AS s FROM '{f16}' "
+                f"UNION ALL SELECT 'b' AS tag, s_req AS s FROM '{f16}') u GROUP BY tag ORDER BY tag"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
+            (),
+        ),
+        (
+            "R2_null_literal_item",
+            (
+                f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, v FROM '{a}' "
+                f"UNION ALL SELECT 'b' AS tag, NULL AS v FROM '{b}') u GROUP BY tag ORDER BY tag"
             ),
             "decline",
             None,

@@ -141,6 +141,7 @@ const FooterProvider = struct {
                 .name = try a.dupe(u8, leaf.path[0]),
                 .col_type = col_type,
                 .non_null = non_null,
+                .required = leaf.repetition == .REQUIRED,
                 .has_minmax = has_mm,
                 .min_i64 = min_v,
                 .max_i64 = max_v,
@@ -229,7 +230,8 @@ fn classifyLeaf(
     return switch (leaf.type) {
         .INT32 => .{ .int = .i32 },
         .INT64 => .{ .int = .i64 },
-        .BYTE_ARRAY => .string,
+        // Bytes with no STRING annotation: a set operation will not union them with a string (P2-7).
+        .BYTE_ARRAY => .{ .other = "BYTE_ARRAY" },
         else => .{ .other = try std.fmt.allocPrint(a, "{s}", .{@tagName(leaf.type)}) },
     };
 }

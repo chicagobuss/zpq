@@ -512,6 +512,40 @@ def run_cli(binary: str, sql: str, out_path: str | None, rewrite: bool, trace: b
     return p.returncode, p.stdout, "\n".join(err_lines), traces
 
 
+def duckdb_cases(f: Path):
+    """Queries a rule answers where rewrites-off refuses: the rewrite must give DuckDB's names and rows."""
+    t1 = str(f / "t1.parquet")
+    nt = f"FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '{t1}') s GROUP BY bkt ORDER BY bkt"
+    return [
+        ("R4_bucket_plus_count", f"SELECT bkt, COUNT(*) AS n, bkt + COUNT(*) AS b_plus_c {nt}", R4),
+        ("R4_count_mod", f"SELECT bkt, COUNT(*) % 3 AS c_mod, COUNT(*) * 2 AS n2 {nt}", R4),
+    ]
+
+
+R4 = "count_only_single_partition_ntile"
+
+
+def check_vs_duckdb(binary: str, workdir: Path, cid: str, sql: str, rule: str):
+    import duckdb
+
+    out = str(workdir / f"{cid}_duck.parquet")
+    rc, _, err, tr = run_cli(binary, sql, out, rewrite=True, trace=True)
+    got = tr[0][1] if tr else "none"
+    rec = {"id": cid, "group": "duckdb", "actual_rule": got, "rc_on": rc}
+    if got != rule or rc != 0:
+        rec["passed"] = False
+        return f"{cid}: expected {rule} answering, got {got} rc={rc} {err!r}", rec
+    t = pq.read_table(out)
+    want = duckdb.sql(sql).arrow()
+    # DuckDB 1.x hands back a reader, 2.x a table.
+    want = want.read_all() if hasattr(want, "read_all") else want
+    if t.column_names != want.column_names or t.to_pylist() != want.to_pylist():
+        rec["passed"] = False
+        return f"{cid}: differs from DuckDB: {t.to_pylist()[:3]} vs {want.to_pylist()[:3]}", rec
+    rec["passed"] = True
+    return None, rec
+
+
 def schema_sig(schema):
     return [(f.name, str(f.type), f.nullable) for f in schema]
 
@@ -1992,8 +2026,8 @@ def reviewer_cases(f: Path):
             True,
             (),
         ),
-        # Rules 3 and 4: a NUL cutoff runs unrewritten (P2-1); an unordered (P0-4) or framed (P2-5) NTILE, a computed
-        # COUNT(*) item and a prefix of half the rows or more (LE10) decline.
+        # Rules 3 and 4: a NUL cutoff runs unrewritten (P2-1); an unordered (P0-4) or framed (P2-5) NTILE and a prefix
+        # of half the rows or more (LE10) decline.
         (
             "R3_P2_1_nul_cutoff_runs_unrewritten",
             (
@@ -2044,20 +2078,6 @@ def reviewer_cases(f: Path):
             None,
             None,
             False,
-            True,
-            (),
-        ),
-        (
-            "R4_computed_count_item",
-            (
-                f"SELECT bkt, COUNT(*) * 2 AS n2 "
-                f"FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '{t1}') s "
-                f"GROUP BY bkt ORDER BY bkt"
-            ),
-            "decline",
-            None,
-            0,
-            True,
             True,
             (),
         ),
@@ -3338,6 +3358,7 @@ def corpus_text() -> str:
     m_cases, d23_cases = portable_61_plus_3_cases(f)
     sqls = [c[1] for c in reviewer_cases(f)] + [c[1] for c in m_cases] + [d[1] for d in d23_cases]
     sqls += [c[1] for c in generated_cases(f)]
+    sqls += [c[1] for c in duckdb_cases(f)]
     return "".join(json.dumps(q) + "\n" for q in sqls)
 
 
@@ -3395,6 +3416,13 @@ def main():
                     expect_ndjson_rc=0 if cid == "B5_wide_sum_ndjson" else None,
                 )
                 rec["group"] = "reviewer"
+                records.append(rec)
+                if err:
+                    failures.append(err)
+
+            for cid, sql, rule in duckdb_cases(fdir):
+                checks += 1
+                err, rec = check_vs_duckdb(args.binary, rdir, cid, sql, rule)
                 records.append(rec)
                 if err:
                     failures.append(err)

@@ -3273,7 +3273,6 @@ fn tryRule4(
     const os_n: usize = @intCast(os.result_columns.count);
     var os_items = arena.alloc(BoundSelectItem, os_n) catch return decline("out_of_memory");
     var seen_cnt = false;
-    var count_node_opt: ?*const BoundExpr = null;
     for (0..os_n) |i| {
         const rc: *c.LpNode = os.result_columns.items[i] orelse return decline("unsupported_syntax");
         const en: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN)
@@ -3286,11 +3285,6 @@ fn tryRule4(
             error.BadWindow => return decline("post_ntile_non_bucket_filter"),
             else => return decline("row_observing_aggregate"),
         };
-        if (isBoundCountStar(be) and count_node_opt == null) count_node_opt = be;
-        // Arithmetic over COUNT(*) or a constant would take the counts table's types and nullability, not the
-        // baseline's: only the bucket and COUNT(*) themselves are read.
-        if (!isBoundCountStar(be) and !(be.* == .col_ref and be.col_ref.ordinal == bkt_ord))
-            return decline("computed_outer_select_item");
         const has_al = rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null;
         if (isBoundCountStar(be) and !has_al) return decline("outer_agg_alias_required");
         const out_name = if (has_al)
@@ -3337,7 +3331,8 @@ fn tryRule4(
     @memset(names, "");
     names[bkt_ord] = "__zpq_bkt";
     var count_slot: [1]?*c.LpNode = .{null};
-    const count_node = count_node_opt orelse return decline("no_count_star");
+    // Every COUNT(*) the outer query writes, bare or in arithmetic, reads the one count column.
+    const count_node = bindExpr(arena, countStar(arena, lp) orelse return oom, derived.schema, guard) catch return oom;
     const count_agg = [1]AggSubst{.{ .bound_node = count_node, .synth_col = "__zpq_cnt" }};
     var outer: Rule2Outer = .{ .arena = arena, .lp = lp, .schema = derived.schema, .gb_synth = names };
     outer.aggs = &count_agg;

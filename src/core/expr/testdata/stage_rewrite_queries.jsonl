@@ -105,7 +105,6 @@
 "SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '/fx/t1.parquet' ORDER BY k, id LIMIT 10 OFFSET 990"
 "SELECT bkt, COUNT(*) AS n FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt LIMIT 2 OFFSET 1"
 "SELECT bkt, COUNT(*) AS n FROM (SELECT ntile(4) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY bkt"
-"SELECT bkt, COUNT(*) * 2 AS n2 FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY bkt"
 "SELECT id AS k, k AS id, row_number() OVER (PARTITION BY id ORDER BY k) AS rn FROM '/fx/t1.parquet' ORDER BY k, rn LIMIT 5"
 "SELECT bkt AS \"__zpq_cnt\", COUNT(*) AS \"__zpq_bkt\" FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY \"__zpq_cnt\" DESC LIMIT 2"
 "SELECT count(*), sum(x) FROM (SELECT id * 1 AS x FROM '/fx/t1.parquet' ORDER BY k)"
@@ -268,3 +267,5 @@
 "SELECT tag AS \"Rank\", SUM(v) AS s_out, COUNT(*) AS \"__zpq_g0\" FROM (SELECT 'A' AS tag, v, missing_unused FROM '/fx/a.parquet' UNION ALL SELECT 'B' AS tag, v, x FROM '/fx/b.parquet') u GROUP BY tag ORDER BY \"Rank\""
 "SELECT missing_ord, RANK() OVER (PARTITION BY k ORDER BY id) AS \"Order\" FROM '/fx/t1.parquet' ORDER BY missing_ord, id LIMIT 5"
 "SELECT b_in AS \"Mixed Case\", COUNT(*) AS \"N\" FROM (SELECT missing_p, NTILE(7) OVER (ORDER BY id) AS b_in FROM '/fx/t1.parquet') s GROUP BY b_in ORDER BY \"Mixed Case\""
+"SELECT bkt, COUNT(*) AS n, bkt + COUNT(*) AS b_plus_c FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY bkt"
+"SELECT bkt, COUNT(*) % 3 AS c_mod, COUNT(*) * 2 AS n2 FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '/fx/t1.parquet') s GROUP BY bkt ORDER BY bkt"

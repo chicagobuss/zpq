@@ -332,6 +332,9 @@ LpNode *lp_make_from_table(LpParseContext *ctx, LpToken *name, LpToken *schema,
     if (!n) return NULL;
     node_pos_tok(n, name);
     resolve_nm_dbnm(ctx, name, schema, &n->u.from_table.name, &n->u.from_table.schema);
+    /* The name is stored dequoted; keep whether it was a string so unparsing does not turn it into an identifier. */
+    n->u.from_table.single_quoted =
+        n->u.from_table.schema == NULL && name && name->z && name->n > 0 && name->z[0] == '\'';
     n->u.from_table.alias = alias ? lp_token_str(ctx, alias) : NULL;
     return n;
 }
@@ -1909,6 +1912,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
             SE(a->u.from_table.alias, b->u.from_table.alias);
             SE(a->u.from_table.indexed_by, b->u.from_table.indexed_by);
             IE(a->u.from_table.not_indexed, b->u.from_table.not_indexed);
+            IE(a->u.from_table.single_quoted, b->u.from_table.single_quoted);
             LE(a->u.from_table.func_args, b->u.from_table.func_args);
             break;
 
@@ -2775,6 +2779,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
             n->u.from_table.alias = CS(node->u.from_table.alias);
             n->u.from_table.indexed_by = CS(node->u.from_table.indexed_by);
             n->u.from_table.not_indexed = node->u.from_table.not_indexed;
+            n->u.from_table.single_quoted = node->u.from_table.single_quoted;
             n->u.from_table.func_args = CL(node->u.from_table.func_args);
             break;
 

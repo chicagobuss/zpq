@@ -17,6 +17,7 @@ const c = @import("liteparser_c");
 const sql_parser = @import("sql_parser.zig");
 const sql_setops = @import("sql_setops.zig");
 const sql_windows = @import("sql_windows.zig");
+const sql_names = @import("sql_names.zig");
 const stack_guard = @import("../stack_guard.zig");
 
 pub const RelationId = u16;
@@ -115,6 +116,9 @@ pub const RuleKind = enum {
 };
 
 pub const Action = union(enum) {
+    /// A single-stage query planned from the user's own parse nodes (`sql_parser.planBoundSelect`): it runs as parsed,
+    /// with no SQL text printed and read back.
+    bound: *const sql_parser.ParsedQuery,
     rewritten_sql: struct {
         sql: []const u8,
         /// Rule 2 lowers GROUP BY COUNT(*) into a row UNION ALL; keep INT64 REQUIRED through setops.
@@ -410,6 +414,92 @@ fn parseSqlAlias(arena: std.mem.Allocator, raw: []const u8) BindError![]const u8
         return error.UnsupportedSyntax;
     }
     return try logicalIdent(arena, raw);
+}
+
+pub const PrepareError = error{ OutOfMemory, UnsupportedSyntax, SelectAliasRequired, QueryTooDeep };
+
+/// Make `root`, a clone a rule may rewrite, safe for `lp_ast_to_sql`: the text it prints must parse back to the same
+/// query with the same output names.
+///   - The grammar keeps an alias (and a CTE's name) in its source quotes, `AS "foo"` held as `"foo"`, which the
+///     unparser would quote again, naming a column `"foo"`. A double-quoted one becomes the name it spells; a `[n]`,
+///     `` `n` `` or `'n'` one declines, as `parseSqlAlias` does: re-quoted it would name `n`, where it names `[n]`.
+///   - An unaliased outer item is named from its text, which unparsing reformats, so it is pinned to the name the
+///     planner gives it: DuckDB's (`sql_names.of`) in a row query, its printed text in an aggregate one. A window call
+///     must be named by the user (`sql_windows` refuses it), so pinning one would answer where the query refuses.
+pub fn prepareForUnparse(arena: std.mem.Allocator, lp: *c.arena_t, root: *c.LpNode) PrepareError!void {
+    const Visit = struct {
+        lp: *c.arena_t,
+        err: ?PrepareError = null,
+
+        fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            const name: *[*c]u8 = switch (node.*.kind) {
+                c.LP_RESULT_COLUMN => &node.*.u.result_column.alias,
+                c.LP_FROM_TABLE => &node.*.u.from_table.alias,
+                c.LP_FROM_SUBQUERY => &node.*.u.from_subquery.alias,
+                c.LP_CTE => &node.*.u.cte.name,
+                else => return 0,
+            };
+            if (name.* == null) return 0;
+            const raw = std.mem.span(name.*);
+            if (raw.len < 2) return 0;
+            if (raw[0] == '[' or raw[0] == '`' or raw[0] == '\'') return self.fail(error.UnsupportedSyntax);
+            if (raw[0] != '"' or raw[raw.len - 1] != '"') return 0;
+            name.* = unquoteZ(self.lp, raw) orelse return self.fail(error.OutOfMemory);
+            return 0;
+        }
+
+        fn fail(self: *@This(), err: PrepareError) c_int {
+            self.err = err;
+            return 2;
+        }
+    };
+    var state: Visit = .{ .lp = lp };
+    var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
+    // The walk stops at an `enter` that answers 2, and still returns 0: the visit's own error says why.
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
+    if (state.err) |err| return err;
+
+    // A compound's output names are its first branch's.
+    var outer: *c.LpNode = root;
+    while (outer.kind == c.LP_COMPOUND_SELECT) outer = outer.u.compound.left orelse return error.UnsupportedSyntax;
+    if (outer.kind != c.LP_STMT_SELECT) return error.UnsupportedSyntax;
+    const items = outer.u.select.result_columns;
+    var aggregate = outer.u.select.group_by.count > 0 or outer.u.select.having != null;
+    for (0..@intCast(items.count)) |i| {
+        const rc: *c.LpNode = items.items[i] orelse continue;
+        const expr: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse continue else rc;
+        aggregate = aggregate or (try sql_parser.analyzeExpr(expr)).has_agg;
+    }
+    for (0..@intCast(items.count)) |i| {
+        const rc: *c.LpNode = items.items[i] orelse continue;
+        if (rc.kind != c.LP_RESULT_COLUMN or rc.u.result_column.alias != null) continue;
+        const expr: *c.LpNode = rc.u.result_column.expr orelse continue;
+        // A star names its columns, and a column reference is named by the column it reads, however it is printed.
+        if (expr.kind == c.LP_EXPR_STAR or expr.kind == c.LP_EXPR_COLUMN_REF) continue;
+        if ((try sql_parser.analyzeExpr(expr)).has_window) return error.SelectAliasRequired;
+        const duck: ?[]const u8 = if (aggregate) null else sql_names.of(arena, expr) catch |err| switch (err) {
+            error.Unnameable => null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const header = duck orelse std.mem.span(c.lp_ast_to_sql(expr, lp) orelse return error.OutOfMemory);
+        const header_z = try arena.dupeSentinel(u8, header, 0);
+        rc.u.result_column.alias = c.lp_strdup(lp, header_z.ptr) orelse return error.OutOfMemory;
+    }
+}
+
+/// `"a""b"` as the name it spells, `a"b`, in `lp`.
+fn unquoteZ(lp: *c.arena_t, raw: []const u8) ?[*c]u8 {
+    const out: [*]u8 = @ptrCast(c.arena_alloc(lp, raw.len - 1) orelse return null);
+    var n: usize = 0;
+    var i: usize = 1;
+    while (i < raw.len - 1) : (i += 1) {
+        if (raw[i] == '"' and i + 2 < raw.len and raw[i + 1] == '"') i += 1;
+        out[n] = raw[i];
+        n += 1;
+    }
+    out[n] = 0;
+    return out;
 }
 
 /// Always double-quote SQL identifiers (`"name"` with `"` -> `""`), preventing reserved-word syntax errors.

@@ -40,6 +40,8 @@ const sql_windows = zpq.core.expr.sql_windows;
 pub const Host = struct {
     ctx: *anyopaque,
     run_rewritten: *const fn (ctx: *anyopaque, sql: []const u8, preserve_required_i64: bool) anyerror!void,
+    /// Run a single-stage plan a rule built from the parse tree (`stage_plan.Action.bound`).
+    run_bound: *const fn (ctx: *anyopaque, plan: *const sql_parser.ParsedQuery) anyerror!void,
     table_columns: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8,
     set_cte_dir: *const fn (ctx: *anyopaque, dir: ?[]const u8) void,
     set_mem_store: *const fn (ctx: *anyopaque, store: ?*zpq.engine.mem_stage.Store) void,
@@ -538,6 +540,10 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         const dec = stage_plan.analyze(req.arena, clean, prov, req.admit);
         emitTrace(dec, nowMonoNs() - t0);
         if (dec.action) |act| switch (act) {
+            .bound => |plan| {
+                try req.host.run_bound(req.host.ctx, plan);
+                return .{ .handled = true, .query = clean };
+            },
             .rewritten_sql => |rw| {
                 try req.host.run_rewritten(req.host.ctx, rw.sql, rw.preserve_required_i64);
                 return .{ .handled = true, .query = rw.sql };

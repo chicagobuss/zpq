@@ -210,7 +210,7 @@ fn stripQuotes(name: []const u8) []const u8 {
 /// What an expression subtree contains. Drives both routing (aggregate →
 /// `--aggregate`) and rejection (window → not supported). Collected in a
 /// single walk so we never traverse twice.
-const ExprInfo = struct {
+pub const ExprInfo = struct {
     has_agg: bool = false,
     has_window: bool = false,
     /// A column reference that is NOT inside an aggregate call. Mixing one of
@@ -230,7 +230,7 @@ const ExprInfo = struct {
 };
 
 /// `QueryTooDeep` when the operands off the spine nest past what the thread's stack can follow.
-fn analyzeExpr(root: *const c.LpNode) error{QueryTooDeep}!ExprInfo {
+pub fn analyzeExpr(root: *const c.LpNode) error{QueryTooDeep}!ExprInfo {
     return analyzeFrom(root, .start());
 }
 
@@ -1960,7 +1960,27 @@ fn parseFolded(
         return error.MultipleStatements;
     }
     const root = stmts.*.items[0] orelse return error.SqlParseError;
+    return planRoot(structured, allocator, root, lp_arena, folded_sql, sql_c, markers, join_rows);
+}
 
+/// Plan a SELECT node a stage rule built from the user's own parse tree, with no SQL text to read. Planning normalizes
+/// the tree in place, so it plans a clone: a rule that declines after this still holds the tree it analysed. With no
+/// text, no item is named from it (`namableItems`): the rule gives every computed item an alias.
+pub fn planBoundSelect(allocator: std.mem.Allocator, root: *const c.LpNode, lp_arena: *c.arena_t) !ParsedQuery {
+    const clone = c.lp_node_clone(lp_arena, root) orelse return error.OutOfMemory;
+    return planRoot(true, allocator, clone, lp_arena, "", "", .{}, false);
+}
+
+fn planRoot(
+    comptime structured: bool,
+    allocator: std.mem.Allocator,
+    root: *c.LpNode,
+    lp_arena: *c.arena_t,
+    folded_sql: []const u8,
+    sql_c: []const u8,
+    markers: literals.Markers,
+    join_rows: bool,
+) !ParsedQuery {
     // Only single-table SELECT. UNION/INSERT/etc. arrive as a non-SELECT
     // root; joins and subqueries arrive as a non-LP_FROM_TABLE `from`.
     if (root.*.kind != c.LP_STMT_SELECT) {

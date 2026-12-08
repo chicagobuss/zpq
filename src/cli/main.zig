@@ -294,6 +294,8 @@ const QueryOptions = struct {
     /// Internal stage-rewrite flags set by `stages.zig` across lowered multi-stage dispatches.
     preserve_required_i64: bool = false,
     in_stage_rewrite: bool = false,
+    /// A plan a stage rule built from the parse tree: it runs as parsed, with no stage dispatch and no parse.
+    prebuilt: ?*const zpq.core.expr.sql_parser.ParsedQuery = null,
     /// A set operation's branch: receives the input files the query expanded to.
     collect_inputs: ?*std.ArrayList([]const u8) = null,
     /// Query-owned in-memory stage store shared across staged subqueries/CTEs/windows.
@@ -658,6 +660,7 @@ const StageHost = struct {
         return .{
             .ctx = self,
             .run_rewritten = runRewritten,
+            .run_bound = runBound,
             .table_columns = tableColumns,
             .set_cte_dir = setCteDir,
             .set_mem_store = setMemStore,
@@ -669,6 +672,14 @@ const StageHost = struct {
         var o = self.options.*;
         o.query = sql;
         o.preserve_required_i64 = preserve_required_i64;
+        o.in_stage_rewrite = true;
+        try runParsed(self.init, &o, self.diag, self.arena);
+    }
+
+    fn runBound(ctx: *anyopaque, plan: *const zpq.core.expr.sql_parser.ParsedQuery) anyerror!void {
+        const self: *StageHost = @ptrCast(@alignCast(ctx));
+        var o = self.options.*;
+        o.prebuilt = plan;
         o.in_stage_rewrite = true;
         try runParsed(self.init, &o, self.diag, self.arena);
     }
@@ -926,6 +937,8 @@ fn runParsedOnce(
     }
     const max_memory = options.max_memory;
     const query: ?[]const u8 = if (comptime build_options.enable_sql) if (options.query) |q| blk: {
+        // A prebuilt plan was staged already: its query text is the user's, and is not dispatched again.
+        if (options.prebuilt != null) break :blk q;
         var stager: SetopStager = .{
             .init = init,
             .options = options,
@@ -1055,8 +1068,11 @@ fn runParsedOnce(
                 .footer = MemJoinSchemas.footer,
                 .prefetch = MemJoinSchemas.prefetch,
             };
-            const pq = (try sql.parseSqlJoinPlanRoot(arena, q_str, join_schemas, root, admission(options, env))) orelse
-                try sql.parseSqlPlanWith(arena, q_str, admission(options, env));
+            const pq = if (options.prebuilt) |plan| plan.* else pq: {
+                const admit = admission(options, env);
+                break :pq (try sql.parseSqlJoinPlanRoot(arena, q_str, join_schemas, root, admit)) orelse
+                    try sql.parseSqlPlanWith(arena, q_str, admit);
+            };
             parsed_join = pq.syntax.?.join;
             remote_join = schemas.local.remote_seen;
             plan_source = engine.syntax_plan.source(pq.syntax.?);

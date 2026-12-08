@@ -570,6 +570,7 @@ struct LpNode {
             char         *indexed_by;
             int           not_indexed;
             LpNodeList    func_args;
+            int           single_quoted; /* `FROM 'f'`: a string (a file), not an identifier */
         } from_table;
 
         struct {

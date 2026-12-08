@@ -497,7 +497,10 @@ static void sql_from_one(LpNode *node, LpBuf *out) {
 
     switch (node->kind) {
         case LP_FROM_TABLE:
-            sql_schema_name(out, node->u.from_table.schema, node->u.from_table.name);
+            if (node->u.from_table.single_quoted && !node->u.from_table.schema)
+                sql_str_lit(out, node->u.from_table.name);
+            else
+                sql_schema_name(out, node->u.from_table.schema, node->u.from_table.name);
             if (node->u.from_table.func_args.count > 0) {
                 lp_buf_putc(out, '(');
                 for (int i = 0; i < node->u.from_table.func_args.count; i++) {

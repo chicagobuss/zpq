@@ -2483,13 +2483,35 @@ def generated_cases(f: Path, count: int = 72):
     return out
 
 
+# Every query this gate runs, with the fixtures under a fixed directory, one JSON string a line. The parse -> unparse ->
+# parse unit test (`src/core/expr/unparse_tests.zig`) reads it: the rules will unparse what these queries parse to.
+CORPUS = Path(__file__).resolve().parents[2] / "src/core/expr/testdata/stage_rewrite_queries.jsonl"
+
+
+def corpus_text() -> str:
+    f = Path("/fx")
+    m_cases, d23_cases = portable_61_plus_3_cases(f)
+    sqls = [c[1] for c in reviewer_cases(f)] + [c[1] for c in m_cases] + [d[1] for d in d23_cases]
+    sqls += [c[1] for c in generated_cases(f)]
+    return "".join(json.dumps(q) + "\n" for q in sqls)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--binary", required=True, help="Path to zpq binary")
     ap.add_argument("--workdir", required=True, help="Directory for deterministic fixtures and scratch files")
     ap.add_argument("--only", choices=["reviewer", "matrix", "generated", "all"], default="all")
     ap.add_argument("--json-out", default=None, help="Optional path to write machine-readable JSON results")
+    ap.add_argument("--emit-corpus", action="store_true", help=f"Rewrite {CORPUS.name} from the cases and exit")
     args = ap.parse_args()
+
+    if args.emit_corpus:
+        CORPUS.write_text(corpus_text())
+        return 0
+    # A case added here and not to the corpus would never be round-tripped.
+    if not CORPUS.exists() or CORPUS.read_text() != corpus_text():
+        print(f"stage-rewrites: FAIL {CORPUS.name} is stale: run with --emit-corpus", file=sys.stderr)
+        return 1
 
     wdir = Path(args.workdir)
     fdir = wdir / "fixtures"

@@ -196,13 +196,14 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
 
 // Token declarations for ordering
 %token ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST.
+%token TRY_CAST INTDIV.
 %token CONFLICT DATABASE DEFERRED DESC DETACH EACH END EXCLUSIVE EXPLAIN FAIL.
 %token OR AND NOT IS ISNOT MATCH LIKE_KW BETWEEN IN ISNULL NOTNULL NE EQ.
 %token GT LE LT GE ESCAPE.
 
 // Fallback tokens
 %fallback ID
-  ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST COLUMNKW
+  ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST TRY_CAST COLUMNKW
   CONFLICT DATABASE DEFERRED DESC DETACH DO
   EACH END EXCLUSIVE EXPLAIN FAIL FOR
   IGNORE IMMEDIATE INITIALLY INSTEAD LIKE_KW MATCH NO PLAN
@@ -227,7 +228,7 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
 %right ESCAPE.
 %left BITAND BITOR LSHIFT RSHIFT.
 %left PLUS MINUS.
-%left STAR SLASH REM.
+%left STAR SLASH REM INTDIV.
 %left CONCAT PTR.
 %left COLLATE.
 %right BITNOT.
@@ -839,6 +840,10 @@ expr(A) ::= expr(A) COLLATE ids(C). {
 expr(A) ::= CAST LP expr(E) AS typetoken(T) RP. {
   A = lp_make_cast(ctx, E, &T);
 }
+// DuckDB's lenient cast: NULL where CAST would refuse.
+expr(A) ::= TRY_CAST LP expr(E) AS typetoken(T) RP. {
+  A = lp_make_try_cast(ctx, E, &T);
+}
 
 // Function calls
 expr(A) ::= idj(X) LP distinct(D) exprlist(Y) RP. {
@@ -893,6 +898,8 @@ expr(A) ::= expr(A) PLUS|MINUS(OP) expr(Y).
                                         {A = lp_make_binary(ctx, token_to_binop(@OP), A, Y);}
 expr(A) ::= expr(A) STAR|SLASH|REM(OP) expr(Y).
                                         {A = lp_make_binary(ctx, token_to_binop(@OP), A, Y);}
+// DuckDB's integer division, written `a // b`: the call `"//"(a, b)`, DuckDB's own name for it.
+expr(A) ::= expr(A) INTDIV(OP) expr(Y). {A = lp_make_intdiv(ctx, &OP, A, Y);}
 expr(A) ::= expr(A) CONCAT expr(Y).     {A = lp_make_binary(ctx, LP_OP_CONCAT, A, Y);}
 
 // LIKE / MATCH / GLOB
@@ -1424,8 +1431,8 @@ filter_clause(A) ::= FILTER LP WHERE expr(X) RP.  { A = X; }
 .
 
 term(A) ::= QNUMBER(X). {
-  /* Quoted number - treat as regular number */
-  A = lp_make_literal_int(ctx, &X);
+  /* A number with digit separators (`1_000`, `1_000.5`, `1e1_0`) is the number without them. */
+  A = lp_make_qnumber(ctx, &X);
 }
 
 // The final tokens (must be last in grammar)

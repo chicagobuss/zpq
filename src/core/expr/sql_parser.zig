@@ -1121,189 +1121,6 @@ fn rightOperandEnd(sql: []const u8, from: usize) ?usize {
     }
 }
 
-/// `sql` with `TRY_CAST(x AS type)` written as `CAST(x AS zpq_try_type)`: the grammar has no `TRY_CAST`, and the marker on the
-/// type name is how the lowering knows the cast is lenient. Quoted text is untouched; a `TRY_CAST` with no `AS` of its own
-/// stays in the text for the grammar to refuse. `level` counts the casts around `sql`.
-fn tryCasts(allocator: std.mem.Allocator, sql: []const u8, level: usize) ![:0]u8 {
-    try nested(level, "TRY_CAST calls");
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < sql.len) {
-        const ch = sql[i];
-        if (ch == '\'' or ch == '"') {
-            const end = quotedForward(sql, i) orelse sql.len;
-            try out.appendSlice(allocator, sql[i..end]);
-            i = end;
-            continue;
-        }
-        const word = "try_cast";
-        const boundary_before = i == 0 or !(std.ascii.isAlphanumeric(sql[i - 1]) or sql[i - 1] == '_' or sql[i - 1] == '$');
-        if (boundary_before and i + word.len <= sql.len and std.ascii.eqlIgnoreCase(sql[i .. i + word.len], word)) {
-            var open = i + word.len;
-            while (open < sql.len and std.ascii.isWhitespace(sql[open])) open += 1;
-            if (open < sql.len and sql[open] == '(') {
-                if (castAs(sql, open)) |as_end| {
-                    try out.appendSlice(allocator, "CAST");
-                    // The operand is rewritten too: it may hold a `TRY_CAST` of its own.
-                    const operand = try tryCasts(allocator, sql[i + word.len .. as_end], level + 1);
-                    defer allocator.free(operand);
-                    try out.appendSlice(allocator, operand);
-                    try out.appendSlice(allocator, " zpq_try_");
-                    i = as_end;
-                    while (i < sql.len and std.ascii.isWhitespace(sql[i])) i += 1;
-                    continue;
-                }
-            }
-        }
-        try out.append(allocator, ch);
-        i += 1;
-    }
-    return out.toOwnedSliceSentinel(allocator, 0);
-}
-
-/// Where the last top-level `AS` of the call whose `(` is `sql[open]` ends, or null if the call has none or never closes.
-fn castAs(sql: []const u8, open: usize) ?usize {
-    var depth: usize = 0;
-    var k = open;
-    var found: ?usize = null;
-    while (k < sql.len) {
-        switch (sql[k]) {
-            '\'', '"' => {
-                k = quotedForward(sql, k) orelse return null;
-                continue;
-            },
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if (depth == 0) return found;
-            },
-            'a', 'A' => if (depth == 1 and k + 2 <= sql.len and std.ascii.eqlIgnoreCase(sql[k .. k + 2], "as") and
-                k > open and !(std.ascii.isAlphanumeric(sql[k - 1]) or sql[k - 1] == '_') and
-                (k + 2 == sql.len or !(std.ascii.isAlphanumeric(sql[k + 2]) or sql[k + 2] == '_')))
-            {
-                found = k + 2;
-            },
-            else => {},
-        }
-        k += 1;
-    }
-    return null;
-}
-
-test "TRY_CAST is written as a CAST to a marked type" {
-    const T = std.testing;
-    const cases = [_][2][]const u8{
-        .{ "SELECT try_cast(x AS INT) FROM t", "SELECT CAST(x AS zpq_try_INT) FROM t" },
-        .{ "SELECT TRY_CAST ( a + 1 AS DOUBLE PRECISION ) AS y", "SELECT CAST ( a + 1 AS zpq_try_DOUBLE PRECISION ) AS y" },
-        .{ "SELECT try_cast(CAST(x AS INT) AS DECIMAL(10, 2))", "SELECT CAST(CAST(x AS INT) AS zpq_try_DECIMAL(10, 2))" },
-        .{ "SELECT try_cast(try_cast(x AS INT) AS DOUBLE)", "SELECT CAST(CAST(x AS zpq_try_INT) AS zpq_try_DOUBLE)" },
-        .{ "SELECT 'try_cast(x AS INT)', \"try_cast\" FROM t", "SELECT 'try_cast(x AS INT)', \"try_cast\" FROM t" },
-        .{ "SELECT try_cast(x) FROM t", "SELECT try_cast(x) FROM t" },
-        .{ "SELECT my_try_cast(x AS INT)", "SELECT my_try_cast(x AS INT)" },
-    };
-    for (cases) |pair| {
-        const got = try tryCasts(T.allocator, pair[0], 0);
-        defer T.allocator.free(got);
-        try T.expectEqualStrings(pair[1], got);
-    }
-}
-
-/// `sql` with DuckDB's integer division `a // b` written as the call `"//"(a, b)`, DuckDB's own name for it and a form
-/// the grammar reads. `//` has the level of `*`, `/` and `%`, read left to right: its left operand is the chain of
-/// operands before it back to a looser operator, its right one the single operand after it (a signed number, a name, a
-/// string, a call or a group). A `//` whose operands are none of those stays in the text, and the grammar refuses it.
-/// Quoted text is untouched; comments in a query that has a `//` become a space. Nesting is bounded.
-fn integerDivision(allocator: std.mem.Allocator, sql: []const u8, depth: u32) ![:0]u8 {
-    if (depth > 16) return error.SqlParseError;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var found = false;
-    var i: usize = 0;
-    while (i < sql.len) {
-        const ch = sql[i];
-        if (ch == '\'' or ch == '"') {
-            const end = quotedForward(sql, i) orelse sql.len;
-            try out.appendSlice(allocator, sql[i..end]);
-            i = end;
-        } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
-            while (i < sql.len and sql[i] != '\n') i += 1;
-            try out.append(allocator, ' ');
-        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
-            const end = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse sql.len - 2;
-            i = end + 2;
-            try out.append(allocator, ' ');
-        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '/') {
-            const left = leftOperandStart(out.items);
-            const right = rightOperandEnd(sql, i + 2);
-            if (left == null or right == null) {
-                try out.appendSlice(allocator, "//");
-                i += 2;
-                continue;
-            }
-            found = true;
-            const lhs = try allocator.dupe(u8, std.mem.trim(u8, out.items[left.?..], " \t\r\n"));
-            defer allocator.free(lhs);
-            out.shrinkRetainingCapacity(left.?);
-            const rhs = try integerDivision(allocator, std.mem.trim(u8, sql[i + 2 .. right.?], " \t\r\n"), depth + 1);
-            defer allocator.free(rhs);
-            try out.appendSlice(allocator, "\"//\"(");
-            try out.appendSlice(allocator, lhs);
-            try out.appendSlice(allocator, ", ");
-            try out.appendSlice(allocator, rhs);
-            try out.append(allocator, ')');
-            i = right.?;
-        } else {
-            try out.append(allocator, ch);
-            i += 1;
-        }
-    }
-    // Only a query with a `//` is rewritten: any other keeps its text, so its diagnostics keep their positions.
-    if (!found) {
-        out.clearRetainingCapacity();
-        try out.appendSlice(allocator, sql);
-    }
-    return out.toOwnedSliceSentinel(allocator, 0);
-}
-
-test "integer division is rewritten to the call DuckDB names it by, operands and levels as read" {
-    const T = std.testing;
-    const cases = [_][2][]const u8{
-        .{ "SELECT sum(a // 7) FROM t", "SELECT sum(\"//\"(a, 7)) FROM t" },
-        .{ "SELECT a // b // c FROM t", "SELECT \"//\"(\"//\"(a, b), c) FROM t" },
-        .{ "SELECT x * y // 3 FROM t", "SELECT \"//\"(x * y, 3) FROM t" },
-        .{ "SELECT 1 + x // 2 FROM t", "SELECT 1 + \"//\"(x, 2) FROM t" },
-        .{ "SELECT a - 7 // 2 FROM t", "SELECT a - \"//\"(7, 2) FROM t" },
-        .{ "SELECT -7 // 2 FROM t", "SELECT \"//\"(-7, 2) FROM t" },
-        .{ "SELECT x // -2 FROM t", "SELECT \"//\"(x, -2) FROM t" },
-        .{ "SELECT f(x, 1) // g(2) FROM t", "SELECT \"//\"(f(x, 1), g(2)) FROM t" },
-        .{ "SELECT (a + b) // (c - d) FROM t", "SELECT \"//\"((a + b), (c - d)) FROM t" },
-        .{ "SELECT a // (b // c) FROM t", "SELECT \"//\"(a, (\"//\"(b, c))) FROM t" },
-        .{ "SELECT a%3 //2 FROM t", "SELECT \"//\"(a%3, 2) FROM t" },
-        .{ "SELECT a // 2 * 3 FROM t", "SELECT \"//\"(a, 2) * 3 FROM t" },
-        .{ "SELECT \"my col\" // 2, t.x // 1e-3 FROM t", "SELECT \"//\"(\"my col\", 2), \"//\"(t.x, 1e-3) FROM t" },
-        .{ "SELECT a // 2 AS q -- c // d\nFROM t", "SELECT \"//\"(a, 2) AS q  \nFROM t" },
-    };
-    for (cases) |pair| {
-        const got = try integerDivision(T.allocator, pair[0], 0);
-        defer T.allocator.free(got);
-        try T.expectEqualStrings(pair[1], got);
-    }
-    // Untouched: no operator outside quotes or comments, and operands this cannot delimit.
-    for ([_][]const u8{
-        "SELECT '// not' FROM 's3://b/k.parquet'",
-        "SELECT a /* x // y */ FROM t",
-        "SELECT a // FROM t",
-        "SELECT // 2 FROM t",
-        "SELECT CASE WHEN a THEN 1 END // 2 FROM t",
-        "SELECT a // CASE WHEN a THEN 1 END FROM t",
-    }) |sql| {
-        const got = try integerDivision(T.allocator, sql, 0);
-        defer T.allocator.free(got);
-        try T.expectEqualStrings(sql, got);
-    }
-}
-
 /// `sql` with the keyword form of `substring` written as the call DuckDB reads it as: `substring(x FROM a FOR b)` is
 /// `substring(x, a, b)`, `substring(x FROM a)` is `substring(x, a)` and `substring(x FOR b)` is `substring(x, 1, b)`.
 /// Only a keyword that sits directly in the call's own parentheses counts (not one in a nested call or subquery) and
@@ -1910,8 +1727,7 @@ fn namableItems(allocator: std.mem.Allocator, root: *c.LpNode, folded_sql: []con
     return out;
 }
 
-/// `folded_sql` with the text rewrites the grammar needs applied (POSITION, EXTRACT, the keyword forms of SUBSTRING, TRY_CAST,
-/// integer division).
+/// `folded_sql` with the text rewrites the grammar needs applied (POSITION, EXTRACT, the keyword forms of SUBSTRING).
 fn rewriteChain(allocator: std.mem.Allocator, folded_sql: []const u8) ![:0]u8 {
     const positioned = try positionAsStrpos(allocator, folded_sql, 0);
     defer allocator.free(positioned);
@@ -1919,9 +1735,7 @@ fn rewriteChain(allocator: std.mem.Allocator, folded_sql: []const u8) ![:0]u8 {
     defer allocator.free(extracted);
     const keyworded = try substringKeywords(allocator, extracted);
     defer allocator.free(keyworded);
-    const casted = try tryCasts(allocator, keyworded, 0);
-    defer allocator.free(casted);
-    return integerDivision(allocator, casted, 0);
+    return allocator.dupeSentinel(u8, keyworded, 0);
 }
 
 /// `sql` as the parser reads it: comments gone, literals folded and every text rewrite made, for a caller that plans from
@@ -3092,6 +2906,65 @@ test "sql_parser basic select" {
     try std.testing.expect(q.aggregate_str == null);
 }
 
+test "the grammar reads // and TRY_CAST as operator and call, and nothing inside a string, comment or name" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { sql: []const u8, select: []const u8 }{
+        .{ .sql = "SELECT a // 7 AS q FROM 't.parquet'", .select = "\"//\"(a, 7) AS q" },
+        .{ .sql = "SELECT a // b // c FROM 't.parquet'", .select = "\"//\"(\"//\"(a, b), c)" },
+        .{ .sql = "SELECT x * y // 3 FROM 't.parquet'", .select = "\"//\"(x * y, 3)" },
+        .{ .sql = "SELECT 1 + x // 2 FROM 't.parquet'", .select = "1 + \"//\"(x, 2)" },
+        .{ .sql = "SELECT -7 // 2, x // -2 FROM 't.parquet'", .select = "\"//\"(-7, 2), \"//\"(x, -2)" },
+        .{ .sql = "SELECT (a + b) // (c - d) FROM 't.parquet'", .select = "\"//\"(a + b, c - d)" },
+        .{ .sql = "SELECT a // 2 * 3 FROM 't.parquet'", .select = "\"//\"(a, 2) * 3" },
+        .{ .sql = "SELECT try_cast(x AS INT) FROM 't.parquet'", .select = "CAST(x AS zpq_try_INT)" },
+        .{ .sql = "SELECT TRY_CAST ( a + 1 AS DOUBLE ) AS y FROM 't.parquet'", .select = "CAST(a + 1 AS zpq_try_DOUBLE) AS y" },
+        .{ .sql = "SELECT try_cast(try_cast(x AS INT) AS DOUBLE) FROM 't.parquet'", .select = "CAST(CAST(x AS zpq_try_INT) AS zpq_try_DOUBLE)" },
+        // Inside text, a comment or a name they are what they were.
+        .{ .sql = "SELECT '// x', 'try_cast(x AS INT)' FROM 't.parquet'", .select = "\'// x\', \'try_cast(x AS INT)\'" },
+        .{ .sql = "SELECT a /* // b */ FROM 't.parquet'", .select = "a" },
+        .{ .sql = "SELECT a -- // b\nFROM 't.parquet'", .select = "a" },
+        .{ .sql = "SELECT \"a//b\", \"try_cast\", my_try_cast FROM 't.parquet'", .select = "\"a//b\", \"try_cast\", my_try_cast" },
+    };
+    for (cases) |case| {
+        const q = parseSqlQuery(allocator, case.sql) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ case.sql, @errorName(err) });
+            return err;
+        };
+        defer q.deinit(allocator);
+        try std.testing.expectEqualStrings(case.select, q.select_str.?);
+    }
+    // No operand, or a call with no AS, is a syntax error, as it was.
+    for ([_][]const u8{
+        "SELECT a // FROM 't.parquet'",
+        "SELECT // 2 FROM 't.parquet'",
+        "SELECT try_cast(x) FROM 't.parquet'",
+        "SELECT a / / 2 FROM 't.parquet'",
+    }) |sql| try std.testing.expectError(error.SqlParseError, parseSqlQuery(allocator, sql));
+}
+
+test "a number with digit separators is the number without them, and a misplaced separator is refused" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { sql: []const u8, filter: []const u8 }{
+        .{ .sql = "SELECT a FROM 't.parquet' WHERE a < 1_000", .filter = "a < 1000" },
+        .{ .sql = "SELECT a FROM 't.parquet' WHERE a < 1_0.5", .filter = "a < 10.5" },
+        .{ .sql = "SELECT a FROM 't.parquet' WHERE a < 1_000e1_0", .filter = "a < 1000e10" },
+        .{ .sql = "SELECT a FROM 't.parquet' WHERE d > .5_5", .filter = "d > .55" },
+    };
+    for (cases) |case| {
+        const q = try parseSqlQuery(allocator, case.sql);
+        defer q.deinit(allocator);
+        try std.testing.expectEqualStrings(case.filter, q.filter_str.?);
+    }
+    for ([_][]const u8{ "1__0", "1_", "1_.5", "1._5", "0x1_F" }) |lit| {
+        const sql = try std.fmt.allocPrint(allocator, "SELECT a FROM 't.parquet' WHERE a < {s}", .{lit});
+        defer allocator.free(sql);
+        if (parseSqlQuery(allocator, sql)) |q| {
+            q.deinit(allocator);
+            return error.TestExpectedError;
+        } else |_| {}
+    }
+}
+
 test "sql_parser rejects unsupported clauses instead of silently dropping them" {
     const a = std.testing.allocator;
     // Each of these previously parsed and SILENTLY ignored the clause →
@@ -3824,42 +3697,42 @@ test "sql_parser reads position(a IN b) as strpos(b, a), quoted text and other c
     }
 }
 
-test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting, and refuse past the counter" {
+test "the POSITION rewrite takes a bounded frame a level of nesting, and refuses past the counter" {
     if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "thread stack-size hints do not set distinct Windows reservation sizes");
     if (!@import("builtin").link_libc) return error.SkipZigTest;
     const Rewrite = struct {
-        const Kind = enum { position, cast };
+        const Kind = enum { position };
         /// What a rewrite made of a text: how many of its calls it wrote in the new form, how many of the old are left,
         /// or the refusal that ended it. A mark taken of a rewrite that refused, or did less than the text asked, is a
         /// mark of something else.
         const Done = struct { rewritten: usize = 0, left: usize = 0, refused: ?anyerror = null };
         fn text(a: std.mem.Allocator, kind: Kind, n: usize) ![]u8 {
             var out: std.ArrayList(u8) = .empty;
-            for (0..n) |_| try out.appendSlice(a, if (kind == .position) "position('a' IN " else "TRY_CAST(");
+            for (0..n) |_| try out.appendSlice(a, if (kind == .position) "position('a' IN " else unreachable);
             try out.append(a, 'i');
-            for (0..n) |_| try out.appendSlice(a, if (kind == .position) ")" else " AS BIGINT)");
+            for (0..n) |_| try out.appendSlice(a, if (kind == .position) ")" else unreachable);
             return out.toOwnedSlice(a);
         }
-        fn once(kind: Kind, sql: []const u8, done: *Done) void {
+        fn once(_: Kind, sql: []const u8, done: *Done) void {
             const heap = std.heap.page_allocator;
-            const rewritten = if (kind == .position) positionAsStrpos(heap, sql, 0) else tryCasts(heap, sql, 0);
+            const rewritten = positionAsStrpos(heap, sql, 0);
             const out = rewritten catch |err| {
                 done.refused = err;
                 return;
             };
             defer std.heap.page_allocator.free(out);
             done.* = .{
-                .rewritten = std.mem.count(u8, out, if (kind == .position) "strpos(" else "zpq_try_BIGINT"),
-                .left = std.mem.count(u8, out, if (kind == .position) "position(" else "TRY_CAST"),
+                .rewritten = std.mem.count(u8, out, "strpos("),
+                .left = std.mem.count(u8, out, "position("),
             };
         }
         fn quiet(_: []const u8) void {}
         /// Both rewrites at 300 and 600 levels, from a stack painted from its measured bound: the difference is what
         /// the 300 levels between cost, whatever the thread's size.
-        fn marks(out: *[2][2]?usize, done: *[2][2]Done) void {
+        fn marks(out: *[1][2]?usize, done: *[1][2]Done) void {
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena.deinit();
-            for ([_]Kind{ .position, .cast }, 0..) |kind, k| {
+            for ([_]Kind{.position}, 0..) |kind, k| {
                 const small = text(arena.allocator(), kind, 300) catch return;
                 const large = text(arena.allocator(), kind, 600) catch return;
                 var warm: Done = .{};
@@ -3871,14 +3744,14 @@ test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting
             }
         }
     };
-    var marks: [2][2]?usize = .{ .{ null, null }, .{ null, null } };
-    var done: [2][2]Rewrite.Done = @splat(@splat(.{}));
+    var marks: [1][2]?usize = .{.{ null, null }};
+    var done: [1][2]Rewrite.Done = @splat(@splat(.{}));
     const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Rewrite.marks, .{ &marks, &done });
     t.join();
     // The ceiling `stack_tests.zig` holds every other level of nesting to.
     const ceiling: usize = if (@import("builtin").mode == .debug) 16 << 10 else 2 << 10;
     for (marks) |m| try std.testing.expect((m[1].? -| m[0].?) / 300 < ceiling);
-    // Both sizes of both rewrites reached the operation and did all of it: every call rewritten, none left as written.
+    // Both sizes of the rewrite reached the operation and did all of it: every call rewritten, none left as written.
     for (done) |per_kind| for (per_kind, [2]usize{ 300, 600 }) |d, levels| {
         try std.testing.expect(d.refused == null);
         try std.testing.expectEqual(levels, d.rewritten);
@@ -3891,13 +3764,9 @@ test "the POSITION and TRY_CAST rewrites take a bounded frame a level of nesting
     diagnostic_fn = Rewrite.quiet;
     defer diagnostic_fn = saved;
     try std.testing.expectError(error.QueryTooDeep, positionAsStrpos(arena.allocator(), try Rewrite.text(arena.allocator(), .position, 1_001), 0));
-    try std.testing.expectError(error.QueryTooDeep, tryCasts(arena.allocator(), try Rewrite.text(arena.allocator(), .cast, 1_001), 0));
     // One level under the counter is read, whole.
     var last: Rewrite.Done = .{};
     Rewrite.once(.position, try Rewrite.text(arena.allocator(), .position, 999), &last);
-    try std.testing.expect(last.refused == null);
-    try std.testing.expectEqual(@as(usize, 999), last.rewritten);
-    Rewrite.once(.cast, try Rewrite.text(arena.allocator(), .cast, 999), &last);
     try std.testing.expect(last.refused == null);
     try std.testing.expectEqual(@as(usize, 999), last.rewritten);
 }

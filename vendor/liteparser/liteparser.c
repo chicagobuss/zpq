@@ -519,6 +519,59 @@ LpNode *lp_make_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name) {
     return n;
 }
 
+LpNode *lp_make_try_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name) {
+    static const char marker[] = "zpq_try_";
+    LpNode *n = lp_make_cast(ctx, expr, type_name);
+    if (!n || !n->u.cast.type_name) return n;
+    size_t len = strlen(n->u.cast.type_name);
+    char *marked = (char *)arena_zeroalloc(ctx->arena, sizeof(marker) + len);
+    if (!marked) return NULL;
+    memcpy(marked, marker, sizeof(marker) - 1);
+    memcpy(marked + sizeof(marker) - 1, n->u.cast.type_name, len);
+    n->u.cast.type_name = marked;
+    return n;
+}
+
+LpNode *lp_make_intdiv(LpParseContext *ctx, LpToken *op, LpNode *left, LpNode *right) {
+    LpNodeList args = lp_list_new();
+    lp_list_append(ctx, &args, left);
+    lp_list_append(ctx, &args, right);
+    LpToken name = *op;
+    name.z = "\"//\"";
+    name.n = 4;
+    LpNode *n = lp_make_function(ctx, &name, &args, 0);
+    if (n && left) node_pos_node(n, left);
+    return n;
+}
+
+LpNode *lp_make_qnumber(LpParseContext *ctx, LpToken *tok) {
+    char *plain = (char *)arena_zeroalloc(ctx->arena, (size_t)tok->n + 1);
+    if (!plain) return NULL;
+    int hex = tok->n > 1 && tok->z[0] == '0' && (tok->z[1] == 'x' || tok->z[1] == 'X');
+    int is_float = 0;
+    unsigned int j = 0;
+    for (unsigned int i = 0; i < tok->n; i++) {
+        char c = tok->z[i];
+        if (c == '_') {
+            /* A separator sits between two digits, as DuckDB reads one; a hex number has none. */
+            int ok = !hex && i > 0 && i + 1 < tok->n && isdigit((unsigned char)tok->z[i - 1]) &&
+                     isdigit((unsigned char)tok->z[i + 1]);
+            if (!ok) {
+                lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(tok), "%u:%u: misplaced digit separator: %.*s",
+                         tok->pos.line, tok->pos.col, (int)tok->n, tok->z);
+                return NULL;
+            }
+            continue;
+        }
+        if (!hex && (c == '.' || c == 'e' || c == 'E')) is_float = 1;
+        plain[j++] = c;
+    }
+    LpToken number = *tok;
+    number.z = plain;
+    number.n = j;
+    return is_float ? lp_make_literal_float(ctx, &number) : lp_make_literal_int(ctx, &number);
+}
+
 LpNode *lp_make_collate(LpParseContext *ctx, LpNode *expr, LpToken *collation) {
     LpNode *n = lp_node_new(ctx, LP_EXPR_COLLATE);
     if (!n) return NULL;

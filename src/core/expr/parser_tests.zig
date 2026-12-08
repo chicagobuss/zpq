@@ -1050,17 +1050,22 @@ test "a float token is accepted or refused the same way wherever the SQL lexer w
     const half = try bindSyntax(a, .{ .number = .{ .token = ".5", .floating = true } }, &file, null);
     try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 1 }, half.literal.dec.spec);
     try testing.expectEqual(@as(i128, 5), half.literal.dec.unscaled);
+    // A separator between two digits is DuckDB's: `1_0.5` is 10.5 and `1e1_0` is 1e10.
+    const sep = try bindSyntax(a, .{ .number = .{ .token = "1_0.5", .floating = true } }, &file, null);
+    try testing.expectEqual(@as(i128, 105), sep.literal.dec.unscaled);
+    const sep_exp = try bindSyntax(a, .{ .number = .{ .token = "1e1_0", .floating = true } }, &file, null);
+    try testing.expectEqual(@as(f64, 1e10), sep_exp.literal.f64);
     const dot = try bindSyntax(a, .{ .number = .{ .token = "1.", .floating = true } }, &file, null);
     try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 0 }, dot.literal.dec.spec);
     // What no lexer writes as a float stays refused: an integer token (no point, no exponent) included.
-    for ([_][]const u8{ "", "123", ".", "e5", "1e", "1e+", "1.5.5", "-1.5", "+1", "inf", "nan", "1_0.5", "0x1p3" }) |bad| {
+    for ([_][]const u8{ "", "123", ".", "e5", "1e", "1e+", "1.5.5", "-1.5", "+1", "inf", "nan", "1__0.5", "1_.5", "1._5", "_1.5", "0x1p3" }) |bad| {
         try testing.expectError(error.BadNumber, bindSyntax(a, .{ .number = .{ .token = bad, .floating = true } }, &file, null));
     }
 }
 
 test "bindNumber refuses what is not a number's digits instead of reading a character as one" {
     // `c - '0'` of a non-digit was read as a digit of the DECIMAL (or overflowed).
-    for ([_][]const u8{ "-1.5", "+1.5", "1_0.5", "inf", "nan", "1.5x", "1e", "e1", "..", "1..5" }) |bad| {
+    for ([_][]const u8{ "-1.5", "+1.5", "1__0.5", "_1.5", "1_.5", "inf", "nan", "1.5x", "1e", "e1", "..", "1..5" }) |bad| {
         try testing.expectError(error.BadNumber, ac.bindNumber(bad, true));
     }
     try testing.expectError(error.BadNumber, ac.bindNumber("x", false));
@@ -1094,4 +1099,18 @@ test "the fragment lexer reads the float tokens the SQL lexer writes" {
     // An `e` that starts no exponent ends the number: `2e` is the integer 2 and a name.
     try testing.expectError(error.TrailingTokens, parseExprOnly(a, "2e", &file, null));
     try testing.expectError(error.TrailingTokens, parseExprOnly(a, "2e+", &file, null));
+}
+
+test "the fragment lexer reads digit separators between digits only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{}, &.{});
+    try testing.expectEqual(@as(i64, 1000), (try parseExprOnly(a, "1_000", &file, null)).literal.i64);
+    try testing.expectEqual(@as(i128, 10005), (try parseExprOnly(a, "1_000.5", &file, null)).literal.dec.unscaled);
+    try testing.expectEqual(@as(f64, 10000), (try parseExprOnly(a, "1_000e1", &file, null)).literal.f64);
+    try testing.expectEqual(@as(f64, 1e10), (try parseExprOnly(a, "1e1_0", &file, null)).literal.f64);
+    try testing.expectEqual(@as(i128, 55), (try parseExprOnly(a, ".5_5", &file, null)).literal.dec.unscaled);
+    // `1__0` is `1` and the name `__0`, `1_` is `1` and `_`: no number.
+    for ([_][]const u8{ "1__0", "1_", "1._5" }) |bad| try testing.expectError(error.TrailingTokens, parseExprOnly(a, bad, &file, null));
 }

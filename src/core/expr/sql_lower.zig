@@ -291,8 +291,8 @@ pub const Lower = struct {
     /// What a cast to a number or a DATE is called to the binder, and a DECIMAL's precision and scale.
     const CastTarget = struct { name: []const u8, precision: u8 = 0, scale: u8 = 0, lenient: bool = false };
 
-    /// The marker the `TRY_CAST` rewrite (`sql_parser.tryCasts`) puts before a cast's type name: `TRY_CAST(x AS INT)` is read as
-    /// `CAST(x AS zpq_try_INT)`.
+    /// The marker the grammar's `TRY_CAST` (`lp_make_try_cast`) puts before a cast's type name: `TRY_CAST(x AS INT)` is a
+    /// cast to `zpq_try_INT`.
     const try_marker = "zpq_try_";
 
     fn withoutMarker(t: []const u8) struct { text: []const u8, lenient: bool } {
@@ -677,10 +677,10 @@ pub const Lower = struct {
                     break :blk .{ .comparison = .{ .operand = try self.operand(left), .op = op, .value = try self.literal(right) } };
                 // A constant side folds as it always has, refusing what DuckDB refuses (`i > 2147483647 + 1`); a column
                 // against it keeps the leaf whose statistics prune.
-                if (!(try readsColumn(right))) if (try self.literalOrNull(right)) |value| {
+                if (!(try readsColumn(right))) if (try self.literalOrNull(right)) |value| if (!beyondExactDouble(value)) {
                     if (self.operand(left)) |column| break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } } else |_| {}
                 };
-                if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| {
+                if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| if (!beyondExactDouble(value)) {
                     if (filters.typedLiteral(value) != null and right.kind == c.LP_EXPR_COLUMN_REF) {
                         const reversed: filter.Operator = switch (op) {
                             .Eq, .NotEq => op,
@@ -715,9 +715,12 @@ pub const Lower = struct {
                 const values = try self.arena.alloc([]const u8, @intCast(list.values.count));
                 for (values, 0..) |*out, i| {
                     const member = list.values.items[i] orelse return error.BadValue;
-                    // A member that is no literal (arithmetic on an exponent literal): the list is its comparisons.
-                    out.* = (try self.literalOrNull(member)) orelse
+                    // A member that is no literal (arithmetic on an exponent literal, or one past what an integer column
+                    // compares exactly): the list is its comparisons.
+                    const text = (try self.literalOrNull(member)) orelse
                         break :blk try self.comparisons(list.expr orelse return error.BadOperator, list.values, list.is_not != 0, depth);
+                    if (beyondExactDouble(text)) break :blk try self.comparisons(list.expr orelse return error.BadOperator, list.values, list.is_not != 0, depth);
+                    out.* = text;
                 }
                 break :blk .{ .in_list = .{ .operand = try self.operand(list.expr orelse return error.BadOperator), .values = values, .negate = list.is_not != 0 } };
             },
@@ -727,7 +730,7 @@ pub const Lower = struct {
                 const high_node = b.high orelse return error.BadValue;
                 const low = try self.literalOrNull(low_node);
                 const high = try self.literalOrNull(high_node);
-                if (low == null or high == null) {
+                if (low == null or high == null or beyondExactDouble(low.?) or beyondExactDouble(high.?)) {
                     // A bound that is no literal: `x >= low AND x <= high`, or for NOT the other way round.
                     const sides = try self.arena.alloc(syntax.Expr, 3);
                     sides[0] = try self.expression(b.expr orelse return error.BadOperator, depth + 1);
@@ -748,6 +751,15 @@ pub const Lower = struct {
             },
             else => error.BadOperator,
         };
+    }
+
+    /// Whether `value` is a float literal with an exponent of 2^53 or more: a 64-bit column's comparison with it is not
+    /// the exact one a leaf makes, as the column converts to DOUBLE and rounds there, so DuckDB's answer is the
+    /// expression's (`filter/parser.zig integerLiteral` refuses it).
+    fn beyondExactDouble(value: []const u8) bool {
+        if (std.mem.indexOfAny(u8, value, "eE") == null) return false;
+        const d = std.fmt.parseFloat(f64, value) catch return false;
+        return std.math.isFinite(d) and @abs(d) >= 9007199254740992.0;
     }
 
     /// `x IN (m, ...)` as comparisons of expressions, for a list with a member no filter literal spells: an OR of `x = m`,

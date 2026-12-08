@@ -209,6 +209,12 @@ LpNode *lp_make_function(LpParseContext *ctx, LpToken *name,
                           LpNodeList *args, int distinct);
 LpNode *lp_make_function_star(LpParseContext *ctx, LpToken *name);
 LpNode *lp_make_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name);
+/* `TRY_CAST(expr AS type)`: a cast whose type name carries the lenient marker `zpq_try_` (`sql_lower.zig`). */
+LpNode *lp_make_try_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name);
+/* `left // right`: the call `"//"(left, right)`. */
+LpNode *lp_make_intdiv(LpParseContext *ctx, LpToken *op, LpNode *left, LpNode *right);
+/* A number written with digit separators: the number without them, an integer or a float as written. */
+LpNode *lp_make_qnumber(LpParseContext *ctx, LpToken *tok);
 LpNode *lp_make_collate(LpParseContext *ctx, LpNode *expr, LpToken *collation);
 LpNode *lp_make_between(LpParseContext *ctx, LpNode *expr,
                          LpNode *low, LpNode *high, int is_not);

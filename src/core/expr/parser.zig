@@ -215,14 +215,10 @@ const Lexer = struct {
         if (isDigit(c) or (c == '.' and self.pos + 1 < self.src.len and isDigit(self.src[self.pos + 1]))) {
             const start = self.pos;
             var saw_dot = false;
-            while (self.pos < self.src.len) {
-                const d = self.src[self.pos];
-                if (isDigit(d)) {
-                    self.pos += 1;
-                } else if (d == '.' and !saw_dot) {
-                    saw_dot = true;
-                    self.pos += 1;
-                } else break;
+            self.pos = digitsEnd(self.src, self.pos);
+            if (self.pos < self.src.len and self.src[self.pos] == '.') {
+                saw_dot = true;
+                self.pos = digitsEnd(self.src, self.pos + 1);
             }
             // An exponent is `e`, an optional sign and digits, as the SQL lexer writes one; an `e` without them ends
             // the number (`1else`).
@@ -231,8 +227,7 @@ const Lexer = struct {
                 var at = self.pos + 1;
                 if (at < self.src.len and (self.src[at] == '+' or self.src[at] == '-')) at += 1;
                 if (at < self.src.len and isDigit(self.src[at])) {
-                    while (at < self.src.len and isDigit(self.src[at])) at += 1;
-                    self.pos = at;
+                    self.pos = digitsEnd(self.src, at);
                     saw_exp = true;
                 }
             }
@@ -1468,14 +1463,14 @@ fn temporalConstant(arena: std.mem.Allocator, file: *const schema.FileMetaData, 
 /// Whether `t` is a float literal as SQL writes one: digits with at most one `.` (and a digit on one side of it), then
 /// an optional exponent of digits with a sign, and a point or an exponent at all: digits alone are an integer token.
 fn isFloatToken(t: []const u8) bool {
-    var i: usize = 0;
-    var mantissa: usize = 0;
+    var i = digitsEnd(t, 0);
+    var mantissa = i;
     var float = false;
-    while (i < t.len and isDigit(t[i])) : (i += 1) mantissa += 1;
     if (i < t.len and t[i] == '.') {
         float = true;
-        i += 1;
-        while (i < t.len and isDigit(t[i])) : (i += 1) mantissa += 1;
+        const after = digitsEnd(t, i + 1);
+        mantissa += after - (i + 1);
+        i = after;
     }
     if (mantissa == 0) return false;
     if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
@@ -1483,10 +1478,17 @@ fn isFloatToken(t: []const u8) bool {
         i += 1;
         if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
         const first = i;
-        while (i < t.len and isDigit(t[i])) : (i += 1) {}
+        i = digitsEnd(t, i);
         if (i == first) return false;
     }
     return float and i == t.len;
+}
+
+/// Where the digits at `from` end: a run of digits that may hold a `_` between two of them (`1_000`), as DuckDB reads one.
+fn digitsEnd(t: []const u8, from: usize) usize {
+    var i = from;
+    while (i < t.len and (isDigit(t[i]) or (t[i] == '_' and i > from and isDigit(t[i - 1]) and i + 1 < t.len and isDigit(t[i + 1])))) i += 1;
+    return i;
 }
 
 /// `text` (digits with one `.`) as the exact DECIMAL SQL gives it: every digit counts toward the precision and those
@@ -1502,6 +1504,7 @@ fn decimalLiteral(text: []const u8, f: f64) Error!?ast.DecLit {
             after_point = true;
             continue;
         }
+        if (c == '_') continue; // `isFloatToken` has seen to where one may be
         if (!isDigit(c)) return error.BadNumber;
         if (digits == ast.Dec.max_precision) return null;
         unscaled = unscaled * 10 + (c - '0');

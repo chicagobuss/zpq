@@ -300,6 +300,7 @@ static const LpKeyword lp_keywords[] = {
     { "TO",                2,  TK_TO },
     { "TRANSACTION",      11,  TK_TRANSACTION },
     { "TRIGGER",           7,  TK_TRIGGER },
+    { "TRY_CAST",          8,  TK_TRY_CAST },
     { "UNBOUNDED",         9,  TK_UNBOUNDED },
     { "UNION",             5,  TK_UNION },
     { "UNIQUE",            6,  TK_UNIQUE },
@@ -407,6 +408,10 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
         return 1;
     }
     case CC_SLASH: {
+        if (z[1] == '/') {
+            *tokenType = TK_INTDIV;
+            return 2;
+        }
         if (z[1] != '*' || z[2] == 0) {
             *tokenType = TK_SLASH;
             return 1;

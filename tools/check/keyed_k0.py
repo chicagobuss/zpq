@@ -1,14 +1,18 @@
 """Compare grouped answers across worker counts, including typed floating-point bits."""
 import argparse
 import hashlib
+import itertools
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -173,6 +177,232 @@ def must_reject(label, fn):
     raise AssertionError(f"comparator accepted {label}")
 
 
+def _neumaier_add(acc, v):
+    if acc is None:
+        return (v, 0.0)
+    s, c = acc
+    t = s + v
+    if math.isfinite(t):
+        c += (s - t) + v if abs(s) >= abs(v) else (v - t) + s
+        return (t, c)
+    return (t, 0.0)
+
+
+def _neumaier_merge(dst, src):
+    if src is None:
+        return dst
+    if dst is None:
+        return src
+    out = _neumaier_add(dst, src[0])
+    return _neumaier_add(out, src[1]) if src[1] != 0.0 else out
+
+
+def _neumaier_result(acc):
+    s, c = acc
+    return s if not math.isfinite(s) or c == 0.0 else s + c
+
+
+def check_bounds(binary, directory, references=None):
+    probes = {"a": (0, 1, 2), "b": (0, 6, 7), "c": (0, 7, 8)}
+    path = directory / "bounds-v1.parquet"
+    schema = pa.schema([("k", pa.string()), ("v", pa.float64())])
+    with pq.ParquetWriter(path, schema, use_dictionary=False) as writer:
+        for rg in range(72):
+            values = [next((v for p, v in zip(pos, (1e16, -1e16, 1.0)) if p == rg), None) for pos in probes.values()]
+            writer.write_table(pa.table({"k": list(probes), "v": values}, schema=schema))
+
+    def fold_compensated(positions):
+        total = None
+        for block in range(64):
+            lo, hi = (block * 72) // 64, ((block + 1) * 72) // 64
+            partial = None
+            for p, v in zip(positions, (1e16, -1e16, 1.0)):
+                if lo <= p < hi:
+                    partial = _neumaier_add(partial, v)
+            total = _neumaier_merge(total, partial)
+        return struct.pack("<d", _neumaier_result(total))
+
+    golden = {k: struct.pack("<d", 1.0) for k in probes}
+    if {k: fold_compensated(p) for k, p in probes.items()} != golden:
+        raise AssertionError("64-block Neumaier fixture differs from exact 1.0 reference")
+    sql = "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k ORDER BY k"
+    ref_goldens = {name: run(ref_bin, path, directory, 1, require_paths=False, sql=sql)[:2]
+                   for name, ref_bin in (references or {}).items()}
+    for jobs in (1, 2, 16, 64):
+        answer = run(binary, path, directory, jobs, sql=sql)
+        if dict(answer[1]) != golden:
+            raise AssertionError(f"j{jobs}: incorrect compensated 64-block raw bits: {answer[1]}")
+        for rname, rpair in ref_goldens.items():
+            if answer[:2] != rpair:
+                raise AssertionError(f"bounds j{jobs}: differs from {rname}")
+        print(f"bounds: jobs={jobs} compensated goldens matched", flush=True)
+
+
+def check_special_floats(binary, directory, references=None):
+    import prepare_keyed_k0
+    refs = references or {}
+    paths = []
+    for index in range(4):
+        path = directory / f"special-{'coded' if index < 2 else 'plain'}-{index % 2}.parquet"
+        prepare_keyed_k0.write(path, index % 2, index < 2)
+        paths.append(path)
+    groups = []
+    for path in paths[:2]:
+        parquet = pq.ParquetFile(path)
+        groups.extend(parquet.read_row_group(i, columns=["r", "s", "k", "u", "selected"]).to_pylist()
+                      for i in range(parquet.num_row_groups))
+    bits = {struct.unpack("<Q", struct.pack("<d", row["u"]))[0]
+            for group in groups for row in group if row["u"] is not None}
+    required = {0, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042}
+    if not required.issubset(bits) or not any(all(row["u"] is None for row in group) for group in groups):
+        raise AssertionError("fixture lost a special bit pattern or an all-NULL group")
+    totals, naive_totals, counts = {}, {}, {}
+    blocks = min(64, len(groups))
+    for block in range(blocks):
+        partial, naive_partial = {}, {}
+        for group in groups[block * len(groups) // blocks:(block + 1) * len(groups) // blocks]:
+            for row in group:
+                r = row["r"]
+                if not row["selected"] or r % 101 == 0 or r % 103 == 0 or r % 107 == 0:
+                    continue
+                key = row["s"], row["k"]
+                counts[key] = counts.get(key, 0) + 1
+                value = row["u"]
+                if value is not None:
+                    if not math.isfinite(value):
+                        raise AssertionError("non-finite value in finite reference")
+                    partial[key] = _neumaier_add(partial.get(key), value)
+                    naive_partial[key] = naive_partial.get(key, 0.0) + value
+        for key, value in partial.items():
+            totals[key] = _neumaier_merge(totals.get(key), value)
+        for key, value in naive_partial.items():
+            naive_totals[key] = naive_totals.get(key, 0.0) + value
+    if not any(struct.pack("<d", _neumaier_result(totals[k])) != struct.pack("<d", naive_totals[k]) for k in totals):
+        raise AssertionError("fixture does not distinguish Neumaier-compensated and naive sums")
+    expected = {key: (struct.pack("<d", _neumaier_result(totals[key])) if key in totals else None, count)
+                for key, count in counts.items()}
+    sql = ("SELECT s, k, sum(u) AS su, count(*) AS c FROM '{path}' WHERE selected "
+           "AND r % 101 != 0 AND r % 103 != 0 AND r % 107 != 0 GROUP BY s, k")
+    reference, ref_pairs = None, {}
+    for encoding in ("coded", "plain"):
+        fixture = directory / f"special-{encoding}-*.parquet"
+        for jobs in (1, 2, 16, 64):
+            result = run(binary, fixture, directory, jobs, sql=sql)
+            values = {(row[0], row[1]): (row[2], row[3]) for row in result[1]}
+            if values != expected:
+                raise AssertionError(f"{encoding} j{jobs}: ordered-block result differs")
+            if reference is None:
+                reference = result[:2]
+            elif result[:2] != reference:
+                raise AssertionError(f"{encoding} j{jobs}: ordered result differs")
+            for rname, rbin in refs.items():
+                if rname not in ref_pairs:
+                    ref_res = run(rbin, fixture, directory, 1, require_paths=False, sql=sql)
+                    if ref_res[:2] != reference:
+                        raise AssertionError(f"{rname} special finite differs from unforced")
+                    ref_pairs[rname] = ref_res[:2]
+            print(f"special: encoding={encoding} jobs={jobs} groups={len(values)} "
+                  f"paths={','.join(result[2][1]['paths'])}", flush=True)
+    special_sql = "SELECT s, k, sum(u) AS su, min(u) AS lo, max(u) AS hi, avg(v) AS av FROM '{path}' GROUP BY s, k"
+    reference = None
+    for encoding in ("coded", "plain"):
+        fixture = directory / f"special-{encoding}-*.parquet"
+        for jobs in (1, 2, 16, 64):
+            result = run(binary, fixture, directory, jobs, sql=special_sql)
+            if reference is None:
+                reference = result[:2]
+            elif result[:2] != reference:
+                raise AssertionError(f"{encoding} j{jobs}: non-finite bits or validity differ")
+            for rname, rbin in refs.items():
+                ref_res = run(rbin, fixture, directory, jobs, require_paths=False, sql=special_sql)
+                if ref_res[:2] != result[:2]:
+                    raise AssertionError(f"{encoding} j{jobs}: non-finite differs from {rname}")
+            print(json.dumps({"case": f"special:nonfinite:{encoding}", "jobs": jobs,
+                              "groups": len(result[1]), "paths": result[2][1]["paths"]}), flush=True)
+
+
+def check_exhaustive_nan(binary, directory, references=None):
+    refs = references or {}
+    specials = [
+        (0x7ff0000000000000, 0x7f800000),  # +inf
+        (0xfff0000000000000, 0xff800000),  # -inf
+        (0x7ff8000000000042, 0x7fc00042),  # +qNaN payload 0x42
+        (0xfff8000000000043, 0xffc00043),  # -qNaN payload 0x43
+        (0x7ff8000000000000, 0x7fc00000),  # default NaN
+        (0x8000000000000000, 0x80000000),  # -0.0
+        (0x3ff0000000000000, 0x3f800000),  # 1.0
+        (0x7ff0000000000001, 0x7f800001),  # sNaN
+    ]
+    layouts = {"same": (0, 0, 0), "split3": (0, 1, 2), "split12": (0, 0, 1), "split1_23": (0, 1, 1)}
+    exh_sql = "SELECT k, sum(u) AS su, avg(u) AS au, avg(v) AS av, sum(v) AS sv FROM '{path}' GROUP BY k"
+
+    for coded in (False, True):
+        path = directory / f"exh-{'coded' if coded else 'plain'}.parquet"
+        keys, rgs, u, v = [], [], [], []
+        seqs = list(itertools.product(range(len(specials)), repeat=3))
+        for lname, lay in layouts.items():
+            for si, seq in enumerate(seqs):
+                for pos, sp in enumerate(seq):
+                    keys.append(f"{lname}:{si}")
+                    rgs.append(lay[pos])
+                    u.append(struct.unpack("<d", struct.pack("<Q", specials[sp][0]))[0])
+                    v.append(struct.unpack("<f", struct.pack("<I", specials[sp][1]))[0])
+        for rg in range(4):
+            keys.append("pad")
+            rgs.append(rg)
+            u.append(1.0)
+            v.append(1.0)
+        order = np.argsort(np.array(rgs), kind="stable")
+        keys, rgs, u, v = ([arr[i] for i in order] for arr in (keys, rgs, u, v))
+        table = pa.table({"k": pa.array(keys), "u": pa.array(u, type=pa.float64()), "v": pa.array(v, type=pa.float32())})
+        with pq.ParquetWriter(path, table.schema, use_dictionary=coded) as writer:
+            for rg in range(4):
+                writer.write_table(table.take([i for i, r in enumerate(rgs) if r == rg]))
+        if pq.ParquetFile(path).metadata.num_row_groups != 4:
+            raise AssertionError("exhaustive fixture did not write 4 row groups")
+
+    def run_map(bin_path, fixture_path, jobs, tag, require_paths):
+        out = directory / f"exh-{tag}-{jobs}.parquet"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_")}
+        cmd = [str(bin_path), "query", "--query", exh_sql.replace("{path}", str(fixture_path)),
+               "-j", str(jobs), "--max-memory", "4G", "--summary=json", "--format", "parquet", "-o", str(out)]
+        proc = subprocess.run(cmd, capture_output=True, check=True, env=env)
+        summary = summary_of(proc.stderr, require_paths)
+        table = pq.read_table(out)
+        with duckdb.connect() as db:
+            db.execute("SET memory_limit='4GB'")
+            other = db.execute("SELECT * FROM read_parquet(?)", [str(out)]).to_arrow_table()
+        rows = cells(table)
+        if (table.schema.names != other.schema.names
+                or [f.type for f in table.schema] != [f.type for f in other.schema]
+                or rows != cells(other)):
+            raise AssertionError(f"PyArrow and DuckDB disagree on {out}")
+        schema_sig = tuple((f.name, str(f.type)) for f in table.schema)
+        return schema_sig, {row[0]: row[1:] for row in rows}, summary.get("paths")
+
+    ref_sig, ref_map = None, None
+    for enc in ("coded", "plain"):
+        path = directory / f"exh-{enc}.parquet"
+        for jobs in (1, 2, 16, 64):
+            sig, got_map, paths = run_map(binary, path, jobs, f"{enc}-auto", True)
+            if ref_map is None:
+                ref_sig, ref_map = sig, got_map
+            elif sig != ref_sig or got_map != ref_map:
+                raise AssertionError(f"exhaustive {enc} j{jobs}: float bits, types, or keys differ")
+            for rname, rbin in refs.items():
+                rsig, rmap, _ = run_map(rbin, path, jobs, f"{enc}-{rname}", False)
+                if rsig != sig or rmap != got_map:
+                    raise AssertionError(f"exhaustive {enc} j{jobs}: differs from {rname}")
+            nan_cells = sum(
+                1 for vals in got_map.values() for raw in vals
+                if isinstance(raw, bytes) and math.isnan(struct.unpack("<f" if len(raw) == 4 else "<d", raw)[0])
+            )
+            if nan_cells == 0:
+                raise AssertionError(f"exhaustive {enc} j{jobs}: expected NaN cells to occur")
+            print(json.dumps({"case": f"exhaustive_nan:{enc}", "jobs": jobs, "groups": len(got_map),
+                              "nan_cells": nan_cells, "paths": paths}), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -301,6 +531,14 @@ def main():
         print(json.dumps({"jobs": jobs, "grouped_error": failure[2], "exit": failure[0],
                           "diagnostic": failure[3], "planned_workers": dispatch["workers"],
                           "work_items": dispatch["work_items"]}))
+    references = {}
+    if args.reference_binary:
+        references["release"] = args.reference_binary.resolve()
+    if args.pin_binary:
+        references["pin"] = args.pin_binary.resolve()
+    check_bounds(args.binary.resolve(), args.workdir.resolve(), references=references or None)
+    check_special_floats(args.binary.resolve(), args.workdir.resolve(), references=references or None)
+    check_exhaustive_nan(args.binary.resolve(), args.workdir.resolve(), references=references or None)
 
 
 if __name__ == "__main__":

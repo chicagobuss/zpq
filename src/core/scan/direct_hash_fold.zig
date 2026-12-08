@@ -665,71 +665,6 @@ fn WorkerState(comptime S: type) type {
                 slot = (slot + 1) & mask;
             }
         }
-
-        inline fn pushFastF64Row(w: *W, key: u64, key_is_null: bool, ord: u32, val_present: bool, fv: f64) !void {
-            if (!w.use_local) {
-                if (w.direct_rows == 0) w.partials_flushed += 1;
-                w.direct_rows += 1;
-                w.entries_flushed += 1;
-                const pid: usize = @intCast((hashF64Key(key, key_is_null) >> w.part_shift) & (w.parts.len - 1));
-                const entry: FastF64Entry = .{
-                    .key = key,
-                    .first_and_null = FastF64Entry.packFirstNull(ord, key_is_null),
-                    .count = 1,
-                    .agg_count = if (val_present) 1 else 0,
-                    .fsum = if (val_present) .{ .sum = fv, .comp = 0.0 } else .{},
-                };
-                try w.parts[pid].appendOrdered(&w.pool, entry, w.current_item);
-                if (w.direct_rows >= 8192) {
-                    w.use_local = true;
-                    w.direct_rows = 0;
-                    w.rows_since_flush = 0;
-                }
-                return;
-            }
-            w.rows_since_flush += 1;
-            const mask = local_slots_len - 1;
-            const h = hashF64Key(key, key_is_null);
-            var slot: usize = @intCast(h & mask);
-            while (true) {
-                const cur = w.local_slots[slot];
-                if (cur == 0) {
-                    if (w.local_len == local_cap) {
-                        try w.flush();
-                        slot = @intCast(h & mask);
-                        continue;
-                    }
-                    const idx = w.local_len;
-                    w.local[idx] = .{
-                        .key = key,
-                        .first_and_null = FastF64Entry.packFirstNull(ord, key_is_null),
-                        .count = 1,
-                        .agg_count = if (val_present) 1 else 0,
-                        .fsum = if (val_present) .{ .sum = fv, .comp = 0.0 } else .{},
-                    };
-                    w.local_slots[slot] = @intCast(idx + 1);
-                    w.local_len = idx + 1;
-                    return;
-                }
-                const e = &w.local[cur - 1];
-                if (e.key == key and e.isNull() == key_is_null) {
-                    const new_first = @min(e.first(), ord);
-                    e.first_and_null = FastF64Entry.packFirstNull(new_first, key_is_null);
-                    e.count += 1;
-                    if (val_present) {
-                        if (e.agg_count == 0) {
-                            e.fsum = .{ .sum = fv, .comp = 0.0 };
-                            e.agg_count = 1;
-                        } else {
-                            e.fsum.add(fv);
-                            e.agg_count += 1;
-                        }
-                    }
-                    return;
-                }
-                slot = (slot + 1) & mask;
-            }
-        }
     };
 }
 
@@ -963,10 +898,32 @@ fn readFloatVal(col: eval.Batch.Column, row: usize) error{BadColumn}!f64 {
     };
 }
 
+/// A fast-mode key is two packed INT32 columns (never NULL once admitted) or one 64-bit column.
+const PairKey = struct {
+    k0: I32ColReader,
+    k1: I32ColReader,
+
+    inline fn read(k: PairKey, r: usize) !?u64 {
+        return packTwoI32(try k.k0.read(r), try k.k1.read(r));
+    }
+};
+
+const OneKey = struct {
+    col: eval.Batch.Column,
+    unsigned_32: bool,
+
+    inline fn read(k: OneKey, r: usize) !?u64 {
+        return readNumericKeyBits(k.col, r, k.unsigned_32);
+    }
+};
+
 /// Per-worker scan sink for one entry spec; the batch loops feed rows straight into `WorkerState(S)`.
 fn Sink(comptime S: type) type {
     return struct {
         const Self = @This();
+        comptime {
+            std.debug.assert(!S.ordered or S.flush_per_item);
+        }
 
         worker: *WorkerState(S),
         layout: *const Layout,
@@ -977,7 +934,7 @@ fn Sink(comptime S: type) type {
             std.debug.assert(item < s.item_bases.len);
             s.worker.pending_item = @intCast(item);
             s.worker.item_row_base = s.item_bases[item];
-            if (!S.ordered) {
+            if (!S.flush_per_item) {
                 s.worker.use_local = true;
                 s.worker.direct_rows = 0;
                 s.worker.rows_since_flush = 0;
@@ -987,174 +944,46 @@ fn Sink(comptime S: type) type {
         fn batchErased(ctx: *anyopaque, sb: SelectedBatch, lookup: []const ?usize) anyerror!void {
             const s: *Self = @ptrCast(@alignCast(ctx));
             try sb.validate();
-            if (S.ordered) return s.batchFastF64(sb, lookup);
-            return switch (s.layout.fast_mode) {
-                .two_i32 => s.batchFastTwoI32(sb, lookup),
-                .one_u64 => s.batchFastOneU64(sb, lookup),
-                .one_u64_f64, .two_i32_f64, .none => unreachable,
-            };
-        }
-
-        fn batchFastF64(s: *Self, sb: SelectedBatch, lookup: []const ?usize) !void {
             const view = sb.batch;
-            const n = view.num_rows;
-            if (n == 0) return;
-            if (s.worker.current_item != s.worker.pending_item) {
-                if (s.worker.local_len > 0) try s.worker.flush();
-                s.worker.current_item = s.worker.pending_item;
-                s.worker.use_local = true;
-                s.worker.direct_rows = 0;
-                s.worker.rows_since_flush = 0;
+            if (view.num_rows == 0) return;
+            const w = s.worker;
+            if (S.flush_per_item and w.current_item != w.pending_item) {
+                if (w.local_len > 0) try w.flush();
+                w.current_item = w.pending_item;
+                w.use_local = true;
+                w.direct_rows = 0;
+                w.rows_since_flush = 0;
             }
-            const vcol = try validateBatchCol(view, lookup, s.layout.f64_col.?.col_idx, true);
-            const base_pos = s.worker.item_row_base + sb.input_base;
-
-            switch (s.layout.fast_mode) {
-                .two_i32_f64 => {
-                    const k0 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[0].col.col_idx, true));
-                    const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
-                    if (sb.selected) |sel| {
-                        for (sel.mask, 0..) |word_init, wi| {
-                            var word = word_init;
-                            const row_base = wi * 64;
-                            while (word != 0) {
-                                const bit: usize = @ctz(word);
-                                word &= word - 1;
-                                const r = row_base + bit;
-                                const key = packTwoI32(try k0.read(r), try k1.read(r));
-                                const present = !expr_agg.isRowNull(vcol, r);
-                                const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
-                                try s.worker.pushFastF64Row(key, false, @intCast(base_pos + r), present, fv);
-                            }
-                        }
-                    } else {
-                        for (0..n) |r| {
-                            const key = packTwoI32(try k0.read(r), try k1.read(r));
-                            const present = !expr_agg.isRowNull(vcol, r);
-                            const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
-                            try s.worker.pushFastF64Row(key, false, @intCast(base_pos + r), present, fv);
-                        }
-                    }
+            const lay = s.layout;
+            const base_pos = w.item_row_base + sb.input_base;
+            switch (lay.fast_mode) {
+                .two_i32, .two_i32_f64 => {
+                    const keys: PairKey = .{
+                        .k0 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true)),
+                        .k1 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[1].col.col_idx, true)),
+                    };
+                    try s.feed(sb, keys, try S.Values.init(view, lookup, lay), base_pos);
                 },
-                .one_u64_f64 => {
-                    const km = s.layout.keys[0];
-                    const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
-                    if (sb.selected) |sel| {
-                        for (sel.mask, 0..) |word_init, wi| {
-                            var word = word_init;
-                            const row_base = wi * 64;
-                            while (word != 0) {
-                                const bit: usize = @ctz(word);
-                                word &= word - 1;
-                                const r = row_base + bit;
-                                const key_opt = try readNumericKeyBits(kcol, r, km.col.unsigned_32);
-                                const key = key_opt orelse 0;
-                                const key_is_null = key_opt == null;
-                                const present = !expr_agg.isRowNull(vcol, r);
-                                const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
-                                try s.worker.pushFastF64Row(key, key_is_null, @intCast(base_pos + r), present, fv);
-                            }
-                        }
-                    } else {
-                        for (0..n) |r| {
-                            const key_opt = try readNumericKeyBits(kcol, r, km.col.unsigned_32);
-                            const key = key_opt orelse 0;
-                            const key_is_null = key_opt == null;
-                            const present = !expr_agg.isRowNull(vcol, r);
-                            const fv: f64 = if (present) try readFloatVal(vcol, r) else 0.0;
-                            try s.worker.pushFastF64Row(key, key_is_null, @intCast(base_pos + r), present, fv);
-                        }
-                    }
+                .one_u64, .one_u64_f64 => {
+                    const col = try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true);
+                    const keys: OneKey = .{ .col = col, .unsigned_32 = lay.keys[0].col.unsigned_32 };
+                    try s.feed(sb, keys, try S.Values.init(view, lookup, lay), base_pos);
                 },
-                else => unreachable,
+                .none => unreachable,
             }
         }
 
-        fn batchFastTwoI32(s: *Self, sb: SelectedBatch, lookup: []const ?usize) !void {
-            const view = sb.batch;
-            const n = view.num_rows;
-            if (n == 0) return;
-            const k0 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[0].col.col_idx, true));
-            const k1 = try I32ColReader.init(try validateBatchCol(view, lookup, s.layout.keys[1].col.col_idx, true));
-            const has_l0 = s.layout.fast_lanes >= 1;
-            const has_l1 = s.layout.fast_lanes >= 2;
-            const c0 = if (has_l0) try FastLaneReader.init(
-                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
-                s.layout.fast_lane_cols[0],
-                n,
-            ) else undefined;
-            const c1 = if (has_l1) try FastLaneReader.init(
-                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
-                s.layout.fast_lane_cols[1],
-                n,
-            ) else undefined;
-            const base_pos = s.worker.item_row_base + sb.input_base;
-
+        inline fn feed(s: *Self, sb: SelectedBatch, keys: anytype, vals: S.Values, base_pos: u64) !void {
             if (sb.selected) |sel| {
                 for (sel.mask, 0..) |word_init, wi| {
                     var word = word_init;
-                    const row_base = wi * 64;
-                    while (word != 0) {
-                        const bit: usize = @ctz(word);
-                        word &= word - 1;
-                        const r = row_base + bit;
-                        const key = packTwoI32(try k0.read(r), try k1.read(r));
-                        const l0: i64 = if (has_l0) try c0.read(r) else 0;
-                        const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                        try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
+                    while (word != 0) : (word &= word - 1) {
+                        const r = wi * 64 + @as(usize, @ctz(word));
+                        try s.worker.push(try vals.row(try keys.read(r), @intCast(base_pos + r), r));
                     }
                 }
-            } else {
-                for (0..n) |r| {
-                    const key = packTwoI32(try k0.read(r), try k1.read(r));
-                    const l0: i64 = if (has_l0) try c0.read(r) else 0;
-                    const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                    try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
-                }
-            }
-        }
-
-        fn batchFastOneU64(s: *Self, sb: SelectedBatch, lookup: []const ?usize) !void {
-            const view = sb.batch;
-            const n = view.num_rows;
-            if (n == 0) return;
-            const km = s.layout.keys[0];
-            const kcol = try validateBatchCol(view, lookup, km.col.col_idx, true);
-            const has_l0 = s.layout.fast_lanes >= 1;
-            const has_l1 = s.layout.fast_lanes >= 2;
-            const c0 = if (has_l0) try FastLaneReader.init(
-                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[0].col_idx, true),
-                s.layout.fast_lane_cols[0],
-                n,
-            ) else undefined;
-            const c1 = if (has_l1) try FastLaneReader.init(
-                try validateBatchCol(view, lookup, s.layout.fast_lane_cols[1].col_idx, true),
-                s.layout.fast_lane_cols[1],
-                n,
-            ) else undefined;
-            const base_pos = s.worker.item_row_base + sb.input_base;
-
-            if (sb.selected) |sel| {
-                for (sel.mask, 0..) |word_init, wi| {
-                    var word = word_init;
-                    const row_base = wi * 64;
-                    while (word != 0) {
-                        const bit: usize = @ctz(word);
-                        word &= word - 1;
-                        const r = row_base + bit;
-                        const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
-                        const l0: i64 = if (has_l0) try c0.read(r) else 0;
-                        const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                        try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
-                    }
-                }
-            } else {
-                for (0..n) |r| {
-                    const key = (try readNumericKeyBits(kcol, r, km.col.unsigned_32)) orelse return error.DirectFoldFallback;
-                    const l0: i64 = if (has_l0) try c0.read(r) else 0;
-                    const l1: i64 = if (has_l1) try c1.read(r) else 0;
-                    try s.worker.push(IntSpec.row(key, @intCast(base_pos + r), l0, l1));
-                }
+            } else for (0..sb.batch.num_rows) |r| {
+                try s.worker.push(try vals.row(try keys.read(r), @intCast(base_pos + r), r));
             }
         }
     };
@@ -1343,15 +1172,36 @@ const IntSpec = struct {
     const Chunks = FastChunks;
     /// Integer lanes are exact, so partials may merge in any order.
     const ordered = false;
+    /// Partials may span work items; a new item only re-arms the local table's bypass heuristic.
+    const flush_per_item = false;
     const orderValue = fastOrderValue;
     const acc = fastEntryAcc;
 
     inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, _: u32) !void {
         try c.append(pool, e);
     }
-    inline fn row(key: u64, ord: u32, l0: i64, l1: i64) Entry {
-        return .{ .key = key, .first = ord, .count = 1, .lane0 = l0, .lane1 = l1 };
-    }
+
+    /// A row's integer SUM lanes. The entry has no NULL-key slot, so a NULL key declines the fold.
+    const Values = struct {
+        lanes: [max_fast_lanes]FastLaneReader = undefined,
+        n_lanes: u8,
+
+        fn init(view: *const eval.Batch, lookup: []const ?usize, layout: *const Layout) !Values {
+            var v: Values = .{ .n_lanes = layout.fast_lanes };
+            for (v.lanes[0..v.n_lanes], layout.fast_lane_cols[0..v.n_lanes]) |*lane, col| {
+                const batch_col = try validateBatchCol(view, lookup, col.col_idx, true);
+                lane.* = try FastLaneReader.init(batch_col, col, view.num_rows);
+            }
+            return v;
+        }
+
+        inline fn row(v: Values, key: ?u64, ord: u32, r: usize) !Entry {
+            const k = key orelse return error.DirectFoldFallback;
+            const l0: i64 = if (v.n_lanes >= 1) try v.lanes[0].read(r) else 0;
+            const l1: i64 = if (v.n_lanes >= 2) try v.lanes[1].read(r) else 0;
+            return .{ .key = k, .first = ord, .count = 1, .lane0 = l0, .lane1 = l1 };
+        }
+    };
     inline fn hash(e: Entry) u64 {
         return mix64(e.key);
     }
@@ -1380,6 +1230,8 @@ const F64Spec = struct {
     const Chunks = FastF64Chunks;
     /// Neumaier sums depend on merge order: partials fold in `(work_item, sub)` order, identical for every `-j`.
     const ordered = true;
+    /// The local table flushes when the work item changes, so no partial spans two items and `ordered` can sort them.
+    const flush_per_item = true;
     const orderValue = fastF64OrderValue;
     const acc = fastF64EntryAcc;
     const writeKey = writeFastF64FixedKey;
@@ -1387,6 +1239,27 @@ const F64Spec = struct {
     inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, item: u32) !void {
         try c.appendOrdered(pool, e, item);
     }
+
+    /// A row's DOUBLE value. A one-row entry merges exactly as `F64Sum.add` folds the value (`merge` adds `comp`
+    /// only when nonzero), so rows and partials share `merge`.
+    const Values = struct {
+        vcol: eval.Batch.Column,
+
+        fn init(view: *const eval.Batch, lookup: []const ?usize, layout: *const Layout) !Values {
+            return .{ .vcol = try validateBatchCol(view, lookup, layout.f64_col.?.col_idx, true) };
+        }
+
+        inline fn row(v: Values, key: ?u64, ord: u32, r: usize) !Entry {
+            const present = !expr_agg.isRowNull(v.vcol, r);
+            return .{
+                .key = key orelse 0,
+                .first_and_null = Entry.packFirstNull(ord, key == null),
+                .count = 1,
+                .agg_count = @intFromBool(present),
+                .fsum = if (present) F64Sum.init(try readFloatVal(v.vcol, r)) else .{},
+            };
+        }
+    };
     inline fn hash(e: Entry) u64 {
         return hashF64Key(e.key, e.isNull());
     }
@@ -3533,4 +3406,47 @@ test "direct_hash_fold: child fold_budget isolates concurrent parent ledger traf
     try testing.expectEqual(@as(usize, 20 << 10), parent.used.load(.monotonic));
     parent.release(12 << 10);
     try testing.expect(parent.peak.load(.monotonic) >= 36 << 10);
+}
+
+test "direct_hash_fold: DOUBLE rows folded as one-row partials match F64Sum.add bit for bit" {
+    const inf = std.math.inf(f64);
+    const nan = std.math.nan(f64);
+    const specials = [_]f64{ 1e16, 1.0, -1e16, 2.5, -0.0, 0.0, 0x1.0p-1074, -0x1.0p-1074, inf, -inf, nan, -nan };
+    var prng = std.Random.DefaultPrng.init(0x5eed_f64);
+    const rand = prng.random();
+    for (0..2000) |round| {
+        // Rows as the old push folded them: the first present value seeds the sum, later ones `add`.
+        var seeded = false;
+        var want: F64Sum = .{};
+        var got: FastF64Entry = undefined;
+        var got_init = false;
+        const len = 1 + rand.uintLessThan(usize, 64);
+        for (0..len) |i| {
+            const present = rand.uintLessThan(u8, 8) != 0;
+            const special = round % 4 != 0 and rand.uintLessThan(u8, 6) == 0;
+            const mag = std.math.ldexp(rand.float(f64), rand.intRangeAtMost(i32, -70, 70));
+            const signed = if (rand.boolean()) mag else -mag;
+            const v = if (special) specials[rand.uintLessThan(usize, specials.len)] else signed;
+            if (present) {
+                if (seeded) want.add(v) else want = F64Sum.init(v);
+                seeded = true;
+            }
+            const row: FastF64Entry = .{
+                .key = 7,
+                .first_and_null = FastF64Entry.packFirstNull(@intCast(i), false),
+                .count = 1,
+                .agg_count = @intFromBool(present),
+                .fsum = if (present) F64Sum.init(v) else .{},
+            };
+            if (got_init) try F64Spec.merge(&got, row) else got = row;
+            got_init = true;
+        }
+        try testing.expectEqual(@as(u32, @intCast(len)), got.count);
+        if (!seeded) {
+            try testing.expectEqual(@as(u32, 0), got.agg_count);
+            continue;
+        }
+        try testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.fsum.sum)));
+        try testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.fsum.comp)));
+    }
 }

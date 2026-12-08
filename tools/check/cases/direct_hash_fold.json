@@ -21,6 +21,10 @@
       "copy": "COPY (SELECT i % 64 AS k, CAST((((i // 64) % 2) * 2 - 1)::HUGEINT * 1000000000000000000000::HUGEINT + i AS DECIMAL(25,2)) AS d25, CAST(i AS DECIMAL(38,0)) AS d38 FROM range(65536) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 8192)"
     },
     {
+      "name": "g2mm",
+      "copy": "COPY (SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE i % 8 END AS k, CASE i % 8 WHEN 0 THEN CASE WHEN (i // 8) % 2 = 0 THEN -0.0::DOUBLE ELSE 0.0::DOUBLE END WHEN 1 THEN CASE WHEN (i // 8) % 2 = 0 THEN 0.0::DOUBLE ELSE -0.0::DOUBLE END WHEN 2 THEN CASE WHEN (i // 8) % 2 = 0 THEN 'nan'::DOUBLE ELSE 1.0::DOUBLE END WHEN 3 THEN CASE (i // 8) % 3 WHEN 0 THEN 'inf'::DOUBLE WHEN 1 THEN '-inf'::DOUBLE ELSE 5.0::DOUBLE END WHEN 4 THEN NULL WHEN 5 THEN 'nan'::DOUBLE WHEN 6 THEN ((i * 7919) % 1000) / 8.0 - 60.0 ELSE CASE WHEN i % 3 = 0 THEN NULL ELSE -((i * 31) % 97) / 4.0 END END AS d, CASE WHEN i % 8 = 4 OR i % 5 = 0 THEN NULL ELSE (i * 7919) % 1000 - 500 END AS v FROM range(4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 512)"
+    },
+    {
       "name": "g2hw",
       "copy": "COPY (SELECT ((i // 16) % 20000) * 7919 AS k, (i % 97)::INTEGER AS v FROM range(600000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100000)"
     }
@@ -287,6 +291,63 @@
         "compare": "ordered",
         "sql": "SELECT k, sum(d38) AS s FROM '{path}' GROUP BY k ORDER BY k",
         "avoided": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:minmax-double-specials",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, min(d) AS mn, max(d) AS mx, count(d) AS cd, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, min(d) AS mn, max(d) AS mx, count(d) AS cd, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "took": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:minmax-int-nulls",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, min(v) AS mn, max(v) AS mx FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, min(v) AS mn, max(v) AS mx FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "took": ["direct_hash_fold"]
+      }
+    },
+    {
+      "id": "direct-hash-fold:sum-avg-nulls",
+      "fixture": "g2mm",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT k, sum(v) AS s, avg(v) AS a, count(v) AS cv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "--summary=json"
+      ],
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}},
+        {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT k, sum(v) AS s, avg(v) AS a, count(v) AS cv, count(*) AS c FROM '{path}' GROUP BY k ORDER BY k NULLS FIRST",
+        "took": ["direct_hash_fold"]
       }
     }
   ]

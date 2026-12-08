@@ -94,7 +94,15 @@ pub const LaneOp = enum {
     avg_d,
     sum_f,
     avg_f,
+    min_i,
+    max_i,
+    min_f,
+    max_f,
 };
+
+/// How a lane of the general entry (`NumSpec`) folds: a sum, or a max. A MIN folds `~v`, which reverses order and
+/// never overflows; a DOUBLE folds its order-preserving bits (`orderedF64`).
+pub const LaneKind = enum { sum, max, min };
 
 pub const KeyMeta = struct {
     col: expr_ast.ColRef,
@@ -121,6 +129,10 @@ pub const Layout = struct {
     f64_col: ?expr_ast.ColRef = null,
     /// Some SUM lane needs i128 (`laneIsWide`).
     wide_lanes: bool = false,
+    /// A NULL-able key or value, or a MIN/MAX lane: the general entry (`NumSpec`).
+    general: bool = false,
+    lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum),
+    lane_nullable: [max_fast_lanes]bool = @splat(false),
     keep_limit: ?usize,
 };
 
@@ -258,18 +270,12 @@ pub fn admit(
     var f64_fast_ok = rows_fit_fast and (key_metas.len == 1 or
         (key_metas.len == 2 and !key_metas[0].nullable and !key_metas[1].nullable and
             key_metas[0].col.physical_type == .INT32 and key_metas[1].col.physical_type == .INT32));
-    var fast_ok = !any_nullable and rows_fit_fast;
-    if (fast_ok) {
-        if (key_metas.len == 1) {
-            fast_ok = true;
-        } else if (key_metas.len == 2 and
-            key_metas[0].col.physical_type == .INT32 and key_metas[1].col.physical_type == .INT32)
-        {
-            fast_ok = true;
-        } else {
-            fast_ok = false;
-        }
-    }
+    // One key may be NULL (the general entry keeps a NULL bit); two are packed INT32 values.
+    var fast_ok = rows_fit_fast and (key_metas.len == 1 or (key_metas.len == 2 and !any_nullable and
+        key_metas[0].col.physical_type == .INT32 and key_metas[1].col.physical_type == .INT32));
+    var general = any_nullable;
+    var lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum);
+    var lane_nullable: [max_fast_lanes]bool = @splat(false);
 
     for (calls, call_metas) |call, *cm| {
         if (call.where != null or call.state or call.func.extended() or call.func == .count_distinct or
@@ -303,6 +309,11 @@ pub fn admit(
                 .avg_f
             else
                 return null,
+            .min, .max => switch (c.physical_type) {
+                .DOUBLE, .FLOAT => if (call.func == .min) .min_f else .max_f,
+                .INT32, .INT64 => if (c.expr_type != .i64) return null else if (call.func == .min) .min_i else .max_i,
+                else => return null,
+            },
             else => return null,
         };
         if (op == .sum_d or op == .avg_d) {
@@ -337,20 +348,29 @@ pub fn admit(
         }
 
         var lane_idx: u8 = 0xff;
-        if (fast_ok) {
-            if (nullable) {
+        // A non-null column's count is the group's; a NULL-able one's is its lane's, a max lane being one that
+        // cannot overflow whatever it reads.
+        const kind: LaneKind = switch (op) {
+            .min_i, .min_f => .min,
+            .max_i, .max_f, .count_val => .max,
+            else => .sum,
+        };
+        if (nullable or op == .min_i or op == .max_i or op == .min_f or op == .max_f) general = true;
+        if (fast_ok and !(op == .count_val and !nullable)) {
+            if (op == .count_val and c.physical_type != .INT32 and c.physical_type != .INT64 and
+                c.physical_type != .DOUBLE and c.physical_type != .FLOAT)
+            {
                 fast_ok = false;
-            } else if (op == .count_val) {
-                // Non-null count shares the single u32 group count.
             } else if (((op == .sum_i or op == .avg_i) and (c.physical_type == .INT32 or c.physical_type == .INT64)) or
-                op == .sum_d or op == .avg_d)
+                op == .sum_d or op == .avg_d or kind != .sum)
             {
                 var found: ?u8 = null;
                 for (0..fast_lanes) |li| {
                     if (fast_lane_cols[li].col_idx == c.col_idx and
                         fast_lane_cols[li].unsigned_32 == c.unsigned_32 and
                         fast_lane_cols[li].unsigned_64 == c.unsigned_64 and
-                        fast_lane_cols[li].expr_type == c.expr_type)
+                        fast_lane_cols[li].expr_type == c.expr_type and
+                        (lane_kinds[li] == kind or op == .count_val))
                     {
                         found = @intCast(li);
                         break;
@@ -361,6 +381,8 @@ pub fn admit(
                 } else if (fast_lanes < max_fast_lanes) {
                     lane_idx = fast_lanes;
                     fast_lane_cols[fast_lanes] = c;
+                    lane_kinds[fast_lanes] = kind;
+                    lane_nullable[fast_lanes] = nullable;
                     fast_lanes += 1;
                 } else {
                     fast_ok = false;
@@ -375,6 +397,11 @@ pub fn admit(
     if (has_f64_agg and (!f64_fast_ok or f64_col_opt == null)) return null;
     if (has_dec_agg and (!fast_ok or has_f64_agg)) return null;
     if (!has_f64_agg and !fast_ok) return null;
+    const wide_lanes = args.direct_fold_wide or for (fast_lane_cols[0..fast_lanes], lane_kinds[0..fast_lanes]) |c, k| {
+        if (k == .sum and laneIsWide(metas, work, c)) break true;
+    } else false;
+    // The general entry holds i64 lanes only.
+    if (!has_f64_agg and general and wide_lanes) return null;
 
     const fast_mode: FastMode = if (has_f64_agg)
         (if (key_metas.len == 1) .one_u64_f64 else .two_i32_f64)
@@ -393,9 +420,10 @@ pub fn admit(
         .fast_lanes = fast_lanes,
         .fast_lane_cols = fast_lane_cols,
         .f64_col = if (has_f64_agg) f64_col_opt else null,
-        .wide_lanes = args.direct_fold_wide or for (fast_lane_cols[0..fast_lanes]) |c| {
-            if (laneIsWide(metas, work, c)) break true;
-        } else false,
+        .wide_lanes = wide_lanes,
+        .general = !has_f64_agg and general,
+        .lane_kinds = lane_kinds,
+        .lane_nullable = lane_nullable,
         .keep_limit = keep_limit,
     };
 }
@@ -742,6 +770,32 @@ const I32ColReader = struct {
     }
 };
 
+/// DOUBLE as an i64 that orders as `minTotal`/`maxTotal` do: -0 below +0, and NaN, of any payload, made one and
+/// above +inf.
+inline fn orderedF64(f: f64) i64 {
+    const bits: i64 = @bitCast(if (std.math.isNan(f)) std.math.nan(f64) else f);
+    return bits ^ ((bits >> 63) & std.math.maxInt(i64));
+}
+
+inline fn fromOrderedF64(o: i64) f64 {
+    return @bitCast(o ^ ((o >> 63) & std.math.maxInt(i64)));
+}
+
+/// A lane's count of values: the group's rows, or in the general entry the lane's own count.
+inline fn laneCount(e: anytype, lane: u8) u32 {
+    if (@hasField(@TypeOf(e), "present")) return e.present[lane] & present_mask;
+    return e.count;
+}
+
+/// A MIN/MAX lane back as the value it folded (MIN lanes hold `~v`, DOUBLE ones `orderedF64` bits), NULL if none.
+fn extremeValue(e: anytype, op: LaneOp, lane: u8) AggValue {
+    if (@hasField(@TypeOf(e), "present")) {
+        if (laneCount(e, lane) == 0) return .null_val;
+        const v = if (op == .min_i or op == .min_f) ~e.lanes[lane] else e.lanes[lane];
+        return if (op == .min_f or op == .max_f) .{ .f = fromOrderedF64(v) } else .{ .i = v };
+    } else unreachable;
+}
+
 const FastLaneReader = union(enum) {
     i32_plain: struct { values: [*]const i32, unsigned_32: bool },
     i32_dict: struct { codes: [*]const u32, dict: [*]const i32, dict_len: usize, unsigned_32: bool },
@@ -749,19 +803,27 @@ const FastLaneReader = union(enum) {
     i64_dict: struct { codes: [*]const u32, dict: [*]const i64, dict_len: usize, unsigned_64: bool },
     i128_plain: struct { values: [*]const i128 },
     i128_dict: struct { codes: [*]const u32, dict: [*]const i128, dict_len: usize },
+    /// DOUBLE or FLOAT, read as order-preserving bits (`orderedF64`) for MIN/MAX lanes.
+    float: eval.Batch.Column,
 
-    fn init(col: eval.Batch.Column, col_ref: expr_ast.ColRef, num_rows: usize) error{ BadColumn, DirectFoldFallback }!FastLaneReader {
+    fn init(
+        col: eval.Batch.Column,
+        col_ref: expr_ast.ColRef,
+        num_rows: usize,
+        nulls_ok: bool,
+    ) error{ BadColumn, DirectFoldFallback }!FastLaneReader {
+        if (col_ref.expr_type == .f64) return .{ .float = col };
         if (col_ref.expr_type == .dec) {
             switch (col) {
                 .i128 => |c| {
-                    if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                    if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
                     if (c.codes) |cs| {
                         return .{ .i128_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len } };
                     }
                     return .{ .i128_plain = .{ .values = c.values.ptr } };
                 },
                 inline .f64, .i32, .i64 => |c| {
-                    if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                    if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
                     if (c.codes) |cs| {
                         const du = c.dict_unscaled orelse return error.DirectFoldFallback;
                         return switch (du) {
@@ -791,14 +853,14 @@ const FastLaneReader = union(enum) {
         }
         return switch (col) {
             .i32 => |c| blk: {
-                if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
                 if (c.codes) |cs| {
                     break :blk .{ .i32_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_32 = col_ref.unsigned_32 } };
                 }
                 break :blk .{ .i32_plain = .{ .values = c.values.ptr, .unsigned_32 = col_ref.unsigned_32 } };
             },
             .i64 => |c| blk: {
-                if (!allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
+                if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
                 if (c.codes) |cs| {
                     break :blk .{ .i64_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_64 = col_ref.unsigned_64 } };
                 }
@@ -833,6 +895,7 @@ const FastLaneReader = union(enum) {
                 if (code >= d.dict_len) return error.BadColumn;
                 break :blk @intCast(d.dict[code]);
             },
+            .float => |c| orderedF64(try readFloatVal(c, row)),
         };
     }
 };
@@ -1049,20 +1112,24 @@ fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: 
         },
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
+            if (cm.op == .count_star or cm.fast_lane == 0xff) return .{ .i = e.count };
+            const n = laneCount(e, cm.fast_lane);
+            if (n == 0 and cm.op != .count_val) return .null_val;
             switch (cm.op) {
-                .count_star, .count_val => return .{ .i = e.count },
+                .count_val => return .{ .i = n },
                 .sum_i => return .{ .i = e.lanes[cm.fast_lane] },
                 .avg_i => {
                     const sum = e.lanes[cm.fast_lane];
-                    return .{ .f = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(e.count)) };
+                    return .{ .f = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(n)) };
                 },
                 .sum_d => {
                     const sum = e.lanes[cm.fast_lane];
                     return .{ .dec = .{ .v = sum, .spec = expr_agg.resultDec(layout.calls_raw[a_idx]) } };
                 },
+                .min_i, .max_i, .min_f, .max_f => return extremeValue(e, cm.op, cm.fast_lane),
                 .avg_d => {
                     var ds: expr_agg.DecSum = .{};
-                    ds.add(e.lanes[cm.fast_lane], e.count);
+                    ds.add(e.lanes[cm.fast_lane], n);
                     const call = layout.calls_raw[a_idx];
                     const mean = (expr_agg.avgDecMean(call, ds) catch unreachable).?;
                     return .{ .dec = .{ .v = mean, .spec = expr_agg.resultDec(call) } };
@@ -1177,19 +1244,26 @@ fn writeFastF64FixedKey(layout: *const Layout, e: FastF64Entry, dst: []u8) void 
 
 fn fastEntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulator {
     const cm = layout.calls[ci];
+    if (cm.op == .count_star or cm.fast_lane == 0xff) return .{ .count = e.count };
+    const n = laneCount(e, cm.fast_lane);
+    const sum = e.lanes[cm.fast_lane];
+    var ds: expr_agg.DecSum = .{};
+    if (n != 0) ds.add(sum, n);
     return switch (cm.op) {
-        .count_star, .count_val => .{ .count = e.count },
-        .sum_i => .{ .sum_i = e.lanes[cm.fast_lane] },
-        .avg_i => .{ .avg = expr_agg.AvgState.fromInt(e.lanes[cm.fast_lane], e.count) },
-        .sum_d => blk: {
-            var ds: expr_agg.DecSum = .{};
-            ds.add(e.lanes[cm.fast_lane], e.count);
-            break :blk .{ .sum_d = ds };
+        .count_val => .{ .count = n },
+        .sum_i => .{ .sum_i = if (n == 0) null else sum },
+        .avg_i => .{ .avg = if (n == 0) .{} else expr_agg.AvgState.fromInt(sum, n) },
+        .sum_d => .{ .sum_d = ds },
+        .avg_d => .{ .avg_d = ds },
+        .min_i, .max_i => blk: {
+            const v = extremeValue(e, cm.op, cm.fast_lane);
+            const x: ?i128 = if (v == .null_val) null else v.i;
+            break :blk if (cm.op == .min_i) .{ .min_i = x } else .{ .max_i = x };
         },
-        .avg_d => blk: {
-            var ds: expr_agg.DecSum = .{};
-            ds.add(e.lanes[cm.fast_lane], e.count);
-            break :blk .{ .avg_d = ds };
+        .min_f, .max_f => blk: {
+            const v = extremeValue(e, cm.op, cm.fast_lane);
+            const x: ?f64 = if (v == .null_val) null else v.f;
+            break :blk if (cm.op == .min_f) .{ .min_f = x } else .{ .max_f = x };
         },
         else => unreachable,
     };
@@ -1237,7 +1311,7 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
                 var v: Values = .{ .n_lanes = layout.fast_lanes };
                 for (v.lanes[0..v.n_lanes], layout.fast_lane_cols[0..v.n_lanes]) |*lane, col| {
                     const batch_col = try validateBatchCol(view, lookup, col.col_idx, true);
-                    lane.* = try FastLaneReader.init(batch_col, col, view.num_rows);
+                    lane.* = try FastLaneReader.init(batch_col, col, view.num_rows, false);
                 }
                 return v;
             }
@@ -1277,6 +1351,107 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
         }
     };
 }
+
+const max_lane_bit: u32 = 1 << 31;
+const present_mask: u32 = max_lane_bit - 1;
+
+/// The general integer entry: a NULL-able key and, per lane, a sum or a max (`LaneKind`) with its count of values,
+/// so a lane over a NULL-able column reads NULL where none came. A lane's count carries its kind in the top bit
+/// (counts stay below `fast_row_limit`), so partials merge without the layout. Wider than `IntSpec`'s, so only
+/// queries that need it take it.
+const NumSpec = struct {
+    const Entry = extern struct {
+        key: u64,
+        first_and_null: u32,
+        count: u32,
+        lanes: [max_fast_lanes]i64,
+        present: [max_fast_lanes]u32,
+    };
+    const Chunks = ChunkList(Entry, 128);
+    const ordered = false;
+    const flush_per_item = false;
+    const orderValue = fastOrderValue;
+    const acc = fastEntryAcc;
+
+    fn localCap() usize {
+        return cachedLocalCap(@sizeOf(Entry));
+    }
+    inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, _: u32) !void {
+        try c.append(pool, e);
+    }
+
+    const Values = struct {
+        lanes: [max_fast_lanes]FastLaneReader = undefined,
+        cols: [max_fast_lanes]eval.Batch.Column = undefined,
+        layout: *const Layout,
+
+        fn init(view: *const eval.Batch, lookup: []const ?usize, layout: *const Layout) !Values {
+            var v: Values = .{ .layout = layout };
+            for (0..layout.fast_lanes) |i| {
+                const col = layout.fast_lane_cols[i];
+                v.cols[i] = try validateBatchCol(view, lookup, col.col_idx, true);
+                v.lanes[i] = try FastLaneReader.init(v.cols[i], col, view.num_rows, layout.lane_nullable[i]);
+            }
+            return v;
+        }
+
+        inline fn row(v: Values, key: ?u64, ord: u32, r: usize) !Entry {
+            var lanes: [max_fast_lanes]i64 = undefined;
+            var present: [max_fast_lanes]u32 = undefined;
+            inline for (&lanes, &present, 0..) |*lane, *count, i| {
+                const kind = v.layout.lane_kinds[i];
+                const kind_bit: u32 = if (kind == .sum) 0 else max_lane_bit;
+                if (i >= v.layout.fast_lanes or (v.layout.lane_nullable[i] and expr_agg.isRowNull(v.cols[i], r))) {
+                    lane.* = if (kind == .sum) 0 else std.math.minInt(i64);
+                    count.* = kind_bit;
+                } else {
+                    const x = try v.lanes[i].read(i64, r);
+                    lane.* = if (kind == .min) ~x else x;
+                    count.* = kind_bit | 1;
+                }
+            }
+            return .{
+                .key = key orelse 0,
+                .first_and_null = FastF64Entry.packFirstNull(ord, key == null),
+                .count = 1,
+                .lanes = lanes,
+                .present = present,
+            };
+        }
+    };
+    inline fn isNull(e: Entry) bool {
+        return e.first_and_null & null_key_bit != 0;
+    }
+    inline fn hash(e: Entry) u64 {
+        return hashF64Key(e.key, isNull(e));
+    }
+    inline fn sameKey(a: Entry, b: Entry) bool {
+        return a.key == b.key and isNull(a) == isNull(b);
+    }
+    inline fn first(e: Entry) u32 {
+        return e.first_and_null & ord_mask;
+    }
+    inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
+        var lanes: [max_fast_lanes]i64 = undefined;
+        var overflow: u1 = 0;
+        inline for (&lanes, dst.lanes, src.lanes, dst.present) |*out, d, l, p| {
+            const sum = @addWithOverflow(d, l);
+            const is_max = p & max_lane_bit != 0;
+            out.* = if (is_max) @max(d, l) else sum[0];
+            overflow |= sum[1] & @intFromBool(!is_max);
+        }
+        if (overflow != 0) return error.LaneOverflow;
+        // Equal keys share the NULL bit, so the min of the packed words is the min ordinal with it.
+        dst.first_and_null = @min(dst.first_and_null, src.first_and_null);
+        dst.count += src.count;
+        dst.lanes = lanes;
+        inline for (&dst.present, src.present) |*d, c| d.* += c & present_mask;
+    }
+    fn writeKey(layout: *const Layout, e: Entry, dst: []u8) void {
+        if (isNull(e)) return @memset(dst[0..layout.key_stride_fixed], 0);
+        writeFastFixedKey(layout, e.key, dst);
+    }
+};
 
 const F64Spec = struct {
     const Entry = FastF64Entry;
@@ -1444,10 +1619,11 @@ fn Workers(comptime S: type) type {
     };
 }
 
-const SpecKind = enum { int, wide1, wide2, f64 };
+const SpecKind = enum { int, wide1, wide2, general, f64 };
 
 fn specKind(layout: *const Layout) SpecKind {
     if (layout.fast_mode.isFloatFast()) return .f64;
+    if (layout.general) return .general;
     if (!layout.wide_lanes) return .int;
     return if (layout.fast_lanes == 1) .wide1 else .wide2;
 }
@@ -1458,6 +1634,7 @@ fn Spec(comptime kind: SpecKind) type {
         .int => IntSpec(i64, 2),
         .wide1 => IntSpec(i128, 1),
         .wide2 => IntSpec(i128, 2),
+        .general => NumSpec,
         .f64 => F64Spec,
     };
 }
@@ -1466,6 +1643,7 @@ const AnyWorkers = union(SpecKind) {
     int: Workers(Spec(.int)),
     wide1: Workers(Spec(.wide1)),
     wide2: Workers(Spec(.wide2)),
+    general: Workers(Spec(.general)),
     f64: Workers(Spec(.f64)),
 };
 
@@ -1577,7 +1755,9 @@ fn runPhase2(
     var n_groups: usize = 0;
     if (layout.keep_limit != null) {
         for (tasks) |t| for (t.heap.items.items) |item| try final_heap.offer(ca, item);
-        std.mem.sortUnstable(S.Entry, final_heap.items.items, &final_heap, Heap.before);
+        // At most `keep_limit` winners, once a query, under a total order (ties fall to the first ordinal): a heap
+        // sort gives the same answer as pdq without a pdq instance, and its inlined comparator, per entry spec.
+        std.sort.heap(S.Entry, final_heap.items.items, &final_heap, Heap.before);
         n_groups = final_heap.items.items.len;
     } else for (tasks) |t| {
         n_groups += t.groups_seen;
@@ -3640,5 +3820,61 @@ test "direct_hash_fold: a footer that understates INT64 values costs a rerun on 
         try got.output.applyResultOrder(gpa, args.result_order);
         try expectSameAnswer(want, got);
         try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+    }
+}
+
+test "direct_hash_fold: DOUBLE MIN/MAX keep the shared total order bit for bit at any -j" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // Per group: zeros of both signs in either order, NaN beside a number, infinities, plain values.
+    const rows = 4096;
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const k = try a.alloc(i64, rows);
+    const d = try a.alloc(f64, rows);
+    for (k, d, 0..) |*key, *val, i| {
+        key.* = @intCast(i % 5);
+        const flip = (i / 5) % 2 == 0;
+        val.* = switch (i % 5) {
+            0 => if (flip) -0.0 else 0.0,
+            1 => if (flip) 0.0 else -0.0,
+            2 => if (flip) nan else 1.0,
+            3 => if (flip) inf else -inf,
+            else => @as(f64, @floatFromInt(i % 97)) / 4.0 - 12.0,
+        };
+    }
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .f64 = .{ .values = d } }, .parquet_type = .DOUBLE, .nullable = false },
+    };
+    const sink = try a.create(streaming.MemorySink);
+    sink.* = .{ .arena = a };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, rows, .SNAPPY, .{}, .{});
+    const inputs = [_]types.Input{.{ .name = "minmax.parquet", .bytes = sink.buffer.items }};
+    for ([_]usize{ 1, 16 }) |jobs| {
+        var args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "min(d) AS mn, max(d) AS mx",
+            .group_by = "k",
+            .parallelism = jobs,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+        };
+        args.direct_hash_fold = .off;
+        var want = try scan_execute.runMultiAggregate(gpa, a, args);
+        defer freeResult(want);
+        try want.output.applyResultOrder(gpa, args.result_order);
+        args.direct_hash_fold = .force;
+        var got = try scan_execute.runMultiAggregate(gpa, a, args);
+        defer freeResult(got);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+        for (want.output.group_rows.?, got.output.group_rows.?) |w, g| {
+            try testing.expectEqual(w[0].i, g[0].i);
+            for (w[1..3], g[1..3]) |wv, gv| try testing.expectEqual(@as(u64, @bitCast(wv.f)), @as(u64, @bitCast(gv.f)));
+        }
     }
 }

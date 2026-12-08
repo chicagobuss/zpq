@@ -411,14 +411,19 @@ pub fn logicalIdent(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory
     return raw;
 }
 
-/// Parse an SQL alias token matching baseline `sql_parser.aliasText`: accepts bare identifiers and
-/// double-quoted identifiers (`"Order"`, `"x""q"`), declining bracket/backtick/single-quote aliases
-/// that the baseline parser does not unquote.
+/// Parse the name of a CTE, a CTE column or a derived table: bare identifiers and double-quoted ones (`"Order"`,
+/// `"x""q"`), declining bracket/backtick/single-quote names, which the baseline reads differently from a SELECT
+/// item's alias (see `parseResultAlias`).
 fn parseSqlAlias(arena: std.mem.Allocator, raw: []const u8) BindError![]const u8 {
     if (raw.len >= 2 and (raw[0] == '[' or raw[0] == '`' or raw[0] == '\'')) {
         return error.UnsupportedSyntax;
     }
     return try logicalIdent(arena, raw);
+}
+
+/// A SELECT item's alias as the name it spells, whatever its delimiters, as `sql_parser.aliasText` reads it.
+fn parseResultAlias(arena: std.mem.Allocator, raw: []const u8) BindError![]const u8 {
+    return logicalIdent(arena, raw);
 }
 
 pub const PrepareError = error{ OutOfMemory, UnsupportedSyntax, SelectAliasRequired, QueryTooDeep };
@@ -427,8 +432,8 @@ pub const PrepareError = error{ OutOfMemory, UnsupportedSyntax, SelectAliasRequi
 /// with rewrites off, with the same output names, or the call declines.
 ///   - The grammar keeps a name it does not resolve in its source quotes (an alias, a CTE and its columns, a star's
 ///     qualifier, a window's name): `AS "foo"` is held as `"foo"`, which the unparser would quote again, naming a
-///     column `"foo"`. A double-quoted one becomes the name it spells; a `[n]`, `` `n` `` or `'n'` one declines, as
-///     `parseSqlAlias` does: re-quoted it would name `n`, where it names `[n]`.
+///     column `"foo"`. A SELECT item's alias in any delimiters (`"n"`, `` `n` ``, `'n'`, `[n]`) becomes the name it
+///     spells; any other name in `[n]`, `` `n` `` or `'n'` declines, as `parseSqlAlias` does.
 ///   - An unaliased outer item in a row query is named from its text, which unparsing reformats: it is pinned to the
 ///     name DuckDB gives it (`sql_names.of`), as the planner names it. Where that name is not exact, or a text rewrite
 ///     (`text_rewritten`: POSITION, EXTRACT, `//`, ...) changed the query, the planner refuses the item unnamed, so
@@ -442,13 +447,14 @@ pub fn prepareForUnparse(
 ) PrepareError!void {
     const Visit = struct {
         lp: *c.arena_t,
+        arena: std.mem.Allocator,
         err: ?PrepareError = null,
 
         fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
             const n = &node.*.u;
             const ok = switch (node.*.kind) {
-                c.LP_RESULT_COLUMN => self.unquote(&n.result_column.alias),
+                c.LP_RESULT_COLUMN => self.dequote(&n.result_column.alias),
                 c.LP_FROM_TABLE => self.unquote(&n.from_table.alias),
                 c.LP_FROM_SUBQUERY => self.unquote(&n.from_subquery.alias),
                 c.LP_EXPR_STAR => self.unquote(&n.star.table),
@@ -468,6 +474,27 @@ pub fn prepareForUnparse(
             return if (ok) 0 else 2;
         }
 
+        /// A SELECT item's alias in any delimiters (`"n"`, `` `n` ``, `'n'`, `[n]`) as the name it spells.
+        fn dequote(self: *@This(), name: *[*c]u8) bool {
+            if (name.* == null) return true;
+            const raw = std.mem.span(name.*);
+            if (raw.len < 2 or raw[0] == '"') return self.unquote(name);
+            const logical = logicalIdent(self.arena, raw) catch {
+                self.err = error.OutOfMemory;
+                return false;
+            };
+            if (logical.ptr == raw.ptr) return true;
+            const z = self.arena.dupeZ(u8, logical) catch {
+                self.err = error.OutOfMemory;
+                return false;
+            };
+            name.* = c.lp_strdup(self.lp, z.ptr) orelse {
+                self.err = error.OutOfMemory;
+                return false;
+            };
+            return true;
+        }
+
         fn unquote(self: *@This(), name: *[*c]u8) bool {
             if (name.* == null) return true;
             const raw = std.mem.span(name.*);
@@ -484,7 +511,7 @@ pub fn prepareForUnparse(
             return true;
         }
     };
-    var state: Visit = .{ .lp = lp };
+    var state: Visit = .{ .lp = lp, .arena = arena };
     var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
     // The walk stops at an `enter` that answers 2, and still returns 0: the visit's own error says why.
     if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
@@ -1830,7 +1857,7 @@ fn bindSelectList(
         }
         const be = try bindExpr(arena, expr_node, schema, guard);
         const out_name = if (has_al)
-            try parseSqlAlias(arena, spanOrEmpty(rc.u.result_column.alias))
+            try parseResultAlias(arena, spanOrEmpty(rc.u.result_column.alias))
         else switch (be.*) {
             .col_ref => |r| r.name,
             else => return error.UnaliasedExpr,
@@ -2805,7 +2832,7 @@ fn tryRule2(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
             if (!in_gb) return decline("non_grouped_outer_column");
         }
         const out_name = if (has_al)
-            parseSqlAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch |e| return decline(bindErrorReason(e))
+            parseResultAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch |e| return decline(bindErrorReason(e))
         else
             be.col_ref.name;
         os_items[i] = .{ .expr = be, .out_name = out_name, .explicit_alias = has_al };
@@ -3303,7 +3330,7 @@ fn tryRule4(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []const u8, 
         const has_al = rc.kind == c.LP_RESULT_COLUMN and rc.u.result_column.alias != null;
         if (isBoundCountStar(be) and !has_al) return decline("outer_agg_alias_required");
         const out_name = if (has_al)
-            parseSqlAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch |e| return decline(bindErrorReason(e))
+            parseResultAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch |e| return decline(bindErrorReason(e))
         else switch (be.*) {
             .col_ref => |r| r.name,
             else => return decline("outer_agg_alias_required"),

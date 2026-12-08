@@ -1441,8 +1441,9 @@ def reviewer_cases(f: Path):
             True,
             ("n",),
         ),
-        # Rule 7 plans from the user's own nodes: an alias names the column with its delimiters (P1-1), a literal keeps
-        # its token instead of printing as inf (P0-5), and a column-free constant-false WHERE still filters (P0-6).
+        # Rule 7 plans from the user's own nodes: an alias names the column by its text, whatever its delimiters, as with
+        # the rewrites off (P1-1), a literal keeps its token instead of printing as inf (P0-5), and a column-free
+        # constant-false WHERE still filters (P0-6).
         (
             "R7_cd_alias_bracket",
             f"SELECT count(*) AS [n] FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",

@@ -758,26 +758,39 @@ fn selectColumn(rc: *c.LpNode, lp_arena: *c.arena_t, allocator: std.mem.Allocato
     }
 }
 
-/// Whether the alias the parser kept as `raw` (a quoted one still in its quotes, `aliasText`) is the name `name`, as
+/// The delimiter that closes the alias `raw` when it is written quoted: `"n"`, `` `n` `` and `'n'` (a doubled delimiter is
+/// one) and `[n]`, which DuckDB reads the same way, or null for a bare name.
+fn aliasClose(raw: []const u8) ?u8 {
+    if (raw.len < 2) return null;
+    const close: u8 = switch (raw[0]) {
+        '"', '`', '\'' => raw[0],
+        '[' => ']',
+        else => return null,
+    };
+    return if (raw[raw.len - 1] == close) close else null;
+}
+
+/// Whether the alias the parser kept as `raw` (a quoted one still in its delimiters, `aliasText`) is the name `name`, as
 /// SQL compares names: by their text, whatever the case. `AS "dup"` is the alias `dup`, and `"dup"` is not.
 fn aliasIs(raw: []const u8, name: []const u8) bool {
-    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return std.ascii.eqlIgnoreCase(raw, name);
+    const close = aliasClose(raw) orelse return std.ascii.eqlIgnoreCase(raw, name);
     var at: usize = 0;
     var i: usize = 1;
     while (i < raw.len - 1) : (i += 1) {
-        // A doubled quote is one quote.
-        if (raw[i] == '"' and i + 2 < raw.len and raw[i + 1] == '"') i += 1;
+        // A doubled delimiter is one (a `[n]` name has no escape).
+        if (raw[0] != '[' and raw[i] == close and i + 2 < raw.len and raw[i + 1] == close) i += 1;
         if (at == name.len or std.ascii.toLower(raw[i]) != std.ascii.toLower(name[at])) return false;
         at += 1;
     }
     return at == name.len;
 }
 
-/// The output name an alias spells: the parser keeps a quoted one quoted (`"n m"`, `"a""b"`); the name is its text,
-/// a doubled quote one quote.
+/// The output name an alias spells: the parser keeps a quoted one in its delimiters (`"n m"`, `"a""b"`, `` `n` ``, `'n'`,
+/// `[n]`); the name is its text, a doubled delimiter one delimiter, as DuckDB names it.
 fn aliasText(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return allocator.dupe(u8, raw);
-    return std.mem.replaceOwned(u8, allocator, raw[1 .. raw.len - 1], "\"\"", "\"");
+    const close = aliasClose(raw) orelse return allocator.dupe(u8, raw);
+    if (raw[0] == '[') return allocator.dupe(u8, raw[1 .. raw.len - 1]);
+    return std.mem.replaceOwned(u8, allocator, raw[1 .. raw.len - 1], &.{ close, close }, &.{close});
 }
 
 /// A text rewrite that recurses on the calls it rewrites (`what`) may go `sql_setops.max_nesting` levels deep, as far as the
@@ -3681,6 +3694,19 @@ test "regression: a quoted alias names its text, a doubled quote one quote" {
     try std.testing.expectEqualStrings("a\"b", q.select_cols[0].alias.?);
     try std.testing.expectEqualStrings("n m", q.select_cols[1].alias.?);
     try std.testing.expectEqualStrings("s", q.select_cols[2].alias.?);
+}
+
+test "regression: an alias in any delimiters names its text, as DuckDB names it" {
+    const a = std.testing.allocator;
+    const q = try parseSqlQuery(a, "SELECT k AS `n`, count(*) AS 'm', sum(x) AS [s], max(x) AS `a``b`, min(x) AS 'it''s' FROM 't' GROUP BY k");
+    defer q.deinit(a);
+    try std.testing.expectEqualStrings("n", q.select_cols[0].alias.?);
+    try std.testing.expectEqualStrings("m", q.select_cols[1].alias.?);
+    try std.testing.expectEqualStrings("s", q.select_cols[2].alias.?);
+    try std.testing.expectEqualStrings("a`b", q.select_cols[3].alias.?);
+    try std.testing.expectEqualStrings("it's", q.select_cols[4].alias.?);
+    try std.testing.expect(aliasIs("`n`", "N") and aliasIs("'a''b'", "a'b") and aliasIs("[n]", "n"));
+    try std.testing.expect(!aliasIs("`n`", "`n`") and !aliasIs("[n]", "[n]") and !aliasIs("'n'", "'n'"));
 }
 
 test "sql_parser reads EXTRACT(part FROM x) as date_part('part', x), quoted text left alone" {

@@ -1,5 +1,6 @@
-"""CLI Arrow IPC read-back, with an optional large-offset regression."""
+"""CLI Arrow IPC read-back, with an optional large-offset regression, and the output names of delimited aliases."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -56,6 +57,47 @@ def smoke(cli, work):
             raise AssertionError("reader accepted a truncated stream")
 
 
+# What a SELECT item's alias names, spelled with each delimiter. DuckDB reads "n", `n` and 'n' as n and "a""b" as a"b;
+# it refuses [n] and zpq reads it as n.
+ALIASES = [("n", "n"), ('"n"', "n"), ("`n`", "n"), ("'n'", "n"), ("[n]", "n"), ('"a""b"', 'a"b'), ("'it''s'", "it's")]
+ALIAS_SHAPES = [
+    "SELECT v AS {a} FROM '{p}'",
+    "SELECT count(*) AS {a} FROM '{p}'",
+    "SELECT v + 1 AS {a}, sum(v) OVER (ORDER BY v) AS w FROM '{p}'",
+    "WITH t AS (SELECT v FROM '{p}') SELECT v AS {a} FROM t",
+    "SELECT v AS {a} FROM '{p}' UNION ALL SELECT v FROM '{p}'",
+    "SELECT v AS {a} FROM (SELECT v FROM '{p}') ORDER BY {a}",
+]
+
+
+def alias_headers(cli, work):
+    """Every output format names an aliased column by the alias's text, and DuckDB agrees where it reads the alias."""
+    import duckdb
+
+    source = work / "alias.parquet"
+    pq.write_table(pa.table({"v": [3, 1, 2]}), source)
+    for spelled, name in ALIASES:
+        for shape in ALIAS_SHAPES:
+            sql = shape.format(a=spelled, p=source)
+            out = work / "alias.out.parquet"
+            ndjson = subprocess.check_output([cli, "query", "--query", sql, "--format", "ndjson"])
+            arrow = pa.ipc.open_stream(subprocess.check_output([cli, "query", "--query", sql, "--format", "arrow"])).schema.names
+            out.unlink(missing_ok=True)
+            subprocess.run([cli, "query", "--query", sql, "-o", out], check=True)
+            names = {
+                "ndjson": list(json.loads(ndjson.splitlines()[0])),
+                "arrow": arrow,
+                "parquet": pq.read_schema(out).names,
+            }
+            for fmt, got in names.items():
+                assert got[0] == name, (fmt, sql, got)
+            try:
+                duck = [d[0] for d in duckdb.connect().execute(sql).description]
+            except duckdb.Error:
+                continue  # DuckDB refuses the spelling ([n]): nothing to agree with
+            assert duck[0] == name and names["arrow"] == duck, (sql, duck, names["arrow"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True)
@@ -66,6 +108,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         smoke(args.cli, Path(tmp))
+        alias_headers(args.cli, Path(tmp))
         if args.wide:
             wide_batch(args.cli, Path(tmp))
         if args.lib:

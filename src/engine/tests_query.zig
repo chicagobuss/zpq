@@ -2688,3 +2688,127 @@ test "rank pilot row group and in-place heap reuse match forced serial on sorted
         try std.testing.expectEqual(@as(usize, 0), got.leaked);
     }
 }
+
+test "rank pilot handles cutoff ties, NULL keys, OFFSET, and variable-width string keys" {
+    const gpa = std.testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const FileSink = struct {
+        fd: local_fs.fd_t,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const sink: *@This() = @ptrCast(@alignCast(ctx));
+            try local_fs.writeAll(sink.fd, bytes);
+        }
+    };
+    const path = try std.fmt.allocPrint(a, "{s}/pilot_edges.parquet", .{tmp.path});
+    const out_got = try std.fmt.allocPrint(a, "{s}/edges_got.jsonl", .{tmp.path});
+    const out_serial = try std.fmt.allocPrint(a, "{s}/edges_serial.jsonl", .{tmp.path});
+    {
+        const fd = try local_fs.createFile(path);
+        defer local_fs.close(fd);
+        var sink: FileSink = .{ .fd = fd };
+        var file = try consumer.AggregateFile.init(a, .{ .ctx = &sink, .write_fn = FileSink.write });
+        defer file.deinit();
+        const n_rgs: usize = 12;
+        const rg_rows: usize = 256;
+        const ids = try a.alloc(i64, rg_rows);
+        const k_vals = try a.alloc(i64, rg_rows);
+        const k_defs = try a.alloc(u32, rg_rows);
+        const s_vals = try a.alloc([]const u8, rg_rows);
+        const s_defs = try a.alloc(u32, rg_rows);
+        const cols = [_]@import("../core/expr/agg.zig").OutputCol{
+            .{ .name = "id", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = ids } } },
+            .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = k_vals, .def_levels = k_defs, .max_def = 1 } } },
+            .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .logical_type = .STRING, .col = .{ .string = .{ .values = s_vals, .def_levels = s_defs, .max_def = 1 } } },
+        };
+        const pads = [_][]const u8{ "", "_mid12", "_long_variable_width_payload_0123456789" };
+        for (0..n_rgs) |rg| {
+            for (0..rg_rows) |i| {
+                ids[i] = @intCast(rg * rg_rows + i);
+                // Nullable INT64 key: RG 0 and RG 1 share a tie block at k=50 right across the cutoff;
+                // RG 2..11 sit well above RG 0's worst key so the pilot triggers, with NULLs in RG 0, 1, 2.
+                if ((rg <= 1 and i >= 250) or (rg == 2 and i < 4)) {
+                    k_vals[i] = 0;
+                    k_defs[i] = 0;
+                } else {
+                    k_defs[i] = 1;
+                    k_vals[i] = if (rg == 0)
+                        (if (i < 30) @as(i64, 10) else if (i < 130) @as(i64, 50) else @intCast(51 + (i - 130)))
+                    else if (rg == 1)
+                        (if (i < 20) @as(i64, 50) else @intCast(60 + i))
+                    else
+                        @intCast(rg * 1000 + (rg_rows - 1 - i));
+                }
+                // Nullable variable-width STRING key: descending within RG 0 across varying lengths (hitting both
+                // same-length reuse and length-change fallback in RankWorker.reuse), with a tie block "a050_tie"
+                // shared by RG 0 and RG 1, NULLs across RG 0..2, and strictly larger prefixes in RG 2..11.
+                if ((rg <= 1 and i >= 250) or (rg == 2 and i < 4)) {
+                    s_vals[i] = "";
+                    s_defs[i] = 0;
+                } else {
+                    s_defs[i] = 1;
+                    if (rg == 0) {
+                        const rev = 249 - i;
+                        if (rev >= 40 and rev < 80) {
+                            s_vals[i] = "a050_tie";
+                        } else {
+                            s_vals[i] = try std.fmt.allocPrint(a, "a{d:0>3}{s}", .{ rev, pads[i % pads.len] });
+                        }
+                    } else if (rg == 1) {
+                        if (i < 20) {
+                            s_vals[i] = "a050_tie";
+                        } else {
+                            s_vals[i] = try std.fmt.allocPrint(a, "b{d:0>3}{s}", .{ 249 - i, pads[(i + 1) % pads.len] });
+                        }
+                    } else {
+                        const pfx: u8 = @intCast('c' + rg - 2);
+                        s_vals[i] = try std.fmt.allocPrint(a, "{c}{d:0>3}{s}", .{ pfx, 255 - i, pads[(rg + i) % pads.len] });
+                    }
+                }
+            }
+            try file.append(&cols, rg_rows, .SNAPPY, .{}, .{ .workers = 1 });
+        }
+        _ = try file.finish(&cols);
+    }
+
+    const serial_env_lines = [_:null]?[*:0]const u8{ "ZPQ_TOPN_GATHER=0", "ZPQ_ROWS_RUN=0" };
+    const serial_env: std.process.Environ = .{ .block = .{ .slice = &serial_env_lines } };
+    const inputs = [_][]const u8{path};
+    const Case = struct { key: expr_ast.RowKey, limit: usize, offset: usize };
+    const cases = [_]Case{
+        // Ties at cutoff + OFFSET on nullable INT64 (NULLS LAST and NULLS FIRST, ASC and DESC).
+        .{ .key = .{ .expr = "k", .descending = false, .nulls_first = false }, .limit = 40, .offset = 25 },
+        .{ .key = .{ .expr = "k", .descending = false, .nulls_first = true }, .limit = 40, .offset = 10 },
+        .{ .key = .{ .expr = "k", .descending = true, .nulls_first = true }, .limit = 40, .offset = 15 },
+        // Variable-width nullable STRING keys + cutoff ties + OFFSET (NULLS LAST, NULLS FIRST, DESC).
+        .{ .key = .{ .expr = "s", .descending = false, .nulls_first = false }, .limit = 40, .offset = 25 },
+        .{ .key = .{ .expr = "s", .descending = false, .nulls_first = true }, .limit = 40, .offset = 10 },
+        .{ .key = .{ .expr = "s", .descending = true, .nulls_first = false }, .limit = 40, .offset = 20 },
+    };
+    for (cases) |tc| {
+        const keys = [_]expr_ast.RowKey{tc.key};
+        const topn: TopnCase = .{
+            .inputs = &inputs,
+            .select = "id, k, s",
+            .keys = &keys,
+            .limit = tc.limit,
+            .offset = tc.offset,
+        };
+        for ([_]usize{ 1, 16 }) |jobs| {
+            const serial = try topnMeasured(gpa, serial_env, topn, jobs, out_serial);
+            defer if (serial.out) |buf| gpa.free(buf);
+            const got = try topnMeasured(gpa, .empty, topn, jobs, out_got);
+            defer if (got.out) |buf| gpa.free(buf);
+            try std.testing.expect(serial.err == null);
+            try std.testing.expect(got.err == null);
+            try std.testing.expectEqual(@as(usize, 0), got.leaked);
+            try std.testing.expect(serial.paths.has(.row_heap));
+            try std.testing.expect(got.paths.has(.row_gather));
+            try std.testing.expectEqualStrings(serial.out.?, got.out.?);
+        }
+    }
+}

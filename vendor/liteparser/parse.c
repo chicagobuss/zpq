@@ -4702,120 +4702,120 @@ static YYACTIONTYPE yy_reduce(
   yylhsminor.yy213 = lp_make_function(ctx, &yymsp[0].minor.yy0, 0, 0);
   if(yylhsminor.yy213) yylhsminor.yy213->u.function.is_ctime_kw = 1;
 }
-#line 4705 "lp_parse.c"
+#line 4706 "lp_parse.c"
   yymsp[0].minor.yy213 = yylhsminor.yy213;
         break;
       case 199: /* expr ::= LP nexprlist COMMA expr RP */
-#line 877 "lp_parse.y"
+#line 878 "lp_parse.y"
 {
   LpNodeList *list = yymsp[-3].minor.yy485;
   lp_list_append(ctx, list, yymsp[-1].minor.yy213);
   yymsp[-4].minor.yy213 = lp_make_vector(ctx, list);
 }
-#line 4715 "lp_parse.c"
+#line 4716 "lp_parse.c"
         break;
       case 200: /* expr ::= expr AND expr */
-#line 884 "lp_parse.y"
+#line 885 "lp_parse.y"
 {yymsp[-2].minor.yy213 = lp_make_binary(ctx, LP_OP_AND, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4720 "lp_parse.c"
+#line 4721 "lp_parse.c"
         break;
       case 201: /* expr ::= expr OR expr */
-#line 885 "lp_parse.y"
+#line 886 "lp_parse.y"
 {yymsp[-2].minor.yy213 = lp_make_binary(ctx, LP_OP_OR, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4725 "lp_parse.c"
+#line 4726 "lp_parse.c"
         break;
       case 202: /* expr ::= expr LT|GT|GE|LE expr */
       case 203: /* expr ::= expr EQ|NE expr */ yytestcase(yyruleno==203);
       case 204: /* expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr */ yytestcase(yyruleno==204);
       case 205: /* expr ::= expr PLUS|MINUS expr */ yytestcase(yyruleno==205);
       case 206: /* expr ::= expr STAR|SLASH|REM expr */ yytestcase(yyruleno==206);
-#line 887 "lp_parse.y"
+#line 888 "lp_parse.y"
 {yymsp[-2].minor.yy213 = lp_make_binary(ctx, token_to_binop(yymsp[-1].major), yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4734 "lp_parse.c"
+#line 4735 "lp_parse.c"
         break;
       case 207: /* expr ::= expr CONCAT expr */
-#line 895 "lp_parse.y"
+#line 896 "lp_parse.y"
 {yymsp[-2].minor.yy213 = lp_make_binary(ctx, LP_OP_CONCAT, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);}
-#line 4739 "lp_parse.c"
+#line 4740 "lp_parse.c"
         break;
       case 208: /* likeop ::= NOT LIKE_KW|MATCH */
-#line 900 "lp_parse.y"
+#line 901 "lp_parse.y"
 {yymsp[-1].minor.yy0=yymsp[0].minor.yy0; yymsp[-1].minor.yy0.n|=0x80000000;}
-#line 4744 "lp_parse.c"
+#line 4745 "lp_parse.c"
         break;
       case 209: /* expr ::= expr likeop expr */
-#line 901 "lp_parse.y"
+#line 902 "lp_parse.y"
 {
   int bNot = yymsp[-1].minor.yy0.n & 0x80000000;
   yymsp[-1].minor.yy0.n &= 0x7fffffff;
   yymsp[-2].minor.yy213 = lp_make_like(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, 0, &yymsp[-1].minor.yy0, bNot);
 }
-#line 4753 "lp_parse.c"
+#line 4754 "lp_parse.c"
         break;
       case 210: /* expr ::= expr likeop expr ESCAPE expr */
-#line 906 "lp_parse.y"
+#line 907 "lp_parse.y"
 {
   int bNot = yymsp[-3].minor.yy0.n & 0x80000000;
   yymsp[-3].minor.yy0.n &= 0x7fffffff;
   yymsp[-4].minor.yy213 = lp_make_like(ctx, yymsp[-4].minor.yy213, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, &yymsp[-3].minor.yy0, bNot);
 }
-#line 4762 "lp_parse.c"
+#line 4763 "lp_parse.c"
         break;
       case 211: /* expr ::= expr ISNULL */
-#line 913 "lp_parse.y"
+#line 914 "lp_parse.y"
 { yymsp[-1].minor.yy213 = lp_make_isnull(ctx, yymsp[-1].minor.yy213, 0); }
-#line 4767 "lp_parse.c"
+#line 4768 "lp_parse.c"
         break;
       case 212: /* expr ::= expr NOTNULL */
-#line 914 "lp_parse.y"
+#line 915 "lp_parse.y"
 { yymsp[-1].minor.yy213 = lp_make_isnull(ctx, yymsp[-1].minor.yy213, 1); }
-#line 4772 "lp_parse.c"
+#line 4773 "lp_parse.c"
         break;
       case 213: /* expr ::= expr NOT NULL */
-#line 915 "lp_parse.y"
+#line 916 "lp_parse.y"
 { yymsp[-2].minor.yy213 = lp_make_isnull(ctx, yymsp[-2].minor.yy213, 1); }
-#line 4777 "lp_parse.c"
+#line 4778 "lp_parse.c"
         break;
       case 214: /* expr ::= expr IS expr */
-#line 918 "lp_parse.y"
+#line 919 "lp_parse.y"
 {
   yymsp[-2].minor.yy213 = lp_make_is(ctx, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, 0);
 }
-#line 4784 "lp_parse.c"
+#line 4785 "lp_parse.c"
         break;
       case 215: /* expr ::= expr IS NOT expr */
-#line 921 "lp_parse.y"
+#line 922 "lp_parse.y"
 {
   yymsp[-3].minor.yy213 = lp_make_is(ctx, yymsp[-3].minor.yy213, yymsp[0].minor.yy213, 1);
 }
-#line 4791 "lp_parse.c"
+#line 4792 "lp_parse.c"
         break;
       case 216: /* expr ::= expr IS NOT DISTINCT FROM expr */
-#line 924 "lp_parse.y"
+#line 925 "lp_parse.y"
 {
   yymsp[-5].minor.yy213 = lp_make_is(ctx, yymsp[-5].minor.yy213, yymsp[0].minor.yy213, 0);
 }
-#line 4798 "lp_parse.c"
+#line 4799 "lp_parse.c"
         break;
       case 217: /* expr ::= expr IS DISTINCT FROM expr */
-#line 927 "lp_parse.y"
+#line 928 "lp_parse.y"
 {
   yymsp[-4].minor.yy213 = lp_make_is(ctx, yymsp[-4].minor.yy213, yymsp[0].minor.yy213, 1);
 }
-#line 4805 "lp_parse.c"
+#line 4806 "lp_parse.c"
         break;
       case 218: /* expr ::= NOT expr */
-#line 932 "lp_parse.y"
+#line 933 "lp_parse.y"
 { yymsp[-1].minor.yy213 = lp_make_unary(ctx, LP_UOP_NOT, yymsp[0].minor.yy213); }
-#line 4810 "lp_parse.c"
+#line 4811 "lp_parse.c"
         break;
       case 219: /* expr ::= BITNOT expr */
-#line 933 "lp_parse.y"
+#line 934 "lp_parse.y"
 { yymsp[-1].minor.yy213 = lp_make_unary(ctx, LP_UOP_BITNOT, yymsp[0].minor.yy213); }
-#line 4815 "lp_parse.c"
+#line 4816 "lp_parse.c"
         break;
       case 220: /* expr ::= PLUS|MINUS expr */
-#line 934 "lp_parse.y"
+#line 935 "lp_parse.y"
 {
   if( yymsp[-1].major==TK_MINUS ){
     yylhsminor.yy213 = lp_make_unary(ctx, LP_UOP_MINUS, yymsp[0].minor.yy213);
@@ -4823,48 +4823,48 @@ static YYACTIONTYPE yy_reduce(
     yylhsminor.yy213 = lp_make_unary(ctx, LP_UOP_PLUS, yymsp[0].minor.yy213);
   }
 }
-#line 4826 "lp_parse.c"
+#line 4827 "lp_parse.c"
   yymsp[-1].minor.yy213 = yylhsminor.yy213;
         break;
       case 221: /* expr ::= expr PTR expr */
-#line 943 "lp_parse.y"
+#line 944 "lp_parse.y"
 {
   int op = (yymsp[-1].minor.yy0.n==3) ? LP_OP_PTR2 : LP_OP_PTR;
   yylhsminor.yy213 = lp_make_binary(ctx, op, yymsp[-2].minor.yy213, yymsp[0].minor.yy213);
 }
-#line 4835 "lp_parse.c"
+#line 4836 "lp_parse.c"
   yymsp[-2].minor.yy213 = yylhsminor.yy213;
         break;
       case 224: /* expr ::= expr between_op expr AND expr */
-#line 952 "lp_parse.y"
+#line 953 "lp_parse.y"
 {
   yymsp[-4].minor.yy213 = lp_make_between(ctx, yymsp[-4].minor.yy213, yymsp[-2].minor.yy213, yymsp[0].minor.yy213, yymsp[-3].minor.yy144);
 }
-#line 4843 "lp_parse.c"
+#line 4844 "lp_parse.c"
         break;
       case 227: /* expr ::= expr in_op LP exprlist RP */
-#line 960 "lp_parse.y"
+#line 961 "lp_parse.y"
 {
   yymsp[-4].minor.yy213 = lp_make_in_list(ctx, yymsp[-4].minor.yy213, yymsp[-1].minor.yy485, yymsp[-3].minor.yy144);
 }
-#line 4850 "lp_parse.c"
+#line 4851 "lp_parse.c"
         break;
       case 228: /* expr ::= LP select RP */
-#line 963 "lp_parse.y"
+#line 964 "lp_parse.y"
 {
   yymsp[-2].minor.yy213 = lp_make_subquery(ctx, yymsp[-1].minor.yy213);
 }
-#line 4857 "lp_parse.c"
+#line 4858 "lp_parse.c"
         break;
       case 229: /* expr ::= expr in_op LP select RP */
-#line 966 "lp_parse.y"
+#line 967 "lp_parse.y"
 {
   yymsp[-4].minor.yy213 = lp_make_in_select(ctx, yymsp[-4].minor.yy213, yymsp[-1].minor.yy213, yymsp[-3].minor.yy144);
 }
-#line 4864 "lp_parse.c"
+#line 4865 "lp_parse.c"
         break;
       case 230: /* expr ::= expr in_op nm dbnm paren_exprlist */
-#line 969 "lp_parse.y"
+#line 970 "lp_parse.y"
 {
   /* IN table_name - treat as IN (SELECT * FROM table) */
   LpNode *t = lp_make_from_table(ctx, &yymsp[-2].minor.yy0, yymsp[-1].minor.yy0.n>0?&yymsp[-1].minor.yy0:0, 0);
@@ -4875,230 +4875,230 @@ static YYACTIONTYPE yy_reduce(
   LpNode *sel = lp_make_select(ctx, 0, cols, t, 0, 0, 0, 0, 0);
   yymsp[-4].minor.yy213 = lp_make_in_select(ctx, yymsp[-4].minor.yy213, sel, yymsp[-3].minor.yy144);
 }
-#line 4878 "lp_parse.c"
+#line 4879 "lp_parse.c"
         break;
       case 231: /* expr ::= EXISTS LP select RP */
-#line 979 "lp_parse.y"
+#line 980 "lp_parse.y"
 {
   yymsp[-3].minor.yy213 = lp_make_exists(ctx, yymsp[-1].minor.yy213);
 }
-#line 4885 "lp_parse.c"
+#line 4886 "lp_parse.c"
         break;
       case 232: /* expr ::= CASE case_operand case_exprlist case_else END */
-#line 984 "lp_parse.y"
+#line 985 "lp_parse.y"
 {
   yymsp[-4].minor.yy213 = lp_make_case(ctx, yymsp[-3].minor.yy213, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213);
 }
-#line 4892 "lp_parse.c"
+#line 4893 "lp_parse.c"
         break;
       case 233: /* case_exprlist ::= case_exprlist WHEN expr THEN expr */
-#line 988 "lp_parse.y"
+#line 989 "lp_parse.y"
 {
   lp_list_append(ctx, yymsp[-4].minor.yy485, yymsp[-2].minor.yy213);
   lp_list_append(ctx, yymsp[-4].minor.yy485, yymsp[0].minor.yy213);
 }
-#line 4900 "lp_parse.c"
+#line 4901 "lp_parse.c"
         break;
       case 234: /* case_exprlist ::= WHEN expr THEN expr */
-#line 992 "lp_parse.y"
+#line 993 "lp_parse.y"
 {
   yymsp[-3].minor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   lp_list_append(ctx, yymsp[-3].minor.yy485, yymsp[-2].minor.yy213);
   lp_list_append(ctx, yymsp[-3].minor.yy485, yymsp[0].minor.yy213);
 }
-#line 4909 "lp_parse.c"
+#line 4910 "lp_parse.c"
         break;
       case 239: /* nexprlist ::= nexprlist COMMA expr */
       case 312: /* wqlist ::= wqlist COMMA wqitem */ yytestcase(yyruleno==312);
       case 314: /* windowdefn_list ::= windowdefn_list COMMA windowdefn */ yytestcase(yyruleno==314);
-#line 1010 "lp_parse.y"
+#line 1011 "lp_parse.y"
 {
   lp_list_append(ctx, yymsp[-2].minor.yy485, yymsp[0].minor.yy213);
 }
-#line 4918 "lp_parse.c"
+#line 4919 "lp_parse.c"
         break;
       case 240: /* nexprlist ::= expr */
       case 311: /* wqlist ::= wqitem */ yytestcase(yyruleno==311);
       case 313: /* windowdefn_list ::= windowdefn */ yytestcase(yyruleno==313);
-#line 1013 "lp_parse.y"
+#line 1014 "lp_parse.y"
 {
   yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   lp_list_append(ctx, yylhsminor.yy485, yymsp[0].minor.yy213);
 }
-#line 4928 "lp_parse.c"
+#line 4929 "lp_parse.c"
   yymsp[0].minor.yy485 = yylhsminor.yy485;
         break;
       case 243: /* cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt */
-#line 1026 "lp_parse.y"
+#line 1027 "lp_parse.y"
 {
   ctx->result = lp_make_create_index(ctx, &yymsp[-7].minor.yy0, yymsp[-6].minor.yy0.n>0?&yymsp[-6].minor.yy0:0, &yymsp[-4].minor.yy0, yymsp[-2].minor.yy485, yymsp[-10].minor.yy144, yymsp[-8].minor.yy144, yymsp[0].minor.yy213);
 }
-#line 4936 "lp_parse.c"
+#line 4937 "lp_parse.c"
         break;
       case 248: /* eidlist ::= eidlist COMMA nm collate sortorder */
-#line 1040 "lp_parse.y"
+#line 1041 "lp_parse.y"
 {
   LpNode *n = lp_make_id_node(ctx, &yymsp[-2].minor.yy0);
   (void)yymsp[-1].minor.yy144; (void)yymsp[0].minor.yy144;
   lp_list_append(ctx, yymsp[-4].minor.yy485, n);
 }
-#line 4945 "lp_parse.c"
+#line 4946 "lp_parse.c"
         break;
       case 249: /* eidlist ::= nm collate sortorder */
-#line 1045 "lp_parse.y"
+#line 1046 "lp_parse.y"
 {
   yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   LpNode *n = lp_make_id_node(ctx, &yymsp[-2].minor.yy0);
   (void)yymsp[-1].minor.yy144; (void)yymsp[0].minor.yy144;
   lp_list_append(ctx, yylhsminor.yy485, n);
 }
-#line 4955 "lp_parse.c"
+#line 4956 "lp_parse.c"
   yymsp[-2].minor.yy485 = yylhsminor.yy485;
         break;
       case 252: /* cmd ::= DROP INDEX ifexists fullname */
-#line 1058 "lp_parse.y"
+#line 1059 "lp_parse.y"
 {
   ctx->result = lp_make_drop(ctx, LP_DROP_INDEX, &yymsp[0].minor.yy556.name, &yymsp[0].minor.yy556.schema, yymsp[-1].minor.yy144);
 }
-#line 4963 "lp_parse.c"
+#line 4964 "lp_parse.c"
         break;
       case 253: /* cmd ::= VACUUM vinto */
-#line 1065 "lp_parse.y"
+#line 1066 "lp_parse.y"
 { ctx->result = lp_make_vacuum(ctx, 0, yymsp[0].minor.yy213); }
-#line 4968 "lp_parse.c"
+#line 4969 "lp_parse.c"
         break;
       case 254: /* cmd ::= VACUUM nm vinto */
-#line 1066 "lp_parse.y"
+#line 1067 "lp_parse.y"
 { ctx->result = lp_make_vacuum(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy213); }
-#line 4973 "lp_parse.c"
+#line 4974 "lp_parse.c"
         break;
       case 257: /* cmd ::= PRAGMA nm dbnm */
-#line 1072 "lp_parse.y"
+#line 1073 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy0.n>0?&yymsp[0].minor.yy0:0, 0, 0); }
-#line 4978 "lp_parse.c"
+#line 4979 "lp_parse.c"
         break;
       case 258: /* cmd ::= PRAGMA nm dbnm EQ nmnum */
-#line 1073 "lp_parse.y"
+#line 1074 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, 0); }
-#line 4983 "lp_parse.c"
+#line 4984 "lp_parse.c"
         break;
       case 259: /* cmd ::= PRAGMA nm dbnm LP nmnum RP */
-#line 1074 "lp_parse.y"
+#line 1075 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-4].minor.yy0, yymsp[-3].minor.yy0.n>0?&yymsp[-3].minor.yy0:0, &yymsp[-1].minor.yy0, 0); }
-#line 4988 "lp_parse.c"
+#line 4989 "lp_parse.c"
         break;
       case 260: /* cmd ::= PRAGMA nm dbnm EQ minus_num */
-#line 1076 "lp_parse.y"
+#line 1077 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, 1); }
-#line 4993 "lp_parse.c"
+#line 4994 "lp_parse.c"
         break;
       case 261: /* cmd ::= PRAGMA nm dbnm LP minus_num RP */
-#line 1078 "lp_parse.y"
+#line 1079 "lp_parse.y"
 { ctx->result = lp_make_pragma(ctx, &yymsp[-4].minor.yy0, yymsp[-3].minor.yy0.n>0?&yymsp[-3].minor.yy0:0, &yymsp[-1].minor.yy0, 1); }
-#line 4998 "lp_parse.c"
+#line 4999 "lp_parse.c"
         break;
       case 264: /* cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
-#line 1092 "lp_parse.y"
+#line 1093 "lp_parse.y"
 {
   ctx->result = yymsp[-3].minor.yy213;
   if(yymsp[-3].minor.yy213) yymsp[-3].minor.yy213->u.create_trigger.body = *yymsp[-1].minor.yy485;
 }
-#line 5006 "lp_parse.c"
+#line 5007 "lp_parse.c"
         break;
       case 265: /* trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause */
-#line 1100 "lp_parse.y"
+#line 1101 "lp_parse.y"
 {
   LpNodeList *ucols = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   if(yymsp[-4].minor.yy598.cols) *ucols = *yymsp[-4].minor.yy598.cols;
   yylhsminor.yy213 = lp_make_create_trigger(ctx, &yymsp[-7].minor.yy0, yymsp[-6].minor.yy0.n>0?&yymsp[-6].minor.yy0:0, yymsp[-10].minor.yy144, yymsp[-8].minor.yy144, yymsp[-5].minor.yy144, yymsp[-4].minor.yy598.event,
                               &yymsp[-2].minor.yy556.name, ucols, yymsp[0].minor.yy213, 0);
 }
-#line 5016 "lp_parse.c"
+#line 5017 "lp_parse.c"
   yymsp[-10].minor.yy213 = yylhsminor.yy213;
         break;
       case 266: /* trigger_time ::= BEFORE */
-#line 1108 "lp_parse.y"
+#line 1109 "lp_parse.y"
 { yymsp[0].minor.yy144 = LP_TRIGGER_BEFORE; }
-#line 5022 "lp_parse.c"
+#line 5023 "lp_parse.c"
         break;
       case 267: /* trigger_time ::= AFTER */
-#line 1109 "lp_parse.y"
+#line 1110 "lp_parse.y"
 { yymsp[0].minor.yy144 = LP_TRIGGER_AFTER; }
-#line 5027 "lp_parse.c"
+#line 5028 "lp_parse.c"
         break;
       case 268: /* trigger_time ::= INSTEAD OF */
-#line 1110 "lp_parse.y"
+#line 1111 "lp_parse.y"
 { yymsp[-1].minor.yy144 = LP_TRIGGER_INSTEAD_OF; }
-#line 5032 "lp_parse.c"
+#line 5033 "lp_parse.c"
         break;
       case 269: /* trigger_time ::= */
-#line 1111 "lp_parse.y"
+#line 1112 "lp_parse.y"
 { yymsp[1].minor.yy144 = LP_TRIGGER_BEFORE; }
-#line 5037 "lp_parse.c"
+#line 5038 "lp_parse.c"
         break;
       case 270: /* trigger_event ::= DELETE */
-#line 1114 "lp_parse.y"
+#line 1115 "lp_parse.y"
 {yymsp[0].minor.yy598.event = LP_TRIGGER_DELETE; yymsp[0].minor.yy598.cols = 0;}
-#line 5042 "lp_parse.c"
+#line 5043 "lp_parse.c"
         break;
       case 271: /* trigger_event ::= INSERT */
-#line 1115 "lp_parse.y"
+#line 1116 "lp_parse.y"
 {yymsp[0].minor.yy598.event = LP_TRIGGER_INSERT; yymsp[0].minor.yy598.cols = 0;}
-#line 5047 "lp_parse.c"
+#line 5048 "lp_parse.c"
         break;
       case 272: /* trigger_event ::= UPDATE */
-#line 1116 "lp_parse.y"
+#line 1117 "lp_parse.y"
 {yymsp[0].minor.yy598.event = LP_TRIGGER_UPDATE; yymsp[0].minor.yy598.cols = 0;}
-#line 5052 "lp_parse.c"
+#line 5053 "lp_parse.c"
         break;
       case 273: /* trigger_event ::= UPDATE OF idlist */
-#line 1117 "lp_parse.y"
+#line 1118 "lp_parse.y"
 {yymsp[-2].minor.yy598.event = LP_TRIGGER_UPDATE; yymsp[-2].minor.yy598.cols = yymsp[0].minor.yy485;}
-#line 5057 "lp_parse.c"
+#line 5058 "lp_parse.c"
         break;
       case 276: /* trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */
-#line 1127 "lp_parse.y"
+#line 1128 "lp_parse.y"
 {
   lp_list_append(ctx, yymsp[-2].minor.yy485, yymsp[-1].minor.yy213);
 }
-#line 5064 "lp_parse.c"
+#line 5065 "lp_parse.c"
         break;
       case 277: /* trigger_cmd_list ::= trigger_cmd SEMI */
-#line 1130 "lp_parse.y"
+#line 1131 "lp_parse.y"
 {
   yylhsminor.yy485 = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   lp_list_append(ctx, yylhsminor.yy485, yymsp[-1].minor.yy213);
 }
-#line 5072 "lp_parse.c"
+#line 5073 "lp_parse.c"
   yymsp[-1].minor.yy485 = yylhsminor.yy485;
         break;
       case 278: /* tridxby ::= INDEXED BY nm */
-#line 1136 "lp_parse.y"
+#line 1137 "lp_parse.y"
 {
   lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(&yymsp[0].minor.yy0), "%u:%u: INDEXED BY not allowed in triggers", yymsp[0].minor.yy0.pos.line, yymsp[0].minor.yy0.pos.col);
 }
-#line 5080 "lp_parse.c"
+#line 5081 "lp_parse.c"
         break;
       case 279: /* tridxby ::= NOT INDEXED */
-#line 1139 "lp_parse.y"
+#line 1140 "lp_parse.y"
 {
   lp_error(ctx, LP_ERR_SYNTAX, ctx->cur_pos, "NOT INDEXED not allowed in triggers");
   /* no specific token to reference here */
 }
-#line 5088 "lp_parse.c"
+#line 5089 "lp_parse.c"
         break;
       case 280: /* trigger_cmd ::= UPDATE orconf xfullname tridxby SET setlist from where_opt scanpt */
-#line 1147 "lp_parse.y"
+#line 1148 "lp_parse.y"
 {
   LpToken *s = yymsp[-6].minor.yy498.schema.n>0 ? &yymsp[-6].minor.yy498.schema : 0;
   LpToken *a = yymsp[-6].minor.yy498.alias.n>0 ? &yymsp[-6].minor.yy498.alias : 0;
   LpNode *upd = lp_make_update(ctx, yymsp[-7].minor.yy144, &yymsp[-6].minor.yy498.name, s, a, yymsp[-3].minor.yy485, yymsp[-2].minor.yy213, yymsp[-1].minor.yy213, 0, 0, 0);
   yymsp[-8].minor.yy213 = lp_make_trigger_cmd(ctx, upd);
 }
-#line 5098 "lp_parse.c"
+#line 5099 "lp_parse.c"
         break;
       case 281: /* trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert scanpt */
-#line 1155 "lp_parse.y"
+#line 1156 "lp_parse.y"
 {
   LpToken *s = yymsp[-4].minor.yy498.schema.n>0 ? &yymsp[-4].minor.yy498.schema : 0;
   LpToken *a = yymsp[-4].minor.yy498.alias.n>0 ? &yymsp[-4].minor.yy498.alias : 0;
@@ -5106,179 +5106,179 @@ static YYACTIONTYPE yy_reduce(
                                 (yymsp[-1].minor.yy213 && yymsp[-1].minor.yy213->kind==LP_UPSERT)?yymsp[-1].minor.yy213:0, 0);
   yymsp[-7].minor.yy213 = lp_make_trigger_cmd(ctx, ins);
 }
-#line 5109 "lp_parse.c"
+#line 5110 "lp_parse.c"
         break;
       case 282: /* trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */
-#line 1163 "lp_parse.y"
+#line 1164 "lp_parse.y"
 {
   LpToken *s = yymsp[-3].minor.yy498.schema.n>0 ? &yymsp[-3].minor.yy498.schema : 0;
   LpToken *a = yymsp[-3].minor.yy498.alias.n>0 ? &yymsp[-3].minor.yy498.alias : 0;
   LpNode *del = lp_make_delete(ctx, &yymsp[-3].minor.yy498.name, s, a, yymsp[-1].minor.yy213, 0, 0, 0);
   yymsp[-5].minor.yy213 = lp_make_trigger_cmd(ctx, del);
 }
-#line 5119 "lp_parse.c"
+#line 5120 "lp_parse.c"
         break;
       case 283: /* trigger_cmd ::= scanpt select scanpt */
-#line 1170 "lp_parse.y"
+#line 1171 "lp_parse.y"
 {
   yymsp[-2].minor.yy213 = lp_make_trigger_cmd(ctx, yymsp[-1].minor.yy213);
 }
-#line 5126 "lp_parse.c"
+#line 5127 "lp_parse.c"
         break;
       case 284: /* expr ::= RAISE LP IGNORE RP */
-#line 1175 "lp_parse.y"
+#line 1176 "lp_parse.y"
 {
   yymsp[-3].minor.yy213 = lp_make_raise(ctx, LP_RAISE_IGNORE, 0);
 }
-#line 5133 "lp_parse.c"
+#line 5134 "lp_parse.c"
         break;
       case 285: /* expr ::= RAISE LP raisetype COMMA expr RP */
-#line 1178 "lp_parse.y"
+#line 1179 "lp_parse.y"
 {
   yymsp[-5].minor.yy213 = lp_make_raise(ctx, yymsp[-3].minor.yy144, yymsp[-1].minor.yy213);
 }
-#line 5140 "lp_parse.c"
+#line 5141 "lp_parse.c"
         break;
       case 286: /* raisetype ::= ROLLBACK */
-#line 1183 "lp_parse.y"
+#line 1184 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_RAISE_ROLLBACK;}
-#line 5145 "lp_parse.c"
+#line 5146 "lp_parse.c"
         break;
       case 287: /* raisetype ::= ABORT */
-#line 1184 "lp_parse.y"
+#line 1185 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_RAISE_ABORT;}
-#line 5150 "lp_parse.c"
+#line 5151 "lp_parse.c"
         break;
       case 288: /* raisetype ::= FAIL */
-#line 1185 "lp_parse.y"
+#line 1186 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_RAISE_FAIL;}
-#line 5155 "lp_parse.c"
+#line 5156 "lp_parse.c"
         break;
       case 289: /* cmd ::= DROP TRIGGER ifexists fullname */
-#line 1189 "lp_parse.y"
+#line 1190 "lp_parse.y"
 {
   ctx->result = lp_make_drop(ctx, LP_DROP_TRIGGER, &yymsp[0].minor.yy556.name, &yymsp[0].minor.yy556.schema, yymsp[-1].minor.yy144);
 }
-#line 5162 "lp_parse.c"
+#line 5163 "lp_parse.c"
         break;
       case 290: /* cmd ::= ATTACH database_kw_opt expr AS expr key_opt */
-#line 1195 "lp_parse.y"
+#line 1196 "lp_parse.y"
 {
   ctx->result = lp_make_attach(ctx, yymsp[-3].minor.yy213, yymsp[-1].minor.yy213, yymsp[0].minor.yy213);
 }
-#line 5169 "lp_parse.c"
+#line 5170 "lp_parse.c"
         break;
       case 291: /* cmd ::= DETACH database_kw_opt expr */
-#line 1198 "lp_parse.y"
+#line 1199 "lp_parse.y"
 {
   ctx->result = lp_make_detach(ctx, yymsp[0].minor.yy213);
 }
-#line 5176 "lp_parse.c"
+#line 5177 "lp_parse.c"
         break;
       case 294: /* cmd ::= REINDEX */
-#line 1211 "lp_parse.y"
+#line 1212 "lp_parse.y"
 { ctx->result = lp_make_reindex(ctx, 0, 0); }
-#line 5181 "lp_parse.c"
+#line 5182 "lp_parse.c"
         break;
       case 295: /* cmd ::= REINDEX nm dbnm */
-#line 1212 "lp_parse.y"
+#line 1213 "lp_parse.y"
 { ctx->result = lp_make_reindex(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy0.n>0?&yymsp[0].minor.yy0:0); }
-#line 5186 "lp_parse.c"
+#line 5187 "lp_parse.c"
         break;
       case 296: /* cmd ::= ANALYZE */
-#line 1216 "lp_parse.y"
+#line 1217 "lp_parse.y"
 { ctx->result = lp_make_analyze(ctx, 0, 0); }
-#line 5191 "lp_parse.c"
+#line 5192 "lp_parse.c"
         break;
       case 297: /* cmd ::= ANALYZE nm dbnm */
-#line 1217 "lp_parse.y"
+#line 1218 "lp_parse.y"
 { ctx->result = lp_make_analyze(ctx, &yymsp[-1].minor.yy0, yymsp[0].minor.yy0.n>0?&yymsp[0].minor.yy0:0); }
-#line 5196 "lp_parse.c"
+#line 5197 "lp_parse.c"
         break;
       case 298: /* cmd ::= ALTER TABLE fullname RENAME TO nm */
-#line 1221 "lp_parse.y"
+#line 1222 "lp_parse.y"
 {
   ctx->result = lp_make_alter_rename(ctx, &yymsp[-3].minor.yy556.name, yymsp[-3].minor.yy556.schema.n>0?&yymsp[-3].minor.yy556.schema:0, &yymsp[0].minor.yy0);
 }
-#line 5203 "lp_parse.c"
+#line 5204 "lp_parse.c"
         break;
       case 299: /* cmd ::= ALTER TABLE fullname ADD kwcolumn_opt columnname carglist */
-#line 1224 "lp_parse.y"
+#line 1225 "lp_parse.y"
 {
   /* The column was added to cur_table via lp_add_column in columnname rule.
   ** We need to package it as an ALTER ADD COLUMN. */
   ctx->result = lp_make_alter_add_column(ctx, &yymsp[-4].minor.yy556.name, yymsp[-4].minor.yy556.schema.n>0?&yymsp[-4].minor.yy556.schema:0);
 }
-#line 5212 "lp_parse.c"
+#line 5213 "lp_parse.c"
         break;
       case 300: /* cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */
-#line 1229 "lp_parse.y"
+#line 1230 "lp_parse.y"
 {
   ctx->result = lp_make_alter_drop_column(ctx, &yymsp[-3].minor.yy556.name, yymsp[-3].minor.yy556.schema.n>0?&yymsp[-3].minor.yy556.schema:0, &yymsp[0].minor.yy0);
 }
-#line 5219 "lp_parse.c"
+#line 5220 "lp_parse.c"
         break;
       case 301: /* cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */
-#line 1232 "lp_parse.y"
+#line 1233 "lp_parse.y"
 {
   ctx->result = lp_make_alter_rename_column(ctx, &yymsp[-5].minor.yy556.name, yymsp[-5].minor.yy556.schema.n>0?&yymsp[-5].minor.yy556.schema:0, &yymsp[-2].minor.yy0, &yymsp[0].minor.yy0);
 }
-#line 5226 "lp_parse.c"
+#line 5227 "lp_parse.c"
         break;
       case 302: /* cmd ::= create_vtab */
       case 303: /* cmd ::= create_vtab LP vtabarglist RP */ yytestcase(yyruleno==303);
-#line 1241 "lp_parse.y"
+#line 1242 "lp_parse.y"
 { lp_end_create_table(ctx, 0); }
-#line 5232 "lp_parse.c"
+#line 5233 "lp_parse.c"
         break;
       case 304: /* create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */
-#line 1244 "lp_parse.y"
+#line 1245 "lp_parse.y"
 {
   ctx->cur_table = lp_make_create_vtable(ctx, &yymsp[-3].minor.yy0, yymsp[-2].minor.yy0.n>0?&yymsp[-2].minor.yy0:0, &yymsp[0].minor.yy0, yymsp[-4].minor.yy144);
 }
-#line 5239 "lp_parse.c"
+#line 5240 "lp_parse.c"
         break;
       case 305: /* with ::= WITH wqlist */
-#line 1264 "lp_parse.y"
+#line 1265 "lp_parse.y"
 {
   LpNode *w = lp_make_with(ctx, 0, yymsp[0].minor.yy485);
   (void)w; /* WITH is consumed when attached to select */
 }
-#line 5247 "lp_parse.c"
+#line 5248 "lp_parse.c"
         break;
       case 306: /* with ::= WITH RECURSIVE wqlist */
-#line 1268 "lp_parse.y"
+#line 1269 "lp_parse.y"
 {
   LpNode *w = lp_make_with(ctx, 1, yymsp[0].minor.yy485);
   (void)w;
 }
-#line 5255 "lp_parse.c"
+#line 5256 "lp_parse.c"
         break;
       case 307: /* wqas ::= AS */
-#line 1274 "lp_parse.y"
+#line 1275 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_MATERIALIZE_ANY;}
-#line 5260 "lp_parse.c"
+#line 5261 "lp_parse.c"
         break;
       case 308: /* wqas ::= AS MATERIALIZED */
-#line 1275 "lp_parse.y"
+#line 1276 "lp_parse.y"
 {yymsp[-1].minor.yy144 = LP_MATERIALIZE_YES;}
-#line 5265 "lp_parse.c"
+#line 5266 "lp_parse.c"
         break;
       case 309: /* wqas ::= AS NOT MATERIALIZED */
-#line 1276 "lp_parse.y"
+#line 1277 "lp_parse.y"
 {yymsp[-2].minor.yy144 = LP_MATERIALIZE_NO;}
-#line 5270 "lp_parse.c"
+#line 5271 "lp_parse.c"
         break;
       case 310: /* wqitem ::= withnm eidlist_opt wqas LP select RP */
-#line 1277 "lp_parse.y"
+#line 1278 "lp_parse.y"
 {
   yylhsminor.yy213 = lp_make_cte(ctx, &yymsp[-5].minor.yy0, yymsp[-4].minor.yy485, yymsp[-1].minor.yy213, yymsp[-3].minor.yy144);
 }
-#line 5277 "lp_parse.c"
+#line 5278 "lp_parse.c"
   yymsp[-5].minor.yy213 = yylhsminor.yy213;
         break;
       case 315: /* windowdefn ::= nm AS LP window RP */
-#line 1301 "lp_parse.y"
+#line 1302 "lp_parse.y"
 {
   if(yymsp[-1].minor.yy213) {
     char *name = lp_token_str(ctx, &yymsp[-4].minor.yy0);
@@ -5286,207 +5286,207 @@ static YYACTIONTYPE yy_reduce(
   }
   yylhsminor.yy213 = yymsp[-1].minor.yy213;
 }
-#line 5289 "lp_parse.c"
+#line 5290 "lp_parse.c"
   yymsp[-4].minor.yy213 = yylhsminor.yy213;
         break;
       case 316: /* window ::= PARTITION BY nexprlist orderby_opt frame_opt */
-#line 1324 "lp_parse.y"
+#line 1325 "lp_parse.y"
 {
   yymsp[-4].minor.yy213 = lp_make_window_def(ctx, 0, yymsp[-2].minor.yy485, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, 0);
 }
-#line 5297 "lp_parse.c"
+#line 5298 "lp_parse.c"
         break;
       case 317: /* window ::= nm PARTITION BY nexprlist orderby_opt frame_opt */
-#line 1327 "lp_parse.y"
+#line 1328 "lp_parse.y"
 {
   yylhsminor.yy213 = lp_make_window_def(ctx, 0, yymsp[-2].minor.yy485, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, &yymsp[-5].minor.yy0);
 }
-#line 5304 "lp_parse.c"
+#line 5305 "lp_parse.c"
   yymsp[-5].minor.yy213 = yylhsminor.yy213;
         break;
       case 318: /* window ::= ORDER BY sortlist frame_opt */
-#line 1330 "lp_parse.y"
+#line 1331 "lp_parse.y"
 {
   yymsp[-3].minor.yy213 = lp_make_window_def(ctx, 0, 0, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, 0);
 }
-#line 5312 "lp_parse.c"
+#line 5313 "lp_parse.c"
         break;
       case 319: /* window ::= nm ORDER BY sortlist frame_opt */
-#line 1333 "lp_parse.y"
+#line 1334 "lp_parse.y"
 {
   yylhsminor.yy213 = lp_make_window_def(ctx, 0, 0, yymsp[-1].minor.yy485, yymsp[0].minor.yy213, &yymsp[-4].minor.yy0);
 }
-#line 5319 "lp_parse.c"
+#line 5320 "lp_parse.c"
   yymsp[-4].minor.yy213 = yylhsminor.yy213;
         break;
       case 320: /* window ::= frame_opt */
-#line 1336 "lp_parse.y"
+#line 1337 "lp_parse.y"
 {
   yylhsminor.yy213 = lp_make_window_def(ctx, 0, 0, 0, yymsp[0].minor.yy213, 0);
 }
-#line 5327 "lp_parse.c"
+#line 5328 "lp_parse.c"
   yymsp[0].minor.yy213 = yylhsminor.yy213;
         break;
       case 321: /* window ::= nm frame_opt */
-#line 1339 "lp_parse.y"
+#line 1340 "lp_parse.y"
 {
   yylhsminor.yy213 = lp_make_window_def(ctx, 0, 0, 0, yymsp[0].minor.yy213, &yymsp[-1].minor.yy0);
 }
-#line 5335 "lp_parse.c"
+#line 5336 "lp_parse.c"
   yymsp[-1].minor.yy213 = yylhsminor.yy213;
         break;
       case 322: /* frame_opt ::= */
-#line 1343 "lp_parse.y"
+#line 1344 "lp_parse.y"
 {
   LpNode *s = lp_make_frame_bound(ctx, LP_BOUND_UNBOUNDED_PRECEDING, 0);
   LpNode *e = lp_make_frame_bound(ctx, LP_BOUND_CURRENT_ROW, 0);
   yymsp[1].minor.yy213 = lp_make_window_frame(ctx, LP_FRAME_RANGE, s, e, LP_EXCLUDE_NONE);
 }
-#line 5345 "lp_parse.c"
+#line 5346 "lp_parse.c"
         break;
       case 323: /* frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt */
-#line 1348 "lp_parse.y"
+#line 1349 "lp_parse.y"
 {
   LpNode *s = lp_make_frame_bound(ctx, yymsp[-1].minor.yy376.type, yymsp[-1].minor.yy376.expr);
   LpNode *e = lp_make_frame_bound(ctx, LP_BOUND_CURRENT_ROW, 0);
   yylhsminor.yy213 = lp_make_window_frame(ctx, yymsp[-2].minor.yy144, s, e, yymsp[0].minor.yy144);
 }
-#line 5354 "lp_parse.c"
+#line 5355 "lp_parse.c"
   yymsp[-2].minor.yy213 = yylhsminor.yy213;
         break;
       case 324: /* frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt */
-#line 1354 "lp_parse.y"
+#line 1355 "lp_parse.y"
 {
   LpNode *s = lp_make_frame_bound(ctx, yymsp[-3].minor.yy376.type, yymsp[-3].minor.yy376.expr);
   LpNode *e = lp_make_frame_bound(ctx, yymsp[-1].minor.yy376.type, yymsp[-1].minor.yy376.expr);
   yylhsminor.yy213 = lp_make_window_frame(ctx, yymsp[-5].minor.yy144, s, e, yymsp[0].minor.yy144);
 }
-#line 5364 "lp_parse.c"
+#line 5365 "lp_parse.c"
   yymsp[-5].minor.yy213 = yylhsminor.yy213;
         break;
       case 325: /* range_or_rows ::= RANGE */
-#line 1360 "lp_parse.y"
+#line 1361 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_FRAME_RANGE;}
-#line 5370 "lp_parse.c"
+#line 5371 "lp_parse.c"
         break;
       case 326: /* range_or_rows ::= ROWS */
-#line 1361 "lp_parse.y"
+#line 1362 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_FRAME_ROWS;}
-#line 5375 "lp_parse.c"
+#line 5376 "lp_parse.c"
         break;
       case 327: /* range_or_rows ::= GROUPS */
-#line 1362 "lp_parse.y"
+#line 1363 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_FRAME_GROUPS;}
-#line 5380 "lp_parse.c"
+#line 5381 "lp_parse.c"
         break;
       case 328: /* frame_bound_s ::= frame_bound */
       case 330: /* frame_bound_e ::= frame_bound */ yytestcase(yyruleno==330);
-#line 1364 "lp_parse.y"
+#line 1365 "lp_parse.y"
 {yylhsminor.yy376 = yymsp[0].minor.yy376;}
-#line 5386 "lp_parse.c"
+#line 5387 "lp_parse.c"
   yymsp[0].minor.yy376 = yylhsminor.yy376;
         break;
       case 329: /* frame_bound_s ::= UNBOUNDED PRECEDING */
-#line 1365 "lp_parse.y"
+#line 1366 "lp_parse.y"
 {yymsp[-1].minor.yy376.type = LP_BOUND_UNBOUNDED_PRECEDING; yymsp[-1].minor.yy376.expr = 0;}
-#line 5392 "lp_parse.c"
+#line 5393 "lp_parse.c"
         break;
       case 331: /* frame_bound_e ::= UNBOUNDED FOLLOWING */
-#line 1367 "lp_parse.y"
+#line 1368 "lp_parse.y"
 {yymsp[-1].minor.yy376.type = LP_BOUND_UNBOUNDED_FOLLOWING; yymsp[-1].minor.yy376.expr = 0;}
-#line 5397 "lp_parse.c"
+#line 5398 "lp_parse.c"
         break;
       case 332: /* frame_bound ::= expr PRECEDING */
-#line 1369 "lp_parse.y"
+#line 1370 "lp_parse.y"
 {yylhsminor.yy376.type = LP_BOUND_PRECEDING; yylhsminor.yy376.expr = yymsp[-1].minor.yy213;}
-#line 5402 "lp_parse.c"
+#line 5403 "lp_parse.c"
   yymsp[-1].minor.yy376 = yylhsminor.yy376;
         break;
       case 333: /* frame_bound ::= expr FOLLOWING */
-#line 1370 "lp_parse.y"
+#line 1371 "lp_parse.y"
 {yylhsminor.yy376.type = LP_BOUND_FOLLOWING; yylhsminor.yy376.expr = yymsp[-1].minor.yy213;}
-#line 5408 "lp_parse.c"
+#line 5409 "lp_parse.c"
   yymsp[-1].minor.yy376 = yylhsminor.yy376;
         break;
       case 334: /* frame_bound ::= CURRENT ROW */
-#line 1371 "lp_parse.y"
+#line 1372 "lp_parse.y"
 {yymsp[-1].minor.yy376.type = LP_BOUND_CURRENT_ROW; yymsp[-1].minor.yy376.expr = 0;}
-#line 5414 "lp_parse.c"
+#line 5415 "lp_parse.c"
         break;
       case 335: /* frame_exclude_opt ::= */
-#line 1374 "lp_parse.y"
+#line 1375 "lp_parse.y"
 {yymsp[1].minor.yy144 = LP_EXCLUDE_NONE;}
-#line 5419 "lp_parse.c"
+#line 5420 "lp_parse.c"
         break;
       case 337: /* frame_exclude ::= NO OTHERS */
-#line 1378 "lp_parse.y"
+#line 1379 "lp_parse.y"
 {yymsp[-1].minor.yy144 = LP_EXCLUDE_NO_OTHERS;}
-#line 5424 "lp_parse.c"
+#line 5425 "lp_parse.c"
         break;
       case 338: /* frame_exclude ::= CURRENT ROW */
-#line 1379 "lp_parse.y"
+#line 1380 "lp_parse.y"
 {yymsp[-1].minor.yy144 = LP_EXCLUDE_CURRENT_ROW;}
-#line 5429 "lp_parse.c"
+#line 5430 "lp_parse.c"
         break;
       case 339: /* frame_exclude ::= GROUP */
-#line 1380 "lp_parse.y"
+#line 1381 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_EXCLUDE_GROUP;}
-#line 5434 "lp_parse.c"
+#line 5435 "lp_parse.c"
         break;
       case 340: /* frame_exclude ::= TIES */
-#line 1381 "lp_parse.y"
+#line 1382 "lp_parse.y"
 {yymsp[0].minor.yy144 = LP_EXCLUDE_TIES;}
-#line 5439 "lp_parse.c"
+#line 5440 "lp_parse.c"
         break;
       case 342: /* filter_over ::= filter_clause over_clause */
-#line 1386 "lp_parse.y"
+#line 1387 "lp_parse.y"
 {
   yylhsminor.yy213 = yymsp[0].minor.yy213;
   ctx->pending_filter = yymsp[-1].minor.yy213;
 }
-#line 5447 "lp_parse.c"
+#line 5448 "lp_parse.c"
   yymsp[-1].minor.yy213 = yylhsminor.yy213;
         break;
       case 343: /* filter_over ::= over_clause */
-#line 1390 "lp_parse.y"
+#line 1391 "lp_parse.y"
 {
   ctx->pending_filter = 0;
 }
-#line 5455 "lp_parse.c"
+#line 5456 "lp_parse.c"
         break;
       case 344: /* filter_over ::= filter_clause */
-#line 1393 "lp_parse.y"
+#line 1394 "lp_parse.y"
 {
   yylhsminor.yy213 = 0;
   ctx->pending_filter = yymsp[0].minor.yy213;
 }
-#line 5463 "lp_parse.c"
+#line 5464 "lp_parse.c"
   yymsp[0].minor.yy213 = yylhsminor.yy213;
         break;
       case 345: /* over_clause ::= OVER LP window RP */
-#line 1398 "lp_parse.y"
+#line 1399 "lp_parse.y"
 { yymsp[-3].minor.yy213 = yymsp[-1].minor.yy213; }
-#line 5469 "lp_parse.c"
+#line 5470 "lp_parse.c"
         break;
       case 346: /* over_clause ::= OVER nm */
-#line 1399 "lp_parse.y"
+#line 1400 "lp_parse.y"
 {
   yymsp[-1].minor.yy213 = lp_make_window_ref(ctx, &yymsp[0].minor.yy0);
 }
-#line 5476 "lp_parse.c"
+#line 5477 "lp_parse.c"
         break;
       case 347: /* filter_clause ::= FILTER LP WHERE expr RP */
-#line 1403 "lp_parse.y"
+#line 1404 "lp_parse.y"
 { yymsp[-4].minor.yy213 = yymsp[-1].minor.yy213; }
-#line 5481 "lp_parse.c"
+#line 5482 "lp_parse.c"
         break;
       case 348: /* term ::= QNUMBER */
-#line 1425 "lp_parse.y"
+#line 1426 "lp_parse.y"
 {
   /* Quoted number - treat as regular number */
   yylhsminor.yy213 = lp_make_literal_int(ctx, &yymsp[0].minor.yy0);
 }
-#line 5489 "lp_parse.c"
+#line 5490 "lp_parse.c"
   yymsp[0].minor.yy213 = yylhsminor.yy213;
         break;
       default:
@@ -5629,7 +5629,7 @@ static void yy_syntax_error(
     lp_error(ctx, LP_ERR_INCOMPLETE, ctx->cur_pos, "%u:%u: incomplete input",
              ctx->cur_pos.line, ctx->cur_pos.col);
   }
-#line 5632 "lp_parse.c"
+#line 5633 "lp_parse.c"
 /************ End %syntax_error code ******************************************/
   lp_ParserARG_STORE /* Suppress warning about unused %extra_argument variable */
   lp_ParserCTX_STORE

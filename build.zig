@@ -168,6 +168,14 @@ pub fn build(b: *std.Build) void {
             .dependOn(&b.addInstallArtifact(harness, .{ .dest_sub_path = "zpq-integration" }).step);
     }
 
+    // The SQL parser's generated sources from its grammar (tools/grammar.sh).
+    b.step("regen-grammar", "Regenerate vendor/liteparser/parse.c and parse.h from lp_parse.y").dependOn(
+        &b.addSystemCommand(&.{ "sh", "tools/grammar.sh", "regen", b.graph.zig_exe }).step,
+    );
+    b.step("check-grammar", "Fail unless parse.c and parse.h are what lp_parse.y makes").dependOn(
+        &b.addSystemCommand(&.{ "sh", "tools/grammar.sh", "check", b.graph.zig_exe }).step,
+    );
+
     addCrossMacos(b, cfg);
     addWasmCompile(b);
     addTiers(b, cfg);
@@ -550,6 +558,10 @@ fn addTiers(b: *std.Build, release_cfg: Config) void {
         r.addArgs(&.{ "--", "sh", "-ec", "\"$1\" tools/generate_cli_docs.py --check; \"$1\" tools/package_release.py --check-docs; " ++
             "\"$1\" tools/check/test_runner_paths.py \"$2\"", "release-checks", python });
         r.addArtifactArg(runner);
+    };
+    // The committed parser is what the grammar makes (`vendor/liteparser/lp_parse.y`, Lemon pinned in the script).
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "grammar", "plain", 120)) |r| {
+        r.addArgs(&.{ "--", "sh", "tools/grammar.sh", "check", b.graph.zig_exe });
     };
     // The C parser recurses only where it may, and no binary's TLS takes a large share of every thread's stack
     // (glibc carves static TLS out of it): the signal stack std keeps there in a safety-checked build, plus 32 KiB.

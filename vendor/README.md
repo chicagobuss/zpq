@@ -11,6 +11,13 @@ diffed against upstream here.
   even where SQL would not need it, so `"a"."b"` does not come back as `a.b` and `--query` binds a quoted path the
   way the flag forms do.
 
+- The parser is generated, not written: `lp_parse.y` (upstream's grammar, github.com/sqliteai/liteparser `src/lp_parse.y` at
+  7591a18) and the template `lp_lempar.c` make `parse.c` and `parse.h` with `vendor/lemon/lemon.c` (SQLite 3.52.0's
+  `tool/lemon.c`, pinned by sha256 in `tools/grammar.sh`). `tools/grammar.sh regen` rewrites them and `check` (the
+  `grammar` stage of the check tiers) fails when they differ from what the grammar makes. Local change to the grammar
+  from upstream's: `lp_parser_stack_limit` returns `LP_PARSER_STACK_LIMIT` (`liteparser.h`) where upstream has 1000.
+  Edit the `.y`, never `parse.c`.
+
 ## snappy (`vendor/snappy`, google/snappy 1.2.1)
 
 `build.zig`, `build.zig.zon`, `root.zig` and `config.h` are ZPQ's build glue and bindings around the upstream

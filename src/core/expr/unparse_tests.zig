@@ -72,15 +72,20 @@ test "a double-quoted alias unparses as the name it spells, never quoted twice" 
     );
 }
 
-test "a bracket, backtick or single-quoted alias declines, as the stage rules' alias reader does" {
+test "a bracket, backtick or single-quoted SELECT alias unparses as the name it spells, as the baseline names it" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for ([_][:0]const u8{
-        "SELECT k AS [n] FROM 'f.parquet'",
-        "SELECT k AS `n` FROM 'f.parquet'",
-        "SELECT k AS 'n' FROM 'f.parquet'",
-        "SELECT n FROM (SELECT k AS [n] FROM 'f.parquet') s",
-    }) |sql| try testing.expectError(error.UnsupportedSyntax, unparsed(arena.allocator(), sql));
+    for ([_][2][:0]const u8{
+        .{ "SELECT k AS [n] FROM 'f.parquet'", "SELECT k AS n FROM 'f.parquet'" },
+        .{ "SELECT k AS `n` FROM 'f.parquet'", "SELECT k AS n FROM 'f.parquet'" },
+        .{ "SELECT k AS 'n' FROM 'f.parquet'", "SELECT k AS n FROM 'f.parquet'" },
+        .{ "SELECT k AS 'it''s' FROM 'f.parquet'", "SELECT k AS \"it's\" FROM 'f.parquet'" },
+        .{ "SELECT n FROM (SELECT k AS [n] FROM 'f.parquet') s", "SELECT n FROM (SELECT k AS n FROM 'f.parquet') AS s" },
+    }) |case| try testing.expectEqualStrings(case[1], try unparsed(arena.allocator(), case[0]));
+    // Any other name in those delimiters is still declined: the rules read a CTE name or a derived table's alias as the
+    // double-quoted form only.
+    try testing.expectError(error.UnsupportedSyntax, unparsed(arena.allocator(), "WITH [c] AS (SELECT 1 AS x) SELECT x FROM [c]"));
+    try testing.expectError(error.UnsupportedSyntax, unparsed(arena.allocator(), "SELECT x FROM (SELECT 1 AS x) AS `s`"));
 }
 
 /// One line of `unparse_parity.jsonl`: a query, and its unparse or the error it declines with. The stage-rewrite gate

@@ -206,6 +206,16 @@ def build_matrix_fixtures(fdir: Path):
         fdir / "r1_fault.parquet",
         row_group_size=60,
     )
+    # The scan cannot filter a FLOAT16 column, which the staged window widens (P2-2).
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(list(range(60)), type=pa.int64()),
+                "h": pa.array([float((i % 7) - 3) / 2 for i in range(60)], type=pa.float32()).cast(pa.float16()),
+            }
+        ),
+        fdir / "r1_f16.parquet",
+    )
 
     n_r2 = 3000
     grp_vals = [f"g_{i % 20:02d}" if i % 50 != 0 else "g_allnull" for i in range(n_r2)]
@@ -1602,6 +1612,178 @@ def reviewer_cases(f: Path):
             1,
             False,
             False,
+            (),
+        ),
+        # Rules 1/1Q unparse the user's own nodes: ORDER BY keeps its names (P0-3a/b/c), a literal its token (P0-5).
+        # A FLOAT16 or computed partition key stays above the windows (P2-2, P2-3a); an ill-typed lag default
+        # declines (P2-6).
+        (
+            "R1_P0_3a_alias_swap",
+            (
+                f"SELECT k AS v, v AS k, rn FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}') s WHERE k >= 2 ORDER BY k, rn LIMIT 5"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_P0_3b_qualified_order",
+            (
+                f"SELECT id AS k, v, rn FROM (SELECT id, k, v, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}') s WHERE k >= 2 ORDER BY s.k, rn LIMIT 5"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1Q_P0_3c_alias_swap",
+            (
+                f"SELECT k AS v, v AS k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}' QUALIFY k >= 2 AND rn <= 2 ORDER BY k, rn LIMIT 5"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1Q_alias_inlined_into_where",
+            (
+                f"SELECT k AS kk, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn "
+                f"FROM '{t1}' QUALIFY kk = 3 AND rn <= 2 ORDER BY id"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_P0_5_literal_token",
+            (
+                f"SELECT f, rn FROM (SELECT f, row_number() OVER (PARTITION BY f ORDER BY id) AS rn "
+                f"FROM '{t1}') s WHERE f < 1e309 AND rn = 1 ORDER BY f"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_cte_or_where",
+            (
+                f"WITH w AS (SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{t1}' "
+                f"WHERE id < 100 OR id > 1900) SELECT k, id, rn FROM w WHERE (k = 1 OR k = 2) AND rn <= 3 ORDER BY id"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_P2_2_float16",
+            (
+                f"SELECT h, rn FROM (SELECT h, row_number() OVER (PARTITION BY h ORDER BY id) AS rn "
+                f"FROM '{f / 'r1_f16.parquet'}') s WHERE h > 0 ORDER BY h, rn"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1Q_P2_2_float16",
+            (
+                f"SELECT h, id, row_number() OVER (PARTITION BY h ORDER BY id) AS rn "
+                f"FROM '{f / 'r1_f16.parquet'}' QUALIFY h > 0 AND rn = 1 ORDER BY h"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_P2_3a_computed_partition",
+            (
+                f"SELECT p, rn FROM (SELECT k % 3 AS p, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS rn "
+                f"FROM '{t1}') s WHERE p BETWEEN 0 AND 1 ORDER BY p, rn LIMIT 5"
+            ),
+            "decline",
+            None,
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_P2_6_lag_default",
+            (
+                f"SELECT k, lg FROM (SELECT k, lag(id, 1, 'bad') OVER (PARTITION BY k ORDER BY id) AS lg "
+                f"FROM '{t1}') s WHERE k = 9999"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
+            (),
+        ),
+        (
+            "R1Q_P2_6_lag_default",
+            (
+                f"SELECT k, lag(id, 1, 'bad') OVER (PARTITION BY k ORDER BY id) AS lg "
+                f"FROM '{t1}' QUALIFY k = 9999"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
+            (),
+        ),
+        (
+            "R1_lag_default_fits",
+            (
+                f"SELECT k, lg FROM (SELECT k, id, lag(x, 1, -5) OVER (PARTITION BY k ORDER BY id) AS lg "
+                f"FROM '{t1}') s WHERE k = 3 ORDER BY id LIMIT 10"
+            ),
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R1_lag_default_out_of_range",
+            (
+                f"SELECT k, lg FROM (SELECT k, lag(x, 1, 3000000000) OVER (PARTITION BY k ORDER BY id) AS lg "
+                f"FROM '{t1}') s WHERE k = 9999"
+            ),
+            "decline",
+            None,
+            None,
+            False,
+            True,
             (),
         ),
         # Rules 5/6: targets + reviewer Findings 1, 2, 3 differential repros

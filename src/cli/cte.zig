@@ -21,7 +21,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
         stager.say("sql: CTEs and subqueries in FROM keep their scratch files beside the output; its directory name may not contain a quote or a *\n");
         return error.BadArgs;
     }
-    if (stager.mem_store == null) try std.Io.Dir.cwd().createDirPath(io, dir);
+    if (stager.mem_store == null) try setops.createScratch(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
     for (plan.stages) |s| {

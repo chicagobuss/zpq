@@ -167,6 +167,7 @@ pub fn failureMessage(err: anyerror) []const u8 {
         error.BadRangeResponse => "S3 did not return the requested byte range; check the endpoint and access",
         error.OutOfMemory => "not enough memory; reduce workers with -j 1 or use a host with more memory",
         error.NoSpaceLeft => "output storage is full; free space or choose another output path",
+        error.NoScratchDir => "no writable scratch directory; set TMPDIR to a writable directory, or give -o in one",
         error.PathTooLong, error.NameTooLong => "the path is too long; use a shorter file or directory name",
         error.ExternalColumnChunk => "column data is in another file; rewrite it as a self-contained Parquet file",
         else => "the operation failed; check the input, permissions and available storage,\n" ++
@@ -202,6 +203,11 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     const full = Capture.bytes[0..Capture.len];
     try std.testing.expect(std.mem.indexOf(u8, full, "free space") != null);
     try std.testing.expect(std.mem.indexOf(u8, full, "NoSpaceLeft") == null);
+    Capture.len = 0;
+    queryError(error.NoScratchDir, &.{});
+    const scratch = Capture.bytes[0..Capture.len];
+    try std.testing.expect(std.mem.indexOf(u8, scratch, "set TMPDIR to a writable directory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scratch, "NoScratchDir") == null);
 }
 
 test "frontend: an S3 refusal prints the request, status, code and message once" {
@@ -525,7 +531,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.TruncatedPage => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
-        error.NoSpaceLeft, error.OutOfMemory => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
+        error.NoSpaceLeft, error.OutOfMemory, error.NoScratchDir => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
         error.SqlParseError => diagnosticPrint("zpq query: invalid SQL; check the syntax shown above\n", .{}),
         error.RowGroupTooLarge => diagnosticPrint(
             "zpq query: a row group needs more memory to decode than --max-memory\n" ++

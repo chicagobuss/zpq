@@ -295,7 +295,7 @@ pub fn analyze(
     if (root.kind != c.LP_STMT_SELECT) return decline("not_select_stmt");
 
     if (tryRule2(arena, root, parser_text, provider)) |d| return d;
-    if (tryRule7CountDistinct(arena, root, parser_text, provider)) |d| return d;
+    if (tryRule7CountDistinct(arena, root, parser_text, provider, lp)) |d| return d;
     if (tryRule4(arena, root, parser_text, provider)) |d| return d;
     if (tryRule1(arena, root, parser_text, provider)) |d| return d;
     if (tryRule3(arena, root, parser_text, provider)) |d| return d;
@@ -3774,6 +3774,7 @@ fn tryRule7CountDistinct(
     root: *c.LpNode,
     parser_text: []const u8,
     provider: SchemaProvider,
+    lp: *c.arena_t,
 ) ?Decision {
     const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
     if (env.inner.kind != c.LP_STMT_SELECT) return null;
@@ -3798,11 +3799,11 @@ fn tryRule7CountDistinct(
 
     const src = bindBaseSource(arena, env.inner, env.cte_name, 0, provider) orelse
         return decline("inner_source_not_parquet_file");
-    const in_where: ?*const BoundExpr = if (ins.where != null) blk: {
+    // Bound only to prove it cannot fault: the plan reads the user's own WHERE node.
+    if (ins.where != null) {
         const w = bindExpr(arena, ins.where, src.schema, guard) catch |e| return decline(bindErrorReason(e));
         if (boundExprMayFault(w, false)) return decline("fault_suppression_risk");
-        break :blk w;
-    } else null;
+    }
 
     const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false, false) catch |e|
         return decline(bindErrorReason(e));
@@ -3819,29 +3820,40 @@ fn tryRule7CountDistinct(
     const os_bound = bindExpr(arena, os_expr_node, derived.schema, guard) catch |e|
         return decline(bindErrorReason(e));
     if (!isBoundCountStar(os_bound)) return decline("outer_select_not_count_star");
-    const out_alias: []const u8 = if (os_rc0.u.result_column.alias != null)
-        logicalIdent(arena, spanOrEmpty(os_rc0.u.result_column.alias)) catch return decline("unsupported_syntax")
-    else
-        os_bound.func.name;
-
-    var sql_buf: std.ArrayList(u8) = .empty;
-    const sw = aw(arena, &sql_buf);
-    sw.writeAll("SELECT COUNT(DISTINCT ") catch return decline("out_of_memory");
-    writeQuotedIdent(sw, col_meta.name) catch return decline("out_of_memory");
-    sw.writeAll(") AS ") catch return decline("out_of_memory");
-    writeQuotedIdent(sw, out_alias) catch return decline("out_of_memory");
-    sw.writeAll(" FROM ") catch return decline("out_of_memory");
-    writeSingleQuoted(sw, src.path) catch return decline("out_of_memory");
-    if (in_where) |iw| {
-        sw.writeAll(" WHERE ") catch return decline("out_of_memory");
-        writeBoundExpr(sw, iw, .{}) catch return decline("unsupported_syntax");
-    }
+    // `SELECT COUNT(DISTINCT <inner item>) [AS <outer alias>] FROM <inner FROM> [WHERE <inner WHERE>]`, of the user's
+    // own nodes: literals keep their tokens (`1e309`) and the alias its delimiters (`[n]`), naming the column as the
+    // unrewritten query does. `planBoundSelect` plans a clone, so the user's tree and its parents stay as they are.
+    const call: *c.LpNode = c.lp_node_alloc(lp, c.LP_EXPR_FUNCTION) orelse return decline("out_of_memory");
+    call.u.function.name = c.lp_strdup(lp, "count") orelse return decline("out_of_memory");
+    call.u.function.args = oneNode(lp, in_rc0.u.result_column.expr orelse return decline("multi_col_distinct")) orelse
+        return decline("out_of_memory");
+    call.u.function.distinct = 1;
+    const item: *c.LpNode = c.lp_node_alloc(lp, c.LP_RESULT_COLUMN) orelse return decline("out_of_memory");
+    item.u.result_column.expr = call;
+    // An unaliased COUNT(*) is named for the call the user wrote, not for COUNT(DISTINCT k).
+    item.u.result_column.alias = os_rc0.u.result_column.alias orelse
+        c.lp_strdup(lp, (std.fmt.allocPrintSentinel(arena, "\"{s}\"", .{os_bound.func.name}, 0) catch
+            return decline("out_of_memory")).ptr) orelse return decline("out_of_memory");
+    const sel: *c.LpNode = c.lp_node_alloc(lp, c.LP_STMT_SELECT) orelse return decline("out_of_memory");
+    sel.u.select.result_columns = oneNode(lp, item) orelse return decline("out_of_memory");
+    sel.u.select.from = ins.from;
+    sel.u.select.where = ins.where;
+    // The single-table planner refuses what it cannot run before anything executes: the query then runs unrewritten.
+    const plan = arena.create(sql_parser.ParsedQuery) catch return decline("out_of_memory");
+    plan.* = sql_parser.planBoundSelect(arena, sel, lp) catch return decline("bound_plan_refused");
 
     return .{
         .rule = .count_distinct_fold,
         .reason = "count_distinct_fold",
-        .action = .{ .rewritten_sql = .{ .sql = sql_buf.items, .preserve_required_i64 = false } },
+        .action = .{ .bound = plan },
     };
+}
+
+/// A node list holding `node` alone, in `lp`.
+fn oneNode(lp: *c.arena_t, node: *c.LpNode) ?c.LpNodeList {
+    const items: [*c][*c]c.LpNode = @ptrCast(@alignCast(c.arena_alloc(lp, @sizeOf([*c]c.LpNode)) orelse return null));
+    items[0] = node;
+    return .{ .items = items, .count = 1, .capacity = 1 };
 }
 
 // ---------------------------------------------------------------------------
@@ -4458,6 +4470,49 @@ test "ntileBucketCount exact arithmetic across empty, exact, remainder, and B>N"
     try T.expectEqual(@as(i64, 20000), try ntileBucketCount(2_000_037, 100, 38));
 }
 
+/// Rule 7's plan: one COUNT(DISTINCT) over `t.parquet`, named `header`, read through the inner WHERE if `filtered`.
+fn expectCountDistinctPlan(d: Decision, header: []const u8, filtered: bool) !void {
+    const T = std.testing;
+    try T.expectEqual(RuleKind.count_distinct_fold, d.rule.?);
+    const plan = d.action.?.bound;
+    try T.expectEqualStrings("t.parquet", plan.table_name);
+    const q = plan.syntax.?;
+    try T.expectEqual(@as(usize, 1), q.calls.len);
+    try T.expect(q.calls[0].func == .count_distinct);
+    try T.expectEqualStrings(header, q.calls[0].alias);
+    try T.expectEqual(filtered, q.filter != null);
+}
+
+test "stage_plan Rule 7 plans from the user's nodes: alias delimiters, literal tokens and constant WHERE kept" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ctx: u8 = 0;
+    const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
+    // P1-1: an alias names the column as written, delimiters and all, as the unrewritten query names it.
+    for ([_][]const u8{ "[n]", "`n`", "'n'" }) |alias| {
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS {s} FROM (SELECT DISTINCT k_nn FROM 't.parquet')", .{
+            alias,
+        });
+        try expectCountDistinctPlan(analyze(a, sql, prov, .{}), alias, false);
+    }
+    // P0-5: `1e309` is the user's token, never printed back as `inf`.
+    try expectCountDistinctPlan(analyze(
+        a,
+        "SELECT count(*) AS n FROM (SELECT DISTINCT k_nn FROM 't.parquet' WHERE x_col < 50 AND v_flt > -1e309)",
+        prov,
+        .{},
+    ), "n", true);
+    // P0-6: a column-free WHERE that is always false still filters every row.
+    try expectCountDistinctPlan(analyze(
+        a,
+        "SELECT count(*) AS n FROM (SELECT DISTINCT k_nn FROM 't.parquet' WHERE 1 = 2)",
+        prov,
+        .{},
+    ), "n", true);
+}
+
 test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT and guards NULLs" {
     const T = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(T.allocator);
@@ -4472,11 +4527,7 @@ test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT 
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.count_distinct_fold, r7_alias.rule.?);
-    try T.expectEqualStrings(
-        "SELECT COUNT(DISTINCT \"k_nn\") AS \"n\" FROM 't.parquet'",
-        r7_alias.action.?.rewritten_sql.sql,
-    );
+    try expectCountDistinctPlan(r7_alias, "n", false);
 
     const r7_unaliased_lo = analyze(
         a,
@@ -4484,11 +4535,7 @@ test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT 
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.count_distinct_fold, r7_unaliased_lo.rule.?);
-    try T.expectEqualStrings(
-        "SELECT COUNT(DISTINCT \"k_nn\") AS \"count\" FROM 't.parquet'",
-        r7_unaliased_lo.action.?.rewritten_sql.sql,
-    );
+    try expectCountDistinctPlan(r7_unaliased_lo, "count", false);
 
     const r7_unaliased_up = analyze(
         a,
@@ -4496,11 +4543,7 @@ test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT 
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.count_distinct_fold, r7_unaliased_up.rule.?);
-    try T.expectEqualStrings(
-        "SELECT COUNT(DISTINCT \"k_nn\") AS \"COUNT\" FROM 't.parquet'",
-        r7_unaliased_up.action.?.rewritten_sql.sql,
-    );
+    try expectCountDistinctPlan(r7_unaliased_up, "COUNT", false);
 
     const r7_unaliased_mix = analyze(
         a,
@@ -4508,11 +4551,7 @@ test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT 
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.count_distinct_fold, r7_unaliased_mix.rule.?);
-    try T.expectEqualStrings(
-        "SELECT COUNT(DISTINCT \"k_nn\") AS \"Count\" FROM 't.parquet'",
-        r7_unaliased_mix.action.?.rewritten_sql.sql,
-    );
+    try expectCountDistinctPlan(r7_unaliased_mix, "Count", false);
 
     const r7_cte = analyze(
         a,
@@ -4520,11 +4559,7 @@ test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT 
         prov,
         .{},
     );
-    try T.expectEqual(RuleKind.count_distinct_fold, r7_cte.rule.?);
-    try T.expectEqualStrings(
-        "SELECT COUNT(DISTINCT \"k_nn\") AS \"Cnt\" FROM 't.parquet' WHERE (\"x_col\" > 0)",
-        r7_cte.action.?.rewritten_sql.sql,
-    );
+    try expectCountDistinctPlan(r7_cte, "Cnt", true);
 
     // Nullable key declines so NULL group counting matches SELECT count(*) FROM (SELECT DISTINCT ...).
     try T.expectEqualStrings("nullable_distinct_key", analyze(

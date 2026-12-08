@@ -1431,6 +1431,74 @@ def reviewer_cases(f: Path):
             True,
             ("n",),
         ),
+        # Rule 7 plans from the user's own nodes: an alias names the column with its delimiters (P1-1), a literal keeps
+        # its token instead of printing as inf (P0-5), and a column-free constant-false WHERE still filters (P0-6).
+        (
+            "R7_cd_alias_bracket",
+            f"SELECT count(*) AS [n] FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R7_cd_alias_backtick",
+            f"SELECT count(*) AS `n` FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R7_cd_alias_single_quoted",
+            f"SELECT count(*) AS 'n' FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}')",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R7_cd_where_1e309",
+            (
+                f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}' "
+                f"WHERE alpha_f64 > -1e309)"
+            ),
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R7_cd_where_const_false",
+            f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}' WHERE 1 = 2)",
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            (),
+        ),
+        (
+            "R7_cd_where_const_false_str",
+            (
+                f"SELECT count(*) AS n FROM (SELECT DISTINCT alpha_flag FROM '{f / 'r2_feed_alpha.parquet'}' "
+                f"WHERE 'a' = 'b')"
+            ),
+            "admit",
+            "count_distinct_fold",
+            0,
+            True,
+            True,
+            (),
+        ),
         # Rule 1 top-level QUALIFY partition-constant predicate pushdown (admits + declines)
         (
             "R1_qualify_avg_and_range",

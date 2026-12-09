@@ -466,6 +466,8 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     const python = b.option([]const u8, "python", "Python with PyArrow (readback, contracts)") orelse
         ".venv/bin/python";
     const oracle_cache = b.option([]const u8, "oracle-cache", "Override the correctness oracle's writable cache directory");
+    const case_jobs = b.option(u8, "case-jobs", "Commit-tier cases worker count (1 runs serially)") orelse
+        if (cfg.target.result.os.tag == .linux or cfg.target.result.os.tag == .macos) @as(u8, 4) else 1;
     const clickbench = b.option([]const u8, "clickbench", "ClickBench partitions (sub1/, sub16/)") orelse
         b.fmt("{s}/bench/zpq-fair/data/clickbench", .{home});
 
@@ -675,6 +677,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.setEnvironmentVariable("ZPQ_EXPR_PARITY_LOG", b.fmt("{s}/expr-parity-{s}.log", .{ dir, c.name }));
         r.addArg("--");
         r.addArtifactArg(runner);
+        if (tier == .commit and case_jobs != 1) r.addArgs(&.{ "--case-jobs", b.fmt("{d}", .{case_jobs}) });
         for (c.files) |f| r.addArgs(&.{ "--cases", f });
         r.addArgs(&.{ "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ check_work, c.name }) });
         if (oracle_cache) |path| r.addArgs(&.{ "--cache", path });

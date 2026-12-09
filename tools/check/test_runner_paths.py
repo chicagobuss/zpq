@@ -28,8 +28,9 @@ class RunnerPaths(unittest.TestCase):
             "cases": [{"id": "relative", "cli": ["query"], "same": "spawn path regression"}],
         }))
 
-    def run_checker(self, binary="bin/zpq", env=None):
-        return subprocess.run([str(RUNNER), "--cases", "cases.json", "--zpq", binary,
+    def run_checker(self, binary="bin/zpq", env=None, files=("cases.json",), jobs=1):
+        cases = [arg for file in files for arg in ("--cases", file)]
+        return subprocess.run([str(RUNNER), *cases, "--zpq", binary, "--case-jobs", str(jobs),
                                "--work", "work", "--no-cache", "--duckdb", "missing-duckdb"],
                               cwd=self.cwd, env=env, text=True, capture_output=True, timeout=60)
 
@@ -53,6 +54,27 @@ class RunnerPaths(unittest.TestCase):
         result = self.run_checker("link/../zpq")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1/1 checks match", result.stderr)
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires inherited POSIX work lock")
+    def test_sharded_relative_paths_and_log_order(self):
+        second = json.loads((self.cwd / "cases.json").read_text())
+        second["cases"][0]["id"] = "second"
+        (self.cwd / "other.json").write_text(json.dumps(second))
+        files = ("other.json", "cases.json")
+        serial = self.run_checker(files=files)
+        sharded = self.run_checker(files=files, jobs=2)
+        self.assertEqual(serial.returncode, 0, serial.stderr)
+        self.assertEqual(sharded.returncode, 0, sharded.stderr)
+        self.assertEqual(sharded.stderr, serial.stderr)
+        self.assertIn("2/2 checks match", sharded.stderr)
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires inherited POSIX work lock")
+    def test_sharded_rejects_duplicate_ids_across_files(self):
+        (self.cwd / "other.json").write_bytes((self.cwd / "cases.json").read_bytes())
+        sharded = self.run_checker(files=("cases.json", "other.json"), jobs=2)
+        self.assertNotEqual(sharded.returncode, 0)
+        self.assertIn("duplicate case id relative", sharded.stderr)
+        self.assertNotIn("checks match", sharded.stderr)
 
 
 if __name__ == "__main__":

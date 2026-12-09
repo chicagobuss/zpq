@@ -75,6 +75,7 @@ const ndv = @import("../ndv.zig");
 const max_keys = 4;
 const max_calls = 8;
 const max_fast_lanes = 2;
+const max_f64_values = 4;
 const max_parts = 512;
 const min_parts = 64;
 /// DOUBLE partials carry Neumaier sums whose bits depend on which rows pre-aggregate together, so the DOUBLE local
@@ -116,7 +117,7 @@ pub const CallMeta = struct {
     /// Index into fast payload lanes (`0..1`) for `FastEntry`.
     fast_lane: u8 = 0xff,
     /// Which of the DOUBLE entry's values (`Layout.f64_cols`) a DOUBLE call reads.
-    value: u1 = 0,
+    value: u2 = 0,
 };
 
 pub const Layout = struct {
@@ -131,9 +132,9 @@ pub const Layout = struct {
     /// A lane, or the DOUBLE value, that is an expression of the row (`sum(a * b)`): its column is a stand-in typed as
     /// the expression, and the batch's values come from evaluating it (`valueColumn`).
     lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null),
-    /// The DOUBLE entry's values: one, or two different columns or expressions (`F64Entry`'s `nv`).
-    f64_cols: [2]?expr_ast.ColRef = @splat(null),
-    f64_exprs: [2]?expr_ast.Expr = @splat(null),
+    /// The DOUBLE entry's values: up to four different columns or expressions (`F64Entry`'s `nv`), in order.
+    f64_cols: [max_f64_values]?expr_ast.ColRef = @splat(null),
+    f64_exprs: [max_f64_values]?expr_ast.Expr = @splat(null),
     /// Some SUM lane needs i128 (`laneIsWide`).
     wide_lanes: bool = false,
     /// A NULL-able key or value, or a MIN/MAX lane: the general entry (`NumSpec`).
@@ -282,8 +283,8 @@ pub fn admit(
     var fast_lane_cols: [max_fast_lanes]expr_ast.ColRef = undefined;
     var has_f64_agg = false;
     var has_dec_agg = false;
-    var f64_cols: [2]?expr_ast.ColRef = @splat(null);
-    var f64_exprs: [2]?expr_ast.Expr = @splat(null);
+    var f64_cols: [max_f64_values]?expr_ast.ColRef = @splat(null);
+    var f64_exprs: [max_f64_values]?expr_ast.Expr = @splat(null);
     var lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null);
     const rows_fit_fast = tally.rows < fast_row_limit;
     // Two non-NULL INT32 keys pack into one u64; any other two keys take the general or DOUBLE entry, whose two NULL
@@ -357,11 +358,11 @@ pub fn admit(
             else => return null,
         };
 
-        // The DOUBLE entry folds up to two value columns; two expressions are never known to be one.
+        // The DOUBLE entry folds up to four value columns; two expressions are never known to be one.
         const f64_value = op == .sum_f or op == .avg_f or
             (op == .count_val and c.expr_type == .f64 and (c.physical_type == .DOUBLE or c.physical_type == .FLOAT));
         if (op == .sum_f or op == .avg_f) has_f64_agg = true;
-        var value: u1 = 0;
+        var value: u2 = 0;
         if (f64_value) {
             for (f64_cols, f64_exprs, 0..) |prev, pe, vi| {
                 if (prev == null) {
@@ -1677,22 +1678,32 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
 
         /// A row's DOUBLE value. A one-row entry merges exactly as `F64Sum.add` folds the value (`merge` adds `comp`
         /// only when nonzero), so rows and partials share `merge`.
+        /// Three values ride the four-value entry, its last value absent: never present, never read.
         const Values = struct {
-            vcols: [nv]eval.Batch.Column,
+            vcols: [nv]?eval.Batch.Column,
 
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
                 var v: Values = undefined;
-                for (&v.vcols, 0..) |*vc, i| vc.* = try valueColumn(sb, lookup, scratch, layout.f64_cols[i].?, layout.f64_exprs[i]);
+                for (&v.vcols, layout.f64_cols[0..nv], layout.f64_exprs[0..nv]) |*vc, col, ex| {
+                    vc.* = if (col) |c| try valueColumn(sb, lookup, scratch, c, ex) else null;
+                }
                 return v;
             }
 
             inline fn row(v: Values, key: anytype, ord: u32, r: usize) !Entry {
                 const keys = packKeys(K, key, ord);
-                var e: Entry = .{ .key = keys[0], .first_and_null = keys[1], .count = 1, .agg_count = undefined, .fsum = undefined };
-                inline for (v.vcols, 0..) |vc, i| {
-                    const present = !expr_agg.isRowNull(vc, r);
+                var e: Entry = .{
+                    .key = keys[0],
+                    .first_and_null = keys[1],
+                    .count = 1,
+                    .agg_count = undefined,
+                    .fsum = undefined,
+                };
+                inline for (v.vcols, 0..) |opt, i| {
+                    // Only the four-value entry may hold an absent value.
+                    const present = (nv < 4 or opt != null) and !expr_agg.isRowNull(opt.?, r);
                     e.agg_count[i] = @intFromBool(present);
-                    e.fsum[i] = if (present) F64Sum.init(try readFloatVal(vc, r)) else .{};
+                    e.fsum[i] = if (present) F64Sum.init(try readFloatVal(opt.?, r)) else .{};
                 }
                 return e;
             }
@@ -1818,14 +1829,32 @@ fn Workers(comptime S: type) type {
     };
 }
 
-const SpecKind = enum { int, wide1, wide2, general, general2, str, f64, f64_2, str_f64, f64v2, f64_2v2, str_f64v2 };
+const SpecKind = enum {
+    int,
+    wide1,
+    wide2,
+    general,
+    general2,
+    str,
+    f64,
+    f64_2,
+    str_f64,
+    f64v2,
+    f64_2v2,
+    str_f64v2,
+    f64v4,
+    f64_2v4,
+    str_f64v4,
+};
 
 fn specKind(layout: *const Layout) SpecKind {
     const two = layout.fast_mode == .two_u64 or layout.fast_mode == .two_u64_f64;
     const str = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (layout.fast_mode.isFloatFast()) return if (layout.f64_cols[1] == null)
         (if (two) .f64_2 else if (str) .str_f64 else .f64)
-    else if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2;
+    else if (layout.f64_cols[2] == null)
+        (if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2)
+    else if (two) .f64_2v4 else if (str) .str_f64v4 else .f64v4;
     if (layout.general) return if (two) .general2 else if (str) .str else .general;
     if (!layout.wide_lanes) return .int;
     return if (layout.fast_lanes == 1) .wide1 else .wide2;
@@ -1846,6 +1875,9 @@ fn Spec(comptime kind: SpecKind) type {
         .f64v2 => F64SpecOf([1]u64, 2),
         .f64_2v2 => F64SpecOf([2]u64, 2),
         .str_f64v2 => F64SpecOf(StrKey, 2),
+        .f64v4 => F64SpecOf([1]u64, 4),
+        .f64_2v4 => F64SpecOf([2]u64, 4),
+        .str_f64v4 => F64SpecOf(StrKey, 4),
     };
 }
 
@@ -1862,6 +1894,9 @@ const AnyWorkers = union(SpecKind) {
     f64v2: Workers(Spec(.f64v2)),
     f64_2v2: Workers(Spec(.f64_2v2)),
     str_f64v2: Workers(Spec(.str_f64v2)),
+    f64v4: Workers(Spec(.f64v4)),
+    f64_2v4: Workers(Spec(.f64_2v4)),
+    str_f64v4: Workers(Spec(.str_f64v4)),
 };
 
 const Phase2 = struct {

@@ -540,6 +540,14 @@ fn addTiers(b: *std.Build, release_cfg: Config) void {
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
+    // The stage rewrites are on by default: a fixed seed of the R fuzzer holds them to `ZPQ_STAGE_REWRITE=0` in six
+    // output cells (about 2 minutes). The release gate runs the same fuzzer at 500,000 queries.
+    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "r-fuzz", "plain", 600)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/fuzz_r.py", "--queries", "20000", "--seed", "70", "--out" });
+        r.addArg(b.pathJoin(&.{ parquet_dir, "r-fuzz" }));
+        r.addArg("--zpq");
+        r.addArtifactArg(fast.cli);
+    };
     // The scorecard's rules decide what a timing counts for (stalls, quarantine, the denominator): a gate too.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "bench-self", "plain", 300)) |r| {
         r.addArgs(&.{

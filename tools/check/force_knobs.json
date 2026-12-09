@@ -256,5 +256,14 @@
     "alternate": "1",
     "pair_kind": "force_on",
     "note": "the default builds no Bloom filter on this small dimension; forcing one on must not change JSON or Parquet bytes"
+  },
+  {
+    "name": "ZPQ_STAGE_REWRITE",
+    "off": "0",
+    "cases": [
+      "constfilter:cf_dict:false-int:distinct"
+    ],
+    "evidence": "unavailable",
+    "note": "registration only: the stage rewrites run in the CLI's and the service's multi-stage dispatch, which this in-process single-stage runner never reaches. The default against ZPQ_STAGE_REWRITE=0 is held to equal answers by the stage-rewrites stage (commit tier) and the r-fuzz stage (full tier)"
   }
 ]

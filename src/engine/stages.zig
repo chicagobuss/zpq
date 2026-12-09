@@ -513,8 +513,8 @@ pub fn dispatch(req: Request) !DispatchOutcome {
     const clean = try sql_parser.stripComments(req.arena, req.raw_query);
 
     // Attempt guarded algebraic/prefix stage rewrites before staging intermediates, unless disabled or already lowered.
-    // Opt-in: the rewrites still give wrong answers on some shapes, so only `ZPQ_STAGE_REWRITE=1` runs them.
-    const enabled = engine_env.envFlag(req.env, "ZPQ_STAGE_REWRITE");
+    // `ZPQ_STAGE_REWRITE=0` stages the query as written: the differential oracle the rewrites are fuzzed against.
+    const enabled = !engine_env.envDisables(req.env, "ZPQ_STAGE_REWRITE");
     if (hints.stage and enabled and !req.explain and !req.in_stage_rewrite and !req.internal_text) {
         var fp: FooterProvider = .{ .arena = req.arena, .io = req.io, .env = req.env, .mem_store = req.mem_store };
         const prov: stage_plan.SchemaProvider = .{ .ctx = &fp, .table_meta = FooterProvider.tableMeta };

@@ -272,7 +272,7 @@ The gates are build.zig steps; CI and the justfile call them.
 |---|---|---|
 | edit | `zig build check -Dtier=edit [-Dtest-filter=X]` | core unit tests (ReleaseSafe) |
 | commit | `zig build check -Dtier=commit` | fixtures, core unit tests, the runner's self-test, the bench's rules, `grammar` (the committed `parse.c` and `parse.h` are what `lp_parse.y` makes: `tools/grammar.sh check`), `release-checks` (the packaging checks release.yml and Verify run that need no build or network: `tools/generate_cli_docs.py --check`, which includes the manual's pin (the page's digest; the gzip digest depends on the zlib build and is checked only when packaging), `tools/package_release.py --check-docs`, which includes the CHANGELOG section a release publishes, and `tools/check/test_runner_paths.py`), `cross-macos` (the CLI, the runner and the core tests type-checked for the shipped Macs, nothing run: `zig build cross-macos`), `wasm-compile` (the serial and threaded browser reactors type-checked for wasm32-wasi, where `usize` is 32 bits: `zig build wasm-compile`), every commit-tier case file against the cached oracle, `keyed-k0` (grouped-answer comparisons, below) |
-| full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
+| full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the R fuzzer at a fixed seed, ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
 
 For a canonical corruption/hardware recheck, `zig build check -Dtier=full -Dshard=canonical` runs fixtures and
@@ -316,8 +316,8 @@ through it, and on Linux the shipped Lambda through the fake runtime (`zig build
 prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each through one zpq binary with
 `ZPQ_STAGE_REWRITE=1` against `=0`, in six cells: ndjson, Arrow and Parquet at `-j 1` and `-j 16`. Arrow and Parquet
 answers are compared as a logical table plus schema, never as bytes; NDJSON compares typed values (`1` and `1.0`
-differ). The same binary on both sides isolates what the rewrites change and cannot see a bug both paths share. It is
-not in a tier.
+differ). The same binary on both sides isolates what the rewrites change and cannot see a bug both paths share. The
+full tier's `r-fuzz` stage runs it at a fixed seed, 20,000 queries (about 2 minutes); the release gate runs 500,000.
 
 ```
 python3 tools/check/fuzz_r.py --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r7|special|crash]

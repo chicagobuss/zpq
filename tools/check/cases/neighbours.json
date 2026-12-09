@@ -3,7 +3,6 @@
   "jobs": [4],
   "bench": {"factor": 2.0, "data": "bench/neighbours_data.py"},
   "known_red": {
-    "neighbours:owner:distinct": "until R v2",
     "neighbours:owner:avg": "KEYED-1",
     "neighbours:owner:count_having": "KEYED-1",
     "neighbours:owner:filter": "KEYED-1",

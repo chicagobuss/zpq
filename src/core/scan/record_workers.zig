@@ -20,6 +20,7 @@ const Timings = result.Timings;
 const ScanState = result.ScanState;
 const MultiAggResult = result.MultiAggResult;
 const AggOutput = @import("output.zig").AggOutput;
+const scanColumns = @import("binding.zig").scanColumns;
 
 pub fn pairResult(
     args: MultiAggArgs,
@@ -44,6 +45,8 @@ pub fn pairResult(
         .output = output,
         .distinct_pairs = true,
         .part_agg = true,
+        // Hidden ORDER BY terms ride at the end of each row for the result program, which shows only these.
+        .visible_cols = if (args.result_order.hidden.len > 0) scanColumns(args.select_cols.?) else null,
         .state = state,
     };
 }

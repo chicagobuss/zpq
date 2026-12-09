@@ -1759,15 +1759,14 @@ fn runPhase2(
         n_parts: usize,
         cursor: *std.atomic.Value(usize),
         child_alloc: std.mem.Allocator,
-        all_groups: std.ArrayList(S.Entry) = .empty,
-        groups_seen: usize = 0,
+        /// Without a LIMIT, each partition's groups at their exact size: the bytes held, and so the budget that
+        /// refuses them, do not depend on how many tasks merge (one grown list per task would).
+        groups: [][]S.Entry,
         err: ?anyerror = null,
 
         fn deinit(t: *@This()) void {
             t.heap.items.deinit(t.child_alloc);
             t.heap.items = .empty;
-            t.all_groups.deinit(t.child_alloc);
-            t.all_groups = .empty;
         }
 
         fn runTask(t: *@This()) void {
@@ -1789,19 +1788,22 @@ fn runPhase2(
                 if (pid >= t.n_parts) return;
                 const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid);
                 const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
-                t.groups_seen += kept.len;
                 if (t.heap.layout.keep_limit == null) {
-                    try t.all_groups.appendSlice(a, kept);
+                    t.groups[pid] = try a.dupe(S.Entry, kept);
                 } else for (kept) |item| try t.heap.offer(a, item);
             }
         }
     };
 
     var cursor = std.atomic.Value(usize).init(0);
+    const part_groups = try scratch.alloc([]S.Entry, if (layout.keep_limit == null) n_parts else 0);
+    @memset(part_groups, &.{});
+    defer for (part_groups) |g| ca.free(g);
     const tasks = try scratch.alloc(Task, merge_workers);
     for (tasks) |*t| t.* = .{
         .heap = heap_init,
         .having = args.result_order.having,
+        .groups = part_groups,
         .worker_states = w_states,
         .n_parts = n_parts,
         .cursor = &cursor,
@@ -1825,8 +1827,8 @@ fn runPhase2(
         // sort gives the same answer as pdq without a pdq instance, and its inlined comparator, per entry spec.
         std.sort.heap(S.Entry, final_heap.items.items, &final_heap, Heap.before);
         n_groups = final_heap.items.items.len;
-    } else for (tasks) |t| {
-        n_groups += t.groups_seen;
+    } else for (part_groups) |g| {
+        n_groups += g.len;
     }
 
     const out: Phase2 = .{
@@ -1852,10 +1854,11 @@ fn runPhase2(
         Emit.groups(layout, out, key_bytes, 0, final_heap.items.items);
     } else {
         var gi: usize = 0;
-        for (tasks) |*t| {
-            Emit.groups(layout, out, key_bytes, gi, t.all_groups.items);
-            gi += t.all_groups.items.len;
-            t.deinit();
+        for (part_groups) |*g| {
+            Emit.groups(layout, out, key_bytes, gi, g.*);
+            gi += g.len;
+            ca.free(g.*);
+            g.* = &.{};
         }
         if (!args.unordered) try sortSlotsByFirst(scratch, out.slots, w_states.len);
     }

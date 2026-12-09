@@ -305,9 +305,12 @@ pub fn admit(
         // An expression reads as a NULL-able column of its type; its i64 lanes trust no footer, so they overflow
         // into the i128 rerun, which the general entry declines (the incumbent answers).
         const expr: ?expr_ast.Expr = if (arg == .col_ref) null else arg;
+        // A DECIMAL expression's unscaled values (i128, `valueColumn`) fold in i64 lanes, as its i64 kin do: a value or
+        // sum past them costs the i128 rerun, which the general entry declines.
         const c: expr_ast.ColRef = if (expr) |e| switch (e.typeOf()) {
             .i64 => .{ .col_idx = std.math.maxInt(usize), .physical_type = .INT64, .expr_type = .i64 },
             .f64 => .{ .col_idx = std.math.maxInt(usize), .physical_type = .DOUBLE, .expr_type = .f64 },
+            .dec => .{ .col_idx = std.math.maxInt(usize), .physical_type = .INT64, .expr_type = .dec, .dec = e.decSpec() },
             else => return null,
         } else arg.col_ref;
         const nullable = expr != null or (isColumnNullable(metas, work, c.col_idx) orelse return null);
@@ -998,11 +1001,11 @@ const FastLaneReader = union(enum) {
                 if (code >= d.dict_len) return error.BadColumn;
                 break :blk try unsigned64(Lane, d.dict[code], d.unsigned_64);
             },
-            .i128_plain => |p| @intCast(p.values[row]),
+            .i128_plain => |p| std.math.cast(Lane, p.values[row]) orelse error.LaneOverflow,
             .i128_dict => |d| blk: {
                 const code = d.codes[row];
                 if (code >= d.dict_len) return error.BadColumn;
-                break :blk @intCast(d.dict[code]);
+                break :blk std.math.cast(Lane, d.dict[code]) orelse error.LaneOverflow;
             },
             .float => |c| orderedF64(try readFloatVal(c, row)),
         };

@@ -72,16 +72,15 @@ pub const ResultProgram = struct {
             masked.offset = 0;
             return masked;
         }
-        // A NULLS FIRST key ranks NULLs the strategies' cuts (which rank them last) would drop: keep every group.
+        // A NULLS FIRST key ranks NULLs the strategies' cuts (which rank them last) would drop: keep every group,
+        // except in a strategy that ranks by each key's NULLS rule (`having_keep`).
         const nulls_first = for (order.keys) |k| {
             if (k.nulls_first) break true;
         } else false;
         if (order.having != null or nulls_first) {
             masked.limit = null;
             masked.offset = 0;
-            if (!nulls_first) if (order.limit) |n| {
-                masked.having_keep = order.offset +| n;
-            };
+            if (order.limit) |n| masked.having_keep = order.offset +| n;
         }
         return masked;
     }

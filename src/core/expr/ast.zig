@@ -1228,8 +1228,8 @@ pub const ResultOrder = struct {
     post: bool = false,
     /// HAVING, over result row columns; rows it does not make TRUE are dropped before ORDER BY ranks them.
     having: ?*const Having = null,
-    /// OFFSET + LIMIT, where `ResultProgram.cutOrder` masked them under HAVING: the groups a strategy that applies
-    /// HAVING itself, before it ranks, may keep.
+    /// OFFSET + LIMIT, where `ResultProgram.cutOrder` masked them under HAVING or a NULLS FIRST key: the groups a
+    /// strategy that applies HAVING itself, before it ranks, and ranks NULLs by each key's own rule, may keep.
     having_keep: ?u64 = null,
     /// ORDER BY over plain rows (no aggregate), by expressions of the input row, selected or not; `keys` is then
     /// empty. The engine sorts the rows by these keys, ties by input position, keeping OFFSET + LIMIT when limited.

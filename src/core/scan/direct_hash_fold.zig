@@ -73,7 +73,7 @@ const position_counts = @import("position_counts.zig");
 const ndv = @import("../ndv.zig");
 
 const max_keys = 4;
-const max_calls = 8;
+const max_calls = 16;
 /// Integer lanes: two in the fast entries, up to eight in the general one (`NumSpec`'s `n`).
 const max_fast_lanes = 8;
 const max_f64_values = 8;
@@ -298,6 +298,11 @@ pub fn admit(
     var general = any_nullable or two_u64 or str_key;
     var lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum);
     var lane_nullable: [max_fast_lanes]bool = @splat(false);
+    // A DOUBLE sum or average puts the query in the DOUBLE entry, where every other call takes a general lane.
+    const wants_f64 = for (calls) |call| {
+        if ((call.func == .sum or call.func == .avg) and call.arg != null and call.arg.?.typeOf() == .f64) break true;
+    } else false;
+    const lanes_ok = fast_ok;
 
     for (calls, call_metas) |call, *cm| {
         if (call.where != null or call.state or call.func.extended() or call.func == .count_distinct or
@@ -373,8 +378,6 @@ pub fn admit(
                 value = @intCast(vi);
                 break;
             } else f64_fast_ok = false;
-        } else {
-            f64_fast_ok = false;
         }
 
         var lane_idx: u8 = 0xff;
@@ -386,7 +389,7 @@ pub fn admit(
             else => .sum,
         };
         if (nullable or op == .min_i or op == .max_i or op == .min_f or op == .max_f) general = true;
-        if (fast_ok and !(op == .count_val and !nullable)) {
+        if (lanes_ok and !(op == .count_val and !nullable) and !(f64_value and wants_f64)) {
             if (op == .count_val and c.physical_type != .INT32 and c.physical_type != .INT64 and
                 c.physical_type != .DOUBLE and c.physical_type != .FLOAT)
             {
@@ -422,6 +425,8 @@ pub fn admit(
                 fast_ok = false;
             }
         }
+        // Beside DOUBLE values every other call needs a lane, but a count of a column without NULLs reads the rows.
+        if (!f64_value and lane_idx == 0xff and !(op == .count_val and !nullable)) f64_fast_ok = false;
         cm.* = .{ .op = op, .col = c, .nullable = nullable, .fast_lane = lane_idx, .value = value };
     }
 
@@ -432,10 +437,10 @@ pub fn admit(
         const sum = lane_kinds[li] == .sum and lane_exprs[li] == null;
         if (sum and laneIsWide(metas, work, fast_lane_cols[li])) break true;
     } else false;
-    // The general entry holds i64 lanes only.
+    // The general entry holds i64 lanes only, as do the DOUBLE entry's.
     // Past two lanes only the general entry folds them (`NumSpec`'s eight).
     if (fast_lanes > 2) general = true;
-    if (!has_f64_agg and general and wide_lanes) return null;
+    if ((if (has_f64_agg) fast_lanes > 0 else general) and wide_lanes) return null;
 
     const fast_mode: FastMode = if (has_f64_agg and str_key)
         .one_str_f64
@@ -509,8 +514,9 @@ fn FastEntry(comptime Lane: type, comptime n_lanes: usize) type {
     };
 }
 
-/// `nv` DOUBLE values per group, each its own count and Neumaier sum; one value keeps the 40-byte entry.
-fn F64Entry(comptime K: type, comptime nv: comptime_int) type {
+/// `nv` DOUBLE values per group, each its own count and Neumaier sum; one value keeps the 40-byte entry. A query
+/// that mixes other calls with them keeps those in `nl` general lanes (`GeneralLanes`); a DOUBLE-only one has none.
+fn F64Entry(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_int) type {
     return extern struct {
         key: K,
         first_and_null: u32,
@@ -518,9 +524,11 @@ fn F64Entry(comptime K: type, comptime nv: comptime_int) type {
         agg_count: [nv]u32,
         _pad: [nv % 2]u32 = @splat(0),
         fsum: [nv]F64Sum,
+        lanes: [nl]i64 = @splat(0),
+        present: [nl]u32 = @splat(0),
     };
 }
-const FastF64Entry = F64Entry([1]u64, 1);
+const FastF64Entry = F64Entry([1]u64, 1, 0);
 
 /// A string key: up to `inline_str_bytes` bytes in place, else a pointer to its bytes: the batch's while a row is
 /// built, then its copy in the worker's slab pool once an entry keeps it (`ownKey`). The copies live until Phase 2
@@ -607,9 +615,9 @@ inline fn ownKey(pool: *SlabPool, e: anytype) !void {
 
 comptime {
     std.debug.assert(@sizeOf(FastEntry(i64, 2)) == 32 and @sizeOf(FastEntry(i128, 1)) == 32);
-    std.debug.assert(@sizeOf(FastF64Entry) == 40 and @sizeOf(F64Entry([2]u64, 1)) == 48);
-    std.debug.assert(@sizeOf(StrKey) == 32 and @sizeOf(F64Entry(StrKey, 1)) == 64);
-    std.debug.assert(@sizeOf(F64Entry([1]u64, 2)) == 56);
+    std.debug.assert(@sizeOf(FastF64Entry) == 40 and @sizeOf(F64Entry([2]u64, 1, 0)) == 48);
+    std.debug.assert(@sizeOf(StrKey) == 32 and @sizeOf(F64Entry(StrKey, 1, 0)) == 64);
+    std.debug.assert(@sizeOf(F64Entry([1]u64, 2, 0)) == 56);
 }
 
 /// Fixed-size 64 KiB slab bump pool backed by a ledger-charged allocator: eliminates `ArenaAllocator`'s 1.5x
@@ -1210,6 +1218,8 @@ fn Sink(comptime S: type) type {
         }
 
         fn batchErased(ctx: *anyopaque, sb: SelectedBatch, lookup: []const ?usize) anyerror!void {
+            // Eight values and eight lanes, inlined per key reader, pass the default quota.
+            @setEvalBranchQuota(4000);
             const s: *Self = @ptrCast(@alignCast(ctx));
             try sb.validate();
             const view = sb.batch;
@@ -1315,11 +1325,12 @@ fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, 
         .key => |k_idx| return fastKeyValue(layout, ep, k_idx),
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
+            if (e.lanes.len > 0 and cm.fast_lane != 0xff) return fastOrderValue(layout, outputs, ep, col_idx);
             const n = e.agg_count[cm.value];
             const fs = e.fsum[cm.value];
             return switch (cm.op) {
                 .count_star => .{ .i = @intCast(e.count) },
-                .count_val => .{ .i = @intCast(n) },
+                .count_val => .{ .i = @intCast(if (cm.col.?.expr_type == .f64) n else e.count) },
                 .sum_f => if (n == 0) .null_val else .{ .f = fs.result() },
                 .avg_f => if (n == 0) .null_val else .{ .f = fs.result() / @as(f64, @floatFromInt(n)) },
                 else => unreachable,
@@ -1476,11 +1487,13 @@ fn fastEntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulat
 
 fn fastF64EntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulator {
     const cm = layout.calls[ci];
+    if (e.lanes.len > 0 and cm.fast_lane != 0xff) return fastEntryAcc(layout, e, ci);
     const n = e.agg_count[cm.value];
     const fs = e.fsum[cm.value];
     return switch (cm.op) {
         .count_star => .{ .count = e.count },
-        .count_val => .{ .count = n },
+        // A count with no lane and no value is of a column without NULLs: the group's rows.
+        .count_val => .{ .count = if (cm.col.?.expr_type == .f64) n else e.count },
         .sum_f => .{ .sum_f = if (n == 0) null else fs },
         .avg_f => .{ .avg = if (n == 0) .{} else expr_agg.AvgState.fromFloat(fs, n) },
         else => unreachable,
@@ -1565,6 +1578,59 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
 const max_lane_bit: u32 = 1 << 31;
 const present_mask: u32 = max_lane_bit - 1;
 
+/// The general entry's lanes: per lane a sum, a MIN (held as `~v`) or a MAX with its count of values, the kind in the
+/// count's top bit, so partials merge without the layout. `NumSpec` is these alone; the DOUBLE entry may carry them.
+fn GeneralLanes(comptime n: comptime_int) type {
+    return struct {
+        lanes: [n]FastLaneReader = undefined,
+        cols: [n]eval.Batch.Column = undefined,
+
+        fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !@This() {
+            var v: @This() = .{};
+            for (0..layout.fast_lanes) |i| {
+                const col = layout.fast_lane_cols[i];
+                v.cols[i] = try valueColumn(sb, lookup, scratch, col, layout.lane_exprs[i]);
+                v.lanes[i] = try FastLaneReader.init(v.cols[i], col, sb.batch.num_rows, layout.lane_nullable[i]);
+            }
+            return v;
+        }
+
+        const Row = struct { lanes: [n]i64, present: [n]u32 };
+
+        inline fn row(v: @This(), layout: *const Layout, r: usize) !Row {
+            var lanes: [n]i64 = undefined;
+            var present: [n]u32 = undefined;
+            inline for (&lanes, &present, 0..) |*lane, *count, i| {
+                const kind = layout.lane_kinds[i];
+                const kind_bit: u32 = if (kind == .sum) 0 else max_lane_bit;
+                if (i >= layout.fast_lanes or (layout.lane_nullable[i] and expr_agg.isRowNull(v.cols[i], r))) {
+                    lane.* = if (kind == .sum) 0 else std.math.minInt(i64);
+                    count.* = kind_bit;
+                } else {
+                    const x = try v.lanes[i].read(i64, r);
+                    lane.* = if (kind == .min) ~x else x;
+                    count.* = kind_bit | 1;
+                }
+            }
+            return .{ .lanes = lanes, .present = present };
+        }
+
+        /// Two partials' lanes merged, checked before the caller writes any, so an overflow leaves its entry as it was.
+        inline fn merged(lanes: [n]i64, present: [n]u32, src_lanes: [n]i64) error{LaneOverflow}![n]i64 {
+            var out: [n]i64 = undefined;
+            var overflow: u1 = 0;
+            inline for (&out, lanes, src_lanes, present) |*o, d, l, p| {
+                const sum = @addWithOverflow(d, l);
+                const is_max = p & max_lane_bit != 0;
+                o.* = if (is_max) @max(d, l) else sum[0];
+                overflow |= sum[1] & @intFromBool(!is_max);
+            }
+            if (overflow != 0) return error.LaneOverflow;
+            return out;
+        }
+    };
+}
+
 /// The general integer entry: a NULL-able key and, per lane, a sum or a max (`LaneKind`) with its count of values,
 /// so a lane over a NULL-able column reads NULL where none came. A lane's count carries its kind in the top bit
 /// (counts stay below `fast_row_limit`), so partials merge without the layout. Wider than `IntSpec`'s, so only
@@ -1596,52 +1662,24 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
         }
 
         const Values = struct {
-            lanes: [n]FastLaneReader = undefined,
-            cols: [n]eval.Batch.Column = undefined,
+            general: GeneralLanes(n),
             layout: *const Layout,
 
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
-                var v: Values = .{ .layout = layout };
-                for (0..layout.fast_lanes) |i| {
-                    const col = layout.fast_lane_cols[i];
-                    v.cols[i] = try valueColumn(sb, lookup, scratch, col, layout.lane_exprs[i]);
-                    v.lanes[i] = try FastLaneReader.init(v.cols[i], col, sb.batch.num_rows, layout.lane_nullable[i]);
-                }
-                return v;
+                return .{ .general = try .init(sb, lookup, layout, scratch), .layout = layout };
             }
 
             inline fn row(v: Values, key: anytype, ord: u32, r: usize) !Entry {
-                var lanes: [n]i64 = undefined;
-                var present: [n]u32 = undefined;
-                inline for (&lanes, &present, 0..) |*lane, *count, i| {
-                    const kind = v.layout.lane_kinds[i];
-                    const kind_bit: u32 = if (kind == .sum) 0 else max_lane_bit;
-                    if (i >= v.layout.fast_lanes or (v.layout.lane_nullable[i] and expr_agg.isRowNull(v.cols[i], r))) {
-                        lane.* = if (kind == .sum) 0 else std.math.minInt(i64);
-                        count.* = kind_bit;
-                    } else {
-                        const x = try v.lanes[i].read(i64, r);
-                        lane.* = if (kind == .min) ~x else x;
-                        count.* = kind_bit | 1;
-                    }
-                }
+                const lanes = try v.general.row(v.layout, r);
                 const keys = packKeys(K, key, ord);
-                return .{ .key = keys[0], .first_and_null = keys[1], .count = 1, .lanes = lanes, .present = present };
+                return .{ .key = keys[0], .first_and_null = keys[1], .count = 1, .lanes = lanes.lanes, .present = lanes.present };
             }
         };
         const hash = keysHash;
         const sameKey = sameKeys;
         const first = firstOf;
         inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
-            var lanes: [n]i64 = undefined;
-            var overflow: u1 = 0;
-            inline for (&lanes, dst.lanes, src.lanes, dst.present) |*out, d, l, p| {
-                const sum = @addWithOverflow(d, l);
-                const is_max = p & max_lane_bit != 0;
-                out.* = if (is_max) @max(d, l) else sum[0];
-                overflow |= sum[1] & @intFromBool(!is_max);
-            }
-            if (overflow != 0) return error.LaneOverflow;
+            const lanes = try GeneralLanes(n).merged(dst.lanes, dst.present, src.lanes);
             // Equal keys share the NULL bit, so the min of the packed words is the min ordinal with it.
             dst.first_and_null = @min(dst.first_and_null, src.first_and_null);
             dst.count += src.count;
@@ -1652,14 +1690,14 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
     };
 }
 
-const F64Spec = F64SpecOf([1]u64, 1);
+const F64Spec = F64SpecOf([1]u64, 1, 0);
 
-fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
+fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_int) type {
     return struct {
         const Key = K;
         const n_keys = keyCount(K);
         const spills = K == StrKey;
-        const Entry = F64Entry(K, nv);
+        const Entry = F64Entry(K, nv, nl);
         const Chunks = OrderedChunkList(Entry, 64);
         /// Neumaier sums depend on merge order: partials fold in `(work_item, sub)` order, identical for every `-j`.
         const ordered = true;
@@ -1686,12 +1724,15 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
         /// present, never read.
         const Values = struct {
             vcols: [nv]?eval.Batch.Column,
+            general: GeneralLanes(nl),
+            layout: *const Layout,
 
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
-                var v: Values = undefined;
+                var v: Values = .{ .vcols = undefined, .general = .{}, .layout = layout };
                 for (&v.vcols, layout.f64_cols[0..nv], layout.f64_exprs[0..nv]) |*vc, col, ex| {
                     vc.* = if (col) |c| try valueColumn(sb, lookup, scratch, c, ex) else null;
                 }
+                if (nl > 0) v.general = try .init(sb, lookup, layout, scratch);
                 return v;
             }
 
@@ -1705,15 +1746,24 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
                     .fsum = undefined,
                 };
                 inline for (v.vcols, 0..) |opt, i| {
-                    // Only the four- and eight-value entries may hold an absent value.
-                    const present = (nv < 4 or opt != null) and !expr_agg.isRowNull(opt.?, r);
+                    // Only the four- and eight-value entries, and those with lanes, may hold an absent value.
+                    const present = (nv < 4 and nl == 0 or opt != null) and !expr_agg.isRowNull(opt.?, r);
                     e.agg_count[i] = @intFromBool(present);
                     e.fsum[i] = if (present) F64Sum.init(try readFloatVal(opt.?, r)) else .{};
+                }
+                if (nl > 0) {
+                    const lanes = try v.general.row(v.layout, r);
+                    e.lanes = lanes.lanes;
+                    e.present = lanes.present;
                 }
                 return e;
             }
         };
         inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
+            if (nl > 0) {
+                dst.lanes = try GeneralLanes(nl).merged(dst.lanes, dst.present, src.lanes);
+                inline for (&dst.present, src.present) |*d, c| d.* += c & present_mask;
+            }
             // Equal keys share their NULL bits, so the min of the packed words is the min ordinal with them.
             dst.first_and_null = @min(dst.first_and_null, src.first_and_null);
             dst.count += src.count;
@@ -1856,11 +1906,32 @@ const SpecKind = enum {
     f64v8,
     f64_2v8,
     str_f64v8,
+    /// DOUBLE values beside general lanes, `n` of each: the most either needs, rounded up to 2, 4 or 8.
+    mix2,
+    mix2_2,
+    str_mix2,
+    mix4,
+    mix2_4,
+    str_mix4,
+    mix8,
+    mix2_8,
+    str_mix8,
 };
 
 fn specKind(layout: *const Layout) SpecKind {
     const two = layout.fast_mode == .two_u64 or layout.fast_mode == .two_u64_f64;
     const str = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    if (layout.fast_mode.isFloatFast() and layout.fast_lanes > 0) {
+        const values = for (layout.f64_cols, 0..) |c, i| {
+            if (c == null) break i;
+        } else max_f64_values;
+        const n = @max(values, layout.fast_lanes);
+        return if (n <= 2)
+            (if (two) .mix2_2 else if (str) .str_mix2 else .mix2)
+        else if (n <= 4)
+            (if (two) .mix2_4 else if (str) .str_mix4 else .mix4)
+        else if (two) .mix2_8 else if (str) .str_mix8 else .mix8;
+    }
     if (layout.fast_mode.isFloatFast()) return if (layout.f64_cols[1] == null)
         (if (two) .f64_2 else if (str) .str_f64 else .f64)
     else if (layout.f64_cols[2] == null)
@@ -1888,17 +1959,26 @@ fn Spec(comptime kind: SpecKind) type {
         .general2_8 => NumSpec([2]u64, 8),
         .str8 => NumSpec(StrKey, 8),
         .f64 => F64Spec,
-        .f64_2 => F64SpecOf([2]u64, 1),
-        .str_f64 => F64SpecOf(StrKey, 1),
-        .f64v2 => F64SpecOf([1]u64, 2),
-        .f64_2v2 => F64SpecOf([2]u64, 2),
-        .str_f64v2 => F64SpecOf(StrKey, 2),
-        .f64v4 => F64SpecOf([1]u64, 4),
-        .f64_2v4 => F64SpecOf([2]u64, 4),
-        .str_f64v4 => F64SpecOf(StrKey, 4),
-        .f64v8 => F64SpecOf([1]u64, 8),
-        .f64_2v8 => F64SpecOf([2]u64, 8),
-        .str_f64v8 => F64SpecOf(StrKey, 8),
+        .f64_2 => F64SpecOf([2]u64, 1, 0),
+        .str_f64 => F64SpecOf(StrKey, 1, 0),
+        .f64v2 => F64SpecOf([1]u64, 2, 0),
+        .f64_2v2 => F64SpecOf([2]u64, 2, 0),
+        .str_f64v2 => F64SpecOf(StrKey, 2, 0),
+        .f64v4 => F64SpecOf([1]u64, 4, 0),
+        .f64_2v4 => F64SpecOf([2]u64, 4, 0),
+        .str_f64v4 => F64SpecOf(StrKey, 4, 0),
+        .f64v8 => F64SpecOf([1]u64, 8, 0),
+        .f64_2v8 => F64SpecOf([2]u64, 8, 0),
+        .str_f64v8 => F64SpecOf(StrKey, 8, 0),
+        .mix2 => F64SpecOf([1]u64, 2, 2),
+        .mix2_2 => F64SpecOf([2]u64, 2, 2),
+        .str_mix2 => F64SpecOf(StrKey, 2, 2),
+        .mix4 => F64SpecOf([1]u64, 4, 4),
+        .mix2_4 => F64SpecOf([2]u64, 4, 4),
+        .str_mix4 => F64SpecOf(StrKey, 4, 4),
+        .mix8 => F64SpecOf([1]u64, 8, 8),
+        .mix2_8 => F64SpecOf([2]u64, 8, 8),
+        .str_mix8 => F64SpecOf(StrKey, 8, 8),
     };
 }
 
@@ -1924,6 +2004,15 @@ const AnyWorkers = union(SpecKind) {
     f64v8: Workers(Spec(.f64v8)),
     f64_2v8: Workers(Spec(.f64_2v8)),
     str_f64v8: Workers(Spec(.str_f64v8)),
+    mix2: Workers(Spec(.mix2)),
+    mix2_2: Workers(Spec(.mix2_2)),
+    str_mix2: Workers(Spec(.str_mix2)),
+    mix4: Workers(Spec(.mix4)),
+    mix2_4: Workers(Spec(.mix2_4)),
+    str_mix4: Workers(Spec(.str_mix4)),
+    mix8: Workers(Spec(.mix8)),
+    mix2_8: Workers(Spec(.mix2_8)),
+    str_mix8: Workers(Spec(.str_mix8)),
 };
 
 const Phase2 = struct {
@@ -2327,7 +2416,7 @@ fn runCharged(
 
     // One spec dispatch per query, at setup and at Phase 2; the scan reaches the workers through erased sinks.
     // Initializing every spec kind's workers at compile time takes more than the default quota.
-    @setEvalBranchQuota(6000);
+    @setEvalBranchQuota(10000);
     var fold: AnyWorkers = switch (specKind(&layout)) {
         inline else => |k| @unionInit(AnyWorkers, @tagName(k), .{}),
     };

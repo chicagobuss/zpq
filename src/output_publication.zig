@@ -56,10 +56,14 @@ pub const OutputPublication = struct {
             std.os.windows.GetCurrentProcessId()
         else
             @bitCast(std.posix.system.getpid());
-        const id = next_id.fetchAdd(1, .monotonic);
-        const tmp = try std.fmt.bufPrint(&self.buffer, "{s}.{d}.{d}.zpq-tmp", .{ target, pid, id });
-        // Retain the exclusive fd: reopening even this empty file with O_TRUNC makes ext4 flush at final close.
-        self.fd = try local_fs.createNewFile(tmp);
+        // A temporary left by a killed process whose PID this one got is passed over, never reused or removed.
+        const tmp = while (true) {
+            const id = next_id.fetchAdd(1, .monotonic);
+            const name = try std.fmt.bufPrint(&self.buffer, "{s}.{d}.{d}.zpq-tmp", .{ target, pid, id });
+            // Retain the exclusive fd: reopening even this empty file with O_TRUNC makes ext4 flush at final close.
+            self.fd = local_fs.createNewFile(name) catch |err| if (err == error.PathAlreadyExists) continue else return err;
+            break name;
+        };
         self.len = tmp.len;
         // The library publishes after the request parser has released its strings.
         @memcpy(self.target_buffer[0..target.len], target);
@@ -189,6 +193,30 @@ test "publication abort preserves target; concurrent preparations retain separat
     var alias: OutputPublication = .{};
     defer alias.abort();
     try t.expectError(error.InputOutputSame, alias.prepare(t.io, target, &.{target}));
+}
+
+test "a publication passes over a temporary a killed process with this PID left behind" {
+    if (comptime @import("builtin").os.tag == .windows) return;
+    const t = std.testing;
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const target = try std.fmt.bufPrint(&buf, "{s}/answer", .{tmp.path});
+    const pid: u32 = @bitCast(std.posix.system.getpid());
+    const next = next_id.load(.monotonic);
+    var stale_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (next..next + 3) |id| {
+        const stale = try std.fmt.bufPrint(&stale_buf, "{s}.{d}.{d}.zpq-tmp", .{ target, pid, id });
+        local_fs.close(try local_fs.createNewFile(stale));
+    }
+    var p: OutputPublication = .{};
+    defer p.abort();
+    _ = try p.prepare(t.io, target, &.{});
+    try local_fs.writeAll(p.fd.?, "new");
+    try p.commit(t.io);
+    const result = try local_fs.readFile(t.allocator, target);
+    defer t.allocator.free(result);
+    try t.expectEqualStrings("new", result);
 }
 
 test "publication owns its target after the caller releases the request string" {

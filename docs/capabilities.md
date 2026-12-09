@@ -67,7 +67,7 @@ number), a different column count is `SetOperationColumns`, and a BOOLEAN, FLOAT
 nullable on one side only, or of another unsigned width, is `SetOperationNullability` or `SetOperationTypes` (exit 1 once branches have run). `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused
 (`SetOperationAll`, `SetOperationByName`, exit 2), as are an ORDER BY or LIMIT before an operator without parentheses
 (`SetOperationOrder`, exit 2) and a parenthesized combination with its own ORDER BY or LIMIT (`SetOperationNesting`, exit 2). `--explain`
-is not available for them, the in-process SQL requests (libzpq, the service, Lambda) do not carry them yet, and
+is not available for them, libzpq and the service run them as the CLI does (the Lambda build has no SQL), and
 `--summary=json` describes the last query. Integers of different widths come out as INT64.
 
 **Grouping sets** (`zpq query --query`): `GROUP BY ROLLUP (...)`, `CUBE (...)` and `GROUPING SETS (...)`, alone or beside plain
@@ -106,8 +106,8 @@ by name: `WITH RECURSIVE` (`CteRecursive`), two CTEs of one name (`CteDuplicate`
 under its rules. A join's plain rows (or a projection's with an `IN (SELECT ...)`) run as their groups, each shown as often
 as it occurs, and are held in memory: rows past `--max-memory` are `JoinRowsExceedBudget`, a FLOAT or DOUBLE column among
 them `JoinRowsFloat` (a group's float key is not a row's value), and `SELECT *` or an expression without `AS`
-`JoinRowsShape`. `--explain` is not available, the in-process SQL requests do not carry them
-yet, a refusal exits as the stage that refused would on its own (see [exit status](cli-output-contract.md)), and `--summary=json` describes the last query.
+`JoinRowsShape`. `--explain` is not available. libzpq and the service run them as the CLI does, and refuse a request
+whose staged files hold more than its memory budget (`ScratchTooLarge`). A refusal exits as the stage that refused would on its own (see [exit status](cli-output-contract.md)), and `--summary=json` describes the last query.
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a

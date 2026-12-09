@@ -521,6 +521,16 @@ fn readsFrom(leaves: []const []const u8, dir: []const u8) bool {
 
 /// Distinguishes the scratch directories one process names, so concurrent queries never share (or delete) one.
 var next_scratch_seq: std.atomic.Value(u32) = .init(0);
+/// When this process named its first scratch directory. A process killed mid-query leaves its directories behind, and a
+/// later process can get its PID: the start time keeps the newcomer's names off the dead one's.
+var scratch_nonce: std.atomic.Value(u64) = .init(0);
+
+fn processNonce() u64 {
+    const seen = scratch_nonce.load(.monotonic);
+    if (seen != 0) return seen;
+    const fresh: u64 = @as(u64, @bitCast(zpq.clock.bootNs())) | 1;
+    return scratch_nonce.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
+}
 
 /// Shared scratch-directory path builder for setops, windows, CTEs, and NTILE stage rewrites.
 pub fn scratchDirPath(
@@ -535,7 +545,8 @@ pub fn scratchDirPath(
     else
         scratchParent(leaves, dir_hint) orelse "/tmp";
     const pid: u32 = if (is_win) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
-    const name = try std.fmt.allocPrint(arena, "{s}{d}-{d}", .{ prefix, pid, next_scratch_seq.fetchAdd(1, .monotonic) });
+    const seq = next_scratch_seq.fetchAdd(1, .monotonic);
+    const name = try std.fmt.allocPrint(arena, "{s}{d}-{x}-{d}", .{ prefix, pid, processNonce(), seq });
     return if (is_win)
         windowsScratchJoin(arena, parent, name)
     else
@@ -763,6 +774,26 @@ test "two scratch directories named in one process differ" {
     const one = try scratchDirPath(a, &.{"SELECT 1"}, null, ".zpq-cte-");
     const two = try scratchDirPath(a, &.{"SELECT 1"}, null, ".zpq-cte-");
     try std.testing.expect(!std.mem.eql(u8, one, two));
+}
+
+test "a scratch directory is never one a killed process with this PID left behind" {
+    if (comptime @import("builtin").os.tag == .windows) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    // What a dead process with our PID named, if it died before removing them: the next few names by PID and sequence.
+    const pid: u32 = @bitCast(std.posix.system.getpid());
+    const next = next_scratch_seq.load(.monotonic);
+    for (next..next + 8) |seq| {
+        const stale = try std.fmt.allocPrint(a, "{s}/.zpq-cte-{d}-{d}", .{ tmp.path, pid, seq });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, stale);
+    }
+    for (0..8) |_| {
+        const dir = try scratchDirPath(a, &.{"SELECT 1"}, tmp.path, ".zpq-cte-");
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dir, .{}));
+    }
 }
 
 test "review_windows: scratch uses the Windows temporary directory" {

@@ -44,7 +44,8 @@ pub fn build(b: *std.Build) void {
     // Release artifacts ship stripped (tools/package_release.py, the release smoke and serverless/aws.sh
     // pass `-Dstrip=true`): debug info carries the builder's absolute paths into public binaries and makes their bytes
     // depend on where they were built. Off by default so local builds keep the symbols profilers and stack traces use.
-    const strip = b.option(bool, "strip", "Strip debug info and symbols from zpq and zpq-lambda (default false)") orelse false;
+    const strip_override = b.option(bool, "strip", "Strip zpq, zpq-lambda and the commit-tier artifacts (defaults to true only for the commit tier)");
+    const strip = strip_override orelse false;
 
     // A release candidate carries its tag in every version string (`--version`, `created_by`, profiles) so its output
     // is never mistaken for the final release's; tools/package_release.py derives it from the release tag.
@@ -178,7 +179,7 @@ pub fn build(b: *std.Build) void {
 
     addCrossMacos(b, cfg);
     addWasmCompile(b);
-    addTiers(b, cfg);
+    addTiers(b, cfg, strip_override);
 }
 
 /// The Macs a release ships for, at the minimum macOS tools/package_release.py builds them with.
@@ -202,7 +203,7 @@ fn addCrossMacos(b: *std.Build, cfg: Config) void {
     }
 }
 
-/// Build settings every artifact graph shares; only the optimize mode differs between graphs.
+/// Settings used to assemble an artifact graph at a given optimization mode.
 const Config = struct {
     target: std.Build.ResolvedTarget,
     fetch_prebuilt: bool,
@@ -215,6 +216,7 @@ const Config = struct {
     test_filters: []const []const u8,
     duckdb: []const u8,
     lambda_layout: std.Build.LazyPath,
+    fanout_cli: ?*std.Build.Step.Compile = null,
 };
 
 const UnitTest = struct { exe: *std.Build.Step.Compile, bin: []const u8, stage: []const u8 };
@@ -367,7 +369,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 
     const fanout_opts = b.addOptions();
     fanout_opts.addOptionPath("lambda_bin", lambda.getEmittedBin());
-    fanout_opts.addOptionPath("cli_bin", cli.getEmittedBin());
+    fanout_opts.addOptionPath("cli_bin", (cfg.fanout_cli orelse cli).getEmittedBin());
     fanout_opts.addOption([]const u8, "duckdb", cfg.duckdb);
     const fanout_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -422,11 +424,35 @@ fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, 
     exe.step.max_rss = @intFromFloat((if (arm) gib.aarch64 else gib.x86_64) * (1 << 30));
 }
 
+fn configureCommitArtifacts(safe: Artifacts, fast: Artifacts, strip: bool) void {
+    const host = @import("builtin");
+    const target = fast.cli.rootModuleTarget();
+    const measured_target = host.os.tag == .linux and host.cpu.arch == .x86_64 and
+        target.os.tag == .linux and target.cpu.arch == .x86_64;
+    // The shared library is another full LLVM build, including on symbolized reruns.
+    if (measured_target) fast.libzpq_shared.step.max_rss = @intFromFloat(6.8 * (1 << 30));
+    if (!strip) return;
+
+    // Leave shared dependency modules alone. The compile root selects stripping for its Zig translation unit.
+    const roots = [_]struct { exe: *std.Build.Step.Compile, gib: f64 }{
+        .{ .exe = safe.check, .gib = 3.4 },
+        .{ .exe = safe.core_tests, .gib = 4.9 },
+        .{ .exe = safe.lambda, .gib = 3.4 },
+        .{ .exe = safe.fanout_tests, .gib = 1.0 },
+        .{ .exe = fast.cli, .gib = 3.5 },
+        .{ .exe = fast.libzpq_shared, .gib = 3.2 },
+    };
+    for (roots) |root| {
+        root.exe.root_module.strip = true;
+        if (measured_target) root.exe.step.max_rss = @intFromFloat(root.gib * (1 << 30));
+    }
+}
+
 /// `zig build check -Dtier=edit|commit|full [-Dshard=NAME]`: the gates. Each stage runs through `zpq-check stage`,
 /// one after another, under its timeout, leaving a log and a receipt in zig-out/receipts; the last step's verdict
 /// passes only on a clean receipt for this SHA from every stage the tier names. The tiers build their own artifacts
 /// whatever -Doptimize says: a ReleaseSafe runner and core tests, a ReleaseFast CLI, and Debug units in full.
-fn addTiers(b: *std.Build, release_cfg: Config) void {
+fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     // The tiers hold every query to its expression program, so what they build carries the check.
     var cfg = release_cfg;
     cfg.expr_parity = true;
@@ -443,8 +469,15 @@ fn addTiers(b: *std.Build, release_cfg: Config) void {
     const clickbench = b.option([]const u8, "clickbench", "ClickBench partitions (sub1/, sub16/)") orelse
         b.fmt("{s}/bench/zpq-fair/data/clickbench", .{home});
 
-    const safe = artifacts(b, cfg, .ReleaseSafe);
+    // A trace is requested for its source frames. Explicit -Dstrip=false also keeps them for failure repros.
+    if (tier == .commit) cfg.strip = (strip_override orelse true) and
+        b.graph.environ_map.get("ZPQ_EXPR_PARITY_TRACE") == null;
     const fast = artifacts(b, cfg, .ReleaseFast);
+    var safe_cfg = cfg;
+    // Fanout compares the child CLI's answers. The full tier and standalone test-fanout exercise a ReleaseSafe CLI.
+    if (tier == .commit) safe_cfg.fanout_cli = fast.cli;
+    const safe = artifacts(b, safe_cfg, .ReleaseSafe);
+    if (tier == .commit) configureCommitArtifacts(safe, fast, cfg.strip);
     const runner = safe.check;
     const dir = "zig-out/receipts";
     const parquet_dir = b.graph.environ_map.get("ZPQ_TEST_PARQUET_DIR") orelse "zig-out";
@@ -602,6 +635,7 @@ fn addTiers(b: *std.Build, release_cfg: Config) void {
                 .root_source_file = entry,
                 .target = musl_target,
                 .optimize = .ReleaseSafe,
+                .strip = if (tier == .commit) cfg.strip else null,
                 .link_libc = true,
             }),
         });

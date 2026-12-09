@@ -275,6 +275,14 @@ The gates are build.zig steps; CI and the justfile call them.
 | full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the R fuzzer at a fixed seed, ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
 
+The commit tier strips its native executables and shared library. Run it with `-Dstrip=false` to reproduce a
+failure with symbolized stack traces. `ZPQ_EXPR_PARITY_TRACE=1` also keeps symbols in commit builds so the trace
+can name source frames. Edit and full tiers and standalone targets keep their existing symbol defaults.
+Commit fanout uses the ReleaseFast CLI shared with cases and the other commit stages. Full-tier `fanout-self` and
+`zig build test-fanout -Doptimize=ReleaseSafe` still run the ReleaseSafe CLI against the ReleaseSafe Lambda.
+In a 16 GiB Linux x86_64 scope, `zig build check -Dtier=commit -j4 --maxrss 16106127360` gives the
+build scheduler a 15 GiB reservation budget.
+
 For a canonical corruption/hardware recheck, `zig build check -Dtier=full -Dshard=canonical` runs fixtures and
 the canonical stage alone. This is a shard pass, not a full-tier pass.
 

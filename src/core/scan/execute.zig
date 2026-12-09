@@ -841,6 +841,7 @@ fn tryEarlyOwners(
     group_outputs: ?[]const BoundOutputColumn,
     n_workers: usize,
     t: Timings,
+    strings_after_fold: bool,
 ) !EarlyOwnerPhase {
     var string_record_path: ?RecordAdmission = null;
     if (explain) {
@@ -858,7 +859,7 @@ fn tryEarlyOwners(
             t,
             true,
         );
-    } else if (try inlineSharedStrings(
+    } else if (!strings_after_fold) if (try inlineSharedStrings(
         gpa,
         arena,
         args.*,
@@ -1214,7 +1215,14 @@ fn prepareAggregateWithMetas(
             }
         }
     }
-    const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t);
+    // A grouped string key the direct fold admits asks its selector before owner_strings: keys that barely repeat fold
+    // faster there than in owner_strings' one copy per key, and owner_strings answers whatever the fold declines.
+    const fold_layout = if (!explain and args.direct_hash_fold == .auto and group_by_keys != null)
+        try direct_hash_fold.admit(arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs)
+    else
+        null;
+    const strings_after_fold = if (fold_layout) |l| l.fast_mode == .one_str else false;
+    const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, strings_after_fold);
     if (!explain) if (early.answer) |result| return result;
     const string_record_path = early.string_path;
     const pair_record_path = early.pair_path;
@@ -1561,6 +1569,20 @@ fn prepareAggregateWithMetas(
             }
         }
     }
+    if (strings_after_fold) if (try inlineSharedStrings(
+        gpa,
+        arena,
+        args,
+        metas,
+        &plan,
+        work_items.items,
+        agg_calls,
+        group_by_keys,
+        group_outputs,
+        n_workers,
+        t,
+        false,
+    )) |result| return result;
     scan_plan.facts.probe_ranges = probe_facts.probe_ranges;
     scan_plan.facts.probe_bytes = probe_facts.probe_bytes;
     scan_plan.facts.probe_capped = probe_facts.probe_capped;

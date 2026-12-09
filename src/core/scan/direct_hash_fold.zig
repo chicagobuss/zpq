@@ -2975,12 +2975,19 @@ pub fn selectForAuto(
         }
     }
 
-    // A key that spills costs every partial a slab copy, which only a local table that folds rows together repays: with
-    // most sampled keys spilled and too few repeats to keep the table (`WorkerState.flush`), the incumbent keeps it.
+    // A key that spills costs every partial a slab copy. With most sampled keys spilled and too few local repeats to
+    // keep the table (`WorkerState.flush`: under 1.25 rows a group), each row pays one: no more than any route pays
+    // when keys barely repeat across the input, but many times what an incumbent that stores each key once pays when
+    // they do. n rows of the input's G groups repeat about n^2 / 2G times, so more repeats than 1.25 rows a group would
+    // give, by three standard deviations, mean the copies do not pay.
     const sampled: f64 = @floatFromInt(stats.sampled);
     if (stats.spilled * 2 > stats.sampled and lg * 5 > 4) {
-        dec.reason = "spilled_keys_unfolded";
-        return dec;
+        const repeats: f64 = @floatFromInt(stats.sampled - stats.distinct);
+        const expect = sampled * sampled * 1.25 / (2 * @as(f64, @floatFromInt(@max(1, est_sel))));
+        if (repeats > expect + 3 * @sqrt(expect)) {
+            dec.reason = "spilled_keys_unfolded";
+            return dec;
+        }
     }
 
     // Full live-peak funding check (worker tables + partitions + partials + merge peak <= 60% of available credit).

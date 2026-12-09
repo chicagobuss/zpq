@@ -55,6 +55,10 @@
     {
       "name": "g2spill",
       "copy": "COPY (SELECT 'spilled-unique-key-' || lpad(((i * 7919) % 3000017)::VARCHAR, 12, '0') AS s, ((i * 31) % 1000 - 500)::BIGINT AS v FROM range(3000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 200000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "g2repeat",
+      "copy": "COPY (SELECT 'repeated-long-group-key-' || lpad((hash(i) % 20011)::VARCHAR, 16, '0') AS s, ((i * 31) % 1000 - 500)::BIGINT AS v FROM range(2000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 250000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 1)"
     }
   ],
   "cases": [
@@ -569,6 +573,7 @@
     {"id": "direct-hash-fold:str-having", "fixture": "g2str", "cli": ["query", "--query", "SELECT s, count(*) AS c, sum(v) AS sv FROM '{path}' GROUP BY s HAVING count(*) > 100 ORDER BY s", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}, {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}], "oracle": {"compare": "ordered", "sql": "SELECT s, count(*) AS c, sum(v) AS sv FROM '{path}' GROUP BY s HAVING count(*) > 100 ORDER BY s", "took": ["direct_hash_fold"]}},
     {"id": "direct-hash-fold:str-blob-bytes", "fixture": "g2str", "cli": ["query", "--query", "SELECT b, count(*) AS c, sum(v) AS s FROM '{path}' GROUP BY b ORDER BY c DESC, s", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}, "took": ["direct_hash_fold"]}, {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "1"}}, {"jobs": 1, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}}, {"jobs": 16, "force": {"ZPQ_DIRECT_HASH_FOLD": "0"}}], "same": "non-UTF-8 BLOB keys (0xFF, NUL, a 30-byte spilled key, empty vs NULL): zpq prints them as base64 and DuckDB escaped, so the fold is held to the stock executor's bytes"},
     {"id": "direct-hash-fold:str-113-byte-keys-budget", "fixture": "g2long", "cli": ["query", "--query", "SELECT s, sum(d) AS t FROM '{path}' GROUP BY s ORDER BY s", "--summary=json"], "axes": [{"jobs": 1, "max_memory": "1500M", "took": ["direct_hash_fold"]}, {"jobs": 4, "max_memory": "1500M", "took": ["direct_hash_fold"]}, {"jobs": 16, "max_memory": "1500M", "took": ["direct_hash_fold"]}], "oracle": {"compare": "ordered", "sql": "SELECT s, fsum(d) AS t FROM '{path}' GROUP BY s ORDER BY s"}},
-    {"id": "direct-hash-fold:str-spilled-unique-declines", "fixture": "g2spill", "cli": ["query", "--query", "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s HAVING sum(v) > 498 ORDER BY s", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s HAVING sum(v) > 498 ORDER BY s", "avoided": ["direct_hash_fold"]}}
+    {"id": "direct-hash-fold:str-spilled-unique-folds", "fixture": "g2spill", "cli": ["query", "--query", "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s HAVING sum(v) > 498 ORDER BY s", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s HAVING sum(v) > 498 ORDER BY s", "took": ["direct_hash_fold"]}},
+    {"id": "direct-hash-fold:str-spilled-repeated-declines", "fixture": "g2repeat", "cli": ["query", "--query", "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s ORDER BY t DESC, s LIMIT 10", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "SELECT s, sum(v) AS t FROM '{path}' GROUP BY s ORDER BY t DESC, s LIMIT 10", "avoided": ["direct_hash_fold"]}}
   ]
 }

@@ -1273,7 +1273,7 @@ pub const ExactPlan = struct {
             var kids: [2]u32 = .{ no_kid, no_kid };
             switch (n.tag) {
                 .lit => switch (prog.attrs[n.aux].lit) {
-                    .str, .f64 => return null,
+                    .str, .f64, .bool_, .null_ => return null,
                     else => {},
                 },
                 .col => {
@@ -1499,7 +1499,7 @@ pub const ExactPlan = struct {
     ) Error!DecSide {
         _ = lookup;
         const l = self.leafOf(i);
-        if (l != null and l.? == .lit) {
+        if (l != null and l.? == .lit and l.?.lit != .null_) {
             const lit: ast.Expr = .{ .literal = l.?.lit };
             const one = try decColumnAt(a, try literalAsColumn(a, lit.literal, 1), lit, scale, null);
             return .{ .op = .{ .scalar = one.values[0] }, .nulls = null };
@@ -1641,7 +1641,8 @@ fn decOperandCached(
     scale: u8,
     plan: ?*ExactPlan,
 ) Error!DecSide {
-    if (e == .literal) {
+    // A NULL is not a scalar: it reads as the column of one null row, which carries the null layout.
+    if (e == .literal and e.literal != .null_) {
         const one = try decColumnAt(arena, try literalAsColumn(arena, e.literal, 1), e, scale, null);
         return .{ .op = .{ .scalar = one.values[0] }, .nulls = null };
     }

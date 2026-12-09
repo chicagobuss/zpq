@@ -868,7 +868,7 @@ pub const Builder = struct {
                 if (l == .i64) {
                     lit_min = @min(lit_min, l.i64);
                     lit_max = @max(lit_max, l.i64);
-                } else failed = true;
+                } else if (l != .null_) failed = true; // a NULL branch has no type of its own
             } else {
                 const t = self.P(i).int;
                 ty = if (typed) commonInt(ty, t) else t;
@@ -940,8 +940,12 @@ pub const Builder = struct {
                 p.dec = switch (l) {
                     .dec => |d| d.spec,
                     .i64 => |v| ast.Dec.ofInt(if (std.math.cast(i32, v) != null) 10 else 19),
+                    .bool_ => ast.Dec.ofInt(1),
+                    .null_ => ast.Dec.ofInt(10),
                     else => null,
                 };
+                p.nullable = l == .null_;
+                p.boolean = l == .bool_;
                 if (l == .i64) {
                     p.int = ast.IntType.ofValue(l.i64);
                     p.range = .{ .lo = l.i64, .hi = l.i64 };

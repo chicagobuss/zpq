@@ -2001,6 +2001,7 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     const math: ?ast.MathFn = if (func == .math) ast.MathFn.parse(name) else null;
     if (math) |m| if (args.len != m.arity()) return error.WrongArity;
     if (func == .coalesce) {
+        if (args.len < 2) return error.WrongArity;
         // A NULL argument is never the answer, and has no type of its own to join the others': coalesce reads the rest.
         const kept = try arena.alloc(*ast.Expr, args.len);
         var n: usize = 0;

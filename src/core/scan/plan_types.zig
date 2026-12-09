@@ -65,7 +65,6 @@ pub const Reason = enum {
     result_cut,
     result_cut_unordered,
     result_cut_secondary_keys,
-    result_cut_float,
     result_cut_unsupported,
     result_cut_fallible_payload,
     few_dictionary_entries,

@@ -80,13 +80,12 @@ pub fn resultCutReason(
         .key => return .result_cut_unsupported,
     };
     const call = calls[a];
-    if (call.result == .f64 or (call.result == .avg_f64 and
-        (call.arg == null or call.arg.?.typeOf() != .i64))) return .result_cut_float;
+    // A DOUBLE rank is cut only from final states: an order-sensitive plan merges ordered blocks into key-disjoint
+    // parts before any cut (`planAggregate`'s `use_blocks`), and unordered plans stopped above.
     const numeric = switch (call.func) {
         .count => call.result == .i64,
-        .sum, .min, .max => call.result == .i64 or call.result == .dec,
-        .avg => call.result == .avg_dec or (call.result == .avg_f64 and call.arg != null and
-            call.arg.?.typeOf() == .i64),
+        .sum, .min, .max => call.result == .i64 or call.result == .dec or call.result == .f64,
+        .avg => call.result == .avg_dec or (call.result == .avg_f64 and call.arg != null),
         else => false,
     };
     if (!numeric) return .result_cut_unsupported;
@@ -142,6 +141,9 @@ pub fn rankValue(acc: expr_agg.Accumulator, call: expr_agg.AggCall) !SortKey {
         else
             .none,
         .min_d, .max_d => |v| decimalRank(v, call),
+        // The values `materializeOne` shows, so the cut ranks as the answer's ORDER BY does (`sortKey`).
+        .sum_f => |v| if (v) |s| .{ .float = s.result() } else .none,
+        .min_f, .max_f => |v| if (v) |f| .{ .float = f } else .none,
         else => unreachable,
     };
 }
@@ -354,8 +356,8 @@ test "result cut SUM: planner reports every explicit fallback" {
     try testing.expectEqual(.result_cut_secondary_keys, resultCutReason(&outputs, &calls, secondary, false));
     try testing.expect(resultCut(&outputs, &calls, secondary, false) == null);
     calls[0].result = .f64;
-    try testing.expectEqual(.result_cut_float, resultCutReason(&outputs, &calls, order, false));
-    try testing.expect(resultCut(&outputs, &calls, order, false) == null);
+    try testing.expectEqual(.result_cut, resultCutReason(&outputs, &calls, order, false));
+    try testing.expectEqual(.result_cut_unordered, resultCutReason(&outputs, &calls, order, true));
     calls[0].result = .i64;
     const payload = [_]expr_agg.AggCall{
         calls[0], .{ .func = .sum, .arg = null, .where = null, .alias = "d", .result = .dec },

@@ -365,16 +365,18 @@ _TOKEN = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z_0-9$]*
 
 
 def case_twin_path() -> str:
-    """The case_cols fixture with every column DuckDB would fold into another spelled apart (`"K"` is `"K__up"`)."""
-    twin = CASE_FILE[:-len(".parquet")] + "_twin.parquet"
-    if not os.path.exists(twin):
-        t = pq.read_table(CASE_FILE)
-        names = t.column_names
-        t = t.rename_columns([n + "__up" if n != n.lower() and n.lower() in names else n for n in names])
-        tmp = f"{twin}.{os.getpid()}.tmp"
-        pq.write_table(t, tmp)
-        os.replace(tmp, twin)
-    return twin
+    """Where the twin of the case_cols fixture is: the fixture with every column DuckDB would fold into another spelled
+    apart (`"K"` is `"K__up"`). `make_case_twin` writes it, once, before any worker thread reads it."""
+    return CASE_FILE[:-len(".parquet")] + "_twin.parquet"
+
+
+def make_case_twin() -> None:
+    """Write the twin, replacing one an earlier run left. Called from the main thread before the workers start, so
+    they only read it: nothing is built, or half built, while they are at work."""
+    t = pq.read_table(CASE_FILE)
+    names = t.column_names
+    t = t.rename_columns([n + "__up" if n != n.lower() and n.lower() in names else n for n in names])
+    pq.write_table(t, case_twin_path())
 
 
 def duck_case_twin(sql: str) -> Optional[pa.Table]:
@@ -1853,6 +1855,7 @@ def self_test() -> None:
         saved_case, CASE_FILE = CASE_FILE, f"{d}/c.parquet"
         try:
             pq.write_table(pa.table({"k": [1, 1, 2], "K": [10, 20, 30], "id": [1, 2, 3]}), CASE_FILE)
+            make_case_twin()
 
             def case(sql: str, rows: List[tuple]) -> tuple:
                 out = b"".join(json.dumps({"K": r[0], "id": r[1]}).encode() + b"\n" for r in rows)
@@ -1860,6 +1863,10 @@ def self_test() -> None:
                                        RunResult(2, b"", "refused", "", "other"))[0:2]
 
             cq = f"SELECT \"K\", \"id\" FROM '{CASE_FILE}' WHERE \"k\" = 1 ORDER BY \"id\""
+            # The twin is written once, ahead of the workers: sixteen threads judging at once all read the whole file.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                got = list(pool.map(lambda _: case(cq, [(10, 1), (20, 2)]), range(64)))
+            assert got == [("refusal_to_answer", "ACCEPTED")] * 64, set(got)
             assert case(cq, [(10, 1), (20, 2)]) == ("refusal_to_answer", "ACCEPTED")
             assert case(cq, [(1, 1), (1, 2)])[1] == "P0"  # the lower-case k read as "K"
             assert case(cq, [(10, 1), (21, 2)])[1] == "P0"
@@ -1942,6 +1949,7 @@ def main() -> int:
     fix_dir = os.path.abspath(args.fixtures or os.path.join(args.out, "fixtures"))
     ensure_fixtures(fix_dir, 300)
     configure(fix_dir)
+    make_case_twin()
 
     global ORACLE, REWRITE
     ORACLE = args.oracle == "duckdb"

@@ -115,6 +115,8 @@ pub const CallMeta = struct {
     nullable: bool,
     /// Index into fast payload lanes (`0..1`) for `FastEntry`.
     fast_lane: u8 = 0xff,
+    /// Which of the DOUBLE entry's values (`Layout.f64_cols`) a DOUBLE call reads.
+    value: u1 = 0,
 };
 
 pub const Layout = struct {
@@ -129,8 +131,9 @@ pub const Layout = struct {
     /// A lane, or the DOUBLE value, that is an expression of the row (`sum(a * b)`): its column is a stand-in typed as
     /// the expression, and the batch's values come from evaluating it (`valueColumn`).
     lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null),
-    f64_col: ?expr_ast.ColRef = null,
-    f64_expr: ?expr_ast.Expr = null,
+    /// The DOUBLE entry's values: one, or two different columns or expressions (`F64Entry`'s `nv`).
+    f64_cols: [2]?expr_ast.ColRef = @splat(null),
+    f64_exprs: [2]?expr_ast.Expr = @splat(null),
     /// Some SUM lane needs i128 (`laneIsWide`).
     wide_lanes: bool = false,
     /// A NULL-able key or value, or a MIN/MAX lane: the general entry (`NumSpec`).
@@ -279,8 +282,8 @@ pub fn admit(
     var fast_lane_cols: [max_fast_lanes]expr_ast.ColRef = undefined;
     var has_f64_agg = false;
     var has_dec_agg = false;
-    var f64_col_opt: ?expr_ast.ColRef = null;
-    var f64_expr: ?expr_ast.Expr = null;
+    var f64_cols: [2]?expr_ast.ColRef = @splat(null);
+    var f64_exprs: [2]?expr_ast.Expr = @splat(null);
     var lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null);
     const rows_fit_fast = tally.rows < fast_row_limit;
     // Two non-NULL INT32 keys pack into one u64; any other two keys take the general or DOUBLE entry, whose two NULL
@@ -354,17 +357,20 @@ pub fn admit(
             else => return null,
         };
 
-        // The DOUBLE entry folds one value column; two expressions are never known to be one.
+        // The DOUBLE entry folds up to two value columns; two expressions are never known to be one.
         const f64_value = op == .sum_f or op == .avg_f or
             (op == .count_val and c.expr_type == .f64 and (c.physical_type == .DOUBLE or c.physical_type == .FLOAT));
         if (op == .sum_f or op == .avg_f) has_f64_agg = true;
+        var value: u1 = 0;
         if (f64_value) {
-            if (f64_col_opt) |prev| {
-                if (prev.col_idx != c.col_idx or expr != null) f64_fast_ok = false;
-            } else {
-                f64_col_opt = c;
-                f64_expr = expr;
-            }
+            for (f64_cols, f64_exprs, 0..) |prev, pe, vi| {
+                if (prev == null) {
+                    f64_cols[vi] = c;
+                    f64_exprs[vi] = expr;
+                } else if (prev.?.col_idx != c.col_idx or expr != null or pe != null) continue;
+                value = @intCast(vi);
+                break;
+            } else f64_fast_ok = false;
         } else {
             f64_fast_ok = false;
         }
@@ -414,10 +420,10 @@ pub fn admit(
                 fast_ok = false;
             }
         }
-        cm.* = .{ .op = op, .col = c, .nullable = nullable, .fast_lane = lane_idx };
+        cm.* = .{ .op = op, .col = c, .nullable = nullable, .fast_lane = lane_idx, .value = value };
     }
 
-    if (has_f64_agg and (!f64_fast_ok or f64_col_opt == null)) return null;
+    if (has_f64_agg and (!f64_fast_ok or f64_cols[0] == null)) return null;
     if (has_dec_agg and (!fast_ok or has_f64_agg)) return null;
     if (!has_f64_agg and !fast_ok) return null;
     const wide_lanes = args.direct_fold_wide or for (0..fast_lanes) |li| {
@@ -450,8 +456,8 @@ pub fn admit(
         .fast_lanes = fast_lanes,
         .fast_lane_cols = fast_lane_cols,
         .lane_exprs = lane_exprs,
-        .f64_col = if (has_f64_agg) f64_col_opt else null,
-        .f64_expr = if (has_f64_agg) f64_expr else null,
+        .f64_cols = if (has_f64_agg) f64_cols else @splat(null),
+        .f64_exprs = if (has_f64_agg) f64_exprs else @splat(null),
         .wide_lanes = wide_lanes,
         .general = !has_f64_agg and general,
         .lane_kinds = lane_kinds,
@@ -499,17 +505,18 @@ fn FastEntry(comptime Lane: type, comptime n_lanes: usize) type {
     };
 }
 
-fn F64Entry(comptime K: type) type {
+/// `nv` DOUBLE values per group, each its own count and Neumaier sum; one value keeps the 40-byte entry.
+fn F64Entry(comptime K: type, comptime nv: comptime_int) type {
     return extern struct {
         key: K,
         first_and_null: u32,
         count: u32,
-        agg_count: u32,
-        _pad: u32 = 0,
-        fsum: F64Sum,
+        agg_count: [nv]u32,
+        _pad: [nv % 2]u32 = @splat(0),
+        fsum: [nv]F64Sum,
     };
 }
-const FastF64Entry = F64Entry([1]u64);
+const FastF64Entry = F64Entry([1]u64, 1);
 
 /// A string key: up to `inline_str_bytes` bytes in place, else a pointer to its bytes: the batch's while a row is
 /// built, then its copy in the worker's slab pool once an entry keeps it (`ownKey`). The copies live until Phase 2
@@ -596,8 +603,9 @@ inline fn ownKey(pool: *SlabPool, e: anytype) !void {
 
 comptime {
     std.debug.assert(@sizeOf(FastEntry(i64, 2)) == 32 and @sizeOf(FastEntry(i128, 1)) == 32);
-    std.debug.assert(@sizeOf(FastF64Entry) == 40 and @sizeOf(F64Entry([2]u64)) == 48);
-    std.debug.assert(@sizeOf(StrKey) == 32 and @sizeOf(F64Entry(StrKey)) == 64);
+    std.debug.assert(@sizeOf(FastF64Entry) == 40 and @sizeOf(F64Entry([2]u64, 1)) == 48);
+    std.debug.assert(@sizeOf(StrKey) == 32 and @sizeOf(F64Entry(StrKey, 1)) == 64);
+    std.debug.assert(@sizeOf(F64Entry([1]u64, 2)) == 56);
 }
 
 /// Fixed-size 64 KiB slab bump pool backed by a ledger-charged allocator: eliminates `ArenaAllocator`'s 1.5x
@@ -1303,14 +1311,13 @@ fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, 
         .key => |k_idx| return fastKeyValue(layout, ep, k_idx),
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
+            const n = e.agg_count[cm.value];
+            const fs = e.fsum[cm.value];
             return switch (cm.op) {
                 .count_star => .{ .i = @intCast(e.count) },
-                .count_val => .{ .i = @intCast(e.agg_count) },
-                .sum_f => if (e.agg_count == 0) .null_val else .{ .f = e.fsum.result() },
-                .avg_f => if (e.agg_count == 0)
-                    .null_val
-                else
-                    .{ .f = e.fsum.result() / @as(f64, @floatFromInt(e.agg_count)) },
+                .count_val => .{ .i = @intCast(n) },
+                .sum_f => if (n == 0) .null_val else .{ .f = fs.result() },
+                .avg_f => if (n == 0) .null_val else .{ .f = fs.result() / @as(f64, @floatFromInt(n)) },
                 else => unreachable,
             };
         },
@@ -1465,11 +1472,13 @@ fn fastEntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulat
 
 fn fastF64EntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulator {
     const cm = layout.calls[ci];
+    const n = e.agg_count[cm.value];
+    const fs = e.fsum[cm.value];
     return switch (cm.op) {
         .count_star => .{ .count = e.count },
-        .count_val => .{ .count = e.agg_count },
-        .sum_f => .{ .sum_f = if (e.agg_count == 0) null else e.fsum },
-        .avg_f => .{ .avg = if (e.agg_count == 0) .{} else expr_agg.AvgState.fromFloat(e.fsum, e.agg_count) },
+        .count_val => .{ .count = n },
+        .sum_f => .{ .sum_f = if (n == 0) null else fs },
+        .avg_f => .{ .avg = if (n == 0) .{} else expr_agg.AvgState.fromFloat(fs, n) },
         else => unreachable,
     };
 }
@@ -1638,14 +1647,14 @@ fn NumSpec(comptime K: type) type {
     };
 }
 
-const F64Spec = F64SpecOf([1]u64);
+const F64Spec = F64SpecOf([1]u64, 1);
 
-fn F64SpecOf(comptime K: type) type {
+fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
     return struct {
         const Key = K;
         const n_keys = keyCount(K);
         const spills = K == StrKey;
-        const Entry = F64Entry(K);
+        const Entry = F64Entry(K, nv);
         const Chunks = OrderedChunkList(Entry, 64);
         /// Neumaier sums depend on merge order: partials fold in `(work_item, sub)` order, identical for every `-j`.
         const ordered = true;
@@ -1669,31 +1678,33 @@ fn F64SpecOf(comptime K: type) type {
         /// A row's DOUBLE value. A one-row entry merges exactly as `F64Sum.add` folds the value (`merge` adds `comp`
         /// only when nonzero), so rows and partials share `merge`.
         const Values = struct {
-            vcol: eval.Batch.Column,
+            vcols: [nv]eval.Batch.Column,
 
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
-                return .{ .vcol = try valueColumn(sb, lookup, scratch, layout.f64_col.?, layout.f64_expr) };
+                var v: Values = undefined;
+                for (&v.vcols, 0..) |*vc, i| vc.* = try valueColumn(sb, lookup, scratch, layout.f64_cols[i].?, layout.f64_exprs[i]);
+                return v;
             }
 
             inline fn row(v: Values, key: anytype, ord: u32, r: usize) !Entry {
-                const present = !expr_agg.isRowNull(v.vcol, r);
                 const keys = packKeys(K, key, ord);
-                return .{
-                    .key = keys[0],
-                    .first_and_null = keys[1],
-                    .count = 1,
-                    .agg_count = @intFromBool(present),
-                    .fsum = if (present) F64Sum.init(try readFloatVal(v.vcol, r)) else .{},
-                };
+                var e: Entry = .{ .key = keys[0], .first_and_null = keys[1], .count = 1, .agg_count = undefined, .fsum = undefined };
+                inline for (v.vcols, 0..) |vc, i| {
+                    const present = !expr_agg.isRowNull(vc, r);
+                    e.agg_count[i] = @intFromBool(present);
+                    e.fsum[i] = if (present) F64Sum.init(try readFloatVal(vc, r)) else .{};
+                }
+                return e;
             }
         };
         inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
             // Equal keys share their NULL bits, so the min of the packed words is the min ordinal with them.
             dst.first_and_null = @min(dst.first_and_null, src.first_and_null);
             dst.count += src.count;
-            if (src.agg_count == 0) return;
-            if (dst.agg_count == 0) dst.fsum = src.fsum else dst.fsum.merge(src.fsum);
-            dst.agg_count += src.agg_count;
+            inline for (0..nv) |i| if (src.agg_count[i] != 0) {
+                if (dst.agg_count[i] == 0) dst.fsum[i] = src.fsum[i] else dst.fsum[i].merge(src.fsum[i]);
+                dst.agg_count[i] += src.agg_count[i];
+            };
         }
     };
 }
@@ -1807,12 +1818,14 @@ fn Workers(comptime S: type) type {
     };
 }
 
-const SpecKind = enum { int, wide1, wide2, general, general2, str, f64, f64_2, str_f64 };
+const SpecKind = enum { int, wide1, wide2, general, general2, str, f64, f64_2, str_f64, f64v2, f64_2v2, str_f64v2 };
 
 fn specKind(layout: *const Layout) SpecKind {
     const two = layout.fast_mode == .two_u64 or layout.fast_mode == .two_u64_f64;
     const str = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
-    if (layout.fast_mode.isFloatFast()) return if (two) .f64_2 else if (str) .str_f64 else .f64;
+    if (layout.fast_mode.isFloatFast()) return if (layout.f64_cols[1] == null)
+        (if (two) .f64_2 else if (str) .str_f64 else .f64)
+    else if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2;
     if (layout.general) return if (two) .general2 else if (str) .str else .general;
     if (!layout.wide_lanes) return .int;
     return if (layout.fast_lanes == 1) .wide1 else .wide2;
@@ -1828,8 +1841,11 @@ fn Spec(comptime kind: SpecKind) type {
         .general2 => NumSpec([2]u64),
         .str => NumSpec(StrKey),
         .f64 => F64Spec,
-        .f64_2 => F64SpecOf([2]u64),
-        .str_f64 => F64SpecOf(StrKey),
+        .f64_2 => F64SpecOf([2]u64, 1),
+        .str_f64 => F64SpecOf(StrKey, 1),
+        .f64v2 => F64SpecOf([1]u64, 2),
+        .f64_2v2 => F64SpecOf([2]u64, 2),
+        .str_f64v2 => F64SpecOf(StrKey, 2),
     };
 }
 
@@ -1843,6 +1859,9 @@ const AnyWorkers = union(SpecKind) {
     f64: Workers(Spec(.f64)),
     f64_2: Workers(Spec(.f64_2)),
     str_f64: Workers(Spec(.str_f64)),
+    f64v2: Workers(Spec(.f64v2)),
+    f64_2v2: Workers(Spec(.f64_2v2)),
+    str_f64v2: Workers(Spec(.str_f64v2)),
 };
 
 const Phase2 = struct {
@@ -3910,19 +3929,19 @@ test "direct_hash_fold: DOUBLE rows folded as one-row partials match F64Sum.add 
                 .key = .{7},
                 .first_and_null = @intCast(i),
                 .count = 1,
-                .agg_count = @intFromBool(present),
-                .fsum = if (present) F64Sum.init(v) else .{},
+                .agg_count = .{@intFromBool(present)},
+                .fsum = .{if (present) F64Sum.init(v) else .{}},
             };
             if (got_init) try F64Spec.merge(&got, row) else got = row;
             got_init = true;
         }
         try testing.expectEqual(@as(u32, @intCast(len)), got.count);
         if (!seeded) {
-            try testing.expectEqual(@as(u32, 0), got.agg_count);
+            try testing.expectEqual(@as(u32, 0), got.agg_count[0]);
             continue;
         }
-        try testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.fsum.sum)));
-        try testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.fsum.comp)));
+        try testing.expectEqual(@as(u64, @bitCast(want.sum)), @as(u64, @bitCast(got.fsum[0].sum)));
+        try testing.expectEqual(@as(u64, @bitCast(want.comp)), @as(u64, @bitCast(got.fsum[0].comp)));
     }
 }
 

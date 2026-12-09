@@ -157,7 +157,7 @@ def hugeint_escape(cli, work):
         FROM range(30000) t(i)) TO '{source}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)""")
     for name, shape in HUGEINT_SHAPES.items():
         sql = shape.format(p=source)
-        want = con.execute(sql).fetch_arrow_table()
+        want = con.execute(sql).to_arrow_table()
         for env in ({}, {"ZPQ_DIRECT_HASH_FOLD": "1"}):
             out = subprocess.run([cli, "query", "--query", sql, "--format", "arrow"], capture_output=True,
                                  env={**os.environ, **env})

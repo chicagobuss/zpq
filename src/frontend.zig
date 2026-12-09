@@ -824,6 +824,11 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
             .{ in, causeName(diag) },
         ) else diagnosticPrint("zpq query: input file is not a valid Parquet file\n", .{}),
         error.AggSumOverflow => diagnosticPrint("zpq query: aggregate sum overflowed integer limits\n", .{}),
+        error.AggIntTooWide => diagnosticPrint(
+            "zpq query: a SUM over integers exceeds INT64 (AggIntTooWide), the type of its typed output;\n" ++
+                "use SUM(CAST(x AS DECIMAL(38,0))) for a wider result.\n",
+            .{},
+        ),
         error.OpenFailed => if (diag.input) |in|
             diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) })
         else

@@ -120,6 +120,62 @@ def union_null(cli, work):
             assert arrow.schema.field("x").nullable
 
 
+# SUM over integers is INT64 in typed output and refuses past it (AggIntTooWide); `SUM(CAST(x AS DECIMAL(38,0)))` is the
+# lossless escape, and answers as DuckDB does in every shape the engine runs a sum through.
+HUGEINT_SHAPES = {
+    "plain": "SELECT sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{p}'",
+    "cancel": "SELECT sum(CAST(c AS DECIMAL(38,0))) AS s, sum(CAST(v AS DECIMAL(38,0))) AS t FROM '{p}'",
+    "group": "SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{p}' GROUP BY g ORDER BY g",
+    "group-cancel": "SELECT g, sum(CAST(c AS DECIMAL(38,0))) AS s FROM '{p}' GROUP BY g ORDER BY g",
+    "group-wide": "SELECT id % 5000 AS k, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{p}' GROUP BY k ORDER BY k",
+    "cte": "WITH c AS (SELECT g, CAST(w AS DECIMAL(38,0)) AS d FROM '{p}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "derived": "SELECT sum(d) AS s FROM (SELECT CAST(w AS DECIMAL(38,0)) AS d FROM '{p}' WHERE g < 10)",
+    "union": "SELECT g, sum(d) AS s FROM (SELECT g, CAST(w AS DECIMAL(38,0)) AS d FROM '{p}' UNION ALL "
+             "SELECT g, CAST(v AS DECIMAL(38,0)) AS d FROM '{p}') GROUP BY g ORDER BY g",
+    "window": "SELECT id, sum(CAST(w AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{p}' WHERE id < 2000 ORDER BY id",
+    "window-running": "SELECT id, sum(CAST(c AS DECIMAL(38,0))) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s "
+                      "FROM '{p}' WHERE id < 200 ORDER BY id",
+    "nested": "WITH c AS (SELECT g, sum(CAST(w AS DECIMAL(38,0))) AS s FROM '{p}' GROUP BY g) SELECT sum(s) AS t, max(s) AS m FROM c",
+    "filter": "SELECT sum(CAST(w AS DECIMAL(38,0))) FILTER (WHERE g < 100) AS s FROM '{p}'",
+}
+
+
+def hugeint_escape(cli, work):
+    import duckdb
+
+    source = work / "hugeint.parquet"
+    con = duckdb.connect()
+    con.execute(f"""COPY (SELECT (i % 997)::INTEGER AS g, i::BIGINT AS id,
+        (CASE i % 3 WHEN 0 THEN 3000000000000000000 WHEN 1 THEN -2999999999999999999 ELSE i END)::BIGINT AS v,
+        (CASE WHEN i % 11 = 0 THEN NULL ELSE 4000000000000000000 END)::BIGINT AS w,
+        (CASE i % 4 WHEN 0 THEN 9000000000000000000 WHEN 1 THEN -9000000000000000000 WHEN 2 THEN 9000000000000000000
+                    ELSE -8999999999999999990 END)::BIGINT AS c
+        FROM range(30000) t(i)) TO '{source}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)""")
+    for name, shape in HUGEINT_SHAPES.items():
+        sql = shape.format(p=source)
+        want = con.execute(sql).fetch_arrow_table()
+        for env in ({}, {"ZPQ_DIRECT_HASH_FOLD": "1"}):
+            out = subprocess.run([cli, "query", "--query", sql, "--format", "arrow"], capture_output=True,
+                                 env={**os.environ, **env})
+            assert out.returncode == 0, (name, env, out.stderr)
+            got = pa.ipc.open_stream(out.stdout).read_all()
+            assert got.column_names == want.column_names, (name, got.column_names, want.column_names)
+            for field, ref in zip(got.schema, want.schema):
+                if pa.types.is_decimal(ref.type):
+                    assert field.type == ref.type, (name, env, field.name, field.type, ref.type)
+            for have, expect in zip(got.to_pylist(), want.to_pylist()):
+                for key, value in expect.items():
+                    if isinstance(value, float):
+                        assert abs(have[key] - value) <= abs(value) * 1e-12, (name, env, key, have[key], value)
+                    else:
+                        assert have[key] == value, (name, env, key, have[key], value)
+            assert got.num_rows == want.num_rows, (name, env, got.num_rows, want.num_rows)
+    # A SUM over integers past INT64 still refuses in typed output, naming the cast that does not.
+    refused = subprocess.run([cli, "query", "--query", f"SELECT sum(w) AS s FROM '{source}'", "--format", "arrow"],
+                             capture_output=True)
+    assert refused.returncode != 0 and b"DECIMAL(38,0)" in refused.stderr, refused.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True)
@@ -132,6 +188,7 @@ def main():
         smoke(args.cli, Path(tmp))
         alias_headers(args.cli, Path(tmp))
         union_null(args.cli, Path(tmp))
+        hugeint_escape(args.cli, Path(tmp))
         if args.wide:
             wide_batch(args.cli, Path(tmp))
         if args.lib:

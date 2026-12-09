@@ -2951,11 +2951,19 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
 }
 
 /// Whether the fold's live peak is funded: within 60% of the available credit, or within all of it when the
-/// incumbent's own estimate (`ScanPlan.group_bytes`, null where its state cannot be sized) is larger still. Declining
-/// on headroom must never hand the query to a route that needs more memory than the fold.
-fn peakFits(peak: u64, avail: u64, incumbent_bytes: ?u64) bool {
+/// incumbent's own estimate (`incumbentBytes`, null where none sizes it) is larger still. Declining on headroom must
+/// never hand the query to a route that needs more memory than the fold.
+/// The incumbent's group state as the plan sizes it: `group_bytes` prices the plain table's copies (or a dense
+/// domain), which only a plain table spends. A partitioned, sketched or first-keys table, and a string key that
+/// `owner_strings` answers in one shared table, hold far less, so those keep the margin.
+fn incumbentBytes(scan_plan: ScanPlan, layout: *const Layout) ?u64 {
+    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    return if (scan_plan.dispatch.strategy == .plain_hash and !str_key) scan_plan.group_bytes else null;
+}
+
+fn peakFits(peak: u64, avail: u64, incumbent_state: ?u64) bool {
     if (peak <= (avail *| 6) / 10) return true;
-    return peak <= avail and peak < (incumbent_bytes orelse 0);
+    return peak <= avail and peak < (incumbent_state orelse 0);
 }
 
 /// Auto route choice. An incumbent whose per-row state stays in cache keeps the query. Past cache, a probing
@@ -3049,9 +3057,10 @@ pub fn selectForAuto(
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
     const peak_workers: usize = if (dec.is_f64) 1 else eff_workers;
+    const incumbent_state = incumbentBytes(scan_plan, &layout);
     const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, peak_workers, work.len, .{});
     dec.est_live_peak = min_peak;
-    if (!peakFits(min_peak, avail, scan_plan.group_bytes)) {
+    if (!peakFits(min_peak, avail, incumbent_state)) {
         dec.reason = "insufficient_headroom";
         return dec;
     }
@@ -3066,7 +3075,7 @@ pub fn selectForAuto(
     const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (!dense_active and !str_key and readable) {
         const worst = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 1.0, peak_workers, work.len, .{});
-        if (peakFits(worst, avail, scan_plan.group_bytes)) {
+        if (peakFits(worst, avail, incumbent_state)) {
             dec.est_live_peak = worst;
             dec.use_direct = true;
             dec.reason = "incumbent_exceeds_cache";
@@ -3122,7 +3131,7 @@ pub fn selectForAuto(
         .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
     });
     dec.est_live_peak = est_peak;
-    if (!peakFits(est_peak, avail, scan_plan.group_bytes)) {
+    if (!peakFits(est_peak, avail, incumbent_state)) {
         dec.reason = "insufficient_headroom";
         return dec;
     }
@@ -3777,17 +3786,20 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     args.max_memory = 1 << 30;
     args.ledger = &probe;
     const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
-    const Margin = struct { incumbent: ?u64, reason: []const u8 };
+    // Only a plain table spends what `group_bytes` prices; a sketch's few cells keep the margin.
+    const Margin = struct { incumbent: ?u64, reason: []const u8, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
     for ([_]Margin{
         .{ .incumbent = null, .reason = "insufficient_headroom" },
         .{ .incumbent = worst, .reason = "insufficient_headroom" },
         .{ .incumbent = worst + 1, .reason = "incumbent_exceeds_cache" },
+        .{ .incumbent = worst *| 1000, .reason = "insufficient_headroom", .strategy = .sketch },
     }) |c| {
         var budget: core_memory.SharedBudget = .{ .limit = worst / 3 * 4 };
         args.max_memory = budget.limit;
         args.ledger = &budget;
         var with_incumbent = sp;
         with_incumbent.group_bytes = c.incumbent;
+        with_incumbent.dispatch.strategy = c.strategy;
         const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, with_incumbent, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4);
         try testing.expectEqualStrings(c.reason, dec.reason);
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));

@@ -265,5 +265,14 @@
     ],
     "evidence": "unavailable",
     "note": "registration only: the stage rewrites run in the CLI's and the service's multi-stage dispatch, which this in-process single-stage runner never reaches. The default against ZPQ_STAGE_REWRITE=0 is held to equal answers by the stage-rewrites stage (commit tier) and the r-fuzz stage (full tier)"
+  },
+  {
+    "name": "ZPQ_CD_REPEAT",
+    "off": "0",
+    "cases": [
+      "grouped-distinct:zipf:plain"
+    ],
+    "evidence": "unavailable",
+    "note": "the count-distinct pair owner's recent-record cache: on this zipf case it serves about 7,000 trial hits (ZPQ_CD_TRACE=1), none with it off; JSON and Parquet bytes must not change"
   }
 ]

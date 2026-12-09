@@ -1938,9 +1938,7 @@ pub fn run(
             core_memory.trimHeap();
             // A DOUBLE fold sums in its own tree, so a budget that refused it on several workers tries one, which every
             // -j and host runs alike, before the incumbent (another tree) takes the query: that one run decides.
-            if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and
-                @min(requested_workers, work.len) > 1)
-            {
+            if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and requested_workers > 1) {
                 const layout = try admit(caller_arena, attempt, metas, plan, work, calls, keys_opt, outputs_opt);
                 if (layout != null and layout.?.fast_mode.isFloatFast()) {
                     if (attempt.taken) |taken| {
@@ -2071,7 +2069,8 @@ fn runCharged(
             args,
             w,
             ledger,
-            requested_workers,
+            // Phase 2 merges on the workers Phase 1 ran on when serial, so one worker decides the whole run.
+            if (args.direct_fold_serial) 1 else requested_workers,
         ),
     };
     const total_flushes = merged.flushes;

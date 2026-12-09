@@ -186,6 +186,9 @@ const Case = struct {
     /// The type-contract row (`contract:<type>:<name>`) whose verdict this case asserts, where the scan for bare
     /// calls cannot see it (`verdicts.zig`).
     contract: ?[]const u8 = null,
+    /// Paths every point takes alike, each at all points or at none, without saying which: a route that must not
+    /// depend on `-j` or the host, where same bytes alone would pass two routes whose answers happen to agree.
+    took_alike: ?[]const []const u8 = null,
 };
 
 const Fixture = struct {
@@ -972,19 +975,29 @@ fn checkCase(
     };
     const out_path = try std.fmt.allocPrint(arena, "{s}/{s}-out.{s}", .{ run.work, key, extension });
     var first: ?Outcome = null;
+    var alike: u64 = 0;
     for (points, 0..) |point, i| {
         const got = try executeAt(run, arena, fixture, c, point, out_path);
-        if (point.took) |want| {
+        if (point.took != null or c.took_alike != null) {
             const stderr = if (got == .ok_cli) got.ok_cli.stderr else return try std.fmt.allocPrint(
                 arena,
                 "point {d}: path assertion requires a successful CLI summary",
                 .{i},
             );
             const input: verdict.Inputs = .{ .arena = arena, .io = run.io, .gpa = run.gpa, .oracle = run.oracle, .python = run.python, .work = run.work, .fixture = fixture, .stderr = stderr };
-            if (try verdict.missingPath(input, want)) |why| return try std.fmt.allocPrint(
+            if (try verdict.missingPath(input, point.took orelse &.{})) |why| return try std.fmt.allocPrint(
                 arena,
                 "point {d}: {s}",
                 .{ i, why },
+            );
+            var taken: u64 = 0;
+            for (c.took_alike orelse &.{}, 0..) |p, bit| {
+                if (try verdict.missingPath(input, &.{p}) == null) taken |= @as(u64, 1) << @intCast(bit);
+            }
+            if (i == 0) alike = taken else if (taken != alike) return try std.fmt.allocPrint(
+                arena,
+                "point {d} takes the paths {s} unlike point 0 (taken: {b} vs {b})",
+                .{ i, try std.mem.join(arena, ",", c.took_alike.?), taken, alike },
             );
         }
         if (first) |base| {

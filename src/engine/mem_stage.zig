@@ -792,19 +792,22 @@ pub fn tryLoadSimpleSelect(
     }
 
     const tbl = try store.gpa.create(MemTable);
-    errdefer store.gpa.destroy(tbl);
+    // Whatever way out leaves the table unpublished (an allocation that fails, or a refusal that returns `false`,
+    // which no `errdefer` sees) takes back what it holds, columns and their budget credit with it.
+    var unpublished = true;
+    defer if (unpublished) store.gpa.destroy(tbl);
     tbl.* = .{
         .gpa = store.gpa,
         .rows = total_rows,
-        .cols = try store.gpa.alloc(Column, ncols),
-        .elems = try store.gpa.alloc(schema.SchemaElement, ncols),
-        .decs = try store.gpa.dupe(?expr_ast.Dec, leaf_decs),
-        .names = try store.gpa.alloc([]const u8, ncols),
-        .owners = try store.gpa.alloc(*ColOwner, ncols),
+        .cols = &.{},
+        .elems = &.{},
+        .decs = &.{},
+        .names = &.{},
+        .owners = &.{},
         .meta_arena = std.heap.ArenaAllocator.init(store.gpa),
     };
     var owned_count: usize = 0;
-    errdefer {
+    defer if (unpublished) {
         for (tbl.owners[0..owned_count]) |o| o.release();
         store.gpa.free(tbl.cols);
         store.gpa.free(tbl.elems);
@@ -812,7 +815,12 @@ pub fn tryLoadSimpleSelect(
         store.gpa.free(tbl.names);
         store.gpa.free(tbl.owners);
         tbl.meta_arena.deinit();
-    }
+    };
+    tbl.cols = try store.gpa.alloc(Column, ncols);
+    tbl.elems = try store.gpa.alloc(schema.SchemaElement, ncols);
+    tbl.decs = try store.gpa.dupe(?expr_ast.Dec, leaf_decs);
+    tbl.names = try store.gpa.alloc([]const u8, ncols);
+    tbl.owners = try store.gpa.alloc(*ColOwner, ncols);
 
     const ma = tbl.meta_arena.allocator();
     const col_defs = try arena.alloc(?[]u32, ncols);
@@ -920,6 +928,7 @@ pub fn tryLoadSimpleSelect(
         // If any job failed (decode error or OOM), unwind cleanly and let the disk path produce exact diagnostics.
         for (jobs) |*j| {
             if (j.err != null) {
+                unpublished = false;
                 tbl.deinit();
                 return false;
             }
@@ -929,6 +938,7 @@ pub fn tryLoadSimpleSelect(
         for (0..ncols) |oi| {
             if (tbl.cols[oi] == .string) {
                 lane_load.mergeText(store.gpa, tbl.owners[oi].allocator(), tbl.cols[oi].string.values, jobs[oi * n_rgs ..][0..n_rgs], row_starts) catch {
+                    unpublished = false;
                     tbl.deinit();
                     return false;
                 };
@@ -938,11 +948,13 @@ pub fn tryLoadSimpleSelect(
     }
 
     opened.intact() catch {
+        unpublished = false;
         tbl.deinit();
         return false;
     };
 
     try store.put(dst_key, tbl);
+    unpublished = false;
     return true;
 }
 
@@ -1937,4 +1949,29 @@ test "mem_stage: string MIN/MAX winners and chunk scratch are charged to the led
     try t.expect(store.budget.peak.load(.monotonic) >= baseline + CHUNK_ROWS / 8);
     store.remove("none.parquet");
     try t.expectEqual(baseline, store.budget.used.load(.monotonic));
+}
+
+test "mem_stage: tryLoadSimpleSelect gives back every column and credit whichever allocation refuses" {
+    const t = std.testing;
+    const input = "ci/fixtures/parquet/nullable_mix.parquet";
+    std.Io.Dir.cwd().access(t.io, input, .{}) catch return error.SkipZigTest;
+    // One worker: the failing allocator counts without a lock. Each run refuses its `fail_index`-th allocation, so every
+    // `catch return false` of the load is reached in turn; the testing allocator then finds whatever was kept.
+    var fail_index: usize = 0;
+    var loaded = false;
+    while (fail_index < 2000) : (fail_index += 1) {
+        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
+        const gpa = failing.allocator();
+        var store = Store.init(gpa, 256 << 20);
+        defer store.deinit();
+        const ctx: engine_types.Context = .{ .gpa = gpa, .env = .empty, .io = t.io };
+        const got = tryLoadSimpleSelect(ctx, &store, "t", .{ .inputs = &.{input} }, 1) catch false;
+        try t.expectEqual(got, store.tables.count() == 1);
+        if (!got) try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+        if (!failing.has_induced_failure) {
+            loaded = got;
+            break;
+        }
+    }
+    try t.expect(loaded);
 }

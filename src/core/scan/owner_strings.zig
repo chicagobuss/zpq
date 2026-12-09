@@ -88,7 +88,9 @@ pub fn inlineSharedStrings(
         c.key_types = &key_types_cut;
         c.fixed_keys = false;
     }
-    if (!as_is and cut == null) return null;
+    // A key rank (`ResultCut.key_rank`) stays on the generic path, which cuts it too: this owner ranks by a count or
+    // value, its tie keys decoded from its own key bytes.
+    if (!as_is and (cut == null or cut.?.key_rank)) return null;
     const key = if (keys_opt) |keys| blk: {
         if (keys.len != 1) return null;
         for (calls) |call| {

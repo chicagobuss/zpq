@@ -17,7 +17,6 @@ const CountCut = scan_count_cut.CountCut;
 const keepCountTop = scan_count_cut.keepCountTop;
 const scan_rank_cut = @import("rank_cut.zig");
 const ResultCut = scan_rank_cut.ResultCut;
-const rankValue = scan_rank_cut.rankValue;
 const RankHeap = scan_rank_cut.RankHeap;
 const pushRank = scan_rank_cut.pushRank;
 const CutScratch = scan_rank_cut.CutScratch;
@@ -352,7 +351,7 @@ fn mergeResultCutInner(
         const first = gt.first.items[ref.group];
         if (gop.found) {
             const g = &groups.items[gop.value.*];
-            try g.rank.merge(rank, sa);
+            if (!cut.key_rank) try g.rank.merge(rank, sa);
             g.first = @min(g.first, first);
         } else {
             gop.value.* = @intCast(groups.items.len);
@@ -366,7 +365,7 @@ fn mergeResultCutInner(
     const k = @min(cut.k, groups.items.len);
     try heap.ensureTotalCapacity(sa, k);
     for (groups.items, 0..) |g, gi| {
-        const value = try rankValue(g.rank, calls[cut.a_idx]);
+        const value = try cut.rankOf(g.rank, calls);
         pushRank(&heap, sa, k, .{
             .value = value,
             .key = if (cut.tie_len > 0) g.key else &.{},
@@ -387,7 +386,7 @@ fn mergeResultCutInner(
         out_of[item.g] = @intCast(slots.items.len);
         slots.appendAssumeCapacity(.{ .key = g.key, .first = g.first, .idx = accs.items.len });
         for (calls, 0..) |call, i|
-            accs.appendAssumeCapacity(if (i == cut.a_idx) g.rank else expr_agg.Accumulator.init(call));
+            accs.appendAssumeCapacity(if (i == cut.a_idx and !cut.key_rank) g.rank else .init(call));
     }
     for (refs, group_of) |ref, gi| {
         const out = out_of[gi];
@@ -395,7 +394,9 @@ fn mergeResultCutInner(
         const dst = accs.items[slots.items[out].idx..][0..calls.len];
         var src_scratch: [16]expr_agg.Accumulator = undefined;
         const src = tables[ref.table].readGroup(@as(usize, ref.group), calls.len, &src_scratch);
-        for (dst, src, 0..) |*d, *src_acc, i| if (i != cut.a_idx) try mergeOwnedAccumulator(d, src_acc, gpa);
+        for (dst, src, 0..) |*d, *src_acc, i| {
+            if (i != cut.a_idx or cut.key_rank) try mergeOwnedAccumulator(d, src_acc, gpa);
+        }
     }
 }
 

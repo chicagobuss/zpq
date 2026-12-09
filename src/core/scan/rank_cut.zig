@@ -42,11 +42,19 @@ pub const ResultCut = struct {
     descending: bool = true,
     nulls_first: bool = false,
     ranking_first: bool = false,
+    /// The ORDER BY starts with a group key: every order key is a tie key, `a_idx` ranks nothing, and its state
+    /// merges as any payload's.
+    key_rank: bool = false,
     tie_len: u8 = 0,
     tie_keys: [max_tie_keys]TieKey = undefined,
     key_types: []const KeyType = &.{},
     fixed_keys: bool = false,
     memory: ?std.mem.Allocator = null,
+
+    /// The rank of `acc`, `a_idx`'s state; none under a key rank, whose order is all in the tie keys.
+    pub fn rankOf(self: ResultCut, acc: expr_agg.Accumulator, calls: []const expr_agg.AggCall) !SortKey {
+        return if (self.key_rank) .none else rankValue(acc, calls[self.a_idx]);
+    }
 
     pub fn rankContext(self: ResultCut) RankContext {
         return .{
@@ -69,6 +77,19 @@ pub fn resultCutReason(
     if (countCut(outputs, calls, order) != null) return .result_cut;
     if (unordered) return .result_cut_unordered;
     if (order.keys.len == 0 or order.keys.len > 1 + max_tie_keys) return .result_cut_secondary_keys;
+    if (order.keys[0].column < outputs.len and outputs[order.keys[0].column].source == .key) {
+        // A group key first: the keys alone rank, the first-row ordinal breaking ties, as the answer's ORDER BY.
+        if (order.keys.len > max_tie_keys or calls.len == 0 or calls[0].func == .count_distinct)
+            return .result_cut_unsupported;
+        for (order.keys) |ok| {
+            if (ok.column >= outputs.len) return .result_cut_secondary_keys;
+            const out = outputs[ok.column];
+            if (out.source != .key or out.derived != null) return .result_cut_secondary_keys;
+        }
+        for (calls) |payload| if (payload.result == .avg_dec or (payload.result == .dec and payload.func == .sum))
+            return .result_cut_fallible_payload;
+        return .result_cut;
+    }
     for (order.keys[1..]) |ok| {
         if (ok.column >= outputs.len) return .result_cut_secondary_keys;
         const out = outputs[ok.column];
@@ -106,21 +127,24 @@ pub fn resultCut(
     if (countCut(outputs, calls, order)) |c| return .{ .a_idx = c.a_idx, .k = c.k };
     const limit = order.limit orelse return null;
     if (order.keys.len == 0 or resultCutReason(outputs, calls, order, unordered) != .result_cut) return null;
+    const key_rank = outputs[order.keys[0].column].source == .key;
     var cut: ResultCut = .{
-        .a_idx = outputs[order.keys[0].column].source.agg,
+        .a_idx = if (key_rank) 0 else outputs[order.keys[0].column].source.agg,
         .k = std.math.cast(usize, order.offset +| limit) orelse return null,
         .descending = order.keys[0].descending,
         .nulls_first = order.keys[0].nulls_first,
         .ranking_first = true,
+        .key_rank = key_rank,
     };
-    for (order.keys[1..], 0..) |ok, ti| {
+    const ties = if (key_rank) order.keys else order.keys[1..];
+    for (ties, 0..) |ok, ti| {
         cut.tie_keys[ti] = .{
             .key_idx = outputs[ok.column].source.key,
             .descending = ok.descending,
             .nulls_first = ok.nulls_first,
         };
     }
-    cut.tie_len = @intCast(order.keys.len - 1);
+    cut.tie_len = @intCast(ties.len);
     return cut;
 }
 
@@ -287,7 +311,7 @@ fn rankLimitGroups(
     try heap.ensureTotalCapacity(sa, k);
     for (0..table.groupCount()) |g| {
         // Validate every rank, including losers and LIMIT 0, before dropping groups.
-        const value = try rankValue(table.readAcc(g, cut.a_idx, calls.len), calls[cut.a_idx]);
+        const value = try cut.rankOf(table.readAcc(g, cut.a_idx, calls.len), calls);
         pushRank(&heap, sa, k, .{
             .value = value,
             .key = if (cut.tie_len > 0) table.keyAt(g) else &.{},
@@ -315,7 +339,7 @@ pub fn keepResultTop(
     defer heap.deinit(ma);
     try heap.ensureTotalCapacity(ma, cut.k);
     for (slots.items, 0..) |s, i| pushRank(&heap, ma, cut.k, .{
-        .value = try rankValue(accs.items[s.idx + cut.a_idx], calls[cut.a_idx]),
+        .value = try cut.rankOf(accs.items[s.idx + cut.a_idx], calls),
         .key = if (cut.tie_len > 0) s.key else &.{},
         .first = s.first,
         .g = @intCast(i),

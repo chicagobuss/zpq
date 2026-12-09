@@ -520,15 +520,25 @@ LpNode *lp_make_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name) {
 }
 
 LpNode *lp_make_try_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name) {
-    static const char marker[] = "zpq_try_";
     LpNode *n = lp_make_cast(ctx, expr, type_name);
-    if (!n || !n->u.cast.type_name) return n;
-    size_t len = strlen(n->u.cast.type_name);
-    char *marked = (char *)arena_zeroalloc(ctx->arena, sizeof(marker) + len);
-    if (!marked) return NULL;
-    memcpy(marked, marker, sizeof(marker) - 1);
-    memcpy(marked + sizeof(marker) - 1, n->u.cast.type_name, len);
-    n->u.cast.type_name = marked;
+    if (n) n->u.cast.is_try = 1;
+    return n;
+}
+
+LpNode *lp_make_named_call(LpParseContext *ctx, LpToken *at, const char *name, LpNode *a, LpNode *b, LpNode *c) {
+    LpNodeList args = lp_list_new();
+    lp_list_append(ctx, &args, a);
+    lp_list_append(ctx, &args, b);
+    if (c) lp_list_append(ctx, &args, c);
+    LpToken called = *at;
+    if (name) {
+        called.z = name;
+        called.n = (unsigned int)strlen(name);
+    }
+    LpNode *n = lp_make_function(ctx, &called, &args, 0);
+    if (n && a) node_pos_node(n, a);
+    /* strpos and date_part stand for a keyword form DuckDB names as written; substring's name is the same either way. */
+    if (n && name) n->u.function.keyword_form = 1;
     return n;
 }
 
@@ -1893,6 +1903,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
             LE(a->u.function.args, b->u.function.args);
             IE(a->u.function.distinct, b->u.function.distinct);
             IE(a->u.function.is_ctime_kw, b->u.function.is_ctime_kw);
+            IE(a->u.function.keyword_form, b->u.function.keyword_form);
             LE(a->u.function.order_by, b->u.function.order_by);
             NE(a->u.function.filter, b->u.function.filter);
             NE(a->u.function.over, b->u.function.over);
@@ -1901,6 +1912,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
         case LP_EXPR_CAST:
             NE(a->u.cast.expr, b->u.cast.expr);
             SE(a->u.cast.type_name, b->u.cast.type_name);
+            if (a->u.cast.is_try != b->u.cast.is_try) return 0;
             break;
 
         case LP_EXPR_COLLATE:
@@ -2760,6 +2772,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
             n->u.function.args = CL(node->u.function.args);
             n->u.function.distinct = node->u.function.distinct;
             n->u.function.is_ctime_kw = node->u.function.is_ctime_kw;
+            n->u.function.keyword_form = node->u.function.keyword_form;
             n->u.function.order_by = CL(node->u.function.order_by);
             n->u.function.filter = CN(node->u.function.filter);
             n->u.function.over = CN(node->u.function.over);
@@ -2768,6 +2781,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
         case LP_EXPR_CAST:
             n->u.cast.expr = CN(node->u.cast.expr);
             n->u.cast.type_name = CS(node->u.cast.type_name);
+            n->u.cast.is_try = node->u.cast.is_try;
             break;
 
         case LP_EXPR_COLLATE:

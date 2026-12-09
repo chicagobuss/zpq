@@ -793,264 +793,6 @@ fn aliasText(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, allocator, raw[1 .. raw.len - 1], &.{ close, close }, &.{close});
 }
 
-/// A text rewrite that recurses on the calls it rewrites (`what`) may go `sql_setops.max_nesting` levels deep, as far as the
-/// parser reads; past it the query is refused, by name.
-fn nested(level: usize, what: []const u8) error{QueryTooDeep}!void {
-    if (level < sql_setops.max_nesting) return;
-    diagnosticPrint("sql: {s} nest deeper than zpq reads: more than {d} levels\n", .{ what, sql_setops.max_nesting });
-    return error.QueryTooDeep;
-}
-
-/// `sql` with every `position(needle IN text)` written `strpos(text, needle)`, which it means. The `IN` that splits the call is
-/// the first outside nested parentheses and quotes; quoted text is left as it is. `level` counts the calls around `sql`.
-fn positionAsStrpos(allocator: std.mem.Allocator, sql: []const u8, level: usize) ![:0]u8 {
-    try nested(level, "POSITION calls");
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < sql.len) {
-        const ch = sql[i];
-        if (ch == '\'' or ch == '"') {
-            const end = sql_setops.quotedEnd(sql, i);
-            try out.appendSlice(allocator, sql[i..end]);
-            i = end;
-            continue;
-        }
-        if (sql_setops.startsWord(sql, i)) {
-            const w = sql_setops.wordAt(sql, i);
-            if (sql_setops.eql(w, "position")) rewrite: {
-                var open = i + w.len;
-                while (open < sql.len and std.ascii.isWhitespace(sql[open])) open += 1;
-                if (open >= sql.len or sql[open] != '(') break :rewrite;
-                // The call's closing parenthesis, and the first IN at its own level.
-                var depth: usize = 0;
-                var split: ?usize = null;
-                var k = open;
-                var close: ?usize = null;
-                while (k < sql.len) {
-                    const at = sql[k];
-                    if (at == '\'' or at == '"') {
-                        k = sql_setops.quotedEnd(sql, k);
-                        continue;
-                    }
-                    if (at == '(') depth += 1;
-                    if (at == ')') {
-                        depth -= 1;
-                        if (depth == 0) {
-                            close = k;
-                            break;
-                        }
-                    }
-                    if (depth == 1 and split == null and sql_setops.startsWord(sql, k)) {
-                        const word = sql_setops.wordAt(sql, k);
-                        if (sql_setops.eql(word, "in")) split = k;
-                        k += word.len;
-                        continue;
-                    }
-                    k += 1;
-                }
-                const close_at = close orelse break :rewrite;
-                const split_at = split orelse break :rewrite;
-                const needle = try positionAsStrpos(allocator, sql[open + 1 .. split_at], level + 1);
-                defer allocator.free(needle);
-                const text = try positionAsStrpos(allocator, sql[split_at + 2 .. close_at], level + 1);
-                defer allocator.free(text);
-                try out.print(allocator, "strpos({s}, {s})", .{ std.mem.trim(u8, text, " \t\r\n"), std.mem.trim(u8, needle, " \t\r\n") });
-                i = close_at + 1;
-                continue;
-            }
-            try out.appendSlice(allocator, w);
-            i += w.len;
-            continue;
-        }
-        try out.append(allocator, ch);
-        i += 1;
-    }
-    return out.toOwnedSliceSentinel(allocator, 0);
-}
-
-/// `sql` with every `EXTRACT(part FROM x)` written `date_part('part', x)`, which is what it means (DuckDB's own
-/// rewrite) and the call form liteparser's grammar has; quoted text is left as it is.
-fn extractAsDatePart(allocator: std.mem.Allocator, sql: []const u8) ![:0]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    const word = struct {
-        fn isByte(ch: u8) bool {
-            return std.ascii.isAlphanumeric(ch) or ch == '_';
-        }
-        fn end(src: []const u8, from: usize) usize {
-            var j = from;
-            while (j < src.len and isByte(src[j])) j += 1;
-            return j;
-        }
-        fn skipSpace(src: []const u8, from: usize) usize {
-            var j = from;
-            while (j < src.len and std.ascii.isWhitespace(src[j])) j += 1;
-            return j;
-        }
-    };
-    var i: usize = 0;
-    while (i < sql.len) {
-        const ch = sql[i];
-        if (ch == '\'' or ch == '"') {
-            // A quoted span, its doubled quotes included, copies through whole.
-            var j = i + 1;
-            while (j < sql.len) : (j += 1) if (sql[j] == ch) {
-                if (j + 1 < sql.len and sql[j + 1] == ch) j += 1 else break;
-            };
-            const stop = @min(j + 1, sql.len);
-            try out.appendSlice(allocator, sql[i..stop]);
-            i = stop;
-            continue;
-        }
-        if (!word.isByte(ch)) {
-            try out.append(allocator, ch);
-            i += 1;
-            continue;
-        }
-        const w_end = word.end(sql, i);
-        if (i == 0 or !word.isByte(sql[i - 1])) if (std.ascii.eqlIgnoreCase(sql[i..w_end], "extract")) {
-            const open = word.skipSpace(sql, w_end);
-            if (open < sql.len and sql[open] == '(') {
-                // The part is a word, or one quoted as a string or a name (`EXTRACT('year' FROM d)`).
-                var p_start = word.skipSpace(sql, open + 1);
-                const quote: ?u8 = if (p_start < sql.len and (sql[p_start] == '\'' or sql[p_start] == '"'))
-                    sql[p_start]
-                else
-                    null;
-                if (quote != null) p_start += 1;
-                var p_end = word.end(sql, p_start);
-                if (quote) |q| p_end = if (p_end < sql.len and sql[p_end] == q) p_end + 1 else p_start;
-                const from = word.skipSpace(sql, p_end);
-                const from_end = word.end(sql, from);
-                const part = sql[p_start .. p_end - @intFromBool(quote != null and p_end > p_start)];
-                if (part.len > 0 and from > p_end and std.ascii.eqlIgnoreCase(sql[from..from_end], "from") and
-                    from_end < sql.len and !word.isByte(sql[from_end]))
-                {
-                    try out.print(allocator, "date_part('{s}', ", .{part});
-                    i = word.skipSpace(sql, from_end);
-                    continue;
-                }
-            }
-        };
-        try out.appendSlice(allocator, sql[i..w_end]);
-        i = w_end;
-    }
-    return out.toOwnedSliceSentinel(allocator, 0);
-}
-
-/// Words that end an operand of `//` rather than being one.
-fn endsOperand(word: []const u8) bool {
-    const words = [_][]const u8{
-        "and",  "or",    "not",   "in", "is",     "like",  "ilike", "between", "case", "when", "then",     "else",  "end", "select",
-        "from", "where", "group", "by", "having", "order", "limit", "offset",  "on",   "as",   "distinct", "union",
-    };
-    for (words) |w| if (std.ascii.eqlIgnoreCase(word, w)) return true;
-    return false;
-}
-
-fn isNameByte(ch: u8) bool {
-    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$';
-}
-
-fn skipSpacesBack(buf: []const u8, end: usize) usize {
-    var k = end;
-    while (k > 0 and std.ascii.isWhitespace(buf[k - 1])) k -= 1;
-    return k;
-}
-
-/// The start of the quoted text that ends at `buf[end - 1]` (a quote), a doubled quote inside it being one character.
-fn quotedBack(buf: []const u8, end: usize) ?usize {
-    const q = buf[end - 1];
-    var k = end - 1;
-    while (k > 0) {
-        k -= 1;
-        if (buf[k] != q) continue;
-        if (k > 0 and buf[k - 1] == q) {
-            k -= 1;
-            continue;
-        }
-        return k;
-    }
-    return null;
-}
-
-/// The name (a word, or quoted segments joined by dots) that ends at `end`, as its start; null if none or a keyword.
-fn nameBack(buf: []const u8, end: usize) ?usize {
-    var k = end;
-    while (true) {
-        if (k == 0) break;
-        if (buf[k - 1] == '"') {
-            k = quotedBack(buf, k) orelse return null;
-        } else if (isNameByte(buf[k - 1])) {
-            while (k > 0 and isNameByte(buf[k - 1])) k -= 1;
-        } else break;
-        if (k > 0 and buf[k - 1] == '.') k -= 1 else break;
-    }
-    if (k == end) return null;
-    if (endsOperand(buf[k..end])) return null;
-    return k;
-}
-
-/// The start of the operand that ends at `end`: a name or number, a quoted text, or a group or call, whose
-/// parentheses are matched backward.
-fn atomBack(buf: []const u8, end: usize) ?usize {
-    if (end == 0) return null;
-    switch (buf[end - 1]) {
-        ')' => {
-            var depth: usize = 0;
-            var quote: u8 = 0;
-            var k = end;
-            while (k > 0) {
-                k -= 1;
-                const ch = buf[k];
-                if (quote != 0) {
-                    if (ch == quote) quote = 0;
-                    continue;
-                }
-                switch (ch) {
-                    '\'', '"' => quote = ch,
-                    ')' => depth += 1,
-                    '(' => {
-                        depth -= 1;
-                        if (depth == 0) return nameBack(buf, k) orelse k;
-                    },
-                    else => {},
-                }
-            }
-            return null;
-        },
-        '\'' => return quotedBack(buf, end),
-        else => return nameBack(buf, end),
-    }
-}
-
-/// Whether the sign just before `at` is a unary one: nothing, an operator or a keyword comes before it.
-fn signIsUnary(buf: []const u8, at: usize) bool {
-    const k = skipSpacesBack(buf, at);
-    if (k == 0) return true;
-    if (std.mem.indexOfScalar(u8, "(,*/%+-=<>|&^!", buf[k - 1]) != null) return true;
-    var w = k;
-    while (w > 0 and isNameByte(buf[w - 1])) w -= 1;
-    return w < k and endsOperand(buf[w..k]);
-}
-
-/// Where the left operand of a `//` that follows `buf` starts: the chain of operands joined by `*`, `/` and `%` (and
-/// the sign of its first), which `//` shares its level and left-to-right reading with. Null if there is none.
-fn leftOperandStart(buf: []const u8) ?usize {
-    var p = skipSpacesBack(buf, buf.len);
-    while (true) {
-        p = atomBack(buf, p) orelse return null;
-        const k = skipSpacesBack(buf, p);
-        if (k > 0 and (buf[k - 1] == '-' or buf[k - 1] == '+') and signIsUnary(buf, k - 1)) p = k - 1;
-        const o = skipSpacesBack(buf, p);
-        if (o == 0 or std.mem.indexOfScalar(u8, "*/%", buf[o - 1]) == null) return p;
-        // An operator of the chain; a second slash before it is a `//` that was not rewritten.
-        if (buf[o - 1] == '/' and o > 1 and buf[o - 2] == '/') return null;
-        p = skipSpacesBack(buf, o - 1);
-    }
-}
-
 /// The end of the quoted text that starts at `sql[at]`.
 fn quotedForward(sql: []const u8, at: usize) ?usize {
     const q = sql[at];
@@ -1064,160 +806,6 @@ fn quotedForward(sql: []const u8, at: usize) ?usize {
         return k + 1;
     }
     return null;
-}
-
-/// The end of the group whose `(` is `sql[at]`.
-fn groupForward(sql: []const u8, at: usize) ?usize {
-    var depth: usize = 0;
-    var k = at;
-    while (k < sql.len) {
-        switch (sql[k]) {
-            '\'', '"' => k = quotedForward(sql, k) orelse return null,
-            '(' => {
-                depth += 1;
-                k += 1;
-            },
-            ')' => {
-                depth -= 1;
-                k += 1;
-                if (depth == 0) return k;
-            },
-            else => k += 1,
-        }
-    }
-    return null;
-}
-
-/// The end of the right operand of a `//` whose operator ends at `from`: one optionally signed operand.
-fn rightOperandEnd(sql: []const u8, from: usize) ?usize {
-    var k = from;
-    while (k < sql.len and std.ascii.isWhitespace(sql[k])) k += 1;
-    if (k < sql.len and (sql[k] == '-' or sql[k] == '+')) {
-        k += 1;
-        while (k < sql.len and std.ascii.isWhitespace(sql[k])) k += 1;
-    }
-    if (k >= sql.len) return null;
-    switch (sql[k]) {
-        '(' => return groupForward(sql, k),
-        '\'', '"' => {
-            var e = quotedForward(sql, k) orelse return null;
-            // Quoted segments joined by dots, then a call's arguments.
-            while (e < sql.len and sql[e] == '.' and e + 1 < sql.len and sql[e + 1] == '"') e = quotedForward(sql, e + 1) orelse return null;
-            return if (e < sql.len and sql[e] == '(') groupForward(sql, e) else e;
-        },
-        else => {
-            const start = k;
-            while (k < sql.len and (isNameByte(sql[k]) or sql[k] == '.')) k += 1;
-            if (k == start or endsOperand(sql[start..k])) return null;
-            // A signed exponent: `1e-3`.
-            if (std.ascii.isDigit(sql[start]) and k + 1 < sql.len and (sql[k - 1] == 'e' or sql[k - 1] == 'E') and
-                (sql[k] == '-' or sql[k] == '+') and std.ascii.isDigit(sql[k + 1]))
-            {
-                k += 1;
-                while (k < sql.len and std.ascii.isDigit(sql[k])) k += 1;
-            }
-            return if (k < sql.len and sql[k] == '(') groupForward(sql, k) else k;
-        },
-    }
-}
-
-/// `sql` with the keyword form of `substring` written as the call DuckDB reads it as: `substring(x FROM a FOR b)` is
-/// `substring(x, a, b)`, `substring(x FROM a)` is `substring(x, a)` and `substring(x FOR b)` is `substring(x, 1, b)`.
-/// Only a keyword that sits directly in the call's own parentheses counts (not one in a nested call or subquery) and
-/// quoted text is left as it is. One pass with its own stack, so a deeply nested query costs no recursion.
-fn substringKeywords(allocator: std.mem.Allocator, sql: []const u8) ![:0]u8 {
-    const Frame = struct {
-        /// This paren opens a `substring(` call.
-        call: bool,
-        /// A comma or a keyword was already written in it: the call is a plain argument list, or has its FROM.
-        comma: bool = false,
-        from: bool = false,
-        /// A keyword was rewritten, so a comma after it makes a form DuckDB refuses.
-        rewrote: bool = false,
-    };
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var frames: std.ArrayList(Frame) = .empty;
-    defer frames.deinit(allocator);
-    const isWord = struct {
-        fn at(ch: u8) bool {
-            return std.ascii.isAlphanumeric(ch) or ch == '_';
-        }
-    }.at;
-    var i: usize = 0;
-    var last_word: []const u8 = "";
-    while (i < sql.len) {
-        const ch = sql[i];
-        if (ch == '\'' or ch == '"') {
-            var j = i + 1;
-            while (j < sql.len) : (j += 1) if (sql[j] == ch) {
-                if (j + 1 < sql.len and sql[j + 1] == ch) j += 1 else break;
-            };
-            const stop = @min(j + 1, sql.len);
-            try out.appendSlice(allocator, sql[i..stop]);
-            i = stop;
-            last_word = "";
-            continue;
-        }
-        if (isWord(ch)) {
-            var j = i;
-            while (j < sql.len and isWord(sql[j])) j += 1;
-            const text = sql[i..j];
-            const top: ?*Frame = if (frames.items.len == 0) null else blk: {
-                const innermost = &frames.items[frames.items.len - 1];
-                break :blk if (innermost.call) innermost else null;
-            };
-            if (top) |f| if (!f.comma and std.ascii.eqlIgnoreCase(text, "from") and !f.from) {
-                f.from = true;
-                f.rewrote = true;
-                try out.appendSlice(allocator, ",");
-                i = j;
-                last_word = "";
-                continue;
-            } else if (!f.comma and std.ascii.eqlIgnoreCase(text, "for") and !f.rewrote) {
-                // No FROM before it: the start is 1.
-                f.rewrote = true;
-                try out.appendSlice(allocator, ", 1,");
-                i = j;
-                last_word = "";
-                continue;
-            } else if (!f.comma and std.ascii.eqlIgnoreCase(text, "for") and f.from) {
-                try out.appendSlice(allocator, ",");
-                f.rewrote = true;
-                i = j;
-                last_word = "";
-                continue;
-            };
-            try out.appendSlice(allocator, text);
-            last_word = text;
-            i = j;
-            continue;
-        }
-        switch (ch) {
-            '(' => {
-                try frames.append(allocator, .{ .call = std.ascii.eqlIgnoreCase(last_word, "substring") });
-                last_word = "";
-            },
-            ')' => {
-                _ = frames.pop();
-                last_word = "";
-            },
-            ',' => {
-                if (frames.items.len > 0 and frames.items[frames.items.len - 1].call) {
-                    const f = &frames.items[frames.items.len - 1];
-                    // A comma after a rewritten keyword is a form DuckDB refuses: leave a syntax error behind.
-                    if (f.rewrote) try out.append(allocator, ',');
-                    f.comma = true;
-                }
-                last_word = "";
-            },
-            ' ', '\t', '\n', '\r' => {},
-            else => last_word = "",
-        }
-        try out.append(allocator, ch);
-        i += 1;
-    }
-    return out.toOwnedSliceSentinel(allocator, 0);
 }
 
 const QueryShape = struct { is_aggregate: bool, has_group_by: bool };
@@ -1318,9 +906,7 @@ pub fn parseSqlJoinPlanRoot(
     var report: literals.Report = .{};
     const folded = try fold(allocator, sql, &report);
     const markers = report.markers;
-    const positioned = try positionAsStrpos(allocator, folded, 0);
-    const extracted = try extractAsDatePart(allocator, positioned);
-    const z = try substringKeywords(allocator, extracted);
+    const z = try allocator.dupeSentinel(u8, folded, 0);
     const paths = (try sql_join.tablesAdmit(allocator, z, admit)) orelse return null;
     const first = try resolveJoin(allocator, z, paths, schemas, markers, false, root_path, true);
     // A probe query that still holds `IN (SELECT ...)` semi-joins the probe itself, beside its NOT EXISTS joins.
@@ -1563,10 +1149,7 @@ pub fn admitText(
         &report,
     ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
     defer allocator.free(folded);
-    const text = rewriteChain(
-        allocator,
-        folded,
-    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+    const text = allocator.dupeSentinel(u8, folded, 0) catch return error.OutOfMemory;
     defer allocator.free(text);
     // The admission's own refusal is what is to be heard.
     diagnostic_fn = saved;
@@ -1727,18 +1310,7 @@ fn namableItems(allocator: std.mem.Allocator, root: *c.LpNode, folded_sql: []con
     return out;
 }
 
-/// `folded_sql` with the text rewrites the grammar needs applied (POSITION, EXTRACT, the keyword forms of SUBSTRING).
-fn rewriteChain(allocator: std.mem.Allocator, folded_sql: []const u8) ![:0]u8 {
-    const positioned = try positionAsStrpos(allocator, folded_sql, 0);
-    defer allocator.free(positioned);
-    const extracted = try extractAsDatePart(allocator, positioned);
-    defer allocator.free(extracted);
-    const keyworded = try substringKeywords(allocator, extracted);
-    defer allocator.free(keyworded);
-    return allocator.dupeSentinel(u8, keyworded, 0);
-}
-
-/// `sql` as the parser reads it: comments gone, literals folded and every text rewrite made, for a caller that plans from
+/// `sql` as the parser reads it: comments gone and literals folded, for a caller that plans from
 /// the text. Null where the literal rewrite changed more than a `::` cast (a typed literal, ILIKE, GROUP BY ALL), whose
 /// markers a second parse would not recognise.
 pub fn parserText(allocator: std.mem.Allocator, sql: []const u8) !?[:0]u8 {
@@ -1754,7 +1326,7 @@ pub fn parserText(allocator: std.mem.Allocator, sql: []const u8) !?[:0]u8 {
     const folded = try fold(allocator, framed, &report);
     defer allocator.free(folded);
     if (report.markers.rewrote) return null;
-    return try rewriteChain(allocator, folded);
+    return try allocator.dupeSentinel(u8, folded, 0);
 }
 
 /// A query `fold` rewrote, read with the markers it chose: a join's probe and build queries are its pieces.
@@ -1771,7 +1343,7 @@ fn parseFolded(
     defer c.arena_destroy(lp_arena);
 
     var error_msg: [*c]const u8 = null;
-    const sql_c = try rewriteChain(allocator, folded_sql);
+    const sql_c = try allocator.dupeSentinel(u8, folded_sql, 0);
     defer allocator.free(sql_c);
 
     // lp_parse() silently stops at the first ';', so trailing statements/clauses
@@ -2906,7 +2478,7 @@ test "sql_parser basic select" {
     try std.testing.expect(q.aggregate_str == null);
 }
 
-test "the grammar reads // and TRY_CAST as operator and call, and nothing inside a string, comment or name" {
+test "the grammar reads //, TRY_CAST, POSITION, EXTRACT and SUBSTRING, and nothing inside a string, comment or name" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { sql: []const u8, select: []const u8 }{
         .{ .sql = "SELECT a // 7 AS q FROM 't.parquet'", .select = "\"//\"(a, 7) AS q" },
@@ -2916,9 +2488,18 @@ test "the grammar reads // and TRY_CAST as operator and call, and nothing inside
         .{ .sql = "SELECT -7 // 2, x // -2 FROM 't.parquet'", .select = "\"//\"(-7, 2), \"//\"(x, -2)" },
         .{ .sql = "SELECT (a + b) // (c - d) FROM 't.parquet'", .select = "\"//\"(a + b, c - d)" },
         .{ .sql = "SELECT a // 2 * 3 FROM 't.parquet'", .select = "\"//\"(a, 2) * 3" },
-        .{ .sql = "SELECT try_cast(x AS INT) FROM 't.parquet'", .select = "CAST(x AS zpq_try_INT)" },
-        .{ .sql = "SELECT TRY_CAST ( a + 1 AS DOUBLE ) AS y FROM 't.parquet'", .select = "CAST(a + 1 AS zpq_try_DOUBLE) AS y" },
-        .{ .sql = "SELECT try_cast(try_cast(x AS INT) AS DOUBLE) FROM 't.parquet'", .select = "CAST(CAST(x AS zpq_try_INT) AS zpq_try_DOUBLE)" },
+        .{ .sql = "SELECT try_cast(x AS INT) FROM 't.parquet'", .select = "TRY_CAST(x AS INT)" },
+        .{ .sql = "SELECT TRY_CAST ( a + 1 AS DOUBLE ) AS y FROM 't.parquet'", .select = "TRY_CAST(a + 1 AS DOUBLE) AS y" },
+        .{ .sql = "SELECT try_cast(try_cast(x AS INT) AS DOUBLE) FROM 't.parquet'", .select = "TRY_CAST(TRY_CAST(x AS INT) AS DOUBLE)" },
+        .{ .sql = "SELECT position('a' IN s), POSITION ( 'b'\nin d) FROM 't.parquet'", .select = "strpos(s, 'a'), strpos(d, 'b')" },
+        .{ .sql = "SELECT position('x' IN lower(s || ' in ')) FROM 't.parquet'", .select = "strpos(lower(s || ' in '), 'x')" },
+        .{ .sql = "SELECT position('a' IN position('b' IN s)) FROM 't.parquet'", .select = "strpos(strpos(s, 'b'), 'a')" },
+        .{ .sql = "SELECT extract(minute FROM t) AS m, EXTRACT ( year\nfrom d) FROM 't.parquet'", .select = "date_part('minute', t) AS m, date_part('year', d)" },
+        .{ .sql = "SELECT EXTRACT('year' FROM d), extract(\"month\" from d) FROM 't.parquet'", .select = "date_part('year', d), date_part('month', d)" },
+        .{ .sql = "SELECT substring(s FROM 2 FOR 3), SUBSTRING (s From 2), substring(s FOR 4), substring(s, 2, 3) FROM 't.parquet'", .select = "substring(s, 2, 3), SUBSTRING(s, 2), substring(s, 1, 4), substring(s, 2, 3)" },
+        .{ .sql = "SELECT substring(substring(s FROM 1 FOR 5) FROM 2) FROM 't.parquet'", .select = "substring(substring(s, 1, 5), 2)" },
+        // A name that is a keyword form's word, with no `(` after it, is a name.
+        .{ .sql = "SELECT position, extract, substring, try_cast FROM 't.parquet' WHERE position = 1", .select = "position, extract, substring, try_cast" },
         // Inside text, a comment or a name they are what they were.
         .{ .sql = "SELECT '// x', 'try_cast(x AS INT)' FROM 't.parquet'", .select = "\'// x\', \'try_cast(x AS INT)\'" },
         .{ .sql = "SELECT a /* // b */ FROM 't.parquet'", .select = "a" },
@@ -2939,6 +2520,10 @@ test "the grammar reads // and TRY_CAST as operator and call, and nothing inside
         "SELECT // 2 FROM 't.parquet'",
         "SELECT try_cast(x) FROM 't.parquet'",
         "SELECT a / / 2 FROM 't.parquet'",
+        "SELECT position(s) FROM 't.parquet'",
+        "SELECT position('a', s) FROM 't.parquet'",
+        "SELECT extract(x) FROM 't.parquet'",
+        "SELECT substring(s FROM) FROM 't.parquet'",
     }) |sql| try std.testing.expectError(error.SqlParseError, parseSqlQuery(allocator, sql));
 }
 
@@ -3582,23 +3167,6 @@ test "regression: an alias in any delimiters names its text, as DuckDB names it"
     try std.testing.expect(!aliasIs("`n`", "`n`") and !aliasIs("[n]", "[n]") and !aliasIs("'n'", "'n'"));
 }
 
-test "sql_parser reads EXTRACT(part FROM x) as date_part('part', x), quoted text left alone" {
-    const a = std.testing.allocator;
-    const got = try extractAsDatePart(a, "SELECT extract(minute FROM epoch_ms(t)) AS m, 'extract(x FROM y)', " ++
-        "\"extract\" FROM f WHERE EXTRACT ( year\nfrom d) = 2013");
-    defer a.free(got);
-    try std.testing.expectEqualStrings("SELECT date_part('minute', epoch_ms(t)) AS m, 'extract(x FROM y)', " ++
-        "\"extract\" FROM f WHERE date_part('year', d) = 2013", got);
-    const quoted = try extractAsDatePart(a, "SELECT EXTRACT('year' FROM d), extract(\"month\" from d), " ++
-        "extract('' FROM d)");
-    defer a.free(quoted);
-    try std.testing.expectEqualStrings("SELECT date_part('year', d), date_part('month', d), " ++
-        "extract('' FROM d)", quoted);
-    const q = try parseSqlQuery(a, "SELECT extract(minute FROM t) AS m, count(*) FROM f GROUP BY m");
-    defer q.deinit(a);
-    try std.testing.expectEqualStrings("date_part('minute', t)", q.select_cols[0].expr);
-}
-
 test "sql_parser names an unaliased computed row column as DuckDB does, and leaves what it cannot for an alias" {
     const a = std.testing.allocator;
     const named = [_][2][]const u8{
@@ -3625,6 +3193,10 @@ test "sql_parser names an unaliased computed row column as DuckDB does, and leav
         .{ "year(d)", "\"year\"(d)" },
         .{ "substring(s, 2, 3)", "\"substring\"(s, 2, 3)" },
         .{ "left(s, 2)", "\"left\"(s, 2)" },
+        // The keyword forms of substring are DuckDB's call, named as it names the call.
+        .{ "substring(s FROM 2)", "\"substring\"(s, 2)" },
+        .{ "substring(s FROM 2 FOR 3)", "\"substring\"(s, 2, 3)" },
+        .{ "substring(s FOR 3)", "\"substring\"(s, 1, 3)" },
         .{ "\"name\" + 1", "(\"name\" + 1)" },
         .{ "\"Mixed Case\" + 1", "(\"Mixed Case\" + 1)" },
         .{ "CAST(n AS BIGINT)", "CAST(n AS BIGINT)" },
@@ -3645,13 +3217,12 @@ test "sql_parser names an unaliased computed row column as DuckDB does, and leav
         try std.testing.expectEqual(@as(usize, 1), items.len);
         try std.testing.expectEqualStrings(case[1], items[0].alias orelse "<none>");
     }
-    // Rewritten before the parse, or printed by DuckDB in a form not followed: the alias stays for the user to give.
+    // Another call than the one DuckDB names, or printed by DuckDB in a form not followed: the alias stays for the user to give.
     const left = [_][]const u8{
         "n // 2",
         "- -5",
         "extract(year FROM d)",
         "position('a' IN s)",
-        "substring(s FROM 2)",
         "TRY_CAST(n AS SMALLINT)",
         "n::tinyint2",
         "n::decimal(10,2)",
@@ -3675,128 +3246,6 @@ test "sql_parser names an unaliased computed row column as DuckDB does, and leav
     const given = try parseSqlPlan(a, "SELECT n + 1 AS z, n FROM 'f.parquet'");
     defer given.deinit(a);
     try std.testing.expectEqualStrings("z", given.syntax.?.select.?[0].alias.?);
-}
-
-test "sql_parser reads position(a IN b) as strpos(b, a), quoted text and other calls left alone" {
-    const a = std.testing.allocator;
-    const cases = [_][2][]const u8{
-        .{ "SELECT position('a' IN s), POSITION ( 'b'\nin d) FROM t", "SELECT strpos(s, 'a'), strpos(d, 'b') FROM t" },
-        // The IN that splits is the first at the call's own level; a nested call and quoted text keep theirs.
-        .{ "position('x' IN lower(s || ' in '))", "strpos(lower(s || ' in '), 'x')" },
-        .{ "position(f(a IN b) IN s)", "strpos(s, f(a IN b))" },
-        .{ "position('a' IN position('b' IN s))", "strpos(strpos(s, 'b'), 'a')" },
-        .{ "SELECT 'position(a IN b)', \"position\" FROM t WHERE position = 1", "SELECT 'position(a IN b)', \"position\" FROM t WHERE position = 1" },
-        // No IN at its level: the call is left for the binder.
-        .{ "position(s)", "position(s)" },
-        .{ "xposition('a' IN s)", "xposition('a' IN s)" },
-    };
-    for (cases) |c2| {
-        const got = try positionAsStrpos(a, c2[0], 0);
-        defer a.free(got);
-        try std.testing.expectEqualStrings(c2[1], got);
-    }
-}
-
-test "the POSITION rewrite takes a bounded frame a level of nesting, and refuses past the counter" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "thread stack-size hints do not set distinct Windows reservation sizes");
-    if (!@import("builtin").link_libc) return error.SkipZigTest;
-    const Rewrite = struct {
-        const Kind = enum { position };
-        /// What a rewrite made of a text: how many of its calls it wrote in the new form, how many of the old are left,
-        /// or the refusal that ended it. A mark taken of a rewrite that refused, or did less than the text asked, is a
-        /// mark of something else.
-        const Done = struct { rewritten: usize = 0, left: usize = 0, refused: ?anyerror = null };
-        fn text(a: std.mem.Allocator, kind: Kind, n: usize) ![]u8 {
-            var out: std.ArrayList(u8) = .empty;
-            for (0..n) |_| try out.appendSlice(a, if (kind == .position) "position('a' IN " else unreachable);
-            try out.append(a, 'i');
-            for (0..n) |_| try out.appendSlice(a, if (kind == .position) ")" else unreachable);
-            return out.toOwnedSlice(a);
-        }
-        fn once(_: Kind, sql: []const u8, done: *Done) void {
-            const heap = std.heap.page_allocator;
-            const rewritten = positionAsStrpos(heap, sql, 0);
-            const out = rewritten catch |err| {
-                done.refused = err;
-                return;
-            };
-            defer std.heap.page_allocator.free(out);
-            done.* = .{
-                .rewritten = std.mem.count(u8, out, "strpos("),
-                .left = std.mem.count(u8, out, "position("),
-            };
-        }
-        fn quiet(_: []const u8) void {}
-        /// Both rewrites at 300 and 600 levels, from a stack painted from its measured bound: the difference is what
-        /// the 300 levels between cost, whatever the thread's size.
-        fn marks(out: *[1][2]?usize, done: *[1][2]Done) void {
-            var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-            defer arena.deinit();
-            for ([_]Kind{.position}, 0..) |kind, k| {
-                const small = text(arena.allocator(), kind, 300) catch return;
-                const large = text(arena.allocator(), kind, 600) catch return;
-                var warm: Done = .{};
-                once(kind, small, &warm);
-                out[k] = .{
-                    stack_guard.highWater(once, .{ kind, small, &done[k][0] }),
-                    stack_guard.highWater(once, .{ kind, large, &done[k][1] }),
-                };
-            }
-        }
-    };
-    var marks: [1][2]?usize = .{.{ null, null }};
-    var done: [1][2]Rewrite.Done = @splat(@splat(.{}));
-    const t = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, Rewrite.marks, .{ &marks, &done });
-    t.join();
-    // The ceiling `stack_tests.zig` holds every other level of nesting to.
-    const ceiling: usize = if (@import("builtin").mode == .debug) 16 << 10 else 2 << 10;
-    for (marks) |m| try std.testing.expect((m[1].? -| m[0].?) / 300 < ceiling);
-    // Both sizes of the rewrite reached the operation and did all of it: every call rewritten, none left as written.
-    for (done) |per_kind| for (per_kind, [2]usize{ 300, 600 }) |d, levels| {
-        try std.testing.expect(d.refused == null);
-        try std.testing.expectEqual(levels, d.rewritten);
-        try std.testing.expectEqual(@as(usize, 0), d.left);
-    };
-
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const saved = diagnostic_fn;
-    diagnostic_fn = Rewrite.quiet;
-    defer diagnostic_fn = saved;
-    try std.testing.expectError(error.QueryTooDeep, positionAsStrpos(arena.allocator(), try Rewrite.text(arena.allocator(), .position, 1_001), 0));
-    // One level under the counter is read, whole.
-    var last: Rewrite.Done = .{};
-    Rewrite.once(.position, try Rewrite.text(arena.allocator(), .position, 999), &last);
-    try std.testing.expect(last.refused == null);
-    try std.testing.expectEqual(@as(usize, 999), last.rewritten);
-}
-
-test "sql_parser reads substring(x FROM a FOR b) as substring(x, a, b), and only that" {
-    const a = std.testing.allocator;
-    const cases = [_][2][]const u8{
-        .{ "SELECT substring(s FROM 2 FOR 3), SUBSTRING (s From 2), substring(s FOR 4) FROM t", "SELECT substring(s , 2 , 3), SUBSTRING (s , 2), substring(s , 1, 4) FROM t" },
-        .{ "substring(substring(s FROM 1 FOR 5) FROM 2)", "substring(substring(s , 1 , 5) , 2)" },
-        // A keyword in a nested call or subquery belongs to that one.
-        .{ "substring(f(x FROM y) FROM 1)", "substring(f(x FROM y) , 1)" },
-        .{ "substring((SELECT a FROM t) FROM 1)", "substring((SELECT a FROM t) , 1)" },
-        // Plain argument lists, quoted text and other calls are not touched.
-        .{ "substring(s, 2, 3) FROM t", "substring(s, 2, 3) FROM t" },
-        .{ "'substring(a FROM 1)' \"substring\"(a FROM 1)", "'substring(a FROM 1)' \"substring\"(a FROM 1)" },
-        .{ "foo(a FROM b) substringx(a FROM 1)", "foo(a FROM b) substringx(a FROM 1)" },
-        .{ "substring(x, 1 FROM 2)", "substring(x, 1 FROM 2)" },
-        // A comma after a keyword makes no call DuckDB reads: it is left as a syntax error.
-        .{ "substring(x FROM 1, 2)", "substring(x , 1,, 2)" },
-        .{ "substring(s FROM 'a''FOR' FOR 2)", "substring(s , 'a''FOR' , 2)" },
-    };
-    for (cases) |case| {
-        const got = try substringKeywords(a, case[0]);
-        defer a.free(got);
-        try std.testing.expectEqualStrings(case[1], got);
-    }
-    const q = try parseSqlQuery(a, "SELECT substring(s FROM 2 FOR 3) AS p FROM f GROUP BY p");
-    defer q.deinit(a);
-    try std.testing.expectEqualStrings("substring(s, 2, 3)", q.select_cols[0].expr);
-    try std.testing.expectError(error.SqlParseError, parseSqlQuery(a, "SELECT substring(s FROM 1, 2) AS p FROM f"));
 }
 
 test "syntax: owned SQL releases partial nodes and result-order storage on allocation failure" {

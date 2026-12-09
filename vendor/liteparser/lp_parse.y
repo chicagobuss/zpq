@@ -196,14 +196,14 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
 
 // Token declarations for ordering
 %token ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST.
-%token TRY_CAST INTDIV.
+%token INTDIV.
 %token CONFLICT DATABASE DEFERRED DESC DETACH EACH END EXCLUSIVE EXPLAIN FAIL.
 %token OR AND NOT IS ISNOT MATCH LIKE_KW BETWEEN IN ISNULL NOTNULL NE EQ.
 %token GT LE LT GE ESCAPE.
 
 // Fallback tokens
 %fallback ID
-  ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST TRY_CAST COLUMNKW
+  ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST COLUMNKW
   CONFLICT DATABASE DEFERRED DESC DETACH DO
   EACH END EXCLUSIVE EXPLAIN FAIL FOR
   IGNORE IMMEDIATE INITIALLY INSTEAD LIKE_KW MATCH NO PLAN
@@ -840,10 +840,6 @@ expr(A) ::= expr(A) COLLATE ids(C). {
 expr(A) ::= CAST LP expr(E) AS typetoken(T) RP. {
   A = lp_make_cast(ctx, E, &T);
 }
-// DuckDB's lenient cast: NULL where CAST would refuse.
-expr(A) ::= TRY_CAST LP expr(E) AS typetoken(T) RP. {
-  A = lp_make_try_cast(ctx, E, &T);
-}
 
 // Function calls
 expr(A) ::= idj(X) LP distinct(D) exprlist(Y) RP. {
@@ -1429,6 +1425,39 @@ filter_clause(A) ::= FILTER LP WHERE expr(X) RP.  { A = X; }
   SPAN
   ERROR
 .
+
+// Calls with a keyword inside. The tokenizer makes TRY_CAST, POSITION, EXTRACT and SUBSTRING keywords only before a
+// `(`, as it does OVER and FILTER, so a column named `position` is still a name; and it makes the IN of a POSITION
+// call's own level a POSITION_IN, so it is not the IN operator.
+// DuckDB's lenient cast: NULL where CAST would refuse.
+expr(A) ::= TRY_CAST LP expr(E) AS typetoken(T) RP. {
+  A = lp_make_try_cast(ctx, E, &T);
+}
+// position(needle IN text) is strpos(text, needle).
+expr(A) ::= POSITION(X) LP expr(N) POSITION_IN expr(T) RP. {
+  A = lp_make_named_call(ctx, &X, "strpos", T, N, NULL);
+}
+// extract(part FROM x) is date_part('part', x), DuckDB's own rewrite.
+expr(A) ::= EXTRACT(X) LP nm(P) FROM expr(E) RP. {
+  A = lp_make_named_call(ctx, &X, "date_part", lp_make_literal_string(ctx, &P), E, NULL);
+}
+// substring(x FROM a FOR b) is substring(x, a, b); substring(x FOR b) is substring(x, 1, b).
+expr(A) ::= SUBSTRING(X) LP expr(S) FROM expr(F) RP. {
+  A = lp_make_named_call(ctx, &X, NULL, S, F, NULL);
+}
+expr(A) ::= SUBSTRING(X) LP expr(S) FROM expr(F) FOR expr(L) RP. {
+  A = lp_make_named_call(ctx, &X, NULL, S, F, L);
+}
+expr(A) ::= SUBSTRING(X) LP expr(S) FOR expr(L) RP. {
+  LpToken one = X;
+  one.z = "1";
+  one.n = 1;
+  A = lp_make_named_call(ctx, &X, NULL, S, lp_make_literal_int(ctx, &one), L);
+}
+// The plain call.
+expr(A) ::= SUBSTRING(X) LP exprlist(Y) RP. {
+  A = lp_make_function(ctx, &X, Y, 0);
+}
 
 term(A) ::= QNUMBER(X). {
   /* A number with digit separators (`1_000`, `1_000.5`, `1e1_0`) is the number without them. */

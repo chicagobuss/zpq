@@ -119,7 +119,7 @@ fn print(
         },
         c.LP_EXPR_FUNCTION => {
             const f = node.u.function;
-            if (f.over != null or f.filter != null or f.distinct != 0 or f.is_ctime_kw != 0 or f.order_by.count != 0)
+            if (f.over != null or f.filter != null or f.distinct != 0 or f.is_ctime_kw != 0 or f.keyword_form != 0 or f.order_by.count != 0)
                 return error.Unnameable;
             const written = std.mem.span(f.name);
             for (written) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.Unnameable;
@@ -144,13 +144,15 @@ fn print(
             }
         },
         c.LP_EXPR_CAST => {
+            // A TRY_CAST is named `TRY_CAST(...)`, which no caller of this builds.
+            if (node.u.cast.is_try != 0) return error.Unnameable;
             const written = std.mem.span(node.u.cast.type_name);
             const target: []const u8 = switch (castTarget(written)) {
                 .fixed => |name| name,
                 .as_written => written,
                 .unknown => return error.Unnameable,
             };
-            try out.appendSlice(allocator, "CAST(");
+            try out.appendSlice(allocator, if (node.u.cast.is_try != 0) "TRY_CAST(" else "CAST(");
             try after(allocator, work, ")");
             try after(allocator, work, target);
             try after(allocator, work, " AS ");

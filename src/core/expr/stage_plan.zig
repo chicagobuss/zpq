@@ -701,6 +701,8 @@ pub const BoundExpr = union(enum) {
     cast: struct {
         expr: *const BoundExpr,
         type_name: []const u8,
+        /// `TRY_CAST`: NULL where `CAST` would refuse.
+        is_try: bool = false,
     },
     case_: struct {
         operand: ?*const BoundExpr,
@@ -914,6 +916,7 @@ fn bindExprWith(
             out.* = .{ .cast = .{
                 .expr = try bindExprWith(arena, en, schema, qualify_scope, guard),
                 .type_name = spanOrEmpty(node.u.cast.type_name),
+                .is_try = node.u.cast.is_try != 0,
             } };
             return out;
         },
@@ -1034,7 +1037,7 @@ pub fn boundExprEqual(a: *const BoundExpr, b: *const BoundExpr) bool {
             }
             break :blk true;
         },
-        .cast => |x| std.ascii.eqlIgnoreCase(x.type_name, b.cast.type_name) and
+        .cast => |x| x.is_try == b.cast.is_try and std.ascii.eqlIgnoreCase(x.type_name, b.cast.type_name) and
             boundExprEqual(x.expr, b.cast.expr),
         .case_ => |x| blk: {
             if ((x.operand == null) != (b.case_.operand == null)) break :blk false;
@@ -1125,6 +1128,8 @@ fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColType {
         },
         .between, .in_list => .bool_,
         .cast => |ct| blk: {
+            // A TRY_CAST is NULL where a CAST refuses: no type this infers.
+            if (ct.is_try) break :blk .unknown;
             if (std.ascii.eqlIgnoreCase(ct.type_name, "bigint") or std.ascii.eqlIgnoreCase(ct.type_name, "int64") or
                 std.ascii.eqlIgnoreCase(ct.type_name, "integer") or std.ascii.eqlIgnoreCase(ct.type_name, "int"))
             {

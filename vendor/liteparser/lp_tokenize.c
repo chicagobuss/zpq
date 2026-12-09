@@ -218,6 +218,7 @@ static const LpKeyword lp_keywords[] = {
     { "EXCLUSIVE",         9,  TK_EXCLUSIVE },
     { "EXISTS",            6,  TK_EXISTS },
     { "EXPLAIN",           7,  TK_EXPLAIN },
+    { "EXTRACT",           7,  TK_EXTRACT },
     { "FAIL",              4,  TK_FAIL },
     { "FILTER",            6,  TK_FILTER },
     { "FIRST",             5,  TK_FIRST },
@@ -270,6 +271,7 @@ static const LpKeyword lp_keywords[] = {
     { "OVER",              4,  TK_OVER },
     { "PARTITION",         9,  TK_PARTITION },
     { "PLAN",              4,  TK_PLAN },
+    { "POSITION",          8,  TK_POSITION },
     { "PRAGMA",            6,  TK_PRAGMA },
     { "PRECEDING",         9,  TK_PRECEDING },
     { "PRIMARY",           7,  TK_PRIMARY },
@@ -292,6 +294,7 @@ static const LpKeyword lp_keywords[] = {
     { "SAVEPOINT",         9,  TK_SAVEPOINT },
     { "SELECT",            6,  TK_SELECT },
     { "SET",               3,  TK_SET },
+    { "SUBSTRING",         9,  TK_SUBSTRING },
     { "TABLE",             5,  TK_TABLE },
     { "TEMP",              4,  TK_TEMP },
     { "TEMPORARY",         9,  TK_TEMP },
@@ -734,6 +737,48 @@ static int analyzeFilterKeyword(const unsigned char *z, int lastToken) {
     return TK_ID;
 }
 
+/*
+** TRY_CAST, POSITION, EXTRACT and SUBSTRING are keywords only before a `(`:
+** anywhere else they are names (a column called `position`).
+*/
+static int analyzeCallKeyword(const unsigned char *z, int keyword) {
+    return lp_getToken(&z) == TK_LP ? keyword : TK_ID;
+}
+
+/*
+** The IN of `position(needle IN text)` is not the IN operator: the first IN at
+** the level of a POSITION call's own parenthesis is the token TK_POSITION_IN.
+** Calls nest, so the levels that are such calls wait on a stack; one deeper than
+** the stack holds is left to the grammar, which refuses it.
+*/
+#define LP_POSITION_NEST 1024
+typedef struct {
+    int depth;                       /* parentheses open now */
+    int count;                       /* POSITION calls open */
+    int level[LP_POSITION_NEST];     /* each one's depth */
+    unsigned char waiting[LP_POSITION_NEST];  /* ... and whether its IN is still to come */
+} LpPositionState;
+
+static int positionToken(LpPositionState *p, int tokenType, int lastToken) {
+    if (tokenType == TK_LP) {
+        p->depth++;
+        if (lastToken == TK_POSITION && p->count < LP_POSITION_NEST) {
+            p->level[p->count] = p->depth;
+            p->waiting[p->count] = 1;
+            p->count++;
+        }
+    } else if (tokenType == TK_RP) {
+        if (p->count > 0 && p->level[p->count - 1] == p->depth) p->count--;
+        if (p->depth > 0) p->depth--;
+    } else if (tokenType == TK_IN) {
+        if (p->count > 0 && p->level[p->count - 1] == p->depth && p->waiting[p->count - 1]) {
+            p->waiting[p->count - 1] = 0;
+            return TK_POSITION_IN;
+        }
+    }
+    return tokenType;
+}
+
 /* ------------------------------------------------------------------ */
 /*  lp_parse — main entry point                                        */
 /* ------------------------------------------------------------------ */
@@ -773,6 +818,7 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
 
     int lastTokenParsed = -1;
     const char *z = sql;
+    LpPositionState position = { 0 };
 
     while (1) {
         int tokenType;
@@ -803,6 +849,9 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
                 tokenType = analyzeOverKeyword((const unsigned char *)&z[4], lastTokenParsed);
             } else if (tokenType == TK_FILTER) {
                 tokenType = analyzeFilterKeyword((const unsigned char *)&z[6], lastTokenParsed);
+            } else if (tokenType == TK_TRY_CAST || tokenType == TK_POSITION || tokenType == TK_EXTRACT ||
+                       tokenType == TK_SUBSTRING) {
+                tokenType = analyzeCallKeyword((const unsigned char *)&z[n], tokenType);
             } else if (tokenType == TK_COMMENT) {
                 advance_pos(&ctx->cur_pos, z, n);
                 z += n;
@@ -830,6 +879,7 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
         token.n = (unsigned int)n;
         token.pos = ctx->cur_pos;
 
+        tokenType = positionToken(&position, tokenType, lastTokenParsed);
         lp_Parser(parser, tokenType, token);
         lastTokenParsed = tokenType;
         advance_pos(&ctx->cur_pos, z, n);

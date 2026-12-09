@@ -496,6 +496,7 @@ struct LpNode {
             LpNodeList    args;
             int           distinct;
             int           is_ctime_kw; /* CURRENT_TIME/DATE/TIMESTAMP keyword */
+            int           keyword_form; /* written POSITION(a IN b) or EXTRACT(f FROM x): DuckDB names it as written */
             LpNodeList    order_by;
             LpNode       *filter;
             LpNode       *over;        /* window def or window name ref */
@@ -504,6 +505,7 @@ struct LpNode {
         struct {
             LpNode       *expr;
             char         *type_name;
+            int           is_try;      /* TRY_CAST: NULL where CAST would refuse */
         } cast;
 
         struct {

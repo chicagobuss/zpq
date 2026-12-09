@@ -2,7 +2,7 @@
  "fixtures": [
   {
    "name": "gr",
-   "copy": "COPY (SELECT k::INTEGER AS id, (k - 20)::INTEGER AS a, (CASE k WHEN 0 THEN 9007199254740992 WHEN 1 THEN 9007199254740993 WHEN 2 THEN 9007199254740991 WHEN 3 THEN 9223372036854775807 WHEN 4 THEN -9223372036854775808 WHEN 5 THEN 9007199254740994 WHEN 6 THEN -9007199254740993 ELSE (k * 3 - 50) END)::BIGINT AS b, ((k - 20) / 4.0)::DOUBLE AS d, (CASE k % 5 WHEN 0 THEN '12' WHEN 1 THEN 'x' WHEN 2 THEN '7.5' WHEN 3 THEN NULL ELSE '-3' END) AS s FROM range(41) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 16)"
+   "copy": "COPY (SELECT k::INTEGER AS id, (k - 20)::INTEGER AS a, (CASE k WHEN 0 THEN 9007199254740992 WHEN 1 THEN 9007199254740993 WHEN 2 THEN 9007199254740991 WHEN 3 THEN 9223372036854775807 WHEN 4 THEN -9223372036854775808 WHEN 5 THEN 9007199254740994 WHEN 6 THEN -9007199254740993 ELSE (k * 3 - 50) END)::BIGINT AS b, ((k - 20) / 4.0)::DOUBLE AS d, (CASE k % 5 WHEN 0 THEN '12' WHEN 1 THEN 'x' WHEN 2 THEN '7.5' WHEN 3 THEN NULL ELSE '-3' END) AS s, (CASE WHEN k % 7 = 0 THEN NULL ELSE DATE '2000-02-27' + (k * 37)::INTEGER END) AS dt, (CASE WHEN k % 9 = 0 THEN NULL ELSE TIMESTAMP '2001-02-03 04:05:06.789012' + to_seconds((k * 100003)::BIGINT) END) AS ts, (CASE k % 6 WHEN 0 THEN 'hello world' WHEN 1 THEN 'abc' WHEN 2 THEN '' WHEN 3 THEN NULL WHEN 4 THEN 'a-b-c-a' ELSE 'xyz' END) AS t FROM range(41) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 16)"
   }
  ],
  "cases": [
@@ -637,6 +637,688 @@
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT id FROM '{path}' WHERE 1e20 > b ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:year",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(year FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(year FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:month",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(month FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(month FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:day",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(day FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(day FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:quarter",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(quarter FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(quarter FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:dow",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(dow FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(dow FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:doy",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(doy FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(doy FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:week",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(week FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(week FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:isodow",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(isodow FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(isodow FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:date:epoch",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(epoch FROM dt) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(epoch FROM dt) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:year",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(year FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(year FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:month",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(month FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(month FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:day",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(day FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(day FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:hour",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(hour FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(hour FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:minute",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(minute FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(minute FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:second",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(second FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(second FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:millisecond",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(millisecond FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(millisecond FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:microsecond",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(microsecond FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(microsecond FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:epoch",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(epoch FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(epoch FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:dow",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(dow FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(dow FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:timestamp:doy",
+   "fixture": "gr",
+   "sql": "SELECT id, extract(doy FROM ts) AS v FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, extract(doy FROM ts) AS v FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:spellings",
+   "fixture": "gr",
+   "sql": "SELECT id, EXTRACT ( YEAR\nFROM dt) AS a, extract('month' FROM dt) AS b, extract(\"day\" from ts) AS c FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, EXTRACT ( YEAR\nFROM dt) AS a, extract('month' FROM dt) AS b, extract(\"day\" from ts) AS c FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:where",
+   "fixture": "gr",
+   "sql": "SELECT id FROM '{path}' WHERE extract(year FROM dt) = 2001 AND extract(hour FROM ts) < 12 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE extract(year FROM dt) = 2001 AND extract(hour FROM ts) < 12 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:extract:group",
+   "fixture": "gr",
+   "sql": "SELECT extract(month FROM dt) AS m, count(*) AS c FROM '{path}' GROUP BY m ORDER BY m",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT extract(month FROM dt) AS m, count(*) AS c FROM '{path}' GROUP BY m ORDER BY m"
+   }
+  },
+  {
+   "id": "sql_grammar:extract:agg",
+   "fixture": "gr",
+   "sql": "SELECT sum(extract(year FROM dt)) AS s, max(extract(second FROM ts)) AS m FROM '{path}'",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(extract(year FROM dt)) AS s, max(extract(second FROM ts)) AS m FROM '{path}'"
+   }
+  },
+  {
+   "id": "sql_grammar:extract:as-name",
+   "fixture": "gr",
+   "sql": "SELECT id AS extract, a AS \"extract_a\" FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id AS extract, a AS \"extract_a\" FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:position:basic",
+   "fixture": "gr",
+   "sql": "SELECT id, position('a' IN t) AS p, position('o w' IN t) AS q, position('' IN t) AS r, position('zz' IN t) AS z FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, position('a' IN t) AS p, position('o w' IN t) AS q, position('' IN t) AS r, position('zz' IN t) AS z FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:position:where",
+   "fixture": "gr",
+   "sql": "SELECT id FROM '{path}' WHERE position('a' IN t) > 0 ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE position('a' IN t) > 0 ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:position:nested",
+   "fixture": "gr",
+   "sql": "SELECT id, position('b' IN substring(t FROM 3)) AS p FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, position('b' IN substring(t FROM 3)) AS p FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:position:spellings",
+   "fixture": "gr",
+   "sql": "SELECT id, POSITION ( 'a'\nin t) AS p FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, POSITION ( 'a'\nin t) AS p FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:position:as-name",
+   "fixture": "gr",
+   "sql": "SELECT id AS position, a AS \"position_a\" FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id AS position, a AS \"position_a\" FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:position:in-string",
+   "fixture": "gr",
+   "sql": "SELECT id, 'position(a IN b)' AS lit FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, 'position(a IN b)' AS lit FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:from",
+   "fixture": "gr",
+   "sql": "SELECT id, substring(t FROM 2) AS a, substring(t FROM 1) AS b, substring(t FROM 0) AS c, substring(t FROM -2) AS d, substring(t FROM 20) AS e FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, substring(t FROM 2) AS a, substring(t FROM 1) AS b, substring(t FROM 0) AS c, substring(t FROM -2) AS d, substring(t FROM 20) AS e FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:from-for",
+   "fixture": "gr",
+   "sql": "SELECT id, substring(t FROM 2 FOR 3) AS a, substring(t FROM 0 FOR 2) AS b, substring(t FROM -1 FOR 3) AS c, substring(t FROM 3 FOR 0) AS d, substring(t FROM 3 FOR 100) AS e FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, substring(t FROM 2 FOR 3) AS a, substring(t FROM 0 FOR 2) AS b, substring(t FROM -1 FOR 3) AS c, substring(t FROM 3 FOR 0) AS d, substring(t FROM 3 FOR 100) AS e FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:for",
+   "fixture": "gr",
+   "sql": "SELECT id, substring(t FOR 3) AS a, substring(t FOR 0) AS b, substring(t FOR 100) AS c FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, substring(t FOR 3) AS a, substring(t FOR 0) AS b, substring(t FOR 100) AS c FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:call",
+   "fixture": "gr",
+   "sql": "SELECT id, substring(t, 2, 3) AS a, SUBSTRING (t, 2) AS b, substr(t, 1, 2) AS c FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, substring(t, 2, 3) AS a, SUBSTRING (t, 2) AS b, substr(t, 1, 2) AS c FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:nested",
+   "fixture": "gr",
+   "sql": "SELECT id, substring(substring(t FROM 2 FOR 8) FROM 2) AS a FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, substring(substring(t FROM 2 FOR 8) FROM 2) AS a FROM '{path}' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:where",
+   "fixture": "gr",
+   "sql": "SELECT id FROM '{path}' WHERE substring(t FROM 1 FOR 1) = 'a' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id FROM '{path}' WHERE substring(t FROM 1 FOR 1) = 'a' ORDER BY id"
+   },
+   "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:substring:as-name",
+   "fixture": "gr",
+   "sql": "SELECT id AS substring, a AS \"substring_a\" FROM '{path}' ORDER BY id",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id AS substring, a AS \"substring_a\" FROM '{path}' ORDER BY id"
    },
    "emit": "rows"
   }

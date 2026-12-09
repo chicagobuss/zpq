@@ -188,7 +188,7 @@ pub const Lower = struct {
                 }
                 break :blk .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(cs.else_expr, depth + 1) } };
             },
-            c.LP_EXPR_CAST => if (numericTarget(node.u.cast.type_name)) |target| try self.castCall(node, target, depth) else try self.unsupportedCast(node, depth),
+            c.LP_EXPR_CAST => if (numericTarget(node.u.cast.type_name, node.u.cast.is_try != 0)) |target| try self.castCall(node, target, depth) else try self.unsupportedCast(node, depth),
             else => error.UnexpectedChar,
         };
     }
@@ -292,22 +292,11 @@ pub const Lower = struct {
     /// What a cast to a number or a DATE is called to the binder, and a DECIMAL's precision and scale.
     const CastTarget = struct { name: []const u8, precision: u8 = 0, scale: u8 = 0, lenient: bool = false };
 
-    /// The marker the grammar's `TRY_CAST` (`lp_make_try_cast`) puts before a cast's type name: `TRY_CAST(x AS INT)` is a
-    /// cast to `zpq_try_INT`.
-    const try_marker = "zpq_try_";
-
-    fn withoutMarker(t: []const u8) struct { text: []const u8, lenient: bool } {
-        if (t.len > try_marker.len and std.ascii.eqlIgnoreCase(t[0..try_marker.len], try_marker))
-            return .{ .text = t[try_marker.len..], .lenient = true };
-        return .{ .text = t, .lenient = false };
-    }
-
     /// `CAST(x AS type)` for the types zpq casts to: the integers, DOUBLE, DECIMAL(p, s), DATE and TIMESTAMP, by every
     /// spelling DuckDB has for them. Anything else (FLOAT, UBIGINT, TIMESTAMPTZ, ...) is no cast zpq makes, and refuses.
-    fn numericTarget(type_name: ?[*:0]const u8) ?CastTarget {
-        const marked = withoutMarker(std.mem.span(type_name orelse return null));
-        var target = numericTargetOf(marked.text) orelse return null;
-        target.lenient = marked.lenient;
+    fn numericTarget(type_name: ?[*:0]const u8, lenient: bool) ?CastTarget {
+        var target = numericTargetOf(std.mem.span(type_name orelse return null)) orelse return null;
+        target.lenient = lenient;
         return target;
     }
 
@@ -366,13 +355,13 @@ pub const Lower = struct {
     }
 
     fn unsupportedCast(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
-        const target = withoutMarker(std.mem.span(node.u.cast.type_name orelse return error.SqlParseError));
+        const lenient = node.u.cast.is_try != 0;
         const args = try self.arena.alloc(*const syntax.Expr, 2);
         args[0] = try self.ptr(node.u.cast.expr orelse return error.SqlParseError, depth + 1);
         const type_name = try self.arena.create(syntax.Expr);
-        type_name.* = .{ .string = try self.arena.dupe(u8, target.text) };
+        type_name.* = .{ .string = try self.arena.dupe(u8, std.mem.span(node.u.cast.type_name orelse return error.SqlParseError)) };
         args[1] = type_name;
-        return .{ .call = .{ .name = if (target.lenient) "TRY_CAST" else "CAST", .args = args } };
+        return .{ .call = .{ .name = if (lenient) "TRY_CAST" else "CAST", .args = args } };
     }
 
     fn nullable(self: *Lower, node: ?*c.LpNode, depth: u32) !?*const syntax.Expr {
@@ -574,8 +563,8 @@ pub const Lower = struct {
 
     /// `CAST(child AS type)` of the folded `child`.
     fn castConstant(node: *const c.LpNode, child: Const) ConstError!Const {
-        const marked = withoutMarker(std.mem.span(node.u.cast.type_name orelse return error.BadValue));
-        const type_text = std.mem.trim(u8, marked.text, " ");
+        const lenient = node.u.cast.is_try != 0;
+        const type_text = std.mem.trim(u8, std.mem.span(node.u.cast.type_name orelse return error.BadValue), " ");
         const open = std.mem.indexOfScalar(u8, type_text, '(');
         const base = std.mem.trim(u8, type_text[0 .. open orelse type_text.len], " ");
         const is_date = std.ascii.eqlIgnoreCase(base, "date");
@@ -583,7 +572,7 @@ pub const Lower = struct {
             if (open != null) return error.BadValue;
             const at: lits.Moment = switch (child) {
                 // A TRY_CAST of text that is no time is NULL, which no literal spells.
-                .text => |t| lits.parseMoment(t, is_date) catch return if (marked.lenient) error.NullConstant else error.BadValue,
+                .text => |t| lits.parseMoment(t, is_date) catch return if (lenient) error.NullConstant else error.BadValue,
                 .date, .timestamp => |m| .{ .days = m.days, .micros = if (is_date) 0 else m.micros },
                 else => return error.BadValue,
             };
@@ -592,7 +581,7 @@ pub const Lower = struct {
             return if (is_date) .{ .date = at } else .{ .timestamp = at };
         }
         // A TRY_CAST to a DECIMAL folds to no literal here.
-        if (marked.lenient) return error.BadValue;
+        if (lenient) return error.BadValue;
         const is_dec = std.ascii.eqlIgnoreCase(base, "decimal") or std.ascii.eqlIgnoreCase(base, "numeric") or std.ascii.eqlIgnoreCase(base, "dec");
         if (!is_dec) return error.BadValue;
         var precision: u32 = 18;
@@ -1015,6 +1004,6 @@ test "a deep constant tree folds from a worklist, left operand first, with the s
     try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT 9223372036854775807 + 1"));
 
     // The left operand is read first, so its NULL (a TRY_CAST that is no date) answers before the right operand's refusal.
-    try std.testing.expectEqual(@as(?[]const u8, null), try foldedFirst(a, lp_arena, "SELECT CAST('x' AS zpq_try_DATE) + (1 / 2)"));
-    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT (1 / 2) + CAST('x' AS zpq_try_DATE)"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try foldedFirst(a, lp_arena, "SELECT TRY_CAST('x' AS DATE) + (1 / 2)"));
+    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT (1 / 2) + TRY_CAST('x' AS DATE)"));
 }

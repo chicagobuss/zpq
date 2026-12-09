@@ -385,7 +385,7 @@ static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec) {
         }
 
         case LP_EXPR_CAST:
-            lp_buf_puts(out, "CAST(");
+            lp_buf_puts(out, node->u.cast.is_try ? "TRY_CAST(" : "CAST(");
             sql_expr(node->u.cast.expr, out, 0);
             lp_buf_puts(out, " AS ");
             lp_buf_puts(out, node->u.cast.type_name);

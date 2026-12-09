@@ -21,7 +21,9 @@ routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped a
 routes use Neumaier compensated binary64 summation, carrying the compensation term through partial merges and
 finalization. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting
 for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only
-`-0.0` values returns `-0.0` consistently across zpq routes.
+`-0.0` values returns `-0.0` consistently across zpq routes. The selector judges how often a long PLAIN-encoded string
+key repeats from a sample of the input's first rows, so keys that repeat only in cycles longer than that sample (say,
+daily snapshots each sorted by key) can take the direct fold where the shared string table would have been faster.
 
 The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
 its overrides are in the catalog too.

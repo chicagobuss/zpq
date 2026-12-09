@@ -271,7 +271,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     cli_zpq.root.addImport("cli_version", cli_version.createModule());
     const cli = b.addExecutable(.{ .name = "zpq", .root_module = cli_zpq.root });
     addCpuStart(b, cli, target);
-    declareLlvmMemory(cli, optimize, .{ .x86_64 = 7.4, .aarch64 = 9.4 });
+    declareLlvmMemory(cli, optimize, .{ .x86_64 = 8.1, .aarch64 = 9.4 });
 
     // The correctness runner: JSON cases, in-process zpq, the DuckDB CLI as the oracle.
     const check_module = b.createModule(.{
@@ -282,12 +282,12 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }},
     });
     const check = b.addExecutable(.{ .name = "zpq-check", .root_module = check_module });
-    declareLlvmMemory(check, optimize, .{ .x86_64 = 6.2, .aarch64 = 9.1 });
+    declareLlvmMemory(check, optimize, .{ .x86_64 = 7.6, .aarch64 = 9.1 });
 
     const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.expr_parity);
     const lambda = b.addExecutable(.{ .name = "zpq-lambda", .root_module = lambda_zpq.root });
     addCpuStart(b, lambda, target);
-    declareLlvmMemory(lambda, optimize, .{ .x86_64 = 5.8, .aarch64 = 8.3 });
+    declareLlvmMemory(lambda, optimize, .{ .x86_64 = 6.9, .aarch64 = 8.3 });
     // On Lambda the first touch of each 128 KiB of the binary is a read (docs/lambda_capabilities.md): the code a cold
     // start runs goes first, in the order it runs (src/lambda/layout.ld, made by tools/lambda/layout.sh).
     if (target.result.os.tag == .linux) {
@@ -398,7 +398,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .filters = &.{"fanout"},
     });
     const core_tests = b.addTest(.{ .root_module = dev_core.zpq, .filters = filters });
-    declareLlvmMemory(core_tests, optimize, .{ .x86_64 = 8.5, .aarch64 = 14.0 });
+    declareLlvmMemory(core_tests, optimize, .{ .x86_64 = 10.4, .aarch64 = 14.0 });
     return .{
         .deps = deps,
         .cli = cli,
@@ -422,13 +422,14 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 /// all four at once peaked past 20 GB and killed the runner. A host with memory to spare still runs them all together.
 /// Each declares its cold peak resident set plus a fifth: a compile that exceeds its declaration fails its step, so a
 /// declaration at the peak fails builds by chance. The peaks differ by architecture (in GiB, zpq-lambda, zpq-check, zpq
-/// in ReleaseSafe or ReleaseFast, the core tests): 4.8, 5.1, 5.2 and 7.0 on x86_64, 6.8, 7.5, 7.8 and 11.7 on aarch64.
-/// The x86_64 CLI declares the 6.2 a tier step reached once, not the 5.2 of the cold runs. They were measured with the
-/// host's architecture the target's, so an aarch64 host or target takes the aarch64 figure, and with debug info, which
-/// a stripped release build leaves out. In 16 GiB, any two x86_64 compiles run together except two core tests, and no
-/// three; on a runner that reports 15.6 GiB for its 16 GB, the CLI and the core tests do not run together either.
-/// aarch64 ones run one at a time. Debug builds skip LLVM and take far less, and macOS hosts keep the scheduler's
-/// default, so neither declares.
+/// in ReleaseSafe or ReleaseFast, the core tests): 5.8, 6.3, 6.7 and 8.6 on x86_64 (the largest of several cold runs, which
+/// differ by 3%; the figures of an older toolchain and tree were 4.8, 5.1, 5.2 and 7.0, and the core tests then
+/// overshot their declaration), 6.8, 7.5, 7.8 and 11.7 on aarch64, last measured before the x86_64 ones were. They were
+/// measured with the host's architecture the target's, so an aarch64 host or target takes the aarch64 figure, and with
+/// debug info, which a stripped release build leaves out. In 16 GiB, any two x86_64 compiles run together except one
+/// with the core tests, and no three; on a runner that reports 15.6 GiB for its 16 GB, the CLI and zpq-check do not
+/// run together either. aarch64 ones run one at a time. Debug builds skip LLVM and take far less, and macOS hosts keep
+/// the scheduler's default, so neither declares.
 const LlvmMemory = struct { x86_64: f64, aarch64: f64 };
 
 fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, gib: LlvmMemory) void {
@@ -443,16 +444,16 @@ fn configureCommitArtifacts(safe: Artifacts, fast: Artifacts, strip: bool) void 
     const measured_target = host.os.tag == .linux and host.cpu.arch == .x86_64 and
         target.os.tag == .linux and target.cpu.arch == .x86_64;
     // The shared library is another full LLVM build, including on symbolized reruns.
-    if (measured_target) fast.libzpq_shared.step.max_rss = @intFromFloat(6.8 * (1 << 30));
+    if (measured_target) fast.libzpq_shared.step.max_rss = @intFromFloat(8.0 * (1 << 30));
     if (!strip) return;
 
     // Leave shared dependency modules alone. The compile root selects stripping for its Zig translation unit.
     const roots = [_]struct { exe: *std.Build.Step.Compile, gib: f64 }{
         .{ .exe = safe.check, .gib = 3.4 },
         .{ .exe = safe.core_tests, .gib = 4.9 },
-        .{ .exe = safe.lambda, .gib = 3.4 },
+        .{ .exe = safe.lambda, .gib = 3.8 },
         .{ .exe = safe.fanout_tests, .gib = 1.0 },
-        .{ .exe = fast.cli, .gib = 3.5 },
+        .{ .exe = fast.cli, .gib = 4.3 },
         .{ .exe = fast.libzpq_shared, .gib = 3.2 },
     };
     for (roots) |root| {

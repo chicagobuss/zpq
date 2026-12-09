@@ -749,14 +749,17 @@ static int analyzeCallKeyword(const unsigned char *z, int keyword) {
 ** The IN of `position(needle IN text)` is not the IN operator: the first IN at
 ** the level of a POSITION call's own parenthesis is the token TK_POSITION_IN.
 ** Calls nest, so the levels that are such calls wait on a stack; one deeper than
-** the stack holds is left to the grammar, which refuses it.
+** the stack holds is left to the grammar, which refuses it. An IN inside a CASE of the
+** needle (`CASE WHEN a IN (1, 2) ...`) is the operator: only an IN at the CASE depth the call opened at counts.
 */
 #define LP_POSITION_NEST 1024
 typedef struct {
     int depth;                       /* parentheses open now */
+    int cases;                       /* CASE expressions open now */
     int count;                       /* POSITION calls open */
     int level[LP_POSITION_NEST];     /* each one's depth */
     unsigned char waiting[LP_POSITION_NEST];  /* ... and whether its IN is still to come */
+    int base[LP_POSITION_NEST];      /* ... and the CASE depth it opened at */
 } LpPositionState;
 
 static int positionToken(LpPositionState *p, int tokenType, int lastToken) {
@@ -765,13 +768,19 @@ static int positionToken(LpPositionState *p, int tokenType, int lastToken) {
         if (lastToken == TK_POSITION && p->count < LP_POSITION_NEST) {
             p->level[p->count] = p->depth;
             p->waiting[p->count] = 1;
+            p->base[p->count] = p->cases;
             p->count++;
         }
     } else if (tokenType == TK_RP) {
         if (p->count > 0 && p->level[p->count - 1] == p->depth) p->count--;
         if (p->depth > 0) p->depth--;
+    } else if (tokenType == TK_CASE) {
+        p->cases++;
+    } else if (tokenType == TK_END) {
+        if (p->cases > 0) p->cases--;
     } else if (tokenType == TK_IN) {
-        if (p->count > 0 && p->level[p->count - 1] == p->depth && p->waiting[p->count - 1]) {
+        if (p->count > 0 && p->level[p->count - 1] == p->depth && p->waiting[p->count - 1] &&
+            p->base[p->count - 1] == p->cases) {
             p->waiting[p->count - 1] = 0;
             return TK_POSITION_IN;
         }

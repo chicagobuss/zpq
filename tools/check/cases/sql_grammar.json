@@ -1321,6 +1321,110 @@
     "sql": "SELECT id AS substring, a AS \"substring_a\" FROM '{path}' ORDER BY id"
    },
    "emit": "rows"
+  },
+  {
+   "id": "sql_grammar:trycast:window-select",
+   "fixture": "gr",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, try_cast(max(s) OVER (PARTITION BY s) AS BIGINT) AS v FROM '{path}' ORDER BY id",
+    "types": [
+     "int32",
+     "int64"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, try_cast(max(s) OVER (PARTITION BY s) AS BIGINT) AS v FROM '{path}' ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "sql_grammar:trycast:window-qualify",
+   "fixture": "gr",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, a, max(s) OVER (PARTITION BY s) AS m FROM '{path}' QUALIFY try_cast(m AS INTEGER) = 12 ORDER BY id",
+    "types": [
+     "int32",
+     "int32",
+     "string"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, a, max(s) OVER (PARTITION BY s) AS m FROM '{path}' QUALIFY try_cast(m AS INTEGER) = 12 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "sql_grammar:position:case-needle",
+   "fixture": "gr",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, position(CASE WHEN a IN (1, 2, 3) THEN 'a' ELSE 'b' END IN t) AS p FROM '{path}' ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "type mismatch in expression `strpos(VARCHAR, VARCHAR)`"
+   }
+  },
+  {
+   "id": "sql_grammar:position:cte-name",
+   "fixture": "gr",
+   "cli": [
+    "query",
+    "--query",
+    "WITH position(x) AS (SELECT id AS x FROM '{path}') SELECT x FROM position ORDER BY x",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH position(x) AS (SELECT id AS x FROM '{path}') SELECT x FROM position ORDER BY x",
+    "types": [
+     "int32"
+    ]
+   }
   }
  ]
 }

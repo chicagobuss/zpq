@@ -1464,5 +1464,9 @@ term(A) ::= QNUMBER(X). {
   A = lp_make_qnumber(ctx, &X);
 }
 
+// These call keywords are names where no call can follow, as in `WITH position(x) AS (...)`. Declared here, after the
+// rules that use them, so their token numbers stay among the high ones the tokenizer treats specially.
+%fallback ID TRY_CAST POSITION EXTRACT SUBSTRING.
+
 // The final tokens (must be last in grammar)
 %token SPACE COMMENT ILLEGAL.

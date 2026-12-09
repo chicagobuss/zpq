@@ -76,14 +76,17 @@ fn assign(arena: Allocator, files: []const []const u8, jobs: usize) ![]usize {
     @memset(totals, 0);
     const assignment = try arena.alloc(usize, files.len);
     var known: std.StringHashMapUnmanaged(u64) = .empty;
+    var heaviest_ms: u64 = 1;
     var rows = std.mem.tokenizeScalar(u8, @embedFile("case-times.tsv"), '\n');
     while (rows.next()) |row| {
         const tab = std.mem.indexOfScalar(u8, row, '\t') orelse return error.BadCaseWeight;
-        const ms = try std.fmt.parseInt(u64, row[tab + 1 ..], 10);
+        const ms = @max(try std.fmt.parseInt(u64, row[tab + 1 ..], 10), 1);
         try known.put(arena, row[0..tab], ms);
+        heaviest_ms = @max(heaviest_ms, ms);
     }
     for (files, 0..) |path, index| {
-        weights[index] = .{ .index = index, .ms = @max(known.get(std.fs.path.stem(path)) orelse 1000, 1) };
+        // An unmeasured file could be as slow as the heaviest one, as in the full tier's caseParts.
+        weights[index] = .{ .index = index, .ms = known.get(std.fs.path.stem(path)) orelse heaviest_ms };
     }
     std.mem.sortUnstable(Weighted, weights, {}, Weighted.heavier);
     for (weights) |weighted| {
@@ -168,7 +171,8 @@ pub fn run(
     for (workers, 0..) |*worker, group| {
         const term = try worker.child.wait(io);
         const log = try cwd.readFileAlloc(io, worker.log, arena, .limited(256 << 20));
-        if (term != .exited or term.exited != 0) {
+        if (!term.success()) {
+            std.debug.print("check: case worker {d} {f}\n", .{ group, term });
             try File.stderr().writeStreamingAll(io, log);
             failed_worker = true;
             continue;

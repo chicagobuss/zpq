@@ -309,9 +309,10 @@ build scheduler a 15 GiB reservation budget.
 
 The commit cases stage runs four workers on Linux and macOS. Use `-Dcase-jobs=N` to change the count or
 `-Dcase-jobs=1` to run serially. The scheduler uses the measured per-file weights in `case-times.tsv` and
-assigns whole files. The coordinator holds the ordinary work-directory lock, so fixture paths still carry the
-same file stems and oracle keys. Every worker checks the full set of IDs and type contracts. Case diagnostics
-are replayed in input order, and the stage emits the usual single summary and receipt.
+assigns whole files. An unmeasured file gets the heaviest recorded weight, as in the full tier. The coordinator
+holds the work-directory lock, so fixture paths keep the same file stems and oracle keys. Every worker checks
+the full set of IDs and type contracts. Case diagnostics are replayed in input order, and the stage emits the
+usual single summary and receipt.
 
 For a canonical corruption/hardware recheck, `zig build check -Dtier=full -Dshard=canonical` runs fixtures and
 the canonical stage alone. This is a shard pass, not a full-tier pass.

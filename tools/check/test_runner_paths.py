@@ -76,6 +76,25 @@ class RunnerPaths(unittest.TestCase):
         self.assertIn("duplicate case id relative", sharded.stderr)
         self.assertNotIn("checks match", sharded.stderr)
 
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires inherited POSIX work lock")
+    def test_sharded_case_failure_preserves_summary_and_exit_status(self):
+        other = json.loads((self.cwd / "cases.json").read_text())
+        case = other["cases"][0]
+        case["id"] = "unexpected_answer"
+        del case["same"]
+        case["refuse"] = {"error": "TypeMismatch"}
+        (self.cwd / "other.json").write_text(json.dumps(other))
+
+        files = ("cases.json", "other.json")
+        serial = self.run_checker(files=files)
+        sharded = self.run_checker(files=files, jobs=2)
+        self.assertEqual(serial.returncode, 1, serial.stderr)
+        self.assertEqual(sharded.returncode, 1, sharded.stderr)
+        self.assertEqual(sharded.stderr, serial.stderr)
+        self.assertIn("BYTE-PARITY relative:", sharded.stderr)
+        self.assertIn("FAIL unexpected_answer", sharded.stderr)
+        self.assertIn("check: 1/2 checks match", sharded.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

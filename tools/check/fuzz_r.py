@@ -361,6 +361,52 @@ def duck_table(sql: str) -> Optional[pa.Table]:
         timer.cancel()
 
 
+_TOKEN = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z_0-9$]*|--[^\n]*")
+
+
+def case_twin_path() -> str:
+    """The case_cols fixture with every column DuckDB would fold into another spelled apart (`"K"` is `"K__up"`)."""
+    twin = CASE_FILE[:-len(".parquet")] + "_twin.parquet"
+    if not os.path.exists(twin):
+        t = pq.read_table(CASE_FILE)
+        names = t.column_names
+        t = t.rename_columns([n + "__up" if n != n.lower() and n.lower() in names else n for n in names])
+        tmp = f"{twin}.{os.getpid()}.tmp"
+        pq.write_table(t, tmp)
+        os.replace(tmp, twin)
+    return twin
+
+
+def duck_case_twin(sql: str) -> Optional[pa.Table]:
+    """DuckDB's answer to a query over the case_cols fixture, from the twin: each quoted column that DuckDB would fold
+    into another is renamed in the query, and back in the answer. None where a column is named unquoted, or DuckDB has no
+    answer: that spelling is zpq's own rule, which DuckDB cannot settle."""
+    names = pq.read_schema(CASE_FILE).names
+    clash = {n for n in names if n != n.lower() and n.lower() in names}
+    folded = clash | {n.lower() for n in clash}
+    ok = True
+
+    def spell(m: "re.Match") -> str:
+        nonlocal ok
+        tok = m.group(0)
+        if tok[0] == '"' and tok[1:-1] in clash:
+            return '"' + tok[1:-1] + '__up"'
+        if tok[0] not in "'\"-" and tok.lower() in folded:
+            # A name given to a table (`AS s`, `) s`) or a qualifier (`s.`) is not a column; any other unquoted `K` is a
+            # column or an output name, by rules that are zpq's own.
+            before = m.string[:m.start()].rstrip()
+            alias = re.search(r"(?:\bAS|\))$", before, re.I) is not None or m.string[m.end():m.end() + 1] == "."
+            ok = ok and alias
+        return tok
+
+    twin_sql = _TOKEN.sub(spell, sql.replace(CASE_FILE, case_twin_path()))
+    ref = duck_table(twin_sql) if ok else None
+    if ref is None:
+        return None
+    return ref.rename_columns([n[:-len("__up")] if n.endswith("__up") and n[:-len("__up")] in clash else n
+                               for n in ref.column_names])
+
+
 def canon(v: Any, floating: bool, coarse: bool = False) -> Any:
     """A cell as a key equal across the two engines' Python types. In a floating column numbers compare to 12
     digits (to 5 places when `coarse`: NDJSON cannot tell a DECIMAL that rounds from a DOUBLE), whatever Python type
@@ -487,8 +533,8 @@ def judge_by_duckdb(sql: str, fmt: str, r_on: RunResult, r_off: RunResult) -> Tu
       same names and rows                     accepted refusal_to_answer, with names and rows from DuckDB's
     """
     drift = ("refusal_drift_on_ok", "P2", f"rewrite answered (rc=0) but baseline failed ({r_off.err_class})")
-    # DuckDB reads `"V"` and `"v"` as one column, so the case_cols fixture cannot be checked against it.
-    ref = None if CASE_FILE in sql else duck_table(sql)
+    # DuckDB reads `"V"` and `"v"` as one column, so a query over the case_cols fixture goes to DuckDB on a twin of it.
+    ref = duck_case_twin(sql) if CASE_FILE and CASE_FILE in sql else duck_table(sql)
     if ref is None:
         return judge_rows(sql, fmt, r_on.stdout, None, drift)
     cls, sev, detail = judge_rows(sql, fmt, r_on.stdout, ref, drift)
@@ -1788,6 +1834,38 @@ def self_test() -> None:
         assert against(top, 10.0, 11.0) == (ROW_DIFF, P0)
         assert against(top, float("nan"), 10.0) == (ROW_DIFF, P0)  # not what the ordering gives either
         assert against(f"SELECT max(f) AS m FROM '{d}/p.parquet'", 9.0, 10.0) == (ROW_DIFF, P0)  # no NaN to explain it
+        # A refusal turned answer (the baseline refuses, the rewrite answers) is accepted only where DuckDB gives the same
+        # answer: a right one passes, a wrong one is a finding, and what DuckDB cannot settle stays a P2.
+        def refusal_turned_answer(sql: str, rows: List[tuple]) -> tuple:
+            out = b"".join(json.dumps({"k": r[0], "v": r[1]}).encode() + b"\n" for r in rows)
+            on = RunResult(0, out, "", "", "ok")
+            off = RunResult(2, b"", "unexpected character in expression", "", "other")
+            return judge_by_duckdb(sql, "ndjson", on, off)[0:2]
+
+        q = f"SELECT k, v FROM '{path}' ORDER BY k, v"
+        good = [(1, 10), (1, 20), (1, 30), (2, 40), (3, 50), (4, 60)]
+        assert refusal_turned_answer(q, good) == ("refusal_to_answer", "ACCEPTED")
+        assert refusal_turned_answer(q, good[:-1] + [(4, 61)]) == (ROW_DIFF, P0)
+        assert refusal_turned_answer(q, good[:-1]) == (ROW_DIFF, P0)
+        # The case_cols fixture (columns DuckDB folds into one) is judged on its twin: the same rule for a right answer
+        # and a wrong one, and no answer where a folded column is named unquoted.
+        global CASE_FILE
+        saved_case, CASE_FILE = CASE_FILE, f"{d}/c.parquet"
+        try:
+            pq.write_table(pa.table({"k": [1, 1, 2], "K": [10, 20, 30], "id": [1, 2, 3]}), CASE_FILE)
+
+            def case(sql: str, rows: List[tuple]) -> tuple:
+                out = b"".join(json.dumps({"K": r[0], "id": r[1]}).encode() + b"\n" for r in rows)
+                return judge_by_duckdb(sql, "ndjson", RunResult(0, out, "", "", "ok"),
+                                       RunResult(2, b"", "refused", "", "other"))[0:2]
+
+            cq = f"SELECT \"K\", \"id\" FROM '{CASE_FILE}' WHERE \"k\" = 1 ORDER BY \"id\""
+            assert case(cq, [(10, 1), (20, 2)]) == ("refusal_to_answer", "ACCEPTED")
+            assert case(cq, [(1, 1), (1, 2)])[1] == "P0"  # the lower-case k read as "K"
+            assert case(cq, [(10, 1), (21, 2)])[1] == "P0"
+            assert case(cq.replace('"K"', "K"), [(10, 1), (20, 2)]) == ("refusal_drift_on_ok", "P2")
+        finally:
+            CASE_FILE = saved_case
     assert named_by_design(["COUNT"], ["count_star()"]) and named_by_design(["Sum"], ["sum(x)"])
     assert not named_by_design(["sum"], ["sum(x) + min(y)"]) and not named_by_design(["sum"], ["sum(x) + sum(y)"])
     assert named_by_design(["COUNT(*)"], ["count_star()"], "SELECT COUNT(*) FROM t")

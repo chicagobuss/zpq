@@ -2571,6 +2571,9 @@ test "filtered long-string top-k keeps tied cutoff groups by first occurrence at
             base.shared_strings = true;
             base.parallelism = j;
             base.decode_batch_rows = window;
+            // Under a small L2 the direct fold's selector may take these spilled keys first (its answer is checked
+            // below): the owner's window is checked with the fold off.
+            base.direct_hash_fold = .off;
             string_table.test_fit = 0;
             var taken: std.EnumSet(FastPath) = .{};
             base.taken = &taken;
@@ -2586,6 +2589,13 @@ test "filtered long-string top-k keeps tied cutoff groups by first occurrence at
             try got.output.applyResultOrder(gpa, order);
             try testing.expectEqualDeep(want.output.group_cols, got.output.group_cols);
             try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+            base.direct_hash_fold = .auto;
+            var auto_taken: std.EnumSet(FastPath) = .{};
+            base.taken = &auto_taken;
+            var auto = try prepareAggregate(gpa, a, base, false);
+            defer auto.deinit(gpa);
+            try auto.output.applyResultOrder(gpa, order);
+            try testing.expectEqualDeep(want.output.group_rows, auto.output.group_rows);
         };
     }
 }

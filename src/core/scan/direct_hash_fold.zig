@@ -82,7 +82,6 @@ const min_parts = 64;
 const canonical_local_cap = 2048;
 const merge_init_slots = 32768;
 const max_pushdown_keep = 4096;
-const max_scaled_pushdown_keep = 131_072;
 const fast_row_limit: u64 = 1 << 31;
 const slab_bytes: usize = 64 << 10;
 
@@ -249,8 +248,8 @@ pub fn admit(
     var keep_limit: ?usize = null;
     const order = args.result_order;
     if (if (order.limit) |lim| order.offset +| lim else order.having_keep) |keep_u64| {
-        const keep_fits = keep_u64 <= max_pushdown_keep or
-            (keep_u64 <= max_scaled_pushdown_keep and keep_u64 *| 4 <= tally.rows);
+        // Past a small keep, a cut pays where it drops most rows: each merge worker holds at most 2 * keep.
+        const keep_fits = keep_u64 <= max_pushdown_keep or keep_u64 *| 4 <= tally.rows;
         if (args.result_order.keys.len > 0 and keep_fits) {
             for (args.result_order.keys) |ok| if (ok.column >= outputs.len) return null;
             keep_limit = @intCast(keep_u64);
@@ -1315,9 +1314,13 @@ fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, 
     }
 }
 
+/// A LIMIT's winners in Phase 2: items buffer to twice the keep, then a select keeps the best `cap`, after which
+/// nothing ranked past the worst kept is buffered. `before` breaks every tie on the group's first-row ordinal, a total
+/// order, so the kept set and its final sort are stock's whatever order the merge workers offer in.
 fn FastHeap(comptime S: type) type {
     return struct {
         items: std.ArrayList(S.Entry) = .empty,
+        bar: ?S.Entry = null,
         cap: usize,
         layout: *const Layout,
         outputs: []const BoundOutputColumn,
@@ -1335,32 +1338,49 @@ fn FastHeap(comptime S: type) type {
 
         fn offer(self: *@This(), a: std.mem.Allocator, item: S.Entry) !void {
             if (self.cap == 0) return;
-            if (self.items.items.len < self.cap) {
-                try self.items.append(a, item);
-                var i = self.items.items.len - 1;
-                while (i > 0) {
-                    const p = (i - 1) >> 1;
-                    // Max-heap by rank (worst at root) so root is evicted cleanly.
-                    if (!self.before(self.items.items[p], self.items.items[i])) break;
-                    std.mem.swap(S.Entry, &self.items.items[p], &self.items.items[i]);
-                    i = p;
-                }
-                return;
+            if (self.bar) |worst| if (!self.before(item, worst)) return;
+            // Grown to 2 * cap at most, as `mergeWorkerTableBytes` prices it.
+            if (self.items.items.len == self.items.capacity) {
+                const want = @min(self.cap *| 2, @max(64, self.items.capacity *| 2));
+                try self.items.ensureTotalCapacityPrecise(a, want);
             }
-            if (!self.before(item, self.items.items[0])) return;
-            self.items.items[0] = item;
-            var i: usize = 0;
-            const n = self.items.items.len;
-            while (true) {
-                const l = i * 2 + 1;
-                const r = l + 1;
-                var worst = i;
-                if (l < n and self.before(self.items.items[worst], self.items.items[l])) worst = l;
-                if (r < n and self.before(self.items.items[worst], self.items.items[r])) worst = r;
-                if (worst == i) break;
-                std.mem.swap(S.Entry, &self.items.items[i], &self.items.items[worst]);
-                i = worst;
-            }
+            self.items.appendAssumeCapacity(item);
+            if (self.items.items.len >= self.cap *| 2) self.cut();
+        }
+
+        /// Keeps the `cap` best items, in no order: a quickselect under `before`, a total order, so the kept set
+        /// does not depend on the order items came in.
+        fn cut(self: *@This()) void {
+            const items = self.items.items;
+            if (items.len <= self.cap) return;
+            const k = self.cap;
+            var lo: usize = 0;
+            var hi: usize = items.len;
+            var rounds: usize = 0;
+            while (hi - lo > 16 and rounds < 64) : (rounds += 1) {
+                const mid = lo + (hi - lo) / 2;
+                const last = hi - 1;
+                if (self.before(items[mid], items[lo])) std.mem.swap(S.Entry, &items[lo], &items[mid]);
+                if (self.before(items[last], items[lo])) std.mem.swap(S.Entry, &items[lo], &items[last]);
+                if (self.before(items[last], items[mid])) std.mem.swap(S.Entry, &items[mid], &items[last]);
+                std.mem.swap(S.Entry, &items[mid], &items[last]);
+                const pivot = items[last];
+                var store = lo;
+                for (lo..last) |i| if (self.before(items[i], pivot)) {
+                    std.mem.swap(S.Entry, &items[store], &items[i]);
+                    store += 1;
+                };
+                std.mem.swap(S.Entry, &items[store], &items[last]);
+                if (store == k or store + 1 == k) break;
+                if (store < k) lo = store + 1 else hi = store;
+            } else std.sort.heap(S.Entry, items[lo..hi], self, before);
+            self.items.shrinkRetainingCapacity(k);
+            // Past a cut no item ranked after the worst kept can win.
+            var worst = items[0];
+            for (items[1..k]) |e| if (self.before(worst, e)) {
+                worst = e;
+            };
+            self.bar = worst;
         }
     };
 }
@@ -1897,7 +1917,7 @@ fn runPhase2(
             defer nodes.deinit(a);
             while (true) {
                 const pid = t.cursor.fetchAdd(1, .monotonic);
-                if (pid >= t.n_parts) return;
+                if (pid >= t.n_parts) return t.heap.cut();
                 const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid);
                 const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
                 if (t.heap.layout.keep_limit == null) {
@@ -1935,6 +1955,7 @@ fn runPhase2(
     var n_groups: usize = 0;
     if (layout.keep_limit != null) {
         for (tasks) |t| for (t.heap.items.items) |item| try final_heap.offer(ca, item);
+        final_heap.cut();
         // At most `keep_limit` winners, once a query, under a total order (ties fall to the first ordinal): a heap
         // sort gives the same answer as pdq without a pdq instance, and its inlined comparator, per entry spec.
         std.sort.heap(S.Entry, final_heap.items.items, &final_heap, Heap.before);
@@ -2076,7 +2097,8 @@ fn partitionCount(rows: usize, entry_bytes: usize, is_f64: bool) usize {
 
 fn mergeWorkerTableBytes(entry_bytes: usize, keep_limit: ?usize) usize {
     const base = merge_init_slots * @sizeOf(u32) + (merge_init_slots / 2) * entry_bytes;
-    return base +| (if (keep_limit) |k| k *| entry_bytes else 0);
+    // A cut buffers up to twice its keep before each select (`FastHeap.offer`).
+    return base +| (if (keep_limit) |k| 2 *| k *| entry_bytes else 0);
 }
 
 pub fn run(

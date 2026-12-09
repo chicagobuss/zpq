@@ -246,6 +246,19 @@ pub const DecSum = struct {
 /// over either, and a window frame.
 pub fn meanOf(sum: i192, n: u64, shift: u8) expr_eval.Error!i128 {
     std.debug.assert(shift <= 4 and n > 0);
+    // A sum under 2^64 rounds the same in u128, without the software 192-bit divide.
+    if (@abs(sum) <= std.math.maxInt(u64)) {
+        const abs: u128 = @intCast(@abs(sum));
+        const scale: u128 = @intCast(expr_ast.pow10(shift));
+        const q = abs / n;
+        const r = abs % n;
+        const x: i128 = @intCast(q * scale + (2 * r * scale + n) / (2 * @as(u128, n)));
+        return try fit38(if (sum < 0) -x else x);
+    }
+    return meanWide(sum, n, shift);
+}
+
+fn meanWide(sum: i192, n: u64, shift: u8) expr_eval.Error!i128 {
     const d: u192 = n;
     const q = @abs(sum) / d;
     const r: u128 = @intCast(@abs(sum) % d);
@@ -261,6 +274,27 @@ fn fit38(v: i192) expr_eval.Error!i128 {
     const bound: i192 = expr_ast.pow10(expr_ast.Dec.max_precision);
     if (v >= bound or v <= -bound) return error.DecimalOverflow;
     return @intCast(v);
+}
+
+test "meanOf rounds a sum under 2^64 as the 192-bit path does" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rand = prng.random();
+    for (0..20_000) |i| {
+        const mag: u64 = switch (i % 4) {
+            0 => rand.int(u64),
+            1 => std.math.maxInt(u64) - rand.uintLessThan(u64, 1000),
+            2 => rand.uintLessThan(u64, 1 << 20),
+            else => rand.uintLessThan(u64, 1000),
+        };
+        const sum: i192 = if (rand.boolean()) mag else -@as(i192, mag);
+        const n: u64 = switch (i % 3) {
+            0 => 1 + rand.uintLessThan(u64, 16),
+            1 => 1 + rand.uintLessThan(u64, 1 << 20),
+            else => 1 + rand.int(u63),
+        };
+        const shift: u8 = rand.uintAtMost(u8, 4);
+        try std.testing.expectEqual(try meanWide(sum, n, shift), try meanOf(sum, n, shift));
+    }
 }
 
 test "avg over DECIMAL(p, s) types as DECIMAL(min(38, p + 4), s + that widening)" {

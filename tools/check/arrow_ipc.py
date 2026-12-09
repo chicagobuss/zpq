@@ -112,7 +112,7 @@ def union_null(cli, work):
             out.unlink(missing_ok=True)
             subprocess.run([cli, "query", "--query", sql, "-o", out], check=True)
             result = duckdb.connect().execute(sql)
-            want = (result.to_arrow_table if hasattr(result, "to_arrow_table") else result.fetch_arrow_table)().to_pylist()
+            want = result.to_arrow_table().to_pylist()
             arrow = pa.ipc.open_stream(subprocess.check_output([cli, "query", "--query", sql, "--format", "arrow"])).read_all()
             ndjson = [json.loads(line) for line in subprocess.check_output([cli, "query", "--query", sql, "--format", "ndjson"]).splitlines()]
             for fmt, got in (("arrow", arrow.to_pylist()), ("parquet", pq.read_table(out).to_pylist()), ("ndjson", ndjson)):

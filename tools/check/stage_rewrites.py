@@ -536,9 +536,8 @@ def check_vs_duckdb(binary: str, workdir: Path, cid: str, sql: str, rule: str):
         rec["passed"] = False
         return f"{cid}: expected {rule} answering, got {got} rc={rc} {err!r}", rec
     t = pq.read_table(out)
-    want = duckdb.sql(sql).arrow()
-    # DuckDB 1.x hands back a reader, 2.x a table.
-    want = want.read_all() if hasattr(want, "read_all") else want
+    # A reader holds DuckDB's default connection until it is drained: read it whole before the next question.
+    want = duckdb.sql(sql).arrow().read_all()
     if t.column_names != want.column_names or t.to_pylist() != want.to_pylist():
         rec["passed"] = False
         return f"{cid}: differs from DuckDB: {t.to_pylist()[:3]} vs {want.to_pylist()[:3]}", rec

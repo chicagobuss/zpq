@@ -354,7 +354,7 @@ def duck_table(sql: str) -> Optional[pa.Table]:
     timer.start()
     try:
         res = con.execute(sql)
-        return (res.to_arrow_table if hasattr(res, "to_arrow_table") else res.fetch_arrow_table)()
+        return res.to_arrow_table()
     except Exception:
         return None
     finally:

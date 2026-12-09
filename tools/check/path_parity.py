@@ -283,7 +283,7 @@ def run(args):
                         )
                         if fmt == "parquet":
                             arrow = pq.read_table(output)
-                            other = con.execute("SELECT * FROM read_parquet(?)", [str(output)]).fetch_arrow_table()
+                            other = con.execute("SELECT * FROM read_parquet(?)", [str(output)]).to_arrow_table()
                             assert normalized(arrow.to_pylist()) == normalized(other.to_pylist()), output
                         else:
                             read_json_rows(output)
@@ -362,7 +362,7 @@ def run(args):
                     reference = output.read_bytes()
                     if fmt == "parquet":
                         arrow = pq.read_table(output)
-                        other = con.execute("SELECT * FROM read_parquet(?)", [str(output)]).fetch_arrow_table()
+                        other = con.execute("SELECT * FROM read_parquet(?)", [str(output)]).to_arrow_table()
                         pq_rows = arrow.to_pylist()
                         assert normalized(pq_rows) == normalized(other.to_pylist()), output
                         recovered_rows[fmt] = pq_rows
@@ -384,7 +384,7 @@ def run(args):
                 assert oracle and oracle.get("sql"), f"{knob['name']} {case_id}: budget_recovery requires oracle.sql"
                 fixture = json.loads((folders["default"] / "parity-proof.json").read_text())["fixture"]
                 oracle_sql = oracle["sql"].replace("{path}", fixture)
-                oracle_rows = con.execute(oracle_sql).fetch_arrow_table().to_pylist()
+                oracle_rows = con.execute(oracle_sql).to_arrow_table().to_pylist()
                 assert normalized(recovered_rows["parquet"]) == normalized(oracle_rows), (
                     f"ORACLE DIVERGENCE ON RECOVERY: {knob['name']} {case_id}: recovered answer != DuckDB oracle"
                 )

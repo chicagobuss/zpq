@@ -30,6 +30,10 @@ const row_radix_sort = @import("row_radix_sort.zig");
 const row_sample_sort = @import("row_sample_sort.zig");
 const rank = @import("rank.zig");
 const mem_stage = @import("mem_stage.zig");
+const lane_load = @import("lane_load.zig");
+const LaneTag = lane_load.LaneTag;
+const chunkOf = lane_load.chunkOf;
+const spawnTasks = lane_load.spawnTasks;
 
 const Column = filter_eval.Batch.Column;
 const OutputCol = expr_agg.OutputCol;
@@ -1136,13 +1140,6 @@ pub fn columns(a: std.mem.Allocator, t: Table, spec: Spec) ![]const Out {
 
 const Loaded = struct { table: Table, names: []const []const u8 };
 
-fn chunkOf(bytes: []const u8, cm: schema.ColumnMetaData) ![]const u8 {
-    const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
-    const len: usize = @intCast(cm.total_compressed_size);
-    if (start > bytes.len or len > bytes.len - start) return error.MissingChunkBytes;
-    return bytes[start..][0..len];
-}
-
 /// Leaf `ci` of every row group, decoded in its lane and joined into one column.
 fn loadColumn(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, ci: usize, rows: usize) !Column {
     const elem = meta.schema.items[ci + 1];
@@ -1152,10 +1149,10 @@ fn loadColumn(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileM
         .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
         else => return error.WindowColumnType,
     };
-    const which: LaneTag = if (kind != null) .i128 else lane(phys);
+    const which: LaneTag = if (kind != null) .i128 else lane_load.laneOf(phys);
     switch (which) {
         inline else => |tag| {
-            const T = LaneType(tag);
+            const T = lane_load.LaneType(tag);
             const values = try a.alloc(T, rows);
             var defs: ?[]u32 = null;
             var max_def: u32 = 0;
@@ -1197,31 +1194,6 @@ fn loadColumn(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileM
             });
         },
     }
-}
-
-const LaneTag = enum { i32, i64, f32, f64, string, boolean, i128 };
-
-fn lane(phys: schema.Type) LaneTag {
-    return switch (phys) {
-        .INT32 => .i32,
-        .INT64 => .i64,
-        .FLOAT => .f32,
-        .DOUBLE => .f64,
-        .BOOLEAN => .boolean,
-        else => .string,
-    };
-}
-
-fn LaneType(comptime tag: LaneTag) type {
-    return switch (tag) {
-        .i32 => i32,
-        .i64 => i64,
-        .f32 => f32,
-        .f64 => f64,
-        .string => []const u8,
-        .boolean => bool,
-        .i128 => i128,
-    };
 }
 
 fn loadTable(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData) !Loaded {
@@ -1276,12 +1248,6 @@ pub const Request = struct {
 fn indexOf(names: []const []const u8, name: []const u8) !usize {
     for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
     return error.WindowColumnType;
-}
-
-fn spawnTasks(comptime T: type, tasks: []T, comptime func: fn (*T) void) void {
-    if (tasks.len <= 1 or !spawn.runTree(T, tasks, .{ .stack_size = worker_stack }, func)) {
-        for (tasks) |*t| func(t);
-    }
 }
 
 const SortIdx = struct { col: usize, descending: bool, nulls_first: bool, unsigned: bool = false };
@@ -2047,19 +2013,7 @@ fn loadTableParallel(
         max_defs[ci] = if (nullable) 1 else 0;
         defs_arr[ci] = if (nullable) try a.alloc(u32, rows) else null;
         has_nulls[ci] = .init(false);
-        const which: LaneTag = if (kinds[ci] != null) .i128 else lane(elem.type.?);
-        switch (which) {
-            inline else => |tag| {
-                const T = LaneType(tag);
-                const vals = try a.alloc(T, rows);
-                cols[ci] = @unionInit(Column, @tagName(tag), .{
-                    .values = vals,
-                    .def_levels = defs_arr[ci],
-                    .max_def = max_defs[ci],
-                    .has_nulls = false,
-                });
-            },
-        }
+        cols[ci] = try lane_load.allocColumn(a, if (kinds[ci] != null) .i128 else lane_load.laneOf(elem.type.?), rows, defs_arr[ci], max_defs[ci]);
         for (meta.row_groups.items) |*rg| {
             const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
             const nr: usize = @intCast(rg.num_rows);
@@ -2082,22 +2036,11 @@ fn loadTableParallel(
         funded_w -= 1;
     }
 
-    const Job = struct {
-        ci: usize,
-        ri: usize,
-        err: ?anyerror = null,
-        str_vals: ?[]const []const u8 = null,
-        str_arena: ?std.heap.ArenaAllocator = null,
-        str_charged: ?*core_memory.Charged = null,
-    };
-    const jobs = try a.alloc(Job, ncols * n_rgs);
+    const jobs = try a.alloc(lane_load.Job, ncols * n_rgs);
     for (0..ncols) |ci| for (0..n_rgs) |ri| {
         jobs[ci * n_rgs + ri] = .{ .ci = ci, .ri = ri };
     };
-    defer for (jobs) |*j| {
-        if (j.str_arena) |*sa| sa.deinit();
-        if (j.str_charged) |sc| gpa.destroy(sc);
-    };
+    defer for (jobs) |*j| j.release(gpa);
 
     var cursor: std.atomic.Value(usize) = .init(0);
     const Worker = struct {
@@ -2110,7 +2053,7 @@ fn loadTableParallel(
         cols: []Column,
         defs_arr: []const ?[]u32,
         has_nulls: []std.atomic.Value(bool),
-        jobs: []Job,
+        jobs: []lane_load.Job,
         cursor: *std.atomic.Value(usize),
         fn run(w: *@This()) void {
             var ch: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget, .grow_in_place = false };
@@ -2131,74 +2074,11 @@ fn loadTableParallel(
                     job.err = e;
                     continue;
                 };
-                const levels = w.meta.getColumnLevels(cm.path_in_schema.items);
+                const sink: lane_load.Sink = .{ .col = w.cols[job.ci], .defs = w.defs_arr[job.ci], .has_nulls = &w.has_nulls[job.ci], .kind = w.kinds[job.ci] };
                 const opts = column_mod.chunkOptions(.{}, w.meta, cm);
-                const md: u32 = @intCast(levels.max_def);
-                const at = w.rg_offsets[job.ri];
-                switch (w.cols[job.ci]) {
-                    .string => {
-                        const sc = w.gpa.create(core_memory.Charged) catch |e| {
-                            job.err = e;
-                            continue;
-                        };
-                        sc.* = .{ .child = w.gpa, .budget = w.budget };
-                        var sa = std.heap.ArenaAllocator.init(sc.allocator());
-                        const got = consumer_column.decodeColumnTWithOptions([]const u8, sa.allocator(), chunk, cm.codec, levels, n, opts) catch |e| {
-                            sa.deinit();
-                            w.gpa.destroy(sc);
-                            job.err = e;
-                            continue;
-                        };
-                        if (got.values.len != n) {
-                            sa.deinit();
-                            w.gpa.destroy(sc);
-                            job.err = error.WindowColumnType;
-                            continue;
-                        }
-                        if (w.defs_arr[job.ci]) |defs| {
-                            if (got.def_levels) |dl| {
-                                @memcpy(defs[at..][0..n], dl);
-                                for (dl) |d| if (d < md) {
-                                    w.has_nulls[job.ci].store(true, .monotonic);
-                                    break;
-                                };
-                            } else {
-                                @memset(defs[at..][0..n], md);
-                            }
-                        }
-                        job.str_vals = got.values;
-                        job.str_arena = sa;
-                        job.str_charged = sc;
-                    },
-                    inline else => |col, tag| {
-                        _ = scratch.reset(.retain_capacity);
-                        const sa = scratch.allocator();
-                        const T = @typeInfo(@TypeOf(col.values)).pointer.child;
-                        const got = (if (comptime tag == .i128)
-                            decimal_mod.decodeColumnAsI128WithOptions(sa, chunk, cm.codec, levels, n, w.kinds[job.ci].?, opts)
-                        else
-                            consumer_column.decodeColumnTWithOptions(T, sa, chunk, cm.codec, levels, n, opts)) catch |e| {
-                            job.err = e;
-                            continue;
-                        };
-                        if (got.values.len != n) {
-                            job.err = error.WindowColumnType;
-                            continue;
-                        }
-                        @memcpy(@constCast(col.values)[at..][0..n], got.values);
-                        if (w.defs_arr[job.ci]) |defs| {
-                            if (got.def_levels) |dl| {
-                                @memcpy(defs[at..][0..n], dl);
-                                for (dl) |d| if (d < md) {
-                                    w.has_nulls[job.ci].store(true, .monotonic);
-                                    break;
-                                };
-                            } else {
-                                @memset(defs[at..][0..n], md);
-                            }
-                        }
-                    },
-                }
+                lane_load.decodeChunk(w.gpa, w.budget, &scratch, sink, job, chunk, cm, w.meta.getColumnLevels(cm.path_in_schema.items), opts, w.rg_offsets[job.ri], n, error.WindowColumnType) catch |e| {
+                    job.err = e;
+                };
             }
         }
     };
@@ -2222,44 +2102,8 @@ fn loadTableParallel(
     for (jobs) |*j| if (j.err) |e| return e;
 
     for (0..ncols) |ci| {
-        if (cols[ci] == .string) {
-            var sb: usize = 0;
-            for (0..n_rgs) |ri| if (jobs[ci * n_rgs + ri].str_vals) |sv| for (sv) |s| {
-                sb += s.len;
-            };
-            const blob = try a.alloc(u8, sb);
-            var at: usize = 0;
-            const dst = @constCast(cols[ci].string.values);
-            for (0..n_rgs) |ri| {
-                const job = &jobs[ci * n_rgs + ri];
-                const off = rg_offsets[ri];
-                if (job.str_vals) |sv| {
-                    for (sv, 0..) |s, k| {
-                        if (s.len > 0) @memcpy(blob[at..][0..s.len], s);
-                        dst[off + k] = blob[at..][0..s.len];
-                        at += s.len;
-                    }
-                }
-                if (job.str_arena) |*sa| {
-                    sa.deinit();
-                    job.str_arena = null;
-                }
-                if (job.str_charged) |sc| {
-                    gpa.destroy(sc);
-                    job.str_charged = null;
-                }
-            }
-        }
-        const hn = has_nulls[ci].load(.monotonic);
-        switch (cols[ci]) {
-            inline else => |*c| {
-                c.has_nulls = hn;
-                if (!hn) {
-                    c.def_levels = null;
-                    c.max_def = 0;
-                }
-            },
-        }
+        if (cols[ci] == .string) try lane_load.mergeText(gpa, a, cols[ci].string.values, jobs[ci * n_rgs ..][0..n_rgs], rg_offsets);
+        lane_load.settle(&cols[ci], has_nulls[ci].load(.monotonic));
     }
     return .{ .table = .{ .rows = rows, .cols = cols, .elems = elems, .decs = decs }, .names = names };
 }

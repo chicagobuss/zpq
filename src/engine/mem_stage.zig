@@ -31,6 +31,10 @@ const engine_aggregate = @import("aggregate.zig");
 const engine_projection = @import("projection.zig");
 const engine_print = @import("print.zig");
 const engine_input = @import("input.zig");
+const lane_load = @import("lane_load.zig");
+const LaneTag = lane_load.LaneTag;
+const chunkOf = lane_load.chunkOf;
+const spawnTasks = lane_load.spawnTasks;
 
 pub const Column = filter_eval.Batch.Column;
 pub const CHUNK_ROWS: usize = 65_536;
@@ -669,44 +673,6 @@ fn mergeMemTables(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, par
     return tbl;
 }
 
-const LaneTag = enum { i32, i64, f32, f64, string, boolean, i128 };
-
-fn laneOf(phys: schema.Type) LaneTag {
-    return switch (phys) {
-        .INT32 => .i32,
-        .INT64 => .i64,
-        .FLOAT => .f32,
-        .DOUBLE => .f64,
-        .BOOLEAN => .boolean,
-        else => .string,
-    };
-}
-
-fn LaneType(comptime tag: LaneTag) type {
-    return switch (tag) {
-        .i32 => i32,
-        .i64 => i64,
-        .f32 => f32,
-        .f64 => f64,
-        .string => []const u8,
-        .boolean => bool,
-        .i128 => i128,
-    };
-}
-
-fn chunkOf(bytes: []const u8, cm: schema.ColumnMetaData) ![]const u8 {
-    const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
-    const len: usize = @intCast(cm.total_compressed_size);
-    if (start > bytes.len or len > bytes.len - start) return error.MissingChunkBytes;
-    return bytes[start..][0..len];
-}
-
-fn spawnTasks(comptime T: type, tasks: []T, comptime func: fn (*T) void) void {
-    if (tasks.len <= 1 or !spawn.runTree(T, tasks, .{ .stack_size = worker_stack }, func)) {
-        for (tasks) |*t| func(t);
-    }
-}
-
 /// Loads bare passthrough columns from local Parquet files directly into `Store` in parallel under `store.budget`,
 /// avoiding an intermediate scratch Parquet file. Returns `false` if the shape is unsupported or budget is tight,
 /// leaving `store` unchanged so the caller falls back cleanly to the disk stage path.
@@ -866,52 +832,21 @@ pub fn tryLoadSimpleSelect(
         col_max_def[i] = if (nullable) 1 else 0;
         col_defs[i] = if (nullable and total_rows > 0) (ca.alloc(u32, total_rows) catch return false) else null;
 
-        const which: LaneTag = if (leaf_kinds[i] != null) .i128 else laneOf(leaf_elems[i].type.?);
-        switch (which) {
-            inline else => |tag| {
-                const T = LaneType(tag);
-                const vals = ca.alloc(T, total_rows) catch return false;
-                tbl.cols[i] = @unionInit(Column, @tagName(tag), .{
-                    .values = vals,
-                    .def_levels = col_defs[i],
-                    .max_def = col_max_def[i],
-                    .has_nulls = false,
-                });
-            },
-        }
+        tbl.cols[i] = lane_load.allocColumn(ca, if (leaf_kinds[i] != null) .i128 else lane_load.laneOf(leaf_elems[i].type.?), total_rows, col_defs[i], col_max_def[i]) catch return false;
     }
 
     const n_rgs = rg_spans.items.len;
     const n_jobs = ncols * n_rgs;
     if (n_jobs > 0 and total_rows > 0) {
-        // String columns retain per-chunk decode arenas inside the column's owner? Since `ColOwner.arena` is not
-        // thread-safe across parallel jobs of the same string column, decode string columns serially per column or
-        // via per-job arena then merge? Actually each string job allocates its own `ColOwner`-charged arena and
-        // we copy string bytes into `tbl.owners[col_i]` sequentially, OR keep fixed-width fully parallel and decode
-        // string columns in parallel across jobs into per-job arenas attached to a string owner!
-        // Simple, race-free, fast: each job decodes into its own temporary arena (charged to `store.budget`), copies
-        // fixed-width values directly into `tbl.cols[out_i]`, and for string jobs stores the chunk's `[]const u8`
-        // into `job_str_arenas[job_idx]` then copies/attaches cleanly! Even cleaner: for fixed-width columns we run
-        // all `(col, rg)` jobs in parallel; for string columns we decode each RG into a per-RG temporary arena and
-        // copy into `tbl.owners[out_i]` on the main thread (or keep per-column lockless sequential copy).
-        const Job = struct {
-            out_i: usize,
-            rg_idx: usize,
-            err: ?anyerror = null,
-            str_vals: ?[]const []const u8 = null,
-            str_arena: ?std.heap.ArenaAllocator = null,
-            str_charged: ?*core_memory.Charged = null,
-        };
-        const jobs = try arena.alloc(Job, n_jobs);
+        const jobs = try arena.alloc(lane_load.Job, n_jobs);
         for (0..ncols) |oi| {
             for (0..n_rgs) |ri| {
-                jobs[oi * n_rgs + ri] = .{ .out_i = oi, .rg_idx = ri };
+                jobs[oi * n_rgs + ri] = .{ .ci = oi, .ri = ri };
             }
         }
-        defer for (jobs) |*j| {
-            if (j.str_arena) |*sa| sa.deinit();
-            if (j.str_charged) |sc| store.gpa.destroy(sc);
-        };
+        defer for (jobs) |*j| j.release(store.gpa);
+        const row_starts = try arena.alloc(usize, n_rgs);
+        for (rg_spans.items, row_starts) |span, *rs| rs.* = span.row_start;
 
         var cursor: std.atomic.Value(usize) = .init(0);
         const DecodeWorker = struct {
@@ -924,9 +859,8 @@ pub fn tryLoadSimpleSelect(
             leaf_kinds: []const ?decimal_mod.Kind,
             cols: []Column,
             col_defs: []const ?[]u32,
-            col_max_def: []const u32,
             col_has_nulls: []std.atomic.Value(bool),
-            jobs: []Job,
+            jobs: []lane_load.Job,
             cursor: *std.atomic.Value(usize),
             fast_levels: bool,
 
@@ -939,14 +873,13 @@ pub fn tryLoadSimpleSelect(
                     const ji = w.cursor.fetchAdd(1, .monotonic);
                     if (ji >= w.jobs.len) return;
                     const job = &w.jobs[ji];
-                    const oi = job.out_i;
-                    const span = w.rg_spans[job.rg_idx];
+                    const oi = job.ci;
+                    const span = w.rg_spans[job.ri];
                     if (span.num_rows == 0) continue;
 
                     const meta = &w.metas[span.file];
                     const rg = &meta.row_groups.items[span.rg];
-                    const ci = w.leaf_cis[oi];
-                    const cm = rg.columns.items[ci].meta_data orelse {
+                    const cm = rg.columns.items[w.leaf_cis[oi]].meta_data orelse {
                         job.err = error.ColumnMetaMissing;
                         continue;
                     };
@@ -954,74 +887,11 @@ pub fn tryLoadSimpleSelect(
                         job.err = e;
                         continue;
                     };
-                    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+                    const sink: lane_load.Sink = .{ .col = w.cols[oi], .defs = w.col_defs[oi], .has_nulls = &w.col_has_nulls[oi], .kind = w.leaf_kinds[oi] };
                     const opts = column_mod.chunkOptions(.{ .fast_levels = w.fast_levels }, meta, cm);
-                    const md: u32 = @intCast(levels.max_def);
-
-                    switch (w.cols[oi]) {
-                        .string => {
-                            const sc = w.gpa.create(core_memory.Charged) catch |e| {
-                                job.err = e;
-                                continue;
-                            };
-                            sc.* = .{ .child = w.gpa, .budget = w.budget };
-                            var sa = std.heap.ArenaAllocator.init(sc.allocator());
-                            const got = consumer_column.decodeColumnTWithOptions([]const u8, sa.allocator(), chunk, cm.codec, levels, span.num_rows, opts) catch |e| {
-                                sa.deinit();
-                                w.gpa.destroy(sc);
-                                job.err = e;
-                                continue;
-                            };
-                            if (got.values.len != span.num_rows) {
-                                sa.deinit();
-                                w.gpa.destroy(sc);
-                                job.err = error.MemTableUnsupported;
-                                continue;
-                            }
-                            if (w.col_defs[oi]) |defs| {
-                                if (got.def_levels) |dl| {
-                                    @memcpy(defs[span.row_start..][0..span.num_rows], dl);
-                                    for (dl) |d| if (d < md) {
-                                        w.col_has_nulls[oi].store(true, .monotonic);
-                                        break;
-                                    };
-                                } else {
-                                    @memset(defs[span.row_start..][0..span.num_rows], md);
-                                }
-                            }
-                            job.str_vals = got.values;
-                            job.str_arena = sa;
-                            job.str_charged = sc;
-                        },
-                        inline else => |col, tag| {
-                            _ = scratch_arena.reset(.retain_capacity);
-                            const sa = scratch_arena.allocator();
-                            const T = @typeInfo(@TypeOf(col.values)).pointer.child;
-                            const got = (if (comptime tag == .i128)
-                                decimal_mod.decodeColumnAsI128WithOptions(sa, chunk, cm.codec, levels, span.num_rows, w.leaf_kinds[oi].?, opts)
-                            else
-                                consumer_column.decodeColumnTWithOptions(T, sa, chunk, cm.codec, levels, span.num_rows, opts)) catch |e| {
-                                job.err = e;
-                                continue;
-                            };
-                            if (got.values.len != span.num_rows) {
-                                job.err = error.MemTableUnsupported;
-                                continue;
-                            }
-                            @memcpy(@constCast(col.values)[span.row_start..][0..span.num_rows], got.values);
-                            if (w.col_defs[oi]) |defs| {
-                                if (got.def_levels) |dl| {
-                                    @memcpy(defs[span.row_start..][0..span.num_rows], dl);
-                                    for (dl) |d| if (d < md) {
-                                        w.col_has_nulls[oi].store(true, .monotonic);
-                                        break;
-                                    };
-                                } else {
-                                    @memset(defs[span.row_start..][0..span.num_rows], md);
-                                }
-                            }
-                        },
-                    }
+                    lane_load.decodeChunk(w.gpa, w.budget, &scratch_arena, sink, job, chunk, cm, meta.getColumnLevels(cm.path_in_schema.items), opts, span.row_start, span.num_rows, error.MemTableUnsupported) catch |e| {
+                        job.err = e;
+                    };
                 }
             }
         };
@@ -1039,7 +909,6 @@ pub fn tryLoadSimpleSelect(
                 .leaf_kinds = leaf_kinds,
                 .cols = tbl.cols,
                 .col_defs = col_defs,
-                .col_max_def = col_max_def,
                 .col_has_nulls = col_has_nulls,
                 .jobs = jobs,
                 .cursor = &cursor,
@@ -1056,52 +925,15 @@ pub fn tryLoadSimpleSelect(
             }
         }
 
-        // Copy decoded string chunks into each string column's own `ColOwner` and release per-job arenas.
+        // Copy decoded string chunks into each string column's own `ColOwner`.
         for (0..ncols) |oi| {
             if (tbl.cols[oi] == .string) {
-                const ca = tbl.owners[oi].allocator();
-                var str_total: usize = 0;
-                for (0..n_rgs) |ri| {
-                    if (jobs[oi * n_rgs + ri].str_vals) |sv| for (sv) |s| {
-                        str_total += s.len;
-                    };
-                }
-                const blob = ca.alloc(u8, str_total) catch {
+                lane_load.mergeText(store.gpa, tbl.owners[oi].allocator(), tbl.cols[oi].string.values, jobs[oi * n_rgs ..][0..n_rgs], row_starts) catch {
                     tbl.deinit();
                     return false;
                 };
-                var at: usize = 0;
-                const dst_vals = @constCast(tbl.cols[oi].string.values);
-                for (0..n_rgs) |ri| {
-                    const job = &jobs[oi * n_rgs + ri];
-                    const span = rg_spans.items[ri];
-                    if (job.str_vals) |sv| {
-                        for (sv, 0..) |s, k| {
-                            if (s.len > 0) @memcpy(blob[at..][0..s.len], s);
-                            dst_vals[span.row_start + k] = blob[at..][0..s.len];
-                            at += s.len;
-                        }
-                    }
-                    if (job.str_arena) |*sa| {
-                        sa.deinit();
-                        job.str_arena = null;
-                    }
-                    if (job.str_charged) |sc| {
-                        store.gpa.destroy(sc);
-                        job.str_charged = null;
-                    }
-                }
             }
-            const has_n = col_has_nulls[oi].load(.monotonic);
-            switch (tbl.cols[oi]) {
-                inline else => |*c| {
-                    c.has_nulls = has_n;
-                    if (!has_n) {
-                        c.def_levels = null;
-                        c.max_def = 0;
-                    }
-                },
-            }
+            lane_load.settle(&tbl.cols[oi], col_has_nulls[oi].load(.monotonic));
         }
     }
 

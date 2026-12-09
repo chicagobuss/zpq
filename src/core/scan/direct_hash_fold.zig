@@ -2518,6 +2518,12 @@ const SampleSink = struct {
     }
 };
 
+/// Whether the sample can read `in` from its bytes: a gated input only through its planned bytes.
+fn sampleReads(in: types.Input) bool {
+    const bytes = in.plan_bytes orelse in.bytes;
+    return !(in.gate != null and in.plan_bytes == null) and (in.logical_size == 0 or in.logical_size == bytes.len);
+}
+
 /// Bounded first-RG sample charged completely through `ledger` (all memory unwound before returning).
 fn sampleFirstRg(
     gpa: std.mem.Allocator,
@@ -2587,8 +2593,8 @@ fn sampleFirstRg(
         const decision = plan.decide(rg, meta);
         if (decision == .skip or rg.num_rows <= 0) continue;
         const in = args.inputs[item.file];
+        if (!sampleReads(in)) return .unknown;
         const bytes = in.plan_bytes orelse in.bytes;
-        if ((in.gate != null and in.plan_bytes == null) or (in.logical_size != 0 and in.logical_size != bytes.len)) return .unknown;
 
         scanned_rgs += 1;
         @memset(consumed, false);
@@ -2922,6 +2928,24 @@ pub fn selectForAuto(
     if (min_peak > (avail *| 6) / 10) {
         dec.reason = "insufficient_headroom";
         return dec;
+    }
+
+    // Past a probing incumbent's cache, the sample only tightens the peak estimate, which grows with the groups per
+    // row: when the worst case (every row its own partial) fits, the sample cannot change the route, so its decode is
+    // skipped. A dense incumbent and a string key decide from the sample itself, and an input the sample cannot read
+    // declines as it always has.
+    const readable = for (args.inputs) |in| {
+        if (!sampleReads(in)) break false;
+    } else true;
+    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    if (!dense_active and !str_key and readable) {
+        const worst = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 1.0, peak_workers, work.len, .{});
+        if (worst <= (avail *| 6) / 10) {
+            dec.est_live_peak = worst;
+            dec.use_direct = true;
+            dec.reason = "incumbent_exceeds_cache";
+            return dec;
+        }
     }
 
     // Bounded ledger-charged first-RG observation (4096 rows, sliced decode).
@@ -3575,10 +3599,11 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         // In 64 KiB it misses; every sampled key is new, so the local table would absorb nothing.
         .{ .cpu = tight_cpu, .dense = true, .stat = dense_stat, .reason = "dense_misses_less", .sampled = 4096 },
         .{ .stat = coded_stat, .reason = "incumbent_fits_cache", .sampled = 0 },
-        // The same coded footers past a 64 KiB cache: the probing incumbent hands the query to the direct fold.
-        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = "incumbent_exceeds_cache", .sampled = 4096 },
+        // The same coded footers past a 64 KiB cache: the probing incumbent hands the query to the direct fold, on
+        // footers alone, since even the worst-case peak fits and no sample could change the route.
+        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = "incumbent_exceeds_cache", .sampled = 0 },
         .{ .stat = unknown_stat, .limit = 2 << 20, .reason = "insufficient_headroom", .sampled = 0 },
-        .{ .stat = unknown_stat, .limit = 1 << 30, .reason = "incumbent_exceeds_cache", .sampled = 4096 },
+        .{ .stat = unknown_stat, .limit = 1 << 30, .reason = "incumbent_exceeds_cache", .sampled = 0 },
     };
     for (cases) |c| {
         hw.test_cpu = c.cpu;

@@ -34,6 +34,38 @@ pub const JoinMemo = struct {
     read_policies: @import("engine/types.zig").RemoteReadPolicies = .empty,
 };
 
+/// The top-level column names of the first file a table path or glob names, for `COLUMNS(...)`.
+pub const ColumnNames = struct {
+    schemas: *zpq.engine.join.LocalSchemas,
+    io: std.Io,
+    env: std.process.Environ,
+    diag: ?*Diag,
+    mem_store: ?*zpq.engine.mem_stage.Store = null,
+
+    pub fn of(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
+        const self: *ColumnNames = @ptrCast(@alignCast(ctx));
+        if (self.mem_store) |store| if (store.get(table)) |tbl| {
+            const out = try arena.alloc([]const u8, tbl.names.len);
+            for (tbl.names, out) |n, *dst| dst.* = try arena.dupe(u8, n);
+            return out;
+        };
+        const matches = try expandGlob(arena, self.io, table, self.env, self.diag);
+        if (matches.len == 0) return error.NoMatches;
+        const meta = zpq.engine.join.LocalSchemas.footer(self.schemas, matches[0]) catch |err| return if (err == error.JoinNotLocal) error.ColumnsNotSupported else err;
+        const items = meta.schema.items;
+        var out: std.ArrayList([]const u8) = .empty;
+        var i: usize = 1;
+        while (i < items.len) {
+            try out.append(arena, items[i].name);
+            // A group's descendants are not top-level columns.
+            var pending: usize = @intCast(items[i].num_children orelse 0);
+            i += 1;
+            while (pending > 0 and i < items.len) : (i += 1) pending = pending - 1 + @as(usize, @intCast(items[i].num_children orelse 0));
+        }
+        return out.items;
+    }
+};
+
 /// Resolve a table pattern for join planning while keeping the footer mappings alive through binding.
 pub const JoinSchemas = struct {
     arena: std.mem.Allocator,

@@ -655,7 +655,7 @@ const StageHost = struct {
     options: *const QueryOptions,
     diag: *Diag,
     arena: std.mem.Allocator,
-    names: ColumnNames,
+    names: zpq.frontend.ColumnNames,
     stager: *SetopStager,
 
     fn host(self: *StageHost) stages.Host {
@@ -688,7 +688,7 @@ const StageHost = struct {
 
     fn tableColumns(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
         const self: *StageHost = @ptrCast(@alignCast(ctx));
-        return ColumnNames.of(&self.names, arena, table);
+        return zpq.frontend.ColumnNames.of(&self.names, arena, table);
     }
 
     fn setCteDir(ctx: *anyopaque, dir: ?[]const u8) void {
@@ -808,38 +808,6 @@ fn runQuery(
     if (options.query != null) options.pool_registry = &registry;
     try runParsed(init, &options, diag, arena);
 }
-
-/// The top-level column names of the first file a table path or glob names, for `COLUMNS(...)`.
-const ColumnNames = struct {
-    schemas: *engine.join.LocalSchemas,
-    io: std.Io,
-    env: std.process.Environ,
-    diag: ?*Diag,
-    mem_store: ?*engine.mem_stage.Store = null,
-
-    fn of(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
-        const self: *ColumnNames = @ptrCast(@alignCast(ctx));
-        if (self.mem_store) |store| if (store.get(table)) |tbl| {
-            const out = try arena.alloc([]const u8, tbl.names.len);
-            for (tbl.names, out) |n, *dst| dst.* = try arena.dupe(u8, n);
-            return out;
-        };
-        const matches = try expandGlob(arena, self.io, table, self.env, self.diag);
-        if (matches.len == 0) return error.NoMatches;
-        const meta = engine.join.LocalSchemas.footer(self.schemas, matches[0]) catch |err| return if (err == error.JoinNotLocal) error.ColumnsNotSupported else err;
-        const items = meta.schema.items;
-        var out: std.ArrayList([]const u8) = .empty;
-        var i: usize = 1;
-        while (i < items.len) {
-            try out.append(arena, items[i].name);
-            // A group's descendants are not top-level columns.
-            var pending: usize = @intCast(items[i].num_children orelse 0);
-            i += 1;
-            while (pending > 0 and i < items.len) : (i += 1) pending = pending - 1 + @as(usize, @intCast(items[i].num_children orelse 0));
-        }
-        return out.items;
-    }
-};
 
 /// The query `options` describe. A set operation runs its branches through here too, on copies of the options.
 fn runParsed(

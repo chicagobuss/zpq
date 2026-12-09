@@ -536,7 +536,8 @@ fn runSql(
         var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
         const result_memory = capped.allocator();
         const sql_arena = parse_arena.allocator();
-        const answer = executeSql(io, allocator, result_memory, sql_arena, env, pool, options, sql, &diag);
+        var top: SqlStages = .{ .io = io, .gpa = allocator, .result_memory = result_memory, .arena = sql_arena, .env = env, .pool = pool, .options = options, .diag = &diag };
+        const answer = top.runText(sql, .{});
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
@@ -555,6 +556,151 @@ fn runSql(
             return out.toOwnedSlice();
         });
     }
+}
+
+/// How one SQL text of a request runs, beyond the request's own options.
+const SqlRun = struct {
+    /// A stage: the rows go into this scratch Parquet file, not the response.
+    out: ?[]const u8 = null,
+    /// zpq's own text over queries already admitted (`setops.Origin.generated`), held to no depth limit.
+    internal: bool = false,
+    /// A plan a stage rule built from the parse tree (`stage_plan.Action.bound`): nothing left to parse or stage.
+    prebuilt: ?*const zpq.core.expr.sql_parser.ParsedQuery = null,
+    in_stage_rewrite: bool = false,
+    preserve_required_i64: bool = false,
+
+    fn admission(run: SqlRun, pool: *const PersistentPool, env: std.process.Environ, options: engine.QueryArgs) zpq.core.expr.sql_parser.Admit {
+        if (run.internal) return .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
+        return sqlAdmission(pool, env, options);
+    }
+};
+
+/// A request's multi-stage SQL (CTEs, derived tables, set operations, windows), as the CLI runs it: `engine.stages`
+/// plans the stages, and every text it hands back (a stage, the final query, a rewrite) comes through `runText` again.
+/// Stages go to scratch Parquet files on disk, never the in-memory store, and read S3 through the request's pool.
+const SqlStages = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    result_memory: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    env: std.process.Environ,
+    pool: *PersistentPool,
+    options: engine.QueryArgs,
+    diag: *Diag,
+    run: SqlRun = .{},
+    /// A CTE's scratch directory while its stages run: a branch there keeps its required INT64 columns.
+    cte_dir: ?[]const u8 = null,
+    names: zpq.frontend.ColumnNames = undefined,
+    /// The response the last query of this text built (`finish`, a rewrite or a bound plan).
+    answer: ?[]u8 = null,
+
+    fn runText(self: *SqlStages, sql: []const u8, run: SqlRun) ![]u8 {
+        if (run.prebuilt != null) return self.execute(sql, run);
+        var inner = self.*;
+        inner.run = run;
+        inner.cte_dir = null;
+        inner.answer = null;
+        var schemas: engine.join.LocalSchemas = .{ .arena = self.arena, .ctx = .{ .gpa = self.gpa, .io = self.io, .env = self.env, .diag = self.diag } };
+        defer schemas.deinit();
+        inner.names = .{ .schemas = &schemas, .io = self.io, .env = self.env, .diag = self.diag };
+        const threads = if (self.options.parallelism > 0) self.options.parallelism else zpq.core.system.discoverAvailableParallelism(self.env);
+        errdefer if (inner.answer) |built| self.result_memory.free(built);
+        const outcome = try engine.stages.dispatch(.{
+            .gpa = self.gpa,
+            .io = self.io,
+            .env = self.env,
+            .diag = self.diag,
+            .arena = self.arena,
+            .raw_query = sql,
+            // A stage's own stages keep their scratch beside its file, inside the outer scratch directory.
+            .output = run.out,
+            .explain = false,
+            .max_memory = self.options.max_memory,
+            .internal_text = run.internal,
+            .preserve_required_i64 = run.preserve_required_i64,
+            .in_stage_rewrite = run.in_stage_rewrite,
+            .admit = run.admission(self.pool, self.env, self.options),
+            .stager = .{ .ptr = &inner, .stage = stage, .finish = finish, .say = captureSqlMessage, .threads = threads },
+            .host = .{
+                .ctx = &inner,
+                .run_rewritten = runRewritten,
+                .run_bound = runBound,
+                .table_columns = tableColumns,
+                .set_cte_dir = setCteDir,
+                .set_mem_store = setMemStore,
+            },
+            .threads = threads,
+        });
+        if (!outcome.handled) return self.execute(outcome.query, run);
+        return inner.answer orelse self.gpa.alloc(u8, 0);
+    }
+
+    fn execute(self: *SqlStages, sql: []const u8, run: SqlRun) ![]u8 {
+        return executeSql(self.io, self.gpa, self.result_memory, self.arena, self.env, self.pool, self.options, sql, self.diag, run);
+    }
+
+    fn stage(ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void {
+        const self: *SqlStages = @ptrCast(@alignCast(ptr));
+        // A runner that thinks its stages are in memory has not made the directory.
+        if (std.fs.path.dirname(out)) |dir| if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.io, dir);
+        const keep_i64 = leaf and self.cte_dir != null and self.run.preserve_required_i64;
+        // A stage's text writes its file and answers nothing to free.
+        _ = try self.runText(sql, .{ .out = out, .internal = !leaf, .in_stage_rewrite = self.run.in_stage_rewrite, .preserve_required_i64 = keep_i64 });
+    }
+
+    fn finish(ptr: *anyopaque, sql: []const u8, origin: engine.setops.Origin) anyerror!void {
+        const self: *SqlStages = @ptrCast(@alignCast(ptr));
+        var run = self.run;
+        run.internal = origin == .generated;
+        run.preserve_required_i64 = false;
+        self.answer = try self.runText(sql, run);
+    }
+
+    fn runRewritten(ctx: *anyopaque, sql: []const u8, preserve_required_i64: bool) anyerror!void {
+        const self: *SqlStages = @ptrCast(@alignCast(ctx));
+        self.answer = try self.runText(sql, .{ .out = self.run.out, .in_stage_rewrite = true, .preserve_required_i64 = preserve_required_i64 });
+    }
+
+    fn runBound(ctx: *anyopaque, plan: *const zpq.core.expr.sql_parser.ParsedQuery) anyerror!void {
+        const self: *SqlStages = @ptrCast(@alignCast(ctx));
+        self.answer = try self.runText("", .{ .out = self.run.out, .in_stage_rewrite = true, .prebuilt = plan });
+    }
+
+    fn tableColumns(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
+        const self: *SqlStages = @ptrCast(@alignCast(ctx));
+        return zpq.frontend.ColumnNames.of(&self.names, arena, table);
+    }
+
+    fn setCteDir(ctx: *anyopaque, dir: ?[]const u8) void {
+        const self: *SqlStages = @ptrCast(@alignCast(ctx));
+        self.cte_dir = dir;
+    }
+
+    /// The store stays empty: every stage is written to disk, which each runner falls back to.
+    fn setMemStore(_: *anyopaque, _: ?*engine.mem_stage.Store) void {}
+};
+
+/// Run a stage's query into the scratch Parquet file `out`, as the CLI writes one (`stageOptions`).
+fn writeStage(ctx: engine.Context, args: engine.QueryArgs, out: []const u8) ![]u8 {
+    var qa = args;
+    const order = qa.result_order;
+    var publication: zpq.output_publication.OutputPublication = .{ .fsync = false };
+    defer publication.abort();
+    qa.output = try publication.prepare(ctx.io, out, qa.inputs);
+    qa.output_fd = publication.fd orelse return error.BadOutputUrl;
+    qa.output_restartable = true;
+    qa.stage_timestamps = true;
+    qa.typed_answer = true;
+    qa.columnar_sink = null;
+    if (qa.kind() != .rows or (order.limit == null and order.offset == 0 and order.rows.len == 0)) {
+        var result = try engine.runQuery(ctx, qa);
+        result.deinit(ctx.gpa);
+    } else {
+        const limit: ?usize = if (order.limit) |n| @intCast(n) else null;
+        _ = try engine.runPrintTo(ctx, qa, .parquet, limit, qa.output_fd.?, @intCast(order.offset));
+    }
+    try publication.commit(ctx.io);
+    return ctx.gpa.alloc(u8, 0);
 }
 
 /// The largest response the Lambda Runtime API takes (6 MB), less room for the envelope.
@@ -656,14 +802,15 @@ fn executeSql(
     options: engine.QueryArgs,
     sql: []const u8,
     diag: *Diag,
+    run: SqlRun,
 ) ![]u8 {
     var retry: ?[]const u8 = null;
-    return executeSqlOnce(io, allocator, result_memory, arena, env, pool, options, sql, diag, null, &retry) catch |err| {
+    return executeSqlOnce(io, allocator, result_memory, arena, env, pool, options, sql, diag, run, null, &retry) catch |err| {
         if (err != error.DuplicateBuildKey or retry == null) return err;
         const prior = diag.*;
         const root = retry.?;
         diag.* = .{};
-        return executeSqlOnce(io, allocator, result_memory, arena, env, pool, options, sql, diag, root, &retry) catch |second| {
+        return executeSqlOnce(io, allocator, result_memory, arena, env, pool, options, sql, diag, run, root, &retry) catch |second| {
             if (second == error.DuplicateBuildKey) return error.JoinNonUnique;
             if (second == error.UnsupportedJoin) {
                 diag.* = prior;
@@ -703,15 +850,16 @@ fn executeSqlOnce(
     options: engine.QueryArgs,
     sql: []const u8,
     diag: *Diag,
+    run: SqlRun,
     root: ?[]const u8,
     retry: *?[]const u8,
 ) ![]u8 {
     var schemas: zpq.frontend.JoinSchemas = .{ .arena = arena, .io = io, .env = env, .diag = diag, .local = .{ .arena = arena, .ctx = .{ .gpa = allocator, .io = io, .env = env, .diag = diag } } };
     defer schemas.deinit();
     const parser = zpq.core.expr.sql_parser;
-    const admit = sqlAdmission(pool, env, options);
+    const admit = run.admission(pool, env, options);
     const join_schemas: parser.Schemas = .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer };
-    const pq = (try parser.parseSqlJoinPlanRoot(arena, sql, join_schemas, root, admit)) orelse
+    const pq = if (run.prebuilt) |plan| plan.* else (try parser.parseSqlJoinPlanRoot(arena, sql, join_schemas, root, admit)) orelse
         try parser.parseSqlPlanWith(arena, sql, admit);
     errdefer if (pq.syntax.?.join) |j| {
         retry.* = zpq.frontend.retryJoinRoot(j, diag.input);
@@ -746,6 +894,7 @@ fn executeSqlOnce(
         .meta_cache = pool.metaCache(),
         .worker_io = pool.worker_io,
     };
+    if (run.out) |out| return writeStage(ctx, qa, out);
     if (qa.columnar_sink != null) {
         if (qa.kind() != .rows) {
             var result = try engine.runQuery(ctx, qa);
@@ -2098,6 +2247,64 @@ test "regression: an SQL request whose rows are a join's or an IN (SELECT ...)'s
     const answer = try handle(std.testing.io, a, .empty, counted, &pool, null);
     defer a.free(answer);
     try std.testing.expect(std.mem.startsWith(u8, answer, "{\"ok\":true"));
+}
+
+test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operation, window and derived table" {
+    const a = std.testing.allocator;
+    const fixture = "ci/fixtures/parquet/nullable_mix.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    var pool: PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const f = "'" ++ fixture ++ "'";
+    // Each answer is `zpq query --query SQL --format jsonl` verbatim. These were refused before: the request parsed
+    // single-stage SQL only.
+    const cases = [_]struct { sql: []const u8, cli: []const u8 }{
+        .{
+            .sql = "WITH t AS (SELECT id, b FROM " ++ f ++ " WHERE b IS NOT NULL) SELECT id, b FROM t ORDER BY id",
+            .cli = "{\"id\":1,\"b\":10}\n{\"id\":2,\"b\":20}\n{\"id\":6,\"b\":60}\n",
+        },
+        .{
+            .sql = "SELECT id FROM " ++ f ++ " WHERE id < 3 UNION ALL SELECT id FROM " ++ f ++ " WHERE id > 4 ORDER BY id",
+            .cli = "{\"id\":1}\n{\"id\":2}\n{\"id\":5}\n{\"id\":6}\n",
+        },
+        .{
+            .sql = "SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id DESC) AS rn FROM " ++ f ++ " ORDER BY id",
+            .cli = "{\"id\":1,\"g\":1,\"rn\":2}\n{\"id\":2,\"g\":1,\"rn\":1}\n{\"id\":3,\"g\":2,\"rn\":2}\n" ++
+                "{\"id\":4,\"g\":2,\"rn\":1}\n{\"id\":5,\"g\":3,\"rn\":2}\n{\"id\":6,\"g\":3,\"rn\":1}\n",
+        },
+        .{
+            .sql = "SELECT g, n FROM (SELECT g, count(*) AS n FROM " ++ f ++ " WHERE a IS NULL GROUP BY g) AS d ORDER BY g",
+            .cli = "{\"g\":1,\"n\":1}\n{\"g\":2,\"n\":1}\n{\"g\":3,\"n\":1}\n",
+        },
+        // A stage that is itself a set operation runs through the stages again, as the CLI's does.
+        .{
+            .sql = "WITH u AS (SELECT id FROM " ++ f ++ " WHERE id < 3 UNION ALL SELECT id FROM " ++ f ++
+                " WHERE id = 6) SELECT count(*) AS n, sum(id) AS s FROM u",
+            .cli = "{\"n\":3,\"s\":9}\n",
+        },
+    };
+    for (cases) |c| {
+        var body: std.Io.Writer.Allocating = .init(a);
+        defer body.deinit();
+        try std.json.Stringify.value(.{ .sql = c.sql }, .{}, &body.writer);
+        const response = try handle(std.testing.io, a, .empty, body.written(), &pool, null);
+        defer a.free(response);
+        const parsed = std.json.parseFromSlice(std.json.Value, a, response, .{}) catch |err| {
+            std.debug.print("{s}\n", .{response});
+            return err;
+        };
+        defer parsed.deinit();
+        const rows = parsed.value.object.get("ndjson") orelse {
+            std.debug.print("{s}\n{s}\n", .{ c.sql, response });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqualStrings(c.cli, rows.string);
+    }
+    // A stage runner's refusal reaches the error JSON as the CLI prints it to stderr.
+    const refused = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " INTERSECT ALL SELECT id FROM " ++ f ++ "\"}", &pool, null);
+    defer a.free(refused);
+    try expectStringField(refused, "reason", "SetOperationAll");
+    try expectStringField(refused, "message", "sql: INTERSECT ALL and EXCEPT ALL are not supported yet\nSetOperationAll");
 }
 
 test "a rejected filter echoes its expression escaped" {

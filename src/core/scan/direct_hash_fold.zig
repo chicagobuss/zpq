@@ -2950,6 +2950,14 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     );
 }
 
+/// Whether the fold's live peak is funded: within 60% of the available credit, or within all of it when the
+/// incumbent's own estimate (`ScanPlan.group_bytes`, null where its state cannot be sized) is larger still. Declining
+/// on headroom must never hand the query to a route that needs more memory than the fold.
+fn peakFits(peak: u64, avail: u64, incumbent_bytes: ?u64) bool {
+    if (peak <= (avail *| 6) / 10) return true;
+    return peak <= avail and peak < (incumbent_bytes orelse 0);
+}
+
 /// Auto route choice. An incumbent whose per-row state stays in cache keeps the query. Past cache, a probing
 /// incumbent (coded or hash) loses to the direct fold's L1 table and cache-friendly partitions; a dense incumbent
 /// loses only when the sampled rows repeat enough for the local table to absorb what the dense state misses.
@@ -3043,7 +3051,7 @@ pub fn selectForAuto(
     const peak_workers: usize = if (dec.is_f64) 1 else eff_workers;
     const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, peak_workers, work.len, .{});
     dec.est_live_peak = min_peak;
-    if (min_peak > (avail *| 6) / 10) {
+    if (!peakFits(min_peak, avail, scan_plan.group_bytes)) {
         dec.reason = "insufficient_headroom";
         return dec;
     }
@@ -3058,7 +3066,7 @@ pub fn selectForAuto(
     const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (!dense_active and !str_key and readable) {
         const worst = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 1.0, peak_workers, work.len, .{});
-        if (worst <= (avail *| 6) / 10) {
+        if (peakFits(worst, avail, scan_plan.group_bytes)) {
             dec.est_live_peak = worst;
             dec.use_direct = true;
             dec.reason = "incumbent_exceeds_cache";
@@ -3108,13 +3116,13 @@ pub fn selectForAuto(
         }
     }
 
-    // Full live-peak funding check (worker tables + partitions + partials + merge peak <= 60% of available credit).
+    // Full live-peak funding check (worker tables + partitions + partials + merge peak), as `peakFits` funds it.
     const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, peak_workers, work.len, .{
         .spill = @as(f64, @floatFromInt(stats.spill_bytes)) / sampled,
         .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
     });
     dec.est_live_peak = est_peak;
-    if (est_peak > (avail *| 6) / 10) {
+    if (!peakFits(est_peak, avail, scan_plan.group_bytes)) {
         dec.reason = "insufficient_headroom";
         return dec;
     }
@@ -3758,6 +3766,31 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         // Sampling draws on the ledger and gives every byte back.
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
         try testing.expectEqual(c.sampled > 0, budget.peak.load(.monotonic) > 0);
+    }
+
+    // With its worst-case peak at 75% of the credit, past the 60% margin, the fold still takes a query whose
+    // incumbent estimates more: declining would hand it to a route that needs more memory. Measured on 8 DOUBLE sums
+    // over 45M groups: a 16 GB fold declined at 24 GB and the ~27 GB incumbent refused after 104 s.
+    hw.test_cpu = roomy_cpu;
+    var probe: core_memory.SharedBudget = .{ .limit = 1 << 30 };
+    var args = sel_args;
+    args.max_memory = 1 << 30;
+    args.ledger = &probe;
+    const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
+    const Margin = struct { incumbent: ?u64, reason: []const u8 };
+    for ([_]Margin{
+        .{ .incumbent = null, .reason = "insufficient_headroom" },
+        .{ .incumbent = worst, .reason = "insufficient_headroom" },
+        .{ .incumbent = worst + 1, .reason = "incumbent_exceeds_cache" },
+    }) |c| {
+        var budget: core_memory.SharedBudget = .{ .limit = worst / 3 * 4 };
+        args.max_memory = budget.limit;
+        args.ledger = &budget;
+        var with_incumbent = sp;
+        with_incumbent.group_bytes = c.incumbent;
+        const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, with_incumbent, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4);
+        try testing.expectEqualStrings(c.reason, dec.reason);
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     }
 }
 

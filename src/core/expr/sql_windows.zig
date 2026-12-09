@@ -1037,7 +1037,10 @@ fn shape(node: *c.LpNode, windowed: ?*const std.AutoHashMapUnmanaged(*c.LpNode, 
         try out.print(a, " {d} ", .{node.u.binary.op});
         try shape(node.u.binary.right, windowed, out, a);
         try out.append(a, ')');
-    } else if (in and node.kind == c.LP_EXPR_UNARY_OP and node.u.unary.op == c.LP_UOP_MINUS) {
+    } else if (in and node.kind == c.LP_EXPR_UNARY_OP and node.u.unary.op == c.LP_UOP_MINUS and
+        node.u.unary.operand.*.kind != c.LP_EXPR_LITERAL_INT and node.u.unary.operand.*.kind != c.LP_EXPR_LITERAL_FLOAT)
+    {
+        // A minus over a number is the literal `-2`, one operand, as the lowering leaves it.
         try out.appendSlice(a, "(-");
         try shape(node.u.unary.operand, windowed, out, a);
         try out.append(a, ')');

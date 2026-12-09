@@ -1096,9 +1096,10 @@ test "the fragment lexer reads the float tokens the SQL lexer writes" {
     try testing.expectEqual(ast.Dec{ .precision = 1, .scale = 1 }, half.literal.dec.spec);
     const sum = try parseExprOnly(a, "1 + .5 * 2e0", &file, null);
     try testing.expectEqual(ast.Type.f64, sum.typeOf());
-    // An `e` that starts no exponent ends the number: `2e` is the integer 2 and a name.
-    try testing.expectError(error.TrailingTokens, parseExprOnly(a, "2e", &file, null));
-    try testing.expectError(error.TrailingTokens, parseExprOnly(a, "2e+", &file, null));
+    // An `e` that starts no exponent is a name character glued to the number, which is no token at all, as in the SQL lexer.
+    try testing.expectError(error.BadNumber, parseExprOnly(a, "2e", &file, null));
+    try testing.expectError(error.BadNumber, parseExprOnly(a, "2e+", &file, null));
+    try testing.expectError(error.BadNumber, parseExprOnly(a, "12abc", &file, null));
 }
 
 test "the fragment lexer reads digit separators between digits only" {
@@ -1111,6 +1112,6 @@ test "the fragment lexer reads digit separators between digits only" {
     try testing.expectEqual(@as(f64, 10000), (try parseExprOnly(a, "1_000e1", &file, null)).literal.f64);
     try testing.expectEqual(@as(f64, 1e10), (try parseExprOnly(a, "1e1_0", &file, null)).literal.f64);
     try testing.expectEqual(@as(i128, 55), (try parseExprOnly(a, ".5_5", &file, null)).literal.dec.unscaled);
-    // `1__0` is `1` and the name `__0`, `1_` is `1` and `_`: no number.
-    for ([_][]const u8{ "1__0", "1_", "1._5" }) |bad| try testing.expectError(error.TrailingTokens, parseExprOnly(a, bad, &file, null));
+    // `1__0`, `1_` and `1._5` hold a name character the number cannot take: no token.
+    for ([_][]const u8{ "1__0", "1_", "1._5" }) |bad| try testing.expectError(error.BadNumber, parseExprOnly(a, bad, &file, null));
 }

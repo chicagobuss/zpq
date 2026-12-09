@@ -24,6 +24,7 @@ const metadata = @import("../parquet/metadata.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const Diag = @import("../diag.zig").Diag;
 const limits = @import("../limits.zig");
+const digitsEnd = @import("../expr/number_text.zig").digitsEnd;
 const Limits = limits.Limits;
 
 pub const Error = error{
@@ -1247,14 +1248,14 @@ fn scaledLiteral(text: []const u8, scale: i32) Error!ScaledLiteral {
     const dot = std.mem.indexOfScalar(u8, s, '.');
     const int_part = if (dot) |d| s[0..d] else s;
     const frac_part = if (dot) |d| s[d + 1 ..] else "";
+    if (digitsEnd(int_part, 0) != int_part.len or digitsEnd(frac_part, 0) != frac_part.len) return error.BadValue;
     var mant: i256 = 0;
     var digits: i64 = 0;
     var any_digit = false;
     var frac_digits: i64 = 0;
-    for ([_][]const u8{ int_part, frac_part }, 0..) |part, pi| for (part, 0..) |c, i| {
-        // A `_` between digits separates them, as the integer and float lanes read it.
-        if (c == '_' and i > 0 and i + 1 < part.len and
-            std.ascii.isDigit(part[i - 1]) and std.ascii.isDigit(part[i + 1])) continue;
+    for ([_][]const u8{ int_part, frac_part }, 0..) |part, pi| for (part) |c| {
+        // A `_` between digits separates them, as the integer and float lanes read it; `digitsEnd` says where one may be.
+        if (c == '_') continue;
         if (c < '0' or c > '9') return error.BadValue;
         any_digit = true;
         frac_digits += @intCast(pi);

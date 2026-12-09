@@ -14,6 +14,7 @@
 //! physical_type)` happens here so the AST is fully typed.
 
 const std = @import("std");
+const digitsEnd = @import("number_text.zig").digitsEnd;
 const ast = @import("ast.zig");
 const syntax = @import("syntax.zig");
 const agg = @import("agg.zig");
@@ -220,8 +221,8 @@ const Lexer = struct {
                 saw_dot = true;
                 self.pos = digitsEnd(self.src, self.pos + 1);
             }
-            // An exponent is `e`, an optional sign and digits, as the SQL lexer writes one; an `e` without them ends
-            // the number (`1else`).
+            // An exponent is `e`, an optional sign and digits, as the SQL lexer writes one; an `e` without them is a
+            // name character after the number (`1else`), refused below.
             var saw_exp = false;
             if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
                 var at = self.pos + 1;
@@ -231,6 +232,9 @@ const Lexer = struct {
                     saw_exp = true;
                 }
             }
+            // A name character right after a number makes the whole token no number (`1e5AS`, `12abc`), as the SQL
+            // lexer has it.
+            if (self.pos < self.src.len and (isIdentCont(self.src[self.pos]) or self.src[self.pos] >= 0x80)) return error.BadNumber;
             return .{
                 .kind = if (saw_dot or saw_exp) .number_float else .number_int,
                 .text = self.src[start..self.pos],
@@ -1510,13 +1514,6 @@ fn isFloatToken(t: []const u8) bool {
         if (i == first) return false;
     }
     return float and i == t.len;
-}
-
-/// Where the digits at `from` end: a run of digits that may hold a `_` between two of them (`1_000`), as DuckDB reads one.
-fn digitsEnd(t: []const u8, from: usize) usize {
-    var i = from;
-    while (i < t.len and (isDigit(t[i]) or (t[i] == '_' and i > from and isDigit(t[i - 1]) and i + 1 < t.len and isDigit(t[i + 1])))) i += 1;
-    return i;
 }
 
 /// `text` (digits with one `.`) as the exact DECIMAL SQL gives it: every digit counts toward the precision and those

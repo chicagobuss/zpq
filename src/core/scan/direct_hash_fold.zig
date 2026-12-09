@@ -2054,6 +2054,16 @@ pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
     return per_worker *| incumbentGroupBytes(layout.calls.len) <= incumbentCacheBytes(is_f64, workers);
 }
 
+/// The most groups a union can prove and still let `selectForAuto` keep the incumbent, or null where every row its
+/// own group already fits (`rowsFitCache`). Past this many values the selector's incumbent groups pass the cache at
+/// any bound the union or the footers give, so a union read only for this fold may stop there. A DOUBLE key's
+/// stop depends on neither -j nor the host, as its route may not.
+pub fn unionStop(layout: *const Layout, workers: usize) ?u64 {
+    if (rowsFitCache(layout, layout.rows, workers)) return null;
+    const is_f64 = layout.fast_mode.isFloatFast();
+    return incumbentCacheBytes(is_f64, workers) / incumbentGroupBytes(layout.calls.len);
+}
+
 /// The L2 a DOUBLE fold sizes its partitions by: its memory estimate picks its route under a tight budget
 /// (`selectForAuto`), and a DOUBLE route may not depend on the host (`canonical_f64_cache_bytes`).
 const canonical_f64_l2_bytes: usize = 1 << 20;

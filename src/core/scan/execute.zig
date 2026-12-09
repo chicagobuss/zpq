@@ -1007,6 +1007,8 @@ fn probeAggregateInputs(
     msd_probe: ?u64,
     /// Some choice made after the probe reads the union over mapped inputs (`prepareAggregateWithMetas`).
     later_union_choice: bool,
+    /// The direct fold reads the union over mapped inputs only up to this many values (`direct_hash_fold.unionStop`).
+    fold_union_stop: ?u64,
     domain: *?agg_dense.Domain,
 ) !ProbePhase {
     var planning_released = false;
@@ -1026,15 +1028,24 @@ fn probeAggregateInputs(
         const union_matters = first == .sketch or want or for (agg_calls) |c| {
             if (c.func == .count_distinct) break true;
         } else false;
-        const mapped_matters = union_matters or first == .first_keys or later_union_choice;
+        // Read for the fold alone, the union stops past the fold's bound: no larger union could keep the incumbent, and
+        // whether the whole union passes it does not depend on -j (`ndv.UnionLimit`).
+        const others = union_matters or first == .first_keys or later_union_choice;
+        const fold_limit: ?ndv.UnionLimit = if (fold_union_stop) |stop| if (others) null else .{
+            .entries = std.math.maxInt(u64),
+            .values = stop,
+            .recur = std.math.maxInt(u64),
+        } else null;
+        const mapped_matters = others or fold_union_stop != null;
         // A global group bound refines nothing for prefix discovery, unless the footers say the codes may resolve few
         // entries in all: the cost rules may then group plainly (`fewEntries`), and the union decides it.
         const guess = ndv.footerEntries(metas, keys) orelse std.math.maxInt(u64);
         const prefix = first == .first_keys and guess > few_entries;
         const matters = if (plan_inputs.readers) union_matters else mapped_matters;
         const allow_union = args.ndv_union and !prefix and matters;
-        // Mapped, the headers decide whether the partition rule could still turn on the union.
-        const recheck = args.ndv_union and !prefix and !plan_inputs.readers and !matters;
+        // Mapped, the headers decide whether the partition rule could still turn on the union, as they do past a
+        // fold's stop.
+        const recheck = args.ndv_union and !prefix and !plan_inputs.readers and (!matters or fold_limit != null);
         planning_why = if (!args.ndv_union)
             .union_disabled
         else if (prefix) .prefix_cut else if (!allow_union) .no_choice else null;
@@ -1091,13 +1102,15 @@ fn probeAggregateInputs(
             allow_union,
             if (want) domain else null,
             // A prefix plan reads the union only for `fewEntries`: none past its entries, and none past its values.
-            .{ .fold_only = fold_only, .limit = if (first == .first_keys) few_union else null },
+            .{ .fold_only = fold_only, .limit = if (first == .first_keys) few_union else fold_limit },
         );
-        if (recheck) if (scan_plan_impl.unionCanRepartition(plan_inputs.*, dispatch.tables, ndv_stat.?)) {
+        const repartition = recheck and !ndv_stat.?.union_complete and
+            scan_plan_impl.unionCanRepartition(plan_inputs.*, dispatch.tables, ndv_stat.?);
+        if (repartition) {
             const max = args.max_memory;
             ndv_stat = try ndv.collectRetaining(gpa, arena, files, metas, keys, n_workers, max, true, true, null, .{});
             planning_why = null;
-        };
+        }
         if (!explain) if (args.start_reads) |s| if (s.planned) |planned| {
             planned(s.ctx);
             planning_released = true;
@@ -1248,27 +1261,26 @@ fn prepareAggregateWithMetas(
     var domain: ?agg_dense.Domain = null;
     defer if (domain) |*d| d.deinit(gpa);
     // After the probe, these choices read the union's group bound over mapped inputs: the integer owner's refined
-    // bound, the MSD layout's decline, the selected count owner's cost rule, the direct fold's incumbent guards, and
-    // a budget refusal's one-worker plan (`oneWorkerCuts`), which the cost rules can move off a cut. Only mapped
-    // inputs ask, so a reader's plan reads none of them.
-    const later_union_choice = !plan_inputs.readers and args.ndv_policy and args.ndv_union and group_by_keys != null and
+    // bound, the MSD layout's decline, the selected count owner's cost rule, and a budget refusal's one-worker plan
+    // (`oneWorkerCuts`), which the cost rules can move off a cut. Only mapped inputs ask, so a reader's plan reads
+    // none of them.
+    const union_choices = !plan_inputs.readers and args.ndv_policy and args.ndv_union and group_by_keys != null;
+    const later_union_choice = union_choices and
         (integer_needs_union or (msd_candidate and args.msd_records_min_rows != 0) or
             (args.integer_records and group_outputs != null and
                 owner_packed.ranksByCount(args, agg_calls, group_outputs.?)) or
-            try oneWorkerCuts(arena, plan_inputs) or
-            (args.direct_hash_fold == .auto and if (try direct_hash_fold.admit(
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                group_by_keys,
-                group_outputs,
-            )) |layout|
-                !direct_hash_fold.rowsFitCache(&layout, layout.rows, @min(n_workers, work_items.items.len))
-            else
-                false));
+            try oneWorkerCuts(arena, plan_inputs));
+    // The direct fold's incumbent guards read it too, but only up to the bound past which it cannot keep the incumbent.
+    const fold_union_stop: ?u64 = if (union_choices and args.direct_hash_fold == .auto) if (try direct_hash_fold.admit(
+        arena,
+        args,
+        metas,
+        &plan,
+        work_items.items,
+        agg_calls,
+        group_by_keys,
+        group_outputs,
+    )) |layout| direct_hash_fold.unionStop(&layout, @min(n_workers, work_items.items.len)) else null else null;
     const probe = try probeAggregateInputs(
         explain,
         gpa,
@@ -1281,6 +1293,7 @@ fn prepareAggregateWithMetas(
         &plan_inputs,
         msd_probe,
         later_union_choice,
+        fold_union_stop,
         &domain,
     );
     const ndv_stat = probe.ndv_stat;

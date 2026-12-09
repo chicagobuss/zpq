@@ -150,9 +150,12 @@ pub const FastMode = enum {
     /// Two keys of any fixed width, each NULL-able, in the general or DOUBLE entry.
     two_u64,
     two_u64_f64,
+    /// One NULL-able string key (`StrKey`), in the general or DOUBLE entry.
+    one_str,
+    one_str_f64,
 
     pub inline fn isFloatFast(m: FastMode) bool {
-        return m == .one_u64_f64 or m == .two_i32_f64 or m == .two_u64_f64;
+        return m == .one_u64_f64 or m == .two_i32_f64 or m == .two_u64_f64 or m == .one_str_f64;
     }
 };
 
@@ -235,7 +238,10 @@ pub fn admit(
 
     const keys = keys_opt orelse return null;
     if (keys.len == 0 or keys.len > max_keys) return null;
-    const key_stride_fixed = expr_agg.fixedGroupStride(keys) orelse return null;
+    // One string key folds as a `StrKey`; every other key has a fixed image.
+    const str_key = keys.len == 1 and keys[0] == .col_ref and keys[0].col_ref.expr_type == .str and
+        keys[0].col_ref.physical_type == .BYTE_ARRAY;
+    const key_stride_fixed = if (str_key) 0 else expr_agg.fixedGroupStride(keys) orelse return null;
     if (calls.len > max_calls) return null;
 
     const outputs = outputs_opt orelse return null;
@@ -256,14 +262,14 @@ pub fn admit(
     for (keys, key_metas) |k, *km| {
         if (k != .col_ref) return null;
         const c = k.col_ref;
-        switch (c.expr_type) {
+        if (!str_key) switch (c.expr_type) {
             .i64, .f64 => {},
             .str, .dec => return null,
-        }
-        switch (c.physical_type) {
+        };
+        if (!str_key) switch (c.physical_type) {
             .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => {},
             else => return null,
-        }
+        };
         const nullable = isColumnNullable(metas, work, c.col_idx) orelse return null;
         if (nullable) any_nullable = true;
         km.* = .{ .col = c, .nullable = nullable };
@@ -285,7 +291,7 @@ pub fn admit(
     const two_u64 = key_metas.len == 2 and !pair_i32 and tally.rows < (1 << 30);
     var fast_ok = rows_fit_fast and (key_metas.len == 1 or pair_i32 or two_u64);
     var f64_fast_ok = fast_ok;
-    var general = any_nullable or two_u64;
+    var general = any_nullable or two_u64 or str_key;
     var lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum);
     var lane_nullable: [max_fast_lanes]bool = @splat(false);
 
@@ -419,8 +425,12 @@ pub fn admit(
     // The general entry holds i64 lanes only.
     if (!has_f64_agg and general and wide_lanes) return null;
 
-    const fast_mode: FastMode = if (has_f64_agg)
+    const fast_mode: FastMode = if (has_f64_agg and str_key)
+        .one_str_f64
+    else if (has_f64_agg)
         (if (key_metas.len == 1) .one_u64_f64 else if (two_u64) .two_u64_f64 else .two_i32_f64)
+    else if (str_key)
+        .one_str
     else if (key_metas.len == 1)
         .one_u64
     else if (two_u64)
@@ -487,9 +497,9 @@ fn FastEntry(comptime Lane: type, comptime n_lanes: usize) type {
     };
 }
 
-fn F64Entry(comptime n_keys: usize) type {
+fn F64Entry(comptime K: type) type {
     return extern struct {
-        key: [n_keys]u64,
+        key: K,
         first_and_null: u32,
         count: u32,
         agg_count: u32,
@@ -497,7 +507,40 @@ fn F64Entry(comptime n_keys: usize) type {
         fsum: F64Sum,
     };
 }
-const FastF64Entry = F64Entry(1);
+const FastF64Entry = F64Entry([1]u64);
+
+/// A string key: up to `inline_str_bytes` bytes in place, else a pointer to its bytes: the batch's while a row is
+/// built, then its copy in the worker's slab pool once an entry keeps it (`ownKey`). The copies live until Phase 2
+/// has written the answer's keys (`spills`). `hash` saves rehashing a spilled key at every probe.
+const inline_str_bytes = 24;
+const StrKey = extern struct {
+    bytes: [inline_str_bytes]u8,
+    len: u32,
+    hash: u32,
+
+    fn of(s: []const u8) StrKey {
+        var k: StrKey = .{ .bytes = @splat(0), .len = @intCast(s.len), .hash = @truncate(std.hash.Wyhash.hash(0, s)) };
+        if (s.len <= inline_str_bytes) @memcpy(k.bytes[0..s.len], s) else k.setPtr(s.ptr);
+        return k;
+    }
+    fn setPtr(k: *StrKey, p: [*]const u8) void {
+        std.mem.writeInt(usize, k.bytes[0..@sizeOf(usize)], @intFromPtr(p), .little);
+    }
+    fn slice(k: *const StrKey) []const u8 {
+        if (k.len <= inline_str_bytes) return k.bytes[0..k.len];
+        const p: [*]const u8 = @ptrFromInt(std.mem.readInt(usize, k.bytes[0..@sizeOf(usize)], .little));
+        return p[0..k.len];
+    }
+    fn eql(a: *const StrKey, b: *const StrKey) bool {
+        if (a.hash != b.hash or a.len != b.len) return false;
+        if (a.len <= inline_str_bytes) return std.mem.eql(u8, &a.bytes, &b.bytes);
+        return std.mem.eql(u8, a.slice(), b.slice());
+    }
+};
+
+fn keyCount(comptime K: type) usize {
+    return if (K == StrKey) 1 else @typeInfo(K).array.len;
+}
 
 /// The NULL-able keys of the general and DOUBLE entries: key `i`'s NULL bit is bit `31 - i` of `first_and_null`
 /// (one key: bit 31), the rest the first row's ordinal (`admit` keeps two-key folds under 2^30 rows).
@@ -505,35 +548,54 @@ fn ordMask(comptime n_keys: usize) u32 {
     return (@as(u32, 1) << (32 - n_keys)) - 1;
 }
 inline fn firstOf(e: anytype) u32 {
-    return e.first_and_null & ordMask(e.key.len);
+    return e.first_and_null & ordMask(comptime keyCount(@TypeOf(e.key)));
 }
 inline fn keyNull(e: anytype, i: usize) bool {
-    const bit: u5 = if (e.key.len == 1) 31 else @intCast(31 - i);
+    const bit: u5 = if (comptime keyCount(@TypeOf(e.key)) == 1) 31 else @intCast(31 - i);
     return (e.first_and_null >> bit) & 1 != 0;
 }
-inline fn packKeys(comptime n_keys: usize, keys: anytype, ord: u32) struct { [n_keys]u64, u32 } {
-    const ks: [n_keys]?u64 = if (n_keys == 1) .{keys} else keys;
-    var vals: [n_keys]u64 = undefined;
-    var first = ord;
-    inline for (ks, &vals, 0..) |k, *v, i| {
-        v.* = k orelse 0;
-        if (k == null) first |= @as(u32, 1) << (31 - i);
+inline fn packKeys(comptime K: type, keys: anytype, ord: u32) struct { K, u32 } {
+    const null_bit: u32 = 1 << 31;
+    if (K == StrKey) {
+        return .{ StrKey.of(keys orelse ""), ord | if (keys == null) null_bit else 0 };
+    } else {
+        const ks: [keyCount(K)]?u64 = if (comptime keyCount(K) == 1) .{keys} else keys;
+        var vals: K = undefined;
+        var first = ord;
+        inline for (ks, &vals, 0..) |k, *v, i| {
+            v.* = k orelse 0;
+            if (k == null) first |= null_bit >> i;
+        }
+        return .{ vals, first };
     }
-    return .{ vals, first };
 }
 inline fn keysHash(e: anytype) u64 {
-    const nulls = e.first_and_null & ~ordMask(e.key.len);
-    if (e.key.len == 1) return hashF64Key(e.key[0], nulls != 0);
-    return mix64(e.key[0] ^ mix64(e.key[1] ^ nulls));
+    const n_keys = comptime keyCount(@TypeOf(e.key));
+    const nulls = e.first_and_null & ~ordMask(n_keys);
+    if (@TypeOf(e.key) == StrKey) return mix64(e.key.hash ^ @as(u64, nulls)) else if (n_keys == 1)
+        return hashF64Key(e.key[0], nulls != 0)
+    else
+        return mix64(e.key[0] ^ mix64(e.key[1] ^ nulls));
 }
 inline fn sameKeys(a: anytype, b: @TypeOf(a)) bool {
-    const m = ~ordMask(a.key.len);
-    return std.mem.eql(u64, &a.key, &b.key) and (a.first_and_null & m) == (b.first_and_null & m);
+    const m = ~ordMask(comptime keyCount(@TypeOf(a.key)));
+    if ((a.first_and_null & m) != (b.first_and_null & m)) return false;
+    return if (@TypeOf(a.key) == StrKey) a.key.eql(&b.key) else std.mem.eql(u64, &a.key, &b.key);
+}
+
+/// An entry's key as one it keeps: a spilled string's bytes copied out of the batch into the worker's slab pool.
+inline fn ownKey(pool: *SlabPool, e: anytype) !void {
+    if (@TypeOf(e.key) == StrKey) if (e.key.len > inline_str_bytes) {
+        const copy = try pool.allocSlice(u8, e.key.len);
+        @memcpy(copy, e.key.slice());
+        e.key.setPtr(copy.ptr);
+    };
 }
 
 comptime {
     std.debug.assert(@sizeOf(FastEntry(i64, 2)) == 32 and @sizeOf(FastEntry(i128, 1)) == 32);
-    std.debug.assert(@sizeOf(FastF64Entry) == 40 and @sizeOf(F64Entry(2)) == 48);
+    std.debug.assert(@sizeOf(FastF64Entry) == 40 and @sizeOf(F64Entry([2]u64)) == 48);
+    std.debug.assert(@sizeOf(StrKey) == 32 and @sizeOf(F64Entry(StrKey)) == 64);
 }
 
 /// Fixed-size 64 KiB slab bump pool backed by a ledger-charged allocator: eliminates `ArenaAllocator`'s 1.5x
@@ -741,11 +803,13 @@ fn WorkerState(comptime S: type) type {
         }
 
         /// Folds one row's entry into the local table, or, while probing is bypassed, appends it to its partition.
-        inline fn push(w: *W, row: S.Entry) !void {
+        inline fn push(w: *W, row_in: S.Entry) !void {
+            var row = row_in;
             if (!w.use_local) {
                 if (w.direct_rows == 0) w.partials_flushed += 1;
                 w.direct_rows += 1;
                 w.entries_flushed += 1;
+                try ownKey(&w.pool, &row);
                 try w.append(row);
                 if (w.direct_rows >= 8192) {
                     w.use_local = true;
@@ -766,6 +830,7 @@ fn WorkerState(comptime S: type) type {
                         slot = @intCast(h & mask);
                         continue;
                     }
+                    try ownKey(&w.pool, &row);
                     w.local[w.local_len] = row;
                     w.local_len += 1;
                     w.local_slots[slot] = @intCast(w.local_len);
@@ -1066,6 +1131,20 @@ const OneKey = struct {
     }
 };
 
+const StrKeyReader = struct {
+    col: eval.Batch.Column,
+
+    inline fn read(k: StrKeyReader, r: usize) !?[]const u8 {
+        if (expr_agg.isRowNull(k.col, r)) return null;
+        const c = switch (k.col) {
+            .string => |c| c,
+            else => return error.BadColumn,
+        };
+        const code = if (c.codes) |cs| cs[r] else return c.values[r];
+        return if (code < c.dict.len) c.dict[code] else error.BadColumn;
+    }
+};
+
 const TwoKey = struct {
     k: [2]OneKey,
 
@@ -1133,7 +1212,10 @@ fn Sink(comptime S: type) type {
             const base_pos = w.item_row_base + sb.input_base;
             _ = w.scratch.reset(.retain_capacity);
             const vals = try S.Values.init(sb, lookup, lay, w.scratch.allocator());
-            if (S.n_keys == 2) {
+            if (S.Key == StrKey) {
+                const col = try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true);
+                return s.feed(sb, StrKeyReader{ .col = col }, vals, base_pos);
+            } else if (S.n_keys == 2) {
                 const k0 = try oneKey(view, lookup, lay.keys[0]);
                 const keys: TwoKey = .{ .k = .{ k0, try oneKey(view, lookup, lay.keys[1]) } };
                 return s.feed(sb, keys, vals, base_pos);
@@ -1150,7 +1232,7 @@ fn Sink(comptime S: type) type {
                     const keys = try oneKey(view, lookup, lay.keys[0]);
                     try s.feed(sb, keys, vals, base_pos);
                 },
-                .two_u64, .two_u64_f64, .none => unreachable,
+                .two_u64, .two_u64_f64, .one_str, .one_str_f64, .none => unreachable,
             }
         }
 
@@ -1176,10 +1258,12 @@ fn keyBitsToOrderValue(km: KeyMeta, bits: u64) AggValue {
     return .{ .i = @as(i64, @bitCast(bits)) };
 }
 
-fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: anytype, col_idx: usize) AggValue {
+/// `ep` points at the entry, which outlives the value: a string key's value is a slice of it.
+fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, ep: anytype, col_idx: usize) AggValue {
+    const e = ep.*;
     const out = outputs[col_idx];
     switch (out.source) {
-        .key => |k_idx| return fastKeyValue(layout, e, k_idx),
+        .key => |k_idx| return fastKeyValue(layout, ep, k_idx),
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
             if (cm.op == .count_star or cm.fast_lane == 0xff) return .{ .i = e.count };
@@ -1210,10 +1294,11 @@ fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: 
     }
 }
 
-fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, e: anytype, col_idx: usize) AggValue {
+fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, ep: anytype, col_idx: usize) AggValue {
+    const e = ep.*;
     const out = outputs[col_idx];
     switch (out.source) {
-        .key => |k_idx| return fastKeyValue(layout, e, k_idx),
+        .key => |k_idx| return fastKeyValue(layout, ep, k_idx),
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
             return switch (cm.op) {
@@ -1240,8 +1325,8 @@ fn FastHeap(comptime S: type) type {
 
         fn before(self: *const @This(), a: S.Entry, b: S.Entry) bool {
             for (self.order_keys) |ok| {
-                const va = S.orderValue(self.layout, self.outputs, a, ok.column);
-                const vb = S.orderValue(self.layout, self.outputs, b, ok.column);
+                const va = S.orderValue(self.layout, self.outputs, &a, ok.column);
+                const vb = S.orderValue(self.layout, self.outputs, &b, ok.column);
                 const ord = orderByKey(va, vb, ok);
                 if (ord != .eq) return ord == .lt;
             }
@@ -1291,17 +1376,33 @@ inline fn fastKeyBits(layout: *const Layout, e: anytype, k_idx: usize) ?u64 {
     };
 }
 
-fn fastKeyValue(layout: *const Layout, e: anytype, k_idx: usize) AggValue {
-    const bits = fastKeyBits(layout, e, k_idx) orelse return .null_val;
-    return switch (layout.fast_mode) {
-        .two_i32, .two_i32_f64 => .{ .i = @as(i64, @bitCast(bits)) },
-        else => keyBitsToOrderValue(layout.keys[k_idx], bits),
-    };
+fn fastKeyValue(layout: *const Layout, ep: anytype, k_idx: usize) AggValue {
+    if (@TypeOf(ep.key) == StrKey) {
+        return if (keyNull(ep.*, 0)) .null_val else .{ .s = ep.key.slice() };
+    } else {
+        const bits = fastKeyBits(layout, ep.*, k_idx) orelse return .null_val;
+        return switch (layout.fast_mode) {
+            .two_i32, .two_i32_f64 => .{ .i = @as(i64, @bitCast(bits)) },
+            else => keyBitsToOrderValue(layout.keys[k_idx], bits),
+        };
+    }
+}
+
+/// The bytes `writeFastKeys` writes for the entry at `ep`.
+fn keyBytes(layout: *const Layout, ep: anytype) usize {
+    if (@TypeOf(ep.key) != StrKey) return layout.key_stride_fixed;
+    return if (keyNull(ep.*, 0)) 1 else 5 + ep.key.len;
 }
 
 /// The fixed key image (`expr_agg.fixedGroupStride`): per key a presence byte, then its 8 bytes, all zero for NULL.
+/// A string key is serialized (`expr_agg.serializeRowKey`): a presence byte, then its u32 length and bytes.
 fn writeFastKeys(layout: *const Layout, e: anytype, dst: []u8) void {
-    for (0..layout.keys.len) |ki| {
+    if (@TypeOf(e.key) == StrKey) {
+        dst[0] = @intFromBool(!keyNull(e, 0));
+        if (dst[0] == 0) return;
+        std.mem.writeInt(u32, dst[1..5], e.key.len, .little);
+        @memcpy(dst[5..], e.key.slice());
+    } else for (0..layout.keys.len) |ki| {
         const slot = dst[ki * 9 ..][0..9];
         const bits = fastKeyBits(layout, e, ki) orelse {
             @memset(slot, 0);
@@ -1358,6 +1459,8 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
         const Chunks = ChunkList(Entry, 128);
         /// One u64 key: a lone key or a packed INT32 pair.
         const n_keys = 1;
+        const Key = u64;
+        const spills = false;
         /// Integer lanes are exact, so partials may merge in any order.
         const ordered = false;
         /// Partials may span work items; a new item only re-arms the local table's bypass heuristic.
@@ -1430,11 +1533,13 @@ const present_mask: u32 = max_lane_bit - 1;
 /// so a lane over a NULL-able column reads NULL where none came. A lane's count carries its kind in the top bit
 /// (counts stay below `fast_row_limit`), so partials merge without the layout. Wider than `IntSpec`'s, so only
 /// queries that need it take it.
-fn NumSpec(comptime key_count: usize) type {
+fn NumSpec(comptime K: type) type {
     return struct {
-        const n_keys = key_count;
+        const Key = K;
+        const n_keys = keyCount(K);
+        const spills = K == StrKey;
         const Entry = extern struct {
-            key: [n_keys]u64,
+            key: K,
             first_and_null: u32,
             count: u32,
             lanes: [max_fast_lanes]i64,
@@ -1483,7 +1588,7 @@ fn NumSpec(comptime key_count: usize) type {
                         count.* = kind_bit | 1;
                     }
                 }
-                const keys = packKeys(n_keys, key, ord);
+                const keys = packKeys(K, key, ord);
                 return .{ .key = keys[0], .first_and_null = keys[1], .count = 1, .lanes = lanes, .present = present };
             }
         };
@@ -1510,12 +1615,14 @@ fn NumSpec(comptime key_count: usize) type {
     };
 }
 
-const F64Spec = F64SpecOf(1);
+const F64Spec = F64SpecOf([1]u64);
 
-fn F64SpecOf(comptime key_count: usize) type {
+fn F64SpecOf(comptime K: type) type {
     return struct {
-        const n_keys = key_count;
-        const Entry = F64Entry(n_keys);
+        const Key = K;
+        const n_keys = keyCount(K);
+        const spills = K == StrKey;
+        const Entry = F64Entry(K);
         const Chunks = OrderedChunkList(Entry, 64);
         /// Neumaier sums depend on merge order: partials fold in `(work_item, sub)` order, identical for every `-j`.
         const ordered = true;
@@ -1547,7 +1654,7 @@ fn F64SpecOf(comptime key_count: usize) type {
 
             inline fn row(v: Values, key: anytype, ord: u32, r: usize) !Entry {
                 const present = !expr_agg.isRowNull(v.vcol, r);
-                const keys = packKeys(n_keys, key, ord);
+                const keys = packKeys(K, key, ord);
                 return .{
                     .key = keys[0],
                     .first_and_null = keys[1],
@@ -1677,12 +1784,13 @@ fn Workers(comptime S: type) type {
     };
 }
 
-const SpecKind = enum { int, wide1, wide2, general, general2, f64, f64_2 };
+const SpecKind = enum { int, wide1, wide2, general, general2, str, f64, f64_2, str_f64 };
 
 fn specKind(layout: *const Layout) SpecKind {
     const two = layout.fast_mode == .two_u64 or layout.fast_mode == .two_u64_f64;
-    if (layout.fast_mode.isFloatFast()) return if (two) .f64_2 else .f64;
-    if (layout.general) return if (two) .general2 else .general;
+    const str = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    if (layout.fast_mode.isFloatFast()) return if (two) .f64_2 else if (str) .str_f64 else .f64;
+    if (layout.general) return if (two) .general2 else if (str) .str else .general;
     if (!layout.wide_lanes) return .int;
     return if (layout.fast_lanes == 1) .wide1 else .wide2;
 }
@@ -1693,10 +1801,12 @@ fn Spec(comptime kind: SpecKind) type {
         .int => IntSpec(i64, 2),
         .wide1 => IntSpec(i128, 1),
         .wide2 => IntSpec(i128, 2),
-        .general => NumSpec(1),
-        .general2 => NumSpec(2),
+        .general => NumSpec([1]u64),
+        .general2 => NumSpec([2]u64),
+        .str => NumSpec(StrKey),
         .f64 => F64Spec,
-        .f64_2 => F64SpecOf(2),
+        .f64_2 => F64SpecOf([2]u64),
+        .str_f64 => F64SpecOf(StrKey),
     };
 }
 
@@ -1706,8 +1816,10 @@ const AnyWorkers = union(SpecKind) {
     wide2: Workers(Spec(.wide2)),
     general: Workers(Spec(.general)),
     general2: Workers(Spec(.general2)),
+    str: Workers(Spec(.str)),
     f64: Workers(Spec(.f64)),
     f64_2: Workers(Spec(.f64_2)),
+    str_f64: Workers(Spec(.str_f64)),
 };
 
 const Phase2 = struct {
@@ -1815,8 +1927,8 @@ fn runPhase2(
     }
     for (tasks) |t| if (t.err) |e| return e;
 
-    // Release Phase 1 partial slabs before materializing the merged output buffers.
-    workers.deinit();
+    // Release Phase 1 partial slabs before materializing the merged output buffers, unless they hold spilled keys.
+    if (!S.spills) workers.deinit();
 
     var final_heap = heap_init;
     defer final_heap.items.deinit(ca);
@@ -1838,12 +1950,23 @@ fn runPhase2(
         .entries = flushed_entries,
         .merge_workers = merge_workers,
     };
-    const key_bytes = try scratch.alloc(u8, n_groups * layout.key_stride_fixed);
+    var key_len = n_groups * layout.key_stride_fixed;
+    if (S.spills) {
+        key_len = 0;
+        for (final_heap.items.items) |*e| key_len += keyBytes(layout, e);
+        for (part_groups) |g| for (g) |*e| {
+            key_len += keyBytes(layout, e);
+        };
+    }
+    const key_bytes = try scratch.alloc(u8, key_len);
+    var key_at: usize = 0;
     const Emit = struct {
-        fn groups(lay: *const Layout, o: Phase2, kb: []u8, start: usize, src: []const S.Entry) void {
+        fn groups(lay: *const Layout, o: Phase2, kb: []u8, at: *usize, start: usize, src: []const S.Entry) void {
             const calls_len = lay.calls.len;
-            for (src, start..) |e, gi| {
-                const key = kb[gi * lay.key_stride_fixed ..][0..lay.key_stride_fixed];
+            for (src, start..) |*ep, gi| {
+                const e = ep.*;
+                const key = kb[at.*..][0..keyBytes(lay, ep)];
+                at.* += key.len;
                 S.writeKey(lay, e, key);
                 for (o.accs[gi * calls_len ..][0..calls_len], 0..) |*acc, ci| acc.* = S.acc(lay, e, ci);
                 o.slots[gi] = .{ .key = key, .first = S.first(e), .idx = gi * calls_len };
@@ -1851,17 +1974,18 @@ fn runPhase2(
         }
     };
     if (layout.keep_limit != null) {
-        Emit.groups(layout, out, key_bytes, 0, final_heap.items.items);
+        Emit.groups(layout, out, key_bytes, &key_at, 0, final_heap.items.items);
     } else {
         var gi: usize = 0;
         for (part_groups) |*g| {
-            Emit.groups(layout, out, key_bytes, gi, g.*);
+            Emit.groups(layout, out, key_bytes, &key_at, gi, g.*);
             gi += g.len;
             ca.free(g.*);
             g.* = &.{};
         }
         if (!args.unordered) try sortSlotsByFirst(scratch, out.slots, w_states.len);
     }
+    workers.deinit();
     return out;
 }
 
@@ -1879,16 +2003,16 @@ fn keepHaving(
     const Row = struct {
         layout: *const Layout,
         outputs: []const BoundOutputColumn,
-        e: S.Entry,
+        e: *const S.Entry,
         pub fn at(r: @This(), col: usize) AggValue {
             return S.orderValue(r.layout, r.outputs, r.e, col);
         }
     };
     var n: usize = 0;
-    for (entries) |e| {
+    for (entries) |*e| {
         const row: Row = .{ .layout = layout, .outputs = outputs, .e = e };
         if (result_program.ResultProgram.truth(h.*, row) != true) continue;
-        entries[n] = e;
+        entries[n] = e.*;
         n += 1;
     }
     return entries[0..n];
@@ -2295,6 +2419,10 @@ const sample_slots_len = 8192;
 const SampleStats = struct {
     sampled: u64,
     distinct: u64,
+    /// String keys: the bytes the sampled rows' keys serialize to, and those of the ones that spill (`StrKey`).
+    key_bytes: u64 = 0,
+    spill_bytes: u64 = 0,
+    spilled: u64 = 0,
 };
 
 const SampleOutcome = union(enum) {
@@ -2310,6 +2438,9 @@ const SampleSink = struct {
     nulls: [sample_row_limit]u8 = undefined,
     distinct: usize = 0,
     sampled: usize = 0,
+    key_bytes: u64 = 0,
+    spill_bytes: u64 = 0,
+    spilled: u64 = 0,
 
     fn insert(self: *SampleSink, key: u64, key_is_null: bool) !void {
         if (self.sampled >= sample_row_limit) return error.SampleDone;
@@ -2352,6 +2483,9 @@ const SampleSink = struct {
             .two_u64, .two_u64_f64 => try s.sampleRows(sb, TwoKey{
                 .k = .{ try oneKey(view, lookup, lay.keys[0]), try oneKey(view, lookup, lay.keys[1]) },
             }),
+            .one_str, .one_str_f64 => try s.sampleRows(sb, StrKeyReader{
+                .col = try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true),
+            }),
             .none => return error.BadColumn,
         }
     }
@@ -2369,6 +2503,15 @@ const SampleSink = struct {
 
     /// Two keys sample as one mixed key: the sample only estimates how often groups repeat.
     fn insertKeys(s: *SampleSink, keys: anytype) !void {
+        if (@TypeOf(keys) == ?[]const u8) {
+            const str = keys orelse "";
+            s.key_bytes += if (keys == null) 1 else 5 + str.len;
+            if (str.len > inline_str_bytes) {
+                s.spilled += 1;
+                s.spill_bytes += str.len;
+            }
+            return s.insert(std.hash.Wyhash.hash(0, str), keys == null);
+        }
         if (@TypeOf(keys) == ?u64) return s.insert(keys orelse 0, keys == null);
         const nulls = @as(u64, @intFromBool(keys[0] == null)) | @as(u64, @intFromBool(keys[1] == null)) << 1;
         return s.insert((keys[0] orelse 0) ^ mix64((keys[1] orelse 0) ^ nulls), nulls != 0);
@@ -2502,6 +2645,9 @@ fn sampleFirstRg(
     return .{ .ok = .{
         .sampled = @intCast(state.sampled),
         .distinct = @intCast(state.distinct),
+        .key_bytes = state.key_bytes,
+        .spill_bytes = state.spill_bytes,
+        .spilled = state.spilled,
     } };
 }
 
@@ -2577,6 +2723,7 @@ fn classifyIncumbent(
     };
 }
 
+/// `keys`: for string keys, the sampled per-row bytes the slab copies and the answer's keys take (zero bounds below).
 fn estimateLivePeakBytes(
     layout: *const Layout,
     est_sel: u64,
@@ -2584,6 +2731,7 @@ fn estimateLivePeakBytes(
     local_groups_per_row: f64,
     eff_workers: usize,
     rg_count: usize,
+    keys: struct { spill: f64 = 0, out: f64 = 0 },
 ) u64 {
     const sizes: struct { entry: u64, header: u64, node: u64, cap: u64, per_item: bool } = switch (specKind(layout)) {
         inline else => |k| .{
@@ -2618,16 +2766,19 @@ fn estimateLivePeakBytes(
         @as(u64, eff_workers) *| n_parts;
     // Average half-full tail node plus 1 slab per worker.
     const tail_overhead: u64 = (tail_nodes *| (chunk_node_bytes / 2)) +| (@as(u64, eff_workers) *| slab_bytes);
-    const partials_bytes: u64 = (est_partials *| entry_bytes) +| tail_overhead;
+    const spilled: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(est_partials)) * keys.spill));
+    const partials_bytes: u64 = (est_partials *| entry_bytes) +| tail_overhead +| spilled;
 
     // Concurrent Phase 1 decode buffers vs Phase 2 merge tables + materialized output groups.
     const decode_headroom: u64 = @as(u64, eff_workers) *| (2 << 20);
     const merge_workers: u64 = @min(@as(u64, eff_workers), n_parts);
     const merge_tables_bytes: u64 = merge_workers *| mergeWorkerTableBytes(@intCast(entry_bytes), layout.keep_limit);
+    const key_out: u64 = @intFromFloat(@ceil(keys.out));
     const output_groups_bytes: u64 = if (layout.keep_limit) |k|
-        (merge_workers +| 1) *| @as(u64, k) *| entry_bytes
+        (merge_workers +| 1) *| @as(u64, k) *| (entry_bytes +| key_out)
     else
-        @min(est_sel, ndv_hi) *| (entry_bytes +| @sizeOf(MergedSlot) +| (@as(u64, layout.calls.len) *| @sizeOf(expr_agg.Accumulator)));
+        @min(est_sel, ndv_hi) *| (entry_bytes +| key_out +| @sizeOf(MergedSlot) +|
+            (@as(u64, layout.calls.len) *| @sizeOf(expr_agg.Accumulator)));
 
     return worker_tables_bytes +| partials_bytes +| @max(decode_headroom, merge_tables_bytes +| output_groups_bytes);
 }
@@ -2766,7 +2917,7 @@ pub fn selectForAuto(
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
     const peak_workers: usize = if (dec.is_f64) 1 else eff_workers;
-    const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, peak_workers, work.len);
+    const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, peak_workers, work.len, .{});
     dec.est_live_peak = min_peak;
     if (min_peak > (avail *| 6) / 10) {
         dec.reason = "insufficient_headroom";
@@ -2800,8 +2951,19 @@ pub fn selectForAuto(
         }
     }
 
+    // A key that spills costs every partial a slab copy, which only a local table that folds rows together repays: with
+    // most sampled keys spilled and too few repeats to keep the table (`WorkerState.flush`), the incumbent keeps it.
+    const sampled: f64 = @floatFromInt(stats.sampled);
+    if (stats.spilled * 2 > stats.sampled and lg * 5 > 4) {
+        dec.reason = "spilled_keys_unfolded";
+        return dec;
+    }
+
     // Full live-peak funding check (worker tables + partitions + partials + merge peak <= 60% of available credit).
-    const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, peak_workers, work.len);
+    const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, peak_workers, work.len, .{
+        .spill = @as(f64, @floatFromInt(stats.spill_bytes)) / sampled,
+        .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
+    });
     dec.est_live_peak = est_peak;
     if (est_peak > (avail *| 6) / 10) {
         dec.reason = "insufficient_headroom";

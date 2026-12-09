@@ -9,6 +9,8 @@ pub const Expr = union(enum) {
     string: []const u8,
     column: []const u8,
     negate: *const Expr,
+    /// A unary plus: its operand, which it only checks is a number.
+    plus: *const Expr,
     binary: struct { op: ast.Op, left: *const Expr, right: *const Expr },
     call: struct { name: []const u8, args: []const *const Expr },
     case_: struct { whens: []const When, else_: ?*const Expr },

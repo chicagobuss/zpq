@@ -1211,7 +1211,7 @@ fn exprReads(e: syntax.Expr, name: []const u8) bool {
     return switch (e) {
         .column => |n| std.ascii.eqlIgnoreCase(n, name),
         .number, .string => false,
-        .negate, .cast_text => |x| exprReads(x.*, name),
+        .negate, .plus, .cast_text => |x| exprReads(x.*, name),
         .binary => |x| exprReads(x.left.*, name) or exprReads(x.right.*, name),
         .call => |c| for (c.args) |arg| {
             if (exprReads(arg.*, name)) break true;

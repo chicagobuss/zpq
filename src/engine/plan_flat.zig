@@ -41,6 +41,7 @@ const Tag = enum {
     str,
     col,
     neg,
+    pos,
     bin,
     call,
     case,
@@ -67,7 +68,7 @@ fn slotCount(s: Src) usize {
     return switch (s) {
         .expr => |e| switch (e.*) {
             .number, .string, .column => 0,
-            .negate, .cast_text => 1,
+            .negate, .plus, .cast_text => 1,
             .binary => 2,
             .call => |c| c.args.len,
             .case_ => |c| 2 * c.whens.len + 1,
@@ -85,7 +86,7 @@ fn slotCount(s: Src) usize {
 fn slotAt(s: Src, i: usize) ?Src {
     switch (s) {
         .expr => |e| switch (e.*) {
-            .negate, .cast_text => |c| return .{ .expr = c },
+            .negate, .plus, .cast_text => |c| return .{ .expr = c },
             .binary => |b| return .{ .expr = if (i == 0) b.left else b.right },
             .call => |c| return .{ .expr = c.args[i] },
             .case_ => |c| {
@@ -122,7 +123,7 @@ pub const standalone: u32 = 0;
 fn wrapOf(s: Src, slot: usize) u32 {
     return switch (s) {
         .expr => |e| switch (e.*) {
-            .negate, .cast_text => 1,
+            .negate, .plus, .cast_text => 1,
             .binary => 2,
             .call => 3,
             // `{"case_":{"whens":[{"cond":..,"then":..}],"else_":..}}`: an arm's operands are four containers down, the
@@ -142,7 +143,7 @@ fn wrapOf(s: Src, slot: usize) u32 {
 fn floorOf(s: Src) u32 {
     return switch (s) {
         .expr => |e| switch (e.*) {
-            .string, .column, .negate, .cast_text => 1,
+            .string, .column, .negate, .plus, .cast_text => 1,
             .number, .binary => 2,
             .call, .case_ => 3,
         },
@@ -409,6 +410,10 @@ pub const Flat = struct {
                 },
                 .negate => {
                     try jw.write("neg");
+                    try writeId(jw, kids[0]);
+                },
+                .plus => {
+                    try jw.write("pos");
                     try writeId(jw, kids[0]);
                 },
                 .binary => |b| {
@@ -689,6 +694,7 @@ const Decoder = struct {
             .str => .{ .expr = .{ .string = try str(try c.next()) } },
             .col => .{ .expr = .{ .column = try str(try c.next()) } },
             .neg => .{ .expr = .{ .negate = try d.expr(try c.next(), at) } },
+            .pos => .{ .expr = .{ .plus = try d.expr(try c.next(), at) } },
             .bin => blk: {
                 const op = binaryOp(try str(try c.next())) orelse return invalid();
                 const left = try d.expr(try c.next(), at);
@@ -922,7 +928,8 @@ test "plan_flat: every node kind survives a round trip, roots in order" {
     const one: syntax.Expr = .{ .number = .{ .token = "1.5", .floating = true } };
     const s: syntax.Expr = .{ .string = "it's \"quoted\"\n" };
     const sum: syntax.Expr = .{ .binary = .{ .op = .mul, .left = &x, .right = &one } };
-    const neg: syntax.Expr = .{ .negate = &sum };
+    const pos: syntax.Expr = .{ .plus = &sum };
+    const neg: syntax.Expr = .{ .negate = &pos };
     const text: syntax.Expr = .{ .cast_text = &neg };
     const call: syntax.Expr = .{ .call = .{ .name = "coalesce", .args = &.{ &text, &s, &x } } };
     const nothing: syntax.Expr = .{ .call = .{ .name = "now", .args = &.{} } };
@@ -1362,7 +1369,7 @@ fn randomExpr(a: A, rng: std.Random, depth: u32, size: *u32) A.Error!*const synt
         0 => .{ .column = text },
         1 => .{ .string = text },
         2 => .{ .number = .{ .token = "12.5e3", .floating = rng.boolean() } },
-        3 => .{ .negate = try randomExpr(a, rng, depth - 1, size) },
+        3 => if (rng.boolean()) .{ .negate = try randomExpr(a, rng, depth - 1, size) } else .{ .plus = try randomExpr(a, rng, depth - 1, size) },
         4 => .{ .binary = .{ .op = rng.enumValue(ast.Op), .left = try randomExpr(a, rng, depth - 1, size), .right = try randomExpr(a, rng, depth - 1, size) } },
         5 => blk: {
             const args = try a.alloc(*const syntax.Expr, rng.uintLessThan(usize, 3));

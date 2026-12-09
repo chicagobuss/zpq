@@ -311,6 +311,12 @@ pub fn unaryNode(arena: std.mem.Allocator, inner: syntax.Expr) Error!syntax.Expr
     return .{ .negate = p };
 }
 
+pub fn plusNode(arena: std.mem.Allocator, inner: syntax.Expr) Error!syntax.Expr {
+    const p = try arena.create(syntax.Expr);
+    p.* = inner;
+    return .{ .plus = p };
+}
+
 pub fn parseSelect(arena: std.mem.Allocator, src: []const u8, file: *const schema.FileMetaData, diag: ?*Diag) Error![]ast.SelectItem {
     return parseSelectOf(true, arena, src, file, diag);
 }
@@ -345,6 +351,7 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
         .number => |n| bindSyntaxNumber(n.token, n.floating),
         .string => |value| .{ .literal = .{ .str = value } },
         .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
+        .plus => |inner| bindPlus(try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
         // `.neg` is the binder's own form of unary negation (`bindNegate`), not an operator a frontend writes; a plan that
         // carries it as a binary one is refused here, whichever wire version brought it.
         .binary => |b| blk: {
@@ -627,6 +634,14 @@ fn parseFactor(comptime bound: bool, arena: std.mem.Allocator, lex: *Lexer, file
             const inner = try parseFactor(bound, arena, lex, file);
             lex.depth -= 1;
             return if (bound) bindNegate(arena, file, lex.diag, inner) else unaryNode(arena, inner);
+        },
+        .plus => {
+            // A unary plus parses as a unary minus does, under the same recursion guard.
+            lex.depth += 1;
+            if (lex.depth > MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+            const inner = try parseFactor(bound, arena, lex, file);
+            lex.depth -= 1;
+            return if (bound) bindPlus(inner) else plusNode(arena, inner);
         },
         .number_int => return if (bound) bindNumber(tk.text, false) else .{ .number = .{ .token = tk.text, .floating = false } },
         .number_float => return if (bound) bindNumber(tk.text, true) else .{ .number = .{ .token = tk.text, .floating = true } },
@@ -1277,6 +1292,19 @@ fn bindBinop(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?
         d.hint = binopHint(op, l, r);
         return err;
     };
+}
+
+/// DuckDB's unary `+` is the number itself, and no function of a string, a date or a timestamp.
+fn bindPlus(inner: ast.Expr) Error!ast.Expr {
+    if (inner.temporal() != null) return error.TypeMismatch;
+    switch (inner) {
+        .literal => |lit| if (lit == .str) return error.TypeMismatch,
+        else => {
+            try rejectUnsigned64Operand(inner);
+            if ((ast.Type.promote(.i64, inner.typeOf()) orelse return error.TypeMismatch) == .str) return error.TypeMismatch;
+        },
+    }
+    return inner;
 }
 
 /// `negateIn`, a type mismatch named in `diag`. DuckDB has no `-` of a DATE or TIMESTAMP, and zpq's would negate the

@@ -151,6 +151,7 @@ pub const Lower = struct {
             c.LP_EXPR_LITERAL_BOOL => .{ .column = try self.copy(std.mem.span(node.u.literal.value)) },
             c.LP_EXPR_UNARY_OP => switch (node.u.unary.op) {
                 c.LP_UOP_MINUS => .{ .negate = try self.ptr(node.u.unary.operand orelse return error.SqlParseError, depth + 1) },
+                c.LP_UOP_PLUS => .{ .plus = try self.ptr(node.u.unary.operand orelse return error.SqlParseError, depth + 1) },
                 else => error.UnexpectedChar,
             },
             c.LP_EXPR_BINARY_OP => self.binarySpine(node, depth),

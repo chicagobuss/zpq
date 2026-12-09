@@ -39,7 +39,9 @@ column as DuckDB's, in order), is ACCEPTED `unordered_limit`. A cell where zpq
 refuses and DuckDB answers is P2 `refusal_vs_duckdb`; where zpq answers and DuckDB refuses, P2 `refusal_drift_on_ok`.
 Also accepted, and counted: an unaliased aggregate's header (`header_naming_by_design`: zpq names `COUNT(*)` `COUNT`,
 DuckDB `count_star()`), a DECIMAL equal to DuckDB's DOUBLE at its scale (`decimal_vs_double`, `avg` over a DECIMAL), and
-the case_cols fixture (`oracle_skipped`: DuckDB folds case). A harness exception is counted, not a finding, and fails the
+the case_cols fixture (`oracle_skipped`: DuckDB folds case). Where the rows differ, two documented behaviours are
+checked against DuckDB's answer to the query spelled that way, and must match it exactly: a DECIMAL `avg()` is a DECIMAL
+(`avg_decimal_type`) and a NaN sorts above every number in min / max (`nan_min_max`). A harness exception is counted, not a finding, and fails the
 run with exit 2.
 
 Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR] [--oracle diff|duckdb]
@@ -526,9 +528,10 @@ def same_to_decimal_scale(rows: List[tuple], raw_want: List[tuple], floating: Li
 AGGREGATES = {"count", "sum", "min", "max", "avg", "stddev", "variance", "median", "first", "last", "any_value"}
 
 
-def named_by_design(names: List[str], want_names: List[str]) -> bool:
-    """Whether the names differ only where zpq names an unaliased aggregate by its function (`COUNT`, `sum`) and DuckDB
-    by the call (`count_star()`, `sum(x)`). zpq's own naming is the contract, as with the rewrites off."""
+def named_by_design(names: List[str], want_names: List[str], sql: str = "") -> bool:
+    """Whether the names differ only where zpq names an unaliased aggregate by its function (`COUNT`, `sum`) or by the
+    call as `sql` writes it (`COUNT(*)`), and DuckDB by its own spelling of the call (`count_star()`, `sum(x)`). zpq's own
+    naming is the contract, as with the rewrites off."""
     if len(names) != len(want_names):
         return False
     differing = [(g, w) for g, w in zip(names, want_names) if g != w]
@@ -542,13 +545,14 @@ def named_by_design(names: List[str], want_names: List[str]) -> bool:
                 closes_at = k
                 break
         fn = "" if not m or closes_at != len(want) - 1 else ("count" if m.group(1) == "count_star" else m.group(1))
-        if fn not in AGGREGATES or got.lower() != fn:
+        written = got.lower().startswith(fn + "(") and got.endswith(")") and got in sql
+        if fn not in AGGREGATES or not (got.lower() == fn or written):
             return False
     return bool(differing)
 
 
-def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift: Tuple[str, str, str],
-               settled: bool = False) -> Tuple[str, str, str]:
+def judge_once(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift: Tuple[str, str, str],
+               settled: bool = False, strict: bool = False) -> Tuple[str, str, str]:
     """An answer against DuckDB's. Returns (class, severity, detail); severity `OK` is the same names and rows.
 
       corrupt output                          P1  {fmt}_corrupt_on
@@ -576,7 +580,7 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
     ncols = len(rows[0]) if rows else None
     renamed = False
     if (names is not None and names != want_names) or (ncols is not None and ncols != len(want_names)):
-        if names is None or not named_by_design(names, want_names):
+        if names is None or not named_by_design(names, want_names, sql):
             return f"{fmt}_schema_diff", "P1", f"columns {names} vs DuckDB {want_names}"
         renamed = True
     floating = [pa.types.is_floating(f.type) for f in ref.schema]
@@ -587,7 +591,7 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
         rows = [tuple(r[i] for i in keep) for r in rows]
         raw_want = [tuple(r[i] for i in keep) for r in raw_want]
         floating = [floating[i] for i in keep]
-    coarse = fmt == "ndjson"
+    coarse = fmt == "ndjson" and not strict
     got = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(row)) for row in rows]
     want = [tuple(canon(v, floating[i], coarse) for i, v in enumerate(row)) for row in raw_want]
     keywords = top_level_keywords(sql)
@@ -601,7 +605,7 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
         if ("LIMIT" in keywords or "OFFSET" in keywords) and not ordered and len(got) == len(want):
             # Which rows the cut keeps is open; how many, and from where, is not.
             t = None if CASE_FILE and CASE_FILE in sql else duck_table(without_limit(sql))
-            if t is None or t.schema.names != want_names:
+            if t is None or t.num_columns != len(want_names):
                 return drift
             whole = list(zip(*[c.to_pylist() for c in t.columns]))
             if fmt == "ndjson":
@@ -619,6 +623,83 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
     if ordered and collections.Counter(got) == collections.Counter(want):
         return f"{fmt}_order_diff", "P0", f"same rows as DuckDB, other order ({detail})"
     return f"{fmt}_row_diff", "P0", f"answer differs from DuckDB ({detail})"
+
+
+AVG_CALL = re.compile(r"\bavg\(\s*(\"(?:[^\"]|\"\")*\"|\w+)\s*\)(\s*OVER\s*\([^()]*\))?", re.I)
+MINMAX_CALL = re.compile(r"\b(min|max)\(\s*(\"(?:[^\"]|\"\")*\"|\w+)\s*\)(?!\s*(?:OVER|FILTER)\b)", re.I)
+
+
+def decimal_avg_spelling(sql: str) -> Optional[str]:
+    """`sql` with each `avg()` of a DECIMAL column cast to the type zpq documents for it, DECIMAL(q, s + q - p) with
+    q = min(38, p + 4), the one value every consumer of the mean reads; None when `sql` has no such avg."""
+    types: Dict[str, pa.DataType] = {}
+    for path in dict.fromkeys(re.findall(r"'([^']+\.parquet)'", sql)):
+        empty = duck_table(f"SELECT * FROM '{path}' LIMIT 0")
+        for field in empty.schema if empty is not None else ():
+            types.setdefault(field.name.lower(), field.type)
+    cast = 0
+
+    def spell(m: "re.Match[str]") -> str:
+        nonlocal cast
+        column = m.group(1)
+        column = column[1:-1].replace('""', '"') if column[:1] == '"' else column
+        t = types.get(column.lower())
+        if t is None or not pa.types.is_decimal(t):
+            return m.group(0)
+        q = min(38, t.precision + 4)
+        cast += 1
+        return f"CAST({m.group(0)} AS DECIMAL({q},{t.scale + q - t.precision}))"
+
+    other = AVG_CALL.sub(spell, sql)
+    return other if cast else None
+
+
+def ordered_minmax_spelling(sql: str) -> Optional[str]:
+    """`sql` with each aggregate `min(x)` / `max(x)` read as the first value of `x` in order, which is how DuckDB's own
+    ORDER BY places a NaN (above every number) whatever plan its min / max take; None when `sql` has none."""
+    other, n = MINMAX_CALL.subn(
+        lambda m: f"first({m.group(2)} ORDER BY {m.group(2)} {'ASC' if m.group(1).lower() == 'min' else 'DESC'} NULLS LAST)", sql)
+    return other if n else None
+
+
+def nan_explains(ref: pa.Table, other: pa.Table) -> bool:
+    """Whether DuckDB's two answers differ only in columns where one of them holds a NaN."""
+    for a, b in zip(ref.columns, other.columns):
+        x, y = a.to_pylist(), b.to_pylist()
+        if collections.Counter(map(repr, x)) == collections.Counter(map(repr, y)):
+            continue
+        if not any(isinstance(v, float) and math.isnan(v) for v in x + y):
+            return False
+    return True
+
+
+def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift: Tuple[str, str, str],
+               settled: bool = False) -> Tuple[str, str, str]:
+    """`judge_once`, and where that finds other rows (`--oracle duckdb`), against DuckDB's answer to the same query
+    spelled as zpq's documented behaviour reads it. The answer must then match exactly (or be a LIMIT cut of it):
+
+      ACCEPTED avg_decimal_type   a DECIMAL `avg()` cast to zpq's documented type: what a CAST, a filter or an ORDER BY
+                                  over the mean sees
+      ACCEPTED nan_min_max        min / max as the first value in order, only where DuckDB's two answers differ in a
+                                  NaN: its own min / max over a NaN changes with the plan
+    """
+    verdict = judge_once(sql, fmt, stdout, ref, drift, settled)
+    if not settled or verdict[1] != "P0" or ref is None:
+        return verdict
+    for cls, spelling in (("avg_decimal_type", decimal_avg_spelling), ("nan_min_max", ordered_minmax_spelling)):
+        other = spelling(sql)
+        answer = duck_table(other) if other is not None else None
+        if answer is None or answer.num_columns != ref.num_columns:
+            continue
+        answer = answer.rename_columns(ref.schema.names)
+        if cls == "nan_min_max" and not nan_explains(ref, answer):
+            continue
+        if sql in TOTAL:
+            TOTAL.add(other)
+        found = judge_once(other, fmt, stdout, answer, drift, settled, strict=True)[0]
+        if found in ("match", "header_naming_by_design", "unordered_limit"):
+            return cls, "ACCEPTED", f"matches DuckDB's answer to the same query as zpq reads it ({found})"
+    return verdict
 
 
 def crashed(r: RunResult) -> bool:
@@ -1667,8 +1748,50 @@ def self_test() -> None:
                 got = judge_rows(dsql, fmt, sink.getvalue().to_pybytes(), ref, ("refusal_drift_on_ok", "P2", ""), True)[0:2]
                 assert (got == want) if want else got[1] == "P0", (fmt, value, got)
         assert top_level_keywords(f"SELECT * FROM (SELECT * FROM t LIMIT 1 OFFSET 2) ORDER BY k") == {"ORDER BY"}
+        # A header that is the item's own text is zpq's; another call's text, or a wrong value under it, is not.
+        star = f"SELECT COUNT(*) FROM '{path}'"
+        assert judge(star, [(6,)], ("COUNT(*)",)) == ("header_naming_by_design", "ACCEPTED")
+        assert judge(star, [(7,)], ("COUNT(*)",)) == (ROW_DIFF, P0)
+        assert judge(star, [(6,)], ("COUNT(k)",))[1] == "P1"
+        # A DECIMAL avg is a DECIMAL downstream too: exactly DuckDB's answer with the mean cast to that type, else a finding.
+        pq.write_table(pa.table({"id": [1, 2, 3], "m": pa.array([decimal.Decimal(x) for x in ("1.00", "1.00", "2.00")], pa.decimal128(10, 2))}), f"{d}/m.parquet")
+
+        def typed(sql: str, **columns: list) -> tuple:
+            """An Arrow answer (compared to 12 digits, where NDJSON rounds to 5 places) judged against DuckDB's."""
+            table, sink = pa.table(columns), pa.BufferOutputStream()
+            with pa_ipc.new_stream(sink, table.schema) as w_:
+                w_.write_table(table)
+            TOTAL.discard(sql)
+            return judge_rows(sql, "arrow", sink.getvalue().to_pybytes(), duck_table(sql), ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+
+        wrong = ("arrow_row_diff", P0)
+        cast = f"SELECT CAST(avg(m) AS DOUBLE) AS a FROM '{d}/m.parquet'"
+        assert typed(cast, a=[1.333333]) == ("avg_decimal_type", "ACCEPTED")
+        assert typed(cast, a=[1.333334]) == wrong  # not the mean at any type
+        kept = f"SELECT id FROM (SELECT id, avg(m) OVER (ORDER BY id) AS a FROM '{d}/m.parquet') s WHERE a <= 1.333333"
+        assert typed(kept, id=[1, 2, 3]) == ("avg_decimal_type", "ACCEPTED")
+        assert typed(kept, id=[1, 3]) == wrong
+        cut = f"SELECT CAST(avg(m) OVER (ORDER BY id) AS DOUBLE) AS a FROM '{d}/m.parquet' LIMIT 1 OFFSET 2"
+        assert typed(cut, a=[1.333333]) == ("avg_decimal_type", "ACCEPTED")
+        assert typed(cut, a=[9.0]) == wrong
+        assert decimal_avg_spelling(f"SELECT avg(k) FROM '{path}'") is None  # no DECIMAL avg, no other spelling
+        # NaN in min / max: zpq's is the value DuckDB's own ORDER BY puts first, accepted only where a NaN is what differs.
+        pq.write_table(pa.table({"f": [1.0, float("nan"), 10.0]}), f"{d}/n.parquet")
+        pq.write_table(pa.table({"f": [1.0, 10.0]}), f"{d}/p.parquet")
+
+        def against(sql: str, duck: float, got: Any) -> tuple:
+            out = json.dumps({"m": got}).encode() + b"\n"
+            return judge_rows(sql, "ndjson", out, pa.table({"m": [duck]}), ("refusal_drift_on_ok", "P2", ""), True)[0:2]
+
+        top = f"SELECT max(f) AS m FROM '{d}/n.parquet'"  # DuckDB's own max() here is 10.0 in one plan, NaN in another
+        assert against(top, 10.0, "NaN") == ("nan_min_max", "ACCEPTED")
+        assert against(top, 10.0, 11.0) == (ROW_DIFF, P0)
+        assert against(top, float("nan"), 10.0) == (ROW_DIFF, P0)  # not what the ordering gives either
+        assert against(f"SELECT max(f) AS m FROM '{d}/p.parquet'", 9.0, 10.0) == (ROW_DIFF, P0)  # no NaN to explain it
     assert named_by_design(["COUNT"], ["count_star()"]) and named_by_design(["Sum"], ["sum(x)"])
     assert not named_by_design(["sum"], ["sum(x) + min(y)"]) and not named_by_design(["sum"], ["sum(x) + sum(y)"])
+    assert named_by_design(["COUNT(*)"], ["count_star()"], "SELECT COUNT(*) FROM t")
+    assert not named_by_design(["COUNT(*)"], ["count_star()"], "SELECT count(*) FROM t")
     # What the generators make deterministic: a window that depends on ties orders by `id` too, and one that does not
     # does not.
     global ORACLE

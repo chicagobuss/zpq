@@ -1296,7 +1296,7 @@ fn bindBinop(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?
 
 /// DuckDB's unary `+` is the number itself, and no function of a string, a date or a timestamp.
 fn bindPlus(inner: ast.Expr) Error!ast.Expr {
-    if (inner.temporal() != null) return error.TypeMismatch;
+    if (inner.temporal() != null or inner.isBoolean()) return error.TypeMismatch;
     switch (inner) {
         .literal => |lit| if (lit == .str) return error.TypeMismatch,
         else => {

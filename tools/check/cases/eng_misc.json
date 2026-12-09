@@ -2,7 +2,7 @@
  "fixtures": [
   {
    "name": "em",
-   "copy": "COPY (SELECT k::INTEGER AS i, (k-3)::BIGINT AS b, ((k-3)/2.0)::DOUBLE AS d, ((k-3)*1.5)::DECIMAL(10,2) AS m, (k%3)::INTEGER AS z, (CASE WHEN k%4=0 THEN NULL ELSE (k*7-20)::SMALLINT END) AS sm, (CASE k%3 WHEN 0 THEN 'a' WHEN 1 THEN 'bb' ELSE NULL END) AS s, DATE '2020-01-01' + k::INTEGER AS dt FROM range(12) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 5)"
+   "copy": "COPY (SELECT k::INTEGER AS i, (k-3)::BIGINT AS b, ((k-3)/2.0)::DOUBLE AS d, ((k-3)*1.5)::DECIMAL(10,2) AS m, (k%3)::INTEGER AS z, (CASE WHEN k%4=0 THEN NULL ELSE (k*7-20)::SMALLINT END) AS sm, (CASE k%3 WHEN 0 THEN 'a' WHEN 1 THEN 'bb' ELSE NULL END) AS s, DATE '2020-01-01' + k::INTEGER AS dt, (k % 2 = 0) AS bl FROM range(12) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 5)"
   }
  ],
  "cases": [
@@ -494,6 +494,99 @@
     "compare": "ordered",
     "sql": "SELECT sum(i % z) AS a FROM '{path}' WHERE z > 0"
    }
+  },
+  {
+   "id": "eng_misc:plus:boolean",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT +bl AS a FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "type mismatch"
+   }
+  },
+  {
+   "id": "eng_misc:plus:where-string",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT i FROM '{path}' WHERE s = +'bb'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "invalid value in filter"
+   }
+  },
+  {
+   "id": "eng_misc:plus:where-date",
+   "fixture": "em",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT i FROM '{path}' WHERE dt = +DATE '2020-01-03'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "refuse": {
+    "error": "exit 2",
+    "diag": "invalid value in filter"
+   }
+  },
+  {
+   "id": "eng_misc:plus:where-number",
+   "fixture": "em",
+   "sql": "SELECT i FROM '{path}' WHERE b = +3 AND m < +CAST(4.5 AS DECIMAL(5,2)) ORDER BY i",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT i FROM '{path}' WHERE b = +3 AND m < +CAST(4.5 AS DECIMAL(5,2)) ORDER BY i"
+   },
+   "emit": "rows"
   }
  ]
 }

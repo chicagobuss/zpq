@@ -532,7 +532,10 @@ pub const Lower = struct {
             c.LP_UOP_PLUS => false,
             else => return error.BadValue,
         };
-        if (!negate) return inner;
+        if (!negate) return switch (inner) {
+            .int, .dec, .typed_dec => inner,
+            else => error.BadValue, // DuckDB's `+` takes no text, date or timestamp
+        };
         return switch (inner) {
             // `-2147483648` is an INTEGER though `2147483648` is a BIGINT: the type follows the signed value.
             .int => |i| blk: {

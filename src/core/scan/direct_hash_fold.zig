@@ -74,7 +74,8 @@ const ndv = @import("../ndv.zig");
 
 const max_keys = 4;
 const max_calls = 8;
-const max_fast_lanes = 2;
+/// Integer lanes: two in the fast entries, up to eight in the general one (`NumSpec`'s `n`).
+const max_fast_lanes = 8;
 const max_f64_values = 4;
 const max_parts = 512;
 const min_parts = 64;
@@ -432,6 +433,8 @@ pub fn admit(
         if (sum and laneIsWide(metas, work, fast_lane_cols[li])) break true;
     } else false;
     // The general entry holds i64 lanes only.
+    // Past two lanes only the general entry folds them (`NumSpec`'s eight).
+    if (fast_lanes > 2) general = true;
     if (!has_f64_agg and general and wide_lanes) return null;
 
     const fast_mode: FastMode = if (has_f64_agg and str_key)
@@ -1566,7 +1569,8 @@ const present_mask: u32 = max_lane_bit - 1;
 /// so a lane over a NULL-able column reads NULL where none came. A lane's count carries its kind in the top bit
 /// (counts stay below `fast_row_limit`), so partials merge without the layout. Wider than `IntSpec`'s, so only
 /// queries that need it take it.
-fn NumSpec(comptime K: type) type {
+/// `n` i64 lanes: two, or eight for the queries that need more.
+fn NumSpec(comptime K: type, comptime n: comptime_int) type {
     return struct {
         const Key = K;
         const n_keys = keyCount(K);
@@ -1575,8 +1579,8 @@ fn NumSpec(comptime K: type) type {
             key: K,
             first_and_null: u32,
             count: u32,
-            lanes: [max_fast_lanes]i64,
-            present: [max_fast_lanes]u32,
+            lanes: [n]i64,
+            present: [n]u32,
         };
         const Chunks = ChunkList(Entry, 128);
         const ordered = false;
@@ -1592,8 +1596,8 @@ fn NumSpec(comptime K: type) type {
         }
 
         const Values = struct {
-            lanes: [max_fast_lanes]FastLaneReader = undefined,
-            cols: [max_fast_lanes]eval.Batch.Column = undefined,
+            lanes: [n]FastLaneReader = undefined,
+            cols: [n]eval.Batch.Column = undefined,
             layout: *const Layout,
 
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
@@ -1607,8 +1611,8 @@ fn NumSpec(comptime K: type) type {
             }
 
             inline fn row(v: Values, key: anytype, ord: u32, r: usize) !Entry {
-                var lanes: [max_fast_lanes]i64 = undefined;
-                var present: [max_fast_lanes]u32 = undefined;
+                var lanes: [n]i64 = undefined;
+                var present: [n]u32 = undefined;
                 inline for (&lanes, &present, 0..) |*lane, *count, i| {
                     const kind = v.layout.lane_kinds[i];
                     const kind_bit: u32 = if (kind == .sum) 0 else max_lane_bit;
@@ -1629,7 +1633,7 @@ fn NumSpec(comptime K: type) type {
         const sameKey = sameKeys;
         const first = firstOf;
         inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
-            var lanes: [max_fast_lanes]i64 = undefined;
+            var lanes: [n]i64 = undefined;
             var overflow: u1 = 0;
             inline for (&lanes, dst.lanes, src.lanes, dst.present) |*out, d, l, p| {
                 const sum = @addWithOverflow(d, l);
@@ -1836,6 +1840,9 @@ const SpecKind = enum {
     general,
     general2,
     str,
+    general8,
+    general2_8,
+    str8,
     f64,
     f64_2,
     str_f64,
@@ -1855,7 +1862,9 @@ fn specKind(layout: *const Layout) SpecKind {
     else if (layout.f64_cols[2] == null)
         (if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2)
     else if (two) .f64_2v4 else if (str) .str_f64v4 else .f64v4;
-    if (layout.general) return if (two) .general2 else if (str) .str else .general;
+    if (layout.general) return if (layout.fast_lanes <= 2)
+        (if (two) .general2 else if (str) .str else .general)
+    else if (two) .general2_8 else if (str) .str8 else .general8;
     if (!layout.wide_lanes) return .int;
     return if (layout.fast_lanes == 1) .wide1 else .wide2;
 }
@@ -1866,9 +1875,12 @@ fn Spec(comptime kind: SpecKind) type {
         .int => IntSpec(i64, 2),
         .wide1 => IntSpec(i128, 1),
         .wide2 => IntSpec(i128, 2),
-        .general => NumSpec([1]u64),
-        .general2 => NumSpec([2]u64),
-        .str => NumSpec(StrKey),
+        .general => NumSpec([1]u64, 2),
+        .general2 => NumSpec([2]u64, 2),
+        .str => NumSpec(StrKey, 2),
+        .general8 => NumSpec([1]u64, 8),
+        .general2_8 => NumSpec([2]u64, 8),
+        .str8 => NumSpec(StrKey, 8),
         .f64 => F64Spec,
         .f64_2 => F64SpecOf([2]u64, 1),
         .str_f64 => F64SpecOf(StrKey, 1),
@@ -1888,6 +1900,9 @@ const AnyWorkers = union(SpecKind) {
     general: Workers(Spec(.general)),
     general2: Workers(Spec(.general2)),
     str: Workers(Spec(.str)),
+    general8: Workers(Spec(.general8)),
+    general2_8: Workers(Spec(.general2_8)),
+    str8: Workers(Spec(.str8)),
     f64: Workers(Spec(.f64)),
     f64_2: Workers(Spec(.f64_2)),
     str_f64: Workers(Spec(.str_f64)),
@@ -2299,6 +2314,8 @@ fn runCharged(
     }
 
     // One spec dispatch per query, at setup and at Phase 2; the scan reaches the workers through erased sinks.
+    // Initializing every spec kind's workers at compile time takes more than the default quota.
+    @setEvalBranchQuota(4000);
     var fold: AnyWorkers = switch (specKind(&layout)) {
         inline else => |k| @unionInit(AnyWorkers, @tagName(k), .{}),
     };

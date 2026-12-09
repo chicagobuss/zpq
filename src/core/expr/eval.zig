@@ -3049,7 +3049,9 @@ fn evalCast(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
                     const out = try arena.alloc(i128, n);
                     const factor = ast.pow10(target_dec.scale);
                     const bound = ast.pow10(target_dec.precision);
-                    for (in.values, out, 0..) |v, *o, i| {
+                    const unsigned = arg == .col_ref and arg.col_ref.unsigned_64;
+                    for (in.values, out, 0..) |stored, *o, i| {
+                        const v: i128 = if (unsigned) @as(u64, @bitCast(stored)) else stored;
                         const scaled = std.math.mul(i128, v, factor) catch null;
                         if (scaled != null and @abs(scaled.?) < @as(u128, @intCast(bound))) {
                             o.* = scaled.?;

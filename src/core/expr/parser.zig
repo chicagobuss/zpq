@@ -683,7 +683,7 @@ fn parseCall(
             if (lex.depth > MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
             arg.* = try parseExpr(bound, arena, lex, file);
             lex.depth -= 1;
-            if (bound) try rejectUnsigned64Operand(arg.*);
+            if (bound and !(func == .cast_dec and args.items.len == 0)) try rejectUnsigned64Operand(arg.*);
             try args.append(arena, arg);
             const sep = try lex.next();
             switch (sep.kind) {
@@ -1999,7 +1999,8 @@ pub fn isTryCast(name: []const u8) bool {
 }
 
 pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr) Error!ast.Expr {
-    for (args) |arg| try rejectUnsigned64Operand(arg.*);
+    // A DECIMAL cast reads a UINT64 column whole: its i128 lane holds every value.
+    for (args, 0..) |arg, i| if (!(func == .cast_dec and i == 0)) try rejectUnsigned64Operand(arg.*);
     const result_type = try resolveCallType(func, args, file);
     var dec: ?ast.Dec = null;
     if (func == .cast_dec) {

@@ -3,6 +3,10 @@
   {
    "name": "hg",
    "copy": "COPY (SELECT (i % 997)::INTEGER AS g, i::BIGINT AS id, (CASE i % 3 WHEN 0 THEN 3000000000000000000 WHEN 1 THEN -2999999999999999999 ELSE i END)::BIGINT AS v, (CASE WHEN i % 11 = 0 THEN NULL ELSE 4000000000000000000 END)::BIGINT AS w, (CASE i % 4 WHEN 0 THEN 9000000000000000000 WHEN 1 THEN -9000000000000000000 WHEN 2 THEN 9000000000000000000 ELSE -8999999999999999990 END)::BIGINT AS c FROM range(30000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)"
+  },
+  {
+   "name": "hu",
+   "copy": "COPY (SELECT (i % 97)::INTEGER AS g, i::BIGINT AS id, (CASE WHEN i % 7 = 0 THEN NULL WHEN i % 5 = 0 THEN 18446744073709551615::UBIGINT - (i % 13)::UBIGINT WHEN i % 5 = 1 THEN 9223372036854775808::UBIGINT + (i % 101)::UBIGINT ELSE (i % 1000)::UBIGINT END) AS u FROM range(30000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 10000)"
   }
  ],
  "cases": [
@@ -802,6 +806,285 @@
     "query",
     "--query",
     "SELECT id, sum(CAST(c AS DECIMAL(38,0))) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM '{path}' WHERE id < 200 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-plain",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(u AS DECIMAL(38,0))) AS s, count(CAST(u AS DECIMAL(38,0))) AS c FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "int64"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(u AS DECIMAL(38,0))) AS s, count(CAST(u AS DECIMAL(38,0))) AS c FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-group",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT g, sum(CAST(u AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g, sum(CAST(u AS DECIMAL(38,0))) AS s FROM '{path}' GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-minmax",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT min(CAST(u AS DECIMAL(38,0))) AS lo, max(CAST(u AS DECIMAL(38,0))) AS hi FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT min(CAST(u AS DECIMAL(38,0))) AS lo, max(CAST(u AS DECIMAL(38,0))) AS hi FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-filter",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(CAST(u AS DECIMAL(38,0))) FILTER (WHERE g < 10) AS s FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(CAST(u AS DECIMAL(38,0))) FILTER (WHERE g < 10) AS s FROM '{path}'",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-cte",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "WITH c AS (SELECT g, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "types": [
+     "int32",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "WITH c AS (SELECT g, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}') SELECT g, sum(d) AS s FROM c GROUP BY g ORDER BY g",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-project",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}' WHERE id < 200 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, CAST(u AS DECIMAL(38,0)) AS d FROM '{path}' WHERE id < 200 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-window",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT id, sum(CAST(u AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "types": [
+     "int64",
+     "decimal128(38, 0)"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, sum(CAST(u AS DECIMAL(38,0))) OVER (PARTITION BY g) AS s FROM '{path}' WHERE id < 2000 ORDER BY id",
+    "--format",
+    "parquet",
+    "-o",
+    "{out}"
+   ]
+  },
+  {
+   "id": "agg_wide_sum_cast:parquet:u64-narrow",
+   "fixture": "hu",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 3,
+     "force": {
+      "ZPQ_DIRECT_HASH_FOLD": "1"
+     }
+    }
+   ],
+   "oracle": {
+    "compare": "written_as",
+    "sql": "SELECT sum(TRY_CAST(u AS DECIMAL(20,0))) AS s, count(TRY_CAST(u AS DECIMAL(19,0))) AS c FROM '{path}'",
+    "types": [
+     "decimal128(38, 0)",
+     "int64"
+    ]
+   },
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(TRY_CAST(u AS DECIMAL(20,0))) AS s, count(TRY_CAST(u AS DECIMAL(19,0))) AS c FROM '{path}'",
     "--format",
     "parquet",
     "-o",

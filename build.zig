@@ -66,6 +66,11 @@ pub fn build(b: *std.Build) void {
     const cfg: Config = .{
         .target = target,
         .fetch_prebuilt = fetch_prebuilt,
+        .cli_boringssl_from_source = b.option(
+            bool,
+            "cli-boringssl-from-source",
+            "Use source-built BoringSSL for the CLI's incremental linker",
+        ) orelse false,
         .profile = profile,
         .version = version,
         .sql = sql,
@@ -134,8 +139,11 @@ pub fn build(b: *std.Build) void {
     b.step("fuzz", "Run the core unit tests built for `--fuzz` (with -Dtest-filter=\"fuzz:\")")
         .dependOn(&b.addRunArtifact(a.fuzz_tests).step);
     // The core unit tests alone, one binary: the loop to keep under `--watch -fincremental` while editing.
+    const run_core_tests = b.addRunArtifact(a.core_tests);
+    // The fixture files can change without invalidating the test executable.
+    run_core_tests.has_side_effects = true;
     b.step("test-core", "Run all core unit tests (-Doptimize selects mode; default Debug)")
-        .dependOn(&b.addRunArtifact(a.core_tests).step);
+        .dependOn(&run_core_tests.step);
     const test_step = b.step("test", "Run unit tests");
     for (a.unit_tests) |t| test_step.dependOn(&b.addRunArtifact(t.exe).step);
     // The unit-test executables without running them, to copy to and run on another host. Run them from the repo
@@ -207,6 +215,7 @@ fn addCrossMacos(b: *std.Build, cfg: Config) void {
 const Config = struct {
     target: std.Build.ResolvedTarget,
     fetch_prebuilt: bool,
+    cli_boringssl_from_source: bool,
     profile: bool,
     version: []const u8,
     sql: bool,
@@ -245,7 +254,14 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     deps.profile = cfg.profile;
     deps.version = cfg.version;
 
-    const cli_zpq = addBinaryModules(b, deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.expr_parity);
+    var libzpq_deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, true);
+    libzpq_deps.profile = cfg.profile;
+    libzpq_deps.version = cfg.version;
+
+    // The incremental linker needs unique archive members, which the source build provides.
+    var cli_deps = deps;
+    if (cfg.cli_boringssl_from_source) cli_deps.boring_tls = libzpq_deps.boring_tls;
+    const cli_zpq = addBinaryModules(b, cli_deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.expr_parity);
     cli_zpq.root.addImport("arrow_data", b.createModule(.{ .root_source_file = srcFile(b, "libzpq/arrow.zig"), .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }} }));
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
@@ -280,9 +296,6 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     }
 
     // libzpq: the JSON handler behind a C ABI (include/zpq.h).
-    var libzpq_deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, true);
-    libzpq_deps.profile = cfg.profile;
-    libzpq_deps.version = cfg.version;
     const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = cfg.expr_parity });
     const libzpq_mod = b.createModule(.{
         .root_source_file = srcFile(b, "libzpq/libzpq.zig"),

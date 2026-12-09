@@ -264,6 +264,30 @@ calls and subtrees; and budgets and the terminal refusal. Each comparator has a 
 route, a one-bit change, and a later error. The stage owns `wide-*` and `fault-*` in its workdir and deletes earlier
 copies before generating.
 
+## Author test loop
+
+From the repository root, keep a narrow Debug test running while editing. Pass a substring of the test name.
+
+```sh
+just test-core-watch 'direct_hash_fold: selector protects incumbents'
+```
+
+The recipe prepares the pinned fixtures and runs the core test target directly with Zig's watcher and incremental
+compiler. In a checkout with fixtures ready, run the same target directly.
+
+```sh
+zig build test-core -Doptimize=Debug -Dtest-filter='direct_hash_fold: selector protects incumbents' --watch -fincremental
+```
+
+Before every hand-back, run the complete ReleaseSafe core suite with the pinned fixtures.
+
+```sh
+just test-core-full
+```
+
+For the CLI on Linux x86_64, `just cli-watch` builds `zig-out/bin/zpq` with Zig's Debug incremental compiler.
+The recipe uses source-built BoringSSL because the incremental linker requires unique archive members.
+
 ## Tiers
 
 The gates are build.zig steps; CI and the justfile call them.

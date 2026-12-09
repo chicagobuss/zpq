@@ -21,6 +21,10 @@ build:
 build-debug:
     zig build
 
+# Watch the Debug CLI with the incremental linker's source-built BoringSSL dependency.
+cli-watch:
+    zig build cli -Doptimize=Debug -Dcli-boringssl-from-source=true --watch -fincremental --summary all
+
 # The CLI without the SQL frontend (`-Dsql=false`, no liteparser). CI builds it so the lean path keeps working.
 build-minimal:
     zig build -Dsql=false -Doptimize=ReleaseFast cli
@@ -80,6 +84,14 @@ test *args="":
 test-core filter="":
     zig build check -Dtier=edit {{ if filter != "" { "-Dtest-filter=" + filter } else { "" } }}
 
+# Watch one core test substring in Debug while editing.
+test-core-watch filter: fixtures
+    zig build test-core -Doptimize=Debug -Dtest-filter={{quote(filter)}} --watch -fincremental --summary all
+
+# Run the complete ReleaseSafe core suite before hand-back.
+test-core-full: fixtures
+    zig build test-core -Doptimize=ReleaseSafe --summary all
+
 # Commit tier: run before every commit.
 check:
     zig build check -Dtier=commit
@@ -94,7 +106,7 @@ fleet *args:
 
 # apache/parquet-testing at tools/check/corpus.pin, and the generated fixtures (every tier runs this first).
 fixtures:
-    tools/check/fixtures.sh
+    PYTHON="${PYTHON:-.venv/bin/python}" tools/check/fixtures.sh
 
 # Lambda integration tests: the binary against an in-process fake runtime.
 test-integration:

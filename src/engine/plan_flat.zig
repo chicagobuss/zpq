@@ -56,6 +56,9 @@ const Tag = enum {
     between,
     bool,
     xcmp,
+    /// `TRUE` / `FALSE`, and the NULL literal, as expressions (`bool` and `null` are predicates).
+    lbool,
+    lnull,
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -67,7 +70,7 @@ const Src = union(enum) { expr: *const syntax.Expr, pred: *const syntax.Predicat
 fn slotCount(s: Src) usize {
     return switch (s) {
         .expr => |e| switch (e.*) {
-            .number, .string, .column => 0,
+            .number, .string, .column, .bool_, .null_ => 0,
             .negate, .plus, .cast_text => 1,
             .binary => 2,
             .call => |c| c.args.len,
@@ -95,7 +98,7 @@ fn slotAt(s: Src, i: usize) ?Src {
                 if (i % 2 == 0) return .{ .pred = &w.cond };
                 return if (w.then) |t| Src{ .expr = t } else null;
             },
-            .number, .string, .column => unreachable,
+            .number, .string, .column, .bool_, .null_ => unreachable,
         },
         .pred => |p| switch (p.*) {
             .and_, .or_ => |items| return .{ .pred = &items[i] },
@@ -129,7 +132,7 @@ fn wrapOf(s: Src, slot: usize) u32 {
             // `{"case_":{"whens":[{"cond":..,"then":..}],"else_":..}}`: an arm's operands are four containers down, the
             // ELSE two.
             .case_ => |c| if (slot == 2 * c.whens.len) 2 else 4,
-            .number, .string, .column => unreachable,
+            .number, .string, .column, .bool_, .null_ => unreachable,
         },
         .pred => |p| switch (p.*) {
             .and_, .or_, .expr_compare => 2,
@@ -143,8 +146,8 @@ fn wrapOf(s: Src, slot: usize) u32 {
 fn floorOf(s: Src) u32 {
     return switch (s) {
         .expr => |e| switch (e.*) {
-            .string, .column, .negate, .plus, .cast_text => 1,
-            .number, .binary => 2,
+            .string, .column, .negate, .plus, .cast_text, .bool_ => 1,
+            .number, .binary, .null_ => 2,
             .call, .case_ => 3,
         },
         .pred => |p| switch (p.*) {
@@ -408,6 +411,11 @@ pub const Flat = struct {
                     try jw.write("col");
                     try jw.write(s);
                 },
+                .bool_ => |v| {
+                    try jw.write("lbool");
+                    try jw.write(v);
+                },
+                .null_ => try jw.write("lnull"),
                 .negate => {
                     try jw.write("neg");
                     try writeId(jw, kids[0]);
@@ -693,6 +701,8 @@ const Decoder = struct {
             },
             .str => .{ .expr = .{ .string = try str(try c.next()) } },
             .col => .{ .expr = .{ .column = try str(try c.next()) } },
+            .lbool => .{ .expr = .{ .bool_ = try flag(try c.next()) } },
+            .lnull => .{ .expr = .null_ },
             .neg => .{ .expr = .{ .negate = try d.expr(try c.next(), at) } },
             .pos => .{ .expr = .{ .plus = try d.expr(try c.next(), at) } },
             .bin => blk: {
@@ -1363,9 +1373,12 @@ fn randomExpr(a: A, rng: std.Random, depth: u32, size: *u32) A.Error!*const synt
     const e = try a.create(syntax.Expr);
     const texts = [_][]const u8{ "plain", "it's", "quo\"te", "back\\slash", "tab\tnew\nline", "caf\u{e9} \u{1f600}", "\xff\xfe", "" };
     const text = texts[rng.uintLessThan(usize, texts.len)];
-    const pick = if (depth == 0 or size.* == 0) rng.uintLessThan(u32, 3) else rng.uintLessThan(u32, 8);
+    // 0..2 are leaves, 8 and 9 the boolean and NULL literals, also leaves.
+    const pick = if (depth == 0 or size.* == 0) rng.uintLessThan(u32, 3) else rng.uintLessThan(u32, 10);
     size.* -|= 1;
     e.* = switch (pick) {
+        8 => .{ .bool_ = rng.boolean() },
+        9 => .null_,
         0 => .{ .column = text },
         1 => .{ .string = text },
         2 => .{ .number = .{ .token = "12.5e3", .floating = rng.boolean() } },

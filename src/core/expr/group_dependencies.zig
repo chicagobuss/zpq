@@ -33,7 +33,12 @@ pub fn evaluate(expr: ast.Expr, reader: anytype) (error{
     IntegerOverflowMul,
 } || @typeInfo(@TypeOf(reader.column(0))).error_union.error_set)!?i64 {
     return switch (expr) {
-        .literal => expr.literal.i64,
+        .literal => |l| switch (l) {
+            .i64 => |v| v,
+            .bool_ => |v| @intFromBool(v),
+            .null_ => null,
+            else => error.BadGroupKey,
+        },
         .col_ref => |c| reader.column(c.col_idx),
         .binop => |b| blk: {
             const l = try evaluate(b.left.*, reader);

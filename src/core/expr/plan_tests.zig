@@ -106,6 +106,8 @@ fn show(a: std.mem.Allocator, e: *const ast.Expr) ![]const u8 {
             .f64 => |v| std.fmt.allocPrint(a, "{d}f", .{v}),
             .dec => |d| std.fmt.allocPrint(a, "{d}d{d}", .{ d.unscaled, d.spec.scale }),
             .str => |v| std.fmt.allocPrint(a, "'{s}'", .{v}),
+            .bool_ => |v| std.fmt.allocPrint(a, "{}", .{v}),
+            .null_ => "NULL",
         },
         .col_ref => |c| std.fmt.allocPrint(a, "c{d}", .{c.col_idx}),
         .binop => |b| std.fmt.allocPrint(a, "({s} {s} {s})", .{

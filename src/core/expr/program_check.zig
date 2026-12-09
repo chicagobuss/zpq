@@ -629,6 +629,8 @@ fn litSame(a: ast.Literal, b: ast.Literal) bool {
         .f64 => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.f64)),
         .str => |v| std.mem.eql(u8, v, b.str),
         .dec => |v| v.unscaled == b.dec.unscaled and std.meta.eql(v.spec, b.dec.spec),
+        .bool_ => |v| v == b.bool_,
+        .null_ => true,
     };
 }
 

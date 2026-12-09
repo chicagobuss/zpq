@@ -354,6 +354,8 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
         .column => |name| bindColumn(arena, file, name, diag),
         .number => |n| bindSyntaxNumber(n.token, n.floating),
         .string => |value| .{ .literal = .{ .str = value } },
+        .bool_ => |v| .{ .literal = .{ .bool_ = v } },
+        .null_ => .{ .literal = .null_ },
         .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
         .plus => |inner| bindPlus(try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
         // `.neg` is the binder's own form of unary negation (`bindNegate`), not an operator a frontend writes; a plan that
@@ -395,7 +397,6 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
             break :blk bindCall(arena, file, .cast_text, args) catch |err| noteCall(err, diag, file, "CAST", .cast_text, args);
         },
         .case_ => |c| blk: {
-            if (c.whens.len == 0 and c.else_ == null) break :blk nullConstant();
             const whens = try arena.alloc(ast.Case.When, c.whens.len);
             for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntaxIn(arena, w.cond, file, diag, depth), .then = try bindNullableSyntax(arena, w.then, file, diag, depth + 1) };
             break :blk bindCase(arena, file, diag, whens, try bindNullableSyntax(arena, c.else_, file, diag, depth + 1));
@@ -744,7 +745,7 @@ fn columnUtc(elem: *const schema.SchemaElement) bool {
 fn integerArgument(e: ast.Expr, file: *const schema.FileMetaData) bool {
     if (e.typeOf() != .i64 or e.temporal() != null or e.isBoolean()) return false;
     return switch (e) {
-        .literal => |l| std.math.cast(i32, l.i64) != null,
+        .literal => |l| l == .i64 and std.math.cast(i32, l.i64) != null,
         .col_ref => |c| blk: {
             const elem = metadata.leafSchemaElement(file, c.col_idx) orelse break :blk false;
             break :blk filter_parser.integerDays(&elem);
@@ -1756,12 +1757,6 @@ pub fn resolveAggFunc(name: []const u8) ?agg.AggFunc {
 }
 
 /// Shared semantic builders: SQL and structured syntax bind without recreating fragment text.
-/// SQL's NULL literal, as DuckDB types a bare one: an INTEGER NULL. The SQL frontend lowers it to a CASE with no WHEN and
-/// no ELSE, which no other query makes: every row gets the CASE's NULL, and the constant reads no column.
-fn nullConstant() ast.Expr {
-    return .{ .case_ = .{ .whens = &.{}, .else_ = null, .result_type = .i64, .depth = 1 } };
-}
-
 pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, name: []const u8, diag: ?*Diag) Error!ast.Expr {
     const col_idx = metadata.resolveColumn(file, name) catch |err| {
         if (err == error.AmbiguousColumn) Diag.set(diag, name, .{ .ambiguous_column = .{
@@ -1841,7 +1836,8 @@ pub fn negate(arena: std.mem.Allocator, inner: ast.Expr) Error!ast.Expr {
             .dec => |d| return .{ .literal = .{
                 .dec = .{ .unscaled = -d.unscaled, .spec = d.spec, .f = -d.f },
             } },
-            .str => return error.TypeMismatch,
+            .str, .bool_ => return error.TypeMismatch,
+            .null_ => return inner,
         },
         else => {
             try rejectUnsigned64Operand(inner);
@@ -1905,6 +1901,8 @@ const IntBranches = struct {
                     self.lit_min = @min(self.lit_min, v);
                     self.lit_max = @max(self.lit_max, v);
                 },
+                // A NULL branch has no type of its own.
+                .null_ => {},
                 else => self.failed = true,
             },
             else => {
@@ -2002,6 +2000,19 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     }
     const math: ?ast.MathFn = if (func == .math) ast.MathFn.parse(name) else null;
     if (math) |m| if (args.len != m.arity()) return error.WrongArity;
+    if (func == .coalesce) {
+        // A NULL argument is never the answer, and has no type of its own to join the others': coalesce reads the rest.
+        const kept = try arena.alloc(*ast.Expr, args.len);
+        var n: usize = 0;
+        for (args) |a| {
+            if (a.* == .literal and a.literal == .null_) continue;
+            kept[n] = a;
+            n += 1;
+        }
+        if (n == 0) return args[0].*;
+        if (n == 1 and args.len > 1) return kept[0].*;
+        if (n < args.len) args = kept[0..n];
+    }
     if (func == .coalesce and for (args) |a| {
         if (a.isInt96()) break true;
     } else false) {
@@ -2274,7 +2285,7 @@ fn literalNumber(e: ast.Expr) ?f64 {
         .i64 => |v| @floatFromInt(v),
         .f64 => |v| v,
         .dec => |d| d.f,
-        .str => null,
+        .str, .bool_, .null_ => null,
     };
 }
 

@@ -324,10 +324,14 @@ pub const Literal = union(enum) {
     /// A numeric literal with a decimal point (`0.05`): exact, as SQL types it. `f` is its correctly rounded double,
     /// for when it meets a DOUBLE operand.
     dec: DecLit,
+    /// `TRUE` / `FALSE`: a BOOLEAN, whose lane holds 0 and 1 like any integer's.
+    bool_: bool,
+    /// The NULL literal, typed as DuckDB types a bare one: INTEGER. No row has a value.
+    null_,
 
     pub fn typeOf(self: Literal) Type {
         return switch (self) {
-            .i64 => .i64,
+            .i64, .bool_, .null_ => .i64,
             .f64 => .f64,
             .str => .str,
             .dec => .dec,
@@ -874,7 +878,11 @@ pub const Expr = union(enum) {
                 .case_ => |c| c.dec.?,
             },
             .i64 => switch (self) {
-                .literal => |l| Dec.ofInt(if (std.math.cast(i32, l.i64) != null) 10 else 19),
+                .literal => |l| switch (l) {
+                    .i64 => |v| Dec.ofInt(if (std.math.cast(i32, v) != null) 10 else 19),
+                    .bool_ => Dec.ofInt(1),
+                    else => Dec.ofInt(10),
+                },
                 .col_ref => |c| switch (c.physical_type) {
                     .INT32 => Dec.ofInt(10),
                     .BOOLEAN => Dec.ofInt(1),
@@ -909,6 +917,8 @@ pub const Expr = union(enum) {
                 .str => |v| b.literal == .str and std.mem.eql(u8, b.literal.str, v),
                 .dec => |v| b.literal == .dec and b.literal.dec.unscaled == v.unscaled and
                     std.meta.eql(b.literal.dec.spec, v.spec),
+                .bool_ => |v| b.literal == .bool_ and b.literal.bool_ == v,
+                .null_ => b.literal == .null_,
             },
             .col_ref => |ca| ca.col_idx == b.col_ref.col_idx,
             .binop => |ba| ba.op == b.binop.op and ba.left.eql(b.binop.left.*) and ba.right.eql(b.binop.right.*),
@@ -941,7 +951,8 @@ pub const Expr = union(enum) {
     /// branch aside). Its lane holds 0/1 like any integer; output prints and writes it as BOOLEAN.
     pub fn isBoolean(self: Expr) bool {
         return switch (self) {
-            .literal, .binop => false,
+            .binop => false,
+            .literal => |l| l == .bool_,
             .col_ref => |c| c.physical_type == .BOOLEAN,
             .case_ => |c| blk: {
                 var any = false;
@@ -989,7 +1000,7 @@ pub const Expr = union(enum) {
 
     pub fn mayBeNull(self: Expr) bool {
         return switch (self) {
-            .literal => false,
+            .literal => |l| l == .null_,
             // NULL on either side is NULL.
             .binop => |b| b.left.mayBeNull() or b.right.mayBeNull(),
             .col_ref => |c| c.nullable,

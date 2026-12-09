@@ -254,7 +254,7 @@ pub const FloatPlan = struct {
             var lane: Lane = .f64;
             const src: Src = switch (n.tag) {
                 .lit => switch (prog.attrs[n.aux].lit) {
-                    .str => return null,
+                    .str, .bool_, .null_ => return null,
                     .i64 => |x| blk: {
                         lane = .i64;
                         break :blk .{ .lit_i64 = x };
@@ -319,7 +319,7 @@ pub const FloatPlan = struct {
         var lane: Lane = .f64;
         const children: ?[2]usize = switch (e.*) {
             .literal => |l| switch (l) {
-                .str => return null,
+                .str, .bool_, .null_ => return null,
                 .i64 => blk: {
                     lane = .i64;
                     break :blk null;
@@ -437,7 +437,7 @@ pub const FloatPlan = struct {
                     ),
                     .f64 => |x| try literalAsColumn(a, .{ .f64 = x }, batch.num_rows),
                     .dec => |x| try literalAsColumn(a, .{ .f64 = x.f }, batch.num_rows),
-                    .str => unreachable,
+                    .str, .bool_, .null_ => unreachable,
                 } else if (node.lane == .i64)
                     try colRefAsColumn(a, batch, lookup, e.col_ref)
                 else
@@ -1031,6 +1031,19 @@ fn literalAsColumn(arena: std.mem.Allocator, lit: ast.Literal, num_rows: usize) 
             @memset(out, d.unscaled);
             break :blk .{ .i128 = .{ .values = out } };
         },
+        .bool_ => |v| blk: {
+            const out = try arena.alloc(i64, num_rows);
+            @memset(out, @intFromBool(v));
+            break :blk .{ .i64 = .{ .values = out } };
+        },
+        // No row has a value: the levels are all below the maximum.
+        .null_ => blk: {
+            const out = try arena.alloc(i64, num_rows);
+            @memset(out, 0);
+            const def = try arena.alloc(u32, num_rows);
+            @memset(def, 0);
+            break :blk .{ .i64 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = num_rows > 0 } };
+        },
     };
 }
 
@@ -1301,7 +1314,7 @@ pub const ExactPlan = struct {
         };
         if (e.* == .col_ref) if (self.leafColumn(e.col_ref.col_idx)) |i| return i;
         switch (e.*) {
-            .literal => |l| if (l == .str or l == .f64) return null,
+            .literal => |l| if (l == .str or l == .f64 or l == .bool_ or l == .null_) return null,
             .col_ref => |c| {
                 if (c.expr_type != .dec and c.expr_type != .i64) return null;
                 if (c.unsigned_64 or c.unsigned_32) return null;
@@ -3873,7 +3886,9 @@ fn evalCoalesce(
 ) Error!Batch.Column {
     // The kernels below serve the common `coalesce(column, literal | column)`; any other arguments, as many as given,
     // take the general form.
-    const fast = args.len == 2 and args[0].* == .col_ref and (args[1].* == .literal or args[1].* == .col_ref);
+    // A NULL or a BOOLEAN literal is no default value a kernel reads: the general form takes it as a column.
+    const fast = args.len == 2 and args[0].* == .col_ref and
+        ((args[1].* == .literal and args[1].literal != .null_ and args[1].literal != .bool_) or args[1].* == .col_ref);
     if (!fast) return evalCoalesceAny(arena, batch, column_lookup, args, result_type, c_dec);
 
     // `coalesce(col, X)`. X is either a literal (the original form —

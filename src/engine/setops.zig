@@ -405,7 +405,7 @@ fn nullItems(arena: std.mem.Allocator, sql: []const u8, ncols: usize) ?[]const b
     const items = (query.syntax orelse return null).select orelse return null;
     if (items.len != ncols) return null;
     const out = arena.alloc(bool, ncols) catch return null;
-    for (items, out) |item, *is_null| is_null.* = item.expr == .case_ and item.expr.case_.whens.len == 0 and item.expr.case_.else_ == null;
+    for (items, out) |item, *is_null| is_null.* = item.expr == .null_;
     return out;
 }
 

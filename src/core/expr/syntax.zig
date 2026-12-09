@@ -7,6 +7,10 @@ const agg = @import("agg.zig");
 pub const Expr = union(enum) {
     number: struct { token: []const u8, floating: bool },
     string: []const u8,
+    /// `TRUE` / `FALSE`.
+    bool_: bool,
+    /// The NULL literal.
+    null_,
     column: []const u8,
     negate: *const Expr,
     /// A unary plus: its operand, which it only checks is a number.

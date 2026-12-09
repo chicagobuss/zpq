@@ -1,4 +1,4 @@
-"""CLI Arrow IPC read-back, with an optional large-offset regression, and the output names of delimited aliases, and a NULL branch of a UNION ALL."""
+"""CLI Arrow IPC read-back, with an optional large-offset regression, and the output names of delimited aliases, a NULL branch of a UNION ALL, and the TRUE, FALSE and NULL literals."""
 import argparse
 import json
 import os
@@ -180,6 +180,28 @@ def hugeint_escape(cli, work):
     assert refused.returncode != 0 and b"DECIMAL(38,0)" in refused.stderr, refused.stderr
 
 
+def literal_kinds(cli, work):
+    """TRUE, FALSE and NULL as select items: DuckDB's values and, in Arrow and Parquet, a BOOLEAN and an all-NULL integer."""
+    import duckdb
+
+    source = work / "literals.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3], "g": [1, 2, 1]}), source)
+    for items in ("TRUE AS t, FALSE AS f, NULL AS n", "true AS t, null AS n", "CASE WHEN g = 1 THEN TRUE ELSE FALSE END AS t, CASE WHEN g = 1 THEN TRUE END AS u"):
+        sql = f"SELECT id, {items} FROM '{source}' ORDER BY id"
+        out = work / "literals.out.parquet"
+        out.unlink(missing_ok=True)
+        subprocess.run([cli, "query", "--query", sql, "-o", out], check=True)
+        result = duckdb.connect().execute(sql)
+        want = (result.to_arrow_table if hasattr(result, "to_arrow_table") else result.fetch_arrow_table)().to_pylist()
+        arrow = pa.ipc.open_stream(subprocess.check_output([cli, "query", "--query", sql, "--format", "arrow"])).read_all()
+        ndjson = [json.loads(line) for line in subprocess.check_output([cli, "query", "--query", sql, "--format", "ndjson"]).splitlines()]
+        for fmt, got in (("arrow", arrow.to_pylist()), ("parquet", pq.read_table(out).to_pylist()), ("ndjson", ndjson)):
+            assert got == want, (fmt, sql, got, want)
+        for field in arrow.schema:
+            if field.name in ("t", "f", "u"):
+                assert field.type == pa.bool_(), (sql, field)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True)
@@ -193,6 +215,7 @@ def main():
         alias_headers(args.cli, Path(tmp))
         union_null(args.cli, Path(tmp))
         hugeint_escape(args.cli, Path(tmp))
+        literal_kinds(args.cli, Path(tmp))
         if args.wide:
             wide_batch(args.cli, Path(tmp))
         if args.lib:

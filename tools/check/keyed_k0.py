@@ -59,6 +59,9 @@ def run(binary, fixture, directory, jobs, force=None, require_paths=True, sql=No
     for name in ("ZPQ_INTEGER_RECORDS", "ZPQ_BYTE_RECORDS", "ZPQ_MSD_RECORDS", "ZPQ_ENCODED", "ZPQ_DENSE",
                  "ZPQ_DISTINCT_PAIRS", "ZPQ_NDV_UNION", "ZPQ_ORDERED_PARTS"):
         env.pop(name, None)
+    # These checks cover the coded and hash GROUP BY families. The direct fold may take a fixture whose PLAIN files
+    # leave its group count unproven; its answer is held to these below ("auto").
+    env["ZPQ_DIRECT_HASH_FOLD"] = "0"
     env.update(force or {})
     printed = subprocess.run(base, capture_output=True, check=True, env=env)
     typed = subprocess.run(base + ["--format", "parquet", "-o", str(output)], capture_output=True, check=True,
@@ -448,6 +451,8 @@ def main():
         if "ordered_parts" in one_part[2][1]["paths"]:
             raise AssertionError("one-part control reported ordered_parts")
         require_distinct_paths(current, generic)
+        compare_answer(reference, run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
+                                      {"ZPQ_DIRECT_HASH_FOLD": "auto"}))
         if args.reference_binary:
             previous = run(args.reference_binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                            require_paths=False)

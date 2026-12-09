@@ -458,7 +458,6 @@ fn executePrefixCutoffAction(
         error.UnsupportedCutoffValue => return false,
         else => return err,
     }) orelse return false;
-    if (req.diag) |d| d.execution_started = true;
 
     const sql = try std.mem.concat(req.arena, u8, &.{ act.sql_before, cutoff_lit, act.sql_after });
     try req.host.run_rewritten(req.host.ctx, sql, false);
@@ -531,7 +530,6 @@ pub fn dispatch(req: Request) !DispatchOutcome {
                 return .{ .handled = true, .query = rw.sql };
             },
             .ntile_cardinality => |nc| {
-                if (req.diag) |d| d.execution_started = true;
                 var disk_req = req;
                 disk_req.stager.mem_store = null;
                 disk_req.mem_store = null;

@@ -107,7 +107,7 @@ under its rules. A join's plain rows (or a projection's with an `IN (SELECT ...)
 as it occurs, and are held in memory: rows past `--max-memory` are `JoinRowsExceedBudget`, a FLOAT or DOUBLE column among
 them `JoinRowsFloat` (a group's float key is not a row's value), and `SELECT *` or an expression without `AS`
 `JoinRowsShape`. `--explain` is not available, the in-process SQL requests do not carry them
-yet, a refusal of the query after its CTEs ran exits 1 (as does any refusal after the query started: see [exit status](cli-output-contract.md)), and `--summary=json` describes the last query.
+yet, a refusal exits as the stage that refused would on its own (see [exit status](cli-output-contract.md)), and `--summary=json` describes the last query.
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a

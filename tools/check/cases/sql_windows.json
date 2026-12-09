@@ -2148,7 +2148,7 @@
    "refuse": {
     "error": "DuplicateOutputColumn",
     "diag": "defined more than once",
-    "exit": 1
+    "exit": 2
    }
   },
   {

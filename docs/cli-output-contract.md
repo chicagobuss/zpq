@@ -58,7 +58,9 @@ when a consumer closes stdout. The 2 is for a refusal before the query starts to
 exits 1 even where zpq does not support it: a set operation whose sides differ in type or column count, a join's
 shape, a `lag`/`lead` default of the wrong type, a RANGE offset the key does not
 take, ORDER BY, LIMIT and some aggregates over a CSV, a join over a CSV, a LEFT JOIN condition outside its ON, and a
-`sum` past 64 bits under `-o` (`AggIntTooWide`). A query that runs its CTEs or windows first is in this class too.
+`sum` past 64 bits under `-o` (`AggIntTooWide`). A query zpq runs in stages (CTEs, derived tables, set operations,
+windows) is judged by the stage that refuses: a refusal while that stage binds exits 2 even after earlier stages ran,
+so the status does not depend on which stages a plan runs first.
 Disk-full errors remain failures. Named local outputs use an exclusive sibling
 temporary file and atomic rename: failures remove the temporary and preserve the old target. Input/output aliases,
 including hard links, are rejected. This guarantees atomic visibility, not crash durability. S3 success follows PUT

@@ -1770,7 +1770,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "WITH b AS (SELECT a FROM '{fixture:f2}' WHERE a > 0) SELECT a FROM b WHERE b > 10"
    }
   },
@@ -1786,7 +1786,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "WITH b AS (SELECT a FROM '{fixture:f2}' WHERE a > 0) SELECT b + 1 AS x FROM b"
    }
   },
@@ -1826,7 +1826,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "WITH c AS (SELECT a FROM '{fixture:fkw}' WHERE a > 0) SELECT first FROM c"
    }
   },
@@ -1866,7 +1866,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT a FROM (SELECT a FROM '{fixture:f2}' WHERE a > 0) b WHERE b > 10"
    }
   },
@@ -1882,7 +1882,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT b + 1 AS x FROM (SELECT a FROM '{fixture:f2}' WHERE a > 0) b"
    }
   },
@@ -1922,7 +1922,7 @@
    "refuse": {
     "error": "UnknownColumn",
     "diag": "unknown column",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT first FROM (SELECT a FROM '{fixture:fkw}' WHERE a > 0) c"
    }
   },
@@ -3185,7 +3185,7 @@
    "refuse": {
     "error": "SubqueryNotSupported",
     "diag": "subqueries are not supported",
-    "exit": 1
+    "exit": 2
    }
   },
   {

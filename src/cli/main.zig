@@ -597,6 +597,7 @@ const SetopStager = struct {
 
     fn stage(ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void {
         const self: *SetopStager = @ptrCast(@alignCast(ptr));
+        unstarted(self.diag);
         var o = stageOptions(self.options.*, sql, out, leaf);
         if (leaf) o.collect_inputs = &self.collected;
         if (self.cte_dir != null and leaf) o.preserve_required_i64 = self.options.preserve_required_i64;
@@ -624,6 +625,7 @@ const SetopStager = struct {
 
     fn finish(ptr: *anyopaque, sql: []const u8, origin: setops.Origin) anyerror!void {
         const self: *SetopStager = @ptrCast(@alignCast(ptr));
+        unstarted(self.diag);
         var o = self.options.*;
         o.query = sql;
         o.internal_text = origin == .generated;
@@ -675,6 +677,7 @@ const StageHost = struct {
         o.query = sql;
         o.preserve_required_i64 = preserve_required_i64;
         o.in_stage_rewrite = true;
+        unstarted(self.diag);
         try runParsed(self.init, &o, self.diag, self.arena);
     }
 
@@ -683,6 +686,7 @@ const StageHost = struct {
         var o = self.options.*;
         o.prebuilt = plan;
         o.in_stage_rewrite = true;
+        unstarted(self.diag);
         try runParsed(self.init, &o, self.diag, self.arena);
     }
 
@@ -702,6 +706,12 @@ const StageHost = struct {
         self.names.mem_store = store;
     }
 };
+
+/// Each query of a staged plan binds before it runs: a refusal in its binding is a usage error (exit 2) whatever the
+/// stages before it ran, or the exit class would depend on which stages a plan happens to run first.
+fn unstarted(diag: *Diag) void {
+    diag.execution_started = false;
+}
 
 /// How the query's text is admitted (`sql_parser.Admit`): the depth limit and the memory its parse may hold, which is
 /// the query's `--max-memory`. A query of zpq's own writing (a set operation's combining query) is held to neither.

@@ -42,7 +42,8 @@ pub fn run(
         try setops.windowsScratchJoin(arena, dir, "input.parquet")
     else
         try std.fmt.allocPrint(arena, "{s}/input.parquet", .{dir});
-    if (trace) stager.say(try std.fmt.allocPrint(arena, "window input: {s}\n", .{plan.input_sql}));
+    // Traces go to stderr, never through `say`: a service folds what `say` gets into its client's error message.
+    if (trace) std.debug.print("window input: {s}\n", .{plan.input_sql});
     try stager.stage(stager.ptr, plan.input_sql, current, true);
 
     // Track current in-memory table key so temporary window intermediates are released as soon as
@@ -80,7 +81,7 @@ pub fn run(
     }
     const where = if (plan.final_where.len > 0) try std.fmt.allocPrint(arena, " WHERE {s}", .{plan.final_where}) else "";
     const sql = try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}'{s} {s}", .{ plan.final_items, current, where, plan.final_tail });
-    if (trace) stager.say(try std.fmt.allocPrint(arena, "window final: {s}\n", .{sql}));
+    if (trace) std.debug.print("window final: {s}\n", .{sql});
     // Written from the query `sql_windows.build` admitted: its select items, QUALIFY and ORDER BY were parsed there.
     try stager.finish(stager.ptr, sql, .generated);
 }

@@ -536,7 +536,8 @@ fn runSql(
         var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
         const result_memory = capped.allocator();
         const sql_arena = parse_arena.allocator();
-        var top: SqlStages = .{ .io = io, .gpa = allocator, .result_memory = result_memory, .arena = sql_arena, .env = env, .pool = pool, .options = options, .diag = &diag };
+        var scratch: ScratchCharge = .{ .limit = options.max_memory };
+        var top: SqlStages = .{ .io = io, .gpa = allocator, .result_memory = result_memory, .arena = sql_arena, .env = env, .pool = pool, .options = options, .diag = &diag, .scratch = &scratch };
         const answer = top.runText(sql, .{});
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit) return resultTooLarge(allocator, result_cap);
@@ -587,6 +588,7 @@ const SqlStages = struct {
     pool: *PersistentPool,
     options: engine.QueryArgs,
     diag: *Diag,
+    scratch: *ScratchCharge,
     run: SqlRun = .{},
     /// A CTE's scratch directory while its stages run: a branch there keeps its required INT64 columns.
     cte_dir: ?[]const u8 = null,
@@ -646,6 +648,7 @@ const SqlStages = struct {
         const keep_i64 = leaf and self.cte_dir != null and self.run.preserve_required_i64;
         // A stage's text writes its file and answers nothing to free.
         _ = try self.runText(sql, .{ .out = out, .internal = !leaf, .in_stage_rewrite = self.run.in_stage_rewrite, .preserve_required_i64 = keep_i64 });
+        try self.scratch.charge(self.io, self.arena, out);
     }
 
     fn finish(ptr: *anyopaque, sql: []const u8, origin: engine.setops.Origin) anyerror!void {
@@ -653,6 +656,8 @@ const SqlStages = struct {
         var run = self.run;
         run.internal = origin == .generated;
         run.preserve_required_i64 = false;
+        // A window runner writes its passes beside its input stage, outside `stage`.
+        try self.scratch.charge(self.io, self.arena, null);
         self.answer = try self.runText(sql, run);
     }
 
@@ -678,6 +683,42 @@ const SqlStages = struct {
 
     /// The store stays empty: every stage is written to disk, which each runner falls back to.
     fn setMemStore(_: *anyopaque, _: ?*engine.mem_stage.Store) void {}
+};
+
+/// What a request's staged files hold on disk, charged to its budget: a daemon's or a Lambda's /tmp is shared by every
+/// request, so one large CTE may not fill it. Measured after each stage is written and before each final query, so a
+/// single stage's write is not stopped part way.
+const ScratchCharge = struct {
+    limit: u64,
+    /// The directories stages were written into; a nested one is counted with the one it is in.
+    dirs: std.ArrayList([]const u8) = .empty,
+
+    fn charge(self: *ScratchCharge, io: std.Io, arena: std.mem.Allocator, out: ?[]const u8) !void {
+        if (out) |path| if (std.fs.path.dirname(path)) |dir| {
+            for (self.dirs.items) |seen| {
+                if (std.mem.eql(u8, seen, dir)) break;
+            } else try self.dirs.append(arena, try arena.dupe(u8, dir));
+        };
+        var held: u64 = 0;
+        for (self.dirs.items) |dir| {
+            const nested = for (self.dirs.items) |outer| {
+                if (dir.len > outer.len and std.mem.startsWith(u8, dir, outer) and dir[outer.len] == '/') break true;
+            } else false;
+            if (nested) continue;
+            // A runner that has finished removed its directory.
+            var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch continue;
+            defer d.close(io);
+            var walker = try d.walk(arena);
+            defer walker.deinit();
+            while (try walker.next(io)) |entry| if (entry.kind == .file) {
+                held += (entry.dir.statFile(io, entry.basename, .{}) catch continue).size;
+            };
+        }
+        if (held <= self.limit) return;
+        var buf: [160]u8 = undefined;
+        captureSqlMessage(std.fmt.bufPrint(&buf, "sql: the query's staged files hold {d} bytes, more than its budget of {d}\n", .{ held, self.limit }) catch "");
+        return error.ScratchTooLarge;
+    }
 };
 
 /// Run a stage's query into the scratch Parquet file `out`, as the CLI writes one (`stageOptions`).
@@ -2305,6 +2346,41 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
     defer a.free(refused);
     try expectStringField(refused, "reason", "SetOperationAll");
     try expectStringField(refused, "message", "sql: INTERSECT ALL and EXCEPT ALL are not supported yet\nSetOperationAll");
+}
+
+test "a SQL request's staged files are charged to its budget, and a window trace stays out of its response" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const a = std.testing.allocator;
+    const fixture = "ci/fixtures/parquet/nullable_mix.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
+    var pool: PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const f = "'" ++ fixture ++ "'";
+    // The CTE stages its UNION's branches and the UNION itself: a few kilobytes of Parquet.
+    const sql = "WITH u AS (SELECT id FROM " ++ f ++ " WHERE id < 3 UNION ALL SELECT id FROM " ++ f ++
+        " WHERE id = 6) SELECT count(*) AS n FROM u";
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var diag: Diag = .{};
+    for ([_]u64{ 64, 64 << 20 }) |limit| {
+        var scratch: ScratchCharge = .{ .limit = limit };
+        var stages: SqlStages = .{ .io = std.testing.io, .gpa = a, .result_memory = a, .arena = arena_state.allocator(), .env = .empty, .pool = &pool, .options = .{ .inputs = &.{}, .max_memory = 256 << 20 }, .diag = &diag, .scratch = &scratch };
+        sql_message_len = 0;
+        const answer = stages.runText(sql, .{}) catch |err| {
+            try std.testing.expectEqual(@as(u64, 64), limit);
+            try std.testing.expectEqual(error.ScratchTooLarge, err);
+            try std.testing.expect(std.mem.indexOf(u8, sql_message[0..sql_message_len], "more than its budget of 64") != null);
+            continue;
+        };
+        defer a.free(answer);
+        try std.testing.expect(limit > 64 and std.mem.indexOf(u8, answer, "{\\\"n\\\":3}") != null);
+    }
+    // A trace names internal SQL and scratch paths: it goes to stderr, and nothing of it reaches the client.
+    const window = "{\"sql\":\"SELECT id, row_number() OVER (ORDER BY id) AS rn FROM " ++ f ++ " ORDER BY id\"}";
+    const traced = try handle(std.testing.io, a, s3.testEnviron(&.{"ZPQ_WINDOW_TRACE=1"}), window, &pool, null);
+    defer a.free(traced);
+    try std.testing.expect(std.mem.startsWith(u8, traced, "{\"ok\":true"));
+    try std.testing.expectEqual(@as(usize, 0), sql_message_len);
 }
 
 test "a rejected filter echoes its expression escaped" {

@@ -42,8 +42,7 @@ pub const ColumnNames = struct {
     diag: ?*Diag,
     mem_store: ?*zpq.engine.mem_stage.Store = null,
 
-    pub fn of(ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
-        const self: *ColumnNames = @ptrCast(@alignCast(ctx));
+    pub fn of(self: *ColumnNames, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
         if (self.mem_store) |store| if (store.get(table)) |tbl| {
             const out = try arena.alloc([]const u8, tbl.names.len);
             for (tbl.names, out) |n, *dst| dst.* = try arena.dupe(u8, n);

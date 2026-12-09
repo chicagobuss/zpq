@@ -79,6 +79,9 @@ pub const ResultProgram = struct {
         if (order.having != null or nulls_first) {
             masked.limit = null;
             masked.offset = 0;
+            if (!nulls_first) if (order.limit) |n| {
+                masked.having_keep = order.offset +| n;
+            };
         }
         return masked;
     }

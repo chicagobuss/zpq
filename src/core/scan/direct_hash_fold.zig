@@ -17,6 +17,7 @@
 //!   determinism across repeats and `-j` worker counts for a given memory setting and route.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 const profile = @import("../../profile.zig");
@@ -29,6 +30,8 @@ const membership = @import("../filter/membership.zig");
 const agg_plan = @import("../agg_plan.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
+const expr_eval = @import("../expr/eval.zig");
+const result_program = @import("../result_program.zig");
 const core_memory = @import("../memory.zig");
 const eval = @import("../filter/eval.zig");
 const join_lookup = @import("../join/lookup.zig");
@@ -124,7 +127,11 @@ pub const Layout = struct {
     fast_mode: FastMode,
     fast_lanes: u8,
     fast_lane_cols: [max_fast_lanes]expr_ast.ColRef,
+    /// A lane, or the DOUBLE value, that is an expression of the row (`sum(a * b)`): its column is a stand-in typed as
+    /// the expression, and the batch's values come from evaluating it (`valueColumn`).
+    lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null),
     f64_col: ?expr_ast.ColRef = null,
+    f64_expr: ?expr_ast.Expr = null,
     /// Some SUM lane needs i128 (`laneIsWide`).
     wide_lanes: bool = false,
     /// A NULL-able key or value, or a MIN/MAX lane: the general entry (`NumSpec`).
@@ -214,7 +221,8 @@ pub fn admit(
 ) !?Layout {
     if (work.len == 0 or args.result_order.repeat != null) return null;
     if (args.start_reads != null and args.taken == null) return null;
-    if (args.result_order.having != null or args.result_order.post or args.result_order.hidden.len != 0) return null;
+    // HAVING then reads only output columns: Phase 2 applies it before it ranks (`runPhase2`).
+    if (args.result_order.post or args.result_order.hidden.len != 0) return null;
     // Group-joins fold inside `GroupJoin` and overwrite `group_rows`; decline cleanly so `GroupJoin` answers once.
     if (join_lookup.ofFilter(plan.query.filter)) |j| if (j.group != null) return null;
     for (args.inputs) |in| if (!in.rescannable()) return null;
@@ -233,8 +241,8 @@ pub fn admit(
     const outputs = outputs_opt orelse return null;
     for (outputs) |out| if (out.derived != null) return null;
     var keep_limit: ?usize = null;
-    if (args.result_order.limit) |lim| {
-        const keep_u64 = args.result_order.offset +| lim;
+    const order = args.result_order;
+    if (if (order.limit) |lim| order.offset +| lim else order.having_keep) |keep_u64| {
         const keep_fits = keep_u64 <= max_pushdown_keep or
             (keep_u64 <= max_scaled_pushdown_keep and keep_u64 *| 4 <= tally.rows);
         if (args.result_order.keys.len > 0 and keep_fits) {
@@ -267,6 +275,8 @@ pub fn admit(
     var has_f64_agg = false;
     var has_dec_agg = false;
     var f64_col_opt: ?expr_ast.ColRef = null;
+    var f64_expr: ?expr_ast.Expr = null;
+    var lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null);
     const rows_fit_fast = tally.rows < fast_row_limit;
     // Two non-NULL INT32 keys pack into one u64; any other two keys take the general or DOUBLE entry, whose two NULL
     // bits leave 30 bits of row ordinal.
@@ -287,9 +297,15 @@ pub fn admit(
             cm.* = .{ .op = .count_star, .col = null, .nullable = false };
             continue;
         };
-        if (arg != .col_ref) return null;
-        const c = arg.col_ref;
-        const nullable = isColumnNullable(metas, work, c.col_idx) orelse return null;
+        // An expression reads as a NULL-able column of its type; its i64 lanes trust no footer, so they overflow
+        // into the i128 rerun, which the general entry declines (the incumbent answers).
+        const expr: ?expr_ast.Expr = if (arg == .col_ref) null else arg;
+        const c: expr_ast.ColRef = if (expr) |e| switch (e.typeOf()) {
+            .i64 => .{ .col_idx = std.math.maxInt(usize), .physical_type = .INT64, .expr_type = .i64 },
+            .f64 => .{ .col_idx = std.math.maxInt(usize), .physical_type = .DOUBLE, .expr_type = .f64 },
+            else => return null,
+        } else arg.col_ref;
+        const nullable = expr != null or (isColumnNullable(metas, work, c.col_idx) orelse return null);
         if (nullable) any_nullable = true;
         const op: LaneOp = switch (call.func) {
             .count => .count_val,
@@ -330,20 +346,16 @@ pub fn admit(
             else => return null,
         };
 
-        if (op == .sum_f or op == .avg_f) {
-            has_f64_agg = true;
+        // The DOUBLE entry folds one value column; two expressions are never known to be one.
+        const f64_value = op == .sum_f or op == .avg_f or
+            (op == .count_val and c.expr_type == .f64 and (c.physical_type == .DOUBLE or c.physical_type == .FLOAT));
+        if (op == .sum_f or op == .avg_f) has_f64_agg = true;
+        if (f64_value) {
             if (f64_col_opt) |prev| {
-                if (prev.col_idx != c.col_idx) f64_fast_ok = false;
+                if (prev.col_idx != c.col_idx or expr != null) f64_fast_ok = false;
             } else {
                 f64_col_opt = c;
-            }
-        } else if (op == .count_val) {
-            if (c.expr_type != .f64 or (c.physical_type != .DOUBLE and c.physical_type != .FLOAT)) {
-                f64_fast_ok = false;
-            } else if (f64_col_opt) |prev| {
-                if (prev.col_idx != c.col_idx) f64_fast_ok = false;
-            } else {
-                f64_col_opt = c;
+                f64_expr = expr;
             }
         } else {
             f64_fast_ok = false;
@@ -368,7 +380,7 @@ pub fn admit(
             {
                 var found: ?u8 = null;
                 for (0..fast_lanes) |li| {
-                    if (fast_lane_cols[li].col_idx == c.col_idx and
+                    if (expr == null and lane_exprs[li] == null and fast_lane_cols[li].col_idx == c.col_idx and
                         fast_lane_cols[li].unsigned_32 == c.unsigned_32 and
                         fast_lane_cols[li].unsigned_64 == c.unsigned_64 and
                         fast_lane_cols[li].expr_type == c.expr_type and
@@ -383,6 +395,7 @@ pub fn admit(
                 } else if (fast_lanes < max_fast_lanes) {
                     lane_idx = fast_lanes;
                     fast_lane_cols[fast_lanes] = c;
+                    lane_exprs[fast_lanes] = expr;
                     lane_kinds[fast_lanes] = kind;
                     lane_nullable[fast_lanes] = nullable;
                     fast_lanes += 1;
@@ -399,8 +412,9 @@ pub fn admit(
     if (has_f64_agg and (!f64_fast_ok or f64_col_opt == null)) return null;
     if (has_dec_agg and (!fast_ok or has_f64_agg)) return null;
     if (!has_f64_agg and !fast_ok) return null;
-    const wide_lanes = args.direct_fold_wide or for (fast_lane_cols[0..fast_lanes], lane_kinds[0..fast_lanes]) |c, k| {
-        if (k == .sum and laneIsWide(metas, work, c)) break true;
+    const wide_lanes = args.direct_fold_wide or for (0..fast_lanes) |li| {
+        const sum = lane_kinds[li] == .sum and lane_exprs[li] == null;
+        if (sum and laneIsWide(metas, work, fast_lane_cols[li])) break true;
     } else false;
     // The general entry holds i64 lanes only.
     if (!has_f64_agg and general and wide_lanes) return null;
@@ -423,7 +437,9 @@ pub fn admit(
         .fast_mode = fast_mode,
         .fast_lanes = fast_lanes,
         .fast_lane_cols = fast_lane_cols,
+        .lane_exprs = lane_exprs,
         .f64_col = if (has_f64_agg) f64_col_opt else null,
+        .f64_expr = if (has_f64_agg) f64_expr else null,
         .wide_lanes = wide_lanes,
         .general = !has_f64_agg and general,
         .lane_kinds = lane_kinds,
@@ -667,6 +683,8 @@ fn WorkerState(comptime S: type) type {
         const W = @This();
 
         pool: SlabPool,
+        /// Expression values for the current batch (`valueColumn`), reset per batch.
+        scratch: std.heap.ArenaAllocator,
         parts: []S.Chunks = &.{},
         local_slots: []u32 = &.{},
         local: []S.Entry = &.{},
@@ -684,6 +702,7 @@ fn WorkerState(comptime S: type) type {
         fn init(w: *W, child: std.mem.Allocator, n_parts: usize) !void {
             w.* = .{
                 .pool = SlabPool.init(child),
+                .scratch = .init(child),
                 .part_shift = @intCast(@min(63, 64 - @as(usize, std.math.log2_int(usize, n_parts)))),
             };
             errdefer w.pool.deinit();
@@ -698,6 +717,7 @@ fn WorkerState(comptime S: type) type {
 
         fn deinit(w: *W) void {
             w.pool.deinit();
+            w.scratch.deinit();
         }
 
         inline fn append(w: *W, e: S.Entry) !void {
@@ -1058,6 +1078,20 @@ fn oneKey(view: *const eval.Batch, lookup: []const ?usize, km: KeyMeta) !OneKey 
     return .{ .col = try validateBatchCol(view, lookup, km.col.col_idx, true), .unsigned_32 = km.col.unsigned_32 };
 }
 
+/// A value column: the batch's, or an expression's evaluated into the worker's batch scratch over the selected rows
+/// only, so a row the filter dropped never faults.
+fn valueColumn(
+    sb: SelectedBatch,
+    lookup: []const ?usize,
+    scratch: std.mem.Allocator,
+    col: expr_ast.ColRef,
+    expr: ?expr_ast.Expr,
+) !eval.Batch.Column {
+    const e = expr orelse return validateBatchCol(sb.batch, lookup, col.col_idx, true);
+    const rows = if (sb.selected) |sel| sb.batch.restrictedTo(sel) else sb.batch.*;
+    return expr_eval.evalGroupKeyExpr(scratch, &rows, lookup, e);
+}
+
 /// Per-worker scan sink for one entry spec; the batch loops feed rows straight into `WorkerState(S)`.
 fn Sink(comptime S: type) type {
     return struct {
@@ -1097,10 +1131,12 @@ fn Sink(comptime S: type) type {
             }
             const lay = s.layout;
             const base_pos = w.item_row_base + sb.input_base;
+            _ = w.scratch.reset(.retain_capacity);
+            const vals = try S.Values.init(sb, lookup, lay, w.scratch.allocator());
             if (S.n_keys == 2) {
                 const k0 = try oneKey(view, lookup, lay.keys[0]);
                 const keys: TwoKey = .{ .k = .{ k0, try oneKey(view, lookup, lay.keys[1]) } };
-                return s.feed(sb, keys, try S.Values.init(view, lookup, lay), base_pos);
+                return s.feed(sb, keys, vals, base_pos);
             }
             switch (lay.fast_mode) {
                 .two_i32, .two_i32_f64 => {
@@ -1108,11 +1144,11 @@ fn Sink(comptime S: type) type {
                         .k0 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true)),
                         .k1 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[1].col.col_idx, true)),
                     };
-                    try s.feed(sb, keys, try S.Values.init(view, lookup, lay), base_pos);
+                    try s.feed(sb, keys, vals, base_pos);
                 },
                 .one_u64, .one_u64_f64 => {
                     const keys = try oneKey(view, lookup, lay.keys[0]);
-                    try s.feed(sb, keys, try S.Values.init(view, lookup, lay), base_pos);
+                    try s.feed(sb, keys, vals, base_pos);
                 },
                 .two_u64, .two_u64_f64, .none => unreachable,
             }
@@ -1343,11 +1379,12 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
             lanes: [max_fast_lanes]FastLaneReader = undefined,
             n_lanes: u8,
 
-            fn init(view: *const eval.Batch, lookup: []const ?usize, layout: *const Layout) !Values {
+            /// Expression lanes are NULL-able, so they take the general entry instead.
+            fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, _: Allocator) !Values {
                 var v: Values = .{ .n_lanes = layout.fast_lanes };
                 for (v.lanes[0..v.n_lanes], layout.fast_lane_cols[0..v.n_lanes]) |*lane, col| {
-                    const batch_col = try validateBatchCol(view, lookup, col.col_idx, true);
-                    lane.* = try FastLaneReader.init(batch_col, col, view.num_rows, false);
+                    const batch_col = try validateBatchCol(sb.batch, lookup, col.col_idx, true);
+                    lane.* = try FastLaneReader.init(batch_col, col, sb.batch.num_rows, false);
                 }
                 return v;
             }
@@ -1421,12 +1458,12 @@ fn NumSpec(comptime key_count: usize) type {
             cols: [max_fast_lanes]eval.Batch.Column = undefined,
             layout: *const Layout,
 
-            fn init(view: *const eval.Batch, lookup: []const ?usize, layout: *const Layout) !Values {
+            fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
                 var v: Values = .{ .layout = layout };
                 for (0..layout.fast_lanes) |i| {
                     const col = layout.fast_lane_cols[i];
-                    v.cols[i] = try validateBatchCol(view, lookup, col.col_idx, true);
-                    v.lanes[i] = try FastLaneReader.init(v.cols[i], col, view.num_rows, layout.lane_nullable[i]);
+                    v.cols[i] = try valueColumn(sb, lookup, scratch, col, layout.lane_exprs[i]);
+                    v.lanes[i] = try FastLaneReader.init(v.cols[i], col, sb.batch.num_rows, layout.lane_nullable[i]);
                 }
                 return v;
             }
@@ -1504,8 +1541,8 @@ fn F64SpecOf(comptime key_count: usize) type {
         const Values = struct {
             vcol: eval.Batch.Column,
 
-            fn init(view: *const eval.Batch, lookup: []const ?usize, layout: *const Layout) !Values {
-                return .{ .vcol = try validateBatchCol(view, lookup, layout.f64_col.?.col_idx, true) };
+            fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
+                return .{ .vcol = try valueColumn(sb, lookup, scratch, layout.f64_col.?, layout.f64_expr) };
             }
 
             inline fn row(v: Values, key: anytype, ord: u32, r: usize) !Entry {
@@ -1717,6 +1754,7 @@ fn runPhase2(
     };
     const Task = struct {
         heap: Heap,
+        having: ?*const expr_ast.Having,
         worker_states: []const WorkerState(S),
         n_parts: usize,
         cursor: *std.atomic.Value(usize),
@@ -1750,10 +1788,11 @@ fn runPhase2(
                 const pid = t.cursor.fetchAdd(1, .monotonic);
                 if (pid >= t.n_parts) return;
                 const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid);
-                t.groups_seen += len;
+                const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
+                t.groups_seen += kept.len;
                 if (t.heap.layout.keep_limit == null) {
-                    try t.all_groups.appendSlice(a, entries[0..len]);
-                } else for (entries[0..len]) |item| try t.heap.offer(a, item);
+                    try t.all_groups.appendSlice(a, kept);
+                } else for (kept) |item| try t.heap.offer(a, item);
             }
         }
     };
@@ -1762,6 +1801,7 @@ fn runPhase2(
     const tasks = try scratch.alloc(Task, merge_workers);
     for (tasks) |*t| t.* = .{
         .heap = heap_init,
+        .having = args.result_order.having,
         .worker_states = w_states,
         .n_parts = n_parts,
         .cursor = &cursor,
@@ -1820,6 +1860,35 @@ fn runPhase2(
         if (!args.unordered) try sortSlotsByFirst(scratch, out.slots, w_states.len);
     }
     return out;
+}
+
+/// The groups HAVING keeps, compacted in place. It runs before the heap ranks, so a LIMIT's winners are the
+/// survivors' (`ResultProgram.cutOrder`'s `having_keep`); it reads each value as the answer shows it (`S.orderValue`),
+/// so the answer's own HAVING drops nothing more.
+fn keepHaving(
+    comptime S: type,
+    having: ?*const expr_ast.Having,
+    layout: *const Layout,
+    outputs: []const BoundOutputColumn,
+    entries: []S.Entry,
+) []S.Entry {
+    const h = having orelse return entries;
+    const Row = struct {
+        layout: *const Layout,
+        outputs: []const BoundOutputColumn,
+        e: S.Entry,
+        pub fn at(r: @This(), col: usize) AggValue {
+            return S.orderValue(r.layout, r.outputs, r.e, col);
+        }
+    };
+    var n: usize = 0;
+    for (entries) |e| {
+        const row: Row = .{ .layout = layout, .outputs = outputs, .e = e };
+        if (result_program.ResultProgram.truth(h.*, row) != true) continue;
+        entries[n] = e;
+        n += 1;
+    }
+    return entries[0..n];
 }
 
 /// A quarter of the worker's L2 holds the local table (each entry plus its two u32 slots); the rest stays for the

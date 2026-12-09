@@ -115,7 +115,7 @@ pub const CallMeta = struct {
     op: LaneOp,
     col: ?expr_ast.ColRef,
     nullable: bool,
-    /// Index into fast payload lanes (`0..1`) for `FastEntry`.
+    /// Index into the integer lanes (`0..max_fast_lanes`): two at most in `FastEntry`, eight in `NumSpec`'s widest.
     fast_lane: u8 = 0xff,
     /// Which of the DOUBLE entry's values (`Layout.f64_cols`) a DOUBLE call reads.
     value: u3 = 0,
@@ -1515,7 +1515,7 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
         /// A row's integer SUM lanes. The entry has no NULL-key slot, so a NULL key declines the fold. `admit` picks
         /// the lane width from the value type, so a lane cannot overflow (`laneIsWide`).
         const Values = struct {
-            lanes: [max_fast_lanes]FastLaneReader = undefined,
+            lanes: [n_lanes]FastLaneReader = undefined,
             n_lanes: u8,
 
             /// Expression lanes are NULL-able, so they take the general entry instead.

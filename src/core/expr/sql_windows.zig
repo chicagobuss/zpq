@@ -204,6 +204,13 @@ const Builder = struct {
     fn operand(self: *Builder, node: *c.LpNode) Error!void {
         switch (node.kind) {
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => {},
+            // A negative number is still a literal: moved into a column it could no longer be a comparison's right side.
+            c.LP_EXPR_UNARY_OP => {
+                const inner: ?*c.LpNode = node.u.unary.operand;
+                const number = node.u.unary.op == c.LP_UOP_MINUS and inner != null and
+                    (inner.?.kind == c.LP_EXPR_LITERAL_INT or inner.?.kind == c.LP_EXPR_LITERAL_FLOAT);
+                if (!number) try self.lower(node);
+            },
             else => try self.lower(node),
         }
     }
@@ -298,7 +305,7 @@ const Builder = struct {
         if (!self.guard.ok()) return sql_parser.stackRefusal();
         switch (node.kind) {
             c.LP_EXPR_BINARY_OP => switch (node.u.binary.op) {
-                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_IS, c.LP_OP_ISNOT => {
+                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_IS, c.LP_OP_ISNOT, c.LP_OP_LIKE => {
                     try self.operand(node.u.binary.left orelse return error.SqlParseError);
                     try self.operand(node.u.binary.right orelse return error.SqlParseError);
                 },

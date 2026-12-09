@@ -2942,6 +2942,182 @@
     "compare": "written_sql",
     "sql": "SELECT id, lag(u32, 1, 0) OVER (ORDER BY id) AS a, lead(u64, 1, 5) OVER (ORDER BY id) AS b FROM '{fixture:wnarrow}'"
    }
+  },
+  {
+   "id": "sql_windows:qualify-like-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-like-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-between-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-between-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v BETWEEN -2 AND 3 AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-in-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-neg-in-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY v NOT IN (-1, -5, 2) AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-not-like-stdout",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:qualify-not-like-parquet",
+   "fixture": "wn",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, s, v FROM '{fixture:wn}' QUALIFY s NOT LIKE 'a%' AND row_number() OVER (PARTITION BY g ORDER BY id) <= 3 ORDER BY id"
+   }
   }
  ]
 }

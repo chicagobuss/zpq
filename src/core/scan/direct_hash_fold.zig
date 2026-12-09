@@ -2304,7 +2304,7 @@ fn runCharged(
         .key_exprs = keys,
         .accs = accs,
         .folded = true,
-        .fixed_keys = true,
+        .fixed_keys = layout.key_stride_fixed != 0,
     };
 
     const order = args.result_order;
@@ -4138,6 +4138,68 @@ test "direct_hash_fold: DOUBLE MIN/MAX keep the shared total order bit for bit a
         for (want.output.group_rows.?, got.output.group_rows.?) |w, g| {
             try testing.expectEqual(w[0].i, g[0].i);
             for (w[1..3], g[1..3]) |wv, gv| try testing.expectEqual(@as(u64, @bitCast(wv.f)), @as(u64, @bitCast(gv.f)));
+        }
+    }
+}
+
+test "direct_hash_fold: string keys with any bytes and length frame as serialized keys, not fixed images" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // A fixed image reads a 0x00 at byte 9k of the key as a NULL column and reframes it into 48 bytes: here a 0x00
+    // at key bytes 4 and 13 (image bytes 9 and 18), lengths off a multiple of 9, keys past 43 bytes, and non-UTF-8.
+    const keys = [_][]const u8{
+        "abc",
+        "abcd\x00efgh",
+        "\xff\xfe\x00\x00\x00\x00\xff",
+        "0123\x00567890123\x00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "long key without zeros, sixty bytes long..................!",
+        "",
+        "\x00",
+    };
+    const rows = 2048;
+    const s = try a.alloc([]const u8, rows);
+    const def = try a.alloc(u32, rows);
+    const v = try a.alloc(i64, rows);
+    for (s, def, v, 0..) |*key, *d, *val, i| {
+        key.* = keys[i % keys.len];
+        d.* = @intFromBool(i % 9 != 0);
+        val.* = @intCast(i % 13);
+    }
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "s", .col = .{ .string = .{ .values = s, .def_levels = def, .max_def = 1 } }, .parquet_type = .BYTE_ARRAY, .nullable = true },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = v } }, .parquet_type = .INT64, .nullable = false },
+    };
+    const sink = try a.create(streaming.MemorySink);
+    sink.* = .{ .arena = a };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, rows, .SNAPPY, .{}, .{});
+    const inputs = [_]types.Input{.{ .name = "keys.parquet", .bytes = sink.buffer.items }};
+    for ([_]usize{ 1, 16 }) |jobs| {
+        var args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c, sum(v) AS sv",
+            .group_by = "s",
+            .parallelism = jobs,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+        };
+        args.direct_hash_fold = .off;
+        var want = try scan_execute.runMultiAggregate(gpa, a, args);
+        defer freeResult(want);
+        try want.output.applyResultOrder(gpa, args.result_order);
+        args.direct_hash_fold = .force;
+        var got = try scan_execute.runMultiAggregate(gpa, a, args);
+        defer freeResult(got);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+        try testing.expectEqual(keys.len + 1, got.output.group_rows.?.len);
+        for (want.output.group_rows.?, got.output.group_rows.?) |w, g| {
+            try testing.expectEqual(std.meta.activeTag(w[0]), std.meta.activeTag(g[0]));
+            if (w[0] == .s) try testing.expectEqualSlices(u8, w[0].s, g[0].s);
+            try testing.expectEqual(w[1].i, g[1].i);
+            try testing.expectEqual(w[2].i, g[2].i);
         }
     }
 }

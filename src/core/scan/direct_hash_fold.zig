@@ -76,7 +76,7 @@ const max_keys = 4;
 const max_calls = 8;
 /// Integer lanes: two in the fast entries, up to eight in the general one (`NumSpec`'s `n`).
 const max_fast_lanes = 8;
-const max_f64_values = 4;
+const max_f64_values = 8;
 const max_parts = 512;
 const min_parts = 64;
 /// DOUBLE partials carry Neumaier sums whose bits depend on which rows pre-aggregate together, so the DOUBLE local
@@ -118,7 +118,7 @@ pub const CallMeta = struct {
     /// Index into fast payload lanes (`0..1`) for `FastEntry`.
     fast_lane: u8 = 0xff,
     /// Which of the DOUBLE entry's values (`Layout.f64_cols`) a DOUBLE call reads.
-    value: u2 = 0,
+    value: u3 = 0,
 };
 
 pub const Layout = struct {
@@ -133,7 +133,7 @@ pub const Layout = struct {
     /// A lane, or the DOUBLE value, that is an expression of the row (`sum(a * b)`): its column is a stand-in typed as
     /// the expression, and the batch's values come from evaluating it (`valueColumn`).
     lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null),
-    /// The DOUBLE entry's values: up to four different columns or expressions (`F64Entry`'s `nv`), in order.
+    /// The DOUBLE entry's values: up to eight different columns or expressions (`F64Entry`'s `nv`), in order.
     f64_cols: [max_f64_values]?expr_ast.ColRef = @splat(null),
     f64_exprs: [max_f64_values]?expr_ast.Expr = @splat(null),
     /// Some SUM lane needs i128 (`laneIsWide`).
@@ -359,11 +359,11 @@ pub fn admit(
             else => return null,
         };
 
-        // The DOUBLE entry folds up to four value columns; two expressions are never known to be one.
+        // The DOUBLE entry folds up to eight value columns; two expressions are never known to be one.
         const f64_value = op == .sum_f or op == .avg_f or
             (op == .count_val and c.expr_type == .f64 and (c.physical_type == .DOUBLE or c.physical_type == .FLOAT));
         if (op == .sum_f or op == .avg_f) has_f64_agg = true;
-        var value: u2 = 0;
+        var value: u3 = 0;
         if (f64_value) {
             for (f64_cols, f64_exprs, 0..) |prev, pe, vi| {
                 if (prev == null) {
@@ -1682,7 +1682,8 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
 
         /// A row's DOUBLE value. A one-row entry merges exactly as `F64Sum.add` folds the value (`merge` adds `comp`
         /// only when nonzero), so rows and partials share `merge`.
-        /// Three values ride the four-value entry, its last value absent: never present, never read.
+        /// Three values ride the four-value entry, and five to seven the eight-value one, the rest absent: never
+        /// present, never read.
         const Values = struct {
             vcols: [nv]?eval.Batch.Column,
 
@@ -1704,7 +1705,7 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int) type {
                     .fsum = undefined,
                 };
                 inline for (v.vcols, 0..) |opt, i| {
-                    // Only the four-value entry may hold an absent value.
+                    // Only the four- and eight-value entries may hold an absent value.
                     const present = (nv < 4 or opt != null) and !expr_agg.isRowNull(opt.?, r);
                     e.agg_count[i] = @intFromBool(present);
                     e.fsum[i] = if (present) F64Sum.init(try readFloatVal(opt.?, r)) else .{};
@@ -1852,6 +1853,9 @@ const SpecKind = enum {
     f64v4,
     f64_2v4,
     str_f64v4,
+    f64v8,
+    f64_2v8,
+    str_f64v8,
 };
 
 fn specKind(layout: *const Layout) SpecKind {
@@ -1861,7 +1865,9 @@ fn specKind(layout: *const Layout) SpecKind {
         (if (two) .f64_2 else if (str) .str_f64 else .f64)
     else if (layout.f64_cols[2] == null)
         (if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2)
-    else if (two) .f64_2v4 else if (str) .str_f64v4 else .f64v4;
+    else if (layout.f64_cols[4] == null)
+        (if (two) .f64_2v4 else if (str) .str_f64v4 else .f64v4)
+    else if (two) .f64_2v8 else if (str) .str_f64v8 else .f64v8;
     if (layout.general) return if (layout.fast_lanes <= 2)
         (if (two) .general2 else if (str) .str else .general)
     else if (two) .general2_8 else if (str) .str8 else .general8;
@@ -1890,6 +1896,9 @@ fn Spec(comptime kind: SpecKind) type {
         .f64v4 => F64SpecOf([1]u64, 4),
         .f64_2v4 => F64SpecOf([2]u64, 4),
         .str_f64v4 => F64SpecOf(StrKey, 4),
+        .f64v8 => F64SpecOf([1]u64, 8),
+        .f64_2v8 => F64SpecOf([2]u64, 8),
+        .str_f64v8 => F64SpecOf(StrKey, 8),
     };
 }
 
@@ -1912,6 +1921,9 @@ const AnyWorkers = union(SpecKind) {
     f64v4: Workers(Spec(.f64v4)),
     f64_2v4: Workers(Spec(.f64_2v4)),
     str_f64v4: Workers(Spec(.str_f64v4)),
+    f64v8: Workers(Spec(.f64v8)),
+    f64_2v8: Workers(Spec(.f64_2v8)),
+    str_f64v8: Workers(Spec(.str_f64v8)),
 };
 
 const Phase2 = struct {
@@ -2315,7 +2327,7 @@ fn runCharged(
 
     // One spec dispatch per query, at setup and at Phase 2; the scan reaches the workers through erased sinks.
     // Initializing every spec kind's workers at compile time takes more than the default quota.
-    @setEvalBranchQuota(4000);
+    @setEvalBranchQuota(6000);
     var fold: AnyWorkers = switch (specKind(&layout)) {
         inline else => |k| @unionInit(AnyWorkers, @tagName(k), .{}),
     };

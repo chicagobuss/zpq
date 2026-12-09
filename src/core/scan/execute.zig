@@ -1029,9 +1029,10 @@ fn probeAggregateInputs(
             if (c.func == .count_distinct) break true;
         } else false;
         // Read for the fold alone, the union stops past the fold's bound: no larger union could keep the incumbent, and
-        // whether the whole union passes it does not depend on -j (`ndv.UnionLimit`).
+        // whether the whole union passes it does not depend on -j (`ndv.UnionLimit`). A limit is a lone key's: keys
+        // together count no entries, so one would skip their union outright.
         const others = union_matters or first == .first_keys or later_union_choice;
-        const fold_limit: ?ndv.UnionLimit = if (fold_union_stop) |stop| if (others) null else .{
+        const fold_limit: ?ndv.UnionLimit = if (fold_union_stop) |stop| if (others or keys.len != 1) null else .{
             .entries = std.math.maxInt(u64),
             .values = stop,
             .recur = std.math.maxInt(u64),

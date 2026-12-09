@@ -4245,3 +4245,86 @@ test "direct_hash_fold: string keys with any bytes and length frame as serialize
         }
     }
 }
+
+test "direct_hash_fold: a union read for the fold alone stops past its cache bound, and only for a lone key" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+    // DOUBLE lanes price the incumbent on the canonical cache, so the bound does not depend on the host.
+    const aggs = "count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad";
+    const bound = canonical_f64_cache_bytes / incumbentGroupBytes(4);
+    // Four files of 1Mi rows, eight row groups each, every group `per_rg` hashed keys sixteen times over, so the
+    // writer codes them. Disjoint groups' union passes the bound; shared, it stays within it while the footers'
+    // sum of entries passes it, so only the union keeps the incumbent.
+    const rows = 1 << 20;
+    const rg_rows = 1 << 17;
+    const per_rg = 8192;
+    const groups = 4 * rows / rg_rows;
+    try testing.expect(groups * per_rg > bound and 2 * per_rg <= bound);
+    const Fold = struct { stopped: bool, complete: bool, direct: bool };
+    const fold = struct {
+        fn run(gpa: std.mem.Allocator, ar: std.mem.Allocator, disjoint: bool, group_by: []const u8) !Fold {
+            var inputs: [4]types.Input = undefined;
+            var metas: [4]schema.FileMetaData = undefined;
+            for (&inputs, &metas, 0..) |*in, *meta, f| {
+                const k = try ar.alloc(i64, rows);
+                const k2 = try ar.alloc(i64, rows);
+                const d = try ar.alloc(f64, rows);
+                for (k, k2, d, 0..) |*kv, *k2v, *dv, i| {
+                    const g = f * (rows / rg_rows) + i / rg_rows;
+                    const j: u64 = (@as(u64, i) *% 0x9E3779B97F4A7C15) >> 51;
+                    const base: u64 = if (disjoint) g * per_rg else 0;
+                    kv.* = @intCast((base + j) * 7919 + 1);
+                    k2v.* = 0;
+                    dv.* = @as(f64, @floatFromInt(i % 97)) * 0.25;
+                }
+                const cols = [_]expr_agg.OutputCol{
+                    .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
+                    .{ .name = "k2", .col = .{ .i64 = .{ .values = k2 } }, .parquet_type = .INT64, .nullable = false },
+                    .{ .name = "d", .col = .{ .f64 = .{ .values = d } }, .parquet_type = .DOUBLE, .nullable = false },
+                };
+                const sink = try ar.create(streaming.MemorySink);
+                sink.* = .{ .arena = ar };
+                _ = try consumer.writeAggregateRows(ar, sink.sink(), &cols, rows, .SNAPPY, .{}, .{});
+                in.* = .{ .name = "fold-union.parquet", .bytes = sink.buffer.items };
+                meta.* = try metadata.open(ar, sink.buffer.items);
+                try testing.expectEqual(@as(usize, rows / rg_rows), meta.row_groups.items.len);
+            }
+            const two = std.mem.indexOfScalar(u8, group_by, ',') != null;
+            const count_col: usize = if (two) 2 else 1;
+            const args: MultiAggArgs = .{
+                .inputs = &inputs,
+                .metas = &metas,
+                .aggregate = aggs,
+                .group_by = group_by,
+                .result_order = .{
+                    .keys = &.{ .{ .column = count_col, .descending = true }, .{ .column = 0, .descending = false } },
+                    .limit = 10,
+                },
+                .parallelism = 4,
+                .min_bytes_per_worker = 1,
+                .max_memory = 8 << 30,
+            };
+            const stat = (try scan_execute.explainAggregate(gpa, ar, args)).plan.ndv_stat.?;
+            try testing.expectEqual(stat.rows, stat.covered_rows);
+            var res = try scan_execute.runMultiAggregate(gpa, ar, args);
+            defer freeResult(res);
+            return .{
+                .stopped = stat.union_attempted and !stat.union_complete,
+                .complete = stat.union_complete,
+                .direct = res.timings.core.paths.has(.direct_hash_fold),
+            };
+        }
+    }.run;
+    // Past the bound the union stops, and the fold takes the query as the whole union would have let it.
+    const past = try fold(a, aa, true, "k");
+    try testing.expect(past.stopped and past.direct);
+    // Within it the union completes and keeps the incumbent.
+    const within = try fold(a, aa, false, "k");
+    try testing.expect(within.complete and !within.direct);
+    // Two keys bound no entries, so a limit would skip their union: it runs whole and keeps the incumbent.
+    const pair = try fold(a, aa, false, "k, k2");
+    try testing.expect(pair.complete and !pair.direct);
+}

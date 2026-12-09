@@ -203,7 +203,7 @@ const Builder = struct {
     /// An operand of an operation: a literal stays in place, anything else is lowered.
     fn operand(self: *Builder, node: *c.LpNode) Error!void {
         switch (node.kind) {
-            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_NULL => {},
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BOOL, c.LP_EXPR_LITERAL_NULL => {},
             // A negative number is still a literal: moved into a column it could no longer be a comparison's right side.
             c.LP_EXPR_UNARY_OP => {
                 const inner: ?*c.LpNode = node.u.unary.operand;
@@ -698,6 +698,7 @@ pub fn buildWith(
     }
     const root: *c.LpNode = stmts.*.items[0] orelse return error.SqlParseError;
     if (root.*.kind != c.LP_STMT_SELECT) return why.set("window functions are supported in a SELECT", .{});
+    try sql_parser.boolLiterals(root); // an unquoted TRUE / FALSE is the literal, not a column of that name
     const sel = root.*.u.select;
     if (sel.with != null) return why.set("a window function in a query with WITH is not supported", .{});
     if (sel.distinct != 0) return why.set("SELECT DISTINCT with a window function is not supported", .{});
@@ -756,6 +757,7 @@ pub fn buildWith(
         if (pstmts == null or pstmts.*.count != 1) return error.SqlParseError;
         const proot: *c.LpNode = pstmts.*.items[0] orelse return error.SqlParseError;
         if (proot.*.kind != c.LP_STMT_SELECT or proot.*.u.select.result_columns.count != 1) return error.SqlParseError;
+        try sql_parser.boolLiterals(proot);
         const prc: *c.LpNode = proot.*.u.select.result_columns.items[0] orelse return error.SqlParseError;
         const pexpr: *c.LpNode = if (prc.kind == c.LP_RESULT_COLUMN) prc.u.result_column.expr orelse return error.SqlParseError else prc;
         try b.substituteAliases(pexpr);

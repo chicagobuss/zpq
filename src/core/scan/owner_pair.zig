@@ -35,6 +35,8 @@ const RowSource = scan_rows.RowSource;
 const buildGroupRows = scan_rows.buildGroupRows;
 const answerBytesParallel = scan_rows.answerBytesParallel;
 const buildGroupColumns = scan_rows.buildGroupColumns;
+const top_n = @import("top_n.zig");
+const max_order_keys = @import("rank_cut.zig").max_tie_keys;
 const slot_sort = @import("slot_sort.zig");
 const sortSlotsByFirst = slot_sort.sortSlotsByFirst;
 const record_workers = @import("record_workers.zig");
@@ -931,7 +933,7 @@ fn pairAnswerBits(
     span.end(.merge, profile.args(.{gq.parts}));
     const top_groups = if (top) receiver.finish() else &.{};
     const n = if (top) top_groups.len else receiver.count();
-    const slots = try a.alloc(MergedSlot, n);
+    var slots = try a.alloc(MergedSlot, n);
     if (top) {
         for (top_groups, slots, 0..) |g, *s, i| s.* = .{ .key = &.{}, .first = g.first, .idx = i };
     } else try receiver.fill(MergedSlot, slots, struct {
@@ -939,6 +941,7 @@ fn pairAnswerBits(
             return .{ .key = &.{}, .first = g.first, .idx = @intCast(index) };
         }
     }.make);
+    if (!top) slots = try keepKeyTop(a, ledger, slots, outputs, args.result_order, identity, receiver);
     if (!args.unordered) try sortSlotsByFirst(a, slots, workers);
     var companion_charge: core_memory.Charged = .{ .child = gpa, .budget = ledger, .grow_in_place = false };
     var companion_arena = std.heap.ArenaAllocator.init(companion_charge.allocator());
@@ -1008,11 +1011,69 @@ fn pairAnswerBits(
         .distinct = distinct,
         .workers = workers,
         .slots = slots,
-        .n = n,
+        .n = slots.len,
         .ledger = ledger,
         .run = run,
         .names_credit = names_credit,
     }, &view, &output, &output_charge, &held, &leave_records);
+}
+
+/// A LIMIT ordered by group keys alone returns only its first OFFSET + LIMIT groups: rank the final groups by their
+/// decoded keys, ties by first appearance as the answer's stable ORDER BY breaks them, and build rows for those
+/// alone. HAVING and NULLS FIRST reach the scan without a LIMIT (`ResultProgram.cutOrder`), so they keep every group.
+fn keepKeyTop(
+    a: std.mem.Allocator,
+    ledger: *core_memory.SharedBudget,
+    slots: []MergedSlot,
+    outputs: []const BoundOutputColumn,
+    order: expr_ast.ResultOrder,
+    identity: *const key_pack.Plan,
+    groups: anytype,
+) ![]MergedSlot {
+    const limit = order.limit orelse return slots;
+    const k = std.math.cast(usize, order.offset +| limit) orelse return slots;
+    if (slots.len <= k or order.keys.len == 0 or order.keys.len > max_order_keys) return slots;
+    for (order.keys) |ok| if (ok.column >= outputs.len or outputs[ok.column].source != .key or
+        outputs[ok.column].derived != null) return slots;
+    if (k == 0) return slots[0..0];
+    const Item = struct { values: [max_order_keys]AggValue, slot: MergedSlot };
+    const worse = struct {
+        fn cmp(keys: []const expr_ast.OrderKey, x: Item, y: Item) std.math.Order {
+            const ord = for (keys, x.values[0..keys.len], y.values[0..keys.len]) |ok, xv, yv| {
+                const o = output_values.orderByKey(xv, yv, ok);
+                if (o != .eq) break o;
+            } else .eq;
+            return top_n.worstFirst(ord, std.math.order(x.slot.first, y.slot.first));
+        }
+    }.cmp;
+    // The ranked groups' keys are already held, so the heap is all this costs; without room, keep every group.
+    const heap_bytes = k *| @sizeOf(Item);
+    _ = ledger.drawExact(heap_bytes) orelse return slots;
+    defer ledger.release(heap_bytes);
+    var heap: std.PriorityQueue(Item, []const expr_ast.OrderKey, worse) = .initContext(order.keys);
+    defer heap.deinit(a);
+    try heap.ensureTotalCapacity(a, k);
+    for (slots) |slot| {
+        var item: Item = .{ .values = undefined, .slot = slot };
+        for (order.keys, item.values[0..order.keys.len]) |ok, *v| v.* = switch (try identity.keyValueAs(
+            u128,
+            groups.at(slot.idx).key,
+            outputs[ok.column].source.key,
+        )) {
+            .null_val => .null_val,
+            .i => |i| .{ .i = i },
+            .s => |bytes| .{ .s = bytes },
+        };
+        const compared = if (heap.count() == k) worse(order.keys, item, heap.peek().?) else .eq;
+        switch (top_n.admission(k, heap.count(), compared)) {
+            .skip => continue,
+            .append => {},
+            .replace => _ = heap.pop(),
+        }
+        heap.push(a, item) catch unreachable; // within the capacity reserved above
+    }
+    for (heap.items, 0..) |item, i| slots[i] = item.slot;
+    return slots[0..heap.items.len];
 }
 
 pub fn countedCalls(arena: std.mem.Allocator, calls: []const expr_agg.AggCall, i: usize) ![]const expr_agg.AggCall {
@@ -1397,4 +1458,105 @@ test "compact tied prefix keeps original minima across reordered gathered batche
     try std.testing.expect(!pass.prefixMayImprove(8));
     try std.testing.expect(!pass.firstRow(1, 0, true));
     try std.testing.expect(pass.firstRow(0, 1, true));
+}
+
+test "a key-ordered cut keeps what the stable full sort's first OFFSET + LIMIT rows hold" {
+    const a = std.testing.allocator;
+    const keys = [_]expr_ast.Expr{
+        .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } },
+        .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64 } },
+    };
+    var identity = (try key_pack.Plan.init(a, &keys, null)).?;
+    defer identity.deinit(a);
+    // NULLs in both keys, an all-NULL pair among them; groups appear out of key order.
+    const rows = 240;
+    var v0: [rows]i32 = undefined;
+    var d0: [rows]u32 = undefined;
+    var v1: [rows]i32 = undefined;
+    var d1: [rows]u32 = undefined;
+    for (0..rows) |i| {
+        v0[i] = @intCast((i * 7919) % 9);
+        d0[i] = @intFromBool(i % 11 != 0);
+        v1[i] = @as(i32, @intCast((i * 104729) % 5)) - 2;
+        d1[i] = @intFromBool(i % 13 != 0);
+    }
+    const batch: @import("../filter/eval.zig").Batch = .{ .num_rows = rows, .cols = &.{
+        .{ .i32 = .{ .values = &v0, .def_levels = &d0, .max_def = 1 } },
+        .{ .i32 = .{ .values = &v1, .def_levels = &d1, .max_def = 1 } },
+    } };
+    var bindings: [2]key_pack.Binding = undefined;
+    const bound = (try identity.bindInto(&bindings, .{ .batch = &batch }, &.{ 0, 1 }, 0, 0)).?;
+    const Group = struct { key: u128 };
+    const Groups = struct {
+        items: []const Group,
+        fn at(g: @This(), i: usize) *const Group {
+            return &g.items[i];
+        }
+    };
+    var group_list: std.ArrayList(Group) = .empty;
+    defer group_list.deinit(a);
+    var all: std.ArrayList(MergedSlot) = .empty;
+    defer all.deinit(a);
+    for (0..rows) |r| {
+        const key = try bound.packAs(u128, r);
+        for (group_list.items) |g| {
+            if (g.key == key) break;
+        } else {
+            try all.append(a, .{ .key = &.{}, .first = r, .idx = group_list.items.len });
+            try group_list.append(a, .{ .key = key });
+        }
+    }
+    const groups: Groups = .{ .items = group_list.items };
+    const outputs = [_]BoundOutputColumn{ .{ .source = .{ .key = 0 }, .name = "a" }, .{ .source = .{ .key = 1 }, .name = "b" } };
+    const Ctx = struct {
+        identity: *const key_pack.Plan,
+        groups: Groups,
+        order: []const expr_ast.OrderKey,
+        fn value(c: @This(), s: MergedSlot, col: usize) AggValue {
+            return switch (c.identity.keyValueAs(u128, c.groups.at(s.idx).key, col) catch unreachable) {
+                .null_val => .null_val,
+                .i => |i| .{ .i = i },
+                .s => |b| .{ .s = b },
+            };
+        }
+        fn before(c: @This(), x: MergedSlot, y: MergedSlot) bool {
+            for (c.order) |ok| switch (output_values.orderByKey(c.value(x, ok.column), c.value(y, ok.column), ok)) {
+                .lt => return true,
+                .gt => return false,
+                .eq => {},
+            };
+            return x.first < y.first;
+        }
+    };
+    const orders = [_][]const expr_ast.OrderKey{
+        &.{.{ .column = 0, .descending = true }},
+        &.{.{ .column = 1, .descending = false }},
+        &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } },
+        &.{ .{ .column = 0, .descending = false, .nulls_first = true }, .{ .column = 1, .descending = true } },
+    };
+    var ledger: core_memory.SharedBudget = .{ .limit = 1 << 30 };
+    for (orders) |order_keys| for ([_]u64{ 0, 1, 3, 7, 30, 10_000 }) |limit| for ([_]u64{ 0, 2 }) |offset| {
+        const ctx: Ctx = .{ .identity = &identity, .groups = groups, .order = order_keys };
+        const want = try a.dupe(MergedSlot, all.items);
+        defer a.free(want);
+        std.mem.sort(MergedSlot, want, ctx, Ctx.before);
+        const keep = @min(want.len, limit + offset);
+        std.mem.sort(MergedSlot, want[0..keep], {}, struct {
+            fn lt(_: void, x: MergedSlot, y: MergedSlot) bool {
+                return x.first < y.first;
+            }
+        }.lt);
+        const slots = try a.dupe(MergedSlot, all.items);
+        defer a.free(slots);
+        const order: expr_ast.ResultOrder = .{ .keys = order_keys, .limit = limit, .offset = offset };
+        const got = try keepKeyTop(a, &ledger, slots, &outputs, order, &identity, groups);
+        std.mem.sort(MergedSlot, got, {}, struct {
+            fn lt(_: void, x: MergedSlot, y: MergedSlot) bool {
+                return x.first < y.first;
+            }
+        }.lt);
+        try std.testing.expectEqual(keep, got.len);
+        for (want[0..keep], got) |w, g| try std.testing.expectEqual(w.first, g.first);
+        try std.testing.expectEqual(@as(usize, 1 << 30), ledger.available());
+    };
 }

@@ -493,12 +493,62 @@ pub fn createScratch(io: std.Io, dir: []const u8) !void {
 }
 
 /// Ensure a lazy-created scratch directory exists with private `0700` leaf permissions on POSIX.
-/// Idempotent when `dir` already exists (for subsequent stages in the same query).
+/// On `PathAlreadyExists`, verifies `dir` (without following a leaf symlink) is an owned `0700`
+/// directory created by the current effective UID, returning `error.NoScratchDir` for anything else
+/// (loose directory, symlink, file, or foreign owner). Windows keeps the existing check.
 pub fn ensureScratchDir(io: std.Io, dir: []const u8) !void {
     createScratch(io, dir) catch |err| {
-        if (err == error.PathAlreadyExists) return;
+        if (err == error.PathAlreadyExists) return verifyPrivateScratchDir(dir);
         return err;
     };
+}
+
+fn verifyPrivateScratchDir(dir: []const u8) error{NoScratchDir}!void {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or std.posix.mode_t == u0) return;
+    const trimmed = std.mem.trimEnd(u8, dir, "/\\");
+    const leaf = if (trimmed.len == 0) dir else trimmed;
+    if (leaf.len == 0 or leaf.len >= std.posix.PATH_MAX or std.mem.indexOfScalar(u8, leaf, 0) != null) {
+        return error.NoScratchDir;
+    }
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    @memcpy(path_buf[0..leaf.len], leaf);
+    path_buf[leaf.len] = 0;
+    const leaf_z: [*:0]const u8 = path_buf[0..leaf.len :0];
+
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        const flags: u32 = linux.AT.NO_AUTOMOUNT | linux.AT.SYMLINK_NOFOLLOW;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+        while (true) {
+            switch (linux.errno(linux.statx(linux.AT.FDCWD, leaf_z, flags, mask, &stx))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => return error.NoScratchDir,
+            }
+        }
+        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return error.NoScratchDir;
+        const is_dir = (stx.mode & std.posix.S.IFMT) == std.posix.S.IFDIR;
+        const owned = stx.uid == linux.geteuid();
+        const private = (stx.mode & 0o077) == 0;
+        if (!is_dir or !owned or !private) return error.NoScratchDir;
+        return;
+    }
+
+    var st = std.mem.zeroes(std.posix.Stat);
+    while (true) {
+        switch (std.posix.errno(std.posix.system.fstatat(std.posix.AT.FDCWD, leaf_z, &st, std.posix.AT.SYMLINK_NOFOLLOW))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.NoScratchDir,
+        }
+    }
+
+    const is_dir = (st.mode & std.posix.S.IFMT) == std.posix.S.IFDIR;
+    const owned = st.uid == std.posix.system.geteuid();
+    const private = (st.mode & 0o077) == 0;
+    if (!is_dir or !owned or !private) return error.NoScratchDir;
 }
 
 /// Resolve Windows' configured temporary directory without borrowing a process environment value.
@@ -921,6 +971,7 @@ test "setops: createScratch rejects existing directory and makeScratchDir retrie
 
 test "setops: createScratch and ensureScratchDir create 0700 directories on POSIX" {
     if (comptime @import("builtin").os.tag == .windows or std.posix.mode_t == u0) return;
+    // Process-wide umask mutation: safe under the serial test runner, not thread-safe.
     const prev_umask = std.c.umask(0o022);
     defer _ = std.c.umask(prev_umask);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -939,4 +990,40 @@ test "setops: createScratch and ensureScratchDir create 0700 directories on POSI
     try ensureScratchDir(std.testing.io, d2);
     const st2 = try std.Io.Dir.cwd().statFile(std.testing.io, d2, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st2.permissions.toMode() & 0o777);
+}
+
+test "setops: ensureScratchDir refuses loose dir, symlink, and file on POSIX" {
+    if (comptime @import("builtin").os.tag == .windows or std.posix.mode_t == u0) return;
+    // Process-wide umask mutation: safe under the serial test runner, not thread-safe.
+    const prev_umask = std.c.umask(0o000);
+    defer _ = std.c.umask(prev_umask);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const loose_dir = try std.fmt.allocPrint(a, "{s}/loose-0777", .{tmp.path});
+    try std.Io.Dir.cwd().createDir(std.testing.io, loose_dir, .fromMode(0o777));
+    const loose_st = try std.Io.Dir.cwd().statFile(std.testing.io, loose_dir, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o777), loose_st.permissions.toMode() & 0o777);
+    try std.testing.expectError(error.NoScratchDir, ensureScratchDir(std.testing.io, loose_dir));
+
+    const target_dir = try std.fmt.allocPrint(a, "{s}/target-0700", .{tmp.path});
+    try createScratch(std.testing.io, target_dir);
+    const link_path = try std.fmt.allocPrint(a, "{s}/symlink-dir", .{tmp.path});
+    try std.Io.Dir.cwd().symLink(std.testing.io, target_dir, link_path, .{});
+    try std.testing.expectError(error.NoScratchDir, ensureScratchDir(std.testing.io, link_path));
+    const link_slash = try std.fmt.allocPrint(a, "{s}/", .{link_path});
+    try std.testing.expectError(error.NoScratchDir, ensureScratchDir(std.testing.io, link_slash));
+
+    const file_path = try std.fmt.allocPrint(a, "{s}/plain-file", .{tmp.path});
+    const f = try std.Io.Dir.cwd().createFile(std.testing.io, file_path, .{});
+    f.close(std.testing.io);
+    try std.testing.expectError(error.NoScratchDir, ensureScratchDir(std.testing.io, file_path));
+
+    _ = std.c.umask(0o022);
+    const own_dir = try std.fmt.allocPrint(a, "{s}/own-0700", .{tmp.path});
+    try ensureScratchDir(std.testing.io, own_dir);
+    try ensureScratchDir(std.testing.io, own_dir);
 }

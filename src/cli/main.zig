@@ -1180,7 +1180,7 @@ fn runParsedOnce(
             if (dir.len > 0) try setops.ensureScratchDir(io, dir);
         };
     } else if (output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
-        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+        if (dir.len > 0) try setops.ensureScratchDir(io, dir);
     };
     const print_format: engine.PrintFormat = switch (fmt) {
         .arrow, .jsonl => .jsonl,

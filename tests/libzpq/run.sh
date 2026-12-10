@@ -9,9 +9,20 @@ CYCLES=${CYCLES:-1000}
 PY=${PYTHON:-python3}
 ZIG=${ZIG:-zig} # may be a command with a prefix, e.g. "zpq-heavy zig"
 OPT=${OPTIMIZE:-ReleaseSafe}
-JOBS=${JOBS:-8}
-$ZIG build libzpq -Doptimize="$OPT" -j"$JOBS"
-$ZIG build -Doptimize="$OPT" -j"$JOBS" # the CLI and the Lambda the differential compares with
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+STRIP_ARGS=()
+case "${ZIG_STRIP:-}" in
+  true|1) STRIP_ARGS=(-Dstrip=true) ;;
+esac
+MAXRSS_ARGS=()
+if [ -x tools/check/run_tier.sh ]; then
+  maxrss=$(tools/check/run_tier.sh --print-maxrss || true)
+  if [ -n "$maxrss" ]; then
+    MAXRSS_ARGS=(--maxrss "$maxrss")
+  fi
+fi
+$ZIG build libzpq -Doptimize="$OPT" "${STRIP_ARGS[@]}" "${MAXRSS_ARGS[@]}" -j"$JOBS"
+$ZIG build -Doptimize="$OPT" "${STRIP_ARGS[@]}" "${MAXRSS_ARGS[@]}" -j"$JOBS" # the CLI and the Lambda the differential compares with
 lib=$PWD/zig-out/lib
 # LeakSanitizer is part of Linux's ASan only: macOS's refuses detect_leaks=1 and aborts. There the ASan run still
 # checks every access; leaks are checked on Linux.

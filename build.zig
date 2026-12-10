@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
     // Release artifacts ship stripped (tools/package_release.py, the release smoke and serverless/aws.sh
     // pass `-Dstrip=true`): debug info carries the builder's absolute paths into public binaries and makes their bytes
     // depend on where they were built. Off by default so local builds keep the symbols profilers and stack traces use.
-    const strip_override = b.option(bool, "strip", "Strip zpq, zpq-lambda and the commit-tier artifacts (defaults to true only for the commit tier)");
+    const strip_override = b.option(bool, "strip", "Strip zpq, zpq-lambda and optimized commit/full-tier artifacts (defaults to true for commit and full tiers)");
     const strip = strip_override orelse false;
 
     // A release candidate carries its tag in every version string (`--version`, `created_by`, profiles) so its output
@@ -173,6 +173,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "test_scratch", .module = b.createModule(.{ .root_source_file = srcFile(b, "test_scratch.zig"), .target = target }) },
             },
         }) });
+        declareLlvmMemory(harness, optimize, mem_small, false);
         b.step("integration-bin", "Install the Lambda integration harness for shipped binaries (zpq-integration)")
             .dependOn(&b.addInstallArtifact(harness, .{ .dest_sub_path = "zpq-integration" }).step);
     }
@@ -271,23 +272,24 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     cli_zpq.root.addImport("cli_version", cli_version.createModule());
     const cli = b.addExecutable(.{ .name = "zpq", .root_module = cli_zpq.root });
     addCpuStart(b, cli, target);
-    declareLlvmMemory(cli, optimize, .{ .x86_64 = 8.1, .aarch64 = 9.4 });
+    declareLlvmMemory(cli, optimize, mem_cli, false);
 
     // The correctness runner: JSON cases, in-process zpq, the DuckDB CLI as the oracle.
     const check_module = b.createModule(.{
         .root_source_file = b.path("tools/check/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = cfg.strip,
         .link_libc = true,
         .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }},
     });
     const check = b.addExecutable(.{ .name = "zpq-check", .root_module = check_module });
-    declareLlvmMemory(check, optimize, .{ .x86_64 = 7.6, .aarch64 = 9.1 });
+    declareLlvmMemory(check, optimize, mem_check, false);
 
     const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.expr_parity);
     const lambda = b.addExecutable(.{ .name = "zpq-lambda", .root_module = lambda_zpq.root });
     addCpuStart(b, lambda, target);
-    declareLlvmMemory(lambda, optimize, .{ .x86_64 = 6.9, .aarch64 = 8.3 });
+    declareLlvmMemory(lambda, optimize, mem_lambda, false);
     // On Lambda the first touch of each 128 KiB of the binary is a read (docs/lambda_capabilities.md): the code a cold
     // start runs goes first, in the order it runs (src/lambda/layout.ld, made by tools/lambda/layout.sh).
     if (target.result.os.tag == .linux) {
@@ -301,6 +303,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .root_source_file = srcFile(b, "libzpq/libzpq.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = cfg.strip,
         .omit_frame_pointer = false,
         .link_libc = true,
         .pic = true,
@@ -312,24 +315,29 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     var libs: [2]*std.Build.Step.Compile = undefined;
     for ([_]std.lang.LinkMode{ .dynamic, .static }, 0..) |linkage, i| {
         const lib = b.addLibrary(.{ .name = "zpq", .linkage = linkage, .root_module = libzpq_mod });
-        if (linkage == .dynamic and target.result.ofmt == .elf) {
+        const elf_dynamic = linkage == .dynamic and target.result.ofmt == .elf;
+        if (elf_dynamic) {
             lib.setVersionScript(b.path("src/libzpq/libzpq.map"));
             // Zig's own ELF linker ignores version scripts; LLD needs the LLVM backend, which Debug otherwise skips.
             lib.use_llvm = true;
             lib.use_lld = true;
         }
+        declareLlvmMemory(lib, optimize, if (linkage == .dynamic) mem_libzpq_shared else mem_libzpq_static, elf_dynamic);
         libs[i] = lib;
     }
 
     // Tests compile the SQL frontend in, as the CLI does, and also root the Lambda's own sources.
     const filters = cfg.test_filters;
     const test_core = addCoreModule(b, deps, target, optimize, .{ .sql = true, .expr_parity = true });
+    test_core.zpq.strip = cfg.strip;
     const test_service = serviceModule(b, target, optimize, test_core.zpq);
+    test_service.strip = cfg.strip;
     const lambda_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = srcFile(b, "lambda/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = cfg.strip,
             .link_libc = true,
             .imports = &.{
                 .{ .name = "zpq", .module = test_core.zpq },
@@ -343,6 +351,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .root_source_file = srcFile(b, "libzpq/libzpq.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = cfg.strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "zpq", .module = test_core.zpq },
@@ -350,17 +359,25 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         },
     }), .filters = filters });
     const cli_tests = b.addTest(.{ .root_module = cli_zpq.root, .filters = filters });
+    const units_core = b.addTest(.{ .root_module = test_core.zpq, .filters = filters });
+    const units_service = b.addTest(.{ .root_module = test_service, .filters = filters });
+    declareLlvmMemory(units_core, optimize, mem_units_core, false);
+    declareLlvmMemory(lambda_tests, optimize, mem_units_lambda, false);
+    declareLlvmMemory(cli_tests, optimize, mem_units_cli, false);
+    declareLlvmMemory(units_service, optimize, mem_units_service, false);
+    declareLlvmMemory(libzpq_tests, optimize, mem_units_libzpq, false);
     const unit_tests = b.allocator.dupe(UnitTest, &.{
-        .{ .exe = b.addTest(.{ .root_module = test_core.zpq, .filters = filters }), .bin = "zpq-test", .stage = "units-core" },
+        .{ .exe = units_core, .bin = "zpq-test", .stage = "units-core" },
         .{ .exe = lambda_tests, .bin = "zpq-lambda-test", .stage = "units-lambda" },
         .{ .exe = cli_tests, .bin = "zpq-cli-test", .stage = "units-cli" },
-        .{ .exe = b.addTest(.{ .root_module = test_service, .filters = filters }), .bin = "zpq-service-test", .stage = "units-service" },
+        .{ .exe = units_service, .bin = "zpq-service-test", .stage = "units-service" },
         .{ .exe = libzpq_tests, .bin = "zpq-libzpq-test", .stage = "units-libzpq" },
     }) catch @panic("OOM");
 
     // The core unit tests linked against BoringSSL built from source: the pinned prebuilt archives repeat members,
     // which lld tolerates and the self-hosted linker that incremental builds use does not.
     const dev_core = if (target.result.os.tag == .windows) test_core else addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = true });
+    dev_core.zpq.strip = cfg.strip;
 
     // Lambda integration: the built zpq-lambda against an in-process fake runtime API, and the CLI for the S3 paths
     // a Lambda child can't show (in Debug its allocator reports leaks as it exits).
@@ -372,6 +389,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
             .root_source_file = b.path("tests/lambda_integration.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = cfg.strip,
             .imports = &.{
                 .{ .name = "integration_opts", .module = integration_opts.createModule() },
                 .{ .name = "test_scratch", .module = b.createModule(.{ .root_source_file = srcFile(b, "test_scratch.zig"), .target = target }) },
@@ -379,6 +397,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         }),
         .filters = filters,
     });
+    declareLlvmMemory(integration_tests, optimize, mem_small, false);
 
     const fanout_opts = b.addOptions();
     fanout_opts.addOptionPath("lambda_bin", lambda.getEmittedBin());
@@ -389,6 +408,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
             .root_source_file = b.path("tests/fanout.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = cfg.strip,
             .link_libc = true,
             .imports = &.{
                 .{ .name = "integration_opts", .module = fanout_opts.createModule() },
@@ -397,8 +417,14 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         }),
         .filters = &.{"fanout"},
     });
+    declareLlvmMemory(fanout_tests, optimize, mem_fanout, false);
     const core_tests = b.addTest(.{ .root_module = dev_core.zpq, .filters = filters });
-    declareLlvmMemory(core_tests, optimize, .{ .x86_64 = 10.4, .aarch64 = 14.0 });
+    declareLlvmMemory(core_tests, optimize, mem_core_tests, false);
+    const check_tests = b.addTest(.{ .root_module = check_module });
+    declareLlvmMemory(check_tests, optimize, mem_check_tests, false);
+    // LLVM-built: the coverage instrumentation the fuzzer reads comes from that backend, not Debug's default.
+    const fuzz_tests = b.addTest(.{ .root_module = test_core.zpq, .filters = filters, .use_llvm = true });
+    declareLlvmMemory(fuzz_tests, optimize, mem_fuzz_tests, true);
     return .{
         .deps = deps,
         .cli = cli,
@@ -406,11 +432,10 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .libzpq_shared = libs[0],
         .libzpq_static = libs[1],
         .check = check,
-        .check_tests = b.addTest(.{ .root_module = check_module }),
+        .check_tests = check_tests,
         .cli_tests = cli_tests,
         .core_tests = core_tests,
-        // LLVM-built: the coverage instrumentation the fuzzer reads comes from that backend, not Debug's default.
-        .fuzz_tests = b.addTest(.{ .root_module = test_core.zpq, .filters = filters, .use_llvm = true }),
+        .fuzz_tests = fuzz_tests,
         .unit_tests = unit_tests,
         .integration_tests = integration_tests,
         .fanout_tests = fanout_tests,
@@ -431,35 +456,39 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 /// run together either. aarch64 ones run one at a time. Debug builds skip LLVM and take far less, and macOS hosts keep
 /// the scheduler's default, so neither declares.
 const LlvmMemory = struct { x86_64: f64, aarch64: f64 };
+const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory };
 
-fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, gib: LlvmMemory) void {
-    if (@import("builtin").os.tag != .linux or optimize == .debug) return;
+// Measured cold peaks on x86_64-linux (Zig 0.17.1) multiplied by 1.20x headroom (`ceil_0.1 GiB`);
+// aarch64 values are provisional multipliers from previously measured ratios pending the Stage I `oci` run:
+//   cli:        6.96 unstripped / 3.49 stripped GiB -> 8.4 / 4.2 GiB
+//   check:      6.08 unstripped / 3.63 stripped GiB -> 7.3 / 4.4 GiB
+//   lambda:     6.18 unstripped / 3.42 stripped GiB -> 7.5 / 4.2 GiB
+//   libzpq:     7.02 unstripped / 3.46 stripped GiB -> 8.5 / 4.2 GiB
+//   core_tests: 8.37 unstripped / 4.74 stripped GiB -> 10.1 / 5.7 GiB
+//   fanout:     0.79 unstripped / 0.42 stripped GiB -> 1.0 / 0.6 GiB
+const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.4, .aarch64 = 9.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.0 } };
+const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.3 } };
+const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 7.5, .aarch64 = 8.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.0 } };
+const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.0 } };
+const mem_libzpq_static = mem_libzpq_shared;
+const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 10.1, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 7.8 } };
+const mem_fuzz_tests = mem_core_tests;
+const mem_fanout: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 } };
+const mem_units_core = mem_core_tests;
+const mem_units_lambda = mem_lambda;
+const mem_units_cli = mem_cli;
+const mem_units_service = mem_libzpq_shared;
+const mem_units_libzpq = mem_libzpq_shared;
+const mem_check_tests = mem_check;
+const mem_small: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 } };
+
+fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, mem: StepMemory, always_llvm: bool) void {
+    if (@import("builtin").os.tag != .linux) return;
+    if (optimize == .debug and !always_llvm) return;
     const arm = @import("builtin").cpu.arch.isAarch64() or exe.rootModuleTarget().cpu.arch.isAarch64();
+    const stripped = exe.root_module.strip == true;
+    const gib = if (stripped) mem.stripped else mem.unstripped;
     exe.step.max_rss = @intFromFloat((if (arm) gib.aarch64 else gib.x86_64) * (1 << 30));
-}
-
-fn configureCommitArtifacts(safe: Artifacts, fast: Artifacts, strip: bool) void {
-    const host = @import("builtin");
-    const target = fast.cli.rootModuleTarget();
-    const measured_target = host.os.tag == .linux and host.cpu.arch == .x86_64 and
-        target.os.tag == .linux and target.cpu.arch == .x86_64;
-    // The shared library is another full LLVM build, including on symbolized reruns.
-    if (measured_target) fast.libzpq_shared.step.max_rss = @intFromFloat(8.0 * (1 << 30));
-    if (!strip) return;
-
-    // Leave shared dependency modules alone. The compile root selects stripping for its Zig translation unit.
-    const roots = [_]struct { exe: *std.Build.Step.Compile, gib: f64 }{
-        .{ .exe = safe.check, .gib = 3.4 },
-        .{ .exe = safe.core_tests, .gib = 4.9 },
-        .{ .exe = safe.lambda, .gib = 3.8 },
-        .{ .exe = safe.fanout_tests, .gib = 1.0 },
-        .{ .exe = fast.cli, .gib = 4.3 },
-        .{ .exe = fast.libzpq_shared, .gib = 3.2 },
-    };
-    for (roots) |root| {
-        root.exe.root_module.strip = true;
-        if (measured_target) root.exe.step.max_rss = @intFromFloat(root.gib * (1 << 30));
-    }
 }
 
 /// `zig build check -Dtier=edit|commit|full [-Dshard=NAME]`: the gates. Each stage runs through `zpq-check stage`,
@@ -473,6 +502,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     const Tier = enum { edit, commit, full };
     const tier = b.option(Tier, "tier", "Gate to run with `check`: edit, commit (default) or full") orelse .commit;
     const shard = b.option([]const u8, "shard", "Run one full-tier shard of tools/check/shards.json");
+    const full_safe_cli = b.option(bool, "full-safe-cli", "Build a separate ReleaseSafe CLI for full-tier fanout-self instead of sharing the ReleaseFast CLI") orelse false;
     const UnitsOptimize = enum { Debug, ReleaseSafe };
     const units_optimize = b.option(UnitsOptimize, "units-optimize", "Mode of the full tier's unit tests (default Debug)") orelse .Debug;
     const home = b.graph.environ_map.get("HOME") orelse "";
@@ -485,15 +515,18 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     const clickbench = b.option([]const u8, "clickbench", "ClickBench partitions (sub1/, sub16/)") orelse
         b.fmt("{s}/bench/zpq-fair/data/clickbench", .{home});
 
-    // A trace is requested for its source frames. Explicit -Dstrip=false also keeps them for failure repros.
-    if (tier == .commit) cfg.strip = (strip_override orelse true) and
-        b.graph.environ_map.get("ZPQ_EXPR_PARITY_TRACE") == null;
-    const fast = artifacts(b, cfg, .ReleaseFast);
-    var safe_cfg = cfg;
-    // Fanout compares the child CLI's answers. The full tier and standalone test-fanout exercise a ReleaseSafe CLI.
-    if (tier == .commit) safe_cfg.fanout_cli = fast.cli;
+    // J-D6: strip optimized LLVM binaries in commit and full tiers by default (`-Dstrip=false` or a trace keeps symbols).
+    const strip_opt = if (tier == .commit or tier == .full)
+        (strip_override orelse true) and b.graph.environ_map.get("ZPQ_EXPR_PARITY_TRACE") == null
+    else
+        cfg.strip;
+    var opt_cfg = cfg;
+    opt_cfg.strip = strip_opt;
+    const fast = artifacts(b, opt_cfg, .ReleaseFast);
+    var safe_cfg = opt_cfg;
+    // Fanout compares the child CLI's answers: share fast.cli in commit and full unless -Dfull-safe-cli=true.
+    if (tier == .commit or (tier == .full and !full_safe_cli)) safe_cfg.fanout_cli = fast.cli;
     const safe = artifacts(b, safe_cfg, .ReleaseSafe);
-    if (tier == .commit) configureCommitArtifacts(safe, fast, cfg.strip);
     const runner = safe.check;
     const dir = "zig-out/receipts";
     const parquet_dir = b.graph.environ_map.get("ZPQ_TEST_PARQUET_DIR") orelse "zig-out";
@@ -536,7 +569,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(safe.core_tests);
     };
     if (tier == .full) {
-        const debug = artifacts(b, cfg, .Debug);
+        var debug_cfg = cfg;
+        debug_cfg.strip = strip_override orelse false;
+        const debug = artifacts(b, debug_cfg, .Debug);
         // ReleaseSafe keeps every safety check and the leak count, without the test allocator's stack trace at each
         // allocation and free: aarch64 macOS unwinds those from debug info so slowly that the Debug units outlast
         // their stage there.
@@ -651,10 +686,11 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
                 .root_source_file = entry,
                 .target = musl_target,
                 .optimize = .ReleaseSafe,
-                .strip = if (tier == .commit) cfg.strip else null,
+                .strip = if (tier == .commit or tier == .full) opt_cfg.strip else null,
                 .link_libc = true,
             }),
         });
+        declareLlvmMemory(musl_test, .ReleaseSafe, mem_small, false);
         // Once as the host has it, and once with no stack rlimit, where only a fixed cap bounds the main thread's.
         r.addArgs(&.{ "--", "sh", "-ec", "\"$1\"; if ulimit -s unlimited 2>/dev/null; then \"$1\"; fi", "stack-musl" });
         r.addArtifactArg(musl_test);
@@ -709,7 +745,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         // Hardware choices must preserve output bytes: the same cases, answers only, through native-CPU and
         // baseline-CPU builds, must hash alike case for case. 2400 s per part, not 1800: the part holding
         // layout.json (one file, and most of the sweep's time) needed about 1300 s on the slowest runner seen.
-        var base_cfg = cfg;
+        var base_cfg = opt_cfg;
         base_cfg.target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
         const base_check = artifacts(b, base_cfg, .ReleaseSafe).check;
         const base_cli = artifacts(b, base_cfg, .ReleaseFast).cli;
@@ -778,6 +814,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             r.setEnvironmentVariable("ZIG", b.graph.zig_exe);
             r.setEnvironmentVariable("OPTIMIZE", "ReleaseFast");
             r.setEnvironmentVariable("PYTHON", python);
+            if (strip_opt) r.setEnvironmentVariable("ZIG_STRIP", "true");
         }
     }
 

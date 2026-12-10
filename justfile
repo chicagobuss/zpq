@@ -82,7 +82,7 @@ test *args="":
 
 # Edit tier: core unit tests in ReleaseSafe; `just test-core decimal` narrows.
 test-core filter="":
-    zig build check -Dtier=edit {{ if filter != "" { "-Dtest-filter=" + filter } else { "" } }}
+    tools/check/run_tier.sh check -Dtier=edit {{ if filter != "" { "-Dtest-filter=" + filter } else { "" } }}
 
 # Watch one core test substring in Debug while editing.
 test-core-watch filter: fixtures
@@ -90,15 +90,15 @@ test-core-watch filter: fixtures
 
 # Run the complete ReleaseSafe core suite before hand-back.
 test-core-full: fixtures
-    zig build test-core -Doptimize=ReleaseSafe --summary all
+    tools/check/run_tier.sh test-core -Doptimize=ReleaseSafe --summary all
 
 # Commit tier: run before every commit.
 check:
-    zig build check -Dtier=commit
+    tools/check/run_tier.sh check -Dtier=commit
 
 # Full tier: run before a release.
 full:
-    zig build check -Dtier=full
+    tools/check/run_tier.sh check -Dtier=full
 
 # The architecture check (and with --full, the full tier) across the hosts in your fleet inventory.
 fleet *args:
@@ -121,7 +121,7 @@ libzpq:
 
 # Every apache/parquet-testing file against its declared outcome (tools/check/cases/corpus.json).
 corpus:
-    zig build check -Dtier=full -Dshard=corpus
+    tools/check/run_tier.sh check -Dtier=full -Dshard=corpus
 
 # Encoded-vs-materialized aggregate A/B fuzz (no gate runs it). Commit any crasher as a fixture with a case.
 idle seed="1234" queries="600":

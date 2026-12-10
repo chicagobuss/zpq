@@ -299,13 +299,16 @@ The gates are build.zig steps; CI and the justfile call them.
 | full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the R fuzzer at a fixed seed, ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
 
-The commit tier strips its native executables and shared library. Run it with `-Dstrip=false` to reproduce a
-failure with symbolized stack traces. `ZPQ_EXPR_PARITY_TRACE=1` also keeps symbols in commit builds so the trace
-can name source frames. Edit and full tiers and standalone targets keep their existing symbol defaults.
-Commit fanout uses the ReleaseFast CLI shared with cases and the other commit stages. Full-tier `fanout-self` and
-`zig build test-fanout -Doptimize=ReleaseSafe` still run the ReleaseSafe CLI against the ReleaseSafe Lambda.
-In a 16 GiB Linux x86_64 scope, `zig build check -Dtier=commit -j4 --maxrss 16106127360` gives the
-build scheduler a 15 GiB reservation budget.
+The commit and full tiers strip their optimized native executables and shared library (`ReleaseSafe`/`ReleaseFast`,
+including `cpu-parity` baseline artifacts) by default; full-tier Debug unit tests keep debug symbols. Run with
+`-Dstrip=false` to reproduce a failure with symbolized stack traces. `ZPQ_EXPR_PARITY_TRACE=1` also keeps symbols in
+tier builds so the trace can name source frames. Edit tier and standalone targets keep their existing symbol defaults.
+Both commit and full `fanout-self` share the `ReleaseFast` CLI with cases and other stages (`-Dfull-safe-cli=true`
+builds a separate `ReleaseSafe` CLI in full tier). `zig build test-fanout -Doptimize=ReleaseSafe` exercises a
+`ReleaseSafe` CLI against the `ReleaseSafe` Lambda. `tools/check/run_tier.sh` (used by `just check`, `just full`,
+`just test-core`, and `just corpus`) reads Linux cgroup `memory.max` when scoped below `MemTotal` and automatically
+passes `--maxrss <limit - 3 GiB>` (for example, `--maxrss 16106127360` under `MemoryMax=18G`) to prevent
+concurrent-compile OOMs.
 
 The commit cases stage runs four workers on Linux and macOS. Use `-Dcase-jobs=N` to change the count or
 `-Dcase-jobs=1` to run serially. The scheduler uses the measured per-file weights in `case-times.tsv` and

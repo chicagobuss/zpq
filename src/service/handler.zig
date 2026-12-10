@@ -644,7 +644,7 @@ const SqlStages = struct {
     fn stage(ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void {
         const self: *SqlStages = @ptrCast(@alignCast(ptr));
         // A runner that thinks its stages are in memory has not made the directory.
-        if (std.fs.path.dirname(out)) |dir| if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.io, dir);
+        if (std.fs.path.dirname(out)) |dir| if (dir.len > 0) try engine.setops.ensureScratchDir(self.io, dir);
         const keep_i64 = leaf and self.cte_dir != null and self.run.preserve_required_i64;
         // A stage's text writes its file and answers nothing to free.
         _ = try self.runText(sql, .{ .out = out, .internal = !leaf, .in_stage_rewrite = self.run.in_stage_rewrite, .preserve_required_i64 = keep_i64 });

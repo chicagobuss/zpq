@@ -609,7 +609,7 @@ const SetopStager = struct {
                 if (err != error.MemCaptureDeclined) return err;
                 // In-memory capture declined (unsupported schema or tight budget): unwind and replay to disk cleanly.
                 if (std.fs.path.dirname(out)) |dir| {
-                    if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+                    if (dir.len > 0) try setops.ensureScratchDir(self.init.io, dir);
                 }
                 o.mem_capture_key = null;
                 self.diag.* = .{};
@@ -618,7 +618,7 @@ const SetopStager = struct {
             return;
         }
         if (std.fs.path.dirname(out)) |dir| {
-            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+            if (dir.len > 0) try setops.ensureScratchDir(self.init.io, dir);
         }
         try runParsed(self.init, &o, self.diag, self.arena);
     }
@@ -639,7 +639,7 @@ const SetopStager = struct {
         runParsed(self.init, &o, self.diag, self.arena) catch |err| {
             if (err != error.MemCaptureDeclined or o.mem_capture_key == null) return err;
             if (o.output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
-                if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+                if (dir.len > 0) try setops.ensureScratchDir(self.init.io, dir);
             };
             o.mem_capture_key = null;
             self.diag.* = .{};
@@ -1177,7 +1177,7 @@ fn runParsedOnce(
         }
         // Disk fallback for staged output: ensure scratch directory exists before `publication.prepare`.
         if (output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
-            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+            if (dir.len > 0) try setops.ensureScratchDir(io, dir);
         };
     } else if (output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
         if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);

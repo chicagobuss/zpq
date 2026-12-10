@@ -68,7 +68,7 @@ pub fn run(
             current = out;
             live_mem_key = out;
         } else {
-            try std.Io.Dir.cwd().createDirPath(io, dir);
+            try setops.ensureScratchDir(io, dir);
             try window.run(gpa, .{
                 .input = current,
                 .output = out,

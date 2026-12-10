@@ -234,7 +234,7 @@ pub const MemTable = struct {
         threads: usize,
     ) !void {
         if (std.fs.path.dirname(path)) |dir| {
-            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+            if (dir.len > 0) try @import("setops.zig").ensureScratchDir(io, dir);
         }
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
@@ -788,36 +788,14 @@ pub fn tryLoadSimpleSelect(
         funded_w -= 1;
     }
 
-    const tbl = try store.gpa.create(MemTable);
+    const tbl = try MemTable.initEmpty(store.gpa, total_rows);
     // Whatever way out leaves the table unpublished (an allocation that fails, or a refusal that returns `false`,
     // which no `errdefer` sees) takes back what it holds, columns and their budget credit with it.
     var unpublished = true;
-    defer if (unpublished) store.gpa.destroy(tbl);
-    tbl.* = .{
-        .gpa = store.gpa,
-        .rows = total_rows,
-        .cols = &.{},
-        .elems = &.{},
-        .decs = &.{},
-        .names = &.{},
-        .owners = &.{},
-        .meta_arena = std.heap.ArenaAllocator.init(store.gpa),
-    };
     var owned_count: usize = 0;
-    defer if (unpublished) {
-        for (tbl.owners[0..owned_count]) |o| o.release();
-        store.gpa.free(tbl.cols);
-        store.gpa.free(tbl.elems);
-        store.gpa.free(tbl.decs);
-        store.gpa.free(tbl.names);
-        store.gpa.free(tbl.owners);
-        tbl.meta_arena.deinit();
-    };
-    tbl.cols = try store.gpa.alloc(Column, ncols);
-    tbl.elems = try store.gpa.alloc(schema.SchemaElement, ncols);
-    tbl.decs = try store.gpa.dupe(?expr_ast.Dec, leaf_decs);
-    tbl.names = try store.gpa.alloc([]const u8, ncols);
-    tbl.owners = try store.gpa.alloc(*ColOwner, ncols);
+    defer if (unpublished) tbl.deinitUnpublished(owned_count);
+    try tbl.allocArrays(ncols);
+    @memcpy(tbl.decs, leaf_decs);
 
     const ma = tbl.meta_arena.allocator();
     const col_defs = try arena.alloc(?[]u32, ncols);
@@ -924,31 +902,19 @@ pub fn tryLoadSimpleSelect(
 
         // If any job failed (decode error or OOM), unwind cleanly and let the disk path produce exact diagnostics.
         for (jobs) |*j| {
-            if (j.err != null) {
-                unpublished = false;
-                tbl.deinit();
-                return false;
-            }
+            if (j.err != null) return false;
         }
 
         // Copy decoded string chunks into each string column's own `ColOwner`.
         for (0..ncols) |oi| {
             if (tbl.cols[oi] == .string) {
-                lane_load.mergeText(store.gpa, tbl.owners[oi].allocator(), tbl.cols[oi].string.values, jobs[oi * n_rgs ..][0..n_rgs], row_starts) catch {
-                    unpublished = false;
-                    tbl.deinit();
-                    return false;
-                };
+                lane_load.mergeText(store.gpa, tbl.owners[oi].allocator(), tbl.cols[oi].string.values, jobs[oi * n_rgs ..][0..n_rgs], row_starts) catch return false;
             }
             lane_load.settle(&tbl.cols[oi], col_has_nulls[oi].load(.monotonic));
         }
     }
 
-    opened.intact() catch {
-        unpublished = false;
-        tbl.deinit();
-        return false;
-    };
+    opened.intact() catch return false;
 
     try store.put(dst_key, tbl);
     unpublished = false;
@@ -2235,4 +2201,134 @@ test "mem_stage: FilterTask and ChunkWorker never write chunk_errs[0] when not o
     }));
     try t.expectEqual(multi_base, store.budget.used.load(.monotonic));
     _ = baseline;
+}
+
+test "mem_stage: mergeMemTables gives back everything on OOM at every allocation" {
+    const t = std.testing;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    const MakePart = struct {
+        fn create(b: *core_memory.SharedBudget, vals: []const i64, defs: ?[]const u32, strs: []const []const u8) !*MemTable {
+            const o0 = try ColOwner.create(t.allocator, b);
+            const o1 = try ColOwner.create(t.allocator, b);
+            const pv = try o0.allocator().alloc(i64, vals.len);
+            @memcpy(pv, vals);
+            const pd: ?[]u32 = if (defs) |src| blk: {
+                const d = try o0.allocator().alloc(u32, src.len);
+                @memcpy(d, src);
+                break :blk d;
+            } else null;
+            const ps = try o1.allocator().alloc([]const u8, strs.len);
+            @memcpy(ps, strs);
+            var ma = std.heap.ArenaAllocator.init(t.allocator);
+            const e0 = try cloneSchemaElem(ma.allocator(), .{
+                .type = .INT64,
+                .type_length = null,
+                .repetition_type = if (defs != null) .OPTIONAL else .REQUIRED,
+                .name = "id",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            }, null);
+            const e1 = try cloneSchemaElem(ma.allocator(), .{
+                .type = .BYTE_ARRAY,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = "s",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            }, null);
+            const tbl = try t.allocator.create(MemTable);
+            tbl.* = .{
+                .gpa = t.allocator,
+                .rows = vals.len,
+                .cols = try t.allocator.dupe(Column, &.{
+                    .{ .i64 = .{ .values = pv, .def_levels = pd, .max_def = if (pd != null) 1 else 0, .has_nulls = pd != null } },
+                    .{ .string = .{ .values = ps } },
+                }),
+                .elems = try t.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+                .decs = try t.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+                .names = try t.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+                .owners = try t.allocator.dupe(*ColOwner, &.{ o0, o1 }),
+                .meta_arena = ma,
+            };
+            return tbl;
+        }
+    };
+
+    const p0 = try MakePart.create(&budget, &.{ 10, 0 }, &.{ 1, 0 }, &.{ "alpha", "beta" });
+    defer p0.deinit();
+    const p1 = try MakePart.create(&budget, &.{ 30, 40 }, null, &.{ "gamma", "delta" });
+    defer p1.deinit();
+    const used_before = budget.used.load(.monotonic);
+
+    var fail_index: usize = 0;
+    while (fail_index < 200) : (fail_index += 1) {
+        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
+        if (mergeMemTables(failing.allocator(), &budget, &.{ p0, p1 })) |merged| {
+            defer merged.deinit();
+            try t.expectEqual(@as(usize, 4), merged.rows);
+            try t.expectEqualSlices(i64, &.{ 10, 0, 30, 40 }, merged.cols[0].i64.values);
+            try t.expectEqualSlices(u32, &.{ 1, 0, 1, 1 }, merged.cols[0].i64.def_levels.?);
+            try t.expectEqualStrings("delta", merged.cols[1].string.values[3]);
+            break;
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(used_before, budget.used.load(.monotonic));
+        }
+    }
+    try t.expect(fail_index >= 12);
+    try t.expectEqual(used_before, budget.used.load(.monotonic));
+}
+
+test "mem_stage: captureAggregatorRange gives back everything on OOM at every allocation" {
+    const t = std.testing;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    const elems = [_]schema.SchemaElement{
+        .{ .type = .INT64, .type_length = null, .repetition_type = .OPTIONAL, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null },
+        .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null },
+    };
+    var col_bufs = [_]consumer.OutputAggregator.ColumnBuf{
+        .{ .i64 = .{ .max_def = 1 } },
+        .{ .string = .{} },
+    };
+    defer col_bufs[0].i64.values.deinit(t.allocator);
+    defer col_bufs[0].i64.def_levels.deinit(t.allocator);
+    defer col_bufs[1].string.values.deinit(t.allocator);
+
+    try col_bufs[0].i64.values.appendSlice(t.allocator, &.{ 1, 2, 0, 4, 5 });
+    try col_bufs[0].i64.def_levels.appendSlice(t.allocator, &.{ 1, 1, 0, 1, 1 });
+    try col_bufs[1].string.values.appendSlice(t.allocator, &.{ "aa", "bb", "cc", "dd", "ee" });
+
+    var paths_buf: [2][]const []const u8 = .{ &.{"id"}, &.{"s"} };
+    const agg: consumer.OutputAggregator = .{
+        .arena = t.allocator,
+        .cols = &col_bufs,
+        .schema_elems = @constCast(&elems),
+        .paths = &paths_buf,
+        .num_rows = 5,
+        .captured = true,
+    };
+
+    var fail_index: usize = 0;
+    while (fail_index < 200) : (fail_index += 1) {
+        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
+        if (captureAggregatorRange(failing.allocator(), &budget, &agg, &.{ "id", "s" }, 1, 4)) |tbl| {
+            defer tbl.deinit();
+            try t.expectEqual(@as(usize, 3), tbl.rows);
+            try t.expectEqualSlices(i64, &.{ 2, 0, 4 }, tbl.cols[0].i64.values);
+            try t.expectEqualSlices(u32, &.{ 1, 0, 1 }, tbl.cols[0].i64.def_levels.?);
+            try t.expectEqualStrings("cc", tbl.cols[1].string.values[1]);
+            break;
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        }
+    }
+    try t.expect(fail_index >= 12);
+    try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }

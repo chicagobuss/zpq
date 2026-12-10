@@ -465,6 +465,11 @@ fn writable(dir: []const u8) bool {
     return std.c.access(@ptrCast(&buf), std.c.W_OK | std.c.X_OK) == 0;
 }
 
+const scratch_dir_permissions: std.Io.Dir.Permissions = if (@import("builtin").os.tag != .windows and std.posix.mode_t != u0)
+    .fromMode(0o700)
+else
+    .default_dir;
+
 /// Make the scratch directory `dir` exclusively at its leaf. One that cannot be made is `NoScratchDir`,
 /// which tells the user to set TMPDIR. Returns `error.PathAlreadyExists` if the leaf already exists.
 pub fn createScratch(io: std.Io, dir: []const u8) !void {
@@ -480,9 +485,18 @@ pub fn createScratch(io: std.Io, dir: []const u8) !void {
             };
         }
     }
-    cwd.createDir(io, leaf, .default_dir) catch |err| {
+    cwd.createDir(io, leaf, scratch_dir_permissions) catch |err| {
         const e: anyerror = err;
         if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem) return error.NoScratchDir;
+        return err;
+    };
+}
+
+/// Ensure a lazy-created scratch directory exists with private `0700` leaf permissions on POSIX.
+/// Idempotent when `dir` already exists (for subsequent stages in the same query).
+pub fn ensureScratchDir(io: std.Io, dir: []const u8) !void {
+    createScratch(io, dir) catch |err| {
+        if (err == error.PathAlreadyExists) return;
         return err;
     };
 }
@@ -903,4 +917,26 @@ test "setops: createScratch rejects existing directory and makeScratchDir retrie
         try std.Io.Dir.cwd().createDirPath(std.testing.io, collide);
     }
     try std.testing.expectError(error.PathAlreadyExists, makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-eexist-", "quote err", stager));
+}
+
+test "setops: createScratch and ensureScratchDir create 0700 directories on POSIX" {
+    if (comptime @import("builtin").os.tag == .windows or std.posix.mode_t == u0) return;
+    const prev_umask = std.c.umask(0o022);
+    defer _ = std.c.umask(prev_umask);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const d1 = try std.fmt.allocPrint(a, "{s}/scratch-create", .{tmp.path});
+    try createScratch(std.testing.io, d1);
+    const st1 = try std.Io.Dir.cwd().statFile(std.testing.io, d1, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st1.permissions.toMode() & 0o777);
+
+    const d2 = try std.fmt.allocPrint(a, "{s}/scratch-ensure", .{tmp.path});
+    try ensureScratchDir(std.testing.io, d2);
+    try ensureScratchDir(std.testing.io, d2);
+    const st2 = try std.Io.Dir.cwd().statFile(std.testing.io, d2, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st2.permissions.toMode() & 0o777);
 }

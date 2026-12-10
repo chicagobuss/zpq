@@ -26,6 +26,60 @@ pub fn laneOf(phys: schema.Type) LaneTag {
     };
 }
 
+/// Conservative upper bound on the `ArenaAllocator` (`Charged`) scratch drawn while decoding one
+/// `(column, row group)` chunk of `nr` rows and `uncomp` uncompressed bytes.
+/// Accounts for `ArenaAllocator`'s 1.5x + 2.25x node growth across `values` and `def_levels` plus page scratch.
+pub fn chunkScratchBytes(nr: usize, uncomp: usize, lane: LaneTag, nullable: bool) usize {
+    const val_w: usize = switch (lane) {
+        .boolean => 1,
+        .i32, .f32 => 4,
+        .i64, .f64 => 8,
+        .i128, .string => 16,
+    };
+    const def_w: usize = if (nullable) 4 else 0;
+    return 4 *| (nr *| (val_w + def_w)) +| uncomp *| 3 +| (256 << 10);
+}
+
+/// Maximum parallel decode workers whose worst-case scratch fits in `avail` bytes.
+pub fn fundedWorkers(threads: usize, n_jobs: usize, avail: usize, max_chunk_bytes: usize) usize {
+    var w: usize = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n_jobs)));
+    while (w > 1 and w *| max_chunk_bytes > avail) {
+        w -= 1;
+    }
+    return w;
+}
+
+/// Scratch reset mode for the initial decode pass: reuse warm pages when headroom comfortably
+/// exceeds two worst-case chunks (so non-string chunks cannot OOM), and free after every chunk
+/// on tight budgets so peak memory is strictly minimal and thread-count-invariant.
+pub fn initialScratchReset(avail: usize, max_chunk_bytes: usize) std.heap.ArenaAllocator.ResetMode {
+    return if (avail >= max_chunk_bytes *| 2) .retain_capacity else .free_all;
+}
+
+/// Builds a job-index permutation placing all non-string column jobs before all string column jobs,
+/// preserving ascending `(ci, ri)` within each group. Combined with `scratch.reset(.free_all)`,
+/// serial execution's peak `max(max_non_str S(k), sum_str T(k))` is a strict lower bound on every
+/// parallel schedule.
+pub fn buildJobOrder(a: std.mem.Allocator, cols: []const Column, n_rgs: usize) ![]usize {
+    const order = try a.alloc(usize, cols.len * n_rgs);
+    var out: usize = 0;
+    for (cols, 0..) |col, ci| {
+        if (col == .string) continue;
+        for (0..n_rgs) |ri| {
+            order[out] = ci * n_rgs + ri;
+            out += 1;
+        }
+    }
+    for (cols, 0..) |col, ci| {
+        if (col != .string) continue;
+        for (0..n_rgs) |ri| {
+            order[out] = ci * n_rgs + ri;
+            out += 1;
+        }
+    }
+    return order;
+}
+
 pub fn LaneType(comptime tag: LaneTag) type {
     return switch (tag) {
         .i32 => i32,
@@ -103,6 +157,7 @@ pub fn decodeChunk(
     gpa: std.mem.Allocator,
     budget: *core_memory.SharedBudget,
     scratch: *std.heap.ArenaAllocator,
+    reset_mode: std.heap.ArenaAllocator.ResetMode,
     sink: Sink,
     job: *Job,
     chunk: []const u8,
@@ -115,6 +170,8 @@ pub fn decodeChunk(
 ) !void {
     switch (sink.col) {
         .string => {
+            // Drop any prior non-string scratch before allocating string arenas so peaks never stack.
+            _ = scratch.reset(.free_all);
             const sc = try gpa.create(core_memory.Charged);
             errdefer gpa.destroy(sc);
             sc.* = .{ .child = gpa, .budget = budget };
@@ -126,7 +183,10 @@ pub fn decodeChunk(
             job.text = .{ .values = got.values, .arena = sa, .charged = sc };
         },
         inline else => |col, tag| {
-            _ = scratch.reset(.retain_capacity);
+            _ = scratch.reset(reset_mode);
+            defer if (reset_mode == .free_all) {
+                _ = scratch.reset(.free_all);
+            };
             const sa = scratch.allocator();
             const T = @typeInfo(@TypeOf(col.values)).pointer.child;
             const got = if (comptime tag == .i128)

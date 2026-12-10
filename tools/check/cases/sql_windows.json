@@ -1204,8 +1204,19 @@
     "--query",
     "SELECT x, row_number() OVER (ORDER BY x) AS r FROM '{fixture:wc}'",
     "--max-memory",
-    "64M",
+    "32M",
     "--summary=json"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
    ],
    "refuse": {
     "error": "ExceededMemoryBudget",

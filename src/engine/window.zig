@@ -1140,86 +1140,6 @@ pub fn columns(a: std.mem.Allocator, t: Table, spec: Spec) ![]const Out {
 
 const Loaded = struct { table: Table, names: []const []const u8 };
 
-/// Leaf `ci` of every row group, decoded in its lane and joined into one column.
-fn loadColumn(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, ci: usize, rows: usize) !Column {
-    const elem = meta.schema.items[ci + 1];
-    const kind = decimal_mod.kindFromSchema(&elem);
-    const phys = elem.type orelse return error.WindowColumnType;
-    if (kind == null) switch (phys) {
-        .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
-        else => return error.WindowColumnType,
-    };
-    const which: LaneTag = if (kind != null) .i128 else lane_load.laneOf(phys);
-    switch (which) {
-        inline else => |tag| {
-            const T = lane_load.LaneType(tag);
-            const values = try a.alloc(T, rows);
-            var defs: ?[]u32 = null;
-            var max_def: u32 = 0;
-            var at: usize = 0;
-            var any_null = false;
-            for (meta.row_groups.items) |*rg| {
-                const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
-                const chunk = try chunkOf(bytes, cm);
-                const levels = meta.getColumnLevels(cm.path_in_schema.items);
-                const n: usize = @intCast(rg.num_rows);
-                const options = column_mod.chunkOptions(.{}, meta, cm);
-                const got = if (comptime tag == .i128)
-                    try decimal_mod.decodeColumnAsI128WithOptions(a, chunk, cm.codec, levels, n, kind.?, options)
-                else
-                    try consumer_column.decodeColumnTWithOptions(T, a, chunk, cm.codec, levels, n, options);
-                if (got.values.len != n) return error.WindowColumnType;
-                @memcpy(values[at..][0..n], got.values);
-                const md: u32 = @intCast(levels.max_def);
-                max_def = md;
-                if (md > 0) {
-                    if (defs == null) {
-                        defs = try a.alloc(u32, rows);
-                        @memset(defs.?, md);
-                    }
-                    if (got.def_levels) |dl| {
-                        @memcpy(defs.?[at..][0..n], dl);
-                        for (dl) |d| if (d < md) {
-                            any_null = true;
-                        };
-                    }
-                }
-                at += n;
-            }
-            return @unionInit(Column, @tagName(tag), .{
-                .values = values,
-                .def_levels = if (any_null) defs else null,
-                .max_def = if (any_null) max_def else 0,
-                .has_nulls = any_null,
-            });
-        },
-    }
-}
-
-fn loadTable(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData) !Loaded {
-    const ncols = meta.schema.items.len - 1;
-    var rows: usize = 0;
-    for (meta.row_groups.items) |*rg| rows += @intCast(rg.num_rows);
-    const cols = try a.alloc(Column, ncols);
-    const elems = try a.alloc(schema.SchemaElement, ncols);
-    const decs = try a.alloc(?expr_ast.Dec, ncols);
-    const names = try a.alloc([]const u8, ncols);
-    for (0..ncols) |ci| {
-        const elem = meta.schema.items[ci + 1];
-        if ((elem.num_children orelse 0) > 0) return error.WindowColumnType;
-        if (elem.repetition_type == .REPEATED) return error.WindowColumnType;
-        elems[ci] = elem;
-        names[ci] = elem.name;
-        decs[ci] = null;
-        if (decimal_mod.kindFromSchema(&elem)) |k| {
-            if (k.precision > 38 or k.precision < 1 or k.scale < 0) return error.WindowColumnType;
-            decs[ci] = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) };
-        }
-        cols[ci] = try loadColumn(a, bytes, meta, ci, rows);
-    }
-    return .{ .table = .{ .rows = rows, .cols = cols, .elems = elems, .decs = decs }, .names = names };
-}
-
 /// An output column for a decoded one, typed as the file typed it.
 fn passThrough(name: []const u8, c: Column, elem: schema.SchemaElement, dec: ?expr_ast.Dec) OutputCol {
     return .{
@@ -1977,9 +1897,6 @@ fn loadTableParallel(
     var rows: usize = 0;
     for (meta.row_groups.items) |*rg| rows += @intCast(rg.num_rows);
     const n_rgs = meta.row_groups.items.len;
-    if (threads <= 1 or ncols * n_rgs <= 1 or rows < 4096) {
-        return loadTable(a, bytes, meta);
-    }
 
     const cols = try a.alloc(Column, ncols);
     const elems = try a.alloc(schema.SchemaElement, ncols);
@@ -2009,100 +1926,131 @@ fn loadTableParallel(
                 else => return error.WindowColumnType,
             }
         }
+        const lane: LaneTag = if (kinds[ci] != null) .i128 else lane_load.laneOf(elem.type.?);
         const nullable = (elem.repetition_type orelse .REQUIRED) != .REQUIRED;
         max_defs[ci] = if (nullable) 1 else 0;
-        defs_arr[ci] = if (nullable) try a.alloc(u32, rows) else null;
+        defs_arr[ci] = if (nullable and rows > 0) try a.alloc(u32, rows) else null;
         has_nulls[ci] = .init(false);
-        cols[ci] = try lane_load.allocColumn(a, if (kinds[ci] != null) .i128 else lane_load.laneOf(elem.type.?), rows, defs_arr[ci], max_defs[ci]);
+        cols[ci] = try lane_load.allocColumn(a, lane, rows, defs_arr[ci], max_defs[ci]);
         for (meta.row_groups.items) |*rg| {
             const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
             const nr: usize = @intCast(rg.num_rows);
             const uncomp: usize = @intCast(@max(0, cm.total_uncompressed_size));
-            max_chunk_bytes = @max(max_chunk_bytes, uncomp *| 2 +| nr *| 16);
+            max_chunk_bytes = @max(max_chunk_bytes, lane_load.chunkScratchBytes(nr, uncomp, lane, nullable));
         }
     }
 
-    const rg_offsets = try a.alloc(usize, n_rgs);
-    var row_off: usize = 0;
-    for (meta.row_groups.items, rg_offsets) |*rg, *ro| {
-        ro.* = row_off;
-        row_off += @intCast(rg.num_rows);
-    }
+    const n_jobs = ncols * n_rgs;
+    if (n_jobs > 0 and rows > 0) {
+        const rg_offsets = try a.alloc(usize, n_rgs);
+        var row_off: usize = 0;
+        for (meta.row_groups.items, rg_offsets) |*rg, *ro| {
+            ro.* = row_off;
+            row_off += @intCast(rg.num_rows);
+        }
 
-    // Derive funded decode workers from remaining credit.
-    const avail = budget.available();
-    var funded_w: usize = @min(@as(usize, 256), @min(threads, ncols * n_rgs));
-    while (funded_w > 1 and funded_w *| max_chunk_bytes > avail) {
-        funded_w -= 1;
-    }
+        // Derive funded decode workers from remaining credit.
+        const avail = budget.available();
+        const funded_w = lane_load.fundedWorkers(threads, n_jobs, avail, max_chunk_bytes);
+        const initial_reset = lane_load.initialScratchReset(avail, max_chunk_bytes);
 
-    const jobs = try a.alloc(lane_load.Job, ncols * n_rgs);
-    for (0..ncols) |ci| for (0..n_rgs) |ri| {
-        jobs[ci * n_rgs + ri] = .{ .ci = ci, .ri = ri };
-    };
-    defer for (jobs) |*j| j.release(gpa);
+        const jobs = try a.alloc(lane_load.Job, n_jobs);
+        for (0..ncols) |ci| for (0..n_rgs) |ri| {
+            jobs[ci * n_rgs + ri] = .{ .ci = ci, .ri = ri };
+        };
+        defer for (jobs) |*j| j.release(gpa);
+        const job_order = try lane_load.buildJobOrder(a, cols, n_rgs);
 
-    var cursor: std.atomic.Value(usize) = .init(0);
-    const Worker = struct {
-        gpa: std.mem.Allocator,
-        budget: *core_memory.SharedBudget,
-        bytes: []const u8,
-        meta: *const schema.FileMetaData,
-        rg_offsets: []const usize,
-        kinds: []const ?decimal_mod.Kind,
-        cols: []Column,
-        defs_arr: []const ?[]u32,
-        has_nulls: []std.atomic.Value(bool),
-        jobs: []lane_load.Job,
-        cursor: *std.atomic.Value(usize),
-        fn run(w: *@This()) void {
-            var ch: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
-            var scratch = std.heap.ArenaAllocator.init(ch.allocator());
-            defer scratch.deinit();
-            while (true) {
-                const ji = w.cursor.fetchAdd(1, .monotonic);
-                if (ji >= w.jobs.len) return;
-                const job = &w.jobs[ji];
-                const rg = &w.meta.row_groups.items[job.ri];
-                const n: usize = @intCast(rg.num_rows);
-                if (n == 0) continue;
-                const cm = rg.columns.items[job.ci].meta_data orelse {
-                    job.err = error.ColumnMetaMissing;
-                    continue;
-                };
-                const chunk = chunkOf(w.bytes, cm) catch |e| {
-                    job.err = e;
-                    continue;
-                };
-                const sink: lane_load.Sink = .{ .col = w.cols[job.ci], .defs = w.defs_arr[job.ci], .has_nulls = &w.has_nulls[job.ci], .kind = w.kinds[job.ci] };
-                const opts = column_mod.chunkOptions(.{}, w.meta, cm);
-                lane_load.decodeChunk(w.gpa, w.budget, &scratch, sink, job, chunk, cm, w.meta.getColumnLevels(cm.path_in_schema.items), opts, w.rg_offsets[job.ri], n, error.WindowColumnType) catch |e| {
-                    job.err = e;
+        var cursor: std.atomic.Value(usize) = .init(0);
+        const Worker = struct {
+            gpa: std.mem.Allocator,
+            budget: *core_memory.SharedBudget,
+            bytes: []const u8,
+            meta: *const schema.FileMetaData,
+            rg_offsets: []const usize,
+            kinds: []const ?decimal_mod.Kind,
+            cols: []Column,
+            defs_arr: []const ?[]u32,
+            has_nulls: []std.atomic.Value(bool),
+            jobs: []lane_load.Job,
+            job_order: []const usize,
+            cursor: *std.atomic.Value(usize),
+            reset_mode: std.heap.ArenaAllocator.ResetMode,
+            fn run(w: *@This()) void {
+                var ch: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+                var scratch = std.heap.ArenaAllocator.init(ch.allocator());
+                defer scratch.deinit();
+                while (true) {
+                    const slot = w.cursor.fetchAdd(1, .monotonic);
+                    if (slot >= w.job_order.len) return;
+                    const job = &w.jobs[w.job_order[slot]];
+                    const rg = &w.meta.row_groups.items[job.ri];
+                    const n: usize = @intCast(rg.num_rows);
+                    if (n == 0) continue;
+                    const cm = rg.columns.items[job.ci].meta_data orelse {
+                        job.err = error.ColumnMetaMissing;
+                        continue;
+                    };
+                    const chunk = chunkOf(w.bytes, cm) catch |e| {
+                        job.err = e;
+                        continue;
+                    };
+                    const sink: lane_load.Sink = .{ .col = w.cols[job.ci], .defs = w.defs_arr[job.ci], .has_nulls = &w.has_nulls[job.ci], .kind = w.kinds[job.ci] };
+                    const opts = column_mod.chunkOptions(.{}, w.meta, cm);
+                    lane_load.decodeChunk(w.gpa, w.budget, &scratch, w.reset_mode, sink, job, chunk, cm, w.meta.getColumnLevels(cm.path_in_schema.items), opts, w.rg_offsets[job.ri], n, error.WindowColumnType) catch |e| {
+                        job.err = e;
+                    };
+                }
+            }
+        };
+        var wbuf: [256]Worker = undefined;
+        for (wbuf[0..funded_w]) |*w| w.* = .{
+            .gpa = gpa,
+            .budget = budget,
+            .bytes = bytes,
+            .meta = meta,
+            .rg_offsets = rg_offsets,
+            .kinds = kinds,
+            .cols = cols,
+            .defs_arr = defs_arr,
+            .has_nulls = has_nulls,
+            .jobs = jobs,
+            .job_order = job_order,
+            .cursor = &cursor,
+            .reset_mode = initial_reset,
+        };
+        spawnTasks(Worker, wbuf[0..funded_w], Worker.run);
+
+        // Deterministic serial retry if parallel workers collided on budget headroom.
+        if (funded_w > 1 or initial_reset != .free_all) {
+            var any_oom = false;
+            for (jobs) |*j| {
+                if (j.err) |e| if (e == error.OutOfMemory) {
+                    any_oom = true;
+                    break;
                 };
             }
+            if (any_oom) {
+                for (jobs) |*j| {
+                    j.release(gpa);
+                    j.err = null;
+                }
+                for (has_nulls) |*hn| hn.store(false, .monotonic);
+                cursor.store(0, .monotonic);
+                wbuf[0].reset_mode = .free_all;
+                wbuf[0].run();
+            }
         }
-    };
-    var wbuf: [256]Worker = undefined;
-    for (wbuf[0..funded_w]) |*w| w.* = .{
-        .gpa = gpa,
-        .budget = budget,
-        .bytes = bytes,
-        .meta = meta,
-        .rg_offsets = rg_offsets,
-        .kinds = kinds,
-        .cols = cols,
-        .defs_arr = defs_arr,
-        .has_nulls = has_nulls,
-        .jobs = jobs,
-        .cursor = &cursor,
-    };
-    spawnTasks(Worker, wbuf[0..funded_w], Worker.run);
 
-    // Deterministic first error in canonical (ci, ri) order.
-    for (jobs) |*j| if (j.err) |e| return e;
+        // Deterministic first error in canonical (ci, ri) order.
+        for (jobs) |*j| if (j.err) |e| return e;
+
+        for (0..ncols) |ci| {
+            if (cols[ci] == .string) try lane_load.mergeText(gpa, a, cols[ci].string.values, jobs[ci * n_rgs ..][0..n_rgs], rg_offsets);
+        }
+    }
 
     for (0..ncols) |ci| {
-        if (cols[ci] == .string) try lane_load.mergeText(gpa, a, cols[ci].string.values, jobs[ci * n_rgs ..][0..n_rgs], rg_offsets);
         lane_load.settle(&cols[ci], has_nulls[ci].load(.monotonic));
     }
     return .{ .table = .{ .rows = rows, .cols = cols, .elems = elems, .decs = decs }, .names = names };
@@ -3703,4 +3651,146 @@ test "window: DOUBLE sliding SUM/AVG worker determinism, budget fallback, and cl
     try T.expectEqual(used_after_in, store_low.budget.used.load(.monotonic));
     store_low.remove("in.parquet");
     try T.expectEqual(@as(usize, 0), store_low.budget.used.load(.monotonic));
+}
+
+test "window: loadTableParallel has identical budget threshold across worker counts" {
+    const T = std.testing;
+    const rg_rows: usize = 8192;
+    const n_rgs: usize = 4;
+
+    // Build a 4-RG Parquet buffer with a nullable STRING col BEFORE a nullable INT64 col
+    // to exercise `buildJobOrder` (non-string jobs first) and `scratch.reset(.free_all)`.
+    var build_arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer build_arena_state.deinit();
+    const ba = build_arena_state.allocator();
+
+    const s_vals = try ba.alloc([]const u8, rg_rows);
+    const s_defs = try ba.alloc(u32, rg_rows);
+    const i_vals = try ba.alloc(i64, rg_rows);
+    const i_defs = try ba.alloc(u32, rg_rows);
+    for (0..rg_rows) |r| {
+        const is_null = (r % 17 == 0);
+        s_defs[r] = if (is_null) 0 else 1;
+        s_vals[r] = if (is_null) "" else try std.fmt.allocPrint(ba, "val_{d:05}", .{r});
+        i_defs[r] = if (r % 13 == 0) 0 else 1;
+        i_vals[r] = if (r % 13 == 0) 0 else @intCast(r * 3 + 7);
+    }
+    const chunk_cols = [_]OutputCol{
+        .{
+            .name = "s",
+            .col = .{ .string = .{ .values = s_vals, .def_levels = s_defs, .max_def = 1, .has_nulls = true } },
+            .parquet_type = .BYTE_ARRAY,
+            .nullable = true,
+            .logical_type = .{ .STRING = .{} },
+            .converted_type = .UTF8,
+        },
+        .{
+            .name = "x",
+            .col = .{ .i64 = .{ .values = i_vals, .def_levels = i_defs, .max_def = 1, .has_nulls = true } },
+            .parquet_type = .INT64,
+            .nullable = true,
+        },
+    };
+
+    var msink: streaming.MemorySink = .{ .arena = ba };
+    var pfile = try consumer.AggregateFile.init(ba, msink.sink());
+    defer pfile.deinit();
+    for (0..n_rgs) |_| {
+        try pfile.append(&chunk_cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try pfile.finish(&chunk_cols);
+    const parquet_bytes = msink.buffer.items;
+
+    // 1. Empty 0-row Parquet table succeeds cleanly at threads = 1 and threads = 4.
+    var esink: streaming.MemorySink = .{ .arena = ba };
+    var efile = try consumer.AggregateFile.init(ba, esink.sink());
+    defer efile.deinit();
+    const empty_cols = [_]OutputCol{
+        .{ .name = "s", .col = .{ .string = .{ .values = &.{} } }, .parquet_type = .BYTE_ARRAY, .nullable = true, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 },
+        .{ .name = "x", .col = .{ .i64 = .{ .values = &.{} } }, .parquet_type = .INT64, .nullable = true },
+    };
+    _ = try efile.finish(&empty_cols);
+    for ([_]usize{ 1, 4 }) |tw| {
+        var b: core_memory.SharedBudget = .{ .limit = 16 << 20 };
+        var ch: core_memory.Charged = .{ .child = T.allocator, .budget = &b };
+        var ar = std.heap.ArenaAllocator.init(ch.allocator());
+        defer {
+            ar.deinit();
+            std.debug.assert(b.used.load(.monotonic) == 0);
+        }
+        const meta = try metadata.open(ar.allocator(), esink.buffer.items);
+        const got = try loadTableParallel(T.allocator, &b, ar.allocator(), esink.buffer.items, &meta, tw);
+        try T.expectEqual(@as(usize, 0), got.table.rows);
+    }
+
+    // 2. Find exact serial (-j 1) minimum budget by binary search, then sweep +/- 64 KiB across -j 1, 2, 4, 8.
+    const tryLoadAt = struct {
+        fn run(bytes: []const u8, limit: usize, tw: usize, ref_x: ?[]const i64, ref_s_first: ?[]const u8) !bool {
+            var b: core_memory.SharedBudget = .{ .limit = limit };
+            var ch: core_memory.Charged = .{ .child = T.allocator, .budget = &b };
+            var ar = std.heap.ArenaAllocator.init(ch.allocator());
+            defer {
+                ar.deinit();
+                std.debug.assert(b.used.load(.monotonic) == 0);
+            }
+            const meta = metadata.open(ar.allocator(), bytes) catch |e| switch (e) {
+                error.OutOfMemory => return false,
+                else => return e,
+            };
+            const got = loadTableParallel(T.allocator, &b, ar.allocator(), bytes, &meta, tw) catch |e| switch (e) {
+                error.OutOfMemory => return false,
+                else => return e,
+            };
+            try T.expectEqual(rg_rows * n_rgs, got.table.rows);
+            if (ref_x) |rx| try T.expectEqualSlices(i64, rx, got.table.cols[1].i64.values);
+            if (ref_s_first) |rs| try T.expectEqualStrings(rs, got.table.cols[0].string.values[1]);
+            return true;
+        }
+    }.run;
+
+    var ref_x: ?[]const i64 = null;
+    defer if (ref_x) |rx| T.allocator.free(rx);
+    {
+        var b: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var ch: core_memory.Charged = .{ .child = T.allocator, .budget = &b };
+        var ar = std.heap.ArenaAllocator.init(ch.allocator());
+        defer ar.deinit();
+        const meta = try metadata.open(ar.allocator(), parquet_bytes);
+        const got = try loadTableParallel(T.allocator, &b, ar.allocator(), parquet_bytes, &meta, 1);
+        ref_x = try T.allocator.dupe(i64, got.table.cols[1].i64.values);
+    }
+
+    var lo: usize = 0;
+    var hi: usize = 32 << 20;
+    while (lo + 1024 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (try tryLoadAt(parquet_bytes, mid, 1, null, null)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    const min_j1 = hi;
+    try T.expect(min_j1 > 64 * 1024);
+
+    // Every step around the exact cliff produces an identical answer/OOM decision across -j 1, 2, 4, 8.
+    const test_limits = [_]usize{
+        min_j1 - 64 * 1024,
+        min_j1 - 16 * 1024,
+        min_j1 - 1024,
+        min_j1,
+        min_j1 + 32 * 1024,
+        min_j1 + 256 * 1024,
+        min_j1 + 2 * 1024 * 1024,
+        min_j1 + 8 * 1024 * 1024,
+    };
+    for (test_limits) |lim| {
+        const want = try tryLoadAt(parquet_bytes, lim, 1, ref_x, "val_00001");
+        for ([_]usize{ 2, 4, 8 }) |tw| {
+            const got = try tryLoadAt(parquet_bytes, lim, tw, ref_x, "val_00001");
+            try T.expectEqual(want, got);
+        }
+    }
+    try T.expect(!(try tryLoadAt(parquet_bytes, min_j1 - 64 * 1024, 4, null, null)));
+    try T.expect(try tryLoadAt(parquet_bytes, min_j1, 4, ref_x, "val_00001"));
 }

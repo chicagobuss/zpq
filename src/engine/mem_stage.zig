@@ -755,11 +755,13 @@ pub fn tryLoadSimpleSelect(
             const nr: usize = @intCast(rg.num_rows);
             try rg_spans.append(arena, .{ .file = fi, .rg = ri, .row_start = total_rows, .num_rows = nr });
             total_rows = std.math.add(usize, total_rows, nr) catch return false;
-            for (leaf_cis, leaf_elems, leaf_decs) |ci, elem, dec| {
+            for (leaf_cis, leaf_elems, leaf_decs, leaf_kinds) |ci, elem, dec, dk| {
                 const cm = rg.columns.items[ci].meta_data orelse return false;
                 if (cm.total_uncompressed_size < 0) return false;
                 const uncomp: usize = @intCast(cm.total_uncompressed_size);
-                max_chunk_bytes = @max(max_chunk_bytes, uncomp *| 2 +| nr *| 16);
+                const lane: LaneTag = if (dk != null) .i128 else lane_load.laneOf(elem.type.?);
+                const nullable = (elem.repetition_type orelse .REQUIRED) != .REQUIRED;
+                max_chunk_bytes = @max(max_chunk_bytes, lane_load.chunkScratchBytes(nr, uncomp, lane, nullable));
                 if (elem.type == .BYTE_ARRAY and dec == null) est_bytes +|= uncomp;
             }
         }
@@ -783,10 +785,8 @@ pub fn tryLoadSimpleSelect(
 
     // Derive funded decode workers from remaining credit after column buffers.
     const decode_headroom = avail - est_bytes;
-    var funded_w: usize = @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), rg_spans.items.len *| @max(ncols, 1)));
-    while (funded_w > 1 and funded_w *| max_chunk_bytes > decode_headroom) {
-        funded_w -= 1;
-    }
+    const funded_w = lane_load.fundedWorkers(threads, rg_spans.items.len *| @max(ncols, 1), decode_headroom, max_chunk_bytes);
+    const initial_reset = lane_load.initialScratchReset(decode_headroom, max_chunk_bytes);
 
     const tbl = try MemTable.initEmpty(store.gpa, total_rows);
     // Whatever way out leaves the table unpublished (an allocation that fails, or a refusal that returns `false`,
@@ -828,6 +828,7 @@ pub fn tryLoadSimpleSelect(
             }
         }
         defer for (jobs) |*j| j.release(store.gpa);
+        const job_order = try lane_load.buildJobOrder(arena, tbl.cols, n_rgs);
         const row_starts = try arena.alloc(usize, n_rgs);
         for (rg_spans.items, row_starts) |span, *rs| rs.* = span.row_start;
 
@@ -844,7 +845,9 @@ pub fn tryLoadSimpleSelect(
             col_defs: []const ?[]u32,
             col_has_nulls: []std.atomic.Value(bool),
             jobs: []lane_load.Job,
+            job_order: []const usize,
             cursor: *std.atomic.Value(usize),
+            reset_mode: std.heap.ArenaAllocator.ResetMode,
             fast_levels: bool,
 
             fn run(w: *@This()) void {
@@ -853,9 +856,9 @@ pub fn tryLoadSimpleSelect(
                 defer scratch_arena.deinit();
 
                 while (true) {
-                    const ji = w.cursor.fetchAdd(1, .monotonic);
-                    if (ji >= w.jobs.len) return;
-                    const job = &w.jobs[ji];
+                    const slot = w.cursor.fetchAdd(1, .monotonic);
+                    if (slot >= w.job_order.len) return;
+                    const job = &w.jobs[w.job_order[slot]];
                     const oi = job.ci;
                     const span = w.rg_spans[job.ri];
                     if (span.num_rows == 0) continue;
@@ -872,7 +875,7 @@ pub fn tryLoadSimpleSelect(
                     };
                     const sink: lane_load.Sink = .{ .col = w.cols[oi], .defs = w.col_defs[oi], .has_nulls = &w.col_has_nulls[oi], .kind = w.leaf_kinds[oi] };
                     const opts = column_mod.chunkOptions(.{ .fast_levels = w.fast_levels }, meta, cm);
-                    lane_load.decodeChunk(w.gpa, w.budget, &scratch_arena, sink, job, chunk, cm, meta.getColumnLevels(cm.path_in_schema.items), opts, span.row_start, span.num_rows, error.MemTableUnsupported) catch |e| {
+                    lane_load.decodeChunk(w.gpa, w.budget, &scratch_arena, w.reset_mode, sink, job, chunk, cm, meta.getColumnLevels(cm.path_in_schema.items), opts, span.row_start, span.num_rows, error.MemTableUnsupported) catch |e| {
                         job.err = e;
                     };
                 }
@@ -894,11 +897,34 @@ pub fn tryLoadSimpleSelect(
                 .col_defs = col_defs,
                 .col_has_nulls = col_has_nulls,
                 .jobs = jobs,
+                .job_order = job_order,
                 .cursor = &cursor,
+                .reset_mode = initial_reset,
                 .fast_levels = args.fast_levels,
             };
         }
         spawnTasks(DecodeWorker, workers_buf[0..wcount], DecodeWorker.run);
+
+        // Deterministic serial retry if parallel workers collided on budget headroom.
+        if (wcount > 1 or initial_reset != .free_all) {
+            var any_oom = false;
+            for (jobs) |*j| {
+                if (j.err) |e| if (e == error.OutOfMemory) {
+                    any_oom = true;
+                    break;
+                };
+            }
+            if (any_oom) {
+                for (jobs) |*j| {
+                    j.release(store.gpa);
+                    j.err = null;
+                }
+                for (col_has_nulls) |*hn| hn.store(false, .monotonic);
+                cursor.store(0, .monotonic);
+                workers_buf[0].reset_mode = .free_all;
+                workers_buf[0].run();
+            }
+        }
 
         // If any job failed (decode error or OOM), unwind cleanly and let the disk path produce exact diagnostics.
         for (jobs) |*j| {
@@ -2331,4 +2357,127 @@ test "mem_stage: captureAggregatorRange gives back everything on OOM at every al
     }
     try t.expect(fail_index >= 12);
     try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+}
+
+test "mem_stage: tryLoadSimpleSelect has identical budget threshold across worker counts" {
+    const t = std.testing;
+    const test_scratch = @import("../test_scratch.zig");
+    const rg_rows: usize = 8192;
+    const n_rgs: usize = 4;
+
+    // 1. Canonical buildJobOrder places non-string columns before string columns in ascending (ci, ri) order.
+    const dummy_cols = [_]Column{
+        .{ .string = .{ .values = &.{} } },
+        .{ .i64 = .{ .values = &.{} } },
+        .{ .string = .{ .values = &.{} } },
+        .{ .f64 = .{ .values = &.{} } },
+    };
+    const order = try lane_load.buildJobOrder(t.allocator, &dummy_cols, 2);
+    defer t.allocator.free(order);
+    try t.expectEqualSlices(usize, &.{ 2, 3, 6, 7, 0, 1, 4, 5 }, order);
+
+    // 2. Write a 4-RG Parquet file with nullable STRING col BEFORE nullable INT64 col.
+    var build_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer build_arena.deinit();
+    const ba = build_arena.allocator();
+
+    const s_vals = try ba.alloc([]const u8, rg_rows);
+    const s_defs = try ba.alloc(u32, rg_rows);
+    const i_vals = try ba.alloc(i64, rg_rows);
+    const i_defs = try ba.alloc(u32, rg_rows);
+    for (0..rg_rows) |r| {
+        const is_null = (r % 17 == 0);
+        s_defs[r] = if (is_null) 0 else 1;
+        s_vals[r] = if (is_null) "" else try std.fmt.allocPrint(ba, "str_{d:05}", .{r});
+        i_defs[r] = if (r % 13 == 0) 0 else 1;
+        i_vals[r] = if (r % 13 == 0) 0 else @intCast(r * 5 + 3);
+    }
+    const chunk_cols = [_]expr_agg.OutputCol{
+        .{
+            .name = "s",
+            .col = .{ .string = .{ .values = s_vals, .def_levels = s_defs, .max_def = 1, .has_nulls = true } },
+            .parquet_type = .BYTE_ARRAY,
+            .nullable = true,
+            .logical_type = .{ .STRING = .{} },
+            .converted_type = .UTF8,
+        },
+        .{
+            .name = "x",
+            .col = .{ .i64 = .{ .values = i_vals, .def_levels = i_defs, .max_def = 1, .has_nulls = true } },
+            .parquet_type = .INT64,
+            .nullable = true,
+        },
+    };
+
+    var msink: streaming.MemorySink = .{ .arena = ba };
+    var pfile = try consumer.AggregateFile.init(ba, msink.sink());
+    defer pfile.deinit();
+    for (0..n_rgs) |_| {
+        try pfile.append(&chunk_cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try pfile.finish(&chunk_cols);
+
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(ba, "{s}/detmem_4rg.parquet", .{tmp.path});
+    {
+        const f = try std.Io.Dir.cwd().createFile(t.io, path, .{});
+        defer f.close(t.io);
+        try f.writeStreamingAll(t.io, msink.buffer.items);
+    }
+
+    const tryAt = struct {
+        fn run(fpath: []const u8, limit: usize, tw: usize) !bool {
+            var store = Store.init(t.allocator, limit);
+            defer store.deinit();
+            const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+            const ok = try tryLoadSimpleSelect(ctx, &store, "t.parquet", .{ .inputs = &.{fpath} }, tw);
+            try t.expectEqual(ok, store.tables.count() == 1);
+            if (!ok) {
+                try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+                return false;
+            }
+            const tbl = store.get("t.parquet").?;
+            try t.expectEqual(rg_rows * n_rgs, tbl.rows);
+            try t.expectEqual(@as(i64, 8), tbl.cols[1].i64.values[1]);
+            try t.expectEqualStrings("str_00001", tbl.cols[0].string.values[1]);
+            store.remove("t.parquet");
+            try t.expectEqual(@as(usize, 0), store.budget.used.load(.monotonic));
+            return true;
+        }
+    }.run;
+
+    var lo: usize = 0;
+    var hi: usize = 32 << 20;
+    while (lo + 1024 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (try tryAt(path, mid, 1)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    const min_j1 = hi;
+    try t.expect(min_j1 > 64 * 1024);
+
+    // Threshold around the exact cliff must match across -j 1, 2, 4, 8 (and generous budgets where parallel headroom collides).
+    const test_limits = [_]usize{
+        min_j1 - 64 * 1024,
+        min_j1 - 16 * 1024,
+        min_j1 - 1024,
+        min_j1,
+        min_j1 + 32 * 1024,
+        min_j1 + 256 * 1024,
+        min_j1 + 2 * 1024 * 1024,
+        min_j1 + 8 * 1024 * 1024,
+    };
+    for (test_limits) |lim| {
+        const want = try tryAt(path, lim, 1);
+        for ([_]usize{ 2, 4, 8 }) |tw| {
+            const got = try tryAt(path, lim, tw);
+            try t.expectEqual(want, got);
+        }
+    }
+    try t.expect(!(try tryAt(path, min_j1 - 64 * 1024, 4)));
+    try t.expect(try tryAt(path, min_j1, 4));
 }

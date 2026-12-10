@@ -115,7 +115,7 @@ pub fn run(
     }
     defer for (scratch) |*r| r.region.deinit();
     const slots = try arena.alloc(Slot, p.jobs.len);
-    for (slots) |*s| s.* = .{ .charged = .{ .child = ctx.gpa, .budget = &ledger, .grow_in_place = false } };
+    for (slots) |*s| s.* = .{ .charged = .{ .child = ctx.gpa, .budget = &ledger } };
     // Twice the producers: one row group each being decoded, one each decoded and waiting for the writer.
     var window: std.Io.Semaphore = .{ .permits = @min(p.jobs.len, 2 * producers) };
     var completions: std.Io.Semaphore = .{ .permits = 0 };

@@ -1673,7 +1673,7 @@ fn prepareAggregateWithMetas(
             (decision.strategy == .plain_hash or decision.strategy == .partitioned_hash))
         {
             var quote_budget: core_memory.SharedBudget = .{ .limit = args.max_memory };
-            var quote_charge: core_memory.Charged = .{ .child = gpa, .budget = args.ledger orelse &quote_budget, .grow_in_place = false };
+            var quote_charge: core_memory.Charged = .{ .child = gpa, .budget = args.ledger orelse &quote_budget };
             var quote_arena = std.heap.ArenaAllocator.init(quote_charge.allocator());
             defer quote_arena.deinit();
             if (splitRowGroups(quote_arena.allocator(), args, metas, &plan, work_items.items, @min(requested, by_bytes)) catch null) |split| {
@@ -1722,7 +1722,7 @@ fn prepareAggregateWithMetas(
     defer if (args.failure_probe) |p| p.releaseStream();
     // Header walks and dictionary backing are charged to the plan, and released only after every range joins.
     // Optional-plan refusal never poisons worker decode allocators or changes the established fallback.
-    var subgroup_charge: core_memory.Charged = .{ .child = gpa, .budget = group_budget, .grow_in_place = false };
+    var subgroup_charge: core_memory.Charged = .{ .child = gpa, .budget = group_budget };
     var subgroup_arena = std.heap.ArenaAllocator.init(subgroup_charge.allocator());
     defer subgroup_arena.deinit();
     var worker_work = work_items.items;
@@ -2720,7 +2720,7 @@ const RankedPhase = struct {
         p.budget = .{ .limit = limit, .parent = parent };
         p.charged = .{ .child = gpa, .budget = &p.budget };
         p.arena_budget = .{ .limit = limit, .parent = parent };
-        p.arena_charged = .{ .child = gpa, .budget = &p.arena_budget, .grow_in_place = false };
+        p.arena_charged = .{ .child = gpa, .budget = &p.arena_budget };
         p.arena = .init(p.arena_charged.allocator());
     }
 

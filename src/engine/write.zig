@@ -553,7 +553,7 @@ const WriteRows = struct {
     }
 
     fn coalesceSources(self: *WriteRows) !void {
-        var charged: core_memory.Charged = .{ .child = self.ctx.gpa, .budget = self.ledger, .grow_in_place = false };
+        var charged: core_memory.Charged = .{ .child = self.ctx.gpa, .budget = self.ledger };
         const parent = charged.allocator();
         var kept: ?[]usize = null;
         defer if (kept) |k| parent.free(k);
@@ -821,7 +821,7 @@ const WriteRows = struct {
 
                 // The write's ledger (`runWriteOver`), past each producer's first huge page.
                 const ledger = self.ledger;
-                var memory: core_memory.Charged = .{ .child = self.ctx.gpa, .budget = ledger, .grow_in_place = false };
+                var memory: core_memory.Charged = .{ .child = self.ctx.gpa, .budget = ledger };
                 var slicing: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = ledger };
                 var lean_ledger: core_memory.SharedBudget = .{ .limit = core_memory.lean_decode };
                 var lean: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &lean_ledger };

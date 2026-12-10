@@ -70,7 +70,7 @@ pub fn prepare(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     var ledger: memory.SharedBudget = .{ .limit = args.max_memory };
     // Blocks, never grown in place: the footers' parse then refuses at the same file on one thread, after a refused
     // parse on several (`parallelMetas`), and on any platform.
-    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger, .grow_in_place = false };
+    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
     return prepareOver(ctx, args, result_limit, version, charged.allocator(), &ledger) catch |err| return charged.refusal(err);
 }
 
@@ -352,7 +352,7 @@ fn keyFile(ctx: types.Context, a: std.mem.Allocator, args: types.QueryArgs, path
 /// The existing Lambda preparation seam carries footer-derived physical selections, never exchanged rows.
 pub fn prepareAligned(ctx: types.Context, args: types.QueryArgs, join: syntax.Join, workers: usize, result_limit: usize) ![]u8 {
     var ledger: memory.SharedBudget = .{ .limit = args.max_memory };
-    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger, .grow_in_place = false };
+    var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
     var state = std.heap.ArenaAllocator.init(charged.allocator());
     defer state.deinit();
     const a = state.allocator();

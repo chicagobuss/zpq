@@ -677,12 +677,12 @@ pub const Charged = struct {
     refused: std.atomic.Value(bool) = .init(false),
     /// Set by the first draw, and kept: whether this allocator has held any of the budget.
     drew: std.atomic.Value(bool) = .init(false),
-    /// False under an arena whose refusals must depend only on what it is asked for: the arena then takes a new block
-    /// where it would have grown its newest one in place. Whether `child` can grow a block in place depends on what it
-    /// allocated before (a bucketing allocator grows one only while nothing follows it in its bucket), and a grown
-    /// block sizes the arena's next one, so the same parse could draw differently from run to run and be refused at a
-    /// different file.
-    grow_in_place: bool = true,
+    /// Default false so arenas and ArrayLists draw the same peak bytes regardless of child allocator heap
+    /// history (`resize` declines growth in place; `remap` transiently charges the full replacement size `old + new`
+    /// and releases `old` on success so peak draw and budget refusal match a fallback `alloc + copy + free` while
+    /// preserving zero-copy `mremap` and in-place `realloc`). Callers that do not require heap-history
+    /// independence may opt in with `.grow_in_place = true`.
+    grow_in_place: bool = false,
 
     pub fn allocator(self: *Charged) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -724,7 +724,24 @@ pub const Charged = struct {
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
         const self: *Charged = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len and !self.take(new_len - memory.len)) return null;
+        if (new_len > memory.len) {
+            if (!self.grow_in_place) {
+                // Charge the full replacement allocation (`old + new` live concurrently) before remapping, then
+                // release `old` on success (or `new` on decline). Peak draw and budget refusal match a fallback
+                // `alloc(new) + copy + free(old)` regardless of child heap history, while preserving zero-copy
+                // `mremap` and in-place `realloc`. Use `drawExact` (not `take`) so a decline here leaves
+                // `refused` to the caller's fallback `alloc(new)`.
+                if (self.budget.drawExact(new_len) == null) return null;
+                if (!self.drew.load(.monotonic)) self.drew.store(true, .monotonic);
+                const p = self.child.rawRemap(memory, alignment, new_len, ret) orelse {
+                    self.budget.release(new_len);
+                    return null;
+                };
+                self.budget.release(memory.len);
+                return p;
+            }
+            if (!self.take(new_len - memory.len)) return null;
+        }
         const p = self.child.rawRemap(memory, alignment, new_len, ret) orelse {
             if (new_len > memory.len) self.budget.release(new_len - memory.len);
             return null;
@@ -770,7 +787,7 @@ test "an arena over Charged without growth in place draws the same whatever its 
     for (&peaks, 0..) |*peak, i| {
         var fixed: std.heap.FixedBufferAllocator = .init(buf);
         var budget: SharedBudget = .{ .limit = std.math.maxInt(usize) };
-        var c: Charged = .{ .child = if (i == 0) fixed.allocator() else std.heap.page_allocator, .budget = &budget, .grow_in_place = false };
+        var c: Charged = .{ .child = if (i == 0) fixed.allocator() else std.heap.page_allocator, .budget = &budget };
         var arena = std.heap.ArenaAllocator.init(c.allocator());
         for (0..400) |k| _ = try arena.allocator().alloc(u8, 64 + k * 37 % 3000);
         arena.deinit();
@@ -778,6 +795,66 @@ test "an arena over Charged without growth in place draws the same whatever its 
         peak.* = budget.peak.load(.monotonic);
     }
     try std.testing.expectEqual(peaks[0], peaks[1]);
+}
+
+test "ArrayList over Charged draws identical peak bytes over fresh and fragmented allocators" {
+    const H = struct {
+        const Outcome = struct {
+            peak: usize,
+            kept_ptr: bool,
+        };
+
+        fn growArrayList(buf: []u8, limit: usize, grow_in_place_override: ?bool, fragmented: bool) !Outcome {
+            var fixed: std.heap.FixedBufferAllocator = .init(buf);
+            var budget: SharedBudget = .{ .limit = limit };
+            var c: Charged = .{ .child = fixed.allocator(), .budget = &budget };
+            if (grow_in_place_override) |g| c.grow_in_place = g;
+            const a = c.allocator();
+            var list: std.ArrayList(u64) = .empty;
+            defer list.deinit(a);
+            var prev_cap: usize = 0;
+            var first_ptr: ?[*]u64 = null;
+            var kept_ptr = true;
+            for (0..4096) |i| {
+                list.append(a, @intCast(i)) catch |err| return c.refusal(err);
+                if (first_ptr == null) first_ptr = list.items.ptr;
+                if (list.items.ptr != first_ptr.?) kept_ptr = false;
+                if (fragmented and list.capacity != prev_cap) {
+                    prev_cap = list.capacity;
+                    _ = try fixed.allocator().alloc(u8, 1);
+                }
+            }
+            list.deinit(a);
+            list = .empty;
+            try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            return .{ .peak = budget.peak.load(.monotonic), .kept_ptr = kept_ptr };
+        }
+    };
+    const buf = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(buf);
+
+    const fresh = try H.growArrayList(buf, std.math.maxInt(usize), null, false);
+    const frag = try H.growArrayList(buf, std.math.maxInt(usize), null, true);
+    // Fresh child still remapped in place (`kept_ptr == true`), yet both drew the exact same peak (`old + new`).
+    try std.testing.expect(fresh.kept_ptr);
+    try std.testing.expect(!frag.kept_ptr);
+    try std.testing.expectEqual(frag.peak, fresh.peak);
+
+    const false_fresh = try H.growArrayList(buf, std.math.maxInt(usize), false, false);
+    const false_frag = try H.growArrayList(buf, std.math.maxInt(usize), false, true);
+    try std.testing.expectEqual(false_frag.peak, false_fresh.peak);
+
+    try std.testing.expectError(error.ExceededMemoryBudget, H.growArrayList(buf, frag.peak - 1, null, false));
+    try std.testing.expectError(error.ExceededMemoryBudget, H.growArrayList(buf, frag.peak - 1, null, true));
+    const exact_fresh = try H.growArrayList(buf, frag.peak, null, false);
+    const exact_frag = try H.growArrayList(buf, frag.peak, null, true);
+    try std.testing.expectEqual(frag.peak, exact_fresh.peak);
+    try std.testing.expectEqual(frag.peak, exact_frag.peak);
+
+    // Explicit opt-in `.grow_in_place = true` draws only the delta on in-place remap.
+    const opt_in = try H.growArrayList(buf, std.math.maxInt(usize), true, false);
+    try std.testing.expect(opt_in.kept_ptr);
+    try std.testing.expect(opt_in.peak < frag.peak);
 }
 
 test "Charged gives back the draw when its child fails" {

@@ -29,7 +29,7 @@ pub fn isCoordinator(a: std.mem.Allocator, body: []const u8) bool {
 
 pub fn handle(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool: *invoke.Pool, body: []const u8) ![]u8 {
     var budget: memory.SharedBudget = .{ .limit = 512 << 20 };
-    var charged: memory.Charged = .{ .child = gpa, .budget = &budget, .grow_in_place = false };
+    var charged: memory.Charged = .{ .child = gpa, .budget = &budget };
     return handleOver(io, gpa, env, pool, body, charged.allocator()) catch |err| return charged.refusal(err);
 }
 fn handleOver(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ, pool: *invoke.Pool, body: []const u8, backing: std.mem.Allocator) ![]u8 {

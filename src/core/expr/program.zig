@@ -1668,7 +1668,7 @@ pub fn attach(
         }
         break :blk &private;
     };
-    var charged: memory.Charged = .{ .child = opts.scratch orelse arena, .budget = budget, .grow_in_place = false };
+    var charged: memory.Charged = .{ .child = opts.scratch orelse arena, .budget = budget };
     var scratch = std.heap.ArenaAllocator.init(charged.allocator());
     defer scratch.deinit();
     var verify = std.heap.ArenaAllocator.init(opts.check_scratch);

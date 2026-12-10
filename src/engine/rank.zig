@@ -157,7 +157,7 @@ pub const TopRows = struct {
         const mem = try gpa.create(Mem);
         errdefer gpa.destroy(mem);
         mem.* = .{ .ledger = .{ .limit = @max(limit, decode_floor) }, .charged = undefined };
-        mem.charged = .{ .child = gpa, .budget = &mem.ledger, .grow_in_place = false };
+        mem.charged = .{ .child = gpa, .budget = &mem.ledger };
         const store_arena = try gpa.create(std.heap.ArenaAllocator);
         store_arena.* = .init(mem.allocator());
         errdefer {
@@ -1941,7 +1941,7 @@ const GatherTask = struct {
         // The column's decode (its scratch, a page, a byte-array dictionary and a run of rows) draws from the
         // reservation before it is allocated, as the heaps and the gathered values do: runners decoding at once
         // held a page or a dictionary each past it. Refused, the gather fails, and the query ranks serially.
-        var decode: core_memory.Charged = .{ .child = t.mem.gpa, .budget = &t.mem.res.ledger, .grow_in_place = false };
+        var decode: core_memory.Charged = .{ .child = t.mem.gpa, .budget = &t.mem.res.ledger };
         (if (t.whole) t.readWhole(decode.allocator()) else t.read(decode.allocator())) catch |e| {
             t.err = decode.refusal(e);
         };
@@ -2282,7 +2282,7 @@ const RankRun = struct {
         if (forced_run) {
             const bound = try mem.alloc(BoundKey, s.keys.len);
             const fixed = try mem.alloc(FixedColMeta, s.keys.len);
-            var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger, .grow_in_place = false };
+            var charged: core_memory.Charged = .{ .child = mem.gpa, .budget = &mem.res.ledger };
             var temporary = std.heap.ArenaAllocator.init(charged.allocator());
             defer temporary.deinit();
             const req_all = temporary.allocator().alloc(bool, s.keys.len) catch return error.ExceededMemoryBudget;

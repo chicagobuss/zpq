@@ -934,10 +934,10 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
     // Whether `gpa` can grow a block in place depends on what it allocated before, and the stores' arenas size their next
     // block by what they grew, so a build near its budget drew differently from one run to the next: a refusal that
     // varied with the heap's history, and across the modes of one test.
-    p.charge = .{ .child = gpa, .budget = ledger, .grow_in_place = false };
+    p.charge = .{ .child = gpa, .budget = ledger };
     p.replica_limit = args.replicated_join_limit;
     p.replica_budget = .{ .limit = args.replicated_join_limit orelse ledger.limit, .parent = ledger };
-    p.replica_charge = .{ .child = gpa, .budget = &p.replica_budget, .grow_in_place = false };
+    p.replica_charge = .{ .child = gpa, .budget = &p.replica_budget };
     const retained = if (p.replica_limit != null) p.replica_charge.allocator() else p.charge.allocator();
     // No group-join exists before the probe binds.
     errdefer p.releaseBuilds();

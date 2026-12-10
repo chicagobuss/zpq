@@ -614,7 +614,7 @@ fn foldOnce(
     t.read_ns = @intCast(nowMonoNs() - t_open);
     var ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     defer if (args.profiler) |pr| pr.noteLedger(ledger.peak.load(.monotonic), args.max_memory);
-    var scratch_charge: core_memory.Charged = .{ .child = gpa, .budget = &ledger, .grow_in_place = false };
+    var scratch_charge: core_memory.Charged = .{ .child = gpa, .budget = &ledger };
     var winners: expr_agg.WinnerCharge = .{ .ledger = &ledger };
 
     var source = try Source.init(pass, p, chunk);

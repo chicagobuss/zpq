@@ -1163,7 +1163,7 @@ const TypedStorage = struct {
     arena: std.heap.ArenaAllocator,
 
     fn init(self: *TypedStorage, backing: std.mem.Allocator, ledger: *zpq.core.memory.SharedBudget) void {
-        self.charged = .{ .child = backing, .budget = ledger, .grow_in_place = false };
+        self.charged = .{ .child = backing, .budget = ledger };
         self.arena = std.heap.ArenaAllocator.init(self.charged.allocator());
     }
 

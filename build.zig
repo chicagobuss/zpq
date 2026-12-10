@@ -206,6 +206,9 @@ fn addCrossMacos(b: *std.Build, cfg: Config) void {
         var mac = cfg;
         mac.target = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic(triple));
         const a = artifacts(b, mac, .ReleaseSafe);
+        // Type-check only (no binary emitted, no LLVM codegen); clear codegen max_rss declarations so low-RAM hosts can run it.
+        a.check.step.max_rss = 0;
+        a.unit_tests[0].exe.step.max_rss = 0;
         step.dependOn(&b.addExecutable(.{ .name = "zpq", .root_module = a.cli.root_module }).step);
         step.dependOn(&a.check.step);
         step.dependOn(&a.unit_tests[0].exe.step);
@@ -475,6 +478,7 @@ const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 10.1, .aarch64 
 const mem_fuzz_tests = mem_core_tests;
 const mem_fanout: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 } };
 const mem_units_core = mem_core_tests;
+// Borrowed provisional ReleaseSafe unit-test bounds (used only with -Dunits-optimize=ReleaseSafe).
 const mem_units_lambda = mem_lambda;
 const mem_units_cli = mem_cli;
 const mem_units_service = mem_libzpq_shared;
@@ -502,7 +506,6 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     const Tier = enum { edit, commit, full };
     const tier = b.option(Tier, "tier", "Gate to run with `check`: edit, commit (default) or full") orelse .commit;
     const shard = b.option([]const u8, "shard", "Run one full-tier shard of tools/check/shards.json");
-    const full_safe_cli = b.option(bool, "full-safe-cli", "Build a separate ReleaseSafe CLI for full-tier fanout-self instead of sharing the ReleaseFast CLI") orelse false;
     const UnitsOptimize = enum { Debug, ReleaseSafe };
     const units_optimize = b.option(UnitsOptimize, "units-optimize", "Mode of the full tier's unit tests (default Debug)") orelse .Debug;
     const home = b.graph.environ_map.get("HOME") orelse "";
@@ -524,8 +527,8 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     opt_cfg.strip = strip_opt;
     const fast = artifacts(b, opt_cfg, .ReleaseFast);
     var safe_cfg = opt_cfg;
-    // Fanout compares the child CLI's answers: share fast.cli in commit and full unless -Dfull-safe-cli=true.
-    if (tier == .commit or (tier == .full and !full_safe_cli)) safe_cfg.fanout_cli = fast.cli;
+    // The full tier and standalone test-fanout exercise a ReleaseSafe CLI; the commit tier shares fast.cli.
+    if (tier == .commit) safe_cfg.fanout_cli = fast.cli;
     const safe = artifacts(b, safe_cfg, .ReleaseSafe);
     const runner = safe.check;
     const dir = "zig-out/receipts";

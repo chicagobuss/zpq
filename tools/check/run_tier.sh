@@ -31,6 +31,27 @@ detect_cgroup_maxrss() {
         fi
     fi
 
+    if [[ -z $min_limit && -r /proc/self/cgroup ]]; then
+        local v1_path
+        v1_path=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }' /proc/self/cgroup)
+        if [[ -n $v1_path ]]; then
+            local p="/sys/fs/cgroup/memory${v1_path}"
+            while true; do
+                if [[ -r "$p/memory.limit_in_bytes" ]]; then
+                    local val
+                    val=$(<"$p/memory.limit_in_bytes")
+                    if [[ $val =~ ^[0-9]+$ ]]; then
+                        if [[ -z $min_limit || $val -lt $min_limit ]]; then
+                            min_limit=$val
+                        fi
+                    fi
+                fi
+                [[ $p == "/sys/fs/cgroup/memory" || $p == "/" ]] && break
+                p=$(dirname "$p")
+            done
+        fi
+    fi
+
     if [[ -z $min_limit && -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
         local val
         val=$(</sys/fs/cgroup/memory/memory.limit_in_bytes)
@@ -58,7 +79,9 @@ detect_cgroup_maxrss() {
     else
         derived=$half
     fi
-    (( derived > 0 )) && echo "$derived"
+    if (( derived > 0 )); then
+        echo "$derived"
+    fi
 }
 
 if [[ ${1:-} == "--print-maxrss" ]]; then
@@ -69,6 +92,7 @@ fi
 has_maxrss=0
 for arg in "$@"; do
     case "$arg" in
+        --) break ;;
         --maxrss|--maxrss=*) has_maxrss=1; break ;;
     esac
 done
@@ -81,4 +105,7 @@ if (( ! has_maxrss )); then
     fi
 fi
 
-exec "${ZIG:-zig}" build "$@" "${extra_args[@]}"
+# Unquoted ZIG matches tests/libzpq/run.sh (allows a prefix such as "zpq-heavy zig").
+# Prepend --maxrss before "$@" so `run -- args` never swallows it; bash <=4.3-safe empty-array expansion.
+# shellcheck disable=SC2086
+exec ${ZIG:-zig} build ${extra_args[@]+"${extra_args[@]}"} "$@"

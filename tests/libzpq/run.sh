@@ -21,8 +21,10 @@ if [ -x tools/check/run_tier.sh ]; then
     MAXRSS_ARGS=(--maxrss "$maxrss")
   fi
 fi
-$ZIG build libzpq -Doptimize="$OPT" "${STRIP_ARGS[@]}" "${MAXRSS_ARGS[@]}" -j"$JOBS"
-$ZIG build -Doptimize="$OPT" "${STRIP_ARGS[@]}" "${MAXRSS_ARGS[@]}" -j"$JOBS" # the CLI and the Lambda the differential compares with
+# Prepend --maxrss and guard empty arrays for bash <=4.3 (macOS /bin/bash 3.2) under `set -u`.
+# Safe in full tier because libzpq is the final stage (no concurrent outer compiles).
+$ZIG build ${MAXRSS_ARGS[@]+"${MAXRSS_ARGS[@]}"} libzpq -Doptimize="$OPT" ${STRIP_ARGS[@]+"${STRIP_ARGS[@]}"} -j"$JOBS"
+$ZIG build ${MAXRSS_ARGS[@]+"${MAXRSS_ARGS[@]}"} -Doptimize="$OPT" ${STRIP_ARGS[@]+"${STRIP_ARGS[@]}"} -j"$JOBS" # the CLI and the Lambda the differential compares with
 lib=$PWD/zig-out/lib
 # LeakSanitizer is part of Linux's ASan only: macOS's refuses detect_leaks=1 and aborts. There the ASan run still
 # checks every access; leaks are checked on Linux.

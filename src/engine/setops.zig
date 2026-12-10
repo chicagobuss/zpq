@@ -465,9 +465,22 @@ fn writable(dir: []const u8) bool {
     return std.c.access(@ptrCast(&buf), std.c.W_OK | std.c.X_OK) == 0;
 }
 
-/// Make the scratch directory `dir`. One that cannot be made is `NoScratchDir`, which tells the user to set TMPDIR.
+/// Make the scratch directory `dir` exclusively at its leaf. One that cannot be made is `NoScratchDir`,
+/// which tells the user to set TMPDIR. Returns `error.PathAlreadyExists` if the leaf already exists.
 pub fn createScratch(io: std.Io, dir: []const u8) !void {
-    std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
+    const trimmed = std.mem.trimEnd(u8, dir, "/\\");
+    const leaf = if (trimmed.len == 0) dir else trimmed;
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(leaf)) |parent| {
+        if (parent.len > 0) {
+            cwd.createDirPath(io, parent) catch |err| {
+                const e: anyerror = err;
+                if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem) return error.NoScratchDir;
+                return err;
+            };
+        }
+    }
+    cwd.createDir(io, leaf, .default_dir) catch |err| {
         const e: anyerror = err;
         if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem) return error.NoScratchDir;
         return err;
@@ -563,13 +576,21 @@ pub fn makeScratchDir(
     quote_err_msg: []const u8,
     stager: Stager,
 ) ![]const u8 {
-    const dir = try scratchDirPath(arena, leaves, dir_hint, prefix);
-    if (std.mem.indexOfAny(u8, dir, "'*\"") != null) {
-        stager.say(quote_err_msg);
-        return error.BadArgs;
+    const max_attempts: usize = 8;
+    for (0..max_attempts) |attempt| {
+        const dir = try scratchDirPath(arena, leaves, dir_hint, prefix);
+        if (std.mem.indexOfAny(u8, dir, "'*\"") != null) {
+            stager.say(quote_err_msg);
+            return error.BadArgs;
+        }
+        if (stager.mem_store != null) return dir;
+        createScratch(io, dir) catch |err| {
+            if (err == error.PathAlreadyExists and attempt + 1 < max_attempts) continue;
+            return err;
+        };
+        return dir;
     }
-    if (stager.mem_store == null) try createScratch(io, dir);
-    return dir;
+    unreachable;
 }
 
 /// Run the combination `compound` writes and give the result to `stager.finish`.
@@ -849,4 +870,37 @@ test "preserve_required_i64 keeps non-nullable INT64 only when all unified sides
     const kinds = [_]Kind{.int};
     const reused = try state.prepareWith(ds_req, &kinds, k_both_req, null);
     try std.testing.expectEqualStrings("/tmp/a.parquet", reused.files[0]);
+}
+
+test "setops: createScratch rejects existing directory and makeScratchDir retries past EEXIST" {
+    if (comptime @import("builtin").os.tag == .windows) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const existing = try std.fmt.allocPrint(a, "{s}/existing", .{tmp.path});
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, existing);
+    try std.testing.expectError(error.PathAlreadyExists, createScratch(std.testing.io, existing));
+
+    const pid: u32 = @bitCast(std.posix.system.getpid());
+    const nonce = processNonce();
+    const base_seq = next_scratch_seq.load(.monotonic);
+    for (0..3) |off| {
+        const collide = try std.fmt.allocPrint(a, "{s}/.zpq-eexist-{d}-{x}-{d}", .{ tmp.path, pid, nonce, base_seq + off });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, collide);
+    }
+    const stager: Stager = .{ .ptr = undefined, .stage = undefined, .finish = undefined, .say = silent };
+    const created = try makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-eexist-", "quote err", stager);
+    const expected = try std.fmt.allocPrint(a, "{s}/.zpq-eexist-{d}-{x}-{d}", .{ tmp.path, pid, nonce, base_seq + 3 });
+    try std.testing.expectEqualStrings(expected, created);
+    try std.Io.Dir.cwd().access(std.testing.io, created, .{});
+
+    const exhaust_seq = next_scratch_seq.load(.monotonic);
+    for (0..8) |off| {
+        const collide = try std.fmt.allocPrint(a, "{s}/.zpq-eexist-{d}-{x}-{d}", .{ tmp.path, pid, nonce, exhaust_seq + off });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, collide);
+    }
+    try std.testing.expectError(error.PathAlreadyExists, makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-eexist-", "quote err", stager));
 }

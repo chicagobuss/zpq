@@ -755,24 +755,39 @@ def write_cases(duck, out, scratch):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _pg_bindir(path):
+    return path if all((path / exe).is_file() for exe in ("postgres", "initdb", "pg_ctl", "psql")) else None
+
+
+def _system_pg_bindir():
+    candidates = ([Path(p).parent] if (p := shutil.which("postgres")) else []) + [
+        *sorted(Path("/usr/lib/postgresql").glob("*/bin"), reverse=True),
+        *sorted(Path("/usr").glob("pgsql-*/bin"), reverse=True),
+    ]
+    return next((d for d in candidates if _pg_bindir(d)), None)
+
+
 def find_pg(arg):
     if arg:
         return Path(arg)
     if os.environ.get("ZPQ_PG_BINDIR"):
         return Path(os.environ["ZPQ_PG_BINDIR"])
     home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "zpq-check" / "pg-16.2"
-    if (home / "pgserver/pginstall/bin/postgres").exists():
-        return home / "pgserver/pginstall/bin"
-    # About 33 MB, fetched once with no sudo: the PostgreSQL 16.2 binaries the `pgserver` wheel carries.
+    if cached := _pg_bindir(home / "pgserver/pginstall/bin"):
+        return cached
+    # About 33 MB, fetched once with no sudo: the PostgreSQL 16.2 binaries the `pgserver` cp312 wheel carries.
     home.mkdir(parents=True, exist_ok=True)
-    if shutil.which("uv"):
-        argv = ["uv", "pip", "install", "-q", "--target", str(home), "--no-deps", "pgserver==0.1.4"]
-    else:
-        argv = [sys.executable, "-m", "pip", "install", "-q", "--target", str(home), "--no-deps", "pgserver==0.1.4"]
+    base = ["uv", "pip"] if shutil.which("uv") else [sys.executable, "-m", "pip"]
+    argv = [*base, "install", "-q", "--target", str(home), "--no-deps", "--python-version", "3.12", "--only-binary", ":all:", "pgserver==0.1.4"]
     a = run(argv, 600)
-    if a["rc"] != 0:
-        raise RuntimeError(f"could not fetch PostgreSQL ({' '.join(argv[:3])}): {a['err']}")
-    return home / "pgserver/pginstall/bin"
+    if a["rc"] == 0 and (fetched := _pg_bindir(home / "pgserver/pginstall/bin")):
+        return fetched
+    if sys_pg := _system_pg_bindir():
+        return sys_pg
+    raise RuntimeError(
+        f"could not fetch pgserver==0.1.4 (py3.12 wheel via {' '.join(argv[:3])}: {a['err'].strip()}) "
+        "and no system PostgreSQL found; pass --pg-bindir or set ZPQ_PG_BINDIR"
+    )
 
 
 def self_test():

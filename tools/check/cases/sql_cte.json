@@ -39,6 +39,10 @@
   {
    "name": "nat",
    "copy": "COPY (SELECT n::INTEGER AS n_nationkey, 'NATION' || n AS n_name, (n % 3)::INTEGER AS n_regionkey FROM range(0, 10) t(n)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "wc",
+   "path": "ci/fixtures/parquet/sql_windows_const.parquet"
   }
  ],
  "cases": [
@@ -3201,6 +3205,40 @@
     "error": "DuplicateOutputColumn",
     "diag": "more than once",
     "exit": 2
+   }
+  },
+  {
+   "id": "sql_cte:memory-of-a-constant-column",
+   "fixture": "wc",
+   "cli": [
+    "query",
+    "--query",
+    "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a",
+    "--max-memory",
+    "56M",
+    "--summary=json"
+   ],
+   "force": {
+    "ZPQ_STAGE_REWRITE": "0"
+   },
+   "axes": [
+    {
+     "jobs": 16
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 1
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a",
+    "stderr_has": [
+     "\"bytes_in\":0",
+     "\"row_groups_in\":1"
+    ]
    }
   }
  ]

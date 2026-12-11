@@ -2022,6 +2022,9 @@ fn loadTableParallel(
         spawnTasks(Worker, wbuf[0..funded_w], Worker.run);
 
         // Deterministic serial retry if parallel workers collided on budget headroom.
+        // This relies on `lane_load.decodeChunk` returning raw `error.OutOfMemory` (never
+        // mapped through `charged.refusal()` upstream); mapping it to `ExceededMemoryBudget`
+        // would silently disable the retry.
         if (funded_w > 1 or initial_reset != .free_all) {
             var any_oom = false;
             for (jobs) |*j| {

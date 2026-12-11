@@ -906,6 +906,9 @@ pub fn tryLoadSimpleSelect(
         spawnTasks(DecodeWorker, workers_buf[0..wcount], DecodeWorker.run);
 
         // Deterministic serial retry if parallel workers collided on budget headroom.
+        // This relies on `lane_load.decodeChunk` returning raw `error.OutOfMemory` (never
+        // mapped through `charged.refusal()` upstream); mapping it to `ExceededMemoryBudget`
+        // would silently disable the retry.
         if (wcount > 1 or initial_reset != .free_all) {
             var any_oom = false;
             for (jobs) |*j| {

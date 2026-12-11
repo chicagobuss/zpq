@@ -1225,6 +1225,33 @@
    }
   },
   {
+   "id": "sql_windows:memory-of-a-constant-column",
+   "fixture": "wc",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT x, row_number() OVER (ORDER BY x) AS r FROM '{fixture:wc}' ORDER BY r LIMIT 10",
+    "--max-memory",
+    "56M",
+    "--summary=json"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT x, row_number() OVER (ORDER BY x) AS r FROM '{fixture:wc}' ORDER BY r LIMIT 10"
+   }
+  },
+  {
    "id": "sql_windows:unsigned:order-by",
    "fixture": "wu",
    "cli": [

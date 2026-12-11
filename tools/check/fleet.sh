@@ -247,20 +247,15 @@ if [[ $full == 1 ]]; then
     busy_for[$h]=$(( ${busy_for[$h]} + 1 ))
     stages=$(shard_stages "$s")
     for st in $stages; do
-      env_prefix=""
       bin=zpq-${st#units-}-test; [[ $st == units-core ]] && bin=zpq-test
-      if [[ $st == units-core-hw0 ]]; then
-        bin=zpq-test
-        env_prefix="ZPQ_HW_L1D_BYTES=0 ZPQ_HW_L2_BYTES=0 ZPQ_HW_L3_BYTES=0 "
-      fi
-      ssh "$h" "cd .cache/zpq-fleet/check/common && ${env_prefix}../zig-out/bin/zpq-check stage --sha $sha --name $st \
+      ssh "$h" "cd .cache/zpq-fleet/check/common && ../zig-out/bin/zpq-check stage --sha $sha --name $st \
         --dir ../receipts --kind units --tier full -- ../zig-out/bin/$bin" >> "$W/log/units-$h" 2>&1 || true
       expect+=("$st")
     done
     rsync -a "$h:.cache/zpq-fleet/check/receipts/" "$R/" || true
     phase "$s on $h"
   done
-  for s in cases cases-2 cases-3 corpus clickbench os cpu deep libzpq; do
+  for s in units-core-hw0 cases cases-2 cases-3 corpus clickbench os cpu deep libzpq; do
     zig build check -Dtier=full -Dshard="$s" -j8 > "$W/log/shard-$s" 2>&1 || true
     expect+=($(shard_stages "$s"))
     phase "shard $s here"

@@ -423,7 +423,10 @@ pub fn narrowed(
     }
     if (taken.contains(.direct_hash_fold)) {
         next.direct_hash_fold = .off;
-        return next;
+        var rest = taken;
+        rest.remove(.direct_hash_fold);
+        rest.remove(.plain_rule);
+        if (rest.count() == 0) return next;
     }
     if (taken.contains(.ordered_parts)) {
         next.ordered_parts = false;
@@ -1222,11 +1225,9 @@ fn prepareAggregateWithMetas(
             t,
             &consumed_reads,
         )) |result| return result;
-        if (args.start_reads != null and consumed_reads) {
-            if (args.taken) |taken| {
-                taken.insert(.direct_hash_fold);
-                return error.ExceededMemoryBudget;
-            }
+        if (consumed_reads) {
+            if (args.taken) |taken| taken.insert(.direct_hash_fold);
+            if (args.start_reads != null) return error.ExceededMemoryBudget;
         }
     }
     // A grouped string key the direct fold admits asks its selector before owner_strings: keys that barely repeat fold
@@ -1575,10 +1576,11 @@ fn prepareAggregateWithMetas(
                 t,
                 &consumed_reads,
             )) |result| return result;
+            // Never re-run direct_hash_fold on `narrowed()` retries after a runtime decline/overrun.
+            if (args.taken) |taken| taken.insert(.direct_hash_fold);
             // If we released a pre-probed dense domain or consumed gated local reads before refusal/fallback,
             // replay cleanly with direct_hash_fold off and inputs rewound.
             if (dropped_domain or (args.start_reads != null and consumed_reads)) {
-                if (args.taken) |taken| taken.insert(.direct_hash_fold);
                 return error.ExceededMemoryBudget;
             }
         }

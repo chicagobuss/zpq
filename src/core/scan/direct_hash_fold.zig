@@ -2018,6 +2018,7 @@ const AnyWorkers = union(SpecKind) {
 const Phase2 = struct {
     slots: []MergedSlot,
     accs: []expr_agg.Accumulator,
+    key_bytes: []u8,
     flushes: u64,
     entries: u64,
     merge_workers: usize,
@@ -2128,22 +2129,23 @@ fn runPhase2(
     var n_groups: usize = 0;
     if (layout.keep_limit != null) {
         for (tasks) |t| for (t.heap.items.items) |item| try final_heap.offer(ca, item);
+        for (tasks) |*t| t.deinit();
         final_heap.cut();
         // At most `keep_limit` winners, once a query, under a total order (ties fall to the first ordinal): a heap
         // sort gives the same answer as pdq without a pdq instance, and its inlined comparator, per entry spec.
         std.sort.heap(S.Entry, final_heap.items.items, &final_heap, Heap.before);
         n_groups = final_heap.items.items.len;
-    } else for (part_groups) |g| {
-        n_groups += g.len;
+    } else {
+        for (tasks) |*t| t.deinit();
+        for (part_groups) |g| {
+            n_groups += g.len;
+        }
     }
 
-    const out: Phase2 = .{
-        .slots = try scratch.alloc(MergedSlot, n_groups),
-        .accs = try scratch.alloc(expr_agg.Accumulator, n_groups * layout.calls.len),
-        .flushes = flushes,
-        .entries = flushed_entries,
-        .merge_workers = merge_workers,
-    };
+    const out_slots = try ca.alloc(MergedSlot, n_groups);
+    errdefer ca.free(out_slots);
+    const out_accs = try ca.alloc(expr_agg.Accumulator, n_groups * layout.calls.len);
+    errdefer ca.free(out_accs);
     var key_len = n_groups * layout.key_stride_fixed;
     if (S.spills) {
         key_len = 0;
@@ -2152,7 +2154,16 @@ fn runPhase2(
             key_len += keyBytes(layout, e);
         };
     }
-    const key_bytes = try scratch.alloc(u8, key_len);
+    const key_bytes = try ca.alloc(u8, key_len);
+    errdefer ca.free(key_bytes);
+    const out: Phase2 = .{
+        .slots = out_slots,
+        .accs = out_accs,
+        .key_bytes = key_bytes,
+        .flushes = flushes,
+        .entries = flushed_entries,
+        .merge_workers = merge_workers,
+    };
     var key_at: usize = 0;
     const Emit = struct {
         fn groups(lay: *const Layout, o: Phase2, kb: []u8, at: *usize, start: usize, src: []const S.Entry) void {
@@ -2177,7 +2188,9 @@ fn runPhase2(
             ca.free(g.*);
             g.* = &.{};
         }
-        if (!args.unordered) try sortSlotsByFirst(scratch, out.slots, w_states.len);
+        workers.deinit();
+        if (!args.unordered) try sortSlotsByFirst(ca, out.slots, w_states.len);
+        return out;
     }
     workers.deinit();
     return out;
@@ -2372,6 +2385,8 @@ pub fn run(
     return out;
 }
 
+var test_run_attempts: std.atomic.Value(usize) = .init(0);
+
 fn runCharged(
     gpa: std.mem.Allocator,
     caller_arena: std.mem.Allocator,
@@ -2398,6 +2413,7 @@ fn runCharged(
     const scratch = scratch_arena.allocator();
 
     const layout = (try admit(scratch, args, metas, plan, work, calls, keys_opt, outputs_opt)) orelse return null;
+    if (@import("builtin").is_test) _ = test_run_attempts.fetchAdd(1, .monotonic);
     const keys = keys_opt.?;
     const outputs = outputs_opt.?;
     const is_f64 = layout.fast_mode.isFloatFast();
@@ -2476,6 +2492,9 @@ fn runCharged(
             if (args.direct_fold_serial) 1 else requested_workers,
         ),
     };
+    defer ca.free(merged.slots);
+    defer ca.free(merged.accs);
+    defer ca.free(merged.key_bytes);
     const total_flushes = merged.flushes;
     const total_entries_merged = merged.entries;
     const total_bytes_merged: u64 = total_entries_merged * @as(u64, entry_bytes);
@@ -2936,30 +2955,101 @@ fn classifyIncumbent(
     };
 }
 
+/// Per-row bytes `answerBytesParallel` + unshown column `reserved` draw for Phase 2b output.
+fn estimatedAnswerBytesPerRow(
+    layout: *const Layout,
+    outputs: []const BoundOutputColumn,
+    args: MultiAggArgs,
+    key_out: u64,
+) u64 {
+    const order = args.result_order;
+    const as_is = order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
+        order.hidden.len == 0;
+    const typed = args.typed_answer and as_is and layout.keep_limit == null;
+    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    const str_per_row: u64 = if (str_key) (std.mem.alignForward(u64, @max(@as(u64, 1), key_out), 16) +| 16) else 0;
+    if (!typed) {
+        const width: u64 = @max(outputs.len, args.result_width);
+        return width *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +| str_per_row;
+    }
+    var per_row: u64 = 0;
+    for (outputs) |out| {
+        per_row +|= @sizeOf(u32) + switch (out.source) {
+            .key => |k_idx| blk: {
+                if (layout.keys[k_idx].col.expr_type == .str or layout.keys[k_idx].col.expr_type == .dec) break :blk @as(u64, 16);
+                break :blk @as(u64, 8);
+            },
+            .agg => |a_idx| switch (layout.calls_raw[a_idx].func) {
+                .avg => if (layout.calls[a_idx].op == .avg_d) @as(u64, 24) else @as(u64, 16),
+                .sum => if (layout.calls[a_idx].op == .sum_d) @as(u64, 16) else @as(u64, 8),
+                else => @as(u64, 8),
+            },
+        };
+    }
+    return per_row +| str_per_row;
+}
+
+/// What one worker holds decoding its largest row group: every column the fold reads at its lane's width (a byte
+/// array as its bytes plus a slice a row), with a u32 definition level a row where the column is OPTIONAL.
+fn decodeBytes(metas: []const schema.FileMetaData, work: []const WorkItem) u64 {
+    var most: u64 = 0;
+    var walk: schema.LeafIterator = undefined;
+    for (work) |item| {
+        const meta = &metas[item.file];
+        const rg = &meta.row_groups.items[item.rg];
+        const rows: u64 = @intCast(@max(0, rg.num_rows));
+        var bytes: u64 = 0;
+        for (item.columns.read, 0..) |read, col| if (read and col < rg.columns.items.len) {
+            const cm = rg.columns.items[col].meta_data orelse continue;
+            const levels: u64 = if (meta.leafAt(col, &walk)) |leaf| (if (leaf.max_def != 0) rows *| 4 else 0) else 0;
+            bytes +|= levels +| switch (cm.type) {
+                .BOOLEAN => rows,
+                .INT32, .FLOAT => rows *| 4,
+                .INT64, .DOUBLE => rows *| 8,
+                .INT96 => rows *| 12,
+                .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => @as(u64, @intCast(@max(0, cm.total_uncompressed_size))) +| rows *| 16,
+            };
+        };
+        most = @max(most, bytes);
+    }
+    return most;
+}
+
+const LivePeakEstimate = struct {
+    peak: u64,
+    answer: u64,
+};
+
 /// `keys`: for string keys, the sampled per-row bytes the slab copies and the answer's keys take (zero bounds below).
 fn estimateLivePeakBytes(
     layout: *const Layout,
+    outputs: []const BoundOutputColumn,
+    args: MultiAggArgs,
     est_sel: u64,
     ndv_hi: u64,
     local_groups_per_row: f64,
     eff_workers: usize,
+    merge_req_workers: usize,
     rg_count: usize,
+    decode: u64,
     keys: struct { spill: f64 = 0, out: f64 = 0 },
-) u64 {
-    const sizes: struct { entry: u64, header: u64, node: u64, cap: u64, per_item: bool } = switch (specKind(layout)) {
+) LivePeakEstimate {
+    const sizes: struct { entry: u64, header: u64, node: u64, node_items: u64, cap: u64, per_item: bool, spills: bool } = switch (specKind(layout)) {
         inline else => |k| .{
             .entry = @sizeOf(Spec(k).Entry),
             .header = @sizeOf(Spec(k).Chunks),
             .node = @sizeOf(Spec(k).Chunks.Node),
+            .node_items = @typeInfo(@FieldType(Spec(k).Chunks.Node, "items")).array.len,
             .cap = Spec(k).localCap(),
             .per_item = Spec(k).flush_per_item,
+            .spills = Spec(k).spills,
         },
     };
     const entry_bytes = sizes.entry;
     const n_parts: u64 = partitionCount(layout.rows, @intCast(entry_bytes), layout.fast_mode.isFloatFast());
     const part_header_bytes = sizes.header;
 
-    // Worker local open-addressed tables + per-worker partition heads.
+    // Worker local open-addressed tables + per-worker partition heads inside `SlabPool` (64 KiB slabs).
     const cap = sizes.cap;
     const per_worker_table: u64 = cap * (entry_bytes + 2 * @sizeOf(u32)) + n_parts * part_header_bytes;
     const worker_tables_bytes: u64 = @as(u64, eff_workers) *| per_worker_table;
@@ -2971,29 +3061,53 @@ fn estimateLivePeakBytes(
         std.math.clamp(local_groups_per_row * 1.5, 0.15, 1.0);
     const est_partials_f: f64 = @as(f64, @floatFromInt(est_sel)) * emit_factor;
     const est_partials: u64 = @min(est_sel, @as(u64, @intFromFloat(@ceil(est_partials_f))));
-    const chunk_node_bytes = sizes.node;
-    // Per-item partials break chunk lists at every work item, so each row group may leave a tail node per partition.
+    // Partials sit in chunk nodes that `SlabPool` packs whole into 64 KiB slabs.
+    const node_charge: u64 = if (sizes.node >= slab_bytes) sizes.node else slab_bytes / (slab_bytes / sizes.node);
     const tail_nodes: u64 = if (sizes.per_item)
         @as(u64, rg_count) *| n_parts
     else
         @as(u64, eff_workers) *| n_parts;
     // Average half-full tail node plus 1 slab per worker.
-    const tail_overhead: u64 = (tail_nodes *| (chunk_node_bytes / 2)) +| (@as(u64, eff_workers) *| slab_bytes);
+    const tail_overhead: u64 = (tail_nodes *| (node_charge / 2)) +| (@as(u64, eff_workers) *| slab_bytes);
     const spilled: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(est_partials)) * keys.spill));
-    const partials_bytes: u64 = (est_partials *| entry_bytes) +| tail_overhead +| spilled;
+    const full_nodes: u64 = std.math.divCeil(u64, est_partials, sizes.node_items) catch unreachable;
+    const partials_bytes: u64 = (full_nodes *| node_charge) +| tail_overhead +| spilled;
 
-    // Concurrent Phase 1 decode buffers vs Phase 2 merge tables + materialized output groups.
-    const decode_headroom: u64 = @as(u64, eff_workers) *| (2 << 20);
-    const merge_workers: u64 = @min(@as(u64, eff_workers), n_parts);
-    const merge_tables_bytes: u64 = merge_workers *| mergeWorkerTableBytes(@intCast(entry_bytes), layout.keep_limit);
-    const key_out: u64 = @intFromFloat(@ceil(keys.out));
-    const output_groups_bytes: u64 = if (layout.keep_limit) |k|
-        (merge_workers +| 1) *| @as(u64, k) *| (entry_bytes +| key_out)
+    const decode_headroom: u64 = @as(u64, eff_workers) *| @max(2 << 20, decode);
+
+    // Phase 2 surviving groups & full phase envelope:
+    // Phase 1 scan -> Phase 2a merge tables & partial release -> Phase 2 emit -> Phase 2 sort -> Phase 2b answer build.
+    const est_groups: u64 = @min(est_partials, ndv_hi);
+    const n_kept: u64 = if (layout.keep_limit) |k| @min(est_groups, k) else est_groups;
+    const merge_workers: u64 = @min(@as(u64, @max(1, merge_req_workers)), n_parts);
+    const est_part_groups: u64 = std.math.divCeil(u64, est_groups, @max(1, n_parts)) catch est_groups;
+    const part_slots: u64 = @max(@as(u64, merge_init_slots), std.math.ceilPowerOfTwo(u64, est_part_groups *| 2) catch merge_init_slots);
+    const merge_table_bytes: u64 = part_slots *| @sizeOf(u32) +| (part_slots / 2) *| entry_bytes;
+    const grow_overlap: u64 = if (part_slots > merge_init_slots) merge_table_bytes / 2 else 0;
+    const heap_bytes: u64 = if (layout.keep_limit) |k| 2 *| @as(u64, k) *| entry_bytes else 0;
+    const merge_tables_bytes: u64 = merge_workers *| (merge_table_bytes +| grow_overlap +| heap_bytes);
+
+    const key_out: u64 = if (layout.key_stride_fixed != 0)
+        layout.key_stride_fixed
     else
-        @min(est_sel, ndv_hi) *| (entry_bytes +| key_out +| @sizeOf(MergedSlot) +|
-            (@as(u64, layout.calls.len) *| @sizeOf(expr_agg.Accumulator)));
+        @intFromFloat(@ceil(keys.out));
+    const part_groups_bytes: u64 = if (layout.keep_limit == null) est_groups *| entry_bytes else 0;
 
-    return worker_tables_bytes +| partials_bytes +| @max(decode_headroom, merge_tables_bytes +| output_groups_bytes);
+    const phase1_peak: u64 = worker_tables_bytes +| partials_bytes +| decode_headroom;
+    const phase2a_peak: u64 = worker_tables_bytes +| partials_bytes +| merge_tables_bytes +| part_groups_bytes;
+    const spills_retained: u64 = if (sizes.spills) (worker_tables_bytes +| partials_bytes) else 0;
+    const kept_entries: u64 = if (layout.keep_limit) |k| (2 *| @as(u64, k) *| entry_bytes) else part_groups_bytes;
+    const out_struct_bytes: u64 = n_kept *| (@sizeOf(MergedSlot) +| @as(u64, layout.calls.len) *| @sizeOf(expr_agg.Accumulator) +| key_out);
+    const phase2_emit_peak: u64 = spills_retained +| kept_entries +| out_struct_bytes;
+    const sort_scratch: u64 = if (!args.unordered and layout.keep_limit == null) n_kept *| @sizeOf(MergedSlot) else 0;
+    const phase2_sort_peak: u64 = out_struct_bytes +| sort_scratch;
+    const est_answer_charge: u64 = n_kept *| estimatedAnswerBytesPerRow(layout, outputs, args, key_out) +| outputNamesBytes(outputs);
+    const phase2b_peak: u64 = out_struct_bytes +| est_answer_charge;
+
+    return .{
+        .peak = @max(@max(phase1_peak, phase2a_peak), @max(@max(phase2_emit_peak, phase2_sort_peak), phase2b_peak)),
+        .answer = est_answer_charge,
+    };
 }
 
 fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
@@ -3050,9 +3164,10 @@ fn incumbentBytes(scan_plan: ScanPlan, layout: *const Layout) ?u64 {
     return if (scan_plan.dispatch.strategy == .plain_hash and !str_key) scan_plan.group_bytes else null;
 }
 
-fn peakFits(peak: u64, avail: u64, incumbent_state: ?u64) bool {
-    if (peak <= (avail *| 6) / 10) return true;
-    return peak <= avail and peak < (incumbent_state orelse 0);
+fn peakFits(est: LivePeakEstimate, avail: u64, incumbent_state: ?u64) bool {
+    if (est.peak <= (avail *| 6) / 10) return true;
+    const incumbent_peak = if (incumbent_state) |s| s +| est.answer else return false;
+    return est.peak +| est.peak / 64 <= avail and est.peak < incumbent_peak;
 }
 
 /// Auto route choice. An incumbent whose per-row state stays in cache keeps the query. Past cache, a probing
@@ -3146,9 +3261,12 @@ pub fn selectForAuto(
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
     const peak_workers: usize = if (dec.is_f64) 1 else eff_workers;
+    const peak_merge_workers: usize = if (dec.is_f64) 1 else requested_workers;
     const incumbent_state = incumbentBytes(scan_plan, &layout);
-    const min_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 0.15, peak_workers, work.len, .{});
-    dec.est_live_peak = min_peak;
+    const outputs = outputs_opt orelse return dec;
+    const decode = decodeBytes(metas, work);
+    const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
+    dec.est_live_peak = min_peak.peak;
     if (!peakFits(min_peak, avail, incumbent_state)) {
         dec.reason = "insufficient_headroom";
         return dec;
@@ -3163,9 +3281,9 @@ pub fn selectForAuto(
     } else true;
     const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (!dense_active and !str_key and readable) {
-        const worst = estimateLivePeakBytes(&layout, est_sel, ndv_hi, 1.0, peak_workers, work.len, .{});
+        const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, 1.0, peak_workers, peak_merge_workers, work.len, decode, .{});
         if (peakFits(worst, avail, incumbent_state)) {
-            dec.est_live_peak = worst;
+            dec.est_live_peak = worst.peak;
             dec.use_direct = true;
             dec.reason = "incumbent_exceeds_cache";
             return dec;
@@ -3215,11 +3333,11 @@ pub fn selectForAuto(
     }
 
     // Full live-peak funding check (worker tables + partitions + partials + merge peak), as `peakFits` funds it.
-    const est_peak = estimateLivePeakBytes(&layout, est_sel, ndv_hi, lg, peak_workers, work.len, .{
+    const est_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, lg, peak_workers, peak_merge_workers, work.len, decode, .{
         .spill = @as(f64, @floatFromInt(stats.spill_bytes)) / sampled,
         .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
     });
-    dec.est_live_peak = est_peak;
+    dec.est_live_peak = est_peak.peak;
     if (!peakFits(est_peak, avail, incumbent_state)) {
         dec.reason = "insufficient_headroom";
         return dec;
@@ -3875,12 +3993,15 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     args.max_memory = 1 << 30;
     args.ledger = &probe;
     const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
+    const worst_layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
+    const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
+    const worst_table = worst -| worst_est.answer;
     // Only a plain table spends what `group_bytes` prices; a sketch's few cells keep the margin.
     const Margin = struct { incumbent: ?u64, reason: []const u8, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
     for ([_]Margin{
         .{ .incumbent = null, .reason = "insufficient_headroom" },
-        .{ .incumbent = worst, .reason = "insufficient_headroom" },
-        .{ .incumbent = worst + 1, .reason = "incumbent_exceeds_cache" },
+        .{ .incumbent = worst_table, .reason = "insufficient_headroom" },
+        .{ .incumbent = worst_table + 1, .reason = "incumbent_exceeds_cache" },
         .{ .incumbent = worst *| 1000, .reason = "insufficient_headroom", .strategy = .sketch },
     }) |c| {
         var budget: core_memory.SharedBudget = .{ .limit = worst / 3 * 4 };
@@ -4569,4 +4690,315 @@ test "direct_hash_fold: a union read for the fold alone stops past its cache bou
     // Two keys bound no entries, so a limit would skip their union: it runs whole and keeps the incumbent.
     const pair = try fold(a, aa, false, "k, k2");
     try testing.expect(pair.complete and !pair.direct);
+}
+
+test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 1.02x across kinds, LIMIT/no-LIMIT, and -j1/4/16" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 8 row groups × 4096 rows = 32,768 rows with ~8192 unique keys (plus 2-key and long string keys)
+    // so partials flush cleanly, Phase 2 merges and outputs both LIMIT 20 and full no-LIMIT answers.
+    const n_rgs = 8;
+    const rg_rows = 4096;
+    const total_rows = n_rgs * rg_rows;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "kn", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "k2", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = &.{} } } },
+        .{ .name = "v1", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v2", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v3", .parquet_type = .INT32, .nullable = false, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "v4", .parquet_type = .INT32, .nullable = true, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "bw", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "bw2", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "d1", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{ .name = "d2", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{ .name = "d3", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{ .name = "d4", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{ .name = "d5", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+    };
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    for (0..n_rgs) |ri| {
+        const k = try a.alloc(i64, rg_rows);
+        const kn = try a.alloc(i64, rg_rows);
+        const kn_def = try a.alloc(u32, rg_rows);
+        const k2 = try a.alloc(i64, rg_rows);
+        const k2_def = try a.alloc(u32, rg_rows);
+        const s = try a.alloc([]const u8, rg_rows);
+        const s_def = try a.alloc(u32, rg_rows);
+        const v1 = try a.alloc(i64, rg_rows);
+        const v2 = try a.alloc(i64, rg_rows);
+        const v2_def = try a.alloc(u32, rg_rows);
+        const v3 = try a.alloc(i32, rg_rows);
+        const v4 = try a.alloc(i32, rg_rows);
+        const v4_def = try a.alloc(u32, rg_rows);
+        const bw = try a.alloc(i64, rg_rows);
+        const bw2 = try a.alloc(i64, rg_rows);
+        const d1 = try a.alloc(f64, rg_rows);
+        const d2 = try a.alloc(f64, rg_rows);
+        const d2_def = try a.alloc(u32, rg_rows);
+        const d3 = try a.alloc(f64, rg_rows);
+        const d4 = try a.alloc(f64, rg_rows);
+        const d4_def = try a.alloc(u32, rg_rows);
+        const d5 = try a.alloc(f64, rg_rows);
+        for (0..rg_rows) |j| {
+            const idx = ri * rg_rows + j;
+            const grp = (idx *% 2654435761) % 8192;
+            k[j] = @intCast(grp);
+            kn[j] = @intCast(grp);
+            kn_def[j] = @intFromBool(idx % 97 != 0);
+            k2[j] = @intCast(grp % 31);
+            k2_def[j] = @intFromBool(idx % 89 != 0);
+            s[j] = try std.fmt.allocPrint(a, "spilled-fold-key-{d:0>12}-tail", .{grp});
+            s_def[j] = @intFromBool(idx % 101 != 0);
+            v1[j] = @as(i64, @intCast(idx % 200)) - 50;
+            v2[j] = @as(i64, @intCast(idx % 300)) - 100;
+            v2_def[j] = @intFromBool(idx % 11 != 0);
+            v3[j] = @as(i32, @intCast(idx % 150)) - 25;
+            v4[j] = @as(i32, @intCast(idx % 175)) - 75;
+            v4_def[j] = @intFromBool(idx % 13 != 0);
+            bw[j] = (@as(i64, 1) << 62) / @as(i64, rg_rows) + @as(i64, @intCast(idx % 7));
+            bw2[j] = (@as(i64, 1) << 62) / @as(i64, rg_rows) + @as(i64, @intCast(idx % 5));
+            d1[j] = @as(f64, @floatFromInt(idx % 97)) * 0.25;
+            d2[j] = @as(f64, @floatFromInt(idx % 83)) * 0.5;
+            d2_def[j] = @intFromBool(idx % 7 != 0);
+            d3[j] = @as(f64, @floatFromInt(idx % 71)) * 0.125;
+            d4[j] = @as(f64, @floatFromInt(idx % 59)) * 0.75;
+            d4_def[j] = @intFromBool(idx % 17 != 0);
+            d5[j] = @as(f64, @floatFromInt(idx % 43)) * 0.25;
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k } };
+        cols[1].col = .{ .i64 = .{ .values = kn, .def_levels = kn_def, .max_def = 1 } };
+        cols[2].col = .{ .i64 = .{ .values = k2, .def_levels = k2_def, .max_def = 1 } };
+        cols[3].col = .{ .string = .{ .values = s, .def_levels = s_def, .max_def = 1 } };
+        cols[4].col = .{ .i64 = .{ .values = v1 } };
+        cols[5].col = .{ .i64 = .{ .values = v2, .def_levels = v2_def, .max_def = 1 } };
+        cols[6].col = .{ .i32 = .{ .values = v3 } };
+        cols[7].col = .{ .i32 = .{ .values = v4, .def_levels = v4_def, .max_def = 1 } };
+        cols[8].col = .{ .i64 = .{ .values = bw } };
+        cols[9].col = .{ .i64 = .{ .values = bw2 } };
+        cols[10].col = .{ .f64 = .{ .values = d1 } };
+        cols[11].col = .{ .f64 = .{ .values = d2, .def_levels = d2_def, .max_def = 1 } };
+        cols[12].col = .{ .f64 = .{ .values = d3 } };
+        cols[13].col = .{ .f64 = .{ .values = d4, .def_levels = d4_def, .max_def = 1 } };
+        cols[14].col = .{ .f64 = .{ .values = d5 } };
+        try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const meta = try metadata.open(a, sink.buffer.items);
+    const inputs = [_]types.Input{.{ .name = "envelope.parquet", .bytes = sink.buffer.items }};
+
+    const Case = struct { name: []const u8, agg: []const u8, group: []const u8, expect_kind: SpecKind };
+    const cases = [_]Case{
+        .{ .name = "int", .agg = "sum(v1) AS s", .group = "k", .expect_kind = .int },
+        .{ .name = "wide1", .agg = "sum(bw) AS s", .group = "k", .expect_kind = .wide1 },
+        .{ .name = "wide2", .agg = "sum(bw) AS s1, sum(bw2) AS s2", .group = "k", .expect_kind = .wide2 },
+        .{ .name = "general", .agg = "sum(v2) AS s, min(v1) AS mn", .group = "kn", .expect_kind = .general },
+        .{ .name = "general2", .agg = "sum(v2) AS s", .group = "kn, k2", .expect_kind = .general2 },
+        .{ .name = "general8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "kn", .expect_kind = .general8 },
+        .{ .name = "str", .agg = "sum(v1) AS s", .group = "s", .expect_kind = .str },
+        .{ .name = "str8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "s", .expect_kind = .str8 },
+        .{ .name = "f64", .agg = "sum(d1) AS s", .group = "k", .expect_kind = .f64 },
+        .{ .name = "f64v4", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(d4) AS s4", .group = "k", .expect_kind = .f64v4 },
+        .{ .name = "f64v8", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(d4) AS s4, sum(d5) AS s5", .group = "k", .expect_kind = .f64v8 },
+        .{ .name = "mix2", .agg = "sum(d1) AS s1, sum(v2) AS s2", .group = "k", .expect_kind = .mix2 },
+        .{ .name = "mix4", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(v2) AS s4", .group = "k", .expect_kind = .mix4 },
+        .{ .name = "mix8", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(d4) AS s4, sum(d5) AS s5, sum(v2) AS s6", .group = "k", .expect_kind = .mix8 },
+        .{ .name = "str_f64", .agg = "sum(d1) AS s1", .group = "s", .expect_kind = .str_f64 },
+        .{ .name = "str_mix2", .agg = "sum(d1) AS s1, sum(v2) AS s2", .group = "s", .expect_kind = .str_mix2 },
+    };
+
+    const expr_parser = @import("../expr/parser.zig");
+    const Mode = enum { limit20, no_limit_rows, no_limit_typed };
+    var failures: usize = 0;
+    for (cases) |tc| {
+        const calls = try expr_parser.parseAggList(a, tc.agg, &meta, null);
+        const key_items = try expr_parser.parseGroupByOf(a, tc.group, &meta, null, &.{});
+        const keys = try a.alloc(expr_ast.Expr, key_items.len);
+        for (key_items, keys) |item, *dst| dst.* = item.expr;
+        const agg_sources = try a.alloc(?schema.SchemaElement, calls.len);
+        for (calls, agg_sources) |c, *src| {
+            src.* = if (c.arg) |arg| if (arg == .col_ref) leafSchemaElem(&meta, arg.col_ref.col_idx) else null else null;
+        }
+        const outputs = try a.alloc(BoundOutputColumn, keys.len + calls.len);
+        for (0..keys.len) |ki| outputs[ki] = .{ .source = .{ .key = ki }, .name = key_items[ki].alias orelse "k" };
+        for (calls, 0..) |c, ci| outputs[keys.len + ci] = .{ .source = .{ .agg = ci }, .name = c.alias };
+
+        for ([_]Mode{ .limit20, .no_limit_rows, .no_limit_typed }) |mode| {
+            const limit: ?u64 = if (mode == .limit20) 20 else null;
+            const order_keys: []const expr_ast.OrderKey = if (mode == .no_limit_typed)
+                &.{}
+            else
+                &.{.{ .column = 0, .descending = false }};
+            const plan: agg_plan.Plan = try .init(a, .{
+                .filter = null,
+                .calls = calls,
+                .group_keys = keys,
+            }, &.{meta}, .fromFlags(false, false));
+            const work = try a.alloc(WorkItem, n_rgs);
+            for (work, 0..) |*w, ri| w.* = .{
+                .file = 0,
+                .rg = ri,
+                .agg_start = 0,
+                .agg_len = calls.len,
+                .columns = plan.columns,
+                .accumulators = &.{},
+            };
+
+            for ([_]usize{ 1, 4, 16 }) |jobs| {
+                var budget: core_memory.SharedBudget = .{ .limit = 2 << 30 };
+                const args: MultiAggArgs = .{
+                    .inputs = &inputs,
+                    .metas = &.{meta},
+                    .aggregate = tc.agg,
+                    .group_by = tc.group,
+                    .parallelism = jobs,
+                    .typed_answer = mode == .no_limit_typed,
+                    .direct_hash_fold = .force,
+                    .max_memory = budget.limit,
+                    .ledger = &budget,
+                    .result_order = .{ .keys = order_keys, .limit = limit },
+                };
+                const layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, outputs)).?;
+                try testing.expectEqual(tc.expect_kind, specKind(&layout));
+
+                const eff_workers = @max(1, @min(jobs, @max(@as(usize, 1), work.len)));
+                const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+                const decode = decodeBytes(&.{meta}, work);
+                const est = estimateLivePeakBytes(
+                    &layout,
+                    outputs,
+                    args,
+                    total_rows,
+                    total_rows,
+                    0.5,
+                    eff_workers,
+                    jobs,
+                    work.len,
+                    decode,
+                    .{
+                        .spill = if (str_key) 38.0 else 0,
+                        .out = if (str_key) 42.0 else 0,
+                    },
+                ).peak;
+
+                var consumed = false;
+                const res = (try run(
+                    gpa,
+                    a,
+                    args,
+                    &.{meta},
+                    &plan,
+                    work,
+                    calls,
+                    agg_sources,
+                    keys,
+                    outputs,
+                    jobs,
+                    .{},
+                    .{},
+                    &consumed,
+                )).?;
+                freeResult(res);
+                const peak: u64 = budget.peak.load(.monotonic);
+                if (peak > est + est / 50) {
+                    failures += 1;
+                    std.debug.print(
+                        "ENVELOPE OVERRUN kind={s} mode={s} j={d} peak={d} est={d} ratio={d:.3}\n",
+                        .{ tc.name, @tagName(mode), jobs, peak, est, @as(f64, @floatFromInt(peak)) / @as(f64, @floatFromInt(est)) },
+                    );
+                }
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "direct_hash_fold: runtime budget overrun runs fold at most once across narrowed retries" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rgs = 16;
+    const rg_rows = 4096;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v1", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v2", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v3", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v4", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v5", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+    };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    for (0..n_rgs) |ri| {
+        const k = try a.alloc(i64, rg_rows);
+        const v1 = try a.alloc(i64, rg_rows);
+        const v2 = try a.alloc(i64, rg_rows);
+        const v2_def = try a.alloc(u32, rg_rows);
+        const v3 = try a.alloc(i64, rg_rows);
+        const v4 = try a.alloc(i64, rg_rows);
+        const v5 = try a.alloc(i64, rg_rows);
+        for (0..rg_rows) |j| {
+            const idx = ri * rg_rows + j;
+            k[j] = @intCast((idx *% 2654435761) % 32768);
+            v1[j] = @intCast(idx % 97);
+            v2[j] = @intCast(idx % 53);
+            v2_def[j] = @intFromBool(idx % 7 != 0);
+            v3[j] = @intCast(idx % 41);
+            v4[j] = @intCast(idx % 29);
+            v5[j] = @intCast(idx % 19);
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k } };
+        cols[1].col = .{ .i64 = .{ .values = v1 } };
+        cols[2].col = .{ .i64 = .{ .values = v2, .def_levels = v2_def, .max_def = 1 } };
+        cols[3].col = .{ .i64 = .{ .values = v3 } };
+        cols[4].col = .{ .i64 = .{ .values = v4 } };
+        cols[5].col = .{ .i64 = .{ .values = v5 } };
+        try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+
+    const inputs = [_]types.Input{.{ .name = "overrun.parquet", .bytes = sink.buffer.items }};
+    // Budget below `general8` 4-worker Phase 1/2 peak (~8-10 MiB) while allowing `narrowed()` retries
+    // on the incumbent (`may_fit` via ordered_parts / partitioned / one-worker): fold must run once.
+    for ([_]usize{ 2 << 20, 4 << 20, 6 << 20, 8 << 20, 10 << 20 }) |lim| {
+        var budget: core_memory.SharedBudget = .{ .limit = lim };
+        const args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v5) AS m5",
+            .group_by = "k",
+            .parallelism = 4,
+            .direct_hash_fold = .force,
+            .max_memory = budget.limit,
+            .ledger = &budget,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+        };
+        test_run_attempts.store(0, .monotonic);
+        const res = scan_execute.runMultiAggregate(gpa, a, args);
+        if (res) |ok| {
+            freeResult(ok);
+            budget.release(budget.used.load(.monotonic));
+        } else |e| {
+            try testing.expectEqual(error.ExceededMemoryBudget, e);
+        }
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        const attempts = test_run_attempts.load(.monotonic);
+        if (attempts > 1) {
+            std.debug.print("RED overrun attempts={d} at limit={d}\n", .{ attempts, lim });
+        }
+        try testing.expectEqual(@as(usize, 1), attempts);
+    }
 }

@@ -9,6 +9,7 @@ const expr_ast = @import("../expr/ast.zig");
 const expr_parser = @import("../expr/parser.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
+const hw = @import("../hw.zig");
 const partagg = @import("../partagg.zig");
 const grouped_bitmap = @import("../grouped_distinct_bitmap.zig");
 const filter_parser = @import("../filter/parser.zig");
@@ -602,6 +603,9 @@ test "result cut DECIMAL: loser and zero-limit overflow stays observable, payloa
 }
 
 test "runMultiAggregate: a gated input plans from the dictionaries its probe reads first, as a mapped one does" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = testing.allocator;
     const bytes = try metadata.readFileSlice("ci/fixtures/parquet/topk_skew.parquet", gpa);
     defer gpa.free(bytes);
@@ -685,6 +689,9 @@ test "runMultiAggregate: a gated input plans from the dictionaries its probe rea
 }
 
 test "runMultiAggregate: a LIMIT with no ORDER BY over few dictionary entries groups in one plain pass, same answer" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = testing.allocator;
     const bytes = try metadata.readFileSlice("ci/fixtures/parquet/topk_skew.parquet", gpa);
     defer gpa.free(bytes);

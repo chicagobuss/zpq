@@ -28,6 +28,7 @@ const agg_plan = @import("../core/agg_plan.zig");
 const system = @import("../core/system.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const schema_tree = @import("../core/parquet/schema_tree.zig");
+const hw = @import("../core/hw.zig");
 const thrift = @import("../core/thrift.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const statistics = @import("../core/parquet/statistics.zig");
@@ -187,6 +188,9 @@ const pageIndexTestChunk = engine_s3_rebase.pageIndexTestChunk;
 
 test "explainAggregate: local IO and environment knobs preserve dispatch, and every read mode bounds dictionaries" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = std.testing.allocator;
     const modes = [_][*:0]const u8{ "ZPQ_IO_PROFILE=mmap", "ZPQ_IO_PROFILE=pread", "ZPQ_IO_PROFILE=uring" };
     for (modes, 0..) |mode, i| for ([_]bool{ false, true }) |disabled|
@@ -231,6 +235,9 @@ test "explainAggregate: local IO and environment knobs preserve dispatch, and ev
 
 test "explainAggregate: a mapped plain plan reads the union only where the partition rule could turn on it" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = std.testing.allocator;
     const lines = [_:null]?[*:0]const u8{ "ZPQ_IO_PROFILE=mmap", "ZPQ_SKETCH_TOPK=0", "ZPQ_DENSE=0", "ZPQ_ENCODED=0" };
     const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
@@ -2488,7 +2495,6 @@ test "direct_hash_fold: >=500k auto, sums past i64, and tight budget under gated
 
     // Auto routes by cache residency. Pin a cache smaller than the incumbent's merge state (about 10 MB here), so auto
     // takes the direct fold on every host.
-    const hw = @import("../core/hw.zig");
     hw.test_cpu = .{ .l2 = .{ .bytes = 256 << 10, .max_sharing = 1 }, .l3 = .{ .bytes = 1 << 20 } };
     defer hw.test_cpu = null;
 

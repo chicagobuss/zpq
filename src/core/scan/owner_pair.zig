@@ -181,10 +181,15 @@ fn inlineBitmapAnswer(
     if (rows == 0 or !range.known or range.lo > range.hi or
         (args.grouped_distinct_bitmap == .auto and rows < args.integer_records_min_rows)) return null;
     const workers = @max(1, @min(requested, work.len));
-    // Where no L3 is known, the workers' L2 shares together stand for the last level: on Apple Silicon, whose
-    // sysctl reports none, a cluster's shared L2 is that level.
+    // Where no L3 is known: if L2 was discovered (e.g. Apple Silicon), shared L2 is the last level;
+    // if neither L2 nor L3 could be discovered (e.g. a Linux VM), fall back to arch default L3.
     const known_l3 = hw.l3BytesPerActiveWorker(workers) *| workers;
-    const l3 = if (known_l3 != 0) known_l3 else l2 *| workers;
+    const l3 = if (known_l3 != 0)
+        known_l3
+    else if (hw.l2BytesPerWorker() == 0)
+        @max(hw.default_l3_bytes, l2 *| workers)
+    else
+        l2 *| workers;
     const minimum = grouped_bitmap.Geometry.plan(1, range.lo, range.hi, workers, l2, l3, args.grouped_distinct_bitmap) orelse return null;
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;

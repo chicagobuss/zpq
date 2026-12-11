@@ -4,6 +4,7 @@ const thrift_mod = @import("../thrift.zig");
 const spawn_util = @import("../spawn.zig");
 const schema = @import("../schema.zig");
 const consumer = @import("../consumer.zig");
+const hw = @import("../hw.zig");
 const metadata = @import("../parquet/metadata.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
@@ -775,6 +776,9 @@ test "planAggregate: a count(DISTINCT) census needs a LIMIT HAVING leaves, a cen
 }
 
 test "runMultiAggregate: behind heavy keys a census cut certifies on a short prefix, and answers as the full scan" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     // tools/zpq-gen census: three keys hold 4500 of 8000 rows, the rest are unique, so a cut of 10 ties at 1.
     const path = "ci/fixtures/parquet/census_heavy.parquet";
     const bytes = (try loadFixture(path)) orelse return error.SkipZigTest;

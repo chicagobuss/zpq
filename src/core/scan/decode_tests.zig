@@ -9,6 +9,7 @@ const expr_ast = @import("../expr/ast.zig");
 const expr_parser = @import("../expr/parser.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
+const hw = @import("../hw.zig");
 const test_skip = @import("../../test_skip.zig");
 const owner_groups = @import("../owner_groups.zig");
 const worker_contracts = @import("worker_contracts.zig");
@@ -544,7 +545,6 @@ test "hot COUNT certificate matches canonical clustered keys, NULLs, ties, offse
     // Whether a late cold value survives depends on how many keys the hot plan retains in a worker's L2 share: with
     // a share that holds this fixture's whole domain, every run certifies. The plan is made on this thread, so fix
     // the share at the policies' default.
-    const hw = @import("../hw.zig");
     hw.test_cpu = .{ .l2 = .{ .bytes = 640 << 10 } };
     defer hw.test_cpu = null;
     var certified = false;
@@ -957,6 +957,9 @@ test "ordered decline replays releasing gates for NULL descent and cross-row-gro
 }
 
 test "phase-four replay policies decline releasing gates before certificate residual or budget trials" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const path = "ci/fixtures/parquet/count_certificate_plain.parquet";
     const bytes = (try loadFixture(path)) orelse return error.SkipZigTest;
     defer testing.allocator.free(bytes);

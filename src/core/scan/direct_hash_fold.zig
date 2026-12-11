@@ -2237,10 +2237,11 @@ fn cachedLocalCap(entry_bytes: usize) usize {
 /// cache size (a typical server core complex's L3) on every host. Integer answers are exact on either route.
 const canonical_f64_cache_bytes: u64 = 32 << 20;
 
-/// The cache an incumbent worker keeps resident: its L2, or its share of the shared L3 when that is larger.
+/// The cache an incumbent worker keeps resident: its L2, its share of L3 when larger, or conservative
+/// arch defaults when neither L2 nor L3 could be discovered.
 fn incumbentCacheBytes(is_f64: bool, workers: usize) u64 {
     if (is_f64) return canonical_f64_cache_bytes;
-    return @max(hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker), hw.l3BytesPerActiveWorker(workers));
+    return hw.lastLevelBytesPerActiveWorkerOr(workers, hw.default_l2_bytes_per_worker, hw.default_l3_bytes);
 }
 
 /// Workers splitting the incumbent's groups: one for DOUBLE, whose route may not depend on `-j`.
@@ -3372,6 +3373,9 @@ const freeResult = integration_support.freeResult;
 const expectSameAnswer = integration_support.expectSameAnswer;
 
 test "direct_hash_fold: exact parity with default executor on multi-key top-K and nullable wide queries" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const a = testing.allocator;
     const bytes = try metadata.readFileSlice("ci/fixtures/parquet/full_match.parquet", a);
     defer a.free(bytes);
@@ -5115,4 +5119,23 @@ test "direct_hash_fold: no-LIMIT Phase-2b answer draw refusal falls back to incu
         }
     }
     try testing.expect(saw_phase2b_fallback);
+}
+
+test "direct_hash_fold: unknown cache defaults match explicit defaults and DOUBLE canonical cache stays fixed" {
+    defer hw.test_cpu = null;
+    for ([_]usize{ 1, 4, 16, 64 }) |workers| {
+        hw.test_cpu = .{};
+        const unknown_int = incumbentCacheBytes(false, workers);
+        const unknown_f64 = incumbentCacheBytes(true, workers);
+
+        hw.test_cpu = .{
+            .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 },
+            .l3 = .{ .bytes = hw.default_l3_bytes },
+        };
+        try testing.expectEqual(incumbentCacheBytes(false, workers), unknown_int);
+        try testing.expectEqual(canonical_f64_cache_bytes, unknown_f64);
+
+        hw.test_cpu = hw.test_x86_typical;
+        try testing.expectEqual(canonical_f64_cache_bytes, incumbentCacheBytes(true, workers));
+    }
 }

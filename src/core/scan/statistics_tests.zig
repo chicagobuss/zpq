@@ -6,6 +6,7 @@ const metadata = @import("../parquet/metadata.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
+const hw = @import("../hw.zig");
 const owner_groups = @import("../owner_groups.zig");
 const grouped_bitmap = @import("../grouped_distinct_bitmap.zig");
 const Diag = @import("../diag.zig").Diag;
@@ -1842,6 +1843,9 @@ test "review round3 count budget and path matrix" {
 }
 
 test "runMultiAggregate: workers that move to partition runs mid-scan answer as the plain fold" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     // census_topk's `s`: near-unique 20-byte strings, 8 row groups of 1000. A threshold of 64 groups moves a worker
     // after its first window; at -j 3 some workers may never move and still join the runs.
     const path = "ci/fixtures/parquet/census_topk.parquet";

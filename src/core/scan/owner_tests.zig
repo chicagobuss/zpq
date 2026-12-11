@@ -2222,6 +2222,9 @@ test "scalar long string DISTINCT keeps NULL empty and windowed answers across t
 }
 
 test "shared string scan preserves full grouped and scalar answers NULLs original order and both readers" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -2311,6 +2314,9 @@ test "shared string scan preserves full grouped and scalar answers NULLs origina
 }
 
 test "shared string ranked LIMIT keeps exact winners NULL keys cutoff ties and refusal replay" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -2901,6 +2907,9 @@ test "shared string partition rank heaps draw the cut's charged allocator" {
 }
 
 test "shared string top-k charges every projected copy of a winning key" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -3179,4 +3188,80 @@ test "DISTINCT companion output refusal releases rescan metadata credit" {
     try testing.expectError(error.OutOfMemory, prepareAggregate(allocator, a, args, false));
     try testing.expect(fault.hit);
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+}
+
+test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explicit defaults on shared_strings" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try rankedStringFile(a, 2048, 1024, 20000, 300);
+    const default_cpu: hw.Cpu = .{
+        .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 },
+        .l3 = .{ .bytes = hw.default_l3_bytes },
+    };
+
+    for ([_]?expr_ast.ResultOrder{ null, .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 } }) |ord| {
+        const order = ord orelse expr_ast.ResultOrder{};
+        hw.test_cpu = .{};
+        var t_zero: std.EnumSet(FastPath) = .{};
+        const args_zero: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "unknown-cache", .bytes = file.bytes }},
+            .metas = &.{file.meta},
+            .aggregate = "count(*) AS c,sum(v) AS s",
+            .group_by = "k",
+            .max_memory = 256 << 20,
+            .parallelism = 4,
+            .min_bytes_per_worker = 1,
+            .taken = &t_zero,
+            .result_order = order,
+        };
+        var res_zero = try prepareAggregate(gpa, a, args_zero, false);
+        defer res_zero.deinit(gpa);
+        if (ord != null) try res_zero.output.applyResultOrder(gpa, order);
+
+        hw.test_cpu = default_cpu;
+        var t_def: std.EnumSet(FastPath) = .{};
+        var args_def = args_zero;
+        args_def.taken = &t_def;
+        var res_def = try prepareAggregate(gpa, a, args_def, false);
+        defer res_def.deinit(gpa);
+        if (ord != null) try res_def.output.applyResultOrder(gpa, order);
+
+        try testing.expectEqual(t_def, t_zero);
+        try testing.expect(ord == null or t_zero.contains(.shared_strings));
+        try testing.expectEqual(res_def.reasons, res_zero.reasons);
+        try testing.expectEqualDeep(res_def.output.group_rows, res_zero.output.group_rows);
+    }
+
+    // Also verify distinct / dictionary cut behavior on topk_skew matches defaults when caches are unknown.
+    const skew_bytes = try metadata.readFileSlice("ci/fixtures/parquet/topk_skew.parquet", gpa);
+    defer gpa.free(skew_bytes);
+    hw.test_cpu = .{};
+    var skew_t_zero: std.EnumSet(FastPath) = .{};
+    const skew_args: MultiAggArgs = .{
+        .inputs = &.{.{ .name = "t", .bytes = skew_bytes }},
+        .aggregate = "count(*) AS c, sum(n) AS s",
+        .group_by = "k",
+        .parallelism = 4,
+        .min_bytes_per_worker = 1,
+        .sketch_topk = .{},
+        .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 },
+        .taken = &skew_t_zero,
+    };
+    var skew_zero = try prepareAggregate(gpa, a, skew_args, false);
+    defer skew_zero.deinit(gpa);
+
+    hw.test_cpu = default_cpu;
+    var skew_t_def: std.EnumSet(FastPath) = .{};
+    var skew_args_def = skew_args;
+    skew_args_def.taken = &skew_t_def;
+    var skew_def = try prepareAggregate(gpa, a, skew_args_def, false);
+    defer skew_def.deinit(gpa);
+
+    try testing.expectEqual(skew_t_def, skew_t_zero);
+    try testing.expectEqual(skew_def.reasons, skew_zero.reasons);
+    try testing.expectEqualDeep(skew_def.output.group_rows, skew_zero.output.group_rows);
 }

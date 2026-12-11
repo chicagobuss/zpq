@@ -367,15 +367,18 @@ pub fn inlinePairAnswer(
             companions = true;
         } else if (call.result != .i64) return null;
     }
-    if (companions and (agg_plan.OwnerProgram.init(calls) == null or !args.grouped() or
-        args.result_order.having != null or args.result_order.hidden.len != 0)) return null;
+    if (companions) {
+        if (!args.grouped() or args.result_order.having != null or args.result_order.hidden.len != 0) return null;
+        for (calls, 0..) |call, i| if (i != distinct and !pairCompanion(call)) return null;
+        // Beside companions the DISTINCT argument keeps the integer lane rule the owner program held it to.
+        const arg = calls[distinct orelse return null].arg.?.col_ref;
+        if (arg.expr_type != .i64 or (arg.physical_type != .INT32 and arg.physical_type != .INT64)) return null;
+    }
     // COUNT-only composites keep their existing route and worker policy.
     const di = distinct orelse return null;
     const keys = keys_opt orelse &.{};
     const outputs = outputs_opt orelse &.{};
     var top = if (keys_opt != null) pairCut(outputs, calls, di, args.result_order) else null;
-    // A full-output companion pass would replicate every group's states in every worker.
-    if (companions and (top == null or top.?.count == null)) return null;
     if (args.distinct_pairs == .auto and keys.len == 0) return null;
     // Single-key owners use a checked raw certificate, so dictionary fallback pages cannot force a replay.
     // String identities keep the existing sets/sketch choice; forced owners still exercise retained dictionaries.
@@ -390,6 +393,8 @@ pub fn inlinePairAnswer(
     if (top) |cut| if (cut.count == null and cut.k > rows / 64) {
         top = null;
     };
+    // A full-output companion pass would replicate every group's states in every worker: companions need a cut.
+    if (companions and top == null) return null;
     const axes = try arena.alloc(expr_ast.Expr, keys.len + 1);
     @memcpy(axes[0..keys.len], keys);
     axes[keys.len] = calls[di].arg.?;
@@ -707,10 +712,14 @@ fn finishPairOutput(
     for (keys, key_types) |key, *ty| ty.* = keyTypeFromExpr(key);
     var key_bytes: usize = 0;
     for (outputs, types) |out, *ty| {
-        ty.* = .{
-            .lane = if (out.source == .key and key_types[out.source.key] == .string) .string else if (out.source == .agg and calls[out.source.agg].func == .avg) .f64 else .i64,
-            .nullable = out.source == .key or calls[out.source.agg].func != .count,
-            .source = if (out.source == .key) leafSchemaElem(&metas[0], keys[out.source.key].col_ref.col_idx) else owner_support.passThroughSource(calls[out.source.agg], &metas[0]),
+        ty.* = switch (out.source) {
+            .key => |k| .{
+                .lane = if (key_types[k] == .string) .string else .i64,
+                .nullable = true,
+                .source = leafSchemaElem(&metas[0], keys[k].col_ref.col_idx),
+            },
+            // The call's own type: a DECIMAL companion prints and writes as its DECIMAL.
+            .agg => |c| GroupColType.ofAgg(calls[c], owner_support.passThroughSource(calls[c], &metas[0])),
         };
         if (out.source == .key) if (identity.domain) |d| switch (d.axes[out.source.key].values) {
             .bytes => |values| {
@@ -1173,7 +1182,37 @@ fn needsCompanions(calls: []const expr_agg.AggCall) bool {
     return false;
 }
 
-/// The count cut is final before this pass: only retained groups need plain payload state.
+/// A plain call the retained-group pass folds: count(x), or sum/min/max/avg over an INT32/INT64 lane, integers
+/// and DECIMALs of up to 18 digits alike. Exact arithmetic only: the workers' partial states merge in any order.
+fn pairCompanion(call: expr_agg.AggCall) bool {
+    const arg = call.arg orelse return call.func == .count and call.result == .i64;
+    if (arg != .col_ref) return false;
+    if (call.func == .count) return call.result == .i64;
+    const c = arg.col_ref;
+    if ((c.physical_type != .INT32 and c.physical_type != .INT64) or c.unsigned_64) return false;
+    return switch (call.func) {
+        .sum, .min, .max => call.result == .i64 or call.result == .dec,
+        .avg => call.result == .avg_f64 or call.result == .avg_dec,
+        else => false,
+    };
+}
+
+/// Row `row` of a DECIMAL column's unscaled integers. The record scan decodes them beside the f64 view
+/// (`decimal.decodeColumnExact`), entry for entry with the dictionary when the rows are coded.
+fn exactValue(col: @import("../filter/eval.zig").Batch.Column, row: usize) error{BadColumn}!i128 {
+    switch (col) {
+        inline .f64, .i32, .i64 => |lane| {
+            const exact, const at = if (lane.codes) |codes| .{ lane.dict_unscaled, codes[row] } else .{ lane.unscaled, row };
+            const values = exact orelse return error.BadColumn;
+            return switch (values) {
+                inline else => |v| if (at < v.len) v[at] else error.BadColumn,
+            };
+        },
+        else => return error.BadColumn,
+    }
+}
+
+/// The cut is final before this pass: only retained groups need plain payload state.
 const PairCompanions = struct {
     a: std.mem.Allocator,
     batch_allocator: std.mem.Allocator,
@@ -1197,7 +1236,9 @@ const PairCompanions = struct {
         if (identity.fields.len != 0) group_identity.fields = identity.fields[0 .. identity.fields.len - 1];
         if (identity.radices.len != 0) group_identity.radices = identity.radices[0 .. identity.radices.len - 1];
         var index = std.AutoHashMap(u128, u32).init(a);
-        for (keys, 0..) |key, i| try index.put(key, @intCast(i));
+        // One table, sized once: growing it in the arena would leave every outgrown one behind, past `bytes`.
+        try index.ensureTotalCapacity(@intCast(keys.len));
+        for (keys, 0..) |key, i| index.putAssumeCapacity(key, @intCast(i));
         const plain = try a.dupe(expr_agg.AggCall, calls);
         for (plain) |*call| if (call.func == .count_distinct) {
             call.func = .count;
@@ -1268,7 +1309,7 @@ const PairCompanions = struct {
                         state.count += 1;
                         continue;
                     }
-                    const value: i128 = switch (col) {
+                    const value: i128 = if (ref.expr_type == .dec) try exactValue(col, row) else switch (col) {
                         inline .i32, .i64 => |lane| value: {
                             const index = if (lane.codes) |codes| codes[row] else row;
                             const values = if (lane.codes != null) lane.dict else lane.values;
@@ -1280,9 +1321,10 @@ const PairCompanions = struct {
                     };
                     switch (state.*) {
                         .sum_i => |*sum| sum.* = (sum.* orelse 0) + value,
-                        .min_i => |*minimum| minimum.* = if (minimum.*) |v| @min(v, value) else value,
-                        .max_i => |*maximum| maximum.* = if (maximum.*) |v| @max(v, value) else value,
+                        .min_i, .min_d => |*minimum| minimum.* = if (minimum.*) |v| @min(v, value) else value,
+                        .max_i, .max_d => |*maximum| maximum.* = if (maximum.*) |v| @max(v, value) else value,
                         .avg => |*avg| avg.addInt(value),
+                        .sum_d, .avg_d => |*sum| sum.add(value, 1),
                         else => return error.BadAggArg,
                     }
                 }

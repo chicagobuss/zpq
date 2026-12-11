@@ -3410,6 +3410,44 @@ test "DISTINCT pair companions ride a key-ordered cut" {
     };
 }
 
+test "DISTINCT pair companions' quote covers the live peak" {
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse
+        return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const meta = try metadata.open(held.allocator(), bytes);
+    for ([_]usize{ 1, 4 }) |workers| {
+        const args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "companions-peak", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "f",
+            .aggregate = "count(DISTINCT k) AS d,sum(f) AS s,avg(f) AS a,min(f) AS lo,max(f) AS hi,count(f) AS n",
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .max_memory = 512 << 20,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = 10 },
+        };
+        const explanation = try explainAggregate(gpa, held.allocator(), args);
+        const path = explanation.record_path orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(.pair_distinct, path.layout);
+        var peak: LivePeak = .{ .child = gpa };
+        {
+            var trial = std.heap.ArenaAllocator.init(peak.allocator());
+            defer trial.deinit();
+            var got = try prepareAggregate(peak.allocator(), trial.allocator(), args, false);
+            defer got.deinit(peak.allocator());
+            try testing.expect(pairAnswered(got));
+            try testing.expect(peak.peak.load(.monotonic) <= path.reservation);
+        }
+        try testing.expectEqual(@as(usize, 0), peak.live.load(.monotonic));
+    }
+}
+
 test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explicit defaults on shared_strings" {
     const saved_cpu = hw.test_cpu;
     defer hw.test_cpu = saved_cpu;

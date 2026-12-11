@@ -11,14 +11,14 @@ const hw = @import("hw.zig");
 const spawn = @import("spawn.zig");
 
 pub fn batchRows() usize {
-    const rows = hw.l2BytesPerWorkerOr(256 << 10) / 4 / 16;
+    const rows = hw.l2BytesPerWorkerOrDefault() / 4 / 16;
     return std.math.floorPowerOfTwo(usize, std.math.clamp(rows, 256, 16384));
 }
 
 /// Rows of `per_row`-byte keys whose copies fit in one worker's L2. A filtered scan hashes the survivors in
 /// partition order, so that window has to reside; the dense path streams through `batchRows`.
 pub fn rowsThatFit(per_row: usize) usize {
-    const rows = hw.l2BytesPerWorkerOr(256 << 10) / @max(1, per_row);
+    const rows = hw.l2BytesPerWorkerOrDefault() / @max(1, per_row);
     const fit = std.math.clamp(rows, 64, batchRows());
     // Tests read this after a filtered owner runs. Production does not.
     test_fit = fit;

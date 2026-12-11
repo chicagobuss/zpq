@@ -3,9 +3,8 @@ const std = @import("std");
 const hw = @import("hw.zig");
 
 pub fn capacity(entry_bytes: usize) usize {
-    const l2 = hw.l2BytesPerWorkerOr(640 << 10);
-    const known_l1 = hw.l1dBytesPerWorker();
-    const l1 = if (known_l1 == 0) l2 / 16 else known_l1;
+    const l2 = hw.l2BytesPerWorkerOrDefault();
+    const l1 = hw.l1dBytesPerWorkerOrDefault();
     const bytes = @min(l2 / 16, @max(l1 / 2, 16 << 10));
     const line = @max(hw.cacheLineBytes(), entry_bytes);
     if (bytes < line) return 0;
@@ -15,7 +14,7 @@ pub fn capacity(entry_bytes: usize) usize {
 /// An exact local partial table's slots: half of a worker's L2 share, leaving the rest to the producer's decoded
 /// views and partition tails, rounded down to a power of two. Zero when one entry does not fit.
 pub fn tableCapacity(entry_bytes: usize) usize {
-    const bytes = hw.l2BytesPerWorkerOr(640 << 10) / 2;
+    const bytes = hw.l2BytesPerWorkerOrDefault() / 2;
     if (bytes < entry_bytes) return 0;
     return @as(usize, 1) << @intCast(std.math.log2_int(usize, bytes / entry_bytes));
 }

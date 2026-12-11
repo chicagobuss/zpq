@@ -92,13 +92,6 @@ pub fn l2BytesPerWorker() usize {
     return process_l2;
 }
 
-/// An explicit execution-policy fallback for hosts whose L2 could not be sized, such as a Linux VM whose sysfs
-/// lists caches without a `size`.
-pub fn l2BytesPerWorkerOr(default: usize) usize {
-    const bytes = l2BytesPerWorker();
-    return if (bytes == 0) default else bytes;
-}
-
 /// Minimum whole L3 across the captured process affinity, divided by the query's active workers. This assumes all
 /// workers compete in the smallest allowed L3 domain, conservatively ignoring any benefit from spreading domains.
 /// Unknown stays zero; scheduling cannot change this hint. Like L2 budgets, it may affect performance only.
@@ -108,37 +101,64 @@ pub fn l3BytesPerActiveWorker(workers: usize) usize {
     return process_l3 / @max(1, workers);
 }
 
-/// A per-worker L2 share typical of the target architecture, for a policy that needs a size when discovery found
-/// none: a 1.25 MiB L2 shared by two SMT siblings on x86, and the 1 MiB per core of Neoverse servers and Apple
-/// efficiency clusters on aarch64. It is a performance assumption only, like every other value here.
+/// Per-worker L1 data cache size assumed only when discovery found none (32 KiB typical x86_64/generic core,
+/// 64 KiB typical aarch64 Neoverse/Apple core). Performance assumption only; never changes output bytes or float bits.
+pub const default_l1d_bytes_per_worker: usize = switch (builtin.target.cpu.arch) {
+    .x86, .x86_64 => 32 << 10,
+    .aarch64, .aarch64_be => 64 << 10,
+    else => 32 << 10,
+};
+
+/// Per-worker L2 share assumed only when discovery found none (1 MiB on x86_64 and aarch64 servers, e.g.
+/// Neoverse-N1/N2 1 MiB per core or 2 MiB SMT-2 x86_64; 256 KiB elsewhere). Performance assumption only; never
+/// changes output bytes, float bits, or DOUBLE canonical routes.
 pub const default_l2_bytes_per_worker: usize = switch (builtin.target.cpu.arch) {
-    .x86, .x86_64 => 640 << 10,
+    .x86, .x86_64 => 1 << 20,
     .aarch64, .aarch64_be => 1 << 20,
     else => 256 << 10,
 };
 
-/// A shared L3 domain size typical of the target architecture, used when cache discovery found
-/// neither L2 nor L3 (such as a Linux VM whose sysfs omits cache sizes and L3). On hosts that
-/// discover L2 without an L3 (such as Apple Silicon), the discovered L2 already represents the
-/// last-level cache and this fallback is not substituted. Performance assumption only; never
-/// changes output bytes or float bits.
+/// Shared L3 domain size assumed only when discovery found neither L2 nor L3 (16 MiB typical x86_64/aarch64 server
+/// domain; 4 MiB elsewhere). On hosts that discover L2 without L3 (such as Apple Silicon), the discovered L2 already
+/// represents the last-level cache and this fallback is not substituted. Performance assumption only.
 pub const default_l3_bytes: usize = switch (builtin.target.cpu.arch) {
     .x86, .x86_64 => 16 << 20,
     .aarch64, .aarch64_be => 16 << 20,
     else => 4 << 20,
 };
 
+/// Discovered per-worker L1d size, or `default_l1d_bytes_per_worker` when unknown (`0`).
+pub fn l1dBytesPerWorkerOrDefault() usize {
+    const bytes = l1dBytesPerWorker();
+    return if (bytes == 0) default_l1d_bytes_per_worker else bytes;
+}
+
+/// Discovered per-worker L2 size, or `default_l2_bytes_per_worker` when unknown (`0`).
+pub fn l2BytesPerWorkerOrDefault() usize {
+    const bytes = l2BytesPerWorker();
+    return if (bytes == 0) default_l2_bytes_per_worker else bytes;
+}
+
+/// Discovered per-active-worker L3 size, or `default_l3_bytes / @max(1, workers)` when neither L2 nor L3
+/// could be discovered. Discovered L2 with L3 = 0 keeps `0` (Apple Silicon and tight no-L3 test fixtures).
+pub fn l3BytesPerActiveWorkerOrDefault(workers: usize) usize {
+    const l3 = l3BytesPerActiveWorker(workers);
+    if (l3 != 0) return l3;
+    if (l2BytesPerWorker() == 0) return default_l3_bytes / @max(1, workers);
+    return 0;
+}
+
 /// Per-active-worker last-level cache share for execution policies:
 /// - When L3 is discovered (> 0), returns `@max(l2_or_default, l3_per_worker)`.
-/// - When L2 is discovered (> 0) and L3 is absent (0, e.g. Apple Silicon or explicit no-L3
+/// - When L2 is discovered (> 0) and L3 is absent (`0`, e.g. Apple Silicon or explicit no-L3
 ///   test fixtures), returns the discovered L2 (the host's real last-level cache).
-/// - When neither L2 nor L3 could be discovered (0 and 0, e.g. a VM with blank sysfs sizes),
-///   falls back to `@max(default_l2, default_l3 / @max(1, workers))`.
-pub fn lastLevelBytesPerActiveWorkerOr(workers: usize, default_l2: usize, default_l3: usize) usize {
+/// - When neither L2 nor L3 could be discovered (`0` and `0`, e.g. a VM with blank sysfs sizes),
+///   falls back to `@max(default_l2_bytes_per_worker, default_l3_bytes / @max(1, workers))`.
+pub fn lastLevelBytesPerActiveWorker(workers: usize) usize {
     const l2 = l2BytesPerWorker();
     const l3 = l3BytesPerActiveWorker(workers);
-    if (l2 == 0 and l3 == 0) return @max(default_l2, default_l3 / @max(1, workers));
-    return @max(if (l2 == 0) default_l2 else l2, l3);
+    if (l2 == 0 and l3 == 0) return @max(default_l2_bytes_per_worker, default_l3_bytes / @max(1, workers));
+    return @max(if (l2 == 0) default_l2_bytes_per_worker else l2, l3);
 }
 
 /// Canonical x86_64 server-like cache fixture (48 KiB L1d / 1 MiB L2 shared by 2 SMT siblings / 32 MiB L3)
@@ -620,8 +640,10 @@ test "hardware process budget is the affinity minimum on hybrid CPUs, unknown in
     try std.testing.expectEqual(@as(usize, 0), affinityMinimum(&cpus, parseCpuList("0-2").?));
     test_cpu = .{};
     defer test_cpu = null;
+    try std.testing.expectEqual(@as(usize, 0), l1dBytesPerWorker());
     try std.testing.expectEqual(@as(usize, 0), l2BytesPerWorker());
-    try std.testing.expectEqual(@as(usize, 12345), l2BytesPerWorkerOr(12345));
+    try std.testing.expectEqual(default_l1d_bytes_per_worker, l1dBytesPerWorkerOrDefault());
+    try std.testing.expectEqual(default_l2_bytes_per_worker, l2BytesPerWorkerOrDefault());
 }
 
 test "hardware active-worker L3 hints use a stable affinity minimum, including unknown domains" {
@@ -638,25 +660,33 @@ test "hardware active-worker L3 hints use a stable affinity minimum, including u
     try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorker(4));
 }
 
-test "hardware last-level cache fallback uses default_l3 only when both L2 and L3 are unknown" {
+test "hardware unified unknown-cache fallbacks respect arch defaults and L2-only hosts" {
     defer test_cpu = null;
-    // Completely unknown VM topology (L2 = 0, L3 = 0): uses @max(default_l2, default_l3 / workers).
+    // Completely unknown VM topology (L1d = 0, L2 = 0, L3 = 0): uses documented arch defaults.
     test_cpu = .{};
-    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes), lastLevelBytesPerActiveWorkerOr(1, default_l2_bytes_per_worker, default_l3_bytes));
-    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes / 4), lastLevelBytesPerActiveWorkerOr(4, default_l2_bytes_per_worker, default_l3_bytes));
-    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes / 64), lastLevelBytesPerActiveWorkerOr(64, default_l2_bytes_per_worker, default_l3_bytes));
+    try std.testing.expectEqual(default_l1d_bytes_per_worker, l1dBytesPerWorkerOrDefault());
+    try std.testing.expectEqual(default_l2_bytes_per_worker, l2BytesPerWorkerOrDefault());
+    try std.testing.expectEqual(default_l3_bytes / 4, l3BytesPerActiveWorkerOrDefault(4));
+    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes), lastLevelBytesPerActiveWorker(1));
+    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes / 4), lastLevelBytesPerActiveWorker(4));
+    try std.testing.expectEqual(@max(default_l2_bytes_per_worker, default_l3_bytes / 64), lastLevelBytesPerActiveWorker(64));
 
     // Known L2 without L3 (Apple Silicon or explicit tight test fixture): preserves discovered L2, does NOT substitute default_l3.
     test_cpu = .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 } };
-    try std.testing.expectEqual(@as(usize, 64 << 10), lastLevelBytesPerActiveWorkerOr(4, default_l2_bytes_per_worker, default_l3_bytes));
+    try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorkerOrDefault(4));
+    try std.testing.expectEqual(@as(usize, 64 << 10), lastLevelBytesPerActiveWorker(4));
     test_cpu = .{ .l2 = .{ .bytes = 4 << 20, .max_sharing = 1 } };
-    try std.testing.expectEqual(@as(usize, 4 << 20), lastLevelBytesPerActiveWorkerOr(4, default_l2_bytes_per_worker, default_l3_bytes));
+    try std.testing.expectEqual(@as(usize, 0), l3BytesPerActiveWorkerOrDefault(4));
+    try std.testing.expectEqual(@as(usize, 4 << 20), lastLevelBytesPerActiveWorker(4));
 
-    // Discovered L3: divides L3 across active workers.
+    // Discovered topology: returns discovered values unmodified.
     test_cpu = test_x86_typical;
-    try std.testing.expectEqual(@as(usize, 32 << 20), lastLevelBytesPerActiveWorkerOr(1, default_l2_bytes_per_worker, default_l3_bytes));
-    try std.testing.expectEqual(@as(usize, 8 << 20), lastLevelBytesPerActiveWorkerOr(4, default_l2_bytes_per_worker, default_l3_bytes));
-    try std.testing.expectEqual(@as(usize, 2 << 20), lastLevelBytesPerActiveWorkerOr(16, default_l2_bytes_per_worker, default_l3_bytes));
+    try std.testing.expectEqual(@as(usize, 24 << 10), l1dBytesPerWorkerOrDefault());
+    try std.testing.expectEqual(@as(usize, 512 << 10), l2BytesPerWorkerOrDefault());
+    try std.testing.expectEqual(@as(usize, 8 << 20), l3BytesPerActiveWorkerOrDefault(4));
+    try std.testing.expectEqual(@as(usize, 32 << 20), lastLevelBytesPerActiveWorker(1));
+    try std.testing.expectEqual(@as(usize, 8 << 20), lastLevelBytesPerActiveWorker(4));
+    try std.testing.expectEqual(@as(usize, 2 << 20), lastLevelBytesPerActiveWorker(16));
 }
 
 test "hardware discovery that shares a sibling's record finds what reading every CPU finds" {

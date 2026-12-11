@@ -615,7 +615,6 @@ pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !u
     if (target == .grouped) for (target.grouped.keys) |key| {
         if (key != .col_ref or key.col_ref.unsigned_64 or key.col_ref.expr_type == .dec) return 0;
     };
-    if (@import("../hw.zig").l2BytesPerWorker() == 0) return 0;
     // Planned on the stack, once per row group: an arena on the query's allocator maps and unmaps a page each time,
     // and an unmap stalls a cold reader pinning its window (both take the address space's lock). A schema too wide
     // for the buffer declines the slices, like any other refusal here.
@@ -714,7 +713,7 @@ pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !u
     const cap = expr_eval.floatBatchRows(live, fixed, null);
     // Whole vectors are often cheaper while their hot state fits in L3. This is a cost estimate, independent of
     // the conservative L2 bound above: dictionary codes/presence, values/levels, one page and aggregate scratch.
-    const l3 = @import("../hw.zig").l3BytesPerActiveWorker(workers);
+    const l3 = @import("../hw.zig").l3BytesPerActiveWorkerOrDefault(workers);
     if (l3 != 0) {
         var whole = whole_values +| rows *| build_lanes +| largest_chunk +| rows / 8 +| whole_dictionaries +|
             group_state;
@@ -750,8 +749,7 @@ fn exactTileTarget(in: AggRowGroup, target: AggTarget) bool {
 /// composite and selection, within three quarters of the worker's L2 share. The windows over a tile are L1-sized
 /// and fixed, so they are not per row.
 fn exactTileRows(in: AggRowGroup, target: AggTarget) usize {
-    const l2 = @import("../hw.zig").l2BytesPerWorker();
-    if (l2 == 0) return 0;
+    const l2 = @import("../hw.zig").l2BytesPerWorkerOrDefault();
     var per_row: usize = 4 + 1; // composite, selection
     if (target == .grouped and target.grouped.keys.len > 1) per_row += 4;
     for (in.read, 0..) |needed, ci| {

@@ -153,7 +153,7 @@ fn inlineBitmapAnswer(
     const input_rows = RecordOrdinals.rows(metas) orelse return null;
     if (input_rows >= @as(usize, 1) << 31) return null;
     const hw = @import("../hw.zig");
-    const l2 = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+    const l2 = hw.l2BytesPerWorkerOrDefault();
     if (args.grouped_distinct_bitmap == .auto) {
         // Reject expensive discovery from footers alone: probing hundreds of cold headers can delay a decline.
         var dictionary_bytes: u64 = 0;
@@ -183,13 +183,7 @@ fn inlineBitmapAnswer(
     const workers = @max(1, @min(requested, work.len));
     // Where no L3 is known: if L2 was discovered (e.g. Apple Silicon), shared L2 is the last level;
     // if neither L2 nor L3 could be discovered (e.g. a Linux VM), fall back to arch default L3.
-    const known_l3 = hw.l3BytesPerActiveWorker(workers) *| workers;
-    const l3 = if (known_l3 != 0)
-        known_l3
-    else if (hw.l2BytesPerWorker() == 0)
-        @max(hw.default_l3_bytes, l2 *| workers)
-    else
-        l2 *| workers;
+    const l3 = hw.lastLevelBytesPerActiveWorker(workers) *| workers;
     const minimum = grouped_bitmap.Geometry.plan(1, range.lo, range.hi, workers, l2, l3, args.grouped_distinct_bitmap) orelse return null;
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
@@ -563,7 +557,7 @@ fn pairLocalSetWork(
     // A cache-resident local group index also permits effective pair-cache coalescing. Its joint value NDV is
     // unknown: comparing worst-case owner rows with just the set objects would systematically underprice sets.
     // Keep the existing pair trial in that case; only price a table that exceeds its active workers' L2 shares here.
-    const l2 = @import("../hw.zig").l2BytesPerWorkerOr(640 << 10);
+    const l2 = @import("../hw.zig").l2BytesPerWorkerOrDefault();
     if (entries *| key_table_bytes <= workers *| l2) return null;
     const set_bytes = key_table_bytes +| @sizeOf(expr_agg.DistinctSet);
     // Read the key/value and table pointers, then visit the local distinct values in the final set merge.
@@ -1266,7 +1260,7 @@ fn compactPairAnswer(
         }
     }.worse);
     const group_bound = if (geometry.group_bits >= @bitSizeOf(usize)) rows else @min(rows, @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(geometry.group_bits)));
-    const candidate_bound = @min(group_bound, @max(cut.k, @import("../hw.zig").l2BytesPerWorkerOr(640 << 10) / @sizeOf(G.Group)));
+    const candidate_bound = @min(group_bound, @max(cut.k, @import("../hw.zig").l2BytesPerWorkerOrDefault() / @sizeOf(G.Group)));
     // Count every retained store beside the compact scatter and its worst-case concurrent fold.
     const retained = F.bytes(workers, parts) +| group_bound *| @sizeOf(G.Group) +|
         T.bytes(workers, cut.k) +| PairCompanions.bytes(candidate_bound, calls.len, workers, true) +|
@@ -1365,7 +1359,7 @@ fn compactPairRun(
     const best = top.finish();
     const floor: i128 = if (best.len < cut.k) 0 else best[best.len - 1].integer(0).?;
     var candidates: std.ArrayList(O.Groups.Group) = .empty;
-    const l2 = @import("../hw.zig").l2BytesPerWorkerOr(640 << 10);
+    const l2 = @import("../hw.zig").l2BytesPerWorkerOrDefault();
     const cap = @max(cut.k, l2 / @sizeOf(O.Groups.Group));
     for (full.pieces) |piece| for (piece.groups) |g| if (g.integer(0).? >= floor) {
         // A huge boundary tie privately replays the ordinal-carrying route rather than retaining all groups.

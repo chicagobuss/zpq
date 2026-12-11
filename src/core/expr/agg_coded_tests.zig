@@ -551,8 +551,8 @@ fn testFusedFloatSums(a: std.mem.Allocator) !void {
 }
 
 // Scalar `+=` in selected-row order. Not `foldFloatPartials` and not `foldGroupedCall`.
-// Sharing stands in for `-j`: L2 is split by `max_sharing`. Forced 0 is batching off, a zero L2 refuses a batch,
-// and forced 64 admits one. Only the admitted path fuses two or more roots.
+// Sharing stands in for `-j`: L2 is split by `max_sharing`. Forced 0 is batching off, a tight L2 refuses a batch,
+// unknown L2 (0) admits via the unified arch default, and forced 64 admits one. Only the admitted path fuses two or more roots.
 test "mixed float roots match a scalar oracle across batch admission" {
     const hw = @import("../hw.zig");
     defer hw.test_cpu = null;
@@ -560,7 +560,8 @@ test "mixed float roots match a scalar oracle across batch admission" {
     const sharing = [_]usize{ 1, 3, 8, 16 };
     const modes = [_]struct { forced: ?usize, l2: usize, admit: bool }{
         .{ .forced = 0, .l2 = 1 << 20, .admit = false },
-        .{ .forced = null, .l2 = 0, .admit = false },
+        .{ .forced = null, .l2 = 1024, .admit = false },
+        .{ .forced = null, .l2 = 0, .admit = true },
         .{ .forced = 64, .l2 = 1 << 20, .admit = true },
     };
     var first: ?[7]u64 = null;

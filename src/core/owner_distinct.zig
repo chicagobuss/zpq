@@ -287,7 +287,7 @@ pub fn Compact(comptime words: usize) type {
         cursor: std.atomic.Value(u32) = .init(0),
 
         fn repeatSlots() usize {
-            const l2 = @import("hw.zig").l2BytesPerWorkerOr(640 << 10);
+            const l2 = @import("hw.zig").l2BytesPerWorkerOrDefault();
             return std.math.floorPowerOfTwo(usize, @max(1, l2 / (2 * @sizeOf(L.Record))));
         }
         pub fn repeatBytes(workers: usize) usize {
@@ -367,7 +367,7 @@ pub fn Compact(comptime words: usize) type {
                     var n: usize = 0;
                     for (t.state.locals) |l| n += l.frontier.histogram[p];
                     if (n == 0) return;
-                    const l2 = @import("hw.zig").l2BytesPerWorkerOr(640 << 10);
+                    const l2 = @import("hw.zig").l2BytesPerWorkerOrDefault();
                     try table.reset(t.state.a, n, @max(1, l2 / (@sizeOf(L.Group) + 8)));
                     for (t.state.locals) |l| {
                         var id = l.frontier.heads[p];

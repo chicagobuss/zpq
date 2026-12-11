@@ -24,7 +24,11 @@ test "float batch budgets follow L2 sharing and forced paths independently of th
     try std.testing.expectEqual(@as(usize, 3840), floatBatchRows(100, 4096, null));
     hw.test_cpu.?.l2.bytes = 1280 << 10;
     try std.testing.expectEqual(@as(usize, 4864), floatBatchRows(100, 4096, null));
-    hw.test_cpu.?.l2.bytes = 0;
+    hw.test_cpu = .{ .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 } };
+    const default_rows = floatBatchRows(100, 4096, null);
+    hw.test_cpu = .{};
+    try std.testing.expectEqual(default_rows, floatBatchRows(100, 4096, null));
+    hw.test_cpu = .{ .l2 = .{ .bytes = 1024, .max_sharing = 1 } };
     try std.testing.expectEqual(@as(usize, 0), floatBatchRows(100, 4096, null));
     for ([_]usize{ 2048, 4096, 8192, 16384 }) |rows| {
         ac.forced_batch_rows = rows;

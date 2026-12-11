@@ -1557,7 +1557,7 @@ const RankWorker = struct {
         if (shared.run_bound != null) {
             const id = std.math.cast(u16, index) orelse return error.SortDeclined;
             const hw = @import("../core/hw.zig");
-            const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+            const cache = hw.l2BytesPerWorkerOrDefault();
             var decode: huge_pages.Region = .init(shared.gpa, ENCODE_REGION_RESERVE);
             decode.budget = &shared.res.ledger;
             return .{
@@ -2349,7 +2349,7 @@ const RankRun = struct {
                 s.rg_to_item = map;
             }
             const hw = @import("../core/hw.zig");
-            const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+            const cache = hw.l2BytesPerWorkerOrDefault();
             const radix_eligible_mode = s.h == std.math.maxInt(usize) or s.h > cache / @sizeOf(row_sample_sort.Entry);
             if (radix_eligible_mode and !any_string and fixed_w > 0 and fixed_w <= 24 and row_radix_sort.posFits(s.metas.len, max_rgs_in_file)) {
                 const rm: RadixMode = if (fixed_w <= 8) .k64 else if (fixed_w <= 16) .k128 else .k192;

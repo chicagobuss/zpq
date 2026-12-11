@@ -41,7 +41,7 @@ pub fn quoteStorage(
     const O = owners.Owner(Bits, kinds, Ordinal);
     const L = lanes.Layout(Bits, kinds, Ordinal);
     if (rows == 0 or selected > rows or workers == 0 or workers > 64 or !L.admitsRows(rows)) return null;
-    const l2 = hw.l2BytesPerWorkerOr(640 << 10);
+    const l2 = hw.l2BytesPerWorkerOrDefault();
     const table_bytes = selected *| (@sizeOf(O.Group) + 8);
     const target = std.math.divCeil(usize, table_bytes, @max(1, l2 / 2)) catch return null;
     const parts = if (forced_parts) |n|
@@ -72,7 +72,7 @@ pub fn quoteStorage(
 /// `quote` sizes partitions from the rows so each one's fold fits L2. A producer that thins its records before the
 /// scatter takes the smaller of the two: its partitions fold fewer records than the rows quoted.
 pub fn residentParts(block_bytes: usize) usize {
-    const l2 = hw.l2BytesPerWorkerOr(640 << 10);
+    const l2 = hw.l2BytesPerWorkerOrDefault();
     return std.math.clamp(std.math.floorPowerOfTwo(usize, @max(1, l2 / 2 / @max(1, block_bytes))), 64, 16384);
 }
 

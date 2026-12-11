@@ -470,7 +470,7 @@ pub threadlocal var forced_batch_rows: ?usize = null;
 pub fn floatBatchRows(live_bytes_per_row: usize, fixed_bytes: usize, option: ?usize) usize {
     const forced = forced_batch_rows orelse option;
     if (forced) |rows| return if (rows == 0) 0 else @max(64, std.mem.alignBackward(usize, rows, 64));
-    const budget = @import("../hw.zig").l2BytesPerWorker();
+    const budget = @import("../hw.zig").l2BytesPerWorkerOrDefault();
     // Keep a quarter of each sibling's L2 share for the decoder, aggregate state and unrelated hot data.
     const available = (budget - budget / 4) -| fixed_bytes;
     return std.mem.alignBackward(usize, available / @max(1, live_bytes_per_row), 64);

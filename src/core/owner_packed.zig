@@ -340,7 +340,7 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                         const a = t.state.gpa;
                         const rows = partitionRows(t.state, p);
                         if (rows == 0) return;
-                        const l2 = hw.l2BytesPerWorkerOr(640 << 10);
+                        const l2 = hw.l2BytesPerWorkerOrDefault();
                         try table.reset(a, rows, @max(1, l2 / (@sizeOf(Group) + 16)));
                         for (t.state.locals) |l| {
                             var id = l.frontier.heads[p];

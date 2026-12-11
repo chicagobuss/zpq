@@ -2175,7 +2175,7 @@ fn foldGroupedValue(
         const card = col.dictLen();
         const words = (card + 63) / 64;
         const bytes = space *| words *| @sizeOf(u64);
-        if (bytes <= @min(MAX_HIST * 8, @import("../hw.zig").l2BytesPerWorkerOr(256 << 10))) {
+        if (bytes <= @min(MAX_HIST * 8, @import("../hw.zig").l2BytesPerWorkerOrDefault())) {
             const bits = try ra.alloc(u64, space * words);
             @memset(bits, 0);
             var bad = false;

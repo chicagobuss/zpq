@@ -343,7 +343,7 @@ pub fn orderSensitive(calls: []const AggCall) bool {
 /// Generic states are useful only while the complete id domain fits the worker's cache.
 pub fn numericFits(ids: usize, calls: []const AggCall) bool {
     return ids <= max_ids and numericCalls(calls) and
-        ids *| (@sizeOf(u64) +| calls.len *| @sizeOf(Accumulator)) <= hw.l2BytesPerWorkerOr(256 << 10);
+        ids *| (@sizeOf(u64) +| calls.len *| @sizeOf(Accumulator)) <= hw.l2BytesPerWorkerOrDefault();
 }
 
 /// Numeric row-group scratch, including capped coded-argument histograms and any widened dictionary copy.
@@ -377,7 +377,7 @@ pub fn laneBytes(ids: usize, calls: []const AggCall, rows: u64, product_sum: boo
 }
 
 fn partialRows(rows: u64) usize {
-    return @intCast(@min(rows, @max(1, hw.l2BytesPerWorkerOr(256 << 10) / (@sizeOf(i64) + @sizeOf(u32)))));
+    return @intCast(@min(rows, @max(1, hw.l2BytesPerWorkerOrDefault() / (@sizeOf(i64) + @sizeOf(u32)))));
 }
 
 /// Bytes at most the table `intoTable` fills holds for `ids` groups: what `GroupTable.reserveFixed` charges.
@@ -2011,6 +2011,13 @@ test "dense numeric cache refusal allocates no lanes and quotes all per-id scrat
             quote.table + domain.ids() * @sizeOf(u32),
         quote.total,
     );
+
+    hw.test_cpu = .{};
+    const unknown_fits = numericFits(domain.ids(), calls);
+    const unknown_partial = partialRows(100_000);
+    hw.test_cpu = .{ .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 } };
+    try testing.expectEqual(numericFits(domain.ids(), calls), unknown_fits);
+    try testing.expectEqual(partialRows(100_000), unknown_partial);
 }
 
 test "dense ordered merge includes fresh identity and retains block order for signed zero and NaN payloads" {

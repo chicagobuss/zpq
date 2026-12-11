@@ -597,6 +597,15 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             r.addArg("--");
             r.addArtifactArg(t.exe);
         };
+        // Re-run the core suite with unknown cache sizes (ZPQ_HW_*=0) in ReleaseSafe (~2 min vs Debug's 10-41 min)
+        // so x86 hosts catch raw zero-cache planner regressions without blowing the units-core shard budget.
+        if (add(b, &stages, wanted, runner, dir, tier_name, "units-core-hw0", "units", 2400)) |r| {
+            r.setEnvironmentVariable("ZPQ_HW_L1D_BYTES", "0");
+            r.setEnvironmentVariable("ZPQ_HW_L2_BYTES", "0");
+            r.setEnvironmentVariable("ZPQ_HW_L3_BYTES", "0");
+            r.addArg("--");
+            r.addArtifactArg(safe.unit_tests[0].exe);
+        }
         if (add(b, &stages, wanted, runner, dir, tier_name, "integration", "units", 1800)) |r| {
             r.addArg("--");
             r.addArtifactArg(debug.integration_tests);

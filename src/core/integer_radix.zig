@@ -49,9 +49,9 @@ fn combine(a: *Group, b: Group) !void {
 }
 
 pub fn localCapacity(workers: usize) usize {
-    const l2 = hw.l2BytesPerWorker();
-    const l3 = hw.l3BytesPerActiveWorker(workers);
-    if (l2 == 0 or l3 == 0) return 0;
+    const l2 = hw.l2BytesPerWorkerOrDefault();
+    const l3 = hw.l3BytesPerActiveWorkerOrDefault(workers);
+    if (l3 == 0) return 0;
     const entries = @min(l2 / 2, l3 / 4) / @sizeOf(Group);
     if (entries < 16) return 0;
     return @as(usize, 1) << @intCast(std.math.log2_int(usize, entries));
@@ -67,8 +67,8 @@ pub fn admits(rows: usize, workers: usize, domain_hint: ?u64) bool {
 
 pub fn partitionCount(rows: usize, workers: usize, _: usize, forced: ?usize) usize {
     if (forced) |n| return std.math.ceilPowerOfTwo(usize, std.math.clamp(n, 64, 16384)) catch 16384;
-    const l2 = hw.l2BytesPerWorkerOr(512 << 10);
-    const l3 = hw.l3BytesPerActiveWorker(workers);
+    const l2 = hw.l2BytesPerWorkerOrDefault();
+    const l3 = hw.l3BytesPerActiveWorkerOrDefault(workers);
     const target = @max(l2, l3 / 2);
     const n = @max(workers * 4, rows *| @sizeOf(Group) / @max(1, target));
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(n, 64, 16384)) catch 16384;
@@ -540,6 +540,12 @@ test "integer radix capacities and admission follow runtime L2 L3 and work estim
     try std.testing.expect(!admits(1000, 4, 1_000_000));
     hw.test_cpu.?.l3.bytes = 1 << 20;
     try std.testing.expectEqual(@as(usize, 2048), localCapacity(4));
-    hw.test_cpu.?.l2.bytes = 0;
+    // Discovered L2 with no L3 (e.g. Apple Silicon) keeps L3 = 0 and declines admission.
+    hw.test_cpu.?.l3.bytes = 0;
     try std.testing.expect(!admits(10_000_000, 4, 1_000_000));
+    // Completely unknown caches (L2 = 0, L3 = 0) match the unified arch defaults.
+    hw.test_cpu = .{};
+    const unknown_cap = localCapacity(4);
+    hw.test_cpu = .{ .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 }, .l3 = .{ .bytes = hw.default_l3_bytes } };
+    try std.testing.expectEqual(localCapacity(4), unknown_cap);
 }

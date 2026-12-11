@@ -1001,7 +1001,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                         dict_ptr = d.ptr;
                         n_dict = d.len;
                         const tables = n_dict * 4 * @sizeOf(u64);
-                        if (n_dict <= num_leaves / 8 and (tables <= 256 << 10 or tables <= hw.l2BytesPerWorker()))
+                        if (n_dict <= num_leaves / 8 and tables <= hw.l2BytesPerWorkerOrDefault())
                             lanes = 4;
                         hist = try self.arena.alloc(u64, n_dict * lanes);
                         @memset(hist, 0);

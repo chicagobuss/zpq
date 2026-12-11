@@ -103,7 +103,7 @@ fn secondaryHint(sources: []const Source, ci: usize) ?IntegerRange {
         range.max = @max(range.max, hi);
     }
     const width = @as(i128, range.max) - range.min + 1;
-    return if (width > 0 and width <= hw.l2BytesPerWorkerOr(640 << 10) / 12) range else null;
+    return if (width > 0 and width <= hw.l2BytesPerWorkerOrDefault() / 12) range else null;
 }
 
 const SampleTasks = struct {
@@ -208,7 +208,7 @@ pub fn sample(
         base.* = rows;
         rows = std.math.add(u64, rows, @intCast(@max(0, source.rg.num_rows))) catch return result;
     }
-    const capacity = hw.l2BytesPerWorkerOr(640 << 10) / (2 * (8 + 8 + 1));
+    const capacity = hw.l2BytesPerWorkerOrDefault() / (2 * (8 + 8 + 1));
     if (h > capacity or rows == 0) return result;
     var shared: SampleTasks = .{
         .a = a,
@@ -363,7 +363,7 @@ pub fn hotPlan(a: std.mem.Allocator, s: Sample, second: bool, h: usize, cells: u
     if (s.counts.count() == 0 or s.rows == 0 or h == 0) return null;
     const width = if (second) std.math.cast(usize, @as(i128, s.fmax) - s.fmin + 1) orelse return null else 1;
     if (width == 0) return null;
-    const room = hw.l2BytesPerWorkerOr(640 << 10) -| cells *| @sizeOf(u32) -| (64 << 10);
+    const room = hw.l2BytesPerWorkerOrDefault() -| cells *| @sizeOf(u32) -| (64 << 10);
     const capacity = @min(s.counts.count(), room / (@as(usize, 12) *| width +| 64));
     if (capacity == 0) return null;
     const Entry = struct { key: i64, count: u64 };
@@ -436,7 +436,7 @@ test "hot certificate declines weak repeats past its lane capacity but retains a
     const a = std.testing.allocator;
     var s: Sample = .{};
     defer s.deinit(a);
-    const rows = 2 * ((hw.l2BytesPerWorkerOr(640 << 10) -| 256 * 4 -| (64 << 10)) / 76) + 1;
+    const rows = 2 * ((hw.l2BytesPerWorkerOrDefault() -| 256 * 4 -| (64 << 10)) / 76) + 1;
     for (0..rows) |i| try s.add(a, @intCast(i), 0);
     try std.testing.expect((try hotPlan(a, s, false, 1, 256)) == null);
     for (0..rows) |_| try s.add(a, 0, 0);

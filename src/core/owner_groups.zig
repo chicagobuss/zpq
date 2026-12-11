@@ -109,7 +109,7 @@ comptime {
 }
 
 fn cacheBudget() usize {
-    return hw.l2BytesPerWorkerOr(640 << 10);
+    return hw.l2BytesPerWorkerOrDefault();
 }
 /// Producer window for the top-H layouts: decoded views, lanes and an emitted record share the cache headroom.
 pub fn batchRows(forced: ?usize) usize {
@@ -269,7 +269,7 @@ pub fn Owner(comptime kind: Kind, comptime codec: Codec) type {
             const tables = rows *| table_row_bytes;
             const count = std.math.divCeil(usize, tables, @max(1, cacheBudget() -| cache_headroom)) catch 16384;
             const l2_parts = std.math.ceilPowerOfTwo(usize, std.math.clamp(count, 64, 16384)) catch 16384;
-            const l3 = hw.l3BytesPerActiveWorker(workers);
+            const l3 = hw.l3BytesPerActiveWorkerOrDefault(workers);
             // Ordinary memory-driven decoding has no bounded cache window. Unknown L3 keeps the L2 policy too.
             if (l3 == 0 or producer_rows == 0) return l2_parts;
             const producer_fixed = producer_rows *| producer_row_bytes +| cache_headroom;

@@ -101,7 +101,7 @@ pub fn scalarDistinctWideParts(arg: expr_ast.Expr, metas: []const schema.FileMet
     }
     if (lo > hi) return false;
     const bytes = (@as(u128, @intCast(hi - lo)) + 64) / 64 * @sizeOf(u64);
-    return bytes > @import("../hw.zig").l2BytesPerWorkerOr(256 << 10);
+    return bytes > @import("../hw.zig").l2BytesPerWorkerOrDefault();
 }
 
 /// A footer-range cost hint shared by scalar and grouped distinct admission; it never supplies an answer.

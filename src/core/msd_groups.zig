@@ -31,7 +31,7 @@ pub fn cacheRows(forced: ?usize) usize {
         if (rows == 0) return legacy_cache_rows;
         return @as(usize, 1) << @intCast(std.math.log2_int(usize, std.math.clamp(rows, 16, 16384)));
     }
-    return cacheRowsForBudget(hw.l2BytesPerWorkerOr(640 << 10));
+    return cacheRowsForBudget(hw.l2BytesPerWorkerOrDefault());
 }
 
 /// Both views belong to retained owners. A local prefix is shortened against every non-NULL key, then the
@@ -776,7 +776,7 @@ test "retained scratch follows shared cache budgets while forced windows remain 
     hw.test_cpu.?.l2.bytes = 2 << 20;
     try std.testing.expectEqual(@as(usize, 8192), cacheRows(null));
     hw.test_cpu.?.l2.bytes = 0;
-    try std.testing.expectEqual(@as(usize, 4096), cacheRows(null));
+    try std.testing.expectEqual(cacheRowsForBudget(hw.default_l2_bytes_per_worker), cacheRows(null));
     for ([_]usize{ 0, 16, 2048, 16384 }) |forced|
         try std.testing.expectEqual(if (forced == 0) @as(usize, 4096) else forced, cacheRows(forced));
 }

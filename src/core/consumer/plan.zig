@@ -378,7 +378,7 @@ pub fn streamWindowRows(in: AggRowGroup, target: AggTarget, num_rows: usize) usi
         per = @max(per, @max(1, bytes / n));
     }
     if (per == 0) return std.math.maxInt(usize);
-    const cache = @import("../hw.zig").l2BytesPerWorkerOr(1 << 20);
+    const cache = @import("../hw.zig").l2BytesPerWorkerOrDefault();
     return @max(64, @min(num_rows, cache / per));
 }
 

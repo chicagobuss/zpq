@@ -134,7 +134,7 @@ fn hotCertificate(
         return false;
     };
     defer sample.deinit(a);
-    const cell_capacity = @max(16, @import("../hw.zig").l2BytesPerWorkerOr(640 << 10) / (2 * @sizeOf(u32)));
+    const cell_capacity = @max(16, @import("../hw.zig").l2BytesPerWorkerOrDefault() / (2 * @sizeOf(u32)));
     const bits = @min(cfg.cell_bits, std.math.log2_int(usize, cell_capacity));
     const n_cells = @as(usize, 1) << @intCast(bits);
     var plan = (cert.hotPlan(a, sample, keys.len == 2, h, n_cells) catch return false) orelse return false;

@@ -1356,7 +1356,7 @@ fn prepareAggregateWithMetas(
             const hw = @import("../hw.zig");
             const rows = ndv_stat.?.rows;
             const lane = agg_dense.laneBytes(d.ids(), agg_calls, rows, product_sum);
-            const capped = denseCacheWorkers(n_workers, hw.independentOwnerWorkers(n_workers), hw.l2BytesPerWorker(), lane);
+            const capped = denseCacheWorkers(n_workers, hw.independentOwnerWorkers(n_workers), hw.l2BytesPerWorkerOrDefault(), lane);
             if (capped < n_workers and d.globalFits(capped)) {
                 var candidate = plan_inputs;
                 candidate.workers = capped;

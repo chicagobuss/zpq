@@ -2193,8 +2193,10 @@ test "cache decode admission counts inputs and DAG, follows sharing, and release
     try std.testing.expect(try automaticCacheRows(in, target, 16) > 0);
     hw.test_cpu.?.l3.bytes = 0;
     hw.test_cpu.?.l2.bytes = 0;
-    try std.testing.expectEqual(@as(usize, 0), try automaticCacheRows(in, target, 16));
-    hw.test_cpu.?.l2.bytes = 1 << 20;
+    const unknown_auto = try automaticCacheRows(in, target, 16);
+    hw.test_cpu = .{ .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 }, .l3 = .{ .bytes = hw.default_l3_bytes } };
+    try std.testing.expectEqual(try automaticCacheRows(in, target, 16), unknown_auto);
+    hw.test_cpu = .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 2 } };
     call[0].arg = x;
     try std.testing.expectEqual(@as(usize, 0), try automaticCacheRows(in, target, 16));
 }

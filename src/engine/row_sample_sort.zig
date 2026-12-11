@@ -80,7 +80,7 @@ const Sort = struct {
 pub fn workBytes(len: usize, workers_in: usize) usize {
     if (len < 2 or workers_in <= 1) return 0;
     const workers = @min(len, workers_in);
-    const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+    const cache = hw.l2BytesPerWorkerOrDefault();
     const bytes = len *| @sizeOf(Entry);
     const bucket_count = @min(len, @max(workers, std.math.divCeil(usize, bytes, cache) catch len));
     const histogram_len = workers *| bucket_count;
@@ -136,7 +136,7 @@ fn sortWithTasks(
 ) !void {
     if (entries.len < 2) return;
     const workers = @min(entries.len, @max(1, threads));
-    const cache = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+    const cache = hw.l2BytesPerWorkerOrDefault();
     const bytes = std.math.mul(usize, entries.len, @sizeOf(Entry)) catch return error.OutOfMemory;
     const bucket_count = @min(entries.len, @max(workers, std.math.divCeil(usize, bytes, cache) catch return error.OutOfMemory));
     const histogram_len = std.math.mul(usize, workers, bucket_count) catch return error.OutOfMemory;

@@ -1748,7 +1748,7 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
             h.use_bloom = switch (spec.bloom) {
                 .on => true,
                 .off => false,
-                .auto => hash_cap * 12 > hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker),
+                .auto => hash_cap * 12 > hw.l2BytesPerWorkerOrDefault(),
             };
         }
         j.keys = .{ .hash = h };

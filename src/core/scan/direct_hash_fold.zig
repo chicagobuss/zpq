@@ -2228,7 +2228,7 @@ fn keepHaving(
 /// A quarter of the worker's L2 holds the local table (each entry plus its two u32 slots); the rest stays for the
 /// decode batch and the partition tails that flushes stream into.
 fn cachedLocalCap(entry_bytes: usize) usize {
-    const budget = hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker) / 4;
+    const budget = hw.l2BytesPerWorkerOrDefault() / 4;
     return std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
 }
 
@@ -2241,7 +2241,7 @@ const canonical_f64_cache_bytes: u64 = 32 << 20;
 /// arch defaults when neither L2 nor L3 could be discovered.
 fn incumbentCacheBytes(is_f64: bool, workers: usize) u64 {
     if (is_f64) return canonical_f64_cache_bytes;
-    return hw.lastLevelBytesPerActiveWorkerOr(workers, hw.default_l2_bytes_per_worker, hw.default_l3_bytes);
+    return hw.lastLevelBytesPerActiveWorker(workers);
 }
 
 /// Workers splitting the incumbent's groups: one for DOUBLE, whose route may not depend on `-j`.
@@ -2277,7 +2277,7 @@ pub fn unionStop(layout: *const Layout, workers: usize) ?u64 {
 const canonical_f64_l2_bytes: usize = 1 << 20;
 
 fn partitionCount(rows: usize, entry_bytes: usize, is_f64: bool) usize {
-    const l2 = if (is_f64) canonical_f64_l2_bytes else hw.l2BytesPerWorkerOr(hw.default_l2_bytes_per_worker);
+    const l2 = if (is_f64) canonical_f64_l2_bytes else hw.l2BytesPerWorkerOrDefault();
     const want = std.math.divCeil(usize, rows *| entry_bytes, @max(1, l2)) catch max_parts;
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(want, min_parts, max_parts)) catch max_parts;
 }

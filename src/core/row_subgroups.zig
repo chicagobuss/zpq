@@ -147,7 +147,7 @@ fn adviseChunk(bytes: []const u8) void {
     const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page_size);
     const hi = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page_size);
     // Advisory only: unsupported mappings or read-ahead refusals keep the ordinary fault/decode path.
-    const block = std.mem.alignForward(usize, @import("hw.zig").l2BytesPerWorkerOr(page_size), page_size);
+    const block = std.mem.alignForward(usize, @import("hw.zig").l2BytesPerWorkerOrDefault(), page_size);
     var at = lo;
     while (at < hi) : (at += @min(block, hi - at)) {
         _ = std.os.linux.madvise(@ptrFromInt(at), @min(block, hi - at), std.os.linux.MADV.WILLNEED);

@@ -361,3 +361,73 @@ test "owner result sortErased matches std.mem.sortUnstable across empty, zero-si
         }
     }
 }
+
+test "owner result sortErased matches std.mem.sortUnstable permutation on tie-producing comparator" {
+    const a = std.testing.allocator;
+    const Row = struct { score: i64, id: u64, payload: u32 };
+    const TieOnlyCmp = struct {
+        // Orders by `score` alone with no tiebreak (like `owner_pair.zig` Compact), pinning exact permutation identity.
+        fn worse(desc: bool, x: Row, y: Row) std.math.Order {
+            return if (desc) std.math.order(x.score, y.score) else std.math.order(y.score, x.score);
+        }
+
+        fn less(desc: bool, x: Row, y: Row) bool {
+            return worse(desc, x, y) == .gt;
+        }
+
+        fn lessErased(erased: *const anyopaque, pa: *const anyopaque, pb: *const anyopaque) bool {
+            const desc_ptr: *const bool = @ptrCast(@alignCast(erased));
+            const x: *const Row = @ptrCast(@alignCast(pa));
+            const y: *const Row = @ptrCast(@alignCast(pb));
+            return worse(desc_ptr.*, x.*, y.*) == .gt;
+        }
+    };
+
+    const T = Top(Row, bool, TieOnlyCmp.worse);
+    for ([_]bool{ false, true }) |desc| {
+        for ([_]usize{ 0, 1, 2, 16, 17, 64, 257, 1024 }) |n| {
+            // 1. Direct `sortErased` permutation vs `std.mem.sortUnstable` on the exact same input slice.
+            const direct = try a.alloc(Row, n);
+            defer a.free(direct);
+            const ref_direct = try a.alloc(Row, n);
+            defer a.free(ref_direct);
+            for (0..n) |i| {
+                const row: Row = .{
+                    .score = @as(i64, @intCast((i * 17) % 5)) - 2,
+                    .id = @intCast(i),
+                    .payload = @intCast((i * 73) ^ 0x5a5a),
+                };
+                direct[i] = row;
+                ref_direct[i] = row;
+            }
+            std.mem.sortUnstable(Row, ref_direct, desc, TieOnlyCmp.less);
+            if (direct.len > 1) {
+                sortErased(direct.len, .{
+                    .base = @ptrCast(direct.ptr),
+                    .size = @sizeOf(Row),
+                    .ctx = @ptrCast(&desc),
+                    .less = TieOnlyCmp.lessErased,
+                });
+            }
+            try std.testing.expectEqualSlices(Row, ref_direct, direct);
+
+            // 2. End-to-end `Top.finish()` over the receiver's pre-finish heap buffer vs `std.mem.sortUnstable`.
+            var ledger: memory.SharedBudget = .{ .limit = 16 << 20 };
+            defer std.debug.assert(ledger.used.load(.monotonic) == 0);
+            var top = try T.init(a, &ledger, 1, @max(@as(usize, 1), n), desc);
+            defer top.deinit();
+            for (ref_direct, 0..) |_, i| {
+                const row: Row = .{
+                    .score = @as(i64, @intCast((i * 17) % 5)) - 2,
+                    .id = @intCast(i),
+                    .payload = @intCast((i * 73) ^ 0x5a5a),
+                };
+                try top.receivers[0].receive(0, &.{row});
+            }
+            const ref_heap = try a.dupe(Row, top.receivers[0].heap.items);
+            defer a.free(ref_heap);
+            std.mem.sortUnstable(Row, ref_heap, desc, TieOnlyCmp.less);
+            try std.testing.expectEqualSlices(Row, ref_heap, top.finish());
+        }
+    }
+}

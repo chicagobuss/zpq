@@ -1662,10 +1662,34 @@ fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, 
     }
 }
 
+/// Type-erased slice view for `FastHeap`'s small tail fallback and final top-k sort: `std.sort.heap`
+/// over the typed slice makes these same comparisons and swaps via `std.sort.heapContext`.
+const ErasedEntries = struct {
+    base: [*]u8,
+    size: usize,
+    ctx: *const anyopaque,
+    less: *const fn (ctx: *const anyopaque, a: *const anyopaque, b: *const anyopaque) bool,
+
+    pub fn lessThan(r: ErasedEntries, a: usize, b: usize) bool {
+        return r.less(r.ctx, r.base + a * r.size, r.base + b * r.size);
+    }
+
+    pub fn swap(r: ErasedEntries, a: usize, b: usize) void {
+        if (a == b) return;
+        for ((r.base + a * r.size)[0..r.size], (r.base + b * r.size)[0..r.size]) |*x, *y| std.mem.swap(u8, x, y);
+    }
+};
+
+/// Shared heap sort for `FastHeap`'s small tail fallback and final top-k sort, compiled once across all 30 specs.
+noinline fn heapSortErased(len: usize, entries: ErasedEntries) void {
+    if (len > 1) std.sort.heapContext(0, len, entries);
+}
+
 /// A LIMIT's winners in Phase 2: items buffer to twice the keep, then a select keeps the best `cap`, after which
 /// nothing ranked past the worst kept is buffered. `before` breaks every tie on the group's first-row ordinal, a total
 /// order, so the kept set and its final sort are stock's whatever order the merge workers offer in.
 fn FastHeap(comptime S: type) type {
+    comptime std.debug.assert(@sizeOf(S.Entry) > 0);
     return struct {
         items: std.ArrayList(S.Entry) = .empty,
         bar: ?S.Entry = null,
@@ -1682,6 +1706,23 @@ fn FastHeap(comptime S: type) type {
                 if (ord != .eq) return ord == .lt;
             }
             return S.first(a) < S.first(b);
+        }
+
+        fn beforeErased(ctx: *const anyopaque, a: *const anyopaque, b: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            const x: *const S.Entry = @ptrCast(@alignCast(a));
+            const y: *const S.Entry = @ptrCast(@alignCast(b));
+            return self.before(x.*, y.*);
+        }
+
+        fn sortRange(self: *const @This(), slice: []S.Entry) void {
+            if (slice.len <= 1) return;
+            heapSortErased(slice.len, .{
+                .base = @ptrCast(slice.ptr),
+                .size = @sizeOf(S.Entry),
+                .ctx = @ptrCast(self),
+                .less = beforeErased,
+            });
         }
 
         fn offer(self: *@This(), a: std.mem.Allocator, item: S.Entry) !void {
@@ -1721,7 +1762,7 @@ fn FastHeap(comptime S: type) type {
                 std.mem.swap(S.Entry, &items[store], &items[last]);
                 if (store == k or store + 1 == k) break;
                 if (store < k) lo = store + 1 else hi = store;
-            } else std.sort.heap(S.Entry, items[lo..hi], self, before);
+            } else self.sortRange(items[lo..hi]);
             self.items.shrinkRetainingCapacity(k);
             // Past a cut no item ranked after the worst kept can win.
             var worst = items[0];
@@ -2127,6 +2168,28 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_
     };
 }
 
+/// Where an ordered node keeps its `(item, sub)`: data, so one sort serves every spec's node type.
+const NodeOrder = struct {
+    item: usize,
+    sub: usize,
+
+    inline fn key(o: NodeOrder, node: *const anyopaque) u64 {
+        const base: [*]const u8 = @ptrCast(node);
+        const item: *const u32 = @ptrCast(@alignCast(base + o.item));
+        const sub: *const u32 = @ptrCast(@alignCast(base + o.sub));
+        return @as(u64, item.*) << 32 | sub.*;
+    }
+
+    fn lessThan(o: NodeOrder, x: *const anyopaque, y: *const anyopaque) bool {
+        return o.key(x) < o.key(y);
+    }
+};
+
+/// The `(item, sub)` sort of `mergePartition`, compiled once: `std.mem.sort` per node type was a 16-37 KiB body each.
+noinline fn sortNodesByOrder(nodes: []*const anyopaque, order: NodeOrder) void {
+    std.mem.sort(*const anyopaque, nodes, order, NodeOrder.lessThan);
+}
+
 /// Folds every worker's partials for partition `part_idx` into `entries`; returns the group count.
 fn mergePartition(
     comptime S: type,
@@ -2143,11 +2206,18 @@ fn mergePartition(
         var cur = ws.parts[part_idx].head;
         while (cur) |node| : (cur = node.next) try nodes.append(a, node);
     }
-    if (S.ordered) std.mem.sort(*const Node, nodes.items, {}, struct {
-        fn lessThan(_: void, x: *const Node, y: *const Node) bool {
-            return if (x.item != y.item) x.item < y.item else x.sub < y.sub;
+    if (S.ordered) {
+        comptime {
+            std.debug.assert(@TypeOf(@as(Node, undefined).item) == u32);
+            std.debug.assert(@TypeOf(@as(Node, undefined).sub) == u32);
+            std.debug.assert(@offsetOf(Node, "item") % @alignOf(u32) == 0);
+            std.debug.assert(@offsetOf(Node, "sub") % @alignOf(u32) == 0);
         }
-    }.lessThan);
+        sortNodesByOrder(
+            @ptrCast(nodes.items),
+            .{ .item = @offsetOf(Node, "item"), .sub = @offsetOf(Node, "sub") },
+        );
+    }
 
     var len: usize = 0;
     @memset(slots.*, 0);
@@ -2486,7 +2556,7 @@ fn runPhase2(
         final_heap.cut();
         // At most `keep_limit` winners, once a query, under a total order (ties fall to the first ordinal): a heap
         // sort gives the same answer as pdq without a pdq instance, and its inlined comparator, per entry spec.
-        std.sort.heap(S.Entry, final_heap.items.items, &final_heap, Heap.before);
+        final_heap.sortRange(final_heap.items.items);
         n_groups = final_heap.items.items.len;
     } else {
         for (tasks) |*t| t.deinit();
@@ -6163,5 +6233,118 @@ test "W5 fix: F2 laneIsWide reads FLBA decimal schema element per file across mi
     defer freeResult(got);
     try got.output.applyResultOrder(gpa, order);
     try expectSameAnswer(want, got);
+}
+
+test "direct hash fold sortNodesByOrder matches std.mem.sort and preserves ties across layouts" {
+    const gpa = testing.allocator;
+    const NodeA = struct {
+        next: ?*@This() = null,
+        item: u32,
+        sub: u32,
+        tag: u64,
+    };
+    const NodeB = struct {
+        prefix: [3]u64 = .{ 11, 22, 33 },
+        sub: u32,
+        pad: u16 = 0,
+        item: u32,
+        tag: u64,
+    };
+
+    inline for (.{ NodeA, NodeB }) |N| {
+        for ([_]usize{ 0, 1, 2, 17, 128 }) |n| {
+            const storage = try gpa.alloc(N, n);
+            defer gpa.free(storage);
+            const got = try gpa.alloc(*const N, n);
+            defer gpa.free(got);
+            const ref = try gpa.alloc(*const N, n);
+            defer gpa.free(ref);
+
+            for (0..n) |i| {
+                // Reverse & colliding (item, sub) pairs with distinct `tag` values to pin block-sort stability.
+                const item: u32 = @intCast((n - 1 - i) / 5);
+                const sub: u32 = @intCast((i * 7) % 3);
+                storage[i] = .{ .item = item, .sub = sub, .tag = i };
+                got[i] = &storage[i];
+                ref[i] = &storage[i];
+            }
+
+            std.mem.sort(*const N, ref, {}, struct {
+                fn lessThan(_: void, x: *const N, y: *const N) bool {
+                    return if (x.item != y.item) x.item < y.item else x.sub < y.sub;
+                }
+            }.lessThan);
+            sortNodesByOrder(@ptrCast(got), .{
+                .item = @offsetOf(N, "item"),
+                .sub = @offsetOf(N, "sub"),
+            });
+            try testing.expectEqualSlices(*const N, ref, got);
+        }
+    }
+}
+
+test "direct hash fold heapSortErased matches std.sort.heap across empty, total, and tie-producing comparators" {
+    const gpa = testing.allocator;
+    const Entry = struct {
+        key: i64,
+        ord: u32,
+        payload: u64,
+    };
+    const TotalCtx = struct {
+        desc: bool,
+        fn before(ctx: @This(), a: Entry, b: Entry) bool {
+            if (a.key != b.key) return if (ctx.desc) a.key > b.key else a.key < b.key;
+            return a.ord < b.ord;
+        }
+    };
+    const TieCtx = struct {
+        desc: bool,
+        fn before(ctx: @This(), a: Entry, b: Entry) bool {
+            return if (ctx.desc) a.key > b.key else a.key < b.key;
+        }
+    };
+
+    inline for (.{
+        .{ TotalCtx, TotalCtx{ .desc = false }, TotalCtx.before },
+        .{ TotalCtx, TotalCtx{ .desc = true }, TotalCtx.before },
+        .{ TieCtx, TieCtx{ .desc = false }, TieCtx.before },
+        .{ TieCtx, TieCtx{ .desc = true }, TieCtx.before },
+    }) |spec| {
+        const Ctx = spec[0];
+        const ctx = spec[1];
+        const before = spec[2];
+        const Wrapper = struct {
+            fn lessErased(raw_ctx: *const anyopaque, a: *const anyopaque, b: *const anyopaque) bool {
+                const c: *const Ctx = @ptrCast(@alignCast(raw_ctx));
+                const x: *const Entry = @ptrCast(@alignCast(a));
+                const y: *const Entry = @ptrCast(@alignCast(b));
+                return before(c.*, x.*, y.*);
+            }
+        };
+
+        for ([_]usize{ 0, 1, 2, 16, 17, 128 }) |n| {
+            const got = try gpa.alloc(Entry, n);
+            defer gpa.free(got);
+            const ref = try gpa.alloc(Entry, n);
+            defer gpa.free(ref);
+            for (0..n) |i| {
+                const e: Entry = .{
+                    .key = @as(i64, @intCast((i * 19) % 5)) - 2,
+                    .ord = @intCast((i * 37) % 101),
+                    .payload = @intCast(i),
+                };
+                got[i] = e;
+                ref[i] = e;
+            }
+            std.sort.heap(Entry, ref, ctx, before);
+            heapSortErased(got.len, .{
+                .base = @ptrCast(got.ptr),
+                .size = @sizeOf(Entry),
+                .ctx = @ptrCast(&ctx),
+                .less = Wrapper.lessErased,
+            });
+            try testing.expectEqualSlices(Entry, ref, got);
+        }
+    }
 }
 

@@ -105,6 +105,10 @@ if (( ! has_maxrss )); then
     fi
 fi
 
+# Run tiers under the standard user umask (022) so restrictive host umasks
+# (e.g. 077) cannot mask scratch-directory permission bugs.
+umask 022
+
 # Unquoted ZIG matches tests/libzpq/run.sh (allows a prefix such as "zpq-heavy zig").
 # Prepend --maxrss before "$@" so `run -- args` never swallows it; bash <=4.3-safe empty-array expansion.
 # shellcheck disable=SC2086

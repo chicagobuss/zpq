@@ -470,24 +470,81 @@ const scratch_dir_permissions: std.Io.Dir.Permissions = if (@import("builtin").o
 else
     .default_dir;
 
-/// Make the scratch directory `dir` exclusively at its leaf. One that cannot be made is `NoScratchDir`,
-/// which tells the user to set TMPDIR. Returns `error.PathAlreadyExists` if the leaf already exists.
+fn isScratchName(path: []const u8) bool {
+    return std.mem.startsWith(u8, std.fs.path.basename(path), ".zpq-");
+}
+
+fn ensureParentDir(io: std.Io, dir: []const u8) anyerror!void {
+    const trimmed = std.mem.trimEnd(u8, dir, "/\\");
+    if (trimmed.len == 0) return;
+    if (@import("builtin").os.tag == .windows and trimmed.len == 2 and trimmed[1] == ':') return;
+    const is_scratch = isScratchName(trimmed);
+    const perms: std.Io.Dir.Permissions = if (is_scratch) scratch_dir_permissions else .default_dir;
+    if (is_scratch) {
+        if (std.fs.path.dirname(trimmed)) |grand| {
+            if (grand.len > 0 and !std.mem.eql(u8, grand, trimmed) and isScratchName(grand)) {
+                try ensureParentDir(io, grand);
+            }
+        }
+    }
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDir(io, trimmed, perms) catch |err| {
+        const e: anyerror = err;
+        if (e == error.PathAlreadyExists) {
+            if (is_scratch) try verifyPrivateScratchDir(trimmed);
+            return;
+        }
+        if (e == error.FileNotFound) {
+            const grand = std.fs.path.dirname(trimmed) orelse return error.NoScratchDir;
+            if (grand.len == 0 or std.mem.eql(u8, grand, trimmed)) return error.NoScratchDir;
+            try ensureParentDir(io, grand);
+            cwd.createDir(io, trimmed, perms) catch |retry_err| {
+                const re: anyerror = retry_err;
+                if (re == error.PathAlreadyExists) {
+                    if (is_scratch) try verifyPrivateScratchDir(trimmed);
+                    return;
+                }
+                if (re == error.AccessDenied or re == error.PermissionDenied or re == error.ReadOnlyFileSystem or re == error.NotDir) {
+                    return error.NoScratchDir;
+                }
+                return retry_err;
+            };
+            return;
+        }
+        if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem or e == error.NotDir) {
+            return error.NoScratchDir;
+        }
+        return err;
+    };
+}
+
+/// Make the scratch directory `dir` exclusively at its leaf. Every missing `.zpq-*` scratch
+/// ancestor created along the way uses `0700` permissions on POSIX, while existing user parent
+/// directories are left untouched and never tightened. Returns `error.PathAlreadyExists` if the
+/// leaf already exists.
 pub fn createScratch(io: std.Io, dir: []const u8) !void {
     const trimmed = std.mem.trimEnd(u8, dir, "/\\");
     const leaf = if (trimmed.len == 0) dir else trimmed;
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(leaf)) |parent| {
-        if (parent.len > 0) {
-            cwd.createDirPath(io, parent) catch |err| {
-                const e: anyerror = err;
-                if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem) return error.NoScratchDir;
-                return err;
-            };
+        if (parent.len > 0 and !std.mem.eql(u8, parent, leaf) and isScratchName(parent)) {
+            try ensureParentDir(io, parent);
         }
     }
     cwd.createDir(io, leaf, scratch_dir_permissions) catch |err| {
         const e: anyerror = err;
-        if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem) return error.NoScratchDir;
+        if (e == error.FileNotFound) {
+            const parent = std.fs.path.dirname(leaf) orelse return error.NoScratchDir;
+            if (parent.len == 0 or std.mem.eql(u8, parent, leaf)) return error.NoScratchDir;
+            try ensureParentDir(io, parent);
+            cwd.createDir(io, leaf, scratch_dir_permissions) catch |retry_err| {
+                const re: anyerror = retry_err;
+                if (re == error.AccessDenied or re == error.PermissionDenied or re == error.ReadOnlyFileSystem or re == error.NotDir) return error.NoScratchDir;
+                return retry_err;
+            };
+            return;
+        }
+        if (e == error.AccessDenied or e == error.PermissionDenied or e == error.ReadOnlyFileSystem or e == error.NotDir) return error.NoScratchDir;
         return err;
     };
 }
@@ -1026,4 +1083,51 @@ test "setops: ensureScratchDir refuses loose dir, symlink, and file on POSIX" {
     const own_dir = try std.fmt.allocPrint(a, "{s}/own-0700", .{tmp.path});
     try ensureScratchDir(std.testing.io, own_dir);
     try ensureScratchDir(std.testing.io, own_dir);
+}
+
+test "setops: nested scratch creation creates 0700 parents under umask 0022 and refuses loose scratch parent" {
+    if (comptime @import("builtin").os.tag == .windows or std.posix.mode_t == u0) return;
+    // Process-wide umask mutation: safe under the serial test runner, not thread-safe.
+    const prev_umask = std.c.umask(0o022);
+    defer _ = std.c.umask(prev_umask);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Nested `.zpq-cte-*/.zpq-win-*`: missing `.zpq-*` parent must be created 0700, so subsequent ensureScratchDir succeeds.
+    const nested_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-nested", .{tmp.path});
+    const nested_child = try std.fmt.allocPrint(a, "{s}/.zpq-win-inner", .{nested_parent});
+    try createScratch(std.testing.io, nested_child);
+    const st_parent = try std.Io.Dir.cwd().statFile(std.testing.io, nested_parent, .{});
+    const st_child = try std.Io.Dir.cwd().statFile(std.testing.io, nested_child, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_parent.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_child.permissions.toMode() & 0o777);
+    try ensureScratchDir(std.testing.io, nested_parent);
+
+    // 2. Non-scratch missing parent (like a user `-o` dir) keeps standard umask perms while `.zpq-*` descendants are 0700.
+    const user_out = try std.fmt.allocPrint(a, "{s}/user-out", .{tmp.path});
+    const user_cte = try std.fmt.allocPrint(a, "{s}/.zpq-cte-u", .{user_out});
+    const user_win = try std.fmt.allocPrint(a, "{s}/.zpq-win-u", .{user_cte});
+    try createScratch(std.testing.io, user_win);
+    const st_uout = try std.Io.Dir.cwd().statFile(std.testing.io, user_out, .{});
+    const st_ucte = try std.Io.Dir.cwd().statFile(std.testing.io, user_cte, .{});
+    const st_uwin = try std.Io.Dir.cwd().statFile(std.testing.io, user_win, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), st_uout.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_ucte.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_uwin.permissions.toMode() & 0o777);
+
+    // 3. Attacker-planted loose `.zpq-*` parent or symlink parent must be refused BEFORE creating any child inside it.
+    const loose_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-loose", .{tmp.path});
+    try std.Io.Dir.cwd().createDir(std.testing.io, loose_parent, .default_dir);
+    const loose_child = try std.fmt.allocPrint(a, "{s}/.zpq-win-child", .{loose_parent});
+    try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, loose_child));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, loose_child, .{}));
+
+    const link_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-link", .{tmp.path});
+    try std.Io.Dir.cwd().symLink(std.testing.io, nested_parent, link_parent, .{});
+    const link_child = try std.fmt.allocPrint(a, "{s}/.zpq-win-child", .{link_parent});
+    try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, link_child));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, link_child, .{}));
 }

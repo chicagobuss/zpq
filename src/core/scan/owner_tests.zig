@@ -3239,6 +3239,7 @@ test "DISTINCT pair admission at the one-worker quote holds at every worker coun
             const path = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
             try testing.expectEqual(.pair_distinct, path.layout);
             try testing.expect(path.reservation <= args.max_memory);
+            try testing.expect(path.workers >= 1 and path.workers <= workers);
             var ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
             var run_args = args;
             run_args.ledger = &ledger;

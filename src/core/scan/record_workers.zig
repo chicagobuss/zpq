@@ -170,5 +170,6 @@ pub fn runRecordWorkersBlocks(
         run.timings.core.paths.merge(w.timings.paths);
     }
     run.timings.core.paths.mark(.owner_groups);
+    run.timings.core.funded_workers = @intCast(n);
     return run;
 }

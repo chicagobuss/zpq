@@ -189,8 +189,9 @@ instead, where `code` is the error's name and `message` the sentence the CLI wou
 $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --summary=json
 {"type":"summary","ok":true,"rows":1,"output":null,"rows_in":3,"rows_scanned":3,"rows_matched":2,"bytes_in":1664,
 "bytes_out":8,"files_in":1,"row_groups_in":2,"row_groups_pruned":0,"row_groups_full_match":1,"cols_stat_pruned":0,
-"codec":null,"membership":{...},"paths":[],"total_ms":0,"total_us":461,"output_us":14,"wall_ms":{"open":0,"parse":0,"scan":0,
-"footer":0},"worker_ms":{"decode":0,"filter":0,"fold":0,"encode":0,"sink":0}}
+"codec":null,"membership":{...},"paths":[],"max_memory":30064771072,"funded_workers":0,"total_ms":0,"total_us":461,
+"output_us":14,"wall_ms":{"open":0,"parse":0,"scan":0,"footer":0},"worker_ms":{"decode":0,"filter":0,"fold":0,"encode":0,
+"sink":0}}
 ```
 
 (one line; wrapped here.)
@@ -235,6 +236,17 @@ compensated binary64 summation. Grouped DOUBLE SUM and AVG are deterministic acr
 memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A
 `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes. The list is empty when no registered path serves a query. Names are registered in `src/core/path_registry.zig`;
 `--explain` lists paths a plan commits to before it reads a row group.
+
+### Budget
+
+| Field | Counts |
+|---|---|
+| `max_memory` | the effective memory budget the query ran with, in bytes: `--max-memory`, or the memory the host had available, less what a profile and an Arrow stream reserve from it. `--explain` prints the same number as its own `max_memory` |
+| `funded_workers` | the workers a record owner (`owner_groups`) ran on: at most `-j`, and fewer where the budget funds fewer. 0 when no record owner ran |
+
+`--explain`'s `record_path` carries the same `funded_workers` for the plan it shows (0 for owners that do not report
+it). A query whose budget funds fewer workers than `-j` runs on those, more slowly, rather than refusing a budget that
+one worker's run fits.
 
 ### Byte copy
 

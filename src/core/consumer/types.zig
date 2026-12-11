@@ -68,6 +68,8 @@ pub const Timings = struct {
     pad_bytes: u64 = 0,
     /// The fast paths this worker's row groups took (`path_registry`), for `--summary=json`.
     paths: path_registry.Taken = .{},
+    /// The workers a record owner (`owner_groups`) ran on, for `--summary=json`; 0 when none ran.
+    funded_workers: u32 = 0,
     /// The accumulating thread's profile buffer; spans reuse the timestamps these counters are taken from. A Timings
     /// accumulates on one thread at a time, which is what makes handing it the buffer safe.
     prof: ?*profile.Thread = null,

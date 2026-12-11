@@ -1436,6 +1436,7 @@ fn runParsedOnce(
     stats.output_ns = @intCast(published_ns - output_started_ns);
     const total_ns = nowMonoNs() - started;
     if (profiler) |p| try profile_out.emit(gpa, io, p);
+    stats.max_memory = engine_max_mem;
     if (summary) try writeSummary(if (to_stdout) null else output, rows, stats, total_ns);
 }
 
@@ -1540,6 +1541,9 @@ const SummaryStats = struct {
     codec_applicable: bool = false,
     /// A CSV input's report, when the input was CSV.
     csv: ?*const engine.csv_write.Report = null,
+    /// The effective budget the query ran with: `--max-memory` or the discovered default, less what a profile and an
+    /// Arrow stream reserve from it. `--explain` prints the same number.
+    max_memory: usize = 0,
 };
 
 /// A CSV input's `"csv"` object: how it was read, the restarts its types and its budget took, and the types written.
@@ -1585,6 +1589,7 @@ fn writeSummary(output: ?[]const u8, rows: usize, s: SummaryStats, elapsed: i64)
     const c = s.timings.core;
     try w.writeAll(",\"paths\":");
     try c.paths.writeJson(&w);
+    try w.print(",\"max_memory\":{d},\"funded_workers\":{d}", .{ s.max_memory, c.funded_workers });
     if (c.copied_bytes > 0) {
         // Kernel bytes were shared with the input (a reflink filesystem) or copied without user space; nothing here
         // can tell which.

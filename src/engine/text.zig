@@ -1070,8 +1070,8 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
     }
     try writer.writeAll("],\"record_path\":");
     if (a.record_path) |r| {
-        try writer.print("{{\"layout\":\"{s}\",\"reservation\":{d},\"partitions\":{d},\"conditional\":true}}", .{
-            @tagName(r.layout), r.reservation, r.partitions,
+        try writer.print("{{\"layout\":\"{s}\",\"reservation\":{d},\"partitions\":{d},\"funded_workers\":{d},\"conditional\":true}}", .{
+            @tagName(r.layout), r.reservation, r.partitions, r.workers,
         });
     } else try writer.writeAll("null");
     // The paths the plan commits to before reading a row group (`path_registry`); the rest are chosen per row group

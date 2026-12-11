@@ -877,7 +877,7 @@ fn pairAnswerBits(
     const group_records = quote.group_records;
     const scratch = memory.scratch;
     const free_stages = memory.free_stages;
-    if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak };
+    if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak, .workers = workers };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     _ = ledger.drawExact(scratch) orelse return null;
@@ -1358,7 +1358,7 @@ fn compactPairAnswer(
     const peak = O.bytes(rows, workers, parts) +| G.State.charge(rows, workers, parts) +|
         O.finishBytes(rows, workers) +| retained +| scratch;
     if (peak > room(args)) return null;
-    if (explain_only) return .{ .layout = .pair_distinct, .reservation = peak, .partitions = parts };
+    if (explain_only) return .{ .layout = .pair_distinct, .reservation = peak, .partitions = parts, .workers = workers };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };

@@ -188,5 +188,7 @@ pub const RecordAdmission = struct {
     },
     reservation: usize,
     partitions: usize = 2048,
+    /// The workers the owner's budget funds; 0 where the owner does not report it.
+    workers: usize = 0,
 };
 

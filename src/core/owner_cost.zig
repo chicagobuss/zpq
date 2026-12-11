@@ -38,9 +38,20 @@ pub fn quoteStorage(
     forced_parts: ?usize,
     compact: bool,
 ) ?Quote {
-    const O = owners.Owner(Bits, kinds, Ordinal);
-    const L = lanes.Layout(Bits, kinds, Ordinal);
-    if (rows == 0 or selected > rows or workers == 0 or workers > 64 or !L.admitsRows(rows)) return null;
+    return quoteOwner(owners.Owner(Bits, kinds, Ordinal), rows, selected, workers, result, forced_parts, compact);
+}
+
+/// `quoteStorage` for an owner of any layout (`owner_packed.Framework`).
+pub fn quoteOwner(
+    comptime O: type,
+    rows: usize,
+    selected: usize,
+    workers: usize,
+    result: usize,
+    forced_parts: ?usize,
+    compact: bool,
+) ?Quote {
+    if (rows == 0 or selected > rows or workers == 0 or workers > 64 or !O.Layout.admitsRows(rows)) return null;
     const l2 = hw.l2BytesPerWorkerOrDefault();
     const table_bytes = selected *| (@sizeOf(O.Group) + 8);
     const target = std.math.divCeil(usize, table_bytes, @max(1, l2 / 2)) catch return null;

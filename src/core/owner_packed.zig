@@ -24,6 +24,7 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
     const Fold = @import("owner_fold.zig").Table(L);
     const Frontier = Scatter.Frontier;
     return struct {
+        pub const Layout = L;
         pub const Record = L.Record;
         pub const Group = L.Group;
 

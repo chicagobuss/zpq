@@ -373,13 +373,9 @@ pub fn inlinePairAnswer(
     const di = distinct orelse return null;
     const keys = keys_opt orelse &.{};
     const outputs = outputs_opt orelse &.{};
-    const candidate_cut = if (keys_opt != null) countCut(outputs, calls, args.result_order) else null;
-    const top = if (candidate_cut) |cut|
-        (if (cut.a_idx == di or calls[cut.a_idx].arg == null) candidate_cut else null)
-    else
-        null;
+    var top = if (keys_opt != null) pairCut(outputs, calls, di, args.result_order) else null;
     // A full-output companion pass would replicate every group's states in every worker.
-    if (companions and (top == null or top.?.k == 0)) return null;
+    if (companions and (top == null or top.?.count == null)) return null;
     if (args.distinct_pairs == .auto and keys.len == 0) return null;
     // Single-key owners use a checked raw certificate, so dictionary fallback pages cannot force a replay.
     // String identities keep the existing sets/sketch choice; forced owners still exercise retained dictionaries.
@@ -390,6 +386,10 @@ pub fn inlinePairAnswer(
     var rows: usize = 0;
     for (work) |item| rows +|= @intCast(metas[item.file].row_groups.items[item.rg].num_rows);
     if (rows == 0 or (rows < args.integer_records_min_rows and args.distinct_pairs != .on)) return null;
+    // W heaps of k groups: past rows / 64 they can outweigh every group kept once. Such a LIMIT keeps them all.
+    if (top) |cut| if (cut.count == null and cut.k > rows / 64) {
+        top = null;
+    };
     const axes = try arena.alloc(expr_ast.Expr, keys.len + 1);
     @memcpy(axes[0..keys.len], keys);
     axes[keys.len] = calls[di].arg.?;
@@ -430,12 +430,12 @@ pub fn inlinePairAnswer(
         };
     };
     if (raw == null and args.encoded and args.ndv_union)
-        domain = try ndv.retainIdentity(gpa, arena, files, metas, axes, workers, args.max_memory, input_rows + 1);
+        domain = try ndv.retainIdentity(gpa, arena, files, metas, axes, workers, room(args), input_rows + 1);
     var identity = if (raw) |p| p else (try key_pack.Plan.init(gpa, axes, if (domain) |*d| d else null)) orelse return null;
     raw = null;
     defer identity.deinit(gpa);
     if (identity.fitsBits(u64)) {
-        if (top) |cut| if (cut.k > 0) return pairAnswerBits(
+        if (top) |cut| return pairAnswerBits(
             u64,
             true,
             gpa,
@@ -478,7 +478,7 @@ pub fn inlinePairAnswer(
             explain_only,
         );
     }
-    if (top) |cut| if (cut.k > 0) return pairAnswerBits(
+    if (top) |cut| return pairAnswerBits(
         u128,
         true,
         gpa,
@@ -610,15 +610,14 @@ fn quotePairStages(
     // Footer NULL counts are speculative: the weighted owner requests whole-attempt replay if physical records
     // exceed this quote, even when scatter tail capacity happened to accommodate them.
     const group_records = @min(rows, pair_bound +| null_rows);
-    const gq = cost.quote(
-        Bits,
-        &.{.present_count},
-        u32,
+    const gq = cost.quoteOwner(
+        @import("../owner_distinct.zig").Pipeline(Bits).Groups,
         group_records,
         group_records,
         workers,
         0,
         args.byte_top_partitions,
+        false,
     ) orelse return null;
     return .{ .pairs = pq, .groups = gq, .group_records = group_records };
 }
@@ -765,6 +764,11 @@ fn finishPairOutput(
     return pairResult(args, plan, run, output.*, .{ .accumulators = &.{}, .agg_calls = calls, .group_col_types = types });
 }
 
+/// What an admission quotes against: the query ledger's room now, or the whole budget on a private ledger.
+fn room(args: MultiAggArgs) usize {
+    return if (args.ledger) |l| l.available() else args.max_memory;
+}
+
 fn pairAnswerBits(
     comptime Bits: type,
     comptime top: bool,
@@ -781,27 +785,22 @@ fn pairAnswerBits(
     distinct: usize,
     rows: usize,
     input_rows: usize,
-    workers: usize,
-    cut: ?CountCut,
+    wanted: usize,
+    cut: ?PairCut,
     timings: Timings,
     comptime explain_only: bool,
 ) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
     const P = @import("../owner_distinct.zig").Pipeline(Bits);
     const G = P.Groups;
     const F = @import("../owner_result.zig").Full(G.Group);
-    const T = @import("../owner_result.zig").Top(G.Group, bool, struct {
-        fn worse(by_distinct: bool, a: G.Group, b: G.Group) std.math.Order {
-            const x = if (by_distinct) a.integer(0).? else a.weight;
-            const y = if (by_distinct) b.integer(0).? else b.weight;
-            return if (x != y) std.math.order(x, y) else std.math.order(b.first, a.first);
-        }
-    }.worse);
+    const Rank = PairRank(G.Group, Bits);
+    const T = @import("../owner_result.zig").Top(G.Group, Rank, Rank.worse);
     const prefix = try P.Prefix.init(identity);
-    const quote = quotePairStages(Bits, args, metas, work, identity, rows, workers) orelse return null;
-    const pq = quote.pairs;
-    const gq = quote.groups;
-    const group_records = quote.group_records;
-    if (top and args.plain_rules and args.distinct_pairs == .auto and args.integer_records_min_rows != 0) {
+    var workers = wanted;
+    var quote = quotePairStages(Bits, args, metas, work, identity, rows, workers) orelse return null;
+    if (top and cut.?.count != null and args.plain_rules and args.distinct_pairs == .auto and
+        args.integer_records_min_rows != 0)
+    {
         // Ask the existing admission, including its compression/range, schema, top-H and memory checks. This
         // prices a real alternative, not a raw integer plan that cannot execute this query.
         var legacy_args = args;
@@ -812,7 +811,7 @@ fn pairAnswerBits(
                 // The packed route materializes pair groups and then reduces them by group a second time.
                 const legacy_work = rows *| (@sizeOf(O.Record) + @sizeOf(O.Group) + @sizeOf(u64)) +|
                     workers *| cut.?.k *| @sizeOf(O.Group);
-                const pair_work = pq.work +| gq.work +| workers *| cut.?.k *| @sizeOf(G.Group);
+                const pair_work = quote.pairs.work +| quote.groups.work +| workers *| cut.?.k *| @sizeOf(G.Group);
                 if (legacy_work <= pair_work) {
                     if (!explain_only) if (args.taken) |taken| taken.insert(.plain_rule);
                     return null;
@@ -821,41 +820,73 @@ fn pairAnswerBits(
         }
     }
     if (try pairLocalSetWork(gpa, arena, args, metas, plan, work, calls, keys, distinct, rows, workers)) |sets| {
-        if (sets <= pq.work +| gq.work) {
+        if (sets <= quote.pairs.work +| quote.groups.work) {
             if (!explain_only) if (args.taken) |taken| taken.insert(.plain_rule);
             return null;
         }
     }
-    if (top and calls.len == 1 and keys.len == 1 and cut.?.a_idx == distinct and
+    if (top and calls.len == 1 and keys.len == 1 and cut.?.count != null and cut.?.count.?.a_idx == distinct and
         args.result_order.having == null and args.result_order.hidden.len == 0)
     {
         if (@import("../owner_distinct.zig").CompactGeometry.plan(identity)) |geometry| {
-            if (geometry.bits <= 64) return compactPairAnswer(2, gpa, arena, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut.?, geometry, compactParts(2, args, pq.parts), timings, explain_only);
-            return compactPairAnswer(3, gpa, arena, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut.?, geometry, compactParts(3, args, pq.parts), timings, explain_only);
+            // Below its own quote the general route below, quoted for less, takes the query on the same identity.
+            if (geometry.bits <= 64) {
+                if (try compactPairAnswer(2, gpa, arena, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut.?.count.?, geometry, compactParts(2, args, quote.pairs.parts), timings, explain_only)) |answer| return answer;
+            } else if (try compactPairAnswer(3, gpa, arena, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut.?.count.?, geometry, compactParts(3, args, quote.pairs.parts), timings, explain_only)) |answer| return answer;
         }
     }
-    const result_credit = if (top) T.bytes(workers, cut.?.k) else F.bytes(workers, gq.parts);
     const domain_bytes = if (identity.domain) |d| d.bytes else 0;
     const pack_rows = owner_groups.batchRows(null);
     const pair_projection_bytes = if (needsCompanions(calls)) work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len else 0;
-    const scratch = domain_bytes +| identity.retainedBytes() +| workers *| pack_rows *| @sizeOf(Bits) +|
-        workers *| (identity.keys.len *| @sizeOf(key_pack.Plan.Binding) +| @sizeOf(P.Sink) +|
-            @sizeOf(P.Reducer) +| @sizeOf(consumer.RecordSink) +| @sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
-        work.len *| (@sizeOf(P.Sink.Source) +| @sizeOf(u32)) +| pair_projection_bytes;
-    const companion_bytes = if (needsCompanions(calls)) PairCompanions.bytes(cut.?.k, calls.len, workers, false) +|
-        work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len +| args.inputs.len *| @sizeOf(scan_types.Input) else 0;
-    const peak = scratch +| pq.records +| gq.records +| @max(pq.finish, gq.finish) +| result_credit +| companion_bytes;
-    if (peak > args.max_memory) return null;
-    if (explain_only) return .{ .layout = .pair_distinct, .reservation = peak };
+    // A cut's answer is its k rows, drawn exactly once the groups are final (`finishPairOutput`): each row's values
+    // and slice, a heap block per string key, and each key output at its widest. An uncut answer's rows are a
+    // deliberate lower bound: drawn exactly beside freed stages, their count unknown until the groups are final.
+    const answer = if (top) cut.?.k *| (outputs.len *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +| keys.len *| 16 +|
+        outputs.len *| (if (identity.domain) |d| d.maxKeyBytes() else 0)) +| outputNamesBytes(outputs) else 0;
+    const avail = room(args);
+    // The quote grows with the workers (a stack, a cache and a tail block per partition each, W heaps, W pack buffers):
+    // fund as many as fit, halving, so whether this owner admits is the one-worker quote's question at every -j.
+    const Memory = struct { scratch: usize, peak: usize, free_stages: bool };
+    const memory: Memory = while (true) {
+        const pq = quote.pairs;
+        const gq = quote.groups;
+        const result_credit = if (top) T.bytes(workers, cut.?.k) else F.bytes(workers, gq.parts);
+        const scratch = domain_bytes +| identity.retainedBytes() +| workers *| pack_rows *| @sizeOf(Bits) +|
+            workers *| (identity.keys.len *| @sizeOf(key_pack.Plan.Binding) +| @sizeOf(P.Sink) +|
+                @sizeOf(P.Reducer) +| @sizeOf(consumer.RecordSink) +| @sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
+            work.len *| (@sizeOf(P.Sink.Source) +| @sizeOf(u32)) +| pair_projection_bytes;
+        const companion_bytes = if (needsCompanions(calls)) PairCompanions.bytes(cut.?.k, calls.len, workers, false) +|
+            work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len +| args.inputs.len *| @sizeOf(scan_types.Input) else 0;
+        // What the stages hold up to the answer. The finishes' concurrent tables grow with -j, so their worst case is
+        // quoted. A full answer retains every group (a cut, W * k: `result_credit`). Kept to the end, both stages'
+        // records stay beside each later phase; freed as each finish returns, they do not. A cut frees them only to
+        // fit; an uncut answer always does, so its rows are never drawn beside them.
+        const retained = if (top) 0 else quote.group_records *| @sizeOf(G.Group);
+        const fixed = scratch +| result_credit +| companion_bytes;
+        const kept = fixed +| pq.records +| gq.records +| @max(pq.finish, gq.finish +| retained, answer);
+        const freed = fixed +| @max(pq.records +| gq.records +| pq.finish, gq.records +| gq.finish +| retained, answer);
+        const free_stages = !top or kept > avail;
+        const peak = if (free_stages) freed else kept;
+        if (peak <= avail) break .{ .scratch = scratch, .peak = peak, .free_stages = free_stages };
+        if (workers == 1) return null;
+        workers = (workers + 1) / 2;
+        quote = quotePairStages(Bits, args, metas, work, identity, rows, workers) orelse return null;
+    };
+    const pq = quote.pairs;
+    const gq = quote.groups;
+    const group_records = quote.group_records;
+    const scratch = memory.scratch;
+    const free_stages = memory.free_stages;
+    if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     _ = ledger.drawExact(scratch) orelse return null;
     var held: usize = 0;
     defer ledger.release(scratch - held);
-    const pairs = (try P.Pairs.State.init(gpa, ledger, input_rows, rows, workers, pq.parts)) orelse return null;
-    var leave_records = false;
-    defer if (!leave_records) pairs.deinit();
-    const groups = (try G.State.initWeighted(
+    var pairs: ?*P.Pairs.State = (try P.Pairs.State.init(gpa, ledger, input_rows, rows, workers, pq.parts)) orelse
+        return null;
+    defer if (pairs) |s| s.deinit();
+    var groups: ?*G.State = (try G.State.initWeighted(
         gpa,
         ledger,
         input_rows,
@@ -864,9 +895,10 @@ fn pairAnswerBits(
         workers,
         gq.parts,
     )) orelse return null;
-    defer if (!leave_records) groups.deinit();
+    defer if (groups) |s| s.deinit();
+    var rank_failed: std.atomic.Value(bool) = .init(false);
     const result = if (top)
-        T.init(gpa, ledger, workers, cut.?.k, cut.?.a_idx == distinct)
+        T.init(gpa, ledger, workers, cut.?.k, .init(args.result_order.keys, outputs, distinct, identity, &rank_failed))
     else
         F.init(gpa, ledger, workers, gq.parts);
     var receiver = result catch |e| {
@@ -885,7 +917,7 @@ fn pairAnswerBits(
     const sinks = try a.alloc(consumer.RecordSink, workers);
     const reducers = try a.alloc(P.Reducer, workers);
     var refused: std.atomic.Value(bool) = .init(false);
-    for (adapters, sinks, reducers, pairs.locals, groups.locals) |*s, *sink, *r, *pl, *gl| {
+    for (adapters, sinks, reducers, pairs.?.locals, groups.?.locals) |*s, *sink, *r, *pl, *gl| {
         s.* = .{
             .pairs = pl,
             .groups = gl,
@@ -927,12 +959,21 @@ fn pairAnswerBits(
         return e;
     };
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
-    try pairs.finish(reducers, P.Reducer.receive);
-    try groups.finish(receiver.receivers, if (top) T.Receiver.receive else F.Receiver.receive);
+    try pairs.?.finish(reducers, P.Reducer.receive);
+    if (free_stages) {
+        pairs.?.deinit();
+        pairs = null;
+    }
+    try groups.?.finish(receiver.receivers, if (top) T.Receiver.receive else F.Receiver.receive);
+    if (free_stages) {
+        groups.?.deinit();
+        groups = null;
+    }
     span.end(.merge, profile.args(.{gq.parts}));
+    if (rank_failed.load(.monotonic)) return error.BadGroupKey;
     const top_groups = if (top) receiver.finish() else &.{};
     const n = if (top) top_groups.len else receiver.count();
-    var slots = try a.alloc(MergedSlot, n);
+    const slots = try a.alloc(MergedSlot, n);
     if (top) {
         for (top_groups, slots, 0..) |g, *s, i| s.* = .{ .key = &.{}, .first = g.first, .idx = i };
     } else try receiver.fill(MergedSlot, slots, struct {
@@ -940,7 +981,6 @@ fn pairAnswerBits(
             return .{ .key = &.{}, .first = g.first, .idx = @intCast(index) };
         }
     }.make);
-    if (!top) slots = try keepOrderTop(a, ledger, slots, outputs, args.result_order, identity, distinct, receiver);
     if (!args.unordered) try sortSlotsByFirst(a, slots, workers);
     var companion_charge: core_memory.Charged = .{ .child = gpa, .budget = ledger };
     var companion_arena = std.heap.ArenaAllocator.init(companion_charge.allocator());
@@ -951,11 +991,12 @@ fn pairAnswerBits(
         const group_keys = try ca.alloc(u128, slots.len);
         for (slots, group_keys) |slot, *key| key.* = if (top) top_groups[slot.idx].key else receiver.at(slot.idx).key;
         companion = PairCompanions.init(ca, companion_charge.allocator(), identity, group_keys, calls, workers, false) catch |e| {
-            if (e == error.OutOfMemory and companion_charge.refused.load(.monotonic)) return error.ExceededMemoryBudget;
+            if (e == error.OutOfMemory and companion_charge.refused.load(.monotonic)) return refusedAfterFinish(args, workers);
             return e;
         };
         companion.?.run(gpa, args, metas, plan, work, keys, starts, outputs, run.timings, ledger) catch |e| {
-            if (e == error.OutOfMemory and companion_charge.refused.load(.monotonic)) return error.ExceededMemoryBudget;
+            if (e == error.OutOfMemory and companion_charge.refused.load(.monotonic)) return refusedAfterFinish(args, workers);
+            if (e == error.ExceededMemoryBudget) return refusedAfterFinish(args, workers);
             return e;
         };
     }
@@ -995,7 +1036,12 @@ fn pairAnswerBits(
     const names_credit = outputNamesBytes(outputs);
     var output_charge: usize = 0;
     defer ledger.release(output_charge);
-    return try finishPairOutput(top, .{
+    var leave_records = false;
+    defer if (leave_records) {
+        pairs = null; // left with their charge for process exit, as the ordinary table path does
+        groups = null;
+    };
+    return finishPairOutput(top, .{
         .gpa = gpa,
         .arena = arena,
         .a = a,
@@ -1014,67 +1060,105 @@ fn pairAnswerBits(
         .ledger = ledger,
         .run = run,
         .names_credit = names_credit,
-    }, &view, &output, &output_charge, &held, &leave_records);
+    }, &view, &output, &output_charge, &held, &leave_records) catch |e| {
+        if (e == error.ExceededMemoryBudget) return refusedAfterFinish(args, workers);
+        return e;
+    };
 }
 
-/// An ORDER BY ... LIMIT the count cut does not take (a key first, an ascending count, a tie key after a count) still
-/// returns only its first OFFSET + LIMIT groups: rank the final groups by their decoded keys and counts, ties by first
-/// appearance as the answer's stable ORDER BY breaks them, and build rows for those alone. Without companions, every
-/// call here is count(*) (the weight) or the distinct count. HAVING and NULLS FIRST reach the scan without a LIMIT
-/// (`ResultProgram.cutOrder`), so they keep every group.
-fn keepOrderTop(
-    a: std.mem.Allocator,
-    ledger: *core_memory.SharedBudget,
-    slots: []MergedSlot,
+/// What follows the finishes (the fill, companions, the answer's rows) is drawn beside what `workers` still hold, and
+/// one worker holds least: on several, such a refusal runs the owner again on one (`narrowed`), as a refused decode does.
+fn refusedAfterFinish(args: MultiAggArgs, workers: usize) error{ExceededMemoryBudget} {
+    if (workers > 1) if (args.taken) |taken| taken.insert(.decode_memory);
+    return error.ExceededMemoryBudget;
+}
+
+/// A LIMIT the pair owner cuts as it folds its groups: every ORDER BY key is a plain group key, count(*) or the
+/// distinct count. `count` is the single descending count the legacy, compact and companion owners also take.
+const PairCut = struct { k: usize, count: ?CountCut };
+
+fn pairCut(
     outputs: []const BoundOutputColumn,
-    order: expr_ast.ResultOrder,
-    identity: *const key_pack.Plan,
+    calls: []const expr_agg.AggCall,
     distinct: usize,
-    groups: anytype,
-) ![]MergedSlot {
-    const limit = order.limit orelse return slots;
-    const k = std.math.cast(usize, order.offset +| limit) orelse return slots;
-    if (slots.len <= k or order.keys.len == 0 or order.keys.len > max_order_keys) return slots;
-    for (order.keys) |ok| if (ok.column >= outputs.len or outputs[ok.column].derived != null) return slots;
-    if (k == 0) return slots[0..0];
-    const Item = struct { values: [max_order_keys]AggValue, slot: MergedSlot };
-    const worse = struct {
-        fn cmp(keys: []const expr_ast.OrderKey, x: Item, y: Item) std.math.Order {
-            const ord = for (keys, x.values[0..keys.len], y.values[0..keys.len]) |ok, xv, yv| {
-                const o = output_values.orderByKey(xv, yv, ok);
-                if (o != .eq) break o;
-            } else .eq;
-            return top_n.worstFirst(ord, std.math.order(x.slot.first, y.slot.first));
+    order: expr_ast.ResultOrder,
+) ?PairCut {
+    const limit = order.limit orelse return null;
+    if (order.keys.len == 0 or order.keys.len > max_order_keys) return null;
+    for (order.keys) |ok| {
+        if (ok.column >= outputs.len or outputs[ok.column].derived != null) return null;
+        switch (outputs[ok.column].source) {
+            .key => {},
+            .agg => |ai| if (ai != distinct and (calls[ai].func != .count or calls[ai].arg != null)) return null,
         }
-    }.cmp;
-    // The ranked groups are already held, so the heap is all this costs; without room, keep every group.
-    const heap_bytes = k *| @sizeOf(Item);
-    _ = ledger.drawExact(heap_bytes) orelse return slots;
-    defer ledger.release(heap_bytes);
-    var heap: std.PriorityQueue(Item, []const expr_ast.OrderKey, worse) = .initContext(order.keys);
-    defer heap.deinit(a);
-    try heap.ensureTotalCapacity(a, k);
-    for (slots) |slot| {
-        var item: Item = .{ .values = undefined, .slot = slot };
-        const g = groups.at(slot.idx);
-        for (order.keys, item.values[0..order.keys.len]) |ok, *v| v.* = switch (outputs[ok.column].source) {
-            .agg => |ai| .{ .i = if (ai == distinct) g.integer(0).? else g.weight },
-            .key => |ki| switch (try identity.keyValueAs(u128, g.key, ki)) {
+    }
+    const k = std.math.cast(usize, order.offset +| limit) orelse return null;
+    // LIMIT 0 keeps one group, never every group: the answer's own LIMIT drops it. No count route takes k = 0.
+    return .{ .k = @max(k, 1), .count = if (k == 0) null else countCut(outputs, calls, order) };
+}
+
+/// The answer's ORDER BY over the pair owner's final groups (count(*) is the weight, the distinct count `integer(0)`,
+/// keys decoded from the identity), ties by first appearance as its stable sort breaks them; the losing group first,
+/// as `owner_result.Top` keeps them. HAVING and NULLS FIRST reach the scan without a LIMIT (`ResultProgram.cutOrder`).
+fn PairRank(comptime Group: type, comptime Bits: type) type {
+    return struct {
+        const Rank = @This();
+        /// What each ORDER BY key reads of a group, resolved once.
+        const Column = union(enum) { distinct, weight, key: usize };
+        keys: []const expr_ast.OrderKey,
+        columns: [max_order_keys]Column = undefined,
+        identity: *const key_pack.Plan,
+        /// A key the identity cannot decode; the caller refuses the answer after the finish.
+        failed: *std.atomic.Value(bool),
+
+        /// `pairCut` admitted `keys`: each a plain group key, count(*) or the distinct count.
+        pub fn init(
+            keys: []const expr_ast.OrderKey,
+            outputs: []const BoundOutputColumn,
+            distinct: usize,
+            identity: *const key_pack.Plan,
+            failed: *std.atomic.Value(bool),
+        ) Rank {
+            var r: Rank = .{ .keys = keys, .identity = identity, .failed = failed };
+            for (keys, r.columns[0..keys.len]) |ok, *c| c.* = switch (outputs[ok.column].source) {
+                .agg => |ai| if (ai == distinct) .distinct else .weight,
+                .key => |ki| .{ .key = ki },
+            };
+            return r;
+        }
+
+        fn keyValue(r: Rank, g: Group, axis: usize) AggValue {
+            return switch (r.identity.keyValueAs(Bits, g.key, axis) catch {
+                r.failed.store(true, .monotonic);
+                return .null_val;
+            }) {
                 .null_val => .null_val,
                 .i => |i| .{ .i = i },
                 .s => |bytes| .{ .s = bytes },
-            },
-        };
-        const compared = if (heap.count() == k) worse(order.keys, item, heap.peek().?) else .eq;
-        switch (top_n.admission(k, heap.count(), compared)) {
-            .skip => continue,
-            .append => {},
-            .replace => _ = heap.pop(),
+            };
         }
-        heap.push(a, item) catch unreachable; // within the capacity reserved above
-    }
-    for (heap.items, 0..) |item, i| slots[i] = item.slot;
-    return slots[0..heap.items.len];
+
+        pub fn worse(r: Rank, a: Group, b: Group) std.math.Order {
+            const ord = for (r.keys, r.columns[0..r.keys.len]) |ok, c| {
+                const o = switch (c) {
+                    .distinct => std.math.order(a.integer(0).?, b.integer(0).?),
+                    .weight => std.math.order(a.weight, b.weight),
+                    .key => |axis| key: {
+                        const x = r.keyValue(a, axis);
+                        const y = r.keyValue(b, axis);
+                        if (x == .i and y == .i) break :key std.math.order(x.i, y.i);
+                        // NULLs and strings take the answer's value order, its direction and NULL placement included.
+                        const o = output_values.orderByKey(x, y, ok);
+                        if (o != .eq) break o;
+                        continue;
+                    },
+                };
+                const directed = if (ok.descending) o.invert() else o;
+                if (directed != .eq) break directed;
+            } else .eq;
+            return top_n.worstFirst(ord, std.math.order(a.first, b.first));
+        }
+    };
 }
 
 pub fn countedCalls(arena: std.mem.Allocator, calls: []const expr_agg.AggCall, i: usize) ![]const expr_agg.AggCall {
@@ -1273,7 +1357,7 @@ fn compactPairAnswer(
             @sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable) +| 2 *| @sizeOf(WorkItem) +| @sizeOf(u32));
     const peak = O.bytes(rows, workers, parts) +| G.State.charge(rows, workers, parts) +|
         O.finishBytes(rows, workers) +| retained +| scratch;
-    if (peak > args.max_memory) return null;
+    if (peak > room(args)) return null;
     if (explain_only) return .{ .layout = .pair_distinct, .reservation = peak, .partitions = parts };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
@@ -1461,7 +1545,7 @@ test "compact tied prefix keeps original minima across reordered gathered batche
     try std.testing.expect(pass.firstRow(0, 1, true));
 }
 
-test "an ordered cut keeps what the stable full sort's first OFFSET + LIMIT rows hold" {
+test "the pair cut keeps the stable full sort's first OFFSET + LIMIT groups, in its order" {
     const a = std.testing.allocator;
     const keys = [_]expr_ast.Expr{
         .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } },
@@ -1489,6 +1573,7 @@ test "an ordered cut keeps what the stable full sort's first OFFSET + LIMIT rows
     const bound = (try identity.bindInto(&bindings, .{ .batch = &batch }, &.{ 0, 1 }, 0, 0)).?;
     const Group = struct {
         key: u128,
+        first: u32,
         weight: u32,
         fn integer(g: *const @This(), comptime i: usize) ?i128 {
             _ = i;
@@ -1511,7 +1596,7 @@ test "an ordered cut keeps what the stable full sort's first OFFSET + LIMIT rows
             if (g.key == key) break;
         } else {
             try all.append(a, .{ .key = &.{}, .first = r, .idx = group_list.items.len });
-            try group_list.append(a, .{ .key = key, .weight = @intCast((r * 31) % 4) });
+            try group_list.append(a, .{ .key = key, .first = @intCast(r), .weight = @intCast((r * 31) % 4) });
         }
     }
     const groups: Groups = .{ .items = group_list.items };
@@ -1551,31 +1636,53 @@ test "an ordered cut keeps what the stable full sort's first OFFSET + LIMIT rows
         &.{.{ .column = 3, .descending = false }},
         &.{ .{ .column = 3, .descending = true }, .{ .column = 2, .descending = false }, .{ .column = 1, .descending = true } },
     };
+    const Rank = PairRank(Group, u128);
+    const T = @import("../owner_result.zig").Top(Group, Rank, Rank.worse);
     var ledger: core_memory.SharedBudget = .{ .limit = 1 << 30 };
-    for (orders) |order_keys| for ([_]u64{ 0, 1, 3, 7, 30, 10_000 }) |limit| for ([_]u64{ 0, 2 }) |offset| {
+    var failed: std.atomic.Value(bool) = .init(false);
+    for (orders) |order_keys| for ([_]u64{ 1, 3, 7, 30, 10_000 }) |limit| for ([_]u64{ 0, 2 }) |offset| {
         const ctx: Ctx = .{ .identity = &identity, .groups = groups, .order = order_keys };
         const want = try a.dupe(MergedSlot, all.items);
         defer a.free(want);
         std.mem.sort(MergedSlot, want, ctx, Ctx.before);
-        const keep = @min(want.len, limit + offset);
-        std.mem.sort(MergedSlot, want[0..keep], {}, struct {
-            fn lt(_: void, x: MergedSlot, y: MergedSlot) bool {
-                return x.first < y.first;
-            }
-        }.lt);
-        const slots = try a.dupe(MergedSlot, all.items);
-        defer a.free(slots);
-        const order: expr_ast.ResultOrder = .{ .keys = order_keys, .limit = limit, .offset = offset };
-        const got = try keepOrderTop(a, &ledger, slots, &outputs, order, &identity, 1, groups);
-        std.mem.sort(MergedSlot, got, {}, struct {
-            fn lt(_: void, x: MergedSlot, y: MergedSlot) bool {
-                return x.first < y.first;
-            }
-        }.lt);
-        try std.testing.expectEqual(keep, got.len);
-        for (want[0..keep], got) |w, g| try std.testing.expectEqual(w.first, g.first);
-        try std.testing.expectEqual(@as(usize, 1 << 30), ledger.available());
+        const k = limit + offset;
+        // Three workers' receivers, each handed whole partitions of the groups, as the groups' finish does.
+        var top = try T.init(a, &ledger, 3, k, .init(order_keys, &outputs, 1, &identity, &failed));
+        defer top.deinit();
+        var p: usize = 0;
+        while (p * 5 < group_list.items.len) : (p += 1) {
+            const part = group_list.items[p * 5 .. @min(group_list.items.len, p * 5 + 5)];
+            try T.Receiver.receive(&top.receivers[(p * 7) % 3], p, part);
+        }
+        const got = top.finish();
+        try std.testing.expectEqual(@min(want.len, k), got.len);
+        for (want[0..got.len], got) |w, g| try std.testing.expectEqual(w.first, g.first);
     };
+    try std.testing.expect(!failed.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1 << 30), ledger.available());
+}
+
+test "a LIMIT 0 pair cut keeps one group and no count route" {
+    const outputs = [_]BoundOutputColumn{
+        .{ .name = "k", .source = .{ .key = 0 } },
+        .{ .name = "c", .source = .{ .agg = 0 } },
+        .{ .name = "d", .source = .{ .agg = 1 } },
+    };
+    const calls = [_]expr_agg.AggCall{
+        .{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 },
+        .{ .func = .count_distinct, .arg = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } }, .where = null, .alias = "d", .result = .i64 },
+    };
+    for ([_]usize{ 0, 1, 2 }) |column| {
+        const keys = [_]expr_ast.OrderKey{.{ .column = column, .descending = true }};
+        const zero = pairCut(&outputs, &calls, 1, .{ .keys = &keys, .limit = 0 }).?;
+        try std.testing.expectEqual(@as(usize, 1), zero.k);
+        try std.testing.expectEqual(null, zero.count);
+        // OFFSET still counts: its groups are kept for the answer to skip.
+        try std.testing.expectEqual(@as(usize, 3), pairCut(&outputs, &calls, 1, .{ .keys = &keys, .limit = 0, .offset = 3 }).?.k);
+        const one = pairCut(&outputs, &calls, 1, .{ .keys = &keys, .limit = 1 }).?;
+        try std.testing.expectEqual(@as(usize, 1), one.k);
+        try std.testing.expectEqual(column != 0, one.count != null);
+    }
 }
 
 /// A 16-row-group INT64 (k, x) parquet in memory: 64 keys, 127 values, so every worker has a row group.
@@ -1622,6 +1729,12 @@ fn testPairQuote(ex: @import("plan_types.zig").AggregateExplanation) ?usize {
     return if (r.layout == .pair_distinct) r.reservation else null;
 }
 
+/// Whether the pair owner gave the answer: the general scan's pair sinks set `distinct_pairs` too, but never run the
+/// record workers.
+fn testPairAnswered(r: MultiAggResult) bool {
+    return r.distinct_pairs and r.timings.core.paths.has(.owner_groups);
+}
+
 /// The least `max_memory` at which the explanation chooses the pair owner, bisected up to 256 MiB.
 fn testPairLeastBudget(gpa: std.mem.Allocator, a: std.mem.Allocator, args: MultiAggArgs) !?usize {
     const execute = @import("execute.zig");
@@ -1638,8 +1751,8 @@ fn testPairLeastBudget(gpa: std.mem.Allocator, a: std.mem.Allocator, args: Multi
 }
 
 test "pair quote admits against the ledger's available bytes, not max_memory" {
-    // W7 bug 1: the pair owner priced its peak against `args.max_memory`, which a query's ledger can have lent
-    // elsewhere (input, program, a peer stage). Every other admission compares `ledger.available()`.
+    // The pair owner once priced its peak against `args.max_memory`, which a query's ledger can have lent elsewhere
+    // (input, program, a peer stage). Every admission compares `ledger.available()`.
     const execute = @import("execute.zig");
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1652,7 +1765,7 @@ test "pair quote admits against the ledger's available bytes, not max_memory" {
     const least = (try testPairLeastBudget(gpa, a, args)) orelse return error.TestUnexpectedResult;
     var want = try execute.runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
-    try std.testing.expect(want.distinct_pairs);
+    try std.testing.expect(testPairAnswered(want));
     try want.output.applyResultOrder(gpa, args.result_order);
 
     // The ledger has lent all but `least - 1` bytes elsewhere; max_memory still reads 256 MiB.
@@ -1663,7 +1776,7 @@ test "pair quote admits against the ledger's available bytes, not max_memory" {
     {
         var got = try execute.runMultiAggregate(gpa, a, args);
         defer got.deinit(gpa);
-        try std.testing.expect(!got.distinct_pairs);
+        try std.testing.expect(!testPairAnswered(got));
         try got.output.applyResultOrder(gpa, args.result_order);
         try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
     }
@@ -1672,14 +1785,14 @@ test "pair quote admits against the ledger's available bytes, not max_memory" {
     try std.testing.expect(testPairQuote(try execute.explainAggregate(gpa, a, args)) != null);
     var got = try execute.runMultiAggregate(gpa, a, args);
     defer got.deinit(gpa);
-    try std.testing.expect(got.distinct_pairs);
+    try std.testing.expect(testPairAnswered(got));
     try got.output.applyResultOrder(gpa, args.result_order);
     try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
 }
 
-test "pair quote at LIMIT 0 prices and builds no rows" {
-    // W7 bug 2: a cut of OFFSET + LIMIT == 0 fell through to the full answer, pricing and building every group's
-    // row for the result order to drop. The engine answers LIMIT 0 from the footer, so this pins the core alone.
+test "pair quote at LIMIT 0 prices and builds no more than LIMIT 1" {
+    // A cut of OFFSET + LIMIT == 0 once fell through to the full answer, pricing and building every group's row for
+    // the result order to drop. It keeps one group. The engine answers LIMIT 0 from the footer: this pins the core.
     const execute = @import("execute.zig");
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1707,8 +1820,8 @@ test "pair quote at LIMIT 0 prices and builds no rows" {
         };
         var got = try execute.runMultiAggregate(gpa, a, args);
         defer got.deinit(gpa);
-        // Before the result order trims anything, the pair owner kept no more than OFFSET + LIMIT groups.
-        if (got.distinct_pairs and got.output.rowCount() > offset) {
+        // Before the result order trims anything, the pair owner kept no more than OFFSET + LIMIT groups, or one.
+        if (testPairAnswered(got) and got.output.rowCount() > @max(offset, 1)) {
             std.debug.print("the pair owner built {d} rows\n", .{got.output.rowCount()});
             return error.TestUnexpectedResult;
         }
@@ -1718,9 +1831,9 @@ test "pair quote at LIMIT 0 prices and builds no rows" {
 }
 
 test "pair quote steps funded workers down so its answering budget is the same at every -j" {
-    // W7 bug 4: the reservation grows with workers (stacks, cache entries, tail blocks, frontiers, per-worker
-    // results), so a budget -j1 answers in was declined at -j16. Stepping the funded workers down (w, (w+1)/2, ... 1)
-    // before declining makes the least answering budget -j independent (DET-MEM).
+    // The reservation grows with workers (stacks, cache entries, tail blocks, frontiers, per-worker results), so a
+    // budget -j1 answers in was once declined at -j16. Stepping the funded workers down (w, (w+1)/2, ... 1) before
+    // declining makes the least answering budget -j independent.
     const execute = @import("execute.zig");
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1741,7 +1854,7 @@ test "pair quote steps funded workers down so its answering budget is the same a
             return error.TestUnexpectedResult;
         var want = try execute.runMultiAggregate(gpa, a, testPairArgs(&input, &meta, 1, least, limit));
         defer want.deinit(gpa);
-        try std.testing.expect(want.distinct_pairs);
+        try std.testing.expect(testPairAnswered(want));
         try want.output.applyResultOrder(gpa, testPairArgs(&input, &meta, 1, least, limit).result_order);
         for ([_]usize{ 2, 4, 16 }) |j| {
             errdefer std.debug.print("-j{d}\n", .{j});
@@ -1750,7 +1863,7 @@ test "pair quote steps funded workers down so its answering budget is the same a
             // And at that budget it answers on the pair owner, as -j1 did.
             var got = try execute.runMultiAggregate(gpa, a, args);
             defer got.deinit(gpa);
-            try std.testing.expect(got.distinct_pairs);
+            try std.testing.expect(testPairAnswered(got));
             try got.output.applyResultOrder(gpa, args.result_order);
             try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
         }

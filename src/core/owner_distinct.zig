@@ -8,7 +8,7 @@ const SelectedBatch = @import("selected_batch.zig").SelectedBatch;
 pub fn Pipeline(comptime Bits: type) type {
     return struct {
         pub const Pairs = owners.Owner(Bits, &.{}, u32);
-        pub const Groups = owners.Owner(Bits, &.{.present_count}, u32);
+        pub const Groups = owners.Framework(GroupLayout(Bits), u32, GroupLayout(Bits).hashRecord);
 
         /// Keys occupy the low prefix of the exact pair image. Mixed radix and raw fields share KeyPlan's unpack.
         pub const Prefix = union(enum) {
@@ -83,7 +83,7 @@ pub fn Pipeline(comptime Bits: type) type {
                                 .key = c.sink.prefix.group(pair),
                                 .ordinal = pos,
                                 .weight = 1,
-                                .values = .{0},
+                                .present = 0,
                             });
                         } else try c.sink.pairs.append(.{ .key = pair, .ordinal = pos, .weight = 1 });
                     }
@@ -123,7 +123,7 @@ pub fn Pipeline(comptime Bits: type) type {
                     .key = r.prefix.group(p.key),
                     .ordinal = p.first,
                     .weight = if (r.count_rows) p.weight else 1,
-                    .values = .{1},
+                    .present = 1,
                 });
             }
         };
@@ -145,7 +145,7 @@ test "owner DISTINCT pair routing preserves NULL presence duplicate weights skew
             const key: u64 = if (i % 8 == 0) 1 else 0;
             const pos: u32 = @intCast(4095 - i);
             if (key == 1) {
-                try groups.locals[i % workers].append(.{ .key = key, .ordinal = pos, .weight = 1, .values = .{0} });
+                try groups.locals[i % workers].append(.{ .key = key, .ordinal = pos, .weight = 1, .present = 0 });
             } else try pairs.locals[i % workers].append(.{
                 .key = key + (i % 7) * 4,
                 .ordinal = pos,
@@ -176,8 +176,8 @@ test "owner DISTINCT completed-pair records fund physical contributions independ
     defer std.debug.assert(ledger.used.load(.monotonic) == 0);
     const state = (try P.Groups.State.initWeighted(a, &ledger, 1000000, 1000000, 2, 1, 64)).?;
     defer state.deinit();
-    try state.locals[0].append(.{ .key = 9, .ordinal = 17, .weight = 900000, .values = .{1} });
-    try state.locals[0].append(.{ .key = 9, .ordinal = 2, .weight = 100000, .values = .{1} });
+    try state.locals[0].append(.{ .key = 9, .ordinal = 17, .weight = 900000, .present = 1 });
+    try state.locals[0].append(.{ .key = 9, .ordinal = 2, .weight = 100000, .present = 1 });
     const Receiver = struct {
         result: ?P.Groups.Group = null,
         fn receive(r: *@This(), _: usize, groups: []const P.Groups.Group) !void {
@@ -213,6 +213,103 @@ test "owner DISTINCT empty argument axis preserves the full 2^64 group-prefix do
     const prefix = try Pipeline(u64).Prefix.init(&plan);
     for ([_]u64{ 0, 1, 1 << 32, std.math.maxInt(u64) }) |id|
         try std.testing.expectEqual(id, prefix.group(id));
+}
+
+/// The pair owner's group stage: one record per completed pair (present, its duplicate weight for count(*)) or per
+/// NULL-argument row (absent), as many as the input has rows at worst. The general layout's count lane adds an i64 and
+/// a NULL mask (32 bytes a record); this one is 24, with the same cache, scatter and fold.
+pub fn GroupLayout(comptime Bits: type) type {
+    return struct {
+        const Self = @This();
+        pub const sharedEligible = false;
+        pub const Record = extern struct { key: Bits align(8), ordinal: u32, weight: u32, present: u32 = 0 };
+
+        pub const Group = struct {
+            key: Bits align(8),
+            first: u32 = std.math.maxInt(u32),
+            weight: u32 = 0,
+            present: u32 = 0,
+
+            pub fn init(r: Record) error{BadPartial}!Group {
+                var g: Group = .{ .key = r.key };
+                try g.add(r);
+                return g;
+            }
+
+            pub fn add(g: *Group, r: Record) error{BadPartial}!void {
+                try validate(r);
+                if (g.key != r.key) return error.BadPartial;
+                g.weight = std.math.add(u32, g.weight, r.weight) catch return error.BadPartial;
+                g.present = std.math.add(u32, g.present, r.present) catch return error.BadPartial;
+                g.first = @min(g.first, r.ordinal);
+            }
+
+            /// The distinct count, where the general layout keeps its count lane.
+            pub fn integer(g: *const Group, comptime i: usize) ?i128 {
+                comptime std.debug.assert(i == 0);
+                return g.present;
+            }
+        };
+
+        pub fn validate(r: Record) error{BadPartial}!void {
+            if (r.weight == 0 or r.present > r.weight) return error.BadPartial;
+        }
+
+        /// A refused merge leaves the cache entry unchanged so it can flush before retrying this contribution.
+        pub fn coalesce(into: *Record, from: Record) error{BadPartial}!bool {
+            try validate(from);
+            if (into.weight == 0) {
+                into.* = from;
+                return true;
+            }
+            if (into.key != from.key) return false;
+            into.* = .{
+                .key = into.key,
+                .ordinal = @min(into.ordinal, from.ordinal),
+                .weight = std.math.add(u32, into.weight, from.weight) catch return false,
+                .present = into.present + from.present,
+            };
+            return true;
+        }
+
+        pub fn hashRecord(r: Record) u64 {
+            return @import("owner_lanes.zig").hashBits(r.key);
+        }
+        pub fn hashGroup(g: Group) u64 {
+            return @import("owner_lanes.zig").hashBits(g.key);
+        }
+        pub fn same(r: Record, g: Group) bool {
+            return r.key == g.key;
+        }
+        pub fn ordinal(r: Record) u32 {
+            return r.ordinal;
+        }
+        pub fn admitsRows(rows: usize) bool {
+            return rows < @as(usize, 1) << 31;
+        }
+
+        pub const CachePolicy = struct {
+            pub const Entry = Record;
+            pub fn validate(r: Record) error{BadPartial}!void {
+                return Self.validate(r);
+            }
+            pub fn active(r: Record) bool {
+                return r.weight != 0;
+            }
+            pub fn same(a: Record, b: Record) bool {
+                return a.key == b.key;
+            }
+            pub fn hash(r: Record) u64 {
+                return hashRecord(r);
+            }
+            pub fn clear(r: *Record) void {
+                r.weight = 0;
+            }
+            pub fn coalesce(a: *Record, b: Record) error{BadPartial}!bool {
+                return Self.coalesce(a, b);
+            }
+        };
+    };
 }
 
 /// The range certificate is checked by KeyPlan on every produced batch, including PLAIN fallback pages.
@@ -462,7 +559,7 @@ test "compact DISTINCT owners match weighted owners on random uniform skew empty
                 .key = g,
                 .ordinal = @intCast(i),
                 .weight = 1,
-                .values = .{0},
+                .present = 0,
             }) else try pairs.locals[i % workers].append(.{ .key = image, .ordinal = @intCast(i), .weight = 1 });
         }
         var compact_reducers: [4]C.Reducer = undefined;

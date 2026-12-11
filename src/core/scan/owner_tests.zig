@@ -3190,6 +3190,178 @@ test "DISTINCT companion output refusal releases rescan metadata credit" {
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
 
+/// Whether the pair owner gave the answer: the general scan's pair sinks set `distinct_pairs` too, but never run the
+/// record workers.
+fn pairAnswered(r: MultiAggResult) bool {
+    return r.distinct_pairs and r.timings.core.paths.has(.owner_groups);
+}
+
+test "DISTINCT pair admission at the one-worker quote holds at every worker count" {
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse
+        return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    const meta = try metadata.open(a, bytes);
+    // A key-ordered cut, a full answer, and the single-call count cut (the compact owner).
+    const Shape = struct { aggregate: []const u8, order: expr_ast.ResultOrder };
+    for ([_]Shape{
+        .{ .aggregate = "count(*) AS c,count(DISTINCT k) AS d", .order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 } },
+        .{ .aggregate = "count(*) AS c,count(DISTINCT k) AS d", .order = .{} },
+        .{ .aggregate = "count(DISTINCT k) AS d", .order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 } },
+    }) |shape| {
+        errdefer std.debug.print("{s} ORDER BY {any} LIMIT {?d}\n", .{ shape.aggregate, shape.order.keys, shape.order.limit });
+        var args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "pair-admission", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "f",
+            .aggregate = shape.aggregate,
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = 1,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .max_memory = 512 << 20,
+            .result_order = shape.order,
+        };
+        const one = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(.pair_distinct, one.layout);
+        var want = try runMultiAggregate(gpa, a, args);
+        defer want.deinit(gpa);
+        try want.output.applyResultOrder(gpa, args.result_order);
+        // What one worker is quoted is what every worker count answers on.
+        args.max_memory = one.reservation;
+        for ([_]usize{ 1, 4, 16 }) |workers| {
+            errdefer std.debug.print("-j{d} at {d} bytes\n", .{ workers, args.max_memory });
+            args.parallelism = workers;
+            const path = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(.pair_distinct, path.layout);
+            try testing.expect(path.reservation <= args.max_memory);
+            var ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
+            var run_args = args;
+            run_args.ledger = &ledger;
+            var got = try runMultiAggregate(gpa, a, run_args);
+            defer got.deinit(gpa);
+            try got.output.applyResultOrder(gpa, args.result_order);
+            try testing.expect(pairAnswered(got));
+            try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+        }
+    }
+}
+
+test "DISTINCT pair LIMIT 0 keeps one group before the answer's LIMIT drops it" {
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse
+        return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    const meta = try metadata.open(a, bytes);
+    for ([_]usize{ 0, 1, 2 }) |column| for ([_]usize{ 1, 4 }) |workers| {
+        const args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "pair-limit-zero", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "f",
+            .aggregate = "count(*) AS c,count(DISTINCT k) AS d",
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .max_memory = 512 << 20,
+            .result_order = .{ .keys = &.{.{ .column = column, .descending = true }}, .limit = 0 },
+        };
+        var got = try prepareAggregate(gpa, a, args, false);
+        defer got.deinit(gpa);
+        try testing.expect(pairAnswered(got));
+        try testing.expect(got.output.rowCount() <= 1);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try testing.expectEqual(@as(usize, 0), got.output.rowCount());
+    };
+}
+
+test "DISTINCT pair explain covers the live peak of a key-ordered cut" {
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse
+        return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const meta = try metadata.open(held.allocator(), bytes);
+    for ([_]usize{ 1, 4 }) |workers| {
+        const args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "pair-cut-peak", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "f",
+            .aggregate = "count(*) AS c,count(DISTINCT k) AS d",
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .max_memory = 512 << 20,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
+        };
+        const explanation = try explainAggregate(gpa, held.allocator(), args);
+        try testing.expectEqual(.pair_distinct, explanation.record_path.?.layout);
+        var peak: LivePeak = .{ .child = gpa };
+        {
+            var trial = std.heap.ArenaAllocator.init(peak.allocator());
+            defer trial.deinit();
+            var got = try prepareAggregate(peak.allocator(), trial.allocator(), args, false);
+            defer got.deinit(peak.allocator());
+            try testing.expect(pairAnswered(got));
+            try testing.expect(peak.peak.load(.monotonic) <= explanation.record_path.?.reservation);
+        }
+        try testing.expectEqual(@as(usize, 0), peak.live.load(.monotonic));
+    }
+}
+
+test "DISTINCT pair rank cut past rows / 64 keeps every group" {
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse
+        return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    const meta = try metadata.open(a, bytes);
+    var args: MultiAggArgs = .{
+        .inputs = &.{.{ .name = "pair-rank-past-rows", .bytes = bytes }},
+        .metas = &.{meta},
+        .group_by = "f",
+        .aggregate = "count(*) AS c,count(DISTINCT k) AS d",
+        .integer_records_min_rows = 0,
+        .min_bytes_per_worker = 1,
+        .parallelism = 4,
+        .grouped_distinct_bitmap = .off,
+        .plain_rules = false,
+        .max_memory = 512 << 20,
+        .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+    };
+    const uncut = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.pair_distinct, uncut.layout);
+    args.result_order.limit = 1 << 20;
+    const past = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.pair_distinct, past.layout);
+    // W heaps of 2^20 groups would outweigh every group kept once: the cut is not taken.
+    try testing.expectEqual(uncut.reservation, past.reservation);
+    var got = try runMultiAggregate(gpa, a, args);
+    defer got.deinit(gpa);
+    try testing.expect(pairAnswered(got));
+    try got.output.applyResultOrder(gpa, args.result_order);
+    var generic_args = args;
+    generic_args.integer_records = false;
+    generic_args.distinct_pairs = .off;
+    var want = try runMultiAggregate(gpa, a, generic_args);
+    defer want.deinit(gpa);
+    try want.output.applyResultOrder(gpa, args.result_order);
+    try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+}
+
 test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explicit defaults on shared_strings" {
     const saved_cpu = hw.test_cpu;
     defer hw.test_cpu = saved_cpu;

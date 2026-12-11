@@ -3363,6 +3363,53 @@ test "DISTINCT pair rank cut past rows / 64 keeps every group" {
     try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
 }
 
+test "DISTINCT pair companions ride a key-ordered cut" {
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse
+        return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    const meta = try metadata.open(a, bytes);
+    // LIMIT 10 is a cut the companions ride; 2^20 is past rows / 64, no cut, so they keep the generic route.
+    for ([_]usize{ 1, 4 }) |workers| for ([_]u64{ 10, 1 << 20 }) |limit| {
+        var args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "companions-key-cut", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "f",
+            .aggregate = "count(DISTINCT k) AS d,sum(f) AS s,avg(f) AS a,min(f) AS lo,max(f) AS hi,count(f) AS n",
+            .integer_records = false,
+            .distinct_pairs = .off,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .byte_records = false,
+            .msd_records = false,
+            .dense = false,
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .max_memory = 512 << 20,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = limit },
+        };
+        var want = try runMultiAggregate(gpa, a, args);
+        defer want.deinit(gpa);
+        try want.output.applyResultOrder(gpa, args.result_order);
+        args.integer_records = true;
+        args.distinct_pairs = .auto;
+        const path = (try explainAggregate(gpa, a, args)).record_path;
+        if (limit == 10) {
+            const p = path orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(.pair_distinct, p.layout);
+        } else try testing.expectEqual(null, path);
+        var got = try runMultiAggregate(gpa, a, args);
+        defer got.deinit(gpa);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try testing.expectEqual(limit == 10, pairAnswered(got));
+        try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+    };
+}
+
 test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explicit defaults on shared_strings" {
     const saved_cpu = hw.test_cpu;
     defer hw.test_cpu = saved_cpu;

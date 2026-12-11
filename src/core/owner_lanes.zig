@@ -17,6 +17,60 @@ pub inline fn hashBits(bits: anytype) u64 {
     return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
 }
 
+/// A partial's bytes depend on how many lanes it carries, never on their kinds: one type per count, so the scatter
+/// writers, frontiers and blocks behind every lane mix of that count are the same code.
+pub fn RecordOf(comptime Bits: type, comptime n: usize, comptime Ordinal: type) type {
+    return if (n == 0) extern struct {
+        key: Bits align(8),
+        ordinal: Ordinal,
+        weight: Ordinal,
+    } else extern struct {
+        key: Bits align(8),
+        ordinal: Ordinal,
+        weight: Ordinal,
+        values: [n]i64 = @splat(0),
+        argument_nulls: u8 = 0,
+    };
+}
+
+/// `Layout.bind`'s checks and column borrows. It runs once per batch, so the lane kinds are data here and every
+/// lane mix shares this one function.
+noinline fn bindLanes(
+    kinds: []const Lane,
+    args: []const @import("agg_plan.zig").OwnerProgram.Arg,
+    view: *const eval.Batch,
+    lookup: []const ?usize,
+    columns: []eval.Batch.Column,
+    unsigned32: []bool,
+    reuse: []u8,
+) error{BadColumn}!void {
+    std.debug.assert(kinds.len == args.len and kinds.len == columns.len and kinds.len == unsigned32.len and kinds.len == reuse.len);
+    for (kinds, 0..) |kind, i| {
+        const col_ref = args[i].col;
+        if (col_ref.col_idx >= lookup.len) return error.BadColumn;
+        const at = lookup[col_ref.col_idx] orelse return error.BadColumn;
+        if (at >= view.cols.len) return error.BadColumn;
+        const col = view.cols[at];
+        const ni = col.nullInfo();
+        if (ni.def_levels) |dl| if (dl.len != view.num_rows) return error.BadColumn;
+        if (kind != .present_count) {
+            if (col != .i32 and col != .i64) return error.BadColumn;
+            if (col.codes()) |codes| if (codes.len != view.num_rows) return error.BadColumn;
+        }
+        columns[i] = col;
+        unsigned32[i] = col_ref.unsigned_32;
+        // SUM/MIN/MAX over the same source read one original row value. Coalescing happens afterwards.
+        for (0..i) |j| {
+            if (kinds[j] != .present_count and args[j].col.col_idx == col_ref.col_idx and
+                args[j].col.unsigned_32 == col_ref.unsigned_32)
+            {
+                reuse[i] = @intCast(j);
+                break;
+            }
+        }
+    }
+}
+
 /// Ordinal=u32 requires the caller's original-input-rows <2^31 proof. Full key images never borrow flag bits.
 pub fn Layout(comptime Bits: type, comptime kinds: []const Lane, comptime Ordinal: type) type {
     comptime {
@@ -39,17 +93,7 @@ pub fn Layout(comptime Bits: type, comptime kinds: []const Lane, comptime Ordina
     return struct {
         const Self = @This();
         pub const sharedEligible = Bits == u64 and Ordinal == u32 and n != 0;
-        pub const Record = if (n == 0) extern struct {
-            key: Bits align(8),
-            ordinal: Ordinal,
-            weight: Ordinal,
-        } else extern struct {
-            key: Bits align(8),
-            ordinal: Ordinal,
-            weight: Ordinal,
-            values: [n]i64 = @splat(0),
-            argument_nulls: u8 = 0,
-        };
+        pub const Record = RecordOf(Bits, n, Ordinal);
 
         pub const Bound = struct {
             columns: [n]eval.Batch.Column,
@@ -165,30 +209,7 @@ pub fn Layout(comptime Bits: type, comptime kinds: []const Lane, comptime Ordina
         pub fn bind(program: anytype, view: *const eval.Batch, lookup: []const ?usize) !Bound {
             if (!program.matches(kinds)) return error.BadColumn;
             var b: Bound = .{ .columns = undefined, .unsigned32 = undefined, .rows = view.num_rows };
-            inline for (kinds, 0..) |kind, i| {
-                const col_ref = program.args[i].col;
-                if (col_ref.col_idx >= lookup.len) return error.BadColumn;
-                const at = lookup[col_ref.col_idx] orelse return error.BadColumn;
-                if (at >= view.cols.len) return error.BadColumn;
-                const col = view.cols[at];
-                const ni = col.nullInfo();
-                if (ni.def_levels) |dl| if (dl.len != view.num_rows) return error.BadColumn;
-                if (kind != .present_count) {
-                    if (col != .i32 and col != .i64) return error.BadColumn;
-                    if (col.codes()) |codes| if (codes.len != view.num_rows) return error.BadColumn;
-                }
-                b.columns[i] = col;
-                b.unsigned32[i] = col_ref.unsigned_32;
-                // SUM/MIN/MAX over the same source read one original row value. Coalescing happens afterwards.
-                inline for (0..i) |j| {
-                    if (kinds[j] != .present_count and program.args[j].col.col_idx == col_ref.col_idx and
-                        program.args[j].col.unsigned_32 == col_ref.unsigned_32)
-                    {
-                        b.reuse[i] = @intCast(j);
-                        break;
-                    }
-                }
-            }
+            if (n != 0) try bindLanes(kinds, program.args[0..n], view, lookup, &b.columns, &b.unsigned32, &b.reuse);
             return b;
         }
 

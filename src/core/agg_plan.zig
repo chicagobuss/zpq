@@ -70,7 +70,8 @@ pub const OwnerProgram = struct {
                 else => unreachable,
             }
         }
-        std.mem.sort(Arg, p.args[0..p.len], {}, struct {
+        // At most four args: insertion is as stable as the block sort and a fraction of its code.
+        std.sort.insertion(Arg, p.args[0..p.len], {}, struct {
             fn less(_: void, a: Arg, b: Arg) bool {
                 if (a.kind == b.kind) return a.col.col_idx < b.col.col_idx;
                 return @backingInt(a.kind) < @backingInt(b.kind);

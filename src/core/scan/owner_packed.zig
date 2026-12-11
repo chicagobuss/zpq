@@ -397,6 +397,52 @@ fn selectedCountBits(
         }
     };
     const view: View = .{ .groups = groups, .program = program, .calls = calls };
+    const answer = try selectedAnswer(
+        gpa,
+        arena,
+        scratch,
+        args,
+        metas,
+        plan,
+        calls,
+        keys,
+        outputs,
+        identity,
+        slots,
+        .{ .ctx = &view, .key = View.key, .integer = View.integer, .value = View.value },
+        workers,
+        run,
+        names_credit,
+        per_row,
+        &held,
+    );
+    // As for leave_tables, a successful tiny answer in an exiting process leaves consumed records to exit.
+    // Their full ledger credit stays held beside encoding; refusals and reusable/library contexts free normally.
+    leave_records = kinds.len != 0 and args.leave_regions and !std.debug.runtime_safety;
+    return answer;
+}
+
+/// A selected count's answer, built from its kept groups through `RowSource`'s erased owner view. No lane mix reaches
+/// this code, so it is compiled once, not once per mix (`selectedCountBits` is instantiated per mix).
+noinline fn selectedAnswer(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    plan: *const agg_plan.Plan,
+    calls: []const expr_agg.AggCall,
+    keys: []const expr_ast.Expr,
+    outputs: []const BoundOutputColumn,
+    identity: *const key_pack.Plan,
+    slots: []const MergedSlot,
+    owner: @FieldType(RowSource, "owner"),
+    workers: usize,
+    run: record_workers.RecordRun,
+    names_credit: usize,
+    per_row: usize,
+    held: *usize,
+) !MultiAggResult {
     const key_types = try scratch.alloc(KeyType, keys.len);
     for (keys, key_types) |key, *ty| ty.* = keyTypeFromExpr(key);
     const row_source: RowSource = .{
@@ -409,7 +455,7 @@ fn selectedCountBits(
         .folded = false,
         .fixed_keys = false,
         .identity = identity,
-        .owner = .{ .ctx = &view, .key = View.key, .integer = View.integer, .value = View.value },
+        .owner = owner,
     };
     var output: AggOutput = .{};
     errdefer output.deinit(gpa);
@@ -428,17 +474,14 @@ fn selectedCountBits(
                 passThroughSource(calls[out.source.agg], &metas[0]),
         };
     }
-    const out_rows = try gpa.alloc([]const AggValue, groups.len);
+    const out_rows = try gpa.alloc([]const AggValue, slots.len);
     @memset(out_rows, &.{});
     output.group_rows = out_rows;
     try buildGroupRows(gpa, &output.slab, row_source, out_rows, workers, null);
     // FailureProbe borrows Worker metadata through canonical diagnostics in prepareAggregate. Keep that query
     // arena credit beside output schema/rows; the temporary bindings, sources and finish views are gone.
-    if (args.ledger != null) held = workers *| (@sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
-        outputs.len *| @sizeOf(GroupColType) +| names_credit +| groups.len *| per_row;
-    // As for leave_tables, a successful tiny answer in an exiting process leaves consumed records to exit.
-    // Their full ledger credit stays held beside encoding; refusals and reusable/library contexts free normally.
-    leave_records = kinds.len != 0 and args.leave_regions and !std.debug.runtime_safety;
+    if (args.ledger != null) held.* = workers *| (@sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
+        outputs.len *| @sizeOf(GroupColType) +| names_credit +| slots.len *| per_row;
     var bytes_in: u64 = 0;
     for (args.inputs) |in| bytes_in += if (in.logical_size != 0) in.logical_size else in.bytes.len;
     return .{

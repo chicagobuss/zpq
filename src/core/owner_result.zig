@@ -4,12 +4,36 @@ const std = @import("std");
 const memory = @import("memory.zig");
 const spawn = @import("spawn.zig");
 
+/// The final pick's sort for every group type: rows are bytes of a size given at run time and the order is a
+/// function pointer. `std.mem.sortUnstable` over the typed slice makes these same comparisons and swaps, so the
+/// result is the same; it runs once per answer over at most workers * H rows, and was 11 KiB of code per group type.
+const ErasedRows = struct {
+    base: [*]u8,
+    size: usize,
+    ctx: *const anyopaque,
+    less: *const fn (ctx: *const anyopaque, a: *const anyopaque, b: *const anyopaque) bool,
+
+    pub fn lessThan(r: ErasedRows, a: usize, b: usize) bool {
+        return r.less(r.ctx, r.base + a * r.size, r.base + b * r.size);
+    }
+
+    pub fn swap(r: ErasedRows, a: usize, b: usize) void {
+        if (a == b) return;
+        for ((r.base + a * r.size)[0..r.size], (r.base + b * r.size)[0..r.size]) |*x, *y| std.mem.swap(u8, x, y);
+    }
+};
+
+noinline fn sortErased(len: usize, rows: ErasedRows) void {
+    std.sort.pdqContext(0, len, rows);
+}
+
 /// `worse` orders the losing row first, including the original-ordinal tie rule.
 pub fn Top(
     comptime Group: type,
     comptime Context: type,
     comptime worse: fn (Context, Group, Group) std.math.Order,
 ) type {
+    comptime std.debug.assert(@sizeOf(Group) > 0);
     const Heap = std.PriorityQueue(Group, Context, worse);
     return struct {
         const Self = @This();
@@ -71,11 +95,22 @@ pub fn Top(
             const first = &s.receivers[0];
             if (s.sealed) return first.heap.items;
             for (s.receivers[1..]) |r| for (r.heap.items) |g| first.offer(g);
-            std.mem.sortUnstable(Group, first.heap.items, first.heap.context, struct {
-                fn less(ctx: Context, a: Group, b: Group) bool {
-                    return worse(ctx, a, b) == .gt;
-                }
-            }.less);
+            if (first.heap.items.len > 1) {
+                sortErased(first.heap.items.len, .{
+                    .base = @ptrCast(first.heap.items.ptr),
+                    .size = @sizeOf(Group),
+                    .ctx = if (@sizeOf(Context) == 0) @ptrCast(first) else @ptrCast(&first.heap.context),
+                    .less = struct {
+                        fn less(erased: *const anyopaque, a: *const anyopaque, b: *const anyopaque) bool {
+                            var ctx: Context = undefined;
+                            if (@sizeOf(Context) != 0) ctx = @as(*const Context, @ptrCast(@alignCast(erased))).*;
+                            const x: *const Group = @ptrCast(@alignCast(a));
+                            const y: *const Group = @ptrCast(@alignCast(b));
+                            return worse(ctx, x.*, y.*) == .gt;
+                        }
+                    }.less,
+                });
+            }
             s.sealed = true;
             return first.heap.items;
         }
@@ -265,4 +300,64 @@ fn resultTrial(a: std.mem.Allocator, workers: usize) !void {
 test "owner result parallel partition receivers retain exact top-H and full groups through allocation failures" {
     for ([_]usize{ 1, 3, 16 }) |workers| try resultTrial(std.testing.allocator, workers);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, resultTrial, .{1});
+}
+
+test "owner result sortErased matches std.mem.sortUnstable across empty, zero-sized, and struct contexts" {
+    const a = std.testing.allocator;
+    const Row = struct { score: i64, first: u64, pad: u32 = 0 };
+    const MultiCtx = struct { desc: bool, tie_rev: bool };
+
+    const VoidCmp = struct {
+        fn worse(_: void, x: Row, y: Row) std.math.Order {
+            if (x.score != y.score) return std.math.order(x.score, y.score);
+            return std.math.order(y.first, x.first);
+        }
+    };
+    const BoolCmp = struct {
+        fn worse(desc: bool, x: Row, y: Row) std.math.Order {
+            if (x.score != y.score) return if (desc) std.math.order(x.score, y.score) else std.math.order(y.score, x.score);
+            return std.math.order(y.first, x.first);
+        }
+    };
+    const MultiCmp = struct {
+        fn worse(ctx: MultiCtx, x: Row, y: Row) std.math.Order {
+            if (x.score != y.score) return if (ctx.desc) std.math.order(x.score, y.score) else std.math.order(y.score, x.score);
+            return if (ctx.tie_rev) std.math.order(x.first, y.first) else std.math.order(y.first, x.first);
+        }
+    };
+
+    inline for (.{
+        .{ void, {}, VoidCmp.worse },
+        .{ bool, false, BoolCmp.worse },
+        .{ MultiCtx, MultiCtx{ .desc = true, .tie_rev = true }, MultiCmp.worse },
+    }) |spec| {
+        const Ctx = spec[0];
+        const ctx = spec[1];
+        const worse = spec[2];
+        const T = Top(Row, Ctx, worse);
+        for ([_]usize{ 0, 1, 2, 17, 200 }) |n| {
+            var ledger: memory.SharedBudget = .{ .limit = 16 << 20 };
+            defer std.debug.assert(ledger.used.load(.monotonic) == 0);
+            var top = try T.init(a, &ledger, 1, @max(@as(usize, 1), n), ctx);
+            defer top.deinit();
+
+            const ref = try a.alloc(Row, n);
+            defer a.free(ref);
+            for (0..n) |i| {
+                const row: Row = .{
+                    .score = @as(i64, @intCast((i * 17) % 13)) - 6,
+                    .first = @intCast((i * 31) % 97),
+                    .pad = @intCast(i),
+                };
+                ref[i] = row;
+                try top.receivers[0].receive(0, &.{row});
+            }
+            std.mem.sortUnstable(Row, ref, ctx, struct {
+                fn less(c: Ctx, x: Row, y: Row) bool {
+                    return worse(c, x, y) == .gt;
+                }
+            }.less);
+            try std.testing.expectEqualSlices(Row, ref, top.finish());
+        }
+    }
 }

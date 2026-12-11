@@ -850,8 +850,11 @@ fn pairAnswerBits(
     // A cut's answer is its k rows, drawn exactly once the groups are final (`finishPairOutput`): each row's values
     // and slice, a heap block per string key, and each key output at its widest. An uncut answer's rows are a
     // deliberate lower bound: drawn exactly beside freed stages, their count unknown until the groups are final.
-    const answer = if (top) cut.?.k *| (outputs.len *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +| keys.len *| 16 +|
-        outputs.len *| (if (identity.domain) |d| d.maxKeyBytes() else 0)) +| outputNamesBytes(outputs) else 0;
+    const answer_rows = if (top)
+        cut.?.k *| (outputs.len *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +| keys.len *| 16 +|
+            outputs.len *| (if (identity.domain) |d| d.maxKeyBytes() else 0)) +| outputNamesBytes(outputs)
+    else
+        0;
     const avail = room(args);
     // The quote grows with the workers (a stack, a cache and a tail block per partition each, W heaps, W pack buffers):
     // fund as many as fit, halving, so whether this owner admits is the one-worker quote's question at every -j.
@@ -871,6 +874,11 @@ fn pairAnswerBits(
         // records stay beside each later phase; freed as each finish returns, they do not. A cut frees them only to
         // fit; an uncut answer always does, so its rows are never drawn beside them.
         const retained = if (top) 0 else quote.group_records *| @sizeOf(G.Group);
+        // A cut's k slots are held to the end of its rows; the sort's scratch beside them is returned before the rows.
+        const answer = if (top)
+            cut.?.k *| @sizeOf(MergedSlot) +| @max(slot_sort.scratchBytes(cut.?.k, workers), answer_rows)
+        else
+            0;
         const fixed = scratch +| result_credit +| companion_bytes;
         const kept = fixed +| pq.records +| gq.records +| @max(pq.finish, gq.finish +| retained, answer);
         const freed = fixed +| @max(pq.records +| gq.records +| pq.finish, gq.records +| gq.finish +| retained, answer);
@@ -982,24 +990,28 @@ fn pairAnswerBits(
     if (rank_failed.load(.monotonic)) return error.BadGroupKey;
     const top_groups = if (top) receiver.finish() else &.{};
     const n = if (top) top_groups.len else receiver.count();
-    const slots = try a.alloc(MergedSlot, n);
+    // What follows the finishes draws from the ledger, exactly: one slot a group, the sort's scratch, the companions.
+    var companion_charge: core_memory.Charged = .{ .child = gpa, .budget = ledger };
+    const lists = companion_charge.allocator();
+    const slots = lists.alloc(MergedSlot, n) catch |e| return refusedAfterLists(&companion_charge, args, workers, e);
+    defer lists.free(slots);
     if (top) {
         for (top_groups, slots, 0..) |g, *s, i| s.* = .{ .key = &.{}, .first = g.first, .idx = i };
-    } else try receiver.fill(MergedSlot, slots, struct {
+    } else receiver.fill(MergedSlot, slots, struct {
         fn make(g: G.Group, index: u64) MergedSlot {
             return .{ .key = &.{}, .first = g.first, .idx = @intCast(index) };
         }
-    }.make);
-    if (!args.unordered) try sortSlotsByFirst(a, slots, workers);
-    var companion_charge: core_memory.Charged = .{ .child = gpa, .budget = ledger };
-    var companion_arena = std.heap.ArenaAllocator.init(companion_charge.allocator());
+    }.make) catch |e| return refusedAfterLists(&companion_charge, args, workers, e);
+    if (!args.unordered)
+        sortSlotsByFirst(lists, slots, workers) catch |e| return refusedAfterLists(&companion_charge, args, workers, e);
+    var companion_arena = std.heap.ArenaAllocator.init(lists);
     defer companion_arena.deinit();
     const ca = companion_arena.allocator();
     var companion: ?PairCompanions = null;
     if (needsCompanions(calls)) {
         const group_keys = try ca.alloc(u128, slots.len);
         for (slots, group_keys) |slot, *key| key.* = if (top) top_groups[slot.idx].key else receiver.at(slot.idx).key;
-        companion = PairCompanions.init(ca, companion_charge.allocator(), identity, group_keys, calls, workers, false) catch |e| {
+        companion = PairCompanions.init(ca, lists, identity, group_keys, calls, workers, false) catch |e| {
             if (e == error.OutOfMemory and companion_charge.refused.load(.monotonic)) return refusedAfterFinish(args, workers);
             return e;
         };
@@ -1080,6 +1092,17 @@ fn pairAnswerBits(
 fn refusedAfterFinish(args: MultiAggArgs, workers: usize) error{ExceededMemoryBudget} {
     if (workers > 1) if (args.taken) |taken| taken.insert(.decode_memory);
     return error.ExceededMemoryBudget;
+}
+
+/// `err` from a draw on `lists`, the charged allocator after the finishes: its refusal is `refusedAfterFinish`'s.
+fn refusedAfterLists(
+    lists: *const core_memory.Charged,
+    args: MultiAggArgs,
+    workers: usize,
+    err: anytype,
+) @TypeOf(lists.refusal(err)) {
+    const e = lists.refusal(err);
+    return if (e == error.ExceededMemoryBudget) refusedAfterFinish(args, workers) else e;
 }
 
 /// A LIMIT the pair owner cuts as it folds its groups: every ORDER BY key is a plain group key, count(*) or the
@@ -1909,5 +1932,30 @@ test "pair quote steps funded workers down so its answering budget is the same a
             try got.output.applyResultOrder(gpa, args.result_order);
             try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
         }
+    }
+}
+
+test "a refused draw after the finishes asks several workers for the one-worker rerun" {
+    // No query reaches this end to end today: admission's quote covers the slots and the sort, so the rows or the
+    // quote refuse first. A budget refusal on the charged allocator is still `ExceededMemoryBudget`, and on several
+    // workers it asks for the one-worker rerun, as every refusal after the finishes does.
+    const input = [1]scan_types.Input{.{ .name = "lists-refusal", .bytes = "" }};
+    for ([_]usize{ 1, 4 }) |workers| {
+        var taken: std.EnumSet(scan_types.FastPath) = .{};
+        const args: MultiAggArgs = .{ .inputs = &input, .aggregate = "count(*)", .taken = &taken };
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 };
+        var charge: core_memory.Charged = .{ .child = std.testing.allocator, .budget = &ledger };
+        try std.testing.expectError(error.OutOfMemory, charge.allocator().alloc(MergedSlot, 100));
+        const refused = refusedAfterLists(&charge, args, workers, error.OutOfMemory);
+        try std.testing.expectEqual(error.ExceededMemoryBudget, refused);
+        try std.testing.expectEqual(workers > 1, taken.contains(.decode_memory));
+        // The host's out-of-memory, with no refusal on the ledger, is passed on as it is and asks for nothing.
+        var host_taken: std.EnumSet(scan_types.FastPath) = .{};
+        var host_args = args;
+        host_args.taken = &host_taken;
+        var fresh: core_memory.Charged = .{ .child = std.testing.allocator, .budget = &ledger };
+        const passed = refusedAfterLists(&fresh, host_args, workers, error.OutOfMemory);
+        try std.testing.expectEqual(error.OutOfMemory, passed);
+        try std.testing.expect(!host_taken.contains(.decode_memory));
     }
 }

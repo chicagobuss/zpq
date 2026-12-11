@@ -18,7 +18,7 @@ const radix_chunk_min = 1 << 16;
 /// squeezed out (`SlotRadix.key`, order-preserving), and its varying bits are split into as few passes as cover them.
 pub fn sortSlotsByFirst(gpa: std.mem.Allocator, slots: []MergedSlot, n_workers: usize) error{OutOfMemory}!void {
     if (slots.len < 2) return;
-    const n_chunks = @max(1, @min(n_workers, slots.len / radix_chunk_min));
+    const n_chunks = chunks(slots.len, n_workers);
     const scratch = try gpa.alloc(MergedSlot, slots.len);
     defer gpa.free(scratch);
     const counts = try gpa.alloc(usize, n_chunks << radix_bits_max);
@@ -70,6 +70,18 @@ pub fn sortSlotsByFirst(gpa: std.mem.Allocator, slots: []MergedSlot, n_workers: 
         sort.dst = slots;
         sort.runPhase(tasks, .copy);
     }
+}
+
+/// The chunks `sortSlotsByFirst` splits `n` slots into on `n_workers`.
+fn chunks(n: usize, n_workers: usize) usize {
+    return @max(1, @min(n_workers, n / radix_chunk_min));
+}
+
+/// What `sortSlotsByFirst` draws to sort `n` slots on `n_workers`, all at once and all returned before it ends.
+pub fn scratchBytes(n: usize, n_workers: usize) usize {
+    if (n < 2) return 0;
+    const per_chunk = (@sizeOf(usize) << radix_bits_max) +| @sizeOf(SlotRadix.Span) +| @sizeOf(SlotRadix.Task);
+    return n *| @sizeOf(MergedSlot) +| chunks(n, n_workers) *| per_chunk;
 }
 
 const SlotRadix = struct {
@@ -197,6 +209,21 @@ test "sortSlotsByFirst: a comparison sort's order at every -j, and when spawns f
                 try testing.expectEqual(w.idx, g.idx);
             }
         }
+    };
+}
+
+test "scratchBytes is what sortSlotsByFirst draws" {
+    const memory = @import("../memory.zig");
+    for ([_]usize{ 0, 1, 2, 65535, 65536, 400_000 }) |n| for ([_]usize{ 1, 4, 16 }) |workers| {
+        const slots = try testing.allocator.alloc(MergedSlot, n);
+        defer testing.allocator.free(slots);
+        for (slots, 0..) |*s, i| s.* = .{ .key = "", .first = expr_agg.firstPosition(i % 7, n - i), .idx = i };
+        var budget: memory.SharedBudget = .{ .limit = 1 << 30 };
+        var charged: memory.Charged = .{ .child = testing.allocator, .budget = &budget };
+        try sortSlotsByFirst(charged.allocator(), slots, workers);
+        errdefer std.debug.print("n={d} workers={d}\n", .{ n, workers });
+        try testing.expectEqual(scratchBytes(n, workers), budget.peak.load(.monotonic));
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     };
 }
 

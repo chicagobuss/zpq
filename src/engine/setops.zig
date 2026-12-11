@@ -719,10 +719,12 @@ pub fn scratchDirPath(
     const pid: u32 = if (is_win) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
     const seq = next_scratch_seq.fetchAdd(1, .monotonic);
     const name = try std.fmt.allocPrint(arena, "{s}{d}-{x}-{d}", .{ prefix, pid, processNonce(), seq });
-    return if (is_win)
-        windowsScratchJoin(arena, parent, name)
+    const dir = if (is_win)
+        try windowsScratchJoin(arena, parent, name)
     else
-        std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, parent, "/"), name });
+        try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, parent, "/"), name });
+    std.debug.assert(isScratchName(dir));
+    return dir;
 }
 
 /// Create a validated scratch directory for staged queries (no quotes or `*` that would break SQL paths).
@@ -1047,21 +1049,38 @@ test "setops: createScratch rejects existing directory and makeScratchDir retrie
     const nonce = processNonce();
     const base_seq = next_scratch_seq.load(.monotonic);
     for (0..3) |off| {
-        const collide = try std.fmt.allocPrint(a, "{s}/.zpq-eexist-{d}-{x}-{d}", .{ tmp.path, pid, nonce, base_seq + off });
+        const collide = try std.fmt.allocPrint(a, "{s}/.zpq-setop-{d}-{x}-{d}", .{ tmp.path, pid, nonce, base_seq + off });
         try std.Io.Dir.cwd().createDirPath(std.testing.io, collide);
     }
     const stager: Stager = .{ .ptr = undefined, .stage = undefined, .finish = undefined, .say = silent };
-    const created = try makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-eexist-", "quote err", stager);
-    const expected = try std.fmt.allocPrint(a, "{s}/.zpq-eexist-{d}-{x}-{d}", .{ tmp.path, pid, nonce, base_seq + 3 });
+    const created = try makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-setop-", "quote err", stager);
+    const expected = try std.fmt.allocPrint(a, "{s}/.zpq-setop-{d}-{x}-{d}", .{ tmp.path, pid, nonce, base_seq + 3 });
     try std.testing.expectEqualStrings(expected, created);
     try std.Io.Dir.cwd().access(std.testing.io, created, .{});
 
     const exhaust_seq = next_scratch_seq.load(.monotonic);
     for (0..8) |off| {
-        const collide = try std.fmt.allocPrint(a, "{s}/.zpq-eexist-{d}-{x}-{d}", .{ tmp.path, pid, nonce, exhaust_seq + off });
+        const collide = try std.fmt.allocPrint(a, "{s}/.zpq-setop-{d}-{x}-{d}", .{ tmp.path, pid, nonce, exhaust_seq + off });
         try std.Io.Dir.cwd().createDirPath(std.testing.io, collide);
     }
-    try std.testing.expectError(error.PathAlreadyExists, makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-eexist-", "quote err", stager));
+    try std.testing.expectError(error.PathAlreadyExists, makeScratchDir(a, std.testing.io, &.{"SELECT 1"}, tmp.path, ".zpq-setop-", "quote err", stager));
+}
+
+test "setops: scratchDirPath matches isScratchName for every registered scratch prefix" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][]const u8{
+        ".zpq-cte-",
+        ".zpq-setop-",
+        ".zpq-ntile-",
+        ".zpq-prefix-",
+        ".zpq-window-0-",
+        ".zpq-window-7-",
+    }) |prefix| {
+        const dir = try scratchDirPath(a, &.{"SELECT 1"}, "/tmp", prefix);
+        try std.testing.expect(isScratchName(dir));
+    }
 }
 
 test "setops: createScratch and ensureScratchDir create 0700 directories on POSIX" {

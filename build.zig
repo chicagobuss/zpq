@@ -459,24 +459,30 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
 /// run together either. aarch64 ones run one at a time. Debug builds skip LLVM and take far less, and macOS hosts keep
 /// the scheduler's default, so neither declares.
 const LlvmMemory = struct { x86_64: f64, aarch64: f64 };
-const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory };
+const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_aarch64: f64 = 0 };
 
-// Measured cold peaks on x86_64-linux (Zig 0.17.1) multiplied by 1.20x headroom (`ceil_0.1 GiB`);
-// aarch64 values are provisional multipliers from previously measured ratios pending the Stage I `oci` run:
+// Measured cold peaks on Linux (Zig 0.17.1) multiplied by 1.20x headroom (`ceil_0.1 GiB`);
+// x86_64 measured (unstripped / stripped):
 //   cli:        6.96 unstripped / 3.49 stripped GiB -> 8.4 / 4.2 GiB
 //   check:      6.08 unstripped / 3.63 stripped GiB -> 7.3 / 4.4 GiB
 //   lambda:     6.18 unstripped / 3.42 stripped GiB -> 7.5 / 4.2 GiB
 //   libzpq:     7.02 unstripped / 3.46 stripped GiB -> 8.5 / 4.2 GiB
 //   core_tests: 8.37 unstripped / 4.74 stripped GiB -> 10.1 / 5.7 GiB
 //   fanout:     0.79 unstripped / 0.42 stripped GiB -> 1.0 / 0.6 GiB
-const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.4, .aarch64 = 9.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.0 } };
-const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.3 } };
-const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 7.5, .aarch64 = 8.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.0 } };
-const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.0 } };
+// aarch64 stripped and Debug peaks measured on aarch64-linux (23 GB VM, cold `-j1`; unstripped keeps provisional multipliers):
+//   cli:        5.20 GiB in-tier (5.07 cold; ReleaseFast 4.65) -> 6.3 GiB stripped
+//   check:      4.90 GiB cold -> 5.9 GiB stripped
+//   lambda:     4.57 GiB cold -> 5.5 GiB stripped
+//   libzpq:     5.07 GiB cold -> 6.1 GiB stripped
+//   Debug bin:  6.28 GiB cold (`test-bin` largest LLVM Debug step) -> 7.6 GiB
+const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.4, .aarch64 = 9.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 6.3 }, .debug_aarch64 = 7.6 };
+const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
+const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 7.5, .aarch64 = 8.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.5 }, .debug_aarch64 = 7.6 };
+const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 6.1 }, .debug_aarch64 = 7.6 };
 const mem_libzpq_static = mem_libzpq_shared;
-const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 10.1, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 7.8 } };
+const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 10.1, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 7.8 }, .debug_aarch64 = 7.6 };
 const mem_fuzz_tests = mem_core_tests;
-const mem_fanout: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 } };
+const mem_fanout: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 }, .debug_aarch64 = 1.3 };
 const mem_units_core = mem_core_tests;
 // Borrowed provisional ReleaseSafe unit-test bounds (used only with -Dunits-optimize=ReleaseSafe).
 const mem_units_lambda = mem_lambda;
@@ -484,12 +490,17 @@ const mem_units_cli = mem_cli;
 const mem_units_service = mem_libzpq_shared;
 const mem_units_libzpq = mem_libzpq_shared;
 const mem_check_tests = mem_check;
-const mem_small: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 } };
+const mem_small: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 }, .debug_aarch64 = 1.3 };
 
 fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, mem: StepMemory, always_llvm: bool) void {
     if (@import("builtin").os.tag != .linux) return;
-    if (optimize == .debug and !always_llvm) return;
     const arm = @import("builtin").cpu.arch.isAarch64() or exe.rootModuleTarget().cpu.arch.isAarch64();
+    if (optimize == .debug and !always_llvm) {
+        // x86_64 Debug uses the self-hosted backend and skips LLVM; aarch64 Debug uses LLVM (measured 6.28 GiB on test-bin).
+        if (!arm or mem.debug_aarch64 == 0) return;
+        exe.step.max_rss = @intFromFloat(mem.debug_aarch64 * (1 << 30));
+        return;
+    }
     const stripped = exe.root_module.strip == true;
     const gib = if (stripped) mem.stripped else mem.unstripped;
     exe.step.max_rss = @intFromFloat((if (arm) gib.aarch64 else gib.x86_64) * (1 << 30));

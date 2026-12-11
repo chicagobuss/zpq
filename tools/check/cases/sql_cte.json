@@ -3240,6 +3240,54 @@
      "\"row_groups_in\":1"
     ]
    }
+  },
+  {
+   "id": "sql_cte:window-over-agg-staged",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "WITH a AS (SELECT g, sum(v) AS sv, row_number() OVER (ORDER BY sum(v)) AS rn FROM '{fixture:cf}' GROUP BY g), b AS (SELECT g, count(*) AS cnt FROM a GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH a AS (SELECT g, sum(v) AS sv, row_number() OVER (ORDER BY sum(v)) AS rn FROM '{fixture:cf}' GROUP BY g), b AS (SELECT g, count(*) AS cnt FROM a GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   }
+  },
+  {
+   "id": "sql_cte:union-then-agg-staged",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "WITH u AS (SELECT g FROM '{fixture:cf}' WHERE g = 1 UNION SELECT g FROM '{fixture:cf}' WHERE g = 2), b AS (SELECT g, count(*) AS cnt FROM u GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH u AS (SELECT g FROM '{fixture:cf}' WHERE g = 1 UNION SELECT g FROM '{fixture:cf}' WHERE g = 2), b AS (SELECT g, count(*) AS cnt FROM u GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
+   }
   }
  ]
 }

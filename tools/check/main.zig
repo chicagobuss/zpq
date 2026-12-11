@@ -299,6 +299,11 @@ pub fn main(init: std.process.Init) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (comptime @import("builtin").os.tag != .windows and std.posix.mode_t != u0) {
+        // Normalize umask to standard user 022 so restrictive host umasks (e.g. 077)
+        // cannot mask scratch-directory permission bugs in direct `zig build check` or CI runs.
+        _ = std.c.umask(0o022);
+    }
 
     var case_files: std.ArrayList([]const u8) = .empty;
     var duckdb: []const u8 = "";

@@ -634,7 +634,13 @@ const SetopStager = struct {
         o.mem_store = self.mem_store;
         o.mem_capture_key = if (self.mem_store != null) self.options.mem_capture_key else null;
         if (o.mem_capture_key == null) if (o.output) |out_path| if (std.fs.path.dirname(out_path)) |dir| {
-            if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+            if (dir.len > 0) {
+                if (setops.isScratchName(dir)) {
+                    try setops.ensureScratchDir(self.init.io, dir);
+                } else {
+                    try std.Io.Dir.cwd().createDirPath(self.init.io, dir);
+                }
+            }
         };
         runParsed(self.init, &o, self.diag, self.arena) catch |err| {
             if (err != error.MemCaptureDeclined or o.mem_capture_key == null) return err;

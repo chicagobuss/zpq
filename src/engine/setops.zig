@@ -470,8 +470,46 @@ const scratch_dir_permissions: std.Io.Dir.Permissions = if (@import("builtin").o
 else
     .default_dir;
 
-fn isScratchName(path: []const u8) bool {
-    return std.mem.startsWith(u8, std.fs.path.basename(path), ".zpq-");
+fn isAsciiDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c < '0' or c > '9') return false;
+    return true;
+}
+
+fn isLowerHex(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        const digit = c >= '0' and c <= '9';
+        const lower = c >= 'a' and c <= 'f';
+        if (!digit and !lower) return false;
+    }
+    return true;
+}
+
+/// True only for zpq's generated scratch directory names:
+/// `.zpq-(cte|setop|ntile|prefix|window-<idx>)-<pid>-<hex>-<seq>`.
+/// Arbitrary user directories that happen to start with `.zpq-` (such as `.zpq-results`) return false.
+pub fn isScratchName(path: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    if (trimmed.len == 0) return false;
+    const base = std.fs.path.basename(trimmed);
+    const body = if (std.mem.startsWith(u8, base, ".zpq-")) base[".zpq-".len..] else return false;
+    const after_kind = inline for (.{ "cte-", "setop-", "ntile-", "prefix-" }) |prefix| {
+        if (std.mem.startsWith(u8, body, prefix)) break body[prefix.len..];
+    } else if (std.mem.startsWith(u8, body, "window-")) blk: {
+        const rest = body["window-".len..];
+        const dash = std.mem.indexOfScalar(u8, rest, '-') orelse return false;
+        if (!isAsciiDigits(rest[0..dash])) return false;
+        break :blk rest[dash + 1 ..];
+    } else return false;
+
+    const dash1 = std.mem.indexOfScalar(u8, after_kind, '-') orelse return false;
+    const pid_part = after_kind[0..dash1];
+    const after_pid = after_kind[dash1 + 1 ..];
+    const dash2 = std.mem.indexOfScalar(u8, after_pid, '-') orelse return false;
+    const nonce_part = after_pid[0..dash2];
+    const seq_part = after_pid[dash2 + 1 ..];
+    return isAsciiDigits(pid_part) and isLowerHex(nonce_part) and isAsciiDigits(seq_part);
 }
 
 fn ensureParentDir(io: std.Io, dir: []const u8) anyerror!void {
@@ -1085,7 +1123,28 @@ test "setops: ensureScratchDir refuses loose dir, symlink, and file on POSIX" {
     try ensureScratchDir(std.testing.io, own_dir);
 }
 
-test "setops: nested scratch creation creates 0700 parents under umask 0022 and refuses loose scratch parent" {
+test "setops: isScratchName matches only generated scratch directory names" {
+    try std.testing.expect(isScratchName(".zpq-cte-123-a1b2-0"));
+    try std.testing.expect(isScratchName("/tmp/.zpq-setop-999-deadbeef01-42"));
+    try std.testing.expect(isScratchName("/tmp/.zpq-ntile-1-0-0/"));
+    try std.testing.expect(isScratchName("/tmp/.zpq-prefix-42-f-7"));
+    try std.testing.expect(isScratchName("/tmp/.zpq-window-0-42-ff01-3"));
+    try std.testing.expect(isScratchName("/tmp/.zpq-window-12-42-ff01-3"));
+
+    try std.testing.expect(!isScratchName(""));
+    try std.testing.expect(!isScratchName(".zpq-results"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-proj"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-cte-nested"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-cte-123"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-cte-123-xyz-0"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-cte-123-AB-0"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-cte--ab-0"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-window--1-ab-0"));
+    try std.testing.expect(!isScratchName("/tmp/.zpq-other-123-ab-0"));
+    try std.testing.expect(!isScratchName("/tmp/results"));
+}
+
+test "setops: nested scratch creation creates 0700 parents under umask 0022 and preserves user .zpq-* output dirs" {
     if (comptime @import("builtin").os.tag == .windows or std.posix.mode_t == u0) return;
     // Process-wide umask mutation: safe under the serial test runner, not thread-safe.
     const prev_umask = std.c.umask(0o022);
@@ -1096,9 +1155,9 @@ test "setops: nested scratch creation creates 0700 parents under umask 0022 and 
     var tmp = zpq.test_scratch.tmpDir(.{});
     defer tmp.cleanup();
 
-    // 1. Nested `.zpq-cte-*/.zpq-win-*`: missing `.zpq-*` parent must be created 0700, so subsequent ensureScratchDir succeeds.
-    const nested_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-nested", .{tmp.path});
-    const nested_child = try std.fmt.allocPrint(a, "{s}/.zpq-win-inner", .{nested_parent});
+    // 1. Nested `.zpq-cte-*/.zpq-window-*`: missing generated scratch parent must be created 0700.
+    const nested_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-100-ab01-0", .{tmp.path});
+    const nested_child = try std.fmt.allocPrint(a, "{s}/.zpq-window-0-100-ab01-1", .{nested_parent});
     try createScratch(std.testing.io, nested_child);
     const st_parent = try std.Io.Dir.cwd().statFile(std.testing.io, nested_parent, .{});
     const st_child = try std.Io.Dir.cwd().statFile(std.testing.io, nested_child, .{});
@@ -1106,10 +1165,10 @@ test "setops: nested scratch creation creates 0700 parents under umask 0022 and 
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_child.permissions.toMode() & 0o777);
     try ensureScratchDir(std.testing.io, nested_parent);
 
-    // 2. Non-scratch missing parent (like a user `-o` dir) keeps standard umask perms while `.zpq-*` descendants are 0700.
+    // 2. Non-scratch missing parent (like a user `-o` dir, even starting with `.zpq-`) keeps standard umask perms.
     const user_out = try std.fmt.allocPrint(a, "{s}/user-out", .{tmp.path});
-    const user_cte = try std.fmt.allocPrint(a, "{s}/.zpq-cte-u", .{user_out});
-    const user_win = try std.fmt.allocPrint(a, "{s}/.zpq-win-u", .{user_cte});
+    const user_cte = try std.fmt.allocPrint(a, "{s}/.zpq-cte-101-ab01-0", .{user_out});
+    const user_win = try std.fmt.allocPrint(a, "{s}/.zpq-window-0-101-ab01-1", .{user_cte});
     try createScratch(std.testing.io, user_win);
     const st_uout = try std.Io.Dir.cwd().statFile(std.testing.io, user_out, .{});
     const st_ucte = try std.Io.Dir.cwd().statFile(std.testing.io, user_cte, .{});
@@ -1118,16 +1177,42 @@ test "setops: nested scratch creation creates 0700 parents under umask 0022 and 
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_ucte.permissions.toMode() & 0o777);
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_uwin.permissions.toMode() & 0o777);
 
-    // 3. Attacker-planted loose `.zpq-*` parent or symlink parent must be refused BEFORE creating any child inside it.
-    const loose_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-loose", .{tmp.path});
+    // 3. F1: existing 0755 `.zpq-results`, missing `.zpq-results-miss`, and missing `.zpq-proj/res`
+    // behave identically to ordinary user directories under umask 0022 and 0002.
+    const existing_res = try std.fmt.allocPrint(a, "{s}/.zpq-results", .{tmp.path});
+    try std.Io.Dir.cwd().createDir(std.testing.io, existing_res, .default_dir);
+    try createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/.zpq-cte-102-ab01-0/.zpq-window-0-102-ab01-1", .{existing_res}));
+    const st_existing_res = try std.Io.Dir.cwd().statFile(std.testing.io, existing_res, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), st_existing_res.permissions.toMode() & 0o777);
+
+    const miss_res = try std.fmt.allocPrint(a, "{s}/.zpq-results-miss", .{tmp.path});
+    try createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/.zpq-cte-103-ab01-0/.zpq-window-0-103-ab01-1", .{miss_res}));
+    const st_miss_res = try std.Io.Dir.cwd().statFile(std.testing.io, miss_res, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), st_miss_res.permissions.toMode() & 0o777);
+
+    _ = std.c.umask(0o002);
+    const proj_dir = try std.fmt.allocPrint(a, "{s}/.zpq-proj", .{tmp.path});
+    const proj_sub = try std.fmt.allocPrint(a, "{s}/res", .{proj_dir});
+    const proj_cte = try std.fmt.allocPrint(a, "{s}/.zpq-cte-104-ab01-0", .{proj_sub});
+    try createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/.zpq-window-0-104-ab01-1", .{proj_cte}));
+    const st_proj = try std.Io.Dir.cwd().statFile(std.testing.io, proj_dir, .{});
+    const st_proj_sub = try std.Io.Dir.cwd().statFile(std.testing.io, proj_sub, .{});
+    const st_proj_cte = try std.Io.Dir.cwd().statFile(std.testing.io, proj_cte, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o775), st_proj.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o775), st_proj_sub.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st_proj_cte.permissions.toMode() & 0o777);
+    _ = std.c.umask(0o022);
+
+    // 4. Attacker-planted loose generated `.zpq-*` parent or symlink parent is refused BEFORE creating child.
+    const loose_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-105-ab01-0", .{tmp.path});
     try std.Io.Dir.cwd().createDir(std.testing.io, loose_parent, .default_dir);
-    const loose_child = try std.fmt.allocPrint(a, "{s}/.zpq-win-child", .{loose_parent});
+    const loose_child = try std.fmt.allocPrint(a, "{s}/.zpq-window-0-105-ab01-1", .{loose_parent});
     try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, loose_child));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, loose_child, .{}));
 
-    const link_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-link", .{tmp.path});
+    const link_parent = try std.fmt.allocPrint(a, "{s}/.zpq-cte-106-ab01-0", .{tmp.path});
     try std.Io.Dir.cwd().symLink(std.testing.io, nested_parent, link_parent, .{});
-    const link_child = try std.fmt.allocPrint(a, "{s}/.zpq-win-child", .{link_parent});
+    const link_child = try std.fmt.allocPrint(a, "{s}/.zpq-window-0-106-ab01-1", .{link_parent});
     try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, link_child));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, link_child, .{}));
 }

@@ -24,9 +24,12 @@ const profile = @import("../../profile.zig");
 const hw = @import("../hw.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
+const decimal_mod = @import("../parquet/decimal.zig");
 const statistics = @import("../parquet/statistics.zig");
 const consumer = @import("../consumer.zig");
 const membership = @import("../filter/membership.zig");
+const filter_ast = @import("../filter/ast.zig");
+const filter_selection = @import("../filter/selection.zig");
 const agg_plan = @import("../agg_plan.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
@@ -87,6 +90,22 @@ const max_pushdown_keep = 4096;
 const fast_row_limit: u64 = 1 << 31;
 const slab_bytes: usize = 64 << 10;
 
+comptime {
+    // V2 structural guard: any field added/renamed on `AggCall` (e.g., future DISTINCT flag) must be
+    // reviewed explicitly in `classifyCall` before compiling.
+    const field_names = @typeInfo(expr_agg.AggCall).@"struct".field_names;
+    const expected = [_][]const u8{
+        "func", "arg", "where", "alias", "default_name", "result",
+        "offset", "state", "as_date", "q", "sep", "arg2",
+    };
+    if (field_names.len != expected.len) @compileError("AggCall field count changed; update direct_hash_fold.classifyCall");
+    for (field_names, expected) |f_name, name| {
+        if (!std.mem.eql(u8, f_name, name)) {
+            @compileError("AggCall field layout changed (" ++ f_name ++ " vs " ++ name ++ "); update direct_hash_fold.classifyCall");
+        }
+    }
+}
+
 pub const LaneOp = enum {
     count_star,
     count_val,
@@ -111,14 +130,58 @@ pub const KeyMeta = struct {
     nullable: bool,
 };
 
+const ValueSource = union(enum) {
+    col: usize, // real leaf column index into schema/batch; NEVER a sentinel index
+    expr: expr_ast.Expr,
+};
+
+const ValueMeta = struct {
+    source: ValueSource,
+    physical_type: schema.Type,
+    expr_type: expr_ast.Type,
+    unsigned_64: bool = false,
+    unsigned_32: bool = false,
+    dec: ?expr_ast.Dec = null,
+    nullable: bool = true,
+    temporal: ?expr_ast.Temporal = null,
+    utc: bool = false,
+    fetch: ?*const expr_ast.Fetch = null,
+    elem: ?schema.SchemaElement = null,
+};
+
+const LaneTarget = union(enum) {
+    group_count,
+    /// `count(*) FILTER (WHERE p)`: counts active rows in `present[i]` with zero column reads.
+    filtered_count,
+    general_lane: struct { kind: LaneKind, nullable: bool },
+    f64_value,
+};
+
+const CallSpec = struct {
+    op: LaneOp,
+    val: ?ValueMeta,
+    filter: ?*const filter_ast.Filter,
+    target: LaneTarget,
+
+    inline fn needsGeneral(self: CallSpec) bool {
+        return switch (self.target) {
+            .filtered_count, .general_lane => true,
+            .group_count, .f64_value => false,
+        };
+    }
+};
+
+pub const CallSlot = union(enum) {
+    group_count,
+    general_lane: u8,
+    f64_value: u3,
+};
+
 pub const CallMeta = struct {
     op: LaneOp,
-    col: ?expr_ast.ColRef,
+    val: ?ValueMeta,
     nullable: bool,
-    /// Index into the integer lanes (`0..max_fast_lanes`): two at most in `FastEntry`, eight in `NumSpec`'s widest.
-    fast_lane: u8 = 0xff,
-    /// Which of the DOUBLE entry's values (`Layout.f64_cols`) a DOUBLE call reads.
-    value: u3 = 0,
+    slot: CallSlot,
 };
 
 pub const Layout = struct {
@@ -129,16 +192,16 @@ pub const Layout = struct {
     rows: usize,
     fast_mode: FastMode,
     fast_lanes: u8,
-    fast_lane_cols: [max_fast_lanes]expr_ast.ColRef,
-    /// A lane, or the DOUBLE value, that is an expression of the row (`sum(a * b)`): its column is a stand-in typed as
-    /// the expression, and the batch's values come from evaluating it (`valueColumn`).
-    lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null),
-    /// The DOUBLE entry's values: up to eight different columns or expressions (`F64Entry`'s `nv`), in order.
-    f64_cols: [max_f64_values]?expr_ast.ColRef = @splat(null),
-    f64_exprs: [max_f64_values]?expr_ast.Expr = @splat(null),
+    /// Value source per integer/general lane (`null` iff `filtered_count` for `i < fast_lanes`).
+    lane_values: [max_fast_lanes]?ValueMeta = @splat(null),
+    lane_filters: [max_fast_lanes]?*const filter_ast.Filter = @splat(null),
+    /// The DOUBLE entry's values and per-slot filters: up to eight columns/expressions (`F64Entry`'s `nv`).
+    f64_values: [max_f64_values]?ValueMeta = @splat(null),
+    f64_filters: [max_f64_values]?*const filter_ast.Filter = @splat(null),
+    f64_len: u8 = 0,
     /// Some SUM lane needs i128 (`laneIsWide`).
     wide_lanes: bool = false,
-    /// A NULL-able key or value, or a MIN/MAX lane: the general entry (`NumSpec`).
+    /// A NULL-able key or value, a filtered lane, or a MIN/MAX lane: the general entry (`NumSpec`).
     general: bool = false,
     lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum),
     lane_nullable: [max_fast_lanes]bool = @splat(false),
@@ -163,10 +226,10 @@ pub const FastMode = enum {
     }
 };
 
-/// Returns `false` iff every scanned work item's chunk is guaranteed null-free either by REQUIRED schema
-/// (`max_def == 0`) or by corroborated Parquet footer statistics (`null_count == 0`). Missing/uncorroborated
+/// Returns `false` iff every scanned work item's chunk for `col_idx` is guaranteed null-free either by REQUIRED
+/// schema (`max_def == 0`) or by corroborated Parquet footer statistics (`null_count == 0`). Missing/uncorroborated
 /// statistics or any chunk with `null_count > 0` conservatively return `true`.
-fn isColumnNullable(metas: []const schema.FileMetaData, work: []const WorkItem, col_idx: usize) ?bool {
+fn isLeafNullable(metas: []const schema.FileMetaData, work: []const WorkItem, col_idx: usize) ?bool {
     var any_optional = false;
     var walk: schema.LeafIterator = undefined;
     for (metas) |*m| {
@@ -187,32 +250,361 @@ fn isColumnNullable(metas: []const schema.FileMetaData, work: []const WorkItem, 
     return false;
 }
 
-/// Whether a SUM lane over `c` needs i128. `admit` holds every fold under `fast_row_limit` (2^31) rows, so INT32
-/// values (UINT32 included) sum below 2^63 in i64 and INT64 values, DECIMAL(10..18) included, below 2^95 in i128.
-/// INT64 keeps i64 where the footers bound the sum; a footer that understates costs an overflow of the lane's checked
-/// add, which runs the fold again on i128 lanes (`run`), never a wrong sum.
-fn laneIsWide(metas: []const schema.FileMetaData, work: []const WorkItem, c: expr_ast.ColRef) bool {
-    if (c.physical_type == .INT32) return false;
-    if (c.physical_type != .INT64) return true;
-    var total: u128 = 0;
-    for (work) |item| {
-        const meta = &metas[item.file];
-        const rg = &meta.row_groups.items[item.rg];
-        const b = statistics.chunkStats(rg, c.col_idx, meta, .corroborated).bounds orelse return true;
-        if (b.min.len != 8 or b.max.len != 8) return true;
-        const lo = std.mem.readInt(i64, b.min[0..8], .little);
-        const hi = std.mem.readInt(i64, b.max[0..8], .little);
-        const most: u64 = if (c.unsigned_64) @bitCast(hi) else @max(@abs(lo), @abs(hi));
-        total +|= @as(u128, @intCast(@max(0, rg.num_rows))) * most;
-    }
-    return total > std.math.maxInt(i64);
+fn isColumnNullable(val: ValueMeta, metas: []const schema.FileMetaData, work: []const WorkItem) ?bool {
+    return switch (val.source) {
+        .col => |ci| isLeafNullable(metas, work, ci),
+        .expr => true,
+    };
 }
 
-/// A DECIMAL stored wider than 64 bits sums exactly in i128 when its precision bounds the sum: rows * 10^p fits.
-fn decimalSumFits(c: expr_ast.ColRef, rows: u64) bool {
-    if (c.physical_type == .INT32 or c.physical_type == .INT64) return true;
-    const limit = std.math.powi(u128, 10, (c.dec orelse return false).precision) catch return false;
+fn chunkStats(
+    val: ValueMeta,
+    rg: *const schema.RowGroup,
+    meta: *const schema.FileMetaData,
+    trust: statistics.Trust,
+) statistics.ChunkStats {
+    return switch (val.source) {
+        .col => |ci| statistics.chunkStats(rg, ci, meta, trust),
+        .expr => .{},
+    };
+}
+
+/// Whether a SUM lane over `val` needs i128. `admit` holds every fold under `fast_row_limit` (2^31) rows, so INT32
+/// values (UINT32 included) sum below 2^63 in i64 and INT64 values, DECIMAL(10..18) included, below 2^95 in i128.
+/// INT64 and narrow FLBA DECIMAL keep i64 where corroborated footers bound the sum; an understated footer costs a
+/// checked-add rerun on i128 lanes (`run`), never a wrong sum. Expressions start narrow and never read footer stats.
+fn laneIsWide(metas: []const schema.FileMetaData, work: []const WorkItem, val: ValueMeta) bool {
+    switch (val.source) {
+        .expr => return false,
+        .col => {
+            if (val.physical_type == .INT32) return false;
+            if (val.physical_type == .FIXED_LEN_BYTE_ARRAY) {
+                const dec = val.dec orelse return true;
+                if (dec.precision > 18) return true;
+                const elem = val.elem orelse return true;
+                const kind = decimal_mod.kindFromSchema(&elem) orelse return true;
+                var total: u128 = 0;
+                for (work) |item| {
+                    const meta = &metas[item.file];
+                    const rg = &meta.row_groups.items[item.rg];
+                    const b = chunkStats(val, rg, meta, .corroborated).bounds orelse return true;
+                    const lo = decimal_mod.statToI128(b.min, kind) orelse return true;
+                    const hi = decimal_mod.statToI128(b.max, kind) orelse return true;
+                    const most: u128 = @max(@abs(lo), @abs(hi));
+                    total +|= @as(u128, @intCast(@max(0, rg.num_rows))) *| most;
+                }
+                return total > std.math.maxInt(i64);
+            }
+            if (val.physical_type != .INT64) return true;
+            var total: u128 = 0;
+            for (work) |item| {
+                const meta = &metas[item.file];
+                const rg = &meta.row_groups.items[item.rg];
+                const b = chunkStats(val, rg, meta, .corroborated).bounds orelse return true;
+                if (b.min.len != 8 or b.max.len != 8) return true;
+                const lo = std.mem.readInt(i64, b.min[0..8], .little);
+                const hi = std.mem.readInt(i64, b.max[0..8], .little);
+                const most: u64 = if (val.unsigned_64) @bitCast(hi) else @max(@abs(lo), @abs(hi));
+                total +|= @as(u128, @intCast(@max(0, rg.num_rows))) * most;
+            }
+            return total > std.math.maxInt(i64);
+        },
+    }
+}
+
+/// A DECIMAL stored wider than 64 bits (or computed by an expression) sums in i128 when rows * 10^precision fits.
+fn decimalSumFits(val: ValueMeta, rows: u64) bool {
+    switch (val.source) {
+        .col => if (val.physical_type == .INT32 or val.physical_type == .INT64) return true,
+        .expr => {},
+    }
+    const limit = std.math.powi(u128, 10, (val.dec orelse return false).precision) catch return false;
     return (std.math.mul(u128, rows, limit) catch return false) <= std.math.maxInt(i128);
+}
+
+fn isTimeElement(elem: schema.SchemaElement) bool {
+    if (elem.converted_type) |ct| {
+        if (ct == .TIME_MILLIS or ct == .TIME_MICROS) return true;
+    }
+    if (elem.logical_type) |lt| {
+        if (lt == .TIME) return true;
+    }
+    return false;
+}
+
+fn filterHasFetch(f: filter_ast.Filter) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |c| for (c.children) |child| {
+            if (filterHasFetch(child)) break true;
+        } else false,
+        .lookup => true,
+        .expr => |e| exprHasFetch(e.left.*) or exprHasFetch(e.right.*),
+        else => false,
+    };
+}
+
+fn exprHasFetch(e: expr_ast.Expr) bool {
+    return switch (e) {
+        .literal => false,
+        .col_ref => |c| c.fetch != null,
+        .binop => |b| exprHasFetch(b.left.*) or exprHasFetch(b.right.*),
+        .call => |c| for (c.args) |arg| {
+            if (exprHasFetch(arg.*)) break true;
+        } else false,
+        .case_ => |c| blk: {
+            for (c.whens) |w| {
+                if (filterHasFetch(w.cond)) break :blk true;
+                if (w.then) |t| if (exprHasFetch(t.*)) break :blk true;
+            }
+            if (c.else_) |x| if (exprHasFetch(x.*)) break :blk true;
+            break :blk false;
+        },
+    };
+}
+
+fn filterHasUnsigned(f: filter_ast.Filter) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |c| for (c.children) |child| {
+            if (filterHasUnsigned(child)) break true;
+        } else false,
+        .expr => |e| exprHasUnsigned(e.left.*) or exprHasUnsigned(e.right.*),
+        else => false,
+    };
+}
+
+fn exprHasUnsigned(e: expr_ast.Expr) bool {
+    return switch (e) {
+        .literal => false,
+        .col_ref => |c| c.unsigned_64 or c.unsigned_32,
+        .binop => |b| exprHasUnsigned(b.left.*) or exprHasUnsigned(b.right.*),
+        .call => |c| for (c.args) |arg| {
+            if (exprHasUnsigned(arg.*)) break true;
+        } else false,
+        .case_ => |c| blk: {
+            for (c.whens) |w| {
+                if (filterHasUnsigned(w.cond)) break :blk true;
+                if (w.then) |t| if (exprHasUnsigned(t.*)) break :blk true;
+            }
+            if (c.else_) |x| if (exprHasUnsigned(x.*)) break :blk true;
+            break :blk false;
+        },
+    };
+}
+
+fn valueMetaOf(
+    arg: expr_ast.Expr,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+) ?ValueMeta {
+    switch (arg) {
+        .col_ref => |c| {
+            if (c.fetch != null) return null;
+            if (c.physical_type == .INT96) return null;
+            const elem = if (metas.len > 0) leafSchemaElem(&metas[0], c.col_idx) else null;
+            if (elem) |e| if (isTimeElement(e)) return null;
+            var vm: ValueMeta = .{
+                .source = .{ .col = c.col_idx },
+                .physical_type = c.physical_type,
+                .expr_type = c.expr_type,
+                .unsigned_64 = c.unsigned_64,
+                .unsigned_32 = c.unsigned_32,
+                .dec = c.dec,
+                .nullable = true,
+                .temporal = c.temporal,
+                .utc = c.utc,
+                .fetch = c.fetch,
+                .elem = elem,
+            };
+            vm.nullable = isColumnNullable(vm, metas, work) orelse return null;
+            return vm;
+        },
+        else => {
+            if (arg.temporal() != null) return null;
+            if (exprHasFetch(arg)) return null;
+            const et = arg.typeOf();
+            const phys: schema.Type = switch (et) {
+                .i64 => .INT64,
+                .f64 => .DOUBLE,
+                .dec => .INT64,
+                .str => return null,
+            };
+            const dec: ?expr_ast.Dec = if (et == .dec) (arg.decSpec() orelse return null) else null;
+            return .{
+                .source = .{ .expr = arg },
+                .physical_type = phys,
+                .expr_type = et,
+                .dec = dec,
+                .nullable = true,
+            };
+        },
+    }
+}
+
+fn filterColAdmitted(
+    ci: usize,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    pubs: []const *const join_lookup.Join,
+) bool {
+    for (pubs) |j| if (j.virtualPayload(ci) != null) return false;
+    var walk: schema.LeafIterator = undefined;
+    for (metas) |*m| {
+        const leaf = m.leafAt(ci, &walk) orelse return false;
+        if (leaf.max_rep != 0) return false;
+    }
+    for (work) |item| {
+        if (ci >= item.columns.read.len or !item.columns.read[ci]) return false;
+        if (ci >= item.columns.consumed.len or !item.columns.consumed[ci]) return false;
+    }
+    return true;
+}
+
+fn filterExprAdmitted(
+    e: expr_ast.Expr,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    pubs: []const *const join_lookup.Join,
+) bool {
+    return switch (e) {
+        .literal => true,
+        .col_ref => |c| c.fetch == null and filterColAdmitted(c.col_idx, metas, work, pubs),
+        .binop => |b| filterExprAdmitted(b.left.*, metas, work, pubs) and filterExprAdmitted(b.right.*, metas, work, pubs),
+        .call => |c| for (c.args) |arg| {
+            if (!filterExprAdmitted(arg.*, metas, work, pubs)) break false;
+        } else true,
+        .case_ => |c| blk: {
+            for (c.whens) |w| {
+                if (!filterAdmitted(w.cond, metas, work, pubs)) break :blk false;
+                if (w.then) |t| if (!filterExprAdmitted(t.*, metas, work, pubs)) break :blk false;
+            }
+            if (c.else_) |x| if (!filterExprAdmitted(x.*, metas, work, pubs)) break :blk false;
+            break :blk true;
+        },
+    };
+}
+
+fn filterAdmitted(
+    f: filter_ast.Filter,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    pubs: []const *const join_lookup.Join,
+) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |c| for (c.children) |child| {
+            if (!filterAdmitted(child, metas, work, pubs)) break false;
+        } else true,
+        .lookup => false,
+        .expr => |e| filterExprAdmitted(e.left.*, metas, work, pubs) and filterExprAdmitted(e.right.*, metas, work, pubs),
+        inline else => |leaf| filterColAdmitted(leaf.col_idx, metas, work, pubs),
+    };
+}
+
+/// Pure single-call classification: validates the function allowlist, FILTER predicate columns,
+/// value metadata, type compatibility, and lane assignment before lane packing.
+fn classifyCall(
+    call: *const expr_agg.AggCall,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    pubs: []const *const join_lookup.Join,
+    tally_rows: u64,
+    wants_f64: bool,
+) ?CallSpec {
+    switch (call.func) {
+        .count, .sum, .avg, .min, .max => {},
+        else => return null,
+    }
+    if (call.state or call.offset != 0 or call.as_date) return null;
+    const filter_ptr: ?*const filter_ast.Filter = if (call.where != null) blk: {
+        if (!filterAdmitted(call.where.?, metas, work, pubs)) return null;
+        break :blk &call.where.?;
+    } else null;
+
+    const arg = call.arg orelse {
+        if (call.func != .count) return null;
+        return .{
+            .op = .count_star,
+            .val = null,
+            .filter = filter_ptr,
+            .target = if (filter_ptr != null) .filtered_count else .group_count,
+        };
+    };
+
+    const val = valueMetaOf(arg, metas, work) orelse return null;
+    // V1: decline unsigned columns ONLY under FILTER; unfiltered unsigned routes remain untouched.
+    if (filter_ptr != null and (val.unsigned_64 or val.unsigned_32 or exprHasUnsigned(arg))) return null;
+
+    const op: LaneOp = switch (call.func) {
+        .count => .count_val,
+        .sum => if (call.result == .i64 and val.expr_type == .i64 and val.temporal == null and val.dec == null and
+            (val.physical_type == .INT32 or val.physical_type == .INT64))
+            .sum_i
+        else if (call.result == .dec and val.expr_type == .dec and val.dec != null)
+            .sum_d
+        else if (call.result == .f64 and val.expr_type == .f64 and
+            (val.physical_type == .DOUBLE or val.physical_type == .FLOAT))
+            .sum_f
+        else
+            return null,
+        .avg => if (val.expr_type == .i64 and val.temporal == null and val.dec == null and
+            (val.physical_type == .INT32 or val.physical_type == .INT64))
+            .avg_i
+        else if (call.result == .avg_dec and val.expr_type == .dec and val.dec != null)
+            .avg_d
+        else if (val.expr_type == .f64 and
+            (val.physical_type == .DOUBLE or val.physical_type == .FLOAT))
+            .avg_f
+        else
+            return null,
+        .min, .max => switch (val.physical_type) {
+            .DOUBLE, .FLOAT => if (val.expr_type != .f64) return null else if (call.func == .min) .min_f else .max_f,
+            .INT32, .INT64 => if (val.expr_type != .i64 or val.unsigned_64)
+                return null
+            else if (call.func == .min)
+                .min_i
+            else
+                .max_i,
+            else => return null,
+        },
+        else => unreachable,
+    };
+
+    if (op == .sum_d or op == .avg_d) {
+        if (!decimalSumFits(val, tally_rows)) return null;
+        switch (val.physical_type) {
+            .INT32, .INT64, .FIXED_LEN_BYTE_ARRAY, .BYTE_ARRAY => {},
+            else => return null,
+        }
+    }
+
+    const eff_nullable = val.nullable or filter_ptr != null;
+    if (op == .count_val and eff_nullable) {
+        if (val.physical_type != .INT32 and val.physical_type != .INT64 and
+            val.physical_type != .DOUBLE and val.physical_type != .FLOAT)
+        {
+            return null;
+        }
+    }
+
+    const target: LaneTarget = switch (op) {
+        .sum_f, .avg_f => .f64_value,
+        .count_val => if (!eff_nullable)
+            .group_count
+        else if (wants_f64 and val.expr_type == .f64 and (val.physical_type == .DOUBLE or val.physical_type == .FLOAT))
+            .f64_value
+        else
+            .{ .general_lane = .{ .kind = .max, .nullable = eff_nullable } },
+        .sum_i, .avg_i, .sum_d, .avg_d => .{ .general_lane = .{ .kind = .sum, .nullable = eff_nullable } },
+        .min_i, .min_f => .{ .general_lane = .{ .kind = .min, .nullable = true } },
+        .max_i, .max_f => .{ .general_lane = .{ .kind = .max, .nullable = true } },
+        .count_star => unreachable,
+    };
+
+    return .{
+        .op = op,
+        .val = val,
+        .filter = filter_ptr,
+        .target = target,
+    };
 }
 
 /// Admit queries whose fixed-width numeric keys and aggregates can be folded directly from decoded batches.
@@ -262,7 +654,7 @@ pub fn admit(
     }
 
     const key_metas = try arena.alloc(KeyMeta, keys.len);
-    var any_nullable = false;
+    var any_nullable_key = false;
     for (keys, key_metas) |k, *km| {
         if (k != .col_ref) return null;
         const c = k.col_ref;
@@ -274,177 +666,138 @@ pub fn admit(
             .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => {},
             else => return null,
         };
-        const nullable = isColumnNullable(metas, work, c.col_idx) orelse return null;
-        if (nullable) any_nullable = true;
+        const nullable = isLeafNullable(metas, work, c.col_idx) orelse return null;
+        if (nullable) any_nullable_key = true;
         km.* = .{ .col = c, .nullable = nullable };
     }
 
-    const call_metas = try arena.alloc(CallMeta, calls.len);
-    var fast_lanes: u8 = 0;
-    var fast_lane_cols: [max_fast_lanes]expr_ast.ColRef = undefined;
-    var has_f64_agg = false;
-    var has_dec_agg = false;
-    var f64_cols: [max_f64_values]?expr_ast.ColRef = @splat(null);
-    var f64_exprs: [max_f64_values]?expr_ast.Expr = @splat(null);
-    var lane_exprs: [max_fast_lanes]?expr_ast.Expr = @splat(null);
-    const rows_fit_fast = tally.rows < fast_row_limit;
+    if (tally.rows >= fast_row_limit) return null;
     // Two non-NULL INT32 keys pack into one u64; any other two keys take the general or DOUBLE entry, whose two NULL
     // bits leave 30 bits of row ordinal.
-    const pair_i32 = key_metas.len == 2 and !any_nullable and
+    const pair_i32 = key_metas.len == 2 and !any_nullable_key and
         key_metas[0].col.physical_type == .INT32 and key_metas[1].col.physical_type == .INT32;
     const two_u64 = key_metas.len == 2 and !pair_i32 and tally.rows < (1 << 30);
-    var fast_ok = rows_fit_fast and (key_metas.len == 1 or pair_i32 or two_u64);
-    var f64_fast_ok = fast_ok;
-    var general = any_nullable or two_u64 or str_key;
-    var lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum);
-    var lane_nullable: [max_fast_lanes]bool = @splat(false);
+    if (!(key_metas.len == 1 or pair_i32 or two_u64)) return null;
+
     // A DOUBLE sum or average puts the query in the DOUBLE entry, where every other call takes a general lane.
     const wants_f64 = for (calls) |call| {
         if ((call.func == .sum or call.func == .avg) and call.arg != null and call.arg.?.typeOf() == .f64) break true;
     } else false;
-    const lanes_ok = fast_ok;
 
-    for (calls, call_metas) |call, *cm| {
-        if (call.where != null or call.state or call.func.extended() or call.func == .count_distinct or
-            call.offset != 0 or call.as_date) return null;
-        const arg = call.arg orelse {
-            if (call.func != .count) return null;
-            cm.* = .{ .op = .count_star, .col = null, .nullable = false };
-            continue;
-        };
-        // An expression reads as a NULL-able column of its type; its i64 lanes trust no footer, so they overflow
-        // into the i128 rerun, which the general entry declines (the incumbent answers).
-        const expr: ?expr_ast.Expr = if (arg == .col_ref) null else arg;
-        // A DECIMAL expression's unscaled values (i128, `valueColumn`) fold in i64 lanes, as its i64 kin do: a value or
-        // sum past them costs the i128 rerun, which the general entry declines.
-        const c: expr_ast.ColRef = if (expr) |e| switch (e.typeOf()) {
-            .i64 => .{ .col_idx = std.math.maxInt(usize), .physical_type = .INT64, .expr_type = .i64 },
-            .f64 => .{ .col_idx = std.math.maxInt(usize), .physical_type = .DOUBLE, .expr_type = .f64 },
-            .dec => .{ .col_idx = std.math.maxInt(usize), .physical_type = .INT64, .expr_type = .dec, .dec = e.decSpec() },
-            else => return null,
-        } else arg.col_ref;
-        const nullable = expr != null or (isColumnNullable(metas, work, c.col_idx) orelse return null);
-        if (nullable) any_nullable = true;
-        const op: LaneOp = switch (call.func) {
-            .count => .count_val,
-            .sum => if (call.result == .i64)
-                .sum_i
-            else if (call.result == .dec and c.expr_type == .dec and c.dec != null)
-                .sum_d
-            else if (call.result == .f64 and c.expr_type == .f64 and
-                (c.physical_type == .DOUBLE or c.physical_type == .FLOAT))
-                .sum_f
-            else
-                return null,
-            .avg => if (c.expr_type == .i64)
-                .avg_i
-            else if (call.result == .avg_dec and c.expr_type == .dec and c.dec != null)
-                .avg_d
-            else if (c.expr_type == .f64 and
-                (c.physical_type == .DOUBLE or c.physical_type == .FLOAT))
-                .avg_f
-            else
-                return null,
-            .min, .max => switch (c.physical_type) {
-                .DOUBLE, .FLOAT => if (call.func == .min) .min_f else .max_f,
-                .INT32, .INT64 => if (c.expr_type != .i64) return null else if (call.func == .min) .min_i else .max_i,
-                else => return null,
-            },
-            else => return null,
-        };
-        if (op == .sum_d or op == .avg_d) {
-            has_dec_agg = true;
-            if (!decimalSumFits(c, tally.rows)) return null;
-            switch (c.physical_type) {
-                .INT32, .INT64, .FIXED_LEN_BYTE_ARRAY, .BYTE_ARRAY => {},
-                else => return null,
-            }
-        } else if (op != .count_val) switch (c.physical_type) {
-            .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => {},
-            else => return null,
-        };
-
-        // The DOUBLE entry folds up to eight value columns; two expressions are never known to be one.
-        const f64_value = op == .sum_f or op == .avg_f or
-            (op == .count_val and c.expr_type == .f64 and (c.physical_type == .DOUBLE or c.physical_type == .FLOAT));
-        if (op == .sum_f or op == .avg_f) has_f64_agg = true;
-        var value: u3 = 0;
-        if (f64_value) {
-            for (f64_cols, f64_exprs, 0..) |prev, pe, vi| {
-                if (prev == null) {
-                    f64_cols[vi] = c;
-                    f64_exprs[vi] = expr;
-                } else if (prev.?.col_idx != c.col_idx or expr != null or pe != null) continue;
-                value = @intCast(vi);
-                break;
-            } else f64_fast_ok = false;
-        }
-
-        var lane_idx: u8 = 0xff;
-        // A non-null column's count is the group's; a NULL-able one's is its lane's, a max lane being one that
-        // cannot overflow whatever it reads.
-        const kind: LaneKind = switch (op) {
-            .min_i, .min_f => .min,
-            .max_i, .max_f, .count_val => .max,
-            else => .sum,
-        };
-        if (nullable or op == .min_i or op == .max_i or op == .min_f or op == .max_f) general = true;
-        if (lanes_ok and !(op == .count_val and !nullable) and !(f64_value and wants_f64)) {
-            if (op == .count_val and c.physical_type != .INT32 and c.physical_type != .INT64 and
-                c.physical_type != .DOUBLE and c.physical_type != .FLOAT)
-            {
-                fast_ok = false;
-            } else if (((op == .sum_i or op == .avg_i) and (c.physical_type == .INT32 or c.physical_type == .INT64)) or
-                op == .sum_d or op == .avg_d or kind != .sum)
-            {
-                var found: ?u8 = null;
-                for (0..fast_lanes) |li| {
-                    if (expr == null and lane_exprs[li] == null and fast_lane_cols[li].col_idx == c.col_idx and
-                        fast_lane_cols[li].unsigned_32 == c.unsigned_32 and
-                        fast_lane_cols[li].unsigned_64 == c.unsigned_64 and
-                        fast_lane_cols[li].expr_type == c.expr_type and
-                        (lane_kinds[li] == kind or op == .count_val))
-                    {
-                        found = @intCast(li);
-                        break;
-                    }
-                }
-                if (found) |li| {
-                    lane_idx = li;
-                } else if (fast_lanes < max_fast_lanes) {
-                    lane_idx = fast_lanes;
-                    fast_lane_cols[fast_lanes] = c;
-                    lane_exprs[fast_lanes] = expr;
-                    lane_kinds[fast_lanes] = kind;
-                    lane_nullable[fast_lanes] = nullable;
-                    fast_lanes += 1;
-                } else {
-                    fast_ok = false;
-                }
-            } else {
-                fast_ok = false;
-            }
-        }
-        // Beside DOUBLE values every other call needs a lane, but a count of a column without NULLs reads the rows.
-        if (!f64_value and lane_idx == 0xff and !(op == .count_val and !nullable)) f64_fast_ok = false;
-        cm.* = .{ .op = op, .col = c, .nullable = nullable, .fast_lane = lane_idx, .value = value };
+    const pubs = try join_lookup.publishers(arena, plan.query.filter);
+    const specs = try arena.alloc(CallSpec, calls.len);
+    for (calls, specs) |*call, *sp| {
+        sp.* = classifyCall(call, metas, work, pubs, tally.rows, wants_f64) orelse return null;
     }
 
-    if (has_f64_agg and (!f64_fast_ok or f64_cols[0] == null)) return null;
-    if (has_dec_agg and (!fast_ok or has_f64_agg)) return null;
-    if (!has_f64_agg and !fast_ok) return null;
+    const call_metas = try arena.alloc(CallMeta, calls.len);
+    var fast_lanes: u8 = 0;
+    var lane_values: [max_fast_lanes]?ValueMeta = @splat(null);
+    var lane_filters: [max_fast_lanes]?*const filter_ast.Filter = @splat(null);
+    var lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum);
+    var lane_nullable: [max_fast_lanes]bool = @splat(false);
+
+    var f64_len: u8 = 0;
+    var f64_values: [max_f64_values]?ValueMeta = @splat(null);
+    var f64_filters: [max_f64_values]?*const filter_ast.Filter = @splat(null);
+
+    var general = any_nullable_key or two_u64 or str_key;
+    for (specs, call_metas) |spec, *cm| {
+        const slot: CallSlot = switch (spec.target) {
+            .group_count => .group_count,
+            .f64_value => blk: {
+                const val = spec.val.?;
+                var vi_found: ?u3 = null;
+                if (spec.filter == null and val.source == .col) {
+                    for (0..f64_len) |vi| {
+                        if (f64_filters[vi] != null) continue;
+                        const prev = f64_values[vi].?;
+                        if (prev.source == .col and prev.source.col == val.source.col) {
+                            vi_found = @intCast(vi);
+                            break;
+                        }
+                    }
+                }
+                const vi: u3 = vi_found orelse blk2: {
+                    if (f64_len >= max_f64_values) return null;
+                    const idx: u3 = @intCast(f64_len);
+                    f64_values[idx] = val;
+                    f64_filters[idx] = spec.filter;
+                    f64_len += 1;
+                    break :blk2 idx;
+                };
+                break :blk .{ .f64_value = vi };
+            },
+            .filtered_count => blk: {
+                general = true;
+                if (fast_lanes >= max_fast_lanes) return null;
+                const li = fast_lanes;
+                lane_values[li] = null;
+                lane_kinds[li] = .max;
+                lane_nullable[li] = true;
+                lane_filters[li] = spec.filter;
+                fast_lanes += 1;
+                break :blk .{ .general_lane = li };
+            },
+            .general_lane => |gl| blk: {
+                if (gl.nullable or gl.kind != .sum or spec.filter != null) general = true;
+                const val = spec.val.?;
+                var li_found: ?u8 = null;
+                if (spec.filter == null and val.source == .col) {
+                    for (0..fast_lanes) |li| {
+                        if (lane_filters[li] != null) continue;
+                        const prev = lane_values[li] orelse continue;
+                        if (prev.source == .col and prev.source.col == val.source.col and
+                            prev.unsigned_32 == val.unsigned_32 and
+                            prev.unsigned_64 == val.unsigned_64 and
+                            prev.expr_type == val.expr_type and
+                            (lane_kinds[li] == gl.kind or spec.op == .count_val))
+                        {
+                            li_found = @intCast(li);
+                            break;
+                        }
+                    }
+                }
+                const li: u8 = li_found orelse blk2: {
+                    if (fast_lanes >= max_fast_lanes) return null;
+                    const idx = fast_lanes;
+                    lane_values[idx] = val;
+                    lane_kinds[idx] = gl.kind;
+                    lane_nullable[idx] = gl.nullable;
+                    lane_filters[idx] = spec.filter;
+                    fast_lanes += 1;
+                    break :blk2 idx;
+                };
+                break :blk .{ .general_lane = li };
+            },
+        };
+        cm.* = .{
+            .op = spec.op,
+            .val = spec.val,
+            .nullable = switch (spec.target) {
+                .group_count => false,
+                .filtered_count => true,
+                .general_lane => |gl| gl.nullable,
+                .f64_value => if (spec.val) |v| v.nullable or spec.filter != null else true,
+            },
+            .slot = slot,
+        };
+    }
+
+    if (wants_f64 and f64_len == 0) return null;
     const wide_lanes = args.direct_fold_wide or for (0..fast_lanes) |li| {
-        const sum = lane_kinds[li] == .sum and lane_exprs[li] == null;
-        if (sum and laneIsWide(metas, work, fast_lane_cols[li])) break true;
+        if (lane_kinds[li] == .sum) if (lane_values[li]) |val| {
+            if (laneIsWide(metas, work, val)) break true;
+        };
     } else false;
     // The general entry holds i64 lanes only, as do the DOUBLE entry's.
     // Past two lanes only the general entry folds them (`NumSpec`'s eight).
     if (fast_lanes > 2) general = true;
-    if ((if (has_f64_agg) fast_lanes > 0 else general) and wide_lanes) return null;
+    if ((if (wants_f64) fast_lanes > 0 else general) and wide_lanes) return null;
 
-    const fast_mode: FastMode = if (has_f64_agg and str_key)
+    const fast_mode: FastMode = if (wants_f64 and str_key)
         .one_str_f64
-    else if (has_f64_agg)
+    else if (wants_f64)
         (if (key_metas.len == 1) .one_u64_f64 else if (two_u64) .two_u64_f64 else .two_i32_f64)
     else if (str_key)
         .one_str
@@ -463,12 +816,13 @@ pub fn admit(
         .rows = tally.rows,
         .fast_mode = fast_mode,
         .fast_lanes = fast_lanes,
-        .fast_lane_cols = fast_lane_cols,
-        .lane_exprs = lane_exprs,
-        .f64_cols = if (has_f64_agg) f64_cols else @splat(null),
-        .f64_exprs = if (has_f64_agg) f64_exprs else @splat(null),
+        .lane_values = lane_values,
+        .lane_filters = lane_filters,
+        .f64_values = if (wants_f64) f64_values else @splat(null),
+        .f64_filters = if (wants_f64) f64_filters else @splat(null),
+        .f64_len = if (wants_f64) f64_len else 0,
         .wide_lanes = wide_lanes,
-        .general = !has_f64_agg and general,
+        .general = !wants_f64 and general,
         .lane_kinds = lane_kinds,
         .lane_nullable = lane_nullable,
         .keep_limit = keep_limit,
@@ -940,12 +1294,12 @@ const FastLaneReader = union(enum) {
 
     fn init(
         col: eval.Batch.Column,
-        col_ref: expr_ast.ColRef,
+        val: ValueMeta,
         num_rows: usize,
         nulls_ok: bool,
     ) error{ BadColumn, DirectFoldFallback }!FastLaneReader {
-        if (col_ref.expr_type == .f64) return .{ .float = col };
-        if (col_ref.expr_type == .dec) {
+        if (val.expr_type == .f64) return .{ .float = col };
+        if (val.expr_type == .dec) {
             switch (col) {
                 .i128 => |c| {
                     if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
@@ -987,16 +1341,16 @@ const FastLaneReader = union(enum) {
             .i32 => |c| blk: {
                 if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
                 if (c.codes) |cs| {
-                    break :blk .{ .i32_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_32 = col_ref.unsigned_32 } };
+                    break :blk .{ .i32_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_32 = val.unsigned_32 } };
                 }
-                break :blk .{ .i32_plain = .{ .values = c.values.ptr, .unsigned_32 = col_ref.unsigned_32 } };
+                break :blk .{ .i32_plain = .{ .values = c.values.ptr, .unsigned_32 = val.unsigned_32 } };
             },
             .i64 => |c| blk: {
                 if (!nulls_ok and !allNonNull(c.def_levels, c.max_def)) return error.DirectFoldFallback;
                 if (c.codes) |cs| {
-                    break :blk .{ .i64_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_64 = col_ref.unsigned_64 } };
+                    break :blk .{ .i64_dict = .{ .codes = cs.ptr, .dict = c.dict.ptr, .dict_len = c.dict.len, .unsigned_64 = val.unsigned_64 } };
                 }
-                break :blk .{ .i64_plain = .{ .values = c.values.ptr, .unsigned_64 = col_ref.unsigned_64 } };
+                break :blk .{ .i64_plain = .{ .values = c.values.ptr, .unsigned_64 = val.unsigned_64 } };
             },
             else => error.BadColumn,
         };
@@ -1179,18 +1533,45 @@ fn oneKey(view: *const eval.Batch, lookup: []const ?usize, km: KeyMeta) !OneKey 
     return .{ .col = try validateBatchCol(view, lookup, km.col.col_idx, true), .unsigned_32 = km.col.unsigned_32 };
 }
 
-/// A value column: the batch's, or an expression's evaluated into the worker's batch scratch over the selected rows
-/// only, so a row the filter dropped never faults.
-fn valueColumn(
+/// Evaluates `flt` over `sb.selected` into a batch-scoped SelectionVector in `scratch`.
+/// Precondition (R6): FILTER predicates are column-vs-literal comparisons (expression predicates are
+/// refused at bind time), and starting from `sb.selected` prevents evaluating rows already excluded
+/// by outer WHERE; passing the result to `valueColumn` likewise guards compound `.expr` aggregate args.
+fn evalFilterMask(
     sb: SelectedBatch,
     lookup: []const ?usize,
+    scratch: Allocator,
+    flt: *const filter_ast.Filter,
+) !filter_selection.SelectionVector {
+    var sel = if (sb.selected) |s|
+        try s.cloneAlloc(scratch)
+    else
+        try filter_selection.SelectionVector.init(scratch, sb.batch.num_rows);
+    try eval.evaluate(flt.*, sb.batch, &sel, lookup, scratch);
+    return sel;
+}
+
+inline fn maskActive(mask_opt: ?[]const u64, r: usize) bool {
+    const mask = mask_opt orelse return true;
+    return ((mask[r >> 6] >> @as(u6, @truncate(r))) & 1) == 1;
+}
+
+/// A value column: the batch's, or an expression's evaluated into the worker's batch scratch over `sel_override`
+/// (outer `sb.selected ∧ FILTER`) or `sb.selected`, so a row excluded by outer WHERE or FILTER never faults.
+fn valueColumn(
+    sb: SelectedBatch,
+    sel_override: ?*const filter_selection.SelectionVector,
+    lookup: []const ?usize,
     scratch: std.mem.Allocator,
-    col: expr_ast.ColRef,
-    expr: ?expr_ast.Expr,
+    val: ValueMeta,
 ) !eval.Batch.Column {
-    const e = expr orelse return validateBatchCol(sb.batch, lookup, col.col_idx, true);
-    const rows = if (sb.selected) |sel| sb.batch.restrictedTo(sel) else sb.batch.*;
-    return expr_eval.evalGroupKeyExpr(scratch, &rows, lookup, e);
+    return switch (val.source) {
+        .col => |ci| validateBatchCol(sb.batch, lookup, ci, true),
+        .expr => |e| blk: {
+            const rows = if (sel_override orelse sb.selected) |sel| sb.batch.restrictedTo(sel) else sb.batch.*;
+            break :blk expr_eval.evalGroupKeyExpr(scratch, &rows, lookup, e);
+        },
+    };
 }
 
 /// Per-worker scan sink for one entry spec; the batch loops feed rows straight into `WorkerState(S)`.
@@ -1290,24 +1671,28 @@ fn fastOrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, ep:
         .key => |k_idx| return fastKeyValue(layout, ep, k_idx),
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
-            if (cm.op == .count_star or cm.fast_lane == 0xff) return .{ .i = e.count };
-            const n = laneCount(e, cm.fast_lane);
-            if (n == 0 and cm.op != .count_val) return .null_val;
+            const li = switch (cm.slot) {
+                .group_count => return .{ .i = e.count },
+                .general_lane => |idx| idx,
+                .f64_value => unreachable,
+            };
+            const n = laneCount(e, li);
+            if (n == 0 and cm.op != .count_val and cm.op != .count_star) return .null_val;
             switch (cm.op) {
-                .count_val => return .{ .i = n },
-                .sum_i => return .{ .i = e.lanes[cm.fast_lane] },
+                .count_star, .count_val => return .{ .i = n },
+                .sum_i => return .{ .i = e.lanes[li] },
                 .avg_i => {
-                    const sum = e.lanes[cm.fast_lane];
+                    const sum = e.lanes[li];
                     return .{ .f = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(n)) };
                 },
                 .sum_d => {
-                    const sum = e.lanes[cm.fast_lane];
+                    const sum = e.lanes[li];
                     return .{ .dec = .{ .v = sum, .spec = expr_agg.resultDec(layout.calls_raw[a_idx]) } };
                 },
-                .min_i, .max_i, .min_f, .max_f => return extremeValue(e, cm.op, cm.fast_lane),
+                .min_i, .max_i, .min_f, .max_f => return extremeValue(e, cm.op, li),
                 .avg_d => {
                     var ds: expr_agg.DecSum = .{};
-                    ds.add(e.lanes[cm.fast_lane], n);
+                    ds.add(e.lanes[li], n);
                     const call = layout.calls_raw[a_idx];
                     const mean = (expr_agg.avgDecMean(call, ds) catch unreachable).?;
                     return .{ .dec = .{ .v = mean, .spec = expr_agg.resultDec(call) } };
@@ -1325,12 +1710,15 @@ fn fastF64OrderValue(layout: *const Layout, outputs: []const BoundOutputColumn, 
         .key => |k_idx| return fastKeyValue(layout, ep, k_idx),
         .agg => |a_idx| {
             const cm = layout.calls[a_idx];
-            if (e.lanes.len > 0 and cm.fast_lane != 0xff) return fastOrderValue(layout, outputs, ep, col_idx);
-            const n = e.agg_count[cm.value];
-            const fs = e.fsum[cm.value];
+            const vi = switch (cm.slot) {
+                .group_count => return .{ .i = @intCast(e.count) },
+                .general_lane => if (e.lanes.len > 0) return fastOrderValue(layout, outputs, ep, col_idx) else unreachable,
+                .f64_value => |idx| idx,
+            };
+            const n = e.agg_count[vi];
+            const fs = e.fsum[vi];
             return switch (cm.op) {
-                .count_star => .{ .i = @intCast(e.count) },
-                .count_val => .{ .i = @intCast(if (cm.col.?.expr_type == .f64) n else e.count) },
+                .count_val => .{ .i = @intCast(n) },
                 .sum_f => if (n == 0) .null_val else .{ .f = fs.result() },
                 .avg_f => if (n == 0) .null_val else .{ .f = fs.result() / @as(f64, @floatFromInt(n)) },
                 else => unreachable,
@@ -1460,24 +1848,28 @@ fn writeFastKeys(layout: *const Layout, e: anytype, dst: []u8) void {
 
 fn fastEntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulator {
     const cm = layout.calls[ci];
-    if (cm.op == .count_star or cm.fast_lane == 0xff) return .{ .count = e.count };
-    const n = laneCount(e, cm.fast_lane);
-    const sum = e.lanes[cm.fast_lane];
+    const li = switch (cm.slot) {
+        .group_count => return .{ .count = e.count },
+        .general_lane => |idx| idx,
+        .f64_value => unreachable,
+    };
+    const n = laneCount(e, li);
+    const sum = e.lanes[li];
     var ds: expr_agg.DecSum = .{};
     if (n != 0) ds.add(sum, n);
     return switch (cm.op) {
-        .count_val => .{ .count = n },
+        .count_star, .count_val => .{ .count = n },
         .sum_i => .{ .sum_i = if (n == 0) null else sum },
         .avg_i => .{ .avg = if (n == 0) .{} else expr_agg.AvgState.fromInt(sum, n) },
         .sum_d => .{ .sum_d = ds },
         .avg_d => .{ .avg_d = ds },
         .min_i, .max_i => blk: {
-            const v = extremeValue(e, cm.op, cm.fast_lane);
+            const v = extremeValue(e, cm.op, li);
             const x: ?i128 = if (v == .null_val) null else v.i;
             break :blk if (cm.op == .min_i) .{ .min_i = x } else .{ .max_i = x };
         },
         .min_f, .max_f => blk: {
-            const v = extremeValue(e, cm.op, cm.fast_lane);
+            const v = extremeValue(e, cm.op, li);
             const x: ?f64 = if (v == .null_val) null else v.f;
             break :blk if (cm.op == .min_f) .{ .min_f = x } else .{ .max_f = x };
         },
@@ -1487,13 +1879,15 @@ fn fastEntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulat
 
 fn fastF64EntryAcc(layout: *const Layout, e: anytype, ci: usize) expr_agg.Accumulator {
     const cm = layout.calls[ci];
-    if (e.lanes.len > 0 and cm.fast_lane != 0xff) return fastEntryAcc(layout, e, ci);
-    const n = e.agg_count[cm.value];
-    const fs = e.fsum[cm.value];
+    const vi = switch (cm.slot) {
+        .group_count => return .{ .count = e.count },
+        .general_lane => return if (e.lanes.len > 0) fastEntryAcc(layout, e, ci) else unreachable,
+        .f64_value => |idx| idx,
+    };
+    const n = e.agg_count[vi];
+    const fs = e.fsum[vi];
     return switch (cm.op) {
-        .count_star => .{ .count = e.count },
-        // A count with no lane and no value is of a column without NULLs: the group's rows.
-        .count_val => .{ .count = if (cm.col.?.expr_type == .f64) n else e.count },
+        .count_val => .{ .count = n },
         .sum_f => .{ .sum_f = if (n == 0) null else fs },
         .avg_f => .{ .avg = if (n == 0) .{} else expr_agg.AvgState.fromFloat(fs, n) },
         else => unreachable,
@@ -1531,12 +1925,14 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
             lanes: [n_lanes]FastLaneReader = undefined,
             n_lanes: u8,
 
-            /// Expression lanes are NULL-able, so they take the general entry instead.
+            /// Expression and FILTER lanes take the general entry, so `IntSpec` sees bare non-null columns only.
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, _: Allocator) !Values {
                 var v: Values = .{ .n_lanes = layout.fast_lanes };
-                for (v.lanes[0..v.n_lanes], layout.fast_lane_cols[0..v.n_lanes]) |*lane, col| {
-                    const batch_col = try validateBatchCol(sb.batch, lookup, col.col_idx, true);
-                    lane.* = try FastLaneReader.init(batch_col, col, sb.batch.num_rows, false);
+                for (v.lanes[0..v.n_lanes], layout.lane_values[0..v.n_lanes], layout.lane_filters[0..v.n_lanes]) |*lane, val_opt, flt| {
+                    std.debug.assert(flt == null);
+                    const val = val_opt.?;
+                    const batch_col = try validateBatchCol(sb.batch, lookup, val.source.col, true);
+                    lane.* = try FastLaneReader.init(batch_col, val, sb.batch.num_rows, false);
                 }
                 return v;
             }
@@ -1584,13 +1980,21 @@ fn GeneralLanes(comptime n: comptime_int) type {
     return struct {
         lanes: [n]FastLaneReader = undefined,
         cols: [n]eval.Batch.Column = undefined,
+        masks: [n]?[]const u64 = @splat(null),
 
         fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !@This() {
             var v: @This() = .{};
             for (0..layout.fast_lanes) |i| {
-                const col = layout.fast_lane_cols[i];
-                v.cols[i] = try valueColumn(sb, lookup, scratch, col, layout.lane_exprs[i]);
-                v.lanes[i] = try FastLaneReader.init(v.cols[i], col, sb.batch.num_rows, layout.lane_nullable[i]);
+                var sel_hold: filter_selection.SelectionVector = undefined;
+                const sel_ptr: ?*const filter_selection.SelectionVector = if (layout.lane_filters[i]) |flt| blk: {
+                    sel_hold = try evalFilterMask(sb, lookup, scratch, flt);
+                    v.masks[i] = sel_hold.mask;
+                    break :blk &sel_hold;
+                } else null;
+                if (layout.lane_values[i]) |val| {
+                    v.cols[i] = try valueColumn(sb, sel_ptr, lookup, scratch, val);
+                    v.lanes[i] = try FastLaneReader.init(v.cols[i], val, sb.batch.num_rows, layout.lane_nullable[i]);
+                }
             }
             return v;
         }
@@ -1603,7 +2007,14 @@ fn GeneralLanes(comptime n: comptime_int) type {
             inline for (&lanes, &present, 0..) |*lane, *count, i| {
                 const kind = layout.lane_kinds[i];
                 const kind_bit: u32 = if (kind == .sum) 0 else max_lane_bit;
-                if (i >= layout.fast_lanes or (layout.lane_nullable[i] and expr_agg.isRowNull(v.cols[i], r))) {
+                if (i >= layout.fast_lanes or !maskActive(v.masks[i], r)) {
+                    lane.* = if (kind == .sum) 0 else std.math.minInt(i64);
+                    count.* = kind_bit;
+                } else if (layout.lane_values[i] == null) {
+                    // `count(*) FILTER (WHERE p)`: zero column reads, counts active rows in `present[i]`.
+                    lane.* = std.math.minInt(i64);
+                    count.* = kind_bit | 1;
+                } else if (layout.lane_nullable[i] and expr_agg.isRowNull(v.cols[i], r)) {
                     lane.* = if (kind == .sum) 0 else std.math.minInt(i64);
                     count.* = kind_bit;
                 } else {
@@ -1724,13 +2135,20 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_
         /// present, never read.
         const Values = struct {
             vcols: [nv]?eval.Batch.Column,
+            vmasks: [nv]?[]const u64 = @splat(null),
             general: GeneralLanes(nl),
             layout: *const Layout,
 
             fn init(sb: SelectedBatch, lookup: []const ?usize, layout: *const Layout, scratch: Allocator) !Values {
                 var v: Values = .{ .vcols = undefined, .general = .{}, .layout = layout };
-                for (&v.vcols, layout.f64_cols[0..nv], layout.f64_exprs[0..nv]) |*vc, col, ex| {
-                    vc.* = if (col) |c| try valueColumn(sb, lookup, scratch, c, ex) else null;
+                for (&v.vcols, &v.vmasks, layout.f64_values[0..nv], layout.f64_filters[0..nv]) |*vc, *vmask, val_opt, flt_opt| {
+                    var sel_hold: filter_selection.SelectionVector = undefined;
+                    const sel_ptr: ?*const filter_selection.SelectionVector = if (flt_opt) |flt| blk: {
+                        sel_hold = try evalFilterMask(sb, lookup, scratch, flt);
+                        vmask.* = sel_hold.mask;
+                        break :blk &sel_hold;
+                    } else null;
+                    vc.* = if (val_opt) |val| try valueColumn(sb, sel_ptr, lookup, scratch, val) else null;
                 }
                 if (nl > 0) v.general = try .init(sb, lookup, layout, scratch);
                 return v;
@@ -1745,9 +2163,8 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_
                     .agg_count = undefined,
                     .fsum = undefined,
                 };
-                inline for (v.vcols, 0..) |opt, i| {
-                    // Only the four- and eight-value entries, and those with lanes, may hold an absent value.
-                    const present = (nv < 4 and nl == 0 or opt != null) and !expr_agg.isRowNull(opt.?, r);
+                inline for (v.vcols, v.vmasks, 0..) |opt, mask, i| {
+                    const present = if (opt) |col| maskActive(mask, r) and !expr_agg.isRowNull(col, r) else false;
                     e.agg_count[i] = @intFromBool(present);
                     e.fsum[i] = if (present) F64Sum.init(try readFloatVal(opt.?, r)) else .{};
                 }
@@ -1918,25 +2335,26 @@ const SpecKind = enum {
     str_mix8,
 };
 
+comptime {
+    std.debug.assert(@typeInfo(SpecKind).@"enum".field_names.len == 30);
+}
+
 fn specKind(layout: *const Layout) SpecKind {
     const two = layout.fast_mode == .two_u64 or layout.fast_mode == .two_u64_f64;
     const str = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (layout.fast_mode.isFloatFast() and layout.fast_lanes > 0) {
-        const values = for (layout.f64_cols, 0..) |c, i| {
-            if (c == null) break i;
-        } else max_f64_values;
-        const n = @max(values, layout.fast_lanes);
+        const n = @max(layout.f64_len, layout.fast_lanes);
         return if (n <= 2)
             (if (two) .mix2_2 else if (str) .str_mix2 else .mix2)
         else if (n <= 4)
             (if (two) .mix2_4 else if (str) .str_mix4 else .mix4)
         else if (two) .mix2_8 else if (str) .str_mix8 else .mix8;
     }
-    if (layout.fast_mode.isFloatFast()) return if (layout.f64_cols[1] == null)
+    if (layout.fast_mode.isFloatFast()) return if (layout.f64_len <= 1)
         (if (two) .f64_2 else if (str) .str_f64 else .f64)
-    else if (layout.f64_cols[2] == null)
+    else if (layout.f64_len == 2)
         (if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2)
-    else if (layout.f64_cols[4] == null)
+    else if (layout.f64_len <= 4)
         (if (two) .f64_2v4 else if (str) .str_f64v4 else .f64v4)
     else if (two) .f64_2v8 else if (str) .str_f64v8 else .f64v8;
     if (layout.general) return if (layout.fast_lanes <= 2)
@@ -4094,9 +4512,9 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMA
         const work = [_]WorkItem{.{ .file = 0, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} }};
 
         // Corroborated zero-null OPTIONAL columns must report nullable == false.
-        try testing.expectEqual(@as(?bool, false), isColumnNullable(&.{meta}, &work, 0));
-        try testing.expectEqual(@as(?bool, false), isColumnNullable(&.{meta}, &work, 1));
-        try testing.expectEqual(@as(?bool, false), isColumnNullable(&.{meta}, &work, 2));
+        try testing.expectEqual(@as(?bool, false), isLeafNullable(&.{meta}, &work, 0));
+        try testing.expectEqual(@as(?bool, false), isLeafNullable(&.{meta}, &work, 1));
+        try testing.expectEqual(@as(?bool, false), isLeafNullable(&.{meta}, &work, 2));
 
         // Stripping null_count stats (unknown nulls) must conservatively report nullable == true.
         var stripped_meta = meta;
@@ -4105,7 +4523,7 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMA
         stripped_cols[0].meta_data.?.statistics.?.null_count = null;
         stripped_rgs[0].columns.items = stripped_cols;
         stripped_meta.row_groups.items = stripped_rgs;
-        try testing.expectEqual(@as(?bool, true), isColumnNullable(&.{stripped_meta}, &work, 0));
+        try testing.expectEqual(@as(?bool, true), isLeafNullable(&.{stripped_meta}, &work, 0));
 
         // Exact parity between forced direct_hash_fold and default executor on OPTIONAL INT64 + DECIMAL SUM/AVG + overflow!
         const inputs = [_]types.Input{.{ .name = "le12_opt.parquet", .bytes = sink.buffer.items }};
@@ -4186,7 +4604,7 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMA
             .{ .file = 0, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} },
             .{ .file = 1, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} },
         };
-        try testing.expectEqual(@as(?bool, true), isColumnNullable(&metas, &work, 0));
+        try testing.expectEqual(@as(?bool, true), isLeafNullable(&metas, &work, 0));
 
         const inputs = [_]types.Input{
             .{ .name = "rg0.parquet", .bytes = s0.buffer.items },
@@ -4486,11 +4904,11 @@ test "direct_hash_fold: a footer that understates INT64 values costs a rerun on 
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
     };
     // The lying footers pick an i64 lane; the honest ones already pick i128.
-    const col_v: expr_ast.ColRef = .{ .col_idx = 1, .expr_type = .i64, .physical_type = .INT64 };
+    const val_v: ValueMeta = .{ .source = .{ .col = 1 }, .expr_type = .i64, .physical_type = .INT64 };
     const work = try a.alloc(WorkItem, 4);
     for (work, 0..) |*w, i| w.* = .{ .file = 0, .rg = i, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} };
-    try testing.expect(!laneIsWide(&.{lying}, work, col_v));
-    try testing.expect(laneIsWide(&.{honest}, work, col_v));
+    try testing.expect(!laneIsWide(&.{lying}, work, val_v));
+    try testing.expect(laneIsWide(&.{honest}, work, val_v));
     // A UINT64 past 2^63 under a lying footer would wrap negative in an i64 lane; it reruns instead.
     const big = [_]i64{-1};
     const reader: FastLaneReader = .{ .i64_plain = .{ .values = &big, .unsigned_64 = true } };
@@ -5139,3 +5557,418 @@ test "direct_hash_fold: unknown cache defaults match explicit defaults and DOUBL
         try testing.expectEqual(canonical_f64_cache_bytes, incumbentCacheBytes(true, workers));
     }
 }
+
+test "direct_hash_fold: classifyCall allowlist, ValueMeta helpers, R5b/R5c filter admission, and zero sentinel ColRef" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+    const expr_parser = @import("../expr/parser.zig");
+    const filter_parser = @import("../filter/parser.zig");
+
+    const n = 64;
+    const k = try aa.alloc(i64, n);
+    const v = try aa.alloc(i64, n);
+    const f = try aa.alloc(i64, n);
+    const d15 = try aa.alloc(i128, n);
+    const d30 = try aa.alloc(i128, n);
+    for (0..n) |i| {
+        k[i] = @intCast(i % 8);
+        v[i] = @intCast(i + 1);
+        f[i] = @intCast(i % 5);
+        d15[i] = @intCast((i % 10) * 100);
+        d30[i] = std.math.pow(i128, 10, 28) + @as(i128, @intCast(i));
+    }
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = v } } },
+        .{ .name = "f", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = f } } },
+        wideDecimal("d15", 15, 2),
+        wideDecimal("d30", 30, 2),
+    };
+    var cols_mut = cols;
+    cols_mut[3].col = .{ .i128 = .{ .values = d15 } };
+    cols_mut[4].col = .{ .i128 = .{ .values = d30 } };
+
+    var sink: streaming.MemorySink = .{ .arena = aa };
+    _ = try consumer.writeAggregateRows(aa, sink.sink(), &cols_mut, n, .SNAPPY, .{}, .{});
+    const meta = try metadata.open(aa, sink.buffer.items);
+
+    const calls_all = try expr_parser.parseAggList(
+        aa,
+        "count(*) FILTER (WHERE f > 1) AS cf, sum(v) FILTER (WHERE f > 1) AS sf, sum(v * 2) AS se, count(DISTINCT v) AS cd, approx_count_distinct(v) AS acd, quantile_cont(v, 0.5) AS qc, var_samp(v) AS vs, min_by(v, f) AS mb",
+        &meta,
+        null,
+    );
+    const plan: agg_plan.Plan = try .init(aa, .{
+        .filter = null,
+        .calls = calls_all,
+        .group_keys = null,
+    }, &.{meta}, .fromFlags(false, false));
+    const work = [_]WorkItem{.{
+        .file = 0,
+        .rg = 0,
+        .agg_start = 0,
+        .agg_len = calls_all.len,
+        .columns = plan.columns,
+        .accumulators = &.{},
+    }};
+
+    // count(*) FILTER -> filtered_count with null ValueMeta (zero sentinel ColRef).
+    const c_flt = classifyCall(&calls_all[0], &.{meta}, &work, &.{}, n, false).?;
+    try testing.expect(c_flt.val == null);
+    try testing.expect(c_flt.target == .filtered_count);
+    try testing.expect(c_flt.filter != null);
+
+    // Non-allowlisted / extended functions must decline deterministically in classifyCall.
+    for (3..calls_all.len) |ci| {
+        try testing.expect(classifyCall(&calls_all[ci], &.{meta}, &work, &.{}, n, false) == null);
+    }
+
+    // state = true, offset != 0, as_date = true must decline.
+    var bad_state = calls_all[1];
+    bad_state.state = true;
+    try testing.expect(classifyCall(&bad_state, &.{meta}, &work, &.{}, n, false) == null);
+    var bad_offset = calls_all[1];
+    bad_offset.offset = 5;
+    try testing.expect(classifyCall(&bad_offset, &.{meta}, &work, &.{}, n, false) == null);
+    var bad_as_date = calls_all[1];
+    bad_as_date.as_date = true;
+    try testing.expect(classifyCall(&bad_as_date, &.{meta}, &work, &.{}, n, false) == null);
+
+    // ValueMeta helpers on .col vs .expr.
+    const c_expr = classifyCall(&calls_all[2], &.{meta}, &work, &.{}, n, false).?;
+    const val_expr = c_expr.val.?;
+    try testing.expect(val_expr.source == .expr);
+    try testing.expectEqual(@as(?bool, true), isColumnNullable(val_expr, &.{meta}, &work));
+    try testing.expect(chunkStats(val_expr, &meta.row_groups.items[0], &meta, .corroborated).bounds == null);
+    try testing.expect(!laneIsWide(&.{meta}, &work, val_expr));
+
+    const val_d15 = valueMetaOf(.{ .col_ref = .{ .col_idx = 3, .physical_type = .FIXED_LEN_BYTE_ARRAY, .expr_type = .dec, .dec = .{ .precision = 15, .scale = 2 } } }, &.{meta}, &work).?;
+    const val_d30 = valueMetaOf(.{ .col_ref = .{ .col_idx = 4, .physical_type = .FIXED_LEN_BYTE_ARRAY, .expr_type = .dec, .dec = .{ .precision = 30, .scale = 2 } } }, &.{meta}, &work).?;
+    try testing.expect(!laneIsWide(&.{meta}, &work, val_d15));
+    try testing.expect(laneIsWide(&.{meta}, &work, val_d30));
+    try testing.expect(decimalSumFits(val_d15, 1000));
+    try testing.expect(!decimalSumFits(val_d30, 1_000_000_000));
+
+    // R5c: FILTER referencing a column not marked in work[i].columns.read/consumed must decline.
+    const short_read = try aa.dupe(bool, plan.columns.read);
+    short_read[2] = false;
+    var unmapped_work = work;
+    unmapped_work[0].columns.read = short_read;
+    try testing.expect(classifyCall(&calls_all[0], &.{meta}, &unmapped_work, &.{}, n, false) == null);
+
+    // R5b: FILTER referencing a virtual join payload column (or expr Fetch) must decline.
+    const payload_col = leafSchemaElem(&meta, 2);
+    const join_mock: join_lookup.Join = .{
+        .kind = .inner,
+        .build_name = "dim",
+        .key_name = "f",
+        .n = 1,
+        .keys = .{ .dense = .{ .lo = 0, .bits = &.{}, .rank = &.{} } },
+        .payloads = &.{.{ .name = "f_virt", .element = payload_col, .codes = .{ .identity = 0 }, .dict = .{ .i64 = &.{} } }},
+        .bytes = 0,
+        .virtual_base = 2,
+    };
+    const pubs = [_]*const join_lookup.Join{&join_mock};
+    try testing.expect(classifyCall(&calls_all[0], &.{meta}, &work, &pubs, n, false) == null);
+
+    // Also decline .expr FILTER with Fetch inside col_ref.
+    const fetch_fn_stub = struct {
+        fn get(_: *const anyopaque, _: usize, _: i64, _: Allocator) anyerror!?expr_ast.FetchValue {
+            return null;
+        }
+    };
+    const fetch_meta: expr_ast.Fetch = .{
+        .base = 0,
+        .ctx = @ptrCast(&join_mock),
+        .payload = 0,
+        .value = fetch_fn_stub.get,
+    };
+    var col_a: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64, .fetch = &fetch_meta } };
+    var col_b: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    var fetch_call = calls_all[0];
+    fetch_call.where = .{ .expr = .{ .op = .Eq, .left = &col_a, .right = &col_b } };
+    try testing.expect(classifyCall(&fetch_call, &.{meta}, &work, &.{}, n, false) == null);
+    _ = filter_parser;
+}
+
+test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, narrow/wide DECIMAL, temporals, f32, and DOUBLE DET" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const rows_per_rg = 256;
+    const n_rgs = 4;
+    const cols_empty = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "kn", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "u32v", .parquet_type = .INT32, .nullable = false, .converted_type = .UINT_32, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "u64v", .parquet_type = .INT64, .nullable = false, .converted_type = .UINT_64, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "f32v", .parquet_type = .FLOAT, .nullable = true, .col = .{ .f32 = .{ .values = &.{} } } },
+        .{ .name = "f64a", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{ .name = "f64b", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{ .name = "dec9", .parquet_type = .INT32, .nullable = true, .dec = .{ .precision = 9, .scale = 2 }, .col = .{ .i128 = .{ .values = &.{} } } },
+        .{ .name = "dec18", .parquet_type = .INT64, .nullable = true, .dec = .{ .precision = 18, .scale = 4 }, .col = .{ .i128 = .{ .values = &.{} } } },
+        .{ .name = "dec38", .parquet_type = .FIXED_LEN_BYTE_ARRAY, .type_length = 16, .nullable = true, .dec = .{ .precision = 38, .scale = 4 }, .col = .{ .i128 = .{ .values = &.{} } } },
+        .{ .name = "dt", .parquet_type = .INT32, .nullable = true, .converted_type = .DATE, .logical_type = .{ .DATE = .{} }, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "ts", .parquet_type = .INT64, .nullable = true, .converted_type = .TIMESTAMP_MICROS, .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } }, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "tstz", .parquet_type = .INT64, .nullable = true, .converted_type = .TIMESTAMP_MICROS, .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "tm", .parquet_type = .INT64, .nullable = true, .converted_type = .TIME_MICROS, .logical_type = .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } }, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "b", .parquet_type = .BOOLEAN, .nullable = true, .col = .{ .boolean = .{ .values = &.{} } } },
+        .{ .name = "denom", .parquet_type = .INT32, .nullable = false, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "flt", .parquet_type = .INT32, .nullable = true, .col = .{ .i32 = .{ .values = &.{} } } },
+    };
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    for (0..n_rgs) |rg| {
+        const k = try a.alloc(i64, rows_per_rg);
+        const kn = try a.alloc(i64, rows_per_rg);
+        const kn_def = try a.alloc(u32, rows_per_rg);
+        const s = try a.alloc([]const u8, rows_per_rg);
+        const s_def = try a.alloc(u32, rows_per_rg);
+        const v = try a.alloc(i64, rows_per_rg);
+        const v_def = try a.alloc(u32, rows_per_rg);
+        const u32v = try a.alloc(i32, rows_per_rg);
+        const u64v = try a.alloc(i64, rows_per_rg);
+        const f32v = try a.alloc(f32, rows_per_rg);
+        const f32_def = try a.alloc(u32, rows_per_rg);
+        const f64a = try a.alloc(f64, rows_per_rg);
+        const f64a_def = try a.alloc(u32, rows_per_rg);
+        const f64b = try a.alloc(f64, rows_per_rg);
+        const f64b_def = try a.alloc(u32, rows_per_rg);
+        const dec9 = try a.alloc(i128, rows_per_rg);
+        const dec9_def = try a.alloc(u32, rows_per_rg);
+        const dec18 = try a.alloc(i128, rows_per_rg);
+        const dec18_def = try a.alloc(u32, rows_per_rg);
+        const dec38 = try a.alloc(i128, rows_per_rg);
+        const dec38_def = try a.alloc(u32, rows_per_rg);
+        const dt = try a.alloc(i32, rows_per_rg);
+        const dt_def = try a.alloc(u32, rows_per_rg);
+        const ts = try a.alloc(i64, rows_per_rg);
+        const ts_def = try a.alloc(u32, rows_per_rg);
+        const tstz = try a.alloc(i64, rows_per_rg);
+        const tstz_def = try a.alloc(u32, rows_per_rg);
+        const tm = try a.alloc(i64, rows_per_rg);
+        const tm_def = try a.alloc(u32, rows_per_rg);
+        const b = try a.alloc(bool, rows_per_rg);
+        const b_def = try a.alloc(u32, rows_per_rg);
+        const denom = try a.alloc(i32, rows_per_rg);
+        const flt = try a.alloc(i32, rows_per_rg);
+        const flt_def = try a.alloc(u32, rows_per_rg);
+
+        for (0..rows_per_rg) |j| {
+            const i = rg * rows_per_rg + j;
+            const g = i % 10;
+            k[j] = @intCast(g);
+            kn[j] = @intCast(g);
+            kn_def[j] = @intFromBool(g != 9);
+            s[j] = try std.fmt.allocPrint(a, "grp-{d}", .{g});
+            s_def[j] = @intFromBool(g != 9);
+            v[j] = @as(i64, @intCast((i * 17) % 100)) - 30;
+            v_def[j] = @intFromBool(i % 7 != 0);
+            u32v[j] = @bitCast(@as(u32, 0x8000_0000 + @as(u32, @intCast(i % 50))));
+            u64v[j] = @bitCast(@as(u64, 0x8000_0000_0000_0001 + (i % 19)));
+            f32v[j] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 41)) - 20)) * 0.25;
+            f32_def[j] = @intFromBool(i % 11 != 0);
+            f64a[j] = switch (i % 6) {
+                0 => 1e16,
+                1 => 1.0,
+                2 => -1e16,
+                3 => 2.5,
+                4 => -0.0,
+                else => @as(f64, @floatFromInt(i % 37)) * 0.125,
+            };
+            f64a_def[j] = @intFromBool(i % 13 != 0);
+            f64b[j] = @as(f64, @floatFromInt(@as(i64, @intCast(i % 53)) - 20)) * 0.5;
+            f64b_def[j] = @intFromBool(i % 9 != 0);
+            dec9[j] = @as(i128, @intCast((i % 200))) - 50;
+            dec9_def[j] = @intFromBool(i % 5 != 0);
+            dec18[j] = @as(i128, @intCast((i % 5000))) * 10 - 10000;
+            dec18_def[j] = @intFromBool(i % 6 != 0);
+            dec38[j] = @as(i128, @intCast(i % 900)) * 100;
+            dec38_def[j] = @intFromBool(i % 4 != 0);
+            dt[j] = @intCast(19000 + (i % 60));
+            dt_def[j] = @intFromBool(i % 8 != 0);
+            ts[j] = 1_700_000_000_000_000 + @as(i64, @intCast(i % 100)) * 1_000_000;
+            ts_def[j] = @intFromBool(i % 12 != 0);
+            tstz[j] = 1_700_000_000_000_000 + @as(i64, @intCast(i % 70)) * 1_000_000;
+            tstz_def[j] = @intFromBool(i % 14 != 0);
+            tm[j] = @intCast((i % 50) * 1_000_000);
+            tm_def[j] = @intFromBool(i % 10 != 0);
+            b[j] = (i % 3) == 0;
+            b_def[j] = @intFromBool(i % 7 != 0);
+            // Group 0 has flt == 0 everywhere; denom is 0 when flt == 0 so FILTER (WHERE denom <> 0) never divides by 0!
+            denom[j] = if (g == 0 or (i % 4 == 0)) 0 else @intCast(1 + (i % 5));
+            flt[j] = if (g == 0) 0 else @intCast((i % 5));
+            flt_def[j] = @intFromBool(g == 0 or (i % 3 != 0));
+        }
+        var cols = cols_empty;
+        cols[0].col = .{ .i64 = .{ .values = k } };
+        cols[1].col = .{ .i64 = .{ .values = kn, .def_levels = kn_def, .max_def = 1 } };
+        cols[2].col = .{ .string = .{ .values = s, .def_levels = s_def, .max_def = 1 } };
+        cols[3].col = .{ .i64 = .{ .values = v, .def_levels = v_def, .max_def = 1 } };
+        cols[4].col = .{ .i32 = .{ .values = u32v } };
+        cols[5].col = .{ .i64 = .{ .values = u64v } };
+        cols[6].col = .{ .f32 = .{ .values = f32v, .def_levels = f32_def, .max_def = 1 } };
+        cols[7].col = .{ .f64 = .{ .values = f64a, .def_levels = f64a_def, .max_def = 1 } };
+        cols[8].col = .{ .f64 = .{ .values = f64b, .def_levels = f64b_def, .max_def = 1 } };
+        cols[9].col = .{ .i128 = .{ .values = dec9, .def_levels = dec9_def, .max_def = 1 } };
+        cols[10].col = .{ .i128 = .{ .values = dec18, .def_levels = dec18_def, .max_def = 1 } };
+        cols[11].col = .{ .i128 = .{ .values = dec38, .def_levels = dec38_def, .max_def = 1 } };
+        cols[12].col = .{ .i32 = .{ .values = dt, .def_levels = dt_def, .max_def = 1 } };
+        cols[13].col = .{ .i64 = .{ .values = ts, .def_levels = ts_def, .max_def = 1 } };
+        cols[14].col = .{ .i64 = .{ .values = tstz, .def_levels = tstz_def, .max_def = 1 } };
+        cols[15].col = .{ .i64 = .{ .values = tm, .def_levels = tm_def, .max_def = 1 } };
+        cols[16].col = .{ .boolean = .{ .values = b, .def_levels = b_def, .max_def = 1 } };
+        cols[17].col = .{ .i32 = .{ .values = denom } };
+        cols[18].col = .{ .i32 = .{ .values = flt, .def_levels = flt_def, .max_def = 1 } };
+        try file.append(&cols, rows_per_rg, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols_empty);
+    const inputs = [_]types.Input{.{ .name = "w5-matrix.parquet", .bytes = sink.buffer.items }};
+
+    const Case = struct {
+        agg: []const u8,
+        group: []const u8 = "kn",
+        where: ?[]const u8 = null,
+        expect_direct: bool = true,
+        expect_f64: bool = false,
+    };
+    const cases = [_]Case{
+        // g/hi_6aggs mix4 closure (dec18 + f64 + f64b).
+        .{
+            .agg = "count(*) AS c, sum(f64a) AS sf, avg(f64b) AS af, min(f64a) AS mn, max(f64b) AS mx, sum(dec18) AS sd",
+            .group = "k",
+            .expect_direct = true,
+            .expect_f64 = true,
+        },
+        // Native FILTER semantics: count(*), count(v), sum/avg/min/max, NULL predicates, group 0 all-false.
+        .{
+            .agg = "count(*) AS tot, count(*) FILTER (WHERE flt > 1) AS cf, count(v) FILTER (WHERE flt > 1) AS cv, sum(v) FILTER (WHERE flt > 1) AS sv, avg(v) FILTER (WHERE flt > 1) AS av, min(v) FILTER (WHERE flt > 1) AS mn, max(v) FILTER (WHERE flt > 1) AS mx",
+            .group = "kn",
+            .expect_direct = true,
+        },
+        // Compound .expr + FILTER (no div-by-zero on filtered-out rows), outer WHERE interaction.
+        .{
+            .agg = "sum(100 // denom) FILTER (WHERE denom <> 0) AS sdiv, count(*) FILTER (WHERE denom > 1) AS cd",
+            .group = "kn",
+            .where = "k <> 5",
+            .expect_direct = true,
+        },
+        // V1: unsigned WITH FILTER declines cleanly with exact parity.
+        .{ .agg = "count(*) AS c, sum(u64v) FILTER (WHERE flt > 1) AS su64", .group = "k", .expect_direct = false },
+        .{ .agg = "sum(u32v) FILTER (WHERE flt > 1) AS su32", .group = "k", .expect_direct = false },
+        // V1: unfiltered unsigned preserves existing routes (u64 sum + u32 sum/max fold; u64 min/max decline).
+        .{ .agg = "count(*) AS c, sum(u64v) AS su64", .group = "k", .expect_direct = true },
+        .{ .agg = "sum(u32v) AS su32, max(u32v) AS xu32", .group = "k", .expect_direct = true },
+        .{ .agg = "min(u64v) AS mu64, max(u64v) AS xu64", .group = "k", .expect_direct = false },
+        // DECIMAL(9,2) and DECIMAL(18,4) + FILTER fold; DECIMAL(38,4) + FILTER declines cleanly.
+        .{ .agg = "sum(dec9) FILTER (WHERE flt > 0) AS s9, avg(dec18) FILTER (WHERE flt > 1) AS a18", .group = "kn", .expect_direct = true },
+        .{ .agg = "sum(dec38) FILTER (WHERE flt > 0) AS s38", .group = "kn", .expect_direct = false },
+        // Temporal DATE/TIMESTAMP/TIMESTAMPTZ and FLOAT32 + FILTER fold; TIME, BOOLEAN, VARCHAR min/max + FILTER decline.
+        .{ .agg = "min(dt) FILTER (WHERE flt > 0) AS mdt, max(ts) FILTER (WHERE flt > 0) AS xts, min(tstz) FILTER (WHERE flt > 0) AS mtz, min(f32v) FILTER (WHERE flt > 0) AS mf32, max(f32v) FILTER (WHERE flt > 0) AS xf32", .group = "kn", .expect_direct = true },
+        .{ .agg = "min(tm) FILTER (WHERE flt > 0) AS mtm", .group = "kn", .expect_direct = false },
+        .{ .agg = "min(b) FILTER (WHERE flt > 0) AS mb", .group = "kn", .expect_direct = false },
+        .{ .agg = "min(s) FILTER (WHERE flt > 0) AS ms", .group = "kn", .expect_direct = false },
+        // String key + DOUBLE + FILTER + dec18.
+        .{ .agg = "count(*) FILTER (WHERE flt > 0) AS cf, sum(f64a) FILTER (WHERE flt > 1) AS sf, sum(dec18) FILTER (WHERE flt > 1) AS sd", .group = "s", .expect_direct = true, .expect_f64 = true },
+    };
+
+    for (cases) |tc| {
+        for ([_]usize{ 1, 4 }) |jobs| {
+            var base: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = tc.agg,
+                .group_by = tc.group,
+                .filter = tc.where,
+                .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+                .parallelism = jobs,
+                .min_bytes_per_worker = 1,
+                .direct_hash_fold = .off,
+            };
+            var want = try scan_execute.runMultiAggregate(gpa, a, base);
+            defer freeResult(want);
+            try want.output.applyResultOrder(gpa, base.result_order);
+
+            base.direct_hash_fold = .force;
+            var got = try scan_execute.runMultiAggregate(gpa, a, base);
+            defer freeResult(got);
+            try got.output.applyResultOrder(gpa, base.result_order);
+
+            try testing.expectEqual(tc.expect_direct, got.timings.core.paths.has(.direct_hash_fold));
+            if (tc.expect_f64) try testing.expect(got.timings.core.paths.has(.direct_hash_fold_f64));
+            try expectSameAnswer(want, got);
+        }
+    }
+
+    // Check specKind == .mix4 explicitly for g/hi_6aggs.
+    {
+        const expr_parser = @import("../expr/parser.zig");
+        const meta = try metadata.open(a, sink.buffer.items);
+        const hi_calls = try expr_parser.parseAggList(a, "count(*) AS c, sum(f64a) AS sf, avg(f64b) AS af, min(f64a) AS mn, max(f64b) AS mx, sum(dec18) AS sd", &meta, null);
+        const hi_keys = try expr_parser.parseGroupByOf(a, "k", &meta, null, &.{});
+        var keys_buf = [_]expr_ast.Expr{hi_keys[0].expr};
+        var out_buf: [7]BoundOutputColumn = undefined;
+        out_buf[0] = .{ .source = .{ .key = 0 }, .name = "k" };
+        for (hi_calls, 0..) |c, ci| out_buf[1 + ci] = .{ .source = .{ .agg = ci }, .name = c.alias };
+        const plan: agg_plan.Plan = try .init(a, .{ .filter = null, .calls = hi_calls, .group_keys = &keys_buf }, &.{meta}, .fromFlags(false, false));
+        const work = try a.alloc(WorkItem, n_rgs);
+        for (work, 0..) |*w, ri| w.* = .{ .file = 0, .rg = ri, .agg_start = 0, .agg_len = hi_calls.len, .columns = plan.columns, .accumulators = &.{} };
+        const layout = (try admit(a, .{ .inputs = &inputs, .aggregate = "", .group_by = "k" }, &.{meta}, &plan, work, hi_calls, &keys_buf, &out_buf)).?;
+        try testing.expectEqual(SpecKind.mix4, specKind(&layout));
+    }
+
+    // DOUBLE bit-exact determinism under FILTER across -j 1/4/16 and 5 cache profiles.
+    {
+        const det_profiles = [_]?hw.Cpu{
+            null,
+            .{},
+            .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 } },
+            hw.test_x86_typical,
+            .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 1 }, .l3 = .{ .bytes = 64 << 20 } },
+        };
+        defer hw.test_cpu = null;
+        var ref_bits: ?[]u64 = null;
+        defer if (ref_bits) |rb| gpa.free(rb);
+
+        for (det_profiles) |prof_cpu| {
+            hw.test_cpu = prof_cpu;
+            for ([_]usize{ 1, 4, 16 }) |jobs| {
+                const q: MultiAggArgs = .{
+                    .inputs = &inputs,
+                    .aggregate = "count(*) AS c, sum(f64a) FILTER (WHERE flt > 1) AS sf, avg(f64b) FILTER (WHERE flt > 1) AS af, sum(dec18) FILTER (WHERE flt > 1) AS sd",
+                    .group_by = "k",
+                    .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+                    .parallelism = jobs,
+                    .min_bytes_per_worker = 1,
+                    .direct_hash_fold = .force,
+                };
+                var res = try scan_execute.runMultiAggregate(gpa, a, q);
+                defer freeResult(res);
+                try res.output.applyResultOrder(gpa, q.result_order);
+                try testing.expect(res.timings.core.paths.has(.direct_hash_fold_f64));
+                const rows = res.output.group_rows.?;
+                const bits = try gpa.alloc(u64, rows.len * 2);
+                for (rows, 0..) |row, ri| {
+                    bits[ri * 2 + 0] = if (row[2] == .f) @bitCast(row[2].f) else 0x7ff8_0000_0000_0000;
+                    bits[ri * 2 + 1] = if (row[3] == .f) @bitCast(row[3].f) else 0x7ff8_0000_0000_0000;
+                }
+                if (ref_bits) |want_b| {
+                    defer gpa.free(bits);
+                    try testing.expectEqualSlices(u64, want_b, bits);
+                } else {
+                    ref_bits = bits;
+                }
+            }
+        }
+    }
+}
+

@@ -2385,7 +2385,12 @@ pub fn run(
     return out;
 }
 
+// Note: `execute.zig` sets `.direct_hash_fold` taken on null/overrun so `narrowed()` retries at most once
+// on general budget overruns, while intentional internal/replay retries (`LaneOverflow` -> `direct_fold_wide`,
+// and float-fold `-j > 1` serial fallback -> `direct_fold_serial`) can run a deterministic second pass.
 var test_run_attempts: std.atomic.Value(usize) = .init(0);
+// Test-only counter: number of times Phase-2b `drawExact(answer_charge)` refused at runtime.
+var test_answer_draw_failed: std.atomic.Value(usize) = .init(0);
 
 fn runCharged(
     gpa: std.mem.Allocator,
@@ -2551,6 +2556,7 @@ fn runCharged(
             row_src.result_width = 0;
             if (ledger.drawExact(bytes)) |charge| break :blk charge;
         }
+        if (@import("builtin").is_test) _ = test_answer_draw_failed.fetchAdd(1, .monotonic);
         return error.ExceededMemoryBudget;
     };
 
@@ -3027,6 +3033,7 @@ fn estimateLivePeakBytes(
     args: MultiAggArgs,
     est_sel: u64,
     ndv_hi: u64,
+    ndv_proven: bool,
     local_groups_per_row: f64,
     eff_workers: usize,
     merge_req_workers: usize,
@@ -3076,8 +3083,11 @@ fn estimateLivePeakBytes(
     const decode_headroom: u64 = @as(u64, eff_workers) *| @max(2 << 20, decode);
 
     // Phase 2 surviving groups & full phase envelope:
-    // Phase 1 scan -> Phase 2a merge tables & partial release -> Phase 2 emit -> Phase 2 sort -> Phase 2b answer build.
+    // For LIMIT/top-K or proven NDV upper bounds, price full Phase 2a/emit/sort/2b output. For un-limited queries
+    // without a proven NDV bound, admit on the Phase-1/merge envelope and let Phase 2b `drawExact(answer_charge)`
+    // decide against the exact group count at runtime (the taken bit sends a failed draw cleanly to the incumbent).
     const est_groups: u64 = @min(est_partials, ndv_hi);
+    const full_envelope = layout.keep_limit != null or ndv_proven;
     const n_kept: u64 = if (layout.keep_limit) |k| @min(est_groups, k) else est_groups;
     const merge_workers: u64 = @min(@as(u64, @max(1, merge_req_workers)), n_parts);
     const est_part_groups: u64 = std.math.divCeil(u64, est_groups, @max(1, n_parts)) catch est_groups;
@@ -3091,10 +3101,16 @@ fn estimateLivePeakBytes(
         layout.key_stride_fixed
     else
         @intFromFloat(@ceil(keys.out));
-    const part_groups_bytes: u64 = if (layout.keep_limit == null) est_groups *| entry_bytes else 0;
+    const part_groups_bytes: u64 = if (layout.keep_limit == null and full_envelope) est_groups *| entry_bytes else 0;
 
     const phase1_peak: u64 = worker_tables_bytes +| partials_bytes +| decode_headroom;
     const phase2a_peak: u64 = worker_tables_bytes +| partials_bytes +| merge_tables_bytes +| part_groups_bytes;
+    if (!full_envelope) {
+        return .{
+            .peak = @max(phase1_peak, phase2a_peak),
+            .answer = 0,
+        };
+    }
     const spills_retained: u64 = if (sizes.spills) (worker_tables_bytes +| partials_bytes) else 0;
     const kept_entries: u64 = if (layout.keep_limit) |k| (2 *| @as(u64, k) *| entry_bytes) else part_groups_bytes;
     const out_struct_bytes: u64 = n_kept *| (@sizeOf(MergedSlot) +| @as(u64, layout.calls.len) *| @sizeOf(expr_agg.Accumulator) +| key_out);
@@ -3238,6 +3254,7 @@ pub fn selectForAuto(
         return dec;
     }
     const state_workers = incumbentWorkers(dec.is_f64, eff_workers);
+    const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
     // The groups one incumbent worker keeps hot: a join-published dictionary, or the dense domain, or its own merge
@@ -3265,7 +3282,7 @@ pub fn selectForAuto(
     const incumbent_state = incumbentBytes(scan_plan, &layout);
     const outputs = outputs_opt orelse return dec;
     const decode = decodeBytes(metas, work);
-    const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
+    const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
     dec.est_live_peak = min_peak.peak;
     if (!peakFits(min_peak, avail, incumbent_state)) {
         dec.reason = "insufficient_headroom";
@@ -3281,7 +3298,7 @@ pub fn selectForAuto(
     } else true;
     const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (!dense_active and !str_key and readable) {
-        const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, 1.0, peak_workers, peak_merge_workers, work.len, decode, .{});
+        const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 1.0, peak_workers, peak_merge_workers, work.len, decode, .{});
         if (peakFits(worst, avail, incumbent_state)) {
             dec.est_live_peak = worst.peak;
             dec.use_direct = true;
@@ -3333,7 +3350,7 @@ pub fn selectForAuto(
     }
 
     // Full live-peak funding check (worker tables + partitions + partials + merge peak), as `peakFits` funds it.
-    const est_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, lg, peak_workers, peak_merge_workers, work.len, decode, .{
+    const est_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, lg, peak_workers, peak_merge_workers, work.len, decode, .{
         .spill = @as(f64, @floatFromInt(stats.spill_bytes)) / sampled,
         .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
     });
@@ -3994,7 +4011,7 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     args.ledger = &probe;
     const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
     const worst_layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
-    const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
+    const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
     const worst_table = worst -| worst_est.answer;
     // Only a plain table spends what `group_bytes` prices; a sketch's few cells keep the margin.
     const Margin = struct { incumbent: ?u64, reason: []const u8, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
@@ -4879,6 +4896,7 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                     args,
                     total_rows,
                     total_rows,
+                    mode != .limit20,
                     0.5,
                     eff_workers,
                     jobs,
@@ -5001,4 +5019,100 @@ test "direct_hash_fold: runtime budget overrun runs fold at most once across nar
         }
         try testing.expectEqual(@as(usize, 1), attempts);
     }
+}
+
+test "direct_hash_fold: no-LIMIT Phase-2b answer draw refusal falls back to incumbent with identical answer" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rgs = 16;
+    const rg_rows = 4096;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v1", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v2", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v3", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v4", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v5", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+    };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    for (0..n_rgs) |ri| {
+        const k = try a.alloc(i64, rg_rows);
+        const v1 = try a.alloc(i64, rg_rows);
+        const v2 = try a.alloc(i64, rg_rows);
+        const v3 = try a.alloc(i64, rg_rows);
+        const v4 = try a.alloc(i64, rg_rows);
+        const v5 = try a.alloc(i64, rg_rows);
+        for (0..rg_rows) |j| {
+            const idx = ri * rg_rows + j;
+            k[j] = @intCast((idx *% 2654435761) % 32768);
+            v1[j] = @intCast(idx % 97);
+            v2[j] = @intCast(idx % 53);
+            v3[j] = @intCast(idx % 41);
+            v4[j] = @intCast(idx % 29);
+            v5[j] = @intCast(idx % 19);
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k } };
+        cols[1].col = .{ .i64 = .{ .values = v1 } };
+        cols[2].col = .{ .i64 = .{ .values = v2 } };
+        cols[3].col = .{ .i64 = .{ .values = v3 } };
+        cols[4].col = .{ .i64 = .{ .values = v4 } };
+        cols[5].col = .{ .i64 = .{ .values = v5 } };
+        try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+
+    const inputs = [_]types.Input{.{ .name = "phase2b.parquet", .bytes = sink.buffer.items }};
+    const base_args: MultiAggArgs = .{
+        .inputs = &inputs,
+        .aggregate = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v5) AS m5",
+        .group_by = "k",
+        .parallelism = 2,
+        .typed_answer = false,
+        .direct_hash_fold = .off,
+    };
+    var want = try scan_execute.runMultiAggregate(gpa, a, base_args);
+    defer freeResult(want);
+    try want.output.applyResultOrder(gpa, .{ .keys = &.{.{ .column = 0, .descending = false }} });
+
+    // Sweep upward until `drawExact(answer_charge)` fails on Phase 2b and the taken bit falls back
+    // cleanly to the incumbent with the exact same answer.
+    var saw_phase2b_fallback = false;
+    var step: usize = 0;
+    while (step < 48) : (step += 1) {
+        const lim = (12 << 20) + step * (512 << 10);
+        var budget: core_memory.SharedBudget = .{ .limit = lim };
+        var args = base_args;
+        args.direct_hash_fold = .force;
+        args.max_memory = budget.limit;
+        args.ledger = &budget;
+        test_run_attempts.store(0, .monotonic);
+        test_answer_draw_failed.store(0, .monotonic);
+
+        const res = scan_execute.runMultiAggregate(gpa, a, args);
+        if (res) |ok| {
+            var owned = ok;
+            const took_fold = owned.timings.core.paths.has(.direct_hash_fold);
+            try owned.output.applyResultOrder(gpa, .{ .keys = &.{.{ .column = 0, .descending = false }} });
+            try expectSameAnswer(want, owned);
+            freeResult(owned);
+            budget.release(budget.used.load(.monotonic));
+            try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            if (!took_fold and test_answer_draw_failed.load(.monotonic) == 1) {
+                try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
+                saw_phase2b_fallback = true;
+                break;
+            }
+        } else |e| {
+            try testing.expectEqual(error.ExceededMemoryBudget, e);
+            try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        }
+    }
+    try testing.expect(saw_phase2b_fallback);
 }

@@ -1577,3 +1577,182 @@ test "an ordered cut keeps what the stable full sort's first OFFSET + LIMIT rows
         try std.testing.expectEqual(@as(usize, 1 << 30), ledger.available());
     };
 }
+
+/// A 16-row-group INT64 (k, x) parquet in memory: 64 keys, 127 values, so every worker has a row group.
+fn testPairFixture(a: std.mem.Allocator) !struct { bytes: []const u8, meta: schema.FileMetaData } {
+    const k = try a.alloc(i64, 4096);
+    const x = try a.alloc(i64, 4096);
+    for (k, x, 0..) |*key, *value, i| {
+        key.* = (1 << 40) + @as(i64, @intCast(i / 64));
+        value.* = @intCast(i % 127);
+    }
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "x", .col = .{ .i64 = .{ .values = x } }, .parquet_type = .INT64, .nullable = false },
+    };
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, @intCast(k.len), .SNAPPY, .{}, .{});
+    var meta = try @import("../parquet/metadata.zig").open(a, sink.buffer.items);
+    const rgs = try a.alloc(schema.RowGroup, 16);
+    @memset(rgs, meta.row_groups.items[0]);
+    meta.row_groups.items = rgs;
+    meta.num_rows *= 16;
+    return .{ .bytes = sink.buffer.items, .meta = meta };
+}
+
+fn testPairArgs(input: *const [1]scan_types.Input, meta: *const [1]schema.FileMetaData, parallelism: usize, max_memory: usize, limit: ?u64) MultiAggArgs {
+    return .{
+        .inputs = input,
+        .metas = meta,
+        .aggregate = "count(*) AS c, count(DISTINCT x) AS d",
+        .group_by = "k",
+        .max_memory = max_memory,
+        .parallelism = parallelism,
+        .min_bytes_per_worker = 1,
+        .integer_records_min_rows = 1,
+        .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = limit },
+        .distinct_pairs = .on,
+        .grouped_distinct_bitmap = .off,
+    };
+}
+
+/// The pair owner's reservation when the explanation chose it.
+fn testPairQuote(ex: @import("plan_types.zig").AggregateExplanation) ?usize {
+    const r = ex.record_path orelse return null;
+    return if (r.layout == .pair_distinct) r.reservation else null;
+}
+
+/// The least `max_memory` at which the explanation chooses the pair owner, bisected up to 256 MiB.
+fn testPairLeastBudget(gpa: std.mem.Allocator, a: std.mem.Allocator, args: MultiAggArgs) !?usize {
+    const execute = @import("execute.zig");
+    var probe = args;
+    var hi: usize = 256 << 20;
+    probe.max_memory = hi;
+    if (testPairQuote(try execute.explainAggregate(gpa, a, probe)) == null) return null;
+    var lo: usize = 0;
+    while (hi - lo > 1) {
+        probe.max_memory = lo + (hi - lo) / 2;
+        if (testPairQuote(try execute.explainAggregate(gpa, a, probe)) != null) hi = probe.max_memory else lo = probe.max_memory;
+    }
+    return hi;
+}
+
+test "pair quote admits against the ledger's available bytes, not max_memory" {
+    // W7 bug 1: the pair owner priced its peak against `args.max_memory`, which a query's ledger can have lent
+    // elsewhere (input, program, a peer stage). Every other admission compares `ledger.available()`.
+    const execute = @import("execute.zig");
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try testPairFixture(a);
+    const input = [1]scan_types.Input{.{ .name = "pair-ledger", .bytes = f.bytes }};
+    const meta = [1]schema.FileMetaData{f.meta};
+    var args = testPairArgs(&input, &meta, 1, 256 << 20, 10);
+    const least = (try testPairLeastBudget(gpa, a, args)) orelse return error.TestUnexpectedResult;
+    var want = try execute.runMultiAggregate(gpa, a, args);
+    defer want.deinit(gpa);
+    try std.testing.expect(want.distinct_pairs);
+    try want.output.applyResultOrder(gpa, args.result_order);
+
+    // The ledger has lent all but `least - 1` bytes elsewhere; max_memory still reads 256 MiB.
+    var ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
+    ledger.force(args.max_memory - (least - 1));
+    args.ledger = &ledger;
+    try std.testing.expectEqual(null, testPairQuote(try execute.explainAggregate(gpa, a, args)));
+    {
+        var got = try execute.runMultiAggregate(gpa, a, args);
+        defer got.deinit(gpa);
+        try std.testing.expect(!got.distinct_pairs);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+    }
+    // With room again, the same ledger admits and answers on the pair owner.
+    ledger.release(1 << 20);
+    try std.testing.expect(testPairQuote(try execute.explainAggregate(gpa, a, args)) != null);
+    var got = try execute.runMultiAggregate(gpa, a, args);
+    defer got.deinit(gpa);
+    try std.testing.expect(got.distinct_pairs);
+    try got.output.applyResultOrder(gpa, args.result_order);
+    try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+}
+
+test "pair quote at LIMIT 0 prices and builds no rows" {
+    // W7 bug 2: a cut of OFFSET + LIMIT == 0 fell through to the full answer, pricing and building every group's
+    // row for the result order to drop. The engine answers LIMIT 0 from the footer, so this pins the core alone.
+    const execute = @import("execute.zig");
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try testPairFixture(a);
+    const input = [1]scan_types.Input{.{ .name = "pair-limit-zero", .bytes = f.bytes }};
+    const meta = [1]schema.FileMetaData{f.meta};
+    // By key, by count(*) and by the distinct count, each descending; OFFSET 0 and 3.
+    const orders = [_][]const expr_ast.OrderKey{
+        &.{.{ .column = 0, .descending = true }},
+        &.{.{ .column = 1, .descending = true }},
+        &.{.{ .column = 2, .descending = true }},
+    };
+    for (orders) |keys| for ([_]u64{ 0, 3 }) |offset| {
+        errdefer std.debug.print("ORDER BY column {d} DESC LIMIT 0 OFFSET {d}\n", .{ keys[0].column, offset });
+        var args = testPairArgs(&input, &meta, 1, 256 << 20, 1);
+        args.result_order = .{ .keys = keys, .limit = 1, .offset = offset };
+        const one = testPairQuote(try execute.explainAggregate(gpa, a, args)) orelse return error.TestUnexpectedResult;
+        args.result_order.limit = 0;
+        // Priced at no more than LIMIT 1: no full answer's rows.
+        if (testPairQuote(try execute.explainAggregate(gpa, a, args))) |zero| if (zero > one) {
+            std.debug.print("LIMIT 0 quotes {d} bytes, LIMIT 1 {d}\n", .{ zero, one });
+            return error.TestUnexpectedResult;
+        };
+        var got = try execute.runMultiAggregate(gpa, a, args);
+        defer got.deinit(gpa);
+        // Before the result order trims anything, the pair owner kept no more than OFFSET + LIMIT groups.
+        if (got.distinct_pairs and got.output.rowCount() > offset) {
+            std.debug.print("the pair owner built {d} rows\n", .{got.output.rowCount()});
+            return error.TestUnexpectedResult;
+        }
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try std.testing.expectEqual(@as(usize, 0), got.output.rowCount());
+    };
+}
+
+test "pair quote steps funded workers down so its answering budget is the same at every -j" {
+    // W7 bug 4: the reservation grows with workers (stacks, cache entries, tail blocks, frontiers, per-worker
+    // results), so a budget -j1 answers in was declined at -j16. Stepping the funded workers down (w, (w+1)/2, ... 1)
+    // before declining makes the least answering budget -j independent (DET-MEM).
+    const execute = @import("execute.zig");
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try testPairFixture(a);
+    const input = [1]scan_types.Input{.{ .name = "pair-step-down", .bytes = f.bytes }};
+    const meta = [1]schema.FileMetaData{f.meta};
+    for ([_]?u64{ 10, null }) |limit| {
+        errdefer std.debug.print("ORDER BY k DESC LIMIT {?d}\n", .{limit});
+        // Sized so more workers cost more, or this pins nothing.
+        const one = testPairQuote(try execute.explainAggregate(gpa, a, testPairArgs(&input, &meta, 1, 256 << 20, limit))) orelse
+            return error.TestUnexpectedResult;
+        const wide = testPairQuote(try execute.explainAggregate(gpa, a, testPairArgs(&input, &meta, 16, 256 << 20, limit))) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expect(wide > one);
+        const least = (try testPairLeastBudget(gpa, a, testPairArgs(&input, &meta, 1, 0, limit))) orelse
+            return error.TestUnexpectedResult;
+        var want = try execute.runMultiAggregate(gpa, a, testPairArgs(&input, &meta, 1, least, limit));
+        defer want.deinit(gpa);
+        try std.testing.expect(want.distinct_pairs);
+        try want.output.applyResultOrder(gpa, testPairArgs(&input, &meta, 1, least, limit).result_order);
+        for ([_]usize{ 2, 4, 16 }) |j| {
+            errdefer std.debug.print("-j{d}\n", .{j});
+            const args = testPairArgs(&input, &meta, j, least, limit);
+            try std.testing.expectEqual(least, (try testPairLeastBudget(gpa, a, args)).?);
+            // And at that budget it answers on the pair owner, as -j1 did.
+            var got = try execute.runMultiAggregate(gpa, a, args);
+            defer got.deinit(gpa);
+            try std.testing.expect(got.distinct_pairs);
+            try got.output.applyResultOrder(gpa, args.result_order);
+            try std.testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+        }
+    }
+}

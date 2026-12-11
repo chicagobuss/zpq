@@ -3448,6 +3448,54 @@ test "DISTINCT pair companions' quote covers the live peak" {
     }
 }
 
+test "an uncut DISTINCT pair answer holds no per-group bytes its ledger does not" {
+    // The scratch arena's slack below follows the pack buffers, sized from the host's L2: pin it.
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
+    const gpa = testing.allocator;
+    const bytes = (try loadFixture("ci/fixtures/parquet/topn_descending.parquet")) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const meta = try metadata.open(held.allocator(), bytes);
+    // 100,000 groups of one row each, no order: every group is kept, slotted and sorted by first appearance.
+    for ([_]usize{ 1, 4 }) |workers| {
+        var ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+        const args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "uncut-slots", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "k",
+            .aggregate = "count(*) AS c,count(DISTINCT k) AS d",
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .max_memory = ledger.limit,
+            .ledger = &ledger,
+        };
+        var live: LivePeak = .{ .child = gpa };
+        {
+            var trial = std.heap.ArenaAllocator.init(live.allocator());
+            defer trial.deinit();
+            var got = try prepareAggregate(live.allocator(), trial.allocator(), args, false);
+            defer got.deinit(live.allocator());
+            try testing.expect(pairAnswered(got));
+            try testing.expectEqual(@as(usize, 100_000), got.output.rowCount());
+        }
+        // Off the ledger by design, and the same at any group count: the planner's allocations, and the scratch arena's
+        // node slack past the requests its prepaid draw counts. A byte a group would be 100 KB.
+        const slack = 64 << 10;
+        errdefer std.debug.print("workers={d} live_peak={d} ledger_peak={d}\n", .{
+            workers,
+            live.peak.load(.monotonic),
+            ledger.peak.load(.monotonic),
+        });
+        try testing.expect(live.peak.load(.monotonic) <= ledger.peak.load(.monotonic) + slack);
+    }
+}
+
 test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explicit defaults on shared_strings" {
     const saved_cpu = hw.test_cpu;
     defer hw.test_cpu = saved_cpu;

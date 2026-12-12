@@ -168,6 +168,7 @@ pub const AggregateExplanation = struct {
 
     pub fn strategyName(self: AggregateExplanation) []const u8 {
         if (self.record_path) |r| if (r.layout == .shared_string_table) return "shared_string_table";
+        if (self.direct_hash_fold) |f| if (f.admitted) return "direct_hash_fold";
         return if (self.dense) "dense" else @tagName(self.plan.dispatch.strategy);
     }
 };

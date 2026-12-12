@@ -1082,7 +1082,9 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
     // The paths the plan commits to before reading a row group (`path_registry`); the rest are chosen per row group
     // and named by `--summary=json`.
     var planned: path_registry.Taken = .{};
-    if (d.distinct_census and (a.record_path == null or a.pair_after_census)) planned.mark(.census_distinct);
+    const fold_admitted = if (a.direct_hash_fold) |f| f.admitted else false;
+    if (fold_admitted) planned.mark(.direct_hash_fold);
+    if (d.distinct_census and !fold_admitted and (a.record_path == null or a.pair_after_census)) planned.mark(.census_distinct);
     if (a.record_path != null) planned.mark(.owner_groups);
     if (a.dense) planned.mark(.dense_fold);
     try writer.writeAll(",\"paths\":");
@@ -1264,7 +1266,18 @@ test "writeAggregateExplanationJson labels reservation_is_estimate, funded_worke
     defer out.deinit();
     try writeAggregateExplanationJson(&out.writer, ex);
     const json = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"strategy\":\"shared_string_table\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"funded_workers\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"reservation_is_estimate\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"direct_hash_fold\":{\"admitted\":true,\"reason\":\"incumbent_exceeds_cache\",\"peak_bytes_estimate\":49620576,\"workers\":2}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"direct_hash_fold\"") != null);
+
+    var ex_fold = ex;
+    ex_fold.aggregate.record_path = null;
+    var out_fold: std.Io.Writer.Allocating = .init(a);
+    defer out_fold.deinit();
+    try writeAggregateExplanationJson(&out_fold.writer, ex_fold);
+    const json_fold = out_fold.written();
+    try std.testing.expect(std.mem.indexOf(u8, json_fold, "\"strategy\":\"direct_hash_fold\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_fold, "\"paths\":[\"direct_hash_fold\"]") != null);
 }

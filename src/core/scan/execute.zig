@@ -894,10 +894,172 @@ fn buildWorkPhase(
 
 const EarlyOwnerPhase = struct {
     answer: ?MultiAggResult = null,
-    string_path: ?RecordAdmission = null,
+    record_path: ?RecordAdmission = null,
     pair_path: ?RecordAdmission = null,
     integer_needs_union: bool = false,
 };
+
+fn stringsAfterFold(
+    arena: std.mem.Allocator,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    plan: *const agg_plan.Plan,
+    work_items: []const WorkItem,
+    agg_calls: []const expr_agg.AggCall,
+    group_by_keys: ?[]const expr_ast.Expr,
+    group_outputs: ?[]const BoundOutputColumn,
+) !bool {
+    // A grouped string key the direct fold admits asks its selector before owner_strings: keys that barely repeat fold
+    // faster there than in owner_strings' one copy per key, and owner_strings answers whatever the fold declines.
+    if (args.direct_hash_fold != .auto or group_by_keys == null) return false;
+    const fold_layout = try direct_hash_fold.admit(arena, args, metas, plan, work_items, agg_calls, group_by_keys, group_outputs);
+    return if (fold_layout) |l| l.fast_mode == .one_str else false;
+}
+
+const FoldOrStringsPhase = struct {
+    answer: ?MultiAggResult = null,
+    direct_hash_fold: ?plan_types.DirectFoldExplain = null,
+    string_path: ?RecordAdmission = null,
+};
+
+fn tryFoldThenSharedStrings(
+    comptime explain: bool,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    plan: *const agg_plan.Plan,
+    scan_plan: plan_types.ScanPlan,
+    plan_inputs: PlanInputs,
+    work_items: []const WorkItem,
+    agg_calls: []const expr_agg.AggCall,
+    agg_sources: []const ?schema.SchemaElement,
+    group_by_keys: ?[]const expr_ast.Expr,
+    group_outputs: ?[]const BoundOutputColumn,
+    ndv_stat: ?NdvStat,
+    dense_supported: bool,
+    dense_profitable: bool,
+    domain: *?agg_dense.Domain,
+    n_workers: usize,
+    membership_stats: membership.Stats,
+    t: Timings,
+    strings_after_fold: bool,
+    already_owned: bool,
+) !FoldOrStringsPhase {
+    var out: FoldOrStringsPhase = .{};
+    if (args.direct_hash_fold == .auto and (!explain or !already_owned)) {
+        const dense_active = scan_plan.dispatch.strategy == .plain_hash and
+            !scan_plan.dispatch.use_blocks and
+            dense_supported and domain.* != null and domain.*.?.globalFits(n_workers) and
+            plan_inputs.dense_bytes != null and dense_profitable;
+        var sel_args = args;
+        if (explain) {
+            if (args.ledger) |l| sel_args.max_memory = l.available();
+            sel_args.ledger = null;
+            sel_args.probe_diag = false;
+        }
+        const auto_sel = try direct_hash_fold.selectForAuto(
+            gpa,
+            arena,
+            sel_args,
+            metas,
+            plan,
+            scan_plan,
+            work_items,
+            agg_calls,
+            group_by_keys,
+            group_outputs,
+            ndv_stat,
+            if (plan_inputs.sampled_pass) |s| provenPassShare(plan_inputs) * s else passShare(plan_inputs),
+            dense_active,
+            n_workers,
+        );
+        if (explain) {
+            if (auto_sel.use_direct or auto_sel.est_live_peak > 0) {
+                out.direct_hash_fold = .{
+                    .admitted = auto_sel.use_direct,
+                    .reason = auto_sel.reason,
+                    .peak_bytes_estimate = auto_sel.est_live_peak,
+                    .workers = auto_sel.effective_workers,
+                };
+            }
+            if (auto_sel.use_direct) return out;
+        } else if (auto_sel.use_direct) {
+            const dropped_domain = domain.* != null;
+            if (dropped_domain) {
+                if (domain.*) |*d| d.deinit(gpa);
+                domain.* = null;
+            }
+            var consumed_reads = false;
+            if (try direct_hash_fold.run(
+                gpa,
+                arena,
+                args,
+                metas,
+                plan,
+                work_items,
+                agg_calls,
+                agg_sources,
+                group_by_keys,
+                group_outputs,
+                n_workers,
+                membership_stats,
+                t,
+                &consumed_reads,
+            )) |result| {
+                out.answer = result;
+                return out;
+            }
+            // Never re-run direct_hash_fold on `narrowed()` retries after a runtime decline/overrun.
+            if (args.taken) |taken| taken.insert(.direct_hash_fold);
+            // If we released a pre-probed dense domain or consumed gated local reads before refusal/fallback,
+            // replay cleanly with direct_hash_fold off and inputs rewound.
+            if (dropped_domain or (args.start_reads != null and consumed_reads)) {
+                return error.ExceededMemoryBudget;
+            }
+        } else if (if (auto_sel.is_f64)
+            std.mem.eql(u8, auto_sel.reason, "insufficient_headroom")
+        else
+            !std.mem.eql(u8, auto_sel.reason, "not_admitted") and !std.mem.eql(u8, auto_sel.reason, "sample_unknown"))
+        {
+            if (args.taken) |taken| taken.insert(.direct_fold_headroom);
+        }
+    }
+    if (strings_after_fold and (!explain or !already_owned)) {
+        if (explain) {
+            out.string_path = try inlineSharedStrings(
+                gpa,
+                arena,
+                args,
+                metas,
+                plan,
+                work_items,
+                agg_calls,
+                group_by_keys,
+                group_outputs,
+                n_workers,
+                t,
+                true,
+            );
+        } else if (try inlineSharedStrings(
+            gpa,
+            arena,
+            args,
+            metas,
+            plan,
+            work_items,
+            agg_calls,
+            group_by_keys,
+            group_outputs,
+            n_workers,
+            t,
+            false,
+        )) |result| {
+            out.answer = result;
+        }
+    }
+    return out;
+}
 
 fn tryEarlyOwners(
     comptime explain: bool,
@@ -915,49 +1077,19 @@ fn tryEarlyOwners(
     strings_after_fold: bool,
     pair_after_census: bool,
 ) !EarlyOwnerPhase {
-    var string_record_path: ?RecordAdmission = null;
-    if (explain) {
-        string_record_path = try inlineSharedStrings(
-            gpa,
-            arena,
-            args.*,
-            metas,
-            plan,
-            work_items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-            n_workers,
-            t,
-            true,
-        );
-    } else if (!strings_after_fold) if (try inlineSharedStrings(
-        gpa,
-        arena,
-        args.*,
-        metas,
-        plan,
-        work_items,
-        agg_calls,
-        group_by_keys,
-        group_outputs,
-        n_workers,
-        t,
-        false,
-    )) |result| return .{ .answer = result };
+    if (!strings_after_fold) {
+        if (explain) {
+            if (try inlineSharedStrings(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) |path|
+                return .{ .record_path = path };
+        } else if (try inlineSharedStrings(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, false)) |result|
+            return .{ .answer = result };
+    }
 
-    if (!explain) if (try inlineDistinctAnswer(
-        gpa,
-        arena,
-        args.*,
-        metas,
-        plan,
-        work_items,
-        agg_calls,
-        n_workers,
-        t,
-        false,
-    )) |result| return .{ .answer = result };
+    if (explain) {
+        if (try inlineDistinctAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, n_workers, t, true)) |path|
+            return .{ .record_path = path };
+    } else if (try inlineDistinctAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, n_workers, t, false)) |result|
+        return .{ .answer = result };
 
     var pair_record_path: ?RecordAdmission = null;
     if (explain or pair_after_census) {
@@ -975,6 +1107,7 @@ fn tryEarlyOwners(
             t,
             true,
         );
+        if (explain and !pair_after_census) if (pair_record_path) |path| return .{ .record_path = path };
     } else if (try inlinePairAnswer(
         gpa,
         arena,
@@ -992,69 +1125,25 @@ fn tryEarlyOwners(
 
     var integer_needs_union = false;
     // Explain asks the integer owner too, so it reads the union for the queries execution reads it for.
-    if (explain) _ = try inlineIntegerAnswer(
-        gpa,
-        arena,
-        args,
-        metas,
-        plan,
-        work_items,
-        agg_calls,
-        group_by_keys,
-        group_outputs,
-        n_workers,
-        t,
-        .{ .pending = &integer_needs_union },
-        true,
-    );
-    if (!explain) if (try inlineIntegerAnswer(
-        gpa,
-        arena,
-        args,
-        metas,
-        plan,
-        work_items,
-        agg_calls,
-        group_by_keys,
-        group_outputs,
-        n_workers,
-        t,
-        .{ .pending = &integer_needs_union },
-        false,
-    )) |result| return .{ .answer = result };
+    if (explain) {
+        if (try inlineIntegerAnswer(gpa, arena, args, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, .{ .pending = &integer_needs_union }, true)) |path|
+            return .{ .record_path = path, .pair_path = pair_record_path, .integer_needs_union = integer_needs_union };
+    } else if (try inlineIntegerAnswer(gpa, arena, args, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, .{ .pending = &integer_needs_union }, false)) |result|
+        return .{ .answer = result };
 
-    if (!explain) if (try inlineByteTopAnswer(
-        gpa,
-        arena,
-        args.*,
-        metas,
-        plan,
-        work_items,
-        agg_calls,
-        group_by_keys,
-        group_outputs,
-        n_workers,
-        t,
-        false,
-    )) |result| return .{ .answer = result };
+    if (explain) {
+        if (try inlineByteTopAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) |path|
+            return .{ .record_path = path, .pair_path = pair_record_path, .integer_needs_union = integer_needs_union };
+    } else if (try inlineByteTopAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, false)) |result|
+        return .{ .answer = result };
 
-    if (!explain) if (try inlineByteAnswer(
-        gpa,
-        arena,
-        args.*,
-        metas,
-        plan,
-        work_items,
-        agg_calls,
-        group_by_keys,
-        group_outputs,
-        n_workers,
-        t,
-        false,
-    )) |result| return .{ .answer = result };
+    if (explain) {
+        if (try inlineByteAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) |path|
+            return .{ .record_path = path, .pair_path = pair_record_path, .integer_needs_union = integer_needs_union };
+    } else if (try inlineByteAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, false)) |result|
+        return .{ .answer = result };
 
     return .{
-        .string_path = string_record_path,
         .pair_path = pair_record_path,
         .integer_needs_union = integer_needs_union,
     };
@@ -1300,13 +1389,7 @@ fn prepareAggregateWithMetas(
             if (args.start_reads != null) return error.ExceededMemoryBudget;
         }
     }
-    // A grouped string key the direct fold admits asks its selector before owner_strings: keys that barely repeat fold
-    // faster there than in owner_strings' one copy per key, and owner_strings answers whatever the fold declines.
-    const fold_layout = if (!explain and args.direct_hash_fold == .auto and group_by_keys != null)
-        try direct_hash_fold.admit(arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs)
-    else
-        null;
-    const strings_after_fold = if (fold_layout) |l| l.fast_mode == .one_str else false;
+    const strings_after_fold = try stringsAfterFold(arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs);
     var plan_inputs: PlanInputs = .{
         .args = args,
         .metas = metas,
@@ -1329,7 +1412,7 @@ fn prepareAggregateWithMetas(
         scan_plan_impl.planAggregate(plan_inputs).dispatch.distinct_census;
     const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, strings_after_fold, pair_after_census);
     if (!explain) if (early.answer) |result| return result;
-    const string_record_path = early.string_path;
+    var explained_record_path = early.record_path;
     const pair_record_path = early.pair_path;
     const integer_needs_union = early.integer_needs_union;
     const msd_candidate = (try inlineMsdAnswer(gpa, arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) != null;
@@ -1377,7 +1460,23 @@ fn prepareAggregateWithMetas(
     const probe_facts = probe.facts;
     const planning_released = probe.planning_released;
     plan_inputs.ndv_stat = ndv_stat;
-    if (!explain and integer_needs_union) {
+    if (explain and integer_needs_union and explained_record_path == null) {
+        explained_record_path = try inlineIntegerAnswer(
+            gpa,
+            arena,
+            &args,
+            metas,
+            &plan,
+            work_items.items,
+            agg_calls,
+            group_by_keys,
+            group_outputs,
+            n_workers,
+            t,
+            .{ .refined = ndv_stat },
+            true,
+        );
+    } else if (!explain and integer_needs_union) {
         const bounds: IntegerCountBounds = .{ .refined = ndv_stat };
         if (try inlineIntegerAnswer(
             gpa,
@@ -1494,7 +1593,6 @@ fn prepareAggregateWithMetas(
         }
     };
     var scan_plan = planAggregate(plan_inputs);
-    var selected_record_path: ?RecordAdmission = null;
     // Keep the accepted dense choice. Sparse typed identities otherwise have one shared record/finish quote.
     const payload_top = if (agg_plan.OwnerProgram.init(agg_calls)) |p|
         p.len != 0 and p.distinct_arg == null and args.result_order.limit != null
@@ -1502,26 +1600,28 @@ fn prepareAggregateWithMetas(
         false;
     if (plan_inputs.dense_bytes == null or !dense_profitable or payload_top) {
         if (explain) {
-            selected_record_path = try inlineSelectedCount(
-                gpa,
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                group_by_keys,
-                group_outputs,
-                if (domain) |*d| d else null,
-                ndv_stat,
-                if (plan_inputs.sampled_pass) |sampled|
-                    provenPassShare(plan_inputs) * sampled
-                else
-                    passShare(plan_inputs),
-                n_workers,
-                t,
-                true,
-            );
+            if (explained_record_path == null) {
+                explained_record_path = try inlineSelectedCount(
+                    gpa,
+                    arena,
+                    args,
+                    metas,
+                    &plan,
+                    work_items.items,
+                    agg_calls,
+                    group_by_keys,
+                    group_outputs,
+                    if (domain) |*d| d else null,
+                    ndv_stat,
+                    if (plan_inputs.sampled_pass) |sampled|
+                        provenPassShare(plan_inputs) * sampled
+                    else
+                        passShare(plan_inputs),
+                    n_workers,
+                    t,
+                    true,
+                );
+            }
         } else if (try inlineSelectedCount(
             gpa,
             arena,
@@ -1543,25 +1643,26 @@ fn prepareAggregateWithMetas(
             false,
         )) |answer| return answer;
     }
-    var packed_record_path: ?RecordAdmission = null;
     // Keep the established small-domain table/dense choice; owners replace a multi-pass count cut.
     if (plan_inputs.readers or scan_plan.dispatch.strategy == .sketch or !dense_profitable) if (domain) |*d| {
         if (explain) {
-            packed_record_path = try inlinePackedAnswer(
-                gpa,
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                group_by_keys,
-                group_outputs,
-                d,
-                n_workers,
-                t,
-                true,
-            );
+            if (explained_record_path == null) {
+                explained_record_path = try inlinePackedAnswer(
+                    gpa,
+                    arena,
+                    args,
+                    metas,
+                    &plan,
+                    work_items.items,
+                    agg_calls,
+                    group_by_keys,
+                    group_outputs,
+                    d,
+                    n_workers,
+                    t,
+                    true,
+                );
+            }
         } else if (try inlinePackedAnswer(
             gpa,
             arena,
@@ -1589,7 +1690,11 @@ fn prepareAggregateWithMetas(
     if (planning_released) {
         if (msd_args.start_reads) |*starter| starter.planned = null;
     }
-    if (!explain) if (inlineMsdAnswer(gpa, arena, msd_args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, false) catch |e| switch (e) {
+    if (explain) {
+        if (explained_record_path == null and msd_args.msd_records) {
+            explained_record_path = try inlineMsdAnswer(gpa, arena, msd_args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, true);
+        }
+    } else if (inlineMsdAnswer(gpa, arena, msd_args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, false) catch |e| switch (e) {
         error.OutOfMemory, error.RetainedEncodingUnsupported, error.RetainedOwnershipViolation => return error.ExceededMemoryBudget,
         else => return e,
     }) |result| return result;
@@ -1607,95 +1712,33 @@ fn prepareAggregateWithMetas(
         plan_inputs.sample_unread = plan_inputs.sampled_pass == null;
         scan_plan = planAggregate(plan_inputs);
     }
-    var explained_fold: ?plan_types.DirectFoldExplain = null;
-    if (args.direct_hash_fold == .auto and (!explain or (string_record_path == null and pair_record_path == null and selected_record_path == null and packed_record_path == null and !msd_args.msd_records))) {
-        const dense_active = scan_plan.dispatch.strategy == .plain_hash and
-            !scan_plan.dispatch.use_blocks and
-            dense_supported and domain != null and domain.?.globalFits(n_workers) and
-            plan_inputs.dense_bytes != null and dense_profitable;
-        var sel_args = args;
-        if (explain) {
-            if (args.ledger) |l| sel_args.max_memory = l.available();
-            sel_args.ledger = null;
-            sel_args.probe_diag = false;
-        }
-        const auto_sel = try direct_hash_fold.selectForAuto(
-            gpa,
-            arena,
-            sel_args,
-            metas,
-            &plan,
-            scan_plan,
-            work_items.items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-            ndv_stat,
-            if (plan_inputs.sampled_pass) |s| provenPassShare(plan_inputs) * s else passShare(plan_inputs),
-            dense_active,
-            n_workers,
-        );
-        if (explain) {
-            if (auto_sel.use_direct or auto_sel.est_live_peak > 0) {
-                explained_fold = .{
-                    .admitted = auto_sel.use_direct,
-                    .reason = auto_sel.reason,
-                    .peak_bytes_estimate = auto_sel.est_live_peak,
-                    .workers = auto_sel.effective_workers,
-                };
-            }
-        } else if (auto_sel.use_direct) {
-            const dropped_domain = domain != null;
-            if (dropped_domain) {
-                if (domain) |*d| d.deinit(gpa);
-                domain = null;
-            }
-            var consumed_reads = false;
-            if (try direct_hash_fold.run(
-                gpa,
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                agg_sources,
-                group_by_keys,
-                group_outputs,
-                n_workers,
-                membership_stats,
-                t,
-                &consumed_reads,
-            )) |result| return result;
-            // Never re-run direct_hash_fold on `narrowed()` retries after a runtime decline/overrun.
-            if (args.taken) |taken| taken.insert(.direct_hash_fold);
-            // If we released a pre-probed dense domain or consumed gated local reads before refusal/fallback,
-            // replay cleanly with direct_hash_fold off and inputs rewound.
-            if (dropped_domain or (args.start_reads != null and consumed_reads)) {
-                return error.ExceededMemoryBudget;
-            }
-        } else if (if (auto_sel.is_f64)
-            std.mem.eql(u8, auto_sel.reason, "insufficient_headroom")
-        else
-            !std.mem.eql(u8, auto_sel.reason, "not_admitted") and !std.mem.eql(u8, auto_sel.reason, "sample_unknown"))
-        {
-            if (args.taken) |taken| taken.insert(.direct_fold_headroom);
-        }
-    }
-    if (strings_after_fold) if (try inlineSharedStrings(
+    const fold_or_strings = try tryFoldThenSharedStrings(
+        explain,
         gpa,
         arena,
         args,
         metas,
         &plan,
+        scan_plan,
+        plan_inputs,
         work_items.items,
         agg_calls,
+        agg_sources,
         group_by_keys,
         group_outputs,
+        ndv_stat,
+        dense_supported,
+        dense_profitable,
+        &domain,
         n_workers,
+        membership_stats,
         t,
-        false,
-    )) |result| return result;
+        strings_after_fold,
+        explained_record_path != null,
+    );
+    if (!explain) if (fold_or_strings.answer) |result| return result;
+    const explained_fold = fold_or_strings.direct_hash_fold;
+    if (explained_record_path == null) explained_record_path = fold_or_strings.string_path;
     scan_plan.facts.probe_ranges = probe_facts.probe_ranges;
     scan_plan.facts.probe_bytes = probe_facts.probe_bytes;
     scan_plan.facts.probe_capped = probe_facts.probe_capped;
@@ -1714,65 +1757,12 @@ fn prepareAggregateWithMetas(
     else
         null;
     if (explain) {
-        const record_path = string_record_path orelse pair_record_path orelse selected_record_path orelse packed_record_path orelse
-            try inlineDistinctAnswer(
-                gpa,
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                n_workers,
-                t,
-                true,
-            ) orelse try inlineMsdAnswer(
-            gpa,
-            arena,
-            msd_args,
-            metas,
-            &plan,
-            work_items.items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-            n_workers,
-            t,
-            true,
-        ) orelse try inlineIntegerAnswer(
-            gpa,
-            arena,
-            &args,
-            metas,
-            &plan,
-            work_items.items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-            n_workers,
-            t,
-            .{ .refined = ndv_stat },
-            true,
-        ) orelse
-            try inlineByteTopAnswer(
-                gpa,
-                arena,
-                args,
-                metas,
-                &plan,
-                work_items.items,
-                agg_calls,
-                group_by_keys,
-                group_outputs,
-                n_workers,
-                t,
-                true,
-            ) orelse
-            try inlineByteAnswer(gpa, arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, true);
+        const fold_admitted = if (explained_fold) |f| f.admitted else false;
+        const record_path = explained_record_path orelse if (!fold_admitted) pair_record_path else null;
         var explained_items = work_items.items.len;
         // The ordinary owner must quote the same independent ranges it will actually schedule. Inline owners
         // have already quoted their own work layout and do not use this row-subgroup plan.
-        if (record_path == null and group_by_keys != null and !orderSensitive(agg_calls) and
+        if (record_path == null and !fold_admitted and group_by_keys != null and !orderSensitive(agg_calls) and
             !decision.use_blocks and domain == null and
             (decision.strategy == .plain_hash or decision.strategy == .partitioned_hash))
         {
@@ -1806,12 +1796,15 @@ fn prepareAggregateWithMetas(
                 => @min(n_workers, owner_groups.max_workers),
                 .shared_string_table => if (path.workers != 0) path.workers else n_workers,
                 else => n_workers,
-            } else n_workers,
+            } else if (fold_admitted and explained_fold.?.workers != 0)
+                explained_fold.?.workers
+            else
+                n_workers,
             .work_items = explained_items,
             .record_path = record_path,
             .direct_hash_fold = explained_fold,
             .pair_after_census = pair_after_census,
-            .dense = record_path == null and decision.strategy == .plain_hash and
+            .dense = record_path == null and !fold_admitted and decision.strategy == .plain_hash and
                 if (plan_inputs.dense_bytes) |bytes|
                     bytes <= if (args.ledger) |l| l.available() else args.max_memory
                 else

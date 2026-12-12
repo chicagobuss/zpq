@@ -226,7 +226,8 @@ usage:
   --cache        read through the page cache so the next query runs warm.
   --explain      print an aggregate plan as JSON from file metadata;
                  accepts SQL or --aggregate / --group-by, then exits.
-                 Local dictionaries may refine the plan; S3 uses footers.
+                 Local dictionaries and a first-row-group sample may
+                 refine the plan; S3 uses footers.
   --profile      write a Chrome Trace Event JSON trace of the query
                  (open it at https://ui.perfetto.dev): per-thread spans
                  for every phase, in-flight counters, RSS.

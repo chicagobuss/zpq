@@ -7323,3 +7323,120 @@ test "W6/term(e): explainAggregate reports direct_hash_fold peak_bytes_estimate 
     try testing.expectEqualStrings("insufficient_headroom", f_tight.reason);
     try testing.expect(f_tight.peak_bytes_estimate > 0);
 }
+
+test "P1 fix: explainAggregate shares route order with execution for wide strings and top-k COUNT" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    var small_cache = hw.test_x86_typical;
+    small_cache.l2.bytes = 64 << 10;
+    small_cache.l3.bytes = 64 << 10;
+    hw.test_cpu = small_cache;
+
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 1. Wide 40B string GROUP BY with enough unique keys to exceed cache: direct_hash_fold wins first,
+    // so explain must report strategy direct_hash_fold (no shared_string_table record_path); when fold
+    // declines on insufficient headroom, explain falls through to shared_string_table.
+    const rg_rows: usize = 32768;
+    const n_rgs: usize = 16;
+    var str_sink: streaming.MemorySink = .{ .arena = a };
+    var str_file = try consumer.AggregateFile.init(a, str_sink.sink());
+    defer str_file.deinit();
+    const s_vals = try a.alloc([]const u8, rg_rows);
+    const v_vals = try a.alloc(i64, rg_rows);
+    for (0..n_rgs) |ri| {
+        for (0..rg_rows) |j| {
+            const idx = ri * rg_rows + j;
+            s_vals[j] = try std.fmt.allocPrint(a, "ssssssssssssssssssssssssssssss-{d:0>9}", .{idx});
+            v_vals[j] = @intCast((idx % 241) + 1);
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = s_vals } } },
+            .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = v_vals } } },
+        };
+        try str_file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{ .parquet_version = .v1 });
+    }
+    _ = try str_file.finish(&[_]expr_agg.OutputCol{
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+    });
+    const str_inputs = [_]types.Input{.{ .name = "glarge_explain.parquet", .bytes = str_sink.buffer.items }};
+    const str_order = [_]expr_ast.OrderKey{
+        .{ .column = 1, .descending = true },
+        .{ .column = 0, .descending = false },
+    };
+
+    const str_admitted = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &str_inputs,
+        .aggregate = "count(*) AS c, sum(v) AS n",
+        .group_by = "s",
+        .parallelism = 4,
+        .max_memory = 512 << 20,
+        .min_bytes_per_worker = 1,
+        .result_order = .{ .keys = &str_order, .limit = 20 },
+    });
+    try testing.expect(str_admitted.direct_hash_fold != null);
+    try testing.expect(str_admitted.direct_hash_fold.?.admitted);
+    try testing.expect(str_admitted.record_path == null);
+    try testing.expectEqualStrings("direct_hash_fold", str_admitted.strategyName());
+    try testing.expect(str_admitted.direct_hash_fold.?.workers >= 1);
+    try testing.expectEqual(str_admitted.direct_hash_fold.?.workers, str_admitted.workers);
+
+    const str_declined = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &str_inputs,
+        .aggregate = "count(*) AS c, sum(v) AS n",
+        .group_by = "s",
+        .parallelism = 4,
+        .max_memory = 32 << 20,
+        .min_bytes_per_worker = 1,
+        .result_order = .{ .keys = &str_order, .limit = 20 },
+    });
+    try testing.expect(str_declined.direct_hash_fold != null);
+    try testing.expect(!str_declined.direct_hash_fold.?.admitted);
+    try testing.expect(str_declined.record_path != null);
+    try testing.expectEqual(@as(@TypeOf(str_declined.record_path.?.layout), .shared_string_table), str_declined.record_path.?.layout);
+    try testing.expectEqualStrings("shared_string_table", str_declined.strategyName());
+
+    // 2. High-NDV INT64 COUNT top-20 with tiebreak (incumbent sketch): direct_hash_fold admits, so
+    // strategyName must report direct_hash_fold rather than sketch.
+    var int_sink: streaming.MemorySink = .{ .arena = a };
+    var int_file = try consumer.AggregateFile.init(a, int_sink.sink());
+    defer int_file.deinit();
+    const k_vals = try a.alloc(i64, rg_rows);
+    for (0..n_rgs) |ri| {
+        for (0..rg_rows) |j| {
+            const idx: u64 = @intCast(ri * rg_rows + j);
+            k_vals[j] = @bitCast(idx *% 1000003);
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k_vals } } },
+        };
+        try int_file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{});
+    }
+    _ = try int_file.finish(&[_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+    });
+    const int_inputs = [_]types.Input{.{ .name = "count_top20_explain.parquet", .bytes = int_sink.buffer.items }};
+    const int_order = [_]expr_ast.OrderKey{
+        .{ .column = 1, .descending = true },
+        .{ .column = 0, .descending = false },
+    };
+    const int_admitted = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &int_inputs,
+        .aggregate = "count(*) AS c",
+        .group_by = "k",
+        .parallelism = 4,
+        .max_memory = 512 << 20,
+        .min_bytes_per_worker = 1,
+        .sketch_topk = .{},
+        .result_order = .{ .keys = &int_order, .limit = 20 },
+    });
+    try testing.expect(int_admitted.direct_hash_fold != null);
+    try testing.expect(int_admitted.direct_hash_fold.?.admitted);
+    try testing.expectEqual(@as(@TypeOf(int_admitted.plan.dispatch.strategy), .sketch), int_admitted.plan.dispatch.strategy);
+    try testing.expectEqualStrings("direct_hash_fold", int_admitted.strategyName());
+}

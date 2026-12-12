@@ -72,21 +72,27 @@ const StringPairs = struct {
     bytes: []u8,
     used: std.atomic.Value(usize) = .init(0),
 
-    fn insert(t: *StringPairs, hash: u64, offset: usize, len: usize) !bool {
+    fn insert(t: *StringPairs, entry: Block, offset: usize) !bool {
         if (comptime @sizeOf(usize) < 8) return error.BitmapDomainDeclined;
+        const hash = entry.hash;
         const tag = hash & ~mask;
+        const header = @as(u64, entry.group) | (@as(u64, entry.value.len) << 32);
         var i = hash & (t.slots.len - 1);
         for (0..t.slots.len) |_| {
             const slot = &t.slots[@intCast(i)];
             var seen = @atomicLoad(u64, slot, .acquire);
-            // On a race compare the winner before advancing. Acquire pairs with its
-            // release, so both the header and the entire payload are now readable.
-            if (seen == 0) seen = @cmpxchgStrong(u64, slot, 0, tag | (offset + 1), .acq_rel, .acquire) orelse return true;
+            if (seen == 0) {
+                // Leave duplicate offsets untouched. Only a potential publisher needs an image.
+                const dst = t.bytes[offset..][0 .. 8 + entry.value.len];
+                std.mem.writeInt(u64, dst[0..8], header, .little);
+                @memcpy(dst[8..], entry.value);
+                // Acquire the winner on failure and compare before advancing.
+                seen = @cmpxchgStrong(u64, slot, 0, tag | (offset + 1), .acq_rel, .acquire) orelse return true;
+            }
             if (seen & ~mask == tag) {
-                const other: usize = @intCast((seen & mask) - 1);
-                const a = t.bytes[offset..][0..len];
-                const b = t.bytes[other..];
-                if (std.mem.eql(u8, a[0..8], b[0..8]) and std.mem.eql(u8, a[8..], b[8..len])) return false;
+                const b = t.bytes[@intCast((seen & mask) - 1)..];
+                if (std.mem.readInt(u64, b[0..8], .little) == header and
+                    std.mem.eql(u8, entry.value, b[8..][0..entry.value.len])) return false;
             }
             i = (i + 1) & (t.slots.len - 1);
         }
@@ -130,12 +136,8 @@ const StringPairs = struct {
             var off = t.used.fetchAdd(size, .monotonic);
             if (size > t.bytes.len -| off) return error.BitmapDomainDeclined;
             for (block[0..n]) |entry| {
-                const dst = t.bytes[off..][0 .. 8 + entry.value.len];
-                std.mem.writeInt(u32, dst[0..4], entry.group, .little);
-                std.mem.writeInt(u32, dst[4..8], @intCast(entry.value.len), .little);
-                @memcpy(dst[8..], entry.value);
-                if (try t.insert(entry.hash, off, dst.len)) state.bits[base + entry.group] += 1;
-                off += dst.len;
+                if (try t.insert(entry, off)) state.bits[base + entry.group] += 1;
+                off += 8 + entry.value.len;
             }
         }
     }
@@ -2450,12 +2452,8 @@ test "string pairs compare length, group and binary payload even with identical 
     var pairs: StringPairs = .{ .slots = &slots, .bytes = &images };
     var off: usize = 0;
     for ([_][]const u8{ "", "\xff", "\x00", "\xff\x00", "\xff", "\xff", "" }, [_]u32{ 0, 0, 0, 0, 1, 0, 0 }, [_]bool{ true, true, true, true, true, false, false }) |v, group, novel| {
-        const dest = images[off..][0 .. 8 + v.len];
-        std.mem.writeInt(u32, dest[0..4], group, .little);
-        std.mem.writeInt(u32, dest[4..8], @intCast(v.len), .little);
-        @memcpy(dest[8..], v);
-        try std.testing.expectEqual(novel, try pairs.insert(7, off, dest.len));
-        off += dest.len;
+        try std.testing.expectEqual(novel, try pairs.insert(.{ .hash = 7, .group = group, .value = v }, off));
+        off += 8 + v.len;
     }
 }
 
@@ -2481,6 +2479,7 @@ test "string pairs retain NULL groups, distinguish binary strings and check the 
     sink.worker = 0;
     var slots: [16]u64 = @splat(0);
     var images: [55]u8 = undefined;
+    @memset(&images, 0xa5);
     var pairs: StringPairs = .{ .slots = &slots, .bytes = images[0..54] };
     const source: consumer.SelectedBatch = .{ .batch = &values, .input_base = 100 };
     try std.testing.expectError(error.BitmapDomainDeclined, pairs.batch(&sink, source, &binding, 0));
@@ -2489,6 +2488,8 @@ test "string pairs retain NULL groups, distinguish binary strings and check the 
     try pairs.batch(&sink, source, &binding, 0);
     try std.testing.expectEqualSlices(u64, &.{ 0, 3, 1 }, state.bits);
     try std.testing.expectEqualSlices(u32, &.{ 100, 101, 106 }, state.first);
+    // The second occurrences reserve offsets but need no image.
+    try std.testing.expect(std.mem.allEqual(u8, images[26..43], 0xa5));
 
     // The same logical input with a dictionary, including an unused code for NULL.
     const coded: Batch = .{ .num_rows = 7, .cols = &.{.{ .string = .{

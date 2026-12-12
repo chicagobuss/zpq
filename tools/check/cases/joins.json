@@ -7775,7 +7775,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "2M"
+     "max_memory": "1M"
     },
     {
      "jobs": 4,

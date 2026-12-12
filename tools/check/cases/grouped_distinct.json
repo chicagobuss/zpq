@@ -1,6 +1,10 @@
 {
   "fixtures": [
     {
+      "name": "hidden",
+      "copy": "COPY (SELECT CASE WHEN i%97=0 THEN NULL ELSE 140737488355328+i%40009 END AS k, CASE WHEN (i%40009)%7=0 OR i%23=0 THEN NULL ELSE CAST(hash(i+29)%1000 AS BIGINT) END AS x, i AS rid FROM range(1048592) t(i)) TO '{path}' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 65536)"
+    },
+    {
       "name": "uniform",
       "copy": "COPY (SELECT 140737488355328+(CAST(hash(i+17)%100003 AS BIGINT)) AS k, CASE WHEN i%19=0 THEN NULL ELSE CAST(hash(i+29)%100000 AS BIGINT) END AS x,i AS rid FROM range(1048592) t(i)) TO '{path}' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 65536)"
     },
@@ -53,6 +57,15 @@
     ]
   },
   "cases": [
+    {"id": "grouped-distinct:hidden:count-rank:printed", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT k, count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY count(*) DESC, k LIMIT 5", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT k, count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY count(*) DESC, k LIMIT 5"}},
+    {"id": "grouped-distinct:hidden:count-rank:names", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT k, count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY count(*) DESC, k LIMIT 5"], "oracle": {"compare": "names", "names": ["k", "d"]}},
+    {"id": "grouped-distinct:hidden:count-rank:written", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT k, count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY count(*) DESC, k LIMIT 5", "-o", "{out}"], "oracle": {"compare": "written_sql", "sql": "SELECT k, count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY count(*) DESC, k LIMIT 5"}},
+    {"id": "grouped-distinct:hidden:key-desc:printed", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 5", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 5"}},
+    {"id": "grouped-distinct:hidden:key-desc:names", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 5"], "oracle": {"compare": "names", "names": ["d"]}},
+    {"id": "grouped-distinct:hidden:key-desc:written", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 5", "-o", "{out}"], "oracle": {"compare": "written_sql", "sql": "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k DESC LIMIT 5"}},
+    {"id": "grouped-distinct:hidden:key-full:printed", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k"}},
+    {"id": "grouped-distinct:hidden:key-full:names", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k"], "oracle": {"compare": "names", "names": ["d"]}},
+    {"id": "grouped-distinct:hidden:key-full:written", "fixture": "hidden", "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_DISTINCT_PAIRS": "0", "ZPQ_GROUPED_DISTINCT_BITMAP": "0"}}], "cli": ["query", "--query", "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k", "-o", "{out}"], "oracle": {"compare": "written_sql", "sql": "SELECT count(DISTINCT x) AS d FROM '{path}' GROUP BY k ORDER BY k"}},
     {
       "id": "grouped-distinct:uniform:plain",
       "fixture": "uniform",

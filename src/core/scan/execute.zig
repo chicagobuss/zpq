@@ -356,6 +356,11 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
             // What a refused scan freed goes back to the OS too, or the next scan's peak stands on its leftovers.
             core_memory.trimHeap();
             may_fit = may_fit or taken.contains(.one_table_may_fit);
+            if (taken.contains(.direct_hash_fold) or (attempt.direct_hash_fold == .last_resort and !taken.contains(.direct_fold_wide))) {
+                chain.direct_fold_last_resort = .tried;
+            } else if (taken.contains(.direct_fold_headroom) and chain.direct_fold_last_resort == .none) {
+                chain.direct_fold_last_resort = .armed;
+            }
             var next = narrowed(args, attempt, taken, &chain, may_fit) orelse return e;
             if (attempt.inputs.ptr == args.inputs.ptr) try rewindInputs(arena, &next);
             // A refused scan, and the reader it abandoned, gave back all they drew: the next runs on the whole of what
@@ -416,6 +421,8 @@ pub const Chain = struct {
     parts_tried: bool,
     /// The one-worker scan has run again on a small decode budget (`narrowed`).
     lean_tried: bool = false,
+    /// Auto declined an admitted direct fold; allow one serial last-resort attempt before refusing.
+    direct_fold_last_resort: enum { none, armed, tried } = .none,
 };
 
 /// The scan to run after `attempt` was refused with `taken` armed, or null when no narrower one can answer and the
@@ -443,6 +450,7 @@ pub fn narrowed(
         next.direct_fold_wide = true;
         return next;
     }
+    if (attempt.direct_hash_fold == .last_resort) return null;
     if (taken.contains(.direct_hash_fold)) {
         next.direct_hash_fold = .off;
         var rest = taken;
@@ -523,16 +531,28 @@ pub fn narrowed(
         next.charge_decode = false;
         return next;
     };
-    if (!taken.contains(.worker_tables) and !one_decoder) return null;
-    if (taken.contains(.worker_tables) and taken.contains(.partitions_fit) and !chain.parts_tried) {
-        next.partagg = true;
-        chain.parts_tried = true;
+    if (taken.contains(.worker_tables) or one_decoder) {
+        if (taken.contains(.worker_tables) and taken.contains(.partitions_fit) and !chain.parts_tried) {
+            next.partagg = true;
+            chain.parts_tried = true;
+            return next;
+        }
+        if (may_fit or one_decoder) {
+            next.parallelism = 1;
+            next.partagg = args.partagg;
+            return next;
+        }
+    }
+    if (chain.direct_fold_last_resort == .armed) {
+        chain.direct_fold_last_resort = .tried;
+        next.direct_hash_fold = .last_resort;
+        next.direct_fold_serial = true;
+        next.parallelism = 1;
+        next.charge_decode = args.charge_decode;
+        next.decode_limit = args.decode_limit;
         return next;
     }
-    if (!may_fit and !one_decoder) return null;
-    next.parallelism = 1;
-    next.partagg = args.partagg;
-    return next;
+    return null;
 }
 
 /// Shares all binding and work sizing with execution, but stops before allocating workers or aggregate tables. A join
@@ -1250,8 +1270,8 @@ fn prepareAggregateWithMetas(
     var n_workers = work_phase.workers;
     plan_span.end(.plan, profile.args(.{ work_items.items.len, n_workers, total_rgs }));
 
-    // Forced direct hash-group fold over decoded batches (testing / explicit route selection).
-    if (!explain and args.direct_hash_fold == .force) {
+    // Forced or last-resort serial direct hash-group fold over decoded batches.
+    if (!explain and (args.direct_hash_fold == .force or args.direct_hash_fold == .last_resort)) {
         var consumed_reads = false;
         if (try direct_hash_fold.run(
             gpa,
@@ -1269,6 +1289,7 @@ fn prepareAggregateWithMetas(
             t,
             &consumed_reads,
         )) |result| return result;
+        if (args.direct_hash_fold == .last_resort) return error.ExceededMemoryBudget;
         if (consumed_reads) {
             if (args.taken) |taken| taken.insert(.direct_hash_fold);
             if (args.start_reads != null) return error.ExceededMemoryBudget;
@@ -1632,6 +1653,8 @@ fn prepareAggregateWithMetas(
             if (dropped_domain or (args.start_reads != null and consumed_reads)) {
                 return error.ExceededMemoryBudget;
             }
+        } else if (!std.mem.eql(u8, auto_sel.reason, "not_admitted") and !std.mem.eql(u8, auto_sel.reason, "sample_unknown")) {
+            if (args.taken) |taken| taken.insert(.direct_fold_headroom);
         }
     }
     if (strings_after_fold) if (try inlineSharedStrings(

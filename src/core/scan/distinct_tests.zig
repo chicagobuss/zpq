@@ -955,7 +955,7 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
                 if (path == .row_group_sets) continue;
                 // Independent executor prefixes are checked below this general-chain walk.
                 if (path == .direct_hash_fold or path == .direct_fold_wide or path == .direct_fold_serial or
-                    path == .msd_records or
+                    path == .direct_fold_headroom or path == .msd_records or
                     path == .shared_strings or
                     path == .grouped_distinct_strings or path == .string_pairs_declined or
                     path == .grouped_distinct_bitmap or path == .ordered_parts) continue;
@@ -1074,6 +1074,17 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(args.integer_records, direct_declined.integer_records);
     try testing.expectEqual(args.dense, direct_declined.dense);
     try testing.expect(!direct_chain.parts_tried);
+    var last_resort_chain: Chain = .{ .parts_tried = false, .direct_fold_last_resort = .armed };
+    var lean_attempt = args;
+    lean_attempt.charge_decode = false;
+    lean_attempt.decode_limit = 1 << 20;
+    const last_resort = narrowed(args, lean_attempt, S.initMany(&.{.worker_tables}), &last_resort_chain, false).?;
+    try testing.expectEqual(scan_types.DirectFoldMode.last_resort, last_resort.direct_hash_fold);
+    try testing.expect(last_resort.direct_fold_serial);
+    try testing.expectEqual(@as(usize, 1), last_resort.parallelism);
+    try testing.expectEqual(args.charge_decode, last_resort.charge_decode);
+    try testing.expectEqual(args.decode_limit, last_resort.decode_limit);
+    try testing.expect(narrowed(args, last_resort, S.initMany(&.{.direct_hash_fold}), &last_resort_chain, false) == null);
     // The cost rules' shared partitions, a fast path's mask, the plain tables, the forced partitions, one worker, and
     // one worker on a small decode budget.
     try testing.expectEqual(@as(usize, 7), try Walk.longest(args, start, 0));

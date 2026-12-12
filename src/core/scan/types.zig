@@ -84,6 +84,8 @@ pub const FastPath = enum {
     direct_fold_wide,
     /// A budget refused a DOUBLE direct fold on several workers: run it again on one (`direct_hash_fold.run`).
     direct_fold_serial,
+    /// Direct fold was admitted but declined in auto mode: allow one serial last-resort attempt before refusing.
+    direct_fold_headroom,
 };
 
 pub const RowGroupGate = @import("contracts.zig").RowGroupGate;
@@ -108,7 +110,7 @@ pub const ReadStart = struct {
     planned: ?*const fn (ctx: *anyopaque) void = null,
 };
 
-pub const DirectFoldMode = enum { off, force, auto };
+pub const DirectFoldMode = enum { off, force, auto, last_resort };
 
 /// Switches a query takes from its environment once, at entry (`engine/env.zig: tuningFromEnv`), so planning and
 /// execution never read the process's: a library caller's and a test's overrides reach them.

@@ -7070,3 +7070,92 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
         }
     }
 }
+
+test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and tries at most once" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rgs: usize = 16;
+    const rg_rows: usize = 65536;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+    };
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const k_buf = try a.alloc(i64, rg_rows);
+    const v_buf = try a.alloc(f64, rg_rows);
+    for (0..n_rgs) |ri| {
+        for (0..rg_rows) |j| {
+            const idx: u64 = @intCast(ri * rg_rows + j);
+            k_buf[j] = @bitCast(idx *% 1000003);
+            v_buf[j] = @as(f64, @floatFromInt((idx % 97) + 1));
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k_buf } };
+        cols[1].col = .{ .f64 = .{ .values = v_buf } };
+        try file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const inputs = [_]types.Input{.{ .name = "file1_16rg.parquet", .bytes = sink.buffer.items }};
+    const order_keys = [_]expr_ast.OrderKey{
+        .{ .column = 1, .descending = true },
+        .{ .column = 0, .descending = false },
+    };
+
+    var ref: ?MultiAggResult = null;
+    defer if (ref) |r| freeResult(r);
+
+    for ([_]usize{ 1, 4, 16 }) |jobs| {
+        // 46 MiB: auto declines headroom (~49.1M w/ 1/64 margin) and incumbent (103M) refuses,
+        // so last-resort serial fold answers at every -j with identical results and 1 attempt.
+        {
+            var budget: core_memory.SharedBudget = .{ .limit = 46 << 20 };
+            const args: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = "sum(v) AS s",
+                .group_by = "k",
+                .parallelism = jobs,
+                .max_memory = budget.limit,
+                .ledger = &budget,
+                .result_order = .{ .keys = &order_keys, .limit = 20 },
+            };
+            test_run_attempts.store(0, .monotonic);
+            const res = try scan_execute.runMultiAggregate(gpa, a, args);
+            errdefer freeResult(res);
+            try testing.expect(res.timings.core.paths.has(.direct_hash_fold));
+            try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
+            if (ref) |expected| {
+                try expectSameAnswer(expected, res);
+                freeResult(res);
+            } else {
+                ref = res;
+            }
+            budget.release(budget.used.load(.monotonic));
+            try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        }
+
+        // 32 MiB: too small even for serial fold -> at most one attempt, returns ExceededMemoryBudget cleanly.
+        {
+            var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+            const args: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = "sum(v) AS s",
+                .group_by = "k",
+                .parallelism = jobs,
+                .max_memory = budget.limit,
+                .ledger = &budget,
+                .result_order = .{ .keys = &order_keys, .limit = 20 },
+            };
+            test_run_attempts.store(0, .monotonic);
+            try testing.expectError(error.ExceededMemoryBudget, scan_execute.runMultiAggregate(gpa, a, args));
+            try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
+            try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        }
+    }
+}

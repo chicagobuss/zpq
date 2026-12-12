@@ -117,6 +117,20 @@ pub const FloatPlan = struct {
         lookup: []const ?usize,
         e: ast.Expr,
     ) std.mem.Allocator.Error!?usize {
+        // A root answers in its DOUBLE lane, which its caller folds: a DECIMAL root (`sum(1.50)`, `avg(-0.10)`)
+        // would hand a DECIMAL fold a double where it reads unscaled integers. A numeric literal stays welcome under
+        // a DOUBLE operation.
+        if (e.typeOf() != .f64) return null;
+        return self.addNode(a, batch, lookup, e);
+    }
+
+    fn addNode(
+        self: *FloatPlan,
+        a: std.mem.Allocator,
+        batch: *const Batch,
+        lookup: []const ?usize,
+        e: ast.Expr,
+    ) std.mem.Allocator.Error!?usize {
         for (self.nodes.items, 0..) |node, i| if (node.expr.eql(e)) return i;
         const children: ?[2]usize = switch (e) {
             .literal => |l| if (l == .str) return null else null,
@@ -130,8 +144,8 @@ pub const FloatPlan = struct {
             },
             .binop => |b| blk: {
                 if (b.result_type != .f64 or b.op == .concat) return null;
-                const left = (try self.add(a, batch, lookup, b.left.*)) orelse return null;
-                const right = (try self.add(a, batch, lookup, b.right.*)) orelse return null;
+                const left = (try self.addNode(a, batch, lookup, b.left.*)) orelse return null;
+                const right = (try self.addNode(a, batch, lookup, b.right.*)) orelse return null;
                 break :blk .{ left, right };
             },
             .call, .case_ => return null,

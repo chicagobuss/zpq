@@ -2197,6 +2197,23 @@ test "cache decode admission counts inputs and DAG, follows sharing, and release
     hw.test_cpu.?.l2.bytes = 1 << 20;
     call[0].arg = x;
     try std.testing.expectEqual(@as(usize, 0), try automaticCacheRows(in, target, 16));
+
+    // Non-DOUBLE numeric literals beside a shared DOUBLE tree stay admitted and count toward scratch sizing.
+    const dec_150: expr_ast.Expr = .{ .literal = .{ .dec = .{ .unscaled = 150, .spec = .{ .precision = 3, .scale = 2 }, .f = 1.50 } } };
+    call[0].arg = sum;
+    const base_rows = try automaticCacheRows(in, target, 16);
+    try std.testing.expect(base_rows > 0);
+    var mixed = [_]expr_agg.AggCall{
+        .{ .func = .count, .arg = one, .result = .i64, .where = null, .alias = "c1" },
+        .{ .func = .sum, .arg = dec_150, .result = .dec, .where = null, .alias = "sd" },
+        .{ .func = .sum, .arg = sum, .result = .f64, .where = null, .alias = "s" },
+    };
+    const mixed_rows = try automaticCacheRows(in, .{ .scalar = .{ .calls = &mixed, .accumulators = &.{} } }, 16);
+    try std.testing.expect(mixed_rows > 0 and mixed_rows < base_rows);
+    var lit_only = [_]expr_agg.AggCall{
+        .{ .func = .count, .arg = one, .result = .i64, .where = null, .alias = "c1" },
+    };
+    try std.testing.expectEqual(@as(usize, 0), try automaticCacheRows(in, .{ .scalar = .{ .calls = &lit_only, .accumulators = &.{} } }, 16));
 }
 
 test "cache decode admission bounds dictionary strings and composite domains from every page header" {

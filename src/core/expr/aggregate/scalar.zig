@@ -1799,14 +1799,8 @@ fn foldAvg(
     const a = &state.avg;
     switch (col) {
         .i64 => |c| {
-            // i64 → f64 widening per-lane isn't a clean SIMD op in
-            // Zig 0.16, and avg over int columns is rare relative to
-            // float (cost data is f64). Keep scalar; if profiling
-            // shows otherwise, widen with a one-shot per-RG cast.
-            for (c.values, 0..) |v, i| if (sel.isActive(i)) {
-                a.isum += if (unsigned_64) @as(u64, @bitCast(v)) else v;
-                a.count += 1;
-            };
+            a.isum += if (unsigned_64) sumU64(c.values, sel) else simdSumI64(c.values, sel);
+            a.count += sel.count();
         },
         .f64 => |c| {
             a.sum = if (gathered_from) |g|

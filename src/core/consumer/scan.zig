@@ -590,10 +590,22 @@ fn cacheExpandedTreeBytes(e: expr_ast.Expr) usize {
     };
 }
 
+/// Bytes per row `literalAsColumn` allocates when an ordinary typed scalar fold reads a non-DOUBLE numeric literal.
+fn scalarLiteralScratchBytes(arg: expr_ast.Expr) ?usize {
+    return switch (arg) {
+        .literal => |l| switch (l) {
+            .i64 => 8,
+            .dec => 16,
+            .f64, .str => null,
+        },
+        else => null,
+    };
+}
+
 fn wholeFloatTreeBytes(e: expr_ast.Expr) usize {
     return switch (e) {
         .binop => |b| 12 +| wholeFloatTreeBytes(b.left.*) +| wholeFloatTreeBytes(b.right.*),
-        .literal => 8,
+        .literal => |l| if (l == .dec) 16 else 8,
         .col_ref => |c| if (c.physical_type == .FLOAT) 8 else 0,
         else => 0,
     };
@@ -673,14 +685,20 @@ pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !u
         };
         try cols.append(a, col);
     }
+    const grouped = target == .grouped;
     const batch: filter_eval.Batch = .{ .cols = cols.items, .num_rows = 0 };
     var plan: expr_eval.FloatPlan = .{};
+    var literal_bytes: usize = 0;
     for (target.calls()) |call| if (call.arg) |arg| if (arg != .col_ref) {
+        // Non-DOUBLE numeric literals use the ordinary typed scalar fold while DOUBLE siblings keep sharing.
+        if (!grouped) if (scalarLiteralScratchBytes(arg)) |bytes| {
+            literal_bytes +|= bytes;
+            continue;
+        };
         _ = (try plan.add(a, &batch, lookup, arg)) orelse return 0;
     };
     const rows: usize = @intCast(@max(0, in.rg.num_rows));
     if (rows == 0) return 0;
-    const grouped = target == .grouped;
     const whole_dictionaries = fixed_keys;
     var space: usize = 1;
     // A join's keys are its lookups' codes or slots: no dictionary of the row group's bounds their table.
@@ -704,8 +722,8 @@ pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !u
     if (grouped) for (target.calls()) |call| if (call.arg) |arg| {
         if (arg != .col_ref) expanded +|= cacheExpandedTreeBytes(arg);
     };
-    const live = inputs +| build_lanes +| @max(plan.liveBytesPerRow(), expanded) +| key_bytes +| copied_bytes +|
-        widened +| masks;
+    const live = inputs +| build_lanes +| @max(plan.liveBytesPerRow(), expanded) +| literal_bytes +|
+        key_bytes +| copied_bytes +| widened +| masks;
     const group_state = if (grouped) space *| (64 +| target.grouped.keys.len *| 32 +|
         target.calls().len *| (2 * @sizeOf(expr_agg.Accumulator) + 32) +| copied_bytes) else 0;
     const fixed = fixed_keys +| group_state +|
@@ -788,6 +806,7 @@ fn foldScalarCache(
         if (h) continue;
         if (call.where != null or call.func == .count_distinct or call.result == .bytes) return false;
         if (call.arg) |arg| if (arg != .col_ref) {
+            if (scalarLiteralScratchBytes(arg) != null) continue;
             root.* = (try plan.add(a, batch, lookup, arg)) orelse return false;
         };
     }
@@ -2696,4 +2715,98 @@ fn testScalarCache(backing: std.mem.Allocator) !void {
             else => unreachable,
         };
     }
+}
+
+test "foldScalarCache shares DOUBLE expressions beside non-DOUBLE numeric literals" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n: usize = 192;
+    const values = try a.alloc(f64, n);
+    const defs = try a.alloc(u32, n);
+    for (values, defs, 0..) |*v, *d, i| {
+        v.* = @as(f64, @floatFromInt(i % 19)) * 0.25 - 2.0;
+        d.* = @intFromBool(i % 11 != 0);
+    }
+    var x: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var one: expr_ast.Expr = .{ .literal = .{ .i64 = 1 } };
+    const two: expr_ast.Expr = .{ .literal = .{ .i64 = 2 } };
+    const dec_150: expr_ast.Expr = .{ .literal = .{ .dec = .{ .unscaled = 150, .spec = .{ .precision = 3, .scale = 2 }, .f = 1.50 } } };
+    const dec_neg010: expr_ast.Expr = .{ .literal = .{ .dec = .{ .unscaled = -10, .spec = .{ .precision = 3, .scale = 2 }, .f = -0.10 } } };
+    const base: expr_ast.Expr = .{ .binop = .{
+        .op = .add,
+        .left = &x,
+        .right = &one,
+        .result_type = .f64,
+        .depth = 2,
+    } };
+    const calls = [_]expr_agg.AggCall{
+        .{ .func = .count, .arg = one, .result = .i64, .where = null, .alias = "c1" },
+        .{ .func = .sum, .arg = two, .result = .i64, .where = null, .alias = "s2" },
+        .{ .func = .min, .arg = one, .result = .i64, .where = null, .alias = "m1" },
+        .{ .func = .count, .arg = dec_150, .result = .i64, .where = null, .alias = "cd" },
+        .{ .func = .sum, .arg = dec_150, .result = .dec, .where = null, .alias = "sd" },
+        .{ .func = .avg, .arg = dec_neg010, .result = .avg_dec, .where = null, .alias = "ad" },
+        .{ .func = .sum, .arg = base, .result = .f64, .where = null, .alias = "sf" },
+        .{ .func = .avg, .arg = base, .result = .avg_f64, .where = null, .alias = "af" },
+        .{ .func = .min, .arg = base, .result = .f64, .where = null, .alias = "lo" },
+        .{ .func = .max, .arg = base, .result = .f64, .where = null, .alias = "hi" },
+    };
+    const cols = [_]filter_eval.Batch.Column{.{ .f64 = .{
+        .values = values,
+        .def_levels = defs,
+        .max_def = 1,
+        .has_nulls = true,
+    } }};
+    const batch: filter_eval.Batch = .{ .cols = &cols, .num_rows = n };
+    var sel = try filter_selection.SelectionVector.init(a, n);
+    for (0..n) |i| sel.set(i, i % 3 != 1);
+
+    var want: [calls.len]expr_agg.Accumulator = undefined;
+    var got: [calls.len]expr_agg.Accumulator = undefined;
+    for (calls, &want, &got) |call, *w, *g| {
+        w.* = .init(call);
+        g.* = .init(call);
+        try expr_agg.updateOne(a, a, w, call, &batch, &.{0}, &sel);
+    }
+
+    var off: usize = 0;
+    while (off < n) : (off += 64) {
+        const count = @min(64, n - off);
+        const col = try cols[0].sliceRows(off, count);
+        const part: filter_eval.Batch = .{ .cols = &.{col}, .num_rows = count };
+        const mask = try sel.alignedWindow(off, count);
+        // Must take the shared DOUBLE path rather than falling back to per-call folds.
+        try testing.expect(try foldScalarCache(
+            a,
+            a,
+            &calls,
+            &got,
+            &@as([calls.len]bool, @splat(false)),
+            &part,
+            &.{0},
+            &mask,
+        ));
+    }
+    for (want, got) |w, g| switch (w) {
+        .count => |v| try testing.expectEqual(v, g.count),
+        .sum_i => |v| try testing.expectEqual(v, g.sum_i),
+        .min_i => |v| try testing.expectEqual(v, g.min_i),
+        .sum_d => |v| try testing.expectEqual(v, g.sum_d),
+        .avg_d => |v| try testing.expectEqual(v, g.avg_d),
+        .sum_f => |v| try testing.expectEqual(@as(u64, @bitCast(v.?)), @as(u64, @bitCast(g.sum_f.?))),
+        .min_f => |v| try testing.expectEqual(@as(u64, @bitCast(v.?)), @as(u64, @bitCast(g.min_f.?))),
+        .max_f => |v| try testing.expectEqual(@as(u64, @bitCast(v.?)), @as(u64, @bitCast(g.max_f.?))),
+        .avg => |v| {
+            try testing.expectEqual(v.count, g.avg.count);
+            try testing.expectEqual(@as(u64, @bitCast(v.sum)), @as(u64, @bitCast(g.avg.sum)));
+        },
+        else => unreachable,
+    };
+
+    // Literal-only queries have no DOUBLE expression to share, so foldScalarCache declines them.
+    const lit_only = [_]expr_agg.AggCall{.{ .func = .sum, .arg = dec_150, .result = .dec, .where = null, .alias = "sd" }};
+    var lit_acc = [_]expr_agg.Accumulator{.init(lit_only[0])};
+    try testing.expect(!try foldScalarCache(a, a, &lit_only, &lit_acc, &.{false}, &batch, &.{0}, &sel));
 }

@@ -364,8 +364,9 @@ pub fn takePair(child: std.mem.Allocator, reserve: usize) Region.Pair {
 pub fn retirePair(pair: *Region.Pair) void {
     const arena = &pair.arena;
     // The scratch's span lies in the arena's mapping; only its spills and their charges are its own.
+    const scratch_buf = pair.scratch.buf;
     pair.scratch.deinit();
-    if (arena.mapping.len == 0 or arena.spilled != 0) {
+    if (arena.mapping.len == 0 or arena.spilled != 0 or pair.scratch.spilled != 0) {
         arena.deinit();
         return;
     }
@@ -378,7 +379,7 @@ pub fn retirePair(pair: *Region.Pair) void {
         release(@alignCast(arena.buf[first..hi]));
     }
     const kept: Region.Pair = .{
-        .scratch = .{ .child = std.heap.page_allocator, .allowance = huge_page_size, .buf = pair.scratch.buf },
+        .scratch = .{ .child = std.heap.page_allocator, .allowance = huge_page_size, .buf = scratch_buf },
         .arena = .{
             .child = arena.child,
             .mapping = arena.mapping,
@@ -801,7 +802,17 @@ test "retired pairs return every charge and serve the next take on the same mapp
     var next = takePair(std.testing.allocator, 8 * huge_page_size);
     try std.testing.expectEqual(mapping, next.arena.mapping.ptr);
     try std.testing.expectEqual(@as(usize, 0), next.arena.charged + next.arena.touched + next.arena.end);
+    try std.testing.expectEqual(Region.pair_scratch_span, next.scratch.buf.len);
+    try std.testing.expectEqual(
+        @intFromPtr(next.scratch.buf.ptr) + Region.pair_scratch_span,
+        @intFromPtr(next.arena.buf.ptr),
+    );
     next.arena.budget = &budget;
+    next.scratch.budget = &budget;
+    const retained_scratch = try next.scratch.allocator().alloc(u8, 300 << 10);
+    try std.testing.expect(next.scratch.owns(retained_scratch));
+    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    next.scratch.allocator().free(retained_scratch);
     const again = try next.arena.allocator().alloc(u8, huge_page_size * 2);
     @memset(again, 1);
     next.arena.allocator().free(again);

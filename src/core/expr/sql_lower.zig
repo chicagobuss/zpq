@@ -327,6 +327,8 @@ pub const Lower = struct {
             .{ .spelling = "DATE", .name = "cast$date" },
             .{ .spelling = "TIMESTAMP", .name = "cast$timestamp" },
             .{ .spelling = "DATETIME", .name = "cast$timestamp" },
+            .{ .spelling = "BOOLEAN", .name = "cast$boolean" },
+            .{ .spelling = "BOOL", .name = "cast$boolean" },
         };
         for (names) |n| if (std.mem.eql(u8, upper, n.spelling)) return .{ .name = n.name };
         if (!std.mem.eql(u8, upper, "DECIMAL") and !std.mem.eql(u8, upper, "NUMERIC")) return null;

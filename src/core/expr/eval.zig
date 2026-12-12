@@ -2031,7 +2031,7 @@ fn evalCall(
         .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .repeat => return evalStringFn(arena, batch, column_lookup, c),
         .ascii => return evalAscii(arena, batch, column_lookup, c.args[0].*),
         .chr => return evalChr(arena, batch, column_lookup, c.args[0].*),
-        .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp => return evalCast(arena, batch, column_lookup, c),
+        .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .cast_bool => return evalCast(arena, batch, column_lookup, c),
         .floor, .ceil, .sqrt, .round, .trunc => return evalMath(arena, batch, column_lookup, c),
         .math => return evalMathFn(arena, batch, column_lookup, c),
         .str_test, .regexp_matches => return evalStringTest(arena, batch, column_lookup, c),
@@ -2356,6 +2356,9 @@ fn evalStringFn(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
 /// `starts_with`, `ends_with`, `contains` and `regexp_matches` of a text against a constant: a BOOLEAN lane (0 or 1) that is
 /// NULL where the text is. A coded column is tested once per dictionary entry.
 fn evalStringTest(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
+    if (c.func == .str_test and ((c.args[0].* == .literal and c.args[0].literal == .null_) or
+        (c.args[1].* == .literal and c.args[1].literal == .null_)))
+        return literalAsColumn(arena, .null_, batch.num_rows);
     const arg = try stringArgument(arena, batch, column_lookup, c.args[0].*);
     const s = arg.s;
     var scratch: regex.Scratch = .init(arena);
@@ -2427,6 +2430,9 @@ fn evalDateName(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
 
 /// `strpos(s, 'x')`: the 1-based character position of the first `x`, 0 for none; an empty `x` is at 1.
 fn evalStrpos(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call) Error!Batch.Column {
+    if ((c.args[0].* == .literal and c.args[0].literal == .null_) or
+        (c.args[1].* == .literal and c.args[1].literal == .null_))
+        return literalAsColumn(arena, .null_, batch.num_rows);
     const arg = try stringArgument(arena, batch, column_lookup, c.args[0].*);
     const s = arg.s;
     const needle = c.args[1].literal.str;
@@ -3034,7 +3040,7 @@ fn evalCast(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
             const n = in.values.len;
             var nulls: CastNulls = .{ .arena = arena, .n = n, .base = in.def_levels };
             switch (c.func) {
-                .cast_i64 => return col,
+                .cast_i64, .cast_bool => return col,
                 .cast_i8, .cast_i16, .cast_i32 => {
                     const t = c.int.?;
                     const out = try arena.alloc(i64, n);
@@ -3051,6 +3057,7 @@ fn evalCast(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
                     return .{ .f64 = .{ .values = out, .def_levels = in.def_levels, .max_def = in.max_def, .has_nulls = in.has_nulls } };
                 },
                 .cast_date, .cast_timestamp => {
+                    if (arg == .literal and arg.literal == .null_) return col;
                     const unit = arg.temporal().?;
                     const out = try arena.alloc(i64, n);
                     for (in.values, out, 0..) |v, *o, i| {
@@ -3841,7 +3848,7 @@ fn evalTemporal(
             };
             if (def) |d| return .{ .i64 = .{ .values = out, .def_levels = d, .max_def = 1, .has_nulls = true } };
         },
-        .widen_timestamp_ns, .store_timestamp_ns, .coalesce, .strlen, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .date_diff, .strftime, .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .floor, .ceil, .sqrt, .round, .least, .greatest, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .math, .sign, .trunc, .str_test, .regexp_matches, .strpos, .concat_ws, .date_name, .last_day, .ascii, .chr, .repeat => unreachable,
+        .widen_timestamp_ns, .store_timestamp_ns, .coalesce, .strlen, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .date_diff, .strftime, .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .cast_bool, .floor, .ceil, .sqrt, .round, .least, .greatest, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .math, .sign, .trunc, .str_test, .regexp_matches, .strpos, .concat_ws, .date_name, .last_day, .ascii, .chr, .repeat => unreachable,
     }
     return .{ .i64 = .{
         .values = out,

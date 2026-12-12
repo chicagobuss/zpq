@@ -894,7 +894,12 @@ pub fn resolveFunc(name: []const u8) ?ast.Func {
     if (asciiEqIgnoreCase(cast_name, "cast$varchar")) return .cast_text;
     if (asciiEqIgnoreCase(cast_name, "cast$date")) return .cast_date;
     if (asciiEqIgnoreCase(cast_name, "cast$timestamp")) return .cast_timestamp;
+    if (asciiEqIgnoreCase(cast_name, "cast$boolean")) return .cast_bool;
     return null;
+}
+
+fn isNullLiteral(e: ast.Expr) bool {
+    return e == .literal and e.literal == .null_;
 }
 
 /// Validate arity + argument types per function and return the result
@@ -1110,7 +1115,8 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         },
         .strpos => {
             if (args.len != 2) return error.WrongArity;
-            if (args[0].typeOf() != .str or !isStrLiteral(args[1].*)) return error.TypeMismatch;
+            if ((args[0].typeOf() != .str and !isNullLiteral(args[0].*)) or
+                (!isStrLiteral(args[1].*) and !isNullLiteral(args[1].*))) return error.TypeMismatch;
             return .i64;
         },
         .concat_ws => {
@@ -1121,7 +1127,8 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         },
         .str_test => {
             if (args.len != 2) return error.WrongArity;
-            if (args[0].typeOf() != .str or !isStrLiteral(args[1].*)) return error.TypeMismatch;
+            if ((args[0].typeOf() != .str and !isNullLiteral(args[0].*)) or
+                (!isStrLiteral(args[1].*) and !isNullLiteral(args[1].*))) return error.TypeMismatch;
             return .i64;
         },
         .regexp_matches => {
@@ -1170,12 +1177,18 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (a.temporal() != null or a.isBoolean()) return error.TypeMismatch;
             return if (func == .cast_double) .f64 else .i64;
         },
-        // A DATE or TIMESTAMP to the other (or itself): the argument must stand for a time, in whatever unit.
+        // A DATE or TIMESTAMP to the other (or itself), or a NULL literal to either.
         .cast_date, .cast_timestamp => {
             if (args.len != 1) return error.WrongArity;
+            if (isNullLiteral(args[0].*)) return .i64;
             if (args[0].temporal() == null) return error.TypeMismatch;
             // A TIMESTAMPTZ_NS (UTC-adjusted nanoseconds) casts to a DATE but not to a TIMESTAMP.
             if (func == .cast_timestamp and args[0].temporal() == .ts_ns and args[0].isUtc()) return error.TypeMismatch;
+            return .i64;
+        },
+        .cast_bool => {
+            if (args.len != 1) return error.WrongArity;
+            if (!args[0].isBoolean() and !isNullLiteral(args[0].*)) return error.TypeMismatch;
             return .i64;
         },
         .cast_dec => {
@@ -1346,6 +1359,7 @@ pub fn noteCall(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, name
     const cast_target: ?[]const u8 = switch (func) {
         .cast_date => "DATE",
         .cast_timestamp => "TIMESTAMP",
+        .cast_bool => "BOOLEAN",
         .cast_text => "VARCHAR",
         .cast_i8 => "TINYINT",
         .cast_i16 => "SMALLINT",
@@ -2026,7 +2040,12 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     var e = bindCall(arena, file, func, args) catch |err| return noteCall(err, diag, file, name, func_named, args_named);
     if (isTryCast(name)) e.call.lenient = true;
     e.call.math = math;
-    if (func == .str_test) e.call.str_test = ast.StrTest.parse(name);
+    if (func == .str_test) {
+        const st = ast.StrTest.parse(name);
+        if (st == .contains and args.len == 2 and isNullLiteral(args[0].*) and isNullLiteral(args[1].*))
+            return noteCall(error.TypeMismatch, diag, file, name, func_named, args_named);
+        e.call.str_test = st;
+    }
     if (func == .date_name) e.call.part = if (asciiEqIgnoreCase(name, "dayname")) .dow else .month;
     return e;
 }
@@ -2076,7 +2095,7 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
                 .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => null,
                 .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad => null,
                 .split_part, .regexp_extract, .date_diff, .strftime => null,
-                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec => null,
+                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_bool => null,
                 .floor, .ceil, .sqrt, .round, .least, .greatest, .math, .sign, .trunc, .str_test, .regexp_matches => null,
                 .date_name, .strpos, .concat_ws, .ascii, .chr, .repeat => null,
             },

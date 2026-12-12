@@ -59,8 +59,9 @@ const Kind = union(enum) {
     date,
     /// TIMESTAMP in microseconds, not UTC-adjusted: the one timestamp zpq casts to itself.
     timestamp,
+    boolean,
     decimal: struct { precision: i32, scale: i32 },
-    /// A column zpq does not rewrite (BOOLEAN, FLOAT, other timestamps, ...): carried as it was written, so two
+    /// A column zpq does not rewrite (FLOAT, other timestamps, ...): carried as it was written, so two
     /// branches must agree on its signature and on its nullability.
     plain: []const u8,
 
@@ -88,9 +89,12 @@ const Col = struct {
     optional: bool,
     required_i64: bool = false,
     /// An integer column that is known to hold no value: a NULL literal item of the query (DuckDB's INTEGER NULL), or any
-    /// column of a branch with no rows. Known from the query, never from a file's statistics. It is whatever type its
-    /// other side is, where that is a type an integer casts to.
+    /// integer column of a branch with no rows. Known from the query, never from a file's statistics. Empty typed integer
+    /// branches may still widen to DOUBLE, VARCHAR, or DECIMAL, matching historical behavior.
     all_null: bool = false,
+    /// A bare SQL `NULL` literal select item, known strictly from the query text (never inferred from an empty row count).
+    /// May take the other branch's type for DATE, TIMESTAMP and BOOLEAN as well.
+    null_literal: bool = false,
 };
 
 /// Rows in one or more Parquet files, all with the columns `cols`.
@@ -147,7 +151,12 @@ const Run = struct {
         try self.stager.stage(self.stager.ptr, self.leaves[i], out, true);
         const cols = try readColumns(self.arena, out);
         if (nullItems(self.arena, self.leaves[i], cols.len)) |is_null| {
-            for (cols, is_null) |*c, null_item| c.all_null = c.all_null or (null_item and c.kind == .int);
+            for (cols, is_null) |*c, null_item| {
+                if (null_item and c.kind == .int) {
+                    c.null_literal = true;
+                    c.all_null = true;
+                }
+            }
         }
         if (i == 0) {
             const names = try self.arena.alloc([]const u8, cols.len);
@@ -189,7 +198,9 @@ const Run = struct {
                 const list = try self.columnList(kinds.len);
                 const out = try self.path("s");
                 try self.stager.stage(self.stager.ptr, try self.format("SELECT {s} FROM '{s}' GROUP BY {s} HAVING {s}", .{ list, source, list, keep }), out, false);
-                return self.single(out, l.cols);
+                const out_cols = try self.arena.dupe(Col, l.cols);
+                for (out_cols, r.cols) |*c, y| c.null_literal = c.null_literal and y.null_literal;
+                return self.single(out, out_cols);
             },
         }
     }
@@ -210,6 +221,7 @@ const Run = struct {
                 .optional = if (keep) false else w.optional,
                 .required_i64 = keep,
                 .all_null = c.all_null,
+                .null_literal = c.null_literal and c.kind == .int,
             };
         }
         return .{ .files = files, .cols = merged, .prepared = false };
@@ -247,12 +259,17 @@ const Run = struct {
                 }
             } else if ((x.kind == .int and y.kind == .double) or (x.kind == .double and y.kind == .int)) {
                 k.* = .double;
-            } else if (x.all_null and takesNull(y.kind)) {
+            } else if ((x.null_literal and takesNullLiteral(y.kind)) or (x.all_null and takesEmptyInt(y.kind))) {
                 k.* = y.kind;
-            } else if (y.all_null and takesNull(x.kind)) {
+            } else if ((y.null_literal and takesNullLiteral(x.kind)) or (y.all_null and takesEmptyInt(x.kind))) {
                 k.* = x.kind;
             } else {
-                const note = if (x.all_null or y.all_null) "; a NULL takes the other side's type only for integers, DOUBLE, VARCHAR and DECIMAL" else "";
+                const note = if (x.null_literal or y.null_literal)
+                    "; a NULL takes the other side's type only for integers, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP and BOOLEAN"
+                else if (x.all_null or y.all_null)
+                    "; an empty integer branch takes the other side's type only for integers, DOUBLE, VARCHAR and DECIMAL"
+                else
+                    "";
                 self.say("sql: column {d} of the set operation has different types on its two sides ({s} and {s}; zpq combines equal types, integers of any width, and an integer with a DOUBLE{s})\n", .{ i + 1, x.kind.label(), y.kind.label(), note });
                 return error.SetOperationTypes;
             }
@@ -297,8 +314,18 @@ const Run = struct {
                     try select.print(self.arena, "TRY_CAST({s} AS VARCHAR)", .{source})
                 else
                     try select.print(self.arena, "CASE WHEN {s} IS NULL THEN NULL ELSE TRY_CAST({s} AS VARCHAR) END", .{ source, source }),
-                .date => try select.print(self.arena, "TRY_CAST({s} AS DATE)", .{source}),
-                .timestamp => try select.print(self.arena, "TRY_CAST({s} AS TIMESTAMP)", .{source}),
+                .date => if (c.null_literal)
+                    try select.appendSlice(self.arena, "CAST(NULL AS DATE)")
+                else
+                    try select.print(self.arena, "TRY_CAST({s} AS DATE)", .{source}),
+                .timestamp => if (c.null_literal)
+                    try select.appendSlice(self.arena, "CAST(NULL AS TIMESTAMP)")
+                else
+                    try select.print(self.arena, "TRY_CAST({s} AS TIMESTAMP)", .{source}),
+                .boolean => if (c.null_literal)
+                    try select.appendSlice(self.arena, "CAST(NULL AS BOOLEAN)")
+                else
+                    try select.print(self.arena, "TRY_CAST({s} AS BOOLEAN)", .{source}),
                 .decimal => |d| try select.print(self.arena, "TRY_CAST({s} AS DECIMAL({d},{d}))", .{ source, d.precision, d.scale }),
                 .plain => try select.appendSlice(self.arena, source),
             }
@@ -317,6 +344,7 @@ const Run = struct {
                 },
                 .required_i64 = keep,
                 .all_null = was.all_null,
+                .null_literal = was.null_literal and k == .int,
             };
         }
         const files = try self.arena.alloc([]const u8, ds.files.len);
@@ -346,19 +374,29 @@ const Run = struct {
     }
 };
 
-/// The kinds an integer column with no value in it becomes, as DuckDB gives a NULL the type of the other branch: those
-/// zpq casts an integer to (not DATE, TIMESTAMP, or a column it carries as written).
-fn takesNull(kind: Kind) bool {
+/// The kinds an empty integer branch may widen into without turning typed integers into temporal/boolean columns.
+fn takesEmptyInt(kind: Kind) bool {
     return switch (kind) {
         .int, .double, .varchar, .decimal => true,
-        .date, .timestamp, .plain => false,
+        .date, .timestamp, .boolean, .plain => false,
     };
 }
 
-/// `a`'s columns, each known to hold no value when it is on both sides.
+/// The kinds a bare SQL NULL literal becomes, as DuckDB gives a NULL the type of the other branch.
+fn takesNullLiteral(kind: Kind) bool {
+    return switch (kind) {
+        .int, .double, .varchar, .decimal, .date, .timestamp, .boolean => true,
+        .plain => false,
+    };
+}
+
+/// `a`'s columns, each known to hold no value or be a bare NULL literal only when both sides are.
 fn bothNull(arena: std.mem.Allocator, a: []const Col, b: []const Col) ![]const Col {
     const out = try arena.dupe(Col, a);
-    for (out, b) |*c, y| c.all_null = c.all_null and y.all_null;
+    for (out, b) |*c, y| {
+        c.all_null = c.all_null and y.all_null;
+        c.null_literal = c.null_literal and y.null_literal;
+    }
     return out;
 }
 
@@ -439,6 +477,7 @@ fn classify(arena: std.mem.Allocator, leaf: schema_tree.PrimitiveNode) !Kind {
     return switch (leaf.type) {
         .INT32, .INT64 => if (leaf.logical_type == null and leaf.converted_type == null) .int else .{ .plain = try signature(arena, leaf) },
         .DOUBLE => .double,
+        .BOOLEAN => .boolean,
         else => .{ .plain = try signature(arena, leaf) },
     };
 }
@@ -842,21 +881,32 @@ test "two branches' column types unify as DuckDB does, or are refused by name" {
     try std.testing.expect((try state.unify(&dec_a, &dec_a))[0] == .decimal);
     try std.testing.expectError(error.SetOperationTypes, state.unify(&dec_a, &dec_b));
     // A column zpq cannot rewrite must be nullable on both sides or neither.
-    const flag_null = [_]Col{.{ .name = "f", .kind = .{ .plain = "BOOLEAN" }, .optional = true }};
-    const flag_req = [_]Col{.{ .name = "f", .kind = .{ .plain = "BOOLEAN" }, .optional = false }};
-    try std.testing.expect((try state.unify(&flag_null, &flag_null))[0] == .plain);
-    try std.testing.expectError(error.SetOperationNullability, state.unify(&flag_null, &flag_req));
-    // An integer column with no value in it (a NULL branch) is the other side's type where an integer casts to it.
-    const nulls = [_]Col{.{ .name = "n", .kind = .int, .optional = true, .all_null = true }};
+    const float_null = [_]Col{.{ .name = "f", .kind = .{ .plain = "FLOAT" }, .optional = true }};
+    const float_req = [_]Col{.{ .name = "f", .kind = .{ .plain = "FLOAT" }, .optional = false }};
+    try std.testing.expect((try state.unify(&float_null, &float_null))[0] == .plain);
+    try std.testing.expectError(error.SetOperationNullability, state.unify(&float_null, &float_req));
+    // A bare NULL literal branch takes the other side's type for every rewritable kind, including DATE, TIMESTAMP and BOOLEAN.
+    const nulls = [_]Col{.{ .name = "n", .kind = .int, .optional = true, .all_null = true, .null_literal = true }};
+    const empty_int = [_]Col{.{ .name = "e", .kind = .int, .optional = true, .all_null = true }};
+    const flag = [_]Col{.{ .name = "b", .kind = .boolean, .optional = true }};
+    const day = [_]Col{.{ .name = "d", .kind = .date, .optional = true }};
+    const ts = [_]Col{.{ .name = "t", .kind = .timestamp, .optional = true }};
     try std.testing.expect((try state.unify(&nulls, &text_col))[0] == .varchar);
     try std.testing.expect((try state.unify(&double_col, &nulls))[0] == .double);
     try std.testing.expect((try state.unify(&dec_b, &nulls))[0] == .decimal);
     try std.testing.expect((try state.unify(&nulls, &nulls))[0] == .int);
-    try std.testing.expectError(error.SetOperationTypes, state.unify(&nulls, &flag_null));
-    const day = [_]Col{.{ .name = "d", .kind = .date, .optional = true }};
-    try std.testing.expectError(error.SetOperationTypes, state.unify(&nulls, &day));
+    try std.testing.expect((try state.unify(&nulls, &flag))[0] == .boolean);
+    try std.testing.expect((try state.unify(&nulls, &day))[0] == .date);
+    try std.testing.expect((try state.unify(&ts, &nulls))[0] == .timestamp);
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&nulls, &float_null));
+    // An empty typed integer branch keeps widening to VARCHAR/DOUBLE/DECIMAL but refuses DATE/TIMESTAMP/BOOLEAN.
+    try std.testing.expect((try state.unify(&empty_int, &text_col))[0] == .varchar);
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&empty_int, &flag));
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&empty_int, &day));
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&ts, &empty_int));
     // An integer column that does hold values is not that.
     try std.testing.expectError(error.SetOperationTypes, state.unify(&int_col, &day));
+    try std.testing.expectError(error.SetOperationTypes, state.unify(&int_col, &flag));
 }
 
 test "a NULL literal item is known from the query, and a column named NULL is not one" {
@@ -1234,4 +1284,49 @@ test "setops: nested scratch creation creates 0700 parents under umask 0022 and 
     const link_child = try std.fmt.allocPrint(a, "{s}/.zpq-window-0-106-ab01-1", .{link_parent});
     try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, link_child));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, link_child, .{}));
+}
+
+test "setops: bare NULL literal unifies with boolean/date/timestamp but empty typed integer does not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const noop = struct {
+        fn stage(_: *anyopaque, _: []const u8, _: []const u8, _: bool) anyerror!void {}
+        fn finish(_: *anyopaque, _: []const u8, _: Origin) anyerror!void {}
+        fn say(_: []const u8) void {}
+    };
+    var dummy: u8 = 0;
+    var r: Run = .{
+        .arena = a,
+        .dir = "",
+        .stager = .{ .ptr = &dummy, .stage = noop.stage, .finish = noop.finish, .say = noop.say },
+        .leaves = &.{},
+    };
+    const bare_null: Col = .{ .name = "v", .kind = .int, .optional = true, .all_null = true, .null_literal = true };
+    const empty_int: Col = .{ .name = "v", .kind = .int, .optional = true, .all_null = true, .null_literal = false };
+    const typed_bool: Col = .{ .name = "v", .kind = .boolean, .optional = true };
+    const typed_date: Col = .{ .name = "v", .kind = .date, .optional = true };
+    const typed_ts: Col = .{ .name = "v", .kind = .timestamp, .optional = true };
+    const typed_varchar: Col = .{ .name = "v", .kind = .varchar, .optional = true };
+
+    for ([_]Kind{ .boolean, .date, .timestamp }) |target| {
+        const rhs: Col = .{ .name = "v", .kind = target, .optional = true };
+        try std.testing.expectEqual(target, (try r.unify(&.{bare_null}, &.{rhs}))[0]);
+        try std.testing.expectEqual(target, (try r.unify(&.{rhs}, &.{bare_null}))[0]);
+        try std.testing.expectError(error.SetOperationTypes, r.unify(&.{empty_int}, &.{rhs}));
+        try std.testing.expectError(error.SetOperationTypes, r.unify(&.{rhs}, &.{empty_int}));
+    }
+    // Empty typed integer keeps existing widening to VARCHAR/DOUBLE/DECIMAL.
+    try std.testing.expectEqual(Kind.varchar, (try r.unify(&.{empty_int}, &.{typed_varchar}))[0]);
+    // Combining bare NULL with an empty typed integer clears null_literal via bothNull.
+    const mixed = try bothNull(a, &.{bare_null}, &.{empty_int});
+    try std.testing.expect(mixed[0].all_null);
+    try std.testing.expect(!mixed[0].null_literal);
+    try std.testing.expectError(error.SetOperationTypes, r.unify(mixed, &.{typed_bool}));
+    try std.testing.expectError(error.SetOperationTypes, r.unify(mixed, &.{typed_date}));
+    try std.testing.expectError(error.SetOperationTypes, r.unify(mixed, &.{typed_ts}));
+    // Combining two bare NULLs preserves null_literal.
+    const two_nulls = try bothNull(a, &.{bare_null}, &.{bare_null});
+    try std.testing.expect(two_nulls[0].null_literal);
+    try std.testing.expectEqual(Kind.boolean, (try r.unify(two_nulls, &.{typed_bool}))[0]);
 }

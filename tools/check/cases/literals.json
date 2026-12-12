@@ -577,15 +577,25 @@
   {
    "id": "literals:null-vs-boolean-branch",
    "fixture": "lit",
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
    "cli": [
     "query",
     "--query",
-    "SELECT id, NULL AS x FROM '{fixture:lit}' UNION ALL SELECT id, TRUE AS x FROM '{fixture:lit}'"
+    "SELECT id, NULL AS x FROM '{fixture:lit}' UNION ALL SELECT id, TRUE AS x FROM '{fixture:lit}' ORDER BY id, x NULLS FIRST"
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a NULL takes the other side's type only",
-    "no_output": true
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, NULL AS x FROM '{fixture:lit}' UNION ALL SELECT id, TRUE AS x FROM '{fixture:lit}' ORDER BY id, x NULLS FIRST"
    }
   },
   {

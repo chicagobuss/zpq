@@ -497,6 +497,7 @@ pub const Func = enum {
     /// refused, as its cast depends on a session time zone zpq does not have.
     cast_date,
     cast_timestamp,
+    cast_bool,
     /// `floor(x)`, `ceil(x)` / `ceiling(x)`: a DECIMAL(p, s) gives DECIMAL(p, 0), an integer or a DOUBLE a DOUBLE.
     floor,
     ceil,
@@ -967,7 +968,7 @@ pub const Expr = union(enum) {
                 break :blk any;
             },
             .call => |c| switch (c.func) {
-                .str_test, .regexp_matches => true,
+                .str_test, .regexp_matches, .cast_bool => true,
                 .coalesce => for (c.args) |a| {
                     if (!a.isBoolean()) break false;
                 } else true,
@@ -985,7 +986,7 @@ pub const Expr = union(enum) {
             .col_ref => |c| c.physical_type == .FLOAT,
             .binop => |b| b.left.involvesFloat() or b.right.involvesFloat(),
             .call => |c| switch (c.func) {
-                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_text, .cast_date, .cast_timestamp => false,
+                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_text, .cast_date, .cast_timestamp, .cast_bool => false,
                 else => for (c.args) |a| {
                     if (a.involvesFloat()) break true;
                 } else false,
@@ -1018,12 +1019,12 @@ pub const Expr = union(enum) {
                 .math => for (c.args) |a| {
                     if (a.mayBeNull()) break true;
                 } else false,
-                .str_test, .regexp_matches, .strpos => c.args[0].mayBeNull(),
+                .str_test, .regexp_matches, .strpos => c.args[0].mayBeNull() or c.args[1].mayBeNull(),
                 // Infinite times give NULL whatever the columns say.
                 .date_name, .last_day => true,
                 .concat_ws => false,
                 .cast_text => (c.lenient and c.args[0].isInt96()) or c.args[0].mayBeNull(),
-                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp => c.lenient or c.args[0].mayBeNull(),
+                .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .cast_bool => c.lenient or c.args[0].mayBeNull(),
                 // Any of the three can be NULL (a literal year over a nullable month).
                 // A lenient one is a TRY_CAST's text that was no time: NULL throughout.
                 .make_date => c.lenient or (for (c.args) |a| {

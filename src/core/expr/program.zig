@@ -1021,7 +1021,7 @@ pub const Builder = struct {
                 p.height = 1 + deepest;
                 p.nullable = self.callNullable(call, c.args);
                 p.boolean = switch (call.func) {
-                    .str_test, .regexp_matches => true,
+                    .str_test, .regexp_matches, .cast_bool => true,
                     .coalesce => for (c.args) |a| {
                         if (!self.P(a).boolean) break false;
                     } else true,
@@ -1047,6 +1047,7 @@ pub const Builder = struct {
                     .cast_text,
                     .cast_date,
                     .cast_timestamp,
+                    .cast_bool,
                     => false,
                     else => for (c.args) |a| {
                         if (self.P(a).involves_float) break true;
@@ -1163,7 +1164,7 @@ pub const Builder = struct {
             .repeat,
             => first,
             .math => any(self, args),
-            .str_test, .regexp_matches, .strpos => first,
+            .str_test, .regexp_matches, .strpos => first or self.P(args[1]).nullable,
             .date_name, .last_day => true,
             .concat_ws => false,
             .cast_text => (call.lenient and first_int96) or first,
@@ -1175,6 +1176,7 @@ pub const Builder = struct {
             .cast_dec,
             .cast_date,
             .cast_timestamp,
+            .cast_bool,
             => call.lenient or first,
             .make_date => call.lenient or any(self, args),
             .widen_timestamp_ns, .store_timestamp_ns, .make_timestamp => call.lenient or first,

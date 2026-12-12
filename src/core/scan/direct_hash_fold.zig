@@ -48,6 +48,7 @@ const GroupColType = types.GroupColType;
 const plan_types = @import("plan_types.zig");
 const ScanPlan = plan_types.ScanPlan;
 const record_workers = @import("record_workers.zig");
+const ScanWorker = @import("worker_contracts.zig").Worker;
 const scan_binding = @import("binding.zig");
 const leafSchemaElem = scan_binding.leafSchemaElem;
 const scan_count_cut = @import("count_cut.zig");
@@ -111,8 +112,8 @@ comptime {
     // reviewed explicitly in `classifyCall` before compiling.
     const field_names = @typeInfo(expr_agg.AggCall).@"struct".field_names;
     const expected = [_][]const u8{
-        "func", "arg", "where", "alias", "default_name", "result",
-        "offset", "state", "as_date", "q", "sep", "arg2",
+        "func",   "arg",   "where",   "alias", "default_name", "result",
+        "offset", "state", "as_date", "q",     "sep",          "arg2",
     };
     if (field_names.len != expected.len) @compileError("AggCall field count changed; update direct_hash_fold.classifyCall");
     for (field_names, expected) |f_name, name| {
@@ -2342,38 +2343,27 @@ fn growActiveTable(
     const tagged = new_active <= tagged_slots_max;
     const mask = new_active - 1;
     // Grow within an already-allocated backing buffer with zero heap allocations.
-    if (new_active <= slots.*.len and new_active / 2 <= entries.*.len) {
-        const dst_slots = slots.*[0..new_active];
-        @memset(dst_slots, 0);
-        for (entries.*[0..len], 0..) |*e, i| {
-            const h = S.hash(e);
-            var slot: usize = @intCast(h & mask);
-            while (dst_slots[slot] != 0) slot = (slot + 1) & mask;
-            const idx1: u32 = @intCast(i + 1);
-            dst_slots[slot] = if (tagged) slotTag(h) | idx1 else idx1;
-        }
-        active_slots.* = new_active;
-        return;
-    }
-
-    const new_slots = try a.alloc(u32, new_active);
-    errdefer a.free(new_slots);
-    @memset(new_slots, 0);
-    if (new_active / 2 > entries.*.len) {
+    const in_place = new_active <= slots.*.len and new_active / 2 <= entries.*.len;
+    const dst_slots = if (in_place) slots.*[0..new_active] else try a.alloc(u32, new_active);
+    errdefer if (!in_place) a.free(dst_slots);
+    if (!in_place and new_active / 2 > entries.*.len) {
         const new_entries = try a.alloc(S.Entry, new_active / 2);
         @memcpy(new_entries[0..len], entries.*[0..len]);
         a.free(entries.*);
         entries.* = new_entries;
     }
+    @memset(dst_slots, 0);
     for (entries.*[0..len], 0..) |*e, i| {
         const h = S.hash(e);
         var slot: usize = @intCast(h & mask);
-        while (new_slots[slot] != 0) slot = (slot + 1) & mask;
+        while (dst_slots[slot] != 0) slot = (slot + 1) & mask;
         const idx1: u32 = @intCast(i + 1);
-        new_slots[slot] = if (tagged) slotTag(h) | idx1 else idx1;
+        dst_slots[slot] = if (tagged) slotTag(h) | idx1 else idx1;
     }
-    a.free(slots.*);
-    slots.* = new_slots;
+    if (!in_place) {
+        a.free(slots.*);
+        slots.* = dst_slots;
+    }
     active_slots.* = new_active;
 }
 
@@ -2577,7 +2567,6 @@ fn runPhase2(
     ledger: *core_memory.SharedBudget,
     requested_workers: usize,
     can_leave: bool,
-    fold_freed: *bool,
 ) !Phase2 {
     const w_states = workers.states;
     var flushes: u64 = 0;
@@ -2680,10 +2669,7 @@ fn runPhase2(
 
     // Release Phase 1 partial slabs before materializing the merged output buffers, unless they hold spilled keys
     // or an exiting LIMIT process leaves them to exit cleanup.
-    if (!S.spills and !can_leave) {
-        workers.deinit();
-        fold_freed.* = true;
-    }
+    if (!S.spills and !can_leave) workers.deinit();
 
     var final_heap = heap_init;
     defer final_heap.items.deinit(ca);
@@ -2750,14 +2736,10 @@ fn runPhase2(
             g.* = &.{};
         }
         workers.deinit();
-        fold_freed.* = true;
         if (!args.unordered) try sortSlotsByFirst(ca, out.slots, w_states.len);
         return out;
     }
-    if (!can_leave) {
-        workers.deinit();
-        fold_freed.* = true;
-    }
+    if (!can_leave) workers.deinit();
     return out;
 }
 
@@ -3014,10 +2996,10 @@ fn runCharged(
     var fold: AnyWorkers = switch (specKind(&layout)) {
         inline else => |k| @unionInit(AnyWorkers, @tagName(k), .{}),
     };
-    const can_leave = layout.keep_limit != null and args.leave_regions and !std.debug.runtime_safety;
-    var fold_freed = false;
+    var can_leave = layout.keep_limit != null and args.leave_regions and !std.debug.runtime_safety;
+    var leave_fallback = false;
     var leave_fold = false;
-    defer if (!leave_fold and !fold_freed) switch (fold) {
+    defer if (!leave_fold) switch (fold) {
         inline else => |*w| w.deinit(),
     };
     const record_sinks = try scratch.alloc(consumer.RecordSink, workers);
@@ -3072,7 +3054,6 @@ fn runCharged(
             // Phase 2 merges on the workers Phase 1 ran on when serial, so one worker decides the whole run.
             if (args.direct_fold_serial) 1 else requested_workers,
             can_leave,
-            &fold_freed,
         ),
     };
     defer ca.free(merged.slots);
@@ -3130,11 +3111,12 @@ fn runCharged(
     const bytes = answerBytesParallel(kept_slots, col_types_tmp, key_types, typed, workers) +|
         outputNamesBytes(outputs);
     answer_charge = ledger.drawExact(bytes +| reserved) orelse blk: {
-        if (!fold_freed) {
+        if (can_leave) {
             switch (fold) {
                 inline else => |*w| w.deinit(),
             }
-            fold_freed = true;
+            can_leave = false;
+            leave_fallback = true;
             if (ledger.drawExact(bytes +| reserved)) |charge| break :blk charge;
         }
         if (reserved != 0) {
@@ -3167,18 +3149,18 @@ fn runCharged(
     result_timings.core.paths.mark(.direct_hash_fold);
     if (is_f64) result_timings.core.paths.mark(.direct_hash_fold_f64);
     profile.record(prof, .merge, t1, t2, profile.args(.{ kept_slots.len, n_parts, total_flushes, total_bytes_merged, total_entries_merged }));
+    leave_fold = can_leave;
+    left_fold_out.* = leave_fold;
     if (args.probe_diag) {
         const peak = ledger.peak.load(.monotonic);
         std.debug.print(
-            "{{\"type\":\"probe_g_counters\",\"route\":\"direct_hash_fold\",\"partials_flushed\":{d},\"entries_merged\":{d},\"bytes_merged\":{d},\"n_parts\":{d},\"kept_groups\":{d},\"fast_mode\":\"{s}\",\"workers\":{d},\"merge_workers\":{d},\"ledger_peak\":{d},\"ledger_limit\":{d}}}\n",
-            .{ total_flushes, total_entries_merged, total_bytes_merged, n_parts, kept_slots.len, @tagName(layout.fast_mode), workers, merge_workers, peak, ledger.limit },
+            "{{\"type\":\"probe_g_counters\",\"route\":\"direct_hash_fold\",\"partials_flushed\":{d},\"entries_merged\":{d},\"bytes_merged\":{d},\"n_parts\":{d},\"kept_groups\":{d},\"fast_mode\":\"{s}\",\"workers\":{d},\"merge_workers\":{d},\"ledger_peak\":{d},\"ledger_limit\":{d},\"leave_fallback\":{},\"left_fold\":{}}}\n",
+            .{ total_flushes, total_entries_merged, total_bytes_merged, n_parts, kept_slots.len, @tagName(layout.fast_mode), workers, merge_workers, peak, ledger.limit, leave_fallback, leave_fold },
         );
     }
     _ = t0;
 
     answer_charge_out.* = answer_charge;
-    leave_fold = can_leave and !fold_freed;
-    left_fold_out.* = leave_fold;
     var bytes_in: u64 = 0;
     for (args.inputs) |in| bytes_in += if (in.logical_size != 0) in.logical_size else in.bytes.len;
     return .{
@@ -3655,17 +3637,21 @@ fn estimateLivePeakBytes(
         std.math.clamp(local_groups_per_row * 1.5, 0.15, 1.0);
     const est_partials_f: f64 = @as(f64, @floatFromInt(est_sel)) * emit_factor;
     const est_partials: u64 = @min(est_sel, @as(u64, @intFromFloat(@ceil(est_partials_f))));
-    // Partials sit in chunk nodes that `SlabPool` packs whole into 64 KiB slabs.
+    // Partials sit in chunk nodes inside `SlabPool`, which steps from 64 KiB up to 2 MiB as held bytes grow.
     const node_charge: u64 = if (sizes.node >= slab_bytes) sizes.node else slab_bytes / (slab_bytes / sizes.node);
     const tail_nodes: u64 = if (sizes.per_item)
         @as(u64, rg_count) *| n_parts
     else
         @as(u64, eff_workers) *| n_parts;
-    // Average half-full tail node plus 1 slab per worker.
-    const tail_overhead: u64 = (tail_nodes *| (node_charge / 2)) +| (@as(u64, eff_workers) *| slab_bytes);
     const spilled: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(est_partials)) * keys.spill));
     const full_nodes: u64 = std.math.divCeil(u64, est_partials, sizes.node_items) catch unreachable;
-    const partials_bytes: u64 = (full_nodes *| node_charge) +| tail_overhead +| spilled;
+    const raw_partials: u64 = (full_nodes *| node_charge) +| (tail_nodes *| (node_charge / 2)) +| spilled;
+    // Average half-full tail node plus up to one stepped active slab per worker (`slab_bytes..max_slab_bytes`).
+    const slab_tail: u64 = @min(
+        @as(u64, eff_workers) *| max_slab_bytes,
+        (@as(u64, eff_workers) *| slab_bytes) +| ((worker_tables_bytes +| raw_partials) / 32),
+    );
+    const partials_bytes: u64 = raw_partials +| slab_tail;
 
     const decode_headroom: u64 = @as(u64, eff_workers) *| @max(2 << 20, decode);
 
@@ -3693,22 +3679,37 @@ fn estimateLivePeakBytes(
         @intFromFloat(@ceil(keys.out));
     const part_groups_bytes: u64 = if (layout.keep_limit == null and full_envelope) est_groups *| entry_bytes else 0;
 
-    const phase1_peak: u64 = worker_tables_bytes +| partials_bytes +| decode_headroom;
-    const phase2a_peak: u64 = worker_tables_bytes +| partials_bytes +| merge_tables_bytes +| part_groups_bytes;
+    // `runCharged`'s `scratch_arena` (ScanWorker states, Sink/Task/ReadAhead arrays, arena slack) stays live through 2b.
+    const scratch_overhead: u64 = (48 << 10) +|
+        (@as(u64, eff_workers) *| (@sizeOf(ScanWorker) +| (2 << 10))) +|
+        (merge_workers *| (2 << 10)) +|
+        (n_parts *| 32) +|
+        (@as(u64, rg_count) *| 64);
+
+    const phase1_peak: u64 = worker_tables_bytes +| partials_bytes +| decode_headroom +| scratch_overhead;
+    const phase2a_peak: u64 = worker_tables_bytes +| partials_bytes +| merge_tables_bytes +| part_groups_bytes +| scratch_overhead;
     if (!full_envelope) {
         return .{
             .peak = @max(phase1_peak, phase2a_peak),
             .answer = 0,
         };
     }
-    const spills_retained: u64 = if (sizes.spills) (worker_tables_bytes +| partials_bytes) else 0;
+    const can_leave = layout.keep_limit != null and args.leave_regions and !std.debug.runtime_safety;
+    const workers_retained: u64 = if (sizes.spills or can_leave) (worker_tables_bytes +| partials_bytes) else 0;
     const kept_entries: u64 = if (layout.keep_limit) |k| (2 *| @as(u64, k) *| entry_bytes) else part_groups_bytes;
     const out_struct_bytes: u64 = n_kept *| (@sizeOf(MergedSlot) +| @as(u64, layout.calls.len) *| @sizeOf(expr_agg.Accumulator) +| key_out);
-    const phase2_emit_peak: u64 = spills_retained +| kept_entries +| out_struct_bytes;
-    const sort_scratch: u64 = if (!args.unordered and layout.keep_limit == null) n_kept *| @sizeOf(MergedSlot) else 0;
-    const phase2_sort_peak: u64 = out_struct_bytes +| sort_scratch;
+    const phase2_emit_peak: u64 = workers_retained +| kept_entries +| out_struct_bytes +| scratch_overhead;
+    const sort_chunks: u64 = if (!args.unordered and layout.keep_limit == null and n_kept >= 2)
+        @max(@as(u64, 1), @min(@as(u64, eff_workers), n_kept / (1 << 16)))
+    else
+        0;
+    const sort_scratch: u64 = if (!args.unordered and layout.keep_limit == null and n_kept >= 2)
+        (n_kept *| @sizeOf(MergedSlot)) +| (sort_chunks *| (64 << 10))
+    else
+        0;
+    const phase2_sort_peak: u64 = out_struct_bytes +| sort_scratch +| scratch_overhead;
     const est_answer_charge: u64 = n_kept *| estimatedAnswerBytesPerRow(layout, outputs, args, key_out) +| outputNamesBytes(outputs);
-    const phase2b_peak: u64 = out_struct_bytes +| est_answer_charge;
+    const phase2b_peak: u64 = out_struct_bytes +| est_answer_charge +| scratch_overhead;
 
     return .{
         .peak = @max(@max(phase1_peak, phase2a_peak), @max(@max(phase2_emit_peak, phase2_sort_peak), phase2b_peak)),
@@ -6779,5 +6780,3 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         fold.deinit();
     }
 }
-
-

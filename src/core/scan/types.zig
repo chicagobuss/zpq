@@ -255,6 +255,7 @@ pub const MultiAggArgs = struct {
     /// Grouped count(DISTINCT) through sorted pairs (`distinctPairsCall`): where they pay (`pairsPay`), always, or
     /// never. The CLI takes `.on` from `ZPQ_DISTINCT_PAIRS=1` and `.off` from `=0`.
     distinct_pairs: enum { auto, on, off } = .auto,
+    compact_pairs: bool = true,
     /// Exact bounded-domain grouped DISTINCT; forced layouts keep all identity, domain and ledger checks.
     grouped_distinct_bitmap: grouped_bitmap.Mode = .auto,
     /// Separate exact ordinary aggregates from DISTINCT under an ordinary COUNT-ranked cut.

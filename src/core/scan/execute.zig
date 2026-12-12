@@ -331,6 +331,13 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
             return r;
         } else |e0| {
             const e = if (args.ledger != null) merge_memory.refusal(e0) else e0;
+            if (e == error.CompactTieOverflow) {
+                core_memory.trimHeap();
+                if (args.ledger) |l| std.debug.assert(l.used.load(.monotonic) == ledger_before);
+                attempt.compact_pairs = false;
+                try rewindInputs(arena, &attempt);
+                continue;
+            }
             if (e == error.CountRankedDistinctDeclined) {
                 attempt.count_ranked_distinct = .off;
                 try rewindInputs(arena, &attempt);

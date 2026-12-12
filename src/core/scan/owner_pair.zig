@@ -999,7 +999,7 @@ fn pairAnswerBits(comptime Bits: type, comptime top: bool, q: PairQuery, identit
         if (!explain_only) if (args.taken) |taken| taken.insert(.plain_rule);
         return null;
     }
-    if (top and calls.len == 1 and keys.len == 1 and cut.?.count != null and cut.?.count.?.a_idx == distinct and
+    if (args.compact_pairs and top and calls.len == 1 and keys.len == 1 and cut.?.count != null and cut.?.count.?.a_idx == distinct and
         args.result_order.having == null and args.result_order.hidden.len == 0)
     {
         if (@import("../owner_distinct.zig").CompactGeometry.plan(identity)) |geometry| {
@@ -1688,7 +1688,7 @@ fn compactPairRun(
     const cap = @max(cut.k, l2 / @sizeOf(O.Groups.Group));
     for (full.pieces) |piece| for (piece.groups) |g| if (g.integer(0).? >= floor) {
         // A huge boundary tie privately replays the ordinal-carrying route rather than retaining all groups.
-        if (candidates.items.len == cap) return error.ExceededMemoryBudget;
+        if (candidates.items.len == cap) return error.CompactTieOverflow;
         try candidates.append(a, g);
     };
     std.mem.sortUnstable(O.Groups.Group, candidates.items, {}, struct {

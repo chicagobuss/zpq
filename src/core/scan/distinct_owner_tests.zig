@@ -396,3 +396,49 @@ test "compact pair owner scatters at the L2-resident fan-out and keeps a forced 
         try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
     };
 }
+
+test "compact tie overflow replays the ordinal pair owner at both image widths" {
+    const hw = @import("../hw.zig");
+    const saved = hw.test_cpu;
+    defer hw.test_cpu = saved;
+    hw.test_cpu = .{ .l2 = .{ .bytes = 512 } };
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // All 128 keys tie for three places. The first three occur in descending key order.
+    for ([_]i64{ 1, 1 << 55 }) |stride| {
+        var k: [1024]i64 = undefined;
+        var x: [1024]i64 = undefined;
+        for (&k, &x, 0..) |*key, *value, i| {
+            key.* = @intCast(127 - i % 128);
+            value.* = @as(i64, @intCast(i / 128)) * stride;
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = &k } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "x", .col = .{ .i64 = .{ .values = &x } }, .parquet_type = .INT64, .nullable = false },
+        };
+        var bytes: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, bytes.sink(), &cols, k.len, .SNAPPY, .{}, .{});
+        var args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "tie", .bytes = bytes.buffer.items }},
+            .aggregate = "count(DISTINCT x) AS d",
+            .group_by = "k",
+            .integer_records_min_rows = 1,
+            .plain_rules = false,
+            .grouped_distinct_bitmap = .off,
+            .max_memory = 64 << 20,
+            .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 3 },
+        };
+        try testing.expectEqual(.pair_distinct, (try explainAggregate(gpa, a, args)).record_path.?.layout);
+        var got = try runMultiAggregate(gpa, a, args);
+        defer got.deinit(gpa);
+        try testing.expect(got.distinct_pairs and got.timings.core.paths.has(.owner_groups));
+        args.integer_records = false;
+        var want = try runMultiAggregate(gpa, a, args);
+        defer want.deinit(gpa);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try want.output.applyResultOrder(gpa, args.result_order);
+        try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+    }
+}

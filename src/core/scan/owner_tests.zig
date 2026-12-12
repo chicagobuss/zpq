@@ -4124,3 +4124,89 @@ test "DISTINCT census_distinct widens past low-distinct frequent leaders for sin
         try testing.expectEqual(@as(i128, 80), rows[0][1].i);
     }
 }
+
+test "DISTINCT census_distinct certifies colliding top-2 winners sharing one fingerprint class" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    // Production fingerprint collision (0xb8004ad35d50): both winners share one 160-row class.
+    // The 2nd-largest class has only 2 rows (<= excluded bound 2), yet the first residual yields
+    // two exact keys with 80 distinct x each and certifies LIMIT 2.
+    const n_rows = 4096;
+    const k = try a.alloc(i64, n_rows);
+    const x = try a.alloc(i64, n_rows);
+    const y = try a.alloc(i64, n_rows);
+    var pos: usize = 0;
+    for ([_]i64{ 995012, 1183074 }) |winner| {
+        for (0..80) |j| {
+            k[pos] = winner;
+            x[pos] = @intCast(j + 1);
+            y[pos] = @intCast(pos + 1);
+            pos += 1;
+        }
+    }
+    for (1..129) |key| {
+        for (0..2) |_| {
+            k[pos] = @intCast(key);
+            x[pos] = 1;
+            y[pos] = @intCast(pos + 1);
+            pos += 1;
+        }
+    }
+    for (1000..4680) |key| {
+        k[pos] = @intCast(key);
+        x[pos] = 1;
+        y[pos] = @intCast(pos + 1);
+        pos += 1;
+    }
+    try testing.expectEqual(n_rows, pos);
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+        .{ .name = "x", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = x } } },
+        .{ .name = "y", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = y } } },
+    };
+    try file.append(&cols, n_rows, .SNAPPY, .{}, .{});
+    _ = try file.finish(&cols);
+    const bytes = try a.dupe(u8, sink.buffer.items);
+    const meta = try metadata.open(a, bytes);
+
+    const Case = struct { agg: []const u8, pairs: @FieldType(MultiAggArgs, "distinct_pairs") };
+    const order: expr_ast.ResultOrder = .{ .keys = &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 2 };
+    for ([_]Case{
+        .{ .agg = "count(DISTINCT x) AS d", .pairs = .off },
+        .{ .agg = "count(DISTINCT x) AS d,count(DISTINCT y) AS e", .pairs = .auto },
+    }) |c| {
+        var outcome: scan_types.SketchTopK.Outcome = .ineligible;
+        var ledger: core_memory.SharedBudget = .{ .limit = 128 << 20 };
+        var got = try runMultiAggregate(gpa, a, .{
+            .inputs = &.{.{ .name = "census-k2-collide", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "k",
+            .aggregate = c.agg,
+            .distinct_pairs = c.pairs,
+            .sketch_topk = .{ .outcome = &outcome },
+            .integer_records_min_rows = 1,
+            .min_bytes_per_worker = 1,
+            .parallelism = 1,
+            .max_memory = 128 << 20,
+            .ledger = &ledger,
+            .result_order = order,
+        });
+        defer got.deinit(gpa);
+        try got.output.applyResultOrder(gpa, order);
+        try testing.expectEqual(scan_types.SketchTopK.Outcome.census, outcome);
+        try testing.expect(got.timings.core.paths.has(.census_distinct));
+        try testing.expect(!got.timings.core.paths.has(.census_distinct_handoff));
+        try testing.expect(!got.timings.core.paths.has(.owner_groups));
+        const rows = got.output.group_rows.?;
+        try testing.expectEqual(@as(usize, 2), rows.len);
+        try testing.expectEqual(@as(i128, 995012), rows[0][0].i);
+        try testing.expectEqual(@as(i128, 80), rows[0][1].i);
+        try testing.expectEqual(@as(i128, 1183074), rows[1][0].i);
+        try testing.expectEqual(@as(i128, 80), rows[1][1].i);
+    }
+}

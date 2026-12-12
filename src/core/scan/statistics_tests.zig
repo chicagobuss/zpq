@@ -36,7 +36,7 @@ const owner_bytes = @import("owner_bytes.zig");
 const byteSampleMayFit = owner_bytes.byteSampleMayFit;
 const scan_merge = @import("merge.zig");
 const MergeGroupRef = scan_merge.MergeGroupRef;
-const mergePartitionCount = scan_merge.mergePartitionCount;
+const mergePartitionCountFor = scan_merge.mergePartitionCountFor;
 const mergeEntryBytes = scan_merge.mergeEntryBytes;
 const mergeFoldedRefs = scan_merge.mergeFoldedRefs;
 const firstCandidates = scan_merge.firstCandidates;
@@ -1612,7 +1612,7 @@ test "a count cut inside the merge keeps exactly the groups the full sort would,
     var refs: std.ArrayList(MergeGroupRef) = .empty;
     defer refs.deinit(testing.allocator);
     for (&tables, 0..) |*t, ti| for (0..t.groupCount()) |g| try refs.append(testing.allocator, .{ .table = @intCast(ti), .group = @intCast(g) });
-    try testing.expect(mergePartitionCount(8, refs.items.len, true, mergeEntryBytes(calls.len)) > 1);
+    try testing.expect(mergePartitionCountFor(8, refs.items.len, true, false, mergeEntryBytes(calls.len)) > 1);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1630,7 +1630,7 @@ test "a count cut inside the merge keeps exactly the groups the full sort would,
         var accs: std.ArrayList(expr_agg.Accumulator) = .empty;
         defer accs.deinit(testing.allocator);
         try mergeFoldedRefs(testing.allocator, testing.allocator, &tables, refs.items, &calls, 8, cut, false, &slots, &accs);
-        if (cut != null) try testing.expectEqual(@as(usize, 25) * mergePartitionCount(8, refs.items.len, true, mergeEntryBytes(calls.len)), slots.items.len);
+        if (cut != null) try testing.expectEqual(@as(usize, 25) * mergePartitionCountFor(8, refs.items.len, true, false, mergeEntryBytes(calls.len)), slots.items.len);
         const ranked = try arena.alloc(Ranked, slots.items.len);
         for (slots.items, ranked) |s, *r| r.* = .{ .c = accs.items[s.idx].count, .first = s.first, .key = s.key };
         std.sort.pdq(Ranked, ranked, {}, rank);

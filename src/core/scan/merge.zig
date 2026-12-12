@@ -400,20 +400,15 @@ fn mergeResultCutInner(
     }
 }
 
-/// How many independent partitions the merge is worth. One partition below a few thousand refs, or with one worker:
-/// the hash table is then smaller than the cost of splitting it. Otherwise a power of two, so a key's high bits name
-/// its partition, and no larger than the worker count.
+/// How many independent partitions the merge is worth. One partition below 16 refs, with one worker, or below
+/// 8192 non-distinct refs (where the hash table is smaller than splitting it). Otherwise a power of two so a key's
+/// high bits name its partition: up to 64 for small distinct merges, up to 512 under a count cut, and sized by
+/// `merge_part_bytes` up to `merge_parts_max` for large full merges.
 /// Bytes of merge state a full-merge partition aims for: a core's share of its chiplet's L3.
 pub const merge_part_bytes = 4 << 20;
 pub const merge_parts_max = 4096;
 
 /// `entry_bytes`: what one reference may add to a partition's map, slots and accumulators.
-pub fn mergePartitionCount(n_workers: usize, n_refs: usize, cut: bool, entry_bytes: usize) usize {
-    return mergePartitionCountFor(n_workers, n_refs, cut, false, entry_bytes);
-}
-
-/// Distinct-aware partition count: even a small reference count (e.g. 40 groups across 16 workers) can carry
-/// large per-group DISTINCT sets whose union merges in parallel across partitions.
 pub fn mergePartitionCountFor(n_workers: usize, n_refs: usize, cut: bool, has_distinct: bool, entry_bytes: usize) usize {
     if (n_workers < 2 or n_refs < 16) return 1;
     var p: usize = 1;

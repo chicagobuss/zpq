@@ -51,7 +51,7 @@ const hashMergeGroupRefs = scan_merge.hashMergeGroupRefs;
 const mergeCountCut = scan_merge.mergeCountCut;
 const merge_part_bytes = scan_merge.merge_part_bytes;
 const merge_parts_max = scan_merge.merge_parts_max;
-const mergePartitionCount = scan_merge.mergePartitionCount;
+const mergePartitionCountFor = scan_merge.mergePartitionCountFor;
 const mergeEntryBytes = scan_merge.mergeEntryBytes;
 const mergeFoldedRefs = scan_merge.mergeFoldedRefs;
 const scan_execute = @import("execute.zig");
@@ -195,17 +195,17 @@ test "runMultiAggregate: workers judge their sets after a pilot and move them to
     };
 }
 
-test "mergePartitionCount sizes a full merge's partitions by their state, never below one a worker" {
+test "mergePartitionCountFor sizes a full merge's partitions by their state, never below one a worker" {
     const entry = mergeEntryBytes(2);
     // Few references keep one partition a worker; near-unique millions split until a partition's state fits.
-    try testing.expectEqual(@as(usize, 1), mergePartitionCount(16, 4000, false, entry));
-    try testing.expectEqual(@as(usize, 16), mergePartitionCount(16, 16_000, false, entry));
-    const many = mergePartitionCount(16, 27_000_000, false, entry);
+    try testing.expectEqual(@as(usize, 1), mergePartitionCountFor(16, 4000, false, false, entry));
+    try testing.expectEqual(@as(usize, 16), mergePartitionCountFor(16, 16_000, false, false, entry));
+    const many = mergePartitionCountFor(16, 27_000_000, false, false, entry);
     try testing.expect(many > 16 and many <= merge_parts_max);
     try testing.expect(27_000_000 * entry / many <= merge_part_bytes);
-    try testing.expectEqual(@as(usize, merge_parts_max), mergePartitionCount(16, 1 << 40, false, entry));
+    try testing.expectEqual(@as(usize, merge_parts_max), mergePartitionCountFor(16, 1 << 40, false, false, entry));
     // A cut keeps its own rule.
-    try testing.expectEqual(@as(usize, 512), mergePartitionCount(16, 27_000_000, true, entry));
+    try testing.expectEqual(@as(usize, 512), mergePartitionCountFor(16, 27_000_000, true, false, entry));
 }
 
 test "runMultiAggregate: a pilot short of rows a group judges again at twice the rows" {

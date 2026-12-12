@@ -1738,3 +1738,52 @@ test "a DECIMAL whose scale is negative or past its precision is refused at foot
         };
     };
 }
+
+test "regression: unknown list<bool> field before row_groups in FileMetaData does not truncate the footer" {
+    const bytes = readFileSlice("ci/fixtures/parquet/nullable_mix.parquet", testing.allocator) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer testing.allocator.free(bytes);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const orig = try open(a, bytes);
+    try testing.expect(orig.row_groups.items.len > 0 and orig.num_rows > 0);
+
+    // Re-encode FileMetaData with an unknown list<bool> field (id=99, [false, true])
+    // placed directly before field 4 (row_groups). Without 1-byte container-bool skipping,
+    // the leading 0x00 element is read as STOP and row_groups silently vanishes.
+    const flen = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    const footer_bytes = bytes[bytes.len - 8 - flen .. bytes.len - 8];
+    const tp = @import("../writer/thrift_patch.zig");
+    const fields = try tp.fieldsOf(a, footer_bytes);
+    var patched: std.ArrayList(u8) = .empty;
+    var prev: i16 = 0;
+    const appendField = struct {
+        fn put(alloc: std.mem.Allocator, out: *std.ArrayList(u8), t: thrift.Type, id: i16, prev_id: *i16, raw: []const u8) !void {
+            const delta = @as(i32, id) - prev_id.*;
+            if (delta > 0 and delta <= 15) {
+                try out.append(alloc, (@as(u8, @intCast(delta)) << 4) | @backingInt(t));
+            } else {
+                var w = thrift.Writer.init(alloc);
+                try w.writeByte(@backingInt(t));
+                try w.writeZigZag(id);
+                try out.appendSlice(alloc, w.bytes());
+            }
+            try out.appendSlice(alloc, raw);
+            prev_id.* = id;
+        }
+    }.put;
+    for (fields) |f| {
+        if (f.id == 4) {
+            try appendField(a, &patched, .List, 99, &prev, &.{ (2 << 4) | @backingInt(thrift.Type.False), 0, 1 });
+        }
+        try appendField(a, &patched, f.type, f.id, &prev, f.raw);
+    }
+    try patched.append(a, 0);
+
+    const parsed = try openFooter(a, patched.items);
+    try testing.expectEqual(orig.row_groups.items.len, parsed.row_groups.items.len);
+    try testing.expectEqual(orig.num_rows, parsed.num_rows);
+}

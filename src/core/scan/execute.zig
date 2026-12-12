@@ -1802,7 +1802,7 @@ fn prepareAggregateWithMetas(
     const rescannable = allRescannable(args.inputs);
     // A larger budget delays tight() and can grant another set a whole 4 KiB. The final
     // serial scan has no contention to amortize and draws only the bytes each growth needs.
-    const grouped_sets = decision.strategy == .plain_hash and rescannable and args.ledger != null and
+    const grouped_sets = decision.strategy != .scalar and rescannable and args.ledger != null and
         args.decode_limit != null and for (agg_calls) |call|
     {
         if (call.func == .count_distinct) break true;

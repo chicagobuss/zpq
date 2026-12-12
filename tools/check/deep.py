@@ -378,7 +378,10 @@ class Postgres:
         a = run([str(self.bin / "initdb"), "-D", str(self.dir / "data"), "-U", "zpq", "--auth=trust", "-E", "UTF8", "--no-locale"], 300, env=env)
         if a["rc"] != 0:
             raise RuntimeError(f"initdb: {a['err']}")
-        opts = f"-c max_stack_depth={self.depth} -c port={self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off -c shared_buffers=16MB"
+        # Disable LLVM JIT: PG 16 built with --with-llvm trips jit_optimize_above_cost on flat:or's
+        # 50,000-branch OR CFG and stalls past 900s in LLVM optimization; -c jit=off is accepted on
+        # non-LLVM builds too and answers in ~41s with identical semantics.
+        opts = f"-c max_stack_depth={self.depth} -c port={self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off -c shared_buffers=16MB -c jit=off"
         a = run(["sh", "-c", 'ulimit -s "$1" && shift && exec "$@"', "sh", str(self.stack_kib), str(self.bin / "pg_ctl"), "-D", str(self.dir / "data"), "-l", str(self.dir / "log"), "-w", "-o", opts, "start"], 300, env=env)
         if a["rc"] != 0:
             self.stop()

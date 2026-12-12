@@ -421,6 +421,11 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
             return err;
         };
 
+        // A finished partial still owns its keys and current map. Return the credit
+        // left by transient map growth before the next row group starts.
+        if (w.release_scalar_slack) for (item.accumulators) |*acc| {
+            if (acc.* == .distinct) if (acc.distinct.heap()) |ds| ds.releaseSlack();
+        };
         if (item.agg_start == 0) w.rows_matched +|= @intCast(matched);
         if (w.pairs) |dp| if (!dp.active and !w.pairs_decided) if (table) |gt| {
             if (dp.seen >= w.pairs_pilot_rows) switch (pairsPayRuntime(gt, dp.agg_idx, dp.seen)) {

@@ -154,6 +154,7 @@ pub const Worker = struct {
     count_columns: ?agg_plan.Columns = null,
     agg_calls: []const expr_agg.AggCall,
     scalar_sets: ?[]expr_agg.Accumulator = null,
+    release_scalar_slack: bool = false,
     plan: *const agg_plan.Plan,
     decode_options: consumer.DecodeOptions,
     expr_batch_rows: ?usize = null,

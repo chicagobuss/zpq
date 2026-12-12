@@ -2100,6 +2100,7 @@ fn prepareAggregateWithMetas(
             .metas = metas,
             .work = worker_work,
             .scalar_sets = if (union_sets) partials[0].accumulators else null,
+            .release_scalar_slack = scalar_sets and exact and !union_sets,
             .cursor = &work_cursor,
             .read_ahead = if (read_ahead_state) |*ra| ra else null,
             .agg_calls = agg_calls,

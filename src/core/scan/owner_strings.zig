@@ -112,6 +112,7 @@ pub fn inlineSharedStrings(
     // short keys keep their existing fixed/coded owner. Encoded width is a cost hint, never an identity bound.
     var coded = true;
     var any_coded = false;
+    var inline_too_wide = false;
     var key_bytes: u128 = 0;
     var key_rows: u128 = 0;
     // Dictionary-covered chunks store indices, not key copies. A file-wide average that includes them is too small,
@@ -121,6 +122,13 @@ pub fn inlineSharedStrings(
     for (work) |item| {
         const rg = &metas[item.file].row_groups.items[item.rg];
         const cm = rg.columns.items[key.col_ref.col_idx].meta_data orelse return null;
+        if (scalar and !inline_too_wide) if (cm.statistics) |st| {
+            for ([_]?[]const u8{ st.min_value, st.max_value, st.min, st.max }) |bound| if (bound) |bytes|
+                if (bytes.len > 15) {
+                    inline_too_wide = true;
+                    break;
+                };
+        };
         const full = ndv.fullCoverage(&cm);
         coded = coded and full;
         any_coded = any_coded or full;
@@ -131,7 +139,11 @@ pub fn inlineSharedStrings(
             plain_rows += @intCast(@max(0, rg.num_rows));
         }
     }
-    if (coded or key_bytes < key_rows * (2 * @sizeOf([]const u8))) return null;
+    // Scalar count(DISTINCT) leaves <=15-byte strings to the inline byte owner (`inlineDistinctAnswer`),
+    // and admits wider 16-31-byte PLAIN/fallback strings here instead of falling to generic sets.
+    const wide_enough = key_bytes >= key_rows * (2 * @sizeOf([]const u8)) or
+        (scalar and (inline_too_wide or (plain_rows > 0 and plain_bytes >= plain_rows * 20)));
+    if (coded or !wide_enough) return null;
     // A cut builds every group before ranking. Leave it to the established plans where they skip most of that work,
     // as the planner decides from the same footers: a row group whose keys are wholly dictionary-coded shows the
     // repeats its sketch count cut bets on (ClickBench URL: 2.7x slower here), and a filter its statistics say passes

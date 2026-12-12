@@ -4216,7 +4216,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const n_rows = 4096;
+    const n_rows = 65536;
     const s13 = try a.alloc([]const u8, n_rows);
     const s22 = try a.alloc([]const u8, n_rows);
     const s22_dict = try a.alloc([]const u8, n_rows);
@@ -4235,7 +4235,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
         .{ .name = "s22", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22, .def_levels = defs, .max_def = 1 } } },
         .{ .name = "s22_dict", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22_dict, .def_levels = defs, .max_def = 1 } } },
     };
-    try file.append(&cols, n_rows, .SNAPPY, .{}, .{});
+    try file.append(&cols, n_rows, .SNAPPY, .{}, .{ .parquet_version = .v1 });
     _ = try file.finish(&cols);
     const bytes = try a.dupe(u8, sink.buffer.items);
     const meta = try metadata.open(a, bytes);

@@ -386,10 +386,6 @@ pub fn MultiCount(comptime Bits: type) type {
             }
         };
 
-        pub fn bytes(workers: usize, parts: usize) usize {
-            return F.bytes(workers, parts);
-        }
-
         pub fn init(a: std.mem.Allocator, ledger: *@import("memory.zig").SharedBudget, workers: usize, parts: usize) !Self {
             std.debug.assert(workers <= max_workers);
             return .{ .full = try F.init(a, ledger, workers, parts), .workers = workers };

@@ -1195,7 +1195,7 @@ fn pairAnswerMulti(comptime Bits: type, comptime top: bool, q: PairQuery, basis:
         const pq, const gq = .{ quote.pairs, quote.groups };
         const scratch = pairScratchBytes(Bits, domain_bytes, identity_bytes, identities[0].keys.len, workers, work.len, proj_bytes +| rewind_bytes);
         const companion_bytes = pairCompanionBytes(calls, cut, workers, proj_bytes, rewind_bytes);
-        const multi_meta = Multi.bytes(workers, gq.parts);
+        const multi_meta = @import("../owner_result.zig").Full(MultiGroup).bytes(workers, gq.parts);
         const retained = @min(quote.group_records, keyDomain(&identities[0])) *| @sizeOf(MultiGroup);
         const pass_peak = @max(pq.records +| gq.records +| pq.finish, gq.records +| gq.finish);
         const answer = if (top) cut.?.k *| @sizeOf(MergedSlot) +| @max(slot_sort.scratchBytes(cut.?.k, workers), answer_rows) else 0;

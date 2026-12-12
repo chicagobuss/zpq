@@ -794,7 +794,6 @@ pub fn certifiedResidual(
         };
         restoreCounts(workers, counted);
         var short = false;
-        var kth_score: u64 = 0;
         const proven = if (plan.prefix) |prefix| prefix_proof: {
             if (need >= prefix.sure_need) break :prefix_proof true;
             var fresh: usize = 0;
@@ -816,7 +815,6 @@ pub fn certifiedResidual(
                 }
             else
                 try kthTotal(arena, tables, calls.len, a_idx, k);
-            kth_score = kth;
             break :count_proof plan.proves(kth);
         };
         if (cfg.trace) std.debug.print("certificate: residual_ms={d} excluded_bound={d} prefix={} proven={}\n", .{
@@ -830,15 +828,12 @@ pub fn certifiedResidual(
             return true;
         }
         if (plan.widen) |more| {
-            // If even the heaviest admitted groups could not beat the widened bound, widening will not certify.
-            if (!plan.distinct or kth_score > more.bound) {
-                // Keep completed exact groups; the next map contains only newly admitted classes.
-                plan.identities.?.map.deinit(gpa);
-                plan.identities = more.identities;
-                plan.bound = more.bound;
-                plan.widen = null;
-                continue;
-            }
+            // Keep completed exact groups; the next map contains only newly admitted classes.
+            plan.identities.?.map.deinit(gpa);
+            plan.identities = more.identities;
+            plan.bound = more.bound;
+            plan.widen = null;
+            continue;
         }
         if (cfg.outcome) |o| o.* = .fell_back;
         clearTables(gpa, tables);

@@ -736,7 +736,10 @@ fn foldOnce(
     const out_calls = ab.q.calls;
 
     var output: scan.AggOutput = .{};
-    errdefer output.deinit(gpa);
+    // Until `r` takes it: `answerAggregate` frees `r.output` itself when it fails, so freeing it here too would free
+    // it twice (a sum past INT64 refused as AggIntTooWide aborted or hung the process).
+    var output_owned = true;
+    errdefer if (output_owned) output.deinit(gpa);
     var group_col_types: ?[]const scan.GroupColType = null;
     if (ab.q.keys) |ks| {
         const outputs = ab.q.outputs.?;
@@ -821,6 +824,7 @@ fn foldOnce(
         },
     };
     accs_owned = false;
+    output_owned = false;
     const Check = struct {
         mapped: local_fs.Mapped,
         path: []const u8,

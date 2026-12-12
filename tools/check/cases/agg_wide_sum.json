@@ -1,0 +1,9 @@
+{"fixtures": [
+  {"name": "widecsv", "copy": "COPY (SELECT (i % 2)::BIGINT AS k, 5000000000000000000::BIGINT AS v FROM range(8) t(i)) TO '{path}' (FORMAT CSV, HEADER)"}],
+ "cases": [
+  {"id": "agg_wide_sum:csv_scalar:ndjson", "fixture": "widecsv", "cli": ["query", "--query", "SELECT sum(v) AS s FROM '{path}'", "--input-format", "csv"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT sum(v) AS s FROM read_csv('{path}')"}},
+  {"id": "agg_wide_sum:csv_scalar:parquet", "fixture": "widecsv", "cli": ["query", "--query", "SELECT sum(v) AS s FROM '{path}'", "--format", "parquet", "-o", "{out}", "--input-format", "csv"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}], "refuse": {"error": "exit 1", "diag": "AggIntTooWide", "no_output": true}},
+  {"id": "agg_wide_sum:csv_grouped:ndjson", "fixture": "widecsv", "cli": ["query", "--query", "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k", "--input-format", "csv"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}], "oracle": {"compare": "tied_rows", "sql": "SELECT k, sum(v) AS s FROM read_csv('{path}') GROUP BY k"}},
+  {"id": "agg_wide_sum:csv_grouped:parquet", "fixture": "widecsv", "cli": ["query", "--query", "SELECT k, sum(v) AS s FROM '{path}' GROUP BY k", "--format", "parquet", "-o", "{out}", "--input-format", "csv"], "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}], "refuse": {"error": "exit 1", "diag": "AggIntTooWide", "no_output": true}}
+ ]
+}

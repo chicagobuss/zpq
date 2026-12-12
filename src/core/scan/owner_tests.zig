@@ -4041,3 +4041,86 @@ test "DISTINCT census_distinct certifies heavy hitters and hands off to owner_gr
         }
     }
 }
+
+test "DISTINCT census_distinct widens past low-distinct frequent leaders for single and multi DISTINCT" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    // Exact counterexample: k=1, admit_per_row=1, 4096 rows, repeated classes of 100/80/60/40/20 rows
+    // plus singleton filler. Class 1 (100 rows) has 1 distinct x; class 2 (80 rows) has 80 distinct x.
+    // First batch admits only class 1 (score 1 <= bound 80); widening admits classes 2..4 (score 80 > bound 20).
+    const n_rows = 4096;
+    const k = try a.alloc(i64, n_rows);
+    const x = try a.alloc(i64, n_rows);
+    const y = try a.alloc(i64, n_rows);
+    var pos: usize = 0;
+    const spec = [_]struct { key: i64, rows: usize, unique_x: bool }{
+        .{ .key = 1, .rows = 100, .unique_x = false },
+        .{ .key = 2, .rows = 80, .unique_x = true },
+        .{ .key = 3, .rows = 60, .unique_x = false },
+        .{ .key = 4, .rows = 40, .unique_x = false },
+        .{ .key = 5, .rows = 20, .unique_x = false },
+    };
+    for (spec) |s| {
+        for (0..s.rows) |j| {
+            k[pos] = s.key;
+            x[pos] = if (s.unique_x) @intCast(j + 1) else 1;
+            y[pos] = @intCast(pos + 1);
+            pos += 1;
+        }
+    }
+    var next_singleton: i64 = 1000;
+    while (pos < n_rows) : (pos += 1) {
+        k[pos] = next_singleton;
+        x[pos] = @intCast(pos + 1);
+        y[pos] = @intCast(pos + 1);
+        next_singleton += 1;
+    }
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+        .{ .name = "x", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = x } } },
+        .{ .name = "y", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = y } } },
+    };
+    try file.append(&cols, n_rows, .SNAPPY, .{}, .{});
+    _ = try file.finish(&cols);
+    const bytes = try a.dupe(u8, sink.buffer.items);
+    const meta = try metadata.open(a, bytes);
+
+    const Case = struct { agg: []const u8, pairs: @FieldType(MultiAggArgs, "distinct_pairs") };
+    const order: expr_ast.ResultOrder = .{ .keys = &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 1 };
+    for ([_]Case{
+        .{ .agg = "count(DISTINCT x) AS d", .pairs = .off },
+        .{ .agg = "count(DISTINCT x) AS d,count(DISTINCT y) AS e", .pairs = .auto },
+    }) |c| {
+        var outcome: scan_types.SketchTopK.Outcome = .ineligible;
+        var ledger: core_memory.SharedBudget = .{ .limit = 128 << 20 };
+        var got = try runMultiAggregate(gpa, a, .{
+            .inputs = &.{.{ .name = "census-widen", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "k",
+            .aggregate = c.agg,
+            .distinct_pairs = c.pairs,
+            .sketch_topk = .{ .admit_per_row = 1, .outcome = &outcome },
+            .integer_records_min_rows = 1,
+            .min_bytes_per_worker = 1,
+            .parallelism = 1,
+            .max_memory = 128 << 20,
+            .ledger = &ledger,
+            .result_order = order,
+        });
+        defer got.deinit(gpa);
+        try got.output.applyResultOrder(gpa, order);
+        try testing.expectEqual(scan_types.SketchTopK.Outcome.census, outcome);
+        try testing.expect(got.timings.core.paths.has(.census_distinct));
+        try testing.expect(!got.timings.core.paths.has(.census_distinct_handoff));
+        try testing.expect(!got.timings.core.paths.has(.owner_groups));
+        const rows = got.output.group_rows.?;
+        try testing.expectEqual(@as(usize, 1), rows.len);
+        try testing.expectEqual(@as(i128, 2), rows[0][0].i);
+        try testing.expectEqual(@as(i128, 80), rows[0][1].i);
+    }
+}

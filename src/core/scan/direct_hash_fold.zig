@@ -926,17 +926,58 @@ comptime {
     std.debug.assert(@sizeOf(F64Entry([1]u64, 2, 0)) == 56);
 }
 
+/// Cap `SlabPool`'s step size under tight budgets so the active tail slab stays <= ~0.8% of the
+/// budget while unconstrained and >=256 MiB queries keep the full 2 MiB step size.
+fn slabMaxBytes(budget_limit: usize) usize {
+    if (budget_limit == std.math.maxInt(usize)) return max_slab_bytes;
+    const cap = std.math.floorPowerOfTwo(usize, @max(slab_bytes, budget_limit / 128));
+    return @min(max_slab_bytes, cap);
+}
+
+/// Exact upper bound on extra `SlabPool` bytes drawn for `payload_bytes` of `unit`-byte aligned allocations
+/// starting after `initial_bytes` in the worker pool, stepping up by powers of two to `max_slab`.
+fn slabPoolPartialsBytes(initial_bytes: u64, payload_bytes: u64, unit: u64, max_slab: u64) u64 {
+    if (payload_bytes == 0) return 0;
+    const u = @max(@as(u64, 1), unit);
+    const max_s = @max(@as(u64, slab_bytes), max_slab);
+    var total = initial_bytes;
+    var need = payload_bytes;
+    var s: u64 = @min(max_s, std.math.floorPowerOfTwo(u64, @max(@as(u64, slab_bytes), total / 32)));
+    while (need > 0) {
+        const usable = if (s >= u) (s / u) * u else u;
+        const slab_len = @max(s, u);
+        if (s >= max_s) {
+            const slabs = std.math.divCeil(u64, need, usable) catch unreachable;
+            total +|= slabs *| slab_len;
+            break;
+        }
+        const next_at = s *| 64;
+        const slabs_to_next = if (total < next_at)
+            std.math.divCeil(u64, next_at - total, slab_len) catch unreachable
+        else
+            0;
+        const full_slabs = std.math.divCeil(u64, need, usable) catch unreachable;
+        const take = @min(full_slabs, slabs_to_next);
+        total +|= take *| slab_len;
+        need -|= @min(need, take *| usable);
+        s = @min(max_s, s *| 2);
+    }
+    const final_step = @min(max_s, std.math.floorPowerOfTwo(u64, @max(@as(u64, slab_bytes), total / 32)));
+    return (total - initial_bytes) +| final_step;
+}
+
 /// Slab bump pool backed by a ledger-charged allocator: starts at 64 KiB and steps up by powers of two
-/// to 2 MiB as held bytes grow (keeping average tail <= 1.56%), avoiding thousands of `mprotect` syscalls.
+/// to `max_slab` (up to 2 MiB) as held bytes grow, avoiding thousands of `mprotect` syscalls.
 const SlabPool = struct {
     child: std.mem.Allocator,
+    max_slab: usize = max_slab_bytes,
     slabs: std.ArrayList([]align(16) u8) = .empty,
     cur: []align(16) u8 = &.{},
     pos: usize = 0,
     total_bytes: usize = 0,
 
-    fn init(child: std.mem.Allocator) SlabPool {
-        return .{ .child = child };
+    fn init(child: std.mem.Allocator, max_slab: usize) SlabPool {
+        return .{ .child = child, .max_slab = @max(slab_bytes, @min(max_slab_bytes, max_slab)) };
     }
 
     fn deinit(self: *SlabPool) void {
@@ -949,7 +990,7 @@ const SlabPool = struct {
 
     fn nextSlabBytes(self: *const SlabPool, min_size: usize) usize {
         const scaled = std.math.floorPowerOfTwo(usize, @max(slab_bytes, self.total_bytes / 32));
-        return @max(min_size, @min(max_slab_bytes, scaled));
+        return @max(min_size, @min(self.max_slab, scaled));
     }
 
     fn create(self: *SlabPool, comptime T: type) !*T {
@@ -1099,9 +1140,9 @@ fn WorkerState(comptime S: type) type {
         entries_flushed: u64 = 0,
         deinited: bool = false,
 
-        fn init(w: *W, child: std.mem.Allocator, n_parts: usize) !void {
+        fn init(w: *W, child: std.mem.Allocator, n_parts: usize, max_slab: usize) !void {
             w.* = .{
-                .pool = SlabPool.init(child),
+                .pool = SlabPool.init(child, max_slab),
                 .scratch = .init(child),
                 .part_shift = @intCast(@min(63, 64 - @as(usize, std.math.log2_int(usize, n_parts)))),
             };
@@ -2384,10 +2425,11 @@ fn Workers(comptime S: type) type {
             n_parts: usize,
             item_bases: []const u64,
             record_sinks: []consumer.RecordSink,
+            max_slab: usize,
         ) !void {
             self.states = try scratch.alloc(WorkerState(S), record_sinks.len);
             for (self.states) |*ws| {
-                try ws.init(ca, n_parts);
+                try ws.init(ca, n_parts, max_slab);
                 self.ready += 1;
             }
             const sinks = try scratch.alloc(Sink(S), record_sinks.len);
@@ -3012,9 +3054,10 @@ fn runCharged(
     defer if (!leave_fold) switch (fold) {
         inline else => |*w| w.deinit(),
     };
+    const max_slab = slabMaxBytes(ledger.limit);
     const record_sinks = try scratch.alloc(consumer.RecordSink, workers);
     switch (fold) {
-        inline else => |*w| try w.start(scratch, ca, &layout, n_parts, item_bases, record_sinks),
+        inline else => |*w| try w.start(scratch, ca, &layout, n_parts, item_bases, record_sinks, max_slab),
     }
     const starts = try scratch.alloc(u32, work.len);
     @memset(starts, 0);
@@ -3657,21 +3700,17 @@ fn estimateLivePeakBytes(
         std.math.clamp(local_groups_per_row * 1.5, 0.15, 1.0);
     const est_partials_f: f64 = @as(f64, @floatFromInt(est_sel)) * emit_factor;
     const est_partials: u64 = @min(est_sel, @as(u64, @intFromFloat(@ceil(est_partials_f))));
-    // Partials sit in chunk nodes inside `SlabPool`, which steps from 64 KiB up to 2 MiB as held bytes grow.
-    const node_charge: u64 = if (sizes.node >= slab_bytes) sizes.node else slab_bytes / (slab_bytes / sizes.node);
+    // Partials sit in chunk nodes packed into stepped `SlabPool` slabs capped at `slabMaxBytes(limit)`.
+    const max_slab: u64 = slabMaxBytes(if (args.ledger) |l| l.limit else args.max_memory);
     const tail_nodes: u64 = if (sizes.per_item)
         @as(u64, rg_count) *| n_parts
     else
         @as(u64, eff_workers) *| n_parts;
     const spilled: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(est_partials)) * keys.spill));
     const full_nodes: u64 = std.math.divCeil(u64, est_partials, sizes.node_items) catch unreachable;
-    const raw_partials: u64 = (full_nodes *| node_charge) +| (tail_nodes *| (node_charge / 2)) +| spilled;
-    // Average half-full tail node plus up to one stepped active slab per worker (`slab_bytes..max_slab_bytes`).
-    const slab_tail: u64 = @min(
-        @as(u64, eff_workers) *| max_slab_bytes,
-        (@as(u64, eff_workers) *| slab_bytes) +| ((worker_tables_bytes +| raw_partials) / 32),
-    );
-    const partials_bytes: u64 = raw_partials +| slab_tail;
+    const raw_nodes: u64 = (full_nodes *| sizes.node) +| (tail_nodes *| (sizes.node / 2)) +| spilled;
+    const per_worker_nodes: u64 = std.math.divCeil(u64, raw_nodes, @max(@as(u64, 1), @as(u64, eff_workers))) catch raw_nodes;
+    const partials_bytes: u64 = @as(u64, eff_workers) *| slabPoolPartialsBytes(per_worker_table, per_worker_nodes, sizes.node, max_slab);
 
     const decode_headroom: u64 = @as(u64, eff_workers) *| @max(2 << 20, decode);
 
@@ -6577,7 +6616,7 @@ test "W6: mergePartition adaptive active_slots, tagged probe collisions, zero-al
     {
         const S = Spec(.general8);
         var ws: [1]WorkerState(S) = undefined;
-        try ws[0].init(gpa, 8);
+        try ws[0].init(gpa, 8, max_slab_bytes);
         defer ws[0].deinit();
 
         const makeEntry = struct {
@@ -6684,9 +6723,9 @@ test "W6: mergePartition adaptive active_slots, tagged probe collisions, zero-al
     {
         const S = Spec(.f64v4);
         var ws: [2]WorkerState(S) = undefined;
-        try ws[0].init(gpa, 4);
+        try ws[0].init(gpa, 4, max_slab_bytes);
         defer ws[0].deinit();
-        try ws[1].init(gpa, 4);
+        try ws[1].init(gpa, 4, max_slab_bytes);
         defer ws[1].deinit();
 
         const vals = [_]f64{ 1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15 };
@@ -6736,9 +6775,9 @@ test "W6: mergePartition adaptive active_slots, tagged probe collisions, zero-al
 test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
     const gpa = testing.allocator;
 
-    // 1. Stepped SlabPool starts at 64 KiB and grows by powers of two up to 2 MiB as total_bytes crosses 32x.
+    // 1. Stepped SlabPool starts at 64 KiB and grows by powers of two up to max_slab as total_bytes crosses 32x.
     {
-        var pool = SlabPool.init(gpa);
+        var pool = SlabPool.init(gpa, max_slab_bytes);
         defer pool.deinit();
 
         const S = Spec(.general8);
@@ -6763,7 +6802,67 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         try testing.expect(saw_256k);
     }
 
-    // 2. Workers.deinit runs WorkerState.deinit across >1 workers in parallel and is idempotent on repeat calls.
+    // 2. Budget-capped SlabPool respects max_slab and stays bounded by slabPoolPartialsBytes across specs.
+    {
+        try testing.expectEqual(@as(usize, 512 << 10), slabMaxBytes(78 << 20));
+        try testing.expectEqual(@as(usize, max_slab_bytes), slabMaxBytes(std.math.maxInt(usize)));
+
+        inline for (.{ Spec(.int), Spec(.general8), Spec(.f64v8) }) |S| {
+            for ([_]usize{ slab_bytes, 512 << 10, max_slab_bytes }) |cap| {
+                var pool = SlabPool.init(gpa, cap);
+                defer pool.deinit();
+                const node_sz: u64 = @sizeOf(S.Chunks.Node);
+                var n: u64 = 0;
+                while (n < 600) : (n += 1) {
+                    _ = try pool.create(S.Chunks.Node);
+                    const cur_len = pool.slabs.items[pool.slabs.items.len - 1].len;
+                    try testing.expect(cur_len <= @max(@as(usize, node_sz), cap));
+                    const bound = slabPoolPartialsBytes(0, (n + 1) * node_sz, node_sz, cap);
+                    try testing.expect(pool.total_bytes <= bound);
+                }
+            }
+        }
+    }
+
+    // 3. Stepped-slab estimate + tight slab cap fits 78 MiB for an sf1-scale serial LIMIT plan (`auto` mode).
+    {
+        const cols_raw = [_]expr_agg.AggCall{
+            .{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 },
+            .{ .func = .sum, .arg = .{ .col_ref = .{ .col_idx = 1, .expr_type = .i64, .physical_type = .INT32 } }, .where = null, .alias = "s", .result = .i64 },
+        };
+        const call_metas = [_]CallMeta{
+            .{ .op = .count_star, .slot = .group_count },
+            .{ .op = .sum_i, .slot = .{ .general_lane = 0 } },
+        };
+        const keys = [_]KeyMeta{
+            .{ .col = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 }, .nullable = false },
+        };
+        const outputs = [_]BoundOutputColumn{
+            .{ .source = .{ .key = 0 }, .name = "k" },
+            .{ .source = .{ .agg = 0 }, .name = "c" },
+            .{ .source = .{ .agg = 1 }, .name = "s" },
+        };
+        const lay: Layout = .{
+            .rows = 6_001_215,
+            .fast_mode = .one_u64,
+            .key_stride_fixed = 9,
+            .fast_lanes = 1,
+            .keep_limit = 20,
+            .calls = &call_metas,
+            .calls_raw = &cols_raw,
+            .keys = &keys,
+        };
+        const avail: u64 = 78 << 20;
+        const tight_args: MultiAggArgs = .{
+            .inputs = &.{},
+            .aggregate = "",
+            .max_memory = avail,
+        };
+        const est = estimateLivePeakBytes(&lay, &outputs, tight_args, lay.rows, lay.rows, false, 1012.0 / 4096.0, 1, 1, 49, 0, .{});
+        try testing.expect(est.peak + est.peak / 64 <= avail);
+    }
+
+    // 4. Workers.deinit runs WorkerState.deinit across >1 workers in parallel and is idempotent on repeat calls.
     {
         var budget: core_memory.SharedBudget = .{ .limit = 16 << 20 };
         var charged: core_memory.Charged = .{ .child = gpa, .budget = &budget };
@@ -6788,7 +6887,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
             .calls_raw = &.{},
             .keys = &.{},
         };
-        try fold.start(scratch, ca, &layout, min_parts, &item_bases, sinks);
+        try fold.start(scratch, ca, &layout, min_parts, &item_bases, sinks, max_slab_bytes);
         try testing.expectEqual(@as(usize, 4), fold.ready);
         try testing.expect(budget.used.load(.monotonic) > 0);
 

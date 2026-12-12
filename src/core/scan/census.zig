@@ -244,6 +244,8 @@ pub fn certifiedTopK(
     a_idx: usize,
     cfg: SketchTopK,
     decision: AggregateDispatch,
+    pair_handoff: bool,
+    certified_distinct: *bool,
 ) !void {
     if (!decision.distinct_census) {
         const hot = hotCertificate(gpa, arena, workers, cursor, tables, calls, order, cfg) catch |e| {
@@ -376,14 +378,17 @@ pub fn certifiedTopK(
                     a_idx,
                     cfg,
                     plan,
-                ))
+                )) {
+                    certified_distinct.* = true;
                     return;
+                }
             }
         }
         if (abandoned) if (cfg.outcome) |o| {
             o.* = .bailed;
         };
         for (censuses) |*c| c.deinit();
+        if (pair_handoff) return error.CensusDistinctHandoff;
         for (tables) |*t| t.sketch = null;
         restoreCounts(workers, saved);
         try runPhase(workers, cursor);
@@ -789,6 +794,7 @@ pub fn certifiedResidual(
         };
         restoreCounts(workers, counted);
         var short = false;
+        var kth_score: u64 = 0;
         const proven = if (plan.prefix) |prefix| prefix_proof: {
             if (need >= prefix.sure_need) break :prefix_proof true;
             var fresh: usize = 0;
@@ -810,6 +816,7 @@ pub fn certifiedResidual(
                 }
             else
                 try kthTotal(arena, tables, calls.len, a_idx, k);
+            kth_score = kth;
             break :count_proof plan.proves(kth);
         };
         if (cfg.trace) std.debug.print("certificate: residual_ms={d} excluded_bound={d} prefix={} proven={}\n", .{
@@ -823,12 +830,15 @@ pub fn certifiedResidual(
             return true;
         }
         if (plan.widen) |more| {
-            // Keep completed exact groups; the next map contains only newly admitted classes.
-            plan.identities.?.map.deinit(gpa);
-            plan.identities = more.identities;
-            plan.bound = more.bound;
-            plan.widen = null;
-            continue;
+            // If even the heaviest admitted groups could not beat the widened bound, widening will not certify.
+            if (!plan.distinct or kth_score > more.bound) {
+                // Keep completed exact groups; the next map contains only newly admitted classes.
+                plan.identities.?.map.deinit(gpa);
+                plan.identities = more.identities;
+                plan.bound = more.bound;
+                plan.widen = null;
+                continue;
+            }
         }
         if (cfg.outcome) |o| o.* = .fell_back;
         clearTables(gpa, tables);
@@ -871,24 +881,27 @@ fn distinctScorePlan(
     var admitted_rows: u64 = 0;
     for (classes[0..n]) |class| admitted_rows += class.count;
     if (n < k or admitted_rows *| 4 > rows) return null;
+    const base_bound = @max(reduced.omitted, if (n < classes.len) classes[n].count else 1);
+    for (classes[n..wider]) |class| admitted_rows += class.count;
+    const can_widen = cfg.certify and wider > n and admitted_rows *| 4 <= rows;
+    const widen_bound = if (can_widen) @max(reduced.omitted, if (wider < classes.len) classes[wider].count else 1) else base_bound;
+    // Distinct count <= row count; bail early if the k-th heaviest class cannot beat the best excluded bound.
+    if (classes[k - 1].count <= widen_bound) return null;
+    const first_n = if (classes[k - 1].count <= base_bound and can_widen) wider else n;
     const filter = try gpa.alloc(u64, (1 << expr_agg.FingerprintSet.filter_bits) / 64);
     @memset(filter, 0);
     var plan: CutBoundPlan = .{
-        .bound = @max(reduced.omitted, if (n < classes.len) classes[n].count else 1),
+        .bound = if (first_n == wider) widen_bound else base_bound,
         .distinct = true,
-        .identities = identitySet(gpa, filter, classes[0..n]) catch |e| {
+        .identities = identitySet(gpa, filter, classes[0..first_n]) catch |e| {
             gpa.free(filter);
             return e;
         },
     };
     errdefer plan.deinit(gpa);
-    for (classes[n..wider]) |class| admitted_rows += class.count;
-    if (cfg.certify and wider > n and admitted_rows *| 4 <= rows) {
+    if (first_n == n and can_widen) {
         const more = try identitySet(gpa, filter, classes[n..wider]);
-        plan.widen = .{
-            .bound = @max(reduced.omitted, if (wider < classes.len) classes[wider].count else 1),
-            .identities = more,
-        };
+        plan.widen = .{ .bound = widen_bound, .identities = more };
     }
     return plan;
 }

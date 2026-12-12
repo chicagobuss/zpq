@@ -161,6 +161,7 @@ pub const AggregateExplanation = struct {
     work_items: usize,
     /// Preferred bounded record executor, subject to its ledger draw and runtime key/decode guards.
     record_path: ?RecordAdmission = null,
+    pair_after_census: bool = false,
     dense: bool = false,
 
     pub fn strategyName(self: AggregateExplanation) []const u8 {
@@ -191,4 +192,3 @@ pub const RecordAdmission = struct {
     /// The workers the owner's budget funds; 0 where the owner does not report it.
     workers: usize = 0,
 };
-

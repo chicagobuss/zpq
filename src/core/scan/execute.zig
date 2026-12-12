@@ -314,6 +314,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
     var chain: Chain = .{ .parts_tried = args.partagg };
     const ledger_before = if (args.ledger) |l| l.used.load(.monotonic) else 0;
     var may_fit = false;
+    var census_handed_off = false;
     while (true) {
         var taken: std.EnumSet(FastPath) = .{};
         attempt.taken = &taken;
@@ -324,10 +325,22 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
         }
         // A refused scan replays from its first row group: the group-join forgets what it folded.
         if (join_lookup.ofFilter(bound_filter)) |j| if (j.group) |g| g.reset();
-        if (prepareAggregate(gpa, arena, attempt, false)) |r| return r else |e0| {
+        if (prepareAggregate(gpa, arena, attempt, false)) |r0| {
+            var r = r0;
+            if (census_handed_off) r.timings.core.paths.mark(.census_distinct_handoff);
+            return r;
+        } else |e0| {
             const e = if (args.ledger != null) merge_memory.refusal(e0) else e0;
             if (e == error.CountRankedDistinctDeclined) {
                 attempt.count_ranked_distinct = .off;
+                try rewindInputs(arena, &attempt);
+                continue;
+            }
+            if (e == error.CensusDistinctHandoff) {
+                core_memory.trimHeap();
+                if (args.ledger) |l| std.debug.assert(l.used.load(.monotonic) == ledger_before);
+                attempt.sketch_topk = null;
+                census_handed_off = true;
                 try rewindInputs(arena, &attempt);
                 continue;
             }
@@ -845,6 +858,7 @@ fn tryEarlyOwners(
     n_workers: usize,
     t: Timings,
     strings_after_fold: bool,
+    pair_after_census: bool,
 ) !EarlyOwnerPhase {
     var string_record_path: ?RecordAdmission = null;
     if (explain) {
@@ -891,7 +905,7 @@ fn tryEarlyOwners(
     )) |result| return .{ .answer = result };
 
     var pair_record_path: ?RecordAdmission = null;
-    if (explain) {
+    if (explain or pair_after_census) {
         pair_record_path = try inlinePairAnswer(
             gpa,
             arena,
@@ -1237,12 +1251,6 @@ fn prepareAggregateWithMetas(
     else
         null;
     const strings_after_fold = if (fold_layout) |l| l.fast_mode == .one_str else false;
-    const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, strings_after_fold);
-    if (!explain) if (early.answer) |result| return result;
-    const string_record_path = early.string_path;
-    const pair_record_path = early.pair_path;
-    const integer_needs_union = early.integer_needs_union;
-
     var plan_inputs: PlanInputs = .{
         .args = args,
         .metas = metas,
@@ -1257,6 +1265,17 @@ fn prepareAggregateWithMetas(
             if (in.readerBacked()) break true;
         } else false,
     };
+    var n_distinct: usize = 0;
+    for (agg_calls) |c| if (c.func == .count_distinct) {
+        n_distinct += 1;
+    };
+    const pair_after_census = n_distinct >= 2 and args.distinct_pairs == .auto and
+        scan_plan_impl.planAggregate(plan_inputs).dispatch.distinct_census;
+    const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, strings_after_fold, pair_after_census);
+    if (!explain) if (early.answer) |result| return result;
+    const string_record_path = early.string_path;
+    const pair_record_path = early.pair_path;
+    const integer_needs_union = early.integer_needs_union;
     const msd_candidate = (try inlineMsdAnswer(gpa, arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) != null;
     const msd_probe = if (msd_candidate) try msdProbeHeaders(args, metas, work_items.items, group_by_keys.?, explain) else null;
     // The retained domain belongs to the outer execution phase, including failures during probing.
@@ -1606,6 +1625,11 @@ fn prepareAggregateWithMetas(
     if (@import("builtin").is_test and !args.partagg and ndv_stat == null)
         try testing.expectEqualDeep(referenceDispatch(plan_inputs), scan_plan.dispatch);
     const decision = scan_plan.dispatch;
+    if (!explain and pair_after_census and pair_record_path != null and !decision.distinct_census) {
+        if (domain) |*d| d.deinit(gpa);
+        domain = null;
+        if (try inlinePairAnswer(gpa, arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, false)) |result| return result;
+    }
     const part_on = decision.strategy == .partitioned_hash;
     const count_columns: ?agg_plan.Columns = if (decision.count_columns)
         try plan.forCalls(arena, &.{})
@@ -1706,6 +1730,7 @@ fn prepareAggregateWithMetas(
             } else n_workers,
             .work_items = explained_items,
             .record_path = record_path,
+            .pair_after_census = pair_after_census,
             .dense = record_path == null and decision.strategy == .plain_hash and
                 if (plan_inputs.dense_bytes) |bytes|
                     bytes <= if (args.ledger) |l| l.available() else args.max_memory
@@ -2087,6 +2112,8 @@ fn prepareAggregateWithMetas(
         o.* = .ineligible;
     };
     const order = args.result_order;
+    const pair_handoff = pair_after_census and pair_record_path != null;
+    var certified_distinct = false;
     const passes: anyerror!void = switch (decision.strategy) {
         .first_keys => firstAppearanceCut(gpa, arena, workers, &work_cursor, group_tables, order, args.sketch_topk.?),
         .sketch => certifiedTopK(
@@ -2100,15 +2127,19 @@ fn prepareAggregateWithMetas(
             decision.count_agg.?,
             args.sketch_topk.?,
             decision,
+            pair_handoff,
+            &certified_distinct,
         ),
         .scalar, .plain_hash, .partitioned_hash => runWorkers(workers),
     };
     // A cut's passes return their refusal themselves: what decode memory the workers drew is noted on the way out.
     passes catch |original| {
+        if (original == error.CensusDistinctHandoff) return error.CensusDistinctHandoff;
         const e = if (firstWorkerFailure(workers, args.failure_probe)) |f| chosen: {
             consumer.setDecodeFailure(f.site);
             break :chosen f.err;
         } else original;
+        if (decision.distinct_census and pair_handoff and e == error.ExceededMemoryBudget) return error.CensusDistinctHandoff;
         if (e == error.ExceededMemoryBudget) if (args.taken) |taken| {
             for (workers) |*w| if (decodeHeld(w) and rescannable) taken.insert(.decode_memory);
             if (taken.contains(.worker_tables) and try oneWorkerCuts(arena, plan_inputs))
@@ -2118,6 +2149,7 @@ fn prepareAggregateWithMetas(
     };
     const t_decode_end = nowMonoNs();
     t.decode_wall_ns = @intCast(t_decode_end - t_decode);
+    if (certified_distinct) t.core.paths.mark(.census_distinct);
     profile.record(prof, .scan, t_decode, t_decode_end, profile.args(.{n_workers}));
     const decode_held = for (workers) |*w| {
         if (decodeHeld(w)) break true;
@@ -2128,6 +2160,7 @@ fn prepareAggregateWithMetas(
     private_decode.release();
     if (firstWorkerFailure(workers, args.failure_probe)) |failure| {
         const e = failure.err;
+        if (decision.distinct_census and pair_handoff and e == error.ExceededMemoryBudget) return error.CensusDistinctHandoff;
         if (e == error.ExceededMemoryBudget) if (args.taken) |taken| {
             if (decode_held and rescannable) taken.insert(.decode_memory);
             if (taken.contains(.worker_tables)) {

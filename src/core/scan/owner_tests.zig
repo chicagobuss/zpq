@@ -3934,3 +3934,110 @@ test "DISTINCT multi-distinct LIMIT 0 and k > rows/64 guards" {
     try got_big.output.applyResultOrder(gpa, big_k.result_order);
     try testing.expectEqualDeep(want_big.output.group_rows, got_big.output.group_rows);
 }
+
+test "DISTINCT census_distinct certifies heavy hitters and hands off to owner_groups on bailout with zero leaked credit" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const rg_rows = 32768;
+    const n_rgs = 8; // 262,144 rows: 5% in 15 heavy hitters (0..7 unique y, 8..14 tied at y=200), 95% over 40,000 tail keys
+    const k = try a.alloc(i64, rg_rows);
+    const x = try a.alloc(i64, rg_rows);
+    const y = try a.alloc(i64, rg_rows);
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+        .{ .name = "x", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = x } } },
+        .{ .name = "y", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = y } } },
+    };
+    for (0..n_rgs) |rg| {
+        for (0..rg_rows) |i| {
+            const row = rg * rg_rows + i;
+            if (row % 20 == 0) {
+                const slot = (row / 20) % 15;
+                k[i] = @intCast(slot);
+                y[i] = if (slot >= 8) @intCast((row / 300) % 200) else @intCast(row);
+            } else {
+                k[i] = 1000 + @as(i64, @intCast((row *% 2654435761) % 40000));
+                y[i] = @intCast(row);
+            }
+            x[i] = @intCast((row *% 40503) % 5);
+        }
+        try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols);
+    const bytes = try a.dupe(u8, sink.buffer.items);
+    const meta = try metadata.open(a, bytes);
+    const Case = struct { agg: []const u8, col: usize, mode: enum { certify, handoff, direct_pair } };
+    for ([_]Case{
+        .{ .agg = "count(DISTINCT x) AS d,count(DISTINCT y) AS e", .col = 2, .mode = .certify },
+        .{ .agg = "count(DISTINCT x) AS d,count(DISTINCT y) AS e", .col = 1, .mode = .handoff },
+        .{ .agg = "count(DISTINCT y) AS e", .col = 1, .mode = .direct_pair },
+    }) |c| {
+        const order: expr_ast.ResultOrder = .{ .keys = &.{ .{ .column = c.col, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 10 };
+        var ref_ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+        const ref_args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "census-handoff", .bytes = bytes }},
+            .metas = &.{meta},
+            .group_by = "k",
+            .aggregate = c.agg,
+            .distinct_pairs = .off,
+            .sketch_topk = null,
+            .integer_records_min_rows = 1,
+            .min_bytes_per_worker = 1,
+            .parallelism = 4,
+            .max_memory = 512 << 20,
+            .ledger = &ref_ledger,
+            .result_order = order,
+        };
+        var want = try runMultiAggregate(gpa, a, ref_args);
+        defer want.deinit(gpa);
+        try want.output.applyResultOrder(gpa, order);
+
+        var ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+        var args = ref_args;
+        args.distinct_pairs = .auto;
+        args.sketch_topk = .{};
+        args.ledger = &ledger;
+        const ex = try explainAggregate(gpa, a, args);
+        try testing.expect(ex.plan.dispatch.distinct_census);
+        try testing.expect(ex.record_path != null and ex.record_path.?.layout == .pair_distinct);
+        try testing.expectEqual(c.mode != .direct_pair, ex.pair_after_census);
+        {
+            var got = try runMultiAggregate(gpa, a, args);
+            defer got.deinit(gpa);
+            try got.output.applyResultOrder(gpa, order);
+            switch (c.mode) {
+                .certify => {
+                    try testing.expect(got.timings.core.paths.has(.census_distinct));
+                    try testing.expect(!got.timings.core.paths.has(.owner_groups));
+                },
+                .handoff => {
+                    try testing.expect(got.timings.core.paths.has(.census_distinct_handoff));
+                    try testing.expect(got.timings.core.paths.has(.owner_groups));
+                },
+                .direct_pair => {
+                    try testing.expect(got.timings.core.paths.has(.owner_groups));
+                    try testing.expect(!got.timings.core.paths.has(.census_distinct));
+                    try testing.expect(!got.timings.core.paths.has(.census_distinct_handoff));
+                },
+            }
+            try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+        }
+        if (c.mode == .handoff) {
+            // Hand-off must leave identical ledger credit to calling owner_groups directly without census.
+            var direct_ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+            var direct_args = args;
+            direct_args.sketch_topk = null;
+            direct_args.ledger = &direct_ledger;
+            var direct = try runMultiAggregate(gpa, a, direct_args);
+            defer direct.deinit(gpa);
+            try testing.expectEqual(direct_ledger.used.load(.monotonic), ledger.used.load(.monotonic));
+        } else if (c.mode == .certify) {
+            try testing.expect(ledger.used.load(.monotonic) < ref_ledger.used.load(.monotonic));
+        }
+    }
+}

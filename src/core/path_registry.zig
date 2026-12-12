@@ -70,6 +70,10 @@ pub const Path = enum(u6) {
     direct_hash_fold = 28,
     /// Deterministic compensated DOUBLE reduction path inside direct_hash_fold.
     direct_hash_fold_f64 = 29,
+    /// Census certified a count(DISTINCT) top-k cut without scanning all groups.
+    census_distinct = 30,
+    /// A count(DISTINCT) census could not certify and handed off to the pair owner.
+    census_distinct_handoff = 31,
 };
 
 pub const Taken = struct {

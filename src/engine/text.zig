@@ -1077,6 +1077,7 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
     // The paths the plan commits to before reading a row group (`path_registry`); the rest are chosen per row group
     // and named by `--summary=json`.
     var planned: path_registry.Taken = .{};
+    if (d.distinct_census and (a.record_path == null or a.pair_after_census)) planned.mark(.census_distinct);
     if (a.record_path != null) planned.mark(.owner_groups);
     if (a.dense) planned.mark(.dense_fold);
     try writer.writeAll(",\"paths\":");
@@ -1143,7 +1144,7 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
             try writer.writeAll(",");
             try writeExplainPass(
                 writer,
-                "aggregate",
+                if (a.record_path != null and a.pair_after_census) "owner_groups" else "aggregate",
                 "census_abandoned_or_certificate_failed",
                 a.column_names,
                 a.columns,

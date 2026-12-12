@@ -1029,6 +1029,12 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(args.integer_records, strings_declined.integer_records);
     try testing.expectEqual(args.dense, strings_declined.dense);
     try testing.expect(!strings_chain.parts_tried);
+    const strings_serial = narrowed(args, args, S.initMany(&.{ .shared_strings, .decode_memory }), &strings_chain, false).?;
+    try testing.expect(strings_serial.shared_strings);
+    try testing.expectEqual(@as(usize, 1), strings_serial.parallelism);
+    const strings_after_serial = narrowed(args, strings_serial, S.initMany(&.{ .shared_strings, .decode_memory }), &strings_chain, false).?;
+    try testing.expect(!strings_after_serial.shared_strings);
+    try testing.expectEqual(args.parallelism, strings_after_serial.parallelism);
     var msd_chain: Chain = .{ .parts_tried = false };
     const msd_declined = narrowed(args, args, S.initMany(&.{ .msd_records, .decode_memory }), &msd_chain, false).?;
     try testing.expect(!msd_declined.msd_records);

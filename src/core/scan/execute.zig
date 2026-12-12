@@ -477,7 +477,12 @@ pub fn narrowed(
         return next;
     }
     if (taken.contains(.shared_strings)) {
+        if (taken.contains(.decode_memory) and attempt.parallelism != 1) {
+            next.parallelism = 1;
+            return next;
+        }
         next.shared_strings = false;
+        next.parallelism = args.parallelism;
         return next;
     }
     if (taken.contains(.msd_records)) {

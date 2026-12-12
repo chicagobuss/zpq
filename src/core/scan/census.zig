@@ -876,27 +876,24 @@ fn distinctScorePlan(
     var admitted_rows: u64 = 0;
     for (classes[0..n]) |class| admitted_rows += class.count;
     if (n < k or admitted_rows *| 4 > rows) return null;
-    const base_bound = @max(reduced.omitted, if (n < classes.len) classes[n].count else 1);
-    for (classes[n..wider]) |class| admitted_rows += class.count;
-    const can_widen = cfg.certify and wider > n and admitted_rows *| 4 <= rows;
-    const widen_bound = if (can_widen) @max(reduced.omitted, if (wider < classes.len) classes[wider].count else 1) else base_bound;
-    // Distinct count <= row count; bail early if the k-th heaviest class cannot beat the best excluded bound.
-    if (classes[k - 1].count <= widen_bound) return null;
-    const first_n = if (classes[k - 1].count <= base_bound and can_widen) wider else n;
     const filter = try gpa.alloc(u64, (1 << expr_agg.FingerprintSet.filter_bits) / 64);
     @memset(filter, 0);
     var plan: CutBoundPlan = .{
-        .bound = if (first_n == wider) widen_bound else base_bound,
+        .bound = @max(reduced.omitted, if (n < classes.len) classes[n].count else 1),
         .distinct = true,
-        .identities = identitySet(gpa, filter, classes[0..first_n]) catch |e| {
+        .identities = identitySet(gpa, filter, classes[0..n]) catch |e| {
             gpa.free(filter);
             return e;
         },
     };
     errdefer plan.deinit(gpa);
-    if (first_n == n and can_widen) {
+    for (classes[n..wider]) |class| admitted_rows += class.count;
+    if (cfg.certify and wider > n and admitted_rows *| 4 <= rows) {
         const more = try identitySet(gpa, filter, classes[n..wider]);
-        plan.widen = .{ .bound = widen_bound, .identities = more };
+        plan.widen = .{
+            .bound = @max(reduced.omitted, if (wider < classes.len) classes[wider].count else 1),
+            .identities = more,
+        };
     }
     return plan;
 }

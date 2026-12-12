@@ -497,8 +497,9 @@ pub fn narrowed(
     // Decode memory the ledger refused is least on one worker, whatever the tables held; and least of all there on a
     // ledger of `lean_decode` bytes of its own (the ceiling's slack), which leaves the tables all of the query's, as
     // they had beside an uncharged decode. What does not decode in that refuses.
-    const one_decoder = (taken.contains(.decode_memory) or taken.contains(.merge_memory)) and attempt.parallelism != 1;
-    if (taken.contains(.decode_memory) and attempt.parallelism == 1 and !chain.lean_tried) if (args.decode_limit) |l| {
+    const need_lean = taken.contains(.decode_memory) or taken.contains(.distinct_sets);
+    const one_decoder = (need_lean or taken.contains(.merge_memory)) and attempt.parallelism != 1;
+    if (need_lean and attempt.parallelism == 1 and !chain.lean_tried) if (args.decode_limit) |l| {
         chain.lean_tried = true;
         // Half the ledger as the decode budget: a row group past it slices, on the room the other half leaves.
         next.decode_limit = @min(l, core_memory.lean_decode / 2);
@@ -1798,6 +1799,24 @@ fn prepareAggregateWithMetas(
         args.max_memory,
         n_workers + if (part_on) partagg.n_parts else @as(usize, 0),
     );
+    const rescannable = allRescannable(args.inputs);
+    // A larger budget delays tight() and can grant another set a whole 4 KiB. The final
+    // serial scan has no contention to amortize and draws only the bytes each growth needs.
+    const grouped_sets = decision.strategy == .plain_hash and rescannable and args.ledger != null and
+        args.decode_limit != null and for (agg_calls) |call|
+    {
+        if (call.func == .count_distinct) break true;
+    } else false;
+    const exact = grouped_sets and !args.charge_decode and n_workers == 1;
+    const block = group_budget.block;
+    if (exact) {
+        group_budget.block = 1;
+        group_budget.exact_sets = true;
+    }
+    defer if (exact) {
+        group_budget.block = block;
+        group_budget.exact_sets = false;
+    };
     const distinct_wide_parts = try arena.alloc(bool, agg_calls.len);
     for (agg_calls, distinct_wide_parts) |call, *wide| wide.* = call.func == .count_distinct and
         scalarDistinctWideParts(call.arg.?, metas, work_items.items);
@@ -1878,9 +1897,6 @@ fn prepareAggregateWithMetas(
     defer if (part_state) |*p| {
         if (p.private_reserved) if (args.taken) |taken| taken.insert(.private_runs);
     };
-    // Fixed-width keys fold into an open-addressed table cheap enough that moving near-unique ones to runs cost more
-    // than it saved; string keys, copied into a byte map per worker, gain.
-    const rescannable = allRescannable(args.inputs);
     // Exact dictionary domains fold by global id when the plan groups in per-worker
     // tables: no group lookups per row group and no hash merge. Taken only when walking every worker's lanes costs no
     // more than the lookups it replaces (one per dictionary entry per row group), and when the domain and every lane
@@ -1952,9 +1968,12 @@ fn prepareAggregateWithMetas(
             domain = null;
         }
     }
+    // Fixed-width keys fold into an open-addressed table cheap enough that moving near-unique ones to runs cost more
+    // than it saved; string keys, copied into a byte map per worker, gain.
     const spill_on = dense_lanes.len == 0 and !part_on and args.spill and
         decision.strategy == .plain_hash and !use_blocks and fixed_stride == 0 and partAggSupported(args, agg_calls, group_by_keys != null) and rescannable;
     if (args.taken) |taken| {
+        if (grouped_sets and !exact) taken.insert(.distinct_sets);
         if (spill_on) taken.insert(.spill);
         // Chosen by the cost rules rather than asked for, a partitioned plan has the plain one to fall back to.
         if (part_on and !args.partagg and rescannable) taken.insert(.partitioned);

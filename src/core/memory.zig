@@ -515,6 +515,8 @@ pub const SharedBudget = struct {
     used: std.atomic.Value(usize) align(16) = .init(0),
     limit: usize,
     block: usize = 64 * 1024,
+    /// The last serial grouping pass cannot strand speculative credit in per-group DISTINCT sets.
+    exact_sets: bool = false,
     /// The most `used` has been: what the query held at once by the ledger's count (`--profile-summary`).
     peak: std.atomic.Value(usize) = .init(0),
     /// A private scan's funded floor. Its parent holds max(funded, used); room past the floor is borrowed exactly.

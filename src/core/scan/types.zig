@@ -70,6 +70,8 @@ pub const FastPath = enum {
     /// The workers' decode memory came out of the query's ledger beside the rest: one worker, decoding one row group
     /// at a time, holds the least of it.
     decode_memory,
+    /// Per-group DISTINCT grants can strand credit even when the decoder drew nothing.
+    distinct_sets,
     /// The merge of several workers' tables was refused its maps and lists: one worker's table needs none.
     merge_memory,
     /// Adaptive direct hash-group fold (`direct_hash_fold`): its refusal falls back to the incumbent route.

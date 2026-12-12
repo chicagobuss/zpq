@@ -1089,6 +1089,14 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(core_memory.lean_decode / 2, lean.decode_limit.?);
     try testing.expect(chain.lean_tried);
     try testing.expect(narrowed(args, lean, S.initMany(&.{.decode_memory}), &chain, false) == null);
+    // A set can hold speculative credit even when the decoder stayed within its allowance.
+    chain = .{ .parts_tried = false };
+    const sets = S.initMany(&.{.distinct_sets});
+    const serial_sets = narrowed(args, args, sets, &chain, false).?;
+    try testing.expect(serial_sets.parallelism == 1 and serial_sets.charge_decode);
+    const exact_sets = narrowed(args, serial_sets, sets, &chain, false).?;
+    try testing.expect(!exact_sets.charge_decode and chain.lean_tried);
+    try testing.expect(narrowed(args, exact_sets, sets, &chain, false) == null);
     // A refused merge: one worker, whose one table needs none; its own refusal is the query's.
     chain = .{ .parts_tried = true };
     const merged = narrowed(args, args, S.initMany(&.{.merge_memory}), &chain, false).?;

@@ -105,6 +105,8 @@ pub const DistinctSet = struct {
         fn resize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
             const self: *StringArena = @ptrCast(@alignCast(ctx));
             self.budget_denied = false;
+            // In-place growth depends on allocator history. Use the same arena chunks on every final retry.
+            if (self.owner.shared) |b| if (b.exact_sets and len > mem.len) return false;
             const growth = len -| mem.len;
             self.owner.drawMore(growth) catch {
                 self.budget_denied = true;
@@ -280,7 +282,7 @@ pub const DistinctSet = struct {
         };
         if (budget.tight()) self.releaseSlack();
         const deficit = (self.allocated_bytes + need) - self.max_memory_bytes;
-        const ahead = if (budget.tight()) deficit else @max(deficit, self.allocated_bytes / 8, draw_floor);
+        const ahead = if (budget.exact_sets or budget.tight()) deficit else @max(deficit, self.allocated_bytes / 8, draw_floor);
         const got = budget.drawExact(ahead) orelse budget.drawExact(deficit) orelse blk: {
             self.releaseSlack();
             break :blk budget.drawExact(need) orelse return error.ExceededMemoryBudget;

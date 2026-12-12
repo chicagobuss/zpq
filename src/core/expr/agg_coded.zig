@@ -768,7 +768,7 @@ fn groupedCodedFold(
     if (try foldRewriteDictionary(ra, gpa, table, calls, keys, gid_of, comp, space, batch, lookup, fold_sel, ctx))
         return true;
     if (try foldExactBatch(ra, gpa, table, gid_of, comp, space, calls, batch, lookup, fold_sel)) return true;
-    if (try foldFloatBatches(ra, gpa, table, gid_of, comp, space, calls, batch, lookup, fold_sel)) return true;
+    if (try foldFloatBatches(ra, gpa, table, gid_of, comp, space, calls, batch, lookup, fold_sel, ctx)) return true;
     const agg_len = calls.len;
     const fused = try ra.alloc(bool, calls.len);
     @memset(fused, false);
@@ -1019,7 +1019,7 @@ pub fn foldDenseCallsWithContext(
     view.accumulators.capacity = accs.len;
     const space = gid_of.len;
     if (try foldExactBatch(ra, gpa, &view, gid_of, comp, space, calls, batch, lookup, outer)) return;
-    if (try foldFloatBatches(ra, gpa, &view, gid_of, comp, space, calls, batch, lookup, outer)) return;
+    if (try foldFloatBatches(ra, gpa, &view, gid_of, comp, space, calls, batch, lookup, outer, ctx)) return;
     for (calls, 0..) |call, ai| {
         try @call(.never_inline, foldGroupedCallWithContext, .{
             ra, gpa, accs, gid_of, comp, space, ai, calls.len, call, batch, lookup, outer, null, ctx,
@@ -1158,6 +1158,20 @@ pub fn foldExactBatch(
     return true;
 }
 
+/// Calls outside the shared plan keep their original selection, type and fold.
+pub fn sharedRoot(
+    plan: *expr_eval.FloatPlan,
+    a: std.mem.Allocator,
+    batch: *const filter_eval.Batch,
+    lookup: []const ?usize,
+    call: *const AggCall,
+) !?usize {
+    const arg = if (call.arg) |*value| value else return null;
+    if (arg.* == .col_ref or call.where != null or call.arg2 != null or
+        call.func == .count_distinct or call.func.extended() or call.result == .bytes) return null;
+    return plan.add(a, batch, lookup, arg);
+}
+
 /// Expressions share their DAG only under the same selection. Fold each group in its original row order, carrying
 /// its sum between batches; the canonical group fold is sequential, unlike the scalar fold's 64-row reductions.
 pub fn foldFloatBatches(
@@ -1171,6 +1185,7 @@ pub fn foldFloatBatches(
     batch: *const filter_eval.Batch,
     lookup: []const ?usize,
     outer: *const Sel,
+    ctx: agg.FoldContext,
 ) !bool {
     if (batch.num_rows == 0) return false;
     var has_expression = false;
@@ -1188,19 +1203,10 @@ pub fn foldFloatBatches(
     var computed = false;
     var has_f64 = false;
     for (calls, roots) |*call, *root| {
-        if (call.where != null or call.arg2 != null or call.func == .count_distinct or call.result == .bytes) return false;
-        if (call.arg) |*arg| {
-            if (arg.* == .col_ref) {
-                const c = arg.col_ref;
-                const p = lookup[c.col_idx] orelse return false;
-                if (c.unsigned_64 or c.expr_type == .dec or batch.cols[p].nullInfo().max_rep != 0) return false;
-            } else {
-                const ty = arg.typeOf();
-                if (ty != .f64 and ty != .i64) return false;
-                if (ty == .f64) has_f64 = true;
-                root.* = (try plan.add(pa, batch, lookup, arg)) orelse return false;
-                computed = true;
-            }
+        root.* = try sharedRoot(&plan, pa, batch, lookup, call);
+        if (root.*) |r| {
+            computed = true;
+            has_f64 = has_f64 or plan.nodeLane(r) == .f64;
         }
     }
     if (!computed) return false;
@@ -1215,24 +1221,6 @@ pub fn foldFloatBatches(
     const fused = try ra.alloc(bool, calls.len);
     @memset(fused, false);
     try fuseBareFloats(ra, table, gid_of, comp, space, calls, batch, lookup, outer, fused);
-    // Bare columns already have dictionary/histogram folds: leave those full-column shortcuts in place.
-    for (calls, roots, 0..) |call, root, ai| if (root == null and !fused[ai]) {
-        try foldGroupedCall(
-            ra,
-            gpa,
-            table.accumulators.items,
-            gid_of,
-            comp,
-            space,
-            ai,
-            calls.len,
-            call,
-            batch,
-            lookup,
-            outer,
-            table,
-        );
-    };
     const cols = try pa.alloc(Column, batch.cols.len);
     var scratch = @import("../row_group_arena.zig").RowGroupArena.init(ra);
     defer scratch.deinit();
@@ -1337,7 +1325,30 @@ pub fn foldFloatBatches(
         };
         off += n;
     }
-    if (best_fault) |f| return f.err;
+    // Bare columns already have dictionary/histogram folds: leave those full-column shortcuts in place.
+    for (calls, roots, 0..) |call, root, ai| {
+        if (root) |r| {
+            if (best_fault) |f| if (r >= f.node) return f.err;
+            continue;
+        }
+        if (fused[ai]) continue;
+        try foldGroupedCallWithContext(
+            ra,
+            gpa,
+            table.accumulators.items,
+            gid_of,
+            comp,
+            space,
+            ai,
+            calls.len,
+            call,
+            batch,
+            lookup,
+            outer,
+            table,
+            ctx,
+        );
+    }
     if (pers) |*p_acc| {
         try p_acc.flush(table, table.accumulators.items, gid_of, calls.len);
     }

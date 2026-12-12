@@ -100,7 +100,7 @@ pub const FloatPlan = struct {
     nodes: std.ArrayList(Node) = .empty,
     /// Where each node of the program the roots are tied to sits in `nodes`, and the walk's stack: they grow with the
     /// plan, not with the program.
-    at: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    at: std.array_hash_map.Auto(u32, u32) = .empty,
     frames: std.ArrayList(program.Walk.Frame) = .empty,
     /// The program the nodes of `at` belong to.
     prog: ?*const program.Program = null,
@@ -175,6 +175,10 @@ pub const FloatPlan = struct {
         // a double where it reads unscaled integers. A DECIMAL literal stays welcome under a DOUBLE operation.
         const ty = e.typeOf();
         if (ty != .f64 and ty != .i64) return null;
+        // A sibling can decline after adding children. Discard those operations
+        // (which may fault) and their indices together. Both lists only append.
+        const start = self.nodes.items.len;
+        const indexed = self.at.count();
         const root = if (plan_facts.planFrom(e.*, .float_plan)) |r|
             if (self.prog == null or self.prog == r.program)
                 try self.addProgram(a, batch, lookup, r)
@@ -182,10 +186,13 @@ pub const FloatPlan = struct {
                 try self.addTree(a, batch, lookup, e)
         else
             try self.addTree(a, batch, lookup, e);
-        if (root) |idx| if (self.nodes.items[idx].lane == .i64) {
-            self.nodes.items[idx].used_i64 = true;
+        const idx = root orelse {
+            self.nodes.shrinkRetainingCapacity(start);
+            self.at.shrinkRetainingCapacity(indexed);
+            return null;
         };
-        return root;
+        if (self.nodes.items[idx].lane == .i64) self.nodes.items[idx].used_i64 = true;
+        return idx;
     }
 
     fn isAt(self: *const FloatPlan, node: u32) bool {

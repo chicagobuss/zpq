@@ -67,7 +67,13 @@ fn testFloatBatches(a: std.mem.Allocator) !void {
         .result_type = .f64,
         .depth = 3,
     } };
+    const price: expr_ast.Expr = .{ .literal = .{ .dec = .{
+        .unscaled = 150,
+        .spec = .{ .precision = 3, .scale = 2 },
+        .f = 1.5,
+    } } };
     const calls = [_]AggCall{
+        .{ .func = .sum, .arg = price, .result = .dec, .where = null, .alias = "p" },
         .{ .func = .sum, .arg = sum, .result = .f64, .where = null, .alias = "s" },
         .{ .func = .avg, .arg = product, .result = .avg_f64, .where = null, .alias = "a" },
         .{ .func = .count, .arg = null, .result = .i64, .where = null, .alias = "n" },
@@ -103,7 +109,7 @@ fn testFloatBatches(a: std.mem.Allocator) !void {
         &sel,
         &want,
     );
-    try std.testing.expect(try foldFloatBatches(ra, a, &got, &gids, comp, 4, &calls, &batch, &lookup, &sel));
+    try std.testing.expect(try foldFloatBatches(ra, a, &got, &gids, comp, 4, &calls, &batch, &lookup, &sel, .{}));
     try std.testing.expectEqualDeep(want.accumulators.items, got.accumulators.items);
 }
 
@@ -545,7 +551,7 @@ fn testFusedFloatSums(a: std.mem.Allocator) !void {
         &want,
     );
     fuse_probe.passes = 0;
-    try std.testing.expect(try foldFloatBatches(ra, a, &got, &gids, comp, 4, &calls, &batch, &lookup, &sel));
+    try std.testing.expect(try foldFloatBatches(ra, a, &got, &gids, comp, 4, &calls, &batch, &lookup, &sel, .{}));
     try std.testing.expect(fuse_probe.passes >= 2);
     try std.testing.expectEqualDeep(want.accumulators.items, got.accumulators.items);
 }
@@ -1712,7 +1718,7 @@ test "persistent float batches and SIMD VecF64Sum preserve cancellation, -0.0, >
             const key = try std.fmt.allocPrint(ra, "g{d}", .{g});
             _ = try got.getOrInsert(key, &calls, 0);
         }
-        try testing.expect(try foldFloatBatches(ra, testing.allocator, &got, gids, comp, space, &calls, &batch, &lookup, &sel));
+        try testing.expect(try foldFloatBatches(ra, testing.allocator, &got, gids, comp, space, &calls, &batch, &lookup, &sel, .{}));
         for (0..space) |g| {
             for (0..calls.len) |ai| {
                 const w = want.accumulators.items[g * calls.len + ai];
@@ -1811,7 +1817,7 @@ test "foldFloatBatches admits checked INT and enforces cross-window first-fault 
     for (mix_calls, 0..) |c, ai| {
         try foldGroupedCall(ra, testing.allocator, want.accumulators.items, &gids, comp, space, ai, mix_calls.len, c, &batch, &lookup, &sel, &want);
     }
-    try testing.expect(try foldFloatBatches(ra, testing.allocator, &got, &gids, comp, space, &mix_calls, &batch, &lookup, &sel));
+    try testing.expect(try foldFloatBatches(ra, testing.allocator, &got, &gids, comp, space, &mix_calls, &batch, &lookup, &sel, .{}));
     for (0..space) |g| {
         const wf = want.accumulators.items[g * 2 + 0].sum_f.?.result();
         const gf = got.accumulators.items[g * 2 + 0].sum_f.?.result();
@@ -1842,6 +1848,6 @@ test "foldFloatBatches admits checked INT and enforces cross-window first-fault 
             const key = try std.fmt.allocPrint(ra, "g{d}", .{g});
             _ = try tbl.getOrInsert(key, fc.calls, 0);
         }
-        try testing.expectError(fc.want, foldFloatBatches(ra, testing.allocator, &tbl, &gids, comp, space, fc.calls, &batch, &lookup, &sel));
+        try testing.expectError(fc.want, foldFloatBatches(ra, testing.allocator, &tbl, &gids, comp, space, fc.calls, &batch, &lookup, &sel, .{}));
     }
 }

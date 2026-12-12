@@ -98,7 +98,7 @@ const StringPairs = struct {
         if (column != .string) return error.BitmapDomainDeclined;
         const col = column.string;
         const rows = source.batch.num_rows;
-        if (col.max_rep != 0 or col.codes != null or col.values.len < rows) return error.BitmapDomainDeclined;
+        if (col.max_rep != 0 or (if (col.codes) |codes| codes.len else col.values.len) < rows) return error.BitmapDomainDeclined;
         if (col.def_levels) |dl| if (dl.len < rows) return error.BadColumn;
         const state = sink.state;
         const base = sink.worker * state.geometry.groups;
@@ -115,7 +115,11 @@ const StringPairs = struct {
                 const first = &state.first[base + group];
                 first.* = @min(first.*, ord);
                 if (col.def_levels) |dl| if (dl[row] < col.max_def) continue;
-                const v = col.values[row];
+                const v = if (col.codes) |codes| blk: {
+                    const code = codes[row];
+                    if (code >= col.dict.len) return error.BadColumn;
+                    break :blk col.dict[code];
+                } else col.values[row];
                 if (v.len > std.math.maxInt(u32)) return error.BitmapDomainDeclined;
                 const h = std.hash.Wyhash.hash(group, v);
                 @prefetch(&t.slots[@intCast(h & (t.slots.len - 1))], .{ .rw = .write, .locality = 1, .cache = .data });
@@ -253,6 +257,8 @@ fn inlineBitmapAnswer(
     var range: IntegerRangeHint = .{};
     var payload: usize = 0;
     var compressed: usize = 0;
+    var has_dictionary = false;
+    var all_coded = true;
     for (work) |item| {
         const meta = &metas[item.file];
         const rg = &meta.row_groups.items[item.rg];
@@ -260,17 +266,23 @@ fn inlineBitmapAnswer(
         if (meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
         rows +|= @intCast(rg.num_rows);
         if (strings) {
-            if (cm.total_uncompressed_size < 0 or cm.total_compressed_size < 0 or cm.dictionary_page_offset != null) return null;
+            if (cm.total_uncompressed_size < 0 or cm.total_compressed_size < 0) return null;
+            has_dictionary = has_dictionary or cm.dictionary_page_offset != null;
+            all_coded = all_coded and ndv.fullCoverage(&cm);
             for (cm.encodings.items) |enc| switch (enc) {
-                .PLAIN, .RLE, .BIT_PACKED => {},
+                .PLAIN, .RLE, .BIT_PACKED, .PLAIN_DICTIONARY, .RLE_DICTIONARY => {},
                 else => return null,
             };
-            // PLAIN already includes a length. Reserve another word for the group.
-            payload +|= @as(usize, @intCast(cm.total_uncompressed_size)) +| @as(usize, @intCast(rg.num_rows)) *| 4;
+            payload +|= @intCast(cm.total_uncompressed_size);
             compressed +|= @intCast(cm.total_compressed_size);
         } else range.include(rg, meta, x.col_idx);
     }
     if (strings) {
+        if (all_coded) return null;
+        // PLAIN already includes a length, leaving one word per group ID. With
+        // dictionaries, allow a decoded slice per row instead. This is a hard
+        // capacity: expansion past it declines before a block writes anything.
+        payload +|= rows *| @as(usize, if (has_dictionary) @sizeOf([]const u8) else @sizeOf(u32));
         if (payload == 0 or payload > StringPairs.mask or compressed <= hw.lastLevelBytesPerActiveWorker(1)) return null;
         // One private word per group holds a count of winning inserts instead of a bitmap.
         range = .{ .lo = 0, .hi = 0 };
@@ -2477,4 +2489,18 @@ test "string pairs retain NULL groups, distinguish binary strings and check the 
     try pairs.batch(&sink, source, &binding, 0);
     try std.testing.expectEqualSlices(u64, &.{ 0, 3, 1 }, state.bits);
     try std.testing.expectEqualSlices(u32, &.{ 100, 101, 106 }, state.first);
+
+    // The same logical input with a dictionary, including an unused code for NULL.
+    const coded: Batch = .{ .num_rows = 7, .cols = &.{.{ .string = .{
+        .values = &.{},
+        .codes = &.{ 99, 0, 1, 2, 1, 0, 3 },
+        .dict = &.{ "", "\xff", "\x00", "last" },
+        .def_levels = col.string.def_levels,
+        .max_def = 1,
+    } }} };
+    @memset(slots[0..], 0);
+    @memset(state.bits, 0);
+    pairs = .{ .slots = &slots, .bytes = &images };
+    try pairs.batch(&sink, .{ .batch = &coded }, &binding, 0);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 3, 1 }, state.bits);
 }

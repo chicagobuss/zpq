@@ -1,6 +1,6 @@
 # Building zpq
 
-Moved from the README for 0.5.0: toolchain, recipes, release archives and a local Homebrew rehearsal.
+Toolchain, recipes, release archives and a local Homebrew rehearsal.
 
 Requires a Zig 0.17.x release (not master), with 0.17.1 as the minimum in `build.zig.zon`. On a fresh machine, `just bootstrap` installs
 the pinned toolchain (sha256-checked against ziglang.org's published digest) to `~/.zvm/0.17.1` and warms the build. The first build fetches prebuilt BoringSSL artifacts from
@@ -19,8 +19,9 @@ just lambda-deploy zpq-filter-s3 x86_64   # push to AWS
 `zpq --version` reports the release the binary was built from.
 
 The CLI is `zig-out/bin/zpq`; the Lambda bootstrap is `zig-out/bin/zpq-lambda`. Tagged releases ship the CLI for Linux
-and macOS, each x86_64 and arm64, as `zpq-<target>.tar.gz` (plus a `.sha256` and `release.json`; Linux also as `.deb`
-and `.rpm`) on the GitHub Release, where `releases/latest/download/zpq-<target>.tar.gz` always names the newest, and
+and macOS (x86_64 and arm64 as `zpq-<target>.tar.gz`, with Linux also packaged as `.deb` and `.rpm`) and Windows
+(`zpq-x86_64-windows-gnu.zip`), each with a `.sha256` checksum and `release.json`, on the GitHub Release, where
+`releases/latest/download/zpq-<target>.tar.gz` always names the newest, and
 at `https://pub-4d2e7e2925bb43dc9d3c0323d6d61a84.r2.dev/releases/latest/<asset>` (or `releases/v<version>/`).
 Linux x86_64 builds target x86-64-v3 (AVX2); the -compat archive runs on any x86-64.
 An archive holds the binary, the man page, completions, `tiny.parquet` and the guides under

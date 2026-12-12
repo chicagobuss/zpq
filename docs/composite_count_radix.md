@@ -63,7 +63,8 @@ zero skipped bytes. The views remain owned by retained pages. Footer statistics 
 
 The cache-budget integration seam and forced variants are described in [execution overrides](execution_knobs.md).
 Shared hardware discovery supplies the minimum per-worker L2 budget across the process affinity mask; unknown
-topology retains the 640 KiB fallback and the legacy 4096-record window.
+topology uses `hw.default_l2_bytes_per_worker` (1 MiB on x86_64 and aarch64, 256 KiB elsewhere), while `ZPQ_MSD_CACHE_ROWS=0`
+retains the fixed 4096-record window.
 
 A complete leaf gives its exact count and minimum input ordinal. Each worker keeps a bounded top-H heap. Its Hth
 exact count is a safe global lower bound: a bucket containing fewer rows cannot contain a winning group. Pruning

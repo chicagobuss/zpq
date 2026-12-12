@@ -50,7 +50,9 @@ with zpq.Zpq(max_memory="4GB") as z:
 ## SQL
 
 `zpq_run` also accepts `{"sql":"SELECT ... FROM 'data.parquet'", "parallelism":3}`. It uses the CLI's SQL
-frontend, binder, planner, path expansion (local and S3 globs), and NDJSON serializers. Successful responses are
+frontend, binder, planner, path expansion (local and S3 globs), multi-stage execution (CTEs, derived tables, set
+operations, and window functions), and NDJSON serializers. Staged scratch files are charged against the request's
+`max_memory` and refused as `ScratchTooLarge` if they exceed it. Successful responses are
 `{"ok":true,"ndjson":"{\"n\":42}\n"}`: the decoded `ndjson` string is byte-identical to the CLI's stdout for
 that SQL and options. Empty results carry an empty string. When the answer has DECIMAL columns, the response also
 names them, `"decimal":["price","total"]`; a structured aggregate's response does the same beside its `agg`. These requests use ABI version 1.
@@ -189,8 +191,9 @@ must aggregate (`aggregate` / `group_by`) or write (`output_url`); anything else
 ## Threads and contexts
 
 - Any number of `zpq_run` calls may run at once on one context, from its first call on: `zpq_open` sets the pool up
-  before returning. Each query runs on threads of its own, as in the CLI, and shares the context's S3 connection
-  pool and footer cache. The `"pool"` member of a response then reports the pool's running totals.
+  before returning. Each query runs on the caller's thread when its stack has at least 4 MiB available (Linux and
+  macOS; smaller caller stacks run on an 8 MiB worker thread) and dispatches scan work onto its own worker threads,
+  sharing the context's S3 connection pool and footer cache. The `"pool"` member of a response then reports the pool's running totals.
 - Closing is two steps, because `zpq_close` frees the context and no call may start once it has begun:
   1. `zpq_shutdown` refuses new calls and wakes the queries still waiting for their memory budget; both return
      `ZPQ_ECLOSED`. The context stays valid, so threads that are about to call get that status instead of touching
@@ -339,8 +342,8 @@ the output data before rename (the CLI equivalents are `--fsync` and `--no-fsync
 Syncing is on by default; use `"fsync": false` or `--no-fsync` to opt out. On Linux,
 large Parquet writes also start writeback in roughly 64 MiB ranges while later output
 is encoded. This hint does not wait for completion; the final data sync remains the fence.
-This applies to local files; S3 and standard output do not use this option. The parent
-directory is not synced, so this option does not guarantee rename survival after power loss.
+This applies to local files; S3 and standard output do not use this option. When `fsync` is enabled, the parent
+directory is also synced after the atomic rename on POSIX systems.
 ## Arrow C stream results
 
 `zpq_run_arrow(ctx, request, len, &stream, &error)` selects a columnar answer instead of JSON. It is an additive
@@ -404,9 +407,9 @@ The reader also speaks the [Arrow PyCapsule stream protocol](https://arrow.apach
 consumer reads the batches not yet read, and its EOF or release ends the context call, as `close()` does. Polars'
 `pl.from_arrow` reads any stream that is not a PyArrow object as one Series of structs.
 
-`python/check_arrow.py --out ASSIGNED_SCRATCH --clickbench CLICKBENCH_DIRECTORY` checks typed PyArrow results and
+`python/check_arrow.py --out /tmp/zpq-arrow-check --clickbench CLICKBENCH_DIRECTORY` checks typed PyArrow results and
 NDJSON values at the schema's numeric width, plus retention and refusal behavior. `src/libzpq/test_arrow.c` exercises
 early release, partial reads, moved structures, independent result lifetimes, and a mid-stream result-cap error;
 compile it against the built library with `gcc -fsanitize=address`, and run it with the generated
-`ASSIGNED_SCRATCH/all_types.parquet`. Use `ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:use_sigaltstack=0`, following
+`/tmp/zpq-arrow-check/all_types.parquet`. Use `ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:use_sigaltstack=0`, following
 the existing C ABI test's signal-stack convention.

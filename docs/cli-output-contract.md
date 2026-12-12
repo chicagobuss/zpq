@@ -1,6 +1,6 @@
 # CLI output contract
 
-Moved from the README for 0.5.0. The full output contract is [output-format.md](output-format.md).
+Summary of CLI output formats, destinations and exit status. The full output contract is [output-format.md](output-format.md).
 
 Every query emits answer rows as NDJSON by default, including scans, projections, scalar aggregates and grouped
 aggregates. Each line is a row object; scalar aggregates produce one row. `jsonl` remains an alias for `ndjson`.
@@ -31,8 +31,8 @@ A named `-o FILE` defaults to Parquet regardless of its extension and leaves std
 overrides that default. `-o -` selects stdout and defaults to NDJSON; explicit Parquet also streams to stdout without
 `-o`. Binary stdout refuses a terminal. Limited Parquet row output rejects nested leaves and INT96; unlimited
 passthrough preserves both. A limited Parquet write of FLOAT16 widens to DOUBLE, as filtered writes do.
-Parquet aggregate output rejects integer sums outside int64; text output retains exact i128 sums.
-An S3 `-o` takes Parquet copies and filtered writes only: text formats, aggregate writes and limited Parquet writes
+Parquet and Arrow IPC aggregate output reject integer sums outside int64 (`AggIntTooWide`); text output retains exact i128 sums.
+An S3 `-o` takes Parquet copies and filtered writes only: text formats, Arrow IPC, aggregate writes and limited Parquet writes
 to S3 are unsupported. `--explain` still prints one aggregate plan JSON object without executing or writing an answer,
 even when `-o` is supplied.
 
@@ -56,7 +56,7 @@ the same row counters and time objects.
 Exit status is 0 for success, 1 for read/decode/write failure, 2 for invalid or unsupported options/queries, and 141
 when a consumer closes stdout. The 2 is for a refusal before the query starts to run. A query refused after it started
 exits 1 even where zpq does not support it: a set operation whose sides differ in type or column count, a join's
-shape, a `lag`/`lead` default of the wrong type, a RANGE offset the key does not
+shape, a `lag`/`lead` default of the incorrect type, a RANGE offset the key does not
 take, ORDER BY, LIMIT and some aggregates over a CSV, a join over a CSV, a LEFT JOIN condition outside its ON, and a
 `sum` past 64 bits under `-o` (`AggIntTooWide`). A query zpq runs in stages (CTEs, derived tables, set operations,
 windows) is judged by the stage that refuses: a refusal while that stage binds exits 2 even after earlier stages ran,

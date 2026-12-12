@@ -74,7 +74,7 @@ No registered buffers are used, so the default `memlock` limit is enough.
 | Variable | Default | Meaning |
 |---|---|---|
 | `ZPQ_IO_PROFILE` | `auto` | `auto`, `mmap`, `pread`, or `uring` (explicit direct) |
-| `ZPQ_IO_WINDOW_MIB` | 1024 | bytes read ahead of the workers and not yet released |
+| `ZPQ_IO_WINDOW_MIB` | budget-derived (`min(clamp(max_memory / 4, 64 MiB, 1 GiB), max(1 MiB, free / 4))`) | bytes read ahead of the workers and not yet released |
 | `ZPQ_IO_THREADS` | 8 | reader threads |
 | `ZPQ_FOOTER_PARSE` | parallel | `serial` parses the local footers on one thread (path parity) |
 

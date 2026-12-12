@@ -1,6 +1,6 @@
 # zpq on AWS Lambda, and reading S3
 
-Moved from the README for 0.5.0. How zpq runs on AWS Lambda, the fan-out coordinator, and how it reaches S3.
+How zpq runs on AWS Lambda, the fan-out coordinator, and how it reaches S3.
 
 `zpq-lambda` is a static binary for the `provided.al2023` runtime, built for fast cold starts. On 2026-10-05 in
 us-west-2, with every function at 3008 MB, zpq 0.4.0's median Lambda `Init Duration` was 18–22 ms on arm64 and
@@ -24,8 +24,8 @@ response format in [`docs/lambda_requests.md`](lambda_requests.md).
 
 The native Zig coordinator splits explicit inputs into contiguous fractional row-group runs, invokes workers in
 parallel and merges their partial states. It makes no footer or capability call before scattering explicit inputs.
-Optional `--counts` hints affect balancing, never coverage. Glob inputs first negotiate structured-plan v1 and
-prepare the inputs through a worker.
+Optional `--counts` hints affect balancing, never coverage. Glob inputs first negotiate structured plan versions
+(`structured_plan_versions: [1, 2]`) and prepare the inputs through a worker.
 
 ```sh
 zpq fanout --function zpq-worker:7 --workers 32 \
@@ -40,8 +40,11 @@ Lambda Invoke path; a URL with a path uses that path verbatim. Local endpoint re
 uses the same HTTP/TLS pool and SigV4 signer as S3; function ARNs and qualifiers are preserved. AWS mode requires
 `--region` or `AWS_REGION` / `AWS_DEFAULT_REGION` and execution-role credentials in the environment.
 
-COUNT, SUM, MIN, MAX and AVG merge with or without GROUP BY. AVG stays sum/count until finalization. Numeric sums
-use checked decimal arithmetic and refuse overflow. Worker responses must agree on schema, plan and merge metadata.
+COUNT, SUM, MIN, MAX and AVG merge with or without GROUP BY. AVG stays sum/count until finalization; DECIMAL averages
+carry their input DECIMAL types in `avg_decimal` and finalize as one DECIMAL. Numeric sums
+use checked decimal arithmetic and refuse overflow. Worker responses must carry `partial_version: 2` (and `avg_decimal`
+on `prepare_aggregate`) and agree on schema, plan and merge metadata; a coordinator refuses older `partial_version: 1`
+workers (`UnsupportedPartialVersion`), so upgrade coordinators and workers together.
 ORDER BY and LIMIT apply after merging, with NULLs last. Holistic aggregates and expressions over aggregates are
 refused by workers before input I/O. A failed worker never yields a partial answer.
 

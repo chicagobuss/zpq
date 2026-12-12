@@ -2,8 +2,7 @@
 
 The macOS CLIs are cross-compiled on Linux (`zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast cli`, likewise
 `x86_64-macos`; the build fetches the pinned macOS BoringSSL prebuilts, or uses `vendor/boring_tls/prebuilt/<target>`
-when present). CI runs the Apple silicon CLI on a native macOS runner; Intel macOS runtime coverage is explicitly
-deferred. The fleet carries broader checks to a real Mac.
+when present). CI runs native macOS runners on both Apple silicon (`macos-15`) and Intel macOS (`macos-15-intel`). The fleet carries broader checks to a real Mac.
 
 Local file I/O goes through `src/local_fs.zig` (`std.posix`, libc on every zpq binary), so the same code serves Linux
 and macOS. The one Linux-only fast path kept is the batched `getdents64` directory read behind glob expansion; macOS
@@ -23,4 +22,4 @@ survived. On the Mac every case runs answers-only and the answers manifest must 
 case (`zpq-check manifest-diff`); with `--full` the unit-test executables run under `zpq-check stage` too. A Mac has
 no GNU `timeout`, which the runner bounds each CLI point with: the host script supplies `gtimeout` or a Perl alarm.
 
-CI's macos-14 runner runs the shipped Apple silicon CLI through `tools/check/cases/release.json`.
+CI's `macos-15` (Apple silicon) and `macos-15-intel` (x86_64) runners run native shards in `.github/workflows/platform-gate.yml` (units, corpus, CPU, and on Apple silicon the full cases, OS, and libzpq shards).

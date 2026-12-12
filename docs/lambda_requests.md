@@ -1,6 +1,6 @@
 # Lambda request format
 
-`zpq-lambda` takes one JSON object per invocation (`src/lambda/request.zig`). It maps onto the same query options as
+`zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
 the CLI flags of the same name.
 
 | Field | Type | Meaning |
@@ -18,7 +18,9 @@ the CLI flags of the same name.
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
 | `scan_all`, `trust_stats` | boolean | As `--scan-all`, `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
 | `ordered` | boolean | `false` is `--unordered`. Absent or `null`: ordered. |
-| `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, which bounds the S3 fetch window (a quarter of it, 64 MiB to 1 GiB) and decoded row groups (half of it; see [capabilities.md](capabilities.md)). Defaults to three quarters of the function's memory less the warm Bloom filter cache's share (a sixteenth, at most 256 MiB). |
+| `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, which bounds the S3 fetch window (a quarter of it, 64 MiB to 1 GiB), decoded row groups (half of it), and decoded structured plans (a plan that exceeds the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). Defaults to three quarters of the function's memory less the warm Bloom filter cache's share (a sixteenth, at most 256 MiB). |
+| `max_expression_depth` | positive integer | As `--max-expression-depth`: raises the expression-depth limit (default 1000, or `ZPQ_MAX_EXPRESSION_DEPTH`). `0` or non-positive values are refused (`BadFieldType`). |
+| `plan_version`, `plan` | integer (`1` or `2`), object | Structured aggregate plan sent by a coordinator after `prepare_aggregate`; version 2 encodes expressions and predicates as a flat node list (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
 | `profile_url` | string | Also upload the full profile trace to this S3 URL, as `--profile`. Implies `profile`. |
 | `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on S3 output. |
@@ -73,12 +75,12 @@ parsing. The answer is the aggregate response plus:
 | `aggregates`, `groups` | As in the `prepare_aggregate` response: each aggregate's merge function and output name, and the group output names. |
 | `avg_decimal` | The DECIMAL type each AVG over a DECIMAL reads, by answer name (`{"_a0":{"precision":18,"scale":2}}`), `{}` with none. The coordinator finalizes the merged exact sum and count at `DECIMAL(q, s + q - p)`, `q = min(38, p + 4)`, rounded once half away from zero, and answers it as a JSON number with every digit; an AVG of anything else is a double. Workers whose types differ are refused (`MergeMismatch`). |
 
-`{"operation":"capabilities"}` answers `partial_aggregate_version: 2` beside the structured plan versions. The
-coordinator protocol is in `tools/serverless/PLAN-V1.md`.
+`{"operation":"capabilities"}` answers `structured_plan_versions: [1, 2]`, `prepare_aggregate_version: 1`, and
+`partial_aggregate_version: 2`. The coordinator protocol is in `tools/serverless/PLAN-V1.md`.
 
 ## Responses
 
-Every response is one JSON object. Durations are whole milliseconds; `pool` and `phase` describe this invocation only.
+Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
 **Aggregate** (`aggregate` or `group_by` set):
 
@@ -129,13 +131,6 @@ cache hits from earlier invocations appear only when Lambda reuses a sandbox, wh
 | `max_idle_ms` | The longest any idle connection had waited when a request looked at it. |
 | `acquire_wait_ms`, `acquire_lock_ms` | Time spent waiting for a connection permit, and holding the pool lock. |
 
-Response changes: the aggregate and write responses gained `profile` and `profile_trace` when asked for; `phase` is
-replaced by `wall_ms` and `worker_ms` (the CLI summary's, defined in [output-format.md](output-format.md)), whose worker
-steps sum every worker's time; the write response's `rows_kept` is now `rows_matched`, beside the new `rows_scanned`,
-which the aggregate response also gained with `rows_matched`. The aggregate response gained `row_groups_full_match` and
-`pool`; in the write response `output` is now JSON-escaped, and `pool` moved after `meta_cache` and gained
-`idle_evictions`, `stale_retries`, `backoff_retries` and `max_idle_ms`.
-
 **`profile`** (aggregate and write responses, when the request set `profile` or `profile_url`): the profile summary
 described in [profiling.md](profiling.md), as one object: `total_ns`, `idle_ns`, `threads`, `events`, `dropped`,
 `event_cap`; `cpu` (this run's `user_ns`, `sys_ns`, `minor_faults`, `major_faults`; `peak_rss`, this invocation's peak
@@ -150,7 +145,7 @@ ten costliest column chunks: `file`, `rg`, `column`, `codec`, `encoding`, `bytes
 `errors`, `ranges`, `merged`, `fetch_jobs`, `mapped_files`, `mapped_bytes`, `peak_in_flight`, `peak_bytes_in_flight`);
 `prune` (`row_groups`, `skipped`, `full_match`, `filtered`, `pages`, `pages_skipped`, `stats_answered`, `skipped_by`:
 filter column → row groups its statistics skipped); `workers` (`count`, `user_ns`, `sys_ns`, `minor_faults`); `engine`
-(`read_ns`, `parse_ns`, `decode_ns`, `decode_wall_ns`, `eval_ns`, `agg_ns`, `encode_ns`: the sums behind `phase`, in
+(`read_ns`, `parse_ns`, `decode_ns`, `decode_wall_ns`, `eval_ns`, `agg_ns`, `encode_ns`: internal engine stage sums, in
 nanoseconds); and `peak_buffered_bytes`. Times are nanoseconds. The member's size does not grow with the query (names
 are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so it stays a few KB, far under Lambda's 6
 MB response limit; the trace itself never rides in the response.
@@ -169,8 +164,7 @@ spans themselves; see [profiling.md](profiling.md)). A request without `profile`
 
 A write of more than one part goes through S3 multipart upload. If the CompleteMultipartUpload answer is lost on the
 network, zpq HEADs the output key and reports success only if the object's ETag is the one the uploaded parts complete
-to; otherwise the write fails as `{"error":"engine","reason":"ClosedBeforeResponse"}` (previously `BadStatusLine`, even
-when the object had been written) and the upload is aborted. If the CreateMultipartUpload answer is lost, the write
+to; otherwise the write fails as `{"error":"engine","reason":"ClosedBeforeResponse"}` and the upload is aborted. If the CreateMultipartUpload answer is lost, the write
 fails with `CreateMultipartFailed` and zpq aborts the in-progress uploads of exactly that key that started after it sent
 the request. That cleanup is best effort, so give the output bucket a lifecycle rule that aborts incomplete multipart
 uploads (for example `AbortIncompleteMultipartUpload` with `DaysAfterInitiation: 1`).
@@ -178,30 +172,11 @@ uploads (for example `AbortIncompleteMultipartUpload` with `DaysAfterInitiation:
 ## Errors
 
 A request that cannot be read answers `{"error":"bad_json","reason":R}`, plus `"field":F` when R is `BadFieldType`.
+Malformed JSON (syntax errors, truncation, trailing text, invalid escapes or UTF-8, raw control characters), duplicate
+known fields (`DuplicateField`), and fields of the incorrect type (`BadFieldType`, including a non-positive or unparseable
+`max_memory` or `max_expression_depth`) are rejected before any input is opened. Standard JSON string escapes (`\"`,
+`\\`, `\n`, `\uXXXX`) are decoded.
 A query the engine rejects answers `{"error":"engine","reason":R}`, plus `"column":C` when the error is about one
 column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`, `AmbiguousOutputColumn`), and
 `"input":I`, with `"cause":E` when known, when it is about one input file. An empty event answers
 `{"error":"empty_body"}`.
-
-## Lambda request changes
-
-The event used to be read by searching for each field's key anywhere in the body and taking the text up to the next
-`"`. Requests of these shapes used to be accepted and are now rejected:
-
-- Malformed JSON: syntax errors, truncation, text after the object, unknown escapes (`\q`), unpaired or reversed
-  surrogate escapes, invalid UTF-8, raw control characters in strings. `bad_json` with the scanner's reason.
-- A known field given twice. `bad_json`/`DuplicateField`; the first one used to win.
-- A known field of a type it does not accept. `bad_json`/`BadFieldType`, naming the field:
-  - a string field (`s3_url`, `filter`, `select`, `aggregate`, `group_by`, `column_order`, `output_url`,
-    `output_codec`) holding anything but a string;
-  - `columns` as a comma-separated string, which used to be ignored (every column was written), or an array holding
-    a non-string;
-  - `inputs` that is not an array of strings, which used to fall back to `s3_url`;
-  - `scan_all` or `trust_stats` holding anything but `true`/`false`, which used to read as false;
-  - `max_memory` that is negative, not a number or size string, or a size string that does not parse, which used to
-    be ignored in favour of the detected memory; and a `max_memory` of 0, which used to be accepted.
-- A `columns` entry naming no column. `engine`/`UnknownColumn`, naming it; it used to be dropped from the output.
-
-Accepted requests whose meaning changed: string escapes (`\"`, `\\`, `\n`, `\uXXXX`) are decoded rather than passed
-through, so quoted column names and string literals holding a quote work; a `columns` entry is no longer split at
-commas; and a field's key appearing inside another field's string value is no longer mistaken for the field.

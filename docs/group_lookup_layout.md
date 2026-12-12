@@ -45,10 +45,11 @@ budget. Reconciliation compares complete keys and minimum selected ordinals; the
 those keys exactly once. Discovery never supplies partial counts as the answer. HAVING, fallible key expressions,
 order-sensitive folds, gated sources and fallible aggregate calls retain the ordinary route.
 
-COUNT DISTINCT uses the same hash-class membership, residual scan and strict cutoff proof. A class's row count
+COUNT DISTINCT uses the same hash-class membership, residual scan and strict cutoff proof (`census_distinct`). A class's row count
 bounds every full key's distinct score, including NULL arguments that do not add to that score. If the first
 candidate set cannot prove the cut, one bounded widening pass admits only new classes and retains completed
-exact groups. A failed certificate releases its trial state and replays the ordinary exact route; budget pressure
+exact groups. A failed certificate releases its trial state and hands off to the pair owner (`census_distinct_handoff`)
+or replays the ordinary exact route; budget pressure
 in the trial is a reason to decline. The class maps share one filter, with map lookup deciding exact membership.
 
 A readable, cache-sized integer footer range can choose the secondary hot interval without sampling that column.

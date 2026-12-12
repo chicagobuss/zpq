@@ -28,8 +28,9 @@ beyond its fixed 1024-bit affinity mask are unknown. Discovery does not change
 affinity and retains no open files. CPU hotplug or affinity changes after
 discovery are outside this snapshot. An unknown allowed CPU makes the
 execution budget zero, as does a Linux sysfs that lists caches without a
-`size`; `hw.l2BytesPerWorkerOr(default)` lets each caller supply an explicit
-fallback, and `hw.default_l2_bytes_per_worker` is a per-architecture one.
+`size`; `hw.l2BytesPerWorkerOrDefault()` supplies the per-architecture fallback
+`hw.default_l2_bytes_per_worker` (1 MiB on x86, x86_64 and aarch64; 256 KiB elsewhere), and
+`hw.lastLevelBytesPerActiveWorker(workers)` returns the effective last-level share per active worker.
 
 `hw.l1dBytesPerWorker()` uses the same affinity minimum and sharing rule.
 `hw.cacheLineBytes()` returns the widest discovered L1 data-cache line in that
@@ -71,7 +72,10 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_MSD_RECORDS` | Eligible retained-page COUNT top-k; `0` selects the general executor |
 | `ZPQ_MSD_CACHE_ROWS` | Retained-group scratch rows; unset uses shared L2, `0` keeps 4096, positive values force a bounded power of two |
 | `ZPQ_PARTAGG` | `1` forces an eligible plain GROUP BY through shared tables |
-| `ZPQ_DIRECT_HASH_FOLD` | Adaptive direct decoded-batch hash-group fold (`direct_hash_fold`, `direct_hash_fold_f64`): unset/`auto` runs the fixed incumbent-protecting selector with ledger headroom check; `0`/`off` keeps incumbent routes; `1`/`force` forces eligible fixed-width numeric shapes. Every grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier compensated summation. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes |
+| `ZPQ_DIRECT_HASH_FOLD` | Adaptive direct decoded-batch hash-group fold (`direct_hash_fold`, `direct_hash_fold_f64`): unset/`auto` runs the fixed incumbent-protecting selector with ledger headroom check; `0`/`off` keeps incumbent routes; `1`/`force` forces eligible shapes (numeric, single-string, two-key including nullable keys, expressions, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY`). Every grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier compensated summation. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes |
+| `ZPQ_ROWS_RUN` | Parallel worker-run row sort (`row_run`): unset runs automatically for `ORDER BY ... LIMIT` with keep ≥ 65,537 and unlimited `ORDER BY` at ≥ 10,000 rows on ≥ 2 row groups and threads; `1` forces it on eligible shapes; `0` keeps the general path |
+| `ZPQ_STAGE_REWRITE` | Guarded stage-boundary SQL rewrites across CTEs, derived tables, and windows: on by default; `0` disables them |
+| `ZPQ_MAX_EXPRESSION_DEPTH` | Default expression-depth ceiling (default 1000) when `--max-expression-depth` or the request's `max_expression_depth` is not set |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
 | `ZPQ_JOIN_BLOOM` | A hashed join build's Bloom filter: unset has probes read it where the table outgrows a worker's L2; `1` reads it always, `0` never. The filter is built either way, so the structure, the memory held, refusals and answers do not change |
 | `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read once per query, from the query's environment |

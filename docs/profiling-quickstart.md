@@ -1,6 +1,6 @@
 # Profiling a query
 
-Moved from the README for 0.5.0. The full guide is [profiling.md](profiling.md).
+Quickstart for per-thread Perfetto traces and stderr summaries. The full guide is [profiling.md](profiling.md).
 
 `--profile` writes a per-thread trace of a query that opens in [Perfetto](https://ui.perfetto.dev): spans for every
 phase (footer fetch and parse, planning and pruning, each S3 request with its time to first byte, each column chunk's
@@ -19,4 +19,4 @@ Off, profiling costs a branch per span site; see [docs/profiling.md](profiling.m
 how the wall shares are computed, the measured cost, and a walkthrough.
 
 Frame pointers are on in both binaries, so `perf record --call-graph=fp` gives usable stacks; `just flamegraph <zpq
-args>` writes a flamegraph SVG (the contributor notes in `AGENTS.md` cover it and `just flamegraph-bpf`).
+args>` and `just flamegraph-bpf` write a flamegraph SVG.

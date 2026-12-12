@@ -12,8 +12,9 @@ zpq query data.parquet --aggregate 'sum(x) AS s' --profile-summary=json    # the
 ```
 
 Both flags work with every query shape (aggregate, GROUP BY, `--output` writes, `--format` printing, `--query`) and
-with local and S3 inputs. The query's normal output is unchanged: stdout still carries the answer, and the summary
-goes to stderr after the usual JSON envelope.
+with local and S3 inputs. The query's normal output is unchanged: stdout still carries the answer, and the profile
+summary goes to stderr (with `--summary=json`, use `--profile-summary=json`, which writes a `profile` JSON line before
+the `summary` line).
 
 ## The trace
 
@@ -25,34 +26,34 @@ JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it wit
 | Span | Phase | What it covers | Arguments |
 |------|-------|----------------|-----------|
 | `query` | other | The whole `runQuery`, on the calling thread. | |
-| `open_inputs` | open | Opening every input: mmap for local files; footer fetches, range planning and range fetches for S3. Same timestamps as the JSON `read_ms`. | `files` |
+| `open_inputs` | open | Opening every input: mmap for local files; footer fetches, range planning and range fetches for S3. Same timestamps as `wall_ms.open` in `--summary=json`. | `files` |
 | `open_file` | open | One local file's open, stat and mmap. | `file`, `bytes` |
 | `footer_batch` | wait | The coordinator waiting for parallel footer work. | `files` |
 | `footer_fetch` | footer | One S3 object's footer fetch (one suffix, plus a remainder when the footer does not fit), on a fetch thread. | `file`, `cache` (0 cold, 1 cached and unchanged, 2 cached but stale) |
 | `footer_parse` | footer | Thrift-decoding one footer. | `file`, `bytes` |
-| `parse_query` | plan | Parsing the filter, aggregates and keys against the schema. Same timestamps as `parse_ms`. | |
+| `parse_query` | plan | Parsing the filter, aggregates and keys against the schema. Same timestamps as `wall_ms.parse`. | |
 | `plan` | plan | Building the scan's work list and sizing its workers. | `work_items`, `workers`, `row_groups` |
 | `plan_ranges` | plan | The S3 range plan: row-group pruning, coalescing, compact-buffer layout. | `ranges` (chunk ranges wanted), `merged` (after coalescing), `fetch_jobs` (requests, after splitting big ranges), `bytes`, `row_groups`, `row_groups_pruned` |
 | `fetch` | wait | The coordinator waiting for the range fetches. | `jobs`, `bytes` |
 | `http_get`, `http_put` | io | One S3 request, every retry included. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
-| `scan` | wait | The coordinator waiting for the scan workers. Same timestamps as `decode_wall_ms`. | `workers` |
+| `scan` | wait | The coordinator waiting for the scan workers. Same timestamps as `wall_ms.scan`. | `workers` |
 | `scan_worker` | other | One worker's life. | `worker`, `items`, `user_ns`, `sys_ns`, `minor_faults`, `major_faults` (this thread's CPU and page faults, from `getrusage(RUSAGE_THREAD)`) |
 | `worker_release` | other | A worker freeing its decode arena and scratch after its last row group. | `worker` |
 | `row_group` | other | One row group (or, when aggregates are split across workers, one share of one). | `file`, `rg`, `decision` (`skip`, `full_match` or `filter`), `rows`, `reason` (the filter column whose statistics skipped it), `columns` (chunks decoded) |
 | `prune_pages` | prune | Loading page indexes and pruning pages with the filter. | `pages`, `pages_skipped` (of the decoded chunks) |
-| `decode` | decode | Decoding a row group's columns. Same timestamps as `decode_ms`. | `file`, `rg`, `columns` |
+| `decode` | decode | Decoding a row group's columns. Same timestamps as `worker_ms.decode`. | `file`, `rg`, `columns` |
 | `column_chunk` | decode | One column chunk, page pruning, decompression and decoding included. | `file`, `rg`, `col`, `column`, `types` (codec/encoding/physical type), `bytes_in` (compressed), `bytes_out` (uncompressed) |
 | `decompress` | decompress | One page's decompression, inside its `column_chunk`. | `types` (codec/page type/page encoding), `bytes_in`, `bytes_out` |
-| `filter` | filter | Evaluating the filter over a decoded row group. With `stats_fold`, the timestamps of `eval_ms`. | `rows`, `selected` |
+| `filter` | filter | Evaluating the filter over a decoded row group. With `stats_fold`, the timestamps of `worker_ms.filter`. | `rows`, `selected` |
 | `stats_fold` | aggregate | Answering aggregates from statistics. | `answered` |
-| `aggregate` | aggregate | Folding selected rows into the accumulators or group table. The timestamps of the aggregate path's `encode_ms`. | `rows`, `calls` |
+| `aggregate` | aggregate | Folding selected rows into the accumulators or group table. The timestamps of `worker_ms.fold`. | `rows`, `calls` |
 | `merge`, `finalize` | merge | Merging per-worker results; building the answer. | |
 | `reencode` | wait | The write path's dispatcher waiting on its window of row groups. | `row_groups`, `workers`, `window` |
 | `encode_rg` | other | One output row group on an encode thread. | `file`, `rg`, `passthrough` (byte copy) |
 | `project` | project | Applying the selection and copying values into the output buffers. | `rows`, `columns` |
 | `encode`, `encode_chunk` | encode | Synchronous encoding (and compressing), and each column chunk. | `col`, `codec`, `bytes_in`, `bytes_out`, `values` |
 | `encode_work` | encode | An executor worker's active turn encoding a row group. | |
-| `encode_job` | wait | An instant at job completion carrying its elapsed time, including waits; this and synchronous `encode` reconcile with the write path's `encode_ms`. | `elapsed_ns`, `columns`, `rows` |
+| `encode_job` | wait | An instant at job completion carrying its elapsed time, including waits; this and synchronous `encode` reconcile with `worker_ms.encode`. | `elapsed_ns`, `columns`, `rows` |
 | `copy_rg` | write | A byte-copied row group. | `bytes` |
 | `sink_write` | write | Bytes handed to the output (file, multipart upload, row-group buffer, or stdout for `--format`). | `bytes` |
 | `upload_create`, `upload_complete` | io | Starting and completing a multipart upload (a single PUT when the output fits one part). | `parts` |
@@ -142,7 +143,7 @@ prune  row groups: 49 total, 39 skipped, 0 full match, 10 filtered
        skipped by statistics of: l_shipdate (39)
 scan   16 workers: user 75.1 ms, sys 29.9 ms, 13000 minor faults
 engine read 0.03 parse 0.12 decode 70.46 (wall 13.53) eval 0.01 ms
-       agg 5.88 encode 0.00 ms (the sources of the JSON phase fields)
+       agg 5.88 encode 0.00 ms (the sources of the summary `wall_ms` and `worker_ms` fields)
 ```
 
 The first data wave of a query keeps at most 8 data-range requests in flight until the first data-range response header arrives, then at most 16. `ZPQ_S3_FIRST_WAVE` sets that first cap (default 8). 16 starts at the full cap, which is no slow start. The default avoids opening 16 fresh connections and TLS handshakes at once on a cold sandbox. Footer, metadata and Bloom requests are not part of that wave and do not open the gate. `peak` above is whatever was in flight, including after the gate has opened.
@@ -158,7 +159,7 @@ zstd   priority speed (lambda 100): 0 pages raw, 35 literals only, 64 level 1, 1
 The `prune` lines cover scans: the write path records no row-group decisions, so a write's summary leaves them out (its
 JSON `prune` counts are zero).
 
-`engine` repeats the sums behind the response's `phase` fields, in nanoseconds rather than whole milliseconds. They
+`engine` repeats the sums behind `--summary=json`'s `wall_ms` and `worker_ms` fields, in nanoseconds rather than whole milliseconds. They
 are taken from the very timestamps the engine uses, so they match exactly; `decode` is time summed over workers and
 `wall` the scan's elapsed time.
 

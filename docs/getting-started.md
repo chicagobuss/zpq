@@ -107,7 +107,7 @@ a DECIMAL (`value / 4.0`) gives a DOUBLE. Any Parquet reader can open the output
 
 ## Next
 
-- [output-format.md](output-format.md): JSON, NDJSON and CSV answer shapes, and how each type prints.
+- [output-format.md](output-format.md): JSON, NDJSON, CSV, Parquet and Arrow IPC answer shapes, and how each type prints.
 - [binary-output.md](binary-output.md): how bytes, UUID, INTERVAL and BSON values print.
 - `zpq --help` or `man zpq`: every option. Exit codes: 0 means success, 1 a read, decode or write failure, 2 an invalid
   query or option, and 141 a closed stdout pipe.

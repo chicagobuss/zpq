@@ -15,7 +15,8 @@ The answer is the only thing on stdout. Diagnostics, and the summary that `--sum
 | `parquet` | a Parquet file (needs `-o FILE`, `-o -`, or a stdout that is not a terminal) | a file with no rows |
 | `arrow` | an uncompressed Arrow IPC stream | schema and end-of-stream marker |
 
-Use `--format arrow -o result.arrows` to save a stream or pipe stdout to an IPC stream reader.
+Use `--format arrow -o result.arrows` to save a stream or pipe stdout to an IPC stream reader. `--format arrow` must
+be passed explicitly (a named `-o` without `--format` writes Parquet regardless of extension).
 It uses the same flat column types as the libzpq Arrow interface, including decimal128, temporal types,
 nullable integers, UTF-8 and binary. Each record batch holds up to 65,536 rows.
 Arrow refuses repeated leaves (including LIST and MAP), decimal precision above 38, unsupported integer widths,
@@ -214,9 +215,10 @@ a LIMIT top-N, whose workers may each read a row group before a cut passes over 
 `paths` names the fast paths the query's scan took, as a list in a fixed order: `hash_group_by` (keys hashed per row),
 `coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry),
 `dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
-parts), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
-dictionary entry), and `float_plan_program`, `exact_plan_program` and `exact_tiles_program` (a computed DOUBLE or
-DECIMAL argument planned from the query's program rather than flattened from its tree; the exact tiles name a tile that
+parts), `census_distinct` (hash-class census pruning for `COUNT(DISTINCT)`), `census_distinct_handoff` (census trial
+handed off to the pair owner), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
+dictionary entry), and `float_plan_program`, `exact_plan_program` and `exact_tiles_program` (a computed DOUBLE,
+checked INT32/INT64, or DECIMAL argument planned from the query's program rather than flattened from its tree; the exact tiles name a tile that
 folded). A scan path appears when any row group took it. Ordered row output also records the route that
 produced its answer: `row_gather` for parallel ranking and gather, `row_heap` for the serial bounded heap,
 `row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
@@ -225,13 +227,14 @@ survive, `row_run_fallback` when its reservation or sort declines and the serial
 `row_run_unsupported` when a forced query's shape uses the existing path.
 When `row_run` answers, `row_run_heap`, `row_run_select` or `row_run_full` identifies its workers' storage mode.
 `ZPQ_ROWS_RUN=1` forces the worker-run path and `ZPQ_ROWS_RUN=0` keeps every query on the route the default picks.
-With neither set, the executor runs it in place of the serial heap (`row_heap`) for a LIMIT whose keep (OFFSET + LIMIT)
-is 100,000 to 1,000,000 over an input of at least ten times the keep, on at least two workers the query's memory budget
-funds. It never replaces `row_gather`, which a keep through 65,536 takes. `row_run_recovered` marks a sort the serial
+With neither set, the executor runs it automatically on at least two funded workers for `ORDER BY ... LIMIT` with keep
+(OFFSET + LIMIT) at least 65,537 (with no upper ceiling; sorted or pruned inputs require at least twice the keep,
+while unsorted inputs admit continuously) and for unlimited plain-row `ORDER BY` at 10,000 or more rows across at least
+two row groups (`row_run_full`). It never replaces `row_gather`, which a keep through 65,536 takes. `row_run_recovered` marks a sort the serial
 heap was refused memory for, which the worker-run path answered under the identical `--max-memory`: it says that this
 answer was recovered, and promises nothing about which other budgets answer.
 When adaptive or forced direct grouping runs, `direct_hash_fold` (and `direct_hash_fold_f64` for deterministic
-compensated DOUBLE `SUM`/`AVG`) appears after earlier paths in declaration order. Every grouped and scalar `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier
+compensated DOUBLE `SUM`/`AVG`) appears after earlier paths in declaration order. Every grouped, scalar and window `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier
 compensated binary64 summation. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given
 memory setting for a given execution route. Their last digits may differ across memory settings or execution routes. A
 `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes. The list is empty when no registered path serves a query. Names are registered in `src/core/path_registry.zig`;

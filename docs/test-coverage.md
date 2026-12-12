@@ -1,8 +1,13 @@
 # Test coverage
 
-Moved from the README for 0.5.0. The check tiers are in [../tools/check/README.md](../tools/check/README.md).
+Summary of CI verification workflows. The check tiers are in [../tools/check/README.md](../tools/check/README.md).
 
-CI ([`.github/workflows/verify.yml`](../.github/workflows/verify.yml)) runs unit tests, Lambda integration tests, CLI
-cross-implementation smoke, and the `apache/parquet-testing` conformance corpus on every code change. The smoke path
-validates zpq-written Parquet with pyarrow; the workflow also identity-checks the Lambda deploy artifact to catch the
-"packaged an incorrect binary" class of bug.
+CI runs two verification workflows:
+
+- [`.github/workflows/verify.yml`](../.github/workflows/verify.yml) builds the default CLI, the SQL-free CLI
+  (`-Dsql=false`), and the Lambda bootstrap; verifies generated CLI docs and release-archive doc coverage; runs CLI
+  inspection tests, unit tests, Lambda integration tests, cross-implementation PyArrow smoke checks, and the
+  `apache/parquet-testing` conformance corpus; and identity-checks the Lambda artifact.
+- [`.github/workflows/platform-gate.yml`](../.github/workflows/platform-gate.yml) runs the full check tier natively by
+  shard across `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15` (Apple silicon), and `macos-15-intel`, plus release
+  packaging verification.

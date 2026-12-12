@@ -22,8 +22,9 @@ passes neither `p` nor `NOT p`. `ILIKE` takes a literal ASCII pattern and folds 
 not rounded to it. In SQL a literal may be typed and a constant folded: `DATE '1998-09-02'`, `TIMESTAMP '1998-09-02
 10:00:00'`, `CAST('1998-09-02' AS date)`, `'1998-09-02'::DATE`, `CAST('0.055' AS DECIMAL(15,2))` (0.06: ties round away
 from zero, as in DuckDB), `DATE '1998-12-01' - INTERVAL '90' DAY` (DuckDB adds an interval to a DATE as a TIMESTAMP,
-the months first with the day clamped to the month's length), `.06 - 0.01`, `24 + 1` (a WHERE folds them; a SELECT item takes `0.06 - 0.01`, but not a leading-dot literal such as `.06` or
-an exponent such as `1e2`). A typed literal compares with a
+the months first with the day clamped to the month's length), `.06 - 0.01`, `24 + 1`. Leading-dot (`.5`, `1.`),
+exponent (`1e2`, `1e-2`), and digit-separator (`1_000`, `1_000.5`) numeric literals are accepted in SELECT, WHERE
+(including integer comparisons, `IN`, and `BETWEEN`), window `ORDER BY`, and `--select`/`--aggregate` fragments. A typed literal compares with a
 column of its own kind: DATE and TIMESTAMP with DATE and TIMESTAMP columns (a TIMESTAMP against a DATE keeps its time of
 day, as DuckDB compares them as TIMESTAMPs), DECIMAL with a numeric column. Against any other column it is refused
 (`TypedLiteralColumn`), as is an INTERVAL anywhere but added to or subtracted from a DATE or TIMESTAMP literal, a
@@ -57,11 +58,12 @@ query of its own (a scan, an aggregate, a GROUP BY, a DISTINCT, `SELECT *`), gro
 first, then UNION and EXCEPT left to right, parentheses honoured), with the trailing ORDER BY, LIMIT and OFFSET applying to the whole
 result and a parenthesized SELECT keeping its own. The result is named by the first SELECT. NULLs are equal in UNION,
 INTERSECT and EXCEPT, as are all NaNs and the two zeros (which one is printed is arbitrary, as in DuckDB). Each SELECT runs
-to a scratch Parquet file in its own directory beside the output (in `/tmp` for stdout, and when a branch reads from the
-output's directory), a pass renames and casts its columns, and the operator is a query over those files; the scratch
+in memory when it fits under `--max-memory`, or spills to a `0700` scratch Parquet directory (beside the output, else
+`TMPDIR`, else `/tmp`), a pass renames and casts its columns, and the operator is a query over those stages; any scratch
 directory is removed when the query ends or fails, and each branch releases its memory before the next starts. The output
 may not be a file any branch reads, as for a plain query (`BadArgs`, a hard link or symlink to it included). The
-two sides' column types must be equal, or integers of any width (BIGINT), or an integer with a DOUBLE (DOUBLE): any other
+two sides' column types must be equal, or a `NULL` literal branch (which adopts the other branch's type), or integers of
+any width (BIGINT), or an integer with a DOUBLE (DOUBLE), or a non-null and nullable `VARCHAR` (widened to nullable): any other
 difference is `SetOperationTypes` (a FLOAT with a DOUBLE, DECIMALs of different scales, a DATE with a TIMESTAMP, text with a
 number), a different column count is `SetOperationColumns`, and a BOOLEAN, FLOAT, unsigned-integer or non-microsecond TIMESTAMP column that is
 nullable on one side only, or of another unsigned width, is `SetOperationNullability` or `SetOperationTypes` (exit 1 once branches have run). `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused
@@ -95,11 +97,14 @@ its WHERE, so it costs what the query written without it does, and the scan read
 body that names its columns is staged: inlined, the query would see the file's other columns, which could shadow the
 names it gives the CTE or its aliases. Any query that reads a staged file reads
 it as Parquet, whatever `--input-format` says. Every other CTE that is read, and every other
-subquery in FROM, runs once, before the query, as an ordinary query (a join, a GROUP BY, a set operation, windows) into a
-scratch Parquet file in the directory set operations use, which the query reads where it named it. A CTE read twice is
-computed once and its file read twice: the engine has no plan to splice a body into, and inlining one read twice would scan
-its inputs twice. A CTE nothing reads is not computed. A staged body computes its every column, so a CAST that fails in a
-column the outer query never reads is still an error (DuckDB skips it), and an outer filter does not prune its scan. Refused
+subquery in FROM, runs once, before the query, as an ordinary query (a join, a GROUP BY, a set operation, windows) into
+in-memory stage storage when it fits under `--max-memory`, or spills to a `0700` scratch Parquet file in the directory
+set operations use, which the query reads where it named it. Guarded stage-boundary rewrites are enabled by default
+(`ZPQ_STAGE_REWRITE=0` disables them) to push eligible filters, projections, limits, and ordering across stage boundaries
+when doing so preserves exact results and error semantics. A CTE read twice is
+computed once and its stage read twice: inlining one read twice would scan
+its inputs twice. A CTE nothing reads is not computed. A staged body computes its every column when not rewritten, so a CAST that fails in a
+column the outer query never reads is still an error (DuckDB skips it). Refused
 by name: `WITH RECURSIVE` (`CteRecursive`), two CTEs of one name (`CteDuplicate`), a CTE that reads itself (`CteCircular`),
 `LATERAL` and a subquery in FROM that qualifies a column of a table to its left, which DuckDB runs as LATERAL
 (`LateralNotSupported`), and a WITH list or alias that does not parse (`SqlParseError`). A join over CTEs is a join of files,
@@ -155,8 +160,8 @@ operation in parentheses (`(n + 1)`, `((n * 2) + 1)`, `(-(n))`), function names 
 are keywords (`abs(n)`, `"year"(d)`, `"left"(s, 2)`), `coalesce` and `ifnull` as `COALESCE(...)`, a cast as `CAST(x AS
 BIGINT)` (also for `x::INT`), and literals and names as written. Aggregate and GROUP BY outputs keep their own long-standing names (`sum`,
 `count`, a key's text as written). A row column that DuckDB prints another way, or that zpq rewrites before it reads (`CASE`,
-`//`, `EXTRACT`, `POSITION`, `substring(x FROM ...)`, `TRY_CAST`, typed literals, a qualified column, a DECIMAL or sized cast) is
-refused as `SelectAliasRequired` until it is given an alias. That is decided item by item: a rewrite in the WHERE (an ILIKE, a
+`//`, `EXTRACT`, `POSITION`, `TRY_CAST`, typed literals, a qualified column, a DECIMAL or sized cast) is
+refused as `SelectAliasRequired` until it is given an alias (`substring(x FROM ...)` gets a default name). That is decided item by item: a rewrite in the WHERE (an ILIKE, a
 `position(..)`, a `DATE '..'`) or another item's qualifier does not stop `n + 1` being named `(n + 1)`.
 
 `COLUMNS('regex')`, `COLUMNS(*)` and `COLUMNS(* EXCLUDE (a, b))` in the SELECT list stand for the columns they name, as in DuckDB:
@@ -198,21 +203,23 @@ differing across memory settings, routes, or against DuckDB's segment-tree float
 scalar routes, and an intermediate-overflow order caveat where identical frame contents can return `Infinity` when summed forward vs a finite sum when summed backward, e.g. `[1e308, 1e308, -1e308]`), and averages of a DECIMAL(p, s) a nullable DECIMAL(q, s + q - p), q = min(38, p + 4):
 the frame's exact sum over its count rounded once, half away from zero, as a bare `avg()` answers it (DuckDB's is a DOUBLE; a
 frame whose sum passes 128 bits still averages). A window call's argument that is a bare `avg()` of a DECIMAL reads that DECIMAL, as an outer query over a CTE
-does. Compared with DuckDB 2.0.0 on fuzzed data (ties, NULL keys and values,
+does. Covered by differential checks against DuckDB 2.0 on fuzzed data (ties, NULL keys and values,
 DESC / NULLS FIRST, frames past the partition's ends, one-row partitions, and RANGE offsets over TINYINT, INTEGER, BIGINT, UBIGINT,
 DECIMAL, DOUBLE, DATE and TIMESTAMP keys, at the edges of a DECIMAL(38, s), a fractional offset on an integer key and a DATE's
-day range: 2,150 queries with no difference) and in `sql_windows.json`.
-How it runs: the query without its window calls is an ordinary query into a scratch Parquet file; each distinct split into partitions and
+day range) and in `sql_windows.json`.
+How it runs: the query without its window calls runs as an ordinary stage (in memory when it fits under `--max-memory`,
+or spilled to a scratch Parquet file); each distinct split into partitions and
 peers (`PARTITION BY a ORDER BY b` and `ORDER BY a, b` sort alike and are two) is one pass (`engine/window.zig`) that sorts a view of the
 rows by its keys, computes its calls, and writes the rows back in the order it read them with its columns added; the SELECT list and ORDER
-BY / LIMIT read the last file, so every output format works. Without an outer ORDER BY the rows leave in the input query's order, and a
+BY / LIMIT read the last stage, so every output format works. Without an outer ORDER BY the rows leave in the input query's order, and a
 window with no ORDER BY sees them in it (DuckDB leaves the order unspecified: it returns the rows in the order of its last sort). The pass
 holds the intermediate (every column the query reads, after WHERE and GROUP BY, in its decoded lane, and a sorted view of the columns the
 windows read) in memory, drawn on a ledger: past `--max-memory` it is "the query needs more memory than --max-memory allows". Ties in
 an ORDER BY are in input order; DuckDB's row_number and ROWS frames over ties are unspecified, so a query that depends on them should
 break its ties.
-`QUALIFY <condition>` keeps the rows whose condition holds after the windows are computed: comparisons, AND / OR / NOT, IS [NOT] NULL,
-BETWEEN and IN over window calls, the columns the query reads and arithmetic, and the aliases of select items, window or not (a column of
+`QUALIFY <condition>` keeps the rows whose condition holds after the windows are computed: comparisons (including
+unquoted `TRUE`/`FALSE` literals), AND / OR / NOT, IS [NOT] NULL,
+`[NOT] LIKE`, BETWEEN and IN (including negative bounds), over window calls, the columns the query reads and arithmetic, and the aliases of select items, window or not (a column of
 the table of that name is read first, then the last item of that alias, as in DuckDB; the alias stands for the item's expression wherever it
 is written, inside a call or a window's argument), with or without WHERE, GROUP BY and HAVING. It goes before ORDER BY / LIMIT (after
 them is DuckDB's syntax error, and refused), and the select list or the condition must hold a window call. `SELECT *` and
@@ -241,8 +248,8 @@ here (NULL where `CAST` would stop the query, so the result can be NULL), a text
 decimal point and an exponent in an integer, rounded half away from zero; `inf`, `infinity` and `nan` in any case; text
 that is no such number is `ConversionInvalid`, NULL for `TRY_CAST`; a text column to DECIMAL, DATE or TIMESTAMP is refused
 by name, a constant text to DATE or TIMESTAMP is the value it spells),
-`CAST(x AS VARCHAR)` (also `TEXT`, `STRING`, `VARCHAR(n)` and `x::VARCHAR`; not over a UBIGINT column, where any function or
-cast is refused) of an integer, BOOLEAN, DECIMAL (at its scale),
+`CAST(x AS VARCHAR)` (also `TEXT`, `STRING`, `VARCHAR(n)` and `x::VARCHAR`; over a UBIGINT column, only `CAST` and
+`TRY_CAST` to `DECIMAL(p, s)` are supported — other casts and functions are refused) of an integer, BOOLEAN, DECIMAL (at its scale),
 DOUBLE, FLOAT column, DATE or TIMESTAMP as DuckDB 2.0 prints it (a DOUBLE by its shortest round-trip digits, fixed from
 `0.0001` to `1000000000000000.0` and `1e+16` beyond, `nan`, `inf`, `-0.0`; a FLOAT the way DuckDB's formatter settles on
 its digits, which is not always the shortest; a year before 1 as `0001-12-31 (BC)`; a TIMESTAMP with its fraction cut of
@@ -272,14 +279,15 @@ two-argument `coalesce`), `strlen(s)` (bytes; NULL for NULL), the string functio
 `substring`/`substr` (also `substring(x FROM a [FOR b])`), `left`, `right`, `upper`/`lower`, `trim`/`ltrim`/`rtrim`
 (spaces), `replace`, `lpad`/`rpad` and `concat(a, b, ...)` (a NULL is the empty text, unlike `||`; the arguments must be
 text), and searched `CASE WHEN cond THEN v ...
-[ELSE v] END`, parens, unary minus. A CASE evaluates a branch only on the rows that take it, and coalesce an argument
+[ELSE v] END`, parens, bare `TRUE`/`FALSE`/`NULL` literals, unary plus (`+x` on numbers; refused on BOOLEAN, text, date,
+and timestamp), and unary minus. A CASE evaluates a branch only on the rows that take it, and coalesce an argument
 only on the rows every earlier one left NULL, so a fault where no row needs the value is no error; the simple form
 `CASE c WHEN v ...` is the searched form `WHEN c = v` for a column and literals. DECIMAL arithmetic is exact (see below).
 Integer arithmetic is typed and checked as DuckDB does: `+`, `-`, `*`, `%` and `//` of two integers are of the type
 DuckDB resolves for the pair (`SMALLINT + TINYINT` is a SMALLINT; a literal takes the other operand's type when it
 fits, so `tinyint_col + 0` is a TINYINT), and a result outside that type is an overflow error, in rows that are read
 and not NULL. `%` takes the sign of the dividend; `//` truncates toward zero; `/` of two integers is a DOUBLE division
-(`7 / 2` is 3.5: an earlier release truncated it, which `//` now spells). A zero divisor of `%` or `//` of integers or
+(`7 / 2` is 3.5; use `//` for integer division). A zero divisor of `%` or `//` of integers or
 DECIMALs is an error, and so is the minimum of a signed type over -1; a DOUBLE `%` is C's `fmod` (`x % 0` and `inf % x` are `-nan` on every host, as DuckDB prints them on x86_64 Linux), and
 `//` of anything but two integers is `/` with a zero-divisor error. `%` of DECIMALs is exact: a DECIMAL of the larger
 integer part and the larger scale, or a DOUBLE where that passes 38 digits. `%` and `//` over aggregates are refused by name
@@ -385,7 +393,8 @@ bit for bit, and a DECIMAL avg is the avg_state sum over its count rounded once 
 `-o out.parquet` writes the result as parquet: one row, or one row per group with the same columns and values as the
 JSON (avg_state as `<name>__sum` / `<name>__count`), with one difference: the Parquet column of an integer `sum` is an
 INT64, so a sum past the INT64 range (`sum` of BIGINT or UBIGINT values that add past 9223372036854775807) prints in
-JSON and CSV but fails under `-o`, and inside a CTE, with `AggIntTooWide` (exit 1).
+JSON and CSV but fails under `-o`, `--format arrow`, and inside a CTE, with `AggIntTooWide` (exit 1); use
+`SUM(CAST(x AS DECIMAL(38,0)))` for a wider typed result.
 `count(*)` is answered straight from row-group metadata; `min / max / sum` are computed by decoding the data unless you
 opt into trusting file statistics — see [Statistics: trust is opt-in](statistics-trust.md). `--max-memory`
 is a ceiling on what an aggregate or a write holds at once: one budget (`src/core/memory.zig`) that the GROUP BY tables,
@@ -523,7 +532,7 @@ lies, and shared on a filesystem that shares blocks. A rewritten page keeps its 
 DELTA_*, BYTE_STREAM_SPLIT, RLE booleans, or dictionary indices, the value appended to the chunk's dictionary when it
 holds none), its version (V1 or V2) and its CRC, recomputed. A page whose size changes carries a pad in its header,
 PageHeader field 20 (binary, short form, before the STOP byte), sized so the pages after it keep their offsets modulo
-4 KiB; every reader of the 0.6.0 reader survey skips it. The statistics move with the edit: page header statistics,
+4 KiB; standard Parquet readers skip unknown Thrift fields. The statistics move with the edit: page header statistics,
 the ColumnIndex entry (a boundary order the edit breaks becomes UNORDERED), the OffsetIndex sizes, the chunk's null
 count and bounds (widened, never narrowed; a bound whose value was edited away is no longer marked exact), size
 statistics and level histograms. The new value goes into the chunk's Bloom filter, whose old values stay (a false
@@ -575,8 +584,10 @@ checks.
 
 **Order** is the input's: every output that lists rows (print, `--format`, `-o` writes and byte copies, several files,
 S3 and Lambda) keeps files in the order given, then row groups, then rows, at any `-j`. `GROUP BY` lists groups in the
-order they first appear in the input (before 0.5.0, in the byte order of their serialized keys), and every aggregate,
-floating-point sums and averages included, comes out with the same bits at every `-j` and on every run: for float
+order they first appear in the input. Every scalar, grouped, and window `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses
+Neumaier compensated binary64 summation and preserves `-0.0` when summing only `-0.0` values; grouped `DOUBLE` `SUM` and
+`AVG` are deterministic across repeats and worker counts at a given memory setting for a given execution route, though
+their last digits may differ across memory settings or execution routes. For float
 results each fixed block of row groups folds into its own table and the blocks merge in input order, which can take up
 to about twice the GROUP BY memory of `--unordered` (`--max-memory` counts it). `--unordered` (the Lambda's
 `"ordered": false`) gives both up for speed: groups in no set order, float aggregates free to differ in their last

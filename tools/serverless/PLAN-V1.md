@@ -96,7 +96,7 @@ cached is the set of versions it listed.
 | `join` | Absent, or the version 1 JSON of the join, which is not part of the node list and is bounded as version 1 bounds it (304 levels). |
 
 A node is an array of its tag and its fields; an operand is a node index. Expressions: `["num", token, floating]`,
-`["str", text]`, `["col", name]`, `["neg", x]`, `["bin", op, left, right]` (`op` is the operator's name, `add`, `sub`,
+`["str", text]`, `["col", name]`, `["lbool", bool]`, `["lnull"]`, `["neg", x]`, `["pos", x]`, `["bin", op, left, right]` (`op` is the operator's name, `add`, `sub`,
 `mul`, ...), `["call", name, [args...]]`, `["case", [[cond, then or null]...], else or null]`, `["cast", x]` (to text).
 Predicates: `["and", [..]]`, `["or", [..]]`, `["not", p]`, `["cmp", column, make_date, op, literal]`, `["null", column,
 is_not]`, `["like", column, pattern, negate, fold]`, `["in", column, make_date, [literals...], negate]`, `["between",
@@ -144,12 +144,16 @@ tree being one that worker's binder refuses, and is hashed as version 2's JSON; 
 
 **Compatibility.**
 
+Plan version 2 negotiates down to version 1 where a worker only advertises version 1, **but** the 0.7.0 coordinator
+requires `partial_version: 2` (for explicit inputs) and `avg_decimal` in `prepare_aggregate` (for glob inputs) to
+finalize `DECIMAL` averages consistently. Upgrade coordinators and workers together.
+
 | Coordinator | Worker | Plan version | Result |
 |-------------|--------|--------------|--------|
-| before 0.7.0 | 0.7.0 | 1 | works: workers read version 1 unchanged |
-| 0.7.0 | before 0.7.0 | 1 | works: the worker lists only 1; a plan version 1 cannot carry is `PlanTooDeep` |
+| before 0.7.0 | 0.7.0 | 1 | structured plan v1 parses, but explicit `partial_aggregate` returns `partial_version: 2` (refused by pre-0.7.0 coordinators) |
+| 0.7.0 | before 0.7.0 | 1 | refused (`UnsupportedPartialVersion`): pre-0.7.0 workers answer `partial_version: 1` and omit `avg_decimal` in `prepare_aggregate` |
 | 0.7.0 | 0.7.0 | 2 | works |
-| 0.7.0 | a mix | 1 | works; the fleet is as new as its oldest worker |
+| 0.7.0 | a mix | 1 | refused (`UnsupportedPartialVersion`) if any worker predates `partial_version: 2` / `avg_decimal` |
 | 0.7.0 | a worker with no plan version in common | none | `UnsupportedPlanVersion`, nothing sent |
 
 ## Partial aggregate (0.5.2)

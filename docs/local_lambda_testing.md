@@ -22,7 +22,7 @@ The Lambda integration test harness in `tests/lambda_integration.zig`:
 
 ```bash
 just test-integration
-# 14 tests; two skip unless data/benchmark_100mb.parquet is present.
+# 21 tests; benchmark tests skip unless data/benchmark_100mb.parquet is present.
 ```
 
 **This is the default for TDD.** Iteration latency is single-digit milliseconds — comparable to unit tests. Use it for:

@@ -4277,4 +4277,41 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
             try testing.expectEqualDeep(want.output.aggs, got.output.aggs);
         }
     }
+    // Narrowing workers at the setup gate keeps tight-budget admission and answering invariant across -j.
+    var narrow_sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var narrow_file = try consumer.AggregateFile.init(a, narrow_sink.sink());
+    defer narrow_file.deinit();
+    const rg_cols = [_]expr_agg.OutputCol{
+        .{ .name = "s22", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22[0..1024], .def_levels = defs[0..1024], .max_def = 1 } } },
+    };
+    for (0..16) |_| try narrow_file.append(&rg_cols, 1024, .SNAPPY, .{}, .{ .parquet_version = .v1 });
+    _ = try narrow_file.finish(&rg_cols);
+    const narrow_bytes = try a.dupe(u8, narrow_sink.buffer.items);
+    const narrow_meta = try metadata.open(a, narrow_bytes);
+    var narrow_ref = try runMultiAggregate(gpa, a, .{
+        .inputs = &.{.{ .name = "narrow-setup", .bytes = narrow_bytes }},
+        .metas = &.{narrow_meta},
+        .aggregate = "count(DISTINCT s22) AS d",
+        .shared_strings = false,
+        .min_bytes_per_worker = 1,
+        .parallelism = 1,
+        .max_memory = 128 << 20,
+    });
+    defer narrow_ref.deinit(gpa);
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        const narrow_args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "narrow-setup", .bytes = narrow_bytes }},
+            .metas = &.{narrow_meta},
+            .aggregate = "count(DISTINCT s22) AS d",
+            .min_bytes_per_worker = 1,
+            .parallelism = j,
+            .max_memory = 4 << 20,
+        };
+        const ex = try explainAggregate(gpa, a, narrow_args);
+        try testing.expectEqual(@as(?@FieldType(RecordAdmission, "layout"), .shared_string_table), if (ex.record_path) |r| r.layout else null);
+        var got = try runMultiAggregate(gpa, a, narrow_args);
+        defer got.deinit(gpa);
+        try testing.expect(got.timings.core.paths.has(.owner_groups));
+        try testing.expectEqualDeep(narrow_ref.output.aggs, got.output.aggs);
+    }
 }

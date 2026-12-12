@@ -71,7 +71,7 @@ pub fn inlineSharedStrings(
     calls: []const expr_agg.AggCall,
     keys_opt: ?[]const expr_ast.Expr,
     outputs_opt: ?[]const BoundOutputColumn,
-    workers: usize,
+    wanted_workers: usize,
     timings: Timings,
     comptime explain_only: bool,
 ) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
@@ -154,12 +154,20 @@ pub fn inlineSharedStrings(
     const rows = RecordOrdinals.rows(metas) orelse return null;
     if (rows >= @as(usize, 1) << 31) return null;
     const folded_calls: []const expr_agg.AggCall = if (scalar) &.{} else calls;
-    const worker_credit = workers * (@sizeOf(Worker) + @sizeOf(expr_agg.GroupTable));
-    const setup = worker_credit + work.len * @sizeOf(u32) + workers * @sizeOf(consumer.RecordSink) +
-        (if (outputs_opt) |outs| outs.len * @sizeOf(GroupColType) else 0);
-    const quote = setup +| string_table.State.setupBytes(workers, args.max_memory);
-    if (quote > args.max_memory / 4 or
-        (args.ledger != null and quote > args.ledger.?.available())) return null;
+    const avail = if (args.ledger) |l| l.available() else args.max_memory;
+    var workers = wanted_workers;
+    var worker_credit: usize = 0;
+    var setup: usize = 0;
+    var quote: usize = 0;
+    while (true) {
+        worker_credit = workers * (@sizeOf(Worker) + @sizeOf(expr_agg.GroupTable));
+        setup = worker_credit + work.len * @sizeOf(u32) + workers * @sizeOf(consumer.RecordSink) +
+            (if (outputs_opt) |outs| outs.len * @sizeOf(GroupColType) else 0);
+        quote = setup +| string_table.State.setupBytes(workers, args.max_memory);
+        if (quote <= args.max_memory / 4 and quote <= avail) break;
+        if (workers == 1) return null;
+        workers = @max(1, workers / 2);
+    }
     if (explain_only) return .{
         .layout = .shared_string_table,
         .reservation = quote,
@@ -207,7 +215,7 @@ pub fn inlineSharedStrings(
         else
             string_table.rowsThatFit(per_row);
     }
-    const run = try runRecordWorkers(
+    const run = runRecordWorkers(
         gpa,
         arena,
         decoded,
@@ -220,7 +228,10 @@ pub fn inlineSharedStrings(
         starts,
         outputs_opt orelse &.{},
         timings,
-    );
+    ) catch |e| {
+        if (e == error.ExceededMemoryBudget and workers > 1) if (args.taken) |taken| taken.insert(.decode_memory);
+        return e;
+    };
     const prof = profile.threadOf(args.profiler, .main);
     const begin = nowMonoNs();
     var output: AggOutput = .{};

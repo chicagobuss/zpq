@@ -1039,6 +1039,15 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     // straight to the original route. Neither prefix changes its worker count.
     for ([_]S{ S.initMany(&.{.grouped_distinct_strings}), S.initMany(&.{ .grouped_distinct_strings, .decode_memory }) }) |taken| {
         var chain: Chain = .{ .parts_tried = false };
+        var reader = args;
+        reader.parallelism = 1;
+        reader.start_reads = .{ .ctx = &chain, .start = struct {
+            fn ignoreStart(_: *anyopaque) anyerror!void {}
+        }.ignoreStart };
+        const mapped = narrowed(reader, reader, taken, &chain, false).?;
+        try testing.expect(mapped.serial_string_pairs and mapped.grouped_distinct_bitmap == .auto);
+        reader.start_reads = null;
+        try testing.expect(narrowed(reader, reader, taken, &chain, false).?.grouped_distinct_bitmap == .off);
         const serial_pairs = narrowed(args, args, taken, &chain, false).?;
         try testing.expect(serial_pairs.serial_string_pairs);
         try testing.expectEqual(args.grouped_distinct_bitmap, serial_pairs.grouped_distinct_bitmap);

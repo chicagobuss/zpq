@@ -456,7 +456,9 @@ pub fn narrowed(
     }
     if (taken.contains(.grouped_distinct_strings)) {
         // Narrow only this owner. The original route keeps the requested parallelism.
-        if (taken.contains(.string_pairs_declined) or attempt.serial_string_pairs or attempt.parallelism == 1)
+        // Even a single worker gets the mapped retry when rewinding frees a reader window.
+        if (taken.contains(.string_pairs_declined) or attempt.serial_string_pairs or
+            (attempt.parallelism == 1 and attempt.start_reads == null))
             next.grouped_distinct_bitmap = .off
         else
             next.serial_string_pairs = true;

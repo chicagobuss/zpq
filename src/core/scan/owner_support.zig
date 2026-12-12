@@ -111,7 +111,16 @@ pub const PairKeyBasis = struct {
     }
 };
 
-pub fn initPairKeyBasis(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: []const schema.FileMetaData, axes: []const expr_ast.Expr, scan_all: bool, files: []const ndv.File, workers: usize, max_memory: usize, identity_limit: usize, allow_coded: bool) !?PairKeyBasis {
+pub const PairIdentityCtx = struct {
+    metas: []const schema.FileMetaData,
+    files: []const ndv.File,
+    workers: usize,
+    identity_limit: usize,
+    scan_all: bool,
+    allow_coded: bool,
+};
+
+pub fn initPairKeyBasis(gpa: std.mem.Allocator, arena: std.mem.Allocator, ctx: PairIdentityCtx, axes: []const expr_ast.Expr, max_memory: usize) !?PairKeyBasis {
     if (axes.len == 0 or axes.len > 64) return null;
     const fields = try arena.alloc(key_pack.RawField, axes.len);
     var coded: u64 = 0;
@@ -120,14 +129,14 @@ pub fn initPairKeyBasis(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas:
         if (axis != .col_ref) return null;
         const key = axis.col_ref;
         if (key.expr_type == .str and (key.physical_type == .BYTE_ARRAY or key.physical_type == .FIXED_LEN_BYTE_ARRAY)) {
-            if (!allow_coded) return null;
+            if (!ctx.allow_coded) return null;
             coded |= @as(u64, 1) << @intCast(i);
             n_coded += 1;
             field.* = .{ .bits = 1, .signed = false };
             continue;
         }
         if (key.expr_type != .i64 or (key.physical_type != .INT32 and key.physical_type != .INT64)) return null;
-        field.* = rawIntegerField(metas, key, scan_all);
+        field.* = rawIntegerField(ctx.metas, key, ctx.scan_all);
     }
     if (coded == 0) return .{ .fields = fields };
     var min_bits: usize = 0;
@@ -139,7 +148,7 @@ pub fn initPairKeyBasis(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas:
         strs[si] = axis;
         si += 1;
     };
-    var kept = (try ndv.retainIdentity(gpa, arena, files, metas, strs, workers, max_memory, identity_limit)) orelse return null;
+    var kept = (try ndv.retainIdentity(gpa, arena, ctx.files, ctx.metas, strs, ctx.workers, max_memory, ctx.identity_limit)) orelse return null;
     const full = gpa.alloc(agg_dense.Axis, axes.len) catch |err| {
         kept.deinit(gpa);
         return err;
@@ -157,8 +166,8 @@ pub fn initPairKeyBasis(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas:
     return .{ .fields = fields, .coded = coded, .domain = .{ .axes = full, .bytes = kept.bytes +| (axes.len - n_coded) *| @sizeOf(agg_dense.Axis) } };
 }
 
-pub fn pairMixedIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: []const schema.FileMetaData, axes: []const expr_ast.Expr, scan_all: bool, files: []const ndv.File, workers: usize, max_memory: usize, identity_limit: usize, allow_coded: bool, domain: *?agg_dense.Domain) !?key_pack.Plan {
-    const basis = (try initPairKeyBasis(gpa, arena, metas, axes, scan_all, files, workers, max_memory, identity_limit, allow_coded)) orelse return null;
+pub fn pairMixedIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, ctx: PairIdentityCtx, axes: []const expr_ast.Expr, max_memory: usize, domain: *?agg_dense.Domain) !?key_pack.Plan {
+    const basis = (try initPairKeyBasis(gpa, arena, ctx, axes, max_memory)) orelse return null;
     if (basis.coded == 0) return key_pack.Plan.initFields(gpa, axes, null, basis.fields);
     domain.* = basis.domain;
     return key_pack.Plan.initMixed(gpa, axes, &domain.*.?, basis.fields, basis.coded);
@@ -166,29 +175,25 @@ pub fn pairMixedIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas
 
 /// Build one pass's `(keys..., arg)` identity reusing `basis`'s key fields and coded string key IDs.
 /// `arg_axis` takes sole ownership of any retained string argument axis; `pass_domain` borrows `arena` memory.
-pub fn initPairPassIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: []const schema.FileMetaData, keys: []const expr_ast.Expr, basis: *const PairKeyBasis, arg: expr_ast.Expr, scan_all: bool, files: []const ndv.File, workers: usize, max_memory: usize, identity_limit: usize, allow_coded: bool, arg_axis: *?agg_dense.Axis, pass_domain: *?agg_dense.Domain) !?key_pack.Plan {
+pub fn initPairPassIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, ctx: PairIdentityCtx, keys: []const expr_ast.Expr, basis: *const PairKeyBasis, arg: expr_ast.Expr, max_memory: usize, arg_axis: *?agg_dense.Axis, pass_domain: *?agg_dense.Domain) !?key_pack.Plan {
     if (keys.len == 0 or keys.len >= 64 or basis.fields.len != keys.len or arg != .col_ref) return null;
+    if (arg.col_ref.expr_type == .str) {
+        var min_bits: usize = 2;
+        for (basis.fields) |f| min_bits +|= @as(usize, f.bits) + 1;
+        if (min_bits > key_pack.max_bits) return null;
+    }
+    const arg_basis = (try initPairKeyBasis(gpa, arena, ctx, &.{arg}, max_memory)) orelse return null;
+    if (arg_basis.domain) |d| {
+        arg_axis.* = d.axes[0];
+        gpa.free(d.axes);
+    }
     const axes = try arena.alloc(expr_ast.Expr, keys.len + 1);
     @memcpy(axes[0..keys.len], keys);
     axes[keys.len] = arg;
     const fields = try arena.alloc(key_pack.RawField, keys.len + 1);
     @memcpy(fields[0..keys.len], basis.fields);
-    var coded = basis.coded;
-    const ref = arg.col_ref;
-    if (ref.expr_type == .str and (ref.physical_type == .BYTE_ARRAY or ref.physical_type == .FIXED_LEN_BYTE_ARRAY)) {
-        if (!allow_coded) return null;
-        var min_bits: usize = 2;
-        for (basis.fields) |f| min_bits +|= @as(usize, f.bits) + 1;
-        if (min_bits > key_pack.max_bits) return null;
-        const kept = (try ndv.retainIdentity(gpa, arena, files, metas, &.{arg}, workers, max_memory, identity_limit)) orelse return null;
-        arg_axis.* = kept.axes[0];
-        gpa.free(kept.axes);
-        coded |= @as(u64, 1) << @intCast(keys.len);
-        const n = arg_axis.*.?.len();
-        fields[keys.len] = .{ .bits = if (n <= 1) 1 else @intCast(std.math.log2_int_ceil(usize, n)), .signed = false };
-    } else if (ref.expr_type == .i64 and (ref.physical_type == .INT32 or ref.physical_type == .INT64)) {
-        fields[keys.len] = rawIntegerField(metas, ref, scan_all);
-    } else return null;
+    fields[keys.len] = arg_basis.fields[0];
+    const coded = basis.coded | (arg_basis.coded << @intCast(keys.len));
     if (coded == 0) return key_pack.Plan.initFields(gpa, axes, null, fields);
     const dom_axes = try arena.alloc(agg_dense.Axis, keys.len + 1);
     if (basis.domain) |d| @memcpy(dom_axes[0..keys.len], d.axes) else @memset(dom_axes[0..keys.len], placeholder_axis);
@@ -371,7 +376,8 @@ test "DISTINCT PairKeyBasis shares coded string key IDs identically across multi
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const aa = arena.allocator();
-            var basis = (try initPairKeyBasis(a, aa, ms, ks_in, false, fs, 1, 64 << 20, 1024, true)) orelse return error.OutOfMemory;
+            const ctx: PairIdentityCtx = .{ .metas = ms, .files = fs, .workers = 1, .identity_limit = 1024, .scan_all = false, .allow_coded = true };
+            var basis = (try initPairKeyBasis(a, aa, ctx, ks_in, 64 << 20)) orelse return error.OutOfMemory;
             defer basis.deinit(a);
             var ax0: ?agg_dense.Axis = null;
             defer if (ax0) |*ax| ax.deinit(a);
@@ -379,9 +385,9 @@ test "DISTINCT PairKeyBasis shares coded string key IDs identically across multi
             defer if (ax1) |*ax| ax.deinit(a);
             var d0: ?agg_dense.Domain = null;
             var d1: ?agg_dense.Domain = null;
-            var p0 = (try initPairPassIdentity(a, aa, ms, ks_in, &basis, a0, false, fs, 1, 64 << 20, 1024, true, &ax0, &d0)) orelse return error.OutOfMemory;
+            var p0 = (try initPairPassIdentity(a, aa, ctx, ks_in, &basis, a0, 64 << 20, &ax0, &d0)) orelse return error.OutOfMemory;
             defer p0.deinit(a);
-            var p1 = (try initPairPassIdentity(a, aa, ms, ks_in, &basis, a1, false, fs, 1, 64 << 20, 1024, true, &ax1, &d1)) orelse return error.OutOfMemory;
+            var p1 = (try initPairPassIdentity(a, aa, ctx, ks_in, &basis, a1, 64 << 20, &ax1, &d1)) orelse return error.OutOfMemory;
             defer p1.deinit(a);
             try testing.expectEqual(@as(u64, 0b010), p0.coded);
             try testing.expectEqual(@as(u64, 0b110), p1.coded);

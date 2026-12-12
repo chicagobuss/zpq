@@ -421,12 +421,33 @@ pub fn inlinePairAnswer(
         if (input.logical_size != 0 and input.logical_size != bytes.len) return null;
         file.* = .{ .bytes = bytes, .local = !std.mem.startsWith(u8, input.name, "s3://") };
     }
+    const q: PairQuery = .{
+        .gpa = gpa,
+        .arena = arena,
+        .args = args,
+        .metas = metas,
+        .plan = plan,
+        .work = work,
+        .calls = calls,
+        .keys = keys,
+        .outputs = outputs,
+        .rows = rows,
+        .input_rows = input_rows,
+        .timings = timings,
+    };
     if (multi) {
         for (all_axes) |axis| if (axis.col_ref.expr_type == .str and !knownDictionary(metas, work, axis.col_ref.col_idx)) return null;
         const owner_workers = if (args.tuning.cd_smt) requested else @import("../hw.zig").independentOwnerWorkers(requested);
         const workers = @min(owner_workers, owner_groups.max_workers);
-        const allow_coded = args.encoded and args.ndv_union;
-        var basis = (try owner_support.initPairKeyBasis(gpa, arena, metas, keys, args.scan_all, files, workers, room(args), input_rows + 1, allow_coded)) orelse return null;
+        const id_ctx: owner_support.PairIdentityCtx = .{
+            .metas = metas,
+            .files = files,
+            .workers = workers,
+            .identity_limit = input_rows + 1,
+            .scan_all = args.scan_all,
+            .allow_coded = args.encoded and args.ndv_union,
+        };
+        var basis = (try owner_support.initPairKeyBasis(gpa, arena, id_ctx, keys, room(args))) orelse return null;
         defer basis.deinit(gpa);
         var identities: [max_multi]key_pack.Plan = undefined;
         var arg_axes: [max_multi]?agg_dense.Axis = @splat(null);
@@ -438,7 +459,7 @@ pub fn inlinePairAnswer(
         }
         var used_domain = basis.retainedBytes();
         for (0..n_distinct) |d| {
-            identities[d] = (try owner_support.initPairPassIdentity(gpa, arena, metas, keys, &basis, calls[distincts[d]].arg.?, args.scan_all, files, workers, room(args) -| used_domain, input_rows + 1, allow_coded, &arg_axes[d], &pass_domains[d])) orelse return null;
+            identities[d] = (try owner_support.initPairPassIdentity(gpa, arena, id_ctx, keys, &basis, calls[distincts[d]].arg.?, room(args) -| used_domain, &arg_axes[d], &pass_domains[d])) orelse return null;
             built += 1;
             if (arg_axes[d]) |ax| used_domain +|= ax.bytes;
         }
@@ -456,12 +477,11 @@ pub fn inlinePairAnswer(
         const all_u64 = for (identities[0..n_distinct]) |*id| {
             if (!id.fitsBits(u64)) break false;
         } else true;
-        if (all_u64) {
-            if (top) |cut| return pairAnswerMulti(u64, true, gpa, arena, args, metas, plan, work, calls, keys, outputs, &basis, identities[0..n_distinct], distincts[0..n_distinct], used_domain, rows, input_rows, workers, cut, timings, explain_only);
-            return pairAnswerMulti(u64, false, gpa, arena, args, metas, plan, work, calls, keys, outputs, &basis, identities[0..n_distinct], distincts[0..n_distinct], used_domain, rows, input_rows, workers, null, timings, explain_only);
-        }
-        if (top) |cut| return pairAnswerMulti(u128, true, gpa, arena, args, metas, plan, work, calls, keys, outputs, &basis, identities[0..n_distinct], distincts[0..n_distinct], used_domain, rows, input_rows, workers, cut, timings, explain_only);
-        return pairAnswerMulti(u128, false, gpa, arena, args, metas, plan, work, calls, keys, outputs, &basis, identities[0..n_distinct], distincts[0..n_distinct], used_domain, rows, input_rows, workers, null, timings, explain_only);
+        inline for ([_]type{ u64, u128 }) |Bits| if ((Bits == u64) == all_u64) {
+            inline for ([_]bool{ true, false }) |is_top| if (is_top == (top != null))
+                return pairAnswerMulti(Bits, is_top, q, &basis, identities[0..n_distinct], distincts[0..n_distinct], used_domain, workers, top, explain_only);
+        };
+        unreachable;
     }
     const di = distincts[0];
     const axes = all_axes[0 .. keys.len + 1];
@@ -483,99 +503,26 @@ pub fn inlinePairAnswer(
     var domain: ?agg_dense.Domain = null;
     defer if (domain) |*d| d.deinit(gpa);
     var identity = if (mixed)
-        (try pairMixedIdentity(gpa, arena, metas, axes, args.scan_all, files, workers, room(args), input_rows + 1, args.encoded and args.ndv_union, &domain)) orelse return null
+        (try pairMixedIdentity(gpa, arena, .{
+            .metas = metas,
+            .files = files,
+            .workers = workers,
+            .identity_limit = input_rows + 1,
+            .scan_all = args.scan_all,
+            .allow_coded = args.encoded and args.ndv_union,
+        }, axes, room(args), &domain)) orelse return null
     else blk: {
         if (args.encoded and args.ndv_union)
             domain = try ndv.retainIdentity(gpa, arena, files, metas, axes, workers, room(args), input_rows + 1);
         break :blk (try key_pack.Plan.init(gpa, axes, if (domain) |*d| d else null)) orelse return null;
     };
     defer identity.deinit(gpa);
-    if (identity.fitsBits(u64)) {
-        if (top) |cut| return pairAnswerBits(
-            u64,
-            true,
-            gpa,
-            arena,
-            args,
-            metas,
-            plan,
-            work,
-            calls,
-            keys,
-            outputs,
-            &identity,
-            di,
-            rows,
-            input_rows,
-            workers,
-            cut,
-            timings,
-            explain_only,
-        );
-        return pairAnswerBits(
-            u64,
-            false,
-            gpa,
-            arena,
-            args,
-            metas,
-            plan,
-            work,
-            calls,
-            keys,
-            outputs,
-            &identity,
-            di,
-            rows,
-            input_rows,
-            workers,
-            null,
-            timings,
-            explain_only,
-        );
-    }
-    if (top) |cut| return pairAnswerBits(
-        u128,
-        true,
-        gpa,
-        arena,
-        args,
-        metas,
-        plan,
-        work,
-        calls,
-        keys,
-        outputs,
-        &identity,
-        di,
-        rows,
-        input_rows,
-        workers,
-        cut,
-        timings,
-        explain_only,
-    );
-    return pairAnswerBits(
-        u128,
-        false,
-        gpa,
-        arena,
-        args,
-        metas,
-        plan,
-        work,
-        calls,
-        keys,
-        outputs,
-        &identity,
-        di,
-        rows,
-        input_rows,
-        workers,
-        null,
-        timings,
-        explain_only,
-    );
+    const is_u64 = identity.fitsBits(u64);
+    inline for ([_]type{ u64, u128 }) |Bits| if ((Bits == u64) == is_u64) {
+        inline for ([_]bool{ true, false }) |is_top| if (is_top == (top != null))
+            return pairAnswerBits(Bits, is_top, q, &identity, di, workers, top, explain_only);
+    };
+    unreachable;
 }
 
 const sets_max_groups: usize = 1024;
@@ -731,16 +678,8 @@ fn quotePairStages(
 }
 
 const PairFinish = struct {
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
+    q: PairQuery,
     a: std.mem.Allocator,
-    args: MultiAggArgs,
-    metas: []const schema.FileMetaData,
-    plan: *const agg_plan.Plan,
-    work: []const WorkItem,
-    calls: []const expr_agg.AggCall,
-    keys: []const expr_ast.Expr,
-    outputs: []const BoundOutputColumn,
     identity: *const key_pack.Plan,
     distinct: usize,
     workers: usize,
@@ -761,24 +700,11 @@ fn finishPairOutput(
     leave_records: *bool,
 ) !MultiAggResult {
     const View = @TypeOf(view.*);
-    const gpa = context.gpa;
-    const arena = context.arena;
-    const a = context.a;
-    const args = context.args;
-    const metas = context.metas;
-    const plan = context.plan;
-    const work = context.work;
-    const calls = context.calls;
-    const keys = context.keys;
-    const outputs = context.outputs;
-    const identity = context.identity;
-    const distinct = context.distinct;
-    const workers = context.workers;
-    const slots = context.slots;
-    const n = context.n;
-    const ledger = context.ledger;
-    const run = context.run;
-    const names_credit = context.names_credit;
+    const q = context.q;
+    const gpa, const arena, const args, const metas = .{ q.gpa, q.arena, q.args, q.metas };
+    const plan, const work, const calls, const keys, const outputs = .{ q.plan, q.work, q.calls, q.keys, q.outputs };
+    const a, const identity, const distinct, const workers = .{ context.a, context.identity, context.distinct, context.workers };
+    const slots, const n, const ledger, const run, const names_credit = .{ context.slots, context.n, context.ledger, context.run, context.names_credit };
     if (!args.grouped()) {
         output_charge.* = calls.len *| @sizeOf(AggOutputItem);
         for (calls) |c| output_charge.* +|= c.alias.len;
@@ -881,9 +807,7 @@ fn room(args: MultiAggArgs) usize {
     return if (args.ledger) |l| l.available() else args.max_memory;
 }
 
-fn pairAnswerBits(
-    comptime Bits: type,
-    comptime top: bool,
+const PairQuery = struct {
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     args: MultiAggArgs,
@@ -893,15 +817,147 @@ fn pairAnswerBits(
     calls: []const expr_agg.AggCall,
     keys: []const expr_ast.Expr,
     outputs: []const BoundOutputColumn,
-    identity: *const key_pack.Plan,
-    distinct: usize,
     rows: usize,
     input_rows: usize,
-    wanted: usize,
-    cut: ?PairCut,
     timings: Timings,
-    comptime explain_only: bool,
-) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
+};
+
+fn pairScratchBytes(comptime Bits: type, domain_bytes: usize, identity_bytes: usize, n_keys: usize, workers: usize, work_len: usize, extra_bytes: usize) usize {
+    const P = @import("../owner_distinct.zig").Pipeline(Bits);
+    return domain_bytes +| identity_bytes +| workers *| owner_groups.batchRows(null) *| @sizeOf(Bits) +|
+        workers *| (n_keys *| @sizeOf(key_pack.Plan.Binding) +| @sizeOf(P.Sink) +|
+            @sizeOf(P.Reducer) +| @sizeOf(consumer.RecordSink) +| @sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
+        work_len *| (@sizeOf(P.Sink.Source) +| @sizeOf(u32)) +| extra_bytes;
+}
+
+fn pairAnswerRows(comptime top: bool, cut: ?PairCut, outputs: []const BoundOutputColumn, keys_len: usize, domain: ?*const agg_dense.Domain) usize {
+    if (!top) return 0;
+    const max_key = if (domain) |d| d.maxKeyBytes() else 0;
+    return cut.?.k *| (outputs.len *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +|
+        keys_len *| 16 +| outputs.len *| max_key) +| outputNamesBytes(outputs);
+}
+
+fn pairCompanionBytes(calls: []const expr_agg.AggCall, cut: ?PairCut, workers: usize, proj_bytes: usize, rewind_bytes: usize) usize {
+    if (!needsCompanions(calls)) return 0;
+    return PairCompanions.bytes(cut.?.k, calls.len, workers, false) +| proj_bytes +| rewind_bytes;
+}
+
+/// Reusable worker buffers and single-pass execution shared by single- and multi-DISTINCT pair routes.
+fn PairPass(comptime Bits: type) type {
+    const P = @import("../owner_distinct.zig").Pipeline(Bits);
+    const G = P.Groups;
+    return struct {
+        const Self = @This();
+        starts: []u32,
+        sources: []P.Sink.Source,
+        adapters: []P.Sink,
+        sinks: []consumer.RecordSink,
+        reducers: []P.Reducer,
+        binds: []key_pack.Plan.Binding,
+        pack: []Bits,
+        n_keys: usize,
+        pack_rows: usize,
+
+        fn init(gpa: std.mem.Allocator, a: std.mem.Allocator, metas: []const schema.FileMetaData, work: []const WorkItem, n_keys: usize, workers: usize) !Self {
+            const pack_rows = owner_groups.batchRows(null);
+            const starts = try a.alloc(u32, work.len);
+            if (!RecordOrdinals.fill(metas, work, starts)) return error.BadColumn;
+            const sources = try a.alloc(P.Sink.Source, work.len);
+            for (sources, work) |*s, item| s.* = .{ .file = item.file, .rg = item.rg };
+            const binds = try gpa.alloc(key_pack.Plan.Binding, workers * n_keys);
+            errdefer gpa.free(binds);
+            return .{
+                .starts = starts,
+                .sources = sources,
+                .adapters = try a.alloc(P.Sink, workers),
+                .sinks = try a.alloc(consumer.RecordSink, workers),
+                .reducers = try a.alloc(P.Reducer, workers),
+                .binds = binds,
+                .pack = try gpa.alloc(Bits, workers * pack_rows),
+                .n_keys = n_keys,
+                .pack_rows = pack_rows,
+            };
+        }
+
+        fn deinit(ws: Self, gpa: std.mem.Allocator) void {
+            gpa.free(ws.binds);
+            gpa.free(ws.pack);
+        }
+
+        fn run(
+            ws: Self,
+            q: PairQuery,
+            pa: std.mem.Allocator,
+            identity: *const key_pack.Plan,
+            prefix: P.Prefix,
+            distinct: usize,
+            workers: usize,
+            quote: PairQuote,
+            ledger: *core_memory.SharedBudget,
+            timings: Timings,
+            count_rows: bool,
+            project_distinct: bool,
+            rewind: bool,
+            free_stages: bool,
+            group_receivers: anytype,
+            comptime receive_fn: anytype,
+            pairs_out: *?*P.Pairs.State,
+            groups_out: *?*G.State,
+        ) !?record_workers.RecordRun {
+            pairs_out.* = (try P.Pairs.State.init(q.gpa, ledger, q.input_rows, q.rows, workers, quote.pairs.parts)) orelse
+                return if (rewind) refusedAfterFinish(q.args, workers) else null;
+            groups_out.* = (try G.State.initWeighted(q.gpa, ledger, q.input_rows, q.rows, quote.group_records, workers, quote.groups.parts)) orelse
+                return if (rewind) refusedAfterFinish(q.args, workers) else null;
+            var refused: std.atomic.Value(bool) = .init(false);
+            for (ws.adapters, ws.sinks, ws.reducers, pairs_out.*.?.locals, groups_out.*.?.locals, 0..) |*s, *sink, *r, *pl, *gl, w| {
+                s.* = .{
+                    .pairs = pl,
+                    .groups = gl,
+                    .identity = identity,
+                    .prefix = prefix,
+                    .sources = ws.sources,
+                    .bindings = ws.binds[w * ws.n_keys ..][0..ws.n_keys],
+                    .pack_buffer = ws.pack[w * ws.pack_rows ..][0..ws.pack_rows],
+                    .refused = &refused,
+                };
+                sink.* = .{ .selected = .{ .ctx = s, .startFn = P.Sink.startErased, .batchFn = P.Sink.batchErased } };
+                r.* = .{ .local = gl, .prefix = prefix, .count_rows = count_rows };
+            }
+            var pass_args = q.args;
+            if (rewind) try @import("input_rewind.zig").rewindInputs(pa, &pass_args) else if (q.args.taken) |taken| taken.insert(.integer_records);
+            const pair_keys = try pa.alloc(expr_ast.Expr, identity.keys.len);
+            for (pair_keys, identity.keys) |*k, ref| k.* = .{ .col_ref = ref };
+            const pass_work = if (project_distinct) blk: {
+                const columns = try q.plan.forCalls(pa, q.calls[distinct..][0..1]);
+                const projected = try pa.dupe(WorkItem, q.work);
+                for (projected) |*item| item.columns = columns;
+                break :blk projected;
+            } else q.work;
+            const pass_run = runRecordWorkers(q.gpa, q.arena, pass_args, q.metas, q.plan, pass_work, q.calls, pair_keys, ws.sinks, ws.starts, q.outputs, timings) catch |e| {
+                if (refused.load(.monotonic)) if (q.args.taken) |taken| taken.remove(.decode_memory);
+                return e;
+            };
+            const span = profile.Span.begin(profile.threadOf(q.args.profiler, .main));
+            try pairs_out.*.?.finish(ws.reducers, P.Reducer.receive);
+            if (free_stages) {
+                pairs_out.*.?.deinit();
+                pairs_out.* = null;
+            }
+            try groups_out.*.?.finish(group_receivers, receive_fn);
+            if (free_stages) {
+                groups_out.*.?.deinit();
+                groups_out.* = null;
+            }
+            span.end(.merge, profile.args(.{quote.groups.parts}));
+            return pass_run;
+        }
+    };
+}
+
+fn pairAnswerBits(comptime Bits: type, comptime top: bool, q: PairQuery, identity: *const key_pack.Plan, distinct: usize, wanted: usize, cut: ?PairCut, comptime explain_only: bool) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
+    const gpa, const arena, const args, const metas = .{ q.gpa, q.arena, q.args, q.metas };
+    const plan, const work, const calls, const keys, const outputs = .{ q.plan, q.work, q.calls, q.keys, q.outputs };
+    const rows, const input_rows, const timings = .{ q.rows, q.input_rows, q.timings };
     const P = @import("../owner_distinct.zig").Pipeline(Bits);
     const G = P.Groups;
     const F = @import("../owner_result.zig").Full(G.Group);
@@ -954,36 +1010,20 @@ fn pairAnswerBits(
         }
     }
     const domain_bytes = if (identity.domain) |d| d.bytes else 0;
-    const pack_rows = owner_groups.batchRows(null);
-    const pair_projection_bytes = if (needsCompanions(calls)) work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len else 0;
-    // A cut's answer is its k rows, drawn exactly once the groups are final (`finishPairOutput`): each row's values
-    // and slice, a heap block per string key, and each key output at its widest. An uncut answer's rows are a
-    // deliberate lower bound: drawn exactly beside freed stages, their count unknown until the groups are final.
-    const answer_rows = if (top)
-        cut.?.k *| (outputs.len *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +| keys.len *| 16 +|
-            outputs.len *| (if (identity.domain) |d| d.maxKeyBytes() else 0)) +| outputNamesBytes(outputs)
-    else
-        0;
+    const proj_bytes = work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len;
+    const extra_bytes = if (needsCompanions(calls)) proj_bytes else 0;
+    const rewind_bytes = args.inputs.len *| @sizeOf(scan_types.Input);
+    const answer_rows = pairAnswerRows(top, cut, outputs, keys.len, identity.domain);
     const avail = room(args);
     // The quote grows with the workers (a stack, a cache and a tail block per partition each, W heaps, W pack buffers):
     // fund as many as fit, halving, so whether this owner admits is the one-worker quote's question at every -j.
     const Memory = struct { scratch: usize, peak: usize, free_stages: bool };
     const memory: Memory = while (true) {
-        const pq = quote.pairs;
-        const gq = quote.groups;
+        const pq, const gq = .{ quote.pairs, quote.groups };
         const result_credit = if (top) T.bytes(workers, cut.?.k) else F.bytes(workers, gq.parts);
-        const scratch = domain_bytes +| identity.retainedBytes() +| workers *| pack_rows *| @sizeOf(Bits) +|
-            workers *| (identity.keys.len *| @sizeOf(key_pack.Plan.Binding) +| @sizeOf(P.Sink) +|
-                @sizeOf(P.Reducer) +| @sizeOf(consumer.RecordSink) +| @sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
-            work.len *| (@sizeOf(P.Sink.Source) +| @sizeOf(u32)) +| pair_projection_bytes;
-        const companion_bytes = if (needsCompanions(calls)) PairCompanions.bytes(cut.?.k, calls.len, workers, false) +|
-            work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len +| args.inputs.len *| @sizeOf(scan_types.Input) else 0;
-        // What the stages hold up to the answer. The finishes' concurrent tables grow with -j, so their worst case is
-        // quoted. A full answer retains every group (a cut, W * k: `result_credit`). Kept to the end, both stages'
-        // records stay beside each later phase; freed as each finish returns, they do not. A cut frees them only to
-        // fit; an uncut answer always does, so its rows are never drawn beside them.
+        const scratch = pairScratchBytes(Bits, domain_bytes, identity.retainedBytes(), identity.keys.len, workers, work.len, extra_bytes);
+        const companion_bytes = pairCompanionBytes(calls, cut, workers, proj_bytes, rewind_bytes);
         const retained = if (top) 0 else @min(quote.group_records, keyDomain(identity)) *| @sizeOf(G.Group);
-        // A cut's k slots are held to the end of its rows; the sort's scratch beside them is returned before the rows.
         const answer = if (top)
             cut.?.k *| @sizeOf(MergedSlot) +| @max(slot_sort.scratchBytes(cut.?.k, workers), answer_rows)
         else
@@ -998,108 +1038,31 @@ fn pairAnswerBits(
         workers = (workers + 1) / 2;
         quote = quotePairStages(Bits, args, metas, work, identity, rows, workers) orelse return null;
     };
-    const pq = quote.pairs;
     const gq = quote.groups;
-    const group_records = quote.group_records;
-    const scratch = memory.scratch;
-    const free_stages = memory.free_stages;
+    const scratch, const free_stages = .{ memory.scratch, memory.free_stages };
     if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak, .workers = workers };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     _ = ledger.drawExact(scratch) orelse return null;
     var held: usize = 0;
     defer ledger.release(scratch - held);
-    var pairs: ?*P.Pairs.State = (try P.Pairs.State.init(gpa, ledger, input_rows, rows, workers, pq.parts)) orelse
-        return null;
-    defer if (pairs) |s| s.deinit();
-    var groups: ?*G.State = (try G.State.initWeighted(
-        gpa,
-        ledger,
-        input_rows,
-        rows,
-        group_records,
-        workers,
-        gq.parts,
-    )) orelse return null;
-    defer if (groups) |s| s.deinit();
     var rank_failed: std.atomic.Value(bool) = .init(false);
     const result = if (top)
         T.init(gpa, ledger, workers, cut.?.k, .init(args.result_order.keys, outputs, (&distinct)[0..1], identity, &rank_failed))
     else
         F.init(gpa, ledger, workers, gq.parts);
-    var receiver = result catch |e| {
-        if (e == error.ExceededMemoryBudget) return null;
-        return e;
-    };
+    var receiver = result catch |e| return if (e == error.ExceededMemoryBudget) null else e;
     defer receiver.deinit();
     var temporary = std.heap.ArenaAllocator.init(gpa);
     defer temporary.deinit();
     const a = temporary.allocator();
-    const starts = try a.alloc(u32, work.len);
-    if (!RecordOrdinals.fill(metas, work, starts)) return error.BadColumn;
-    const sources = try a.alloc(P.Sink.Source, work.len);
-    for (sources, work) |*s, item| s.* = .{ .file = item.file, .rg = item.rg };
-    const adapters = try a.alloc(P.Sink, workers);
-    const sinks = try a.alloc(consumer.RecordSink, workers);
-    const reducers = try a.alloc(P.Reducer, workers);
-    const binds = try gpa.alloc(key_pack.Plan.Binding, workers * identity.keys.len);
-    defer gpa.free(binds);
-    const pack = try gpa.alloc(Bits, workers * pack_rows);
-    defer gpa.free(pack);
-    var refused: std.atomic.Value(bool) = .init(false);
-    for (adapters, sinks, reducers, pairs.?.locals, groups.?.locals, 0..) |*s, *sink, *r, *pl, *gl, w| {
-        s.* = .{
-            .pairs = pl,
-            .groups = gl,
-            .identity = identity,
-            .prefix = prefix,
-            .sources = sources,
-            .bindings = binds[w * identity.keys.len ..][0..identity.keys.len],
-            .pack_buffer = pack[w * pack_rows ..][0..pack_rows],
-            .refused = &refused,
-        };
-        sink.* = .{ .selected = .{ .ctx = s, .startFn = P.Sink.startErased, .batchFn = P.Sink.batchErased } };
-        r.* = .{ .local = gl, .prefix = prefix, .count_rows = calls.len > 1 };
-    }
-    if (args.taken) |taken| taken.insert(.integer_records);
-    const pair_keys = try a.alloc(expr_ast.Expr, identity.keys.len);
-    for (pair_keys, identity.keys) |*k, ref| k.* = .{ .col_ref = ref };
-    const pair_work = if (needsCompanions(calls)) blk: {
-        // Plain payloads belong to the retained-group pass, so pair production need only decode the distinct call.
-        const columns = try plan.forCalls(a, calls[distinct..][0..1]);
-        const projected = try a.dupe(WorkItem, work);
-        for (projected) |*item| item.columns = columns;
-        break :blk projected;
-    } else work;
-    const run = runRecordWorkers(
-        gpa,
-        arena,
-        args,
-        metas,
-        plan,
-        pair_work,
-        calls,
-        pair_keys,
-        sinks,
-        starts,
-        outputs,
-        timings,
-    ) catch |e| {
-        if (refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-        return e;
-    };
-    const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
-    try pairs.?.finish(reducers, P.Reducer.receive);
-    if (free_stages) {
-        pairs.?.deinit();
-        pairs = null;
-    }
-    try groups.?.finish(receiver.receivers, if (top) T.Receiver.receive else F.Receiver.receive);
-    if (free_stages) {
-        groups.?.deinit();
-        groups = null;
-    }
-    span.end(.merge, profile.args(.{gq.parts}));
+    const pass = try PairPass(Bits).init(gpa, a, metas, work, identity.keys.len, workers);
+    defer pass.deinit(gpa);
+    var pairs: ?*P.Pairs.State = null;
+    defer if (pairs) |s| s.deinit();
+    var groups: ?*G.State = null;
+    defer if (groups) |s| s.deinit();
+    const run = (try pass.run(q, a, identity, prefix, distinct, workers, quote, ledger, timings, calls.len > 1, needsCompanions(calls), false, free_stages, receiver.receivers, if (top) T.Receiver.receive else F.Receiver.receive, &pairs, &groups)) orelse return null;
     if (rank_failed.load(.monotonic)) return error.BadGroupKey;
     const top_groups = if (top) receiver.finish() else &.{};
     var leave_records = false;
@@ -1107,10 +1070,12 @@ fn pairAnswerBits(
         pairs = null; // left with their charge for process exit, as the ordinary table path does
         groups = null;
     };
-    return try finishPairGroups(G.Group, top, gpa, arena, a, args, metas, plan, work, calls, keys, outputs, identity, (&distinct)[0..1], workers, starts, top_groups, if (top) null else receiver, ledger, run, &held, &leave_records);
+    return try finishPairGroups(G.Group, top, q, a, identity, (&distinct)[0..1], workers, pass.starts, top_groups, if (top) null else receiver, ledger, run, &held, &leave_records);
 }
 
-fn finishPairGroups(comptime Group: type, comptime top: bool, gpa: std.mem.Allocator, arena: std.mem.Allocator, a: std.mem.Allocator, args: MultiAggArgs, metas: []const schema.FileMetaData, plan: *const agg_plan.Plan, work: []const WorkItem, calls: []const expr_agg.AggCall, keys: []const expr_ast.Expr, outputs: []const BoundOutputColumn, identity: *const key_pack.Plan, distincts: []const usize, workers: usize, starts: []const u32, top_groups: []const Group, full: ?*@import("../owner_result.zig").Full(Group), ledger: *core_memory.SharedBudget, run: record_workers.RecordRun, held: *usize, leave_records: *bool) !MultiAggResult {
+fn finishPairGroups(comptime Group: type, comptime top: bool, q: PairQuery, a: std.mem.Allocator, identity: *const key_pack.Plan, distincts: []const usize, workers: usize, starts: []const u32, top_groups: []const Group, full: ?*@import("../owner_result.zig").Full(Group), ledger: *core_memory.SharedBudget, run: record_workers.RecordRun, held: *usize, leave_records: *bool) !MultiAggResult {
+    const gpa, const args, const metas = .{ q.gpa, q.args, q.metas };
+    const plan, const work, const calls, const keys, const outputs = .{ q.plan, q.work, q.calls, q.keys, q.outputs };
     const F = @import("../owner_result.zig").Full(Group);
     const n = if (top) top_groups.len else full.?.count();
     // What follows the finishes draws from the ledger, exactly: one slot a group, the sort's scratch, the companions.
@@ -1185,16 +1150,8 @@ fn finishPairGroups(comptime Group: type, comptime top: bool, gpa: std.mem.Alloc
     var output_charge: usize = 0;
     defer ledger.release(output_charge);
     return finishPairOutput(top, .{
-        .gpa = gpa,
-        .arena = arena,
+        .q = q,
         .a = a,
-        .args = args,
-        .metas = metas,
-        .plan = plan,
-        .work = work,
-        .calls = calls,
-        .keys = keys,
-        .outputs = outputs,
         .identity = identity,
         .distinct = distincts[0],
         .workers = workers,
@@ -1209,7 +1166,10 @@ fn finishPairGroups(comptime Group: type, comptime top: bool, gpa: std.mem.Alloc
     };
 }
 
-fn pairAnswerMulti(comptime Bits: type, comptime top: bool, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: MultiAggArgs, metas: []const schema.FileMetaData, plan: *const agg_plan.Plan, work: []const WorkItem, calls: []const expr_agg.AggCall, keys: []const expr_ast.Expr, outputs: []const BoundOutputColumn, basis: *const owner_support.PairKeyBasis, identities: []const key_pack.Plan, distincts: []const usize, domain_bytes: usize, rows: usize, input_rows: usize, wanted: usize, cut: ?PairCut, timings: Timings, comptime explain_only: bool) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
+fn pairAnswerMulti(comptime Bits: type, comptime top: bool, q: PairQuery, basis: *const owner_support.PairKeyBasis, identities: []const key_pack.Plan, distincts: []const usize, domain_bytes: usize, wanted: usize, cut: ?PairCut, comptime explain_only: bool) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
+    const gpa, const args, const metas = .{ q.gpa, q.args, q.metas };
+    const plan, const work, const calls, const keys, const outputs = .{ q.plan, q.work, q.calls, q.keys, q.outputs };
+    const rows, const timings = .{ q.rows, q.timings };
     const owner_distinct = @import("../owner_distinct.zig");
     const P = owner_distinct.Pipeline(Bits);
     const G = P.Groups;
@@ -1227,18 +1187,14 @@ fn pairAnswerMulti(comptime Bits: type, comptime top: bool, gpa: std.mem.Allocat
     // All W9b passes are .raw (pair_bound == rows, group_records == rows), so one quote applies to every pass
     // and pins group_parts identically across passes.
     var quote = quotePairStages(Bits, args, metas, work, &identities[0], rows, workers) orelse return null;
-    const pack_rows = owner_groups.batchRows(null);
-    const pair_projection_bytes = work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len;
+    const proj_bytes = work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len;
     const rewind_bytes = args.inputs.len *| @sizeOf(scan_types.Input);
-    const answer_rows = if (top) cut.?.k *| (outputs.len *| @sizeOf(AggValue) +| @sizeOf([]const AggValue) +| keys.len *| 16 +| outputs.len *| (if (basis.domain) |d| d.maxKeyBytes() else 0)) +| outputNamesBytes(outputs) else 0;
+    const answer_rows = pairAnswerRows(top, cut, outputs, keys.len, if (basis.domain) |*d| d else null);
     const avail = room(args);
     const memory = while (true) {
         const pq, const gq = .{ quote.pairs, quote.groups };
-        const scratch = domain_bytes +| identity_bytes +| workers *| pack_rows *| @sizeOf(Bits) +|
-            workers *| (identities[0].keys.len *| @sizeOf(key_pack.Plan.Binding) +| @sizeOf(P.Sink) +|
-                @sizeOf(P.Reducer) +| @sizeOf(consumer.RecordSink) +| @sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
-            work.len *| (@sizeOf(P.Sink.Source) +| @sizeOf(u32)) +| pair_projection_bytes +| rewind_bytes;
-        const companion_bytes = if (needsCompanions(calls)) PairCompanions.bytes(cut.?.k, calls.len, workers, false) +| pair_projection_bytes +| rewind_bytes else 0;
+        const scratch = pairScratchBytes(Bits, domain_bytes, identity_bytes, identities[0].keys.len, workers, work.len, proj_bytes +| rewind_bytes);
+        const companion_bytes = pairCompanionBytes(calls, cut, workers, proj_bytes, rewind_bytes);
         const multi_meta = Multi.bytes(workers, gq.parts);
         const retained = @min(quote.group_records, keyDomain(&identities[0])) *| @sizeOf(MultiGroup);
         const pass_peak = @max(pq.records +| gq.records +| pq.finish, gq.records +| gq.finish);
@@ -1253,72 +1209,37 @@ fn pairAnswerMulti(comptime Bits: type, comptime top: bool, gpa: std.mem.Allocat
         workers = (workers + 1) / 2;
         quote = quotePairStages(Bits, args, metas, work, &identities[0], rows, workers) orelse return null;
     };
-    const pq, const group_parts, const scratch = .{ quote.pairs, quote.groups.parts, memory.scratch };
+    const group_parts, const scratch = .{ quote.groups.parts, memory.scratch };
     if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak, .workers = workers };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     _ = ledger.drawExact(scratch) orelse return null;
     var held: usize = 0;
     defer ledger.release(scratch - held);
-    var multi: ?*Multi = Multi.init(gpa, ledger, workers, group_parts) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
-    defer if (multi) |m| m.deinit();
+    var multi: ?Multi = Multi.init(gpa, ledger, workers, group_parts) catch |e| return if (e == error.ExceededMemoryBudget) null else e;
+    defer if (multi) |*m| m.deinit();
     var temporary = std.heap.ArenaAllocator.init(gpa);
     defer temporary.deinit();
     const a = temporary.allocator();
-    const starts = try a.alloc(u32, work.len);
-    if (!RecordOrdinals.fill(metas, work, starts)) return error.BadColumn;
-    const sources = try a.alloc(P.Sink.Source, work.len);
-    for (sources, work) |*s, item| s.* = .{ .file = item.file, .rg = item.rg };
-    const adapters = try a.alloc(P.Sink, workers);
-    const sinks = try a.alloc(consumer.RecordSink, workers);
-    const reducers = try a.alloc(P.Reducer, workers);
-    const binds = try gpa.alloc(key_pack.Plan.Binding, workers * identities[0].keys.len);
-    defer gpa.free(binds);
-    const pack = try gpa.alloc(Bits, workers * pack_rows);
-    defer gpa.free(pack);
+    const pass = try PairPass(Bits).init(gpa, a, metas, work, identities[0].keys.len, workers);
+    defer pass.deinit(gpa);
     var pass_arena = std.heap.ArenaAllocator.init(gpa);
     defer pass_arena.deinit();
     var run: record_workers.RecordRun = .{ .timings = timings };
     for (0..identities.len) |d| {
         _ = pass_arena.reset(.free_all);
-        const pa = pass_arena.allocator();
-        multi.?.beginPass(d);
-        var pairs: ?*P.Pairs.State = (try P.Pairs.State.init(gpa, ledger, input_rows, rows, workers, pq.parts)) orelse return if (d == 0) null else refusedAfterFinish(args, workers);
+        const multi_recs = multi.?.beginPass(d);
+        var pairs: ?*P.Pairs.State = null;
         defer if (pairs) |s| s.deinit();
-        var groups: ?*G.State = (try G.State.initWeighted(gpa, ledger, input_rows, rows, quote.group_records, workers, group_parts)) orelse return if (d == 0) null else refusedAfterFinish(args, workers);
+        var groups: ?*G.State = null;
         defer if (groups) |s| s.deinit();
-        var refused: std.atomic.Value(bool) = .init(false);
-        for (adapters, sinks, reducers, pairs.?.locals, groups.?.locals, 0..) |*s, *sink, *r, *pl, *gl, w| {
-            s.* = .{ .pairs = pl, .groups = gl, .identity = &identities[d], .prefix = prefixes[d], .sources = sources, .bindings = binds[w * identities[d].keys.len ..][0..identities[d].keys.len], .pack_buffer = pack[w * pack_rows ..][0..pack_rows], .refused = &refused };
-            sink.* = .{ .selected = .{ .ctx = s, .startFn = P.Sink.startErased, .batchFn = P.Sink.batchErased } };
-            r.* = .{ .local = gl, .prefix = prefixes[d], .count_rows = true };
-        }
-        var pass_args = args;
-        if (d > 0) try @import("input_rewind.zig").rewindInputs(pa, &pass_args);
-        const columns = try plan.forCalls(pa, calls[distincts[d]..][0..1]);
-        const pass_work = try pa.dupe(WorkItem, work);
-        for (pass_work) |*item| item.columns = columns;
-        const pair_keys = try pa.alloc(expr_ast.Expr, identities[d].keys.len);
-        for (pair_keys, identities[d].keys) |*k, ref| k.* = .{ .col_ref = ref };
-        if (d == 0) if (args.taken) |taken| taken.insert(.integer_records);
         const prev_wall = run.timings.decode_wall_ns;
-        const pass_run = runRecordWorkers(gpa, arena, pass_args, metas, plan, pass_work, calls, pair_keys, sinks, starts, outputs, if (d == 0) timings else run.timings) catch |e| {
-            if (refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-            return e;
-        };
+        const pass_run = (try pass.run(q, pass_arena.allocator(), &identities[d], prefixes[d], distincts[d], workers, quote, ledger, if (d == 0) timings else run.timings, true, true, d > 0, true, multi_recs, Multi.Receiver.receive, &pairs, &groups)) orelse return null;
         if (d == 0) run = pass_run else {
             run.timings = pass_run.timings;
             run.timings.decode_wall_ns +|= prev_wall;
         }
-        const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
-        try pairs.?.finish(reducers, P.Reducer.receive);
-        pairs.?.deinit();
-        pairs = null;
-        try groups.?.finish(multi.?.receivers, Multi.Receiver.receive);
-        groups.?.deinit();
-        groups = null;
         try multi.?.finishPass();
-        span.end(.merge, profile.args(.{group_parts}));
     }
     var rank_failed: std.atomic.Value(bool) = .init(false);
     var top_state: ?T = null;
@@ -1334,7 +1255,7 @@ fn pairAnswerMulti(comptime Bits: type, comptime top: bool, gpa: std.mem.Allocat
         multi = null;
     }
     var leave_records = false;
-    return try finishPairGroups(MultiGroup, top, gpa, arena, a, args, metas, plan, work, calls, keys, outputs, &identities[0], distincts, workers, starts, top_groups, if (top) null else multi.?.full, ledger, run, &held, &leave_records);
+    return try finishPairGroups(MultiGroup, top, q, a, &identities[0], distincts, workers, pass.starts, top_groups, if (top) null else multi.?.full, ledger, run, &held, &leave_records);
 }
 
 /// What follows the finishes (the fill, companions, the answer's rows) is drawn beside what `workers` still hold, and
@@ -1846,7 +1767,7 @@ fn compactPairRun(
     var output_charge: usize = 0;
     defer ledger.release(output_charge);
     var leave = false;
-    return try finishPairOutput(true, .{ .gpa = gpa, .arena = arena, .a = a, .args = args, .metas = metas, .plan = plan, .work = work, .calls = calls, .keys = keys, .outputs = outputs, .identity = identity, .distinct = 0, .workers = workers, .slots = slots, .n = slots.len, .ledger = ledger, .run = run, .names_credit = outputNamesBytes(outputs) }, &view, &output, &output_charge, &held, &leave);
+    return try finishPairOutput(true, .{ .q = .{ .gpa = gpa, .arena = arena, .args = args, .metas = metas, .plan = plan, .work = work, .calls = calls, .keys = keys, .outputs = outputs, .rows = rows, .input_rows = input_rows, .timings = timings }, .a = a, .identity = identity, .distinct = 0, .workers = workers, .slots = slots, .n = slots.len, .ledger = ledger, .run = run, .names_credit = outputNamesBytes(outputs) }, &view, &output, &output_charge, &held, &leave);
 }
 
 test "compact tied prefix keeps original minima across reordered gathered batches" {

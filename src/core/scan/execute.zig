@@ -1653,7 +1653,11 @@ fn prepareAggregateWithMetas(
             if (dropped_domain or (args.start_reads != null and consumed_reads)) {
                 return error.ExceededMemoryBudget;
             }
-        } else if (!std.mem.eql(u8, auto_sel.reason, "not_admitted") and !std.mem.eql(u8, auto_sel.reason, "sample_unknown")) {
+        } else if (if (auto_sel.is_f64)
+            std.mem.eql(u8, auto_sel.reason, "insufficient_headroom")
+        else
+            !std.mem.eql(u8, auto_sel.reason, "not_admitted") and !std.mem.eql(u8, auto_sel.reason, "sample_unknown"))
+        {
             if (args.taken) |taken| taken.insert(.direct_fold_headroom);
         }
     }

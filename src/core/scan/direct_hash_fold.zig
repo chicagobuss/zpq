@@ -7159,3 +7159,101 @@ test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and t
         }
     }
 }
+
+test "W6: DOUBLE last-resort stays off on cache/cost declines so --max-memory cannot flip DOUBLE answers" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
+
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rgs: usize = 16;
+    const rg_rows: usize = 32768;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+    };
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const k_buf = try a.alloc(i64, rg_rows);
+    const v_buf = try a.alloc(f64, rg_rows);
+    const offsets = [_]usize{ 0, 11000, 11720, 12440, 13160, 13880 };
+    const vals = [_]f64{ 1e100, 1e30, 1.0, -1e100, -1e30, 2.0 };
+    for (0..n_rgs) |ri| {
+        for (0..rg_rows) |j| {
+            const idx: u64 = @intCast(ri * rg_rows + j);
+            k_buf[j] = @bitCast(idx *% 1000003 +% 1000);
+            v_buf[j] = 1.0;
+        }
+        for (0..720) |h| {
+            for (offsets, vals) |off, val| {
+                k_buf[h + off] = @intCast(h);
+                v_buf[h + off] = val;
+            }
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k_buf } };
+        cols[1].col = .{ .f64 = .{ .values = v_buf } };
+        try file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const inputs = [_]types.Input{.{ .name = "uniform.parquet", .bytes = sink.buffer.items }};
+    const order_keys = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false }};
+    const having_gt10: expr_ast.Having = .{ .cmp = .{ .column = 1, .op = .gt, .literal = .{ .number = "10" } } };
+
+    for ([_]bool{ false, true }) |with_having| {
+        const order: expr_ast.ResultOrder = .{
+            .keys = &order_keys,
+            .limit = 720,
+            .having = if (with_having) &having_gt10 else null,
+        };
+        for ([_]usize{ 1, 4, 16 }) |jobs| {
+            // 32 MiB: auto declines via rows_fit_cache (larger budgets take hash_group_by).
+            // Must refuse rather than falling back to direct_hash_fold_f64 with a different reduction tree.
+            {
+                var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+                const args: MultiAggArgs = .{
+                    .inputs = &inputs,
+                    .aggregate = "sum(v) AS s",
+                    .group_by = "k",
+                    .parallelism = jobs,
+                    .max_memory = budget.limit,
+                    .ledger = &budget,
+                    .result_order = order,
+                };
+                test_run_attempts.store(0, .monotonic);
+                try testing.expectError(error.ExceededMemoryBudget, scan_execute.runMultiAggregate(gpa, a, args));
+                try testing.expectEqual(@as(usize, 0), test_run_attempts.load(.monotonic));
+                try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            }
+
+            // 512 MiB: answers via incumbent hash_group_by without direct_hash_fold.
+            {
+                var budget: core_memory.SharedBudget = .{ .limit = 512 << 20 };
+                const args: MultiAggArgs = .{
+                    .inputs = &inputs,
+                    .aggregate = "sum(v) AS s",
+                    .group_by = "k",
+                    .parallelism = jobs,
+                    .max_memory = budget.limit,
+                    .ledger = &budget,
+                    .result_order = order,
+                };
+                test_run_attempts.store(0, .monotonic);
+                const res = try scan_execute.runMultiAggregate(gpa, a, args);
+                errdefer freeResult(res);
+                try testing.expect(!res.timings.core.paths.has(.direct_hash_fold));
+                try testing.expectEqual(@as(usize, 0), test_run_attempts.load(.monotonic));
+                freeResult(res);
+                budget.release(budget.used.load(.monotonic));
+                try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            }
+        }
+    }
+}

@@ -144,9 +144,6 @@ const ValueMeta = struct {
     dec: ?expr_ast.Dec = null,
     nullable: bool = true,
     temporal: ?expr_ast.Temporal = null,
-    utc: bool = false,
-    fetch: ?*const expr_ast.Fetch = null,
-    elem: ?schema.SchemaElement = null,
 };
 
 const LaneTarget = union(enum) {
@@ -162,13 +159,6 @@ const CallSpec = struct {
     val: ?ValueMeta,
     filter: ?*const filter_ast.Filter,
     target: LaneTarget,
-
-    inline fn needsGeneral(self: CallSpec) bool {
-        return switch (self.target) {
-            .filtered_count, .general_lane => true,
-            .group_count, .f64_value => false,
-        };
-    }
 };
 
 pub const CallSlot = union(enum) {
@@ -179,8 +169,6 @@ pub const CallSlot = union(enum) {
 
 pub const CallMeta = struct {
     op: LaneOp,
-    val: ?ValueMeta,
-    nullable: bool,
     slot: CallSlot,
 };
 
@@ -274,42 +262,41 @@ fn chunkStats(
 /// INT64 and narrow FLBA DECIMAL keep i64 where corroborated footers bound the sum; an understated footer costs a
 /// checked-add rerun on i128 lanes (`run`), never a wrong sum. Expressions start narrow and never read footer stats.
 fn laneIsWide(metas: []const schema.FileMetaData, work: []const WorkItem, val: ValueMeta) bool {
-    switch (val.source) {
+    const ci = switch (val.source) {
         .expr => return false,
-        .col => {
-            if (val.physical_type == .INT32) return false;
-            if (val.physical_type == .FIXED_LEN_BYTE_ARRAY) {
-                const dec = val.dec orelse return true;
-                if (dec.precision > 18) return true;
-                const elem = val.elem orelse return true;
-                const kind = decimal_mod.kindFromSchema(&elem) orelse return true;
-                var total: u128 = 0;
-                for (work) |item| {
-                    const meta = &metas[item.file];
-                    const rg = &meta.row_groups.items[item.rg];
-                    const b = chunkStats(val, rg, meta, .corroborated).bounds orelse return true;
-                    const lo = decimal_mod.statToI128(b.min, kind) orelse return true;
-                    const hi = decimal_mod.statToI128(b.max, kind) orelse return true;
-                    const most: u128 = @max(@abs(lo), @abs(hi));
-                    total +|= @as(u128, @intCast(@max(0, rg.num_rows))) *| most;
-                }
-                return total > std.math.maxInt(i64);
-            }
-            if (val.physical_type != .INT64) return true;
-            var total: u128 = 0;
-            for (work) |item| {
-                const meta = &metas[item.file];
-                const rg = &meta.row_groups.items[item.rg];
-                const b = chunkStats(val, rg, meta, .corroborated).bounds orelse return true;
-                if (b.min.len != 8 or b.max.len != 8) return true;
-                const lo = std.mem.readInt(i64, b.min[0..8], .little);
-                const hi = std.mem.readInt(i64, b.max[0..8], .little);
-                const most: u64 = if (val.unsigned_64) @bitCast(hi) else @max(@abs(lo), @abs(hi));
-                total +|= @as(u128, @intCast(@max(0, rg.num_rows))) * most;
-            }
-            return total > std.math.maxInt(i64);
-        },
+        .col => |ci| ci,
+    };
+    if (val.physical_type == .INT32) return false;
+    if (val.physical_type == .FIXED_LEN_BYTE_ARRAY) {
+        const dec = val.dec orelse return true;
+        if (dec.precision > 18) return true;
+        var total: u128 = 0;
+        for (work) |item| {
+            const meta = &metas[item.file];
+            const elem = metadata.leafSchemaElement(meta, ci) orelse return true;
+            const kind = decimal_mod.kindFromSchema(&elem) orelse return true;
+            const rg = &meta.row_groups.items[item.rg];
+            const b = chunkStats(val, rg, meta, .corroborated).bounds orelse return true;
+            const lo = decimal_mod.statToI128(b.min, kind) orelse return true;
+            const hi = decimal_mod.statToI128(b.max, kind) orelse return true;
+            const most: u128 = @max(@abs(lo), @abs(hi));
+            total +|= @as(u128, @intCast(@max(0, rg.num_rows))) *| most;
+        }
+        return total > std.math.maxInt(i64);
     }
+    if (val.physical_type != .INT64) return true;
+    var total: u128 = 0;
+    for (work) |item| {
+        const meta = &metas[item.file];
+        const rg = &meta.row_groups.items[item.rg];
+        const b = chunkStats(val, rg, meta, .corroborated).bounds orelse return true;
+        if (b.min.len != 8 or b.max.len != 8) return true;
+        const lo = std.mem.readInt(i64, b.min[0..8], .little);
+        const hi = std.mem.readInt(i64, b.max[0..8], .little);
+        const most: u64 = if (val.unsigned_64) @bitCast(hi) else @max(@abs(lo), @abs(hi));
+        total +|= @as(u128, @intCast(@max(0, rg.num_rows))) * most;
+    }
+    return total > std.math.maxInt(i64);
 }
 
 /// A DECIMAL stored wider than 64 bits (or computed by an expression) sums in i128 when rows * 10^precision fits.
@@ -332,63 +319,56 @@ fn isTimeElement(elem: schema.SchemaElement) bool {
     return false;
 }
 
-fn filterHasFetch(f: filter_ast.Filter) bool {
-    return switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| {
-            if (filterHasFetch(child)) break true;
-        } else false,
-        .lookup => true,
-        .expr => |e| exprHasFetch(e.left.*) or exprHasFetch(e.right.*),
-        else => false,
-    };
-}
-
-fn exprHasFetch(e: expr_ast.Expr) bool {
+fn exprAllCols(
+    e: expr_ast.Expr,
+    ctx: anytype,
+    comptime colFn: fn (@TypeOf(ctx), expr_ast.ColRef) bool,
+    comptime walk_case_cond: bool,
+) bool {
     return switch (e) {
-        .literal => false,
-        .col_ref => |c| c.fetch != null,
-        .binop => |b| exprHasFetch(b.left.*) or exprHasFetch(b.right.*),
+        .literal => true,
+        .col_ref => |c| colFn(ctx, c),
+        .binop => |b| exprAllCols(b.left.*, ctx, colFn, walk_case_cond) and
+            exprAllCols(b.right.*, ctx, colFn, walk_case_cond),
         .call => |c| for (c.args) |arg| {
-            if (exprHasFetch(arg.*)) break true;
-        } else false,
+            if (!exprAllCols(arg.*, ctx, colFn, walk_case_cond)) break false;
+        } else true,
         .case_ => |c| blk: {
             for (c.whens) |w| {
-                if (filterHasFetch(w.cond)) break :blk true;
-                if (w.then) |t| if (exprHasFetch(t.*)) break :blk true;
+                if (walk_case_cond and !filterAllCols(w.cond, ctx, colFn)) break :blk false;
+                if (w.then) |t| if (!exprAllCols(t.*, ctx, colFn, walk_case_cond)) break :blk false;
             }
-            if (c.else_) |x| if (exprHasFetch(x.*)) break :blk true;
-            break :blk false;
+            if (c.else_) |x| if (!exprAllCols(x.*, ctx, colFn, walk_case_cond)) break :blk false;
+            break :blk true;
         },
     };
 }
 
-fn filterHasUnsigned(f: filter_ast.Filter) bool {
+fn filterAllCols(
+    f: filter_ast.Filter,
+    ctx: anytype,
+    comptime colFn: fn (@TypeOf(ctx), expr_ast.ColRef) bool,
+) bool {
     return switch (f) {
         .and_filter, .or_filter => |c| for (c.children) |child| {
-            if (filterHasUnsigned(child)) break true;
-        } else false,
-        .expr => |e| exprHasUnsigned(e.left.*) or exprHasUnsigned(e.right.*),
-        else => false,
+            if (!filterAllCols(child, ctx, colFn)) break false;
+        } else true,
+        .lookup => false,
+        .expr => |e| exprAllCols(e.left.*, ctx, colFn, true) and exprAllCols(e.right.*, ctx, colFn, true),
+        inline else => |leaf| colFn(ctx, .{
+            .col_idx = leaf.col_idx,
+            .physical_type = undefined,
+            .expr_type = undefined,
+        }),
     };
 }
 
-fn exprHasUnsigned(e: expr_ast.Expr) bool {
-    return switch (e) {
-        .literal => false,
-        .col_ref => |c| c.unsigned_64 or c.unsigned_32,
-        .binop => |b| exprHasUnsigned(b.left.*) or exprHasUnsigned(b.right.*),
-        .call => |c| for (c.args) |arg| {
-            if (exprHasUnsigned(arg.*)) break true;
-        } else false,
-        .case_ => |c| blk: {
-            for (c.whens) |w| {
-                if (filterHasUnsigned(w.cond)) break :blk true;
-                if (w.then) |t| if (exprHasUnsigned(t.*)) break :blk true;
-            }
-            if (c.else_) |x| if (exprHasUnsigned(x.*)) break :blk true;
-            break :blk false;
-        },
-    };
+fn noFetchCol(_: void, c: expr_ast.ColRef) bool {
+    return c.fetch == null;
+}
+
+fn noUnsignedCol(_: void, c: expr_ast.ColRef) bool {
+    return !c.unsigned_64 and !c.unsigned_32;
 }
 
 fn valueMetaOf(
@@ -400,8 +380,9 @@ fn valueMetaOf(
         .col_ref => |c| {
             if (c.fetch != null) return null;
             if (c.physical_type == .INT96) return null;
-            const elem = if (metas.len > 0) leafSchemaElem(&metas[0], c.col_idx) else null;
-            if (elem) |e| if (isTimeElement(e)) return null;
+            for (metas) |*m| {
+                if (metadata.leafSchemaElement(m, c.col_idx)) |e| if (isTimeElement(e)) return null;
+            }
             var vm: ValueMeta = .{
                 .source = .{ .col = c.col_idx },
                 .physical_type = c.physical_type,
@@ -411,16 +392,13 @@ fn valueMetaOf(
                 .dec = c.dec,
                 .nullable = true,
                 .temporal = c.temporal,
-                .utc = c.utc,
-                .fetch = c.fetch,
-                .elem = elem,
             };
             vm.nullable = isColumnNullable(vm, metas, work) orelse return null;
             return vm;
         },
         else => {
             if (arg.temporal() != null) return null;
-            if (exprHasFetch(arg)) return null;
+            if (!exprAllCols(arg, {}, noFetchCol, true)) return null;
             const et = arg.typeOf();
             const phys: schema.Type = switch (et) {
                 .i64 => .INT64,
@@ -440,64 +418,27 @@ fn valueMetaOf(
     }
 }
 
-fn filterColAdmitted(
-    ci: usize,
+const FilterAdmitCtx = struct {
     metas: []const schema.FileMetaData,
     work: []const WorkItem,
     pubs: []const *const join_lookup.Join,
-) bool {
-    for (pubs) |j| if (j.virtualPayload(ci) != null) return false;
-    var walk: schema.LeafIterator = undefined;
-    for (metas) |*m| {
-        const leaf = m.leafAt(ci, &walk) orelse return false;
-        if (leaf.max_rep != 0) return false;
-    }
-    for (work) |item| {
-        if (ci >= item.columns.read.len or !item.columns.read[ci]) return false;
-        if (ci >= item.columns.consumed.len or !item.columns.consumed[ci]) return false;
-    }
-    return true;
-}
 
-fn filterExprAdmitted(
-    e: expr_ast.Expr,
-    metas: []const schema.FileMetaData,
-    work: []const WorkItem,
-    pubs: []const *const join_lookup.Join,
-) bool {
-    return switch (e) {
-        .literal => true,
-        .col_ref => |c| c.fetch == null and filterColAdmitted(c.col_idx, metas, work, pubs),
-        .binop => |b| filterExprAdmitted(b.left.*, metas, work, pubs) and filterExprAdmitted(b.right.*, metas, work, pubs),
-        .call => |c| for (c.args) |arg| {
-            if (!filterExprAdmitted(arg.*, metas, work, pubs)) break false;
-        } else true,
-        .case_ => |c| blk: {
-            for (c.whens) |w| {
-                if (!filterAdmitted(w.cond, metas, work, pubs)) break :blk false;
-                if (w.then) |t| if (!filterExprAdmitted(t.*, metas, work, pubs)) break :blk false;
-            }
-            if (c.else_) |x| if (!filterExprAdmitted(x.*, metas, work, pubs)) break :blk false;
-            break :blk true;
-        },
-    };
-}
-
-fn filterAdmitted(
-    f: filter_ast.Filter,
-    metas: []const schema.FileMetaData,
-    work: []const WorkItem,
-    pubs: []const *const join_lookup.Join,
-) bool {
-    return switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| {
-            if (!filterAdmitted(child, metas, work, pubs)) break false;
-        } else true,
-        .lookup => false,
-        .expr => |e| filterExprAdmitted(e.left.*, metas, work, pubs) and filterExprAdmitted(e.right.*, metas, work, pubs),
-        inline else => |leaf| filterColAdmitted(leaf.col_idx, metas, work, pubs),
-    };
-}
+    fn col(ctx: @This(), c: expr_ast.ColRef) bool {
+        if (c.fetch != null) return false;
+        const ci = c.col_idx;
+        for (ctx.pubs) |j| if (j.virtualPayload(ci) != null) return false;
+        var walk: schema.LeafIterator = undefined;
+        for (ctx.metas) |*m| {
+            const leaf = m.leafAt(ci, &walk) orelse return false;
+            if (leaf.max_rep != 0) return false;
+        }
+        for (ctx.work) |item| {
+            if (ci >= item.columns.read.len or !item.columns.read[ci]) return false;
+            if (ci >= item.columns.consumed.len or !item.columns.consumed[ci]) return false;
+        }
+        return true;
+    }
+};
 
 /// Pure single-call classification: validates the function allowlist, FILTER predicate columns,
 /// value metadata, type compatibility, and lane assignment before lane packing.
@@ -515,7 +456,8 @@ fn classifyCall(
     }
     if (call.state or call.offset != 0 or call.as_date) return null;
     const filter_ptr: ?*const filter_ast.Filter = if (call.where != null) blk: {
-        if (!filterAdmitted(call.where.?, metas, work, pubs)) return null;
+        const fctx: FilterAdmitCtx = .{ .metas = metas, .work = work, .pubs = pubs };
+        if (!filterAllCols(call.where.?, fctx, FilterAdmitCtx.col)) return null;
         break :blk &call.where.?;
     } else null;
 
@@ -531,7 +473,7 @@ fn classifyCall(
 
     const val = valueMetaOf(arg, metas, work) orelse return null;
     // V1: decline unsigned columns ONLY under FILTER; unfiltered unsigned routes remain untouched.
-    if (filter_ptr != null and (val.unsigned_64 or val.unsigned_32 or exprHasUnsigned(arg))) return null;
+    if (filter_ptr != null and !exprAllCols(arg, {}, noUnsignedCol, false)) return null;
 
     const op: LaneOp = switch (call.func) {
         .count => .count_val,
@@ -773,13 +715,6 @@ pub fn admit(
         };
         cm.* = .{
             .op = spec.op,
-            .val = spec.val,
-            .nullable = switch (spec.target) {
-                .group_count => false,
-                .filtered_count => true,
-                .general_lane => |gl| gl.nullable,
-                .f64_value => if (spec.val) |v| v.nullable or spec.filter != null else true,
-            },
             .slot = slot,
         };
     }
@@ -1534,9 +1469,9 @@ fn oneKey(view: *const eval.Batch, lookup: []const ?usize, km: KeyMeta) !OneKey 
 }
 
 /// Evaluates `flt` over `sb.selected` into a batch-scoped SelectionVector in `scratch`.
-/// Precondition (R6): FILTER predicates are column-vs-literal comparisons (expression predicates are
-/// refused at bind time), and starting from `sb.selected` prevents evaluating rows already excluded
-/// by outer WHERE; passing the result to `valueColumn` likewise guards compound `.expr` aggregate args.
+/// `FilterAdmitCtx` verifies every column and expression referenced by `flt` is read/published;
+/// cloning `sb.selected` ensures outer-WHERE-excluded rows are never evaluated, and passing the
+/// intersected mask to `valueColumn` likewise guards compound `.expr` aggregate args.
 fn evalFilterMask(
     sb: SelectedBatch,
     lookup: []const ?usize,
@@ -2769,18 +2704,16 @@ pub fn run(
             std.debug.assert(fold_budget.used.load(.monotonic) == 0);
             if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
             core_memory.trimHeap();
-            // A DOUBLE fold sums in its own tree, so a budget that refused it on several workers tries one, which every
-            // -j and host runs alike, before the incumbent (another tree) takes the query: that one run decides.
+            // Any direct fold that overruns on several workers tries one worker (`direct_fold_serial`),
+            // which every -j runs alike, before giving up to the incumbent so the answering budget never
+            // drifts with `-j` (and DOUBLE keeps its canonical tree).
             if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and requested_workers > 1) {
-                const layout = try admit(caller_arena, attempt, metas, plan, work, calls, keys_opt, outputs_opt);
-                if (layout != null and layout.?.fast_mode.isFloatFast()) {
-                    if (attempt.taken) |taken| {
-                        taken.insert(.direct_fold_serial);
-                        return error.ExceededMemoryBudget;
-                    }
-                    attempt.direct_fold_serial = true;
-                    continue;
+                if (attempt.taken) |taken| {
+                    taken.insert(.direct_fold_serial);
+                    return error.ExceededMemoryBudget;
                 }
+                attempt.direct_fold_serial = true;
+                continue;
             }
             return null;
         },
@@ -2806,7 +2739,7 @@ pub fn run(
 
 // Note: `execute.zig` sets `.direct_hash_fold` taken on null/overrun so `narrowed()` retries at most once
 // on general budget overruns, while intentional internal/replay retries (`LaneOverflow` -> `direct_fold_wide`,
-// and float-fold `-j > 1` serial fallback -> `direct_fold_serial`) can run a deterministic second pass.
+// and `-j > 1` serial fallback -> `direct_fold_serial`) can run a deterministic second pass.
 var test_run_attempts: std.atomic.Value(usize) = .init(0);
 // Test-only counter: number of times Phase-2b `drawExact(answer_charge)` refused at runtime.
 var test_answer_draw_failed: std.atomic.Value(usize) = .init(0);
@@ -3627,7 +3560,7 @@ pub fn selectForAuto(
     var private: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private;
     const avail: u64 = ledger.available();
-    const eff_workers = @max(1, @min(requested_workers, @max(@as(usize, 1), work.len)));
+    const eff_workers = if (args.direct_fold_serial) 1 else @max(1, @min(requested_workers, @max(@as(usize, 1), work.len)));
 
     var dec: AutoDecision = .{
         .use_direct = false,
@@ -3696,8 +3629,8 @@ pub fn selectForAuto(
 
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
-    const peak_workers: usize = if (dec.is_f64) 1 else eff_workers;
-    const peak_merge_workers: usize = if (dec.is_f64) 1 else requested_workers;
+    const peak_workers: usize = if (dec.is_f64 or args.direct_fold_serial) 1 else eff_workers;
+    const peak_merge_workers: usize = if (dec.is_f64 or args.direct_fold_serial) 1 else requested_workers;
     const incumbent_state = incumbentBytes(scan_plan, &layout);
     const outputs = outputs_opt orelse return dec;
     const decode = decodeBytes(metas, work);
@@ -5970,5 +5903,265 @@ test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, n
             }
         }
     }
+}
+
+test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answering budget does not drift with -j" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 8 RGs x 4096 rows: RG 0 has 16 keys (skewed sample), RGs 1..7 have high cardinality.
+    // Non-DOUBLE FILTER query in `auto` mode overruns `-j 4`/`-j 8` at `-j 1`'s minimum budget
+    // unless `run()` retries with `direct_fold_serial = true`.
+    const rows_per_rg = 4096;
+    const n_rgs = 8;
+    var rgs_bytes = std.ArrayList([]const u8).empty;
+    for (0..n_rgs) |ri| {
+        const k = try a.alloc(i32, rows_per_rg);
+        const v = try a.alloc(i64, rows_per_rg);
+        const flt = try a.alloc(i32, rows_per_rg);
+        for (0..rows_per_rg) |i| {
+            const idx = ri * rows_per_rg + i;
+            k[i] = if (ri == 0) @intCast(i % 16) else @intCast((idx *% 7919) % 24000);
+            v[i] = @as(i64, @intCast(i % 97)) - 30;
+            flt[i] = @intCast(i % 5);
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = k } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = v } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "flt", .col = .{ .i32 = .{ .values = flt } }, .parquet_type = .INT32, .nullable = false },
+        };
+        const rg_sink = try a.create(streaming.MemorySink);
+        rg_sink.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, rg_sink.sink(), &cols, rows_per_rg, .SNAPPY, .{}, .{});
+        try rgs_bytes.append(a, rg_sink.buffer.items);
+    }
+    const inputs = try a.alloc(types.Input, n_rgs);
+    const metas = try a.alloc(schema.FileMetaData, n_rgs);
+    for (rgs_bytes.items, 0..) |buf, ri| {
+        inputs[ri] = .{ .name = try std.fmt.allocPrint(a, "rg{d}.parquet", .{ri}), .bytes = buf };
+        metas[ri] = try metadata.open(a, buf);
+    }
+
+    const q_agg = "count(*) AS c, count(*) FILTER (WHERE flt > 1) AS cf, sum(v) FILTER (WHERE flt > 1) AS sv";
+    const order_keys = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false }};
+    const order: @FieldType(MultiAggArgs, "result_order") = .{
+        .keys = &order_keys,
+        .limit = 20,
+    };
+
+    const expr_parser = @import("../expr/parser.zig");
+    const calls = try expr_parser.parseAggList(a, q_agg, &metas[0], null);
+    const key_items = try expr_parser.parseGroupByOf(a, "k", &metas[0], null, &.{});
+    const keys = [_]expr_ast.Expr{key_items[0].expr};
+    const agg_sources = try a.alloc(?schema.SchemaElement, calls.len);
+    for (calls, agg_sources) |c, *src| {
+        src.* = if (c.arg) |arg| if (arg == .col_ref) leafSchemaElem(&metas[0], arg.col_ref.col_idx) else null else null;
+    }
+    const outputs = try a.alloc(BoundOutputColumn, 1 + calls.len);
+    outputs[0] = .{ .source = .{ .key = 0 }, .name = "k" };
+    for (calls, 0..) |c, ci| outputs[1 + ci] = .{ .source = .{ .agg = ci }, .name = c.alias };
+    const plan: agg_plan.Plan = try .init(a, .{ .filter = null, .calls = calls, .group_keys = &keys }, metas, .fromFlags(false, false));
+    const work = try a.alloc(WorkItem, n_rgs);
+    for (work, 0..) |*w, ri| w.* = .{
+        .file = @intCast(ri),
+        .rg = 0,
+        .agg_start = 0,
+        .agg_len = calls.len,
+        .columns = plan.columns,
+        .accumulators = &.{},
+    };
+    const mstats: membership.Stats = .{};
+    const empty_timings: Timings = .{};
+
+    // Binary-search minimum answering budget of `direct_hash_fold.run` at `-j 1` (in 4 KiB steps).
+    var lo: usize = 64 << 10;
+    var hi: usize = 32 << 20;
+    while (lo < hi) {
+        const mid = ((lo + hi) / 2) & ~@as(usize, (4 << 10) - 1);
+        const test_lim = @max(lo, mid);
+        var b: core_memory.SharedBudget = .{ .limit = test_lim };
+        const attempt: MultiAggArgs = .{
+            .inputs = inputs,
+            .metas = metas,
+            .aggregate = q_agg,
+            .group_by = "k",
+            .result_order = order,
+            .max_memory = test_lim,
+            .ledger = &b,
+            .parallelism = 1,
+            .min_bytes_per_worker = 1,
+            .direct_hash_fold = .force,
+        };
+        if (try run(gpa, a, attempt, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings, null)) |r| {
+            freeResult(r);
+            if (test_lim == lo) break;
+            hi = test_lim;
+        } else {
+            try testing.expectEqual(@as(usize, 0), b.used.load(.monotonic));
+            lo = test_lim + (4 << 10);
+        }
+    }
+
+    // At the `-j 1` minimum answering budget, `-j 4` and `-j 16` must also answer via `direct_fold_serial`
+    // with identical output and route.
+    var want_b: core_memory.SharedBudget = .{ .limit = lo };
+    var want = (try run(gpa, a, .{
+        .inputs = inputs,
+        .metas = metas,
+        .aggregate = q_agg,
+        .group_by = "k",
+        .result_order = order,
+        .max_memory = lo,
+        .ledger = &want_b,
+        .parallelism = 1,
+        .min_bytes_per_worker = 1,
+        .direct_hash_fold = .force,
+    }, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings, null)).?;
+    defer freeResult(want);
+    try want.output.applyResultOrder(gpa, order);
+    try testing.expect(want.timings.core.paths.has(.direct_hash_fold));
+
+    for ([_]usize{ 4, 16 }) |jobs| {
+        var jb: core_memory.SharedBudget = .{ .limit = lo };
+        var got = (try run(gpa, a, .{
+            .inputs = inputs,
+            .metas = metas,
+            .aggregate = q_agg,
+            .group_by = "k",
+            .result_order = order,
+            .max_memory = lo,
+            .ledger = &jb,
+            .parallelism = jobs,
+            .min_bytes_per_worker = 1,
+            .direct_hash_fold = .force,
+        }, metas, &plan, work, calls, agg_sources, &keys, outputs, jobs, mstats, empty_timings, null)).?;
+        defer freeResult(got);
+        try got.output.applyResultOrder(gpa, order);
+        try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+        try expectSameAnswer(want, got);
+    }
+
+    // With `args.taken` armed at `lo` under `-j 4`, `run()` inserts `.direct_fold_serial`, returns
+    // `ExceededMemoryBudget`, and `narrowed()` re-runs with `direct_fold_serial = true` and answers.
+    {
+        var tb: core_memory.SharedBudget = .{ .limit = lo };
+        var taken: std.EnumSet(types.FastPath) = .empty;
+        const armed: MultiAggArgs = .{
+            .inputs = inputs,
+            .metas = metas,
+            .aggregate = q_agg,
+            .group_by = "k",
+            .result_order = order,
+            .max_memory = lo,
+            .ledger = &tb,
+            .parallelism = 4,
+            .min_bytes_per_worker = 1,
+            .direct_hash_fold = .force,
+            .taken = &taken,
+        };
+        try testing.expectError(error.ExceededMemoryBudget, run(gpa, a, armed, metas, &plan, work, calls, agg_sources, &keys, outputs, 4, mstats, empty_timings, null));
+        try testing.expect(taken.contains(.direct_fold_serial));
+        try testing.expectEqual(@as(usize, 0), tb.used.load(.monotonic));
+
+        var chain: scan_execute.Chain = .{ .parts_tried = false };
+        const retry = scan_execute.narrowed(armed, armed, taken, &chain, false).?;
+        try testing.expect(retry.direct_fold_serial);
+        var rb: core_memory.SharedBudget = .{ .limit = lo };
+        var retry_args = retry;
+        retry_args.ledger = &rb;
+        var retried = (try run(gpa, a, retry_args, metas, &plan, work, calls, agg_sources, &keys, outputs, retry_args.parallelism, mstats, empty_timings, null)).?;
+        defer freeResult(retried);
+        try retried.output.applyResultOrder(gpa, order);
+        try expectSameAnswer(want, retried);
+    }
+}
+
+test "W5 fix: F2 laneIsWide reads FLBA decimal schema element per file across mixed FLBA(8) and FLBA(16)" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // File 0: FLBA(8) DECIMAL(18,2) with small value 100 (modern logical_type preserves type_length = 8).
+    const s0 = blk: {
+        const k = [_]i64{ 1, 2, 1, 2 };
+        const d = [_]i128{ 100, 100, 100, 100 };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = &k } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "d", .col = .{ .i128 = .{ .values = &d } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .type_length = 8, .nullable = false, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 18 } } },
+        };
+        const sk = try a.create(streaming.MemorySink);
+        sk.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, sk.sink(), &cols, k.len, .SNAPPY, .{}, .{});
+        break :blk sk.buffer.items;
+    };
+    // File 1: FLBA(16) DECIMAL(18,2) whose values are 10^17 so 128 * 10^17 > maxInt(i64),
+    // while leading 8 big-endian bytes are zero.
+    const s1 = blk: {
+        const n1 = 128;
+        const k = try a.alloc(i64, n1);
+        const d = try a.alloc(i128, n1);
+        for (0..n1) |i| {
+            k[i] = 1;
+            d[i] = 100_000_000_000_000_000;
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "d", .col = .{ .i128 = .{ .values = d } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .type_length = 16, .nullable = false, .dec = .{ .precision = 18, .scale = 2 } },
+        };
+        const sk = try a.create(streaming.MemorySink);
+        sk.* = .{ .arena = a };
+        _ = try consumer.writeAggregateRows(a, sk.sink(), &cols, n1, .SNAPPY, .{}, .{});
+        break :blk sk.buffer.items;
+    };
+
+    const m0 = try metadata.open(a, s0);
+    const m1 = try metadata.open(a, s1);
+    const metas = [_]schema.FileMetaData{ m0, m1 };
+    const work = [_]WorkItem{
+        .{ .file = 0, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} },
+        .{ .file = 1, .rg = 0, .agg_start = 0, .agg_len = 0, .columns = std.mem.zeroes(agg_plan.Columns), .accumulators = &.{} },
+    };
+    const expr_parser = @import("../expr/parser.zig");
+    const calls = try expr_parser.parseAggList(a, "sum(d) AS sd", &m0, null);
+    const vm = valueMetaOf(calls[0].arg.?, &metas, &work).?;
+    try testing.expect(laneIsWide(&metas, &work, vm));
+
+    // Also verify end-to-end exact parity between forced direct_hash_fold and default executor across mixed FLBA widths.
+    const inputs = [_]types.Input{
+        .{ .name = "flba8.parquet", .bytes = s0 },
+        .{ .name = "flba16.parquet", .bytes = s1 },
+    };
+    const order_keys = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false }};
+    const order: @FieldType(MultiAggArgs, "result_order") = .{ .keys = &order_keys };
+    var want = try scan_execute.runMultiAggregate(gpa, a, .{
+        .inputs = &inputs,
+        .metas = &metas,
+        .aggregate = "sum(d) AS sd",
+        .group_by = "k",
+        .result_order = order,
+        .parallelism = 2,
+        .min_bytes_per_worker = 1,
+        .direct_hash_fold = .off,
+    });
+    defer freeResult(want);
+    try want.output.applyResultOrder(gpa, order);
+    var got = try scan_execute.runMultiAggregate(gpa, a, .{
+        .inputs = &inputs,
+        .metas = &metas,
+        .aggregate = "sum(d) AS sd",
+        .group_by = "k",
+        .result_order = order,
+        .parallelism = 2,
+        .min_bytes_per_worker = 1,
+        .direct_hash_fold = .force,
+    });
+    defer freeResult(got);
+    try got.output.applyResultOrder(gpa, order);
+    try expectSameAnswer(want, got);
 }
 

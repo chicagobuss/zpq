@@ -4210,3 +4210,71 @@ test "DISTINCT census_distinct certifies colliding top-2 winners sharing one fin
         try testing.expectEqual(@as(i128, 80), rows[1][1].i);
     }
 }
+
+test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while <=15-byte keep byte_distinct" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n_rows = 4096;
+    const s13 = try a.alloc([]const u8, n_rows);
+    const s22 = try a.alloc([]const u8, n_rows);
+    const s22_dict = try a.alloc([]const u8, n_rows);
+    const defs = try a.alloc(u32, n_rows);
+    for (0..n_rows) |i| {
+        defs[i] = @intFromBool(i % 29 != 0);
+        s13[i] = if (i % 31 == 0) "" else try std.fmt.allocPrint(a, "short-{d:0>7}", .{i});
+        s22[i] = if (i % 31 == 0) "" else try std.fmt.allocPrint(a, "medium-string-{d:0>8}", .{i});
+        s22_dict[i] = try std.fmt.allocPrint(a, "dict-string-val-{d:0>6}", .{i % 16});
+    }
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "s13", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s13, .def_levels = defs, .max_def = 1 } } },
+        .{ .name = "s22", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22, .def_levels = defs, .max_def = 1 } } },
+        .{ .name = "s22_dict", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22_dict, .def_levels = defs, .max_def = 1 } } },
+    };
+    try file.append(&cols, n_rows, .SNAPPY, .{}, .{});
+    _ = try file.finish(&cols);
+    const bytes = try a.dupe(u8, sink.buffer.items);
+    const meta = try metadata.open(a, bytes);
+    var meta_nostats = try metadata.open(a, bytes);
+    for (meta_nostats.row_groups.items) |*rg| for (rg.columns.items) |*col| {
+        col.meta_data.?.statistics = null;
+    };
+
+    const Case = struct { agg: []const u8, meta: *const schema.FileMetaData, layout: ?@FieldType(RecordAdmission, "layout") };
+    for ([_]Case{
+        .{ .agg = "count(DISTINCT s22) AS d", .meta = &meta, .layout = .shared_string_table },
+        .{ .agg = "count(DISTINCT s22) AS d", .meta = &meta_nostats, .layout = .shared_string_table },
+        .{ .agg = "count(DISTINCT s13) AS d", .meta = &meta, .layout = .byte_distinct },
+        .{ .agg = "count(DISTINCT s13) AS d", .meta = &meta_nostats, .layout = .byte_distinct },
+        .{ .agg = "count(DISTINCT s22_dict) AS d", .meta = &meta, .layout = null },
+    }) |c| {
+        var ref_args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "scalar-str-width", .bytes = bytes }},
+            .metas = c.meta[0..1],
+            .aggregate = c.agg,
+            .shared_strings = false,
+            .byte_records = false,
+            .byte_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = 4,
+            .max_memory = 128 << 20,
+        };
+        var want = try runMultiAggregate(gpa, a, ref_args);
+        defer want.deinit(gpa);
+        ref_args.shared_strings = true;
+        ref_args.byte_records = true;
+        const ex = try explainAggregate(gpa, a, ref_args);
+        try testing.expectEqual(c.layout, if (ex.record_path) |r| r.layout else null);
+        for ([_]usize{ 1, 4 }) |j| {
+            var run_args = ref_args;
+            run_args.parallelism = j;
+            var got = try runMultiAggregate(gpa, a, run_args);
+            defer got.deinit(gpa);
+            try testing.expectEqualDeep(want.output.aggs, got.output.aggs);
+        }
+    }
+}

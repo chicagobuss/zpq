@@ -929,55 +929,52 @@ comptime {
 /// Cap `SlabPool`'s step size under tight budgets so the active tail slab stays <= ~0.8% of the
 /// budget while unconstrained and >=256 MiB queries keep the full 2 MiB step size.
 fn slabMaxBytes(budget_limit: usize) usize {
-    if (budget_limit == std.math.maxInt(usize)) return max_slab_bytes;
-    const cap = std.math.floorPowerOfTwo(usize, @max(slab_bytes, budget_limit / 128));
-    return @min(max_slab_bytes, cap);
+    return @min(max_slab_bytes, std.math.floorPowerOfTwo(usize, @max(slab_bytes, budget_limit / 128)));
 }
 
-/// Exact upper bound on extra `SlabPool` bytes drawn for `payload_bytes` of `unit`-byte aligned allocations
-/// starting after `initial_bytes` in the worker pool, stepping up by powers of two to `max_slab`.
-fn slabPoolPartialsBytes(initial_bytes: u64, payload_bytes: u64, unit: u64, max_slab: u64) u64 {
+fn slabStepBytes(total: u64, max_slab: u64) u64 {
+    return @min(max_slab, std.math.floorPowerOfTwo(u64, @max(@as(u64, slab_bytes), total / 32)));
+}
+
+/// Upper bound on extra `SlabPool` bytes drawn across `workers` pools for `payload_bytes` of `unit`-byte
+/// allocations starting after `initial_bytes` per pool, covering unequal worker loads up to `max_slab`.
+fn slabPoolPartialsBytes(workers: u64, initial_bytes: u64, payload_bytes: u64, unit: u64, max_slab: u64) u64 {
     if (payload_bytes == 0) return 0;
-    const u = @max(@as(u64, 1), unit);
-    const max_s = @max(@as(u64, slab_bytes), max_slab);
     var total = initial_bytes;
-    var need = payload_bytes;
-    var s: u64 = @min(max_s, std.math.floorPowerOfTwo(u64, @max(@as(u64, slab_bytes), total / 32)));
+    var need = std.math.divCeil(u64, payload_bytes, workers) catch unreachable;
+    var s = slabStepBytes(total, max_slab);
     while (need > 0) {
-        const usable = if (s >= u) (s / u) * u else u;
-        const slab_len = @max(s, u);
-        if (s >= max_s) {
-            const slabs = std.math.divCeil(u64, need, usable) catch unreachable;
-            total +|= slabs *| slab_len;
+        const usable = if (s >= unit) (s / unit) * unit else unit;
+        const slab_len = @max(s, unit);
+        const full_slabs = std.math.divCeil(u64, need, usable) catch unreachable;
+        if (s >= max_slab) {
+            total +|= full_slabs *| slab_len;
             break;
         }
-        const next_at = s *| 64;
-        const slabs_to_next = if (total < next_at)
-            std.math.divCeil(u64, next_at - total, slab_len) catch unreachable
-        else
-            0;
-        const full_slabs = std.math.divCeil(u64, need, usable) catch unreachable;
-        const take = @min(full_slabs, slabs_to_next);
+        const take = @min(full_slabs, std.math.divCeil(u64, s *| 64 - total, slab_len) catch unreachable);
         total +|= take *| slab_len;
-        need -|= @min(need, take *| usable);
-        s = @min(max_s, s *| 2);
+        need -|= take *| usable;
+        s = @min(max_slab, s *| 2);
     }
-    const final_step = @min(max_s, std.math.floorPowerOfTwo(u64, @max(@as(u64, slab_bytes), total / 32)));
-    return (total - initial_bytes) +| final_step;
+    const tail = if (workers == 1)
+        slabStepBytes(total, max_slab)
+    else
+        @min(workers *| max_slab, (workers - 1) *| slab_bytes +| @max(slab_bytes, (workers *| total) / 32));
+    return workers *| (total - initial_bytes) +| tail;
 }
 
 /// Slab bump pool backed by a ledger-charged allocator: starts at 64 KiB and steps up by powers of two
 /// to `max_slab` (up to 2 MiB) as held bytes grow, avoiding thousands of `mprotect` syscalls.
 const SlabPool = struct {
     child: std.mem.Allocator,
-    max_slab: usize = max_slab_bytes,
+    max_slab: usize,
     slabs: std.ArrayList([]align(16) u8) = .empty,
     cur: []align(16) u8 = &.{},
     pos: usize = 0,
     total_bytes: usize = 0,
 
     fn init(child: std.mem.Allocator, max_slab: usize) SlabPool {
-        return .{ .child = child, .max_slab = @max(slab_bytes, @min(max_slab_bytes, max_slab)) };
+        return .{ .child = child, .max_slab = max_slab };
     }
 
     fn deinit(self: *SlabPool) void {
@@ -989,8 +986,7 @@ const SlabPool = struct {
     }
 
     fn nextSlabBytes(self: *const SlabPool, min_size: usize) usize {
-        const scaled = std.math.floorPowerOfTwo(usize, @max(slab_bytes, self.total_bytes / 32));
-        return @max(min_size, @min(self.max_slab, scaled));
+        return @max(min_size, @as(usize, @intCast(slabStepBytes(self.total_bytes, self.max_slab))));
     }
 
     fn create(self: *SlabPool, comptime T: type) !*T {
@@ -3688,9 +3684,9 @@ fn estimateLivePeakBytes(
     const n_parts: u64 = partitionCount(layout.rows, @intCast(entry_bytes), layout.fast_mode.isFloatFast());
     const part_header_bytes = sizes.header;
 
-    // Worker local open-addressed tables + per-worker partition heads inside `SlabPool` (64 KiB slabs).
+    // Worker local open-addressed tables + per-worker partition heads inside `SlabPool` (>= 64 KiB slabs).
     const cap = sizes.cap;
-    const per_worker_table: u64 = cap * (entry_bytes + 2 * @sizeOf(u32)) + n_parts * part_header_bytes;
+    const per_worker_table: u64 = @max(slab_bytes, n_parts * part_header_bytes) + @max(slab_bytes, cap * entry_bytes) + @max(slab_bytes, 2 * cap * @sizeOf(u32));
     const worker_tables_bytes: u64 = @as(u64, eff_workers) *| per_worker_table;
 
     // Live Phase 1 partials held across all workers until Phase 2 merge finishes.
@@ -3702,15 +3698,12 @@ fn estimateLivePeakBytes(
     const est_partials: u64 = @min(est_sel, @as(u64, @intFromFloat(@ceil(est_partials_f))));
     // Partials sit in chunk nodes packed into stepped `SlabPool` slabs capped at `slabMaxBytes(limit)`.
     const max_slab: u64 = slabMaxBytes(if (args.ledger) |l| l.limit else args.max_memory);
-    const tail_nodes: u64 = if (sizes.per_item)
-        @as(u64, rg_count) *| n_parts
-    else
-        @as(u64, eff_workers) *| n_parts;
+    const streams: u64 = @as(u64, if (sizes.per_item) rg_count else eff_workers) *| n_parts;
+    const nonempty: u64 = @min(streams, est_partials);
+    const max_nodes: u64 = nonempty +| (est_partials - nonempty) / sizes.node_items;
     const spilled: u64 = @intFromFloat(@ceil(@as(f64, @floatFromInt(est_partials)) * keys.spill));
-    const full_nodes: u64 = std.math.divCeil(u64, est_partials, sizes.node_items) catch unreachable;
-    const raw_nodes: u64 = (full_nodes *| sizes.node) +| (tail_nodes *| (sizes.node / 2)) +| spilled;
-    const per_worker_nodes: u64 = std.math.divCeil(u64, raw_nodes, @max(@as(u64, 1), @as(u64, eff_workers))) catch raw_nodes;
-    const partials_bytes: u64 = @as(u64, eff_workers) *| slabPoolPartialsBytes(per_worker_table, per_worker_nodes, sizes.node, max_slab);
+    const raw_nodes: u64 = max_nodes *| sizes.node +| spilled;
+    const partials_bytes: u64 = slabPoolPartialsBytes(@max(@as(u64, 1), @as(u64, eff_workers)), per_worker_table, raw_nodes, sizes.node, max_slab);
 
     const decode_headroom: u64 = @as(u64, eff_workers) *| @max(2 << 20, decode);
 
@@ -4662,6 +4655,11 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     var args = sel_args;
     args.max_memory = 1 << 30;
     args.ledger = &probe;
+    const probe_worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
+    const tight_limit: usize = @intCast(probe_worst / 3 * 4);
+    var tight_probe: core_memory.SharedBudget = .{ .limit = tight_limit };
+    args.max_memory = tight_limit;
+    args.ledger = &tight_probe;
     const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
     const worst_layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
     const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
@@ -4674,7 +4672,7 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         .{ .incumbent = worst_table + 1, .reason = "incumbent_exceeds_cache" },
         .{ .incumbent = worst *| 1000, .reason = "insufficient_headroom", .strategy = .sketch },
     }) |c| {
-        var budget: core_memory.SharedBudget = .{ .limit = worst / 3 * 4 };
+        var budget: core_memory.SharedBudget = .{ .limit = tight_limit };
         args.max_memory = budget.limit;
         args.ledger = &budget;
         var with_incumbent = sp;
@@ -6817,8 +6815,40 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
                     _ = try pool.create(S.Chunks.Node);
                     const cur_len = pool.slabs.items[pool.slabs.items.len - 1].len;
                     try testing.expect(cur_len <= @max(@as(usize, node_sz), cap));
-                    const bound = slabPoolPartialsBytes(0, (n + 1) * node_sz, node_sz, cap);
+                    const bound = slabPoolPartialsBytes(1, 0, (n + 1) * node_sz, node_sz, cap);
                     try testing.expect(pool.total_bytes <= bound);
+                }
+            }
+        }
+
+        // Unequal worker splits across W = 4 workers (including all-to-one and 50/50 spikes) stay within
+        // W * per_worker_table + slabPoolPartialsBytes(W, per_worker_table, N * node_sz, node_sz, cap).
+        const n_parts: usize = 64;
+        const n_nodes: usize = 1200;
+        const splits = [_][4]usize{
+            .{ n_nodes, 0, 0, 0 },
+            .{ n_nodes - 3, 1, 1, 1 },
+            .{ n_nodes / 2, n_nodes / 2, 0, 0 },
+            .{ n_nodes / 4, n_nodes / 4, n_nodes / 4, n_nodes / 4 },
+        };
+        inline for (.{ Spec(.int), Spec(.f64), Spec(.general8) }) |S| {
+            const cap_loc = S.localCap();
+            const per_table: u64 = @max(slab_bytes, n_parts * @sizeOf(S.Chunks)) +
+                @max(slab_bytes, cap_loc * @sizeOf(S.Entry)) +
+                @max(slab_bytes, 2 * cap_loc * @sizeOf(u32));
+            const node_sz: u64 = @sizeOf(S.Chunks.Node);
+            for ([_]usize{ slab_bytes, 512 << 10, max_slab_bytes }) |cap| {
+                const bound = 4 * per_table + slabPoolPartialsBytes(4, per_table, n_nodes * node_sz, node_sz, cap);
+                for (splits) |sp| {
+                    var sum_bytes: u64 = 0;
+                    for (sp) |cnt| {
+                        var ws: WorkerState(S) = undefined;
+                        try ws.init(gpa, n_parts, cap);
+                        defer ws.deinit();
+                        for (0..cnt) |_| _ = try ws.pool.create(S.Chunks.Node);
+                        sum_bytes += ws.pool.total_bytes;
+                    }
+                    try testing.expect(sum_bytes <= bound);
                 }
             }
         }
@@ -6897,5 +6927,146 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         for (fold.states) |ws| try testing.expect(ws.deinited);
         // Repeat deinit is a no-op.
         fold.deinit();
+    }
+}
+
+test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rgs: usize = 1024;
+    const rg_rows: usize = 1024;
+    const total_rows: usize = n_rgs * rg_rows;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+    };
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const k_buf = try a.alloc(i64, rg_rows);
+    const v_buf = try a.alloc(f64, rg_rows);
+    for (0..n_rgs) |ri| {
+        for (0..rg_rows) |j| {
+            const idx: u64 = @intCast(ri * rg_rows + j);
+            k_buf[j] = @bitCast(idx *% 1000003);
+            v_buf[j] = @as(f64, @floatFromInt((idx % 97) + 1)) * 0.25;
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k_buf } };
+        cols[1].col = .{ .f64 = .{ .values = v_buf } };
+        try file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const meta = try metadata.open(a, sink.buffer.items);
+    const inputs = [_]types.Input{.{ .name = "dbl_1024x1024.parquet", .bytes = sink.buffer.items }};
+
+    const expr_parser = @import("../expr/parser.zig");
+    const calls = try expr_parser.parseAggList(a, "sum(v) AS s", &meta, null);
+    const key_items = try expr_parser.parseGroupByOf(a, "k", &meta, null, &.{});
+    const keys = try a.alloc(expr_ast.Expr, key_items.len);
+    for (key_items, keys) |item, *dst| dst.* = item.expr;
+    const agg_sources = [_]?schema.SchemaElement{leafSchemaElem(&meta, calls[0].arg.?.col_ref.col_idx)};
+    const outputs = [_]BoundOutputColumn{
+        .{ .source = .{ .key = 0 }, .name = "k" },
+        .{ .source = .{ .agg = 0 }, .name = "s" },
+    };
+    const order_keys = [_]expr_ast.OrderKey{
+        .{ .column = 1, .descending = true },
+        .{ .column = 0, .descending = false },
+    };
+    const plan: agg_plan.Plan = try .init(a, .{
+        .filter = null,
+        .calls = calls,
+        .group_keys = keys,
+    }, &.{meta}, .fromFlags(false, false));
+    const work = try a.alloc(WorkItem, n_rgs);
+    for (work, 0..) |*w, ri| w.* = .{
+        .file = 0,
+        .rg = ri,
+        .agg_start = 0,
+        .agg_len = calls.len,
+        .columns = plan.columns,
+        .accumulators = &.{},
+    };
+    const unknown_stat: ndv.Stat = .{
+        .lo = 4096,
+        .hi = total_rows,
+        .confidence = .unknown,
+        .covered_rows = 0,
+        .entries = 0,
+    };
+    const sp: ScanPlan = .{
+        .dispatch = .{
+            .strategy = .plain_hash,
+            .use_blocks = true,
+            .tables = 1,
+            .count_columns = false,
+            .sketch_fits = false,
+            .keys_unique = false,
+            .filter_small = false,
+            .count_agg = null,
+            .census_allowed = false,
+            .census_fused = false,
+        },
+    };
+
+    try testing.expectEqual(@as(usize, 64), partitionCount(total_rows, @sizeOf(FastF64Entry), true));
+
+    for ([_]usize{ 1, 4, 16 }) |jobs| {
+        for ([_]usize{ 256 << 20, 512 << 20 }) |limit| {
+            var sel_budget: core_memory.SharedBudget = .{ .limit = limit };
+            const auto_args: MultiAggArgs = .{
+                .inputs = &inputs,
+                .metas = &.{meta},
+                .aggregate = "sum(v) AS s",
+                .group_by = "k",
+                .parallelism = jobs,
+                .max_memory = limit,
+                .ledger = &sel_budget,
+                .result_order = .{ .keys = &order_keys, .limit = 20 },
+            };
+            const dec = try selectForAuto(gpa, a, auto_args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, jobs);
+            const layout = (try admit(a, auto_args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
+            const decode = decodeBytes(&.{meta}, work);
+            const unsampled_serial = estimateLivePeakBytes(&layout, &outputs, auto_args, total_rows, total_rows, false, 1.0, 1, 1, work.len, decode, .{}).peak;
+            try testing.expect(unsampled_serial > 169_000_000);
+            if (limit == (512 << 20)) {
+                try testing.expect(dec.use_direct);
+                try testing.expectEqualStrings("incumbent_exceeds_cache", dec.reason);
+            }
+
+            var run_budget: core_memory.SharedBudget = .{ .limit = limit };
+            var run_args = auto_args;
+            run_args.direct_hash_fold = .force;
+            run_args.ledger = &run_budget;
+            var consumed = false;
+            const res = (try run(
+                gpa,
+                a,
+                run_args,
+                &.{meta},
+                &plan,
+                work,
+                calls,
+                &agg_sources,
+                keys,
+                &outputs,
+                jobs,
+                .{},
+                .{},
+                &consumed,
+            )).?;
+            freeResult(res);
+            const peak: u64 = run_budget.peak.load(.monotonic);
+            try testing.expect(peak <= unsampled_serial);
+            if (limit == (512 << 20)) {
+                try testing.expect(peak <= dec.est_live_peak);
+            }
+        }
     }
 }

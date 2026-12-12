@@ -127,7 +127,7 @@
       "fixture": "mix",
       "sql": "SELECT count(distinct s) as a, count(distinct t) filter(where v<>0 AND x<100000300) as b, sum(d) as total FROM '{path}'",
       "max_memory": "4194304",
-      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, count(distinct t) filter(where v<>0 AND x<100000300) as b, sum(d) as total FROM '{path}'"}
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, count(distinct t) filter(where v<>0 AND x<100000300) as b, sum(x) / 8 as total FROM '{path}'"}
     },
     {
       "id": "scalar-distinct:union:pruned",

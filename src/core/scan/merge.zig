@@ -409,6 +409,12 @@ pub const merge_parts_max = 4096;
 
 /// `entry_bytes`: what one reference may add to a partition's map, slots and accumulators.
 pub fn mergePartitionCount(n_workers: usize, n_refs: usize, cut: bool, entry_bytes: usize) usize {
+    return mergePartitionCountFor(n_workers, n_refs, cut, false, entry_bytes);
+}
+
+/// Distinct-aware partition count: even a small reference count (e.g. 40 groups across 16 workers) can carry
+/// large per-group DISTINCT sets whose union merges in parallel across partitions.
+pub fn mergePartitionCountFor(n_workers: usize, n_refs: usize, cut: bool, has_distinct: bool, entry_bytes: usize) usize {
     if (n_workers < 2 or n_refs < 16) return 1;
     var p: usize = 1;
     while (p * 2 <= n_workers and p < 32) p *= 2;
@@ -419,7 +425,7 @@ pub fn mergePartitionCount(n_workers: usize, n_refs: usize, cut: bool, entry_byt
         const cut_parts = std.math.ceilPowerOfTwoAssert(usize, n_refs / 65536 + 1);
         return @min(512, @max(p, cut_parts));
     }
-    if (n_refs < 8192) return 1;
+    if (n_refs < 8192) return if (has_distinct) @min(64, p * 4) else 1;
     // A full merge of near-unique keys holds about a group a reference: one partition a worker leaves each map far
     // larger than cache, and lookups miss. Sized by bytes instead, a partition's state stays cache-resident.
     const fit = std.math.ceilPowerOfTwoAssert(usize, (n_refs *| entry_bytes) / merge_part_bytes + 1);
@@ -577,7 +583,10 @@ pub fn mergeFoldedRefs(
     std.debug.assert(!in_place or mergesInPlace(calls, cut));
     const ma = if (cut) |c| c.memory orelse lists else lists;
     const split_arena = ma;
-    const nparts = mergePartitionCount(n_workers, refs.len, cut != null, mergeEntryBytes(calls.len));
+    const has_distinct = for (calls) |call| {
+        if (call.func == .count_distinct) break true;
+    } else false;
+    const nparts = mergePartitionCountFor(n_workers, refs.len, cut != null, has_distinct, mergeEntryBytes(calls.len));
     if (nparts == 1) return hashMergeGroupRefs(gpa, ma, tables, refs, null, calls, cut, in_place, slots, accs);
 
     // Partitions come from the middle of the hash: the map inside each takes its fingerprint from the top bits and
@@ -1346,4 +1355,48 @@ test "DistinctMergeTask: a tight budget funds live source and destination withou
     try testing.expectEqual(@as(usize, 0), src.count());
     for (0..2000) |i| try testing.expect(dst.val_set.u64.contains((@as(u64, @intCast(i)) + 1) << 40));
     try testing.expect(budget.used.load(.monotonic) <= budget.limit);
+}
+
+test "mergePartitionCountFor partitions small-group DISTINCT merges across workers while keeping non-distinct serial" {
+    const entry = mergeEntryBytes(1);
+    try testing.expectEqual(@as(usize, 1), mergePartitionCountFor(16, 400, false, false, entry));
+    try testing.expectEqual(@as(usize, 64), mergePartitionCountFor(16, 400, false, true, entry));
+    try testing.expectEqual(@as(usize, 32), mergePartitionCountFor(10, 400, false, true, entry));
+    try testing.expectEqual(@as(usize, 1), mergePartitionCountFor(1, 400, false, true, entry));
+    try testing.expectEqual(@as(usize, 1), mergePartitionCountFor(16, 15, false, true, entry));
+    try testing.expectEqual(@as(usize, 16), mergePartitionCountFor(16, 16_000, false, true, entry));
+    // Verify parallel mergeFoldedRefs on 40 groups x 4 workers with count_distinct matches -j1 exactly.
+    const gpa = testing.allocator;
+    const calls = [_]expr_agg.AggCall{.{ .func = .count_distinct, .arg = null, .where = null, .alias = "d", .result = .i64 }};
+    var tables: [4]expr_agg.GroupTable = undefined;
+    var built: usize = 0;
+    defer for (tables[0..built]) |*t| t.deinit();
+    var refs: std.ArrayList(MergeGroupRef) = .empty;
+    defer refs.deinit(gpa);
+    for (&tables, 0..) |*t, ti| {
+        t.* = .init(gpa, 1 << 30);
+        built += 1;
+        for (0..40) |g| {
+            var kbuf: [16]u8 = undefined;
+            const key = std.fmt.bufPrint(&kbuf, "grp-{d:0>2}", .{g}) catch unreachable;
+            const gi = try t.getOrInsert(key, &calls, @intCast(ti * 1000 + g));
+            var slot = &t.accumulators.items[gi * calls.len].distinct;
+            for (0..25) |v| {
+                var vbuf: [24]u8 = undefined;
+                const val = std.fmt.bufPrint(&vbuf, "s-{d}-{d}", .{ g, (ti * 10 + v) % 45 }) catch unreachable;
+                try slot.insertBytes(gpa, val);
+            }
+            try refs.append(gpa, .{ .table = @intCast(ti), .group = @intCast(gi) });
+        }
+    }
+    var slots: std.ArrayList(MergedSlot) = .empty;
+    defer slots.deinit(gpa);
+    var accs: std.ArrayList(expr_agg.Accumulator) = .empty;
+    defer {
+        freeOwnedAccumulatorStrings(gpa, accs.items);
+        accs.deinit(gpa);
+    }
+    try mergeFoldedRefs(gpa, gpa, &tables, refs.items, &calls, 4, null, false, &slots, &accs);
+    try testing.expectEqual(@as(usize, 40), slots.items.len);
+    for (accs.items) |acc| try testing.expectEqual(@as(usize, 45), acc.distinct.count());
 }

@@ -63,7 +63,82 @@ const output_values = @import("output_values.zig");
 const AggValue = output_values.AggValue;
 const AggOutputItem = output_values.AggOutputItem;
 
+/// Append-only exact pairs. Each slot publishes a fingerprint and a one-based offset
+/// into immutable, query-owned [group, length, bytes] images. No decoder views escape.
+const StringPairs = struct {
+    const mask = (@as(u64, 1) << 40) - 1;
+    const Block = struct { hash: u64, group: u32, value: []const u8 };
+    slots: []u64,
+    bytes: []u8,
+    used: std.atomic.Value(usize) = .init(0),
+
+    fn insert(t: *StringPairs, hash: u64, offset: usize, len: usize) !bool {
+        if (comptime @sizeOf(usize) < 8) return error.BitmapDomainDeclined;
+        const tag = hash & ~mask;
+        var i = hash & (t.slots.len - 1);
+        for (0..t.slots.len) |_| {
+            const slot = &t.slots[@intCast(i)];
+            var seen = @atomicLoad(u64, slot, .acquire);
+            // On a race compare the winner before advancing. Acquire pairs with its
+            // release, so both the header and the entire payload are now readable.
+            if (seen == 0) seen = @cmpxchgStrong(u64, slot, 0, tag | (offset + 1), .acq_rel, .acquire) orelse return true;
+            if (seen & ~mask == tag) {
+                const other: usize = @intCast((seen & mask) - 1);
+                const a = t.bytes[offset..][0..len];
+                const b = t.bytes[other..];
+                if (std.mem.eql(u8, a[0..8], b[0..8]) and std.mem.eql(u8, a[8..], b[8..len])) return false;
+            }
+            i = (i + 1) & (t.slots.len - 1);
+        }
+        return error.BitmapDomainDeclined;
+    }
+
+    fn batch(t: *StringPairs, sink: *const BitmapSink, source: consumer.SelectedBatch, bindings: *const [1]agg_dense.CountAxis, pos: usize) !void {
+        const column = source.batch.cols[pos];
+        if (column != .string) return error.BitmapDomainDeclined;
+        const col = column.string;
+        const rows = source.batch.num_rows;
+        if (col.max_rep != 0 or col.codes != null or col.values.len < rows) return error.BitmapDomainDeclined;
+        if (col.def_levels) |dl| if (dl.len < rows) return error.BadColumn;
+        const state = sink.state;
+        const base = sink.worker * state.geometry.groups;
+        var block: [128]Block = undefined;
+        var start: usize = 0;
+        while (start < rows) : (start += block.len) {
+            var n: usize = 0;
+            var size: usize = 0;
+            for (start..@min(start + block.len, rows)) |row| {
+                if (source.selected) |sel| if (!sel.isActive(row)) continue;
+                const group = try agg_dense.productId(bindings, row, true);
+                if (group >= state.geometry.groups) return error.BadColumn;
+                const ord = std.math.cast(u32, try source.ordinal(row)) orelse return error.BadColumn;
+                const first = &state.first[base + group];
+                first.* = @min(first.*, ord);
+                if (col.def_levels) |dl| if (dl[row] < col.max_def) continue;
+                const v = col.values[row];
+                if (v.len > std.math.maxInt(u32)) return error.BitmapDomainDeclined;
+                const h = std.hash.Wyhash.hash(group, v);
+                @prefetch(&t.slots[@intCast(h & (t.slots.len - 1))], .{ .rw = .write, .locality = 1, .cache = .data });
+                block[n] = .{ .hash = h, .group = @intCast(group), .value = v };
+                n += 1;
+                size += 8 + v.len;
+            }
+            var off = t.used.fetchAdd(size, .monotonic);
+            if (size > t.bytes.len -| off) return error.BitmapDomainDeclined;
+            for (block[0..n]) |entry| {
+                const dst = t.bytes[off..][0 .. 8 + entry.value.len];
+                std.mem.writeInt(u32, dst[0..4], entry.group, .little);
+                std.mem.writeInt(u32, dst[4..8], @intCast(entry.value.len), .little);
+                @memcpy(dst[8..], entry.value);
+                if (try t.insert(entry.hash, off, dst.len)) state.bits[base + entry.group] += 1;
+                off += dst.len;
+            }
+        }
+    }
+};
+
 const BitmapSink = struct {
+    const Shared = struct { refused: std.atomic.Value(bool) = .init(false), pairs: ?*StringPairs = null };
     const Source = struct { file: usize, rg: usize };
     state: *grouped_bitmap.State,
     worker: usize,
@@ -72,7 +147,7 @@ const BitmapSink = struct {
     sources: []const Source,
     value_column: usize,
     item: ?usize = null,
-    refused: *std.atomic.Value(bool),
+    shared: *Shared,
 
     fn startErased(ctx: *anyopaque, _: u64, item: usize) void {
         const s: *BitmapSink = @ptrCast(@alignCast(ctx));
@@ -83,7 +158,7 @@ const BitmapSink = struct {
         const s: *BitmapSink = @ptrCast(@alignCast(ctx));
         s.batch(source, lookup) catch |e| {
             if (e != error.BitmapDomainDeclined) return e;
-            s.refused.store(true, .monotonic);
+            s.shared.refused.store(true, .monotonic);
             return error.ExceededMemoryBudget;
         };
     }
@@ -98,6 +173,7 @@ const BitmapSink = struct {
             return error.BitmapDomainDeclined;
         const pos = lookup[s.value_column] orelse return error.BadColumn;
         if (pos >= source.batch.cols.len) return error.BadColumn;
+        if (s.shared.pairs) |pairs| return pairs.batch(s, source, &bindings, pos);
         const col = switch (source.batch.cols[pos]) {
             .i64 => |c| c,
             else => return error.BitmapDomainDeclined,
@@ -143,11 +219,16 @@ fn inlineBitmapAnswer(
     if (call.func != .count_distinct or call.arg == null or call.arg.? != .col_ref or call.where != null or
         call.state or call.offset != 0 or call.result != .i64) return null;
     const x = call.arg.?.col_ref;
-    if (x.physical_type != .INT64 or x.expr_type != .i64 or x.unsigned_64) return null;
+    const strings = x.physical_type == .BYTE_ARRAY and x.expr_type == .str;
     const keys = keys_opt orelse return null;
-    if (keys.len != 1 or keys[0] != .col_ref or keys[0].col_ref.expr_type != .i64) return null;
+    if (keys.len != 1 or keys[0] != .col_ref) return null;
     const key = keys[0].col_ref;
-    if (key.physical_type != .INT32 and key.physical_type != .INT64) return null;
+    if (strings) {
+        if (@sizeOf(usize) < 8 or key.expr_type != .str or key.physical_type != .BYTE_ARRAY or
+            plan.query.filter != null or args.grouped_distinct_bitmap != .auto) return null;
+        for (args.inputs) |in| if (std.mem.startsWith(u8, in.name, "s3://")) return null;
+    } else if (x.physical_type != .INT64 or x.expr_type != .i64 or x.unsigned_64 or key.expr_type != .i64 or
+        (key.physical_type != .INT32 and key.physical_type != .INT64)) return null;
     const outputs = outputs_opt orelse return null;
     for (outputs) |out| if (out.derived != null) return null;
     const input_rows = RecordOrdinals.rows(metas) orelse return null;
@@ -161,7 +242,7 @@ fn inlineBitmapAnswer(
             if (rg.num_rows == 0) continue;
             if (key.col_idx >= rg.columns.items.len) return null;
             const cm = rg.columns.items[key.col_idx].meta_data orelse return null;
-            if (!ndv.fullCoverage(&cm)) return null;
+            if ((!strings or cm.encoding_stats != null) and !ndv.fullCoverage(&cm)) return null;
             const start = cm.dictionary_page_offset orelse return null;
             if (start < 0 or cm.data_page_offset <= start) return null;
             dictionary_bytes +|= @intCast(cm.data_page_offset - start);
@@ -170,26 +251,49 @@ fn inlineBitmapAnswer(
     }
     var rows: usize = 0;
     var range: IntegerRangeHint = .{};
+    var payload: usize = 0;
+    var compressed: usize = 0;
     for (work) |item| {
         const meta = &metas[item.file];
         const rg = &meta.row_groups.items[item.rg];
         const cm = rg.columns.items[x.col_idx].meta_data orelse return null;
         if (meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
         rows +|= @intCast(rg.num_rows);
-        range.include(rg, meta, x.col_idx);
+        if (strings) {
+            if (cm.total_uncompressed_size < 0 or cm.total_compressed_size < 0 or cm.dictionary_page_offset != null) return null;
+            for (cm.encodings.items) |enc| switch (enc) {
+                .PLAIN, .RLE, .BIT_PACKED => {},
+                else => return null,
+            };
+            // PLAIN already includes a length. Reserve another word for the group.
+            payload +|= @as(usize, @intCast(cm.total_uncompressed_size)) +| @as(usize, @intCast(rg.num_rows)) *| 4;
+            compressed +|= @intCast(cm.total_compressed_size);
+        } else range.include(rg, meta, x.col_idx);
+    }
+    if (strings) {
+        if (payload == 0 or payload > StringPairs.mask or compressed <= hw.lastLevelBytesPerActiveWorker(1)) return null;
+        // One private word per group holds a count of winning inserts instead of a bitmap.
+        range = .{ .lo = 0, .hi = 0 };
     }
     if (rows == 0 or !range.known or range.lo > range.hi or
-        (args.grouped_distinct_bitmap == .auto and rows < args.integer_records_min_rows)) return null;
-    const workers = @max(1, @min(requested, work.len));
+        (!strings and args.grouped_distinct_bitmap == .auto and rows < args.integer_records_min_rows)) return null;
+    const workers = if (strings and args.serial_string_pairs) 1 else @max(1, @min(requested, work.len));
     // Where no L3 is known: if L2 was discovered (e.g. Apple Silicon), shared L2 is the last level;
     // if neither L2 nor L3 could be discovered (e.g. a Linux VM), fall back to arch default L3.
     const l3 = hw.lastLevelBytesPerActiveWorker(workers) *| workers;
     const minimum = grouped_bitmap.Geometry.plan(1, range.lo, range.hi, workers, l2, l3, args.grouped_distinct_bitmap) orelse return null;
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
+    const capacity = if (strings) std.math.ceilPowerOfTwo(usize, rows + rows / 3) catch return null else 0;
+    const storage = payload +| capacity *| 8;
+    if (storage > ledger.available()) return null;
     var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
     var armed = false;
-    return bitmapAnswer(gpa, arena, charged.allocator(), ledger, args, metas, plan, work, calls, keys, outputs, rows, workers, l2, l3, minimum, timings, &armed, explain_only) catch |e| {
+    return bitmapAnswer(gpa, arena, charged.allocator(), ledger, args, metas, plan, work, calls, keys, outputs, rows, workers, l2, l3, minimum, capacity, storage, timings, &armed, explain_only) catch |e| {
+        if (!explain_only and strings and charged.refusal(e) == error.ExceededMemoryBudget) {
+            if (args.taken) |taken| taken.insert(.grouped_distinct_strings);
+            return error.ExceededMemoryBudget;
+        }
         if (e == error.OutOfMemory and charged.refused.load(.monotonic)) {
             if (armed) return error.ExceededMemoryBudget;
             return null;
@@ -215,6 +319,8 @@ fn bitmapAnswer(
     l2: usize,
     l3: usize,
     minimum: grouped_bitmap.Geometry,
+    capacity: usize,
+    storage: usize,
     timings: Timings,
     armed: *bool,
     comptime explain_only: bool,
@@ -229,19 +335,28 @@ fn bitmapAnswer(
     };
     const row_bytes = minimum.words * @sizeOf(u64);
     // Header bounds reject expensive identity probes; they are only a cost gate, never group presence evidence.
-    const stat = try ndv.collect(charged, a, files, metas, keys, workers, ledger.available(), false);
-    if (args.grouped_distinct_bitmap == .auto and (stat.entries == null or stat.covered_rows != stat.rows or
-        stat.dictionary_bytes > l2 or stat.lo *| row_bytes > l3 / 2)) return null;
+    const strings = capacity != 0;
+    if (!strings) {
+        const stat = try ndv.collect(charged, a, files, metas, keys, workers, ledger.available(), false);
+        if (args.grouped_distinct_bitmap == .auto and (stat.entries == null or stat.covered_rows != stat.rows or
+            stat.dictionary_bytes > l2 or stat.lo *| row_bytes > l3 / 2)) return null;
+    }
     const identity_limit = @min(rows + 1, (if (args.grouped_distinct_bitmap == .auto) l3 / 2 else ledger.available()) / row_bytes);
-    var domain = (try ndv.retainIdentity(charged, a, files, metas, keys, workers, ledger.available(), identity_limit)) orelse return null;
+    var domain = (try ndv.retainIdentity(charged, a, files, metas, keys, if (strings) 1 else workers, ledger.available(), identity_limit)) orelse return null;
     defer domain.deinit(charged);
     const geometry = grouped_bitmap.Geometry.plan(domain.ids(), minimum.lo, @intCast(@as(i128, minimum.lo) + minimum.width - 1), workers, l2, l3, args.grouped_distinct_bitmap) orelse return null;
-    const state_bytes = geometry.bytes() orelse return null;
-    if (state_bytes > ledger.available()) return null;
+    if (strings and !geometry.private) return null;
+    const hp = @import("../huge_pages.zig");
+    const state_bytes = (geometry.bytes() orelse return null) +| std.mem.alignForward(usize, storage, hp.huge_page_size);
+    if (state_bytes > ledger.available()) {
+        if (strings and !explain_only) return error.ExceededMemoryBudget;
+        return null;
+    }
     if (explain_only) return .{
-        .layout = .grouped_distinct_bitmap,
+        .layout = if (strings) .grouped_distinct_strings else .grouped_distinct_bitmap,
         .reservation = state_bytes +| domain.bytes,
         .partitions = geometry.parts,
+        .workers = if (strings) workers else 0,
     };
     var identity = (try key_pack.Plan.init(charged, keys, &domain)) orelse return null;
     defer identity.deinit(charged);
@@ -254,26 +369,56 @@ fn bitmapAnswer(
     for (sources, work) |*s, item| s.* = .{ .file = item.file, .rg = item.rg };
     const adapters = try a.alloc(BitmapSink, workers);
     const sinks = try a.alloc(consumer.RecordSink, workers);
-    var refused: std.atomic.Value(bool) = .init(false);
+    var shared: BitmapSink.Shared = .{};
+    var region: hp.Region = .{ .child = gpa };
+    defer region.deinit();
+    var pairs: StringPairs = undefined;
+    var fallback: []align(8) u8 = &.{};
+    defer charged.free(fallback);
+    if (strings) {
+        // Only a fresh anonymous mapping guarantees empty slots without a clearing pass.
+        if (@import("builtin").os.tag == .linux or @import("builtin").os.tag.isDarwin()) region = hp.Region.init(gpa, storage);
+        region.budget = ledger;
+        if (!region.admit(storage)) return error.ExceededMemoryBudget;
+        if (region.buf.len == 0) fallback = try charged.alignedAlloc(u8, .@"8", storage);
+        const memory = if (region.buf.len != 0) region.buf else fallback;
+        const slots: []u64 = @alignCast(std.mem.bytesAsSlice(u64, memory[0 .. capacity * 8]));
+        if (region.buf.len == 0) @memset(slots, 0) else if (hp.worthAdvising(region.buf.len)) hp.adviseBlock(region.buf);
+        pairs = .{ .slots = slots, .bytes = memory[capacity * 8 .. storage] };
+        shared.pairs = &pairs;
+    }
     for (adapters, sinks, 0..) |*s, *sink, i| {
-        s.* = .{ .state = &state, .worker = i, .domain = &domain, .keys = keys, .sources = sources, .value_column = calls[0].arg.?.col_ref.col_idx, .refused = &refused };
+        s.* = .{ .state = &state, .worker = i, .domain = &domain, .keys = keys, .sources = sources, .value_column = calls[0].arg.?.col_ref.col_idx, .shared = &shared };
         sink.* = .{ .selected = .{ .ctx = s, .startFn = BitmapSink.startErased, .batchFn = BitmapSink.batchErased } };
     }
     // FailureProbe retains worker diagnostics until prepareAggregate has replayed its canonical error prefix.
     var worker_credit = workers *| (@sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable));
-    _ = ledger.drawExact(worker_credit) orelse return null;
+    if (strings) worker_credit +|= outputs.len *| @sizeOf(GroupColType);
+    _ = ledger.drawExact(worker_credit) orelse {
+        if (strings) return error.ExceededMemoryBudget;
+        return null;
+    };
     defer ledger.release(worker_credit);
     armed.* = true;
-    if (args.taken) |taken| taken.insert(.grouped_distinct_bitmap);
+    if (!strings) if (args.taken) |taken| taken.insert(.grouped_distinct_bitmap);
     var scan_args = args;
     scan_args.ledger = ledger;
     if (scan_args.decode_batch_rows == 0) scan_args.decode_batch_rows = owner_groups.batchRows(null);
     const run = runRecordWorkers(gpa, arena, scan_args, metas, plan, work, calls, keys, sinks, starts, outputs, timings) catch |e| {
-        if (refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
+        if (shared.refused.load(.monotonic)) if (args.taken) |taken| {
+            taken.remove(.decode_memory);
+            if (strings) taken.insert(.string_pairs_declined);
+        };
         return e;
     };
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
-    state.finish(WORKER_STACK_SIZE);
+    if (strings) {
+        for (state.bits, state.first, 0..) |count, first, i| {
+            const group = i % geometry.groups;
+            state.first[group] = @min(state.first[group], first);
+            state.counts[group] += count;
+        }
+    } else state.finish(WORKER_STACK_SIZE);
     span.end(.merge, profile.args(.{geometry.parts}));
     var n: usize = 0;
     for (state.first[0..geometry.groups]) |first| if (first != grouped_bitmap.none) {
@@ -302,30 +447,32 @@ fn bitmapAnswer(
     const key_types = try a.alloc(KeyType, keys.len);
     for (keys, key_types) |key, *ty| ty.* = keyTypeFromExpr(key);
     for (outputs, types) |out, *ty| ty.* = .{
-        .lane = .i64,
+        .lane = if (strings and out.source == .key) .string else .i64,
         .nullable = true,
         .source = if (out.source == .key) leafSchemaElem(&metas[0], keys[out.source.key].col_ref.col_idx) else null,
     };
     const row_source: RowSource = .{ .slots = slots, .outputs = outputs, .calls = calls, .key_types = key_types, .key_exprs = keys, .accs = &.{}, .folded = false, .fixed_keys = false, .identity = &identity, .owner = .{ .ctx = &state, .key = View.key, .integer = View.integer, .value = View.value } };
     const typed = args.typed_answer and args.result_order.keys.len == 0 and args.result_order.limit == null and
         args.result_order.offset == 0 and args.result_order.having == null and args.result_order.hidden.len == 0;
-    var output_charge = answerBytesParallel(slots, types, key_types, typed, workers) +| outputNamesBytes(outputs);
+    // Charge the actual string answer allocations, including task scratch and duplicate projections.
+    const out_alloc = if (strings) charged else gpa;
+    var output_charge = if (strings) 0 else answerBytesParallel(slots, types, key_types, typed, workers) +| outputNamesBytes(outputs);
     _ = ledger.drawExact(output_charge) orelse return error.ExceededMemoryBudget;
     defer ledger.release(output_charge);
     var output: AggOutput = .{};
-    errdefer output.deinit(gpa);
-    const names = try gpa.alloc([]const u8, outputs.len);
+    errdefer output.deinit(out_alloc);
+    const names = try out_alloc.alloc([]const u8, outputs.len);
     @memset(names, "");
     output.group_cols = names;
-    for (outputs, names) |out, *name| name.* = try gpa.dupe(u8, out.name);
+    for (outputs, names) |out, *name| name.* = try out_alloc.dupe(u8, out.name);
     if (typed) {
         output.typed = .{ .rows = 0, .columns = &.{} };
-        try buildGroupColumns(gpa, &output.typed.?, row_source, types, workers);
+        try buildGroupColumns(out_alloc, &output.typed.?, row_source, types, workers);
     } else {
-        const out_rows = try gpa.alloc([]const AggValue, n);
+        const out_rows = try out_alloc.alloc([]const AggValue, n);
         @memset(out_rows, &.{});
         output.group_rows = out_rows;
-        try buildGroupRows(gpa, &output.slab, row_source, out_rows, workers, null);
+        try buildGroupRows(out_alloc, &output.slab, row_source, out_rows, workers, null);
     }
     for (work) |item| freeOwnedAccumulatorStrings(gpa, item.accumulators);
     if (args.ledger != null) {
@@ -333,8 +480,8 @@ fn bitmapAnswer(
         worker_credit = 0;
     }
     var result = pairResult(args, plan, run, output, .{ .accumulators = &.{}, .agg_calls = calls, .group_col_types = types });
-    result.distinct_pairs = false;
-    result.grouped_distinct_bitmap = true;
+    result.distinct_pairs = strings;
+    result.grouped_distinct_bitmap = !strings;
     return result;
 }
 
@@ -2283,4 +2430,51 @@ test "worker-local DISTINCT caps physical parts by L2 independent of workers and
             try std.testing.expect(plan.pairs.parts <= q.parts);
         }
     }
+}
+
+test "string pairs compare length, group and binary payload even with identical hashes" {
+    var slots: [8]u64 = @splat(0);
+    var images: [128]u8 = undefined;
+    var pairs: StringPairs = .{ .slots = &slots, .bytes = &images };
+    var off: usize = 0;
+    for ([_][]const u8{ "", "\xff", "\x00", "\xff\x00", "\xff", "\xff", "" }, [_]u32{ 0, 0, 0, 0, 1, 0, 0 }, [_]bool{ true, true, true, true, true, false, false }) |v, group, novel| {
+        const dest = images[off..][0 .. 8 + v.len];
+        std.mem.writeInt(u32, dest[0..4], group, .little);
+        std.mem.writeInt(u32, dest[4..8], @intCast(v.len), .little);
+        @memcpy(dest[8..], v);
+        try std.testing.expectEqual(novel, try pairs.insert(7, off, dest.len));
+        off += dest.len;
+    }
+}
+
+test "string pairs retain NULL groups, distinguish binary strings and check the slab before publishing" {
+    const Batch = @import("../filter/eval.zig").Batch;
+    const col: Batch.Column = .{ .string = .{
+        .values = &.{ "", "", "\xff", "\x00", "\xff", "", "last" },
+        .def_levels = &.{ 0, 1, 1, 1, 1, 1, 1 },
+        .max_def = 1,
+    } };
+    const values: Batch = .{ .cols = &.{col}, .num_rows = 7 };
+    const binding = [_]agg_dense.CountAxis{.{
+        .codes = &.{ 0, 1, 1, 1, 1, 1, 2 },
+        .trans = &.{ 0, 1, 2 },
+        .ni = .{ .def_levels = &.{ 1, 1, 1, 1, 1, 1, 0 }, .max_def = 1, .max_rep = 0 },
+        .stride = 1,
+    }};
+    const geometry = grouped_bitmap.Geometry.plan(3, 0, 0, 1, 1024, 4096, .private).?;
+    var state = try grouped_bitmap.State.init(std.testing.allocator, geometry);
+    defer state.deinit();
+    var sink: BitmapSink = undefined;
+    sink.state = &state;
+    sink.worker = 0;
+    var slots: [16]u64 = @splat(0);
+    var images: [55]u8 = undefined;
+    var pairs: StringPairs = .{ .slots = &slots, .bytes = images[0..54] };
+    const source: consumer.SelectedBatch = .{ .batch = &values, .input_base = 100 };
+    try std.testing.expectError(error.BitmapDomainDeclined, pairs.batch(&sink, source, &binding, 0));
+    try std.testing.expect(std.mem.allEqual(u64, &slots, 0));
+    pairs = .{ .slots = &slots, .bytes = &images };
+    try pairs.batch(&sink, source, &binding, 0);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 3, 1 }, state.bits);
+    try std.testing.expectEqualSlices(u32, &.{ 100, 101, 106 }, state.first);
 }

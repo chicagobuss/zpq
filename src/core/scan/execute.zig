@@ -454,6 +454,14 @@ pub fn narrowed(
         next.ordered_parts = false;
         return next;
     }
+    if (taken.contains(.grouped_distinct_strings)) {
+        // Narrow only this owner. The original route keeps the requested parallelism.
+        if (taken.contains(.string_pairs_declined) or attempt.serial_string_pairs or attempt.parallelism == 1)
+            next.grouped_distinct_bitmap = .off
+        else
+            next.serial_string_pairs = true;
+        return next;
+    }
     if (taken.contains(.grouped_distinct_bitmap)) {
         next.grouped_distinct_bitmap = .off;
         return next;

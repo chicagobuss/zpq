@@ -185,6 +185,7 @@ pub const RecordAdmission = struct {
         byte_distinct,
         pair_distinct,
         grouped_distinct_bitmap,
+        grouped_distinct_strings,
         shared_string_table,
     },
     reservation: usize,

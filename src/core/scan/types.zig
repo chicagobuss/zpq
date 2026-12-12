@@ -43,6 +43,8 @@ pub fn allRescannable(inputs: []const Input) bool {
 /// charge the same way. Each is armed only over rescannable inputs, and a scan it took that the budget refused runs
 /// again without it (`runMultiAggregate`): a budget the established path fits never fails the query.
 pub const FastPath = enum {
+    grouped_distinct_strings,
+    string_pairs_declined,
     grouped_distinct_bitmap,
     shared_strings,
     integer_records,
@@ -262,6 +264,7 @@ pub const MultiAggArgs = struct {
     /// never. The CLI takes `.on` from `ZPQ_DISTINCT_PAIRS=1` and `.off` from `=0`.
     distinct_pairs: enum { auto, on, off } = .auto,
     compact_pairs: bool = true,
+    serial_string_pairs: bool = false,
     /// Exact bounded-domain grouped DISTINCT; forced layouts keep all identity, domain and ledger checks.
     grouped_distinct_bitmap: grouped_bitmap.Mode = .auto,
     /// Separate exact ordinary aggregates from DISTINCT under an ordinary COUNT-ranked cut.

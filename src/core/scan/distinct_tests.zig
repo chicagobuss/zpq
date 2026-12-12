@@ -957,6 +957,7 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
                 if (path == .direct_hash_fold or path == .direct_fold_wide or path == .direct_fold_serial or
                     path == .msd_records or
                     path == .shared_strings or
+                    path == .grouped_distinct_strings or path == .string_pairs_declined or
                     path == .grouped_distinct_bitmap or path == .ordered_parts) continue;
                 if (path == .integer_records and (!st.a.integer_records or !st.a.typed_answer)) continue;
                 candidates[count] = path;
@@ -1034,6 +1035,23 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(args.parallelism, msd_declined.parallelism);
     try testing.expectEqual(args.integer_records, msd_declined.integer_records);
     try testing.expectEqual(args.byte_records, msd_declined.byte_records);
+    // Setup and decode refusals have one serial attempt. An unsupported batch goes
+    // straight to the original route. Neither prefix changes its worker count.
+    for ([_]S{ S.initMany(&.{.grouped_distinct_strings}), S.initMany(&.{ .grouped_distinct_strings, .decode_memory }) }) |taken| {
+        var chain: Chain = .{ .parts_tried = false };
+        const serial_pairs = narrowed(args, args, taken, &chain, false).?;
+        try testing.expect(serial_pairs.serial_string_pairs);
+        try testing.expectEqual(args.grouped_distinct_bitmap, serial_pairs.grouped_distinct_bitmap);
+        const off = narrowed(args, serial_pairs, taken, &chain, false).?;
+        try testing.expectEqual(grouped_bitmap.Mode.off, off.grouped_distinct_bitmap);
+        try testing.expectEqual(args.parallelism, off.parallelism);
+        var unsupported = taken;
+        unsupported.insert(.string_pairs_declined);
+        const fallback = narrowed(args, args, unsupported, &chain, false).?;
+        try testing.expect(!fallback.serial_string_pairs and fallback.grouped_distinct_bitmap == .off);
+        try testing.expectEqual(args.parallelism, fallback.parallelism);
+        try testing.expect(!chain.parts_tried and !chain.lean_tried);
+    }
     var bitmap_chain: Chain = .{ .parts_tried = false };
     const bitmap_declined = narrowed(args, args, S.initMany(&.{ .grouped_distinct_bitmap, .decode_memory }), &bitmap_chain, false).?;
     try testing.expectEqual(grouped_bitmap.Mode.off, bitmap_declined.grouped_distinct_bitmap);

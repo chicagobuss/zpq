@@ -2552,6 +2552,7 @@ const Phase2 = struct {
     flushes: u64,
     entries: u64,
     merge_workers: usize,
+    peak: usize,
 };
 
 /// Phase 2: tasks claim partitions, merge each across workers, and keep either a top-k heap or every group.
@@ -2564,6 +2565,7 @@ fn runPhase2(
     outputs: []const BoundOutputColumn,
     args: MultiAggArgs,
     workers: *Workers(S),
+    fold_budget: *const core_memory.SharedBudget,
     ledger: *core_memory.SharedBudget,
     requested_workers: usize,
     can_leave: bool,
@@ -2608,6 +2610,8 @@ fn runPhase2(
         seed_groups: usize,
         cursor: *std.atomic.Value(usize),
         child_alloc: std.mem.Allocator,
+        fold_budget: *const core_memory.SharedBudget,
+        peak: usize = 0,
         /// Without a LIMIT, each partition's groups at their exact size: the bytes held, and so the budget that
         /// refuses them, do not depend on how many tasks merge (one grown list per task would).
         groups: [][]S.Entry,
@@ -2642,6 +2646,7 @@ fn runPhase2(
                 if (t.heap.layout.keep_limit == null) {
                     t.groups[pid] = try a.dupe(S.Entry, kept);
                 } else for (kept) |item| try t.heap.offer(a, item);
+                t.peak = @max(t.peak, t.fold_budget.used.load(.monotonic));
             }
         }
     };
@@ -2660,12 +2665,15 @@ fn runPhase2(
         .seed_groups = seed_groups,
         .cursor = &cursor,
         .child_alloc = ca,
+        .fold_budget = fold_budget,
     };
     defer for (tasks) |*t| t.deinit();
     if (tasks.len == 1 or !spawn_util.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.runTask)) {
         for (tasks) |*t| t.runTask();
     }
     for (tasks) |t| if (t.err) |e| return e;
+    var phase2_peak: usize = fold_budget.used.load(.monotonic);
+    for (tasks) |t| phase2_peak = @max(phase2_peak, t.peak);
 
     // Release Phase 1 partial slabs before materializing the merged output buffers, unless they hold spilled keys
     // or an exiting LIMIT process leaves them to exit cleanup.
@@ -2703,6 +2711,7 @@ fn runPhase2(
     }
     const key_bytes = try ca.alloc(u8, key_len);
     errdefer ca.free(key_bytes);
+    phase2_peak = @max(phase2_peak, fold_budget.used.load(.monotonic));
     const out: Phase2 = .{
         .slots = out_slots,
         .accs = out_accs,
@@ -2710,6 +2719,7 @@ fn runPhase2(
         .flushes = flushes,
         .entries = flushed_entries,
         .merge_workers = merge_workers,
+        .peak = phase2_peak,
     };
     var key_at: usize = 0;
     const Emit = struct {
@@ -3050,6 +3060,7 @@ fn runCharged(
             outputs,
             args,
             w,
+            fold_budget,
             ledger,
             // Phase 2 merges on the workers Phase 1 ran on when serial, so one worker decides the whole run.
             if (args.direct_fold_serial) 1 else requested_workers,
@@ -3110,6 +3121,15 @@ fn runCharged(
     const reserved = if (typed) 0 else kept_slots.len *| (args.result_width -| outputs.len) *| @sizeOf(AggValue);
     const bytes = answerBytesParallel(kept_slots, col_types_tmp, key_types, typed, workers) +|
         outputNamesBytes(outputs);
+    // Keeping `fold` live through the answer draw stays free only while `live + answer` remains within Phase 2's
+    // already-observed peak (`merged.peak`); otherwise free `fold` first so Phase 2b stays inside `phase2b_peak`.
+    // Keep the `drawExact` fallback below for concurrent holders on `ledger`.
+    if (can_leave and fold_budget.used.load(.monotonic) +| bytes +| reserved > merged.peak) {
+        switch (fold) {
+            inline else => |*w| w.deinit(),
+        }
+        can_leave = false;
+    }
     answer_charge = ledger.drawExact(bytes +| reserved) orelse blk: {
         if (can_leave) {
             switch (fold) {

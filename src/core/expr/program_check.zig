@@ -497,14 +497,7 @@ const Checker = struct {
             inline for ([_]bool{ true, false }) |v| {
                 @memset(set_tree, !v);
                 @memset(set_prog, !v);
-                // `set_of` is null for a predicate, whose tree walkers disagree about a join lookup's other columns
-                // (`setFilterColumns` marks its first only, `markColumns` and `collectColumns` all): its sets are the
-                // ordered walk's, which is the one every consumer of a predicate's columns reads.
-                if (@TypeOf(set_of) == @TypeOf(null)) {
-                    for (tree_cols.items) |ci| if (ci < limit) {
-                        set_tree[ci] = v;
-                    };
-                } else set_of(subject, set_tree, v);
+                set_of(subject, set_tree, v);
                 prog.markColumns(node, set_prog, v);
                 self.compared += 1;
                 if (!std.mem.eql(bool, set_tree, set_prog)) self.differ("mark_set", node, set_tree, set_prog);
@@ -548,7 +541,7 @@ const Checker = struct {
                 }
             },
         }
-        try self.columns(node, p, filterColumns, f, null, filterReads);
+        try self.columns(node, p, filterColumns, f, filterSet, filterReads);
     }
 
     /// The array's own invariants: operands precede their node, and a node's operands are all there.
@@ -610,6 +603,10 @@ fn filterColumns(
     gpa: std.mem.Allocator,
 ) std.mem.Allocator.Error!void {
     try x.collectColumns(list, gpa);
+}
+
+fn filterSet(x: *const filter_ast.Filter, cols: []bool, v: bool) void {
+    filter_ast.markAllColumns(x.*, cols, v);
 }
 
 fn filterReads(x: *const filter_ast.Filter, ci: usize) bool {

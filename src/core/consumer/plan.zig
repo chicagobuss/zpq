@@ -964,7 +964,7 @@ fn keyOnlyFilter(ra: std.mem.Allocator, f: filter_ast.Filter, key: usize, n: usi
 }
 
 fn markFilterSet(set: []bool, f: filter_ast.Filter, v: bool) void {
-    filter_ast.setFilterColumns(f, set, v);
+    filter_ast.markAllColumns(f, set, v);
 }
 
 pub fn mark(set: []bool, ci: usize) void {

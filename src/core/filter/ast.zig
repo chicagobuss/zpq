@@ -176,17 +176,6 @@ fn setExprColumns(e: expr_ast.Expr, set: []bool, v: bool) void {
     plan_facts.markSet(set, e, v);
 }
 
-/// Set every column a leaf of `f` reads to `v` in `set`.
-pub fn setFilterColumns(f: Filter, set: []bool, v: bool) void {
-    switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| setFilterColumns(child, set, v),
-        .expr => |e| e.setColumns(set, v),
-        inline else => |l| if (l.col_idx < set.len) {
-            set[l.col_idx] = v;
-        },
-    }
-}
-
 pub fn Leaf(comptime T: type) type {
     return struct {
         col_idx: usize,
@@ -520,14 +509,14 @@ pub fn leafColumn(f: Filter) ?usize {
 pub fn markNonMandatoryColumns(f: Filter, cols: []bool) void {
     switch (f) {
         .and_filter => |c| for (c.children) |child| markNonMandatoryColumns(child, cols),
-        .or_filter, .expr, .lookup => markAllColumns(f, cols),
+        .or_filter, .expr, .lookup => markAllColumns(f, cols, true),
         .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => {},
     }
 }
 
 /// Mark every column a leaf of `f` reads.
 pub fn markColumns(f: Filter, cols: []bool) void {
-    markAllColumns(f, cols);
+    markAllColumns(f, cols, true);
 }
 
 /// Whether two trees are the same predicate as bound: the same shape, columns, operators and literal values. An IN
@@ -630,24 +619,22 @@ fn withTrust(arena: std.mem.Allocator, f: Filter, plausible: bool) std.mem.Alloc
     };
 }
 
-fn markAllColumns(f: Filter, cols: []bool) void {
+/// Set every column a leaf of `f` reads (including composite join keys and residual reads) to `v` in `cols`.
+pub fn markAllColumns(f: Filter, cols: []bool, v: bool) void {
     switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| markAllColumns(child, cols),
-        .expr => |e| {
-            e.left.collectColumns(cols);
-            e.right.collectColumns(cols);
-        },
+        .and_filter, .or_filter => |c| for (c.children) |child| markAllColumns(child, cols, v),
+        .expr => |e| e.setColumns(cols, v),
         .lookup => |l| {
-            if (l.col_idx < cols.len) cols[l.col_idx] = true;
+            if (l.col_idx < cols.len) cols[l.col_idx] = v;
             for (l.more) |ci| if (ci < cols.len) {
-                cols[ci] = true;
+                cols[ci] = v;
             };
             if (l.residual) |r| for (r.reads) |ci| if (ci < cols.len) {
-                cols[ci] = true;
+                cols[ci] = v;
             };
         },
         else => if (leafColumn(f)) |ci| if (ci < cols.len) {
-            cols[ci] = true;
+            cols[ci] = v;
         },
     }
 }
@@ -799,4 +786,28 @@ test "join flattens chains of its own kind and keeps an IN list's node whole" {
     const either = try join(a, false, &.{ x, x });
     try testing.expectEqual(@as(usize, 2), (try join(a, true, &.{ either, x })).and_filter.children.len);
     try testing.expect((try join(a, true, &.{x})) == .int32);
+}
+
+test "markAllColumns sets and clears composite join keys and residual reads" {
+    const dummy_join: @import("../join/lookup.zig").Join = undefined;
+    const more = [_]usize{ 3, 6 };
+    const reads_arr = [_]usize{ 4, 7 };
+    const residual: Residual = .{
+        .filter = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 1 } },
+        .reads = &reads_arr,
+        .virtual = &.{},
+        .joins = &.{},
+    };
+    const lookup: Filter = .{ .lookup = .{
+        .col_idx = 1,
+        .more = &more,
+        .join = &dummy_join,
+        .residual = &residual,
+    } };
+    var set: [9]bool = @splat(false);
+    markAllColumns(lookup, &set, true);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, true, true, false, true, true, false }, &set);
+    @memset(&set, true);
+    markAllColumns(lookup, &set, false);
+    try testing.expectEqualSlices(bool, &.{ true, false, true, false, false, true, false, false, true }, &set);
 }

@@ -149,7 +149,7 @@ pub const tree = struct {
             .call => |c| for (c.args) |a| tree.markSet(set, a.*, v),
             .case_ => |c| {
                 for (c.whens) |w| {
-                    filter_ast.setFilterColumns(w.cond, set, v);
+                    filter_ast.markAllColumns(w.cond, set, v);
                     if (w.then) |t| tree.markSet(set, t.*, v);
                 }
                 if (c.else_) |other| tree.markSet(set, other.*, v);

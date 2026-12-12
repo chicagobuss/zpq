@@ -23,6 +23,14 @@
     {
       "name": "u64_tbl",
       "copy": "COPY (SELECT i::UBIGINT AS u FROM range(0, 16) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "join_fact",
+      "copy": "COPY (SELECT (i % 8)::INTEGER AS k1, ((i // 8) % 4)::INTEGER AS k2, (i * 3)::INTEGER AS v, (i % 5)::INTEGER AS extra FROM range(0, 200) t(i)) TO '{path}' (FORMAT PARQUET)"
+    },
+    {
+      "name": "join_dim",
+      "copy": "COPY (SELECT (i % 8)::INTEGER AS d1, (i // 8)::INTEGER AS d2, (i * 10)::INTEGER AS w, (i % 5)::INTEGER AS tag FROM range(0, 32) t(i)) TO '{path}' (FORMAT PARQUET)"
     }
   ],
   "jobs": [1, 4, 16],
@@ -432,6 +440,12 @@
       "fixture": "u64_tbl",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE u + 1 > 5"],
       "refuse": {"error": "exit 2", "diag": "arithmetic and functions over a UINT64 column are not"}
+    },
+    {
+      "id": "sqlfront:i6:composite-join-residual",
+      "fixture": "join_fact",
+      "cli": ["query", "--query", "SELECT count(*) AS c, sum(f.v + d.w) AS s FROM '{fixture:join_fact}' f JOIN '{fixture:join_dim}' d ON f.k1 = d.d1 AND f.k2 = d.d2 WHERE f.extra = d.tag"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(f.v + d.w) AS s FROM '{fixture:join_fact}' f JOIN '{fixture:join_dim}' d ON f.k1 = d.d1 AND f.k2 = d.d2 WHERE f.extra = d.tag"}
     }
   ]
 }

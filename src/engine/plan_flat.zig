@@ -152,8 +152,13 @@ fn floorOf(s: Src) u32 {
         },
         .pred => |p| switch (p.*) {
             .not_, .boolean => 1,
-            .and_, .or_, .expr_compare, .null_check, .like => 2,
-            .comparison, .in_list, .between => 3,
+            .and_, .or_, .expr_compare, .null_check => 2,
+            .like => |l| if (l.pattern == .flag) @as(u32, 2) else 3,
+            .comparison, .between => 3,
+            .in_list => |l| blk: {
+                for (l.values) |v| if (v != .flag) break :blk 4;
+                break :blk 3;
+            },
         },
     };
 }
@@ -741,10 +746,11 @@ const Decoder = struct {
                 const column = try str(try c.next());
                 const make_date = try flag(try c.next());
                 const op = std.meta.stringToEnum(filter_ast.Operator, try str(try c.next())) orelse return invalid();
+                const value = syntax.Literal.decodeJson(try c.next()) orelse return invalid();
                 break :blk .{ .pred = .{ .comparison = .{
                     .operand = .{ .column = column, .make_date = make_date },
                     .op = op,
-                    .value = try str(try c.next()),
+                    .value = value,
                 } } };
             },
             .null => blk: {
@@ -753,7 +759,7 @@ const Decoder = struct {
             },
             .like => blk: {
                 const column = try str(try c.next());
-                const pattern = try str(try c.next());
+                const pattern = syntax.Literal.decodeJson(try c.next()) orelse return invalid();
                 const negate = try flag(try c.next());
                 const fold = try flag(try c.next());
                 break :blk .{ .pred = .{ .like = .{
@@ -767,8 +773,8 @@ const Decoder = struct {
                 const column = try str(try c.next());
                 const make_date = try flag(try c.next());
                 const listed = try listOf(try c.next());
-                const values = try d.arena.alloc([]const u8, listed.len);
-                for (listed, values) |v1, *out| out.* = try str(v1);
+                const values = try d.arena.alloc(syntax.Literal, listed.len);
+                for (listed, values) |v1, *out| out.* = syntax.Literal.decodeJson(v1) orelse return invalid();
                 break :blk .{ .pred = .{ .in_list = .{
                     .operand = .{ .column = column, .make_date = make_date },
                     .values = values,
@@ -778,8 +784,8 @@ const Decoder = struct {
             .between => blk: {
                 const column = try str(try c.next());
                 const make_date = try flag(try c.next());
-                const low = try str(try c.next());
-                const high = try str(try c.next());
+                const low = syntax.Literal.decodeJson(try c.next()) orelse return invalid();
+                const high = syntax.Literal.decodeJson(try c.next()) orelse return invalid();
                 break :blk .{ .pred = .{ .between = .{
                     .operand = .{ .column = column, .make_date = make_date },
                     .low = low,
@@ -946,17 +952,17 @@ test "plan_flat: every node kind survives a round trip, roots in order" {
     const pnot: syntax.Predicate = .{ .null_check = .{ .column = "y", .is_not = true } };
     const case: syntax.Expr = .{ .case_ = .{
         .whens = &.{
-            .{ .cond = .{ .comparison = .{ .operand = .{ .column = "d", .make_date = true }, .op = .GtEq, .value = "'2020-01-01'" } }, .then = &call },
+            .{ .cond = .{ .comparison = .{ .operand = .{ .column = "d", .make_date = true }, .op = .GtEq, .value = .{ .sql_string = "'2020-01-01'" } } }, .then = &call },
             .{ .cond = .{ .not_ = &pnot }, .then = null },
             .{ .cond = .{ .boolean = "true" }, .then = &nothing },
         },
         .else_ = &sum,
     } };
     const filter: syntax.Predicate = .{ .and_ = &.{
-        .{ .like = .{ .column = "s", .pattern = "a%", .negate = true, .fold = true } },
+        .{ .like = .{ .column = "s", .pattern = .{ .flag = "a%" }, .negate = true, .fold = true } },
         .{ .or_ = &.{
-            .{ .in_list = .{ .operand = .{ .column = "k" }, .values = &.{ "1", "'two'" }, .negate = false } },
-            .{ .between = .{ .operand = .{ .column = "k", .make_date = true }, .low = "1", .high = "9", .negate = true } },
+            .{ .in_list = .{ .operand = .{ .column = "k" }, .values = &.{ .{ .sql_int = "1" }, .{ .sql_string = "'two'" }, .sql_null }, .negate = false } },
+            .{ .between = .{ .operand = .{ .column = "k", .make_date = true }, .low = .{ .flag = "1" }, .high = .{ .sql_number = "9.5" }, .negate = true } },
             .{ .expr_compare = .{ .left = &sum, .op = .Lt, .right = &case } },
         } },
         .{ .or_ = &.{} },
@@ -1055,7 +1061,7 @@ test "plan_flat: the version 1 depth is what std.json writes, the join included"
     const a = arena.allocator();
     const x = col("x");
     const one: syntax.Expr = .{ .number = .{ .token = "1", .floating = false } };
-    const p: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "x" }, .op = .Eq, .value = "1" } };
+    const p: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "x" }, .op = .Eq, .value = .{ .flag = "1" } } };
     const neg: syntax.Expr = .{ .negate = &x };
     const bin: syntax.Expr = .{ .binary = .{ .op = .add, .left = &neg, .right = &one } };
     const call: syntax.Expr = .{ .call = .{ .name = "f", .args = &.{ &bin, &x } } };
@@ -1085,7 +1091,7 @@ test "plan_flat: the version 1 depth is what std.json writes, the join included"
         .{ .aggregate = true, .calls = &.{.{ .func = .sum, .arg = call, .where = list, .alias = "a", .default_name = null, .arg2 = case }} },
         .{ .aggregate = true, .keys = &.{.{ .expr = case_else }} },
         .{ .aggregate = true, .filter = list },
-        .{ .aggregate = true, .filter = .{ .in_list = .{ .operand = .{ .column = "x" }, .values = &.{"1"}, .negate = false } } },
+        .{ .aggregate = true, .filter = .{ .in_list = .{ .operand = .{ .column = "x" }, .values = &.{.{ .flag = "1" }}, .negate = false } } },
         .{ .aggregate = true, .join = bare_join },
         .{ .aggregate = true, .join = join },
         .{ .aggregate = true, .join = join, .filter = list, .calls = &.{.{ .func = .sum, .arg = call, .where = null, .alias = "a", .default_name = null }} },
@@ -1408,9 +1414,9 @@ fn randomPred(a: A, rng: std.Random, depth: u32, size: *u32) A.Error!*const synt
     p.* = switch (pick) {
         0 => .{ .boolean = t },
         1 => .{ .null_check = .{ .column = t, .is_not = rng.boolean() } },
-        2 => .{ .like = .{ .column = t, .pattern = "a%", .negate = rng.boolean(), .fold = rng.boolean() } },
-        3 => .{ .comparison = .{ .operand = .{ .column = t, .make_date = rng.boolean() }, .op = rng.enumValue(filter_ast.Operator), .value = t } },
-        4 => .{ .between = .{ .operand = .{ .column = t }, .low = "1", .high = t, .negate = rng.boolean() } },
+        2 => .{ .like = .{ .column = t, .pattern = .{ .flag = "a%" }, .negate = rng.boolean(), .fold = rng.boolean() } },
+        3 => .{ .comparison = .{ .operand = .{ .column = t, .make_date = rng.boolean() }, .op = rng.enumValue(filter_ast.Operator), .value = .{ .flag = t } } },
+        4 => .{ .between = .{ .operand = .{ .column = t }, .low = .{ .flag = "1" }, .high = .{ .sql_int = "2" }, .negate = rng.boolean() } },
         5 => blk: {
             const items = try a.alloc(syntax.Predicate, rng.uintLessThan(usize, 3));
             for (items) |*item| item.* = (try randomPred(a, rng, depth - 1, size)).*;
@@ -1419,9 +1425,9 @@ fn randomPred(a: A, rng: std.Random, depth: u32, size: *u32) A.Error!*const synt
         6 => .{ .not_ = try randomPred(a, rng, depth - 1, size) },
         7 => .{ .expr_compare = .{ .left = try randomExpr(a, rng, depth - 1, size), .op = .Lt, .right = try randomExpr(a, rng, depth - 1, size) } },
         else => blk: {
-            const values = try a.alloc([]const u8, 2);
-            values[0] = "1";
-            values[1] = t;
+            const values = try a.alloc(syntax.Literal, 2);
+            values[0] = .{ .flag = "1" };
+            values[1] = if (rng.boolean()) .{ .sql_int = "2" } else .{ .flag = t };
             break :blk .{ .in_list = .{ .operand = .{ .column = t }, .values = values, .negate = rng.boolean() } };
         },
     };

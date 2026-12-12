@@ -782,3 +782,136 @@ test "plan wire: a join as deep as a request may carry it still has the digest a
         try std.testing.expect(!std.mem.eql(u8, "ok", named));
     }
 }
+
+fn writeStringParquet(a: std.mem.Allocator, path: []const u8, values: []const []const u8) !void {
+    const BufSink = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.buf.appendSlice(self.alloc, bytes);
+        }
+        fn sink(self: *@This()) zpq.core.writer.streaming.Sink {
+            return .{ .ctx = self, .write_fn = write };
+        }
+    };
+    var bs: BufSink = .{ .alloc = a };
+    const cols = [_]zpq.core.expr.agg.OutputCol{.{
+        .name = "s",
+        .col = .{ .string = .{ .values = values } },
+        .parquet_type = .BYTE_ARRAY,
+        .nullable = false,
+        .logical_type = .{ .STRING = .{} },
+    }};
+    _ = try zpq.core.consumer.writeAggregateRows(a, bs.sink(), &cols, @intCast(values.len), .UNCOMPRESSED, .{}, .{});
+    const fd = try zpq.local_fs.createFile(path);
+    defer zpq.local_fs.close(fd);
+    try zpq.local_fs.writeAll(fd, bs.buf.items);
+}
+
+test "plan wire: --filter text codes (02, 2, true, '02') match locally and through fan-out in v1 and v2" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const file_path = try std.fmt.allocPrint(a, "{s}/flag_codes.parquet", .{dir_path});
+    const glob_path = try std.fmt.allocPrint(a, "{s}/flag_code*.parquet", .{dir_path});
+    try writeStringParquet(a, file_path, &.{ "2", "02", " 2", "2.0", "true", "3" });
+
+    const FlagCase = struct { filter: []const u8, want: i64 };
+    const flag_cases = [_]FlagCase{
+        .{ .filter = "s = 02", .want = 1 },
+        .{ .filter = "s <> 02", .want = 5 },
+        .{ .filter = "s = 2", .want = 1 },
+        .{ .filter = "s = true", .want = 1 },
+        .{ .filter = "s = '02'", .want = 1 },
+        .{ .filter = "s IN (02, 2, true)", .want = 3 },
+        .{ .filter = "s NOT IN (02, true)", .want = 4 },
+        .{ .filter = "s IN ('02', true)", .want = 2 },
+    };
+
+    var reference: handler.PersistentPool = .sized(256 << 20);
+    defer reference.deinit();
+    for (flag_cases) |fc| {
+        const c: Case = .{ .aggregate = "count(*) AS c", .filter = fc.filter };
+        // Local one-process answer.
+        const local_req = try std.json.Stringify.valueAlloc(a, try requestOf(a, c, &.{file_path}), .{});
+        const local_ans = try handler.handle(std.testing.io, gpa, .empty, local_req, &reference, null);
+        defer gpa.free(local_ans);
+        const local_v = try fanout.parse(a, try a.dupe(u8, local_ans));
+        const local_c = try std.fmt.parseInt(i64, local_v.object.get("agg").?.object.get("c").?.number_string, 10);
+        try std.testing.expectEqual(fc.want, local_c);
+
+        // Fan-out through both v1 (old worker) and v2 (new worker) structured plans.
+        for ([_][]const Kind{ &.{.old}, &.{.new} }) |kinds| {
+            var world: World = .{ .kinds = kinds, .pool = .sized(256 << 20) };
+            defer world.deinit();
+            const out = try fanout.run(
+                a,
+                std.heap.smp_allocator,
+                world.transport(),
+                try requestOf(a, c, &.{glob_path}),
+                .{ .workers = 2, .concurrency = 1 },
+            );
+            const got_c = try std.fmt.parseInt(i64, out.object.get("agg").?.object.get("c").?.number_string, 10);
+            try std.testing.expectEqual(fc.want, got_c);
+        }
+
+        // Direct `partial_aggregate` worker path (`service/handler.zig:1190`).
+        const partial = try std.fmt.allocPrint(
+            a,
+            "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[{f}],\"row_groups\":[[0,1,1]],\"aggregate\":\"count(*) AS c\",\"filter\":{f}}}}}",
+            .{ std.json.fmt(file_path, .{}), std.json.fmt(fc.filter, .{}) },
+        );
+        const p_ans = try handler.handle(std.testing.io, gpa, .empty, partial, &reference, null);
+        defer gpa.free(p_ans);
+        const p_v = try fanout.parse(a, try a.dupe(u8, p_ans));
+        const p_c = try std.fmt.parseInt(i64, p_v.object.get("agg").?.object.get("_a0").?.number_string, 10);
+        try std.testing.expectEqual(fc.want, p_c);
+    }
+}
+
+test "plan wire: SQL VARCHAR-vs-INT64 equality and IN survive v1 and v2 plan round trips on a worker" {
+    if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const file_path = try std.fmt.allocPrint(a, "{s}/sql_codes.parquet", .{dir_path});
+    try writeStringParquet(a, file_path, &.{ "1", "2", "02", " 2", "2.0", "3" });
+
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    const SqlCase = struct { sql: []const u8, want: i64 };
+    const sql_cases = [_]SqlCase{
+        .{ .sql = "SELECT count(*) AS c FROM 't' WHERE s = 2", .want = 4 },
+        .{ .sql = "SELECT count(*) AS c FROM 't' WHERE 2 = s", .want = 4 },
+        .{ .sql = "SELECT count(*) AS c FROM 't' WHERE s IN (2, 3)", .want = 5 },
+        .{ .sql = "SELECT count(*) AS c FROM 't' WHERE s IN ('02', 3)", .want = 5 },
+    };
+    for (sql_cases) |sc| {
+        var parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, sc.sql);
+        defer parsed.deinit(a);
+        const query = parsed.syntax.?;
+        // Round-trip through both plan version 1 and plan version 2 into handler.handle.
+        for ([_]u32{ fanout_plan.plan_v1, fanout_plan.plan_v2 }) |ver| {
+            const encoded = try fanout_plan.encode(a, &query, ver);
+            const plan_json = try std.json.Stringify.valueAlloc(a, encoded, .{});
+            const body = try std.fmt.allocPrint(
+                a,
+                "{{\"inputs\":[{f}],\"plan_version\":{d},\"plan\":{s}}}",
+                .{ std.json.fmt(file_path, .{}), ver, plan_json },
+            );
+            const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+            defer gpa.free(ans);
+            const v = try fanout.parse(a, try a.dupe(u8, ans));
+            const got_c = try std.fmt.parseInt(i64, v.object.get("agg").?.object.get("c").?.number_string, 10);
+            try std.testing.expectEqual(sc.want, got_c);
+        }
+    }
+}

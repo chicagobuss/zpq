@@ -25,15 +25,80 @@ pub const Expr = union(enum) {
 
 pub const Operand = struct { column: []const u8, make_date: bool = false };
 
+/// A predicate literal's value and origin so binding decides from the literal's type instead of re-reading spelling:
+/// - `flag`: raw `--filter` / expression-flag token; wire-encoded as a plain JSON string so historical v1/v2 plans and
+///   digests stay byte-for-byte identical.
+/// - `sql_*`: typed SQL literal emitted by `sql_lower.zig`; wire-encoded as a single-key JSON object.
+pub const Literal = union(enum) {
+    flag: []const u8,
+    sql_string: []const u8,
+    sql_int: []const u8,
+    sql_number: []const u8,
+    sql_bool: bool,
+    sql_null,
+    sql_typed: []const u8,
+
+    pub fn text(self: Literal) []const u8 {
+        return switch (self) {
+            .flag, .sql_string, .sql_int, .sql_number, .sql_typed => |s| s,
+            .sql_bool => |b| if (b) "true" else "false",
+            .sql_null => "NULL",
+        };
+    }
+
+    pub fn jsonStringify(self: Literal, jws: anytype) !void {
+        switch (self) {
+            .flag => |s| try jws.write(s),
+            inline else => |v, tag| {
+                try jws.beginObject();
+                try jws.objectField(@tagName(tag));
+                if (@TypeOf(v) == void) try jws.write(null) else try jws.write(v);
+                try jws.endObject();
+            },
+        }
+    }
+
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Literal {
+        _ = allocator;
+        _ = options;
+        return decodeJson(source) orelse error.UnexpectedToken;
+    }
+
+    pub fn decodeJson(source: std.json.Value) ?Literal {
+        return switch (source) {
+            .string => |s| .{ .flag = s },
+            .object => |o| blk: {
+                if (o.count() != 1) break :blk null;
+                const k = o.keys()[0];
+                const v = o.values()[0];
+                if (std.mem.eql(u8, k, "sql_string"))
+                    break :blk if (v == .string) .{ .sql_string = v.string } else null;
+                if (std.mem.eql(u8, k, "sql_int")) break :blk if (v == .string) .{ .sql_int = v.string } else null;
+                if (std.mem.eql(u8, k, "sql_number"))
+                    break :blk if (v == .string) .{ .sql_number = v.string } else null;
+                if (std.mem.eql(u8, k, "sql_bool")) break :blk if (v == .bool) .{ .sql_bool = v.bool } else null;
+                if (std.mem.eql(u8, k, "sql_null")) break :blk if (v == .null) .sql_null else null;
+                if (std.mem.eql(u8, k, "sql_typed")) break :blk if (v == .string) .{ .sql_typed = v.string } else null;
+                break :blk null;
+            },
+            else => null,
+        };
+    }
+};
+
 pub const Predicate = union(enum) {
     and_: []const Predicate,
     or_: []const Predicate,
     not_: *const Predicate,
-    comparison: struct { operand: Operand, op: filter.Operator, value: []const u8 },
+    comparison: struct { operand: Operand, op: filter.Operator, value: Literal },
     null_check: struct { column: []const u8, is_not: bool },
-    like: struct { column: []const u8, pattern: []const u8, negate: bool, fold: bool = false },
-    in_list: struct { operand: Operand, values: []const []const u8, negate: bool },
-    between: struct { operand: Operand, low: []const u8, high: []const u8, negate: bool },
+    like: struct { column: []const u8, pattern: Literal, negate: bool, fold: bool = false },
+    in_list: struct { operand: Operand, values: []const Literal, negate: bool },
+    between: struct { operand: Operand, low: Literal, high: Literal, negate: bool },
     boolean: []const u8,
     /// A comparison of two expressions (`l_commitdate < l_receiptdate`, `price * (1 - discount) > 500`): WHERE's
     /// comparisons that are not a column against a literal.

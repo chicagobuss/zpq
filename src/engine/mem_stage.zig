@@ -1798,7 +1798,7 @@ test "mem_stage: tryProjectToMemTable zero-copy and filtered projection plus emp
     const filter_node: syntax.Predicate = .{ .comparison = .{
         .operand = .{ .column = "id" },
         .op = .GtEq,
-        .value = "1995",
+        .value = .{ .sql_int = "1995" },
     } };
     const sq_filt: syntax.Query = .{ .aggregate = false, .select = &proj_items, .filter = filter_node };
     try t.expect(try tryProjectToMemTable(&store, store.get("proj.parquet").?, "filt.parquet", .{
@@ -1813,7 +1813,7 @@ test "mem_stage: tryProjectToMemTable zero-copy and filtered projection plus emp
     const empty_filter: syntax.Predicate = .{ .comparison = .{
         .operand = .{ .column = "id" },
         .op = .Lt,
-        .value = "0",
+        .value = .{ .sql_int = "0" },
     } };
     const agg_calls = [_]syntax.Aggregate{
         .{ .func = .count, .arg = null, .where = null, .alias = "c", .default_name = "count(*)" },
@@ -1909,7 +1909,7 @@ test "mem_stage: string MIN/MAX winners and chunk scratch are charged to the led
     try t.expectEqual(baseline, store.budget.used.load(.monotonic));
 
     // A filter that keeps nothing still draws its per-chunk scratch from the ledger.
-    const none: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .Lt, .value = "0" } };
+    const none: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .Lt, .value = .{ .sql_int = "0" } } };
     const proj_items = [_]syntax.SelectItem{.{ .expr = .{ .column = "id" }, .alias = "id" }};
     const sq_f: syntax.Query = .{ .aggregate = false, .select = &proj_items, .filter = none };
     store.budget.peak.store(baseline, .monotonic);
@@ -2033,7 +2033,7 @@ test "mem_stage: tryProjectToMemTable returns columns and budget credit on every
         .{ .expr = .{ .column = "id" }, .alias = "id" },
         .{ .expr = .{ .column = "s" }, .alias = "s" },
     };
-    const ge0: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .GtEq, .value = "0" } };
+    const ge0: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .GtEq, .value = .{ .sql_int = "0" } } };
     const sq_filt: syntax.Query = .{ .aggregate = false, .select = &proj_items, .filter = ge0 };
     const sq_unfilt: syntax.Query = .{ .aggregate = false, .select = &proj_items };
 
@@ -2206,7 +2206,7 @@ test "mem_stage: FilterTask and ChunkWorker never write chunk_errs[0] when not o
     store.budget.limit = multi_base;
 
     const proj_items = [_]syntax.SelectItem{.{ .expr = .{ .column = "id" }, .alias = "id" }};
-    const ge0: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .GtEq, .value = "0" } };
+    const ge0: syntax.Predicate = .{ .comparison = .{ .operand = .{ .column = "id" }, .op = .GtEq, .value = .{ .sql_int = "0" } } };
     const sq_filt: syntax.Query = .{ .aggregate = false, .select = &proj_items, .filter = ge0 };
     try t.expect(!(try tryProjectToMemTable(&store, multi_tbl, "fail.parquet", .{
         .inputs = &.{"multi.parquet"},

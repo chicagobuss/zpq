@@ -2685,12 +2685,12 @@ test "sql_parser: WHERE compares two expressions in the plan; FILTER and CASE co
     // A column against a literal stays the leaf statistics prune, constant-first reversed to match.
     var plain = try parseSqlPlan(a, "SELECT count(*) AS n FROM 't' WHERE n > 1 + 1");
     defer plain.deinit(a);
-    try std.testing.expectEqualStrings("2", plain.syntax.?.filter.?.comparison.value);
+    try std.testing.expectEqualStrings("2", plain.syntax.?.filter.?.comparison.value.text());
     var rev = try parseSqlPlan(a, "SELECT count(*) AS n FROM 't' WHERE 3 < n");
     defer rev.deinit(a);
     try std.testing.expect(rev.syntax.?.filter.?.comparison.op == .Gt);
     try std.testing.expectEqualStrings("n", rev.syntax.?.filter.?.comparison.operand.column);
-    try std.testing.expectEqualStrings("3", rev.syntax.?.filter.?.comparison.value);
+    try std.testing.expectEqualStrings("3", rev.syntax.?.filter.?.comparison.value.text());
     for ([_][]const u8{
         "SELECT count(*) FILTER (WHERE s <> t) AS n FROM 't'",
         "SELECT CASE WHEN s = t THEN 1 ELSE 0 END AS k FROM 't'",
@@ -3111,7 +3111,7 @@ test "sql_parser reads unquoted true and false as boolean literals" {
     defer qual.deinit(a);
     try std.testing.expectEqualStrings("true", qual.syntax.?.keys.?[0].expr.column);
     try std.testing.expectEqualStrings("true", qual.syntax.?.filter.?.comparison.operand.column);
-    try std.testing.expectEqualStrings("FALSE", qual.syntax.?.filter.?.comparison.value);
+    try std.testing.expectEqual(syntax.Literal{ .sql_bool = false }, qual.syntax.?.filter.?.comparison.value);
 
     const star = try parseSqlPlan(a, "SELECT \"T\".* FROM 't' AS \"T\" WHERE t.a > 1");
     defer star.deinit(a);

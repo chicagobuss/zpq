@@ -556,7 +556,7 @@ fn planFacts(route: Route, p: sql_parser.ParsedQuery) Facts {
         .or_terms => if (f == .or_) f.or_.len -| 1 else 0,
         .and_terms => if (f == .and_) f.and_.len -| 1 else 0,
         .in_values => if (f == .in_list) f.in_list.values.len -| 1 else 0,
-        .folded => if (f == .comparison) (std.fmt.parseInt(usize, f.comparison.value, 10) catch 0) -| 1 else 0,
+        .folded => if (f == .comparison) (std.fmt.parseInt(usize, f.comparison.value.text(), 10) catch 0) -| 1 else 0,
         else => 0,
     } };
 }

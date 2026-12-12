@@ -398,8 +398,16 @@ pub fn intervalFilter(a: std.mem.Allocator, base: ?syntax.Predicate, key: []cons
     if (low != null and high != null and low.? > high.?) return error.AlignedJoinBadRange;
     var items: std.ArrayList(syntax.Predicate) = .empty;
     if (base) |p| try items.append(a, p);
-    if (low) |n| try items.append(a, .{ .comparison = .{ .operand = .{ .column = key }, .op = .GtEq, .value = try std.fmt.allocPrint(a, "{d}", .{n}) } });
-    if (high) |n| try items.append(a, .{ .comparison = .{ .operand = .{ .column = key }, .op = .LtEq, .value = try std.fmt.allocPrint(a, "{d}", .{n}) } });
+    if (low) |n| try items.append(a, .{ .comparison = .{
+        .operand = .{ .column = key },
+        .op = .GtEq,
+        .value = .{ .flag = try std.fmt.allocPrint(a, "{d}", .{n}) },
+    } });
+    if (high) |n| try items.append(a, .{ .comparison = .{
+        .operand = .{ .column = key },
+        .op = .LtEq,
+        .value = .{ .flag = try std.fmt.allocPrint(a, "{d}", .{n}) },
+    } });
     return if (items.items.len == 0) null else .{ .and_ = try items.toOwnedSlice(a) };
 }
 

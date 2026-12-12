@@ -1959,3 +1959,149 @@ test "UINT64 arithmetic in a filter returns Unsigned64Operand, matching SELECT" 
     try testing.expectError(error.Unsigned64Operand, bindSyntax(a, left_cmp, &file, null));
     try testing.expectError(error.Unsigned64Operand, bindSyntax(a, right_cmp, &file, null));
 }
+
+test "regression: syntax.Predicate.boolean binds resolved keyword column names without literal re-parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var meta = try synthFileMeta(a);
+    defer meta.deinit(a);
+    meta.schema.items[0].num_children.? += 2;
+    for ([_][]const u8{ "true", "false" }) |col_name| try meta.schema.append(a, .{
+        .type = .BOOLEAN,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = col_name,
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    const true_col: usize = 11;
+    const false_col: usize = 12;
+
+    // Structured SQL `.boolean` binds the BOOLEAN column directly, even when the resolved name is `true` or `false`.
+    for ([_]struct { name: []const u8, col: usize }{
+        .{ .name = "true", .col = true_col },
+        .{ .name = "\"true\"", .col = true_col },
+        .{ .name = "false", .col = false_col },
+        .{ .name = "\"false\"", .col = false_col },
+    }) |c| {
+        const f = try bindSyntax(a, .{ .boolean = c.name }, &meta, null);
+        try testing.expect(f == .boolean);
+        try testing.expectEqual(c.col, f.boolean.col_idx);
+        try testing.expectEqual(ast.Operator.Eq, f.boolean.op);
+        try testing.expectEqual(true, f.boolean.value);
+    }
+
+    // Raw `--filter` text still recognizes unquoted `true`/`false` as constant predicates, and quoted names as columns.
+    try testing.expect((try parse(a, "true", &meta, null)) == .expr);
+    try testing.expect((try parse(a, "false", &meta, null)) == .expr);
+    try testing.expect((try parseSyntax(a, "true")) == .expr_compare);
+    const quoted_raw = try parse(a, "\"true\"", &meta, null);
+    try testing.expect(quoted_raw == .boolean);
+    try testing.expectEqual(true_col, quoted_raw.boolean.col_idx);
+}
+
+test "regression: bindSyntax distinguishes flag literals from typed SQL literals on VARCHAR" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var meta = try synthFileMeta(a);
+    defer meta.deinit(a);
+
+    const op_s: syntax.Operand = .{ .column = "status" };
+    // SQL whole INT64 with = / <> binds as CAST(col AS BIGINT) op literal (`.expr`, never `.string` or `in_set`).
+    for ([_]struct { op: ast.Operator, tok: []const u8, want: i64 }{
+        .{ .op = .Eq, .tok = "2", .want = 2 },
+        .{ .op = .NotEq, .tok = "-2", .want = -2 },
+        .{ .op = .Eq, .tok = "+2", .want = 2 },
+        .{ .op = .Eq, .tok = "100000000007", .want = 100000000007 },
+        .{ .op = .Eq, .tok = "9223372036854775807", .want = std.math.maxInt(i64) },
+        .{ .op = .Eq, .tok = "-9223372036854775808", .want = std.math.minInt(i64) },
+    }) |c| {
+        const cmp: syntax.Predicate = .{
+            .comparison = .{ .operand = op_s, .op = c.op, .value = .{ .sql_int = c.tok } },
+        };
+        const f = try bindSyntax(a, cmp, &meta, null);
+        try testing.expect(f == .expr);
+        try testing.expectEqual(c.op, f.expr.op);
+        try testing.expect(f.expr.left.* == .call and f.expr.left.call.func == .cast_i64);
+        try testing.expectEqual(c.want, f.expr.right.literal.i64);
+    }
+    // SQL IN / NOT IN with whole INT64 (including mixed quoted strings): all leaves are `.expr`, no string `in_set`.
+    const mix_vals = [_]syntax.Literal{ .{ .sql_string = "'02'" }, .{ .sql_int = "2" }, .{ .sql_string = "'abc'" } };
+    const in_mix: syntax.Predicate = .{ .in_list = .{ .operand = op_s, .values = &mix_vals, .negate = false } };
+    const f_in = try bindSyntax(a, in_mix, &meta, null);
+    try testing.expect(f_in == .or_filter and f_in.or_filter.in_set == null);
+    try testing.expectEqual(@as(usize, 3), f_in.or_filter.children.len);
+    try testing.expectEqual(@as(i64, 2), f_in.or_filter.children[0].expr.right.literal.i64);
+    try testing.expectEqual(@as(i64, 2), f_in.or_filter.children[1].expr.right.literal.i64);
+    const rhs2 = f_in.or_filter.children[2].expr.right.*;
+    try testing.expect(rhs2 == .call and rhs2.call.func == .cast_i64);
+
+    // SQL order ops, BETWEEN, decimals, integers past INT64, booleans, and LIKE refuse with TypeMismatch.
+    for ([_]ast.Operator{ .Lt, .LtEq, .Gt, .GtEq }) |op| {
+        var diag: Diag = .{};
+        const cmp: syntax.Predicate = .{ .comparison = .{ .operand = op_s, .op = op, .value = .{ .sql_int = "2" } } };
+        try testing.expectError(error.TypeMismatch, bindSyntax(a, cmp, &meta, &diag));
+        try testing.expect(diag.detail == .type_mismatch);
+    }
+    const bad_lits = [_]syntax.Literal{
+        .{ .sql_number = "1.0" },                 .{ .sql_number = ".5" },
+        .{ .sql_number = "1e2" },                 .{ .sql_number = "1e400" },
+        .{ .sql_number = "9223372036854775808" }, .{ .sql_number = "-9223372036854775809" },
+        .{ .sql_bool = true },                    .{ .sql_bool = false },
+    };
+    for (bad_lits) |val| {
+        var diag: Diag = .{};
+        const cmp: syntax.Predicate = .{ .comparison = .{ .operand = op_s, .op = .Eq, .value = val } };
+        try testing.expectError(error.TypeMismatch, bindSyntax(a, cmp, &meta, &diag));
+        try testing.expect(diag.detail == .type_mismatch);
+    }
+    const dec_vals = [_]syntax.Literal{ .{ .sql_int = "2" }, .{ .sql_number = "1.5" } };
+    try testing.expectError(
+        error.TypeMismatch,
+        bindSyntax(a, .{ .in_list = .{ .operand = op_s, .values = &dec_vals, .negate = false } }, &meta, null),
+    );
+    const big_vals = [_]syntax.Literal{ .{ .sql_int = "2" }, .{ .sql_number = "9223372036854775808" } };
+    try testing.expectError(
+        error.TypeMismatch,
+        bindSyntax(a, .{ .in_list = .{ .operand = op_s, .values = &big_vals, .negate = false } }, &meta, null),
+    );
+    const btw_bad: syntax.Predicate = .{
+        .between = .{ .operand = op_s, .low = .{ .sql_int = "1" }, .high = .{ .sql_int = "3" }, .negate = false },
+    };
+    try testing.expectError(error.TypeMismatch, bindSyntax(a, btw_bad, &meta, null));
+    const like_bad: syntax.Predicate = .{
+        .like = .{ .column = "status", .pattern = .{ .sql_int = "2" }, .negate = false },
+    };
+    try testing.expectError(error.TypeMismatch, bindSyntax(a, like_bad, &meta, null));
+
+    // SQL quoted strings and NULL still bind as string / unknown through bindSyntax.
+    const quoted_cmp: syntax.Predicate = .{
+        .comparison = .{ .operand = op_s, .op = .Eq, .value = .{ .sql_string = "'02'" } },
+    };
+    try testing.expectEqualStrings("02", (try bindSyntax(a, quoted_cmp, &meta, null)).string.value);
+    const nul_cmp: syntax.Predicate = .{ .comparison = .{ .operand = op_s, .op = .Eq, .value = .sql_null } };
+    const nul = try bindSyntax(a, nul_cmp, &meta, null);
+    try testing.expect(nul == .or_filter and nul.or_filter.children.len == 0);
+
+    // Raw `--filter` text stays identical locally (`parse`) AND through split `parseSyntax -> bindSyntax` (fan-out).
+    for ([_][]const u8{
+        "status = 02",
+        "status <> 02",
+        "status = 2",
+        "status = true",
+        "status = '02'",
+        "status IN (02, 2, true, '02')",
+        "status NOT IN (02, 2, true, '02')",
+    }) |expr| {
+        const direct = try parse(a, expr, &meta, null);
+        const pred = try parseSyntax(a, expr);
+        const split = try bindSyntax(a, pred, &meta, null);
+        try testing.expect(ast.eql(direct, split));
+    }
+    try testing.expectEqualStrings("02", (try bindSyntax(a, try parseSyntax(a, "status = 02"), &meta, null)).string.value);
+    try testing.expectEqualStrings("true", (try bindSyntax(a, try parseSyntax(a, "status = true"), &meta, null)).string.value);
+}

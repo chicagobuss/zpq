@@ -1,4 +1,4 @@
-"""Parquet fixtures for sql_front_fixes.json (FLOAT16 multi-row-group files)."""
+"""Parquet fixtures for sql_front_fixes.json (FLOAT16 and VARCHAR account-ID files)."""
 import sys
 from pathlib import Path
 
@@ -33,11 +33,30 @@ def write_f16(path: Path, with_nan: bool) -> None:
         }))
 
 
+def write_acct(path: Path, use_dictionary: bool) -> None:
+    # RG 0 holds '0100000000007' whose lexical max ('0100000000007') is below '100000000007';
+    # any lexical stats, dictionary or page-index pruning on the text form would drop it.
+    rg0 = ["0100000000007", "0100000000001", "0100000000002", None] * 25
+    rg1 = ["100000000007", "100000000001", "100000000008", " 100000000007"] * 25
+    rg2 = ["200000000001", "200000000002", "100000000007.0", None] * 25
+    tbl = pa.table({"acct": pa.array(rg0 + rg1 + rg2, type=pa.string())})
+    pq.write_table(
+        tbl,
+        path,
+        row_group_size=100,
+        use_dictionary=use_dictionary,
+        write_statistics=True,
+        write_page_index=True,
+    )
+
+
 def main() -> None:
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: prepare_sqlfront.py F16_CLEAN F16_NAN")
+    if len(sys.argv) != 5:
+        raise SystemExit("usage: prepare_sqlfront.py F16_CLEAN F16_NAN ACCT_DICT ACCT_PLAIN")
     write_f16(Path(sys.argv[1]), with_nan=False)
     write_f16(Path(sys.argv[2]), with_nan=True)
+    write_acct(Path(sys.argv[3]), use_dictionary=True)
+    write_acct(Path(sys.argv[4]), use_dictionary=False)
 
 
 if __name__ == "__main__":

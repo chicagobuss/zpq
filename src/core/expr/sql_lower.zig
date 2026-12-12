@@ -385,15 +385,23 @@ pub const Lower = struct {
     /// Only a standalone literal is spelled for the shared exact/temporal value converters; no query is rebuilt. A
     /// constant (`CAST('1998-09-02' AS date)`, `0.06 - 0.01`) is folded to the literal it equals first, a typed one
     /// spelled `DATE '..'` so the filter binder compares it with the column's own kind.
-    fn literal(self: *Lower, node: *const c.LpNode) ![]const u8 {
+    fn literal(self: *Lower, node: *const c.LpNode) !syntax.Literal {
         return (try self.literalOrNull(node)) orelse error.BadValue;
+    }
+
+    fn sqlIntOrNumber(text: []const u8) syntax.Literal {
+        return if (std.fmt.parseInt(i64, text, 10)) |_| .{ .sql_int = text } else |_| .{ .sql_number = text };
     }
 
     /// `literal`, or null for a constant DuckDB makes NULL (`TRY_CAST('2024-13-01' AS DATE)`), which no filter literal
     /// spells: a comparison binds that side as the expression it is instead.
-    fn literalOrNull(self: *Lower, node: *const c.LpNode) !?[]const u8 {
+    fn literalOrNull(self: *Lower, node: *const c.LpNode) !?syntax.Literal {
         switch (node.kind) {
-            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BOOL => {},
+            c.LP_EXPR_LITERAL_NULL => return .sql_null,
+            c.LP_EXPR_LITERAL_BOOL => return .{
+                .sql_bool = std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true"),
+            },
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING => {},
             c.LP_EXPR_UNARY_OP => {
                 if (node.u.unary.op != c.LP_UOP_MINUS and node.u.unary.op != c.LP_UOP_PLUS) return error.BadValue;
                 const value: *const c.LpNode = node.u.unary.operand orelse return error.BadValue;
@@ -404,7 +412,17 @@ pub const Lower = struct {
         }
         const value = c.lp_ast_to_sql(@constCast(node), self.lp_arena);
         if (value == null) return error.UnparseError;
-        return try self.copy(std.mem.span(value));
+        const text = try self.copy(std.mem.span(value));
+        return switch (node.kind) {
+            c.LP_EXPR_LITERAL_STRING => .{ .sql_string = text },
+            c.LP_EXPR_LITERAL_FLOAT => .{ .sql_number = text },
+            c.LP_EXPR_LITERAL_INT => sqlIntOrNumber(text),
+            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand.*.kind == c.LP_EXPR_LITERAL_INT)
+                sqlIntOrNumber(text)
+            else
+                .{ .sql_number = text },
+            else => unreachable,
+        };
     }
 
     /// An integer constant's DuckDB type: INTEGER, BIGINT or HUGEINT.
@@ -605,20 +623,31 @@ pub const Lower = struct {
         return .{ .typed_dec = at_scale };
     }
 
-    fn folded(self: *Lower, node: *const c.LpNode) !?[]const u8 {
+    fn folded(self: *Lower, node: *const c.LpNode) !?syntax.Literal {
         const value = self.constant(node) catch |err| switch (err) {
             error.NullConstant => return null,
             error.BadValue, error.OutOfMemory => |e| return e,
         };
-        return try switch (value) {
-            .int => |i| std.fmt.allocPrint(self.arena, "{d}", .{i.v}),
-            .dec => |d| d.format(self.arena),
+        return switch (value) {
+            .int => |i| blk: {
+                const text = try std.fmt.allocPrint(self.arena, "{d}", .{i.v});
+                break :blk if (std.math.cast(i64, i.v) != null) .{ .sql_int = text } else .{ .sql_number = text };
+            },
+            .dec => |d| .{ .sql_number = try d.format(self.arena) },
             .typed_dec => |d| blk: {
                 const text = try d.format(self.arena);
-                break :blk std.fmt.allocPrint(self.arena, "DECIMAL '{s}'", .{text});
+                break :blk .{ .sql_typed = try std.fmt.allocPrint(self.arena, "DECIMAL '{s}'", .{text}) };
             },
-            .date => |m| std.fmt.allocPrint(self.arena, "DATE '{s}'", .{try lits.formatDate(self.arena, m.days)}),
-            .timestamp => |m| std.fmt.allocPrint(self.arena, "TIMESTAMP '{s}'", .{try lits.formatTimestamp(self.arena, m)}),
+            .date => |m| .{ .sql_typed = try std.fmt.allocPrint(
+                self.arena,
+                "DATE '{s}'",
+                .{try lits.formatDate(self.arena, m.days)},
+            ) },
+            .timestamp => |m| .{ .sql_typed = try std.fmt.allocPrint(
+                self.arena,
+                "TIMESTAMP '{s}'",
+                .{try lits.formatTimestamp(self.arena, m)},
+            ) },
             .text => error.BadValue,
         };
     }
@@ -664,7 +693,7 @@ pub const Lower = struct {
                         fold = true;
                     }
                     const pattern = try self.literal(right);
-                    if (filters.typedLiteral(pattern) != null) return error.BadValue;
+                    if (pattern == .sql_typed) return error.BadValue;
                     break :blk .{ .like = .{ .column = try self.name(left), .pattern = pattern, .negate = false, .fold = fold } };
                 }
                 const op: filter.Operator = switch (b.op) {
@@ -715,15 +744,18 @@ pub const Lower = struct {
             },
             c.LP_EXPR_IN => blk: {
                 const list = node.u.in;
-                const values = try self.arena.alloc([]const u8, @intCast(list.values.count));
+                const values = try self.arena.alloc(syntax.Literal, @intCast(list.values.count));
                 for (values, 0..) |*out, i| {
                     const member = list.values.items[i] orelse return error.BadValue;
                     // A member that is no literal (arithmetic on an exponent literal, or one past what an integer column
                     // compares exactly): the list is its comparisons.
-                    const text = (try self.literalOrNull(member)) orelse
+                    const lit = (try self.literalOrNull(member)) orelse
                         break :blk try self.comparisons(list.expr orelse return error.BadOperator, list.values, list.is_not != 0, depth);
-                    if (beyondExactDouble(text)) break :blk try self.comparisons(list.expr orelse return error.BadOperator, list.values, list.is_not != 0, depth);
-                    out.* = text;
+                    if (beyondExactDouble(lit)) {
+                        const target = list.expr orelse return error.BadOperator;
+                        break :blk try self.comparisons(target, list.values, list.is_not != 0, depth);
+                    }
+                    out.* = lit;
                 }
                 break :blk .{ .in_list = .{ .operand = try self.operand(list.expr orelse return error.BadOperator), .values = values, .negate = list.is_not != 0 } };
             },
@@ -756,10 +788,14 @@ pub const Lower = struct {
         };
     }
 
-    /// Whether `value` is a float literal with an exponent of 2^53 or more: a 64-bit column's comparison with it is not
+    /// Whether `lit` is a float literal with an exponent of 2^53 or more: a 64-bit column's comparison with it is not
     /// the exact one a leaf makes, as the column converts to DOUBLE and rounds there, so DuckDB's answer is the
     /// expression's (`filter/parser.zig integerLiteral` refuses it).
-    fn beyondExactDouble(value: []const u8) bool {
+    fn beyondExactDouble(lit: syntax.Literal) bool {
+        const value = switch (lit) {
+            .sql_number => |s| s,
+            else => return false,
+        };
         if (std.mem.indexOfAny(u8, value, "eE") == null) return false;
         const d = std.fmt.parseFloat(f64, value) catch return false;
         return std.math.isFinite(d) and @abs(d) >= 9007199254740992.0;
@@ -832,7 +868,7 @@ fn foldedFirst(a: std.mem.Allocator, lp_arena: *c.arena_t, text: [:0]const u8) !
     if (stmts == null) return error.SqlParseError;
     const item = stmts.*.items[0].*.u.select.result_columns.items[0];
     var lower: Lower = .{ .arena = a, .lp_arena = lp_arena };
-    return lower.folded(item.*.u.result_column.expr);
+    return if (try lower.folded(item.*.u.result_column.expr)) |lit| lit.text() else null;
 }
 
 test "binary spine lowering preserves depth boundary and operand order" {

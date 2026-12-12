@@ -708,7 +708,7 @@ test "bound frontend: a resolved join travels with the worker plan" {
     const customer: syntax.Build = .{ .path = "customer.parquet", .key = "c_custkey", .filter = .{ .comparison = .{
         .operand = .{ .column = "c_mktsegment" },
         .op = .Eq,
-        .value = "'BUILDING'",
+        .value = .{ .sql_string = "'BUILDING'" },
     } } };
     const query: syntax.Query = .{
         .aggregate = true,
@@ -731,7 +731,7 @@ test "bound frontend: a resolved join travels with the worker plan" {
     try std.testing.expectEqualStrings("orders.parquet", j.build.path);
     try std.testing.expectEqual(@as(usize, 2), j.build.columns.len);
     try std.testing.expectEqualStrings("o_custkey", j.build.semis[0].fk);
-    try std.testing.expectEqualStrings("'BUILDING'", j.build.semis[0].build.filter.?.comparison.value);
+    try std.testing.expectEqualStrings("'BUILDING'", j.build.semis[0].build.filter.?.comparison.value.text());
     // The bound source carries it to the engine, which reads the builds before anything binds.
     try std.testing.expect(@import("syntax_plan.zig").source(&back).join != null);
 }

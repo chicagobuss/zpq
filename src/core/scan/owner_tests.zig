@@ -3684,3 +3684,253 @@ test "DISTINCT mixed string argument replays on a late PLAIN row group without e
         try testing.expectEqual(want_ledger.used.load(.monotonic), ledger.used.load(.monotonic));
     }
 }
+
+fn multiDistinctFixture(a: std.mem.Allocator) !struct { bytes: []u8, meta: schema.FileMetaData } {
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const n = 1024;
+    const k = try a.alloc(i64, n);
+    const x = try a.alloc(i64, n);
+    const y = try a.alloc(i64, n);
+    const kd = try a.alloc(u32, n);
+    const xd = try a.alloc(u32, n);
+    const yd = try a.alloc(u32, n);
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = k, .def_levels = kd, .max_def = 1 } } },
+        .{ .name = "x", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = x, .def_levels = xd, .max_def = 1 } } },
+        .{ .name = "y", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = y, .def_levels = yd, .max_def = 1 } } },
+    };
+    for (0..4) |rg| {
+        for (0..n) |i| {
+            const row = rg * n + i;
+            k[i] = @intCast((row * 37) % 2503);
+            x[i] = @intCast((row * 131 + 7) % 509);
+            y[i] = @intCast((row * 257 + 19) % 701);
+            kd[i] = @intFromBool(row % 97 != 0);
+            xd[i] = @intFromBool(row % 19 != 0);
+            yd[i] = @intFromBool(row % 23 != 0);
+        }
+        try file.append(&cols, n, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols);
+    const bytes = try a.dupe(u8, sink.buffer.items);
+    return .{ .bytes = bytes, .meta = try metadata.open(a, bytes) };
+}
+
+test "DISTINCT multi-distinct answers over a ReleasingScanWindow" {
+    const gpa = testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const f = try multiDistinctFixture(held.allocator());
+    for ([_]usize{ 1, 4 }) |workers| {
+        var trial = std.heap.ArenaAllocator.init(gpa);
+        defer trial.deinit();
+        const ta = trial.allocator();
+        var args: MultiAggArgs = .{
+            .inputs = &.{.{ .name = "multi-releasing", .bytes = f.bytes }},
+            .metas = &.{f.meta},
+            .group_by = "k",
+            .aggregate = "count(DISTINCT x) AS d,count(DISTINCT y) AS e",
+            .integer_records = false,
+            .distinct_pairs = .off,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .byte_records = false,
+            .msd_records = false,
+            .dense = false,
+            .integer_records_min_rows = 1,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .decode_batch_rows = 64,
+            .max_memory = 512 << 20,
+            .result_order = .{ .keys = &.{ .{ .column = 2, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 10 },
+        };
+        var want = try runMultiAggregate(gpa, ta, args);
+        defer want.deinit(gpa);
+        try want.output.applyResultOrder(gpa, args.result_order);
+        var window: ReleasingScanWindow = .{ .bytes = try ta.dupe(u8, f.bytes), .meta = &f.meta };
+        window.completed = try ta.alloc(std.atomic.Value(usize), f.meta.row_groups.items.len);
+        for (window.completed.?) |*c| c.* = .init(0);
+        const input = window.input(f.bytes);
+        args.inputs = (&input)[0..1];
+        args.start_reads = .{ .ctx = &window, .start = ReleasingScanWindow.start, .abandon = ReleasingScanWindow.abandon };
+        args.integer_records = true;
+        args.distinct_pairs = .auto;
+        const ex = try explainAggregate(gpa, ta, args);
+        try testing.expect(ex.record_path != null and ex.record_path.?.layout == .pair_distinct);
+        var got = try runMultiAggregate(gpa, ta, args);
+        defer got.deinit(gpa);
+        try got.output.applyResultOrder(gpa, args.result_order);
+        try testing.expect(pairAnswered(got));
+        try testing.expect(window.releases.load(.monotonic) > 0);
+        try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+    }
+}
+
+test "DISTINCT multi-distinct replays cleanly without -j1 retry on pass-1 late PLAIN without encoding_stats" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 2048;
+    const k0 = try a.alloc(i64, n);
+    const k1 = try a.alloc(i64, n);
+    const x0 = try a.alloc(i64, n);
+    const x1 = try a.alloc(i64, n);
+    const kd0 = try a.alloc(u32, n);
+    const kd1 = try a.alloc(u32, n);
+    const xd0 = try a.alloc(u32, n);
+    const xd1 = try a.alloc(u32, n);
+    const s0 = try a.alloc([]const u8, n);
+    const s1 = try a.alloc([]const u8, n);
+    const sd0 = try a.alloc(u32, n);
+    const sd1 = try a.alloc(u32, n);
+    var dict_vals: [23][]const u8 = undefined;
+    for (&dict_vals, 0..) |*v, i| v.* = try std.fmt.allocPrint(a, "m{d:0>3}", .{i});
+    for (0..n) |i| {
+        k0[i] = @intCast((i % 1500) * 100);
+        k1[i] = @intCast(((i + 7) % 1500) * 100);
+        x0[i] = @intCast((i * 31) % 401);
+        x1[i] = @intCast(((i + 5) * 31) % 401);
+        kd0[i] = @intFromBool(i % 97 != 0);
+        kd1[i] = @intFromBool(i % 89 != 0);
+        xd0[i] = @intFromBool(i % 23 != 0);
+        xd1[i] = @intFromBool(i % 29 != 0);
+        s0[i] = if (i % 53 == 0) "" else dict_vals[i % dict_vals.len];
+        sd0[i] = @intFromBool(i % 17 != 0);
+        s1[i] = if (i % 11 == 0) dict_vals[i % dict_vals.len] else try std.fmt.allocPrint(a, "plain-row-{d:0>5}", .{i});
+        sd1[i] = @intFromBool(i % 19 != 0);
+    }
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = k0, .def_levels = kd0, .max_def = 1 } } },
+        .{ .name = "x", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = x0, .def_levels = xd0, .max_def = 1 } } },
+        .{ .name = "sa", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s0, .def_levels = sd0, .max_def = 1 } } },
+    };
+    try file.append(&cols, n, .SNAPPY, .{}, .{});
+    cols[0].col = .{ .i64 = .{ .values = k1, .def_levels = kd1, .max_def = 1 } };
+    cols[1].col = .{ .i64 = .{ .values = x1, .def_levels = xd1, .max_def = 1 } };
+    cols[2].col = .{ .string = .{ .values = s1, .def_levels = sd1, .max_def = 1 } };
+    try file.append(&cols, n, .SNAPPY, .{}, .{});
+    _ = try file.finish(&cols);
+
+    var meta = try metadata.open(a, sink.buffer.items);
+    const cm0 = meta.row_groups.items[0].columns.items[2].meta_data.?;
+    const cm1 = &meta.row_groups.items[1].columns.items[2].meta_data.?;
+    try testing.expect(cm0.dictionary_page_offset != null);
+    try testing.expectEqual(@as(?i64, null), cm1.dictionary_page_offset);
+    const d0_off: usize = @intCast(cm0.dictionary_page_offset.?);
+    const d0_len: usize = @intCast(cm0.data_page_offset - cm0.dictionary_page_offset.?);
+    const p1_off: usize = @intCast(cm1.data_page_offset);
+    const p1_len: usize = @intCast(cm1.total_compressed_size);
+    var stitched: std.ArrayList(u8) = .empty;
+    try stitched.appendSlice(a, sink.buffer.items);
+    const stitched_dict = stitched.items.len;
+    try stitched.appendSlice(a, sink.buffer.items[d0_off..][0..d0_len]);
+    const stitched_data = stitched.items.len;
+    try stitched.appendSlice(a, sink.buffer.items[p1_off..][0..p1_len]);
+    cm1.dictionary_page_offset = @intCast(stitched_dict);
+    cm1.data_page_offset = @intCast(stitched_data);
+    cm1.total_compressed_size = @intCast(d0_len + p1_len);
+    cm1.encoding_stats = null;
+    meta.row_groups.items[1].columns.items[2].file_offset = @intCast(stitched_dict);
+
+    const base: MultiAggArgs = .{
+        .inputs = &.{.{ .name = "multi-replay", .bytes = stitched.items }},
+        .metas = &.{meta},
+        .aggregate = "count(DISTINCT x) AS dx,count(DISTINCT sa) AS ds",
+        .group_by = "k",
+        .distinct_pairs = .off,
+        .integer_records_min_rows = 1,
+        .min_bytes_per_worker = 1,
+        .max_memory = 256 << 20,
+        .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
+    };
+    var want = try runMultiAggregate(gpa, a, base);
+    defer want.deinit(gpa);
+    try want.output.applyResultOrder(gpa, base.result_order);
+
+    for ([_]usize{ 1, 4 }) |jobs| {
+        var want_ledger: core_memory.SharedBudget = .{ .limit = base.max_memory };
+        var ref_args = base;
+        ref_args.parallelism = jobs;
+        ref_args.ledger = &want_ledger;
+        {
+            var ref = try runMultiAggregate(gpa, a, ref_args);
+            defer ref.deinit(gpa);
+        }
+        var ledger: core_memory.SharedBudget = .{ .limit = base.max_memory };
+        var taken: std.EnumSet(FastPath) = .{};
+        var args = base;
+        args.distinct_pairs = .auto;
+        args.parallelism = jobs;
+        args.ledger = &ledger;
+        args.taken = &taken;
+        const ex = try explainAggregate(gpa, a, args);
+        try testing.expect(ex.record_path != null and ex.record_path.?.layout == .pair_distinct);
+        {
+            var got = try runMultiAggregate(gpa, a, args);
+            defer got.deinit(gpa);
+            try testing.expect(!pairAnswered(got));
+            try testing.expect(!taken.contains(.decode_memory));
+            try got.output.applyResultOrder(gpa, args.result_order);
+            try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+        }
+        try testing.expectEqual(want_ledger.used.load(.monotonic), ledger.used.load(.monotonic));
+    }
+}
+
+test "DISTINCT multi-distinct LIMIT 0 and k > rows/64 guards" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try multiDistinctFixture(a);
+    const base: MultiAggArgs = .{
+        .inputs = &.{.{ .name = "multi-guards", .bytes = f.bytes }},
+        .metas = &.{f.meta},
+        .group_by = "k",
+        .aggregate = "count(DISTINCT x) AS d,count(DISTINCT y) AS e",
+        .distinct_pairs = .auto,
+        .integer_records_min_rows = 1,
+        .min_bytes_per_worker = 1,
+        .parallelism = 4,
+        .max_memory = 256 << 20,
+    };
+    var lim0 = base;
+    lim0.result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 0 };
+    var lim1 = base;
+    lim1.result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 1 };
+    const ex0 = try explainAggregate(gpa, a, lim0);
+    const ex1 = try explainAggregate(gpa, a, lim1);
+    try testing.expect(ex0.record_path != null and ex0.record_path.?.layout == .pair_distinct);
+    try testing.expect(ex1.record_path != null and ex1.record_path.?.layout == .pair_distinct);
+    try testing.expect(ex0.record_path.?.reservation <= ex1.record_path.?.reservation);
+    var got0 = try runMultiAggregate(gpa, a, lim0);
+    defer got0.deinit(gpa);
+    try testing.expect(pairAnswered(got0));
+    try got0.output.applyResultOrder(gpa, lim0.result_order);
+    try testing.expectEqual(@as(usize, 0), got0.output.group_rows.?.len);
+
+    // k = 200 > 4096 / 64 = 64 falls to uncut even on single distinct-count DESC order.
+    var big_k = base;
+    big_k.result_order = .{ .keys = &.{ .{ .column = 2, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 200 };
+    const ex_big = try explainAggregate(gpa, a, big_k);
+    const ex_uncut = try explainAggregate(gpa, a, base);
+    try testing.expect(ex_big.record_path != null and ex_big.record_path.?.layout == .pair_distinct);
+    try testing.expect(ex_uncut.record_path != null and ex_uncut.record_path.?.layout == .pair_distinct);
+    try testing.expectEqual(ex_uncut.record_path.?.reservation, ex_big.record_path.?.reservation);
+    var want_big_args = big_k;
+    want_big_args.distinct_pairs = .off;
+    var want_big = try runMultiAggregate(gpa, a, want_big_args);
+    defer want_big.deinit(gpa);
+    try want_big.output.applyResultOrder(gpa, big_k.result_order);
+    var got_big = try runMultiAggregate(gpa, a, big_k);
+    defer got_big.deinit(gpa);
+    try testing.expect(pairAnswered(got_big));
+    try got_big.output.applyResultOrder(gpa, big_k.result_order);
+    try testing.expectEqualDeep(want_big.output.group_rows, got_big.output.group_rows);
+}

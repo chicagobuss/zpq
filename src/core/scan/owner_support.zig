@@ -95,19 +95,23 @@ pub fn pairRawIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: 
     return key_pack.Plan.initFields(gpa, axes, null, fields);
 }
 
-pub fn pairMixedIdentity(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    metas: []const schema.FileMetaData,
-    axes: []const expr_ast.Expr,
-    scan_all: bool,
-    files: []const ndv.File,
-    workers: usize,
-    max_memory: usize,
-    identity_limit: usize,
-    allow_coded: bool,
-    domain: *?agg_dense.Domain,
-) !?key_pack.Plan {
+const placeholder_axis: agg_dense.Axis = .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 };
+
+/// Retained GROUP BY key fields and (when any key is coded) shared dictionary axes reused across passes.
+pub const PairKeyBasis = struct {
+    fields: []key_pack.RawField,
+    coded: u64 = 0,
+    domain: ?agg_dense.Domain = null,
+    pub fn deinit(b: *PairKeyBasis, gpa: std.mem.Allocator) void {
+        if (b.domain) |*d| d.deinit(gpa);
+        b.domain = null;
+    }
+    pub fn retainedBytes(b: *const PairKeyBasis) usize {
+        return if (b.domain) |d| d.bytes else 0;
+    }
+};
+
+pub fn initPairKeyBasis(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: []const schema.FileMetaData, axes: []const expr_ast.Expr, scan_all: bool, files: []const ndv.File, workers: usize, max_memory: usize, identity_limit: usize, allow_coded: bool) !?PairKeyBasis {
     if (axes.len == 0 or axes.len > 64) return null;
     const fields = try arena.alloc(key_pack.RawField, axes.len);
     var coded: u64 = 0;
@@ -125,7 +129,7 @@ pub fn pairMixedIdentity(
         if (key.expr_type != .i64 or (key.physical_type != .INT32 and key.physical_type != .INT64)) return null;
         field.* = rawIntegerField(metas, key, scan_all);
     }
-    if (coded == 0) return key_pack.Plan.initFields(gpa, axes, null, fields);
+    if (coded == 0) return .{ .fields = fields };
     var min_bits: usize = 0;
     for (fields) |f| min_bits +|= @as(usize, f.bits) + 1;
     if (min_bits > key_pack.max_bits) return null;
@@ -146,18 +150,51 @@ pub fn pairMixedIdentity(
             slot.* = kept.axes[si];
             si += 1;
             const n = slot.len();
-            const bits: u7 = if (n <= 1) 1 else @intCast(std.math.log2_int_ceil(usize, n));
-            field.* = .{ .bits = bits, .signed = false };
-        } else {
-            slot.* = .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 };
-        }
+            field.* = .{ .bits = if (n <= 1) 1 else @intCast(std.math.log2_int_ceil(usize, n)), .signed = false };
+        } else slot.* = placeholder_axis;
     }
     gpa.free(kept.axes);
-    domain.* = .{
-        .axes = full,
-        .bytes = kept.bytes +| (axes.len - n_coded) *| @sizeOf(agg_dense.Axis),
-    };
-    return key_pack.Plan.initMixed(gpa, axes, &domain.*.?, fields, coded);
+    return .{ .fields = fields, .coded = coded, .domain = .{ .axes = full, .bytes = kept.bytes +| (axes.len - n_coded) *| @sizeOf(agg_dense.Axis) } };
+}
+
+pub fn pairMixedIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: []const schema.FileMetaData, axes: []const expr_ast.Expr, scan_all: bool, files: []const ndv.File, workers: usize, max_memory: usize, identity_limit: usize, allow_coded: bool, domain: *?agg_dense.Domain) !?key_pack.Plan {
+    const basis = (try initPairKeyBasis(gpa, arena, metas, axes, scan_all, files, workers, max_memory, identity_limit, allow_coded)) orelse return null;
+    if (basis.coded == 0) return key_pack.Plan.initFields(gpa, axes, null, basis.fields);
+    domain.* = basis.domain;
+    return key_pack.Plan.initMixed(gpa, axes, &domain.*.?, basis.fields, basis.coded);
+}
+
+/// Build one pass's `(keys..., arg)` identity reusing `basis`'s key fields and coded string key IDs.
+/// `arg_axis` takes sole ownership of any retained string argument axis; `pass_domain` borrows `arena` memory.
+pub fn initPairPassIdentity(gpa: std.mem.Allocator, arena: std.mem.Allocator, metas: []const schema.FileMetaData, keys: []const expr_ast.Expr, basis: *const PairKeyBasis, arg: expr_ast.Expr, scan_all: bool, files: []const ndv.File, workers: usize, max_memory: usize, identity_limit: usize, allow_coded: bool, arg_axis: *?agg_dense.Axis, pass_domain: *?agg_dense.Domain) !?key_pack.Plan {
+    if (keys.len == 0 or keys.len >= 64 or basis.fields.len != keys.len or arg != .col_ref) return null;
+    const axes = try arena.alloc(expr_ast.Expr, keys.len + 1);
+    @memcpy(axes[0..keys.len], keys);
+    axes[keys.len] = arg;
+    const fields = try arena.alloc(key_pack.RawField, keys.len + 1);
+    @memcpy(fields[0..keys.len], basis.fields);
+    var coded = basis.coded;
+    const ref = arg.col_ref;
+    if (ref.expr_type == .str and (ref.physical_type == .BYTE_ARRAY or ref.physical_type == .FIXED_LEN_BYTE_ARRAY)) {
+        if (!allow_coded) return null;
+        var min_bits: usize = 2;
+        for (basis.fields) |f| min_bits +|= @as(usize, f.bits) + 1;
+        if (min_bits > key_pack.max_bits) return null;
+        const kept = (try ndv.retainIdentity(gpa, arena, files, metas, &.{arg}, workers, max_memory, identity_limit)) orelse return null;
+        arg_axis.* = kept.axes[0];
+        gpa.free(kept.axes);
+        coded |= @as(u64, 1) << @intCast(keys.len);
+        const n = arg_axis.*.?.len();
+        fields[keys.len] = .{ .bits = if (n <= 1) 1 else @intCast(std.math.log2_int_ceil(usize, n)), .signed = false };
+    } else if (ref.expr_type == .i64 and (ref.physical_type == .INT32 or ref.physical_type == .INT64)) {
+        fields[keys.len] = rawIntegerField(metas, ref, scan_all);
+    } else return null;
+    if (coded == 0) return key_pack.Plan.initFields(gpa, axes, null, fields);
+    const dom_axes = try arena.alloc(agg_dense.Axis, keys.len + 1);
+    if (basis.domain) |d| @memcpy(dom_axes[0..keys.len], d.axes) else @memset(dom_axes[0..keys.len], placeholder_axis);
+    dom_axes[keys.len] = arg_axis.* orelse placeholder_axis;
+    pass_domain.* = .{ .axes = dom_axes, .bytes = basis.retainedBytes() +| (if (arg_axis.*) |ax| ax.bytes else 0) };
+    return key_pack.Plan.initMixed(gpa, axes, &pass_domain.*.?, fields, coded);
 }
 
 pub fn outputNamesBytes(outputs: []const BoundOutputColumn) usize {
@@ -284,4 +321,74 @@ test "sparse owner identity prefers raw numeric words but retains narrower coded
     };
     try Trial.run(testing.allocator);
     try testing.checkAllAllocationFailures(testing.allocator, Trial.run, .{});
+}
+
+test "DISTINCT PairKeyBasis shares coded string key IDs identically across multi-DISTINCT passes" {
+    const metadata = @import("../parquet/metadata.zig");
+    const consumer = @import("../consumer.zig");
+    var setup_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const n = 256;
+    const k = try sa.alloc(i64, n);
+    const ks = try sa.alloc([]const u8, n);
+    const x = try sa.alloc(i64, n);
+    const str_arg = try sa.alloc([]const u8, n);
+    var key_vals: [11][]const u8 = undefined;
+    for (&key_vals, 0..) |*v, i| v.* = try std.fmt.allocPrint(sa, "k{d:0>2}", .{i});
+    var arg_vals: [7][]const u8 = undefined;
+    for (&arg_vals, 0..) |*v, i| v.* = try std.fmt.allocPrint(sa, "a{d:0>2}", .{i});
+    for (0..n) |i| {
+        k[i] = @intCast(i % 19);
+        ks[i] = key_vals[i % key_vals.len];
+        x[i] = @intCast(i % 31);
+        str_arg[i] = arg_vals[i % arg_vals.len];
+    }
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = sa };
+    var file = try consumer.AggregateFile.init(sa, sink.sink());
+    defer file.deinit();
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+        .{ .name = "ks", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = ks } } },
+        .{ .name = "x", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = x } } },
+        .{ .name = "sa", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = str_arg } } },
+    };
+    try file.append(&cols, n, .SNAPPY, .{}, .{});
+    _ = try file.finish(&cols);
+    const bytes = try sa.dupe(u8, sink.buffer.items);
+    const meta = try metadata.open(sa, bytes);
+    const metas = [_]schema.FileMetaData{meta};
+    const files = [_]ndv.File{.{ .bytes = bytes, .local = true }};
+    const keys = [_]expr_ast.Expr{
+        .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } },
+        .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } },
+    };
+    const arg0: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    const arg1: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+
+    const Trial = struct {
+        fn run(a: std.mem.Allocator, ms: []const schema.FileMetaData, fs: []const ndv.File, ks_in: []const expr_ast.Expr, a0: expr_ast.Expr, a1: expr_ast.Expr) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            var basis = (try initPairKeyBasis(a, aa, ms, ks_in, false, fs, 1, 64 << 20, 1024, true)) orelse return error.OutOfMemory;
+            defer basis.deinit(a);
+            var ax0: ?agg_dense.Axis = null;
+            defer if (ax0) |*ax| ax.deinit(a);
+            var ax1: ?agg_dense.Axis = null;
+            defer if (ax1) |*ax| ax.deinit(a);
+            var d0: ?agg_dense.Domain = null;
+            var d1: ?agg_dense.Domain = null;
+            var p0 = (try initPairPassIdentity(a, aa, ms, ks_in, &basis, a0, false, fs, 1, 64 << 20, 1024, true, &ax0, &d0)) orelse return error.OutOfMemory;
+            defer p0.deinit(a);
+            var p1 = (try initPairPassIdentity(a, aa, ms, ks_in, &basis, a1, false, fs, 1, 64 << 20, 1024, true, &ax1, &d1)) orelse return error.OutOfMemory;
+            defer p1.deinit(a);
+            try testing.expectEqual(@as(u64, 0b010), p0.coded);
+            try testing.expectEqual(@as(u64, 0b110), p1.coded);
+            try testing.expectEqual(p0.domain.?.axes[1].values.bytes.ptr, p1.domain.?.axes[1].values.bytes.ptr);
+            try testing.expectEqualSlices(key_pack.RawField, p0.fields[0..2], p1.fields[0..2]);
+        }
+    };
+    try Trial.run(testing.allocator, &metas, &files, &keys, arg0, arg1);
+    try testing.checkAllAllocationFailures(testing.allocator, Trial.run, .{ &metas, &files, &keys, arg0, arg1 });
 }

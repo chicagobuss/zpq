@@ -249,6 +249,10 @@ pub fn GroupLayout(comptime Bits: type) type {
                 comptime std.debug.assert(i == 0);
                 return g.present;
             }
+
+            pub fn distinctCount(g: *const Group, _: usize) u32 {
+                return g.present;
+            }
         };
 
         pub fn validate(r: Record) error{BadPartial}!void {
@@ -309,6 +313,112 @@ pub fn GroupLayout(comptime Bits: type) type {
                 return Self.coalesce(a, b);
             }
         };
+    };
+}
+
+pub const max_multi_distinct = 4;
+
+/// A group carrying 2..4 distinct counts filled across sequential per-argument passes.
+pub fn MultiGroup(comptime Bits: type) type {
+    return struct {
+        key: Bits align(8),
+        first: u32 = std.math.maxInt(u32),
+        weight: u32 = 0,
+        counts: [max_multi_distinct]u32 = .{ 0, 0, 0, 0 },
+        pub fn distinctCount(g: *const @This(), i: usize) u32 {
+            return g.counts[i];
+        }
+    };
+}
+
+comptime {
+    std.debug.assert(@sizeOf(MultiGroup(u64)) == 32 and @sizeOf(MultiGroup(u128)) == 40);
+}
+
+/// Retains per-partition groups from pass 0 sorted by key, then zips each later pass in place
+/// while checking exact group set, weight, and non-skipped partition parity across passes.
+pub fn MultiCount(comptime Bits: type) type {
+    const Group = MultiGroup(Bits);
+    const InGroup = GroupLayout(Bits).Group;
+    const F = @import("owner_result.zig").Full(Group);
+    return struct {
+        const Self = @This();
+        full: *F,
+        receivers: []Receiver,
+        pass: usize = 0,
+        matched: std.atomic.Value(usize) = .init(0),
+        charged: usize,
+
+        fn keyLess(_: void, a: InGroup, b: InGroup) bool {
+            return a.key < b.key;
+        }
+
+        pub const Receiver = struct {
+            state: *Self,
+            pub fn receive(r: *Receiver, p: usize, incoming: []InGroup) !void {
+                const m = r.state;
+                const f = m.full;
+                if (m.pass >= max_multi_distinct or p >= f.pieces.len) return error.BadPartial;
+                std.mem.sortUnstable(InGroup, incoming, {}, keyLess);
+                if (m.pass == 0) {
+                    if (f.pieces[p].groups.len != 0) return error.BadPartial;
+                    const charge = incoming.len *| @sizeOf(Group);
+                    if (charge == std.math.maxInt(usize)) return error.ExceededMemoryBudget;
+                    _ = f.ledger.drawExact(charge) orelse return error.ExceededMemoryBudget;
+                    const owned = f.gpa.alloc(Group, incoming.len) catch |err| {
+                        f.ledger.release(charge);
+                        return err;
+                    };
+                    for (incoming, owned) |in, *out|
+                        out.* = .{ .key = in.key, .first = in.first, .weight = in.weight, .counts = .{ in.present, 0, 0, 0 } };
+                    f.pieces[p].groups = owned;
+                    _ = f.retained.fetchAdd(charge, .monotonic);
+                    return;
+                }
+                const existing = f.pieces[p].groups;
+                if (incoming.len != existing.len) return error.BadPartial;
+                for (incoming, existing) |in, *out| {
+                    if (in.key != out.key or in.weight != out.weight) return error.BadPartial;
+                    out.counts[m.pass] = in.present;
+                }
+                _ = m.matched.fetchAdd(incoming.len, .monotonic);
+            }
+        };
+
+        pub fn bytes(workers: usize, parts: usize) usize {
+            return F.bytes(workers, parts) +| @sizeOf(Self) +| workers *| @sizeOf(Receiver);
+        }
+
+        pub fn init(a: std.mem.Allocator, ledger: *@import("memory.zig").SharedBudget, workers: usize, parts: usize) !*Self {
+            const full = try F.init(a, ledger, workers, parts);
+            errdefer full.deinit();
+            const charge = @sizeOf(Self) +| workers *| @sizeOf(Receiver);
+            _ = ledger.drawExact(charge) orelse return error.ExceededMemoryBudget;
+            errdefer ledger.release(charge);
+            const s = try a.create(Self);
+            errdefer a.destroy(s);
+            const receivers = try a.alloc(Receiver, workers);
+            s.* = .{ .full = full, .receivers = receivers, .charged = charge };
+            for (receivers) |*r| r.* = .{ .state = s };
+            return s;
+        }
+
+        pub fn deinit(s: *Self) void {
+            const a, const ledger, const charge = .{ s.full.gpa, s.full.ledger, s.charged };
+            a.free(s.receivers);
+            s.full.deinit();
+            ledger.release(charge);
+            a.destroy(s);
+        }
+
+        pub fn beginPass(s: *Self, pass: usize) void {
+            s.pass = pass;
+            s.matched.store(0, .monotonic);
+        }
+
+        pub fn finishPass(s: *const Self) error{BadPartial}!void {
+            if (s.pass > 0 and s.matched.load(.monotonic) != s.full.count()) return error.BadPartial;
+        }
     };
 }
 
@@ -627,4 +737,81 @@ test "compact pair geometry keeps full i64 extrema and the NULL tag beside a nar
         try std.testing.expectEqual(row != 2, geometry.present(image));
     }
     try std.testing.expectEqual(@as(u64, 1) << 18, geometry.group(images[1]));
+}
+
+test "DISTINCT MultiCount zips scrambled passes and rejects key, weight, count, or skipped-partition mismatches" {
+    const a = std.testing.allocator;
+    inline for ([_]type{ u64, u128 }) |Bits| {
+        const MC = MultiCount(Bits);
+        const InG = GroupLayout(Bits).Group;
+        var budget: @import("memory.zig").SharedBudget = .{ .limit = 64 << 20 };
+        const mc = try MC.init(a, &budget, 2, 4);
+        defer {
+            mc.deinit();
+            std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic)) catch unreachable;
+        }
+        // Pass 0: partitions 2 and 0 arrive in scrambled key order from different receivers.
+        mc.beginPass(0);
+        var p2_0 = [_]InG{
+            .{ .key = 30, .first = 9, .weight = 5, .present = 3 },
+            .{ .key = 10, .first = 2, .weight = 4, .present = 2 },
+        };
+        var p0_0 = [_]InG{
+            .{ .key = 99, .first = 1, .weight = 7, .present = 6 },
+        };
+        try mc.receivers[1].receive(2, &p2_0);
+        try mc.receivers[0].receive(0, &p0_0);
+        try mc.finishPass();
+        try std.testing.expectEqual(@as(usize, 3), mc.full.count());
+        // Pass 1: reverse arrival order and reversed intra-partition order.
+        mc.beginPass(1);
+        var p0_1 = [_]InG{.{ .key = 99, .first = 1, .weight = 7, .present = 4 }};
+        var p2_1 = [_]InG{
+            .{ .key = 10, .first = 2, .weight = 4, .present = 1 },
+            .{ .key = 30, .first = 9, .weight = 5, .present = 5 },
+        };
+        try mc.receivers[0].receive(0, &p0_1);
+        try mc.receivers[1].receive(2, &p2_1);
+        try mc.finishPass();
+        // Pass 2: third DISTINCT count.
+        mc.beginPass(2);
+        var p2_2 = [_]InG{
+            .{ .key = 30, .first = 9, .weight = 5, .present = 0 },
+            .{ .key = 10, .first = 2, .weight = 4, .present = 4 },
+        };
+        var p0_2 = [_]InG{.{ .key = 99, .first = 1, .weight = 7, .present = 7 }};
+        try mc.receivers[0].receive(2, &p2_2);
+        try mc.receivers[1].receive(0, &p0_2);
+        try mc.finishPass();
+        // Verify sorted pieces and exact counts/weights/firsts.
+        try std.testing.expectEqual(@as(Bits, 10), mc.full.pieces[2].groups[0].key);
+        try std.testing.expectEqual(@as(u32, 2), mc.full.pieces[2].groups[0].first);
+        try std.testing.expectEqual(@as(u32, 4), mc.full.pieces[2].groups[0].weight);
+        try std.testing.expectEqual([4]u32{ 2, 1, 4, 0 }, mc.full.pieces[2].groups[0].counts);
+        try std.testing.expectEqual([4]u32{ 3, 5, 0, 0 }, mc.full.pieces[2].groups[1].counts);
+        try std.testing.expectEqual([4]u32{ 6, 4, 7, 0 }, mc.full.pieces[0].groups[0].counts);
+        // Error checks on pass 3: extra key, missing key, mismatched key, mismatched weight, skipped partition.
+        mc.beginPass(3);
+        var extra = [_]InG{
+            .{ .key = 10, .first = 2, .weight = 4, .present = 1 },
+            .{ .key = 20, .first = 3, .weight = 1, .present = 1 },
+            .{ .key = 30, .first = 9, .weight = 5, .present = 1 },
+        };
+        try std.testing.expectError(error.BadPartial, mc.receivers[0].receive(2, &extra));
+        var missing = [_]InG{.{ .key = 10, .first = 2, .weight = 4, .present = 1 }};
+        try std.testing.expectError(error.BadPartial, mc.receivers[0].receive(2, &missing));
+        var wrong_key = [_]InG{
+            .{ .key = 10, .first = 2, .weight = 4, .present = 1 },
+            .{ .key = 31, .first = 9, .weight = 5, .present = 1 },
+        };
+        try std.testing.expectError(error.BadPartial, mc.receivers[0].receive(2, &wrong_key));
+        var wrong_weight = [_]InG{
+            .{ .key = 10, .first = 2, .weight = 4, .present = 1 },
+            .{ .key = 30, .first = 9, .weight = 6, .present = 1 },
+        };
+        try std.testing.expectError(error.BadPartial, mc.receivers[0].receive(2, &wrong_weight));
+        // Only deliver partition 0 and skip partition 2: finishPass catches matched != count().
+        try mc.receivers[0].receive(0, &p0_2);
+        try std.testing.expectError(error.BadPartial, mc.finishPass());
+    }
 }

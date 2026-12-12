@@ -627,6 +627,15 @@ pub const Lower = struct {
         if (depth > filters.MAX_GROUP_DEPTH) return error.FilterTooDeep;
         return switch (node.kind) {
             c.LP_EXPR_COLUMN_REF => .{ .boolean = try self.name(node) },
+            // Reuse the constant-comparison path (`1 = 1` / `1 <> 1`) rather than adding a second constant filter.
+            c.LP_EXPR_LITERAL_BOOL => blk: {
+                const sides = try self.arena.alloc(syntax.Expr, 2);
+                const one: syntax.Expr = .{ .number = .{ .token = "1", .floating = false } };
+                sides[0] = one;
+                sides[1] = one;
+                const is_true = std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true");
+                break :blk .{ .expr_compare = .{ .left = &sides[0], .op = if (is_true) .Eq else .NotEq, .right = &sides[1] } };
+            },
             c.LP_EXPR_UNARY_OP => blk: {
                 if (node.u.unary.op != c.LP_UOP_NOT) return error.BadOperator;
                 const out = try self.arena.create(syntax.Predicate);

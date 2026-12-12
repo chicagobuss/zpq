@@ -1821,6 +1821,12 @@ test "regression: a BOOLEAN column alone is the predicate `col = true`, NULL kep
         .{ .filter = "NOT (flag AND id > 1)", .want = .{ true, true, false, false } },
         .{ .filter = "(flag) AND NOT (id = 1)", .want = .{ false, false, false, true } },
         .{ .filter = "flag OR NOT flag", .want = .{ true, true, false, true } },
+        .{ .filter = "TRUE", .want = .{ true, true, true, true } },
+        .{ .filter = "FALSE", .want = .{ false, false, false, false } },
+        .{ .filter = "NOT TRUE", .want = .{ false, false, false, false } },
+        .{ .filter = "NOT FALSE", .want = .{ true, true, true, true } },
+        .{ .filter = "TRUE AND id > 1", .want = .{ false, true, true, true } },
+        .{ .filter = "FALSE OR id = 3", .want = .{ false, false, true, false } },
     };
     for (cases) |case| {
         const f = try parse(a, case.filter, &meta, null);
@@ -1837,7 +1843,6 @@ test "regression: a BOOLEAN column alone is the predicate `col = true`, NULL kep
     try testing.expect(diag.detail == .bare_non_boolean);
     try testing.expectEqualStrings("id", diag.column.get());
     try testing.expectError(error.UnknownColumn, parse(a, "nope AND flag", &meta, null));
-    try testing.expectError(error.BadOperator, parse(a, "TRUE", &meta, null));
     try testing.expectError(error.BadOperator, parse(a, "flag + 1", &meta, null));
 }
 

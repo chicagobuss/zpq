@@ -176,6 +176,91 @@
       "force": {"ZPQ_STAGE_TRACE": "1"},
       "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
       "oracle": {"compare": "ordered", "sql": "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2) s GROUP BY bkt ORDER BY bkt", "stderr_has": ["stage_plan: decision=admit rule=count_only_single_partition_ntile"]}
+    },
+    {
+      "id": "sqlfront:e4:where-true-false-logic",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE"}
+    },
+    {
+      "id": "sqlfront:e4:where-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE"}
+    },
+    {
+      "id": "sqlfront:e4:where-not-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT TRUE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT TRUE"}
+    },
+    {
+      "id": "sqlfront:e4:where-not-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT FALSE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE NOT FALSE"}
+    },
+    {
+      "id": "sqlfront:e4:where-true-and-cmp",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE AND id > 500",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE TRUE AND id > 500"}
+    },
+    {
+      "id": "sqlfront:e4:where-false-or-not-and",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE OR NOT (TRUE AND id > 500)",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE FALSE OR NOT (TRUE AND id > 500)"}
+    },
+    {
+      "id": "sqlfront:e4:where-quoted-true-vs-literal",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE \"true\" AND NOT FALSE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' WHERE \"true\" AND NOT FALSE"}
+    },
+    {
+      "id": "sqlfront:e4:grouped-where-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c FROM '{path}' WHERE FALSE GROUP BY k ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' WHERE FALSE GROUP BY k ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING TRUE ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING TRUE ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING FALSE ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c FROM '{path}' GROUP BY k HAVING FALSE ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-not-and-or",
+      "fixture": "kw_lower",
+      "sql": "SELECT k, count(*) AS c, sum(a) AS s FROM '{path}' GROUP BY k HAVING (TRUE AND sum(a) > 1000000) OR NOT TRUE ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT k, count(*) AS c, sum(a) AS s FROM '{path}' GROUP BY k HAVING (TRUE AND sum(a) > 1000000) OR NOT TRUE ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e4:having-scalar-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c FROM '{path}' HAVING NOT TRUE",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' HAVING NOT TRUE"}
+    },
+    {
+      "id": "sqlfront:e4:filter-agg-bool-preds",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) FILTER (WHERE TRUE) AS c1, count(*) FILTER (WHERE FALSE) AS c2, sum(a) FILTER (WHERE NOT FALSE AND id < 10) AS s1, sum(a) FILTER (WHERE NOT (TRUE AND id >= 10)) AS s2 FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE TRUE) AS c1, count(*) FILTER (WHERE FALSE) AS c2, sum(a) FILTER (WHERE NOT FALSE AND id < 10) AS s1, sum(a) FILTER (WHERE NOT (TRUE AND id >= 10)) AS s2 FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:e4:case-when-bool-preds",
+      "fixture": "kw_lower",
+      "sql": "SELECT id, CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 3 END AS c1, CASE WHEN NOT TRUE THEN 1 WHEN NOT FALSE AND id < 5 THEN 2 ELSE 3 END AS c2, CASE WHEN FALSE OR TRUE THEN 10 ELSE 20 END AS c3 FROM '{path}' WHERE id < 8 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id, CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 3 END AS c1, CASE WHEN NOT TRUE THEN 1 WHEN NOT FALSE AND id < 5 THEN 2 ELSE 3 END AS c2, CASE WHEN FALSE OR TRUE THEN 10 ELSE 20 END AS c3 FROM '{path}' WHERE id < 8 ORDER BY id"}
     }
   ]
 }

@@ -964,8 +964,18 @@ fn bareBoolean(comptime bound: bool, arena: std.mem.Allocator, expr: []const u8,
     else for (expr) |c| {
         if (!isWordByte(c) and c != '.') break false;
     } else true;
-    if (!lone or isNullLiteral(expr) or std.ascii.eqlIgnoreCase(expr, "true") or std.ascii.eqlIgnoreCase(expr, "false"))
-        return error.BadOperator;
+    if (!lone or isNullLiteral(expr)) return error.BadOperator;
+    if (std.ascii.eqlIgnoreCase(expr, "true") or std.ascii.eqlIgnoreCase(expr, "false")) {
+        const op: ast.Operator = if (std.ascii.eqlIgnoreCase(expr, "true")) .Eq else .NotEq;
+        const one: syntax.Expr = .{ .number = .{ .token = "1", .floating = false } };
+        if (!bound) {
+            const sides = try arena.alloc(syntax.Expr, 2);
+            sides[0] = one;
+            sides[1] = one;
+            return .{ .expr_compare = .{ .left = &sides[0], .op = op, .right = &sides[1] } };
+        }
+        return bindExprCompare(arena, one, op, one, file, diag, 0);
+    }
     if (!bound) return .{ .boolean = expr };
     const col_idx = try resolveCol(file, expr, diag);
     const elem = metadata.leafSchemaElement(file, col_idx) orelse return error.UnknownColumn;

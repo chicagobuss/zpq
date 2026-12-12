@@ -2116,6 +2116,10 @@ fn HavingBuilder(comptime Sel: type) type {
         fn build(self: *Self, node: *c.LpNode, depth: u32) Error!ast.Having {
             if (depth > max_depth) return error.FilterTooDeep;
             switch (node.kind) {
+                c.LP_EXPR_LITERAL_BOOL => return if (std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true"))
+                    .{ .all = &.{} }
+                else
+                    .{ .any = &.{} },
                 c.LP_EXPR_BINARY_OP => {
                     const op = node.u.binary.op;
                     if (op == c.LP_OP_AND or op == c.LP_OP_OR) return self.chain(node, op, depth);

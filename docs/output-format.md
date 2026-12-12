@@ -245,7 +245,10 @@ memory setting for a given execution route. Their last digits may differ across 
 | `funded_workers` | the workers a record owner (`owner_groups`) ran on: at most `-j`, and fewer where the budget funds fewer. 0 when no record owner ran |
 
 `--explain`'s `record_path` carries the same `funded_workers` for the plan it shows (0 for owners that do not report
-it). A query whose budget funds fewer workers than `-j` runs on those, more slowly, rather than refusing a budget that
+it; `shared_string_table` reports the setup-funded worker count and sets `reservation_is_estimate: true` because its setup
+quote estimates startup credit before adaptive table growth). When adaptive `direct_hash_fold` evaluates a query in
+`--explain`, `direct_hash_fold` reports `admitted`, `reason`, `peak_bytes_estimate` (its estimated live peak), and
+`workers`. A query whose budget funds fewer workers than `-j` runs on those, more slowly, rather than refusing a budget that
 one worker's run fits.
 
 ### Byte copy

@@ -7257,3 +7257,69 @@ test "W6: DOUBLE last-resort stays off on cache/cost declines so --max-memory ca
         }
     }
 }
+
+test "W6/term(e): explainAggregate reports direct_hash_fold peak_bytes_estimate and reason" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    var small_cache = hw.test_x86_typical;
+    small_cache.l2.bytes = 64 << 10;
+    small_cache.l3.bytes = 64 << 10;
+    hw.test_cpu = small_cache;
+
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const rg_rows: usize = 32768;
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+    };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const k_buf = try a.alloc(i64, rg_rows);
+    const v_buf = try a.alloc(i64, rg_rows);
+    for (0..8) |ri| {
+        for (0..rg_rows) |j| {
+            const idx: u64 = @intCast(ri * rg_rows + j);
+            k_buf[j] = @bitCast(idx *% 1000003);
+            v_buf[j] = @intCast((idx % 97) + 1);
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k_buf } };
+        cols[1].col = .{ .i64 = .{ .values = v_buf } };
+        try file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const inputs = [_]types.Input{.{ .name = "explain_fold.parquet", .bytes = sink.buffer.items }};
+    const order_keys = [_]expr_ast.OrderKey{.{ .column = 1, .descending = true }};
+
+    const big = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &inputs,
+        .aggregate = "sum(v) AS s",
+        .group_by = "k",
+        .parallelism = 4,
+        .max_memory = 512 << 20,
+        .result_order = .{ .keys = &order_keys, .limit = 20 },
+    });
+    const f_big = big.direct_hash_fold orelse return error.TestUnexpectedResult;
+    try testing.expect(f_big.admitted);
+    try testing.expect(f_big.peak_bytes_estimate > 0);
+    try testing.expect(f_big.workers >= 1);
+
+    const tight = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &inputs,
+        .aggregate = "sum(v) AS s",
+        .group_by = "k",
+        .parallelism = 4,
+        .max_memory = 8 << 20,
+        .result_order = .{ .keys = &order_keys, .limit = 20 },
+    });
+    const f_tight = tight.direct_hash_fold orelse return error.TestUnexpectedResult;
+    try testing.expect(!f_tight.admitted);
+    try testing.expectEqualStrings("insufficient_headroom", f_tight.reason);
+    try testing.expect(f_tight.peak_bytes_estimate > 0);
+}

@@ -1607,15 +1607,22 @@ fn prepareAggregateWithMetas(
         plan_inputs.sample_unread = plan_inputs.sampled_pass == null;
         scan_plan = planAggregate(plan_inputs);
     }
-    if (!explain and args.direct_hash_fold == .auto) {
+    var explained_fold: ?plan_types.DirectFoldExplain = null;
+    if (args.direct_hash_fold == .auto and (!explain or (string_record_path == null and pair_record_path == null and selected_record_path == null and packed_record_path == null and !msd_args.msd_records))) {
         const dense_active = scan_plan.dispatch.strategy == .plain_hash and
             !scan_plan.dispatch.use_blocks and
             dense_supported and domain != null and domain.?.globalFits(n_workers) and
             plan_inputs.dense_bytes != null and dense_profitable;
+        var sel_args = args;
+        if (explain) {
+            if (args.ledger) |l| sel_args.max_memory = l.available();
+            sel_args.ledger = null;
+            sel_args.probe_diag = false;
+        }
         const auto_sel = try direct_hash_fold.selectForAuto(
             gpa,
             arena,
-            args,
+            sel_args,
             metas,
             &plan,
             scan_plan,
@@ -1628,7 +1635,16 @@ fn prepareAggregateWithMetas(
             dense_active,
             n_workers,
         );
-        if (auto_sel.use_direct) {
+        if (explain) {
+            if (auto_sel.use_direct or auto_sel.est_live_peak > 0) {
+                explained_fold = .{
+                    .admitted = auto_sel.use_direct,
+                    .reason = auto_sel.reason,
+                    .peak_bytes_estimate = auto_sel.est_live_peak,
+                    .workers = auto_sel.effective_workers,
+                };
+            }
+        } else if (auto_sel.use_direct) {
             const dropped_domain = domain != null;
             if (dropped_domain) {
                 if (domain) |*d| d.deinit(gpa);
@@ -1788,10 +1804,12 @@ fn prepareAggregateWithMetas(
                 .integer_distinct_top_h,
                 .pair_distinct,
                 => @min(n_workers, owner_groups.max_workers),
+                .shared_string_table => if (path.workers != 0) path.workers else n_workers,
                 else => n_workers,
             } else n_workers,
             .work_items = explained_items,
             .record_path = record_path,
+            .direct_hash_fold = explained_fold,
             .pair_after_census = pair_after_census,
             .dense = record_path == null and decision.strategy == .plain_hash and
                 if (plan_inputs.dense_bytes) |bytes|

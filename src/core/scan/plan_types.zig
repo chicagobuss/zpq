@@ -161,6 +161,8 @@ pub const AggregateExplanation = struct {
     work_items: usize,
     /// Preferred bounded record executor, subject to its ledger draw and runtime key/decode guards.
     record_path: ?RecordAdmission = null,
+    /// Adaptive direct hash-group fold evaluation under auto mode (admission + estimated live peak).
+    direct_hash_fold: ?DirectFoldExplain = null,
     pair_after_census: bool = false,
     dense: bool = false,
 
@@ -168,6 +170,13 @@ pub const AggregateExplanation = struct {
         if (self.record_path) |r| if (r.layout == .shared_string_table) return "shared_string_table";
         return if (self.dense) "dense" else @tagName(self.plan.dispatch.strategy);
     }
+};
+
+pub const DirectFoldExplain = struct {
+    admitted: bool,
+    reason: []const u8,
+    peak_bytes_estimate: u64,
+    workers: usize,
 };
 
 pub const RecordAdmission = struct {
@@ -192,4 +201,6 @@ pub const RecordAdmission = struct {
     partitions: usize = 2048,
     /// The workers the owner's budget funds; 0 where the owner does not report it.
     workers: usize = 0,
+    /// True when `reservation` is a setup/admission estimate that runtime growth can exceed under the budget.
+    is_estimate: bool = false,
 };

@@ -1070,10 +1070,15 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
     }
     try writer.writeAll("],\"record_path\":");
     if (a.record_path) |r| {
-        try writer.print("{{\"layout\":\"{s}\",\"reservation\":{d},\"partitions\":{d},\"funded_workers\":{d},\"conditional\":true}}", .{
-            @tagName(r.layout), r.reservation, r.partitions, r.workers,
+        try writer.print("{{\"layout\":\"{s}\",\"reservation\":{d},\"partitions\":{d},\"funded_workers\":{d},\"conditional\":true,\"reservation_is_estimate\":{}}}", .{
+            @tagName(r.layout), r.reservation, r.partitions, r.workers, r.is_estimate,
         });
     } else try writer.writeAll("null");
+    if (a.direct_hash_fold) |f| {
+        try writer.print(",\"direct_hash_fold\":{{\"admitted\":{},\"reason\":\"{s}\",\"peak_bytes_estimate\":{d},\"workers\":{d}}}", .{
+            f.admitted, f.reason, f.peak_bytes_estimate, f.workers,
+        });
+    }
     // The paths the plan commits to before reading a row group (`path_registry`); the rest are chosen per row group
     // and named by `--summary=json`.
     var planned: path_registry.Taken = .{};
@@ -1205,4 +1210,61 @@ fn writeExplainColumns(writer: anytype, names: []const []const u8, mask: []const
         sep = ",";
     };
     try writer.writeAll("]");
+}
+
+test "writeAggregateExplanationJson labels reservation_is_estimate, funded_workers and direct_hash_fold" {
+    const a = std.testing.allocator;
+    const cols_mask = [_]bool{true};
+    const names = [_][]const u8{"k"};
+    const ex: AggregateExplanation = .{
+        .aggregate = .{
+            .plan = .{
+                .dispatch = .{
+                    .strategy = .plain_hash,
+                    .use_blocks = false,
+                    .tables = 2,
+                    .count_columns = false,
+                    .sketch_fits = false,
+                    .keys_unique = false,
+                    .filter_small = false,
+                    .count_agg = null,
+                    .census_allowed = false,
+                    .census_fused = false,
+                },
+                .reasons = .{},
+                .facts = .{},
+                .plain_bytes = 4096,
+                .group_bytes = 4096,
+            },
+            .column_names = &names,
+            .columns = .{ .read = &cols_mask, .consumed = &cols_mask, .preserve = &cols_mask },
+            .count_columns = null,
+            .workers = 2,
+            .work_items = 4,
+            .record_path = .{
+                .layout = .shared_string_table,
+                .reservation = 862068,
+                .partitions = 512,
+                .workers = 2,
+                .is_estimate = true,
+            },
+            .direct_hash_fold = .{
+                .admitted = true,
+                .reason = "incumbent_exceeds_cache",
+                .peak_bytes_estimate = 49620576,
+                .workers = 2,
+            },
+        },
+        .io_mode = .mmap,
+        .encoded = true,
+        .max_memory = 64 << 20,
+        .sketch = null,
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try writeAggregateExplanationJson(&out.writer, ex);
+    const json = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"funded_workers\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"reservation_is_estimate\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"direct_hash_fold\":{\"admitted\":true,\"reason\":\"incumbent_exceeds_cache\",\"peak_bytes_estimate\":49620576,\"workers\":2}") != null);
 }

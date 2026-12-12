@@ -4269,6 +4269,10 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
         ref_args.byte_records = true;
         const ex = try explainAggregate(gpa, a, ref_args);
         try testing.expectEqual(c.layout, if (ex.record_path) |r| r.layout else null);
+        if (ex.record_path) |r| {
+            try testing.expectEqual(r.layout == .shared_string_table, r.is_estimate);
+            if (r.layout == .shared_string_table) try testing.expect(r.workers > 0);
+        }
         for ([_]usize{ 1, 4 }) |j| {
             var run_args = ref_args;
             run_args.parallelism = j;
@@ -4309,9 +4313,14 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
         };
         const ex = try explainAggregate(gpa, a, narrow_args);
         try testing.expectEqual(@as(?@FieldType(RecordAdmission, "layout"), .shared_string_table), if (ex.record_path) |r| r.layout else null);
+        const rp = ex.record_path.?;
+        try testing.expect(rp.is_estimate);
+        try testing.expect(rp.workers > 0 and rp.workers <= j);
+        try testing.expectEqual(rp.workers, ex.workers);
         var got = try runMultiAggregate(gpa, a, narrow_args);
         defer got.deinit(gpa);
         try testing.expect(got.timings.core.paths.has(.owner_groups));
+        try testing.expectEqual(rp.workers, got.timings.core.funded_workers);
         try testing.expectEqualDeep(narrow_ref.output.aggs, got.output.aggs);
     }
 }

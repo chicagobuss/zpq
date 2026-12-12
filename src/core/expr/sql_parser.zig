@@ -580,31 +580,6 @@ fn dropTableQualifier(root: *c.LpNode, qualifier: []const u8) !bool {
     return state.dropped;
 }
 
-/// The grammar reads an unquoted `true` / `false` as a column name, which the unparser then quotes (`"true"`), and
-/// no column of that name exists: make each such reference the boolean literal SQL means. A quoted `"true"` stays a
-/// column.
-pub fn boolLiterals(root: *c.LpNode) !void {
-    const Visit = struct {
-        fn enter(_: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
-            if (node.*.kind != c.LP_EXPR_COLUMN_REF) return 0;
-            const ref = &node.*.u.column_ref;
-            if (ref.quoted & ~was_qualified != 0 or ref.schema != null or ref.table != null or ref.column == null) return 0;
-            const name = std.mem.span(ref.column);
-            const value: [*c]const u8 = if (std.ascii.eqlIgnoreCase(name, "true"))
-                "TRUE"
-            else if (std.ascii.eqlIgnoreCase(name, "false"))
-                "FALSE"
-            else
-                return 0;
-            node.*.kind = c.LP_EXPR_LITERAL_BOOL;
-            node.*.u = .{ .literal = .{ .value = @constCast(value) } };
-            return 0;
-        }
-    };
-    var visitor: c.LpVisitor = .{ .user_data = null, .enter = Visit.enter, .leave = null };
-    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
-}
-
 /// Refuse a predicate in a FILTER or a CASE condition whose value side reads a column (`s = t`, `s IN ('a', t)`,
 /// `x BETWEEN 1 AND y`), and in WHERE such a LIKE, IN or BETWEEN: the filter grammar compares a column with literals
 /// only, and before this a value-side identifier, a column or a misspelt one, could bind as literal text and match
@@ -1090,7 +1065,6 @@ pub fn parseSqlUpdate(allocator: std.mem.Allocator, sql: []const u8, admit: Admi
         return error.UnsupportedStatement;
     }
     if (u.table == null) return error.MissingTableName;
-    try boolLiterals(root);
     const where = u.where orelse {
         diagnosticPrint("sql: UPDATE needs a WHERE clause; to rewrite a whole column, use a SELECT written with -o\n", .{});
         return error.UpdateWithoutWhere;
@@ -1401,7 +1375,6 @@ fn planRoot(
     const repeated = join_rows and try rowsAsGroups(root, lp_arena);
     // Reject clauses we'd otherwise silently drop → wrong answers.
     try rejectUnsupportedClauses(root.*.u.select);
-    try boolLiterals(root);
     try quoteWholePaths(root);
     try pushNotsDown(root, lp_arena);
     // Only the structured plan carries WHERE's comparisons of two expressions; the fragment strings would read a
@@ -3123,6 +3096,17 @@ test "sql_parser reads unquoted true and false as boolean literals" {
     const q = try parseSqlQuery(a, "SELECT x FROM 't' WHERE flag = true AND NOT b = False AND \"true\" = 1");
     defer q.deinit(a);
     try std.testing.expectEqualStrings("flag = TRUE AND NOT b = FALSE AND \"true\" = 1", q.filter_str.?);
+
+    // Qualified `t.true` stays a column reference even after dropping `t.`, and quoted table aliases dequote at birth.
+    const qual = try parseSqlPlan(a, "SELECT \"T\".true AS k, count(*) AS n FROM 't' AS \"T\" WHERE t.true = false GROUP BY \"T\".true");
+    defer qual.deinit(a);
+    try std.testing.expectEqualStrings("true", qual.syntax.?.keys.?[0].expr.column);
+    try std.testing.expectEqualStrings("true", qual.syntax.?.filter.?.comparison.operand.column);
+    try std.testing.expectEqualStrings("FALSE", qual.syntax.?.filter.?.comparison.value);
+
+    const star = try parseSqlPlan(a, "SELECT \"T\".* FROM 't' AS \"T\" WHERE t.a > 1");
+    defer star.deinit(a);
+    try std.testing.expectEqualStrings("a", star.syntax.?.filter.?.comparison.operand.column);
 }
 
 test "sql_parser binds ORDER BY over plain rows to row expressions" {

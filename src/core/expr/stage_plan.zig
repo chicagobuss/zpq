@@ -437,9 +437,7 @@ pub fn prepareForUnparse(
             const n = &node.*.u;
             const ok = switch (node.*.kind) {
                 c.LP_RESULT_COLUMN => self.dequote(&n.result_column.alias),
-                c.LP_FROM_TABLE => self.unquote(&n.from_table.alias),
                 c.LP_FROM_SUBQUERY => self.unquote(&n.from_subquery.alias),
-                c.LP_EXPR_STAR => self.unquote(&n.star.table),
                 c.LP_WINDOW_DEF => self.unquote(&n.window_def.name) and self.unquote(&n.window_def.base_name),
                 c.LP_CTE => cte: {
                     if (!self.unquote(&n.cte.name)) break :cte false;
@@ -1500,19 +1498,15 @@ fn unwrapEnvelope(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []cons
         const cte_name = parseSqlAlias(arena, spanOrEmpty(cte.u.cte.name)) catch return null;
         const tbl_name = spanOrEmpty(from.u.from_table.name);
         if (!std.ascii.eqlIgnoreCase(cte_name, tbl_name)) return null;
-        const raw_sub_al: ?[]const u8 = if (from.u.from_table.alias != null)
+        const sub_al: ?[]const u8 = if (from.u.from_table.alias != null)
             spanOrEmpty(from.u.from_table.alias)
-        else
-            null;
-        const sub_al: ?[]const u8 = if (raw_sub_al) |ra|
-            parseSqlAlias(arena, ra) catch return null
         else
             null;
         const from_is_quoted = from.pos.offset < parser_text.len and
             (parser_text[from.pos.offset] == '"' or parser_text[from.pos.offset] == '[' or
                 parser_text[from.pos.offset] == '`');
-        const outer_qual: ?[]const u8 = if (raw_sub_al) |ra|
-            ra
+        const outer_qual: ?[]const u8 = if (sub_al) |al|
+            al
         else if (from_is_quoted)
             null
         else
@@ -1572,13 +1566,11 @@ fn bindBaseSource(
         if (std.ascii.eqlIgnoreCase(raw_path, cname)) return null;
     }
     const meta = provider.get(arena, raw_path) orelse return null;
-    // Match baseline `sql_parser.zig`: keep raw alias token as qualifier so quoted table aliases
-    // (`AS "T"`) do not falsely strip `T.` or `"T".`.
-    const raw_tbl_al: ?[]const u8 = if (from.u.from_table.alias != null)
+    const tbl_al: ?[]const u8 = if (from.u.from_table.alias != null)
         spanOrEmpty(from.u.from_table.alias)
     else
         null;
-    const qual = tableQualifierFromPath(raw_path, raw_tbl_al);
+    const qual = tableQualifierFromPath(raw_path, tbl_al);
     const bcols = arena.alloc(BoundCol, meta.cols.len) catch return null;
     for (meta.cols, bcols) |cm, *bc| {
         bc.* = .{

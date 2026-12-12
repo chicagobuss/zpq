@@ -1,0 +1,181 @@
+{
+  "fixtures": [
+    {
+      "name": "kw_lower",
+      "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i * 10)::INTEGER AS a, (i % 2 = 0) AS flag, (i % 3 = 0) AS \"true\", (i % 5 = 0) AS \"false\", (i % 7 = 0) AS \"null\", (i % 11)::INTEGER AS \"CURRENT_DATE\" FROM range(0, 1000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 250)"
+    },
+    {
+      "name": "kw_upper",
+      "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i % 2 = 0) AS flag, (i % 3 = 0) AS \"TRUE\", (i % 5 = 0) AS \"FALSE\", (i % 7 = 0) AS \"NULL\", (i % 11)::INTEGER AS \"CURRENT_DATE\" FROM range(0, 100) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50)"
+    },
+    {
+      "name": "kw_asym",
+      "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i < 20) AS flag, (i < 60) AS \"TRUE\", (i >= 70) AS \"FALSE\" FROM range(0, 100) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50)"
+    }
+  ],
+  "jobs": [1, 4, 16],
+  "cases": [
+    {
+      "id": "sqlfront:e1:group-t-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT t.true AS k, count(*) AS n FROM '{path}' AS t GROUP BY t.true ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT t.true AS k, count(*) AS n FROM '{path}' AS t GROUP BY t.true ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e1:where-t-true-eq-false",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.true = false",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.true = false"}
+    },
+    {
+      "id": "sqlfront:e1:where-t-flag-eq-t-true",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.flag = t.true",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(a) AS s FROM '{path}' AS t WHERE t.flag = t.true"}
+    },
+    {
+      "id": "sqlfront:e1:quoted-unqual-cols",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"true\" AS t1, \"false\" AS f1, \"null\" AS n1, count(*) AS c FROM '{path}' WHERE \"true\" = true AND \"false\" = false AND \"null\" = true GROUP BY \"true\", \"false\", \"null\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"true\" AS t1, \"false\" AS f1, \"null\" AS n1, count(*) AS c FROM '{path}' WHERE \"true\" = true AND \"false\" = false AND \"null\" = true GROUP BY \"true\", \"false\", \"null\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e1:quoted-upper-TRUE-col",
+      "fixture": "kw_upper",
+      "sql": "SELECT \"TRUE\" AS k, count(*) AS n FROM '{path}' WHERE \"TRUE\" = true GROUP BY \"TRUE\" ORDER BY k",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"TRUE\" AS k, count(*) AS n FROM '{path}' WHERE \"TRUE\" = true GROUP BY \"TRUE\" ORDER BY k"}
+    },
+    {
+      "id": "sqlfront:e1:qual-upper-alias-lower-ref-cols",
+      "fixture": "kw_lower",
+      "sql": "SELECT t.true AS t1, t.false AS f1, t.\"null\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE t.true = false AND t.\"null\" = true GROUP BY t.true, t.false, t.\"null\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT t.true AS t1, t.false AS f1, t.\"null\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE t.true = false AND t.\"null\" = true GROUP BY t.true, t.false, t.\"null\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e1:qual-lower-alias-upper-ref-cols",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"T\".true AS t1, \"T\".\"false\" AS f1, \"T\".\"null\" AS n1, count(*) AS c FROM '{path}' AS t WHERE \"T\".flag = \"T\".true GROUP BY \"T\".true, \"T\".\"false\", \"T\".\"null\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".true AS t1, \"T\".\"false\" AS f1, \"T\".\"null\" AS n1, count(*) AS c FROM '{path}' AS t WHERE \"T\".flag = \"T\".true GROUP BY \"T\".true, \"T\".\"false\", \"T\".\"null\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e1:qual-upper-alias-TRUE-col",
+      "fixture": "kw_upper",
+      "sql": "SELECT \"T\".\"TRUE\" AS t1, t.\"FALSE\" AS f1, \"T\".\"NULL\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE \"T\".\"TRUE\" = t.\"FALSE\" GROUP BY \"T\".\"TRUE\", t.\"FALSE\", \"T\".\"NULL\" ORDER BY t1, f1, n1",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".\"TRUE\" AS t1, t.\"FALSE\" AS f1, \"T\".\"NULL\" AS n1, count(*) AS c FROM '{path}' AS \"T\" WHERE \"T\".\"TRUE\" = t.\"FALSE\" GROUP BY \"T\".\"TRUE\", t.\"FALSE\", \"T\".\"NULL\" ORDER BY t1, f1, n1"}
+    },
+    {
+      "id": "sqlfront:e2:quoted-upper-alias-exact",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"T\".a FROM '{path}' AS \"T\" WHERE \"T\".id < 5 ORDER BY \"T\".id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".a FROM '{path}' AS \"T\" WHERE \"T\".id < 5 ORDER BY \"T\".id"}
+    },
+    {
+      "id": "sqlfront:e2:quoted-upper-alias-lower-ref",
+      "fixture": "kw_lower",
+      "sql": "SELECT t.a FROM '{path}' AS \"T\" WHERE t.id < 5 ORDER BY t.id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT t.a FROM '{path}' AS \"T\" WHERE t.id < 5 ORDER BY t.id"}
+    },
+    {
+      "id": "sqlfront:e2:quoted-upper-alias-star",
+      "fixture": "kw_lower",
+      "sql": "SELECT \"T\".* FROM '{path}' AS \"T\" WHERE \"T\".id < 3 ORDER BY \"T\".id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT \"T\".* FROM '{path}' AS \"T\" WHERE \"T\".id < 3 ORDER BY \"T\".id"}
+    },
+    {
+      "id": "sqlfront:e1:kw-quoted-current-date",
+      "fixture": "kw_lower",
+      "sql": "SELECT count(*) AS c, sum(\"CURRENT_DATE\") AS s FROM '{path}' WHERE \"CURRENT_DATE\" > 5",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c, sum(\"CURRENT_DATE\") AS s FROM '{path}' WHERE \"CURRENT_DATE\" > 5"}
+    },
+    {
+      "id": "sqlfront:e1:kw-unquoted-current-date-refuse",
+      "fixture": "kw_lower",
+      "sql": "SELECT CURRENT_DATE AS d FROM '{path}' LIMIT 1",
+      "emit": "rows",
+      "refuse": {"error": "UnknownFunction"}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-qualify-unq-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE QUALIFY k = 1 AND rn <= 3 ORDER BY id"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE QUALIFY k = 1 AND rn <= 3 ORDER BY id", "stderr_has": ["stage_plan: decision=admit rule=window_partition_constant_predicate_pushdown"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-derived-unq-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE) s WHERE k = 1 ORDER BY rn LIMIT 5"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE) s WHERE k = 1 ORDER BY rn LIMIT 5", "stderr_has": ["stage_plan: decision=admit rule=window_partition_constant_predicate_pushdown"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r2-union-unq-TRUE-FALSE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT tag, count(*) AS n, sum(id) AS s FROM (SELECT 'a' AS tag, id FROM '{path}' WHERE flag = TRUE UNION ALL SELECT 'b' AS tag, id FROM '{path}' WHERE flag = FALSE) u GROUP BY tag ORDER BY tag"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT tag, count(*) AS n, sum(id) AS s FROM (SELECT 'a' AS tag, id FROM '{path}' WHERE flag = TRUE UNION ALL SELECT 'b' AS tag, id FROM '{path}' WHERE flag = FALSE) u GROUP BY tag ORDER BY tag", "stderr_has": ["stage_plan: decision=admit rule=disjoint_tagged_union_partial_agg"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r3-limit-unq-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE ORDER BY k, id LIMIT 5"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT k, id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = TRUE ORDER BY k, id LIMIT 5", "stderr_has": ["stage_plan: decision=admit rule=window_order_prefix_bound"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r4-ntile-unq-TRUE",
+      "fixture": "kw_asym",
+      "cli": ["query", "--query", "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = TRUE) s GROUP BY bkt ORDER BY bkt"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = TRUE) s GROUP BY bkt ORDER BY bkt", "stderr_has": ["stage_plan: decision=admit rule=count_only_single_partition_ntile"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-qualify-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, \"TRUE\", \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = FALSE AND \"CURRENT_DATE\" > 2 QUALIFY k = 1 AND rn <= 3 ORDER BY id"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, \"TRUE\", \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = FALSE AND \"CURRENT_DATE\" > 2 QUALIFY k = 1 AND rn <= 3 ORDER BY id", "stderr_has": ["stage_plan: decision=admit rule=window_partition_constant_predicate_pushdown"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r1-derived-q-TRUE",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\") s WHERE k = 1 ORDER BY rn LIMIT 5"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, k, rn FROM (SELECT id, k, flag, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\") s WHERE k = 1 ORDER BY rn LIMIT 5", "stderr_has": ["stage_plan: decision=admit rule=window_partition_constant_predicate_pushdown"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r2-union-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT tag, count(*) AS n, sum(\"CURRENT_DATE\") AS s FROM (SELECT 'a' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE UNION ALL SELECT 'b' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"FALSE\" AND \"NULL\" IS NOT NULL) u GROUP BY tag ORDER BY tag"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT tag, count(*) AS n, sum(\"CURRENT_DATE\") AS s FROM (SELECT 'a' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE UNION ALL SELECT 'b' AS tag, \"CURRENT_DATE\" FROM '{path}' WHERE flag = \"FALSE\" AND \"NULL\" IS NOT NULL) u GROUP BY tag ORDER BY tag", "stderr_has": ["stage_plan: decision=admit rule=disjoint_tagged_union_partial_agg"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r3-limit-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT k, id, \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2 ORDER BY k, id LIMIT 5"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT k, id, \"NULL\", \"CURRENT_DATE\", row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2 ORDER BY k, id LIMIT 5", "stderr_has": ["stage_plan: decision=admit rule=window_order_prefix_bound"]}
+    },
+    {
+      "id": "sqlfront:e1:stage-r4-ntile-q-kw",
+      "fixture": "kw_upper",
+      "cli": ["query", "--query", "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2) s GROUP BY bkt ORDER BY bkt"],
+      "force": {"ZPQ_STAGE_TRACE": "1"},
+      "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 1, "force": {"ZPQ_STAGE_REWRITE": "0"}}],
+      "oracle": {"compare": "ordered", "sql": "SELECT bkt, count(*) AS n FROM (SELECT NTILE(4) OVER (ORDER BY id) AS bkt FROM '{path}' WHERE flag = \"TRUE\" AND \"NULL\" = TRUE AND \"CURRENT_DATE\" > 2) s GROUP BY bkt ORDER BY bkt", "stderr_has": ["stage_plan: decision=admit rule=count_only_single_partition_ntile"]}
+    }
+  ]
+}

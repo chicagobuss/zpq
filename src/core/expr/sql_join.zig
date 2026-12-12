@@ -155,8 +155,6 @@ fn parseAdmit(sql: [:0]const u8, admit: ?sql_parser.Admit) Error!Parsed {
     if (root.*.kind != c.LP_STMT_SELECT) return error.SqlParseError;
     // The plan's pieces are unparsed and read back (`toSql`): with NOT only above leaves they mean what was written,
     // as the single-table parser's do, however the planner regroups the conditions (`hoistOrs`).
-    // `TRUE` / `FALSE` read as column names until made literals; left so, `d.flag = TRUE` reads a column no table has.
-    try @import("sql_parser.zig").boolLiterals(root);
     @import("sql_parser.zig").pushNotsDown(root, arena) catch return error.OutOfMemory;
     try unquoteAliases(root, arena);
     return .{ .arena = arena, .root = root };
@@ -174,7 +172,6 @@ fn unquoteAliases(root: *c.LpNode, arena: *c.arena_t) Error!void {
             const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
             const alias: *[*c]u8 = switch (node.*.kind) {
                 c.LP_RESULT_COLUMN => &node.*.u.result_column.alias,
-                c.LP_FROM_TABLE => &node.*.u.from_table.alias,
                 c.LP_FROM_SUBQUERY => &node.*.u.from_subquery.alias,
                 else => return 0,
             };

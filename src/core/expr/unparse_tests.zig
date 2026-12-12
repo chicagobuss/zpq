@@ -205,3 +205,25 @@ test "every stage-rewrite query parses back from its unparse as the same tree, a
     try testing.expectEqual(seen - folded + qualify, tripped + declined);
     try testing.expect(tripped * 10 >= (tripped + declined) * 9);
 }
+
+test "unquoted TRUE/FALSE unparse unquoted; quoted or qualified keyword columns stay quoted columns" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][:0]const u8{
+        .{
+            "SELECT \"TRUE\", \"FALSE\", \"NULL\", \"CURRENT_DATE\", \"order\" FROM 'f.parquet' WHERE flag = true AND flag != false AND \"NULL\" IS NOT NULL",
+            "SELECT \"TRUE\", \"FALSE\", \"NULL\", \"CURRENT_DATE\", \"order\" FROM 'f.parquet' WHERE flag = TRUE AND flag != FALSE AND \"NULL\" IS NOT NULL",
+        },
+        .{
+            "SELECT t.true, t.false, \"T\".a FROM 'f.parquet' AS \"T\" WHERE \"T\".true = false",
+            "SELECT t.\"true\", t.\"false\", \"T\".a FROM 'f.parquet' AS T WHERE \"T\".\"true\" = FALSE",
+        },
+    }) |case| {
+        const out = try unparsed(a, case[0]);
+        try testing.expectEqualStrings(case[1], out);
+        // Round-trip: parsing the unparsed text keeps the exact same AST.
+        const out_z = try a.dupeSentinel(u8, out, 0);
+        try testing.expectEqual(.tripped, try roundTrip(a, out, out_z, false));
+    }
+}

@@ -313,7 +313,7 @@ LpNode *lp_make_result_table_star(LpParseContext *ctx, LpToken *table) {
     LpNode *star = lp_node_new(ctx, LP_EXPR_STAR);
     if (!star) return NULL;
     node_pos_tok(star, table);
-    star->u.star.table = lp_token_str(ctx, table);
+    star->u.star.table = lp_token_dequote(ctx, table);
     LpNode *rc = lp_node_new(ctx, LP_RESULT_COLUMN);
     if (!rc) return NULL;
     node_pos_tok(rc, table);
@@ -335,7 +335,7 @@ LpNode *lp_make_from_table(LpParseContext *ctx, LpToken *name, LpToken *schema,
     /* The name is stored dequoted; keep whether it was a string so unparsing does not turn it into an identifier. */
     n->u.from_table.single_quoted =
         n->u.from_table.schema == NULL && name && name->z && name->n > 0 && name->z[0] == '\'';
-    n->u.from_table.alias = alias ? lp_token_str(ctx, alias) : NULL;
+    n->u.from_table.alias = alias ? lp_token_dequote(ctx, alias) : NULL;
     return n;
 }
 
@@ -437,12 +437,27 @@ static unsigned int tok_quoted(LpToken *tok, unsigned int bit) {
     return (q == '"' || q == '`' || q == '[' || q == '\'') ? bit : 0;
 }
 
+static int token_ci_eq(LpToken *tok, const char *s);
+
 LpNode *lp_make_column_ref(LpParseContext *ctx, LpToken *name) {
+    unsigned int quoted = tok_quoted(name, LP_QUOTED_COLUMN);
+    if (!quoted && name && name->z) {
+        if (token_ci_eq(name, "TRUE")) {
+            LpNode *n = lp_make_literal_bool(ctx, 1);
+            node_pos_tok(n, name);
+            return n;
+        }
+        if (token_ci_eq(name, "FALSE")) {
+            LpNode *n = lp_make_literal_bool(ctx, 0);
+            node_pos_tok(n, name);
+            return n;
+        }
+    }
     LpNode *n = lp_node_new(ctx, LP_EXPR_COLUMN_REF);
     if (!n) return NULL;
     node_pos_tok(n, name);
     n->u.column_ref.column = lp_token_dequote(ctx, name);
-    n->u.column_ref.quoted = tok_quoted(name, LP_QUOTED_COLUMN);
+    n->u.column_ref.quoted = quoted;
     return n;
 }
 
@@ -678,7 +693,7 @@ LpNode *lp_make_table_star(LpParseContext *ctx, LpToken *table) {
     LpNode *n = lp_node_new(ctx, LP_EXPR_STAR);
     if (!n) return NULL;
     node_pos_tok(n, table);
-    n->u.star.table = lp_token_str(ctx, table);
+    n->u.star.table = lp_token_dequote(ctx, table);
     return n;
 }
 

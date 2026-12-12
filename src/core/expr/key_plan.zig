@@ -20,9 +20,63 @@ pub const Plan = struct {
     fields: []arithmetic.RawField,
     encoding: arithmetic.KeyPack,
     domain: ?*const dense.Domain,
+    coded: u64 = 0,
+
+    pub inline fn codedAxis(p: *const Plan, axis: usize) bool {
+        return axis < 64 and ((p.coded >> @intCast(axis)) & 1) != 0;
+    }
 
     pub fn init(gpa: std.mem.Allocator, keys: []const ast.Expr, domain: ?*const dense.Domain) !?Plan {
         return initFields(gpa, keys, domain, null);
+    }
+
+    /// Raw bit-packed plan where axes flagged in `coded` hold unsigned dictionary IDs from `domain.axes[i]`
+    /// and unflagged axes hold raw integers. Each coded axis has its own NULL bit in `RawField`.
+    pub fn initMixed(
+        gpa: std.mem.Allocator,
+        keys: []const ast.Expr,
+        domain: *const dense.Domain,
+        fields: []const arithmetic.RawField,
+        coded: u64,
+    ) !?Plan {
+        if (keys.len == 0 or keys.len > 64 or fields.len != keys.len or domain.axes.len != keys.len) return null;
+        if (keys.len < 64 and (coded >> @intCast(keys.len)) != 0) return null;
+        var raw_bits: usize = 0;
+        for (keys, fields, 0..) |key, f, i| {
+            if (key != .col_ref) return null;
+            const ref = key.col_ref;
+            if (((coded >> @intCast(i)) & 1) != 0) {
+                if (ref.expr_type != .str or
+                    (ref.physical_type != .BYTE_ARRAY and ref.physical_type != .FIXED_LEN_BYTE_ARRAY))
+                    return null;
+                if (domain.axes[i].values != .bytes or f.signed) return null;
+                const n = domain.axes[i].len();
+                const want_bits: usize = if (n <= 1) 1 else std.math.log2_int_ceil(usize, n);
+                if (want_bits > 64 or f.bits != want_bits) return null;
+            } else {
+                if (ref.expr_type != .i64 or (ref.physical_type != .INT32 and ref.physical_type != .INT64))
+                    return null;
+                const physical: usize = if (ref.physical_type == .INT32) 32 else 64;
+                if (f.bits == 0 or f.bits > physical) return null;
+                if (f.signed != (!ref.unsigned_32 and !ref.unsigned_64)) return null;
+            }
+            raw_bits +|= @as(usize, f.bits) + 1;
+        }
+        if (raw_bits > arithmetic.max_bits) return null;
+        const refs = try gpa.alloc(ast.ColRef, keys.len);
+        errdefer gpa.free(refs);
+        for (keys, refs) |key, *ref| ref.* = key.col_ref;
+        const owned_fields = try gpa.dupe(arithmetic.RawField, fields);
+        errdefer gpa.free(owned_fields);
+        const encoding = arithmetic.KeyPack.plan(null, owned_fields, dense.max_ids) orelse return null;
+        return .{
+            .keys = refs,
+            .radices = &.{},
+            .fields = owned_fields,
+            .encoding = encoding,
+            .domain = domain,
+            .coded = coded,
+        };
     }
 
     /// Narrow fields are speculative geometry, never NDV evidence. Every decoded value is range-checked.
@@ -137,7 +191,7 @@ pub const Plan = struct {
                 inline else => |c| if (c.rowCount() < source.batch.num_rows) return error.BadColumn,
             }
             binding.* = .{ .col = col, .translation = &.{} };
-            if (p.encoding.source == .dictionary) {
+            if (p.encoding.source == .dictionary or p.codedAxis(axis)) {
                 const d = p.domain.?;
                 const trans = d.axes[axis].forRowGroup(file, rg) orelse return null;
                 const codes = col.codes() orelse return null;
@@ -197,7 +251,12 @@ pub const Plan = struct {
         if (!p.fitsBits(Bits) or axis >= p.keys.len) return error.BadKey;
         return switch (try p.encoding.unpack(id, axis)) {
             .null_val => .null_val,
-            .integer => |v| .{ .i = v },
+            .integer => |v| if (p.codedAxis(axis)) blk: {
+                const d = p.domain orelse return error.BadKey;
+                const idx = std.math.cast(usize, v) orelse return error.BadKey;
+                if (idx >= d.axes[axis].len()) return error.BadKey;
+                break :blk d.valueAt(axis, idx, p.keys[axis]);
+            } else .{ .i = v },
             .dictionary_id => |v| p.domain.?.valueAt(axis, @intCast(v), p.keys[axis]),
         };
     }
@@ -267,7 +326,13 @@ pub const Plan = struct {
                 } else {
                     const key = b.plan.keys[axis];
                     const field = b.plan.fields[axis];
-                    switch (binding.col) {
+                    if (b.plan.codedAxis(axis)) {
+                        const codes = binding.col.codes() orelse return error.BadColumn;
+                        if (ni.def_levels != null)
+                            try b.packCodedField(Bits, start, output, binding, codes, field, shift, true)
+                        else
+                            try b.packCodedField(Bits, start, output, binding, codes, field, shift, false);
+                    } else switch (binding.col) {
                         inline .i32, .i64 => |c| {
                             if (c.codes != null) {
                                 if (ni.def_levels != null)
@@ -299,6 +364,23 @@ pub const Plan = struct {
                 const code = if (null_value) binding.translation.len - 1 else codes[row];
                 if (!null_value and code >= binding.translation.len - 1) return error.BadColumn;
                 bits.* += @as(Bits, @intCast(binding.translation[code])) * stride;
+            }
+        }
+
+        fn packCodedField(b: Bound, comptime Bits: type, start: usize, output: []Bits, binding: Binding, codes: []const u32, field: arithmetic.RawField, shift: usize, comptime nullable: bool) !void {
+            const ni = binding.col.nullInfo();
+            if (binding.translation.len == 0) return error.BadColumn;
+            const limit = binding.translation.len - 1;
+            const s: std.math.Log2Int(Bits) = @intCast(shift);
+            for (output, 0..) |*bits, i| {
+                const row = start + i;
+                if (!b.active(row)) continue;
+                const value: ?i128 = if (nullable and ni.def_levels.?[row] < ni.max_def) null else blk: {
+                    const code = codes[row];
+                    if (code >= limit) return error.BadColumn;
+                    break :blk binding.translation[code];
+                };
+                bits.* |= try field.encodeAs(Bits, value) << s;
             }
         }
 
@@ -345,10 +427,16 @@ pub const Plan = struct {
             if (row >= b.source.batch.num_rows or b.plan.encoding.source != .raw) return error.BadColumn;
             var bits: Bits = 0;
             var shift: usize = 0;
-            for (b.bindings, b.plan.keys, b.plan.fields) |binding, key, field| {
+            for (b.bindings, b.plan.keys, b.plan.fields, 0..) |binding, key, field, axis| {
                 const ni = binding.col.nullInfo();
                 const is_null = if (ni.def_levels) |dl| dl[row] < ni.max_def else false;
-                const value: ?i128 = if (is_null) null else switch (binding.col) {
+                const value: ?i128 = if (is_null) null else if (b.plan.codedAxis(axis)) blk: {
+                    const codes = binding.col.codes() orelse return error.BadColumn;
+                    if (binding.translation.len == 0) return error.BadColumn;
+                    const code = codes[row];
+                    if (code >= binding.translation.len - 1) return error.BadColumn;
+                    break :blk binding.translation[code];
+                } else switch (binding.col) {
                     inline .i32, .i64 => |c| blk: {
                         const at = if (c.codes) |codes| codes[row] else row;
                         const values = if (c.codes != null) c.dict else c.values;
@@ -842,4 +930,140 @@ test "key plan columnar windows match scalar raw packing and reject selected ran
     try testing.expectEqualSlices(u64, images[2..], &tail);
     values[4] = 128;
     try testing.expectError(error.BadKey, bound.packWindow(u64, 0, &images));
+}
+
+test "key plan mixed coded strings and raw integers packWindow matches packAs and distinguishes NULL from empty" {
+    const a = testing.allocator;
+    var empty: [0]u8 = .{};
+    var alpha = [_]u8{ 'a', 'l', 'p', 'h', 'a' };
+    var beta = [_]u8{ 'b', 'e', 't', 'a' };
+    var strings = [_][]u8{ &empty, &alpha, &beta };
+    var trans = [_]u32{ 2, 0, 1, 3 }; // local dict ["beta", "", "alpha"] -> global ids [2, 0, 1], null=3
+    var translations = [_][]u32{&trans};
+    var files = [_]usize{0};
+    var axes = [_]dense.Axis{
+        .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 },
+        .{ .values = .{ .bytes = &strings }, .trans = &translations, .file_base = &files, .bytes = 0 },
+        .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 },
+    };
+    const domain: dense.Domain = .{ .axes = &axes, .bytes = 0 };
+    const keys = [_]ast.Expr{
+        .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } },
+        .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } },
+        .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT32, .expr_type = .i64 } },
+    };
+    const fields = [_]arithmetic.RawField{
+        .{ .bits = 16, .signed = true },
+        .{ .bits = 2, .signed = false }, // ceil(log2(3)) = 2
+        .{ .bits = 8, .signed = true },
+    };
+    var plan = (try Plan.initMixed(a, &keys, &domain, &fields, 0b010)).?;
+    defer plan.deinit(a);
+    try testing.expectEqual(.packed_u64, plan.kind());
+    try testing.expect(plan.codedAxis(1) and !plan.codedAxis(0) and !plan.codedAxis(2));
+
+    const ints = [_]i64{ -500, 0, 1234, 999, 42 };
+    const args = [_]i32{ 7, -1, 0, 5, 99 };
+    const str_codes = [_]u32{ 1, 999, 0, 2, 1 };
+    const defs_s = [_]u32{ 1, 0, 1, 1, 1 };
+    const defs_k = [_]u32{ 1, 1, 0, 1, 1 };
+    for ([_]bool{ true, false }) |nullable| {
+        const cols = [_]eval.Batch.Column{
+            .{ .i64 = .{ .values = &ints, .def_levels = if (nullable) &defs_k else null, .max_def = @intFromBool(nullable) } },
+            .{ .string = .{
+                .values = &.{},
+                .dict = &.{ "beta", "", "alpha" },
+                .codes = if (nullable) &str_codes else &.{ 1, 2, 0, 2, 1 },
+                .def_levels = if (nullable) &defs_s else null,
+                .max_def = @intFromBool(nullable),
+            } },
+            .{ .i32 = .{ .values = &args } },
+        };
+        const batch: eval.Batch = .{ .cols = &cols, .num_rows = 5 };
+        var bindings: [3]Plan.Binding = undefined;
+        const bound = (try plan.bindInto(&bindings, .{ .batch = &batch }, &.{ 0, 1, 2 }, 0, 0)).?;
+        var images: [5]u64 = undefined;
+        try bound.packWindow(u64, 0, &images);
+        for (0..5) |r| {
+            const scalar = try bound.packAs(u64, r);
+            try testing.expectEqual(scalar, images[r]);
+            var out: [3]dense.Domain.KeyValue = undefined;
+            try plan.unpackAs(u64, images[r], &out);
+            if (nullable and r == 2) try testing.expectEqualDeep(dense.Domain.KeyValue.null_val, out[0]) else try testing.expectEqualDeep(dense.Domain.KeyValue{ .i = ints[r] }, out[0]);
+            if (nullable and r == 1) try testing.expectEqualDeep(dense.Domain.KeyValue.null_val, out[1]) else {
+                const want: []const u8 = if (r == 0 or r == 4) "" else if (r == 2) "beta" else "alpha";
+                try testing.expectEqualDeep(dense.Domain.KeyValue{ .s = want }, out[1]);
+            }
+            try testing.expectEqualDeep(dense.Domain.KeyValue{ .i = args[r] }, out[2]);
+        }
+        if (nullable) {
+            // Row 0 has "", row 1 has NULL: encoded bits must differ and unpack distinctly.
+            try testing.expect(images[0] != images[1]);
+        }
+    }
+    // Single-value and all-NULL coded dictionaries use 1 bit with own NULL bit (W9a-1).
+    var one_str = [_][]u8{&alpha};
+    var one_trans = [_]u32{ 0, 1 };
+    var one_ts = [_][]u32{&one_trans};
+    var one_axes = [_]dense.Axis{.{ .values = .{ .bytes = &one_str }, .trans = &one_ts, .file_base = &files, .bytes = 0 }};
+    const one_dom: dense.Domain = .{ .axes = &one_axes, .bytes = 0 };
+    var one_plan = (try Plan.initMixed(a, keys[1..2], &one_dom, &.{.{ .bits = 1, .signed = false }}, 1)).?;
+    defer one_plan.deinit(a);
+    const one_batch: eval.Batch = .{ .num_rows = 2, .cols = &.{.{ .string = .{ .values = &.{}, .dict = &.{"alpha"}, .codes = &.{ 0, 999 }, .def_levels = &.{ 1, 0 }, .max_def = 1 } }} };
+    var b1: [1]Plan.Binding = undefined;
+    const bound1 = (try one_plan.bindInto(&b1, .{ .batch = &one_batch }, &.{ null, 0 }, 0, 0)).?;
+    try testing.expectEqualDeep(dense.Domain.KeyValue{ .s = "alpha" }, try one_plan.keyValueAs(u64, try bound1.packAs(u64, 0), 0));
+    try testing.expectEqualDeep(dense.Domain.KeyValue.null_val, try one_plan.keyValueAs(u64, try bound1.packAs(u64, 1), 0));
+}
+
+test "key plan initMixed validation and coded bounds checks reject invalid specs and codes" {
+    const a = testing.allocator;
+    var s0 = [_]u8{'a'};
+    var s1 = [_]u8{'b'};
+    var s2 = [_]u8{'c'};
+    var strings = [_][]u8{ &s0, &s1, &s2 };
+    var trans = [_]u32{ 0, 1, 2, 3 };
+    var ts = [_][]u32{&trans};
+    var files = [_]usize{0};
+    const str_axis: dense.Axis = .{ .values = .{ .bytes = &strings }, .trans = &ts, .file_base = &files, .bytes = 0 };
+    const int_axis: dense.Axis = .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 };
+    var dom_axes = [_]dense.Axis{ int_axis, str_axis };
+    const dom: dense.Domain = .{ .axes = &dom_axes, .bytes = 0 };
+    const k_int: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    const k_str: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const good_fields = [_]arithmetic.RawField{ .{ .bits = 16, .signed = true }, .{ .bits = 2, .signed = false } };
+
+    // 65 keys -> null
+    var k65: [65]ast.Expr = @splat(k_str);
+    var f65: [65]arithmetic.RawField = @splat(.{ .bits = 1, .signed = false });
+    var a65: [65]dense.Axis = @splat(str_axis);
+    const d65: dense.Domain = .{ .axes = &a65, .bytes = 0 };
+    try testing.expectEqual(null, try Plan.initMixed(a, &k65, &d65, &f65, 1));
+    // domain.axes.len != keys.len -> null
+    const d1: dense.Domain = .{ .axes = dom_axes[0..1], .bytes = 0 };
+    try testing.expectEqual(null, try Plan.initMixed(a, &.{ k_int, k_str }, &d1, &good_fields, 0b10));
+    // coded non-string axis -> null
+    try testing.expectEqual(null, try Plan.initMixed(a, &.{ k_int, k_str }, &dom, &.{ .{ .bits = 1, .signed = false }, .{ .bits = 2, .signed = false } }, 0b11));
+    // wrong coded bits (1 instead of 2, or 3 instead of 2, or signed) -> null
+    try testing.expectEqual(null, try Plan.initMixed(a, &.{ k_int, k_str }, &dom, &.{ .{ .bits = 16, .signed = true }, .{ .bits = 1, .signed = false } }, 0b10));
+    try testing.expectEqual(null, try Plan.initMixed(a, &.{ k_int, k_str }, &dom, &.{ .{ .bits = 16, .signed = true }, .{ .bits = 3, .signed = false } }, 0b10));
+    try testing.expectEqual(null, try Plan.initMixed(a, &.{ k_int, k_str }, &dom, &.{ .{ .bits = 16, .signed = true }, .{ .bits = 2, .signed = true } }, 0b10));
+
+    // Valid plan: test keyValueAs out-of-range id (>= len()) and packCodedField/rawAs out-of-range code (>= trans.len - 1).
+    var plan = (try Plan.initMixed(a, &.{ k_int, k_str }, &dom, &good_fields, 0b10)).?;
+    defer plan.deinit(a);
+    // id = 3 on axis 1 (bits=2 fits 3, but len() == 3 -> BadKey)
+    const oob_id: u64 = (@as(u64, 3) << 17);
+    try testing.expectError(error.BadKey, plan.keyValueAs(u64, oob_id, 1));
+
+    const bad_codes = [_]u32{3}; // == translation.len - 1
+    const batch: eval.Batch = .{ .num_rows = 1, .cols = &.{
+        .{ .i64 = .{ .values = &.{0} } },
+        .{ .string = .{ .values = &.{}, .dict = &.{ "a", "b", "c" }, .codes = &bad_codes } },
+    } };
+    var bindings: [2]Plan.Binding = undefined;
+    const bound = (try plan.bindInto(&bindings, .{ .batch = &batch }, &.{ 0, 1 }, 0, 0)).?;
+    var images: [1]u64 = undefined;
+    try testing.expectError(error.BadColumn, bound.packWindow(u64, 0, &images));
+    try testing.expectError(error.BadColumn, bound.packAs(u64, 0));
 }

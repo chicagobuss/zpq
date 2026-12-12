@@ -318,7 +318,7 @@ pub const CompactGeometry = struct {
     value_null: u7,
     bits: usize,
     pub fn plan(identity: *const Plan) ?CompactGeometry {
-        if (identity.encoding.source != .raw or identity.fields.len != 2) return null;
+        if (identity.encoding.source != .raw or identity.fields.len != 2 or identity.coded != 0) return null;
         const g: usize = @as(usize, identity.fields[0].bits) + 1;
         const v: usize = @as(usize, identity.fields[1].bits) + 1;
         if (g > 64 or v > 65 or @min(g, v) > 32 or g + v > 96) return null;

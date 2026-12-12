@@ -44,7 +44,7 @@ const runRecordWorkers = record_workers.runRecordWorkers;
 const pairResult = record_workers.pairResult;
 const owner_support = @import("owner_support.zig");
 const IntegerRangeHint = owner_support.IntegerRangeHint;
-const pairRawIdentity = owner_support.pairRawIdentity;
+const pairMixedIdentity = owner_support.pairMixedIdentity;
 const outputNamesBytes = owner_support.outputNamesBytes;
 const owner_integer = @import("owner_integer.zig");
 const inlineIntegerAnswer = owner_integer.inlineIntegerAnswer;
@@ -380,9 +380,6 @@ pub fn inlinePairAnswer(
     const outputs = outputs_opt orelse &.{};
     var top = if (keys_opt != null) pairCut(outputs, calls, di, args.result_order) else null;
     if (args.distinct_pairs == .auto and keys.len == 0) return null;
-    // Single-key owners use a checked raw certificate, so dictionary fallback pages cannot force a replay.
-    // String identities keep the existing sets/sketch choice; forced owners still exercise retained dictionaries.
-    const automatic_single = args.distinct_pairs == .auto and keys.len == 1;
     for (outputs) |out| if (out.derived != null) return null;
     const input_rows = RecordOrdinals.rows(metas) orelse return null;
     if (input_rows >= @as(usize, 1) << 31) return null;
@@ -415,29 +412,30 @@ pub fn inlinePairAnswer(
         if (input.logical_size != 0 and input.logical_size != bytes.len) return null;
         file.* = .{ .bytes = bytes, .local = !std.mem.startsWith(u8, input.name, "s3://") };
     }
+    const auto = args.distinct_pairs == .auto;
+    var all_dict = true;
+    var str_dict = true;
+    for (axes) |axis| {
+        const d = knownDictionary(metas, work, axis.col_ref.col_idx);
+        all_dict = all_dict and d;
+        if (axis.col_ref.expr_type == .str) str_dict = str_dict and d;
+    }
+    // Two or more keys, all dictionary-encoded, keep the mixed-radix identity (forced mode too).
+    // Everything else in automatic mode tries the footer-narrowed raw / mixed coded-string identity.
+    const mixed = auto and (keys.len == 1 or !all_dict);
+    if (mixed and !str_dict) return null;
+    const use_siblings = args.tuning.cd_smt;
+    const owner_workers = if (use_siblings or !mixed) requested else @import("../hw.zig").independentOwnerWorkers(requested);
+    const workers = @min(owner_workers, owner_groups.max_workers);
     var domain: ?agg_dense.Domain = null;
     defer if (domain) |*d| d.deinit(gpa);
-    var raw = if (automatic_single) try pairRawIdentity(gpa, arena, metas, axes, args.scan_all) else null;
-    errdefer if (raw) |*p| p.deinit(gpa);
-    if (automatic_single and raw == null) return null;
-    const use_siblings = args.tuning.cd_smt;
-    const owner_workers = if (use_siblings or raw == null) requested else @import("../hw.zig").independentOwnerWorkers(requested);
-    const workers = @min(owner_workers, owner_groups.max_workers);
-    // The retained dictionary identity cannot bind a chunk containing non-dictionary data. Decline known
-    // fallback before building its union; missing encoding_stats remain speculative, and forced owners replay.
-    if (raw == null and args.distinct_pairs == .auto) for (axes) |axis| for (work) |item| {
-        const cm = metas[item.file].row_groups.items[item.rg].columns.items[axis.col_ref.col_idx].meta_data.?;
-        if (cm.encoding_stats) |stats| for (stats.items) |e| {
-            if (e.count <= 0 or (e.page_type != @backingInt(schema.PageType.DATA_PAGE) and
-                e.page_type != @backingInt(schema.PageType.DATA_PAGE_V2))) continue;
-            if (e.encoding != @backingInt(schema.Encoding.PLAIN_DICTIONARY) and
-                e.encoding != @backingInt(schema.Encoding.RLE_DICTIONARY)) return null;
-        };
+    var identity = if (mixed)
+        (try pairMixedIdentity(gpa, arena, metas, axes, args.scan_all, files, workers, room(args), input_rows + 1, args.encoded and args.ndv_union, &domain)) orelse return null
+    else blk: {
+        if (args.encoded and args.ndv_union)
+            domain = try ndv.retainIdentity(gpa, arena, files, metas, axes, workers, room(args), input_rows + 1);
+        break :blk (try key_pack.Plan.init(gpa, axes, if (domain) |*d| d else null)) orelse return null;
     };
-    if (raw == null and args.encoded and args.ndv_union)
-        domain = try ndv.retainIdentity(gpa, arena, files, metas, axes, workers, room(args), input_rows + 1);
-    var identity = if (raw) |p| p else (try key_pack.Plan.init(gpa, axes, if (domain) |*d| d else null)) orelse return null;
-    raw = null;
     defer identity.deinit(gpa);
     if (identity.fitsBits(u64)) {
         if (top) |cut| return pairAnswerBits(
@@ -527,6 +525,86 @@ pub fn inlinePairAnswer(
     );
 }
 
+const sets_max_groups: usize = 1024;
+const sets_max_pairs: usize = 1 << 20;
+
+fn knownDictionary(metas: []const schema.FileMetaData, work: []const WorkItem, col_idx: usize) bool {
+    for (work) |item| {
+        const cm = metas[item.file].row_groups.items[item.rg].columns.items[col_idx].meta_data.?;
+        if (cm.dictionary_page_offset == null) return false;
+        if (cm.encoding_stats) |stats| for (stats.items) |e| {
+            if (e.count <= 0 or (e.page_type != @backingInt(schema.PageType.DATA_PAGE) and
+                e.page_type != @backingInt(schema.PageType.DATA_PAGE_V2))) continue;
+            if (e.encoding != @backingInt(schema.Encoding.PLAIN_DICTIONARY) and
+                e.encoding != @backingInt(schema.Encoding.RLE_DICTIONARY)) return false;
+        };
+    }
+    return true;
+}
+
+/// Upper bound on distinct groups: every decoded value is range-checked against its field.
+fn keyDomain(identity: *const key_pack.Plan) usize {
+    var n: usize = 1;
+    for (0..identity.keys.len - 1) |i| n *|= if (identity.encoding.source == .dictionary)
+        std.math.cast(usize, identity.radices[i]) orelse std.math.maxInt(usize)
+    else if (identity.codedAxis(i))
+        identity.domain.?.axes[i].ids()
+    else if (identity.fields[i].bits >= @bitSizeOf(usize))
+        std.math.maxInt(usize)
+    else
+        (@as(usize, 1) << @intCast(identity.fields[i].bits)) +| 1;
+    return n;
+}
+
+fn axisFooterSpan(metas: []const schema.FileMetaData, work: []const WorkItem, ref: expr_ast.ColRef) ?usize {
+    const width: usize = switch (ref.physical_type) {
+        .INT32 => 4,
+        .INT64 => 8,
+        else => return null,
+    };
+    var lo: i128 = std.math.maxInt(i128);
+    var hi: i128 = std.math.minInt(i128);
+    for (work) |item| {
+        const meta = &metas[item.file];
+        const rg = &meta.row_groups.items[item.rg];
+        if (rg.num_rows <= 0) continue;
+        const bounds = @import("../parquet/statistics.zig").chunkStats(rg, ref.col_idx, meta, .corroborated).bounds orelse return null;
+        if (bounds.min.len != width or bounds.max.len != width) return null;
+        const low: i128 = if (width == 4)
+            if (ref.unsigned_32) std.mem.readInt(u32, bounds.min[0..4], .little) else std.mem.readInt(i32, bounds.min[0..4], .little)
+        else if (ref.unsigned_64) std.mem.readInt(u64, bounds.min[0..8], .little) else std.mem.readInt(i64, bounds.min[0..8], .little);
+        const high: i128 = if (width == 4)
+            if (ref.unsigned_32) std.mem.readInt(u32, bounds.max[0..4], .little) else std.mem.readInt(i32, bounds.max[0..4], .little)
+        else if (ref.unsigned_64) std.mem.readInt(u64, bounds.max[0..8], .little) else std.mem.readInt(i64, bounds.max[0..8], .little);
+        lo = @min(lo, low);
+        hi = @max(hi, high);
+    }
+    if (lo > hi) return null;
+    const span: u128 = @intCast(hi - lo + 1);
+    return (std.math.cast(usize, span) orelse std.math.maxInt(usize)) +| 1;
+}
+
+fn axisSpace(metas: []const schema.FileMetaData, work: []const WorkItem, identity: *const key_pack.Plan, i: usize) ?usize {
+    if (identity.encoding.source == .dictionary)
+        return std.math.cast(usize, identity.radices[i]) orelse std.math.maxInt(usize);
+    if (identity.codedAxis(i)) return identity.domain.?.axes[i].ids();
+    return axisFooterSpan(metas, work, identity.keys[i]);
+}
+
+/// Small group or pair spaces run faster in per-group sets than a two-stage pair scatter.
+/// Unknown spans keep pairs (return false).
+fn pairSpaceSmall(metas: []const schema.FileMetaData, work: []const WorkItem, identity: *const key_pack.Plan) bool {
+    if (identity.keys.len <= 1) return false;
+    var groups: usize = 1;
+    for (0..identity.keys.len - 1) |i| {
+        const s = axisSpace(metas, work, identity, i) orelse return false;
+        groups *|= s;
+    }
+    if (groups <= sets_max_groups) return true;
+    const arg = axisSpace(metas, work, identity, identity.keys.len - 1) orelse return false;
+    return groups *| arg <= sets_max_pairs;
+}
+
 /// A covered local key dictionary bounds the number of per-RG sets. A compact argument range makes the
 /// existing sets/bitmaps a credible alternative; unknown or wide domains keep the pair owner's admission.
 fn pairLocalSetWork(
@@ -543,7 +621,7 @@ fn pairLocalSetWork(
     workers: usize,
 ) !?usize {
     if (!args.plain_rules or args.distinct_pairs != .auto or args.integer_records_min_rows == 0 or args.scan_all or
-        !args.ndv_union or keys.len != 1 or plan.query.filter != null) return null;
+        !args.ndv_union or keys.len != 1 or keys[0].col_ref.expr_type != .i64 or plan.query.filter != null) return null;
     const arg = calls[distinct].arg.?.col_ref;
     if (arg.physical_type != .INT64 or arg.unsigned_64) return null;
     var range: IntegerRangeHint = .{};
@@ -834,6 +912,12 @@ fn pairAnswerBits(
             return null;
         }
     }
+    if (args.plain_rules and args.distinct_pairs == .auto and args.integer_records_min_rows != 0 and
+        !args.scan_all and identity.coded != 0 and pairSpaceSmall(metas, work, identity))
+    {
+        if (!explain_only) if (args.taken) |taken| taken.insert(.plain_rule);
+        return null;
+    }
     if (top and calls.len == 1 and keys.len == 1 and cut.?.count != null and cut.?.count.?.a_idx == distinct and
         args.result_order.having == null and args.result_order.hidden.len == 0)
     {
@@ -873,7 +957,7 @@ fn pairAnswerBits(
         // quoted. A full answer retains every group (a cut, W * k: `result_credit`). Kept to the end, both stages'
         // records stay beside each later phase; freed as each finish returns, they do not. A cut frees them only to
         // fit; an uncut answer always does, so its rows are never drawn beside them.
-        const retained = if (top) 0 else quote.group_records *| @sizeOf(G.Group);
+        const retained = if (top) 0 else @min(quote.group_records, keyDomain(identity)) *| @sizeOf(G.Group);
         // A cut's k slots are held to the end of its rows; the sort's scratch beside them is returned before the rows.
         const answer = if (top)
             cut.?.k *| @sizeOf(MergedSlot) +| @max(slot_sort.scratchBytes(cut.?.k, workers), answer_rows)
@@ -933,16 +1017,20 @@ fn pairAnswerBits(
     const adapters = try a.alloc(P.Sink, workers);
     const sinks = try a.alloc(consumer.RecordSink, workers);
     const reducers = try a.alloc(P.Reducer, workers);
+    const binds = try gpa.alloc(key_pack.Plan.Binding, workers * identity.keys.len);
+    defer gpa.free(binds);
+    const pack = try gpa.alloc(Bits, workers * pack_rows);
+    defer gpa.free(pack);
     var refused: std.atomic.Value(bool) = .init(false);
-    for (adapters, sinks, reducers, pairs.?.locals, groups.?.locals) |*s, *sink, *r, *pl, *gl| {
+    for (adapters, sinks, reducers, pairs.?.locals, groups.?.locals, 0..) |*s, *sink, *r, *pl, *gl, w| {
         s.* = .{
             .pairs = pl,
             .groups = gl,
             .identity = identity,
             .prefix = prefix,
             .sources = sources,
-            .bindings = try a.alloc(key_pack.Plan.Binding, identity.keys.len),
-            .pack_buffer = try a.alloc(Bits, pack_rows),
+            .bindings = binds[w * identity.keys.len ..][0..identity.keys.len],
+            .pack_buffer = pack[w * pack_rows ..][0..pack_rows],
             .refused = &refused,
         };
         sink.* = .{ .selected = .{ .ctx = s, .startFn = P.Sink.startErased, .batchFn = P.Sink.batchErased } };
@@ -1958,4 +2046,105 @@ test "a refused draw after the finishes asks several workers for the one-worker 
         try std.testing.expectEqual(error.OutOfMemory, passed);
         try std.testing.expect(!host_taken.contains(.decode_memory));
     }
+}
+
+test "pair keyDomain bounds dictionary, coded, 64-bit raw, and saturating products; pairSpaceSmall keeps unknown on pairs" {
+    const a = std.testing.allocator;
+    // Dictionary plan: product over keys only (ignores argument radix).
+    var keys3 = [_]expr_ast.ColRef{
+        .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 },
+        .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64 },
+        .{ .col_idx = 2, .physical_type = .INT32, .expr_type = .i64 },
+    };
+    var radices = [_]u64{ 7, 11, 999 };
+    const dict_plan: key_pack.Plan = .{
+        .keys = &keys3,
+        .radices = &radices,
+        .fields = &.{},
+        .domain = null,
+        .encoding = .{ .width = .dense, .source = .{ .dictionary = &radices } },
+    };
+    try std.testing.expectEqual(@as(usize, 77), keyDomain(&dict_plan));
+
+    // Coded axis uses exact axis.ids(); 64-bit raw field returns maxInt without shift overflow.
+    var s0 = [_]u8{'a'};
+    var s1 = [_]u8{'b'};
+    var s2 = [_]u8{'c'};
+    var strings = [_][]u8{ &s0, &s1, &s2 };
+    var axes = [_]agg_dense.Axis{
+        .{ .values = .{ .bytes = &strings }, .trans = &.{}, .file_base = &.{}, .bytes = 0 },
+        .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 },
+        .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 },
+    };
+    const dom: agg_dense.Domain = .{ .axes = &axes, .bytes = 0 };
+    var fields_coded = [_]key_pack.RawField{
+        .{ .bits = 2, .signed = false }, // 3 strings -> ids() == 4
+        .{ .bits = 3, .signed = true }, // 2^3 + 1 == 9
+        .{ .bits = 10, .signed = true },
+    };
+    const mixed_plan: key_pack.Plan = .{
+        .keys = &keys3,
+        .radices = &.{},
+        .fields = &fields_coded,
+        .domain = &dom,
+        .coded = 1,
+        .encoding = .{ .width = .word, .source = .{ .raw = &fields_coded } },
+    };
+    try std.testing.expectEqual(@as(usize, 36), keyDomain(&mixed_plan));
+
+    var fields_64 = [_]key_pack.RawField{ .{ .bits = 64, .signed = true }, .{ .bits = 8, .signed = true } };
+    const wide_plan: key_pack.Plan = .{
+        .keys = keys3[0..2],
+        .radices = &.{},
+        .fields = &fields_64,
+        .domain = null,
+        .encoding = .{ .width = .wide, .source = .{ .raw = &fields_64 } },
+    };
+    try std.testing.expectEqual(std.math.maxInt(usize), keyDomain(&wide_plan));
+
+    var fields_sat = [_]key_pack.RawField{ .{ .bits = 40, .signed = false }, .{ .bits = 40, .signed = false }, .{ .bits = 8, .signed = true } };
+    const sat_plan: key_pack.Plan = .{
+        .keys = &keys3,
+        .radices = &.{},
+        .fields = &fields_sat,
+        .domain = null,
+        .encoding = .{ .width = .wide, .source = .{ .raw = &fields_sat } },
+    };
+    try std.testing.expectEqual(std.math.maxInt(usize), keyDomain(&sat_plan));
+
+    // pairSpaceSmall returns false when footer bounds are absent on a raw integer key.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const f = try testPairFixture(ta);
+    var meta = f.meta;
+    // Strip statistics from column 0 so corroborated bounds are unknown.
+    var rg = meta.row_groups.items[0];
+    var cols = try ta.dupe(schema.ColumnChunk, rg.columns.items);
+    cols[0].meta_data.?.statistics = null;
+    rg.columns.items = cols;
+    var rgs = [_]schema.RowGroup{rg};
+    meta.row_groups.items = &rgs;
+    const metas = [_]schema.FileMetaData{meta};
+    const work = [_]WorkItem{.{
+        .file = 0,
+        .rg = 0,
+        .agg_start = 0,
+        .agg_len = 0,
+        .columns = .{ .read = &.{}, .consumed = &.{}, .preserve = &.{} },
+        .accumulators = &.{},
+    }};
+    var fields_small = [_]key_pack.RawField{ .{ .bits = 6, .signed = true }, .{ .bits = 7, .signed = true } };
+    var k2 = [_]expr_ast.ColRef{
+        .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 },
+        .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 },
+    };
+    const raw_plan: key_pack.Plan = .{
+        .keys = &k2,
+        .radices = &.{},
+        .fields = &fields_small,
+        .domain = null,
+        .encoding = .{ .width = .word, .source = .{ .raw = &fields_small } },
+    };
+    try std.testing.expect(!pairSpaceSmall(&metas, &work, &raw_plan));
 }

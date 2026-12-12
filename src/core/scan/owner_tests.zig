@@ -1490,9 +1490,13 @@ test "M1 finish DISTINCT selected owners match sets for skew NULL groups argumen
             if (c.group != null and (std.mem.eql(u8, c.group.?, "k") or std.mem.eql(u8, c.group.?, "s"))) {
                 args.distinct_pairs = .auto;
                 const auto_path = (try explainAggregate(gpa, a, args)).record_path;
-                if (std.mem.eql(u8, c.group.?, "k")) {
-                    try testing.expectEqual(.pair_distinct, auto_path.?.layout);
-                } else try testing.expect(auto_path == null);
+                try testing.expectEqual(.pair_distinct, auto_path.?.layout);
+                if (std.mem.eql(u8, c.group.?, "s")) {
+                    var ruled = args;
+                    ruled.plain_rules = true;
+                    ruled.integer_records_min_rows = 1;
+                    try testing.expectEqual(null, (try explainAggregate(gpa, a, ruled)).record_path);
+                }
                 var automatic = try runMultiAggregate(gpa, a, args);
                 defer automatic.deinit(gpa);
                 try automatic.output.applyResultOrder(gpa, args.result_order);
@@ -3486,7 +3490,7 @@ test "an uncut DISTINCT pair answer holds no per-group bytes its ledger does not
         }
         // Off the ledger by design, and the same at any group count: the planner's allocations, and the scratch arena's
         // node slack past the requests its prepaid draw counts. A byte a group would be 100 KB.
-        const slack = 64 << 10;
+        const slack = 12 << 10;
         errdefer std.debug.print("workers={d} live_peak={d} ledger_peak={d}\n", .{
             workers,
             live.peak.load(.monotonic),
@@ -3649,11 +3653,19 @@ test "DISTINCT mixed string argument replays on a late PLAIN row group without e
         .max_memory = 256 << 20,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
     };
-    var want = try prepareAggregate(gpa, a, base, false);
+    var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, base.result_order);
 
     for ([_]usize{ 1, 4 }) |jobs| {
+        var want_ledger: core_memory.SharedBudget = .{ .limit = base.max_memory };
+        var ref_args = base;
+        ref_args.parallelism = jobs;
+        ref_args.ledger = &want_ledger;
+        {
+            var ref = try runMultiAggregate(gpa, a, ref_args);
+            defer ref.deinit(gpa);
+        }
         var ledger: core_memory.SharedBudget = .{ .limit = base.max_memory };
         var args = base;
         args.distinct_pairs = .auto;
@@ -3662,12 +3674,13 @@ test "DISTINCT mixed string argument replays on a late PLAIN row group without e
         const ex = try explainAggregate(gpa, a, args);
         try testing.expect(ex.record_path != null and ex.record_path.?.layout == .pair_distinct);
         {
-            var got = try prepareAggregate(gpa, a, args, false);
+            var got = try runMultiAggregate(gpa, a, args);
             defer got.deinit(gpa);
             try testing.expect(!pairAnswered(got));
             try got.output.applyResultOrder(gpa, args.result_order);
             try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
         }
-        try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+        // Failed pair attempt must leave zero extra credit on the enclosing ledger.
+        try testing.expectEqual(want_ledger.used.load(.monotonic), ledger.used.load(.monotonic));
     }
 }

@@ -1225,11 +1225,11 @@ def reviewer_cases(f: Path):
                 f'SELECT "T".k, rn FROM (SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) '
                 f'AS rn FROM \'{t1}\') AS "T" WHERE "T".k = 3 ORDER BY rn LIMIT 5'
             ),
-            "decline",
-            None,
-            2,
-            False,
-            False,
+            "admit",
+            "window_partition_constant_predicate_pushdown",
+            0,
+            True,
+            True,
             (),
         ),
         (

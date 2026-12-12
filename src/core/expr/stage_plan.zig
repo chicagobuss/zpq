@@ -1533,7 +1533,7 @@ fn unwrapEnvelope(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []cons
             .inner = from.u.from_subquery.select orelse return null,
             .cte_name = null,
             .sub_alias = sub_al,
-            .outer_qualifier = raw_sub_al,
+            .outer_qualifier = sub_al,
         };
     }
     return null;

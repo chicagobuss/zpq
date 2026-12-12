@@ -1,5 +1,9 @@
 {
+  "setups": {
+    "f16_mem": "CREATE TEMP TABLE f16_t AS SELECT * FROM '{path}';"
+  },
   "fixtures": [
+    {"script": "tools/check/prepare_sqlfront.py", "files": ["f16_clean", "f16_nan"]},
     {
       "name": "kw_lower",
       "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i * 10)::INTEGER AS a, (i % 2 = 0) AS flag, (i % 3 = 0) AS \"true\", (i % 5 = 0) AS \"false\", (i % 7 = 0) AS \"null\", (i % 11)::INTEGER AS \"CURRENT_DATE\" FROM range(0, 1000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 250)"
@@ -295,6 +299,110 @@
       "fixture": "prune4",
       "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1e20 > a",
       "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1e20 > a"}
+    },
+    {
+      "id": "sqlfront:e5:f16-gt-both-dirs",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h > 1.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h > 1.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-const-first-lt",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE 1.0 < h ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE 1.0 < h ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-neg-prunes",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h < -1.5 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h < -1.5 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-neg-const-first-prunes",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE -1.5 > h ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE -1.5 > h ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-neg-zero-eq-prunes",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h = -0.0 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h = -0.0 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-const-first-neg-zero-eq",
+      "fixture": "f16_clean",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE -0.0 = h ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE -0.0 = h ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-pos-zero-eq",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h = 0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h = 0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-gt-neg-zero",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h > -0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h > -0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-lt-zero",
+      "fixture": "f16_clean",
+      "sql": "SELECT id FROM '{path}' WHERE h < 0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "sql": "SELECT id FROM '{path}' WHERE h < 0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-in-between-decimal",
+      "fixture": "f16_clean",
+      "sql": "SELECT count(*) FILTER (WHERE h IN (-4.0, 2.0)) AS c_in, count(*) FILTER (WHERE h BETWEEN -2.0 AND 0.5) AS c_btw, count(*) FILTER (WHERE h > CAST(1.0 AS DECIMAL(5,1))) AS c_dec FROM '{path}'",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE h IN (-4.0, 2.0)) AS c_in, count(*) FILTER (WHERE h BETWEEN -2.0 AND 0.5) AS c_btw, count(*) FILTER (WHERE h > CAST(1.0 AS DECIMAL(5,1))) AS c_dec FROM '{path}'"}
+    },
+    {
+      "id": "sqlfront:e5:f16-filter-flag",
+      "fixture": "f16_clean",
+      "cli": ["query", "{path}", "--select", "id", "--filter", "h = -0.0 OR h <= -4.0"],
+      "oracle": {"compare": "group", "sql": "SELECT id FROM '{path}' WHERE h = -0.0 OR h <= -4.0"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-gt-kept",
+      "fixture": "f16_nan",
+      "sql": "SELECT id FROM '{path}' WHERE h > 1.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h > 1.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-const-first-lt-kept",
+      "fixture": "f16_nan",
+      "sql": "SELECT id FROM '{path}' WHERE 1.0 < h ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE 1.0 < h ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-neq-kept",
+      "fixture": "f16_nan",
+      "sql": "SELECT id FROM '{path}' WHERE h != 0.0 ORDER BY id",
+      "emit": "rows",
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h != 0.0 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-neg-still-prunes",
+      "fixture": "f16_nan",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h < -1.5 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h < -1.5 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e5:f16-nan-eq-still-prunes",
+      "fixture": "f16_nan",
+      "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h = 2.0 ORDER BY id", "--summary=json"],
+      "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h = 2.0 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
     }
   ]
 }

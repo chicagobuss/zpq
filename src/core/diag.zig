@@ -74,8 +74,6 @@ pub const Detail = union(enum) {
     is_operand,
     /// A filter applies LIKE to `Diag.column`, whose physical type (static) is `type_name`.
     like_non_string: struct { type_name: []const u8 },
-    /// A filter compares the FLOAT16 column `Diag.column`.
-    float16_filter,
     /// A filter compares the string column `Diag.column` with something other than a literal.
     non_literal_value,
     /// An expression names `Diag.column`, a STRUCT, LIST or MAP, where a value is wanted. `example` is its first leaf's

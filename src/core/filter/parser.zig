@@ -898,8 +898,8 @@ fn buildTypedLiteralComparison(
         return markStored(bindExact(operand.col_idx, op, lane, @divFloor(lit.ns, ns_per_day), inexact));
     }
     if (t.kind == .decimal) {
-        const numeric = decimal_mod.kindFromSchema(elem) != null or (temporalKind(elem) == null and !schema.isFloat16(elem.*) and
-            (elem.type == .INT32 or elem.type == .INT64 or elem.type == .FLOAT or elem.type == .DOUBLE));
+        const numeric = decimal_mod.kindFromSchema(elem) != null or schema.isFloat16(elem.*) or
+            (temporalKind(elem) == null and (elem.type == .INT32 or elem.type == .INT64 or elem.type == .FLOAT or elem.type == .DOUBLE));
         if (!numeric) return refuse(diag, elem);
         // `n < CAST(24.0 AS DECIMAL(5,1))`: a whole number written with a scale is that integer for an integer column.
         const whole = if (decimal_mod.kindFromSchema(elem) == null and std.mem.indexOfScalar(u8, t.text, '.') != null)
@@ -1056,16 +1056,8 @@ fn buildTypedComparison(
         // INT96 decodes to nanoseconds; every other temporal lane holds the stored ticks.
         return if (elem.type == .INT96) leaf else markStored(leaf);
     }
-    // FLOAT16 is physically FIXED_LEN_BYTE_ARRAY(2); without an IEEE-half →
-    // f64 lane in the filter/prune path, a numeric predicate falls through to
-    // the byte (.string) leaf below and is compared lexicographically against
-    // raw half-float stat bytes. That silently mis-prunes row groups (the
-    // stats path returns a bogus 0/empty while --scan-all errors at decode).
-    // Fail loud and consistently on both paths until the f64 lane is wired.
-    if (schema.isFloat16(elem.*)) {
-        Diag.set(diag, elem.name, .float16_filter);
-        return error.UnsupportedType;
-    }
+    // FLOAT16 decodes into the f64 lane; leave `stored` unset so membership pruning never hashes f64 bytes against FLBA(2).
+    if (schema.isFloat16(elem.*)) return buildLeafFilter(col_idx, op, val_str, .DOUBLE);
     // A UUID is stored as its 16 bytes; the literal is its text. Compared as text, it never matched.
     if (elem.logical_type != null and elem.logical_type.? == .UUID and elem.type == .FIXED_LEN_BYTE_ARRAY) {
         const bytes = try arena.create([16]u8);

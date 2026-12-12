@@ -2206,7 +2206,7 @@ test "membership keys match what the binder bound, across the type matrix" {
         .{ .elem = conv(.BYTE_ARRAY, .DECIMAL), .expr = "c = 1.5", .want = .none },
         .{ .elem = flba(4, null), .expr = "c = 'abcd'", .want = one("abcd") },
         .{ .elem = flba(4, null), .expr = "c = 'abc'", .want = .none },
-        .{ .elem = flba(2, .{ .FLOAT16 = .{} }), .expr = "c = 1.0", .want = .parse_error },
+        .{ .elem = flba(2, .{ .FLOAT16 = .{} }), .expr = "c = 1.0", .want = .none },
         .{ .elem = plain(.BOOLEAN), .expr = "c = true", .want = .none },
         .{ .elem = plain(.INT32), .expr = "c != 42", .want = .none },
         .{ .elem = plain(.INT32), .expr = "c >= 42", .want = .none },

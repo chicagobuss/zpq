@@ -218,15 +218,16 @@ pub fn boundsReadable(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*c
     // TYPE_ORDER has no INT96 bounds; chronological INT96 statistics are not implemented.
     if (cm.type == .INT96) return false;
     const fm = file_meta orelse return true;
+    const elem = fm.getColumnSchema(cm.path_in_schema.items);
     if (fm.column_orders) |co| {
         if (col_idx >= co.items.len) return false;
-        const float = cm.type == .FLOAT or cm.type == .DOUBLE;
+        const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?));
         const total = float and co.items[col_idx] == schema.COLUMN_ORDER_IEEE_754_TOTAL;
         if (co.items[col_idx] != schema.COLUMN_ORDER_TYPE_DEFINED and !total) return false;
     }
-    const elem = fm.getColumnSchema(cm.path_in_schema.items) orelse return true;
-    if (elem.logical_type) |lt| if (lt == .UNKNOWN) return false;
-    if (elem.converted_type) |ct| if (ct == .INTERVAL) return false;
+    const e = elem orelse return true;
+    if (e.logical_type) |lt| if (lt == .UNKNOWN) return false;
+    if (e.converted_type) |ct| if (ct == .INTERVAL) return false;
     return true;
 }
 

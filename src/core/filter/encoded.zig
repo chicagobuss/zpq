@@ -19,6 +19,10 @@ const ast = @import("ast.zig");
 pub fn rangeIntersects(comptime T: type, op: ast.Operator, min: []const u8, max: []const u8, needle: T, nan_free: bool) bool {
     const min_v = readFixedLE(T, min) orelse return true;
     const max_v = readFixedLE(T, max) orelse return true;
+    return rangeIntersectsValues(T, op, min_v, max_v, needle, nan_free);
+}
+
+pub fn rangeIntersectsValues(comptime T: type, op: ast.Operator, min_v: T, max_v: T, needle: T, nan_free: bool) bool {
     if (comptime @typeInfo(T) == .float) {
         // Real files sometimes contain NaN statistics despite the spec.
         // Unordered bounds cannot safely prove that a page misses the filter.
@@ -50,6 +54,11 @@ pub fn rangeAlwaysMatches(comptime T: type, op: ast.Operator, min: []const u8, m
         .Gt => min_v > needle,
         .GtEq => min_v >= needle,
     };
+}
+
+pub fn readFloat16LE(bytes: []const u8) ?f64 {
+    if (bytes.len != 2) return null;
+    return @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], .little))));
 }
 
 pub fn readFixedLE(comptime T: type, bytes: []const u8) ?T {

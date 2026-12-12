@@ -204,6 +204,18 @@ fn pruneNullCheck(
     return .keep;
 }
 
+fn isFloat16Col(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const schema.FileMetaData) bool {
+    const fm = file_meta orelse return false;
+    const meta = rg.columns.items[col_idx].meta_data orelse return false;
+    const elem = fm.getColumnSchema(meta.path_in_schema.items) orelse return false;
+    return schema.isFloat16(elem);
+}
+
+fn readNumericBound(comptime T: type, bytes: []const u8, float16: bool) ?T {
+    if (comptime T == f64) if (float16) return encoded.readFloat16LE(bytes);
+    return encoded.readFixedLE(T, bytes);
+}
+
 fn pruneNumeric(
     comptime T: type,
     rg: *const schema.RowGroup,
@@ -222,12 +234,15 @@ fn pruneNumeric(
     // wire format. If the filter leaf was built with a different
     // parquet type, the encoded comparison would compare incompatible
     // byte formats and silently produce wrong pruning decisions.
-    if (meta.type != parquet_type) return .unknown;
+    const f16_col = T == f64 and meta.type == .FIXED_LEN_BYTE_ARRAY and isFloat16Col(rg, col_idx, file_meta);
+    if (meta.type != parquet_type and !f16_col) return .unknown;
 
     const b = st.bounds orelse return .unknown;
+    const min_v = readNumericBound(T, b.min, f16_col) orelse return .keep;
+    const max_v = readNumericBound(T, b.max, f16_col) orelse return .keep;
 
     const nan_free = nanFree(&rg.columns.items[col_idx], leaf.trust_missing_nan_count);
-    if (!encoded.rangeIntersects(T, op, b.min, b.max, value, nan_free)) return .skip;
+    if (!encoded.rangeIntersectsValues(T, op, min_v, max_v, value, nan_free)) return .skip;
     // The positive assertion reads only the bounds `comparisonProof` vouches for, never the deprecated pair.
     if (comparisonProof(rg, st, col_idx, file_meta)) |p| {
         if (statistics.signedIntOrder(p.elem) and encoded.rangeAlwaysMatches(T, op, p.min, p.max, value))
@@ -413,10 +428,11 @@ fn leafFraction(
 ) f64 {
     if (leaf.col_idx >= rg.columns.items.len) return 1;
     const meta = rg.columns.items[leaf.col_idx].meta_data orelse return 1;
-    if (meta.type != parquet_type) return 1;
+    const f16_col = T == f64 and meta.type == .FIXED_LEN_BYTE_ARRAY and isFloat16Col(rg, leaf.col_idx, file_meta);
+    if (meta.type != parquet_type and !f16_col) return 1;
     const b = statistics.chunkStats(rg, leaf.col_idx, file_meta, .corroborated).bounds orelse return 1;
-    const lo_v = encoded.readFixedLE(T, b.min) orelse return 1;
-    const hi_v = encoded.readFixedLE(T, b.max) orelse return 1;
+    const lo_v = readNumericBound(T, b.min, f16_col) orelse return 1;
+    const hi_v = readNumericBound(T, b.max, f16_col) orelse return 1;
     const lo: f64 = if (comptime @typeInfo(T) == .float) lo_v else @floatFromInt(lo_v);
     const hi: f64 = if (comptime @typeInfo(T) == .float) hi_v else @floatFromInt(hi_v);
     const v: f64 = if (comptime @typeInfo(T) == .float) leaf.value else @floatFromInt(leaf.value);
@@ -758,6 +774,66 @@ test "float pruning reads bounds under IEEE_754_TOTAL_ORDER, and a page index's 
     }
 }
 
+test "FLOAT16 pruning handles negative values, -0.0, NaN bounds, and NaN counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = struct {
+        fn le(v: f16) [2]u8 {
+            return std.mem.toBytes(v);
+        }
+        fn leaf(op: ast.Operator, v: f64) ast.Filter {
+            return .{ .double = .{ .col_idx = 0, .op = op, .value = v } };
+        }
+    };
+    var elem = leafElem(.FIXED_LEN_BYTE_ARRAY);
+    elem.type_length = 2;
+    elem.logical_type = .{ .FLOAT16 = .{} };
+
+    // Negative half-floats: -4.0 (0x00 0xc4) < -1.0 (0x00 0xbc) numerically, opposite of byte order.
+    const neg4 = h.le(-4.0);
+    const neg1 = h.le(-1.0);
+    const neg_unknown = try ProofFixture.init(a, elem, .{ .min_value = &neg4, .max_value = &neg1, .null_count = 0 });
+    const neg_clean = try ProofFixture.init(a, elem, .{ .min_value = &neg4, .max_value = &neg1, .null_count = 0, .nan_count = 0 });
+    try testing.expectEqual(Decision.skip, neg_unknown.decide(h.leaf(.Lt, -5.0)));
+    try testing.expectEqual(Decision.skip, neg_unknown.decide(h.leaf(.Eq, 0.0)));
+    try testing.expect(neg_unknown.decide(h.leaf(.Eq, -2.0)) != .skip);
+    // Without nan_count = 0, NaN rows could pass `>` / `>=` / `!=`; with nan_count = 0 they skip.
+    try testing.expect(neg_unknown.decide(h.leaf(.Gt, 1.0)) != .skip);
+    try testing.expectEqual(Decision.skip, neg_clean.decide(h.leaf(.Gt, 1.0)));
+
+    // -0.0 equals +0.0 and is neither < 0.0 nor > 0.0.
+    const nzero = h.le(-0.0);
+    var zero_fx = try ProofFixture.init(a, elem, .{ .min_value = &nzero, .max_value = &nzero, .null_count = 0, .nan_count = 0 });
+    var orders: std.ArrayList(i16) = .empty;
+    try orders.append(a, schema.COLUMN_ORDER_IEEE_754_TOTAL);
+    zero_fx.fm.column_orders = orders;
+    try testing.expect(zero_fx.decide(h.leaf(.Eq, 0.0)) != .skip);
+    try testing.expect(zero_fx.decide(h.leaf(.Eq, -0.0)) != .skip);
+    try testing.expectEqual(Decision.skip, zero_fx.decide(h.leaf(.Lt, 0.0)));
+    try testing.expectEqual(Decision.skip, zero_fx.decide(h.leaf(.Gt, 0.0)));
+    try testing.expectEqual(Decision.skip, zero_fx.decide(h.leaf(.NotEq, 0.0)));
+
+    // NaN bounds are never pruned.
+    const nan = h.le(std.math.nan(f16));
+    const nan_fx = try ProofFixture.init(a, elem, .{ .min_value = &nan, .max_value = &nan, .null_count = 0, .nan_count = 2 });
+    try testing.expect(nan_fx.decide(h.leaf(.Lt, -5.0)) != .skip);
+    try testing.expect(nan_fx.decide(h.leaf(.Gt, 5.0)) != .skip);
+
+    // Page-index pruning on FLOAT16 respects both bounds and per-page nan_counts.
+    var ci: schema.ColumnIndex = .{};
+    try ci.null_pages.append(a, false);
+    try ci.min_values.append(a, &neg4);
+    try ci.max_values.append(a, &neg1);
+    const cis_no_nc = [_]?schema.ColumnIndex{ci};
+    try testing.expectEqual(Decision.skip, prunePage(&neg_unknown.rg, 0, h.leaf(.Lt, -5.0), &cis_no_nc, &neg_unknown.fm, false));
+    try testing.expect(prunePage(&neg_unknown.rg, 0, h.leaf(.Gt, 1.0), &cis_no_nc, &neg_unknown.fm, false) != .skip);
+    ci.nan_counts = .empty;
+    try ci.nan_counts.?.append(a, 0);
+    const cis_zero_nc = [_]?schema.ColumnIndex{ci};
+    try testing.expectEqual(Decision.skip, prunePage(&neg_unknown.rg, 0, h.leaf(.Gt, 1.0), &cis_zero_nc, &neg_unknown.fm, false));
+}
+
 /// `test_fixtures.StatsColumn`, deciding filters against itself.
 const ProofFixture = struct {
     rg: schema.RowGroup,
@@ -979,11 +1055,11 @@ pub fn prunePage(
         inline else => |leaf| if (!statistics.boundsReadable(rg, leaf.col_idx, file_meta)) return .unknown,
     }
     return switch (filter) {
-        .int32 => |leaf| prunePageNumeric(i32, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .INT32, col_indexes, trust_stats, false),
-        .int64 => |leaf| prunePageNumeric(i64, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .INT64, col_indexes, trust_stats, false),
+        .int32 => |leaf| prunePageNumeric(i32, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .INT32, col_indexes, file_meta, trust_stats, false),
+        .int64 => |leaf| prunePageNumeric(i64, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .INT64, col_indexes, file_meta, trust_stats, false),
         .uint64 => |leaf| prunePageUnsigned(rg, page_idx, leaf.col_idx, leaf.op, leaf.value, col_indexes),
-        .float => |leaf| prunePageNumeric(f32, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .FLOAT, col_indexes, trust_stats, leaf.trust_missing_nan_count),
-        .double => |leaf| prunePageNumeric(f64, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .DOUBLE, col_indexes, trust_stats, leaf.trust_missing_nan_count),
+        .float => |leaf| prunePageNumeric(f32, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .FLOAT, col_indexes, file_meta, trust_stats, leaf.trust_missing_nan_count),
+        .double => |leaf| prunePageNumeric(f64, rg, page_idx, leaf.col_idx, leaf.op, leaf.value, .DOUBLE, col_indexes, file_meta, trust_stats, leaf.trust_missing_nan_count),
         .decimal => |leaf| prunePageDecimal(rg, page_idx, leaf.col_idx, leaf.op, leaf.value, col_indexes, file_meta, trust_stats),
         .string => |leaf| prunePageBytes(page_idx, leaf.col_idx, leaf.op, leaf.value, .BYTE_ARRAY, col_indexes),
         .boolean => |leaf| prunePageBoolean(page_idx, leaf.col_idx, leaf.op, leaf.value, col_indexes),
@@ -1031,6 +1107,7 @@ fn prunePageNumeric(
     value: T,
     parquet_type: schema.Type,
     col_indexes: []const ?schema.ColumnIndex,
+    file_meta: ?*const schema.FileMetaData,
     trust_stats: bool,
     /// `Leaf.trust_missing_nan_count`.
     trust_nan: bool,
@@ -1040,7 +1117,8 @@ fn prunePageNumeric(
     if (page_idx >= ci.null_pages.items.len) return .unknown;
     const meta = rg.columns.items[col_idx].meta_data orelse return .unknown;
 
-    if (meta.type != parquet_type) return .unknown;
+    const f16_col = T == f64 and meta.type == .FIXED_LEN_BYTE_ARRAY and isFloat16Col(rg, col_idx, file_meta);
+    if (meta.type != parquet_type and !f16_col) return .unknown;
 
     // Check if null page
     if (ci.null_pages.items[page_idx]) return .skip;
@@ -1048,10 +1126,12 @@ fn prunePageNumeric(
     if (page_idx >= ci.min_values.items.len or page_idx >= ci.max_values.items.len) return .unknown;
     const min = ci.min_values.items[page_idx];
     const max = ci.max_values.items[page_idx];
+    const min_v = readNumericBound(T, min, f16_col) orelse return .keep;
+    const max_v = readNumericBound(T, max, f16_col) orelse return .keep;
 
     // The chunk's nan_count covers each of its pages; the index may count each page's own.
     const page_nan_free = if (ci.nan_counts) |nc| page_idx < nc.items.len and nc.items[page_idx] == 0 else false;
-    if (!encoded.rangeIntersects(T, op, min, max, value, nanFree(&rg.columns.items[col_idx], trust_nan) or page_nan_free)) return .skip;
+    if (!encoded.rangeIntersectsValues(T, op, min_v, max_v, value, nanFree(&rg.columns.items[col_idx], trust_nan) or page_nan_free)) return .skip;
 
     if (trust_stats) {
         const has_nulls = blk: {

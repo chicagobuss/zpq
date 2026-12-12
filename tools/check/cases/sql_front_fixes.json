@@ -19,6 +19,10 @@
     {
       "name": "prune4",
       "copy": "COPY (SELECT i::BIGINT AS a, CASE WHEN i = 5500 THEN 'x' ELSE 'k' || lpad((i // 2048)::VARCHAR, 2, '0') END AS s FROM range(0, 8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
+    },
+    {
+      "name": "u64_tbl",
+      "copy": "COPY (SELECT i::UBIGINT AS u FROM range(0, 16) t(i)) TO '{path}' (FORMAT PARQUET)"
     }
   ],
   "jobs": [1, 4, 16],
@@ -403,6 +407,31 @@
       "fixture": "f16_nan",
       "cli": ["query", "--query", "SELECT id FROM '{path}' WHERE h = 2.0 ORDER BY id", "--summary=json"],
       "oracle": {"compare": "ordered", "setup": "f16_mem", "sql": "SELECT id FROM f16_t WHERE h = 2.0 ORDER BY id", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e6:select-u64-arith",
+      "fixture": "u64_tbl",
+      "sql": "SELECT u + 1 AS x FROM '{path}'",
+      "emit": "rows",
+      "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}
+    },
+    {
+      "id": "sqlfront:e6:where-u64-arith",
+      "fixture": "u64_tbl",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE u + 1 > 5",
+      "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}
+    },
+    {
+      "id": "sqlfront:e6:where-u64-arith-rev",
+      "fixture": "u64_tbl",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 5 < u + 1",
+      "refuse": {"error": "Unsigned64Operand", "diag": "UINT64"}
+    },
+    {
+      "id": "sqlfront:e6:where-u64-arith-cli",
+      "fixture": "u64_tbl",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE u + 1 > 5"],
+      "refuse": {"error": "exit 2", "diag": "arithmetic and functions over a UINT64 column are not"}
     }
   ]
 }

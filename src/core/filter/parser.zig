@@ -25,6 +25,7 @@ const decimal_mod = @import("../parquet/decimal.zig");
 const Diag = @import("../diag.zig").Diag;
 const limits = @import("../limits.zig");
 const digitsEnd = @import("../expr/number_text.zig").digitsEnd;
+const regex = @import("../expr/regex.zig");
 const Limits = limits.Limits;
 
 pub const Error = error{
@@ -66,19 +67,38 @@ pub const Error = error{
     WrongArity,
     UnsupportedColumnType,
     ExpressionTooDeep,
-    Unsigned,
+    Unsigned64Operand,
     DecimalScaleTooLarge,
     InvalidDecimalType,
     UnsupportedCase,
     UnsupportedDatePart,
     BadNumber,
     NestedColumnSelected,
-} || std.mem.Allocator.Error;
+} || std.mem.Allocator.Error || regex.Error;
 
-/// `err` from binding an expression, as this set has it; one it does not name refuses as an unsupported type.
-fn intoError(err: anyerror) Error {
-    inline for (@typeInfo(Error).error_set.error_names.?) |name| if (err == @field(anyerror, name)) return @field(Error, name);
-    return error.UnsupportedType;
+/// Map an expression-binding error into this set. Only text-parser and aggregate-only tags fall back to
+/// `UnsupportedType`; the `else => |e| e` arm makes Zig verify at compile time that every remaining tag of
+/// `expr/parser.Error` is present in `Error`, so a renamed tag fails to compile instead of falling through.
+fn intoError(err: @import("../expr/parser.zig").Error) Error {
+    return switch (err) {
+        error.EmptyExpr,
+        error.EmptyAggregate,
+        error.UnexpectedChar,
+        error.UnexpectedEnd,
+        error.UnknownAggFunc,
+        error.BadAggArg,
+        error.ExpectedLParen,
+        error.ExpectedRParen,
+        error.ExpectedIdentifier,
+        error.ExpectedWhere,
+        error.ExpectedAggFunc,
+        error.StarOnlyValidInCount,
+        error.TrailingTokens,
+        error.UnsupportedAggType,
+        error.AggregateInGroupBy,
+        => error.UnsupportedType,
+        else => |e| e,
+    };
 }
 
 /// `left op right`, each side bound as an expression: kinds that compare (`ast.ExprCompare`), and times only against

@@ -1915,3 +1915,47 @@ test "syntax: structured predicates retain literal conversion and three-valued l
         try std.testing.expect(ast.eql(direct, got));
     }
 }
+
+test "UINT64 arithmetic in a filter returns Unsigned64Operand, matching SELECT" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file: schema.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = 0,
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    try file.schema.append(a, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "root",
+        .num_children = 1,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    try file.schema.append(a, .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "u",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+        .logical_type = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } },
+    });
+
+    const u_col = syntax.Expr{ .column = "u" };
+    const one = syntax.Expr{ .number = .{ .token = "1", .floating = false } };
+    const five = syntax.Expr{ .number = .{ .token = "5", .floating = false } };
+    const u_plus_1 = syntax.Expr{ .binary = .{ .op = .add, .left = &u_col, .right = &one } };
+    const left_cmp = syntax.Predicate{ .expr_compare = .{ .op = .Gt, .left = &u_plus_1, .right = &five } };
+    const right_cmp = syntax.Predicate{ .expr_compare = .{ .op = .Lt, .left = &five, .right = &u_plus_1 } };
+
+    try testing.expectError(error.Unsigned64Operand, bindSyntax(a, left_cmp, &file, null));
+    try testing.expectError(error.Unsigned64Operand, bindSyntax(a, right_cmp, &file, null));
+}

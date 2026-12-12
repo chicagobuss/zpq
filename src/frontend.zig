@@ -253,6 +253,26 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     try std.testing.expect(std.mem.indexOf(u8, scratch, "NoScratchDir") == null);
 }
 
+test "frontend: WindowArgumentType message lists FLOAT and DOUBLE for SUM and AVG" {
+    const Capture = struct {
+        var bytes: [512]u8 = undefined;
+        var len: usize = 0;
+        fn write(message: []const u8) void {
+            const n = @min(message.len, bytes.len - len);
+            @memcpy(bytes[len..][0..n], message[0..n]);
+            len += n;
+        }
+    };
+    const saved = diagnostic_fn;
+    diagnostic_fn = Capture.write;
+    defer diagnostic_fn = saved;
+    Capture.len = 0;
+    queryError(error.WindowArgumentType, &.{});
+    const msg = Capture.bytes[0..Capture.len];
+    try std.testing.expect(std.mem.indexOf(u8, msg, "signed integers, DECIMAL, FLOAT and DOUBLE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "TIMESTAMP, including INT96, is unsupported") != null);
+}
+
 test "frontend: an S3 refusal prints the request, status, code and message once" {
     const Capture = struct {
         var bytes: [2048]u8 = undefined;
@@ -535,7 +555,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         ),
         error.WindowColumnType => diagnosticPrint("zpq query: a column of a window query has a type zpq does not carry through a window (nested, INT96, fixed-length bytes)\n", .{}),
         error.WindowTooManyRows => diagnosticPrint("zpq query: a window over more than 4294967294 rows is not supported\n", .{}),
-        error.WindowArgumentType => diagnosticPrint("zpq query: this window function does not take that type (SUM and AVG take integers and DECIMALs; TIMESTAMP, including INT96, is unsupported)\n", .{}),
+        error.WindowArgumentType => diagnosticPrint("zpq query: this window function does not take that type (SUM and AVG take signed integers, DECIMAL, FLOAT and DOUBLE; TIMESTAMP, including INT96, is unsupported)\n", .{}),
         error.ForcedRowSortUnsupported => diagnosticPrint("zpq query: forced row sort cannot serve this query\n", .{}),
         error.ExceededMemoryBudget => diagnosticPrint(
             "zpq query: the query needs more memory than --max-memory allows\n",

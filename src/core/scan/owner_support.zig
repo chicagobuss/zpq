@@ -6,7 +6,9 @@ const expr_ast = @import("../expr/ast.zig");
 const agg_dense = @import("../expr/agg_dense.zig");
 const key_pack = @import("../expr/key_pack.zig");
 const ndv = @import("../ndv.zig");
-const BoundOutputColumn = @import("types.zig").BoundOutputColumn;
+const scan_types = @import("types.zig");
+const BoundOutputColumn = scan_types.BoundOutputColumn;
+const WorkItem = scan_types.WorkItem;
 const leafSchemaElem = @import("binding.zig").leafSchemaElem;
 
 pub const IntegerRangeHint = struct {
@@ -34,36 +36,48 @@ pub const IntegerRangeHint = struct {
     }
 };
 
+pub const IntBounds = struct { lo: i128, hi: i128 };
+
+fn readStatInt(bytes: []const u8, ref: expr_ast.ColRef) i128 {
+    return if (ref.physical_type == .INT32)
+        if (ref.unsigned_32) std.mem.readInt(u32, bytes[0..4], .little) else std.mem.readInt(i32, bytes[0..4], .little)
+    else if (ref.unsigned_64) std.mem.readInt(u64, bytes[0..8], .little) else std.mem.readInt(i64, bytes[0..8], .little);
+}
+
+pub fn footerIntBounds(metas: []const schema.FileMetaData, work: ?[]const WorkItem, ref: expr_ast.ColRef) ?IntBounds {
+    const width: usize = switch (ref.physical_type) {
+        .INT32 => 4,
+        .INT64 => 8,
+        else => return null,
+    };
+    var lo: i128 = std.math.maxInt(i128);
+    var hi: i128 = std.math.minInt(i128);
+    for (0..if (work) |w| w.len else metas.len) |i| {
+        const meta = &metas[if (work) |w| w[i].file else i];
+        const rgs = if (work) |w| meta.row_groups.items[w[i].rg .. w[i].rg + 1] else meta.row_groups.items;
+        for (rgs) |*rg| {
+            if (rg.num_rows <= 0) continue;
+            const b = @import("../parquet/statistics.zig").chunkStats(rg, ref.col_idx, meta, .corroborated).bounds orelse return null;
+            if (b.min.len != width or b.max.len != width) return null;
+            lo = @min(lo, readStatInt(b.min, ref));
+            hi = @max(hi, readStatInt(b.max, ref));
+        }
+    }
+    return if (lo <= hi) .{ .lo = lo, .hi = hi } else null;
+}
+
 fn rawIntegerField(metas: []const schema.FileMetaData, key: expr_ast.ColRef, scan_all: bool) key_pack.RawField {
     var field: key_pack.RawField = .{
         .bits = if (key.physical_type == .INT32) 32 else 64,
         .signed = !key.unsigned_32 and !key.unsigned_64,
     };
     if (scan_all) return field;
-    var lo: i128 = std.math.maxInt(i128);
-    var hi: i128 = std.math.minInt(i128);
-    const complete = complete: for (metas) |*meta| {
-        for (meta.row_groups.items) |*rg| {
-            if (rg.num_rows == 0) continue;
-            const bounds = @import("../parquet/statistics.zig").chunkStats(rg, key.col_idx, meta, .corroborated).bounds orelse break :complete false;
-            const width: usize = if (key.physical_type == .INT32) 4 else 8;
-            if (bounds.min.len != width or bounds.max.len != width) break :complete false;
-            const low: i128 = if (width == 4)
-                if (key.unsigned_32) std.mem.readInt(u32, bounds.min[0..4], .little) else std.mem.readInt(i32, bounds.min[0..4], .little)
-            else if (key.unsigned_64) std.mem.readInt(u64, bounds.min[0..8], .little) else std.mem.readInt(i64, bounds.min[0..8], .little);
-            const high: i128 = if (width == 4)
-                if (key.unsigned_32) std.mem.readInt(u32, bounds.max[0..4], .little) else std.mem.readInt(i32, bounds.max[0..4], .little)
-            else if (key.unsigned_64) std.mem.readInt(u64, bounds.max[0..8], .little) else std.mem.readInt(i64, bounds.max[0..8], .little);
-            lo = @min(lo, low);
-            hi = @max(hi, high);
-        }
-    } else true;
-    if (!complete or lo > hi) return field;
+    const b = footerIntBounds(metas, null, key) orelse return field;
     var bits: u7 = 1;
     while (bits < field.bits) : (bits += 1) {
         const candidate: key_pack.RawField = .{ .bits = bits, .signed = field.signed };
-        _ = candidate.encode(lo) catch continue;
-        _ = candidate.encode(hi) catch continue;
+        _ = candidate.encode(b.lo) catch continue;
+        _ = candidate.encode(b.hi) catch continue;
         field.bits = bits;
         break;
     }
@@ -132,15 +146,8 @@ pub fn pairMixedIdentity(
             slot.* = kept.axes[si];
             si += 1;
             const n = slot.len();
-            const bits: usize = if (n <= 1) 1 else std.math.log2_int_ceil(usize, n);
-            if (bits > 64) {
-                for (full[0 .. i + 1]) |*ax| ax.deinit(gpa);
-                for (kept.axes[si..]) |*ax| ax.deinit(gpa);
-                gpa.free(kept.axes);
-                gpa.free(full);
-                return null;
-            }
-            field.* = .{ .bits = @intCast(bits), .signed = false };
+            const bits: u7 = if (n <= 1) 1 else @intCast(std.math.log2_int_ceil(usize, n));
+            field.* = .{ .bits = bits, .signed = false };
         } else {
             slot.* = .{ .values = .{ .int64 = &.{} }, .trans = &.{}, .file_base = &.{}, .bytes = 0 };
         }

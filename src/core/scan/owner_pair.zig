@@ -556,39 +556,11 @@ fn keyDomain(identity: *const key_pack.Plan) usize {
     return n;
 }
 
-fn axisFooterSpan(metas: []const schema.FileMetaData, work: []const WorkItem, ref: expr_ast.ColRef) ?usize {
-    const width: usize = switch (ref.physical_type) {
-        .INT32 => 4,
-        .INT64 => 8,
-        else => return null,
-    };
-    var lo: i128 = std.math.maxInt(i128);
-    var hi: i128 = std.math.minInt(i128);
-    for (work) |item| {
-        const meta = &metas[item.file];
-        const rg = &meta.row_groups.items[item.rg];
-        if (rg.num_rows <= 0) continue;
-        const bounds = @import("../parquet/statistics.zig").chunkStats(rg, ref.col_idx, meta, .corroborated).bounds orelse return null;
-        if (bounds.min.len != width or bounds.max.len != width) return null;
-        const low: i128 = if (width == 4)
-            if (ref.unsigned_32) std.mem.readInt(u32, bounds.min[0..4], .little) else std.mem.readInt(i32, bounds.min[0..4], .little)
-        else if (ref.unsigned_64) std.mem.readInt(u64, bounds.min[0..8], .little) else std.mem.readInt(i64, bounds.min[0..8], .little);
-        const high: i128 = if (width == 4)
-            if (ref.unsigned_32) std.mem.readInt(u32, bounds.max[0..4], .little) else std.mem.readInt(i32, bounds.max[0..4], .little)
-        else if (ref.unsigned_64) std.mem.readInt(u64, bounds.max[0..8], .little) else std.mem.readInt(i64, bounds.max[0..8], .little);
-        lo = @min(lo, low);
-        hi = @max(hi, high);
-    }
-    if (lo > hi) return null;
-    const span: u128 = @intCast(hi - lo + 1);
-    return (std.math.cast(usize, span) orelse std.math.maxInt(usize)) +| 1;
-}
-
 fn axisSpace(metas: []const schema.FileMetaData, work: []const WorkItem, identity: *const key_pack.Plan, i: usize) ?usize {
-    if (identity.encoding.source == .dictionary)
-        return std.math.cast(usize, identity.radices[i]) orelse std.math.maxInt(usize);
     if (identity.codedAxis(i)) return identity.domain.?.axes[i].ids();
-    return axisFooterSpan(metas, work, identity.keys[i]);
+    const b = owner_support.footerIntBounds(metas, work, identity.keys[i]) orelse return null;
+    const span: u128 = @intCast(b.hi - b.lo + 1);
+    return (std.math.cast(usize, span) orelse std.math.maxInt(usize)) +| 1;
 }
 
 /// Small group or pair spaces run faster in per-group sets than a two-stage pair scatter.

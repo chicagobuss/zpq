@@ -52,7 +52,7 @@ pub const Plan = struct {
                 if (domain.axes[i].values != .bytes or f.signed) return null;
                 const n = domain.axes[i].len();
                 const want_bits: usize = if (n <= 1) 1 else std.math.log2_int_ceil(usize, n);
-                if (want_bits > 64 or f.bits != want_bits) return null;
+                if (f.bits != want_bits) return null;
             } else {
                 if (ref.expr_type != .i64 or (ref.physical_type != .INT32 and ref.physical_type != .INT64))
                     return null;
@@ -1014,6 +1014,17 @@ test "key plan mixed coded strings and raw integers packWindow matches packAs an
     const bound1 = (try one_plan.bindInto(&b1, .{ .batch = &one_batch }, &.{ null, 0 }, 0, 0)).?;
     try testing.expectEqualDeep(dense.Domain.KeyValue{ .s = "alpha" }, try one_plan.keyValueAs(u64, try bound1.packAs(u64, 0), 0));
     try testing.expectEqualDeep(dense.Domain.KeyValue.null_val, try one_plan.keyValueAs(u64, try bound1.packAs(u64, 1), 0));
+
+    var zero_trans = [_]u32{0};
+    var zero_ts = [_][]u32{&zero_trans};
+    var zero_axes = [_]dense.Axis{.{ .values = .{ .bytes = &.{} }, .trans = &zero_ts, .file_base = &files, .bytes = 0 }};
+    const zero_dom: dense.Domain = .{ .axes = &zero_axes, .bytes = 0 };
+    var zero_plan = (try Plan.initMixed(a, keys[1..2], &zero_dom, &.{.{ .bits = 1, .signed = false }}, 1)).?;
+    defer zero_plan.deinit(a);
+    const zero_batch: eval.Batch = .{ .num_rows = 2, .cols = &.{.{ .string = .{ .values = &.{}, .dict = &.{}, .codes = &.{ 0, 0 }, .def_levels = &.{ 0, 1 }, .max_def = 1 } }} };
+    const bound0 = (try zero_plan.bindInto(&b1, .{ .batch = &zero_batch }, &.{ null, 0 }, 0, 0)).?;
+    try testing.expectEqualDeep(dense.Domain.KeyValue.null_val, try zero_plan.keyValueAs(u64, try bound0.packAs(u64, 0), 0));
+    try testing.expectError(error.BadColumn, bound0.packAs(u64, 1));
 }
 
 test "key plan initMixed validation and coded bounds checks reject invalid specs and codes" {

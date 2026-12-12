@@ -153,6 +153,7 @@ pub const Worker = struct {
     /// What a sketch's count pass reads: the outer filter's columns and the keys, no aggregate's (`Plan.forCalls`).
     count_columns: ?agg_plan.Columns = null,
     agg_calls: []const expr_agg.AggCall,
+    scalar_set: ?[]expr_agg.Accumulator = null,
     plan: *const agg_plan.Plan,
     decode_options: consumer.DecodeOptions,
     expr_batch_rows: ?usize = null,

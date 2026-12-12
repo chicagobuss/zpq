@@ -367,7 +367,7 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
                 .records = w.records,
             } }
         else
-            .{ .scalar = .{ .calls = sub_agg_calls, .accumulators = item.accumulators } };
+            .{ .scalar = .{ .calls = sub_agg_calls, .accumulators = w.scalar_set orelse item.accumulators } };
         if (w.records) |records| switch (records.*) {
             .selected => |arm| arm.start(w.record_starts[idx], idx),
             else => records.start(w.record_starts[idx], idx),

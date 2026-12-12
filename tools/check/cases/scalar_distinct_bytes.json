@@ -1,0 +1,47 @@
+{
+  "fixtures": [
+    {
+      "name": "disjoint",
+      "copy": "COPY (SELECT lpad((CASE WHEN i<65536 THEN i%12000 ELSE 12000+i%1108 END)::VARCHAR,13,'s') s FROM range(131072) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "repeat46",
+      "copy": "COPY (SELECT lpad((CASE WHEN i%13=0 THEN 0 ELSE 1+((i*1000003)%13107) END)::VARCHAR,13,'s') s FROM range(3014656) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "repeat16",
+      "copy": "COPY (SELECT lpad((CASE WHEN i%13=0 THEN 0 ELSE 1+((i*1000003)%16384) END)::VARCHAR,13,'s') s FROM range(1048576) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
+    }
+  ],
+  "jobs": [1, 4, 16],
+  "cases": [
+    {
+      "id": "scalar-distinct:bytes:disjoint",
+      "fixture": "disjoint",
+      "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'",
+      "max_memory": "900000",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:bytes:single-set",
+      "fixture": "repeat46",
+      "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'",
+      "max_memory": "2MB",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:bytes:64m",
+      "fixture": "repeat46",
+      "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'",
+      "max_memory": "67108864",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:bytes:repeat",
+      "fixture": "repeat16",
+      "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'",
+      "max_memory": "23423500",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'"}
+    }
+  ]
+}

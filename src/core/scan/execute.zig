@@ -307,7 +307,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
     // small decode budget, so the tables have nearly all of the ledger. A plain grouping a cost rule chose over a cut
     // gives way to that cut, with a serial retry for parallel table refusals. Each step only narrows (`narrowed`):
     // at most seven general scans, plus an ordered GROUP BY's one-table rerun (`FastPath.ordered_parts`), the
-    // shared-string prefix, an admitted record scan and its serial decode retry
+    // shared-string prefix, a final scalar string union, an admitted record scan and its serial decode retry
     // before the general chain. Each arms its paths only over inputs a scan reads again, whole, from the start.
     var attempt = joinPaths(args);
     const bound_filter = if (args.bound_aggregate) |b| b.filter else null;
@@ -427,6 +427,8 @@ pub fn narrowed(
     chain: *Chain,
     may_fit: bool,
 ) ?MultiAggArgs {
+    // The single union is last, after both layouts of the decoder have already tried separate sets.
+    if (attempt.single_string_set) return null;
     // A finished windowed source may already have discarded its pages. No budget retry can read it again.
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
@@ -494,6 +496,10 @@ pub fn narrowed(
     if (taken.contains(.partitioned)) next.partition_cost = false;
     if (taken.contains(.dense) or taken.contains(.spill) or taken.contains(.pairs) or taken.contains(.partitioned))
         return next;
+    if (taken.contains(.repeated_strings)) {
+        next.single_string_set = true;
+        return next;
+    }
     // Decode memory the ledger refused is least on one worker, whatever the tables held; and least of all there on a
     // ledger of `lean_decode` bytes of its own (the ceiling's slack), which leaves the tables all of the query's, as
     // they had beside an uncharged decode. What does not decode in that refuses.
@@ -736,9 +742,23 @@ test "dense cache workers retain unknown and fitting lanes and cap large sibling
     try testing.expectEqual(@as(usize, 8), denseCacheWorkers(8, 16, 1024, 1025));
 }
 
+fn initScanSet(
+    gpa: std.mem.Allocator,
+    budget: *expr_agg.SharedBudget,
+    acc: *expr_agg.Accumulator,
+    partitioned: bool,
+    wide: bool,
+) !void {
+    const ds = try gpa.create(expr_agg.DistinctSet);
+    ds.* = .{ .shared = budget };
+    acc.* = .{ .distinct = .fromSet(ds) };
+    if (partitioned) {
+        if (wide) try ds.initStringPartitions(gpa, budget) else try ds.initPartitions(gpa, budget);
+    }
+}
+
 fn buildWorkPhase(
     comptime explain: bool,
-    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     args: MultiAggArgs,
     metas: []const schema.FileMetaData,
@@ -781,9 +801,6 @@ fn buildWorkPhase(
     }
 
     var work_items: std.ArrayList(WorkItem) = .empty;
-    // Workers fold string min/max winners into the items' accumulators, and the items own count(DISTINCT) sets from
-    // here on; merging below moves both out, so this frees only what a failure leaves behind.
-    errdefer for (work_items.items) |item| freeOwnedAccumulatorStrings(gpa, item.accumulators);
     for (raw_work_items.items) |raw| {
         for (chunk_columns, 0..) |cols, chunk_idx| {
             const agg_start = chunk_starts[chunk_idx];
@@ -806,12 +823,6 @@ fn buildWorkPhase(
                 .columns = cols,
                 .accumulators = sub_accs,
             });
-            // The sets once the item owns them, so a failure making one frees the others.
-            for (agg_calls[agg_start..][0..sub_accs.len], sub_accs) |call, *acc| if (call.func == .count_distinct) {
-                const ds = try gpa.create(expr_agg.DistinctSet);
-                ds.* = .{};
-                acc.* = .{ .distinct = .fromSet(ds) };
-            };
         }
     }
 
@@ -1218,7 +1229,7 @@ fn prepareAggregateWithMetas(
         _ = try nanprobe.load(gpa, f, metas, mapped.source(), .{ .threads = args.parallelism, .compressed = false });
     };
 
-    const work_phase = try buildWorkPhase(explain, gpa, arena, args, metas, plan, agg_calls, group_by_keys);
+    const work_phase = try buildWorkPhase(explain, arena, args, metas, plan, agg_calls, group_by_keys);
     const work_items = work_phase.items;
     errdefer for (work_items.items) |item| freeOwnedAccumulatorStrings(gpa, item.accumulators);
     const total_rgs = work_phase.total_rgs;
@@ -1800,14 +1811,18 @@ fn prepareAggregateWithMetas(
         n_workers + if (part_on) partagg.n_parts else @as(usize, 0),
     );
     const rescannable = allRescannable(args.inputs);
-    // A larger budget delays tight() and can grant another set a whole 4 KiB. The final
-    // serial scan has no contention to amortize and draws only the bytes each growth needs.
-    const grouped_sets = decision.strategy != .scalar and rescannable and args.ledger != null and
+    const scalar_bytes = group_by_keys == null and agg_calls.len == 1 and agg_calls[0].func == .count_distinct and
+        agg_calls[0].arg.?.typeOf() == .str and work_items.items.len != 0 and rescannable;
+    const retry_sets = (decision.strategy != .scalar or scalar_bytes) and rescannable and args.ledger != null and
         args.decode_limit != null and for (agg_calls) |call|
     {
         if (call.func == .count_distinct) break true;
     } else false;
-    const exact = grouped_sets and !args.charge_decode and n_workers == 1;
+    // A larger budget delays tight() and can grant another set a whole 4 KiB. The final
+    // serial scan has no contention to amortize and draws only the bytes each growth needs.
+    const lean_sets = retry_sets and !args.charge_decode and n_workers == 1;
+    const single_set = scalar_bytes and lean_sets and args.single_string_set;
+    const exact = if (scalar_bytes) single_set else lean_sets;
     const block = group_budget.block;
     if (exact) {
         group_budget.block = 1;
@@ -1820,18 +1835,22 @@ fn prepareAggregateWithMetas(
     const distinct_wide_parts = try arena.alloc(bool, agg_calls.len);
     for (agg_calls, distinct_wide_parts) |call, *wide| wide.* = call.func == .count_distinct and
         scalarDistinctWideParts(call.arg.?, metas, work_items.items);
-    for (work_items.items) |item| {
+    // Disjoint groups can fit separately and grow their union under the merge allowance.
+    // Keep that attempt. If even its serial decode refuses, accumulate directly into one set.
+    if (retry_sets and !exact) if (args.taken) |taken| {
+        taken.insert(if (lean_sets) .repeated_strings else .distinct_sets);
+    };
+    // One call means the same accumulator layout in every item. Only the serial worker
+    // writes this slot, and the merge must consume it exactly once.
+    const partials = if (single_set) work_items.items[0..1] else work_items.items;
+    const partition_sets = group_by_keys == null and n_workers > 1;
+    const set_bytes: usize = if (single_set) 2 * @sizeOf(expr_agg.DistinctSet) else 0;
+    if (set_bytes != 0) _ = group_budget.drawExact(set_bytes) orelse return error.ExceededMemoryBudget;
+    defer group_budget.release(set_bytes);
+    for (partials) |item| {
         for (item.accumulators, 0..) |*acc, ai| {
-            if (acc.* == .distinct) if (acc.distinct.heap()) |ds| {
-                if (group_by_keys == null and n_workers > 1) {
-                    if (distinct_wide_parts[item.agg_start + ai])
-                        try ds.initStringPartitions(gpa, group_budget)
-                    else
-                        try ds.initPartitions(gpa, group_budget);
-                } else {
-                    ds.shared = group_budget;
-                }
-            };
+            if (acc.* == .distinct)
+                try initScanSet(gpa, group_budget, acc, partition_sets, distinct_wide_parts[item.agg_start + ai]);
         }
     }
 
@@ -1973,7 +1992,6 @@ fn prepareAggregateWithMetas(
     const spill_on = dense_lanes.len == 0 and !part_on and args.spill and
         decision.strategy == .plain_hash and !use_blocks and fixed_stride == 0 and partAggSupported(args, agg_calls, group_by_keys != null) and rescannable;
     if (args.taken) |taken| {
-        if (grouped_sets and !exact) taken.insert(.distinct_sets);
         if (spill_on) taken.insert(.spill);
         // Chosen by the cost rules rather than asked for, a partitioned plan has the plain one to fall back to.
         if (part_on and !args.partagg and rescannable) taken.insert(.partitioned);
@@ -2084,6 +2102,7 @@ fn prepareAggregateWithMetas(
             .inputs = args.inputs,
             .metas = metas,
             .work = worker_work,
+            .scalar_set = if (single_set) partials[0].accumulators else null,
             .cursor = &work_cursor,
             .read_ahead = if (read_ahead_state) |*ra| ra else null,
             .agg_calls = agg_calls,
@@ -2294,17 +2313,7 @@ fn prepareAggregateWithMetas(
     for (agg_calls, accumulators) |call, *acc| acc.* = expr_agg.Accumulator.init(call);
     errdefer freeOwnedAccumulatorStrings(gpa, accumulators);
     for (agg_calls, accumulators, 0..) |call, *acc, ci| if (call.func == .count_distinct) {
-        const ds = try gpa.create(expr_agg.DistinctSet);
-        ds.* = .{};
-        acc.* = .{ .distinct = .fromSet(ds) };
-        if (group_by_keys == null and n_workers > 1) {
-            if (distinct_wide_parts[ci])
-                try ds.initStringPartitions(gpa, group_budget)
-            else
-                try ds.initPartitions(gpa, group_budget);
-        } else {
-            ds.shared = group_budget;
-        }
+        try initScanSet(gpa, group_budget, acc, partition_sets, distinct_wide_parts[ci]);
     };
     // These sets outlive `group_budget`, which lives in this frame: they give their reservations back to it before
     // it goes, and forget it.
@@ -2655,7 +2664,7 @@ fn prepareAggregateWithMetas(
     } else {
         // Merge each work item exactly ONCE: `work` is shared and claimed dynamically, so folding it per worker would
         // merge every item n_workers times — inflating sums and double-freeing the string min/max winner.
-        for (work_items.items) |item| {
+        for (partials) |item| {
             for (item.accumulators, 0..) |*sub_acc, i| {
                 const call = agg_calls[item.agg_start + i];
                 if (call.func != .count_distinct) {
@@ -2676,7 +2685,7 @@ fn prepareAggregateWithMetas(
                 for (tasks) |*task| task.* = .{
                     .gpa = gpa,
                     .dst_parts = dst_parts,
-                    .work_items = work_items.items,
+                    .work_items = partials,
                     .agg_idx = ci,
                     .cursor = &cursor,
                 };
@@ -2686,7 +2695,7 @@ fn prepareAggregateWithMetas(
                 }
                 for (tasks) |task| if (task.err) |e| return e;
 
-                for (work_items.items) |item| {
+                for (partials) |item| {
                     if (ci >= item.agg_start and ci < item.agg_start + item.agg_len) {
                         const sub_acc = &item.accumulators[ci - item.agg_start];
                         if (sub_acc.* == .distinct) if (sub_acc.distinct.heap()) |ds| {
@@ -2697,7 +2706,7 @@ fn prepareAggregateWithMetas(
                     }
                 }
             } else {
-                for (work_items.items) |item| {
+                for (partials) |item| {
                     if (ci >= item.agg_start and ci < item.agg_start + item.agg_len) {
                         const sub_acc = &item.accumulators[ci - item.agg_start];
                         try mergeOwnedAccumulator(dst_acc, sub_acc, gpa);

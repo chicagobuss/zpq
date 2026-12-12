@@ -89,6 +89,22 @@ const merge_init_slots = 32768;
 const max_pushdown_keep = 4096;
 const fast_row_limit: u64 = 1 << 31;
 const slab_bytes: usize = 64 << 10;
+const max_slab_bytes: usize = 2 << 20;
+const min_merge_slots: usize = 64;
+const probe_init_slots: usize = 1024;
+const tagged_slots_max: usize = 1 << 24;
+const slot_idx_mask: u32 = (1 << 24) - 1;
+
+inline fn slotTag(h: u64) u32 {
+    // Partition routing consumes the top bits (>= 55 for max_parts = 512) and slot indexing
+    // consumes the low bits (< 24 when tagged). Bits 40..47 are independent of both.
+    return @as(u32, @truncate((h >> 40) & 0xFF)) << 24;
+}
+
+fn mergeSlotsForGroups(groups: usize) usize {
+    const floored = @max(min_merge_slots, groups *| 2);
+    return std.math.ceilPowerOfTwo(usize, floored) catch std.math.floorPowerOfTwo(usize, std.math.maxInt(usize));
+}
 
 comptime {
     // V2 structural guard: any field added/renamed on `AggCall` (e.g., future DISTINCT flag) must be
@@ -887,7 +903,7 @@ inline fn keysHash(e: anytype) u64 {
     else
         return mix64(e.key[0] ^ mix64(e.key[1] ^ nulls));
 }
-inline fn sameKeys(a: anytype, b: @TypeOf(a)) bool {
+inline fn sameKeys(a: anytype, b: anytype) bool {
     const m = ~ordMask(comptime keyCount(@TypeOf(a.key)));
     if ((a.first_and_null & m) != (b.first_and_null & m)) return false;
     return if (@TypeOf(a.key) == StrKey) a.key.eql(&b.key) else std.mem.eql(u64, &a.key, &b.key);
@@ -909,13 +925,14 @@ comptime {
     std.debug.assert(@sizeOf(F64Entry([1]u64, 2, 0)) == 56);
 }
 
-/// Fixed-size 64 KiB slab bump pool backed by a ledger-charged allocator: eliminates `ArenaAllocator`'s 1.5x
-/// geometric overshoot so live ledger usage tracks physical partial-chunk storage within one slab per worker.
+/// Slab bump pool backed by a ledger-charged allocator: starts at 64 KiB and steps up by powers of two
+/// to 2 MiB as held bytes grow (keeping average tail <= 1.56%), avoiding thousands of `mprotect` syscalls.
 const SlabPool = struct {
     child: std.mem.Allocator,
     slabs: std.ArrayList([]align(16) u8) = .empty,
     cur: []align(16) u8 = &.{},
     pos: usize = 0,
+    total_bytes: usize = 0,
 
     fn init(child: std.mem.Allocator) SlabPool {
         return .{ .child = child };
@@ -926,6 +943,12 @@ const SlabPool = struct {
         self.slabs.deinit(self.child);
         self.cur = &.{};
         self.pos = 0;
+        self.total_bytes = 0;
+    }
+
+    fn nextSlabBytes(self: *const SlabPool, min_size: usize) usize {
+        const scaled = std.math.floorPowerOfTwo(usize, @max(slab_bytes, self.total_bytes / 32));
+        return @max(min_size, @min(max_slab_bytes, scaled));
     }
 
     fn create(self: *SlabPool, comptime T: type) !*T {
@@ -938,10 +961,11 @@ const SlabPool = struct {
             self.pos = aligned_pos + size;
             return ptr;
         }
-        const need = @max(slab_bytes, size);
+        const need = self.nextSlabBytes(size);
         const slab = try self.child.alignedAlloc(u8, .@"16", need);
         errdefer self.child.free(slab);
         try self.slabs.append(self.child, slab);
+        self.total_bytes += need;
         self.cur = slab;
         self.pos = size;
         return @ptrCast(@alignCast(slab.ptr));
@@ -958,11 +982,12 @@ const SlabPool = struct {
             self.pos = aligned_pos + bytes;
             return ptr[0..len];
         }
-        const need = @max(slab_bytes, bytes);
+        const need = self.nextSlabBytes(bytes);
         const slab = try self.child.alignedAlloc(u8, .@"16", need);
         errdefer self.child.free(slab);
         try self.slabs.append(self.child, slab);
-        if (bytes < slab_bytes) {
+        self.total_bytes += need;
+        if (bytes < need) {
             self.cur = slab;
             self.pos = bytes;
         }
@@ -1071,6 +1096,7 @@ fn WorkerState(comptime S: type) type {
         part_shift: u6 = 55,
         partials_flushed: u64 = 0,
         entries_flushed: u64 = 0,
+        deinited: bool = false,
 
         fn init(w: *W, child: std.mem.Allocator, n_parts: usize) !void {
             w.* = .{
@@ -1089,20 +1115,22 @@ fn WorkerState(comptime S: type) type {
         }
 
         fn deinit(w: *W) void {
+            if (w.deinited) return;
+            w.deinited = true;
             w.pool.deinit();
             w.scratch.deinit();
         }
 
-        inline fn append(w: *W, e: S.Entry) !void {
+        inline fn append(w: *W, e: *const S.Entry) !void {
             const pid: usize = @intCast((S.hash(e) >> w.part_shift) & (w.parts.len - 1));
-            try S.append(&w.parts[pid], &w.pool, e, w.current_item);
+            try S.append(&w.parts[pid], &w.pool, e.*, w.current_item);
         }
 
         fn flush(w: *W) !void {
             if (w.local_len == 0) return;
             w.partials_flushed += 1;
             w.entries_flushed += w.local_len;
-            for (w.local[0..w.local_len]) |e| try w.append(e);
+            for (w.local[0..w.local_len]) |*e| try w.append(e);
             // If local aggregation reduced rows by < 1.33x, bypass probing for the current high-cardinality stretch.
             if (w.rows_since_flush < w.local_len + (w.local_len >> 2)) {
                 w.use_local = false;
@@ -1121,7 +1149,7 @@ fn WorkerState(comptime S: type) type {
                 w.direct_rows += 1;
                 w.entries_flushed += 1;
                 try ownKey(&w.pool, &row);
-                try w.append(row);
+                try w.append(&row);
                 if (w.direct_rows >= 8192) {
                     w.use_local = true;
                     w.direct_rows = 0;
@@ -1131,7 +1159,7 @@ fn WorkerState(comptime S: type) type {
             }
             w.rows_since_flush += 1;
             const mask = w.local_slots.len - 1;
-            const h = S.hash(row);
+            const h = S.hash(&row);
             var slot: usize = @intCast(h & mask);
             while (true) {
                 const cur = w.local_slots[slot];
@@ -1148,7 +1176,7 @@ fn WorkerState(comptime S: type) type {
                     return;
                 }
                 const e = &w.local[cur - 1];
-                if (S.sameKey(e.*, row)) return S.merge(e, row);
+                if (S.sameKey(e, &row)) return S.merge(e, &row);
                 slot = (slot + 1) & mask;
             }
         }
@@ -1920,16 +1948,16 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
                 return .{ .key = k, .first = ord, .count = 1, .lanes = lanes };
             }
         };
-        inline fn hash(e: Entry) u64 {
+        inline fn hash(e: *const Entry) u64 {
             return mix64(e.key);
         }
-        inline fn sameKey(a: Entry, b: Entry) bool {
+        inline fn sameKey(a: *const Entry, b: *const Entry) bool {
             return a.key == b.key;
         }
         inline fn first(e: Entry) u32 {
             return e.first;
         }
-        inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
+        inline fn merge(dst: *Entry, src: *const Entry) error{LaneOverflow}!void {
             var lanes: [n_lanes]Lane = undefined;
             var overflow: u1 = 0;
             inline for (&lanes, dst.lanes, src.lanes) |*sum, d, l| {
@@ -2003,10 +2031,10 @@ fn GeneralLanes(comptime n: comptime_int) type {
         }
 
         /// Two partials' lanes merged, checked before the caller writes any, so an overflow leaves its entry as it was.
-        inline fn merged(lanes: [n]i64, present: [n]u32, src_lanes: [n]i64) error{LaneOverflow}![n]i64 {
+        inline fn merged(lanes: *const [n]i64, present: *const [n]u32, src_lanes: *const [n]i64) error{LaneOverflow}![n]i64 {
             var out: [n]i64 = undefined;
             var overflow: u1 = 0;
-            inline for (&out, lanes, src_lanes, present) |*o, d, l, p| {
+            inline for (&out, lanes.*, src_lanes.*, present.*) |*o, d, l, p| {
                 const sum = @addWithOverflow(d, l);
                 const is_max = p & max_lane_bit != 0;
                 o.* = if (is_max) @max(d, l) else sum[0];
@@ -2065,8 +2093,8 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
         const hash = keysHash;
         const sameKey = sameKeys;
         const first = firstOf;
-        inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
-            const lanes = try GeneralLanes(n).merged(dst.lanes, dst.present, src.lanes);
+        inline fn merge(dst: *Entry, src: *const Entry) error{LaneOverflow}!void {
+            const lanes = try GeneralLanes(n).merged(&dst.lanes, &dst.present, &src.lanes);
             // Equal keys share the NULL bit, so the min of the packed words is the min ordinal with it.
             dst.first_and_null = @min(dst.first_and_null, src.first_and_null);
             dst.count += src.count;
@@ -2152,9 +2180,9 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_
                 return e;
             }
         };
-        inline fn merge(dst: *Entry, src: Entry) error{LaneOverflow}!void {
+        inline fn merge(dst: *Entry, src: *const Entry) error{LaneOverflow}!void {
             if (nl > 0) {
-                dst.lanes = try GeneralLanes(nl).merged(dst.lanes, dst.present, src.lanes);
+                dst.lanes = try GeneralLanes(nl).merged(&dst.lanes, &dst.present, &src.lanes);
                 inline for (&dst.present, src.present) |*d, c| d.* += c & present_mask;
             }
             // Equal keys share their NULL bits, so the min of the packed words is the min ordinal with them.
@@ -2190,6 +2218,28 @@ noinline fn sortNodesByOrder(nodes: []*const anyopaque, order: NodeOrder) void {
     std.mem.sort(*const anyopaque, nodes, order, NodeOrder.lessThan);
 }
 
+/// Ensures partition scratch buffers hold at least `want_slots` / `want_slots / 2` before a partition
+/// begins (`len == 0`), freeing the smaller buffer before allocating so setup never holds old + new at once.
+fn ensureMergeCap(
+    comptime S: type,
+    a: std.mem.Allocator,
+    slots: *[]u32,
+    entries: *[]S.Entry,
+    want_slots: usize,
+) !void {
+    if (want_slots > slots.*.len) {
+        a.free(slots.*);
+        slots.* = &.{};
+        slots.* = try a.alloc(u32, want_slots);
+    }
+    const want_entries = want_slots / 2;
+    if (want_entries > entries.*.len) {
+        a.free(entries.*);
+        entries.* = &.{};
+        entries.* = try a.alloc(S.Entry, want_entries);
+    }
+}
+
 /// Folds every worker's partials for partition `part_idx` into `entries`; returns the group count.
 fn mergePartition(
     comptime S: type,
@@ -2199,13 +2249,20 @@ fn mergePartition(
     nodes: *std.ArrayList(*const S.Chunks.Node),
     worker_states: []const WorkerState(S),
     part_idx: usize,
+    hint_groups: usize,
+    seed_groups: usize,
 ) !usize {
     const Node = S.Chunks.Node;
     nodes.clearRetainingCapacity();
+    var part_partials: usize = 0;
     for (worker_states) |*ws| {
         var cur = ws.parts[part_idx].head;
-        while (cur) |node| : (cur = node.next) try nodes.append(a, node);
+        while (cur) |node| : (cur = node.next) {
+            try nodes.append(a, node);
+            part_partials += node.len;
+        }
     }
+    if (part_partials == 0) return 0;
     if (S.ordered) {
         comptime {
             std.debug.assert(@TypeOf(@as(Node, undefined).item) == u32);
@@ -2219,49 +2276,105 @@ fn mergePartition(
         );
     }
 
+    var active_slots: usize = if (hint_groups > 0)
+        mergeSlotsForGroups(@min(part_partials, hint_groups +| hint_groups / 16 +| 16))
+    else if (seed_groups > 0)
+        mergeSlotsForGroups(@min(part_partials, seed_groups))
+    else
+        @min(mergeSlotsForGroups(part_partials), probe_init_slots);
+    try ensureMergeCap(S, a, slots, entries, active_slots);
+
     var len: usize = 0;
-    @memset(slots.*, 0);
-    for (nodes.items) |node| for (node.items[0..node.len]) |item| {
-        if (len * 2 >= slots.*.len) try growMergeTable(S, a, slots, entries, len);
-        const mask = slots.*.len - 1;
-        var slot: usize = @intCast(S.hash(item) & mask);
-        while (true) : (slot = (slot + 1) & mask) {
-            const idx1 = slots.*[slot];
-            if (idx1 == 0) {
-                entries.*[len] = item;
-                slots.*[slot] = @intCast(len + 1);
-                len += 1;
-                break;
+    @memset(slots.*[0..active_slots], 0);
+    for (nodes.items) |node| for (node.items[0..node.len]) |*item| {
+        if (len * 2 >= active_slots) try growActiveTable(S, a, slots, entries, &active_slots, len);
+        const mask = active_slots - 1;
+        const slot_slice = slots.*[0..active_slots];
+        const ent_slice = entries.*;
+        const h = S.hash(item);
+        var slot: usize = @intCast(h & mask);
+        if (active_slots <= tagged_slots_max) {
+            const tag = slotTag(h);
+            while (true) : (slot = (slot + 1) & mask) {
+                const cur = slot_slice[slot];
+                if (cur == 0) {
+                    ent_slice[len] = item.*;
+                    slot_slice[slot] = tag | @as(u32, @intCast(len + 1));
+                    len += 1;
+                    break;
+                }
+                if ((cur & ~slot_idx_mask) != tag) continue;
+                const dst = &ent_slice[(cur & slot_idx_mask) - 1];
+                if (S.sameKey(dst, item)) {
+                    try S.merge(dst, item);
+                    break;
+                }
             }
-            const dst = &entries.*[idx1 - 1];
-            if (S.sameKey(dst.*, item)) {
-                try S.merge(dst, item);
-                break;
+        } else {
+            while (true) : (slot = (slot + 1) & mask) {
+                const idx1 = slot_slice[slot];
+                if (idx1 == 0) {
+                    ent_slice[len] = item.*;
+                    slot_slice[slot] = @intCast(len + 1);
+                    len += 1;
+                    break;
+                }
+                const dst = &ent_slice[idx1 - 1];
+                if (S.sameKey(dst, item)) {
+                    try S.merge(dst, item);
+                    break;
+                }
             }
         }
     };
     return len;
 }
 
-fn growMergeTable(comptime S: type, a: std.mem.Allocator, slots: *[]u32, entries: *[]S.Entry, len: usize) !void {
-    const new_slots_len = slots.*.len * 2;
-    const new_slots = try a.alloc(u32, new_slots_len);
+fn growActiveTable(
+    comptime S: type,
+    a: std.mem.Allocator,
+    slots: *[]u32,
+    entries: *[]S.Entry,
+    active_slots: *usize,
+    len: usize,
+) !void {
+    const new_active = active_slots.* * 2;
+    const tagged = new_active <= tagged_slots_max;
+    const mask = new_active - 1;
+    // Grow within an already-allocated backing buffer with zero heap allocations.
+    if (new_active <= slots.*.len and new_active / 2 <= entries.*.len) {
+        const dst_slots = slots.*[0..new_active];
+        @memset(dst_slots, 0);
+        for (entries.*[0..len], 0..) |*e, i| {
+            const h = S.hash(e);
+            var slot: usize = @intCast(h & mask);
+            while (dst_slots[slot] != 0) slot = (slot + 1) & mask;
+            const idx1: u32 = @intCast(i + 1);
+            dst_slots[slot] = if (tagged) slotTag(h) | idx1 else idx1;
+        }
+        active_slots.* = new_active;
+        return;
+    }
+
+    const new_slots = try a.alloc(u32, new_active);
     errdefer a.free(new_slots);
     @memset(new_slots, 0);
-    if (new_slots_len / 2 > entries.*.len) {
-        const new_entries = try a.alloc(S.Entry, new_slots_len / 2);
+    if (new_active / 2 > entries.*.len) {
+        const new_entries = try a.alloc(S.Entry, new_active / 2);
         @memcpy(new_entries[0..len], entries.*[0..len]);
         a.free(entries.*);
         entries.* = new_entries;
     }
-    const mask = new_slots_len - 1;
-    for (entries.*[0..len], 0..) |e, i| {
-        var slot: usize = @intCast(S.hash(e) & mask);
+    for (entries.*[0..len], 0..) |*e, i| {
+        const h = S.hash(e);
+        var slot: usize = @intCast(h & mask);
         while (new_slots[slot] != 0) slot = (slot + 1) & mask;
-        new_slots[slot] = @intCast(i + 1);
+        const idx1: u32 = @intCast(i + 1);
+        new_slots[slot] = if (tagged) slotTag(h) | idx1 else idx1;
     }
     a.free(slots.*);
     slots.* = new_slots;
+    active_slots.* = new_active;
 }
 
 /// Phase-1 workers of one spec and their type-erased scan sinks. Only these, the sinks and `runPhase2` are
@@ -2300,7 +2413,11 @@ fn Workers(comptime S: type) type {
         }
 
         fn deinit(self: *@This()) void {
-            for (self.states[0..self.ready]) |*ws| ws.deinit();
+            const live = self.states[0..self.ready];
+            if (live.len > 1) {
+                _ = spawn_util.runTree(WorkerState(S), live, .{ .stack_size = 256 << 10 }, WorkerState(S).deinit);
+            }
+            for (live) |*ws| ws.deinit();
             self.ready = 0;
         }
     };
@@ -2459,6 +2576,8 @@ fn runPhase2(
     workers: *Workers(S),
     ledger: *core_memory.SharedBudget,
     requested_workers: usize,
+    can_leave: bool,
+    fold_freed: *bool,
 ) !Phase2 {
     const w_states = workers.states;
     var flushes: u64 = 0;
@@ -2470,9 +2589,20 @@ fn runPhase2(
     }
     // Derive Phase 2 merge concurrency from remaining ledger headroom so live merge tables never spike past budget.
     const n_parts = w_states[0].parts.len;
-    const per_merge = mergeWorkerTableBytes(@sizeOf(S.Entry), layout.keep_limit);
+    const avg_partials: usize = std.math.divCeil(usize, @intCast(flushed_entries), @max(@as(usize, 1), n_parts)) catch 0;
+    const cap_slots = @max(probe_init_slots, @min(merge_init_slots, mergeSlotsForGroups(avg_partials)));
+    const per_merge = mergeWorkerTableBytes(@sizeOf(S.Entry), layout.keep_limit, cap_slots);
     const budget_merge_cap = @max(@as(usize, 1), ledger.available() / @max(@as(usize, 1), per_merge *| 2));
     const merge_workers = @max(1, @min(@min(requested_workers, n_parts), budget_merge_cap));
+    // Where Phase 1 folded >=2x, clustered partials are mostly distinct groups: seed Partition 0 near average size,
+    // capped by remaining headroom. Otherwise start small in L1d and let Partition 0's exact count size the rest.
+    const seed_groups: usize = if (flushed_entries *| 2 <= layout.rows) blk: {
+        const raw_seed = avg_partials +| avg_partials / 16 +| 16;
+        const headroom_per_worker = ledger.available() / @max(@as(usize, 1), merge_workers *| 2);
+        const entry_pair_bytes = 2 * @sizeOf(u32) + @sizeOf(S.Entry);
+        const max_seed = headroom_per_worker / @max(@as(usize, 1), entry_pair_bytes);
+        break :blk @min(raw_seed, max_seed);
+    } else 0;
 
     const Heap = FastHeap(S);
     const heap_init: Heap = .{
@@ -2486,6 +2616,7 @@ fn runPhase2(
         having: ?*const expr_ast.Having,
         worker_states: []const WorkerState(S),
         n_parts: usize,
+        seed_groups: usize,
         cursor: *std.atomic.Value(usize),
         child_alloc: std.mem.Allocator,
         /// Without a LIMIT, each partition's groups at their exact size: the bytes held, and so the budget that
@@ -2506,16 +2637,18 @@ fn runPhase2(
 
         fn mergeClaimed(t: *@This()) !void {
             const a = t.child_alloc;
-            var slots = try a.alloc(u32, merge_init_slots);
+            var slots: []u32 = &.{};
             defer a.free(slots);
-            var entries = try a.alloc(S.Entry, merge_init_slots / 2);
+            var entries: []S.Entry = &.{};
             defer a.free(entries);
+            var hint_groups: usize = 0;
             var nodes: std.ArrayList(*const S.Chunks.Node) = .empty;
             defer nodes.deinit(a);
             while (true) {
                 const pid = t.cursor.fetchAdd(1, .monotonic);
                 if (pid >= t.n_parts) return t.heap.cut();
-                const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid);
+                const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid, hint_groups, t.seed_groups);
+                if (len > 0) hint_groups = @max(hint_groups, len);
                 const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
                 if (t.heap.layout.keep_limit == null) {
                     t.groups[pid] = try a.dupe(S.Entry, kept);
@@ -2535,6 +2668,7 @@ fn runPhase2(
         .groups = part_groups,
         .worker_states = w_states,
         .n_parts = n_parts,
+        .seed_groups = seed_groups,
         .cursor = &cursor,
         .child_alloc = ca,
     };
@@ -2544,8 +2678,12 @@ fn runPhase2(
     }
     for (tasks) |t| if (t.err) |e| return e;
 
-    // Release Phase 1 partial slabs before materializing the merged output buffers, unless they hold spilled keys.
-    if (!S.spills) workers.deinit();
+    // Release Phase 1 partial slabs before materializing the merged output buffers, unless they hold spilled keys
+    // or an exiting LIMIT process leaves them to exit cleanup.
+    if (!S.spills and !can_leave) {
+        workers.deinit();
+        fold_freed.* = true;
+    }
 
     var final_heap = heap_init;
     defer final_heap.items.deinit(ca);
@@ -2612,10 +2750,14 @@ fn runPhase2(
             g.* = &.{};
         }
         workers.deinit();
+        fold_freed.* = true;
         if (!args.unordered) try sortSlotsByFirst(ca, out.slots, w_states.len);
         return out;
     }
-    workers.deinit();
+    if (!can_leave) {
+        workers.deinit();
+        fold_freed.* = true;
+    }
     return out;
 }
 
@@ -2705,8 +2847,8 @@ fn partitionCount(rows: usize, entry_bytes: usize, is_f64: bool) usize {
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(want, min_parts, max_parts)) catch max_parts;
 }
 
-fn mergeWorkerTableBytes(entry_bytes: usize, keep_limit: ?usize) usize {
-    const base = merge_init_slots * @sizeOf(u32) + (merge_init_slots / 2) * entry_bytes;
+fn mergeWorkerTableBytes(entry_bytes: usize, keep_limit: ?usize, init_slots: usize) usize {
+    const base = init_slots * @sizeOf(u32) + (init_slots / 2) * entry_bytes;
     // A cut buffers up to twice its keep before each select (`FastHeap.offer`).
     return base +| (if (keep_limit) |k| 2 *| k *| entry_bytes else 0);
 }
@@ -2738,60 +2880,65 @@ pub fn run(
     var answer_charge: usize = 0;
 
     var attempt = args;
-    const out = while (true) break runCharged(
-        gpa,
-        caller_arena,
-        &charged,
-        &fold_budget,
-        ledger,
-        attempt,
-        metas,
-        plan,
-        work,
-        calls,
-        agg_sources,
-        keys_opt,
-        outputs_opt,
-        requested_workers,
-        membership_stats,
-        timings,
-        &answer_charge,
-        consumed_reads,
-    ) catch |e| switch (charged.refusal(e)) {
-        // A footer understated its values (`laneIsWide`). The fold emits nothing before its end and has given back all
-        // it drew, so it runs again from admission on i128 lanes: through the engine's replay, which rewinds what a
-        // gated reader consumed, or here where no replay is armed (admission requires one wherever reads are gated).
-        error.LaneOverflow => {
-            std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-            if (attempt.taken) |taken| {
-                taken.insert(.direct_fold_wide);
-                return error.ExceededMemoryBudget;
-            }
-            attempt.direct_fold_wide = true;
-            continue;
-        },
-        error.ExceededMemoryBudget, error.DirectFoldFallback => |refused| {
-            std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-            if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
-            core_memory.trimHeap();
-            // Any direct fold that overruns on several workers tries one worker (`direct_fold_serial`),
-            // which every -j runs alike, before giving up to the incumbent so the answering budget never
-            // drifts with `-j` (and DOUBLE keeps its canonical tree).
-            if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and requested_workers > 1) {
+    var left_fold = false;
+    const out = while (true) {
+        left_fold = false;
+        break runCharged(
+            gpa,
+            caller_arena,
+            &charged,
+            &fold_budget,
+            ledger,
+            attempt,
+            metas,
+            plan,
+            work,
+            calls,
+            agg_sources,
+            keys_opt,
+            outputs_opt,
+            requested_workers,
+            membership_stats,
+            timings,
+            &answer_charge,
+            consumed_reads,
+            &left_fold,
+        ) catch |e| switch (charged.refusal(e)) {
+            // A footer understated its values (`laneIsWide`). The fold emits nothing before its end and has given back all
+            // it drew, so it runs again from admission on i128 lanes: through the engine's replay, which rewinds what a
+            // gated reader consumed, or here where no replay is armed (admission requires one wherever reads are gated).
+            error.LaneOverflow => {
+                std.debug.assert(fold_budget.used.load(.monotonic) == 0);
                 if (attempt.taken) |taken| {
-                    taken.insert(.direct_fold_serial);
+                    taken.insert(.direct_fold_wide);
                     return error.ExceededMemoryBudget;
                 }
-                attempt.direct_fold_serial = true;
+                attempt.direct_fold_wide = true;
                 continue;
-            }
-            return null;
-        },
-        else => |other| {
-            std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-            if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
-            return other;
-        },
+            },
+            error.ExceededMemoryBudget, error.DirectFoldFallback => |refused| {
+                std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+                if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
+                core_memory.trimHeap();
+                // Any direct fold that overruns on several workers tries one worker (`direct_fold_serial`),
+                // which every -j runs alike, before giving up to the incumbent so the answering budget never
+                // drifts with `-j` (and DOUBLE keeps its canonical tree).
+                if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and requested_workers > 1) {
+                    if (attempt.taken) |taken| {
+                        taken.insert(.direct_fold_serial);
+                        return error.ExceededMemoryBudget;
+                    }
+                    attempt.direct_fold_serial = true;
+                    continue;
+                }
+                return null;
+            },
+            else => |other| {
+                std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+                if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
+                return other;
+            },
+        };
     };
     if (out == null) {
         std.debug.assert(fold_budget.used.load(.monotonic) == 0);
@@ -2802,8 +2949,10 @@ pub fn run(
         ledger.release(answer_charge);
         answer_charge = 0;
     }
-    std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-    if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before + answer_charge);
+    if (!left_fold) {
+        std.debug.assert(fold_budget.used.load(.monotonic) == 0);
+        if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before + answer_charge);
+    }
     return out;
 }
 
@@ -2833,7 +2982,9 @@ fn runCharged(
     timings: Timings,
     answer_charge_out: *usize,
     consumed_reads: ?*bool,
+    left_fold_out: *bool,
 ) !?MultiAggResult {
+    left_fold_out.* = false;
     const ca = charged.allocator();
     var scratch_arena = std.heap.ArenaAllocator.init(ca);
     defer scratch_arena.deinit();
@@ -2863,7 +3014,10 @@ fn runCharged(
     var fold: AnyWorkers = switch (specKind(&layout)) {
         inline else => |k| @unionInit(AnyWorkers, @tagName(k), .{}),
     };
-    defer switch (fold) {
+    const can_leave = layout.keep_limit != null and args.leave_regions and !std.debug.runtime_safety;
+    var fold_freed = false;
+    var leave_fold = false;
+    defer if (!leave_fold and !fold_freed) switch (fold) {
         inline else => |*w| w.deinit(),
     };
     const record_sinks = try scratch.alloc(consumer.RecordSink, workers);
@@ -2917,6 +3071,8 @@ fn runCharged(
             ledger,
             // Phase 2 merges on the workers Phase 1 ran on when serial, so one worker decides the whole run.
             if (args.direct_fold_serial) 1 else requested_workers,
+            can_leave,
+            &fold_freed,
         ),
     };
     defer ca.free(merged.slots);
@@ -2974,6 +3130,13 @@ fn runCharged(
     const bytes = answerBytesParallel(kept_slots, col_types_tmp, key_types, typed, workers) +|
         outputNamesBytes(outputs);
     answer_charge = ledger.drawExact(bytes +| reserved) orelse blk: {
+        if (!fold_freed) {
+            switch (fold) {
+                inline else => |*w| w.deinit(),
+            }
+            fold_freed = true;
+            if (ledger.drawExact(bytes +| reserved)) |charge| break :blk charge;
+        }
         if (reserved != 0) {
             row_src.result_width = 0;
             if (ledger.drawExact(bytes)) |charge| break :blk charge;
@@ -3014,6 +3177,8 @@ fn runCharged(
     _ = t0;
 
     answer_charge_out.* = answer_charge;
+    leave_fold = can_leave and !fold_freed;
+    left_fold_out.* = leave_fold;
     var bytes_in: u64 = 0;
     for (args.inputs) |in| bytes_in += if (in.logical_size != 0) in.logical_size else in.bytes.len;
     return .{
@@ -3513,9 +3678,12 @@ fn estimateLivePeakBytes(
     const n_kept: u64 = if (layout.keep_limit) |k| @min(est_groups, k) else est_groups;
     const merge_workers: u64 = @min(@as(u64, @max(1, merge_req_workers)), n_parts);
     const est_part_groups: u64 = std.math.divCeil(u64, est_groups, @max(1, n_parts)) catch est_groups;
-    const part_slots: u64 = @max(@as(u64, merge_init_slots), std.math.ceilPowerOfTwo(u64, est_part_groups *| 2) catch merge_init_slots);
+    const part_slots: u64 = @max(
+        @as(u64, probe_init_slots),
+        std.math.ceilPowerOfTwo(u64, (est_part_groups +| est_part_groups / 16 +| 16) *| 2) catch probe_init_slots,
+    );
     const merge_table_bytes: u64 = part_slots *| @sizeOf(u32) +| (part_slots / 2) *| entry_bytes;
-    const grow_overlap: u64 = if (part_slots > merge_init_slots) merge_table_bytes / 2 else 0;
+    const grow_overlap: u64 = if (part_slots > probe_init_slots) merge_table_bytes / 2 else 0;
     const heap_bytes: u64 = if (layout.keep_limit) |k| 2 *| @as(u64, k) *| entry_bytes else 0;
     const merge_tables_bytes: u64 = merge_workers *| (merge_table_bytes +| grow_overlap +| heap_bytes);
 
@@ -4693,7 +4861,7 @@ test "direct_hash_fold: DOUBLE rows folded as one-row partials match F64Sum.add 
                 .agg_count = .{@intFromBool(present)},
                 .fsum = .{if (present) F64Sum.init(v) else .{}},
             };
-            if (got_init) try F64Spec.merge(&got, row) else got = row;
+            if (got_init) try F64Spec.merge(&got, &row) else got = row;
             got_init = true;
         }
         try testing.expectEqual(@as(u32, @intCast(len)), got.count);
@@ -6347,4 +6515,269 @@ test "direct hash fold heapSortErased matches std.sort.heap across empty, total,
         }
     }
 }
+
+test "W6: mergePartition adaptive active_slots, tagged probe collisions, zero-alloc growth, and F64 bit parity" {
+    const gpa = testing.allocator;
+    const Counting = struct {
+        child: Allocator,
+        allocs: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = countAlloc,
+                .resize = countResize,
+                .remap = countRemap,
+                .free = countFree,
+            } };
+        }
+        fn countAlloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return self.child.rawAlloc(n, a, ra);
+        }
+        fn countResize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(mem, a, new_len, ra);
+        }
+        fn countRemap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(mem, a, new_len, ra);
+        }
+        fn countFree(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(mem, a, ra);
+        }
+    };
+
+    // 1. General/NumSpec: tiny partition -> 64 slots; unknown-cardinality 195 groups -> 512 slots;
+    //    subsequent partition reuses backing capacity with zero alloc even when growing from 512 -> 1024;
+    //    growing beyond backing buffer reallocates & rehashes tags cleanly; hash-tag mismatches & same-tag
+    //    key collisions merge accurately.
+    {
+        const S = Spec(.general8);
+        var ws: [1]WorkerState(S) = undefined;
+        try ws[0].init(gpa, 8);
+        defer ws[0].deinit();
+
+        const makeEntry = struct {
+            fn make(key: u64, ord: u32, val: i64) S.Entry {
+                var lanes: [8]i64 = @splat(0);
+                var present: [8]u32 = @splat(1);
+                lanes[0] = val;
+                present[0] = 1;
+                return .{ .key = .{key}, .first_and_null = ord, .count = 1, .lanes = lanes, .present = present };
+            }
+        }.make;
+
+        // Partition 0 (empty): len=0, 0 allocs.
+        // Partition 1 (tiny: 10 partials / 5 distinct keys): backing grows to min_merge_slots = 64.
+        for (0..10) |i| {
+            try S.append(&ws[0].parts[1], &ws[0].pool, makeEntry(@intCast(i % 5), @intCast(i), 3), 0);
+        }
+        // Partition 2 (195 distinct keys x 2 partials): seed=0 probes at 1024 -> backing grows to 1024.
+        for (0..390) |i| {
+            try S.append(&ws[0].parts[2], &ws[0].pool, makeEntry(@intCast(100 + (i % 195)), @intCast(i), 2), 0);
+        }
+        // Partition 3 (240 distinct keys): hint=195 starts active=512, mid-partition grows 512 -> 1024
+        // strictly inside existing 1024-slot backing buffer with ZERO heap allocations!
+        for (0..240) |i| {
+            try S.append(&ws[0].parts[3], &ws[0].pool, makeEntry(@intCast(1000 + i), @intCast(i), 5), 0);
+        }
+        // Partition 4 (900 distinct keys): exceeds 1024 backing buffer -> reallocates & rehashes tags.
+        for (0..1800) |i| {
+            try S.append(&ws[0].parts[4], &ws[0].pool, makeEntry(@intCast(5000 + (i % 900)), @intCast(i), 7), 0);
+        }
+
+        // Partition 5: explicit same-tag same-slot collision + different-tag slot collision (mask=63).
+        // Craft two distinct keys sharing identical (h & 63) and identical slotTag(h) = bits 40..47, plus a third
+        // key with same (h & 63) and different slotTag(h).
+        const mask63: u64 = 63;
+        const k_base: u64 = 42;
+        const h_base = S.hash(&makeEntry(k_base, 0, 1));
+        const b_slot = h_base & mask63;
+        const b_tag = slotTag(h_base);
+        var k_same_tag: u64 = 0;
+        var found_same = false;
+        var k_diff_tag: u64 = 0;
+        var found_diff = false;
+        var probe: u64 = 100_000;
+        while (!found_same or !found_diff) : (probe += 1) {
+            const h_p = S.hash(&makeEntry(probe, 0, 1));
+            if ((h_p & mask63) == b_slot) {
+                if (slotTag(h_p) == b_tag and !found_same) {
+                    k_same_tag = probe;
+                    found_same = true;
+                } else if (slotTag(h_p) != b_tag and !found_diff) {
+                    k_diff_tag = probe;
+                    found_diff = true;
+                }
+            }
+        }
+        try S.append(&ws[0].parts[5], &ws[0].pool, makeEntry(k_base, 1, 10), 0);
+        try S.append(&ws[0].parts[5], &ws[0].pool, makeEntry(k_same_tag, 2, 20), 0);
+        try S.append(&ws[0].parts[5], &ws[0].pool, makeEntry(k_diff_tag, 3, 30), 0);
+        try S.append(&ws[0].parts[5], &ws[0].pool, makeEntry(k_same_tag, 4, 5), 0);
+        try S.append(&ws[0].parts[5], &ws[0].pool, makeEntry(k_base, 5, 4), 0);
+
+        var cnt: Counting = .{ .child = gpa };
+        const ca = cnt.allocator();
+        var slots: []u32 = &.{};
+        defer ca.free(slots);
+        var entries: []S.Entry = &.{};
+        defer ca.free(entries);
+        var nodes: std.ArrayList(*const S.Chunks.Node) = .empty;
+        defer nodes.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 0), try mergePartition(S, ca, &slots, &entries, &nodes, &ws, 0, 0, 0));
+        try testing.expectEqual(@as(usize, 0), slots.len);
+
+        try testing.expectEqual(@as(usize, 5), try mergePartition(S, ca, &slots, &entries, &nodes, &ws, 1, 0, 0));
+        try testing.expectEqual(@as(usize, min_merge_slots), slots.len);
+
+        try testing.expectEqual(@as(usize, 195), try mergePartition(S, ca, &slots, &entries, &nodes, &ws, 2, 0, 0));
+        try testing.expectEqual(@as(usize, probe_init_slots), slots.len);
+
+        // Partition 3 with hint=195 starts at 512 active slots inside existing 1024-slot backing, then grows
+        // to 1024 mid-partition with ZERO child allocations!
+        const allocs_before_p3 = cnt.allocs;
+        try testing.expectEqual(@as(usize, 240), try mergePartition(S, ca, &slots, &entries, &nodes, &ws, 3, 195, 0));
+        try testing.expectEqual(allocs_before_p3, cnt.allocs);
+
+        // Partition 4 exceeds 1024-slot backing -> reallocates to 2048 slots / 1024 entries.
+        try testing.expectEqual(@as(usize, 900), try mergePartition(S, ca, &slots, &entries, &nodes, &ws, 4, 240, 0));
+        try testing.expectEqual(@as(usize, 2048), slots.len);
+        for (entries[0..900]) |e| try testing.expectEqual(@as(i64, 14), e.lanes[0]);
+
+        // Partition 5 checks exact tag-match / tag-mismatch / same-key merge outcomes.
+        try testing.expectEqual(@as(usize, 3), try mergePartition(S, ca, &slots, &entries, &nodes, &ws, 5, 0, 0));
+        var got_sums: [3]i64 = undefined;
+        for (entries[0..3]) |e| {
+            if (e.key[0] == k_base) got_sums[0] = e.lanes[0];
+            if (e.key[0] == k_same_tag) got_sums[1] = e.lanes[0];
+            if (e.key[0] == k_diff_tag) got_sums[2] = e.lanes[0];
+        }
+        try testing.expectEqualSlices(i64, &.{ 14, 25, 30 }, &got_sums);
+    }
+
+    // 2. F64SpecOf ordered Neumaier sums stay bit-identical regardless of hint_groups / seed_groups.
+    {
+        const S = Spec(.f64v4);
+        var ws: [2]WorkerState(S) = undefined;
+        try ws[0].init(gpa, 4);
+        defer ws[0].deinit();
+        try ws[1].init(gpa, 4);
+        defer ws[1].deinit();
+
+        const vals = [_]f64{ 1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15 };
+        for (0..600) |i| {
+            const wi: usize = i % 2;
+            const e: S.Entry = .{
+                .key = .{@intCast(i % 200)},
+                .first_and_null = @intCast(i),
+                .count = 1,
+                .agg_count = .{ 1, 1, 1, 1 },
+                .fsum = .{
+                    F64Sum.init(vals[i % vals.len]),
+                    F64Sum.init(vals[(i + 1) % vals.len]),
+                    F64Sum.init(vals[(i + 2) % vals.len]),
+                    F64Sum.init(vals[(i + 3) % vals.len]),
+                },
+            };
+            try S.append(&ws[wi].parts[0], &ws[wi].pool, e, @intCast(wi));
+        }
+
+        const runWithHint = struct {
+            fn go(a: Allocator, states: []const WorkerState(S), hint: usize, seed: usize) ![200]u64 {
+                var slots: []u32 = &.{};
+                defer a.free(slots);
+                var entries: []S.Entry = &.{};
+                defer a.free(entries);
+                var nodes: std.ArrayList(*const S.Chunks.Node) = .empty;
+                defer nodes.deinit(a);
+                const n = try mergePartition(S, a, &slots, &entries, &nodes, states, 0, hint, seed);
+                try testing.expectEqual(@as(usize, 200), n);
+                var out: [200]u64 = undefined;
+                for (entries[0..n]) |e| out[@intCast(e.key[0])] = @bitCast(e.fsum[0].result());
+                return out;
+            }
+        }.go;
+
+        const b0 = try runWithHint(gpa, &ws, 0, 0);
+        const b1 = try runWithHint(gpa, &ws, 200, 0);
+        const b2 = try runWithHint(gpa, &ws, 0, 200);
+        const b3 = try runWithHint(gpa, &ws, 32, 32);
+        try testing.expectEqualSlices(u64, &b0, &b1);
+        try testing.expectEqualSlices(u64, &b0, &b2);
+        try testing.expectEqualSlices(u64, &b0, &b3);
+    }
+}
+
+test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
+    const gpa = testing.allocator;
+
+    // 1. Stepped SlabPool starts at 64 KiB and grows by powers of two up to 2 MiB as total_bytes crosses 32x.
+    {
+        var pool = SlabPool.init(gpa);
+        defer pool.deinit();
+
+        const S = Spec(.general8);
+        const first = try pool.create(S.Chunks.Node);
+        _ = first;
+        try testing.expectEqual(@as(usize, slab_bytes), pool.slabs.items[0].len);
+
+        // Allocate enough chunk nodes to push total_bytes well past 32 * 64 KiB = 2 MiB and then 4 MiB.
+        var last_slab_len: usize = pool.slabs.items[0].len;
+        var saw_128k = false;
+        var saw_256k = false;
+        while (pool.total_bytes < (12 << 20)) {
+            _ = try pool.create(S.Chunks.Node);
+            const cur_len = pool.slabs.items[pool.slabs.items.len - 1].len;
+            if (cur_len == 128 << 10) saw_128k = true;
+            if (cur_len == 256 << 10) saw_256k = true;
+            try testing.expect(cur_len >= last_slab_len);
+            try testing.expect(cur_len <= max_slab_bytes);
+            last_slab_len = cur_len;
+        }
+        try testing.expect(saw_128k);
+        try testing.expect(saw_256k);
+    }
+
+    // 2. Workers.deinit runs WorkerState.deinit across >1 workers in parallel and is idempotent on repeat calls.
+    {
+        var budget: core_memory.SharedBudget = .{ .limit = 16 << 20 };
+        var charged: core_memory.Charged = .{ .child = gpa, .budget = &budget };
+        const ca = charged.allocator();
+        var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
+
+        const S = Spec(.int);
+        var fold: Workers(S) = .{};
+        defer fold.deinit();
+
+        const sinks = try scratch.alloc(consumer.RecordSink, 4);
+        const item_bases = [_]u64{0};
+        const layout: Layout = .{
+            .rows = 1000,
+            .fast_mode = .one_u64,
+            .key_stride_fixed = 9,
+            .fast_lanes = 0,
+            .keep_limit = null,
+            .calls = &.{},
+            .calls_raw = &.{},
+            .keys = &.{},
+        };
+        try fold.start(scratch, ca, &layout, min_parts, &item_bases, sinks);
+        try testing.expectEqual(@as(usize, 4), fold.ready);
+        try testing.expect(budget.used.load(.monotonic) > 0);
+
+        fold.deinit();
+        try testing.expectEqual(@as(usize, 0), fold.ready);
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        for (fold.states) |ws| try testing.expect(ws.deinited);
+        // Repeat deinit is a no-op.
+        fold.deinit();
+    }
+}
+
 

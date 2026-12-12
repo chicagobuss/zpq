@@ -951,8 +951,8 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
             var candidates: [std.enums.values(FastPath).len]FastPath = undefined;
             var count: usize = 0;
             for (std.enums.values(FastPath)) |path| {
-                // Only a scalar string union can follow the lean scan. Its chain is checked separately.
-                if (path == .repeated_strings) continue;
+                // Only a scalar union can follow the lean scan. Its chain is checked separately.
+                if (path == .row_group_sets) continue;
                 // Independent executor prefixes are checked below this general-chain walk.
                 if (path == .direct_hash_fold or path == .direct_fold_wide or path == .direct_fold_serial or
                     path == .msd_records or
@@ -2177,18 +2177,18 @@ test "canonical full projection prefix includes count arguments and skipped admi
     try testing.expectEqual(&groups[1], next.site.rg);
 }
 
-test "scalar string DISTINCT: one final union after the serial row-group sets refuse" {
+test "scalar DISTINCT: one final union after the serial row-group sets refuse" {
     const S = std.EnumSet(FastPath);
     const args: MultiAggArgs = .{ .inputs = &.{}, .aggregate = "", .parallelism = 4, .decode_limit = 256 << 20 };
     var chain: Chain = .{ .parts_tried = false };
     const sets = S.initMany(&.{.distinct_sets});
     const one = narrowed(args, args, sets, &chain, false).?;
-    try testing.expect(one.parallelism == 1 and one.charge_decode and !one.single_string_set);
+    try testing.expect(one.parallelism == 1 and one.charge_decode and !one.scalar_union);
     const lean = narrowed(args, one, sets, &chain, false).?;
-    try testing.expect(lean.parallelism == 1 and !lean.charge_decode and !lean.single_string_set);
-    const repeated = S.initMany(&.{ .repeated_strings, .decode_memory });
+    try testing.expect(lean.parallelism == 1 and !lean.charge_decode and !lean.scalar_union);
+    const repeated = S.initMany(&.{ .row_group_sets, .decode_memory });
     const last = narrowed(args, lean, repeated, &chain, false).?;
-    try testing.expect(last.parallelism == 1 and !last.charge_decode and last.single_string_set);
+    try testing.expect(last.parallelism == 1 and !last.charge_decode and last.scalar_union);
     try testing.expectEqual(lean.decode_limit, last.decode_limit);
     try testing.expect(narrowed(args, last, repeated, &chain, false) == null);
 }

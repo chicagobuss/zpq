@@ -72,8 +72,8 @@ pub const FastPath = enum {
     decode_memory,
     /// Per-group DISTINCT grants can strand credit even when the decoder drew nothing.
     distinct_sets,
-    /// Row-group sets can hold many copies of a string. One serial union may still fit.
-    repeated_strings,
+    /// Row-group sets can hold many copies of a value. One serial union may still fit.
+    row_group_sets,
     /// The merge of several workers' tables was refused its maps and lists: one worker's table needs none.
     merge_memory,
     /// Adaptive direct hash-group fold (`direct_hash_fold`): its refusal falls back to the incumbent route.
@@ -157,8 +157,8 @@ pub const MultiAggArgs = struct {
     /// ledger of its own of `memory.lean_decode` bytes (`narrowed`), which the ceiling's slack holds, so the tables
     /// have all of the query's.
     charge_decode: bool = true,
-    /// Last scalar string DISTINCT attempt after the separate row-group sets refused.
-    single_string_set: bool = false,
+    /// Last scalar DISTINCT attempt after the separate row-group sets refused.
+    scalar_union: bool = false,
     /// What the workers' decoded row groups may take together (`consumer.DecodeBudget`); null leaves decode unbounded.
     decode_limit: ?usize = null,
     /// The GROUP BY output columns as a select list writes them (SQL).

@@ -307,7 +307,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
     // small decode budget, so the tables have nearly all of the ledger. A plain grouping a cost rule chose over a cut
     // gives way to that cut, with a serial retry for parallel table refusals. Each step only narrows (`narrowed`):
     // at most seven general scans, plus an ordered GROUP BY's one-table rerun (`FastPath.ordered_parts`), the
-    // shared-string prefix, a final scalar string union, an admitted record scan and its serial decode retry
+    // shared-string prefix, a final scalar union, an admitted record scan and its serial decode retry
     // before the general chain. Each arms its paths only over inputs a scan reads again, whole, from the start.
     var attempt = joinPaths(args);
     const bound_filter = if (args.bound_aggregate) |b| b.filter else null;
@@ -428,7 +428,7 @@ pub fn narrowed(
     may_fit: bool,
 ) ?MultiAggArgs {
     // The single union is last, after both layouts of the decoder have already tried separate sets.
-    if (attempt.single_string_set) return null;
+    if (attempt.scalar_union) return null;
     // A finished windowed source may already have discarded its pages. No budget retry can read it again.
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
@@ -496,8 +496,9 @@ pub fn narrowed(
     if (taken.contains(.partitioned)) next.partition_cost = false;
     if (taken.contains(.dense) or taken.contains(.spill) or taken.contains(.pairs) or taken.contains(.partitioned))
         return next;
-    if (taken.contains(.repeated_strings)) {
-        next.single_string_set = true;
+    if (taken.contains(.row_group_sets)) {
+        next.parallelism = 1;
+        next.scalar_union = true;
         return next;
     }
     // Decode memory the ledger refused is least on one worker, whatever the tables held; and least of all there on a
@@ -1811,18 +1812,13 @@ fn prepareAggregateWithMetas(
         n_workers + if (part_on) partagg.n_parts else @as(usize, 0),
     );
     const rescannable = allRescannable(args.inputs);
-    const scalar_bytes = group_by_keys == null and agg_calls.len == 1 and agg_calls[0].func == .count_distinct and
-        agg_calls[0].arg.?.typeOf() == .str and work_items.items.len != 0 and rescannable;
-    const retry_sets = (decision.strategy != .scalar or scalar_bytes) and rescannable and args.ledger != null and
-        args.decode_limit != null and for (agg_calls) |call|
-    {
-        if (call.func == .count_distinct) break true;
-    } else false;
-    // A larger budget delays tight() and can grant another set a whole 4 KiB. The final
-    // serial scan has no contention to amortize and draws only the bytes each growth needs.
-    const lean_sets = retry_sets and !args.charge_decode and n_workers == 1;
-    const single_set = scalar_bytes and lean_sets and args.single_string_set;
-    const exact = if (scalar_bytes) single_set else lean_sets;
+    const scalar_sets = group_by_keys == null and work_items.items.len != 0;
+    const retry_sets = (decision.strategy != .scalar or scalar_sets) and n_distinct != 0 and
+        rescannable and args.ledger != null and args.decode_limit != null;
+    // Both serial layouts can set the admission floor. Neither may depend on speculative
+    // credit or on whether the allocator can grow an arena chunk in place.
+    const exact = retry_sets and !args.charge_decode and n_workers == 1;
+    const union_sets = scalar_sets and exact and args.scalar_union;
     const block = group_budget.block;
     if (exact) {
         group_budget.block = 1;
@@ -1836,15 +1832,16 @@ fn prepareAggregateWithMetas(
     for (agg_calls, distinct_wide_parts) |call, *wide| wide.* = call.func == .count_distinct and
         scalarDistinctWideParts(call.arg.?, metas, work_items.items);
     // Disjoint groups can fit separately and grow their union under the merge allowance.
-    // Keep that attempt. If even its serial decode refuses, accumulate directly into one set.
-    if (retry_sets and !exact) if (args.taken) |taken| {
-        taken.insert(if (lean_sets) .repeated_strings else .distinct_sets);
+    // Keep that attempt. If even its serial decode refuses, use one union per DISTINCT call.
+    if (retry_sets and (!exact or (scalar_sets and !union_sets))) if (args.taken) |taken| {
+        taken.insert(if (exact) .row_group_sets else .distinct_sets);
     };
-    // One call means the same accumulator layout in every item. Only the serial worker
-    // writes this slot, and the merge must consume it exactly once.
-    const partials = if (single_set) work_items.items[0..1] else work_items.items;
+    // narrowed requests one worker, so buildWorkPhase gives every item the full call
+    // list. Each union lives in the first item and enters the merge exactly once.
+    std.debug.assert(!union_sets or chunks_per_rg == 1);
+    const partials = if (union_sets) work_items.items[0..1] else work_items.items;
     const partition_sets = group_by_keys == null and n_workers > 1;
-    const set_bytes: usize = if (single_set) 2 * @sizeOf(expr_agg.DistinctSet) else 0;
+    const set_bytes: usize = if (union_sets) n_distinct *| (2 * @sizeOf(expr_agg.DistinctSet)) else 0;
     if (set_bytes != 0) _ = group_budget.drawExact(set_bytes) orelse return error.ExceededMemoryBudget;
     defer group_budget.release(set_bytes);
     for (partials) |item| {
@@ -2102,7 +2099,7 @@ fn prepareAggregateWithMetas(
             .inputs = args.inputs,
             .metas = metas,
             .work = worker_work,
-            .scalar_set = if (single_set) partials[0].accumulators else null,
+            .scalar_sets = if (union_sets) partials[0].accumulators else null,
             .cursor = &work_cursor,
             .read_ahead = if (read_ahead_state) |*ra| ra else null,
             .agg_calls = agg_calls,
@@ -2664,7 +2661,7 @@ fn prepareAggregateWithMetas(
     } else {
         // Merge each work item exactly ONCE: `work` is shared and claimed dynamically, so folding it per worker would
         // merge every item n_workers times — inflating sums and double-freeing the string min/max winner.
-        for (partials) |item| {
+        for (work_items.items) |item| {
             for (item.accumulators, 0..) |*sub_acc, i| {
                 const call = agg_calls[item.agg_start + i];
                 if (call.func != .count_distinct) {

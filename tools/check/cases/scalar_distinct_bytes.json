@@ -1,6 +1,14 @@
 {
   "fixtures": [
     {
+      "name": "mix",
+      "copy": "COPY (SELECT lpad(h::VARCHAR,13,'s') s, lpad(((h*37)%13108)::VARCHAR,13,'t') t, h*1000003 x, (h*1000003)::DOUBLE/8 d, (h*1000003)::DECIMAL(28,2) m, i%37 v, i//65536 rg FROM (SELECT i, CASE WHEN i%13=0 THEN 0 ELSE 1+((i*1000003)%13107) END h FROM range(3014656) t(i))) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "coded",
+      "copy": "COPY (SELECT lpad(h::VARCHAR,13,'s') s FROM (SELECT i, CASE WHEN i%13=0 THEN 0 ELSE 1+((i*1000003)%13107) END h FROM range(3014656) t(i))) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 65536, STRING_DICTIONARY_PAGE_SIZE_LIMIT 1048576)"
+    },
+    {
       "name": "disjoint",
       "copy": "COPY (SELECT lpad((CASE WHEN i<65536 THEN i%12000 ELSE 12000+i%1108 END)::VARCHAR,13,'s') s FROM range(131072) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
     },
@@ -11,10 +19,123 @@
     {
       "name": "repeat16",
       "copy": "COPY (SELECT lpad((CASE WHEN i%13=0 THEN 0 ELSE 1+((i*1000003)%16384) END)::VARCHAR,13,'s') s FROM range(1048576) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "disjoint8",
+      "copy": "COPY (SELECT lpad(((i // 65536) * 2000 + (i % 1638))::VARCHAR, 13, 's') s FROM range(524288) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
+    },
+    {
+      "name": "disjoint16",
+      "copy": "COPY (SELECT lpad(((i // 65536) * 1000 + (i % 820))::VARCHAR, 13, 's') s FROM range(1048576) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 65536, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 1)"
     }
   ],
   "jobs": [1, 4, 16],
   "cases": [
+    {
+      "id": "scalar-distinct:union:count",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, count(*) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, count(*) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:min",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, min(v) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, min(v) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:max",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, max(v) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, max(v) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:sum",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, sum(v) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, sum(v) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:all",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, min(v) as lo, max(v) as hi, sum(v) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, min(v) as lo, max(v) as hi, sum(v) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:two",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, count(distinct t) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, count(distinct t) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:si",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, count(distinct x) as b FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, count(distinct x) as b FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:int",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct x) as a FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct x) as a FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:dbl",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct d) as a FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct d) as a FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:dec",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct m) as a FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct m) as a FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:dict",
+      "fixture": "coded",
+      "sql": "SELECT count(distinct s) as a FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:where",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a FROM '{path}' WHERE x>100000300 AND v<>0",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a FROM '{path}' WHERE x>100000300 AND v<>0"}
+    },
+    {
+      "id": "scalar-distinct:union:filter",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) filter (where x>100000300 AND v<>0) as a FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) filter (where x>100000300 AND v<>0) as a FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:independent",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) as a, count(distinct t) filter(where v<>0 AND x<100000300) as b, sum(d) as total FROM '{path}'",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as a, count(distinct t) filter(where v<>0 AND x<100000300) as b, sum(d) as total FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:pruned",
+      "fixture": "mix",
+      "sql": "SELECT count(distinct s) filter(where v=0) as a, min(v) as b FROM '{path}' WHERE rg>0 AND x>100000300",
+      "max_memory": "4194304",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) filter(where v=0) as a, min(v) as b FROM '{path}' WHERE rg>0 AND x>100000300"}
+    },
     {
       "id": "scalar-distinct:bytes:disjoint",
       "fixture": "disjoint",
@@ -42,6 +163,20 @@
       "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'",
       "max_memory": "23423500",
       "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT s) AS c FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:disjoint8",
+      "fixture": "disjoint8",
+      "sql": "SELECT count(distinct s) as c FROM '{path}'",
+      "max_memory": "717216",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as c FROM '{path}'"}
+    },
+    {
+      "id": "scalar-distinct:union:disjoint16",
+      "fixture": "disjoint16",
+      "sql": "SELECT count(distinct s) as c FROM '{path}'",
+      "max_memory": "1434432",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as c FROM '{path}'"}
     }
   ]
 }

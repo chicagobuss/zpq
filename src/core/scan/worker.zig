@@ -355,6 +355,11 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
         defer if (census) |c| if (c.admitted == null) {
             c.item_rows[idx] = c.recorded - recorded_before;
         };
+        // Borrow only DISTINCT slots. Companions (including floating sums) keep
+        // their row-group boundaries and merge order. Restore ownership on errors too.
+        const sets = if (idx != 0) w.scalar_sets else null;
+        if (sets) |first| swapDistinct(first, item.accumulators);
+        defer if (sets) |first| swapDistinct(first, item.accumulators);
         const target: consumer.AggTarget = if (table) |gt|
             .{ .grouped = .{
                 .calls = sub_agg_calls,
@@ -367,7 +372,7 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
                 .records = w.records,
             } }
         else
-            .{ .scalar = .{ .calls = sub_agg_calls, .accumulators = w.scalar_set orelse item.accumulators } };
+            .{ .scalar = .{ .calls = sub_agg_calls, .accumulators = item.accumulators } };
         if (w.records) |records| switch (records.*) {
             .selected => |arm| arm.start(w.record_starts[idx], idx),
             else => records.start(w.record_starts[idx], idx),
@@ -437,6 +442,12 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
     // An armed worker that never moved keeps its table for the usual merge, unless another worker moved (`spilled`).
     if (w.part) |p| if (!w.local.armed and w.blocks == null and w.group_tables.len > 0)
         try p.flush(&w.local, &w.group_tables[w.index]);
+}
+
+fn swapDistinct(first: []expr_agg.Accumulator, current: []expr_agg.Accumulator) void {
+    for (first, current) |*saved, *slot| {
+        if (saved.* == .distinct) std.mem.swap(expr_agg.DistinctAcc, &saved.distinct, &slot.distinct);
+    }
 }
 
 pub fn releaseRegions(workers: []Worker) void {

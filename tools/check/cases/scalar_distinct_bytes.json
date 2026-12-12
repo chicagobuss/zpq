@@ -168,14 +168,14 @@
       "id": "scalar-distinct:union:disjoint8",
       "fixture": "disjoint8",
       "sql": "SELECT count(distinct s) as c FROM '{path}'",
-      "max_memory": "717216",
+      "max_memory": "656862",
       "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as c FROM '{path}'"}
     },
     {
       "id": "scalar-distinct:union:disjoint16",
       "fixture": "disjoint16",
       "sql": "SELECT count(distinct s) as c FROM '{path}'",
-      "max_memory": "1434432",
+      "max_memory": "1041312",
       "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as c FROM '{path}'"}
     }
   ]

@@ -3571,3 +3571,103 @@ test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explici
     try testing.expectEqual(skew_def.reasons, skew_zero.reasons);
     try testing.expectEqualDeep(skew_def.output.group_rows, skew_zero.output.group_rows);
 }
+
+test "DISTINCT mixed string argument replays on a late PLAIN row group without encoding_stats" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 2048;
+    const k0 = try a.alloc(i64, n);
+    const k1 = try a.alloc(i64, n);
+    const kd0 = try a.alloc(u32, n);
+    const kd1 = try a.alloc(u32, n);
+    const s0 = try a.alloc([]const u8, n);
+    const s1 = try a.alloc([]const u8, n);
+    const sd0 = try a.alloc(u32, n);
+    const sd1 = try a.alloc(u32, n);
+    var dict_vals: [23][]const u8 = undefined;
+    for (&dict_vals, 0..) |*v, i| v.* = try std.fmt.allocPrint(a, "m{d:0>3}", .{i});
+    for (0..n) |i| {
+        k0[i] = (1 << 40) + @as(i64, @intCast((i % 1500) * 100));
+        k1[i] = (1 << 40) + @as(i64, @intCast(((i + 7) % 1500) * 100));
+        kd0[i] = @intFromBool(i % 97 != 0);
+        kd1[i] = @intFromBool(i % 89 != 0);
+        // RG 0: 23 dictionary strings with NULLs and "".
+        s0[i] = if (i % 53 == 0) "" else dict_vals[i % dict_vals.len];
+        sd0[i] = @intFromBool(i % 17 != 0);
+        // RG 1: unique strings so the writer leaves the chunk PLAIN (no dictionary).
+        s1[i] = if (i % 11 == 0) dict_vals[i % dict_vals.len] else try std.fmt.allocPrint(a, "plain-row-{d:0>5}", .{i});
+        sd1[i] = @intFromBool(i % 19 != 0);
+    }
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = k0, .def_levels = kd0, .max_def = 1 } } },
+        .{ .name = "sa", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s0, .def_levels = sd0, .max_def = 1 } } },
+    };
+    try file.append(&cols, n, .SNAPPY, .{}, .{});
+    cols[0].col = .{ .i64 = .{ .values = k1, .def_levels = kd1, .max_def = 1 } };
+    cols[1].col = .{ .string = .{ .values = s1, .def_levels = sd1, .max_def = 1 } };
+    try file.append(&cols, n, .SNAPPY, .{}, .{});
+    _ = try file.finish(&cols);
+
+    var meta = try metadata.open(a, sink.buffer.items);
+    const cm0 = meta.row_groups.items[0].columns.items[1].meta_data.?;
+    const cm1 = &meta.row_groups.items[1].columns.items[1].meta_data.?;
+    try testing.expect(cm0.dictionary_page_offset != null);
+    try testing.expectEqual(@as(?i64, null), cm1.dictionary_page_offset);
+
+    // Give RG 1 a dictionary page followed by its real PLAIN data page, with encoding_stats stripped:
+    // admission stays speculative (.pair_distinct), RG 0 binds and emits pairs, RG 1 declines at bind and replays.
+    // Copy into a separate buffer so `meta`'s slices into `sink.buffer.items` stay valid.
+    const d0_off: usize = @intCast(cm0.dictionary_page_offset.?);
+    const d0_len: usize = @intCast(cm0.data_page_offset - cm0.dictionary_page_offset.?);
+    const p1_off: usize = @intCast(cm1.data_page_offset);
+    const p1_len: usize = @intCast(cm1.total_compressed_size);
+    var stitched: std.ArrayList(u8) = .empty;
+    try stitched.appendSlice(a, sink.buffer.items);
+    const stitched_dict = stitched.items.len;
+    try stitched.appendSlice(a, sink.buffer.items[d0_off..][0..d0_len]);
+    const stitched_data = stitched.items.len;
+    try stitched.appendSlice(a, sink.buffer.items[p1_off..][0..p1_len]);
+    cm1.dictionary_page_offset = @intCast(stitched_dict);
+    cm1.data_page_offset = @intCast(stitched_data);
+    cm1.total_compressed_size = @intCast(d0_len + p1_len);
+    cm1.encoding_stats = null;
+    meta.row_groups.items[1].columns.items[1].file_offset = @intCast(stitched_dict);
+
+    const base: MultiAggArgs = .{
+        .inputs = &.{.{ .name = "mixed-replay", .bytes = stitched.items }},
+        .metas = &.{meta},
+        .aggregate = "count(*) AS c,count(DISTINCT sa) AS d",
+        .group_by = "k",
+        .distinct_pairs = .off,
+        .integer_records_min_rows = 1,
+        .min_bytes_per_worker = 1,
+        .max_memory = 256 << 20,
+        .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
+    };
+    var want = try prepareAggregate(gpa, a, base, false);
+    defer want.deinit(gpa);
+    try want.output.applyResultOrder(gpa, base.result_order);
+
+    for ([_]usize{ 1, 4 }) |jobs| {
+        var ledger: core_memory.SharedBudget = .{ .limit = base.max_memory };
+        var args = base;
+        args.distinct_pairs = .auto;
+        args.parallelism = jobs;
+        args.ledger = &ledger;
+        const ex = try explainAggregate(gpa, a, args);
+        try testing.expect(ex.record_path != null and ex.record_path.?.layout == .pair_distinct);
+        {
+            var got = try prepareAggregate(gpa, a, args, false);
+            defer got.deinit(gpa);
+            try testing.expect(!pairAnswered(got));
+            try got.output.applyResultOrder(gpa, args.result_order);
+            try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
+        }
+        try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    }
+}

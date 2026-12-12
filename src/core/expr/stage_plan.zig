@@ -3456,17 +3456,10 @@ fn tryRule56(
     const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false, false) catch |e|
         return decline(bindErrorReason(e));
     if (hasDuplicateOutputNames(in_items)) return decline("duplicate_output_column");
-    var constant_item = false;
-    for (in_items, 0..) |it, i| {
+    for (in_items) |it| {
         if (boundContainsWindow(it.expr) or boundContainsAgg(it.expr)) return null;
-        var refs: std.ArrayList(BoundRef) = .empty;
-        collectBoundRefs(arena, it.expr, &refs) catch return decline("out_of_memory");
-        constant_item = constant_item or refs.items.len == 0;
         // An aggregate's argument and a projection disagree on x / 0 (NaN against Infinity): keep the stage's answer.
-        const text = std.mem.span(c.lp_ast_to_sql(ins.result_columns.items[i].*.u.result_column.expr, lp) orelse
-            return decline("out_of_memory"));
-        if (std.mem.indexOfAny(u8, text, "/%") != null or std.ascii.findIgnoreCase(text, "intdiv") != null)
-            return decline("division_in_inner_item");
+        if (boundContainsDiv(it.expr)) return decline("division_in_inner_item");
     }
     const in_where = bindOpt(arena, ins.where, src.schema, guard) catch |e| return decline(bindErrorReason(e));
     for (0..@intCast(ins.order_by.count)) |i| {
@@ -3505,7 +3498,7 @@ fn tryRule56(
         const top = if (agg_arg) e.func.args[0] else e;
         if (top.* == .col_ref) direct[top.col_ref.ordinal] = true;
         names[i] = if (rc.u.result_column.alias != null)
-            parseSqlAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch return decline("unsupported_syntax")
+            parseResultAlias(arena, spanOrEmpty(rc.u.result_column.alias)) catch |err| return decline(bindErrorReason(err))
         else if (e.* == .col_ref) e.col_ref.name else null;
         // An ungrouped unaliased SUM, MIN, MAX or AVG is named for its function; COUNT and the rest by their text.
         by_function[i] = !grouped and e.* == .func and expr_parser.isSqlAggName(e.func.name) and !e.func.distinct and
@@ -3523,8 +3516,6 @@ fn tryRule56(
     }
     if (ins.order_by.count > 0 and (grouped or !any_agg or !order_free))
         return decline("outer_consumer_requires_order");
-    // The engine folds an aggregate of a constant on its own path, which a HAVING sends astray at one thread.
-    if (any_agg and constant_item) return decline("aggregate_of_constant");
 
     // Inline into a clone of the outer query.
     const q: *c.LpNode = c.lp_node_clone(lp, env.outer) orelse return decline("out_of_memory");
@@ -3599,6 +3590,32 @@ fn bindOpt(
     guard: stack_guard.Guard,
 ) BindError!?*const BoundExpr {
     return if (node != null) try bindExpr(arena, node, schema, guard) else null;
+}
+
+/// Whether `e` contains a division or modulo operator (`/` or `%`, or an `intdiv`/`mod` call) in the bound AST,
+/// ignoring string literals and identifiers whose spelling contains `/` or `%`.
+fn boundContainsDiv(e: *const BoundExpr) bool {
+    return switch (e.*) {
+        .col_ref, .lit, .star => false,
+        .unary => |u| boundContainsDiv(u.operand),
+        .binary => |b| b.op == c.LP_OP_DIV or b.op == c.LP_OP_MOD or
+            boundContainsDiv(b.left) or boundContainsDiv(b.right),
+        .cast => |ct| boundContainsDiv(ct.expr),
+        .between => |bt| boundContainsDiv(bt.expr) or boundContainsDiv(bt.low) or boundContainsDiv(bt.high),
+        .in_list => |iv| boundContainsDiv(iv.expr) or for (iv.values) |v| {
+            if (boundContainsDiv(v)) break true;
+        } else false,
+        .case_ => |cs| (cs.operand != null and boundContainsDiv(cs.operand.?)) or
+            (cs.else_expr != null and boundContainsDiv(cs.else_expr.?)) or for (cs.when_exprs) |w|
+        {
+            if (boundContainsDiv(w)) break true;
+        } else false,
+        .func => |f| std.mem.eql(u8, f.name, "//") or std.mem.eql(u8, f.name, "\"//\"") or
+            std.ascii.eqlIgnoreCase(f.name, "intdiv") or std.ascii.eqlIgnoreCase(f.name, "mod") or
+            for (f.args) |a| {
+                if (boundContainsDiv(a)) break true;
+            } else false,
+    };
 }
 
 /// Whether an aggregate in `e` that the engine cannot fold over an expression would read a computed inner item: the
@@ -4738,9 +4755,17 @@ test "Rules 5/6 inline projection-only derived tables and drop an order-free inn
             .sql = "SELECT min(x) AS s FROM (SELECT CASE WHEN k_nn > 2 THEN 1 ELSE 0 END AS x FROM 't.parquet')",
             .reason = "inlined_projection_derived_table",
         },
-        // A divide and a constant under an aggregate answer differently once inlined: they stay staged.
+        // A divide stays staged, while literals containing `/`, `%`, or `intdiv` inline freely.
         .{
             .sql = "SELECT sum(q) AS s FROM (SELECT k_nn / zero_denom AS q FROM 't.parquet')",
+            .reason = "division_in_inner_item",
+        },
+        .{
+            .sql = "SELECT sum(q) AS s FROM (SELECT CASE WHEN k_nn > 0 THEN k_nn / 2 ELSE 0 END AS q FROM 't.parquet')",
+            .reason = "division_in_inner_item",
+        },
+        .{
+            .sql = "SELECT sum(q) AS s FROM (SELECT CAST(k_nn % 3 AS BIGINT) AS q FROM 't.parquet')",
             .reason = "division_in_inner_item",
         },
         // `//` reads as an intdiv call, and an inner item that calls a function is left staged before any guard.
@@ -4753,8 +4778,28 @@ test "Rules 5/6 inline projection-only derived tables and drop an order-free inn
             .reason = "division_in_inner_item",
         },
         .{
+            .sql = "SELECT k_nn, tag, pct, kw FROM (SELECT k_nn, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw " ++
+                "FROM 't.parquet') ORDER BY k_nn",
+            .reason = "inlined_projection_derived_table",
+        },
+        // Outer aliases accept every result-column delimiter and still detect source-column shadowing.
+        .{
+            .sql = "SELECT k_nn AS [grp], sum(x) AS `tot` FROM (SELECT k_nn, v_flt AS x FROM 't.parquet') " ++
+                "GROUP BY k_nn ORDER BY k_nn",
+            .reason = "inlined_projection_derived_table",
+        },
+        .{
+            .sql = "SELECT k_nn AS 'grp' FROM (SELECT k_nn FROM 't.parquet') ORDER BY k_nn",
+            .reason = "inlined_projection_derived_table",
+        },
+        .{
+            .sql = "SELECT x AS [x_col], y FROM (SELECT k_nn AS x, x_col AS y FROM 't.parquet') ORDER BY y LIMIT 6",
+            .reason = "outer_alias_shadows_source_column",
+        },
+        // Constant under an aggregate with HAVING inlines now that DECIMAL roots stay out of the shared plan.
+        .{
             .sql = "SELECT sum(c) AS s FROM (SELECT 1.50 AS c, k_nn FROM 't.parquet') HAVING count(k_nn) > 0",
-            .reason = "aggregate_of_constant",
+            .reason = "inlined_projection_derived_table",
         },
     }) |case| T.expectEqualStrings(case.reason, try rule56Reason(a, case.sql, prov)) catch |err| {
         std.debug.print("case: {s}\n", .{case.sql});

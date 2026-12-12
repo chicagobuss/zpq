@@ -3288,6 +3288,156 @@
     "compare": "ordered",
     "sql": "WITH u AS (SELECT g FROM '{fixture:cf}' WHERE g = 1 UNION SELECT g FROM '{fixture:cf}' WHERE g = 2), b AS (SELECT g, count(*) AS cnt FROM u GROUP BY g) SELECT g, cnt FROM b ORDER BY g"
    }
+  },
+  {
+   "id": "sql_cte:r56-alias-delimiters",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT g AS `grp`, sum(v) AS 'tot' FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g",
+    "stderr_has": [
+     "decision=admit rule=inline_projection_derived_table"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:r56-alias-brackets",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT g AS [grp], sum(v) AS [tot] FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT g AS \"grp\", sum(v) AS \"tot\" FROM (SELECT g, v FROM '{fixture:cf}') GROUP BY g ORDER BY g",
+    "stderr_has": [
+     "decision=admit rule=inline_projection_derived_table"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:r56-div-in-literal",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '{fixture:cf}' WHERE id <= 5) ORDER BY id",
+    "stderr_has": [
+     "decision=admit rule=inline_projection_derived_table"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:r56-const-agg-having",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 0",
+    "stderr_has": [
+     "decision=admit rule=inline_projection_derived_table"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:r56-const-agg-having-false",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT sum(c) AS tot FROM (SELECT 1.50 AS c, g FROM '{fixture:cf}') HAVING count(g) > 99999",
+    "stderr_has": [
+     "decision=admit rule=inline_projection_derived_table"
+    ]
+   }
   }
  ]
 }

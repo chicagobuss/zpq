@@ -129,6 +129,8 @@
 "SELECT sum(q) AS s FROM (SELECT v // 7 AS q FROM '/fx/t1.parquet')"
 "SELECT sum(q) AS s FROM (SELECT v % 7 AS q FROM '/fx/t1.parquet')"
 "SELECT sum(c) AS s FROM (SELECT 1.50 AS c, k FROM '/fx/t1.parquet') HAVING count(k) > 0"
+"SELECT k AS [grp], sum(v) AS `tot`, count(*) AS 'cnt' FROM (SELECT k, v FROM '/fx/t1.parquet') GROUP BY k ORDER BY k"
+"SELECT id, tag, pct, kw FROM (SELECT id, 'a/b' AS tag, '100%' AS pct, 'intdiv' AS kw FROM '/fx/t1.parquet') ORDER BY id LIMIT 10"
 "SELECT sum(f) AS s FROM (SELECT f FROM '/fx/t1.parquet' ORDER BY id)"
 "SELECT count(*), sum(x) FROM (SELECT id * 1 AS x FROM '/fx/t1.parquet' ORDER BY k LIMIT 50)"
 "SELECT count(*) FILTER (WHERE g > 3) AS n FROM (SELECT k AS g FROM '/fx/t1.parquet')"

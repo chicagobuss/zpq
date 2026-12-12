@@ -633,6 +633,16 @@ const PairQuote = struct {
     pairs: @import("../owner_cost.zig").Quote,
     groups: @import("../owner_cost.zig").Quote,
     group_records: usize,
+    dense_width: usize = 0,
+
+    // Two u32 hash slots per pair at half load. Cap only the physical scatter, never admission.
+    fn capParts(q: *PairQuote, rows: usize) void {
+        const l2 = @import("../hw.zig").l2BytesPerWorkerOrDefault();
+        const target = std.math.divCeil(usize, rows *| (2 * @sizeOf(u32)), l2) catch return;
+        const parts = std.math.ceilPowerOfTwo(usize, @max(64, target)) catch return;
+        q.pairs.parts = @min(q.pairs.parts, parts);
+        q.groups.parts = @min(q.groups.parts, parts);
+    }
 };
 
 fn quotePairStages(
@@ -938,7 +948,10 @@ fn PairPass(comptime Bits: type) type {
                 return e;
             };
             const span = profile.Span.begin(profile.threadOf(q.args.profiler, .main));
-            try pairs_out.*.?.finish(ws.reducers, P.Reducer.receive);
+            if (Bits == u64 and quote.dense_width != 0)
+                try P.Dense.finish(pairs_out.*.?, ws.reducers, quote.dense_width, quote.pairs.finish)
+            else
+                try pairs_out.*.?.finish(ws.reducers, P.Reducer.receive);
             if (free_stages) {
                 pairs_out.*.?.deinit();
                 pairs_out.* = null;
@@ -957,7 +970,7 @@ fn PairPass(comptime Bits: type) type {
 fn pairAnswerBits(comptime Bits: type, comptime top: bool, q: PairQuery, identity: *const key_pack.Plan, distinct: usize, wanted: usize, cut: ?PairCut, comptime explain_only: bool) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
     const gpa, const arena, const args, const metas = .{ q.gpa, q.arena, q.args, q.metas };
     const plan, const work, const calls, const keys, const outputs = .{ q.plan, q.work, q.calls, q.keys, q.outputs };
-    const rows, const input_rows, const timings = .{ q.rows, q.input_rows, q.timings };
+    const rows, const timings = .{ q.rows, q.timings };
     const P = @import("../owner_distinct.zig").Pipeline(Bits);
     const G = P.Groups;
     const F = @import("../owner_result.zig").Full(G.Group);
@@ -999,22 +1012,19 @@ fn pairAnswerBits(comptime Bits: type, comptime top: bool, q: PairQuery, identit
         if (!explain_only) if (args.taken) |taken| taken.insert(.plain_rule);
         return null;
     }
-    if (args.compact_pairs and top and calls.len == 1 and keys.len == 1 and cut.?.count != null and cut.?.count.?.a_idx == distinct and
-        args.result_order.having == null and args.result_order.hidden.len == 0)
-    {
-        if (@import("../owner_distinct.zig").CompactGeometry.plan(identity)) |geometry| {
-            // Below its own quote the general route below, quoted for less, takes the query on the same identity.
-            if (geometry.bits <= 64) {
-                if (try compactPairAnswer(2, gpa, arena, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut.?.count.?, geometry, compactParts(2, args, quote.pairs.parts), timings, explain_only)) |answer| return answer;
-            } else if (try compactPairAnswer(3, gpa, arena, args, metas, plan, work, calls, keys, outputs, identity, rows, input_rows, workers, cut.?.count.?, geometry, compactParts(3, args, quote.pairs.parts), timings, explain_only)) |answer| return answer;
-        }
-    }
+    const order = args.result_order;
+    const single = top and calls.len == 1 and keys.len == 1 and order.having == null and order.hidden.len == 0;
+    // Even at maximum parallelism sweep at most one cell per input row. Compare the mask before adding one.
+    const dense = Bits == u64 and single and !args.filtered() and identity.encoding.source == .raw and
+        identity.coded == 0 and prefix == .mask and prefix.mask < rows / owner_groups.max_workers and
+        order.keys[0].descending and outputs[order.keys[0].column].source == .agg and
+        (order.keys.len == 1 or (order.keys.len == 2 and outputs[order.keys[1].column].source == .key));
     const domain_bytes = if (identity.domain) |d| d.bytes else 0;
     const proj_bytes = work.len *| @sizeOf(WorkItem) +| 3 *| plan.columns.read.len;
     const extra_bytes = if (needsCompanions(calls)) proj_bytes else 0;
     const rewind_bytes = args.inputs.len *| @sizeOf(scan_types.Input);
     const answer_rows = pairAnswerRows(top, cut, outputs, keys.len, identity.domain);
-    const avail = room(args);
+    var avail = room(args);
     // The quote grows with the workers (a stack, a cache and a tail block per partition each, W heaps, W pack buffers):
     // fund as many as fit, halving, so whether this owner admits is the one-worker quote's question at every -j.
     const Memory = struct { scratch: usize, peak: usize, free_stages: bool };
@@ -1031,6 +1041,15 @@ fn pairAnswerBits(comptime Bits: type, comptime top: bool, q: PairQuery, identit
         const fixed = scratch +| result_credit +| companion_bytes;
         const kept = fixed +| pq.records +| gq.records +| @max(pq.finish, gq.finish +| retained, answer);
         const freed = fixed +| @max(pq.records +| gq.records +| pq.finish, gq.records +| gq.finish +| retained, answer);
+        if (workers == wanted and args.compact_pairs and single and cut.?.count != null) {
+            if (@import("../owner_distinct.zig").CompactGeometry.plan(identity)) |geometry| {
+                const swap: ?CompactSubstitute = if (dense) .{ .freed = freed, .limit = &avail } else null;
+                inline for ([_]usize{ 2, 3 }) |words| if ((words == 2) == (geometry.bits <= 64)) {
+                    const parts = compactParts(words, args, quote.pairs.parts);
+                    if (try compactPairAnswer(words, q, identity, workers, cut.?.count.?, geometry, parts, explain_only, swap)) |compact| return compact;
+                };
+            }
+        }
         const free_stages = !top or kept > avail;
         const peak = if (free_stages) freed else kept;
         if (peak <= avail) break .{ .scratch = scratch, .peak = peak, .free_stages = free_stages };
@@ -1038,9 +1057,13 @@ fn pairAnswerBits(comptime Bits: type, comptime top: bool, q: PairQuery, identit
         workers = (workers + 1) / 2;
         quote = quotePairStages(Bits, args, metas, work, identity, rows, workers) orelse return null;
     };
+    if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak, .workers = workers };
+    if (dense) {
+        quote.dense_width = @intCast(prefix.mask + 1);
+        if (args.byte_top_partitions == null) quote.capParts(rows);
+    }
     const gq = quote.groups;
     const scratch, const free_stages = .{ memory.scratch, memory.free_stages };
-    if (explain_only) return .{ .layout = .pair_distinct, .reservation = memory.peak, .workers = workers };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     _ = ledger.drawExact(scratch) orelse return null;
@@ -1555,27 +1578,22 @@ const PairCompanions = struct {
     }
 };
 
+const CompactSubstitute = struct { freed: usize, limit: *usize };
+
 fn compactPairAnswer(
     comptime words: usize,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    args: MultiAggArgs,
-    metas: []const schema.FileMetaData,
-    plan: *const agg_plan.Plan,
-    work: []const WorkItem,
-    calls: []const expr_agg.AggCall,
-    keys: []const expr_ast.Expr,
-    outputs: []const BoundOutputColumn,
+    q: PairQuery,
     identity: *const key_pack.Plan,
-    rows: usize,
-    input_rows: usize,
     workers: usize,
     cut: CountCut,
     geometry: @import("../owner_distinct.zig").CompactGeometry,
     parts: usize,
-    timings: Timings,
     comptime explain_only: bool,
+    substitute: ?CompactSubstitute,
 ) !if (explain_only) ?RecordAdmission else ?MultiAggResult {
+    const gpa, const arena, const args, const metas = .{ q.gpa, q.arena, q.args, q.metas };
+    const plan, const work, const calls, const keys, const outputs = .{ q.plan, q.work, q.calls, q.keys, q.outputs };
+    const rows, const input_rows, const timings = .{ q.rows, q.input_rows, q.timings };
     const O = @import("../owner_distinct.zig").Compact(words);
     const G = O.Groups;
     const F = @import("../owner_result.zig").Full(G.Group);
@@ -1600,6 +1618,11 @@ fn compactPairAnswer(
         O.finishBytes(rows, workers) +| retained +| scratch;
     if (peak > room(args)) return null;
     if (explain_only) return .{ .layout = .pair_distinct, .reservation = peak, .partitions = parts, .workers = workers };
+    // Preserve compact's reservation and keep compact when the general owner cannot fit inside it.
+    if (substitute) |alt| if (alt.freed <= peak) {
+        alt.limit.* = peak;
+        return null;
+    };
     var private_ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private_ledger;
     var charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
@@ -2238,4 +2261,26 @@ test "pair keyDomain bounds dictionary, coded, 64-bit raw, and saturating produc
         .encoding = .{ .width = .word, .source = .{ .raw = &fields_small } },
     };
     try std.testing.expect(!pairSpaceSmall(&metas, &work, &raw_plan));
+}
+
+test "worker-local DISTINCT caps physical parts by L2 independent of workers and keeps the original prices" {
+    const hw = @import("../hw.zig");
+    const saved = hw.test_cpu;
+    defer hw.test_cpu = saved;
+    const rows = 1 << 24;
+    for ([_]usize{ 0, 256 << 10, 512 << 10 }) |l2| {
+        hw.test_cpu = .{ .l2 = .{ .bytes = l2 } };
+        for ([_]usize{ 1, 4, 16 }) |workers| {
+            const q = @import("../owner_cost.zig").quote(u64, &.{}, u32, rows, rows, workers, 0, null).?;
+            var plan = PairQuote{ .pairs = q, .groups = q, .group_records = rows };
+            plan.capParts(rows);
+            const share = if (l2 == 0) hw.default_l2_bytes_per_worker else l2;
+            try std.testing.expectEqual(@max(64, rows * 8 / share), plan.pairs.parts);
+            try std.testing.expectEqual(plan.pairs.parts, plan.groups.parts);
+            try std.testing.expectEqual(q.peak, plan.pairs.peak);
+            try std.testing.expectEqual(q.finish, plan.pairs.finish);
+            plan.capParts(std.math.maxInt(usize));
+            try std.testing.expect(plan.pairs.parts <= q.parts);
+        }
+    }
 }

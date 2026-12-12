@@ -293,7 +293,13 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
             /// Each receiver is private to a worker. Consume a complete partition before its table is reused;
             /// retain full groups/top-H or scatter a DISTINCT reduction, publishing output only after success.
             pub fn finish(s: *State, receivers: anytype, comptime receive: anytype) !void {
-                std.debug.assert(receivers.len == s.locals.len);
+                const scratch = try s.reserveFinish();
+                defer s.ledger.release(scratch);
+                try s.fold(receivers, receive);
+            }
+
+            /// Flush before sizing. The caller holds this charge until fold returns.
+            pub fn reserveFinish(s: *State) !usize {
                 var accepted: usize = 0;
                 for (s.locals) |*l| {
                     try l.hot.flush(l, Local.emit);
@@ -317,8 +323,11 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                 if (scratch == std.math.maxInt(usize)) return error.ExceededMemoryBudget;
                 // Refusal discards private records and requests the established stable-input replay, before any
                 // receiver can publish a group. Never reserve all raw rows as concurrently live fold tables.
-                _ = s.ledger.drawExact(scratch) orelse return error.ExceededMemoryBudget;
-                defer s.ledger.release(scratch);
+                return s.ledger.drawExact(scratch) orelse error.ExceededMemoryBudget;
+            }
+
+            pub fn fold(s: *State, receivers: anytype, comptime receive: anytype) !void {
+                std.debug.assert(receivers.len == s.locals.len);
                 const Receiver = @TypeOf(receivers[0]);
                 const Task = struct {
                     state: *State,

@@ -112,6 +112,42 @@ pub fn Pipeline(comptime Bits: type) type {
             }
         };
 
+        /// Only for a single COUNT(DISTINCT). The pair fold owns equality and the sink already sent
+        /// NULL argument presence to the group owner. Counts and ordinals fit the <2^31 input bound.
+        pub const Dense = struct {
+            const Cell = struct { count: u32 = 0, first: u32 = std.math.maxInt(u32) };
+
+            fn receive(cells: *[]Cell, _: usize, pairs: []const Pairs.Group) !void {
+                for (pairs) |p| {
+                    const cell = &cells.*[@intCast(p.key & (cells.len - 1))];
+                    cell.count += 1;
+                    cell.first = @min(cell.first, p.first);
+                }
+            }
+
+            pub fn finish(pairs: *Pairs.State, reducers: []Reducer, width: usize, allowance: usize) !void {
+                const scratch = try pairs.reserveFinish();
+                defer pairs.ledger.release(scratch);
+                const n = width *| reducers.len;
+                const bytes = n *| @sizeOf(Cell);
+                if (bytes <= allowance -| scratch) if (pairs.ledger.drawExact(bytes)) |credit| {
+                    defer pairs.ledger.release(credit);
+                    const cells = pairs.gpa.alloc(Cell, n) catch return pairs.fold(reducers, Reducer.receive);
+                    defer pairs.gpa.free(cells);
+                    @memset(cells, .{});
+                    var slices: [@import("owner_groups.zig").max_workers][]Cell = undefined;
+                    const workers = slices[0..reducers.len];
+                    for (workers, 0..) |*w, i| w.* = cells[i * width ..][0..width];
+                    try pairs.fold(workers, receive);
+                    for (workers, reducers) |w, r| for (w, 0..) |c, key| if (c.count != 0) {
+                        try r.local.append(.{ .key = key, .ordinal = c.first, .weight = c.count, .present = c.count });
+                    };
+                    return;
+                };
+                try pairs.fold(reducers, Reducer.receive);
+            }
+        };
+
         pub const Reducer = struct {
             local: *Groups.Local,
             prefix: Prefix,
@@ -799,5 +835,50 @@ test "DISTINCT MultiCount zips scrambled passes and rejects key, weight, count, 
         // Only deliver partition 0 and skip partition 2: finishPass catches matched != count().
         try recs[0].receive(0, &p0_2);
         try std.testing.expectError(error.BadPartial, mc.finishPass());
+    }
+}
+
+test "worker-local DISTINCT emits one record per occupied prefix only when fully funded" {
+    const a = std.testing.allocator;
+    const P = Pipeline(u64);
+    // Each completed pair has duplicates. An earlier NULL argument precedes every non-NULL one.
+    const Mode = enum { fits, allowance_short, ledger_short, overflow };
+    for ([_]Mode{ .fits, .allowance_short, .ledger_short, .overflow }) |mode| {
+        var ledger: @import("memory.zig").SharedBudget = .{ .limit = 128 << 20 };
+        defer std.debug.assert(ledger.used.load(.monotonic) == 0);
+        const pairs = (try P.Pairs.State.init(a, &ledger, 4096, 4096, 1, 64)).?;
+        defer pairs.deinit();
+        const groups = (try P.Groups.State.init(a, &ledger, 4096, 4096, 1, 64)).?;
+        defer groups.deinit();
+        const local = &groups.locals[0];
+        local.bypass = true;
+        try local.append(.{ .key = 1, .ordinal = 0, .weight = 1 });
+        for (1..2048) |i| try pairs.locals[0].append(.{
+            .key = 1 + (i % 31) * 32,
+            .ordinal = @intCast(4096 - i),
+            .weight = 2,
+        });
+        var reducers = [_]P.Reducer{.{ .local = local, .prefix = .{ .mask = 31 }, .count_rows = false }};
+        const before = ledger.used.load(.monotonic);
+        const scratch = try pairs.reserveFinish();
+        ledger.release(scratch);
+        const need = scratch + 32 * 8;
+        if (mode == .ledger_short) ledger.limit = before + need - 1;
+        const width: usize = if (mode == .overflow) std.math.maxInt(usize) else 32;
+        try P.Dense.finish(pairs, &reducers, width, if (mode == .allowance_short) need - 1 else need);
+        try std.testing.expectEqual(before, ledger.used.load(.monotonic));
+        var emitted: usize = 0;
+        for (local.frontier.histogram) |n| emitted += n;
+        try std.testing.expectEqual(@as(usize, if (mode == .fits) 2 else 32), emitted);
+        ledger.limit = 128 << 20;
+        const F = @import("owner_result.zig").Full(P.Groups.Group);
+        const full = try F.init(a, &ledger, 1, 64);
+        defer full.deinit();
+        try groups.finish(full.receivers, F.Receiver.receive);
+        try std.testing.expectEqual(@as(usize, 1), full.count());
+        for (full.pieces) |piece| for (piece.groups) |g| {
+            try std.testing.expectEqual(@as(u32, 31), g.present);
+            try std.testing.expectEqual(@as(u32, 0), g.first);
+        };
     }
 }

@@ -2670,7 +2670,7 @@ test "sql_parser: WHERE compares two expressions in the plan; FILTER and CASE co
     for ([_][]const u8{
         "SELECT count(*) AS n FROM 't' WHERE s = t",
         "SELECT count(*) AS n FROM 't' WHERE n + 1 > m * 2 AND s = 'x'",
-        "SELECT count(*) AS n FROM 't' WHERE 3 < n",
+        "SELECT count(*) AS n FROM 't' WHERE 1e20 < n",
     }) |sql| {
         var q = try parseSqlPlan(a, sql);
         defer q.deinit(a);
@@ -2682,10 +2682,15 @@ test "sql_parser: WHERE compares two expressions in the plan; FILTER and CASE co
         };
         try std.testing.expect(compare == .expr_compare);
     }
-    // A column against a literal stays the leaf statistics prune, a constant side folded first.
+    // A column against a literal stays the leaf statistics prune, constant-first reversed to match.
     var plain = try parseSqlPlan(a, "SELECT count(*) AS n FROM 't' WHERE n > 1 + 1");
     defer plain.deinit(a);
     try std.testing.expectEqualStrings("2", plain.syntax.?.filter.?.comparison.value);
+    var rev = try parseSqlPlan(a, "SELECT count(*) AS n FROM 't' WHERE 3 < n");
+    defer rev.deinit(a);
+    try std.testing.expect(rev.syntax.?.filter.?.comparison.op == .Gt);
+    try std.testing.expectEqualStrings("n", rev.syntax.?.filter.?.comparison.operand.column);
+    try std.testing.expectEqualStrings("3", rev.syntax.?.filter.?.comparison.value);
     for ([_][]const u8{
         "SELECT count(*) FILTER (WHERE s <> t) AS n FROM 't'",
         "SELECT CASE WHEN s = t THEN 1 ELSE 0 END AS k FROM 't'",

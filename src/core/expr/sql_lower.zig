@@ -684,7 +684,7 @@ pub const Lower = struct {
                     if (self.operand(left)) |column| break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } } else |_| {}
                 };
                 if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| if (!beyondExactDouble(value)) {
-                    if (filters.typedLiteral(value) != null and right.kind == c.LP_EXPR_COLUMN_REF) {
+                    if (self.operand(right)) |column| {
                         const reversed: filter.Operator = switch (op) {
                             .Eq, .NotEq => op,
                             .Lt => .Gt,
@@ -692,8 +692,8 @@ pub const Lower = struct {
                             .Gt => .Lt,
                             .GtEq => .LtEq,
                         };
-                        break :blk .{ .comparison = .{ .operand = try self.operand(right), .op = reversed, .value = value } };
-                    }
+                        break :blk .{ .comparison = .{ .operand = column, .op = reversed, .value = value } };
+                    } else |_| {}
                 };
                 const sides = try self.arena.alloc(syntax.Expr, 2);
                 sides[0] = try self.expression(left, depth + 1);

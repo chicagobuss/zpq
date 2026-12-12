@@ -11,6 +11,10 @@
     {
       "name": "kw_asym",
       "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i < 20) AS flag, (i < 60) AS \"TRUE\", (i >= 70) AS \"FALSE\" FROM range(0, 100) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50)"
+    },
+    {
+      "name": "prune4",
+      "copy": "COPY (SELECT i::BIGINT AS a, CASE WHEN i = 5500 THEN 'x' ELSE 'k' || lpad((i // 2048)::VARCHAR, 2, '0') END AS s FROM range(0, 8192) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"
     }
   ],
   "jobs": [1, 4, 16],
@@ -261,6 +265,36 @@
       "sql": "SELECT id, CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 3 END AS c1, CASE WHEN NOT TRUE THEN 1 WHEN NOT FALSE AND id < 5 THEN 2 ELSE 3 END AS c2, CASE WHEN FALSE OR TRUE THEN 10 ELSE 20 END AS c3 FROM '{path}' WHERE id < 8 ORDER BY id",
       "emit": "rows",
       "oracle": {"compare": "ordered", "sql": "SELECT id, CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 3 END AS c1, CASE WHEN NOT TRUE THEN 1 WHEN NOT FALSE AND id < 5 THEN 2 ELSE 3 END AS c2, CASE WHEN FALSE OR TRUE THEN 10 ELSE 20 END AS c3 FROM '{path}' WHERE id < 8 ORDER BY id"}
+    },
+    {
+      "id": "sqlfront:e3:const-first-gt-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 7000 < a", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 7000 < a", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-str-eq-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 'x' = s", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 'x' = s", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-int-eq-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 5 = a", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 5 = a", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-folded-expr-prunes",
+      "fixture": "prune4",
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 6000 + 1000 < a", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 6000 + 1000 < a", "stderr_has": ["\"row_groups_pruned\":3"]}
+    },
+    {
+      "id": "sqlfront:e3:const-first-beyond-exact-double",
+      "fixture": "prune4",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1e20 > a",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 1e20 > a"}
     }
   ]
 }

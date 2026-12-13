@@ -152,7 +152,6 @@ pub fn runRecordWorkersBlocks(
         // Only an effectively parallel attempt can benefit from the deterministic serial retry.
         if (e == error.ExceededMemoryBudget and n > 1) if (args.taken) |taken| taken.insert(.decode_memory);
         consumer.setDecodeFailure(failure.site);
-        if (e == error.RetainedEncodingUnsupported) return error.ExceededMemoryBudget;
         return e;
     }
     var run: RecordRun = .{ .timings = timings };

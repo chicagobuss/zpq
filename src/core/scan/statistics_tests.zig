@@ -2055,13 +2055,15 @@ test "grouped DISTINCT bitmap domain violation discards partial state and replay
         args.taken = &taken;
         var ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
         args.ledger = &ledger;
-        try testing.expectError(error.ExceededMemoryBudget, prepareAggregate(gpa, a, args, false));
+        try testing.expectError(error.BitmapDomainDeclined, prepareAggregate(gpa, a, args, false));
         try testing.expect(taken.contains(.grouped_distinct_bitmap));
         try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
         args.ledger = null;
         var got = try runMultiAggregate(gpa, a, args);
         defer got.deinit(gpa);
         try testing.expect(!got.grouped_distinct_bitmap);
+        // The bitmap, then the pair owner over the same footer bounds, each declining once.
+        try testing.expectEqual(@as(usize, 3), scan_execute.test_attempts.load(.monotonic));
         try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
     }
 }

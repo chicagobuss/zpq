@@ -13,6 +13,7 @@ const spawn_util = @import("../spawn.zig");
 const blocking = @import("../blocking.zig");
 const profile = @import("../../profile.zig");
 const WORKER_STACK_SIZE = @import("types.zig").WORKER_STACK_SIZE;
+const StopReason = @import("types.zig").StopReason;
 const worker_contracts = @import("worker_contracts.zig");
 const Worker = worker_contracts.Worker;
 const FailureProbe = worker_contracts.FailureProbe;
@@ -56,7 +57,7 @@ const WorkerFailureKey = struct {
 
     fn of(w: *const Worker) WorkerFailureKey {
         const unknown = std.math.maxInt(usize);
-        const refusal = w.err.? == error.ExceededMemoryBudget;
+        const refusal = StopReason.of(w.err.?) != null;
         var key: WorkerFailureKey = .{
             // An unlocated refusal must replay: it may hide a failure before every known site.
             .file = if (refusal) 0 else unknown,
@@ -93,14 +94,12 @@ const WorkerFailureKey = struct {
     }
 };
 
-/// Collect every failure, including refusals which must replay before a later decode error can be final.
-pub fn firstWorkerFailure(
-    workers: []const Worker,
-    probe: ?*FailureProbe,
-) ?struct { err: anyerror, site: ?consumer.DecodeSite } {
+fn earliestFailure(workers: []const Worker, declines_only: bool) ?usize {
     var best: ?usize = null;
     var best_key: WorkerFailureKey = undefined;
     for (workers, 0..) |w, wi| if (w.err) |err| {
+        const declined = if (StopReason.of(err)) |reason| reason == .decline else false;
+        if (declines_only and !declined) continue;
         const key = WorkerFailureKey.of(&w);
         if (best == null or key.less(best_key) or
             (!best_key.less(key) and std.mem.order(u8, @errorName(err), @errorName(workers[best.?].err.?)) == .lt))
@@ -109,7 +108,19 @@ pub fn firstWorkerFailure(
             best_key = key;
         }
     };
-    if (best) |wi| {
+    return best;
+}
+
+/// Collect every failure, including refusals which must replay before a later decode error can be final. Where the
+/// first is a memory refusal and another worker met a decline, the decline is the reason: with any memory at all the
+/// same route would meet it again.
+pub fn firstWorkerFailure(
+    workers: []const Worker,
+    probe: ?*FailureProbe,
+) ?struct { err: anyerror, site: ?consumer.DecodeSite } {
+    if (earliestFailure(workers, false)) |first| {
+        const memory = workers[first].err.? == error.ExceededMemoryBudget;
+        const wi = if (memory) earliestFailure(workers, true) orelse first else first;
         const w = &workers[wi];
         const site = if (consumer.isDecodeError(w.err.?)) w.failure else null;
         if (probe) |p| {

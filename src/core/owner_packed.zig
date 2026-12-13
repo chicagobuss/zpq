@@ -315,9 +315,9 @@ pub fn Framework(comptime L: type, comptime Ordinal: type, comptime partitionHas
                         };
                     }
                     // A weighted reduction may reserve from speculative footer bounds (for example DISTINCT
-                    // NULL-presence rows). Underestimation is a private-attempt budget refusal, not a malformed
-                    // decoded partial: replay without the owner before any receiver publishes output.
-                    if (physical > s.record_rows) return error.ExceededMemoryBudget;
+                    // NULL-presence rows). Underestimation is the owner's decline, not a malformed decoded
+                    // partial: replay without the owner before any receiver publishes output.
+                    if (physical > s.record_rows) return error.RecordsPastFooter;
                 }
                 const scratch = Fold.concurrentBytes(s, s.parts, s.locals.len, partitionRows);
                 if (scratch == std.math.maxInt(usize)) return error.ExceededMemoryBudget;

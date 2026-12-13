@@ -54,12 +54,12 @@ pub fn WriterRows(comptime Record: type, comptime Count: type, comptime capacity
             cursor: *std.atomic.Value(u32),
             p: usize,
             record: Record,
-        ) error{ExceededMemoryBudget}!void {
+        ) error{RecordsPastFooter}!void {
             var tail = f.tails[p];
             if (tail == none or blocks[tail].len == block_rows) {
                 if (f.free_next == f.free_end) {
                     const at = cursor.fetchAdd(claim_blocks, .monotonic);
-                    if (at >= blocks.len) return error.ExceededMemoryBudget;
+                    if (at >= blocks.len) return error.RecordsPastFooter;
                     f.free_next = at;
                     f.free_end = @intCast(@min(blocks.len, @as(usize, at) + claim_blocks));
                 }
@@ -98,7 +98,7 @@ test "owner records preserve full identities and independent partition tails thr
     try W.append(&f, blocks, &cursor, 1, record);
     try std.testing.expectEqual(@as(u64, W.block_rows), f.histogram[0]);
     try std.testing.expectEqual(@as(u64, 1), f.histogram[1]);
-    try std.testing.expectError(error.ExceededMemoryBudget, W.append(&f, blocks, &cursor, 0, record));
+    try std.testing.expectError(error.RecordsPastFooter, W.append(&f, blocks, &cursor, 0, record));
     try std.testing.expectEqual(@as(u64, W.block_rows), f.histogram[0]);
     try std.testing.expectEqual(@as(u32, none), blocks[f.tails[0]].next);
     try std.testing.expectEqualDeep(record, blocks[f.heads[1]].rows[0]);

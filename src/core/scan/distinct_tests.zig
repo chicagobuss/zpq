@@ -957,7 +957,7 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
                 if (path == .direct_hash_fold or path == .direct_fold_wide or path == .direct_fold_serial or
                     path == .direct_fold_headroom or path == .msd_records or
                     path == .shared_strings or
-                    path == .grouped_distinct_strings or path == .string_pairs_declined or
+                    path == .grouped_distinct_strings or
                     path == .grouped_distinct_bitmap or path == .ordered_parts) continue;
                 if (path == .integer_records and (!st.a.integer_records or !st.a.typed_answer)) continue;
                 candidates[count] = path;
@@ -1060,11 +1060,6 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
         const off = narrowed(args, serial_pairs, taken, &chain, false).?;
         try testing.expectEqual(grouped_bitmap.Mode.off, off.grouped_distinct_bitmap);
         try testing.expectEqual(args.parallelism, off.parallelism);
-        var unsupported = taken;
-        unsupported.insert(.string_pairs_declined);
-        const fallback = narrowed(args, args, unsupported, &chain, false).?;
-        try testing.expect(!fallback.serial_string_pairs and fallback.grouped_distinct_bitmap == .off);
-        try testing.expectEqual(args.parallelism, fallback.parallelism);
         try testing.expect(!chain.parts_tried and !chain.lean_tried);
     }
     var bitmap_chain: Chain = .{ .parts_tried = false };
@@ -1904,11 +1899,12 @@ test "retained MSD composite count matches ordered rows across workers, encoding
                 try testing.expectEqual(.msd_count_top_h, explanation.record_path.?.layout);
                 var taken: std.EnumSet(FastPath) = .{};
                 args.taken = &taken;
-                try testing.expectError(error.ExceededMemoryBudget, prepareAggregate(gpa, a, args, false));
+                try testing.expectError(error.RetainedEncodingUnsupported, prepareAggregate(gpa, a, args, false));
                 try testing.expect(taken.contains(.msd_records));
                 try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
                 var got = try runMultiAggregate(gpa, a, args);
                 defer got.deinit(gpa);
+                try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
                 try got.output.applyResultOrder(gpa, args.result_order);
                 try testing.expectEqualDeep(want.output.group_rows.?, got.output.group_rows.?);
             }

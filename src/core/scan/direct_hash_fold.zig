@@ -4493,6 +4493,15 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
         try testing.expectEqual(column, consumer.decodeFailure().?.column);
         try testing.expectEqual(page, consumer.decodeFailure().?.page);
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+
+        // Under a filter the fault stops the fold as a decline, so it is not run again on one worker.
+        args.filter = "f < 160";
+        args.decode_batch_rows = 64;
+        args.decode_limit = 1 << 12;
+        test_run_attempts.store(0, .monotonic);
+        try testing.expectError(plain, scan_execute.runMultiAggregate(gpa, a, args));
+        try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), scan_execute.test_attempts.load(.monotonic));
     }
 }
 

@@ -225,7 +225,7 @@ pub fn inlineSharedStrings(
         _ = test_run_calls.fetchAdd(1, .monotonic);
         test_last_workers.store(workers, .monotonic);
     }
-    const run = runRecordWorkers(
+    const run = try runRecordWorkers(
         gpa,
         arena,
         decoded,
@@ -238,10 +238,7 @@ pub fn inlineSharedStrings(
         starts,
         outputs_opt orelse &.{},
         timings,
-    ) catch |e| {
-        if (e == error.ExceededMemoryBudget and workers > 1) if (args.taken) |taken| taken.insert(.decode_memory);
-        return e;
-    };
+    );
     const prof = profile.threadOf(args.profiler, .main);
     const begin = nowMonoNs();
     var output: AggOutput = .{};

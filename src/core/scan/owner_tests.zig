@@ -699,6 +699,10 @@ test "filtered record pruning preserves canonical failures and stable replay of 
                             return error.TestUnexpectedResult;
                         };
                         try testing.expectEqual(expected, err);
+                        // The ordinary plan reads this page too. Only MSD, which retains whole pages, leaves it to
+                        // say so.
+                        const scans: usize = if (mode == 1 and page_index == 0) 1 else 2;
+                        try testing.expectEqual(scans, scan_execute.test_attempts.load(.monotonic));
                         try testing.expectEqual(expected_column, consumer.decodeFailure().?.column);
                         try testing.expectEqual(expected_page, consumer.decodeFailure().?.page);
                         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
@@ -711,6 +715,7 @@ test "filtered record pruning preserves canonical failures and stable replay of 
                             return err;
                         };
                         defer got.deinit(gpa);
+                        try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
                         try got.output.applyResultOrder(gpa, args.result_order);
                         try testing.expectEqualDeep(want.?.output.group_rows, got.output.group_rows);
                         if (gated) try testing.expect(window.abandoned > 0);
@@ -1579,7 +1584,7 @@ test "M1 finish DISTINCT poisoned NULL record bounds replay with and without cou
             .plain_rules = false,
             .trust_stats = false,
             // Ensure the underestimated stream reaches the physical-record check instead of exhausting
-            // scatter capacity first; both refusals must take the same established replay.
+            // scatter capacity first; both declines must take the same established replay.
             .byte_top_partitions = 16384,
         };
         var want = try runMultiAggregate(gpa, a, args);
@@ -1600,7 +1605,7 @@ test "M1 finish DISTINCT poisoned NULL record bounds replay with and without cou
             unexpected.deinit(gpa);
             break :blk error.TestUnexpectedResult;
         } else |err| err;
-        try testing.expectEqual(error.ExceededMemoryBudget, refusal);
+        try testing.expectEqual(error.RecordsPastFooter, refusal);
         try testing.expect(taken.contains(.integer_records));
         try testing.expectEqual(ledger_before, ledger.used.load(.monotonic));
         var got = try runMultiAggregate(gpa, a, args);
@@ -1609,6 +1614,28 @@ test "M1 finish DISTINCT poisoned NULL record bounds replay with and without cou
         // The armed refusal above and successful runMultiAggregate prove the whole-attempt retry.
         try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
         try testing.expectEqualDeep(want.state.group_col_types, got.state.group_col_types);
+        // With fewer partitions the blocks run out under the scan. No worker count gives the owner more of them.
+        const copies = try a.alloc(schema.RowGroup, 4);
+        @memset(copies, meta.row_groups.items[0]);
+        var wide = meta;
+        wide.row_groups.items = copies;
+        wide.num_rows *= @intCast(copies.len);
+        args.metas = &.{wide};
+        args.byte_top_partitions = null;
+        args.min_bytes_per_worker = 1;
+        for ([_]usize{ 1, 4 }) |jobs| {
+            args.parallelism = jobs;
+            var plain = args;
+            plain.integer_records = false;
+            plain.distinct_pairs = .off;
+            var plain_want = try runMultiAggregate(gpa, a, plain);
+            defer plain_want.deinit(gpa);
+            try testing.expectEqual(.pair_distinct, (try explainAggregate(gpa, a, args)).record_path.?.layout);
+            var replayed = try runMultiAggregate(gpa, a, args);
+            defer replayed.deinit(gpa);
+            try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
+            try testing.expectEqualDeep(plain_want.output.group_rows, replayed.output.group_rows);
+        }
     }
 }
 
@@ -2165,11 +2192,12 @@ test "raw DISTINCT batch owners preserve NULLs and replay speculative footer ran
                 const ex = try explainAggregate(gpa, a, args);
                 try testing.expectEqual(.pair_distinct, ex.record_path.?.layout);
                 if (poison) {
-                    try testing.expectError(error.ExceededMemoryBudget, prepareAggregate(gpa, a, args, false));
+                    try testing.expectError(error.KeyTooWide, prepareAggregate(gpa, a, args, false));
                     try testing.expect(taken.contains(.integer_records));
                 }
                 var got = try runMultiAggregate(gpa, a, args);
                 defer got.deinit(gpa);
+                if (poison) try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
                 try got.output.applyResultOrder(gpa, args.result_order);
                 try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
             };
@@ -3677,6 +3705,7 @@ test "DISTINCT mixed string argument replays on a late PLAIN row group without e
             var got = try runMultiAggregate(gpa, a, args);
             defer got.deinit(gpa);
             try testing.expect(!pairAnswered(got));
+            try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
             try got.output.applyResultOrder(gpa, args.result_order);
             try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
         }
@@ -3875,7 +3904,7 @@ test "DISTINCT multi-distinct replays cleanly without -j1 retry on pass-1 late P
             var got = try runMultiAggregate(gpa, a, args);
             defer got.deinit(gpa);
             try testing.expect(!pairAnswered(got));
-            try testing.expect(!taken.contains(.decode_memory));
+            try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
             try got.output.applyResultOrder(gpa, args.result_order);
             try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
         }

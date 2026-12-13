@@ -442,7 +442,7 @@ fn runByteTop(
     for (sinks, s.locals) |*sink, *local| sink.* = if (kind == .sum_top) .{ .byte_top = local } else .{ .byte_count_top = local };
     var decoded = args;
     decoded.decode_batch_rows = producer_rows;
-    const run = runRecordWorkers(
+    const run = try runRecordWorkers(
         gpa,
         arena,
         decoded,
@@ -455,10 +455,7 @@ fn runByteTop(
         starts,
         outputs,
         timings,
-    ) catch |e| {
-        if (s.width_refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-        return e;
-    };
+    );
     const start = nowMonoNs();
     s.finishSelected(@intCast(run.rows_matched)) catch |e|
         return if (e == error.OutOfMemory) error.ExceededMemoryBudget else e;
@@ -614,7 +611,7 @@ pub fn inlineByteAnswer(
     if (args.taken) |taken| taken.insert(.integer_records);
     const sinks = try arena.alloc(consumer.RecordSink, n_workers);
     for (sinks, state.locals) |*sink, *local| sink.* = .{ .bytes = local };
-    const run = runRecordWorkers(
+    const run = try runRecordWorkers(
         gpa,
         arena,
         args,
@@ -627,10 +624,7 @@ pub fn inlineByteAnswer(
         starts,
         outputs,
         timings,
-    ) catch |e| {
-        if (state.width_refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-        return e;
-    };
+    );
     const prof = profile.threadOf(args.profiler, .main);
     const begin = nowMonoNs();
     try state.finishSelected(@intCast(run.rows_matched));

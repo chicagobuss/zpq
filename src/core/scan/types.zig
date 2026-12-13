@@ -44,7 +44,6 @@ pub fn allRescannable(inputs: []const Input) bool {
 /// again without it (`runMultiAggregate`): a budget the established path fits never fails the query.
 pub const FastPath = enum {
     grouped_distinct_strings,
-    string_pairs_declined,
     grouped_distinct_bitmap,
     shared_strings,
     integer_records,
@@ -86,6 +85,38 @@ pub const FastPath = enum {
     direct_fold_serial,
     /// Direct fold was admitted but declined in auto mode: allow one serial last-resort attempt before refusing.
     direct_fold_headroom,
+};
+
+/// Data an owner's layout cannot hold, met only once its scan reads it. Never a memory refusal: the same owner meets
+/// the same data on any number of workers, so only another route answers (`execute.zig: afterDecline`).
+pub const StructuralDecline = error{
+    /// A chunk whose pages are not the dictionary its footer declared, where the owner's keys are dictionary entries.
+    LatePlainPage,
+    /// A key past the width the owner stores: longer than its inline bytes, or outside its footer's bounds.
+    KeyTooWide,
+    /// More records than the owner's blocks, reserved from the footer's row and NULL counts, have room for.
+    RecordsPastFooter,
+    /// A value or row layout the grouped DISTINCT tables have no slot for.
+    BitmapDomainDeclined,
+    /// A page or row order a record sink cannot take, or a fault in a page that the ordinary plan may skip.
+    RetainedEncodingUnsupported,
+    /// A key that does not lie in the pages its owner retains.
+    RetainedOwnershipViolation,
+};
+
+/// Why a scan attempt that may run again stopped. Every other error is the query's.
+pub const StopReason = union(enum) {
+    memory,
+    decline: StructuralDecline,
+
+    pub fn of(err: anyerror) ?StopReason {
+        if (err == error.ExceededMemoryBudget) return .memory;
+        inline for (comptime std.meta.fieldNames(StructuralDecline)) |name| {
+            const why = @field(StructuralDecline, name);
+            if (err == why) return .{ .decline = why };
+        }
+        return null;
+    }
 };
 
 pub const RowGroupGate = @import("contracts.zig").RowGroupGate;

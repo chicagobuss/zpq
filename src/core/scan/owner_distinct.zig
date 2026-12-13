@@ -193,7 +193,7 @@ pub fn inlineDistinctAnswer(
                 sink.* = if (c == .int64) .{ .integer_count_top = .{ .local = local } } else .{ .byte_count_top = local };
             var decoded = args;
             decoded.decode_batch_rows = batch_rows;
-            const run = runRecordWorkers(
+            const run = try runRecordWorkers(
                 gpa,
                 arena,
                 decoded,
@@ -206,10 +206,7 @@ pub fn inlineDistinctAnswer(
                 starts,
                 &.{},
                 timings,
-            ) catch |e| {
-                if (state.width_refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-                return e;
-            };
+            );
             const merge_span = profile.Span.begin(profile.threadOf(args.profiler, .main));
             state.finishSelected(@intCast(run.rows_matched)) catch |e|
                 return if (e == error.OutOfMemory) error.ExceededMemoryBudget else e;
@@ -243,4 +240,3 @@ pub fn inlineDistinctAnswer(
         },
     }
 }
-

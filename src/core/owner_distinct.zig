@@ -49,7 +49,6 @@ pub fn Pipeline(comptime Bits: type) type {
             pack_buffer: []Bits = &.{},
             item: ?usize = null,
             input_base: u64 = 0,
-            refused: *std.atomic.Value(bool),
 
             pub fn startErased(ctx: *anyopaque, base: u64, item: usize) void {
                 const s: *@This() = @ptrCast(@alignCast(ctx));
@@ -68,10 +67,8 @@ pub fn Pipeline(comptime Bits: type) type {
                 const item = s.item orelse return error.BadColumn;
                 if (item >= s.sources.len or source.input_base < s.input_base) return error.BadColumn;
                 const at = s.sources[item];
-                const bound = (try s.identity.bindInto(s.bindings, source, lookup, at.file, at.rg)) orelse {
-                    s.refused.store(true, .monotonic);
-                    return error.ExceededMemoryBudget;
-                };
+                const bound = (try s.identity.bindInto(s.bindings, source, lookup, at.file, at.rg)) orelse
+                    return error.LatePlainPage;
                 const Callback = struct {
                     sink: *Sink,
                     nulls: @import("filter/eval.zig").Batch.Column,
@@ -90,17 +87,13 @@ pub fn Pipeline(comptime Bits: type) type {
                 };
                 var callback: Callback = .{ .sink = s, .nulls = bound.bindings[bound.bindings.len - 1].col };
                 if (s.pack_buffer.len == 0) {
-                    try bound.forEachSelected(Bits, &callback, Callback.append);
+                    bound.forEachSelected(Bits, &callback, Callback.append) catch |err| return Plan.packDecline(err);
                 } else {
                     var start: usize = 0;
                     while (start < source.batch.num_rows) {
                         const n = @min(s.pack_buffer.len, source.batch.num_rows - start);
                         const images = s.pack_buffer[0..n];
-                        bound.packWindow(Bits, start, images) catch |err| {
-                            if (err != error.BadKey and err != error.KeyTooWide) return err;
-                            s.refused.store(true, .monotonic);
-                            return error.ExceededMemoryBudget;
-                        };
+                        bound.packWindow(Bits, start, images) catch |err| return Plan.packDecline(err);
                         for (images, 0..) |pair, i| {
                             const row = start + i;
                             if (source.selected) |selected| if (!selected.isActive(row)) continue;
@@ -625,28 +618,20 @@ pub fn Compact(comptime words: usize) type {
             images: []u128,
             item: usize = 0,
             input_rows: usize,
-            refused: *std.atomic.Value(bool),
             pub fn start(ctx: *anyopaque, _: u64, item: usize) void {
                 const s: *Sink = @ptrCast(@alignCast(ctx));
                 s.item = item;
             }
             pub fn batch(ctx: *anyopaque, source: SelectedBatch, lookup: []const ?usize) anyerror!void {
                 const s: *Sink = @ptrCast(@alignCast(ctx));
-                s.produce(source, lookup) catch |e| {
-                    if (e != error.BadKey and e != error.KeyTooWide) return e;
-                    s.refused.store(true, .monotonic);
-                    return error.ExceededMemoryBudget;
-                };
-            }
-            fn produce(s: *Sink, source: SelectedBatch, lookup: []const ?usize) !void {
                 const at = s.sources[s.item];
                 const bound = (try s.identity.bindInto(&s.bindings, source, lookup, at.file, at.rg)) orelse
-                    return error.ExceededMemoryBudget;
+                    return error.LatePlainPage;
                 var start_row: usize = 0;
                 while (start_row < source.batch.num_rows) {
                     const n = @min(s.images.len, source.batch.num_rows - start_row);
                     const images = s.images[0..n];
-                    try bound.packWindow(u128, start_row, images);
+                    bound.packWindow(u128, start_row, images) catch |err| return Plan.packDecline(err);
                     for (images, 0..) |image, i| {
                         const row = start_row + i;
                         if (source.selected) |selected| if (!selected.isActive(row)) continue;

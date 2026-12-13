@@ -211,6 +211,12 @@ pub const Plan = struct {
         return .{ .plan = p, .source = source, .bindings = bindings };
     }
 
+    /// `err` from packing a batch's keys. One that no key image holds, because its footer understated it, is the
+    /// owner's decline (`scan/types.zig: StructuralDecline`), whichever check met it.
+    pub fn packDecline(err: anytype) (@TypeOf(err) || error{KeyTooWide}) {
+        return if (err == error.BadKey) error.KeyTooWide else err;
+    }
+
     fn identity(p: *const Plan, bits: u128) !KeyId {
         return switch (p.kind()) {
             .dense_u32 => .{ .dense_u32 = std.math.cast(u32, bits) orelse return error.BadKey },

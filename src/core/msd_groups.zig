@@ -168,7 +168,7 @@ pub const Local = struct {
         if (tail == none or l.state.blocks[tail].len == block_rows) {
             if (l.free_next == l.free_end) {
                 const at = l.state.block_cursor.fetchAdd(block_claim, .monotonic);
-                if (at >= l.state.blocks.len) return error.ExceededMemoryBudget;
+                if (at >= l.state.blocks.len) return error.RecordsPastFooter;
                 l.free_next = at;
                 l.free_end = @intCast(@min(l.state.blocks.len, @as(usize, at) + block_claim));
             }
@@ -749,7 +749,7 @@ test "retained grouping block exhaustion is checked in release builds" {
     const s = (try State.init(std.testing.allocator, null, 1, 1, 0, 1, 1, &.{0})).?;
     defer s.deinit();
     s.block_cursor.store(@intCast(s.blocks.len), .monotonic);
-    try std.testing.expectError(error.ExceededMemoryBudget, s.locals[0].append(.{
+    try std.testing.expectError(error.RecordsPastFooter, s.locals[0].append(.{
         .word = 0,
         .ptr = 0,
         .ordinal = 0,

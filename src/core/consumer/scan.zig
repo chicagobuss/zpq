@@ -1040,7 +1040,7 @@ fn planDecode(
         return plan;
     }
     // Only a repeated column declines the sliced decode, and only an empty row group reaches here with none.
-    if (target == .grouped and target.grouped.records != null) return error.ExceededMemoryBudget;
+    if (target == .grouped and target.grouped.records != null) return error.RetainedEncodingUnsupported;
     return plan;
 }
 

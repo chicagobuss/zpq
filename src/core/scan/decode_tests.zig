@@ -1519,6 +1519,8 @@ test "scalar owner cardinality survives releasing windows and late width refusal
             try testing.expectEqual(.byte_distinct, explanation.record_path.?.layout);
             var got = try runMultiAggregate(gpa, a, args);
             defer got.deinit(gpa);
+            const scans = scan_execute.test_attempts.load(.monotonic);
+            try testing.expectEqual(@as(usize, if (late) 2 else 1), scans);
             try testing.expectEqualDeep(want.output.aggs, got.output.aggs);
             if (!late) {
                 try testing.expectEqual(.count, got.state.agg_calls[0].func);
@@ -2221,6 +2223,7 @@ test "packed composite count survives releasing windows and late dictionary refu
             if (fault) {
                 var got = try runMultiAggregate(gpa, ta, args);
                 defer got.deinit(gpa);
+                try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
                 try got.output.applyResultOrder(gpa, args.result_order);
                 try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
             } else {

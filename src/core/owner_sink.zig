@@ -21,7 +21,6 @@ pub fn Packed(comptime Bits: type, comptime kinds: []const lanes.Lane, comptime 
         pack_buffer: []Bits = &.{},
         item: ?usize = null,
         input_base: u64 = 0,
-        refused: ?*std.atomic.Value(bool) = null,
 
         pub fn startErased(ctx: *anyopaque, original_input_base: u64, item: usize) void {
             const s: *Self = @ptrCast(@alignCast(ctx));
@@ -45,10 +44,8 @@ pub fn Packed(comptime Bits: type, comptime kinds: []const lanes.Lane, comptime 
             // DISTINCT has its own exact pair identity/reduction. Never accept it as an ordinary lane program.
             if (s.program.distinct_arg != null or !s.identity.fitsBits(Bits)) return error.BadAggArg;
             const at = s.sources[item];
-            const keys = (try s.identity.bindInto(s.bindings, source, lookup, at.file, at.rg)) orelse {
-                if (s.refused) |flag| flag.store(true, .monotonic);
-                return error.ExceededMemoryBudget;
-            };
+            const keys = (try s.identity.bindInto(s.bindings, source, lookup, at.file, at.rg)) orelse
+                return error.LatePlainPage;
             const payload = try L.bind(s.program, source.batch, lookup);
             const contiguous = source.input_rows == null and fullySelected(source);
             const Callback = struct {
@@ -61,13 +58,13 @@ pub fn Packed(comptime Bits: type, comptime kinds: []const lanes.Lane, comptime 
             var callback: Callback = .{ .local = s.local, .payload = &payload };
             if (s.pack_buffer.len == 0) {
                 keys.forEachSelected(Bits, &callback, Callback.append) catch |err|
-                    return s.identityError(err);
+                    return key_plan.Plan.packDecline(err);
             } else {
                 var offset: usize = 0;
                 while (offset < source.batch.num_rows) {
                     const n = @min(s.pack_buffer.len, source.batch.num_rows - offset);
                     const images = s.pack_buffer[0..n];
-                    keys.packWindow(Bits, offset, images) catch |err| return s.identityError(err);
+                    keys.packWindow(Bits, offset, images) catch |err| return key_plan.Plan.packDecline(err);
                     if (contiguous and try s.local.appendWindow(images, try source.ordinal(offset), offset, &payload)) {
                         offset += n;
                         continue;
@@ -80,14 +77,6 @@ pub fn Packed(comptime Bits: type, comptime kinds: []const lanes.Lane, comptime 
                     offset += n;
                 }
             }
-        }
-
-        fn identityError(s: *Self, err: anytype) (@TypeOf(err) || error{ExceededMemoryBudget}) {
-            if (err == error.BadKey or err == error.KeyTooWide) {
-                if (s.refused) |flag| flag.store(true, .monotonic);
-                return error.ExceededMemoryBudget;
-            }
-            return err;
         }
 
         fn fullySelected(source: SelectedBatch) bool {
@@ -225,23 +214,20 @@ test "owner sink late dictionary decline requests whole-attempt replay without a
     };
     const view: @import("filter/eval.zig").Batch = .{ .num_rows = 1, .cols = &columns };
     var binding: [1]key_plan.Plan.Binding = undefined;
-    var refused: std.atomic.Value(bool) = .init(false);
     var sink: S = .{
         .local = &owner.locals[0],
         .identity = &identity,
         .program = .{},
         .sources = &.{.{ .file = 0, .rg = 0 }},
         .bindings = &binding,
-        .refused = &refused,
     };
     sink.start(0, 0);
     try sink.batch(.{ .batch = &view }, &.{0});
     try std.testing.expectEqual(@as(usize, 1), owner.locals[0].accepted);
     columns[0].i32.dict = &.{42};
-    try std.testing.expectError(error.ExceededMemoryBudget, sink.batch(.{ .batch = &view, .input_base = 1 }, &.{0}));
-    try std.testing.expect(refused.load(.monotonic));
+    try std.testing.expectError(error.LatePlainPage, sink.batch(.{ .batch = &view, .input_base = 1 }, &.{0}));
     columns[0] = .{ .i32 = .{ .values = &.{9} } };
-    try std.testing.expectError(error.ExceededMemoryBudget, sink.batch(.{ .batch = &view, .input_base = 1 }, &.{0}));
+    try std.testing.expectError(error.LatePlainPage, sink.batch(.{ .batch = &view, .input_base = 1 }, &.{0}));
     try std.testing.expectEqual(@as(usize, 1), owner.locals[0].accepted);
 }
 

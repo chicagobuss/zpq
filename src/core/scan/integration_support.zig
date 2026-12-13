@@ -1498,7 +1498,10 @@ pub fn selectedIdentityReplayTrial(distinct: bool) !void {
         else
             try prepareAggregate(gpa, ta, args, false);
         defer got.deinit(gpa);
-        if (!fault) try testing.expect(taken.contains(.integer_records));
+        if (fault)
+            try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic))
+        else
+            try testing.expect(taken.contains(.integer_records));
         try got.output.applyResultOrder(gpa, args.result_order);
         try testing.expectEqualDeep(want.output.group_cols, got.output.group_cols);
         try testing.expectEqualDeep(want.state.group_col_types, got.state.group_col_types);

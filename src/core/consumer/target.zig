@@ -74,7 +74,6 @@ pub const PackedCount = struct {
     keys: []const expr_ast.Expr,
     sources: []const Source,
     bindings: []agg_dense.CountAxis,
-    refused: *std.atomic.Value(bool),
 };
 
 pub const IntegerCountSink = struct {
@@ -89,12 +88,8 @@ pub const IntegerCountSink = struct {
         selected: ?*const filter_selection.SelectionVector,
     ) !void {
         const p = s.packing orelse return s.local.batchSelected(view, lookup, offset, selected);
-        if (p.refused.load(.monotonic)) return;
         const source = p.sources[s.local.run_item];
-        if (!try p.domain.bind(p.keys, source.file, source.rg, &view, lookup, p.bindings)) {
-            p.refused.store(true, .monotonic);
-            return;
-        }
+        if (!try p.domain.bind(p.keys, source.file, source.rg, &view, lookup, p.bindings)) return error.LatePlainPage;
         if (selected) |sel| {
             var it = sel.iterator();
             while (it.next()) |row| try s.packedRow(p, offset, row);

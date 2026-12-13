@@ -104,12 +104,16 @@ test "raw payload owner multisets preserve NULLs AVG ties readers and poisoned-r
                 const ex = try explainAggregate(gpa, a, args);
                 try testing.expectEqual(.packed_count_top_h, ex.record_path.?.layout);
                 if (poison) {
-                    try testing.expectError(error.ExceededMemoryBudget, prepareAggregate(gpa, a, args, false));
+                    try testing.expectError(error.KeyTooWide, prepareAggregate(gpa, a, args, false));
                     try testing.expect(taken.contains(.integer_records));
+                    try testing.expect(!taken.contains(.decode_memory));
                 }
                 var got = if (poison) try runMultiAggregate(gpa, a, args) else try prepareAggregate(gpa, a, args, false);
                 defer got.deinit(gpa);
-                if (!poison) try testing.expect(taken.contains(.integer_records));
+                if (poison)
+                    try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic))
+                else
+                    try testing.expect(taken.contains(.integer_records));
                 try got.output.applyResultOrder(gpa, args.result_order);
                 try testing.expectEqualDeep(want.output.group_rows, got.output.group_rows);
                 try testing.expectEqualDeep(want.state.group_col_types, got.state.group_col_types);

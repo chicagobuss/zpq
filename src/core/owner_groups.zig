@@ -45,9 +45,9 @@ pub const Kind = enum {
 /// `tagged` (top-H): at most 15 bytes, the last byte holding the length (255 for NULL), so one comparison decides
 /// identity. Untagged (the full answer): up to 16 bytes, told apart by the length and NULL bit kept beside them.
 /// Built in registers from two loads of the key (the padded bytes, little-endian): no buffer is stored and reread.
-pub fn inlineKey(key: ?[]const u8, comptime tagged: bool) error{ExceededMemoryBudget}!u128 {
+pub fn inlineKey(key: ?[]const u8, comptime tagged: bool) error{KeyTooWide}!u128 {
     const k = key orelse return if (tagged) @as(u128, 255) << 120 else 0;
-    if (k.len > @as(usize, if (tagged) 15 else 16)) return error.ExceededMemoryBudget;
+    if (k.len > @as(usize, if (tagged) 15 else 16)) return error.KeyTooWide;
     var lo: u64 = 0;
     var hi: u64 = 0;
     if (k.len >= 8) {
@@ -302,7 +302,7 @@ pub fn Owner(comptime kind: Kind, comptime codec: Codec) type {
             /// per row group, many small row groups each spent half their rows in a cache that does not reduce records.
             full_bypass: bool = false,
 
-            fn emitCount(l: *Local, entry: CountEntry) error{ExceededMemoryBudget}!void {
+            fn emitCount(l: *Local, entry: CountEntry) error{RecordsPastFooter}!void {
                 const kn = entry.first & null_key != 0;
                 try l.appendRecord(
                     entry.key,
@@ -315,11 +315,11 @@ pub fn Owner(comptime kind: Kind, comptime codec: Codec) type {
                 );
             }
 
-            pub fn flushCount(l: *Local, entry: *CountEntry) error{ExceededMemoryBudget}!void {
+            pub fn flushCount(l: *Local, entry: *CountEntry) error{RecordsPastFooter}!void {
                 try CountCache.flushEntry(entry, l, emitCount);
             }
 
-            fn emitFull(l: *Local, entry: FullEntry) error{ExceededMemoryBudget}!void {
+            fn emitFull(l: *Local, entry: FullEntry) error{RecordsPastFooter}!void {
                 try l.appendRecord(
                     entry.key,
                     if (entry.count & full_present != 0) entry.sum else null,
@@ -432,10 +432,7 @@ pub fn Owner(comptime kind: Kind, comptime codec: Codec) type {
                 const bits: KeyBits = if (codec == .int64)
                     (if (key) |k| @bitCast(k) else 0)
                 else
-                    inlineKey(key, tagged) catch |e| {
-                        l.state.width_refused.store(true, .monotonic);
-                        return e;
-                    };
+                    try inlineKey(key, tagged);
                 const len: u32 = if (codec == .int64) 0 else if (key) |k| @intCast(k.len) else 0;
                 if (cached_count) if (!l.cache_disabled and l.count_cache.entries.len != 0) {
                     const probe = l.cache_seen < l.state.cache_trial_rows;
@@ -491,7 +488,7 @@ pub fn Owner(comptime kind: Kind, comptime codec: Codec) type {
                 len: u32,
                 h: u64,
                 weight: u32,
-            ) error{ExceededMemoryBudget}!void {
+            ) error{RecordsPastFooter}!void {
                 var flags: u32 = ((@as(u32, @truncate(h)) & 0x3fffffff) << 2) | @intFromBool(kn);
                 if (has_value) flags |= @as(u32, @intFromBool(value == null)) << 1;
                 if (kind == .full) l.nulls |= flags & 3;
@@ -629,7 +626,6 @@ pub fn Owner(comptime kind: Kind, comptime codec: Codec) type {
             cut: if (kind == .full) void else Cut,
             blocks: []Block = &.{},
             block_cursor: std.atomic.Value(u32) = .init(0),
-            width_refused: std.atomic.Value(bool) = .init(false),
             /// Exact pair scores reuse the integer SUM top-H record and score layout.
             distinct_top: bool = false,
             locals: []Local = &.{},

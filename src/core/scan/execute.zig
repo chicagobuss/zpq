@@ -272,6 +272,7 @@ const MultiAggArgs = scan_types.MultiAggArgs;
 const Input = scan_types.Input;
 const allRescannable = scan_types.allRescannable;
 const FastPath = scan_types.FastPath;
+const StopReason = scan_types.StopReason;
 const GroupColType = scan_types.GroupColType;
 const WorkItem = scan_types.WorkItem;
 const BoundOutputColumn = scan_types.BoundOutputColumn;
@@ -315,7 +316,9 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
     const ledger_before = if (args.ledger) |l| l.used.load(.monotonic) else 0;
     var may_fit = false;
     var census_handed_off = false;
+    if (@import("builtin").is_test) test_attempts.store(0, .monotonic);
     while (true) {
+        if (@import("builtin").is_test) _ = test_attempts.fetchAdd(1, .monotonic);
         var taken: std.EnumSet(FastPath) = .{};
         attempt.taken = &taken;
         var merge_memory: core_memory.Charged = undefined;
@@ -351,7 +354,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
                 try rewindInputs(arena, &attempt);
                 continue;
             }
-            if (e != error.ExceededMemoryBudget) return e;
+            const reason = StopReason.of(e) orelse return e;
             if (args.ledger != null and merge_memory.refused.load(.monotonic)) taken.insert(.merge_memory);
             // What a refused scan freed goes back to the OS too, or the next scan's peak stands on its leftovers.
             core_memory.trimHeap();
@@ -361,7 +364,10 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
             } else if (taken.contains(.direct_fold_headroom) and chain.direct_fold_last_resort == .none) {
                 chain.direct_fold_last_resort = .armed;
             }
-            var next = narrowed(args, attempt, taken, &chain, may_fit) orelse return e;
+            var next = switch (reason) {
+                .memory => narrowed(args, attempt, taken, &chain, may_fit) orelse return e,
+                .decline => |why| afterDecline(args, attempt, taken, why),
+            };
             if (attempt.inputs.ptr == args.inputs.ptr) try rewindInputs(arena, &next);
             // A refused scan, and the reader it abandoned, gave back all they drew: the next runs on the whole of what
             // the query has left.
@@ -417,6 +423,62 @@ fn oneWorkerCuts(arena: std.mem.Allocator, in: PlanInputs) !bool {
 /// Test-only counter: number of serial restarts taken across estimate-admitted routes per query.
 pub var test_estimate_restarts: std.atomic.Value(usize) = .init(0);
 
+/// Test-only counter: the scans the last `runMultiAggregate` ran, the one that answered included.
+pub var test_attempts: std.atomic.Value(usize) = .init(0);
+
+/// The layouts that scan into state of their own, each under the `FastPath` of its name. At most one scans in an
+/// attempt: an owner that has read anything answers or stops the attempt.
+const Owner = enum { grouped_distinct_strings, grouped_distinct_bitmap, shared_strings, msd_records, integer_records };
+
+fn armedOwner(taken: std.EnumSet(FastPath)) ?Owner {
+    return inline for (comptime std.enums.values(Owner)) |owner| {
+        if (taken.contains(@field(FastPath, @tagName(owner)))) break owner;
+    } else null;
+}
+
+fn withoutOwner(args: MultiAggArgs, attempt: MultiAggArgs, owner: Owner) MultiAggArgs {
+    var next = attempt;
+    switch (owner) {
+        .grouped_distinct_strings, .grouped_distinct_bitmap => next.grouped_distinct_bitmap = .off,
+        .msd_records => next.msd_records = false,
+        // These two may be on their serial retry (`narrowed`): the next route gets the query's workers back.
+        .shared_strings => {
+            next.shared_strings = false;
+            next.parallelism = args.parallelism;
+        },
+        .integer_records => {
+            next.integer_records = false;
+            next.byte_records = false;
+            next.msd_records = false;
+            next.parallelism = args.parallelism;
+        },
+    }
+    return next;
+}
+
+/// The scan to run after `attempt` met data its owner cannot hold: the same query without that owner. Never a refusal
+/// and never the owner again, whatever memory it also ran out of. Owners arm only over inputs a scan can read again.
+pub fn afterDecline(
+    args: MultiAggArgs,
+    attempt: MultiAggArgs,
+    taken: std.EnumSet(FastPath),
+    why: scan_types.StructuralDecline,
+) MultiAggArgs {
+    std.debug.assert(allRescannable(attempt.inputs));
+    var next = attempt;
+    // A direct fold that fell back before the owner ran would only fall back again.
+    if (taken.contains(.direct_hash_fold)) next.direct_hash_fold = .off;
+    return switch (why) {
+        error.LatePlainPage,
+        error.KeyTooWide,
+        error.RecordsPastFooter,
+        error.BitmapDomainDeclined,
+        error.RetainedEncodingUnsupported,
+        error.RetainedOwnershipViolation,
+        => withoutOwner(args, next, armedOwner(taken).?),
+    };
+}
+
 /// What a refusal chain has run so far (`narrowed`).
 pub const Chain = struct {
     /// The forced partitions (`MultiAggArgs.partagg`), which append to runs; the cost rules' shared partitions
@@ -430,8 +492,8 @@ pub const Chain = struct {
     direct_fold_last_resort: enum { none, armed, tried } = .none,
 };
 
-/// The scan to run after `attempt` was refused with `taken` armed, or null when no narrower one can answer and the
-/// refusal is the query's. `may_fit`: some refusal so far showed one worker's table may fit (`one_table_may_fit`).
+/// The scan to run after `attempt` was refused memory with `taken` armed, or null when no narrower one can answer and
+/// the refusal is the query's. `may_fit`: some refusal so far showed one worker's table may fit (`one_table_may_fit`).
 pub fn narrowed(
     args: MultiAggArgs,
     attempt: MultiAggArgs,
@@ -474,51 +536,33 @@ pub fn narrowed(
         next.ordered_parts = false;
         return next;
     }
-    if (taken.contains(.grouped_distinct_strings)) {
-        // Narrow only this owner. The original route keeps the requested parallelism.
-        // Even a single worker gets the mapped retry when rewinding frees a reader window.
-        if (taken.contains(.string_pairs_declined) or attempt.serial_string_pairs or
-            (attempt.parallelism == 1 and attempt.start_reads == null))
-            next.grouped_distinct_bitmap = .off
-        else
-            next.serial_string_pairs = true;
-        return next;
-    }
-    if (taken.contains(.grouped_distinct_bitmap)) {
-        next.grouped_distinct_bitmap = .off;
-        return next;
-    }
-    if (taken.contains(.shared_strings)) {
-        if (taken.contains(.decode_memory) and attempt.parallelism != 1 and !chain.estimate_restart_used) {
-            chain.estimate_restart_used = true;
-            next.estimate_serial = true;
-            next.parallelism = 1;
-            if (@import("builtin").is_test) _ = test_estimate_restarts.fetchAdd(1, .monotonic);
-            return next;
+    if (armedOwner(taken)) |owner| {
+        // Concurrent decode draws race with one another, so first the same owner with the least of them: a budget its
+        // single decoder fits always answers. Retained pages and decoder scratch have been released.
+        const serial = taken.contains(.decode_memory) and attempt.parallelism != 1;
+        switch (owner) {
+            // Narrow only this owner's workers. Even a single worker gets the mapped retry when rewinding frees a
+            // reader window.
+            .grouped_distinct_strings => if (!attempt.serial_string_pairs and
+                (attempt.parallelism != 1 or attempt.start_reads != null))
+            {
+                next.serial_string_pairs = true;
+                return next;
+            },
+            .shared_strings => if (serial and !chain.estimate_restart_used) {
+                chain.estimate_restart_used = true;
+                next.estimate_serial = true;
+                next.parallelism = 1;
+                if (@import("builtin").is_test) _ = test_estimate_restarts.fetchAdd(1, .monotonic);
+                return next;
+            },
+            .integer_records => if (serial) {
+                next.parallelism = 1;
+                return next;
+            },
+            .grouped_distinct_bitmap, .msd_records => {},
         }
-        next.shared_strings = false;
-        next.parallelism = args.parallelism;
-        return next;
-    }
-    if (taken.contains(.msd_records)) {
-        // Retained pages and decoder scratch have been released. Admission required complete rescannability,
-        // so a bounded-decoder or unsupported-page refusal can enter the established chain from its start.
-        next.msd_records = false;
-        return next;
-    }
-    if (taken.contains(.integer_records)) {
-        // Both owned-record layouts use this refusal/restart slot; a query's key type chooses only one layout.
-        // Concurrent decode draws can race with one another. Try the same layout serially before giving it up,
-        // so a budget its single decoder fits always answers. A width refusal is independent of decoder scheduling.
-        if (taken.contains(.decode_memory) and attempt.parallelism != 1) {
-            next.parallelism = 1;
-            return next;
-        }
-        next.integer_records = false;
-        next.byte_records = false;
-        next.msd_records = false;
-        next.parallelism = args.parallelism;
-        return next;
+        return withoutOwner(args, next, owner);
     }
     if (taken.contains(.private_runs)) {
         next.private_runs = false;
@@ -1712,10 +1756,8 @@ fn prepareAggregateWithMetas(
         if (explained_record_path == null and msd_args.msd_records) {
             explained_record_path = try inlineMsdAnswer(gpa, arena, msd_args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, true);
         }
-    } else if (inlineMsdAnswer(gpa, arena, msd_args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, false) catch |e| switch (e) {
-        error.OutOfMemory, error.RetainedEncodingUnsupported, error.RetainedOwnershipViolation => return error.ExceededMemoryBudget,
-        else => return e,
-    }) |result| return result;
+    } else if (inlineMsdAnswer(gpa, arena, msd_args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, false) catch |e|
+        return if (e == error.OutOfMemory) error.ExceededMemoryBudget else e) |result| return result;
     if (!explain and !dense_profitable) if (args.taken) |taken| taken.insert(.plain_rule);
     if (scan_plan.wants_sample) {
         const options: consumer.DecodeOptions = .{

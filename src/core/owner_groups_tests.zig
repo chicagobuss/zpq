@@ -89,8 +89,7 @@ test "inline byte groups decline long keys and reject wide sums only after decod
     {
         const s = (try Full.State.init(std.testing.allocator, null, 2, 1, 0, 1, {}, full_parts, 0)).?;
         defer s.deinit();
-        try std.testing.expectError(error.ExceededMemoryBudget, s.locals[0].append("abcdefghijklmnopq", 1, 0));
-        try std.testing.expect(s.width_refused.load(.monotonic));
+        try std.testing.expectError(error.KeyTooWide, s.locals[0].append("abcdefghijklmnopq", 1, 0));
     }
     for ([_]i64{ std.math.minInt(i64), std.math.maxInt(i64) }) |v| {
         const s = (try Full.State.init(std.testing.allocator, null, 2, 2, 0, 1, {}, full_parts, 0)).?;
@@ -227,13 +226,13 @@ test "inline byte identity distinguishes NULL, empty and embedded zero bytes and
         const back = std.mem.toBytes(try inlineKey(bytes[0..n], false));
         try std.testing.expectEqualSlices(u8, bytes[0..n], back[0..n]);
     }
-    try std.testing.expectError(error.ExceededMemoryBudget, inlineKey("0123456789abcdefg", false));
+    try std.testing.expectError(error.KeyTooWide, inlineKey("0123456789abcdefg", false));
     // Tagged identities (top-H) are distinct by one comparison, NULL included, and stop at 15 bytes.
     try std.testing.expect(try inlineKey("", true) != try inlineKey("\x00", true));
     try std.testing.expect(try inlineKey("a", true) != try inlineKey("a\x00", true));
     try std.testing.expect(try inlineKey(null, true) != try inlineKey("", true));
     _ = try inlineKey("0123456789abcde", true);
-    try std.testing.expectError(error.ExceededMemoryBudget, inlineKey("0123456789abcdef", true));
+    try std.testing.expectError(error.KeyTooWide, inlineKey("0123456789abcdef", true));
 }
 
 test "packed byte top-H cache policy uses shared hardware and supports every forced variant" {
@@ -1017,7 +1016,7 @@ test "hot integer COUNT run quote excludes its unallocated cache and failed clai
     defer s.blocks = blocks;
     const local = &s.locals[0];
     var entry: Entry = .{ .key = 9, .first = 0, .count = 2 };
-    try std.testing.expectError(error.ExceededMemoryBudget, local.flushCount(&entry));
+    try std.testing.expectError(error.RecordsPastFooter, local.flushCount(&entry));
     try std.testing.expectEqual(@as(u32, 2), entry.count);
     for (local.records.histogram) |n| try std.testing.expectEqual(@as(u32, 0), n);
     try std.testing.expectEqual(@as(usize, 0), local.contributed_rows);

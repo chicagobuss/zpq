@@ -144,7 +144,6 @@ const StringPairs = struct {
 };
 
 const BitmapSink = struct {
-    const Shared = struct { refused: std.atomic.Value(bool) = .init(false), pairs: ?*StringPairs = null };
     const Source = struct { file: usize, rg: usize };
     state: *grouped_bitmap.State,
     worker: usize,
@@ -153,7 +152,7 @@ const BitmapSink = struct {
     sources: []const Source,
     value_column: usize,
     item: ?usize = null,
-    shared: *Shared,
+    pairs: ?*StringPairs,
 
     fn startErased(ctx: *anyopaque, _: u64, item: usize) void {
         const s: *BitmapSink = @ptrCast(@alignCast(ctx));
@@ -162,11 +161,7 @@ const BitmapSink = struct {
 
     fn batchErased(ctx: *anyopaque, source: consumer.SelectedBatch, lookup: []const ?usize) anyerror!void {
         const s: *BitmapSink = @ptrCast(@alignCast(ctx));
-        s.batch(source, lookup) catch |e| {
-            if (e != error.BitmapDomainDeclined) return e;
-            s.shared.refused.store(true, .monotonic);
-            return error.ExceededMemoryBudget;
-        };
+        return s.batch(source, lookup);
     }
 
     fn batch(s: *BitmapSink, source: consumer.SelectedBatch, lookup: []const ?usize) !void {
@@ -179,7 +174,7 @@ const BitmapSink = struct {
             return error.BitmapDomainDeclined;
         const pos = lookup[s.value_column] orelse return error.BadColumn;
         if (pos >= source.batch.cols.len) return error.BadColumn;
-        if (s.shared.pairs) |pairs| return pairs.batch(s, source, &bindings, pos);
+        if (s.pairs) |pairs| return pairs.batch(s, source, &bindings, pos);
         const col = switch (source.batch.cols[pos]) {
             .i64 => |c| c,
             else => return error.BitmapDomainDeclined,
@@ -383,7 +378,6 @@ fn bitmapAnswer(
     for (sources, work) |*s, item| s.* = .{ .file = item.file, .rg = item.rg };
     const adapters = try a.alloc(BitmapSink, workers);
     const sinks = try a.alloc(consumer.RecordSink, workers);
-    var shared: BitmapSink.Shared = .{};
     var region: hp.Region = .{ .child = gpa };
     defer region.deinit();
     var pairs: StringPairs = undefined;
@@ -399,10 +393,9 @@ fn bitmapAnswer(
         const slots: []u64 = @alignCast(std.mem.bytesAsSlice(u64, memory[0 .. capacity * 8]));
         if (region.buf.len == 0) @memset(slots, 0) else if (hp.worthAdvising(region.buf.len)) hp.adviseBlock(region.buf);
         pairs = .{ .slots = slots, .bytes = memory[capacity * 8 .. storage] };
-        shared.pairs = &pairs;
     }
     for (adapters, sinks, 0..) |*s, *sink, i| {
-        s.* = .{ .state = &state, .worker = i, .domain = &domain, .keys = keys, .sources = sources, .value_column = calls[0].arg.?.col_ref.col_idx, .shared = &shared };
+        s.* = .{ .state = &state, .worker = i, .domain = &domain, .keys = keys, .sources = sources, .value_column = calls[0].arg.?.col_ref.col_idx, .pairs = if (strings) &pairs else null };
         sink.* = .{ .selected = .{ .ctx = s, .startFn = BitmapSink.startErased, .batchFn = BitmapSink.batchErased } };
     }
     // FailureProbe retains worker diagnostics until prepareAggregate has replayed its canonical error prefix.
@@ -414,17 +407,11 @@ fn bitmapAnswer(
     };
     defer ledger.release(worker_credit);
     armed.* = true;
-    if (!strings) if (args.taken) |taken| taken.insert(.grouped_distinct_bitmap);
+    if (args.taken) |taken| taken.insert(if (strings) .grouped_distinct_strings else .grouped_distinct_bitmap);
     var scan_args = args;
     scan_args.ledger = ledger;
     if (scan_args.decode_batch_rows == 0) scan_args.decode_batch_rows = owner_groups.batchRows(null);
-    const run = runRecordWorkers(gpa, arena, scan_args, metas, plan, work, calls, keys, sinks, starts, outputs, timings) catch |e| {
-        if (shared.refused.load(.monotonic)) if (args.taken) |taken| {
-            taken.remove(.decode_memory);
-            if (strings) taken.insert(.string_pairs_declined);
-        };
-        return e;
-    };
+    const run = try runRecordWorkers(gpa, arena, scan_args, metas, plan, work, calls, keys, sinks, starts, outputs, timings);
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
     if (strings) {
         for (state.bits, state.first, 0..) |count, first, i| {
@@ -1079,7 +1066,6 @@ fn PairPass(comptime Bits: type) type {
                 return if (rewind) refusedAfterFinish(q.args, workers) else null;
             groups_out.* = (try G.State.initWeighted(q.gpa, ledger, q.input_rows, q.rows, quote.group_records, workers, quote.groups.parts)) orelse
                 return if (rewind) refusedAfterFinish(q.args, workers) else null;
-            var refused: std.atomic.Value(bool) = .init(false);
             for (ws.adapters, ws.sinks, ws.reducers, pairs_out.*.?.locals, groups_out.*.?.locals, 0..) |*s, *sink, *r, *pl, *gl, w| {
                 s.* = .{
                     .pairs = pl,
@@ -1089,7 +1075,6 @@ fn PairPass(comptime Bits: type) type {
                     .sources = ws.sources,
                     .bindings = ws.binds[w * ws.n_keys ..][0..ws.n_keys],
                     .pack_buffer = ws.pack[w * ws.pack_rows ..][0..ws.pack_rows],
-                    .refused = &refused,
                 };
                 sink.* = .{ .selected = .{ .ctx = s, .startFn = P.Sink.startErased, .batchFn = P.Sink.batchErased } };
                 r.* = .{ .local = gl, .prefix = prefix, .count_rows = count_rows };
@@ -1104,10 +1089,7 @@ fn PairPass(comptime Bits: type) type {
                 for (projected) |*item| item.columns = columns;
                 break :blk projected;
             } else q.work;
-            const pass_run = runRecordWorkers(q.gpa, q.arena, pass_args, q.metas, q.plan, pass_work, q.calls, pair_keys, ws.sinks, ws.starts, q.outputs, timings) catch |e| {
-                if (refused.load(.monotonic)) if (q.args.taken) |taken| taken.remove(.decode_memory);
-                return e;
-            };
+            const pass_run = try runRecordWorkers(q.gpa, q.arena, pass_args, q.metas, q.plan, pass_work, q.calls, pair_keys, ws.sinks, ws.starts, q.outputs, timings);
             const span = profile.Span.begin(profile.threadOf(q.args.profiler, .main));
             if (Bits == u64 and quote.dense_width != 0)
                 try P.Dense.finish(pairs_out.*.?, ws.reducers, quote.dense_width, quote.pairs.finish)
@@ -1668,7 +1650,7 @@ const PairCompanions = struct {
             const a = temporary.allocator();
             const at = s.sources[s.item];
             const bound = (try s.pass.identity.bind(a, source, lookup, at.file, at.rg)) orelse
-                return error.ExceededMemoryBudget;
+                return error.LatePlainPage;
             for (0..source.batch.num_rows) |row| {
                 if (source.selected) |selection| if (!selection.isActive(row)) continue;
                 const key = try bound.packAs(u128, row);
@@ -1837,9 +1819,8 @@ fn compactPairRun(
     const adapters = try a.alloc(O.Sink, workers);
     const sinks = try a.alloc(consumer.RecordSink, workers);
     const reducers = try a.alloc(O.Reducer, workers);
-    var refused: std.atomic.Value(bool) = .init(false);
     for (adapters, sinks, reducers, state.locals, groups.locals) |*s, *sink, *r, *local, *gl| {
-        s.* = .{ .local = local, .identity = identity, .sources = sources, .images = try a.alloc(u128, owner_groups.batchRows(null)), .input_rows = input_rows, .refused = &refused };
+        s.* = .{ .local = local, .identity = identity, .sources = sources, .images = try a.alloc(u128, owner_groups.batchRows(null)), .input_rows = input_rows };
         sink.* = .{ .selected = .{ .ctx = s, .startFn = O.Sink.start, .batchFn = O.Sink.batch } };
         r.* = .{ .local = gl, .geometry = geometry };
     }
@@ -1848,10 +1829,7 @@ fn compactPairRun(
     var held: usize = 0;
     defer ledger.release(credit - held);
     if (args.taken) |taken| taken.insert(.integer_records);
-    const run = runRecordWorkers(gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings) catch |e| {
-        if (refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-        return e;
-    };
+    const run = try runRecordWorkers(gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings);
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
     try state.finish(reducers);
     const Receiver = struct {

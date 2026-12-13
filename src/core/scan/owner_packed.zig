@@ -339,7 +339,6 @@ fn selectedCountBits(
     for (sources, work) |*s, item| s.* = .{ .file = item.file, .rg = item.rg };
     const adapters = try scratch.alloc(S, workers);
     const sinks = try scratch.alloc(consumer.RecordSink, workers);
-    var refused: std.atomic.Value(bool) = .init(false);
     for (adapters, sinks, state.locals) |*adapter, *sink, *local| {
         adapter.* = .{
             .local = local,
@@ -348,12 +347,11 @@ fn selectedCountBits(
             .sources = sources,
             .bindings = try scratch.alloc(key_pack.Plan.Binding, keys.len),
             .pack_buffer = try scratch.alloc(Bits, pack_rows),
-            .refused = &refused,
         };
         sink.* = .{ .selected = .{ .ctx = adapter, .startFn = S.startErased, .batchFn = S.batchErased } };
     }
     if (args.taken) |taken| taken.insert(.integer_records);
-    const run = runRecordWorkers(
+    const run = try runRecordWorkers(
         gpa,
         arena,
         args,
@@ -366,10 +364,7 @@ fn selectedCountBits(
         starts,
         outputs,
         timings,
-    ) catch |e| {
-        if (refused.load(.monotonic)) if (args.taken) |taken| taken.remove(.decode_memory);
-        return e;
-    };
+    );
     const prof = profile.threadOf(args.profiler, .main);
     const begin = nowMonoNs();
     try state.finish(top.receivers, T.Receiver.receive);
@@ -581,7 +576,6 @@ pub fn inlinePackedAnswer(
         start.* = @intCast(at);
         at += @intCast(metas[item.file].row_groups.items[item.rg].num_rows);
     }
-    var refused: std.atomic.Value(bool) = .init(false);
     const sinks = try arena.alloc(consumer.RecordSink, n_workers);
     const packings = try arena.alloc(consumer.PackedCount, n_workers);
     for (sinks, packings, state.locals) |*sink, *packing, *local| {
@@ -590,7 +584,6 @@ pub fn inlinePackedAnswer(
             .keys = keys,
             .sources = sources,
             .bindings = try arena.alloc(agg_dense.CountAxis, keys.len),
-            .refused = &refused,
         };
         sink.* = .{ .integer_count_top = .{ .local = local, .packing = packing } };
     }
@@ -609,9 +602,6 @@ pub fn inlinePackedAnswer(
         outputs,
         timings,
     );
-    // A late PLAIN/mismatched page leaves only private records. Joined workers have released their source pages;
-    // the established narrowing chain disables this attempt and rewinds stable mappings before exact fallback.
-    if (refused.load(.monotonic)) return error.ExceededMemoryBudget;
     const prof = profile.threadOf(args.profiler, .main);
     const finish_start = nowMonoNs();
     try state.finishSelected(@intCast(run.rows_matched));

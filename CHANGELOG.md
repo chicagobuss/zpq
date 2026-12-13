@@ -463,6 +463,9 @@ Bug fixes for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
   the 455 where Polars' answer validated, and never more than 1.5× behind either. Two queries are slower than in
   0.5.1, both accepted for this release: the study's `card10/q08_cd_k` cold, 9.7 to 10.3 ms (+6.3%), and the
   `bench100/W4_filter_all_zstd` write hot, 170.6 to 192.9 ms (+13.1%).
+  **Correction (December 2026).** The DuckDB times in this comparison included about 6 to 8 ms per query for the
+  Python script that started DuckDB. Without that startup time, we estimate that zpq was faster on 458 of the 464
+  queries.
 - **Two-key GROUP BY counts and sums are faster at the default thread count.** An exact `GROUP BY a, b` with
   `count(*)` or an integer `sum` now runs on one worker per L2 cache when more workers would push it off the dense plan,
   and the merge of the workers' tables runs in parallel. `--threads N` keeps the plan it had.

@@ -146,9 +146,9 @@ For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do the P
 
 ## How fast
 
-Across 464 benchmark queries, zpq 0.6.0 is faster than DuckDB 2.0.0 on 457 of 464 and faster than Polars 2.1.0 on 459
-of the 461 where Polars' answer validated. The suite covers ClickBench, PDS-H and 390 synthetic aggregation cases. Each
-query ran hot in a fresh process on a Ryzen 9 9950X.
+Across 464 benchmark queries, zpq 0.6.4 is faster than DuckDB 2.0.1 on 452 and faster than Polars 2.2.0 on 458 of the
+461 where Polars' answer validated. The suite covers ClickBench, PDS-H and 390 synthetic aggregation cases. Each query
+ran hot in a fresh process on a Ryzen 9 9950X.
 
 See the [Benchmarks](https://zpq.chicagobuss.dev/numbers.html) page for every query, the cold runs, the method and
 where zpq is still behind.

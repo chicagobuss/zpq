@@ -638,7 +638,27 @@ const SqlStages = struct {
     }
 
     fn execute(self: *SqlStages, sql: []const u8, run: SqlRun) ![]u8 {
-        return executeSql(self.io, self.gpa, self.result_memory, self.arena, self.env, self.pool, self.options, sql, self.diag, run);
+        var registry = persistentPoolAdapter(self.pool);
+        const ctx: engine.Context = .{
+            .gpa = self.gpa,
+            .env = self.env,
+            .io = self.io,
+            .diag = self.diag,
+            .pool_registry = &registry,
+            .meta_cache = self.pool.metaCache(),
+            .worker_io = self.pool.worker_io,
+        };
+        const query: SqlQuery = .{ .ctx = ctx, .stages = self, .out = run.out };
+        return engine.sql_open.run([]u8, .{
+            .ctx = ctx,
+            .arena = self.arena,
+            .sql = sql,
+            .prebuilt = run.prebuilt,
+            .admit = run.admission(self.pool, self.env, self.options),
+            .max_memory = self.options.max_memory,
+            // A stage's file and the response are built anew by each attempt; an embedder's sink has taken what it got.
+            .output = if (run.out == null and self.options.columnar_sink != null) .shared else .own,
+        }, query, executeBound);
     }
 
     fn stage(ptr: *anyopaque, sql: []const u8, out: []const u8, leaf: bool) anyerror!void {
@@ -833,34 +853,12 @@ fn resultTooLarge(allocator: std.mem.Allocator, cap: ResultCap) ![]u8 {
     );
 }
 
-fn executeSql(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    result_memory: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *PersistentPool,
-    options: engine.QueryArgs,
-    sql: []const u8,
-    diag: *Diag,
-    run: SqlRun,
-) ![]u8 {
-    var retry: ?[]const u8 = null;
-    return executeSqlOnce(io, allocator, result_memory, arena, env, pool, options, sql, diag, run, null, &retry) catch |err| {
-        if (err != error.DuplicateBuildKey or retry == null) return err;
-        const prior = diag.*;
-        const root = retry.?;
-        diag.* = .{};
-        return executeSqlOnce(io, allocator, result_memory, arena, env, pool, options, sql, diag, run, root, &retry) catch |second| {
-            if (second == error.DuplicateBuildKey) return error.JoinNonUnique;
-            if (second == error.UnsupportedJoin) {
-                diag.* = prior;
-                return err;
-            }
-            return second;
-        };
-    };
-}
+/// A SQL request's query, run once `engine.sql_open` has bound it.
+const SqlQuery = struct {
+    ctx: engine.Context,
+    stages: *const SqlStages,
+    out: ?[]const u8,
+};
 
 /// How a SQL request's text is admitted: the depth the context or the operator allows (and the one that names it, for
 /// the refusal), and the memory the request may hold.
@@ -881,42 +879,18 @@ fn sqlAdmission(
     };
 }
 
-fn executeSqlOnce(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    result_memory: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    env: std.process.Environ,
-    pool: *PersistentPool,
-    options: engine.QueryArgs,
-    sql: []const u8,
-    diag: *Diag,
-    run: SqlRun,
-    root: ?[]const u8,
-    retry: *?[]const u8,
-) ![]u8 {
-    var schemas: zpq.frontend.JoinSchemas = .{ .arena = arena, .io = io, .env = env, .diag = diag, .local = .{ .arena = arena, .ctx = .{ .gpa = allocator, .io = io, .env = env, .diag = diag } } };
-    defer schemas.deinit();
-    const parser = zpq.core.expr.sql_parser;
-    const admit = run.admission(pool, env, options);
-    const join_schemas: parser.Schemas = .{ .ctx = &schemas, .footer = zpq.frontend.JoinSchemas.footer };
-    const pq = if (run.prebuilt) |plan| plan.* else (try parser.parseSqlJoinPlanRoot(arena, sql, join_schemas, root, admit)) orelse
-        try parser.parseSqlPlanWith(arena, sql, admit);
-    errdefer if (pq.syntax.?.join) |j| {
-        retry.* = zpq.frontend.retryJoinRoot(j, diag.input);
-    };
-    const inputs = try zpq.frontend.expandGlob(arena, io, pq.table_name, env, diag);
-    if (inputs.len == 0) {
-        zpq.frontend.noSqlMatches(pq.table_name);
-        return error.NoMatches;
-    }
-    var qa = options;
-    qa.inputs = inputs;
-    var bound_sources: engine.types.SourceSnapshots = .empty;
-    var remote = schemas.local.remote.iterator();
-    while (remote.next()) |entry| try bound_sources.put(arena, entry.key_ptr.*, entry.value_ptr.*.snapshot);
-    if (bound_sources.count() > 0) qa.source_snapshots = &bound_sources;
-    qa.plan_source = engine.syntax_plan.source(pq.syntax.?);
+fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
+    const ctx = query.ctx;
+    const allocator = ctx.gpa;
+    const result_memory = query.stages.result_memory;
+    const pq = b.pq;
+    var qa = query.stages.options;
+    qa.inputs = b.inputs;
+    // A coordinator's pins (`source_snapshots`) are checked against fresh footers, never the binder's.
+    if (qa.source_snapshots == null) qa.remote_footers = b.remote_footers;
+    if (qa.source_snapshots == null) qa.remote_read_policies = b.remote_read_policies;
+    qa.replicated_join_limit = if (b.remote_join) qa.max_memory else null;
+    qa.plan_source = b.plan_source;
     qa.filter = pq.filter_str;
     qa.select = pq.select_str;
     qa.aggregate = pq.aggregate_str;
@@ -925,17 +899,8 @@ fn executeSqlOnce(
     qa.result_order = pq.result_order;
     qa.empty_scalar = pq.group_by_str == null and (pq.result_order.limit == 0 or pq.result_order.offset > 0);
     qa.quiet_diagnostics = true;
-    qa.diag = diag;
-    var registry = persistentPoolAdapter(pool);
-    const ctx: engine.Context = .{
-        .gpa = allocator,
-        .env = env,
-        .io = io,
-        .pool_registry = &registry,
-        .meta_cache = pool.metaCache(),
-        .worker_io = pool.worker_io,
-    };
-    if (run.out) |out| return writeStage(ctx, qa, out);
+    qa.diag = ctx.diag;
+    if (query.out) |out| return writeStage(ctx, qa, out);
     if (qa.columnar_sink != null) {
         if (qa.kind() != .rows) {
             var result = try engine.runQuery(ctx, qa);

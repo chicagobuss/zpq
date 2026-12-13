@@ -7,6 +7,7 @@ const fake_s3 = @import("io/fake_s3.zig");
 const metadata = @import("core/parquet/metadata.zig");
 const s3_fetch = @import("engine/s3_fetch.zig");
 const Diag = @import("core/diag.zig").Diag;
+const engine = @import("engine.zig");
 
 const fixtures = "ci/fixtures/parquet/";
 
@@ -707,7 +708,6 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
     if (comptime !@import("io/s3_window.zig").supported) return error.SkipZigTest;
-    const engine = @import("engine.zig");
     const sql_parser = @import("core/expr/sql_parser.zig");
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(std.testing.allocator);
@@ -763,5 +763,270 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
         var res = try engine.runQuery(ctx, qa);
         defer res.deinit(std.testing.allocator);
         try std.testing.expectEqual(fact_info.rows, res.aggregate.rows_matched);
+    }
+}
+
+const sql_open = engine.sql_open;
+
+/// One query's S3 connections, shared by its bind, its scan and its retries, as the CLI's and the service's are.
+const TestPool = struct {
+    const Pool = @import("io/s3.zig").Pool(engine.POOL_SIZE);
+    pool: ?*Pool = null,
+
+    fn deinit(self: *TestPool) void {
+        if (self.pool) |p| {
+            p.deinit();
+            std.testing.allocator.destroy(p);
+        }
+    }
+
+    const Credentials = @import("io/s3.zig").Credentials;
+    fn ensure(raw: *anyopaque, _: std.mem.Allocator, _: Credentials, _: []const u8) anyerror!*Pool {
+        const self: *TestPool = @ptrCast(@alignCast(raw));
+        if (self.pool) |p| return p;
+        const p = try std.testing.allocator.create(Pool);
+        errdefer std.testing.allocator.destroy(p);
+        try p.init(std.testing.allocator);
+        self.pool = p;
+        return p;
+    }
+};
+
+/// Runs `sql` through `sql_open.run` as an aggregate and returns the rows it matched. `rotate` replaces objects before
+/// the scan of the attempts it names (1 the first), as a table replaced between bind and read is.
+const Opened = struct {
+    fake: *fake_s3.FakeS3,
+    ctx: engine.Context,
+    max_memory: usize,
+    attempts: *u32,
+    rotate: []const Rotation = &.{},
+
+    const Rotation = struct { attempt: u32, key: []const u8, bytes: []const u8 };
+
+    fn exec(self: Opened, b: sql_open.Bound) anyerror!u64 {
+        self.attempts.* += 1;
+        for (self.rotate) |r| if (r.attempt == self.attempts.*) try self.fake.serveBytes(r.key, r.bytes);
+        const qa: engine.QueryArgs = .{
+            .inputs = b.inputs,
+            .plan_source = b.plan_source,
+            .replicated_join_limit = if (b.remote_join) self.max_memory else null,
+            .remote_footers = b.remote_footers,
+            .remote_read_policies = b.remote_read_policies,
+            .filter = b.pq.filter_str,
+            .select = b.pq.select_str,
+            .aggregate = b.pq.aggregate_str,
+            .group_by = b.pq.group_by_str,
+            .select_cols = b.pq.select_cols,
+            .result_order = b.pq.result_order,
+            .parallelism = 1,
+            .max_memory = self.max_memory,
+            .diag = self.ctx.diag,
+        };
+        var res = try engine.runQuery(self.ctx, qa);
+        defer res.deinit(std.testing.allocator);
+        return @intCast(res.aggregate.rows_matched);
+    }
+
+    fn run(self: Opened, a: std.mem.Allocator, sql: []const u8) !u64 {
+        self.attempts.* = 0;
+        self.ctx.diag.?.* = .{};
+        return sql_open.run(u64, .{
+            .ctx = self.ctx,
+            .arena = a,
+            .sql = sql,
+            .admit = .{},
+            .max_memory = self.max_memory,
+            .output = .shared,
+        }, self, exec);
+    }
+};
+
+/// Serves copy `i` of `topn_gather_a.parquet` at the key `fmt` names with it.
+fn serveCopy(fake: *fake_s3.FakeS3, a: std.mem.Allocator, comptime fmt: []const u8, i: usize) !void {
+    _ = try serve(fake, a, try std.fmt.allocPrint(a, fmt, .{i}), "topn_gather_a.parquet");
+}
+
+/// A star of `n` copies of `topn_gather_a.parquet` (3000 rows, unique `id`; larger than the binder's footer read)
+/// joined on `id`, the first the probe.
+fn star(a: std.mem.Allocator, prefix: []const u8, n: usize) ![]const u8 {
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.print(a, "SELECT count(*) FROM '{s}0.parquet' t0", .{prefix});
+    for (1..n) |i| try sql.print(a, " JOIN '{s}{d}.parquet' t{d} ON t0.id = t{d}.id", .{ prefix, i, i, i });
+    return sql.items;
+}
+
+/// `topn_gather_a.parquet`'s rows that pass `filter`, written by zpq: a replacement of another length, so another ETag.
+fn rewrite(a: std.mem.Allocator, filter: []const u8) ![]const u8 {
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try std.fs.path.join(a, &.{ tmp.path, "half.parquet" });
+    const ctx: engine.Context = .{ .gpa = std.testing.allocator, .env = .empty, .io = std.testing.io };
+    const qa: engine.QueryArgs = .{
+        .inputs = &.{fixtures ++ "topn_gather_a.parquet"},
+        .filter = filter,
+        .output = out,
+    };
+    var res = try engine.runQuery(ctx, qa);
+    res.deinit(std.testing.allocator);
+    return metadata.readFileSlice(out, a);
+}
+
+test "sql_open: a four-table S3 join reads each footer once and lists each glob once, with or without a warm pool" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for (0..4) |i| try serveCopy(&fake, a, "s/t{d}.parquet", i);
+    _ = try serve(&fake, a, "g/t0.parquet", "topn_gather_a.parquet");
+    var diag: Diag = .{};
+    var pool: TestPool = .{};
+    defer pool.deinit();
+    var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = TestPool.ensure };
+    var attempts: u32 = 0;
+    const opened: Opened = .{
+        .fake = &fake,
+        .ctx = .{
+            .gpa = std.testing.allocator,
+            .env = try fakeEnv(a, &fake),
+            .io = std.testing.io,
+            .diag = &diag,
+            .pool_registry = &registry,
+        },
+        .max_memory = 64 << 20,
+        .attempts = &attempts,
+    };
+    const exact = try star(a, "s3://bkt/s/t", 4);
+    // Only the probe may be a glob.
+    const globbed = try std.mem.replaceOwned(u8, a, exact, "s3://bkt/s/t0.parquet", "s3://bkt/g/*.parquet");
+    var first_gets: u32 = 0;
+    for ([_][]const u8{ exact, globbed }, 0..) |sql, round| {
+        const conns = fake.conns;
+        const gets = fake.gets;
+        const requests = fake.requests_seen.load(.monotonic);
+        try std.testing.expectEqual(@as(u64, 3000), try opened.run(a, sql));
+        try std.testing.expectEqual(@as(u32, 1), attempts);
+        const sent_gets = fake.gets - gets;
+        const lists = fake.requests_seen.load(.monotonic) - requests - sent_gets;
+        std.debug.print("sql_open four-table round {d}: {d} connections, {d} GETs, {d} LISTs\n", .{
+            round, fake.conns - conns, sent_gets, lists,
+        });
+        try std.testing.expectEqual(@as(u32, @intCast(round)), lists);
+        // The pool the first run opened serves every read of the second; only the LIST, which has its own client,
+        // connects. The glob costs that one LIST and no GET.
+        if (round == 0) first_gets = sent_gets;
+        if (round == 1) try std.testing.expectEqual(@as(usize, lists), fake.conns - conns);
+        try std.testing.expectEqual(first_gets, sent_gets);
+    }
+}
+
+test "sql_open: an S3 table replaced before the scan answers from the new table, and twice is InputChanged" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const half = try rewrite(a, "id < 1500");
+    const whole = try metadata.readFileSlice(fixtures ++ "topn_gather_a.parquet", a);
+    var diag: Diag = .{};
+    var pool: TestPool = .{};
+    defer pool.deinit();
+    var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = TestPool.ensure };
+    var attempts: u32 = 0;
+    var opened: Opened = .{
+        .fake = &fake,
+        .ctx = .{
+            .gpa = std.testing.allocator,
+            .env = try fakeEnv(a, &fake),
+            .io = std.testing.io,
+            .diag = &diag,
+            .pool_registry = &registry,
+        },
+        .max_memory = 64 << 20,
+        .attempts = &attempts,
+    };
+    const sql = try star(a, "s3://bkt/r/t", 2);
+    for (0..2) |i| try fake.serveBytes(try std.fmt.allocPrint(a, "r/t{d}.parquet", .{i}), whole);
+    opened.rotate = &.{.{ .attempt = 1, .key = "r/t1.parquet", .bytes = half }};
+    try std.testing.expectEqual(@as(u64, 1500), try opened.run(a, sql));
+    try std.testing.expectEqual(@as(u32, 2), attempts);
+    // Both versions are larger than the footer read, so each scan reads past what its bind kept, and sees the change.
+    const other = try metadata.readFileSlice(fixtures ++ "topn_gather_b.parquet", a);
+    try std.testing.expect(other.len > s3_fetch.FOOTER_PROBE_MIN and other.len != whole.len);
+    try fake.serveBytes("r/t1.parquet", whole);
+    opened.rotate = &.{
+        .{ .attempt = 1, .key = "r/t1.parquet", .bytes = other },
+        .{ .attempt = 2, .key = "r/t1.parquet", .bytes = whole },
+    };
+    try std.testing.expectError(error.InputChanged, opened.run(a, sql));
+    try std.testing.expectEqual(@as(u32, 2), attempts);
+}
+
+test "sql_open: an object that refuses If-Match is read without it, once per object, and answers" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    for ([_]u16{ 400, 501 }) |status| {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(std.testing.allocator);
+        defer fake.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        for (0..2) |i| try serveCopy(&fake, a, "m/t{d}.parquet", i);
+        fake.reject_if_match = status;
+        var diag: Diag = .{};
+        var pool: TestPool = .{};
+        defer pool.deinit();
+        var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = TestPool.ensure };
+        var attempts: u32 = 0;
+        const opened: Opened = .{
+            .fake = &fake,
+            .ctx = .{
+                .gpa = std.testing.allocator,
+                .env = try fakeEnv(a, &fake),
+                .io = std.testing.io,
+                .diag = &diag,
+                .pool_registry = &registry,
+            },
+            .max_memory = 64 << 20,
+            .attempts = &attempts,
+        };
+        try std.testing.expectEqual(@as(u64, 3000), try opened.run(a, try star(a, "s3://bkt/m/t", 2)));
+        std.debug.print("sql_open If-Match {d}: {d} attempts, {d} GETs\n", .{ status, attempts, fake.gets });
+        try std.testing.expectEqual(@as(u32, 3), attempts);
+    }
+}
+
+test "sql_open: a row query that failed after it began to publish to a shared output is not run again" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    const Failing = struct {
+        attempts: *u32,
+        fn exec(self: @This(), _: sql_open.Bound) anyerror!void {
+            self.attempts.* += 1;
+            return error.AlignedJoinSnapshotChanged;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]sql_open.Output{ .shared, .own }) |output| {
+        var diag: Diag = .{};
+        var attempts: u32 = 0;
+        const result = sql_open.run(void, .{
+            .ctx = .{ .gpa = std.testing.allocator, .env = .empty, .io = std.testing.io, .diag = &diag },
+            .arena = arena_state.allocator(),
+            .sql = "SELECT ts FROM '" ++ fixtures ++ "full_match.parquet'",
+            .admit = .{},
+            .max_memory = null,
+            .output = output,
+        }, Failing{ .attempts = &attempts }, Failing.exec);
+        // Rows on stdout are out: no second attempt. Into the attempt's own file, the one rebind there is.
+        try std.testing.expectError(error.InputChanged, result);
+        try std.testing.expectEqual(@as(u32, if (output == .shared) 1 else 2), attempts);
     }
 }

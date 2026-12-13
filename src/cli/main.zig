@@ -832,90 +832,35 @@ fn runParsed(
     diag: *Diag,
     arena: std.mem.Allocator,
 ) !void {
-    var memo: zpq.frontend.JoinMemo = .{};
-    var rebound = false;
-    while (true) {
-        var retry: ?[]const u8 = null;
-        var may_retry = true;
-        const err = retry_root: {
-            const first = if (runParsedOnce(init, options, diag, arena, null, &retry, &memo, &may_retry)) |_| return else |err| err;
-            if (first != error.DuplicateBuildKey or retry == null or !may_retry) break :retry_root first;
-            const prior = diag.*;
-            diag.* = .{};
-            runParsedOnce(init, options, diag, arena, retry.?, &retry, &memo, &may_retry) catch |second| {
-                if (second == error.DuplicateBuildKey) return error.JoinNonUnique;
-                if (second == error.UnsupportedJoin) {
-                    diag.* = prior;
-                    return first;
-                }
-                break :retry_root second;
-            };
-            return;
-        };
-        if (!may_retry) return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
-        switch (err) {
-            // At least one object now bypasses its memoized footer. Keep the parsed binder schema until a fresh
-            // open shows that it changed. Each object can trigger this fallback only once.
-            error.S3IfMatchRejected => {},
-            error.AlignedJoinSnapshotChanged => {
-                if (rebound) return error.InputChanged;
-                rebound = true;
-                memo.remote = .empty;
-            },
-            else => return err,
-        }
-        diag.* = .{};
-    }
-}
-
-fn runParsedOnce(
-    init: std.process.Init,
-    options: *const QueryOptions,
-    diag: *Diag,
-    arena: std.mem.Allocator,
-    root: ?[]const u8,
-    retry: *?[]const u8,
-    memo: *zpq.frontend.JoinMemo,
-    may_retry: *bool,
-) !void {
-    var parsed_join: ?zpq.core.expr.syntax.Join = null;
-    errdefer if (parsed_join) |j| {
-        retry.* = zpq.frontend.retryJoinRoot(j, diag.input);
-    };
     const gpa = zpq.core.memory.processAllocator(init.gpa);
     const env = init.minimal.environ;
     const io = init.io;
-    var ctx: engine.Context = .{ .gpa = gpa, .env = env, .io = io, .diag = diag, .pool_registry = options.pool_registry };
-    const inputs_raw = options.inputs_raw;
+    const ctx: engine.Context = .{ .gpa = gpa, .env = env, .io = io, .diag = diag, .pool_registry = options.pool_registry };
     const output = options.output;
-    var filter = options.filter;
-    const columns_csv = options.columns_csv;
-    var select = options.select;
-    var aggregate = options.aggregate;
     const explain = options.explain;
     // `COLUMNS(...)` select items are written out once per column they name, which the footer says.
     var column_schemas: engine.join.LocalSchemas = .{ .arena = arena, .ctx = ctx };
     defer column_schemas.deinit();
     const eff_threads = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env);
     if (options.query != null) {
-        if (inputs_raw.items.len > 0) {
+        if (options.inputs_raw.items.len > 0) {
             diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
             return error.BadArgs;
         }
-        if (select != null or aggregate != null or filter != null or columns_csv != null or options.group_by != null or options.column_order != null) {
+        if (options.select != null or options.aggregate != null or options.filter != null or options.columns_csv != null or options.group_by != null or options.column_order != null) {
             diagnosticPrint("zpq query: --query is mutually exclusive with --select / --aggregate / --filter / --columns / --group-by / --column-order\n", .{});
             return error.BadArgs;
         }
     } else {
-        if (inputs_raw.items.len == 0) {
+        if (options.inputs_raw.items.len == 0) {
             diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
             return error.BadArgs;
         }
-        if (aggregate != null and (select != null or columns_csv != null)) {
+        if (options.aggregate != null and (options.select != null or options.columns_csv != null)) {
             diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
             return error.BadArgs;
         }
-        if (options.group_by != null and (select != null or columns_csv != null)) {
+        if (options.group_by != null and (options.select != null or options.columns_csv != null)) {
             diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
             return error.BadArgs;
         }
@@ -966,6 +911,61 @@ fn runParsedOnce(
         if (outcome.handled) return;
         break :blk outcome.query;
     } else null else options.query;
+    if (options.bloom_filters.items.len > 0 and output == null) {
+        diagnosticPrint("zpq query: --bloom-filter requires --output\n", .{});
+        return error.BadArgs;
+    }
+    const q: Query = .{ .init = init, .options = options, .diag = diag, .arena = arena };
+    const q_str = query orelse return execute(q, null);
+    // The SQL frontend is an opt-in build feature. When compiled out (`-Dsql=false`, or any Lambda build)
+    // `sql_parser` is an empty stub, so its calls must sit inside a comptime-TRUE branch.
+    if (comptime build_options.enable_sql) {
+        // A prebuilt plan is a SELECT a rule built: there is no UPDATE to look for in its text.
+        const update = if (options.prebuilt != null) null else update: {
+            break :update try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str, admission(options, env));
+        };
+        if (update) |up| {
+            if (options.format != null or options.limit != null or explain or options.codec != null or options.bloom_filters.items.len > 0 or options.profile_out.wanted()) {
+                diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});
+                return error.BadArgs;
+            }
+            return runUpdate(io, gpa, arena, up, output, options.fsync, options.summary, max_memory orelse zpq.core.system.discoverAvailableMemory(env));
+        }
+        return engine.sql_open.run(void, .{
+            .ctx = ctx,
+            .arena = arena,
+            .sql = q_str,
+            .prebuilt = options.prebuilt,
+            .admit = admission(options, env),
+            .max_memory = max_memory,
+            .limit = options.limit,
+            .output = if (output == null or std.mem.eql(u8, output.?, "-")) .shared else .own,
+            .staged = if (options.mem_store) |s| .{ .store = s, .threads = eff_threads, .explain = explain } else null,
+        }, q, execute);
+    } else {
+        diagnosticPrint("zpq: this build has no SQL frontend — `query` ({s}) needs a build with -Dsql=true\n", .{q_str});
+        return error.SqlNotCompiledIn;
+    }
+}
+
+/// One query the CLI runs, as `runParsed` takes it.
+const Query = struct { init: std.process.Init, options: *const QueryOptions, diag: *Diag, arena: std.mem.Allocator };
+
+/// Runs the query over its inputs: the bound SQL query's, or the command line's.
+fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
+    const init, const options, const diag, const arena = .{ q.init, q.options, q.diag, q.arena };
+    const gpa = zpq.core.memory.processAllocator(init.gpa);
+    const env = init.minimal.environ;
+    const io = init.io;
+    var ctx: engine.Context = .{ .gpa = gpa, .env = env, .io = io, .diag = diag, .pool_registry = options.pool_registry };
+    const output = options.output;
+    var filter = options.filter;
+    const columns_csv = options.columns_csv;
+    var select = options.select;
+    var aggregate = options.aggregate;
+    const explain = options.explain;
+    const max_memory = options.max_memory;
+    const eff_threads = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env);
     const fsync = options.fsync;
     const codec = options.codec;
     const parquet_version = options.parquet_version;
@@ -981,8 +981,8 @@ fn runParsedOnce(
     var limit = options.limit;
     const row_group = options.row_group;
     var group_by = options.group_by;
-    var plan_source: ?engine.types.bound_plan.Source = null;
-    var remote_join = false;
+    const plan_source = if (sql) |b| b.plan_source else null;
+    const remote_join = if (sql) |b| b.remote_join else false;
     var select_cols = options.select_cols;
     var result_order = options.result_order;
     const column_order = options.column_order;
@@ -994,131 +994,29 @@ fn runParsedOnce(
     csv_opts.types = options.csv_types.items;
     var csv_report: engine.csv_write.Report = .{};
 
-    if (bloom_filters.items.len > 0 and output == null) {
-        diagnosticPrint("zpq query: --bloom-filter requires --output\n", .{});
-        return error.BadArgs;
-    }
-
-    // Expand glob patterns. `data/*.parquet` → list of matching files;
-    // literal paths pass through. Sorted within each pattern for
-    // deterministic ordering across runs.
     var inputs_list: std.ArrayList([]const u8) = .empty;
     var mem_input_tbl: ?*engine.mem_stage.MemTable = null;
-    if (query) |q_str| {
-        // The SQL frontend is an opt-in build feature. When compiled out
-        // (`-Dsql=false`, or any Lambda build) `sql_parser` is an empty stub,
-        // so the `parseSqlQuery` call must sit inside a comptime-TRUE branch —
-        // Zig skips analysis of the untaken branch for a comptime-known
-        // condition, which is what keeps the minimal build compiling.
-        if (comptime build_options.enable_sql) {
-            // A prebuilt plan is a SELECT a rule built: there is no UPDATE to look for in its text.
-            const update = if (options.prebuilt != null) null else update: {
-                break :update try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str, admission(options, env));
-            };
-            if (update) |up| {
-                if (format != null or limit != null or explain or codec != null or bloom_filters.items.len > 0 or profile_out.wanted()) {
-                    diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});
-                    return error.BadArgs;
-                }
-                return runUpdate(io, gpa, arena, up, output, fsync, summary, max_memory orelse zpq.core.system.discoverAvailableMemory(env));
-            }
-            // A two-table join binds its column names against both footers; the engine reads the build.
-            var schemas: zpq.frontend.JoinSchemas = .{
-                .arena = arena,
-                .io = io,
-                .env = env,
-                .diag = diag,
-                .local = .{ .arena = arena, .pin_remote = true, .ctx = ctx },
-            };
-            schemas.local.max_memory = max_memory;
-            schemas.restore(memo);
-            defer schemas.save(memo);
-            defer schemas.deinit();
-            const MemJoinSchemas = struct {
-                inner: *zpq.frontend.JoinSchemas,
-                store: ?*engine.mem_stage.Store,
-                io: std.Io,
-                threads: usize,
-                fn footer(raw: *const anyopaque, path: []const u8) anyerror!*const schema.FileMetaData {
-                    const self: *const @This() = @ptrCast(@alignCast(raw));
-                    if (self.store) |st| _ = try st.materializeToDisk(self.io, path, self.threads);
-                    return zpq.frontend.JoinSchemas.footer(self.inner, path);
-                }
-                fn prefetch(raw: *const anyopaque, paths: []const []const u8) error{AlignedJoinSnapshotChanged}!void {
-                    const self: *const @This() = @ptrCast(@alignCast(raw));
-                    return zpq.frontend.JoinSchemas.prefetch(self.inner, paths);
-                }
-            };
-            const mem_join_schemas: MemJoinSchemas = .{
-                .inner = &schemas,
-                .store = options.mem_store,
-                .io = io,
-                .threads = eff_threads,
-            };
-            const sql = zpq.core.expr.sql_parser;
-            const join_schemas: zpq.core.expr.sql_parser.Schemas = .{
-                .ctx = &mem_join_schemas,
-                .footer = MemJoinSchemas.footer,
-                .prefetch = MemJoinSchemas.prefetch,
-            };
-            const pq = if (options.prebuilt) |plan| plan.* else pq: {
-                const admit = admission(options, env);
-                break :pq (try sql.parseSqlJoinPlanRoot(arena, q_str, join_schemas, root, admit)) orelse
-                    try sql.parseSqlPlanWith(arena, q_str, admit);
-            };
-            parsed_join = pq.syntax.?.join;
-            remote_join = schemas.local.remote_seen;
-            plan_source = engine.syntax_plan.source(pq.syntax.?);
-            filter = pq.filter_str;
-            select = pq.select_str;
-            aggregate = pq.aggregate_str;
-            group_by = pq.group_by_str;
-            select_cols = pq.select_cols;
-            result_order = pq.result_order;
-            if (limit != null and result_order.limit != null) {
-                diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
-                return error.BadArgs;
-            }
-            if (limit == null) if (result_order.limit) |n| {
-                limit = @intCast(n);
-            };
-
-            if (options.mem_store) |store| {
-                if (store.get(pq.table_name)) |tbl| {
-                    if (parsed_join != null or explain) {
-                        _ = try store.materializeToDisk(io, pq.table_name, eff_threads);
-                    } else {
-                        mem_input_tbl = tbl;
-                    }
-                }
-            }
-            if (mem_input_tbl != null) {
-                try inputs_list.append(arena, pq.table_name);
-            } else {
-                const matches = try schemas.listing(pq.table_name);
-                if (matches.len == 0) {
-                    zpq.frontend.noSqlMatches(pq.table_name);
-                    return error.NoMatches;
-                }
-                for (matches) |m| try inputs_list.append(arena, m);
-            }
-        } else {
-            // Referencing q_str here keeps it "used" in the minimal build,
-            // where the comptime-true branch above is eliminated.
-            diagnosticPrint("zpq: this build has no SQL frontend — `query` ({s}) needs a build with -Dsql=true\n", .{q_str});
-            return error.SqlNotCompiledIn;
+    if (sql) |b| {
+        filter = b.pq.filter_str;
+        select = b.pq.select_str;
+        aggregate = b.pq.aggregate_str;
+        group_by = b.pq.group_by_str;
+        select_cols = b.pq.select_cols;
+        result_order = b.pq.result_order;
+        if (limit == null) if (result_order.limit) |n| {
+            limit = @intCast(n);
+        };
+        mem_input_tbl = b.mem_table;
+    } else for (options.inputs_raw.items) |pat| {
+        // Glob patterns (`data/*.parquet`) expand sorted within each pattern; literal paths pass through.
+        const matches = try expandGlob(arena, io, pat, env, diag);
+        if (matches.len == 0) {
+            diagnosticPrint("zpq query: no files matched: {s}\n", .{pat});
+            return error.NoMatches;
         }
-    } else {
-        for (inputs_raw.items) |pat| {
-            const matches = try expandGlob(arena, io, pat, env, diag);
-            if (matches.len == 0) {
-                diagnosticPrint("zpq query: no files matched: {s}\n", .{pat});
-                return error.NoMatches;
-            }
-            for (matches) |m| try inputs_list.append(arena, m);
-        }
+        for (matches) |m| try inputs_list.append(arena, m);
     }
-    const inputs = inputs_list.items;
+    const inputs = if (sql) |b| b.inputs else inputs_list.items;
     if (options.collect_inputs) |list| if (mem_input_tbl == null) for (inputs) |p| try list.append(arena, p);
     if (options.refuse_output) |out| if (mem_input_tbl == null) for (inputs) |in| {
         if (std.mem.startsWith(u8, in, "s3://")) continue;
@@ -1256,8 +1154,8 @@ fn runParsedOnce(
             .inputs = inputs,
             .plan_source = plan_source,
             .replicated_join_limit = if (remote_join) engine_max_mem else null,
-            .remote_footers = if (remote_join and parsed_join != null) &memo.remote else null,
-            .remote_read_policies = if (remote_join and parsed_join != null) &memo.read_policies else null,
+            .remote_footers = if (sql) |b| b.remote_footers else null,
+            .remote_read_policies = if (sql) |b| b.remote_read_policies else null,
             .output = if (fmt == .parquet) engine_output orelse "-" else null,
             .typed_answer = fmt == .parquet,
             .text_output = if (fmt != .parquet and fmt != .arrow) .{ .format = print_format } else null,
@@ -1310,8 +1208,8 @@ fn runParsedOnce(
         .inputs = inputs,
         .plan_source = plan_source,
         .replicated_join_limit = if (remote_join) engine_max_mem else null,
-        .remote_footers = if (remote_join and parsed_join != null) &memo.remote else null,
-        .remote_read_policies = if (remote_join and parsed_join != null) &memo.read_policies else null,
+        .remote_footers = if (sql) |b| b.remote_footers else null,
+        .remote_read_policies = if (sql) |b| b.remote_read_policies else null,
         .output = if (fmt == .parquet) engine_output orelse "-" else null,
         .output_fd = if (fmt == .parquet) (if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd) else null,
         .stage_timestamps = options.stage_timestamps,
@@ -1353,7 +1251,6 @@ fn runParsedOnce(
         .profiler = profiler,
     };
     ctx.exit_after = options.exit_after;
-    may_retry.* = engine.sql_open.mayRetry(if (to_stdout) .shared else .own, query_args.kind());
     const started = nowMonoNs();
     var rows: usize = 0;
     var stats: SummaryStats = .{};

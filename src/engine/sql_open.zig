@@ -1,6 +1,16 @@
-//! Opening a SQL query's tables, for the CLI, the service and libzpq alike.
+//! Opening a SQL query's tables, for the CLI, the service and libzpq alike: bind the query to its tables' footers, list
+//! its inputs, and run it; bind and run it again when a join's build repeats a key or an S3 table changes under it.
 const std = @import("std");
+const zpq = @import("../zpq.zig");
 const bound_plan = @import("bound_plan.zig");
+const syntax_plan = @import("syntax_plan.zig");
+const types = @import("types.zig");
+const mem_stage = @import("mem_stage.zig");
+const frontend = zpq.frontend;
+const JoinSchemas = frontend.JoinSchemas;
+const sql_parser = zpq.core.expr.sql_parser;
+const parseJoin = sql_parser.parseSqlJoinPlanRoot;
+const Diag = zpq.core.diag.Diag;
 
 /// Where an attempt at a query writes its answer. Every caller must say: a query that failed is run again only when
 /// nothing the failed attempt wrote can have reached anyone.
@@ -16,6 +26,131 @@ pub const Output = enum {
 /// its reads are done.
 pub fn mayRetry(output: Output, kind: bound_plan.Kind) bool {
     return output == .own or kind != .rows;
+}
+
+/// What only the CLI has: tables staged in memory by earlier stages of the same query.
+pub const Staged = struct {
+    store: *mem_stage.Store,
+    threads: usize,
+    /// `--explain` reads every table from a file.
+    explain: bool,
+};
+
+pub const Open = struct {
+    /// With the query's `diag`, which a retry clears.
+    ctx: types.Context,
+    /// The query's arena: its parse, its listings and its read policies, which outlive a retry.
+    arena: std.mem.Allocator,
+    sql: []const u8,
+    /// A plan a stage rule built: nothing to parse.
+    prebuilt: ?*const sql_parser.ParsedQuery = null,
+    admit: sql_parser.Admit,
+    /// What the binder may hold of the footer reads it keeps for the scan; null: `QueryArgs`'s default.
+    max_memory: ?usize,
+    /// The caller's own row limit (the CLI's `--limit`), which a SQL LIMIT may not repeat.
+    limit: ?usize = null,
+    output: Output,
+    staged: ?Staged = null,
+};
+
+/// A query bound to its tables, for one attempt.
+pub const Bound = struct {
+    pq: sql_parser.ParsedQuery,
+    plan_source: bound_plan.Source,
+    /// The files the query reads, or the name of the staged table it reads in memory (`mem_table`).
+    inputs: []const []const u8,
+    mem_table: ?*mem_stage.MemTable,
+    /// The binder read an S3 footer: a join's build may be replicated (`QueryArgs.replicated_join_limit`).
+    remote_join: bool,
+    /// The binder's footers and read policies, for `QueryArgs`, when the query joins and read S3.
+    remote_footers: ?*const types.RemoteFooters,
+    remote_read_policies: ?*const types.RemoteReadPolicies,
+};
+
+/// Binds the query and hands it to `exec`, as often as it takes: a join whose build repeats its key is bound once more
+/// with the other table as its probe, an object that refuses `If-Match` once more without it (once per object), and a
+/// join whose S3 table changed once more from fresh footers. A second change is `InputChanged`.
+pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype) anyerror!R {
+    const diag = open.ctx.diag.?;
+    var memo: frontend.JoinMemo = .{};
+    var root: ?[]const u8 = null;
+    var prior: Diag = .{};
+    var rebound = false;
+    while (true) : (diag.* = .{}) {
+        var join: ?zpq.core.expr.syntax.Join = null;
+        const err = attempt: {
+            const bound = bind(open, &memo, root) catch |err| break :attempt err;
+            join = bound.pq.syntax.?.join;
+            if (exec(caller, bound)) |r| return r else |err| {
+                if (mayRetry(open.output, bound.plan_source.kind)) break :attempt err;
+                return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
+            }
+        };
+        switch (err) {
+            error.DuplicateBuildKey => {
+                if (root != null) return error.JoinNonUnique;
+                root = frontend.retryJoinRoot(join orelse return err, diag.input) orelse return err;
+                prior = diag.*;
+            },
+            error.UnsupportedJoin => {
+                if (root == null) return err;
+                diag.* = prior;
+                return error.DuplicateBuildKey;
+            },
+            // An object now bypasses its memoized footer; the parse stands until a fresh open shows it changed.
+            error.S3IfMatchRejected => root = null,
+            error.AlignedJoinSnapshotChanged => {
+                if (rebound) return error.InputChanged;
+                rebound = true;
+                memo.remote = .empty;
+                root = null;
+            },
+            else => return err,
+        }
+    }
+}
+
+fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {
+    const ctx = open.ctx;
+    var schemas: JoinSchemas = .{
+        .arena = open.arena,
+        .io = ctx.io,
+        .env = ctx.env,
+        .diag = ctx.diag,
+        .local = .{ .arena = open.arena, .pin_remote = true, .ctx = ctx, .max_memory = open.max_memory },
+        .staged = open.staged,
+    };
+    schemas.restore(memo);
+    defer schemas.save(memo);
+    defer schemas.deinit();
+    const js: sql_parser.Schemas = .{ .ctx = &schemas, .footer = JoinSchemas.footer, .prefetch = JoinSchemas.prefetch };
+    const pq = if (open.prebuilt) |plan| plan.* else (try parseJoin(open.arena, open.sql, js, root, open.admit)) orelse
+        try sql_parser.parseSqlPlanWith(open.arena, open.sql, open.admit);
+    const name = pq.table_name;
+    if (open.limit != null and pq.result_order.limit != null) {
+        frontend.diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
+        return error.BadArgs;
+    }
+    const joins = pq.syntax.?.join != null;
+    var mem_table: ?*mem_stage.MemTable = null;
+    if (open.staged) |st| if (st.store.get(name)) |tbl| {
+        if (joins or st.explain) _ = try st.store.materializeToDisk(ctx.io, name, st.threads) else mem_table = tbl;
+    };
+    const inputs = if (mem_table != null) try open.arena.dupe([]const u8, &.{name}) else try schemas.listing(name);
+    if (inputs.len == 0) {
+        frontend.noSqlMatches(name);
+        return error.NoMatches;
+    }
+    const remote = joins and schemas.local.remote_seen;
+    return .{
+        .pq = pq,
+        .plan_source = syntax_plan.source(pq.syntax.?),
+        .inputs = inputs,
+        .mem_table = mem_table,
+        .remote_join = schemas.local.remote_seen,
+        .remote_footers = if (remote) &memo.remote else null,
+        .remote_read_policies = if (remote) &memo.read_policies else null,
+    };
 }
 
 test "retry_refused_after_publish" {

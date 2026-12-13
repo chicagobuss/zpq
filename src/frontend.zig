@@ -74,6 +74,8 @@ pub const JoinSchemas = struct {
     local: zpq.engine.join.LocalSchemas,
     /// Each S3 pattern's listing, error included, so a glob is listed once per query and its diagnostic printed once.
     listed: std.StringHashMapUnmanaged(anyerror![][]const u8) = .empty,
+    /// The CLI's tables staged in memory: one a join names is written to its file before its footer is read.
+    staged: ?zpq.engine.sql_open.Staged = null,
 
     /// What `expandGlob` says of `pattern`; an S3 pattern is listed the first time only. The listing names objects and
     /// nothing else (no ETag or size is kept), and the engine opens each one itself, so there is no check to carry.
@@ -107,6 +109,7 @@ pub const JoinSchemas = struct {
 
     pub fn footer(raw: *const anyopaque, path: []const u8) anyerror!*const zpq.core.schema.FileMetaData {
         const self: *JoinSchemas = @ptrCast(@alignCast(@constCast(raw)));
+        if (self.staged) |st| _ = try st.store.materializeToDisk(self.io, path, st.threads);
         const files = try self.listing(path);
         if (files.len == 0) {
             noSqlMatches(path);
@@ -269,7 +272,7 @@ test "frontend: an S3 refusal prints the request, status, code and message once"
     try std.testing.expectEqualStrings("zpq query: GET s3://bkt/key: 404 NoSuchKey: The specified key does not exist.\n", Capture.bytes[0..Capture.len]);
 }
 
-fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
+pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
     const report = diagnostic_fn orelse return std.debug.print(fmt, args);
     var buf: [16 * 1024]u8 = undefined;
     report(std.fmt.bufPrint(&buf, fmt, args) catch return);

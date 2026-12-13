@@ -30,6 +30,8 @@ pub const window = @import("engine/window.zig");
 pub const mem_stage = @import("engine/mem_stage.zig");
 /// Multi-stage SQL: the stage-rewrite dispatcher and the CTE, set-operation and window runners it hands to.
 pub const stages = @import("engine/stages.zig");
+/// The one place a SQL query's tables are opened, and its run repeated when one of them changes under it.
+pub const sql_open = @import("engine/sql_open.zig");
 pub const setops = @import("engine/setops.zig");
 pub const cte = @import("engine/cte.zig");
 pub const windows = @import("engine/windows.zig");

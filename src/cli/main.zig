@@ -836,12 +836,13 @@ fn runParsed(
     var rebound = false;
     while (true) {
         var retry: ?[]const u8 = null;
+        var may_retry = true;
         const err = retry_root: {
-            const first = if (runParsedOnce(init, options, diag, arena, null, &retry, &memo)) |_| return else |err| err;
-            if (first != error.DuplicateBuildKey or retry == null) break :retry_root first;
+            const first = if (runParsedOnce(init, options, diag, arena, null, &retry, &memo, &may_retry)) |_| return else |err| err;
+            if (first != error.DuplicateBuildKey or retry == null or !may_retry) break :retry_root first;
             const prior = diag.*;
             diag.* = .{};
-            runParsedOnce(init, options, diag, arena, retry.?, &retry, &memo) catch |second| {
+            runParsedOnce(init, options, diag, arena, retry.?, &retry, &memo, &may_retry) catch |second| {
                 if (second == error.DuplicateBuildKey) return error.JoinNonUnique;
                 if (second == error.UnsupportedJoin) {
                     diag.* = prior;
@@ -851,6 +852,7 @@ fn runParsed(
             };
             return;
         };
+        if (!may_retry) return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
         switch (err) {
             // At least one object now bypasses its memoized footer. Keep the parsed binder schema until a fresh
             // open shows that it changed. Each object can trigger this fallback only once.
@@ -874,6 +876,7 @@ fn runParsedOnce(
     root: ?[]const u8,
     retry: *?[]const u8,
     memo: *zpq.frontend.JoinMemo,
+    may_retry: *bool,
 ) !void {
     var parsed_join: ?zpq.core.expr.syntax.Join = null;
     errdefer if (parsed_join) |j| {
@@ -1350,6 +1353,7 @@ fn runParsedOnce(
         .profiler = profiler,
     };
     ctx.exit_after = options.exit_after;
+    may_retry.* = engine.sql_open.mayRetry(if (to_stdout) .shared else .own, query_args.kind());
     const started = nowMonoNs();
     var rows: usize = 0;
     var stats: SummaryStats = .{};

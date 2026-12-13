@@ -1018,3 +1018,48 @@ test "a column far out in a wide schema costs the columns a node reads, not the 
     prog.markColumns(root, &marks, true);
     try testing.expectEqualSlices(bool, &@as([8]bool, @splat(false)), &marks);
 }
+
+test "cannotFail proves fault-free expressions and predicates and refuses fallible ones" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try testFile(a);
+    const sql =
+        \\SELECT
+        \\  x * 2.5 + 1.0 AS f_ok,
+        \\  x / 0.0 AS f_div_ok,
+        \\  lower(s || t) AS s_ok,
+        \\  TRY_CAST(s AS DOUBLE) AS try_ok,
+        \\  c * 3000000000 + 1 AS i_ok,
+        \\  CASE WHEN a > 0 THEN x ELSE -x END AS case_ok,
+        \\  100 // a AS i_div_bad,
+        \\  x // 0.0 AS f_intdiv_bad,
+        \\  c + 1 AS i32_ovf_bad,
+        \\  c * 10000000000 AS i64_wide_ovf_bad,
+        \\  a * b AS i64_ovf_bad,
+        \\  CAST(s AS DOUBLE) AS cast_bad,
+        \\  abs(a) AS abs_bad
+        \\FROM 't'
+        \\WHERE lower(s) = 'ok' AND x * 2.0 > 1.0
+    ;
+    var built = try build(a, &file, sql);
+    // Before attach: tree walker answers.
+    for (built.select[0..6]) |item| try testing.expect(plan_facts.cannotFail(item.expr));
+    for (built.select[6..]) |item| try testing.expect(!plan_facts.cannotFail(item.expr));
+    try testing.expect(plan_facts.filterCannotFail(built.filter.?));
+    // After attach: program props answer identically.
+    built.builder.attach(built.prog);
+    for (built.select[0..6]) |item| try testing.expect(plan_facts.cannotFail(item.expr));
+    for (built.select[6..]) |item| try testing.expect(!plan_facts.cannotFail(item.expr));
+    try testing.expect(plan_facts.filterCannotFail(built.filter.?));
+
+    // A fallible WHERE expression is refused.
+    const bad_where = try build(a, &file, "SELECT a FROM 't' WHERE 100 // a > 1");
+    try testing.expect(!plan_facts.filterCannotFail(bad_where.filter.?));
+
+    // Flipping cannot_fail in the program fails the parity checker.
+    var roots: program.RowRoots = undefined;
+    var u = try unchecked(a, &file, "SELECT x * 2.5 AS v FROM 't'", &roots);
+    u.prog.props.items(.cannot_fail)[u.prog.roots[0].node] = false;
+    try expectMismatch(a, &file, &u, roots);
+}

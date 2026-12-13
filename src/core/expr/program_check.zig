@@ -73,6 +73,7 @@ pub const Walker = enum {
     collect_columns,
     append_columns,
     tiles_tree,
+    cannot_fail,
     /// The plans `FloatPlan`, `ExactPlan` and the exact tiles make of an aggregate argument: from its program, or,
     /// where the argument has none, by flattening its tree.
     float_plan,
@@ -351,6 +352,7 @@ const Checker = struct {
         self.expectEqual("exact", node, plan_facts.tree.exactTree(e.*), p.exact);
         self.expectEqual("float_safe", node, plan_facts.tree.floatTreeSafe(e.*), p.float_safe);
         self.expectEqual("tiles", node, plan_facts.tree.tilesTree(e.*), p.tiles);
+        self.expectEqual("cannot_fail", node, plan_facts.tree.cannotFail(e.*), p.cannot_fail);
 
         // The shape and the attribute the binder chose.
         const ops = prog.operands(node);
@@ -511,6 +513,7 @@ const Checker = struct {
         const n = prog.nodes[node];
         const p = prog.props.get(node);
         self.expectEqual("predicate kind", node, program.Kind.pred, p.kind);
+        self.expectEqual("predicate cannot_fail", node, plan_facts.tree.filterCannotFail(f.*), p.cannot_fail);
         const ops = prog.operands(node);
         switch (f.*) {
             .and_filter, .or_filter => |c| {

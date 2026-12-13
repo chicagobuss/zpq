@@ -30,6 +30,7 @@ const metadata = @import("../core/parquet/metadata.zig");
 const schema_tree = @import("../core/parquet/schema_tree.zig");
 const thrift = @import("../core/thrift.zig");
 const expr_agg = @import("../core/expr/agg.zig");
+const plan_facts = @import("../core/expr/plan_facts.zig");
 const filter_eval = @import("../core/filter/eval.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_selection = @import("../core/filter/selection.zig");
@@ -173,6 +174,7 @@ const sortCell = engine_rank.sortCell;
 const RowPos = engine_rank.RowPos;
 const TopRows = engine_rank.TopRows;
 const allPassthrough = engine_rank.allPassthrough;
+const rowCannotFail = engine_rank.rowCannotFail;
 const RankedRG = engine_rank.RankedRG;
 const rankRowGroups = engine_rank.rankRowGroups;
 const sortsAfter = engine_rank.sortsAfter;
@@ -1144,10 +1146,12 @@ fn printRows(
         // Without a LIMIT every row is kept and sorted, within half the memory budget (as decoded rows are).
         const keep = if (limit) |l| offset +| l else std.math.maxInt(usize);
         // With a LIMIT, row groups go most promising first, and one whose statistics cannot beat the heap's last row
-        // is passed over. Ties keep their input positions (`RowPos`), so the order read changes no answer. Only over
-        // bare columns: a computed output or key can fail on a row (`100 / id`), and passing over its group would
-        // answer where reading in order raises the error. Filter leaves compare a column with a literal and never fail.
-        const bounded = limit != null and !args.scan_all and allPassthrough(output_specs, proj.row_keys);
+        // is passed over. Ties keep their input positions (`RowPos`), so the order read changes no answer. Bare-column
+        // Top-N keeps its existing route; newly admitted computed or renamed queries also require safe predicates.
+        const filter_safe = if (filter_opt) |f| plan_facts.filterCannotFail(f) else true;
+        const safe = allPassthrough(output_specs, proj.row_keys) or
+            (filter_safe and rowCannotFail(output_specs, proj.row_keys));
+        const bounded = limit != null and !args.scan_all and safe;
         const items = if (limit != 0) try rankRowGroups(arena, opened.inputs, metas, proj.row_keys[0], bounded) else try arena.alloc(RankedRG, 0);
         for (items) |item| {
             const meta_i = &metas[item.file];
@@ -1161,7 +1165,8 @@ fn printRows(
         }
         // What the default decides, whatever the executor then chooses: the gather through keep 65,536, else the serial heap
         // (or `row_full`). The run replaces only the serial routes, where `row_auto` finds it measured to win.
-        const legacy_gather = gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
+        const legacy_gather = safe and
+            gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
         const run_eligible = limit != 0 and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys);
         const eligible = if (forced_run) run_eligible else legacy_gather;
         // A knob that names a route, or the switch off (`ZPQ_ROWS_RUN=0`), leaves the default's choice alone.

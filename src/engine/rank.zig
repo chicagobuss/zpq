@@ -28,6 +28,8 @@ const scan = @import("../core/scan.zig");
 const top_n = @import("../core/scan/top_n.zig");
 const core_memory = @import("../core/memory.zig");
 const filter_ast = @import("../core/filter/ast.zig");
+const expr_ast = @import("../core/expr/ast.zig");
+const plan_facts = @import("../core/expr/plan_facts.zig");
 
 pub const RowSortKey = engine_types.RowSortKey;
 
@@ -966,6 +968,100 @@ pub fn allPassthrough(specs: []const consumer.OutputCol, keys: []const RowSortKe
     for (specs) |spec| if (spec == .computed or spec.passthrough.name != null) return false;
     for (keys) |key| if (key.spec == .computed) return false;
     return true;
+}
+
+/// Whether no output column or sort key can raise an evaluation error on any row.
+pub fn rowCannotFail(specs: []const consumer.OutputCol, keys: []const RowSortKey) bool {
+    for (specs) |spec| if (spec == .computed and !plan_facts.cannotFail(spec.computed.expr)) return false;
+    for (keys) |key| if (key.spec == .computed and !plan_facts.cannotFail(key.spec.computed.expr)) return false;
+    return true;
+}
+
+fn flatExprSafe(meta: *const schema.FileMetaData, e: expr_ast.Expr) bool {
+    if (!plan_facts.cannotFail(e)) return false;
+    var walk = schema.LeafIterator.init(meta.schema.items);
+    var ci: usize = 0;
+    while (walk.next()) |leaf| : (ci += 1) if (leaf.max_rep > 0 and plan_facts.mentions(e, ci)) return false;
+    return true;
+}
+
+/// Index into `keys` when `spec` was already evaluated as sort key `ki` and can be taken losslessly from `SortCell`s.
+fn matchingKey(meta: *const schema.FileMetaData, spec: consumer.OutputCol, keys: []const RowSortKey) ?usize {
+    switch (spec) {
+        .passthrough => |pt| {
+            var walk: schema.LeafIterator = undefined;
+            const leaf = meta.leafAt(pt.ci, &walk) orelse return null;
+            if (leaf.element.type == .FLOAT or (pt.name == null and leaf.max_def > 1)) return null;
+            for (keys, 0..) |key, ki| if (key.spec == .passthrough and key.spec.passthrough.ci == pt.ci) return ki;
+        },
+        .computed => |c| for (keys, 0..) |key, ki| {
+            if (key.spec == .computed and c.expr.eql(key.spec.computed.expr)) return ki;
+        },
+    }
+    return null;
+}
+
+fn outputMaxDef(meta: *const schema.FileMetaData, spec: consumer.OutputCol) u32 {
+    var walk: schema.LeafIterator = undefined;
+    return switch (spec) {
+        .passthrough => |pt| if (meta.leafAt(pt.ci, &walk)) |l|
+            (if (pt.name != null) @intFromBool(l.max_def > 0) else @intCast(@max(0, l.max_def)))
+        else
+            0,
+        .computed => |c| @intFromBool(c.expr.mayBeNull()),
+    };
+}
+
+fn fillColFromWinners(
+    col: *consumer.OutputAggregator.ColumnBuf,
+    mem: *ReservedMem,
+    meta: *const schema.FileMetaData,
+    spec: consumer.OutputCol,
+    key: RowSortKey,
+    ki: usize,
+    winners: []const RankEntry,
+) !void {
+    const any_null = for (winners) |w| {
+        if (w.cells[ki] == .null) break true;
+    } else false;
+    const max_def = @max(outputMaxDef(meta, spec), @intFromBool(any_null));
+    switch (col.*) {
+        inline else => |*ob, tag| {
+            const T = @typeInfo(@TypeOf(ob.values.items)).pointer.child;
+            const vals = try mem.alloc(T, winners.len);
+            const defs: ?[]u32 = if (max_def > 0) try mem.alloc(u32, winners.len) else null;
+            var total: usize = 0;
+            if (T == []const u8) for (winners) |w| if (w.cells[ki] == .str) {
+                total += w.cells[ki].str.len;
+            };
+            const str_bytes: []u8 = if (total > 0) try mem.alloc(u8, total) else &.{};
+            var at: usize = 0;
+            for (winners, 0..) |w, k| {
+                const c = w.cells[ki];
+                if (defs) |d| d[k] = if (c == .null) 0 else max_def;
+                vals[k] = if (c == .null) (if (T == []const u8) "" else std.mem.zeroes(T)) else switch (tag) {
+                    .i32 => if (key.unsigned) @bitCast(@as(u32, @intCast(c.int))) else @intCast(c.int),
+                    .i64 => if (key.unsigned) @bitCast(@as(u64, @intCast(c.int))) else @intCast(c.int),
+                    .i128 => c.int,
+                    .boolean => c.int != 0,
+                    .f32 => @floatCast(c.float),
+                    .f64 => c.float,
+                    .string => if (c.str.len == 0) "" else blk: {
+                        @memcpy(str_bytes[at .. at + c.str.len], c.str);
+                        defer at += c.str.len;
+                        break :blk str_bytes[at .. at + c.str.len];
+                    },
+                };
+            }
+            ob.values = .initBuffer(vals);
+            ob.values.items.len = vals.len;
+            if (defs) |d| {
+                ob.def_levels = .initBuffer(d);
+                ob.def_levels.items.len = d.len;
+            }
+            ob.max_def = max_def;
+        },
+    }
 }
 
 /// A row group of the plain-row Top-N scan, and the best first key its statistics allow (`rowGroupBest`).
@@ -2114,9 +2210,8 @@ fn dictionaryKey(meta: *const schema.FileMetaData, key: RowSortKey, filter: ?fil
 }
 
 /// Whether the plain-row Top-N can rank in parallel and gather its winners (`RankShared`): a LIMIT keeping at most
-/// `max_gather_rows`, bare output columns and keys (a computed one can fail on a row, and passing over its row group
-/// would answer where reading it raises the error), flat outputs (read a slice at a time), and every input's bytes
-/// already in: a gated input releases a row group's bytes once read, and the gather reads winners' groups again.
+/// `max_gather_rows`, keys and outputs that cannot fail on any row over flat leaves, and every input's bytes already
+/// in: a gated input releases a row group's bytes once read, and the gather reads winners' groups again.
 pub fn gatherEligible(
     env: std.process.Environ,
     inputs: []const scan.Input,
@@ -2128,7 +2223,21 @@ pub fn gatherEligible(
 ) bool {
     const l = limit orelse return false;
     if (l == 0 or keep > max_gather_rows) return false;
-    return runEligible(env, inputs, meta, specs, keys);
+    if (envDisables(env, "ZPQ_TOPN_GATHER")) return false;
+    for (inputs) |in| if (in.gate != null) return false;
+    var walk: schema.LeafIterator = undefined;
+    for (keys) |key| switch (key.spec) {
+        .passthrough => |pt| if (meta.leafAt(pt.ci, &walk)) |leaf| if (leaf.max_rep > 0) return false,
+        .computed => |c| if (!flatExprSafe(meta, c.expr)) return false,
+    };
+    for (specs) |spec| switch (spec) {
+        .passthrough => |pt| {
+            if (pt.name != null) return false;
+            if (meta.leafAt(pt.ci, &walk)) |leaf| if (leaf.max_rep > 0) return false;
+        },
+        .computed => if (matchingKey(meta, spec, keys) == null) return false,
+    };
+    return true;
 }
 
 pub fn runEligible(
@@ -2435,6 +2544,7 @@ const RankRun = struct {
 
         var failed: ?*const RankWorker = null;
         for (r.workers) |*w| {
+            w.decode.deinit();
             t.core.decode_ns += w.timings.decode_ns;
             t.core.eval_ns += w.timings.eval_ns;
             t.core.rows_scanned += w.timings.rows_scanned;
@@ -2793,23 +2903,54 @@ pub fn rankAndGatherWithOffset(
     res.* = .{ .ledger = .{ .limit = topnLimit(ctx, args, inputs) } };
     // What it held at most, answered or declined: a declined run's draw is as much the query's as the answer's.
     defer if (args.profiler) |p| p.noteLedger(res.ledger.peak.load(.monotonic), res.ledger.limit);
-    var g: Gathered = .{
-        .out = consumer.initOutputAggregator(arena, &metas[0], specs) catch |e| return if (forced_run) null else e,
-        .mem = .{ .gpa = ctx.gpa, .res = res },
-    };
-    gatherInto(&g, ctx, arena, args, inputs, metas, filter, fetch, specs, keys, h, offset, items, t, forced_run, cap) catch |e| {
-        g.deinit();
-        if (forced_run) {
-            // Whatever the run met (a fault in a chunk it read, a refused reservation, a failed allocation), the serial
-            // heap answers, or raises its own first error in the order it reads: the run's reads cover that heap's, so
-            // a fault it would raise is one the run met. Nothing is printed, and nothing it drew is still held.
-            consumer.setDecodeFailure(null);
-            std.debug.assert(res.ledger.used.load(.monotonic) == 0);
-            return null;
-        }
-        return if (e == error.ExceededMemoryBudget or e == error.SortDeclined) null else e;
-    };
-    return g;
+    const saved = t.core;
+    var cur_cap = cap;
+    while (true) {
+        var g: Gathered = .{
+            .out = consumer.initOutputAggregator(arena, &metas[0], specs) catch |e| return if (forced_run) null else e,
+            .mem = .{ .gpa = ctx.gpa, .res = res },
+        };
+        gatherInto(
+            &g,
+            ctx,
+            arena,
+            args,
+            inputs,
+            metas,
+            filter,
+            fetch,
+            specs,
+            keys,
+            h,
+            offset,
+            items,
+            t,
+            forced_run,
+            cur_cap,
+        ) catch |e| {
+            g.deinit();
+            if (forced_run) {
+                consumer.setDecodeFailure(null);
+                std.debug.assert(res.ledger.used.load(.monotonic) == 0);
+                return null;
+            }
+            if (e == error.ExceededMemoryBudget or e == error.SortDeclined) {
+                t.core = saved;
+                consumer.setDecodeFailure(null);
+                std.debug.assert(res.ledger.used.load(.monotonic) == 0);
+                core_memory.trimHeap();
+                const auto_threads = system.discoverAvailableParallelism(ctx.env);
+                const asked = if (args.parallelism > 0) args.parallelism else auto_threads;
+                if (e == error.ExceededMemoryBudget and cur_cap == null and asked > 1) {
+                    cur_cap = 1;
+                    continue;
+                }
+                return null;
+            }
+            return e;
+        };
+        return g;
+    }
 }
 
 const WinnerSlot = struct { group: u32, row: u32 };
@@ -3021,8 +3162,25 @@ fn gatherInto(
     };
     if (winners.len == 0 and n_read == 0) return;
 
-    // Winners by place in the input, grouped by row group; `slots[k]` is winner k's group and row within it.
     const t_gather = nowMonoNs();
+    const need = try plan.alloc(usize, specs.len);
+    var n_need: usize = 0;
+    for (specs, 0..) |spec, ci| {
+        if (!forced_run) if (matchingKey(&metas[0], spec, keys)) |ki| {
+            try fillColFromWinners(&g.out.cols[ci], &g.mem, &metas[0], spec, keys[ki], ki, winners);
+            continue;
+        };
+        need[n_need] = ci;
+        n_need += 1;
+    }
+    if (n_need == 0) {
+        run.release();
+        g.out.num_rows = winners.len;
+        profile.record(prof, .project, t_gather, nowMonoNs(), profile.args(.{ winners.len, specs.len }));
+        return;
+    }
+
+    // Winners by place in the input, grouped by row group; `slots[k]` is winner k's group and row within it.
     var total_rgs: usize = 0;
     for (metas) |m| total_rgs += m.row_groups.items.len;
     const om: *ReservedMem = if (forced_run) &order else &g.mem;
@@ -3100,15 +3258,15 @@ fn gatherInto(
         order = .{ .gpa = gpa, .res = res };
     }
 
-    const tasks = try g.mem.alloc(GatherTask, built_groups.len * specs.len);
-    for (built_groups, 0..) |*grp, k| for (specs, g.out.cols, 0..) |spec, col, ci| {
-        tasks[k * specs.len + ci] = .{
+    const tasks = try g.mem.alloc(GatherTask, built_groups.len * n_need);
+    for (built_groups, 0..) |*grp, k| for (need[0..n_need], 0..) |ci, ti| {
+        tasks[k * n_need + ti] = .{
             .inputs = inputs,
             .metas = metas,
             .group = grp,
-            .ci = spec.passthrough.ci,
+            .ci = specs[ci].passthrough.ci,
             .options = .{ .fast_levels = args.fast_levels, .expand_limit = args.max_memory },
-            .buf = switch (col) {
+            .buf = switch (g.out.cols[ci]) {
                 inline else => |_, tag| @unionInit(consumer.OutputAggregator.ColumnBuf, @tagName(tag), .{}),
             },
             .mem = .{ .gpa = gpa, .res = res },
@@ -3130,10 +3288,10 @@ fn gatherInto(
 
     // The answer's columns, in rank order, borrowing the tasks' strings.
     if (winners.len > 0) {
-        for (g.out.cols, 0..) |*col, ci| switch (col.*) {
+        for (need[0..n_need], 0..) |ci, ti| switch (g.out.cols[ci]) {
             inline else => |*ob, tag| {
                 const T = @typeInfo(@TypeOf(ob.values.items)).pointer.child;
-                const first = &@field(tasks[ci].buf, @tagName(tag));
+                const first = &@field(tasks[ti].buf, @tagName(tag));
                 const vals = try g.mem.alloc(T, winners.len);
                 const defs: ?[]u32 = if (first.def_levels.capacity > 0) try g.mem.alloc(u32, winners.len) else null;
                 if (winners.len >= 16_384 and threads > 1) {
@@ -3144,8 +3302,8 @@ fn gatherInto(
                         slots: []const WinnerSlot,
                         vals: []T,
                         defs: ?[]u32,
-                        specs_len: usize,
-                        ci: usize,
+                        n_need: usize,
+                        ti: usize,
                         workers: usize,
                         cursor: *std.atomic.Value(usize),
                         fn exec(atask: *@This()) void {
@@ -3155,7 +3313,8 @@ fn gatherInto(
                                 const lo = atask.slots.len / atask.workers * wi + @min(wi, atask.slots.len % atask.workers);
                                 const hi = atask.slots.len / atask.workers * (wi + 1) + @min(wi + 1, atask.slots.len % atask.workers);
                                 for (atask.slots[lo..hi], lo..) |sl, k| {
-                                    const src = &@field(atask.tasks[sl.group * atask.specs_len + atask.ci].buf, @tagName(tag));
+                                    const idx = sl.group * atask.n_need + atask.ti;
+                                    const src = &@field(atask.tasks[idx].buf, @tagName(tag));
                                     atask.vals[k] = src.values.items[sl.row];
                                     if (atask.defs) |d| d[k] = src.def_levels.items[sl.row];
                                 }
@@ -3169,15 +3328,15 @@ fn gatherInto(
                         .slots = slots,
                         .vals = vals,
                         .defs = defs,
-                        .specs_len = specs.len,
-                        .ci = ci,
+                        .n_need = n_need,
+                        .ti = ti,
                         .workers = aw,
                         .cursor = &assemble_cursor,
                     };
                     runAll(AssembleTask, atasks, AssembleTask.exec);
                 } else {
                     for (slots, 0..) |s, k| {
-                        const src = &@field(tasks[s.group * specs.len + ci].buf, @tagName(tag));
+                        const src = &@field(tasks[s.group * n_need + ti].buf, @tagName(tag));
                         vals[k] = src.values.items[s.row];
                         if (defs) |d| d[k] = src.def_levels.items[s.row];
                     }

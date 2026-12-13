@@ -61,10 +61,10 @@ pub const Verdict = struct {
 };
 
 pub const walker_names = [_][]const u8{
-    "mentions",       "mark_set",    "exact_tree",
-    "float_safe",     "range",       "collect_columns",
-    "append_columns", "tiles_tree",  "float_plan",
-    "exact_plan",     "exact_tiles",
+    "mentions",       "mark_set",   "exact_tree",
+    "float_safe",     "range",      "collect_columns",
+    "append_columns", "tiles_tree", "cannot_fail",
+    "float_plan",     "exact_plan", "exact_tiles",
 };
 pub const deferral_names = [_][]const u8{ "late_projection", "join_residual", "join_float_key" };
 

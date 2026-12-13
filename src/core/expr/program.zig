@@ -145,6 +145,8 @@ pub const Props = struct {
     /// `exact_tiles.treeAdmits`: DECIMAL columns of 32 or 64 bits and literals under `+ - *` whose types the tiles'
     /// proof can follow.
     tiles: bool,
+    /// `plan_facts.cannotFail`: no flat row value can raise an evaluation error at this node or below it.
+    cannot_fail: bool,
     range: ?Range,
     /// The first column leaf in left-to-right order of an arithmetic tree, or `none`.
     first_col: u32,
@@ -931,6 +933,7 @@ pub const Builder = struct {
             .exact = false,
             .float_safe = false,
             .tiles = false,
+            .cannot_fail = false,
             .range = null,
             .first_col = none,
             .cols = 0,
@@ -957,6 +960,7 @@ pub const Builder = struct {
                     .dec => |d| std.math.cast(i64, d.unscaled) != null,
                     else => false,
                 };
+                p.cannot_fail = true;
                 p.cols = try self.internSet(&.{});
             },
             .col => |col| {
@@ -978,6 +982,7 @@ pub const Builder = struct {
                 p.float_safe = col.expr_type == .f64 and (col.physical_type == .FLOAT or col.physical_type == .DOUBLE);
                 p.tiles = col.expr_type == .dec and (col.physical_type == .INT32 or col.physical_type == .INT64) and
                     !col.unsigned_32 and !col.unsigned_64;
+                p.cannot_fail = col.physical_type != .INT96 and !col.unsigned_64;
                 p.first_col = std.math.cast(u32, col.col_idx) orelse none;
                 if (col.expr_type == .i64 and !col.unsigned_64) p.range = switch (col.physical_type) {
                     .BOOLEAN => .{ .lo = 0, .hi = 1, .column = true },
@@ -1010,6 +1015,13 @@ pub const Builder = struct {
                 p.int = if (b.op == .div or b.op == .concat) null else self.arithInt(c.a, c.b);
                 p.first_col = if (l.first_col != none) l.first_col else r.first_col;
                 p.range = binRange(b.op, node.kind, l.range, r.range);
+                p.cannot_fail = l.cannot_fail and r.cannot_fail and switch (node.kind) {
+                    .f64 => b.op != .intdiv and b.op != .concat,
+                    .str => b.op == .concat,
+                    .i64 => if (p.range) |rg| intRangeFits(b.int, rg) else false,
+                    .dec => decBinSafe(b.op, b.dec, l.dec, r.dec),
+                    .pred => false,
+                };
                 p.cols = try self.unionOf(&.{ c.a, c.b });
             },
             .call => |call| {
@@ -1060,6 +1072,14 @@ pub const Builder = struct {
                     .coalesce, .least, .greatest => self.branchInt(c.args),
                     else => null,
                 };
+                const a0 = if (c.args.len > 0) self.P(c.args[0]) else null;
+                p.cannot_fail = self.allSafe(c.args) and callCannotFail(
+                    call.func,
+                    call.lenient,
+                    node.kind == .dec,
+                    if (a0) |x| astType(x.kind) else null,
+                    if (a0) |x| x.temporal else null,
+                );
                 p.cols = try self.unionOf(c.args);
             },
             .case => |k| {
@@ -1092,9 +1112,13 @@ pub const Builder = struct {
                 p.float32 = mix.result();
                 p.involves_float = involves;
                 p.int = self.branchInt(try branchItems(c.args, whens, &self.scratch, self.tmp));
+                p.cannot_fail = node.kind != .dec and self.allSafe(c.args);
                 p.cols = try self.unionOf(c.args);
             },
-            .set => p.cols = try self.unionOf(c.args),
+            .set => {
+                p.cannot_fail = self.allSafe(c.args);
+                p.cols = try self.unionOf(c.args);
+            },
             .leaf => |leaf| {
                 const Add = struct {
                     b: *Builder,
@@ -1104,11 +1128,23 @@ pub const Builder = struct {
                 };
                 self.merge.clearRetainingCapacity();
                 try forEachLeafColumn(leaf, Add{ .b = self }, Add.add);
+                p.cannot_fail = leaf != .lookup;
                 p.cols = try self.mergedSet();
             },
-            .cmp => p.cols = try self.unionOf(&.{ c.a, c.b }),
+            .cmp => {
+                const lk = self.P(c.a).kind;
+                const rk = self.P(c.b).kind;
+                p.cannot_fail = self.allSafe(&.{ c.a, c.b }) and
+                    (lk == .f64 or rk == .f64 or (lk != .dec and rk != .dec));
+                p.cols = try self.unionOf(&.{ c.a, c.b });
+            },
         }
         return p;
+    }
+
+    fn allSafe(self: *const Builder, args: []const u32) bool {
+        for (args) |a| if (a != none and !self.P(a).cannot_fail) return false;
+        return true;
     }
 
     /// The branch values of a CASE (`then`s and ELSE), skipping the conditions.
@@ -1607,7 +1643,7 @@ fn tilesBin(b: BinAttr, l: ?ast.Dec, r: ?ast.Dec) bool {
 }
 
 /// The interval of `l op r` where both operands have one and the result stays in i64 (`group_dependencies.range`).
-fn binRange(op: ast.Op, kind: Kind, lr: ?Range, rr: ?Range) ?Range {
+pub fn binRange(op: ast.Op, kind: Kind, lr: ?Range, rr: ?Range) ?Range {
     if (kind != .i64) return null;
     const l = lr orelse return null;
     const r = rr orelse return null;
@@ -1622,6 +1658,43 @@ fn binRange(op: ast.Op, kind: Kind, lr: ?Range, rr: ?Range) ?Range {
     };
     if (bounds.lo < std.math.minInt(i64) or bounds.hi > std.math.maxInt(i64)) return null;
     return .{ .lo = bounds.lo, .hi = bounds.hi, .column = l.column or r.column };
+}
+
+pub fn intRangeFits(int_opt: ?ast.IntType, rg: Range) bool {
+    const t = int_opt orelse return true;
+    return switch (t) {
+        .i8, .i16, .i32, .u8, .u16, .u32 => rg.lo >= t.minValue() and rg.hi <= t.maxValue(),
+        .i64, .i128, .u64 => true,
+    };
+}
+
+pub fn decBinSafe(op: ast.Op, spec_opt: ?ast.Dec, l: ?ast.Dec, r: ?ast.Dec) bool {
+    const spec = spec_opt orelse return false;
+    const ls = l orelse return false;
+    const rs = r orelse return false;
+    const s = @max(ls.scale, rs.scale);
+    const digits = @as(u16, @max(ls.precision - ls.scale, rs.precision - rs.scale)) + s;
+    return switch (op) {
+        .add, .sub => spec.scale == s and digits + 1 <= spec.precision,
+        .mul => @as(u16, ls.scale) + rs.scale == spec.scale and @as(u16, ls.precision) + rs.precision <= spec.precision,
+        else => false,
+    };
+}
+
+pub fn callCannotFail(func: ast.Func, lenient: bool, is_dec: bool, a0: ?ast.Type, t0: ?ast.Temporal) bool {
+    return switch (func) {
+        .strlen, .length, .ascii, .strpos, .concat_ws, .upper, .lower, .trim, .ltrim, .rtrim, .substring => true,
+        .left, .right, .replace, .split_part, .regexp_replace, .regexp_extract, .regexp_matches, .str_test => true,
+        .sign, .sqrt, .math => true,
+        .coalesce, .least, .greatest => !is_dec,
+        .floor, .ceil, .trunc, .round => a0 != .dec,
+        .abs => a0 != .i64,
+        .cast_text => t0 != .ts_ms,
+        .cast_double => a0 != .str or lenient,
+        .cast_i64 => a0 == .i64 or lenient,
+        .cast_i8, .cast_i16, .cast_i32, .cast_dec => lenient,
+        else => false,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -171,7 +171,6 @@ const SortCell = engine_rank.SortCell;
 const sortCell = engine_rank.sortCell;
 const RowPos = engine_rank.RowPos;
 const TopRows = engine_rank.TopRows;
-const allPassthrough = engine_rank.allPassthrough;
 const RankedRG = engine_rank.RankedRG;
 const rankRowGroups = engine_rank.rankRowGroups;
 const sortsAfter = engine_rank.sortsAfter;

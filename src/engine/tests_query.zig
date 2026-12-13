@@ -171,7 +171,6 @@ const SortCell = engine_rank.SortCell;
 const sortCell = engine_rank.sortCell;
 const RowPos = engine_rank.RowPos;
 const TopRows = engine_rank.TopRows;
-const allPassthrough = engine_rank.allPassthrough;
 const RankedRG = engine_rank.RankedRG;
 const rankRowGroups = engine_rank.rankRowGroups;
 const sortsAfter = engine_rank.sortsAfter;
@@ -2919,4 +2918,157 @@ test "rank pilot does not prune an earlier row group whose best key equals a lat
             }
         }
     }
+}
+
+test "row gather ranks fault-free computed sort keys, reuses winner keys, and retries serially" {
+    const gpa = std.testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const FileSink = struct {
+        fd: local_fs.fd_t,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const sink: *@This() = @ptrCast(@alignCast(ctx));
+            try local_fs.writeAll(sink.fd, bytes);
+        }
+    };
+    const path = try std.fmt.allocPrint(a, "{s}/comp_keys.parquet", .{tmp.path});
+    const out_got = try std.fmt.allocPrint(a, "{s}/comp_got.jsonl", .{tmp.path});
+    const out_serial = try std.fmt.allocPrint(a, "{s}/comp_serial.jsonl", .{tmp.path});
+    {
+        const fd = try local_fs.createFile(path);
+        defer local_fs.close(fd);
+        var sink: FileSink = .{ .fd = fd };
+        var file = try consumer.AggregateFile.init(a, .{ .ctx = &sink, .write_fn = FileSink.write });
+        defer file.deinit();
+        const n_rgs: usize = 8;
+        const rg_rows: usize = 512;
+        const ids = try a.alloc(i64, rg_rows);
+        const ks = try a.alloc(i64, rg_rows);
+        const xs = try a.alloc(f64, rg_rows);
+        const ys = try a.alloc(f64, rg_rows);
+        const x_defs = try a.alloc(u32, rg_rows);
+        const ss = try a.alloc([]const u8, rg_rows);
+        const s_defs = try a.alloc(u32, rg_rows);
+        const cols = [_]@import("../core/expr/agg.zig").OutputCol{
+            .{ .name = "id", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = ids } } },
+            .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = ks } } },
+            .{
+                .name = "x",
+                .parquet_type = .DOUBLE,
+                .nullable = true,
+                .col = .{ .f64 = .{ .values = xs, .def_levels = x_defs, .max_def = 1 } },
+            },
+            .{ .name = "y", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = ys } } },
+            .{
+                .name = "s",
+                .parquet_type = .BYTE_ARRAY,
+                .nullable = true,
+                .logical_type = .STRING,
+                .col = .{ .string = .{ .values = ss, .def_levels = s_defs, .max_def = 1 } },
+            },
+        };
+        for (0..n_rgs) |rg| {
+            for (0..rg_rows) |i| {
+                const row: i64 = @intCast(rg * rg_rows + i);
+                ids[i] = row;
+                ks[i] = if (rg == 5 and i == 17) 0 else @intCast((i % 23) + 1);
+                x_defs[i] = @intFromBool(i % 19 != 0);
+                xs[i] = switch (i % 17) {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => std.math.nan(f64),
+                    3 => -std.math.nan(f64),
+                    else => @as(f64, @floatFromInt(@as(i64, @intCast(i % 29)) - 14)) * 0.5,
+                };
+                ys[i] = if (i % 5 == 0) -1.0 else 2.0;
+                s_defs[i] = @intFromBool(i % 23 != 0);
+                ss[i] = try std.fmt.allocPrint(a, " Item_{d:0>2}_{c} ", .{
+                    (rg * 7 + i) % 37,
+                    @as(u8, if (i % 2 == 0) 'A' else 'z'),
+                });
+            }
+            try file.append(&cols, rg_rows, .SNAPPY, .{}, .{ .workers = 1 });
+        }
+        _ = try file.finish(&cols);
+    }
+
+    const serial_env_lines = [_:null]?[*:0]const u8{ "ZPQ_TOPN_GATHER=0", "ZPQ_ROWS_RUN=0" };
+    const serial_env: std.process.Environ = .{ .block = .{ .slice = &serial_env_lines } };
+    const inputs = [_][]const u8{path};
+
+    const f_desc = [_]expr_ast.RowKey{.{ .expr = "x * y", .descending = true }};
+    const f_asc_nf = [_]expr_ast.RowKey{.{ .expr = "x * y", .descending = false, .nulls_first = true }};
+    const s_asc = [_]expr_ast.RowKey{.{ .expr = "lower(trim(s))", .descending = false }};
+    const multi_keys = [_]expr_ast.RowKey{
+        .{ .expr = "lower(trim(s))", .descending = false },
+        .{ .expr = "x * y", .descending = true },
+    };
+    const Case = struct { select: []const u8, keys: []const expr_ast.RowKey, limit: usize, offset: usize };
+    const cases = [_]Case{
+        // Computed key reused as output (+ bare passthrough id), with -0.0, NaN, NULL, ties and OFFSET.
+        .{ .select = "id, x * y AS v", .keys = &f_desc, .limit = 25, .offset = 0 },
+        .{ .select = "id, x * y AS v", .keys = &f_asc_nf, .limit = 25, .offset = 10 },
+        // String computed key reused as output, key-only output (zero GatherTasks), and non-selected computed key.
+        .{ .select = "id, lower(trim(s)) AS ls", .keys = &s_asc, .limit = 30, .offset = 5 },
+        .{ .select = "lower(trim(s)) AS ls", .keys = &s_asc, .limit = 20, .offset = 0 },
+        .{ .select = "id, s", .keys = &multi_keys, .limit = 30, .offset = 7 },
+    };
+    for (cases) |tc| {
+        const topn: TopnCase = .{
+            .inputs = &inputs,
+            .select = tc.select,
+            .keys = tc.keys,
+            .limit = tc.limit,
+            .offset = tc.offset,
+        };
+        for ([_]usize{ 1, 4, 16 }) |jobs| {
+            const serial = try topnMeasured(gpa, serial_env, topn, jobs, out_serial);
+            defer if (serial.out) |buf| gpa.free(buf);
+            const got = try topnMeasured(gpa, .empty, topn, jobs, out_got);
+            defer if (got.out) |buf| gpa.free(buf);
+            try std.testing.expect(serial.err == null);
+            try std.testing.expect(got.err == null);
+            try std.testing.expectEqual(@as(usize, 0), got.leaked);
+            try std.testing.expect(serial.paths.has(.row_heap));
+            try std.testing.expect(got.paths.has(.row_gather));
+            try std.testing.expectEqualStrings(serial.out.?, got.out.?);
+        }
+    }
+
+    // A fallible sort key (`100 // k` where RG 5 holds k = 0) stays off `row_gather` and raises `DivisionByZero`.
+    const bad_keys = [_]expr_ast.RowKey{.{ .expr = "100 // k", .descending = true }};
+    const bad_case: TopnCase = .{ .inputs = &inputs, .select = "id", .keys = &bad_keys, .limit = 5 };
+    for ([_]usize{ 1, 16 }) |jobs| {
+        const got = try topnMeasured(gpa, .empty, bad_case, jobs, out_got);
+        defer if (got.out) |buf| gpa.free(buf);
+        try std.testing.expect(!got.paths.has(.row_gather));
+        try std.testing.expectEqual(@as(?anyerror, error.DivisionByZero), got.err);
+    }
+
+    // Tight memory budgets: the serial retry keeps the least working `--max-memory` equal across -j1, -j4 and -j16.
+    var least_by_j: [3]usize = undefined;
+    for ([_]usize{ 1, 4, 16 }, 0..) |jobs, ji| {
+        var lo: usize = 64 << 10;
+        var hi: usize = 8 << 20;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const tight: TopnCase = .{
+                .inputs = &inputs,
+                .max_memory = mid,
+                .select = "id, lower(trim(s)) AS ls",
+                .keys = &s_asc,
+                .limit = 15,
+            };
+            const r = try topnMeasured(gpa, .empty, tight, jobs, out_got);
+            defer if (r.out) |buf| gpa.free(buf);
+            if (r.err == null) hi = mid else lo = mid + 1;
+        }
+        least_by_j[ji] = lo;
+    }
+    try std.testing.expectEqual(least_by_j[0], least_by_j[1]);
+    try std.testing.expectEqual(least_by_j[0], least_by_j[2]);
 }

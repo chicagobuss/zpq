@@ -68,6 +68,29 @@ pub fn tilesTree(e: Expr) bool {
     return tree.tilesTree(e);
 }
 
+/// Whether evaluating `e` over flat decoded columns can never raise a data error.
+pub fn cannotFail(e: Expr) bool {
+    if (e.ref()) |r| {
+        check.answered(.cannot_fail);
+        return r.program.prop(.cannot_fail, r.node);
+    }
+    check.fallback(e, .cannot_fail);
+    return tree.cannotFail(e);
+}
+
+/// Whether evaluating predicate `f` over flat decoded columns can never raise a data error.
+pub fn filterCannotFail(f: filter_ast.Filter) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |c| for (c.children) |child| {
+            if (!filterCannotFail(child)) break false;
+        } else true,
+        .expr => |x| ast.Type.promote(x.left.typeOf(), x.right.typeOf()) != .dec and
+            cannotFail(x.left.*) and cannotFail(x.right.*),
+        .lookup => false,
+        else => true,
+    };
+}
+
 /// The program a plan of kind `walker` (`float_plan`, `exact_plan`, `exact_tiles`) is made from: the one `e` is tied
 /// to. Null where the plan flattens the tree: `e` has no program, which is a gap the check counts, or the reference is
 /// asked for (`Program.tree_plans`), which is not. A leaf is tied to nothing and a plan of one reads its tree.
@@ -239,6 +262,62 @@ pub const tree = struct {
         };
     }
 
+    pub fn cannotFail(e: Expr) bool {
+        return switch (e) {
+            .literal => true,
+            .col_ref => |c| c.physical_type != .INT96 and !c.unsigned_64,
+            .binop => |b| tree.cannotFail(b.left.*) and tree.cannotFail(b.right.*) and switch (b.result_type) {
+                .f64 => b.op != .intdiv and b.op != .concat,
+                .str => b.op == .concat,
+                .i64 => if (tree.intRange(e)) |rg| program.intRangeFits(b.int, rg) else false,
+                .dec => program.decBinSafe(b.op, b.dec, b.left.decSpec(), b.right.decSpec()),
+            },
+            .call => |c| blk: {
+                for (c.args) |a| if (!tree.cannotFail(a.*)) break :blk false;
+                const a0 = if (c.args.len > 0) c.args[0].typeOf() else null;
+                const t0 = if (c.args.len > 0) c.args[0].temporal() else null;
+                break :blk program.callCannotFail(c.func, c.lenient, c.result_type == .dec, a0, t0);
+            },
+            .case_ => |c| c.result_type != .dec and (if (c.else_) |o| tree.cannotFail(o.*) else true) and
+                for (c.whens) |w| {
+                    const bad_then = if (w.then) |t| !tree.cannotFail(t.*) else false;
+                    if (!tree.filterCannotFail(w.cond) or bad_then) break false;
+                } else true,
+        };
+    }
+
+    pub fn filterCannotFail(f: filter_ast.Filter) bool {
+        return switch (f) {
+            .and_filter, .or_filter => |c| for (c.children) |child| {
+                if (!tree.filterCannotFail(child)) break false;
+            } else true,
+            .expr => |x| ast.Type.promote(x.left.typeOf(), x.right.typeOf()) != .dec and
+                tree.cannotFail(x.left.*) and tree.cannotFail(x.right.*),
+            .lookup => false,
+            else => true,
+        };
+    }
+
+    fn intRange(e: Expr) ?program.Range {
+        return switch (e) {
+            .literal => |l| if (l == .i64) .{ .lo = l.i64, .hi = l.i64 } else null,
+            .col_ref => |c| if (c.expr_type != .i64 or c.unsigned_64) null else switch (c.physical_type) {
+                .BOOLEAN => .{ .lo = 0, .hi = 1, .column = true },
+                .INT32 => if (c.unsigned_32)
+                    .{ .lo = 0, .hi = std.math.maxInt(u32), .column = true }
+                else
+                    .{ .lo = std.math.minInt(i32), .hi = std.math.maxInt(i32), .column = true },
+                .INT64 => .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64), .column = true },
+                else => null,
+            },
+            .binop => |b| blk: {
+                const k: program.Kind = if (b.result_type == .i64) .i64 else .f64;
+                break :blk program.binRange(b.op, k, tree.intRange(b.left.*), tree.intRange(b.right.*));
+            },
+            else => null,
+        };
+    }
+
     pub fn firstColumn(e: Expr, keys: []const Expr) ?usize {
         return switch (e) {
             .col_ref => |c| keyOf(c.col_idx, keys),
@@ -250,36 +329,11 @@ pub const tree = struct {
     pub fn range(e: Expr, keys: []const Expr) ?program.Range {
         return switch (e) {
             .literal => |l| if (l == .i64) .{ .lo = l.i64, .hi = l.i64 } else null,
-            .col_ref => |c| blk: {
-                if (c.expr_type != .i64 or c.unsigned_64 or tree.firstColumn(e, keys) == null) break :blk null;
-                break :blk switch (c.physical_type) {
-                    .BOOLEAN => .{ .lo = 0, .hi = 1, .column = true },
-                    .INT32 => if (c.unsigned_32)
-                        .{ .lo = 0, .hi = std.math.maxInt(u32), .column = true }
-                    else
-                        .{ .lo = std.math.minInt(i32), .hi = std.math.maxInt(i32), .column = true },
-                    .INT64 => .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64), .column = true },
-                    else => null,
-                };
-            },
+            .col_ref => if (tree.firstColumn(e, keys) != null) tree.intRange(e) else null,
             .binop => |b| blk: {
-                if (b.result_type != .i64) break :blk null;
-                const l = tree.range(b.left.*, keys) orelse break :blk null;
-                const r = tree.range(b.right.*, keys) orelse break :blk null;
-                // Every child fits i64. Its endpoint products fit i128, including minInt(i64) squared.
-                const bounds: program.Range = switch (b.op) {
-                    .add => .{ .lo = l.lo + r.lo, .hi = l.hi + r.hi },
-                    .sub => .{ .lo = l.lo - r.hi, .hi = l.hi - r.lo },
-                    .mul => .{
-                        .lo = @min(l.lo * r.lo, l.lo * r.hi, l.hi * r.lo, l.hi * r.hi),
-                        .hi = @max(l.lo * r.lo, l.lo * r.hi, l.hi * r.lo, l.hi * r.hi),
-                    },
-                    else => break :blk null,
-                };
-                if (bounds.lo < std.math.minInt(i64) or bounds.hi > std.math.maxInt(i64)) break :blk null;
-                break :blk .{ .lo = bounds.lo, .hi = bounds.hi, .column = l.column or r.column };
+                const k: program.Kind = if (b.result_type == .i64) .i64 else .f64;
+                break :blk program.binRange(b.op, k, tree.range(b.left.*, keys), tree.range(b.right.*, keys));
             },
-            // Calls, CASE, division and non-integer lanes need separate determinism/fault proofs.
             else => null,
         };
     }

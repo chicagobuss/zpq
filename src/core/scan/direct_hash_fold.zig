@@ -47,6 +47,7 @@ const BoundOutputColumn = types.BoundOutputColumn;
 const GroupColType = types.GroupColType;
 const plan_types = @import("plan_types.zig");
 const ScanPlan = plan_types.ScanPlan;
+const FoldDecline = plan_types.FoldDecline;
 const record_workers = @import("record_workers.zig");
 const ScanWorker = @import("worker_contracts.zig").Worker;
 const scan_binding = @import("binding.zig");
@@ -3254,7 +3255,7 @@ fn runCharged(
 pub const AutoDecision = struct {
     use_direct: bool,
     incumbent: []const u8 = "unknown",
-    reason: []const u8,
+    reason: FoldDecline,
     fast_mode: FastMode = .none,
     is_f64: bool = false,
     rows: u64 = 0,
@@ -3792,7 +3793,7 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
         .{
             d.incumbent,
             d.use_direct,
-            d.reason,
+            @tagName(d.reason),
             @tagName(d.fast_mode),
             d.is_f64,
             d.rows,
@@ -3862,7 +3863,7 @@ pub fn selectForAuto(
 
     var dec: AutoDecision = .{
         .use_direct = false,
-        .reason = "not_admitted",
+        .reason = .not_admitted,
         .rg_count = work.len,
         .ndv_hi = if (ndv_stat) |s| s.hi else null,
         .covered_rows = if (ndv_stat) |s| s.covered_rows else 0,
@@ -3900,7 +3901,7 @@ pub fn selectForAuto(
     const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
     dec.cache_bytes = incumbentCacheBytes(dec.is_f64, eff_workers);
     if (rowsFitCache(&layout, est_sel, eff_workers)) {
-        dec.reason = "rows_fit_cache";
+        dec.reason = .rows_fit_cache;
         return dec;
     }
     const state_workers = incumbentWorkers(dec.is_f64, eff_workers);
@@ -3921,7 +3922,7 @@ pub fn selectForAuto(
         @min(proven_groups, est_sel / state_workers);
     dec.incumbent_bytes = incumbent_groups *| incumbentGroupBytes(calls.len);
     if (dec.incumbent_bytes <= dec.cache_bytes) {
-        dec.reason = "incumbent_fits_cache";
+        dec.reason = .incumbent_fits_cache;
         return dec;
     }
 
@@ -3935,7 +3936,7 @@ pub fn selectForAuto(
     const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
     dec.est_live_peak = min_peak.peak;
     if (!peakFits(min_peak, avail, incumbent_state)) {
-        dec.reason = "insufficient_headroom";
+        dec.reason = .insufficient_headroom;
         return dec;
     }
 
@@ -3952,7 +3953,7 @@ pub fn selectForAuto(
         if (peakFits(worst, avail, incumbent_state)) {
             dec.est_live_peak = worst.peak;
             dec.use_direct = true;
-            dec.reason = "incumbent_exceeds_cache";
+            dec.reason = .incumbent_exceeds_cache;
             return dec;
         }
     }
@@ -3961,11 +3962,11 @@ pub fn selectForAuto(
     const stats = switch (try sampleFirstRg(gpa, ledger, args, metas, plan, work, keys_opt.?, &layout)) {
         .ok => |s| s,
         .budget => {
-            dec.reason = "sample_budget";
+            dec.reason = .sample_budget;
             return dec;
         },
         .unknown => {
-            dec.reason = "sample_unknown";
+            dec.reason = .sample_unknown;
             return dec;
         },
     };
@@ -3979,7 +3980,7 @@ pub fn selectForAuto(
     if (dense_active) {
         const resident = @as(f64, @floatFromInt(dec.cache_bytes)) / @as(f64, @floatFromInt(dec.incumbent_bytes));
         if (lg > resident) {
-            dec.reason = "dense_misses_less";
+            dec.reason = .dense_misses_less;
             return dec;
         }
     }
@@ -3994,7 +3995,7 @@ pub fn selectForAuto(
         const repeats: f64 = @floatFromInt(stats.sampled - stats.distinct);
         const expect = sampled * sampled * 1.25 / (2 * @as(f64, @floatFromInt(@max(1, est_sel))));
         if (repeats > expect + 3 * @sqrt(expect)) {
-            dec.reason = "spilled_keys_unfolded";
+            dec.reason = .spilled_keys_unfolded;
             return dec;
         }
     }
@@ -4006,12 +4007,12 @@ pub fn selectForAuto(
     });
     dec.est_live_peak = est_peak.peak;
     if (!peakFits(est_peak, avail, incumbent_state)) {
-        dec.reason = "insufficient_headroom";
+        dec.reason = .insufficient_headroom;
         return dec;
     }
 
     dec.use_direct = true;
-    dec.reason = "incumbent_exceeds_cache";
+    dec.reason = .incumbent_exceeds_cache;
     return dec;
 }
 
@@ -4595,7 +4596,7 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         dense: bool = false,
         stat: ndv.Stat,
         limit: usize = 512 << 20,
-        reason: []const u8,
+        reason: FoldDecline,
         sampled: usize,
     };
     const dense_stat: ndv.Stat = .{
@@ -4623,15 +4624,15 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     };
     const cases = [_]Case{
         // A 4,096-group dense domain (426 KB) stays resident in 1 MiB without sampling.
-        .{ .dense = true, .stat = dense_stat, .reason = "incumbent_fits_cache", .sampled = 0 },
+        .{ .dense = true, .stat = dense_stat, .reason = .incumbent_fits_cache, .sampled = 0 },
         // In 64 KiB it misses; every sampled key is new, so the local table would absorb nothing.
-        .{ .cpu = tight_cpu, .dense = true, .stat = dense_stat, .reason = "dense_misses_less", .sampled = 4096 },
-        .{ .stat = coded_stat, .reason = "incumbent_fits_cache", .sampled = 0 },
+        .{ .cpu = tight_cpu, .dense = true, .stat = dense_stat, .reason = .dense_misses_less, .sampled = 4096 },
+        .{ .stat = coded_stat, .reason = .incumbent_fits_cache, .sampled = 0 },
         // The same coded footers past a 64 KiB cache: the probing incumbent hands the query to the direct fold, on
         // footers alone, since even the worst-case peak fits and no sample could change the route.
-        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = "incumbent_exceeds_cache", .sampled = 0 },
-        .{ .stat = unknown_stat, .limit = 2 << 20, .reason = "insufficient_headroom", .sampled = 0 },
-        .{ .stat = unknown_stat, .limit = 1 << 30, .reason = "incumbent_exceeds_cache", .sampled = 0 },
+        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = .incumbent_exceeds_cache, .sampled = 0 },
+        .{ .stat = unknown_stat, .limit = 2 << 20, .reason = .insufficient_headroom, .sampled = 0 },
+        .{ .stat = unknown_stat, .limit = 1 << 30, .reason = .incumbent_exceeds_cache, .sampled = 0 },
     };
     for (cases) |c| {
         hw.test_cpu = c.cpu;
@@ -4655,8 +4656,8 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
             c.dense,
             4,
         );
-        try testing.expectEqualStrings(c.reason, dec.reason);
-        try testing.expectEqual(std.mem.eql(u8, c.reason, "incumbent_exceeds_cache"), dec.use_direct);
+        try testing.expectEqual(c.reason, dec.reason);
+        try testing.expectEqual(c.reason == .incumbent_exceeds_cache, dec.use_direct);
         try testing.expectEqual(c.sampled, dec.sample_rows);
         // Sampling draws on the ledger and gives every byte back.
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
@@ -4681,12 +4682,12 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
     const worst_table = worst -| worst_est.answer;
     // Only a plain table spends what `group_bytes` prices; a sketch's few cells keep the margin.
-    const Margin = struct { incumbent: ?u64, reason: []const u8, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
+    const Margin = struct { incumbent: ?u64, reason: FoldDecline, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
     for ([_]Margin{
-        .{ .incumbent = null, .reason = "insufficient_headroom" },
-        .{ .incumbent = worst_table, .reason = "insufficient_headroom" },
-        .{ .incumbent = worst_table + 1, .reason = "incumbent_exceeds_cache" },
-        .{ .incumbent = worst *| 1000, .reason = "insufficient_headroom", .strategy = .sketch },
+        .{ .incumbent = null, .reason = .insufficient_headroom },
+        .{ .incumbent = worst_table, .reason = .insufficient_headroom },
+        .{ .incumbent = worst_table + 1, .reason = .incumbent_exceeds_cache },
+        .{ .incumbent = worst *| 1000, .reason = .insufficient_headroom, .strategy = .sketch },
     }) |c| {
         var budget: core_memory.SharedBudget = .{ .limit = tight_limit };
         args.max_memory = budget.limit;
@@ -4695,7 +4696,7 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         with_incumbent.group_bytes = c.incumbent;
         with_incumbent.dispatch.strategy = c.strategy;
         const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, with_incumbent, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4);
-        try testing.expectEqualStrings(c.reason, dec.reason);
+        try testing.expectEqual(c.reason, dec.reason);
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     }
 }
@@ -7053,7 +7054,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
             try testing.expect(unsampled_serial > 169_000_000);
             if (limit == (512 << 20)) {
                 try testing.expect(dec.use_direct);
-                try testing.expectEqualStrings("incumbent_exceeds_cache", dec.reason);
+                try testing.expectEqual(.incumbent_exceeds_cache, dec.reason);
             }
 
             var run_budget: core_memory.SharedBudget = .{ .limit = limit };
@@ -7336,7 +7337,7 @@ test "W6/term(e): explainAggregate reports direct_hash_fold peak_bytes_estimate 
     });
     const f_tight = tight.direct_hash_fold orelse return error.TestUnexpectedResult;
     try testing.expect(!f_tight.admitted);
-    try testing.expectEqualStrings("insufficient_headroom", f_tight.reason);
+    try testing.expectEqual(.insufficient_headroom, f_tight.reason);
     try testing.expect(f_tight.peak_bytes_estimate > 0);
 }
 

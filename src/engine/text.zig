@@ -1076,7 +1076,7 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
     } else try writer.writeAll("null");
     if (a.direct_hash_fold) |f| {
         try writer.print(",\"direct_hash_fold\":{{\"admitted\":{},\"reason\":\"{s}\",\"peak_bytes_estimate\":{d},\"workers\":{d}}}", .{
-            f.admitted, f.reason, f.peak_bytes_estimate, f.workers,
+            f.admitted, @tagName(f.reason), f.peak_bytes_estimate, f.workers,
         });
     }
     // The paths the plan commits to before reading a row group (`path_registry`); the rest are chosen per row group
@@ -1252,7 +1252,7 @@ test "writeAggregateExplanationJson labels reservation_is_estimate, funded_worke
             },
             .direct_hash_fold = .{
                 .admitted = true,
-                .reason = "incumbent_exceeds_cache",
+                .reason = .incumbent_exceeds_cache,
                 .peak_bytes_estimate = 49620576,
                 .workers = 2,
             },

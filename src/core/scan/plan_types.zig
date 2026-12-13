@@ -173,9 +173,37 @@ pub const AggregateExplanation = struct {
     }
 };
 
+/// Why auto mode kept the incumbent; `incumbent_exceeds_cache` is why it did not.
+pub const FoldDecline = enum {
+    not_admitted,
+    rows_fit_cache,
+    incumbent_fits_cache,
+    insufficient_headroom,
+    incumbent_exceeds_cache,
+    sample_budget,
+    sample_unknown,
+    dense_misses_less,
+    spilled_keys_unfolded,
+
+    /// Whether a query no other route fits may still end on this fold, on one worker (`FastPath.direct_fold_headroom`).
+    /// A DOUBLE sum's last digits follow its route, so there only where nothing but memory kept the fold out.
+    pub fn armsLastResort(why: FoldDecline, is_f64: bool) bool {
+        return switch (why) {
+            .insufficient_headroom => true,
+            .rows_fit_cache,
+            .incumbent_fits_cache,
+            .sample_budget,
+            .dense_misses_less,
+            .spilled_keys_unfolded,
+            => !is_f64,
+            .not_admitted, .sample_unknown, .incumbent_exceeds_cache => false,
+        };
+    }
+};
+
 pub const DirectFoldExplain = struct {
     admitted: bool,
-    reason: []const u8,
+    reason: FoldDecline,
     peak_bytes_estimate: u64,
     workers: usize,
 };

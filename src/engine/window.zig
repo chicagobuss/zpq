@@ -589,6 +589,42 @@ fn i64Out(values: []const i64, def: ?[]const u32, nullable: bool) Out {
     };
 }
 
+/// A `lag` / `lead` default in a lane of type `T`: an integer in an i32 (when it fits), i64, f32 or f64 lane, a float in
+/// an f32 or f64 lane, a string in a string lane. Raised only when a row takes the default.
+fn defaultIn(comptime T: type, default: Default) error{WindowDefaultType}!T {
+    return switch (default) {
+        .null => unreachable,
+        .int => |v| switch (T) {
+            i32 => std.math.cast(i32, v) orelse error.WindowDefaultType,
+            i64 => v,
+            f32, f64 => @floatFromInt(v),
+            else => error.WindowDefaultType,
+        },
+        .float => |v| switch (T) {
+            f32, f64 => @floatCast(v),
+            else => error.WindowDefaultType,
+        },
+        .string => |v| if (T == []const u8) v else error.WindowDefaultType,
+    };
+}
+
+/// A `lag` / `lead` default the column's annotation refuses, before any row is read. The default is held in the
+/// column's INT32 or INT64 lane, which an 8- or 16-bit annotation does not fill (a default past its range would be
+/// written to the pass's file and fail to read back) and an unsigned one reads as the type's maximum when it is negative.
+fn checkDefault(t: Table, call: Call) !void {
+    const ci = try argOf(call);
+    if (call.default != .null) if (t.elems[ci].effectiveLogicalType()) |lt| {
+        if (lt == .DATE) return error.WindowDefaultType;
+        if (lt == .TIMESTAMP) return error.WindowTimestampDefault;
+    };
+    if (call.default == .int) {
+        if (column_mod.IntRange.of(t.elems[ci])) |range| {
+            if (call.default.int < range.min or call.default.int > range.max) return error.WindowDefaultType;
+        }
+        if (call.default.int < 0 and schema.isUnsignedInt(t.elems[ci])) return error.WindowDefaultType;
+    }
+}
+
 /// The rows `pick` names, in `c`'s lane: a negative pick is NULL, or `default` where one is given.
 fn gather(a: std.mem.Allocator, c: Column, pick: []const i64, default: Default) !Column {
     const n = pick.len;
@@ -607,36 +643,12 @@ fn gather(a: std.mem.Allocator, c: Column, pick: []const i64, default: Default) 
                     continue;
                 }
                 o.* = if (T == []const u8) "" else std.mem.zeroes(T);
-                switch (default) {
-                    .null => {
-                        d.* = 0;
-                        any_null = true;
-                    },
-                    .int => |v| {
-                        d.* = 1;
-                        o.* = switch (tag) {
-                            .i32 => std.math.cast(i32, v) orelse return error.WindowDefaultType,
-                            .i64 => v,
-                            .f32 => @floatFromInt(v),
-                            .f64 => @floatFromInt(v),
-                            else => return error.WindowDefaultType,
-                        };
-                    },
-                    .float => |v| {
-                        d.* = 1;
-                        o.* = switch (tag) {
-                            .f32 => @floatCast(v),
-                            .f64 => v,
-                            else => return error.WindowDefaultType,
-                        };
-                    },
-                    .string => |v| {
-                        d.* = 1;
-                        o.* = switch (tag) {
-                            .string => v,
-                            else => return error.WindowDefaultType,
-                        };
-                    },
+                if (default == .null) {
+                    d.* = 0;
+                    any_null = true;
+                } else {
+                    d.* = 1;
+                    o.* = try defaultIn(T, default);
                 }
             }
             return @unionInit(Column, @tagName(tag), .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = any_null });
@@ -674,19 +686,7 @@ fn compute(a: std.mem.Allocator, t: Table, r: Runs, spec: Spec, call: Call) !Out
         },
         .lag, .lead => {
             const ci = try argOf(call);
-            // The default is held in the column's INT32 or INT64 lane, which an 8- or 16-bit annotation does not fill (a
-            // default past its range would be written to the pass's file and fail to read back) and an unsigned one reads
-            // as the type's maximum when it is negative.
-            if (call.default != .null) if (t.elems[ci].effectiveLogicalType()) |lt| {
-                if (lt == .DATE) return error.WindowDefaultType;
-                if (lt == .TIMESTAMP) return error.WindowTimestampDefault;
-            };
-            if (call.default == .int) {
-                if (column_mod.IntRange.of(t.elems[ci])) |range| {
-                    if (call.default.int < range.min or call.default.int > range.max) return error.WindowDefaultType;
-                }
-                if (call.default.int < 0 and schema.isUnsignedInt(t.elems[ci])) return error.WindowDefaultType;
-            }
+            try checkDefault(t, call);
             const pick = try a.alloc(i64, n);
             for (pick, 0..) |*p, i| {
                 const row: i64 = @intCast(i);
@@ -1401,41 +1401,118 @@ const Place = struct {
     }
 };
 
-/// Whether `evalFused` computes every call: each is a rank call.
-fn fusable(calls: []const Call) bool {
+/// Whether `evalFused` computes every call: rank calls, and `lag` / `lead` whose default the column's lane takes. A
+/// default it does not take is an error only where a row uses it, which the general route finds row by row.
+fn fusable(t: Table, calls: []const Call) bool {
     for (calls) |c| switch (c.func) {
         .row_number, .rank, .dense_rank => {},
+        .lag, .lead => {
+            const ci = c.arg orelse return false;
+            if (c.default == .null) continue;
+            switch (t.cols[ci]) {
+                inline else => |x| {
+                    _ = defaultIn(@typeInfo(@TypeOf(x.values)).pointer.child, c.default) catch return false;
+                },
+            }
+        },
         else => return false,
     };
     return calls.len > 0;
 }
 
+/// A `lag` / `lead` call: the value `by` positions back or ahead in the partition, else the default.
+const Shift = struct {
+    /// The call's index among the pass's results.
+    at: usize,
+    src: Column,
+    back: bool,
+    by: u32,
+    default: Default,
+    /// The values in the source's lane, and their definition levels.
+    out: Column,
+    defs: []u32,
+    any_null: std.atomic.Value(bool) = .init(false),
+
+    fn chunk(s: *Shift, comptime E: type, entries: []const E, part_bytes: usize, lo: usize, hi: usize) void {
+        switch (s.src) {
+            inline else => |x, tag| {
+                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
+                const out = @constCast(@field(s.out, @tagName(tag)).values);
+                const zero: T = if (T == []const u8) "" else std.mem.zeroes(T);
+                const default: ?T = if (s.default == .null) null else defaultIn(T, s.default) catch unreachable;
+                var any_null = false;
+                for (lo..hi) |i| {
+                    const row = entries[i].row;
+                    const j = if (s.back) i -% s.by else i +% s.by;
+                    if (j < entries.len and samePrefix(E, entries[j], entries[i], part_bytes)) {
+                        const from = entries[j].row;
+                        out[row] = x.values[from];
+                        const is_null = if (x.def_levels) |dl| dl[from] < x.max_def else false;
+                        s.defs[row] = @intFromBool(!is_null);
+                        any_null = any_null or is_null;
+                    } else {
+                        out[row] = default orelse zero;
+                        s.defs[row] = @intFromBool(default != null);
+                        any_null = any_null or default == null;
+                    }
+                }
+                if (any_null) s.any_null.store(true, .monotonic);
+            },
+        }
+    }
+};
+
 /// The pass's calls computed straight off entries sorted by (partition bytes, order bytes, row), each value written at
 /// its row: no permutation, gathered columns, `Runs` or scatter. A partition is a run equal on the first `part_bytes`,
 /// a peer group a run equal on all `key_bytes`, so the sort must be the partition then the ORDER BY. Chunks run in
 /// parallel: each first finds its last position's place counted from its own start, which chains into every chunk's
-/// starting place. Null when an output cannot be allocated.
+/// starting place. Results go to `out`, scratch to `scratch`; null when an output cannot be allocated.
 fn evalFused(
     comptime E: type,
-    a: std.mem.Allocator,
+    out: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    t: Table,
     entries: []const E,
     part_bytes: usize,
     key_bytes: usize,
     calls: []const Call,
     threads: usize,
-) ?[]const Out {
+) !?[]const Out {
+    for (calls) |c| if (c.func == .lag or c.func == .lead) try checkDefault(t, c);
     const n = entries.len;
-    // Calls of one function share one column.
+    // Calls of one rank function share one column.
     var vals: [3]?[]i64 = @splat(null);
-    const outs = a.alloc(Out, calls.len) catch return null;
-    for (calls, outs) |c, *o| {
+    const outs = out.alloc(Out, calls.len) catch return null;
+    const shifts = scratch.alloc(Shift, calls.len) catch return null;
+    var n_shifts: usize = 0;
+    for (calls, outs, 0..) |c, *o, at| {
         const k: usize = switch (c.func) {
             .row_number => 0,
             .rank => 1,
             .dense_rank => 2,
+            .lag, .lead => {
+                const ci = c.arg.?;
+                const lane: Column = switch (t.cols[ci]) {
+                    inline else => |x, tag| @unionInit(Column, @tagName(tag), .{
+                        .values = out.alloc(@typeInfo(@TypeOf(x.values)).pointer.child, n) catch return null,
+                    }),
+                };
+                shifts[n_shifts] = .{
+                    .at = at,
+                    .src = t.cols[ci],
+                    .back = c.func == .lag,
+                    .by = c.offset,
+                    .default = c.default,
+                    .out = lane,
+                    .defs = scratch.alloc(u32, n) catch return null,
+                };
+                n_shifts += 1;
+                o.* = .{ .col = lane, .physical = elemType(t, ci), .from = ci, .dec = t.decs[ci], .nullable = true };
+                continue;
+            },
             else => unreachable,
         };
-        if (vals[k] == null) vals[k] = a.alloc(i64, n) catch return null;
+        if (vals[k] == null) vals[k] = out.alloc(i64, n) catch return null;
         o.* = i64Out(vals[k].?, null, false);
     }
 
@@ -1444,27 +1521,32 @@ fn evalFused(
         part_bytes: usize,
         key_bytes: usize,
         vals: [3]?[]i64,
+        shifts: []Shift,
         lo: usize,
         hi: usize,
         start: Place = .{},
         tail: Place = .{},
 
-        fn peers(t: *const @This()) bool {
-            return t.vals[1] != null or t.vals[2] != null;
+        fn peers(task: *const @This()) bool {
+            return task.vals[1] != null or task.vals[2] != null;
         }
 
-        fn scan(t: *@This()) void {
+        fn places(task: *const @This()) bool {
+            return task.vals[0] != null or task.peers();
+        }
+
+        fn scan(task: *@This()) void {
             var p: Place = .{ .in_part = 1, .in_peers = 1, .groups = 1 };
-            if (t.part_bytes == 0 and !t.peers()) {
-                p.in_part = @intCast(t.hi - t.lo);
+            if (task.part_bytes == 0 and !task.peers()) {
+                p.in_part = @intCast(task.hi - task.lo);
             } else {
-                const peer_cols = t.peers();
+                const peer_cols = task.peers();
                 var open = true;
-                var j = t.hi - 1;
-                while (j > t.lo and samePrefix(E, t.entries[j - 1], t.entries[j], t.part_bytes)) : (j -= 1) {
+                var j = task.hi - 1;
+                while (j > task.lo and samePrefix(E, task.entries[j - 1], task.entries[j], task.part_bytes)) : (j -= 1) {
                     p.in_part += 1;
                     if (!peer_cols) continue;
-                    if (samePrefix(E, t.entries[j - 1], t.entries[j], t.key_bytes)) {
+                    if (samePrefix(E, task.entries[j - 1], task.entries[j], task.key_bytes)) {
                         p.in_peers += @intFromBool(open);
                     } else {
                         open = false;
@@ -1472,44 +1554,60 @@ fn evalFused(
                     }
                 }
             }
-            t.tail = p;
+            task.tail = p;
         }
 
-        fn write(t: *@This()) void {
-            const peer_cols = t.peers();
-            var p = t.start;
-            for (t.lo..t.hi) |i| {
-                const new_part = i == 0 or !samePrefix(E, t.entries[i - 1], t.entries[i], t.part_bytes);
-                const new_peers = new_part or (peer_cols and !samePrefix(E, t.entries[i - 1], t.entries[i], t.key_bytes));
+        fn write(task: *@This()) void {
+            for (task.shifts) |*s| s.chunk(E, task.entries, task.part_bytes, task.lo, task.hi);
+            if (!task.places()) return;
+            const peer_cols = task.peers();
+            var p = task.start;
+            for (task.lo..task.hi) |i| {
+                const new_part = i == 0 or !samePrefix(E, task.entries[i - 1], task.entries[i], task.part_bytes);
+                const new_peers = new_part or (peer_cols and !samePrefix(E, task.entries[i - 1], task.entries[i], task.key_bytes));
                 p = p.next(new_part, new_peers);
-                const row = t.entries[i].row;
-                if (t.vals[0]) |o| o[row] = p.in_part;
-                if (t.vals[1]) |o| o[row] = p.in_part - p.in_peers + 1;
-                if (t.vals[2]) |o| o[row] = p.groups;
+                const row = task.entries[i].row;
+                if (task.vals[0]) |o| o[row] = p.in_part;
+                if (task.vals[1]) |o| o[row] = p.in_part - p.in_peers + 1;
+                if (task.vals[2]) |o| o[row] = p.groups;
             }
         }
     };
     const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
     var tasks: [256]Task = undefined;
-    for (tasks[0..w], 0..) |*t, wi| t.* = .{
+    for (tasks[0..w], 0..) |*task, wi| task.* = .{
         .entries = entries,
         .part_bytes = part_bytes,
         .key_bytes = key_bytes,
         .vals = vals,
+        .shifts = shifts[0..n_shifts],
         .lo = n / w * wi + @min(wi, n % w),
         .hi = n / w * (wi + 1) + @min(wi + 1, n % w),
     };
-    if (w > 1) {
+    if (w > 1 and tasks[0].places()) {
         spawnTasks(Task, tasks[0..w], Task.scan);
         var prev: Place = .{};
-        for (tasks[0..w]) |*t| {
-            t.start = prev;
-            const new_part = t.lo == 0 or !samePrefix(E, entries[t.lo - 1], entries[t.lo], part_bytes);
-            const new_peers = new_part or !samePrefix(E, entries[t.lo - 1], entries[t.lo], key_bytes);
-            prev = Place.join(prev, new_part, new_peers, t.tail, t.hi - t.lo);
+        for (tasks[0..w]) |*task| {
+            task.start = prev;
+            const new_part = task.lo == 0 or !samePrefix(E, entries[task.lo - 1], entries[task.lo], part_bytes);
+            const new_peers = new_part or !samePrefix(E, entries[task.lo - 1], entries[task.lo], key_bytes);
+            prev = Place.join(prev, new_part, new_peers, task.tail, task.hi - task.lo);
         }
     }
     spawnTasks(Task, tasks[0..w], Task.write);
+
+    // Definition levels only where a value is NULL, as the general route's scatter leaves them.
+    for (shifts[0..n_shifts]) |*s| {
+        if (!s.any_null.load(.monotonic)) continue;
+        const defs = out.dupe(u32, s.defs) catch return null;
+        switch (outs[s.at].col) {
+            inline else => |*x| {
+                x.def_levels = defs;
+                x.max_def = 1;
+                x.has_nulls = true;
+            },
+        }
+    }
     return outs;
 }
 
@@ -2050,8 +2148,8 @@ const PassRows = union(enum) {
     all: []const Out,
 };
 
-/// Executes one window pass over an in-memory `Table` using shared normalized-key parallel radix sort, fused rank
-/// calls (`evalFused`), funded worker selection, and clean fallback/rollback on tight budgets or unsupported keys.
+/// Executes one window pass over an in-memory `Table` using shared normalized-key parallel radix sort, fused rank and
+/// offset calls (`evalFused`), funded worker selection, and clean fallback/rollback on tight budgets or unsupported keys.
 fn executePass(
     gpa: std.mem.Allocator,
     budget: *core_memory.SharedBudget,
@@ -2121,7 +2219,7 @@ fn executePass(
     if (sort_splits) for (order, keys[part.len..]) |oc, k| {
         sort_splits = sort_splits and k.col == oc;
     };
-    const fused = sort_splits and fusable(calls);
+    const fused = sort_splits and fusable(t, calls);
 
     // Fast path 0: no sort keys at all (`OVER ()`).
     if (keys.len == 0) {
@@ -2164,9 +2262,8 @@ fn executePass(
                 g_budget: *core_memory.SharedBudget,
                 g_out_alloc: std.mem.Allocator,
                 g_sa: std.mem.Allocator,
-                g_cols: []const Column,
+                g_table: Table,
                 g_specs: []const FixedKeySpec,
-                g_rows: usize,
                 g_part_bytes: usize,
                 g_key_bytes: usize,
                 g_fused: bool,
@@ -2174,13 +2271,14 @@ fn executePass(
                 g_threads: usize,
                 g_tm: *PassTimings,
             ) !union(enum) { fused: []const Out, perm: []u32, fallback } {
+                const g_rows = g_table.rows;
                 const entry_bytes = g_rows *| @sizeOf(E);
                 if (entry_bytes > g_budget.available()) return .fallback;
                 var ch: core_memory.Charged = .{ .child = g_gpa, .budget = g_budget };
                 const entries = ch.allocator().alloc(E, g_rows) catch return .fallback;
                 defer ch.allocator().free(entries);
 
-                fillFixedEntries(E, entries, g_specs, g_cols, g_threads);
+                fillFixedEntries(E, entries, g_specs, g_table.cols, g_threads);
                 const funded_w = row_radix_sort.fundedWorkersForSort(E, g_rows, g_threads, g_budget.available());
                 row_radix_sort.sortEntriesBudgeted(E, g_gpa, g_budget, entries, funded_w) catch |err| {
                     if (err == error.OutOfMemory) return .fallback;
@@ -2191,10 +2289,12 @@ fn executePass(
 
                 if (g_fused) {
                     const t_ev = nowMonoNs();
-                    const outs = evalFused(E, g_out_alloc, entries, g_part_bytes, g_key_bytes, g_calls, g_threads) orelse
-                        return .fallback;
-                    g_tm.eval_ns = @intCast(nowMonoNs() - t_ev);
                     g_tm.fused = true;
+                    const outs = try evalFused(E, g_out_alloc, g_sa, g_table, entries, g_part_bytes, g_key_bytes, g_calls, g_threads) orelse {
+                        g_tm.fused = false;
+                        return .fallback;
+                    };
+                    g_tm.eval_ns = @intCast(nowMonoNs() - t_ev);
                     return .{ .fused = outs };
                 }
 
@@ -2212,7 +2312,7 @@ fn executePass(
                     .radix128 => row_radix_sort.Key128Row32,
                     else => row_radix_sort.Key192Row32,
                 };
-                switch (try runRadix(E, m, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, fi.total_bytes, fused, calls, threads, tm)) {
+                switch (try runRadix(E, m, gpa, budget, out_alloc, sa, t, fixed_specs, fi.part_bytes, fi.total_bytes, fused, calls, threads, tm)) {
                     .fused => |outs| {
                         tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
                         return .{ .all = outs };
@@ -2978,43 +3078,28 @@ fn expectColsEqual(want: Column, got: Column) !void {
     const T = std.testing;
     try T.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
     switch (want) {
-        .i64 => |w| {
-            const g = got.i64;
+        inline else => |w, tag| {
+            const g = @field(got, @tagName(tag));
             try T.expectEqual(w.values.len, g.values.len);
+            try T.expectEqual(w.def_levels != null, g.def_levels != null);
+            try T.expectEqual(w.has_nulls, g.has_nulls);
             for (0..w.values.len) |i| {
                 const wn = w.def_levels != null and w.def_levels.?[i] < w.max_def;
                 const gn = g.def_levels != null and g.def_levels.?[i] < g.max_def;
                 try T.expectEqual(wn, gn);
-                if (!wn) try T.expectEqual(w.values[i], g.values[i]);
-            }
-        },
-        .f64 => |w| {
-            const g = got.f64;
-            try T.expectEqual(w.values.len, g.values.len);
-            for (0..w.values.len) |i| {
-                const wn = w.def_levels != null and w.def_levels.?[i] < w.max_def;
-                const gn = g.def_levels != null and g.def_levels.?[i] < g.max_def;
-                try T.expectEqual(wn, gn);
-                if (!wn) {
-                    if (std.math.isNan(w.values[i])) {
+                if (wn) continue;
+                switch (tag) {
+                    .string => try T.expectEqualStrings(w.values[i], g.values[i]),
+                    .f32, .f64 => if (std.math.isNan(w.values[i])) {
                         try T.expect(std.math.isNan(g.values[i]));
                     } else {
-                        try T.expectEqual(@as(u64, @bitCast(w.values[i])), @as(u64, @bitCast(g.values[i])));
-                    }
+                        try T.expectEqual(w.values[i], g.values[i]);
+                        try T.expectEqual(std.math.signbit(w.values[i]), std.math.signbit(g.values[i]));
+                    },
+                    else => try T.expectEqual(w.values[i], g.values[i]),
                 }
             }
         },
-        .string => |w| {
-            const g = got.string;
-            try T.expectEqual(w.values.len, g.values.len);
-            for (0..w.values.len) |i| {
-                const wn = w.def_levels != null and w.def_levels.?[i] < w.max_def;
-                const gn = g.def_levels != null and g.def_levels.?[i] < g.max_def;
-                try T.expectEqual(wn, gn);
-                if (!wn) try T.expectEqualStrings(w.values[i], g.values[i]);
-            }
-        },
-        else => unreachable,
     }
 }
 
@@ -3134,6 +3219,17 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
 
     const rn_call = [_]plan_types.Call{.{ .func = .row_number }};
     const rank_calls = [_]plan_types.Call{ .{ .func = .rank }, .{ .func = .dense_rank }, .{ .func = .row_number } };
+    const shift_calls = [_]plan_types.Call{
+        .{ .func = .lag, .arg = "f", .offset = 1 },
+        .{ .func = .lead, .arg = "s", .offset = 1 },
+        .{ .func = .lag, .arg = "p", .offset = 0 },
+        .{ .func = .lead, .arg = "d", .offset = 3 },
+        .{ .func = .lag, .arg = "k32", .offset = 2, .default = .{ .int = -5 } },
+        .{ .func = .lead, .arg = "f", .offset = 1, .default = .{ .float = 1.5 } },
+        .{ .func = .lead, .arg = "s", .offset = 2, .default = .{ .string = "zz" } },
+        .{ .func = .lag, .arg = "u", .offset = 1_000_000 },
+        .{ .func = .rank },
+    };
     const multi_calls = [_]plan_types.Call{
         .{ .func = .row_number },
         .{ .func = .rank },
@@ -3143,7 +3239,7 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
         .{ .func = .lead, .arg = "s", .offset = 1 },
     };
 
-    const cases = [_]struct { pass: plan_types.Pass, expect_mode: SortMode }{
+    const cases = [_]struct { pass: plan_types.Pass, expect_mode: SortMode, fused: bool = true }{
         // 1. radix64 fused row_number (unsigned u64 DESC)
         .{
             .pass = .{
@@ -3208,6 +3304,20 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
             },
             .expect_mode = .radix64,
         },
+        // 4c. radix192 fused lag / lead over every lane, defaults, offset 0 and past the partition
+        .{
+            .pass = .{
+                .partition = &.{"p"},
+                .order = &.{"f"},
+                .sort = &.{
+                    .{ .column = "p", .descending = false, .nulls_first = true },
+                    .{ .column = "f", .descending = false, .nulls_first = false },
+                },
+                .calls = &shift_calls,
+                .results = &.{ "a", "b", "c", "d", "e", "f", "g", "h", "i" },
+            },
+            .expect_mode = .radix192,
+        },
         // 4. radix192 general multi-call (peers, rank, dense_rank, sum, lag on f64 NaN/-0, lead on string)
         .{
             .pass = .{
@@ -3221,6 +3331,7 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
                 .results = &.{ "rn", "rk", "drk", "sp", "lf", "ls" },
             },
             .expect_mode = .radix192,
+            .fused = false,
         },
         // 5. radix192 DECIMAL i128 (16B) + i32 (4B) = 20B
         .{
@@ -3249,6 +3360,7 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
                 .results = &.{ "rn", "rk", "drk", "sp", "lf", "ls" },
             },
             .expect_mode = .sample_sort,
+            .fused = false,
         },
     };
 
@@ -3262,9 +3374,15 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
             const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, c.pass, workers, &tm)).all;
             const want_mode: SortMode = if (c.expect_mode == .sample_sort and workers == 1) .block_sort else c.expect_mode;
             try T.expectEqual(want_mode, tm.mode);
+            try T.expectEqual(c.fused, tm.fused);
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
             try T.expectEqual(oracle.len, got.len);
-            for (oracle, got) |w, g| try expectColsEqual(w.col, g.col);
+            for (oracle, got) |w, g| {
+                try expectColsEqual(w.col, g.col);
+                try T.expectEqual(w.nullable, g.nullable);
+                try T.expectEqual(w.from, g.from);
+                try T.expectEqual(w.physical, g.physical);
+            }
         }
     }
 }
@@ -3282,7 +3400,15 @@ test "window: sorted and heavy-skew partition controls match across worker count
     const elems = [_]schema.SchemaElement{ intElem(), intElem() };
     const decs = [_]?expr_ast.Dec{ null, null };
     const names = [_][]const u8{ "p", "o" };
-    const rank_calls = [_]plan_types.Call{ .{ .func = .row_number }, .{ .func = .rank }, .{ .func = .dense_rank }, .{ .func = .rank } };
+    const rank_calls = [_]plan_types.Call{
+        .{ .func = .row_number },
+        .{ .func = .rank },
+        .{ .func = .dense_rank },
+        .{ .func = .rank },
+        .{ .func = .lag, .arg = "o", .offset = 1 },
+        .{ .func = .lead, .arg = "o", .offset = 3, .default = .{ .int = 99 } },
+        .{ .func = .lag, .arg = "p", .offset = 0 },
+    };
     const pass: plan_types.Pass = .{
         .partition = &.{"p"},
         .order = &.{"o"},
@@ -3291,7 +3417,7 @@ test "window: sorted and heavy-skew partition controls match across worker count
             .{ .column = "o", .descending = true, .nulls_first = false },
         },
         .calls = &rank_calls,
-        .results = &.{ "rn", "rk", "drk", "rk2" },
+        .results = &.{ "rn", "rk", "drk", "rk2", "lg", "ld", "l0" },
     };
 
     const Shapes = enum { sorted, reverse_sorted, all_equal, heavy_skew };
@@ -3330,6 +3456,63 @@ test "window: sorted and heavy-skew partition controls match across worker count
             try T.expect(tm.fused);
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
             for (oracle, got) |want, g| try expectColsEqual(want.col, g.col);
+        }
+    }
+}
+
+test "window: fused lag and lead raise the general route's default errors" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n: usize = 4096;
+    const i_vals = try a.alloc(i64, n);
+    const u_vals = try a.alloc(i32, n);
+    for (i_vals, u_vals, 0..) |*i, *u, k| {
+        i.* = @intCast(n - k);
+        u.* = @intCast(k % 7);
+    }
+    var u_elem = intElem();
+    u_elem.type = .INT32;
+    u_elem.logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } };
+    const cols = [_]Column{ .{ .i64 = .{ .values = i_vals } }, .{ .i32 = .{ .values = u_vals } } };
+    const elems = [_]schema.SchemaElement{ intElem(), u_elem };
+    const names = [_][]const u8{ "i", "u" };
+    const tbl: Table = .{ .rows = n, .cols = &cols, .elems = &elems, .decs = &.{ null, null } };
+    const sort = [_]plan_types.SortKey{.{ .column = "i" }};
+    const Case = struct { calls: []const plan_types.Call, fused: bool, err: ?anyerror };
+    const cases = [_]Case{
+        // Refused before any row is read, though offset 0 never takes the default.
+        .{ .calls = &.{.{ .func = .lag, .arg = "u", .offset = 0, .default = .{ .int = -1 } }}, .fused = true, .err = error.WindowDefaultType },
+        // A default the lane does not take fails where a row takes it: the partition's last row here.
+        .{ .calls = &.{ .{ .func = .lead, .arg = "i", .offset = 1, .default = .{ .string = "x" } }, .{ .func = .row_number } }, .fused = false, .err = error.WindowDefaultType },
+        // ... and not at all when no row does.
+        .{ .calls = &.{.{ .func = .lead, .arg = "i", .offset = 0, .default = .{ .string = "x" } }}, .fused = false, .err = null },
+        // Over a REQUIRED column the result is still nullable.
+        .{ .calls = &.{.{ .func = .lag, .arg = "i", .offset = 1, .default = .{ .int = 0 } }}, .fused = true, .err = null },
+    };
+    for (cases) |c| {
+        const results = [_][]const u8{ "a", "b" };
+        const pass: plan_types.Pass = .{ .sort = &sort, .partition = &.{}, .order = &.{"i"}, .calls = c.calls, .results = results[0..c.calls.len] };
+        for ([_]usize{ 1, 4, 16 }) |workers| {
+            var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer out_arena.deinit();
+            var tm: PassTimings = .{};
+            const got = executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm);
+            try T.expectEqual(SortMode.radix64, tm.mode);
+            try T.expectEqual(c.fused, tm.fused);
+            if (c.err) |e| {
+                try T.expectError(e, got);
+                try T.expectError(e, oracleWindowPass(a, tbl, &names, pass));
+                continue;
+            }
+            const outs = (try got).all;
+            const oracle = try oracleWindowPass(a, tbl, &names, pass);
+            for (oracle, outs) |w, g| {
+                try expectColsEqual(w.col, g.col);
+                try T.expect(g.nullable);
+            }
         }
     }
 }

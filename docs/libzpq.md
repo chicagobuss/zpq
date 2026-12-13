@@ -226,7 +226,9 @@ reserves its budget before it starts: its request's `max_memory`, else the whole
 read-ahead, merge and answer buffers, and encoded output draw from one ledger. A query that does not fit retries
 narrower paths and otherwise returns an error; a flat row group can be decoded in slices. Fixed slack for thread
 stacks, initial decode buffers, codec state and the final retry remains outside it, as listed under `--max-memory`
-in `zpq --help`.
+in `zpq --help`. Plain row output also holds at least one decoded page per selected column in memory regardless of the
+budget (decoding a single large page whole), so a wide projection or large pages can exceed a small budget even with
+`LIMIT`.
 
 Aggregation state, DISTINCT sets and string arenas draw from this budget. Leave headroom in the host; use a cgroup
 `memory.max` for a hard ceiling. The context's reservation ceiling is not a process memory limit.

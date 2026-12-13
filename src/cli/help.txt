@@ -200,7 +200,11 @@ usage:
                  snappy, +0.1 MiB gzip, +1.3 MiB zstd, +3.5 MiB zstd at
                  --compress-priority speed), 16 MiB for a GROUP BY's
                  merge and answer, and 32 MiB for a last retry's or a
-                 sliced write's decode. A query that does not fit runs
+                 sliced write's decode. Plain row output also holds at
+                 least one decoded page per selected column regardless
+                 of the budget (decoding a single large page whole), so
+                 wide projections or large pages can exceed a small
+                 budget even with LIMIT. A query that does not fit runs
                  again on narrower paths (one worker, smaller slices)
                  and else fails with an error. Allocator retention and
                  growth can also exceed the budget. At small limits the

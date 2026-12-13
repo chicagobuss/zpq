@@ -159,9 +159,10 @@ where zpq is still behind.
 ## Limits
 
 - `--max-memory` is a working budget, not a hard cap. It counts aggregation, DISTINCT and string memory, but not the
-  binary, thread stacks or mapped input pages. Because of that, a query can go somewhat past the budget (a 256 MiB
-  budget peaked at about 284 MiB in testing). The answer stays exact, or the query refuses cleanly. For a hard ceiling,
-  run zpq under a cgroup `memory.max` or `ulimit -v`.
+  binary, thread stacks or mapped input pages. Plain row output also keeps at least one decoded page per selected column
+  in memory regardless of the budget (and decodes any single large page whole), so a wide projection or a file with
+  large pages can exceed a small budget by tens of megabytes or more even with `LIMIT`. The answer stays exact, or the
+  query refuses cleanly. For a hard ceiling, run zpq under a cgroup `memory.max` or `ulimit -v`.
 - SQL covers filters, CTEs, derived tables, `GROUP BY` / `ROLLUP` / `CUBE` / `GROUPING SETS`, set operations (`UNION`,
   `UNION ALL`, `INTERSECT`, `EXCEPT`; `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused), `SELECT`
   window functions and frames (including `FLOAT`/`DOUBLE` `SUM`/`AVG` and `QUALIFY`; `GROUPS`, `EXCLUDE`, `IGNORE NULLS`,

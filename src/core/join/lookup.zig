@@ -244,28 +244,25 @@ const Hash = struct {
 /// number is its key in the integer structures above, so a string key probes, chains and fills as an integer one.
 const Strings = struct {
     values: []const []const u8,
-    /// Open addressing by the bytes' hash: a number, or `EMPTY`.
+    /// Open addressing by the bytes' hash (`Firsts`): a number, or `EMPTY`.
     table: []u32,
 
-    fn home(s: *const Strings, v: []const u8) usize {
-        return @intCast(std.hash.Wyhash.hash(0, v) & (s.table.len - 1));
-    }
-
-    /// Give `values[n]`, which no smaller number holds, the number `n`.
-    fn put(s: *const Strings, n: u32) void {
-        var i = s.home(s.values[n]);
-        while (s.table[i] != EMPTY) i = (i + 1) & (s.table.len - 1);
-        s.table[i] = n;
-    }
-
     fn number(s: *const Strings, v: []const u8) ?u32 {
-        var i = s.home(v);
-        while (s.table[i] != EMPTY) : (i = (i + 1) & (s.table.len - 1)) {
+        const mask = s.table.len - 1;
+        var i: usize = @intCast(std.hash.Wyhash.hash(0, v) & mask);
+        while (s.table[i] != EMPTY) : (i = (i + 1) & mask) {
             if (std.mem.eql(u8, s.values[s.table[i]], v)) return s.table[i];
         }
         return null;
     }
 };
+
+/// The first empty slot of `slots` (a power of two of them) from hash `h`'s home.
+fn freeSlot(slots: []const u32, h: u64) usize {
+    var k: usize = @intCast(h & (slots.len - 1));
+    while (slots[k] != EMPTY) k = (k + 1) & (slots.len - 1);
+    return k;
+}
 
 /// One column of a key that is not its own integer: a string column, or any column of a composite key. The key the
 /// integer structures hold is then each column's place in its range, weighted (a mixed radix): for one string column,
@@ -793,16 +790,6 @@ const Part = struct {
 
     const KeyValues = struct { ints: []i64 = &.{}, strings: Local = Local.empty };
 
-    /// One of the locals that unify over the parts: a payload's, or a string key column's.
-    const Which = union(enum) { payload: usize, key: usize };
-
-    fn localOf(p: *Part, which: Which) *Local {
-        return switch (which) {
-            .payload => |i| &p.local[i],
-            .key => |i| &p.key_cols[i].strings,
-        };
-    }
-
     /// The keys, the survivors' mask and the local codes, which the build allocates from its `gpa` rather than an
     /// arena.
     fn freeLarge(p: *Part, gpa: std.mem.Allocator) void {
@@ -856,8 +843,8 @@ const Local = struct {
     /// Each survivor's local code, at its dictionary's width.
     codes: Codes,
     dict: Dict,
-    /// Local code -> global code, filled when the dictionaries unify; empty when the local codes are the global ones
-    /// (a build of one part).
+    /// Local code -> global code, filled when the dictionaries unify (a string key's: while `Numbering` numbers it);
+    /// empty when the local codes are the global ones (a build of one part).
     global: []u32 = &.{},
     /// A plain payload's (`Payload.plain`): the bytes of its strings, a value per survivor in `dict`.
     bytes: usize = 0,
@@ -1264,11 +1251,11 @@ const Unify = struct {
         const c = self.c;
         if (c.parts.len == 0 or c.plain[p] or c.spec.defers(p)) return;
         self.out[p] = switch (c.parts[0].local[p].dict) {
-            .i32 => try unify(i32, c, .{ .payload = p }),
-            .i64 => try unify(i64, c, .{ .payload = p }),
-            .i128 => try unify(i128, c, .{ .payload = p }),
-            .f64 => try unify(f64, c, .{ .payload = p }),
-            .string => try unify([]const u8, c, .{ .payload = p }),
+            .i32 => try unify(i32, c, p),
+            .i64 => try unify(i64, c, p),
+            .i128 => try unify(i128, c, p),
+            .f64 => try unify(f64, c, p),
+            .string => try unify([]const u8, c, p),
         };
     }
 
@@ -1290,8 +1277,8 @@ const Unify = struct {
     }
 };
 
-/// The parts' local dictionaries of one payload, or of one string key column, as one.
-fn unify(comptime T: type, c: *Ctx, p: Part.Which) !Unified {
+/// The parts' local dictionaries of payload `p` as one.
+fn unify(comptime T: type, c: *Ctx, p: usize) !Unified {
     const tag = switch (T) {
         i32 => "i32",
         i64 => "i64",
@@ -1302,7 +1289,7 @@ fn unify(comptime T: type, c: *Ctx, p: Part.Which) !Unified {
     const gpa = c.gpa;
     var bytes: usize = 0;
     if (c.parts.len == 1) {
-        const local = @field(c.parts[0].localOf(p).dict, tag);
+        const local = @field(c.parts[0].local[p].dict, tag);
         if (T == []const u8) for (local) |v| {
             bytes += v.len;
         };
@@ -1321,9 +1308,9 @@ fn unify(comptime T: type, c: *Ctx, p: Part.Which) !Unified {
     var dict: std.ArrayList(T) = .empty;
     errdefer dict.deinit(gpa);
     for (c.parts, 0..) |*part, rg_index| {
-        const l = part.localOf(p);
+        const l = &part.local[p];
         const local = @field(l.dict, tag);
-        l.global = try c.arena(rg_index, if (p == .payload) 1 + p.payload else 0).alloc(u32, local.len);
+        l.global = try c.arena(rg_index, 1 + p).alloc(u32, local.len);
         for (local, l.global) |v, *g| {
             const gop = try map.getOrPut(gpa, v);
             if (!gop.found_existing) {
@@ -1340,26 +1327,185 @@ fn unify(comptime T: type, c: *Ctx, p: Part.Which) !Unified {
 /// String key column `col`'s values over every part, numbered into `a` (the build's), and each part's survivors as
 /// those numbers.
 fn numberStrings(a: std.mem.Allocator, c: *Ctx, col: usize) !Strings {
-    const u = try unify([]const u8, c, .{ .key = col });
-    defer u.deinit(c.gpa);
-    const values = try a.alloc([]const u8, u.values.string.len);
-    const blob = try a.alloc(u8, u.bytes);
-    const s: Strings = .{ .values = values, .table = try a.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(16, values.len * 2))) };
-    @memset(s.table, EMPTY);
-    var at: usize = 0;
-    for (u.values.string, values, 0..) |v, *out, number| {
-        @memcpy(blob[at..][0..v.len], v);
-        out.* = blob[at..][0..v.len];
-        at += v.len;
-        s.put(@intCast(number));
-    }
+    var n: Numbering = .{ .c = c, .col = col };
+    defer n.deinit();
+    try n.run(a);
     for (c.parts) |*part| {
         const kv = &part.key_cols[col];
         kv.ints = try c.gpa.alloc(i64, kv.strings.codes.len());
         for (kv.ints, 0..) |*number, row| number.* = kv.strings.globalOf(row);
     }
-    return s;
+    return .{ .values = n.values, .table = n.table };
 }
+
+/// A string key column being numbered (`numberStrings`). Its entries are the parts' local dictionaries end to end, and
+/// four passes number them: hash each entry; find each one's first appearance; number the first appearances in
+/// (row group, entry) order; give every other entry its first appearance's number. A pass writes only what it owns (a
+/// part's entries, the table of firsts) and reads only what earlier passes wrote: no number is read before it is final.
+const Numbering = struct {
+    c: *Ctx,
+    col: usize,
+    /// By part, then the end: where its entries, first appearances' numbers and their bytes start.
+    starts: []u32 = &.{},
+    number_at: []u32 = &.{},
+    byte_at: []usize = &.{},
+    /// By entry: its bytes' hash (passes 1 and 2), its first appearance (an entry, a first its own), its number.
+    hashes: []u64 = &.{},
+    first: []u32 = &.{},
+    numbers: []u32 = &.{},
+    firsts: Firsts = .{},
+    values: [][]const u8 = &.{},
+    blob: []u8 = &.{},
+    table: []u32 = &.{},
+
+    fn run(n: *Numbering, a: std.mem.Allocator) !void {
+        const parts = n.c.parts.len;
+        const gpa = n.c.gpa;
+        if (parts == 1) return n.one(a);
+        n.starts = try gpa.alloc(u32, parts + 1);
+        n.starts[0] = 0;
+        for (0..parts) |p| n.starts[p + 1] = std.math.add(u32, n.starts[p], std.math.cast(u32, n.dict(p).len) orelse
+            return error.JoinKeyRange) catch return error.JoinKeyRange;
+        n.hashes = try gpa.alloc(u64, n.starts[parts]);
+        n.first = try gpa.alloc(u32, n.starts[parts]);
+        for (0..parts) |p| n.hash(p);
+        n.firsts.slots = try gpa.alloc(u32, 16);
+        @memset(n.firsts.slots, EMPTY);
+        for (0..parts) |p| try n.findFirsts(p);
+        gpa.free(n.hashes);
+        n.hashes = &.{};
+        n.numbers = try gpa.alloc(u32, n.starts[parts]);
+        n.number_at = try gpa.alloc(u32, parts + 1);
+        n.byte_at = try gpa.alloc(usize, parts + 1);
+        n.number_at[0] = 0;
+        n.byte_at[0] = 0;
+        for (0..parts) |p| n.count(p);
+        for (1..parts + 1) |p| {
+            n.number_at[p] += n.number_at[p - 1];
+            n.byte_at[p] += n.byte_at[p - 1];
+        }
+        n.values = try a.alloc([]const u8, n.number_at[parts]);
+        n.blob = try a.alloc(u8, n.byte_at[parts]);
+        n.table = try a.alloc(u32, n.firsts.slots.len);
+        for (0..parts) |p| n.number(p);
+        for (0..parts) |p| n.resolve(p);
+        for (n.firsts.slots, n.table) |f, *slot| slot.* = if (f == EMPTY) EMPTY else n.numbers[f];
+        for (n.c.parts, 0..) |*part, p| part.key_cols[n.col].strings.global = n.numbers[n.starts[p]..n.starts[p + 1]];
+    }
+
+    /// One part: its local dictionary is distinct already and in first-appearance order, so its codes are the
+    /// numbers, and the table fills at its final size with nothing to find.
+    fn one(n: *Numbering, a: std.mem.Allocator) !void {
+        const d = n.dict(0);
+        var bytes: usize = 0;
+        for (d) |v| bytes += v.len;
+        n.values = try a.alloc([]const u8, d.len);
+        n.blob = try a.alloc(u8, bytes);
+        n.table = try a.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(16, d.len * 2)));
+        @memset(n.table, EMPTY);
+        var at: usize = 0;
+        for (d, n.values, 0..) |v, *out, i| {
+            out.* = n.blob[at..][0..v.len];
+            @memcpy(@constCast(out.*), v);
+            at += v.len;
+            n.table[freeSlot(n.table, std.hash.Wyhash.hash(0, v))] = @intCast(i);
+        }
+    }
+
+    fn deinit(n: *Numbering) void {
+        if (n.numbers.len != 0) for (n.c.parts) |*part| {
+            part.key_cols[n.col].strings.global = &.{};
+        };
+        for ([_][]u32{ n.starts, n.number_at, n.first, n.numbers, n.firsts.slots }) |s| n.c.gpa.free(s);
+        n.c.gpa.free(n.byte_at);
+        n.c.gpa.free(n.hashes);
+    }
+
+    fn dict(n: *const Numbering, p: usize) []const []const u8 {
+        return n.c.parts[p].key_cols[n.col].strings.dict.string;
+    }
+
+    /// Entry `i`'s bytes.
+    fn value(n: *const Numbering, i: u32) []const u8 {
+        const p = std.sort.upperBound(u32, n.starts, i, order) - 1;
+        return n.dict(p)[i - n.starts[p]];
+    }
+
+    fn order(i: u32, start: u32) std.math.Order {
+        return std.math.order(i, start);
+    }
+
+    /// Pass 1: part `p`'s entries' hashes.
+    fn hash(n: *Numbering, p: usize) void {
+        for (n.dict(p), n.hashes[n.starts[p]..n.starts[p + 1]]) |v, *h| h.* = std.hash.Wyhash.hash(0, v);
+    }
+
+    /// Pass 2: each of part `p`'s entries' first appearance, the parts before it walked already.
+    fn findFirsts(n: *Numbering, p: usize) !void {
+        for (n.dict(p), n.starts[p]..) |v, i| n.first[i] = try n.firsts.find(n, @intCast(i), v);
+    }
+
+    /// Pass 3, before the running totals: part `p`'s first appearances and their bytes, counted.
+    fn count(n: *Numbering, p: usize) void {
+        n.number_at[p + 1] = 0;
+        n.byte_at[p + 1] = 0;
+        for (n.dict(p), n.first[n.starts[p]..n.starts[p + 1]], n.starts[p]..) |v, f, i| if (f == i) {
+            n.number_at[p + 1] += 1;
+            n.byte_at[p + 1] += v.len;
+        };
+    }
+
+    /// Pass 3: part `p`'s first appearances numbered from where the parts before it end, their bytes into the blob.
+    fn number(n: *Numbering, p: usize) void {
+        var next = n.number_at[p];
+        var at = n.byte_at[p];
+        for (n.dict(p), n.first[n.starts[p]..n.starts[p + 1]], n.starts[p]..) |v, f, i| if (f == i) {
+            n.values[next] = n.blob[at..][0..v.len];
+            @memcpy(n.blob[at..][0..v.len], v);
+            n.numbers[i] = next;
+            next += 1;
+            at += v.len;
+        };
+    }
+
+    /// Pass 4: part `p`'s other entries take their first appearance's number, which pass 3 wrote, maybe in another part.
+    fn resolve(n: *Numbering, p: usize) void {
+        for (n.first[n.starts[p]..n.starts[p + 1]], n.starts[p]..) |f, i| if (f != i) {
+            n.numbers[i] = n.numbers[f];
+        };
+    }
+};
+
+/// The first appearances found so far (`Numbering`): open addressing by hash, each slot such an entry or `EMPTY`.
+/// It doubles only to take a new one, so it ends sized by distinct strings as `Strings.table` is, and its slots
+/// become that table's: the same homes, each entry replaced by its number.
+const Firsts = struct {
+    slots: []u32 = &.{},
+    count: usize = 0,
+
+    /// Entry `i`'s first appearance, `v` its bytes: an entry this table holds, else `i`, which it then holds.
+    fn find(t: *Firsts, n: *const Numbering, i: u32, v: []const u8) !u32 {
+        const h = n.hashes[i];
+        var k: usize = @intCast(h & (t.slots.len - 1));
+        while (t.slots[k] != EMPTY) : (k = (k + 1) & (t.slots.len - 1)) {
+            const f = t.slots[k];
+            if (n.hashes[f] == h and std.mem.eql(u8, n.value(f), v)) return f;
+        }
+        if ((t.count + 1) * 2 > t.slots.len) {
+            const old = t.slots;
+            t.slots = try n.c.gpa.alloc(u32, old.len * 2);
+            @memset(t.slots, EMPTY);
+            for (old) |f| if (f != EMPTY) {
+                t.slots[freeSlot(t.slots, n.hashes[f])] = f;
+            };
+            n.c.gpa.free(old);
+            k = freeSlot(t.slots, h);
+        }
+        t.slots[k] = i;
+        t.count += 1;
+        return i;
+    }
+};
 
 /// The keys of a build whose key is not one integer column. Each string column is numbered; each column's range is
 /// the one its surviving rows span; and a row's key is its columns' places in their ranges, packed by mixed radix
@@ -2607,7 +2753,7 @@ test "a composite key packs its columns' places; a NULL, a value out of range or
     const values = [_][]const u8{ "a", "b", "c" };
     var table: [16]u32 = @splat(EMPTY);
     const strings: Strings = .{ .values = &values, .table = &table };
-    for (0..values.len) |n| strings.put(@intCast(n));
+    for (values, 0..) |v, n| table[freeSlot(&table, std.hash.Wyhash.hash(0, v))] = @intCast(n);
     const cols = [_]KeyColumn{
         .{ .domain = .signed, .lo = 10, .span = 5 },
         .{ .domain = .string, .strings = strings, .span = 3, .weight = 5 },
@@ -2971,6 +3117,90 @@ test "a hash built on any number of threads numbers its keys in (row group, row)
                 try std.testing.expectEqual(@as(?u32, want), h.find(k));
             };
             try std.testing.expectEqual(@as(?u32, null), h.find(1));
+        }
+    }
+}
+
+/// Test parts for `numberStrings`: each row's string a `pool` index, each part's local dictionary in first-appearance
+/// order as `localDict` makes it. The codes are `gpa`'s (`Part.freeLarge`), the rest `aa`'s.
+fn testStringParts(gpa: std.mem.Allocator, aa: std.mem.Allocator, pool: []const []const u8, rows: []const []const u32) ![]Part {
+    const parts = try aa.alloc(Part, rows.len);
+    for (parts, rows) |*p, picks| {
+        p.* = .{};
+        var dict: std.ArrayList([]const u8) = .empty;
+        var local_code: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        const codes = try gpa.alloc(u32, picks.len);
+        for (picks, codes) |pick, *code| {
+            const gop = try local_code.getOrPut(aa, pick);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = @intCast(dict.items.len);
+                try dict.append(aa, pool[pick]);
+            }
+            code.* = gop.value_ptr.*;
+        }
+        p.key_cols = try aa.alloc(Part.KeyValues, 1);
+        p.key_cols[0] = .{ .strings = .{ .codes = .{ .u32 = codes }, .dict = .{ .string = dict.items } } };
+    }
+    return parts;
+}
+
+test "a string key's numbers are its first appearances in (row group, row) order, on any number of threads" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    // The empty string, 400 others, and two whose hashes share their top 6 and low 10 bits: one shard and one home
+    // in a small table, so only the bytes tell them apart.
+    var pool: std.ArrayList([]const u8) = .empty;
+    try pool.append(aa, "");
+    for (0..400) |i| try pool.append(aa, try std.fmt.allocPrint(aa, "s{d}", .{i}));
+    const like = std.hash.Wyhash.hash(0, pool.items[1]);
+    const mask: u64 = (0x3f << 58) | 0x3ff;
+    const twin = for (0..1 << 24) |i| {
+        const v = try std.fmt.allocPrint(aa, "t{d}", .{i});
+        if (std.hash.Wyhash.hash(0, v) & mask == like & mask) break v;
+    } else unreachable;
+    try pool.append(aa, twin);
+    // Twelve row groups, one of them empty; strings repeat within and across them, the twin first in a later one.
+    var rows: [12][]const u32 = undefined;
+    for (&rows, 0..) |*r, p| {
+        const n: usize = if (p == 5) 0 else 150 + p * 13;
+        const picks = try aa.alloc(u32, n);
+        for (picks, 0..) |*pick, i| pick.* = @intCast((p * 7919 + i * i * 104729 + i) % (pool.items.len - 1));
+        if (p == 8) picks[n / 2] = @intCast(pool.items.len - 1);
+        if (p == 3) picks[0] = 0;
+        if (p == 0) picks[1] = 1;
+        r.* = picks;
+    }
+    // The reference: a string's number is how many distinct strings appeared before its first row. One part takes
+    // the path that numbers its local dictionary as it is.
+    for ([_][]const []const u32{ rows[0..1], &rows }) |set| {
+        var want_number: std.StringHashMapUnmanaged(u32) = .empty;
+        var want_values: std.ArrayList([]const u8) = .empty;
+        for (set) |picks| for (picks) |pick| {
+            const gop = try want_number.getOrPut(aa, pool.items[pick]);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = @intCast(want_values.items.len);
+                try want_values.append(aa, pool.items[pick]);
+            }
+        };
+        for ([_]usize{ 1, 16 }) |threads| {
+            const parts = try testStringParts(gpa, aa, pool.items, set);
+            defer for (parts) |*p| p.freeLarge(gpa);
+            const arenas = try aa.alloc(std.heap.ArenaAllocator, parts.len);
+            for (arenas) |*ar| ar.* = .init(gpa);
+            defer for (arenas) |*ar| ar.deinit();
+            var c: Ctx = .{ .arenas = arenas, .gpa = gpa, .workers = &.{}, .bytes = &.{}, .meta = undefined, .parts = parts, .filter_cols = &.{}, .late = &.{}, .plain = &.{}, .spec = .{ .kind = .semi, .build_name = "d", .key_name = "s", .key = 0, .payload = &.{}, .filter = null, .threads = threads, .budget = null } };
+            const s = try numberStrings(aa, &c, 0);
+            try std.testing.expectEqual(want_values.items.len, s.values.len);
+            for (want_values.items, s.values, 0..) |want, got, n| {
+                try std.testing.expectEqualStrings(want, got);
+                try std.testing.expectEqual(@as(?u32, @intCast(n)), s.number(want));
+            }
+            try std.testing.expectEqual(@as(?u32, null), s.number("absent"));
+            for (parts, set) |p, picks| for (picks, p.key_cols[0].ints) |pick, got| {
+                try std.testing.expectEqual(want_number.get(pool.items[pick]).?, got);
+            };
         }
     }
 }

@@ -33,7 +33,10 @@ const mem_stage = @import("mem_stage.zig");
 const lane_load = @import("lane_load.zig");
 const LaneTag = lane_load.LaneTag;
 const chunkOf = lane_load.chunkOf;
-const spawnTasks = lane_load.spawnTasks;
+/// Every task once, by whichever threads start: a chunk of a pass is never bound to a thread that may not.
+fn spawnTasks(comptime T: type, tasks: []T, comptime func: fn (*T) void) void {
+    spawn.eachTask(T, tasks, .{ .stack_size = worker_stack }, func);
+}
 
 const Column = filter_eval.Batch.Column;
 const OutputCol = expr_agg.OutputCol;
@@ -3457,6 +3460,52 @@ test "window: sorted and heavy-skew partition controls match across worker count
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
             for (oracle, got) |want, g| try expectColsEqual(want.col, g.col);
         }
+    }
+}
+
+test "window: a fused pass computes every chunk whichever worker threads fail to start" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Three chunks at -j3: the carry scan, the write and the string lane each meet every failure point.
+    const n: usize = 24_576;
+    const i_vals = try a.alloc(i64, n);
+    const s_vals = try a.alloc([]const u8, n);
+    for (i_vals, s_vals, 0..) |*i, *sv, k| {
+        i.* = @intCast(k);
+        sv.* = try std.fmt.allocPrint(a, "s{d}", .{k});
+    }
+    var str_elem = intElem();
+    str_elem.type = .BYTE_ARRAY;
+    const cols = [_]Column{ .{ .i64 = .{ .values = i_vals } }, .{ .string = .{ .values = s_vals } } };
+    const elems = [_]schema.SchemaElement{ intElem(), str_elem };
+    const names = [_][]const u8{ "i", "s" };
+    const tbl: Table = .{ .rows = n, .cols = &cols, .elems = &elems, .decs = &.{ null, null } };
+    const calls = [_]plan_types.Call{
+        .{ .func = .row_number },
+        .{ .func = .rank },
+        .{ .func = .lead, .arg = "i" },
+        .{ .func = .lag, .arg = "s", .offset = 2 },
+    };
+    const pass: plan_types.Pass = .{ .sort = &.{.{ .column = "i" }}, .partition = &.{}, .order = &.{"i"}, .calls = &calls, .results = &.{ "rn", "rk", "ld", "lg" } };
+    const oracle = try oracleWindowPass(a, tbl, &names, pass);
+    defer spawn.resetFailure();
+    for ([_]usize{ 3, 16 }) |workers| {
+        var starts: usize = 0;
+        while (true) : (starts += 1) {
+            spawn.injectFailureAfter(starts);
+            var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer out_arena.deinit();
+            var tm: PassTimings = .{};
+            const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm)).all;
+            try T.expect(tm.fused);
+            for (oracle, got) |w, g| try expectColsEqual(w.col, g.col);
+            // Past the last spawn the pass ran on every thread it asked for: every failure point has been met.
+            if (spawn.failuresInjected() == 0) break;
+        }
+        try T.expect(starts > 3);
     }
 }
 

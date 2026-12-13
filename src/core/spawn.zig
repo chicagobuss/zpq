@@ -130,6 +130,31 @@ pub fn runTree(comptime Ctx: type, ctxs: []Ctx, config: std.Thread.SpawnConfig, 
     return true;
 }
 
+/// `func(&tasks[i])` for every task, exactly once, on up to `tasks.len` threads of `runTree`, or on the caller's when
+/// none starts. The threads claim tasks from a cursor, so no task is bound to a thread that may never start; tasks must
+/// not wait on one another.
+pub fn eachTask(comptime T: type, tasks: []T, config: std.Thread.SpawnConfig, comptime func: fn (*T) void) void {
+    if (tasks.len == 0) return;
+    const Claimer = struct {
+        tasks: []T,
+        next: *std.atomic.Value(usize),
+        fn run(c: *@This()) void {
+            while (true) {
+                const i = c.next.fetchAdd(1, .monotonic);
+                if (i >= c.tasks.len) return;
+                func(&c.tasks[i]);
+            }
+        }
+    };
+    var next: std.atomic.Value(usize) = .init(0);
+    var claimers: [256]Claimer = undefined;
+    const n = @min(tasks.len, claimers.len);
+    for (claimers[0..n]) |*c| c.* = .{ .tasks = tasks, .next = &next };
+    if (n > 1) _ = runTree(Claimer, claimers[0..n], config, Claimer.run);
+    // Whatever no thread claimed: everything when none started, nothing when one did.
+    claimers[0].run();
+}
+
 /// Threads kept for `runTree`. Each waits on its own futex word for one posted job, runs it, and returns itself to
 /// the idle list. Idle threads cost a sleeping stack each (reserved, touched only as deep as jobs went). A process
 /// that forks discards the parent's pool in the child, where its threads no longer exist. An embedding context
@@ -383,6 +408,24 @@ test "runTree runs every context once, and only a started subtree when spawns fa
     var none: [4]Ctx = @splat(.{});
     try std.testing.expect(!runTree(Ctx, &none, .{}, Ctx.bump));
     for (none) |c| try std.testing.expectEqual(@as(usize, 0), c.runs);
+}
+
+test "eachTask runs every task once whichever spawns fail" {
+    const Task = struct {
+        runs: std.atomic.Value(usize) = .init(0),
+        fn bump(t: *@This()) void {
+            _ = t.runs.fetchAdd(1, .monotonic);
+        }
+    };
+    defer resetFailure();
+    for ([_]usize{ 1, 2, 13, 300 }) |len| {
+        for (0..len + 2) |starts| {
+            injectFailureAfter(starts);
+            var tasks: [300]Task = @splat(.{});
+            eachTask(Task, tasks[0..len], .{}, Task.bump);
+            for (tasks[0..len]) |*t| try std.testing.expectEqual(@as(usize, 1), t.runs.load(.monotonic));
+        }
+    }
 }
 
 test "pooled regions reuse threads, nest, give every context its own thread and reset thread state" {

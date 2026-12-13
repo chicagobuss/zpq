@@ -235,6 +235,7 @@ test "a decline on an owner's serial retry goes to the next route, not back to t
     reader.arm(&args, &input);
     // Refused memory on four workers, declined on one, answered without the owner.
     try expectDecline(a, args, want, .byte_sum_top_h, error.KeyTooWide, 3);
+    // Each retry goes on from the attempt before it: from the query's own arguments the reader would be back.
     try testing.expectEqual(@as(usize, 1), reader.window.abandoned);
 }
 
@@ -384,11 +385,14 @@ test "every structural decline is a stop reason, and no route after one is the o
         .{ error.CountRankedDistinctDeclined, "count_ranked_distinct", .off },
         .{ error.CensusDistinctHandoff, "sketch_topk", null },
     };
-    inline for (routes) |route| {
-        var want: RetryOptions = .of(args);
+    // The last-resort fold's decline too: a refusal of it ends the query, data it cannot hold does not.
+    var last = args;
+    last.direct_hash_fold = .last_resort;
+    inline for (routes) |route| for ([_]MultiAggArgs{ args, last }) |attempt| {
+        var want: RetryOptions = .of(attempt);
         @field(want, route[1]) = route[2];
-        try testing.expectEqualDeep(want, scan_execute.afterDecline(args, args, refused, route[0]).?);
-    }
+        try testing.expectEqualDeep(want, scan_execute.afterDecline(args, attempt, refused, route[0]).?);
+    };
     var named: usize = 0;
     const declines = comptime blk: {
         const names = std.meta.fieldNames(StructuralDecline);
@@ -427,7 +431,7 @@ test "every structural decline is a stop reason, and no route after one is the o
     try testing.expectEqual(routes.len, named);
 }
 
-test "what runs next cannot name the inputs it reads, so it cannot reopen a closed reader" {
+test "what runs next cannot name the inputs it reads" {
     for (std.meta.fieldNames(RetryOptions)) |name|
         for ([_][]const u8{ "inputs", "start_reads", "dict_probe" }) |reads| try testing.expect(!std.mem.eql(u8, name, reads));
 }

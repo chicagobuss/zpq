@@ -14,8 +14,7 @@
     "neighbours:owner:sum_expr": "KEYED-1",
     "neighbours:owner:tiebreak": "KEYED-1",
     "neighbours:owner:two_keys": "KEYED-1",
-    "neighbours:owner:two_sums": "KEYED-1",
-    "neighbours:trend:sibling_type": "B1 (coded results), or calendar keys per entry over INT64 timestamps"
+    "neighbours:owner:two_sums": "KEYED-1"
   },
   "cases": [
     {"id": "neighbours:trend:headline", "fixture": "trend", "cli": ["query", "--query", "SELECT date_trunc('day', t) AS d, count(*) AS n, sum(cost) AS c FROM '{path}' GROUP BY d ORDER BY d", "--summary=json"], "oracle": {"compare": "tied_rows", "sql": "SELECT epoch_us(date_trunc('day', t)) AS d, count(*) AS n, sum(cost) AS c FROM '{path}' GROUP BY d ORDER BY d", "took": ["entry_keys"]}},

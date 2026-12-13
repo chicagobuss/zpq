@@ -16,6 +16,7 @@ const filter_ast = @import("../filter/ast.zig");
 const filter_selection = @import("../filter/selection.zig");
 const expr_ast = @import("ast.zig");
 const expr_eval = @import("eval.zig");
+const plan_facts = @import("plan_facts.zig");
 const agg = @import("agg.zig");
 const DecodeBudget = @import("../consumer.zig").DecodeBudget;
 const huge_pages = @import("../huge_pages.zig");
@@ -532,16 +533,11 @@ pub fn codedKeyRef(key: expr_ast.Expr) ?expr_ast.ColRef {
     return if (arg == .col_ref and arg.col_ref.expr_type == .str) arg.col_ref else null;
 }
 
-/// A calendar function of one INT96 column, whose value depends on the timestamp alone: it is evaluated once per
-/// dictionary entry, and entries with one value (the hours of a day) share a group code.
+/// Any single-column key expression (excluding bare column refs and regexp_replace's dedicated rewrite path):
+/// evaluated once per dictionary entry, with colliding entries renumbered to share a group code.
 pub fn entryKeyRef(key: expr_ast.Expr) ?expr_ast.ColRef {
-    if (key != .call) return null;
-    const arg = switch (key.call.func) {
-        .date_trunc, .date_part => key.call.args[1].*,
-        .cast_date => key.call.args[0].*,
-        else => return null,
-    };
-    return if (arg == .col_ref and arg.col_ref.physical_type == .INT96 and arg.isInt96()) arg.col_ref else null;
+    if (key == .col_ref or (key == .call and key.call.func == .regexp_replace)) return null;
+    return plan_facts.singleColRef(key);
 }
 
 /// A single dictionary supplies all keys and values. Weighted folds are exact for counts, byte lengths and
@@ -873,11 +869,17 @@ fn entryKeyCodes(
         error.OutOfMemory => return err,
         else => return null,
     };
-    // A calendar key is a plain i64 lane, from which the renumbered entries' values are gathered.
-    if (keyed != .i64 or keyed.i64.codes != null or keyed.i64.unscaled != null or keyed.i64.max_rep > 0) return null;
     const n = col.dictLen();
-    const kv = keyed.i64;
-    if (kv.def_levels) |dl| for (dl[0..n]) |d| if (d < kv.max_def) return null;
+    const nullable_in = col.nullInfo().def_levels != null;
+    switch (keyed) {
+        inline else => |kv| {
+            if (kv.codes != null or kv.unscaled != null or kv.max_rep > 0) return null;
+            if (kv.def_levels) |dl| {
+                for (dl[0..n]) |d| if (d < kv.max_def) return null;
+                if (nullable_in and dl[n] == kv.max_def) return null;
+            } else if (nullable_in) return null;
+        },
+    }
     const remap = try ra.alloc(u32, n + 1);
     const firsts = try ra.alloc(u32, n + 1);
     var unique: u32 = 0;
@@ -899,17 +901,21 @@ fn entryKeyCodes(
     remap[n] = unique;
     firsts[unique] = @intCast(n);
     const reps = firsts[0 .. unique + 1];
-    var keys = kv;
-    const values = try ra.alloc(i64, reps.len);
-    for (values, reps) |*v, e| v.* = kv.values[e];
-    keys.values = values;
-    if (kv.def_levels) |dl| {
-        const levels = try ra.alloc(u32, reps.len);
-        for (levels, reps) |*l, e| l.* = dl[e];
-        keys.def_levels = levels;
-    }
     return .{
-        .keys = .{ .i64 = keys },
+        .keys = switch (keyed) {
+            inline else => |kv, ktag| blk: {
+                var keys = kv;
+                const values = try ra.alloc(@TypeOf(kv.values[0]), reps.len);
+                for (values, reps) |*v, e| v.* = kv.values[e];
+                keys.values = values;
+                if (kv.def_levels) |dl| {
+                    const levels = try ra.alloc(u32, reps.len);
+                    for (levels, reps) |*l, e| l.* = dl[e];
+                    keys.def_levels = levels;
+                }
+                break :blk @unionInit(Column, @tagName(ktag), keys);
+            },
+        },
         .col = switch (col) {
             inline else => |cc, tag| blk: {
                 var out = cc;

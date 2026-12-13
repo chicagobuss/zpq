@@ -286,8 +286,10 @@ pub const AggTarget = union(enum) {
             if (self.grouped.dense == null) for (self.grouped.calls) |call| {
                 if (call.result == .f64 and (call.func == .min or call.func == .max)) return false;
             };
+            // General entry-key expressions follow the reader's ratio guard (`entries <= leaves / 8`).
             for (self.grouped.keys) |key| if (@import("../expr/agg_coded.zig").codedKeyRef(key)) |source| {
-                if (source.col_idx == ci) return true;
+                if (source.col_idx == ci and (key == .col_ref or source.physical_type == .INT96 or
+                    (key == .call and key.call.func == .regexp_replace))) return true;
             };
         }
         return false;

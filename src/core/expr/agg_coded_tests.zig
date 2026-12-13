@@ -1889,3 +1889,164 @@ test "M3 filterHist: unused dictionary entry faulting in CAST or integer divisio
     try testing.expectEqual(@as(usize, 4), kept_i);
     try testing.expectEqualSlices(u64, &.{ 4, 0, 0 }, int_col.hist().?);
 }
+
+test "M3 GROUP BY: single-column expressions take entry_keys, preserve colliding group order and float sums, handle NULLs and unused faults" {
+    const testing = std.testing;
+    const path_registry = @import("../path_registry.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var s_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const f_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var i_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } };
+    const calls = [_]AggCall{
+        .{ .func = .sum, .arg = f_ref, .where = null, .alias = "s", .result = .f64 },
+        .{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 },
+    };
+    const lookup = [_]?usize{ 0, 1 };
+
+    // 1. Colliding entries (lower('Alpha') == lower('alpha')) + NULL row + non-associative f64 sums + group order.
+    {
+        const args = [_]*expr_ast.Expr{&s_ref};
+        const key_lower: expr_ast.Expr = .{ .call = .{ .func = .lower, .args = &args, .result_type = .str, .depth = 2 } };
+        try testing.expectEqual(@as(usize, 0), ac.entryKeyRef(key_lower).?.col_idx);
+
+        // regexp_replace must NOT be taken by entryKeyRef (keeps its dedicated rewrite path).
+        var pat: expr_ast.Expr = .{ .literal = .{ .str = "a" } };
+        var rep: expr_ast.Expr = .{ .literal = .{ .str = "b" } };
+        const rr_args = [_]*expr_ast.Expr{ &s_ref, &pat, &rep };
+        const key_rr: expr_ast.Expr = .{ .call = .{ .func = .regexp_replace, .args = &rr_args, .result_type = .str, .depth = 2 } };
+        try testing.expect(ac.entryKeyRef(key_rr) == null);
+
+        // Row 0: 'alpha' (code 2, 1e16), Row 1: 'Beta' (code 1, 2.5), Row 2: 'Alpha' (code 0, 1.0),
+        // Row 3: NULL (def 0, 9.0), Row 4: 'alpha' (code 2, -1e16), Row 5: 'Alpha' (code 0, 1.0).
+        // Row-order sum for 'alpha': (((1e16 + 1.0) + -1e16) + 1.0) == 1.0 (differs from separate-entry sum 2.0!).
+        const cols = [_]Column{
+            .{ .string = .{
+                .values = &.{},
+                .dict = &.{ "Alpha", "Beta", "alpha" },
+                .codes = &.{ 2, 1, 0, 0, 2, 0 },
+                .def_levels = &.{ 1, 1, 1, 0, 1, 1 },
+                .max_def = 1,
+                .has_nulls = true,
+            } },
+            .{ .f64 = .{ .values = &.{ 1e16, 2.5, 1.0, 9.0, -1e16, 1.0 } } },
+        };
+        const b: filter_eval.Batch = .{ .cols = &cols, .num_rows = 6 };
+        var sel = try Sel.init(a, 6);
+        var table = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer table.deinit();
+        _ = path_registry.drain();
+        const took = try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_lower}, &table, 0, &b, &lookup, &sel, null, null, .{});
+        try testing.expect(took);
+        const marks = path_registry.drain();
+        try testing.expect(marks.has(.coded_group_by) and marks.has(.entry_keys));
+        try testing.expectEqual(@as(usize, 3), table.groupCount());
+
+        // Check exact group first_pos order and bit-identical row-order float sums.
+        const want_alpha = rowSum(&.{ 1e16, 1.0, -1e16, 1.0 });
+        var found: [3]bool = @splat(false);
+        for (0..3) |g| {
+            const cnt = table.readAcc(g, 1, 2).count;
+            const pos = table.first.items[g];
+            const sum_bits: u64 = @bitCast(table.readAcc(g, 0, 2).sum_f.?.result());
+            if (cnt == 4) {
+                found[0] = true;
+                try testing.expectEqual(@as(u64, 0), pos);
+                try testing.expectEqual(@as(u64, @bitCast(want_alpha)), sum_bits);
+            } else if (pos == 1) {
+                found[1] = true;
+                try testing.expectEqual(@as(u64, @bitCast(@as(f64, 2.5))), sum_bits);
+            } else {
+                found[2] = true;
+                try testing.expectEqual(@as(u64, 3), pos);
+                try testing.expectEqual(@as(u64, @bitCast(@as(f64, 9.0))), sum_bits);
+            }
+        }
+        try testing.expect(found[0] and found[1] and found[2]);
+    }
+
+    // 2. String concat (s || '/x') and integer arithmetic (i * 2 + 1) take .entry_keys.
+    {
+        var lit_x: expr_ast.Expr = .{ .literal = .{ .str = "/x" } };
+        const key_cat: expr_ast.Expr = .{ .binop = .{ .op = .concat, .left = &s_ref, .right = &lit_x, .result_type = .str, .depth = 2 } };
+        const cols = [_]Column{
+            .{ .string = .{ .values = &.{}, .dict = &.{ "a", "b" }, .codes = &.{ 0, 1, 0, 1 } } },
+            .{ .f64 = .{ .values = &.{ 1.0, 2.0, 3.0, 4.0 } } },
+        };
+        const b: filter_eval.Batch = .{ .cols = &cols, .num_rows = 4 };
+        var sel = try Sel.init(a, 4);
+        var table = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer table.deinit();
+        _ = path_registry.drain();
+        try testing.expect(try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_cat}, &table, 0, &b, &lookup, &sel, null, null, .{}));
+        try testing.expect(path_registry.drain().has(.entry_keys));
+        try testing.expectEqual(@as(usize, 2), table.groupCount());
+
+        var lit2: expr_ast.Expr = .{ .literal = .{ .i64 = 2 } };
+        var lit1: expr_ast.Expr = .{ .literal = .{ .i64 = 1 } };
+        var mul_e: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &i_ref, .right = &lit2, .result_type = .i64, .depth = 2 } };
+        const key_arith: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &mul_e, .right = &lit1, .result_type = .i64, .depth = 3 } };
+        const icols = [_]Column{
+            .{ .i32 = .{ .values = &.{}, .dict = &.{ 10, 20 }, .codes = &.{ 0, 1, 0, 1 } } },
+            .{ .f64 = .{ .values = &.{ 1.0, 2.0, 3.0, 4.0 } } },
+        };
+        const ib: filter_eval.Batch = .{ .cols = &icols, .num_rows = 4 };
+        var itable = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer itable.deinit();
+        _ = path_registry.drain();
+        try testing.expect(try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_arith}, &itable, 0, &ib, &lookup, &sel, null, null, .{}));
+        try testing.expect(path_registry.drain().has(.entry_keys));
+        try testing.expectEqual(@as(usize, 2), itable.groupCount());
+    }
+
+    // 3. Unused faulting entry (CAST and integer division //): must decline cleanly (no error).
+    {
+        const cast_args = [_]*expr_ast.Expr{&s_ref};
+        const key_cast: expr_ast.Expr = .{ .call = .{ .func = .cast_i64, .args = &cast_args, .result_type = .i64, .depth = 2 } };
+        const scols = [_]Column{
+            .{ .string = .{ .values = &.{}, .dict = &.{ "10", "20", "bad" }, .codes = &.{ 0, 1, 0, 1 } } },
+            .{ .f64 = .{ .values = &.{ 1.0, 2.0, 3.0, 4.0 } } },
+        };
+        const sb: filter_eval.Batch = .{ .cols = &scols, .num_rows = 4 };
+        var sel = try Sel.init(a, 4);
+        var t1 = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer t1.deinit();
+        try testing.expect(!try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_cast}, &t1, 0, &sb, &lookup, &sel, null, null, .{}));
+
+        var lit100: expr_ast.Expr = .{ .literal = .{ .i64 = 100 } };
+        const key_div: expr_ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &lit100, .right = &i_ref, .result_type = .i64, .depth = 2 } };
+        const icols = [_]Column{
+            .{ .i32 = .{ .values = &.{}, .dict = &.{ 2, 5, 0 }, .codes = &.{ 0, 1, 0, 1 } } },
+            .{ .f64 = .{ .values = &.{ 1.0, 2.0, 3.0, 4.0 } } },
+        };
+        const ib: filter_eval.Batch = .{ .cols = &icols, .num_rows = 4 };
+        var t2 = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer t2.deinit();
+        try testing.expect(!try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_div}, &t2, 0, &ib, &lookup, &sel, null, null, .{}));
+    }
+
+    // 4. Nullable key where coalesce maps NULL -> non-NULL value: must decline so NULL and 'Alpha' do not split.
+    {
+        var lit_a: expr_ast.Expr = .{ .literal = .{ .str = "Alpha" } };
+        const coal_args = [_]*expr_ast.Expr{ &s_ref, &lit_a };
+        const key_coal: expr_ast.Expr = .{ .call = .{ .func = .coalesce, .args = &coal_args, .result_type = .str, .depth = 2 } };
+        const cols = [_]Column{
+            .{ .string = .{
+                .values = &.{},
+                .dict = &.{ "Alpha", "Beta" },
+                .codes = &.{ 0, 1, 0, 0 },
+                .def_levels = &.{ 1, 1, 0, 1 },
+                .max_def = 1,
+                .has_nulls = true,
+            } },
+            .{ .f64 = .{ .values = &.{ 1.0, 2.0, 3.0, 4.0 } } },
+        };
+        const b: filter_eval.Batch = .{ .cols = &cols, .num_rows = 4 };
+        var sel = try Sel.init(a, 4);
+        var table = agg.GroupTable.init(testing.allocator, 1 << 20);
+        defer table.deinit();
+        try testing.expect(!try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_coal}, &table, 0, &b, &lookup, &sel, null, null, .{}));
+    }
+}

@@ -360,11 +360,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
             // What a refused scan freed goes back to the OS too, or the next scan's peak stands on its leftovers.
             core_memory.trimHeap();
             may_fit = may_fit or taken.contains(.one_table_may_fit);
-            if (taken.contains(.direct_hash_fold) or (attempt.direct_hash_fold == .last_resort and !taken.contains(.direct_fold_wide))) {
-                chain.direct_fold_last_resort = .tried;
-            } else if (taken.contains(.direct_fold_headroom) and chain.direct_fold_last_resort == .none) {
-                chain.direct_fold_last_resort = .armed;
-            }
+            if (taken.contains(.direct_fold_headroom)) chain.direct_fold_headroom = true;
             var next = switch (reason) {
                 .memory => narrowed(args, attempt, taken, &chain, may_fit) orelse return e,
                 .decline => |why| afterDecline(args, attempt, taken, why) orelse return e,
@@ -447,9 +443,9 @@ fn withoutOwner(args: MultiAggArgs, attempt: MultiAggArgs, owner: Owner) MultiAg
     return next;
 }
 
-/// The scan to run after `attempt` met data its owner cannot hold: the same query without that owner. Never a refusal
-/// and never the owner again, whatever memory it also ran out of. Null, the error then the query's own, where no owner
-/// scanned or its pages are gone.
+/// The scan to run after `attempt` met data its route cannot hold: the same query without that route, or on the direct
+/// fold's wide lanes. Never a refusal and never the same scan again, whatever memory it also ran out of. Null, the
+/// error then the query's own, where no owner scanned or its pages are gone.
 pub fn afterDecline(
     args: MultiAggArgs,
     attempt: MultiAggArgs,
@@ -458,17 +454,18 @@ pub fn afterDecline(
 ) ?MultiAggArgs {
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
-    // A direct fold that fell back before the owner ran would only fall back again.
-    if (taken.contains(.direct_hash_fold)) next.direct_hash_fold = .off;
-    return switch (why) {
+    switch (why) {
         error.LatePlainPage,
         error.KeyTooWide,
         error.RecordsPastFooter,
         error.BitmapDomainDeclined,
         error.RetainedEncodingUnsupported,
         error.RetainedOwnershipViolation,
-        => withoutOwner(args, next, Owner.armed(taken) orelse return null),
-    };
+        => return withoutOwner(args, next, Owner.armed(taken) orelse return null),
+        error.LaneOverflow => next.direct_fold_wide = true,
+        error.DirectFoldFallback => next.direct_hash_fold = .off,
+    }
+    return next;
 }
 
 /// What a refusal chain has run so far (`narrowed`).
@@ -481,7 +478,7 @@ pub const Chain = struct {
     /// Query-wide budget for the one allowed estimate-admitted serial restart.
     estimate_restart_used: bool = false,
     /// Auto declined an admitted direct fold; allow one serial last-resort attempt before refusing.
-    direct_fold_last_resort: enum { none, armed, tried } = .none,
+    direct_fold_headroom: bool = false,
 };
 
 /// The scan to run after `attempt` was refused memory with `taken` armed, or null when no narrower one can answer and
@@ -510,20 +507,12 @@ pub fn narrowed(
         next.direct_hash_fold = .off;
         return next;
     }
-    // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
-    // The same direct fold, its footers' bounds disproved, on lanes no value can overflow.
-    if (taken.contains(.direct_fold_wide)) {
-        next.direct_fold_wide = true;
-        return next;
-    }
     if (attempt.direct_hash_fold == .last_resort) return null;
     if (taken.contains(.direct_hash_fold)) {
         next.direct_hash_fold = .off;
-        var rest = taken;
-        rest.remove(.direct_hash_fold);
-        rest.remove(.plain_rule);
-        if (rest.count() == 0) return next;
+        return next;
     }
+    // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
     if (taken.contains(.ordered_parts)) {
         next.ordered_parts = false;
         return next;
@@ -599,8 +588,8 @@ pub fn narrowed(
             return next;
         }
     }
-    if (chain.direct_fold_last_resort == .armed and !chain.estimate_restart_used) {
-        chain.direct_fold_last_resort = .tried;
+    // A fold that ran and was turned off is not the last resort.
+    if (chain.direct_fold_headroom and attempt.direct_hash_fold != .off and !chain.estimate_restart_used) {
         chain.estimate_restart_used = true;
         next.estimate_serial = true;
         next.direct_hash_fold = .last_resort;
@@ -1039,13 +1028,10 @@ fn tryFoldThenSharedStrings(
             }
             if (auto_sel.use_direct) return out;
         } else if (auto_sel.use_direct) {
-            const dropped_domain = domain.* != null;
-            if (dropped_domain) {
-                if (domain.*) |*d| d.deinit(gpa);
-                domain.* = null;
-            }
-            var consumed_reads = false;
-            if (try direct_hash_fold.run(
+            // The fold answers or stops the attempt, so the incumbent's domain only holds memory it could use.
+            if (domain.*) |*d| d.deinit(gpa);
+            domain.* = null;
+            out.answer = try direct_hash_fold.run(
                 gpa,
                 arena,
                 args,
@@ -1059,18 +1045,8 @@ fn tryFoldThenSharedStrings(
                 n_workers,
                 membership_stats,
                 t,
-                &consumed_reads,
-            )) |result| {
-                out.answer = result;
-                return out;
-            }
-            // Never re-run direct_hash_fold on `narrowed()` retries after a runtime decline/overrun.
-            if (args.taken) |taken| taken.insert(.direct_hash_fold);
-            // If we released a pre-probed dense domain or consumed gated local reads before refusal/fallback,
-            // replay cleanly with direct_hash_fold off and inputs rewound.
-            if (dropped_domain or (args.start_reads != null and consumed_reads)) {
-                return error.ExceededMemoryBudget;
-            }
+            ) orelse return error.DirectFoldFallback;
+            return out;
         } else if (auto_sel.reason.armsLastResort(auto_sel.is_f64)) {
             if (args.taken) |taken| taken.insert(.direct_fold_headroom);
         }
@@ -1416,7 +1392,6 @@ fn prepareAggregateWithMetas(
 
     // Forced or last-resort serial direct hash-group fold over decoded batches.
     if (!explain and (args.direct_hash_fold == .force or args.direct_hash_fold == .last_resort)) {
-        var consumed_reads = false;
         if (try direct_hash_fold.run(
             gpa,
             arena,
@@ -1431,13 +1406,8 @@ fn prepareAggregateWithMetas(
             n_workers,
             membership_stats,
             t,
-            &consumed_reads,
         )) |result| return result;
-        if (args.direct_hash_fold == .last_resort) return error.ExceededMemoryBudget;
-        if (consumed_reads) {
-            if (args.taken) |taken| taken.insert(.direct_hash_fold);
-            if (args.start_reads != null) return error.ExceededMemoryBudget;
-        }
+        if (args.direct_hash_fold == .last_resort) return error.DirectFoldFallback;
     }
     const strings_after_fold = try stringsAfterFold(arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs);
     var plan_inputs: PlanInputs = .{

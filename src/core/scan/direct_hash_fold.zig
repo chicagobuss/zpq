@@ -2884,6 +2884,8 @@ fn mergeWorkerTableBytes(entry_bytes: usize, keep_limit: ?usize, init_slots: usi
     return base +| (if (keep_limit) |k| 2 *| k *| entry_bytes else 0);
 }
 
+/// The query's answer, or null before any read where the fold does not take its shape (`admit`). A fold that has begun
+/// answers or stops the attempt, and `execute.zig: runMultiAggregate` alone runs one again.
 pub fn run(
     gpa: std.mem.Allocator,
     caller_arena: std.mem.Allocator,
@@ -2898,7 +2900,6 @@ pub fn run(
     requested_workers: usize,
     membership_stats: membership.Stats,
     timings: Timings,
-    consumed_reads: ?*bool,
 ) !?MultiAggResult {
     var private: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private;
@@ -2910,87 +2911,50 @@ pub fn run(
     var charged: core_memory.Charged = .{ .child = gpa, .budget = &fold_budget };
     var answer_charge: usize = 0;
 
-    var attempt = args;
     var left_fold = false;
-    const out = while (true) {
-        left_fold = false;
-        break runCharged(
-            gpa,
-            caller_arena,
-            &charged,
-            &fold_budget,
-            ledger,
-            attempt,
-            metas,
-            plan,
-            work,
-            calls,
-            agg_sources,
-            keys_opt,
-            outputs_opt,
-            requested_workers,
-            membership_stats,
-            timings,
-            &answer_charge,
-            consumed_reads,
-            &left_fold,
-        ) catch |e| switch (charged.refusal(e)) {
-            // A footer understated its values (`laneIsWide`). The fold emits nothing before its end and has given back all
-            // it drew, so it runs again from admission on i128 lanes: through the engine's replay, which rewinds what a
-            // gated reader consumed, or here where no replay is armed (admission requires one wherever reads are gated).
-            error.LaneOverflow => {
-                std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-                if (attempt.taken) |taken| {
-                    taken.insert(.direct_fold_wide);
-                    return error.ExceededMemoryBudget;
-                }
-                attempt.direct_fold_wide = true;
-                continue;
-            },
-            error.ExceededMemoryBudget, error.DirectFoldFallback => |refused| {
-                std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-                if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
-                core_memory.trimHeap();
-                // Any direct fold that overruns on several workers tries one worker (`direct_fold_serial`),
-                // which every -j runs alike, before giving up to the incumbent so the answering budget never
-                // drifts with `-j` (and DOUBLE keeps its canonical tree).
-                const serial = attempt.direct_fold_serial or attempt.estimate_serial;
-                if (refused == error.ExceededMemoryBudget and !serial and requested_workers > 1) {
-                    if (attempt.taken) |taken| {
-                        taken.insert(.direct_fold_serial);
-                        return error.ExceededMemoryBudget;
-                    }
-                    attempt.direct_fold_serial = true;
-                    continue;
-                }
-                return null;
-            },
-            else => |other| {
-                std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-                if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
-                return other;
-            },
-        };
-    };
-    if (out == null) {
+    // Whatever ends it, a fold gives back all it drew, unless it leaves its tables for process exit with its answer.
+    defer if (!left_fold) {
         std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-        if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before);
-        return null;
-    }
+        if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before + answer_charge);
+    };
+    const out = runCharged(
+        gpa,
+        caller_arena,
+        &charged,
+        &fold_budget,
+        ledger,
+        args,
+        metas,
+        plan,
+        work,
+        calls,
+        agg_sources,
+        keys_opt,
+        outputs_opt,
+        requested_workers,
+        membership_stats,
+        timings,
+        &answer_charge,
+        &left_fold,
+    ) catch |e| {
+        const why = charged.refusal(e);
+        if (why == error.ExceededMemoryBudget) if (args.taken) |taken| {
+            // Any direct fold that overruns on several workers tries one worker, which every -j runs alike, before
+            // giving up to the incumbent, so the answering budget never drifts with `-j` (and DOUBLE keeps its
+            // canonical tree).
+            const serial = args.direct_fold_serial or args.estimate_serial or requested_workers <= 1;
+            taken.insert(if (serial) .direct_hash_fold else .direct_fold_serial);
+        };
+        return why;
+    };
     if (args.ledger == null and answer_charge != 0) {
         ledger.release(answer_charge);
         answer_charge = 0;
     }
-    if (!left_fold) {
-        std.debug.assert(fold_budget.used.load(.monotonic) == 0);
-        if (args.start_reads == null) std.debug.assert(ledger.used.load(.monotonic) == before + answer_charge);
-    }
     return out;
 }
 
-// Note: `execute.zig` sets `.direct_hash_fold` taken on null/overrun so `narrowed()` retries at most once
-// on general budget overruns, while intentional internal/replay retries (`LaneOverflow` -> `direct_fold_wide`,
-// and `-j > 1` serial fallback -> `direct_fold_serial`) can run a deterministic second pass.
+// Test-only counter: folds that began, admitted.
 var test_run_attempts: std.atomic.Value(usize) = .init(0);
 // Test-only counter: last worker count chosen in `runOnce`.
 var test_last_workers: std.atomic.Value(usize) = .init(0);
@@ -3015,7 +2979,6 @@ fn runCharged(
     membership_stats: membership.Stats,
     timings: Timings,
     answer_charge_out: *usize,
-    consumed_reads: ?*bool,
     left_fold_out: *bool,
 ) !?MultiAggResult {
     left_fold_out.* = false;
@@ -3073,7 +3036,6 @@ fn runCharged(
 
     const prof = profile.threadOf(args.profiler, .main);
     const t0 = nowMonoNs();
-    if (consumed_reads) |cr| cr.* = true;
     const scan = record_workers.runRecordWorkers(
         null,
         gpa,
@@ -3089,11 +3051,9 @@ fn runCharged(
         outputs,
         timings,
     ) catch |e| switch (e) {
-        error.OutOfMemory => return e,
-        error.ExceededMemoryBudget => return error.ExceededMemoryBudget,
-        error.LaneOverflow => return error.LaneOverflow,
-        // Established scan meets the exact same data and budget and reports the canonical first fault.
-        else => return null,
+        error.OutOfMemory, error.ExceededMemoryBudget, error.LaneOverflow => return e,
+        // Established scan meets the exact same data and reports the canonical first fault.
+        else => return error.DirectFoldFallback,
     };
     const t1 = nowMonoNs();
 
@@ -4486,8 +4446,9 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
         var budget: core_memory.SharedBudget = .{ .limit = args.max_memory };
         args.direct_hash_fold = .force;
         args.ledger = &budget;
+        // The fold stops at the fault; the established scan then meets it and reports it.
         const forced = failed: {
-            var r = scan_execute.prepareAggregate(gpa, a, args, false) catch |e| break :failed e;
+            var r = scan_execute.runMultiAggregate(gpa, a, args) catch |e| break :failed e;
             r.deinit(gpa);
             return error.TestUnexpectedResult;
         };
@@ -4496,14 +4457,16 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
         try testing.expectEqual(page, consumer.decodeFailure().?.page);
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 
-        // Under a filter the fault stops the fold as a decline, so it is not run again on one worker.
+        try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
+
+        // Under a filter too, and the fold is not run again on one worker.
         args.filter = "f < 160";
         args.decode_batch_rows = 64;
         args.decode_limit = 1 << 12;
         test_run_attempts.store(0, .monotonic);
         try testing.expectError(plain, scan_execute.runMultiAggregate(gpa, a, args));
         try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
-        try testing.expectEqual(@as(usize, 1), scan_execute.test_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
     }
 }
 
@@ -5170,6 +5133,7 @@ test "direct_hash_fold: a footer that understates INT64 values costs a rerun on 
         args.parallelism = jobs;
         var got = try scan_execute.runMultiAggregate(gpa, a, args);
         defer freeResult(got);
+        try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
         try got.output.applyResultOrder(gpa, args.result_order);
         try expectSameAnswer(want, got);
         try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
@@ -5576,7 +5540,6 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                     },
                 ).peak;
 
-                var consumed = false;
                 const res = (try run(
                     gpa,
                     a,
@@ -5591,7 +5554,6 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                     jobs,
                     .{},
                     .{},
-                    &consumed,
                 )).?;
                 freeResult(res);
                 const peak: u64 = budget.peak.load(.monotonic);
@@ -6308,11 +6270,12 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .force,
         };
-        if (try run(gpa, a, attempt, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings, null)) |r| {
-            freeResult(r);
+        if (run(gpa, a, attempt, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings)) |r| {
+            freeResult(r.?);
             if (test_lim == lo) break;
             hi = test_lim;
-        } else {
+        } else |e| {
+            try testing.expectEqual(error.ExceededMemoryBudget, e);
             try testing.expectEqual(@as(usize, 0), b.used.load(.monotonic));
             lo = test_lim + (4 << 10);
         }
@@ -6332,14 +6295,15 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
         .parallelism = 1,
         .min_bytes_per_worker = 1,
         .direct_hash_fold = .force,
-    }, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings, null)).?;
+    }, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings)).?;
     defer freeResult(want);
     try want.output.applyResultOrder(gpa, order);
     try testing.expect(want.timings.core.paths.has(.direct_hash_fold));
 
     for ([_]usize{ 4, 16 }) |jobs| {
         var jb: core_memory.SharedBudget = .{ .limit = lo };
-        var got = (try run(gpa, a, .{
+        test_run_attempts.store(0, .monotonic);
+        var got = try scan_execute.runMultiAggregate(gpa, a, .{
             .inputs = inputs,
             .metas = metas,
             .aggregate = q_agg,
@@ -6350,45 +6314,14 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
             .parallelism = jobs,
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .force,
-        }, metas, &plan, work, calls, agg_sources, &keys, outputs, jobs, mstats, empty_timings, null)).?;
+        });
         defer freeResult(got);
+        try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 2), test_run_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_last_workers.load(.monotonic));
         try got.output.applyResultOrder(gpa, order);
         try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
         try expectSameAnswer(want, got);
-    }
-
-    // With `args.taken` armed at `lo` under `-j 4`, `run()` inserts `.direct_fold_serial`, returns
-    // `ExceededMemoryBudget`, and `narrowed()` re-runs with `direct_fold_serial = true` and answers.
-    {
-        var tb: core_memory.SharedBudget = .{ .limit = lo };
-        var taken: std.EnumSet(types.FastPath) = .empty;
-        const armed: MultiAggArgs = .{
-            .inputs = inputs,
-            .metas = metas,
-            .aggregate = q_agg,
-            .group_by = "k",
-            .result_order = order,
-            .max_memory = lo,
-            .ledger = &tb,
-            .parallelism = 4,
-            .min_bytes_per_worker = 1,
-            .direct_hash_fold = .force,
-            .taken = &taken,
-        };
-        try testing.expectError(error.ExceededMemoryBudget, run(gpa, a, armed, metas, &plan, work, calls, agg_sources, &keys, outputs, 4, mstats, empty_timings, null));
-        try testing.expect(taken.contains(.direct_fold_serial));
-        try testing.expectEqual(@as(usize, 0), tb.used.load(.monotonic));
-
-        var chain: scan_execute.Chain = .{ .parts_tried = false };
-        const retry = scan_execute.narrowed(armed, armed, taken, &chain, false).?;
-        try testing.expect(retry.direct_fold_serial);
-        var rb: core_memory.SharedBudget = .{ .limit = lo };
-        var retry_args = retry;
-        retry_args.ledger = &rb;
-        var retried = (try run(gpa, a, retry_args, metas, &plan, work, calls, agg_sources, &keys, outputs, retry_args.parallelism, mstats, empty_timings, null)).?;
-        defer freeResult(retried);
-        try retried.output.applyResultOrder(gpa, order);
-        try expectSameAnswer(want, retried);
     }
 }
 
@@ -7061,7 +6994,6 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
             var run_args = auto_args;
             run_args.direct_hash_fold = .force;
             run_args.ledger = &run_budget;
-            var consumed = false;
             const res = (try run(
                 gpa,
                 a,
@@ -7076,7 +7008,6 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
                 jobs,
                 .{},
                 .{},
-                &consumed,
             )).?;
             freeResult(res);
             const peak: u64 = run_budget.peak.load(.monotonic);

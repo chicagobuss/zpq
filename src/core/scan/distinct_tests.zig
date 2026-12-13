@@ -954,7 +954,7 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
                 // Only a scalar union can follow the lean scan. Its chain is checked separately.
                 if (path == .row_group_sets) continue;
                 // Independent executor prefixes are checked below this general-chain walk.
-                if (path == .direct_hash_fold or path == .direct_fold_wide or path == .direct_fold_serial or
+                if (path == .direct_hash_fold or path == .direct_fold_serial or
                     path == .direct_fold_headroom or path == .msd_records or
                     path == .shared_strings or
                     path == .grouped_distinct_strings or
@@ -1003,13 +1003,7 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     const declined = narrowed(integer_args, integer_args, S.initMany(&.{.integer_records}), &integer_chain, false).?;
     try testing.expect(!declined.integer_records and declined.parallelism == args.parallelism);
     try testing.expect(!integer_chain.parts_tried);
-    // So is the direct fold's overflow rerun: it only widens the fold's lanes, on the same route and workers.
-    var wide_chain: Chain = .{ .parts_tried = false };
-    const wide = narrowed(args, args, S.initMany(&.{.direct_fold_wide}), &wide_chain, false).?;
-    try testing.expect(wide.direct_fold_wide and wide.direct_hash_fold == args.direct_hash_fold);
-    try testing.expectEqual(args.parallelism, wide.parallelism);
-    try testing.expect(!wide_chain.parts_tried and !wide_chain.lean_tried);
-    // So is a DOUBLE direct fold's one-worker rerun: only the fold's workers change.
+    // So is a direct fold's one-worker rerun: only the fold's workers change.
     var serial_chain: Chain = .{ .parts_tried = false };
     const serial = narrowed(args, args, S.initMany(&.{.direct_fold_serial}), &serial_chain, false).?;
     try testing.expect(serial.direct_fold_serial and serial.direct_hash_fold == args.direct_hash_fold);
@@ -1075,7 +1069,7 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(args.integer_records, direct_declined.integer_records);
     try testing.expectEqual(args.dense, direct_declined.dense);
     try testing.expect(!direct_chain.parts_tried);
-    var last_resort_chain: Chain = .{ .parts_tried = false, .direct_fold_last_resort = .armed };
+    var last_resort_chain: Chain = .{ .parts_tried = false, .direct_fold_headroom = true };
     var lean_attempt = args;
     lean_attempt.charge_decode = false;
     lean_attempt.decode_limit = 1 << 20;
@@ -1103,8 +1097,8 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expect(order1_strings_off.estimate_serial);
 
     // Order 2 (shared_strings -> direct_hash_fold / last_resort): spending the single restart on
-    // .shared_strings prevents any second restart on .direct_fold_serial or .direct_fold_last_resort.
-    var order2_chain: Chain = .{ .parts_tried = false, .direct_fold_last_resort = .armed };
+    // .shared_strings prevents any second restart on .direct_fold_serial or the last resort.
+    var order2_chain: Chain = .{ .parts_tried = false, .direct_fold_headroom = true };
     const order2_str_serial = narrowed(args, args, S.initMany(&.{ .shared_strings, .decode_memory }), &order2_chain, false).?;
     try testing.expect(order2_chain.estimate_restart_used);
     try testing.expect(order2_str_serial.estimate_serial);

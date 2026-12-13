@@ -79,9 +79,7 @@ pub const FastPath = enum {
     merge_memory,
     /// Adaptive direct hash-group fold (`direct_hash_fold`): its refusal falls back to the incumbent route.
     direct_hash_fold,
-    /// A direct fold's i64 SUM lane overflowed because a footer understated its values: run again with i128 lanes.
-    direct_fold_wide,
-    /// A budget refused a DOUBLE direct fold on several workers: run it again on one (`direct_hash_fold.run`).
+    /// A budget refused a direct fold on several workers: run it again on one (`direct_hash_fold.run`).
     direct_fold_serial,
     /// Direct fold was admitted but declined in auto mode: allow one serial last-resort attempt before refusing.
     direct_fold_headroom,
@@ -111,8 +109,8 @@ pub const Owner = enum {
     }
 };
 
-/// Data an owner's layout cannot hold, met only once its scan reads it. Never a memory refusal: the same owner meets
-/// the same data on any number of workers, so only another route answers (`execute.zig: afterDecline`).
+/// Data a route cannot hold, met only once its scan reads it. Never a memory refusal: the same route meets the same
+/// data on any number of workers, so only another answers (`execute.zig: afterDecline`).
 pub const StructuralDecline = error{
     /// A chunk whose pages are not the dictionary its footer declared, where the owner's keys are dictionary entries.
     LatePlainPage,
@@ -126,6 +124,10 @@ pub const StructuralDecline = error{
     RetainedEncodingUnsupported,
     /// A key that does not lie in the pages its owner retains.
     RetainedOwnershipViolation,
+    /// A direct fold's i64 SUM lane overflowed, its footer having understated the values: i128 lanes take them.
+    LaneOverflow,
+    /// A batch the direct fold does not read, or a fault in one, which the established scan reports as it always has.
+    DirectFoldFallback,
 };
 
 /// Why a scan attempt that may run again stopped. Every other error is the query's.
@@ -271,7 +273,7 @@ pub const MultiAggArgs = struct {
     /// Adaptive direct hash-group fold over decoded batches (`.auto` default at planner entry, `.force` for testing,
     /// `.off` to keep incumbent routes). Controlled by `ZPQ_DIRECT_HASH_FOLD`.
     direct_hash_fold: DirectFoldMode = .auto,
-    /// Give every integer SUM lane of the direct fold i128, whatever the footers say (`FastPath.direct_fold_wide`).
+    /// Give every integer SUM lane of the direct fold i128, whatever the footers say (`error.LaneOverflow`).
     direct_fold_wide: bool = false,
     /// Run the direct fold on one worker (`FastPath.direct_fold_serial`).
     direct_fold_serial: bool = false,

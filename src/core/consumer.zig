@@ -84,12 +84,12 @@ const decodeWriteColumn = consumer_column.decodeWriteColumn;
 
 pub const appendSliceRows = output.appendSliceRows;
 
-const namedLevels = output.namedLevels;
+pub const namedLevels = output.namedLevels;
 const flatLevels = output.flatLevels;
 
 pub const renameLeaf = types.renameLeaf;
 
-const computedLane = output.computedLane;
+pub const computedLane = output.computedLane;
 pub const outputLane = output.outputLane;
 pub const decodeOutputChunk = output.decodeOutputChunk;
 

@@ -29,6 +29,7 @@ const top_n = @import("../core/scan/top_n.zig");
 const core_memory = @import("../core/memory.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const expr_ast = @import("../core/expr/ast.zig");
+const expr_eval = @import("../core/expr/eval.zig");
 const plan_facts = @import("../core/expr/plan_facts.zig");
 
 pub const RowSortKey = engine_types.RowSortKey;
@@ -2003,7 +2004,7 @@ const GatherTask = struct {
     inputs: []const scan.Input,
     metas: []const schema.FileMetaData,
     group: *const GatherGroup,
-    ci: usize,
+    spec: consumer.OutputCol,
     options: consumer.DecodeOptions,
     /// In the output column's lane; a string's values point into `bytes` once `read` returns.
     buf: consumer.OutputAggregator.ColumnBuf,
@@ -2047,16 +2048,17 @@ const GatherTask = struct {
     /// or not, passes the same page checks and logical conversions, then the winners' rows taken by physical row. A
     /// group without winners is decoded and dropped.
     fn readWhole(t: *GatherTask, dg: std.mem.Allocator) !void {
+        const ci = t.spec.passthrough.ci;
         const g = t.group;
         const n = g.rows.len;
         const meta = &t.metas[g.file];
         const rg = &meta.row_groups.items[g.rg];
         const src: consumer.RGSrc = .{ .bytes = t.inputs[g.file].bytes, .byte_origin = 0 };
-        const cm = rg.columns.items[t.ci].meta_data orelse return error.ColumnMetaMissing;
+        const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
         const max_def = meta.getColumnLevels(cm.path_in_schema.items).max_def;
         var late = std.heap.ArenaAllocator.init(dg);
         defer late.deinit();
-        const col = try consumer.decodeOutputChunk(late.allocator(), rg, meta, src, t.ci, t.buf, t.options);
+        const col = try consumer.decodeOutputChunk(late.allocator(), rg, meta, src, ci, t.buf, t.options);
         switch (col) {
             inline else => |c, tag| {
                 if (!std.mem.eql(u8, @tagName(std.meta.activeTag(t.buf)), @tagName(tag))) return error.TypeMismatch;
@@ -2097,8 +2099,7 @@ const GatherTask = struct {
         const meta = &t.metas[g.file];
         const rg = &meta.row_groups.items[g.rg];
         const src: consumer.RGSrc = .{ .bytes = t.inputs[g.file].bytes, .byte_origin = 0 };
-        const cm = rg.columns.items[t.ci].meta_data orelse return error.ColumnMetaMissing;
-        const max_def = meta.getColumnLevels(cm.path_in_schema.items).max_def;
+        const max_def = outputMaxDef(meta, t.spec);
         // A string's byte offsets into `bytes`, one past each value.
         var ends: []usize = &.{};
         switch (t.buf) {
@@ -2109,14 +2110,54 @@ const GatherTask = struct {
                 if (T == []const u8) ends = try t.mem.alloc(usize, n);
             },
         }
+        var setup = std.heap.ArenaAllocator.init(dg);
+        defer setup.deinit();
+        const da = setup.allocator();
+        const num_leaves = rg.columns.items.len;
+        var lookup: []?usize = &.{};
+        var cis_buf: [1]usize = undefined;
+        const cis: []const usize = switch (t.spec) {
+            .passthrough => |pt| blk: {
+                if (pt.ci >= num_leaves or rg.columns.items[pt.ci].meta_data == null) return error.ColumnMetaMissing;
+                cis_buf[0] = pt.ci;
+                break :blk &cis_buf;
+            },
+            .computed => |c| blk: {
+                const used = try da.alloc(bool, num_leaves);
+                @memset(used, false);
+                plan_facts.markSet(used, c.expr, true);
+                lookup = try da.alloc(?usize, @max(num_leaves, meta.schema.items.len));
+                @memset(lookup, null);
+                var count: usize = 0;
+                for (used) |u| count += @intFromBool(u);
+                const list = try da.alloc(usize, count);
+                var k: usize = 0;
+                for (used, 0..) |u, ci| if (u) {
+                    if (rg.columns.items[ci].meta_data == null) return error.ColumnMetaMissing;
+                    lookup[ci] = k;
+                    list[k] = ci;
+                    k += 1;
+                };
+                break :blk list;
+            },
+        };
         // A byte-array dictionary and its pages each draw their own inflated size (`SliceReader.chargePages`): on an
         // arena on `dg` a 60 MB page was charged as the 90 MB node holding it.
         var held = std.heap.ArenaAllocator.init(t.mem.gpa);
         defer held.deinit();
-        var r = (try consumer.SliceReader.init(held.allocator(), dg, rg, meta, src, t.ci, t.options)) orelse
-            return error.NestedRowOutputNotSupported;
-        defer r.deinit();
-        r.chargePages(t.mem.gpa, &t.mem.res.ledger);
+        const readers = try da.alloc(consumer.SliceReader, cis.len);
+        var n_open: usize = 0;
+        defer for (readers[0..n_open]) |*r| r.deinit();
+        for (cis, readers) |ci, *r| {
+            r.* = (try consumer.SliceReader.init(held.allocator(), dg, rg, meta, src, ci, t.options)) orelse
+                return error.NestedRowOutputNotSupported;
+            n_open += 1;
+            r.chargePages(t.mem.gpa, &t.mem.res.ledger);
+        }
+        const batch_cols: []filter_eval.Batch.Column = if (t.spec == .computed)
+            try da.alloc(filter_eval.Batch.Column, cis.len)
+        else
+            &.{};
         var at: usize = 0;
         var i: usize = 0;
         while (i < n) {
@@ -2125,8 +2166,21 @@ const GatherTask = struct {
             var slice = std.heap.ArenaAllocator.init(dg);
             defer slice.deinit();
             const sa = slice.allocator();
-            try r.skip(sa, g.rows[i] - at);
-            const col = try consumer.outputLane(t.buf, try r.next(sa, j - i), sa);
+            const col = switch (t.spec) {
+                .passthrough => |pt| blk: {
+                    try readers[0].skip(sa, g.rows[i] - at);
+                    const lane = try consumer.outputLane(t.buf, try readers[0].next(sa, j - i), sa);
+                    break :blk try consumer.namedLevels(sa, pt, lane);
+                },
+                .computed => |c| blk: {
+                    for (readers, batch_cols) |*r, *bc| {
+                        try r.skip(sa, g.rows[i] - at);
+                        bc.* = try r.next(sa, j - i);
+                    }
+                    const batch: filter_eval.Batch = .{ .cols = batch_cols, .num_rows = j - i };
+                    break :blk try consumer.computedLane(sa, t.buf, try expr_eval.evalExpr(sa, &batch, lookup, c.expr));
+                },
+            };
             switch (col) {
                 inline else => |c, tag| {
                     if (!std.mem.eql(u8, @tagName(std.meta.activeTag(t.buf)), @tagName(tag))) return error.TypeMismatch;
@@ -2142,10 +2196,12 @@ const GatherTask = struct {
                         tb.values.items.len += c.values.len;
                     } else tb.values.appendSliceAssumeCapacity(c.values);
                     if (max_def > 0) {
-                        if (c.def_levels) |dl| tb.def_levels.appendSliceAssumeCapacity(dl) else {
-                            tb.def_levels.appendNTimesAssumeCapacity(c.max_def, j - i);
-                        }
-                        tb.max_def = c.max_def;
+                        if (c.def_levels) |dl| {
+                            if (t.spec == .computed and c.max_def != max_def) {
+                                for (dl) |d| tb.def_levels.appendAssumeCapacity(@intFromBool(d >= c.max_def));
+                            } else tb.def_levels.appendSliceAssumeCapacity(dl);
+                        } else tb.def_levels.appendNTimesAssumeCapacity(max_def, j - i);
+                        tb.max_def = max_def;
                     }
                 },
             }
@@ -2209,6 +2265,14 @@ fn dictionaryKey(meta: *const schema.FileMetaData, key: RowSortKey, filter: ?fil
     return .{ .ci = ci, .filtered = true };
 }
 
+fn flatSpecSafe(meta: *const schema.FileMetaData, spec: consumer.OutputCol) bool {
+    var walk: schema.LeafIterator = undefined;
+    return switch (spec) {
+        .passthrough => |pt| if (meta.leafAt(pt.ci, &walk)) |leaf| leaf.max_rep == 0 else true,
+        .computed => |c| flatExprSafe(meta, c.expr),
+    };
+}
+
 /// Whether the plain-row Top-N can rank in parallel and gather its winners (`RankShared`): a LIMIT keeping at most
 /// `max_gather_rows`, keys and outputs that cannot fail on any row over flat leaves, and every input's bytes already
 /// in: a gated input releases a row group's bytes once read, and the gather reads winners' groups again.
@@ -2225,18 +2289,8 @@ pub fn gatherEligible(
     if (l == 0 or keep > max_gather_rows) return false;
     if (envDisables(env, "ZPQ_TOPN_GATHER")) return false;
     for (inputs) |in| if (in.gate != null) return false;
-    var walk: schema.LeafIterator = undefined;
-    for (keys) |key| switch (key.spec) {
-        .passthrough => |pt| if (meta.leafAt(pt.ci, &walk)) |leaf| if (leaf.max_rep > 0) return false,
-        .computed => |c| if (!flatExprSafe(meta, c.expr)) return false,
-    };
-    for (specs) |spec| switch (spec) {
-        .passthrough => |pt| {
-            if (pt.name != null) return false;
-            if (meta.leafAt(pt.ci, &walk)) |leaf| if (leaf.max_rep > 0) return false;
-        },
-        .computed => if (matchingKey(meta, spec, keys) == null) return false,
-    };
+    for (keys) |key| if (!flatSpecSafe(meta, key.spec)) return false;
+    for (specs) |spec| if (!flatSpecSafe(meta, spec)) return false;
     return true;
 }
 
@@ -3264,7 +3318,7 @@ fn gatherInto(
             .inputs = inputs,
             .metas = metas,
             .group = grp,
-            .ci = specs[ci].passthrough.ci,
+            .spec = specs[ci],
             .options = .{ .fast_levels = args.fast_levels, .expand_limit = args.max_memory },
             .buf = switch (g.out.cols[ci]) {
                 inline else => |_, tag| @unionInit(consumer.OutputAggregator.ColumnBuf, @tagName(tag), .{}),

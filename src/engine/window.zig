@@ -1469,7 +1469,7 @@ const Shift = struct {
 /// its row: no permutation, gathered columns, `Runs` or scatter. A partition is a run equal on the first `part_bytes`,
 /// a peer group a run equal on all `key_bytes`, so the sort must be the partition then the ORDER BY. Chunks run in
 /// parallel: each first finds its last position's place counted from its own start, which chains into every chunk's
-/// starting place. Results go to `out`, scratch to `scratch`; null when an output cannot be allocated.
+/// starting place. Results go to `out`, scratch to `scratch`, whose frees must free; null when an allocation fails.
 fn evalFused(
     comptime E: type,
     out: std.mem.Allocator,
@@ -1487,7 +1487,9 @@ fn evalFused(
     var vals: [3]?[]i64 = @splat(null);
     const outs = out.alloc(Out, calls.len) catch return null;
     const shifts = scratch.alloc(Shift, calls.len) catch return null;
+    defer scratch.free(shifts);
     var n_shifts: usize = 0;
+    defer for (shifts[0..n_shifts]) |s| scratch.free(s.defs);
     for (calls, outs, 0..) |c, *o, at| {
         const k: usize = switch (c.func) {
             .row_number => 0,
@@ -2156,7 +2158,7 @@ const PassRows = union(enum) {
 fn executePass(
     gpa: std.mem.Allocator,
     budget: *core_memory.SharedBudget,
-    out_alloc: std.mem.Allocator,
+    out_owner: *mem_stage.ColOwner,
     t: Table,
     names: []const []const u8,
     pass: plan_types.Pass,
@@ -2167,6 +2169,7 @@ fn executePass(
     const threads = @max(@as(usize, 1), threads_in);
     tm.rows = t.rows;
     tm.workers = threads;
+    const out_alloc = out_owner.allocator();
 
     var scratch_charged: core_memory.Charged = .{ .child = gpa, .budget = budget };
     var scratch_arena = std.heap.ArenaAllocator.init(scratch_charged.allocator());
@@ -2263,7 +2266,7 @@ fn executePass(
                 mode: SortMode,
                 g_gpa: std.mem.Allocator,
                 g_budget: *core_memory.SharedBudget,
-                g_out_alloc: std.mem.Allocator,
+                g_out: *mem_stage.ColOwner,
                 g_sa: std.mem.Allocator,
                 g_table: Table,
                 g_specs: []const FixedKeySpec,
@@ -2293,7 +2296,10 @@ fn executePass(
                 if (g_fused) {
                     const t_ev = nowMonoNs();
                     g_tm.fused = true;
-                    const outs = try evalFused(E, g_out_alloc, g_sa, g_table, entries, g_part_bytes, g_key_bytes, g_calls, g_threads) orelse {
+                    // An attempt that gives up takes back all it allocated: the route that follows starts from nothing.
+                    const at = g_out.mark();
+                    const outs = try evalFused(E, g_out.allocator(), ch.allocator(), g_table, entries, g_part_bytes, g_key_bytes, g_calls, g_threads) orelse {
+                        g_out.rollback(at);
                         g_tm.fused = false;
                         return .fallback;
                     };
@@ -2315,7 +2321,7 @@ fn executePass(
                     .radix128 => row_radix_sort.Key128Row32,
                     else => row_radix_sort.Key192Row32,
                 };
-                switch (try runRadix(E, m, gpa, budget, out_alloc, sa, t, fixed_specs, fi.part_bytes, fi.total_bytes, fused, calls, threads, tm)) {
+                switch (try runRadix(E, m, gpa, budget, out_owner, sa, t, fixed_specs, fi.part_bytes, fi.total_bytes, fused, calls, threads, tm)) {
                     .fused => |outs| {
                         tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
                         return .{ .all = outs };
@@ -2424,28 +2430,21 @@ fn runToMemInner(
     };
     var tm: PassTimings = .{};
 
-    // When there is a single non-string window output (the common `row_number`/`rank`/`sum` case),
-    // allocate directly into its final `ColOwner` to avoid a redundant copy and peak-memory spike.
-    const single_direct = pass.results.len == 1;
-    var single_owner: ?*mem_stage.ColOwner = if (single_direct) try mem_stage.ColOwner.create(gpa, &store.budget) else null;
-    errdefer if (single_owner) |o| o.release();
-
-    var out_charged: core_memory.Charged = .{ .child = gpa, .budget = &store.budget };
-    var out_arena = std.heap.ArenaAllocator.init(out_charged.allocator());
-    defer out_arena.deinit();
-
-    const out_alloc = if (single_owner) |o| o.allocator() else out_arena.allocator();
-    const res = try executePass(gpa, &store.budget, out_alloc, t_table, src.names, pass, threads, &tm);
+    // The results' owner. A single non-string result (the common `row_number`/`rank`/`sum` case) becomes its column's
+    // owner, with no copy and no peak-memory spike; otherwise `publish` copies each result out and releases it.
+    const out = try mem_stage.ColOwner.create(gpa, &store.budget);
+    var held: ?*mem_stage.ColOwner = out;
+    errdefer if (held) |o| o.release();
+    const res = try executePass(gpa, &store.budget, out, t_table, src.names, pass, threads, &tm);
     const t_build = nowMonoNs();
-    const owner = single_owner;
-    single_owner = null;
-    try publish(gpa, store, src, dst_key, pass, res, owner);
+    held = null;
+    try publish(gpa, store, src, dst_key, pass, res, out);
     tm.build_ns = @intCast(nowMonoNs() - t_build);
     emitWindowTrace(tm, trace);
 }
 
 /// The table a pass leaves in the store: the source's columns shared as they are, then the calls' columns. The only
-/// place a pass result becomes a `MemTable`. Takes `single_owner`, the owner a single result was allocated into.
+/// place a pass result becomes a `MemTable`. Takes `results_owner`, the owner the results were allocated into.
 fn publish(
     gpa: std.mem.Allocator,
     store: *mem_stage.Store,
@@ -2453,10 +2452,10 @@ fn publish(
     dst_key: []const u8,
     pass: plan_types.Pass,
     res: PassRows,
-    single_owner_in: ?*mem_stage.ColOwner,
+    results_owner: *mem_stage.ColOwner,
 ) !void {
-    var single_owner = single_owner_in;
-    errdefer if (single_owner) |o| o.release();
+    var owner_held: ?*mem_stage.ColOwner = results_owner;
+    errdefer if (owner_held) |o| o.release();
     const results = switch (res) {
         .all => |outs| outs,
     };
@@ -2501,9 +2500,9 @@ fn publish(
     // Move each computed window column into its own `ColOwner` with heap-duped schema metadata.
     for (results, pass.results, 0..) |o, rname, i| {
         const ci = in_cols + i;
-        if (single_owner != null and o.col != .string) {
-            dst.owners[ci] = single_owner.?;
-            single_owner = null;
+        if (results.len == 1 and o.col != .string) {
+            dst.owners[ci] = results_owner;
+            owner_held = null;
             owned_count = ci + 1;
             var col = o.col;
             if (!o.nullable) switch (col) {
@@ -2519,10 +2518,6 @@ fn publish(
             dst.owners[ci] = owner;
             owned_count = ci + 1;
             dst.cols[ci] = try copyColToOwner(owner, o.col, o.nullable);
-            if (single_owner) |so| {
-                so.release();
-                single_owner = null;
-            }
         }
         var elem: schema.SchemaElement = if (o.from) |from|
             try mem_stage.cloneSchemaElem(ma, src.elems[from], rname)
@@ -2544,8 +2539,8 @@ fn publish(
         dst.decs[ci] = if (o.from) |from| src.decs[from] else o.dec;
         dst.names[ci] = dst.elems[ci].name;
     }
-    if (single_owner) |so| so.release();
-    single_owner = null;
+    if (owner_held) |o| o.release();
+    owner_held = null;
     try store.put(dst_key, dst);
 }
 
@@ -2577,7 +2572,9 @@ fn runLedgered(gpa: std.mem.Allocator, req: Request) !void {
     tm.load_ns = @intCast(nowMonoNs() - t_load);
     const t = loaded.table;
 
-    const results = switch (try executePass(gpa, &ledger, a, t, loaded.names, req.pass, threads, &tm)) {
+    const out = try mem_stage.ColOwner.create(gpa, &ledger);
+    defer out.release();
+    const results = switch (try executePass(gpa, &ledger, out, t, loaded.names, req.pass, threads, &tm)) {
         .all => |outs| outs,
     };
     emitWindowTrace(tm, req.trace);
@@ -3371,10 +3368,11 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
         const oracle = try oracleWindowPass(a, tbl, &names, c.pass);
         for ([_]usize{ 1, 2, 3, 5, 8 }) |workers| {
             var budget: core_memory.SharedBudget = .{ .limit = 256 << 20 };
-            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
-            defer out_arena.deinit();
+            var out_budget: core_memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+            const out = try mem_stage.ColOwner.create(T.allocator, &out_budget);
+            defer out.release();
             var tm: PassTimings = .{};
-            const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, c.pass, workers, &tm)).all;
+            const got = (try executePass(T.allocator, &budget, out, tbl, &names, c.pass, workers, &tm)).all;
             const want_mode: SortMode = if (c.expect_mode == .sample_sort and workers == 1) .block_sort else c.expect_mode;
             try T.expectEqual(want_mode, tm.mode);
             try T.expectEqual(c.fused, tm.fused);
@@ -3451,10 +3449,11 @@ test "window: sorted and heavy-skew partition controls match across worker count
         const oracle = try oracleWindowPass(a, tbl, &names, pass);
         for ([_]usize{ 1, 2, 3, 5, 8 }) |workers| {
             var budget: core_memory.SharedBudget = .{ .limit = 128 << 20 };
-            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
-            defer out_arena.deinit();
+            var out_budget: core_memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+            const out = try mem_stage.ColOwner.create(T.allocator, &out_budget);
+            defer out.release();
             var tm: PassTimings = .{};
-            const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm)).all;
+            const got = (try executePass(T.allocator, &budget, out, tbl, &names, pass, workers, &tm)).all;
             try T.expectEqual(SortMode.radix128, tm.mode);
             try T.expect(tm.fused);
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
@@ -3496,10 +3495,11 @@ test "window: a fused pass computes every chunk whichever worker threads fail to
         while (true) : (starts += 1) {
             spawn.injectFailureAfter(starts);
             var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
-            defer out_arena.deinit();
+            var out_budget: core_memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+            const out = try mem_stage.ColOwner.create(T.allocator, &out_budget);
+            defer out.release();
             var tm: PassTimings = .{};
-            const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm)).all;
+            const got = (try executePass(T.allocator, &budget, out, tbl, &names, pass, workers, &tm)).all;
             try T.expect(tm.fused);
             for (oracle, got) |w, g| try expectColsEqual(w.col, g.col);
             // Past the last spawn the pass ran on every thread it asked for: every failure point has been met.
@@ -3545,10 +3545,11 @@ test "window: fused lag and lead raise the general route's default errors" {
         const pass: plan_types.Pass = .{ .sort = &sort, .partition = &.{}, .order = &.{"i"}, .calls = c.calls, .results = results[0..c.calls.len] };
         for ([_]usize{ 1, 4, 16 }) |workers| {
             var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-            var out_arena = std.heap.ArenaAllocator.init(T.allocator);
-            defer out_arena.deinit();
+            var out_budget: core_memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+            const out = try mem_stage.ColOwner.create(T.allocator, &out_budget);
+            defer out.release();
             var tm: PassTimings = .{};
-            const got = executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm);
+            const got = executePass(T.allocator, &budget, out, tbl, &names, pass, workers, &tm);
             try T.expectEqual(SortMode.radix64, tm.mode);
             try T.expectEqual(c.fused, tm.fused);
             if (c.err) |e| {
@@ -3644,6 +3645,68 @@ test "window: runToMem funded-worker budget fallback and clean rollback on Excee
     try T.expectEqual(used_after_in, store_low.budget.used.load(.monotonic));
     store_low.remove("in.parquet");
     try T.expectEqual(@as(usize, 0), store_low.budget.used.load(.monotonic));
+}
+
+test "window: a pass leaves only its results charged at every store limit, whichever route it took" {
+    const T = std.testing;
+    const n: usize = 4096;
+    const makeInput = struct {
+        fn build(store: *mem_stage.Store) !void {
+            const o0 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const o1 = try mem_stage.ColOwner.create(T.allocator, &store.budget);
+            const iv = try o0.allocator().alloc(i64, n);
+            const sv = try o1.allocator().alloc([]const u8, n);
+            for (iv, sv, 0..) |*i, *sx, k| {
+                i.* = @intCast(k);
+                sx.* = "abc"[0 .. k % 4];
+            }
+            var ma = std.heap.ArenaAllocator.init(T.allocator);
+            const e0 = try mem_stage.cloneSchemaElem(ma.allocator(), intElem(), "i");
+            var str_elem = intElem();
+            str_elem.type = .BYTE_ARRAY;
+            const e1 = try mem_stage.cloneSchemaElem(ma.allocator(), str_elem, "s");
+            const tbl = try T.allocator.create(mem_stage.MemTable);
+            tbl.* = .{
+                .gpa = T.allocator,
+                .rows = n,
+                .cols = try T.allocator.dupe(Column, &.{ .{ .i64 = .{ .values = iv } }, .{ .string = .{ .values = sv } } }),
+                .elems = try T.allocator.dupe(schema.SchemaElement, &.{ e0, e1 }),
+                .decs = try T.allocator.dupe(?expr_ast.Dec, &.{ null, null }),
+                .names = try T.allocator.dupe([]const u8, &.{ e0.name, e1.name }),
+                .owners = try T.allocator.dupe(*mem_stage.ColOwner, &.{ o0, o1 }),
+                .meta_arena = ma,
+            };
+            try store.put("in.parquet", tbl);
+        }
+    }.build;
+    const passes = [_]plan_types.Pass{
+        .{ .sort = &.{.{ .column = "i", .descending = true }}, .partition = &.{}, .order = &.{"i"}, .calls = &.{.{ .func = .row_number }}, .results = &.{"b"} },
+        .{ .sort = &.{.{ .column = "i" }}, .partition = &.{}, .order = &.{"i"}, .calls = &.{ .{ .func = .rank }, .{ .func = .dense_rank } }, .results = &.{ "r", "d" } },
+        .{ .sort = &.{.{ .column = "i" }}, .partition = &.{}, .order = &.{"i"}, .calls = &.{.{ .func = .lag, .arg = "s" }}, .results = &.{"l"} },
+    };
+    for (passes) |pass| {
+        var roomy = mem_stage.Store.init(T.allocator, 64 << 20);
+        defer roomy.deinit();
+        try makeInput(&roomy);
+        const input = roomy.budget.used.load(.monotonic);
+        try runToMem(T.allocator, &roomy, "in.parquet", "out.parquet", pass, 4, false);
+        const left = roomy.budget.used.load(.monotonic);
+        // From a limit the input just fits to one the radix route fits: every fallback in between.
+        var limit = input;
+        while (limit < input + (512 << 10)) : (limit += 512) {
+            for ([_]usize{ 1, 4 }) |workers| {
+                var store = mem_stage.Store.init(T.allocator, limit);
+                defer store.deinit();
+                try makeInput(&store);
+                runToMem(T.allocator, &store, "in.parquet", "out.parquet", pass, workers, false) catch |err| {
+                    try T.expectEqual(error.ExceededMemoryBudget, err);
+                    try T.expectEqual(input, store.budget.used.load(.monotonic));
+                    continue;
+                };
+                try T.expectEqual(left, store.budget.used.load(.monotonic));
+            }
+        }
+    }
 }
 
 test "window: DOUBLE and FLOAT SUM/AVG use Neumaier F64Sum across whole, prefix, suffix, sliding, peers, NULLs, -0.0, NaN/Inf exit, and overflow" {

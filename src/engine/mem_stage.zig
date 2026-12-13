@@ -89,6 +89,18 @@ pub const ColOwner = struct {
         } };
     }
 
+    /// A point to `rollback` to.
+    pub fn mark(o: *const ColOwner) usize {
+        return o.recs.items.len;
+    }
+
+    /// Frees everything allocated since `at`: an attempt that gave up leaves nothing charged behind.
+    pub fn rollback(o: *ColOwner, at: usize) void {
+        const ca = o.charged.allocator();
+        for (o.recs.items[at..]) |rec| ca.rawFree(rec.ptr[0..rec.len], rec.alignment, @returnAddress());
+        o.recs.shrinkRetainingCapacity(at);
+    }
+
     fn ownerAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const o: *ColOwner = @ptrCast(@alignCast(ctx));
         const ca = o.charged.allocator();

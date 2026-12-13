@@ -1,4 +1,4 @@
-"""Parquet fixtures for sql_front_fixes.json (FLOAT16 and VARCHAR account-ID files)."""
+"""Parquet fixtures for sql_front_fixes.json (FLOAT16, VARCHAR account-ID and page-indexed code files)."""
 import sys
 from pathlib import Path
 
@@ -50,13 +50,22 @@ def write_acct(path: Path, use_dictionary: bool) -> None:
     )
 
 
+def write_codes_indexed(path: Path, use_dictionary: bool) -> None:
+    # No NULLs and a page index: the page proves `s IS NOT NULL`, so a reader that trusted that proof alone would
+    # stand empty strings in for the values `CAST(s AS BIGINT)` reads.
+    pq.write_table(pa.table({"s": pa.array(["2", "3"], type=pa.string())}), path,
+                   use_dictionary=use_dictionary, write_page_index=True)
+
+
 def main() -> None:
-    if len(sys.argv) != 5:
-        raise SystemExit("usage: prepare_sqlfront.py F16_CLEAN F16_NAN ACCT_DICT ACCT_PLAIN")
+    if len(sys.argv) != 7:
+        raise SystemExit("usage: prepare_sqlfront.py F16_CLEAN F16_NAN ACCT_DICT ACCT_PLAIN CODES_IDX_DICT CODES_IDX_PLAIN")
     write_f16(Path(sys.argv[1]), with_nan=False)
     write_f16(Path(sys.argv[2]), with_nan=True)
     write_acct(Path(sys.argv[3]), use_dictionary=True)
     write_acct(Path(sys.argv[4]), use_dictionary=False)
+    write_codes_indexed(Path(sys.argv[5]), use_dictionary=True)
+    write_codes_indexed(Path(sys.argv[6]), use_dictionary=False)
 
 
 if __name__ == "__main__":

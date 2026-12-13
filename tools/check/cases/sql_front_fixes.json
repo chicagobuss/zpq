@@ -3,7 +3,7 @@
     "f16_mem": "CREATE TEMP TABLE f16_t AS SELECT * FROM '{path}';"
   },
   "fixtures": [
-    {"script": "tools/check/prepare_sqlfront.py", "files": ["f16_clean", "f16_nan", "acct_dict", "acct_plain"]},
+    {"script": "tools/check/prepare_sqlfront.py", "files": ["f16_clean", "f16_nan", "acct_dict", "acct_plain", "codes_idx_dict", "codes_idx_plain"]},
     {
       "name": "kw_lower",
       "copy": "COPY (SELECT i::INTEGER AS id, (i % 4)::INTEGER AS k, (i * 10)::INTEGER AS a, (i % 2 = 0) AS flag, (i % 3 = 0) AS \"true\", (i % 5 = 0) AS \"false\", (i % 7 = 0) AS \"null\", (i % 11)::INTEGER AS \"CURRENT_DATE\" FROM range(0, 1000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 250)"
@@ -884,6 +884,66 @@
       "fixture": "codes",
       "cli": ["query", "{path}", "--filter", "s = abc", "--aggregate", "count(*) AS c"],
       "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 'abc'"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:eq-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:notnull-eq",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:ne-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:notin-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_dict:trycast-notnull",
+      "fixture": "codes_idx_dict",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:eq-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s = 2 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:notnull-eq",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND s = 2"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:ne-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s <> 3 AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:notin-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s NOT IN (2, 3) AND s IS NOT NULL"}
+    },
+    {
+      "id": "sqlfront:page-proof:codes_idx_plain:trycast-notnull",
+      "fixture": "codes_idx_plain",
+      "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2"}
     }
   ]
 }

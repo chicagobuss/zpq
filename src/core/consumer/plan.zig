@@ -171,10 +171,8 @@ fn emptinessWant(f: filter_ast.Filter, ci: usize) ?EmptyWant {
             }
             return found;
         },
-        .like => |l| return if (l.col_idx == ci) null else .absent,
-        .null_check => |l| return if (l.col_idx == ci) null else .absent,
-        .expr => |e| return if (e.readsColumn(ci)) null else .absent,
-        inline else => |l| return if (l.col_idx == ci) null else .absent,
+        // A lookup can also read this string through a composite key or a residual.
+        else => return if (filter_ast.reads(f, ci)) null else .absent,
     }
 }
 

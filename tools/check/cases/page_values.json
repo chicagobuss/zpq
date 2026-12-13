@@ -1,5 +1,5 @@
 {
-  "fixtures": [{"script": "tools/check/prepare_page_values.py", "files": ["indexed_values", "even_keys"]}],
+  "fixtures": [{"script": "tools/check/prepare_page_values.py", "files": ["indexed_values", "even_keys", "plain_keys"]}],
   "jobs": [1, 4, 16],
   "cases": [
     {
@@ -21,6 +21,16 @@
       "id": "page-values:lookup", "fixture": "indexed_values",
       "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' f JOIN '{fixture:even_keys}' d ON f.v = d.k WHERE f.v IS NOT NULL"],
       "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' f JOIN '{fixture:even_keys}' d ON f.v = d.k WHERE f.v IS NOT NULL"}
+    },
+    {
+      "id": "page-values:plain-composite", "fixture": "plain_keys",
+      "cli": ["query", "--query", "SELECT min(f.s) AS m, count(*) AS n FROM '{path}' f, '{fixture:even_keys}' d WHERE f.v = d.k AND f.s = d.sk AND f.s <> ''"],
+      "oracle": {"compare": "ordered", "sql": "SELECT min(f.s) AS m, count(*) AS n FROM '{path}' f, '{fixture:even_keys}' d WHERE f.v = d.k AND f.s = d.sk AND f.s <> ''"}
+    },
+    {
+      "id": "page-values:plain-residual", "fixture": "plain_keys",
+      "cli": ["query", "--query", "SELECT min(f.s) AS m, count(*) AS n FROM '{path}' f, '{fixture:even_keys}' d WHERE f.v = d.k AND f.s >= d.sk AND f.s <> ''"],
+      "oracle": {"compare": "ordered", "sql": "SELECT min(f.s) AS m, count(*) AS n FROM '{path}' f, '{fixture:even_keys}' d WHERE f.v = d.k AND f.s >= d.sk AND f.s <> ''"}
     }
   ]
 }

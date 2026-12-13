@@ -874,7 +874,6 @@ test "plan wire: --filter text codes (02, 2, true, '02') match locally and throu
 }
 
 test "plan wire: SQL VARCHAR-vs-INT64 equality and IN survive v1 and v2 plan round trips on a worker" {
-    if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -895,9 +894,10 @@ test "plan wire: SQL VARCHAR-vs-INT64 equality and IN survive v1 and v2 plan rou
         .{ .sql = "SELECT count(*) AS c FROM 't' WHERE s IN ('02', 3)", .want = 5 },
     };
     for (sql_cases) |sc| {
-        var parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, sc.sql);
-        defer parsed.deinit(a);
-        const query = parsed.syntax.?;
+        const parsed = try zpq.core.expr.sql_parser.parseSqlPlan(a, sc.sql);
+        // A worker plan carries no result columns: the coordinator keeps them (`fanout_plan` refuses them in v1).
+        var query = parsed.syntax.?.*;
+        query.columns = &.{};
         // Round-trip through both plan version 1 and plan version 2 into handler.handle.
         for ([_]u32{ fanout_plan.plan_v1, fanout_plan.plan_v2 }) |ver| {
             const encoded = try fanout_plan.encode(a, &query, ver);

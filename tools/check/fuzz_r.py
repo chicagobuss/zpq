@@ -1918,11 +1918,45 @@ def ensure_fixtures(fix_dir: str, timeout_s: int) -> None:
                        check=True, timeout=timeout_s)
 
 
+def check_indexed_pages(args):
+    """A conjunct can prove a page passes while another reader still needs every value."""
+    from fuzz_r_fixtures import make_main_rows
+
+    rng = random.Random(args.seed)
+    dim = os.path.join(args.out, "page_keys.parquet")
+    pq.write_table(pa.table({"k": [1, 3, 5]}), dim)
+    facts = make_main_rows(4096, args.seed).select(["id", "k_nn", "k_opt_nonull", "s_nn", "v_opt"])
+    for coded in (False, True):
+        path = os.path.join(args.out, f"pages_{coded}.parquet")
+        pq.write_table(facts, path, row_group_size=1024, use_dictionary=coded,
+                       write_page_index=True, data_page_size=512, write_batch_size=128)
+        for i in range(48):
+            k = rng.choice(["k_nn", "k_opt_nonull"])
+            guard = rng.choice([f"{k} IS NOT NULL", f"{k} >= -3"])
+            reader = rng.choice([f"{k} % 3 = 1", f"{k} = id", f"{k} IN (SELECT k FROM '{dim}')",
+                                 f"({k} = 2 OR v_opt > 20)", f"{k} + 1 > 3"])
+            if i % 4 == 0:
+                guard = "s_nn IS NOT NULL"
+                reader = rng.choice(["length(s_nn) = 1", "s_nn LIKE 'a%'", "upper(s_nn) = 'A'"])
+            terms = [guard, reader]
+            if rng.randrange(2):
+                terms.append(rng.choice(["id < 3500", "v_opt IS NOT NULL", "v_opt >= -25"]))
+            rng.shuffle(terms)
+            sql = f"SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE " + " AND ".join(terms)
+            cmd = [args.zpq, "query", "--query", sql, "-j", rng.choice(["1", "4", "16"]), "--format", "ndjson"]
+            ref = subprocess.check_output(cmd + ["--scan-all"], timeout=args.timeout)
+            for flags in ([], ["--trust-stats"]):
+                got = subprocess.check_output(cmd + flags, timeout=args.timeout)
+                if got != ref:
+                    raise AssertionError(f"{cmd + flags} returned {got!r}, --scan-all returned {ref!r}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--zpq", default=os.path.join(HERE, "../../zig-out/bin/zpq"), help="the zpq binary under test")
     ap.add_argument("--out", help="directory for all.jsonl, findings.jsonl and summary.json")
     ap.add_argument("--self-test", action="store_true", help="check the accepted classes against wrong answers and exit")
+    ap.add_argument("--check-pages", action="store_true", help="also compare indexed scans with --scan-all")
     ap.add_argument("--queries", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--rule", choices=["all", *RULES], default="all", help="restrict to one generator")
@@ -1946,6 +1980,8 @@ def main() -> int:
         return 2
 
     os.makedirs(args.out, exist_ok=True)
+    if args.check_pages:
+        check_indexed_pages(args)
     fix_dir = os.path.abspath(args.fixtures or os.path.join(args.out, "fixtures"))
     ensure_fixtures(fix_dir, 300)
     configure(fix_dir)

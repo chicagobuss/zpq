@@ -1091,6 +1091,37 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(args.charge_decode, last_resort.charge_decode);
     try testing.expectEqual(args.decode_limit, last_resort.decode_limit);
     try testing.expect(narrowed(args, last_resort, S.initMany(&.{.direct_hash_fold}), &last_resort_chain, false) == null);
+
+    // Query-wide estimate restart budget (`estimate_restart_used`): Order 1 (direct_hash_fold -> shared_strings)
+    // spends the single restart on .direct_fold_serial; any later .shared_strings overrun disables it without
+    // restarting serially.
+    var order1_chain: Chain = .{ .parts_tried = false };
+    const order1_fold_serial = narrowed(args, args, S.initMany(&.{.direct_fold_serial}), &order1_chain, false).?;
+    try testing.expect(order1_chain.estimate_restart_used);
+    try testing.expect(order1_fold_serial.estimate_serial and order1_fold_serial.direct_fold_serial);
+    const order1_fold_off = narrowed(args, order1_fold_serial, S.initMany(&.{.direct_hash_fold}), &order1_chain, false).?;
+    try testing.expectEqual(scan_types.DirectFoldMode.off, order1_fold_off.direct_hash_fold);
+    try testing.expect(order1_fold_off.estimate_serial);
+    const order1_strings_off = narrowed(args, order1_fold_off, S.initMany(&.{ .shared_strings, .decode_memory }), &order1_chain, false).?;
+    try testing.expect(!order1_strings_off.shared_strings);
+    try testing.expectEqual(args.parallelism, order1_strings_off.parallelism);
+    try testing.expect(order1_strings_off.estimate_serial);
+
+    // Order 2 (shared_strings -> direct_hash_fold / last_resort): spending the single restart on
+    // .shared_strings prevents any second restart on .direct_fold_serial or .direct_fold_last_resort.
+    var order2_chain: Chain = .{ .parts_tried = false, .direct_fold_last_resort = .armed };
+    const order2_str_serial = narrowed(args, args, S.initMany(&.{ .shared_strings, .decode_memory }), &order2_chain, false).?;
+    try testing.expect(order2_chain.estimate_restart_used);
+    try testing.expect(order2_str_serial.estimate_serial);
+    try testing.expectEqual(@as(usize, 1), order2_str_serial.parallelism);
+    const order2_str_off = narrowed(args, order2_str_serial, S.initMany(&.{ .shared_strings, .decode_memory }), &order2_chain, false).?;
+    try testing.expect(!order2_str_off.shared_strings);
+    try testing.expectEqual(args.parallelism, order2_str_off.parallelism);
+    try testing.expect(order2_str_off.estimate_serial);
+    const order2_fold_off = narrowed(args, order2_str_off, S.initMany(&.{.direct_fold_serial}), &order2_chain, false).?;
+    try testing.expectEqual(scan_types.DirectFoldMode.off, order2_fold_off.direct_hash_fold);
+    // And with the restart already spent, last_resort must not fire after worker_tables fails.
+    try testing.expect(narrowed(args, lean_attempt, S.initMany(&.{.worker_tables}), &order2_chain, false) == null);
     // The cost rules' shared partitions, a fast path's mask, the plain tables, the forced partitions, one worker, and
     // one worker on a small decode budget.
     try testing.expectEqual(@as(usize, 7), try Walk.longest(args, start, 0));

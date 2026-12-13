@@ -220,6 +220,8 @@ pub const MultiAggArgs = struct {
     direct_fold_wide: bool = false,
     /// Run the direct fold on one worker (`FastPath.direct_fold_serial`).
     direct_fold_serial: bool = false,
+    /// Once a query has spent its single estimate-admitted serial restart, later estimate-admitted routes start serially.
+    estimate_serial: bool = false,
     /// Emit structured JSON selector & execution diagnostics to stderr (`ZPQ_PROBE_DIAG=1` or `ZPQ_G2_DIAG=1`).
     probe_diag: bool = false,
     /// Exact inline records for integer COUNT/SUM answers, SUM/DISTINCT cuts, and scalar distinct, when prepaid.

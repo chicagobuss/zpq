@@ -2953,7 +2953,8 @@ pub fn run(
                 // Any direct fold that overruns on several workers tries one worker (`direct_fold_serial`),
                 // which every -j runs alike, before giving up to the incumbent so the answering budget never
                 // drifts with `-j` (and DOUBLE keeps its canonical tree).
-                if (refused == error.ExceededMemoryBudget and !attempt.direct_fold_serial and requested_workers > 1) {
+                const serial = attempt.direct_fold_serial or attempt.estimate_serial;
+                if (refused == error.ExceededMemoryBudget and !serial and requested_workers > 1) {
                     if (attempt.taken) |taken| {
                         taken.insert(.direct_fold_serial);
                         return error.ExceededMemoryBudget;
@@ -2990,6 +2991,8 @@ pub fn run(
 // on general budget overruns, while intentional internal/replay retries (`LaneOverflow` -> `direct_fold_wide`,
 // and `-j > 1` serial fallback -> `direct_fold_serial`) can run a deterministic second pass.
 var test_run_attempts: std.atomic.Value(usize) = .init(0);
+// Test-only counter: last worker count chosen in `runOnce`.
+var test_last_workers: std.atomic.Value(usize) = .init(0);
 // Test-only counter: number of times Phase-2b `drawExact(answer_charge)` refused at runtime.
 var test_answer_draw_failed: std.atomic.Value(usize) = .init(0);
 
@@ -3029,7 +3032,9 @@ fn runCharged(
         inline else => |k| @sizeOf(Spec(k).Entry),
     };
     const n_parts = partitionCount(layout.rows, entry_bytes, is_f64);
-    const workers = if (args.direct_fold_serial) 1 else @max(1, @min(requested_workers, work.len));
+    const serial = args.direct_fold_serial or args.estimate_serial;
+    const workers = if (serial) 1 else @max(1, @min(requested_workers, work.len));
+    if (@import("builtin").is_test) test_last_workers.store(workers, .monotonic);
 
     const item_bases = try scratch.alloc(u64, work.len);
     var pos_cursor: u64 = 0;
@@ -3102,7 +3107,7 @@ fn runCharged(
             fold_budget,
             ledger,
             // Phase 2 merges on the workers Phase 1 ran on when serial, so one worker decides the whole run.
-            if (args.direct_fold_serial) 1 else requested_workers,
+            if (serial) 1 else requested_workers,
             can_leave,
         ),
     };
@@ -3851,7 +3856,8 @@ pub fn selectForAuto(
     var private: core_memory.SharedBudget = .{ .limit = args.max_memory };
     const ledger = args.ledger orelse &private;
     const avail: u64 = ledger.available();
-    const eff_workers = if (args.direct_fold_serial) 1 else @max(1, @min(requested_workers, @max(@as(usize, 1), work.len)));
+    const serial = args.direct_fold_serial or args.estimate_serial;
+    const eff_workers = if (serial) 1 else @max(1, @min(requested_workers, @max(@as(usize, 1), work.len)));
 
     var dec: AutoDecision = .{
         .use_direct = false,
@@ -3920,8 +3926,8 @@ pub fn selectForAuto(
 
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
-    const peak_workers: usize = if (dec.is_f64 or args.direct_fold_serial) 1 else eff_workers;
-    const peak_merge_workers: usize = if (dec.is_f64 or args.direct_fold_serial) 1 else requested_workers;
+    const peak_workers: usize = if (dec.is_f64 or serial) 1 else eff_workers;
+    const peak_merge_workers: usize = if (dec.is_f64 or serial) 1 else requested_workers;
     const incumbent_state = incumbentBytes(scan_plan, &layout);
     const outputs = outputs_opt orelse return dec;
     const decode = decodeBytes(metas, work);
@@ -7439,4 +7445,248 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     try testing.expect(int_admitted.direct_hash_fold.?.admitted);
     try testing.expectEqual(@as(@TypeOf(int_admitted.plan.dispatch.strategy), .sketch), int_admitted.plan.dispatch.strategy);
     try testing.expectEqualStrings("direct_hash_fold", int_admitted.strategyName());
+}
+
+test "P1 fix: query allows at most one estimate restart across direct_hash_fold and shared_string_table" {
+    const owner_strings = @import("owner_strings.zig");
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    var small_cache = hw.test_x86_typical;
+    small_cache.l2.bytes = 64 << 10;
+    small_cache.l3.bytes = 64 << 10;
+    hw.test_cpu = small_cache;
+
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // Skewed PLAIN string fixture matching glarge_skew: first 4096 rows of RG0 repeat 128 short keys
+    // so sampleFirstRg admits parallel direct_hash_fold, while the remaining rows are unique 40B keys.
+    const rg_rows: usize = 32768;
+    const n_rgs: usize = 16;
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const s_vals = try a.alloc([]const u8, rg_rows);
+    const v_vals = try a.alloc(i64, rg_rows);
+    for (0..n_rgs) |ri| {
+        for (0..rg_rows) |j| {
+            const idx = ri * rg_rows + j;
+            s_vals[j] = if (idx < 4096)
+                try std.fmt.allocPrint(a, "{d}", .{idx % 128})
+            else
+                try std.fmt.allocPrint(a, "ssssssssssssssssssssssssssssss-{d:0>9}", .{idx});
+            v_vals[j] = @intCast((idx % 241) + 1);
+        }
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = s_vals } } },
+            .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = v_vals } } },
+        };
+        try file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{ .parquet_version = .v1 });
+    }
+    _ = try file.finish(&[_]expr_agg.OutputCol{
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+    });
+    const inputs = [_]types.Input{.{ .name = "skew_p1.parquet", .bytes = sink.buffer.items }};
+    const order = [_]expr_ast.OrderKey{
+        .{ .column = 1, .descending = true },
+        .{ .column = 0, .descending = false },
+    };
+
+    // Reverse end-to-end order (shared_string_table -> direct_hash_fold) at 48M / 56M with small_cache:
+    // parallel direct_hash_fold declines headroom, so shared_strings runs first, overruns parallel -> takes
+    // the query's 1 estimate restart -> direct_hash_fold starts serially with fw=1 (and at 48M falls through
+    // to shared_strings with sw=1, restarts=1).
+    var saw_order2_reverse = false;
+    for ([_]usize{ 56 << 20, 48 << 20 }) |lim| {
+        var budget: core_memory.SharedBudget = .{ .limit = lim };
+        scan_execute.test_estimate_restarts.store(0, .monotonic);
+        test_run_attempts.store(0, .monotonic);
+        test_last_workers.store(0, .monotonic);
+        owner_strings.test_run_calls.store(0, .monotonic);
+        owner_strings.test_last_workers.store(0, .monotonic);
+        const args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c, sum(v) AS n",
+            .group_by = "s",
+            .parallelism = 4,
+            .max_memory = lim,
+            .min_bytes_per_worker = 1,
+            .ledger = &budget,
+            .result_order = .{ .keys = &order, .limit = 20 },
+        };
+        if (scan_execute.runMultiAggregate(gpa, a, args)) |res| {
+            freeResult(res);
+            budget.release(budget.used.load(.monotonic));
+        } else |e| {
+            try testing.expectEqual(error.ExceededMemoryBudget, e);
+        }
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        const restarts = scan_execute.test_estimate_restarts.load(.monotonic);
+        const attempts = test_run_attempts.load(.monotonic);
+        const str_calls = owner_strings.test_run_calls.load(.monotonic);
+        try testing.expectEqual(@as(usize, 1), restarts);
+        try testing.expectEqual(@as(usize, 1), attempts);
+        try testing.expectEqual(@as(usize, 1), test_last_workers.load(.monotonic));
+        if (str_calls >= 2) {
+            try testing.expectEqual(@as(usize, 2), str_calls);
+            try testing.expectEqual(@as(usize, 1), owner_strings.test_last_workers.load(.monotonic));
+            saw_order2_reverse = true;
+        }
+    }
+    try testing.expect(saw_order2_reverse);
+
+    // Order 1 end-to-end (direct_hash_fold -> shared_string_table) on exact 1M-row glarge_skew geometry at 96M -j4:
+    // direct_hash_fold runs parallel (4w), restarts serially (1w, restarts=1), overruns again, and
+    // shared_strings runs once serially (1w) without a second estimate restart.
+    {
+        hw.test_cpu = hw.test_x86_typical;
+        var o1_arena = std.heap.ArenaAllocator.init(gpa);
+        defer o1_arena.deinit();
+        const o1a = o1_arena.allocator();
+        const o1_rg_rows: usize = 65536;
+        const o1_rgs: usize = 16;
+        var o1_sink: streaming.MemorySink = .{ .arena = o1a };
+        var o1_file = try consumer.AggregateFile.init(o1a, o1_sink.sink());
+        defer o1_file.deinit();
+        const o1_s = try o1a.alloc([]const u8, o1_rg_rows);
+        const o1_v = try o1a.alloc(i64, o1_rg_rows);
+        for (0..o1_rgs) |ri| {
+            for (0..o1_rg_rows) |j| {
+                const idx = ri * o1_rg_rows + j;
+                o1_s[j] = if (idx < 4096)
+                    try std.fmt.allocPrint(o1a, "{d}", .{idx % 128})
+                else
+                    try std.fmt.allocPrint(o1a, "ssssssssssssssssssssssssssssss-{d:0>9}", .{idx});
+                o1_v[j] = @intCast(idx % 241);
+            }
+            const o1_cols = [_]expr_agg.OutputCol{
+                .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = o1_s } } },
+                .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = o1_v } } },
+            };
+            try o1_file.append(&o1_cols, o1_rg_rows, .UNCOMPRESSED, .{}, .{ .parquet_version = .v1 });
+        }
+        _ = try o1_file.finish(&[_]expr_agg.OutputCol{
+            .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = &.{} } } },
+            .{ .name = "v", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } },
+        });
+        const o1_inputs = [_]types.Input{.{ .name = "glarge_skew_1m.parquet", .bytes = o1_sink.buffer.items }};
+        var o1_budget: core_memory.SharedBudget = .{ .limit = 100_663_296 };
+        scan_execute.test_estimate_restarts.store(0, .monotonic);
+        test_run_attempts.store(0, .monotonic);
+        test_last_workers.store(0, .monotonic);
+        owner_strings.test_run_calls.store(0, .monotonic);
+        owner_strings.test_last_workers.store(0, .monotonic);
+        try testing.expectError(error.ExceededMemoryBudget, scan_execute.runMultiAggregate(gpa, o1a, .{
+            .inputs = &o1_inputs,
+            .aggregate = "count(*) AS c, sum(v) AS n",
+            .group_by = "s",
+            .parallelism = 4,
+            .max_memory = 100_663_296,
+            .min_bytes_per_worker = 1,
+            .ledger = &o1_budget,
+            .result_order = .{ .keys = &order, .limit = 20 },
+        }));
+        try testing.expectEqual(@as(usize, 0), o1_budget.used.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), scan_execute.test_estimate_restarts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 2), test_run_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_last_workers.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), owner_strings.test_run_calls.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), owner_strings.test_last_workers.load(.monotonic));
+        hw.test_cpu = small_cache;
+    }
+
+    // Order 2 & `estimate_serial` propagation:
+    // (a) When `estimate_serial = true`, direct_hash_fold both plans and executes with 1 worker at `-j 4`,
+    // and never inserts `.direct_fold_serial` or takes an estimate restart on overrun.
+    {
+        var ok_budget: core_memory.SharedBudget = .{ .limit = 160 << 20 };
+        scan_execute.test_estimate_restarts.store(0, .monotonic);
+        test_run_attempts.store(0, .monotonic);
+        test_last_workers.store(0, .monotonic);
+        const res = try scan_execute.runMultiAggregate(gpa, a, .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c, sum(v) AS n",
+            .group_by = "s",
+            .parallelism = 4,
+            .max_memory = 160 << 20,
+            .min_bytes_per_worker = 1,
+            .estimate_serial = true,
+            .ledger = &ok_budget,
+            .result_order = .{ .keys = &order, .limit = 20 },
+        });
+        freeResult(res);
+        ok_budget.release(ok_budget.used.load(.monotonic));
+        try testing.expectEqual(@as(usize, 0), scan_execute.test_estimate_restarts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_last_workers.load(.monotonic));
+    }
+    {
+        // Tight overrun with `estimate_serial = true` must refuse without taking an estimate restart.
+        var tight_budget: core_memory.SharedBudget = .{ .limit = 12 << 20 };
+        scan_execute.test_estimate_restarts.store(0, .monotonic);
+        test_run_attempts.store(0, .monotonic);
+        test_last_workers.store(0, .monotonic);
+        owner_strings.test_run_calls.store(0, .monotonic);
+        const res = scan_execute.runMultiAggregate(gpa, a, .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c, sum(v) AS n",
+            .group_by = "s",
+            .parallelism = 4,
+            .max_memory = 12 << 20,
+            .min_bytes_per_worker = 1,
+            .estimate_serial = true,
+            .direct_hash_fold = .force,
+            .ledger = &tight_budget,
+            .result_order = .{ .keys = &order, .limit = 20 },
+        });
+        if (res) |ok| {
+            freeResult(ok);
+            tight_budget.release(tight_budget.used.load(.monotonic));
+        } else |e| {
+            try testing.expectEqual(error.ExceededMemoryBudget, e);
+        }
+        try testing.expectEqual(@as(usize, 0), scan_execute.test_estimate_restarts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_last_workers.load(.monotonic));
+        if (owner_strings.test_run_calls.load(.monotonic) > 0) {
+            try testing.expectEqual(@as(usize, 1), owner_strings.test_last_workers.load(.monotonic));
+        }
+    }
+
+    // (b) Reverse end-to-end query order starting in `shared_string_table` (scalar count(DISTINCT s),
+    // where `stringsAfterFold == false`): over tight budgets at `-j 4`, at most 1 estimate restart fires.
+    var saw_strings_serial_restart = false;
+    for ([_]usize{ 56 << 20, 48 << 20, 40 << 20, 32 << 20, 24 << 20, 18 << 20 }) |lim| {
+        var budget: core_memory.SharedBudget = .{ .limit = lim };
+        scan_execute.test_estimate_restarts.store(0, .monotonic);
+        owner_strings.test_run_calls.store(0, .monotonic);
+        owner_strings.test_last_workers.store(0, .monotonic);
+        const args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "count(DISTINCT s) AS d",
+            .parallelism = 4,
+            .max_memory = lim,
+            .min_bytes_per_worker = 1,
+            .ledger = &budget,
+        };
+        if (scan_execute.runMultiAggregate(gpa, a, args)) |res| {
+            freeResult(res);
+            budget.release(budget.used.load(.monotonic));
+        } else |e| {
+            try testing.expectEqual(error.ExceededMemoryBudget, e);
+        }
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        const restarts = scan_execute.test_estimate_restarts.load(.monotonic);
+        try testing.expect(restarts <= 1);
+        if (restarts == 1) {
+            saw_strings_serial_restart = true;
+            try testing.expectEqual(@as(usize, 2), owner_strings.test_run_calls.load(.monotonic));
+            try testing.expectEqual(@as(usize, 1), owner_strings.test_last_workers.load(.monotonic));
+        }
+    }
+    try testing.expect(saw_strings_serial_restart);
 }

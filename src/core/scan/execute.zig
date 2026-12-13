@@ -414,6 +414,9 @@ fn oneWorkerCuts(arena: std.mem.Allocator, in: PlanInputs) !bool {
     };
 }
 
+/// Test-only counter: number of serial restarts taken across estimate-admitted routes per query.
+pub var test_estimate_restarts: std.atomic.Value(usize) = .init(0);
+
 /// What a refusal chain has run so far (`narrowed`).
 pub const Chain = struct {
     /// The forced partitions (`MultiAggArgs.partagg`), which append to runs; the cost rules' shared partitions
@@ -421,6 +424,8 @@ pub const Chain = struct {
     parts_tried: bool,
     /// The one-worker scan has run again on a small decode budget (`narrowed`).
     lean_tried: bool = false,
+    /// Query-wide budget for the one allowed estimate-admitted serial restart.
+    estimate_restart_used: bool = false,
     /// Auto declined an admitted direct fold; allow one serial last-resort attempt before refusing.
     direct_fold_last_resort: enum { none, armed, tried } = .none,
 };
@@ -439,9 +444,16 @@ pub fn narrowed(
     // A finished windowed source may already have discarded its pages. No budget retry can read it again.
     if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
-    // The same DOUBLE direct fold on one worker, which every -j runs alike.
+    // The same direct fold on one worker, which every -j runs alike, within the query's single estimate restart.
     if (taken.contains(.direct_fold_serial)) {
-        next.direct_fold_serial = true;
+        if (!chain.estimate_restart_used) {
+            chain.estimate_restart_used = true;
+            next.estimate_serial = true;
+            next.direct_fold_serial = true;
+            if (@import("builtin").is_test) _ = test_estimate_restarts.fetchAdd(1, .monotonic);
+            return next;
+        }
+        next.direct_hash_fold = .off;
         return next;
     }
     // First the one merged table, at the same parallelism: whatever it fits, the parts must answer.
@@ -477,8 +489,11 @@ pub fn narrowed(
         return next;
     }
     if (taken.contains(.shared_strings)) {
-        if (taken.contains(.decode_memory) and attempt.parallelism != 1) {
+        if (taken.contains(.decode_memory) and attempt.parallelism != 1 and !chain.estimate_restart_used) {
+            chain.estimate_restart_used = true;
+            next.estimate_serial = true;
             next.parallelism = 1;
+            if (@import("builtin").is_test) _ = test_estimate_restarts.fetchAdd(1, .monotonic);
             return next;
         }
         next.shared_strings = false;
@@ -548,13 +563,16 @@ pub fn narrowed(
             return next;
         }
     }
-    if (chain.direct_fold_last_resort == .armed) {
+    if (chain.direct_fold_last_resort == .armed and !chain.estimate_restart_used) {
         chain.direct_fold_last_resort = .tried;
+        chain.estimate_restart_used = true;
+        next.estimate_serial = true;
         next.direct_hash_fold = .last_resort;
         next.direct_fold_serial = true;
         next.parallelism = 1;
         next.charge_decode = args.charge_decode;
         next.decode_limit = args.decode_limit;
+        if (@import("builtin").is_test) _ = test_estimate_restarts.fetchAdd(1, .monotonic);
         return next;
     }
     return null;

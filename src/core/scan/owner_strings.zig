@@ -61,6 +61,10 @@ const output_values = @import("output_values.zig");
 const AggValue = output_values.AggValue;
 const AggOutputItem = output_values.AggOutputItem;
 
+/// Test-only counters: shared string execution call count and last worker count.
+pub var test_run_calls: std.atomic.Value(usize) = .init(0);
+pub var test_last_workers: std.atomic.Value(usize) = .init(0);
+
 pub fn inlineSharedStrings(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -155,7 +159,7 @@ pub fn inlineSharedStrings(
     if (rows >= @as(usize, 1) << 31) return null;
     const folded_calls: []const expr_agg.AggCall = if (scalar) &.{} else calls;
     const avail = if (args.ledger) |l| l.available() else args.max_memory;
-    var workers = wanted_workers;
+    var workers = if (args.estimate_serial) 1 else wanted_workers;
     var worker_credit: usize = 0;
     var setup: usize = 0;
     var quote: usize = 0;
@@ -216,6 +220,10 @@ pub fn inlineSharedStrings(
             string_table.batchRows()
         else
             string_table.rowsThatFit(per_row);
+    }
+    if (@import("builtin").is_test) {
+        _ = test_run_calls.fetchAdd(1, .monotonic);
+        test_last_workers.store(workers, .monotonic);
     }
     const run = runRecordWorkers(
         gpa,

@@ -62,11 +62,15 @@ in memory when it fits under `--max-memory`, or spills to a `0700` scratch Parqu
 `TMPDIR`, else `/tmp`), a pass renames and casts its columns, and the operator is a query over those stages; any scratch
 directory is removed when the query ends or fails, and each branch releases its memory before the next starts. The output
 may not be a file any branch reads, as for a plain query (`BadArgs`, a hard link or symlink to it included). The
-two sides' column types must be equal, or a `NULL` literal branch (which adopts the other branch's type), or integers of
-any width (BIGINT), or an integer with a DOUBLE (DOUBLE), or a non-null and nullable `VARCHAR` (widened to nullable): any other
-difference is `SetOperationTypes` (a FLOAT with a DOUBLE, DECIMALs of different scales, a DATE with a TIMESTAMP, text with a
-number), a different column count is `SetOperationColumns`, and a BOOLEAN, FLOAT, unsigned-integer or non-microsecond TIMESTAMP column that is
-nullable on one side only, or of another unsigned width, is `SetOperationNullability` or `SetOperationTypes` (exit 1 once branches have run). `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused
+two sides' column types must be equal, or a `NULL` literal branch (which takes the other branch's type when that is an
+integer, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP or BOOLEAN), or integers of any width (BIGINT), or an integer with a
+DOUBLE (DOUBLE); a column of those types that is non-null on one side and nullable on the other is widened to nullable.
+Any other difference is `SetOperationTypes` (a FLOAT with a DOUBLE, DECIMALs of different scales, a DATE with a TIMESTAMP,
+text with a number, unsigned integers of different widths), a different column count is `SetOperationColumns`, and a
+FLOAT, unsigned-integer, TIME, or UTC-adjusted or non-microsecond TIMESTAMP column that is nullable on one side only is
+`SetOperationNullability` (exit 1 once branches have run). Such a column compares by its type, not by how the file
+spells it: the old ConvertedType annotation and the LogicalType one count as the same type, while a UTC-adjusted
+TIMESTAMP and a local one stay different types, and the output keeps the first branch's annotation as its file wrote it. `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused
 (`SetOperationAll`, `SetOperationByName`, exit 2), as are an ORDER BY or LIMIT before an operator without parentheses
 (`SetOperationOrder`, exit 2) and a parenthesized combination with its own ORDER BY or LIMIT (`SetOperationNesting`, exit 2). `--explain`
 is not available for them, libzpq and the service run them as the CLI does (the Lambda build has no SQL), and
@@ -103,7 +107,7 @@ set operations use, which the query reads where it named it. Guarded stage-bound
 (`ZPQ_STAGE_REWRITE=0` disables them) to push eligible filters, projections, limits, and ordering across stage boundaries
 when doing so preserves exact results and error semantics. A CTE read twice is
 computed once and its stage read twice: inlining one read twice would scan
-its inputs twice. A CTE nothing reads is not computed. A staged body computes its every column when not rewritten, so a CAST that fails in a
+its inputs twice. A CTE nothing reads is not computed. A staged body computes its every column, so a CAST that fails in a
 column the outer query never reads is still an error (DuckDB skips it). Refused
 by name: `WITH RECURSIVE` (`CteRecursive`), two CTEs of one name (`CteDuplicate`), a CTE that reads itself (`CteCircular`),
 `LATERAL` and a subquery in FROM that qualifies a column of a table to its left, which DuckDB runs as LATERAL
@@ -249,7 +253,7 @@ decimal point and an exponent in an integer, rounded half away from zero; `inf`,
 that is no such number is `ConversionInvalid`, NULL for `TRY_CAST`; a text column to DECIMAL, DATE or TIMESTAMP is refused
 by name, a constant text to DATE or TIMESTAMP is the value it spells),
 `CAST(x AS VARCHAR)` (also `TEXT`, `STRING`, `VARCHAR(n)` and `x::VARCHAR`; over a UBIGINT column, only `CAST` and
-`TRY_CAST` to `DECIMAL(p, s)` are supported — other casts and functions are refused) of an integer, BOOLEAN, DECIMAL (at its scale),
+`TRY_CAST` to `DECIMAL(p, s)` are supported, and other casts and functions are refused) of an integer, BOOLEAN, DECIMAL (at its scale),
 DOUBLE, FLOAT column, DATE or TIMESTAMP as DuckDB 2.0 prints it (a DOUBLE by its shortest round-trip digits, fixed from
 `0.0001` to `1000000000000000.0` and `1e+16` beyond, `nan`, `inf`, `-0.0`; a FLOAT the way DuckDB's formatter settles on
 its digits, which is not always the shortest; a year before 1 as `0001-12-31 (BC)`; a TIMESTAMP with its fraction cut of

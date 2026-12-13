@@ -12,8 +12,8 @@ Native targets keep their existing build graph. The reactor accepts caller-owned
 against `input`. It supplies neither filesystem nor network access. It is a single-request API: do not invoke it
 concurrently. Returned response bytes remain valid until the next query. Free caller allocations using their exact
 original length; do not free the response. The JSON request accepts `sql`, `threads` (1–8) and `max_memory` (up to
-512 MiB, default 256 MiB). SQL parsing draws on `max_memory` (refusing as `OutOfMemory` if the parse exceeds the
-budget) and enforces the default 1,000-level expression-depth limit (`QueryTooDeep`). The query ledger excludes the
+512 MiB, default 256 MiB). SQL parsing draws on `max_memory` (refusing as `ExceededMemoryBudget` if the parse exceeds
+the budget) and enforces the default 1,000-level expression-depth limit (`QueryTooDeep`). The query ledger excludes the
 caller's input buffer and serialized response.
 
 Exports are `zpq_alloc`, `zpq_free`, `zpq_run`, `zpq_response_ptr`, `zpq_response_len`; the threaded build also exports

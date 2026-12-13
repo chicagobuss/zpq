@@ -19,7 +19,6 @@ the CLI flags of the same name.
 | `scan_all`, `trust_stats` | boolean | As `--scan-all`, `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
 | `ordered` | boolean | `false` is `--unordered`. Absent or `null`: ordered. |
 | `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, which bounds the S3 fetch window (a quarter of it, 64 MiB to 1 GiB), decoded row groups (half of it), and decoded structured plans (a plan that exceeds the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). Defaults to three quarters of the function's memory less the warm Bloom filter cache's share (a sixteenth, at most 256 MiB). |
-| `max_expression_depth` | positive integer | As `--max-expression-depth`: raises the expression-depth limit (default 1000, or `ZPQ_MAX_EXPRESSION_DEPTH`). `0` or non-positive values are refused (`BadFieldType`). |
 | `plan_version`, `plan` | integer (`1` or `2`), object | Structured aggregate plan sent by a coordinator after `prepare_aggregate`; version 2 encodes expressions and predicates as a flat node list (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
 | `profile_url` | string | Also upload the full profile trace to this S3 URL, as `--profile`. Implies `profile`. |
@@ -174,7 +173,7 @@ uploads (for example `AbortIncompleteMultipartUpload` with `DaysAfterInitiation:
 A request that cannot be read answers `{"error":"bad_json","reason":R}`, plus `"field":F` when R is `BadFieldType`.
 Malformed JSON (syntax errors, truncation, trailing text, invalid escapes or UTF-8, raw control characters), duplicate
 known fields (`DuplicateField`), and fields of the incorrect type (`BadFieldType`, including a non-positive or unparseable
-`max_memory` or `max_expression_depth`) are rejected before any input is opened. Standard JSON string escapes (`\"`,
+`max_memory`) are rejected before any input is opened. Standard JSON string escapes (`\"`,
 `\\`, `\n`, `\uXXXX`) are decoded.
 A query the engine rejects answers `{"error":"engine","reason":R}`, plus `"column":C` when the error is about one
 column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`, `AmbiguousOutputColumn`), and

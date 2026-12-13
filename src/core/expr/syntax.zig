@@ -68,24 +68,42 @@ pub const Literal = union(enum) {
         return decodeJson(source) orelse error.UnexpectedToken;
     }
 
+    /// A literal as either wire version carries it. A tag's text must be what `sql_lower` writes for that tag: the
+    /// binder decides by tag, so `{"sql_typed":"02"}` or `{"sql_int":"true"}` would otherwise bind as other kinds.
     pub fn decodeJson(source: std.json.Value) ?Literal {
-        return switch (source) {
-            .string => |s| .{ .flag = s },
-            .object => |o| blk: {
-                if (o.count() != 1) break :blk null;
-                const k = o.keys()[0];
-                const v = o.values()[0];
-                if (std.mem.eql(u8, k, "sql_string"))
-                    break :blk if (v == .string) .{ .sql_string = v.string } else null;
-                if (std.mem.eql(u8, k, "sql_int")) break :blk if (v == .string) .{ .sql_int = v.string } else null;
-                if (std.mem.eql(u8, k, "sql_number"))
-                    break :blk if (v == .string) .{ .sql_number = v.string } else null;
-                if (std.mem.eql(u8, k, "sql_bool")) break :blk if (v == .bool) .{ .sql_bool = v.bool } else null;
-                if (std.mem.eql(u8, k, "sql_null")) break :blk if (v == .null) .sql_null else null;
-                if (std.mem.eql(u8, k, "sql_typed")) break :blk if (v == .string) .{ .sql_typed = v.string } else null;
-                break :blk null;
+        const o = switch (source) {
+            .string => |s| return .{ .flag = s },
+            .object => |o| o,
+            else => return null,
+        };
+        if (o.count() != 1) return null;
+        const tag = std.meta.stringToEnum(std.meta.Tag(Literal), o.keys()[0]) orelse return null;
+        const v = o.values()[0];
+        const lit: Literal = switch (tag) {
+            .flag => return null,
+            .sql_null => if (v == .null) .sql_null else return null,
+            .sql_bool => if (v == .bool) .{ .sql_bool = v.bool } else return null,
+            inline .sql_string, .sql_int, .sql_number, .sql_typed => |t| if (v == .string)
+                @unionInit(Literal, @tagName(t), v.string)
+            else
+                return null,
+        };
+        return if (lit.wellFormed()) lit else null;
+    }
+
+    fn wellFormed(self: Literal) bool {
+        return switch (self) {
+            .flag, .sql_bool, .sql_null => true,
+            .sql_string => |s| s.len >= 2 and s[0] == '\'' and s[s.len - 1] == '\'',
+            .sql_int => |s| if (std.fmt.parseInt(i64, s, 10)) |_| true else |_| false,
+            // A float, a decimal or an integer past INT64, behind any signs the unparser writes (`- -1.5`).
+            .sql_number => |s| blk: {
+                const digits = std.mem.trimStart(u8, s, "+- ");
+                for (digits) |ch| if (!std.ascii.isDigit(ch) and std.mem.indexOfScalar(u8, ".eE+-", ch) == null)
+                    break :blk false;
+                break :blk if (std.fmt.parseFloat(f64, digits)) |_| true else |_| false;
             },
-            else => null,
+            .sql_typed => |s| @import("../filter/parser.zig").typedLiteral(s) != null,
         };
     }
 };
@@ -216,3 +234,24 @@ pub const Query = struct {
     hidden: []const Column = &.{},
     row_keys: []const RowKey = &.{},
 };
+
+test "a wire literal's text must be what its tag says" {
+    const T = struct {
+        fn decode(json: []const u8) !?Literal {
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+            defer parsed.deinit();
+            return Literal.decodeJson(parsed.value);
+        }
+    };
+    for ([_][]const u8{
+        "\"02\"",                 "{\"sql_string\":\"'02'\"}",     "{\"sql_int\":\"-2\"}",
+        "{\"sql_number\":\"1.5\"}",   "{\"sql_number\":\"- -1e400\"}",  "{\"sql_number\":\"9223372036854775808\"}",
+        "{\"sql_typed\":\"DATE '2020-01-02'\"}", "{\"sql_bool\":true}", "{\"sql_null\":null}",
+    }) |ok| try std.testing.expect(try T.decode(ok) != null);
+    for ([_][]const u8{
+        "{\"sql_typed\":\"02\"}",      "{\"sql_int\":\"true\"}",     "{\"sql_int\":\"1.5\"}",
+        "{\"sql_int\":\"9223372036854775808\"}", "{\"sql_number\":\"abc\"}", "{\"sql_number\":\"2020-01-01\"}",
+        "{\"sql_string\":\"02\"}",     "{\"sql_bool\":\"true\"}",    "{\"flag\":\"02\"}",
+        "{\"sql_int\":\"1\",\"sql_null\":null}", "{\"sql_null\":false}", "2",
+    }) |bad| try std.testing.expect(try T.decode(bad) == null);
+}

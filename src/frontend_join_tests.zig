@@ -210,7 +210,8 @@ test "binder: the retry's bind reads nothing, lists nothing, and still reports a
     const a = arena_state.allocator();
     const first = try serve(&fake, a, "g/a.parquet", "group_order.parquet");
     const env = try fakeEnv(a, &fake);
-    var memo: frontend.JoinMemo = .{};
+    var memo: frontend.JoinMemo = .{ .remote_arena = .init(std.testing.allocator) };
+    defer memo.remote_arena.deinit();
     {
         var diag: Diag = .{};
         var attempt = schemasFor(a, env, &diag);
@@ -766,6 +767,40 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
     }
 }
 
+test "binder: a rebind frees the first bind's footers and the tails it kept for the scan" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    _ = try serve(&fake, a, "r/a.parquet", "topn_gather_a.parquet");
+    const env = try fakeEnv(a, &fake);
+    var memo: frontend.JoinMemo = .{ .remote_arena = .init(std.testing.allocator) };
+    defer memo.remote_arena.deinit();
+    var kept: [2]u64 = undefined;
+    for (&kept, 0..) |*tail, attempt| {
+        if (attempt == 1) {
+            memo.resetRemote();
+            try std.testing.expectEqual(@as(u64, 0), memo.tail_bytes);
+            try std.testing.expectEqual(@as(u32, 0), memo.remote.count());
+            try std.testing.expectEqual(@as(usize, 0), memo.remote_arena.queryCapacity());
+        }
+        var diag: Diag = .{};
+        var schemas = schemasFor(a, env, &diag);
+        schemas.restore(&memo);
+        defer schemas.save(&memo);
+        defer schemas.deinit();
+        try frontend.JoinSchemas.prefetch(&schemas, &.{"s3://bkt/r/a.parquet"});
+        tail.* = schemas.local.tail_bytes;
+        try std.testing.expect(tail.* > 0);
+    }
+    // The second bind read the footer again and kept as much of the file as the first.
+    try std.testing.expectEqual(kept[0], kept[1]);
+    try std.testing.expectEqual(@as(u32, 2), fake.gets);
+}
+
 const sql_open = engine.sql_open;
 
 /// One query's S3 connections, shared by its bind, its scan and its retries, as the CLI's and the service's are.
@@ -1001,6 +1036,46 @@ test "sql_open: an object that refuses If-Match is read without it, once per obj
         std.debug.print("sql_open If-Match {d}: {d} attempts, {d} GETs\n", .{ status, attempts, fake.gets });
         try std.testing.expectEqual(@as(u32, 3), attempts);
     }
+}
+
+test "sql_open: a seven-table rebind under a small budget sends the GETs it sends under a large one" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var gets: [2]u32 = undefined;
+    for ([_]usize{ 2 << 20, 8 << 20 }, &gets) |budget, *sent| {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(std.testing.allocator);
+        defer fake.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const half = try rewrite(a, "id < 1500");
+        for (0..7) |i| try serveCopy(&fake, a, "z/t{d}.parquet", i);
+        var diag: Diag = .{};
+        var pool: TestPool = .{};
+        defer pool.deinit();
+        var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = TestPool.ensure };
+        var attempts: u32 = 0;
+        const opened: Opened = .{
+            .fake = &fake,
+            .ctx = .{
+                .gpa = std.testing.allocator,
+                .env = try fakeEnv(a, &fake),
+                .io = std.testing.io,
+                .diag = &diag,
+                .pool_registry = &registry,
+            },
+            .max_memory = budget,
+            .attempts = &attempts,
+            .rotate = &.{.{ .attempt = 1, .key = "z/t6.parquet", .bytes = half }},
+        };
+        try std.testing.expectEqual(@as(u64, 1500), try opened.run(a, try star(a, "s3://bkt/z/t", 7)));
+        try std.testing.expectEqual(@as(u32, 2), attempts);
+        sent.* = fake.gets;
+    }
+    std.debug.print("sql_open seven-table rebind: {d} GETs at 2 MiB, {d} at 8 MiB\n", .{ gets[0], gets[1] });
+    // The first bind's tails are freed with its footers: the second keeps as many under 2 MiB as under 8 MiB.
+    try std.testing.expectEqual(gets[1], gets[0]);
 }
 
 test "sql_open: a row query that failed after it began to publish to a shared output is not run again" {

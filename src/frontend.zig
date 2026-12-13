@@ -25,13 +25,21 @@ pub fn retryJoinRoot(join: syntax.Join, failed: ?[]const u8) ?[]const u8 {
     return if (matches == 1) path else null;
 }
 
-/// What one bind leaves for the next bind of the same query (`runParsed` retries a join once): the S3 listings and the
-/// remote footers. Both live in the query's arena.
+/// What one bind leaves for the next bind of the same query (`engine.sql_open` binds a join again): the S3 listings and
+/// read policies, in the query's arena, and the remote footers with the tails kept for the scan, in `remote_arena`.
 pub const JoinMemo = struct {
     listed: std.StringHashMapUnmanaged(anyerror![][]const u8) = .empty,
     remote: @import("engine/types.zig").RemoteFooters = .empty,
     tail_bytes: u64 = 0,
     read_policies: @import("engine/types.zig").RemoteReadPolicies = .empty,
+    remote_arena: std.heap.ArenaAllocator,
+
+    /// Frees the remote footers and their tails for a bind from fresh ones, which may keep tails up to the whole cap.
+    pub fn resetRemote(self: *JoinMemo) void {
+        self.remote = .empty;
+        self.tail_bytes = 0;
+        _ = self.remote_arena.reset(.free_all);
+    }
 };
 
 /// The top-level column names of the first file a table path or glob names, for `COLUMNS(...)`.
@@ -135,7 +143,8 @@ pub const JoinSchemas = struct {
         return combined;
     }
 
-    pub fn restore(self: *JoinSchemas, memo: *const JoinMemo) void {
+    pub fn restore(self: *JoinSchemas, memo: *JoinMemo) void {
+        self.local.remote_arena = memo.remote_arena.allocator();
         self.listed = memo.listed;
         self.local.remote = memo.remote;
         self.local.tail_bytes = memo.tail_bytes;

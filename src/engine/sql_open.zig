@@ -72,7 +72,8 @@ pub const Bound = struct {
 /// join whose S3 table changed once more from fresh footers. A second change is `InputChanged`.
 pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype) anyerror!R {
     const diag = open.ctx.diag.?;
-    var memo: frontend.JoinMemo = .{};
+    var memo: frontend.JoinMemo = .{ .remote_arena = .init(open.ctx.gpa) };
+    defer memo.remote_arena.deinit();
     var root: ?[]const u8 = null;
     var prior: Diag = .{};
     var rebound = false;
@@ -102,7 +103,7 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
             error.AlignedJoinSnapshotChanged => {
                 if (rebound) return error.InputChanged;
                 rebound = true;
-                memo.remote = .empty;
+                memo.resetRemote();
                 root = null;
             },
             else => return err,

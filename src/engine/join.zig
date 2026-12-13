@@ -33,9 +33,11 @@ pub const LocalSchemas = struct {
     max_memory: ?usize = null,
     tail_bytes: u64 = 0,
     seen: std.StringHashMapUnmanaged(*schema.FileMetaData) = .empty,
-    /// The remote files' footers. They live in the arena, not in a mapping, so a caller that binds the same query again
-    /// (`runParsed`'s retry) hands this map to the next `LocalSchemas` and skips the round trips.
+    /// The remote files' footers. They live in an arena, not in a mapping, so a caller that binds the same query again
+    /// (`engine.sql_open`'s retry) hands this map to the next `LocalSchemas` and skips the round trips.
     remote: types.RemoteFooters = .empty,
+    /// Holds `remote`, its footers and tails, when set; else `arena` does.
+    remote_arena: ?std.mem.Allocator = null,
     read_policies: types.RemoteReadPolicies = .empty,
     maps: std.ArrayList(local_fs.Mapped) = .empty,
 
@@ -82,12 +84,13 @@ pub const LocalSchemas = struct {
             .footer_probe = s3_fetch.FOOTER_PROBE_MIN,
             .binder_tail_bytes = if (self.pin_remote) &self.tail_bytes else null,
         };
-        var opened = try input.openInputs(ctx, self.arena, args, window);
+        const keep = self.remote_arena orelse self.arena;
+        var opened = try input.openInputs(ctx, keep, args, window);
         defer opened.deinit();
         self.remote_seen = true;
-        try self.remote.ensureUnusedCapacity(self.arena, @intCast(files.len));
+        try self.remote.ensureUnusedCapacity(keep, @intCast(files.len));
         for (files, opened.metas, opened.snapshots, opened.inputs) |f, m, snapshot, in| {
-            const entry = try self.arena.create(types.RemoteFooter);
+            const entry = try keep.create(types.RemoteFooter);
             entry.* = .{ .meta = m, .snapshot = snapshot.?, .rtt_ns = opened.footer_rtt_ns, .tail = in.bytes };
             self.remote.putAssumeCapacity(f, entry);
         }

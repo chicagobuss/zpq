@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.4 — 2026-12-13
+
+Bug fixes for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
+
+**Wrong answers fixed:**
+
+- A `WHERE` that combined `IS NOT NULL` with an expression, a join or an `IN (SELECT ...)` on the same column could return wrong counts, sums and groups. For example, `count(*)` with `WHERE v IS NOT NULL AND v % 5 = 3` could return 0. It affected 0.6.0 to 0.6.3 on files with page indexes, which includes files written by zpq. With `--trust-stats`, a range such as `v >= 0` in place of `IS NOT NULL` had the same effect.
+- A `GROUP BY` with `count(*)` over a dictionary-coded key with a constant-false `WHERE` (such as `WHERE 1 = 2` or `WHERE 1 = 0`) could return every group with its full count instead of 0 rows, and `SELECT DISTINCT` over a dictionary-coded key with a constant-false `WHERE` could return every key instead of 0 rows.
+- A `GROUP BY` with `count(DISTINCT ...)` and an `ORDER BY` term not in the `SELECT` list (such as `ORDER BY count(*) DESC` or `ORDER BY k` when `k` is omitted) could print and write an extra unnamed column.
+- A scalar aggregate of a decimal or whole-number literal (such as `sum(1.50)`, `avg(-0.10)`, `sum(2)` or `min(1)`) alongside `HAVING` or a `DOUBLE` expression aggregate could return a wrong number or fail with a decimal overflow.
+
+**Crashes and hangs fixed:**
+
+- A join with two conditions, at least one of them on a text column (such as `f.v = d.k AND f.s = d.sk`), could crash when the `WHERE` also compared that column with an empty string (such as `f.s <> ''`) and the column was not dictionary-coded. It affected 0.6.0 to 0.6.3.
+- Writing a CSV aggregate whose integer `sum()` exceeds 64 bits to Parquet (`-o out.parquet`) could crash or hang instead of returning `AggIntTooWide`; it now exits cleanly with that error, leaves no new output file behind, and leaves any existing output file untouched.
+- A SQL join that returns, groups by, aggregates, or filters on a column of a joined table when the main input is read in pieces (such as an S3 input larger than 64 MiB) read past the end of the main file's column list while sizing its decode probe buffer, risking a crash from reading past mapped memory; joined columns have no chunk in the main file and are now skipped.
+
 ## 0.6.3 — 2026-11-29
 
 Faster queries over many files and over AWS Cost and Usage Report (CUR) exports, and date functions on INT96 timestamps, for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.

@@ -978,6 +978,18 @@ pub fn rowCannotFail(specs: []const consumer.OutputCol, keys: []const RowSortKey
     return true;
 }
 
+/// Whether no expression term of `f` can raise an error on a row. A join lookup counts as safe, as it did before
+/// computed terms could fail.
+pub fn filterExprsCannotFail(f: filter_ast.Filter) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |c| for (c.children) |child| {
+            if (!filterExprsCannotFail(child)) break false;
+        } else true,
+        .expr => plan_facts.filterCannotFail(f),
+        else => true,
+    };
+}
+
 fn flatExprSafe(meta: *const schema.FileMetaData, e: expr_ast.Expr) bool {
     if (!plan_facts.cannotFail(e)) return false;
     var walk = schema.LeafIterator.init(meta.schema.items);

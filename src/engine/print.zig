@@ -175,6 +175,7 @@ const RowPos = engine_rank.RowPos;
 const TopRows = engine_rank.TopRows;
 const allPassthrough = engine_rank.allPassthrough;
 const rowCannotFail = engine_rank.rowCannotFail;
+const filterExprsCannotFail = engine_rank.filterExprsCannotFail;
 const RankedRG = engine_rank.RankedRG;
 const rankRowGroups = engine_rank.rankRowGroups;
 const sortsAfter = engine_rank.sortsAfter;
@@ -1151,7 +1152,11 @@ fn printRows(
         const filter_safe = if (filter_opt) |f| plan_facts.filterCannotFail(f) else true;
         const safe = allPassthrough(output_specs, proj.row_keys) or
             (filter_safe and rowCannotFail(output_specs, proj.row_keys));
-        const bounded = limit != null and !args.scan_all and safe;
+        // Nothing a passed-over group holds may raise an error: a WHERE term that can fail (`CAST(t AS BIGINT) >= 0`)
+        // answered at -j1 and raised at -j16, where the workers read the group anyway. Such a WHERE keeps its route and
+        // reads every group. Join lookups are left as they were.
+        const exprs_safe = if (filter_opt) |f| filterExprsCannotFail(f) else true;
+        const bounded = limit != null and !args.scan_all and safe and exprs_safe;
         const items = if (limit != 0) try rankRowGroups(arena, opened.inputs, metas, proj.row_keys[0], bounded) else try arena.alloc(RankedRG, 0);
         for (items) |item| {
             const meta_i = &metas[item.file];

@@ -951,13 +951,15 @@ pub fn singleLookup(arena: std.mem.Allocator, len: usize, ci: usize) ![]?usize {
 /// null entry when nullable) and apply by code; any non-OOM fault falls back to row evaluation.
 fn evalDictExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!bool {
     const ci = plan_facts.singleCompareCol(x) orelse return false;
-    const col = batch.cols[column_lookup[ci] orelse return error.BadColumn];
+    // A fast path raises nothing of its own: the row path decides what a missing or repeated column means.
+    const col = batch.cols[column_lookup[ci] orelse return false];
     const codes = col.codes() orelse return false;
     const ni = col.nullInfo();
-    if (ni.max_rep > 0) return error.NestedFilterNotSupported;
-    if (!sel.any()) return true;
+    if (ni.max_rep > 0) return false;
     const n_dict = col.dictLen();
-    if (n_dict > batch.num_rows) return false;
+    // The row path evaluates only the rows still selected: past them, the dictionary costs more than it saves (a
+    // later conjunct sees the earlier ones' few survivors).
+    if (n_dict > sel.count()) return false;
     const nullable = ni.def_levels != null;
     const n_eval = n_dict + @intFromBool(nullable);
     const dict_cols = [_]Batch.Column{if (nullable) try col.dictColumnWithNull(arena) else col.dictColumn()};
@@ -2497,5 +2499,36 @@ test "M3 WHERE: single-column expression evaluates once per dictionary entry, ha
         try evaluate(f_lower, &pb, &psel, &.{0}, a);
         try std.testing.expect(!path_registry.drain().has(.dict_filter));
         try std.testing.expectEqual(@as(usize, 2), psel.count());
+    }
+}
+
+test "a per-entry WHERE leaves to the row path a dictionary larger than the rows still selected" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const lower_args = [_]*expr_ast.Expr{&s_ref};
+    var lower_s: expr_ast.Expr = .{ .call = .{ .func = .lower, .args = &lower_args, .result_type = .str, .depth = 2 } };
+    var lit_alpha: expr_ast.Expr = .{ .literal = .{ .str = "alpha" } };
+    const f: ast.Filter = .{ .expr = .{ .op = .Eq, .left = &lower_s, .right = &lit_alpha } };
+    const cols = [_]Batch.Column{.{ .string = .{
+        .values = &.{},
+        .dict = &.{ "Alpha", "BETA", "alpha" },
+        .codes = &.{ 0, 1, 2, 1, 0, 2 },
+    } }};
+    const batch: Batch = .{ .cols = &cols, .num_rows = 6 };
+    for ([_]struct { selected: []const usize, dict: bool }{
+        .{ .selected = &.{ 0, 1 }, .dict = false },
+        .{ .selected = &.{ 0, 1, 2 }, .dict = true },
+    }) |c| {
+        var sel = try selection.SelectionVector.init(a, 6);
+        @memset(sel.mask, 0);
+        for (c.selected) |r| sel.set(r, true);
+        var want = try sel.cloneAlloc(a);
+        _ = path_registry.drain();
+        try evaluate(f, &batch, &sel, &.{0}, a);
+        try std.testing.expectEqual(c.dict, path_registry.drain().has(.dict_filter));
+        try evalExprCompareRows(f.expr, &batch, &want, &.{0}, a);
+        try std.testing.expectEqualSlices(u64, want.mask, sel.mask);
     }
 }

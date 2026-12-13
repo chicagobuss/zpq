@@ -3036,7 +3036,7 @@ fn runCharged(
 
     const prof = profile.threadOf(args.profiler, .main);
     const t0 = nowMonoNs();
-    const scan = record_workers.runRecordWorkers(
+    const scan = try record_workers.runRecordWorkers(
         null,
         gpa,
         scratch,
@@ -3050,11 +3050,7 @@ fn runCharged(
         starts,
         outputs,
         timings,
-    ) catch |e| switch (e) {
-        error.OutOfMemory, error.ExceededMemoryBudget, error.LaneOverflow => return e,
-        // Established scan meets the exact same data and reports the canonical first fault.
-        else => return error.DirectFoldFallback,
-    };
+    );
     const t1 = nowMonoNs();
 
     const merged = switch (fold) {

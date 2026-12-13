@@ -184,10 +184,11 @@ test "a decline drops its owner without a serial retry: a faulty page under a fi
     }
 }
 
-/// A reader whose first scan is refused memory at the row groups `refuse` names, after every one of `together` waited.
+/// A reader whose first scan fails `with` at the row groups `refuse` names, after every one of `together` waited.
 const RefusingWindow = struct {
     window: ReleasingScanWindow,
     refuse: []const usize,
+    with: anyerror = error.ExceededMemoryBudget,
     together: usize,
     entered: std.atomic.Value(usize) = .init(0),
 
@@ -195,7 +196,7 @@ const RefusingWindow = struct {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         _ = self.entered.fetchAdd(1, .acq_rel);
         while (self.entered.load(.acquire) < self.together) std.Thread.yield() catch {};
-        if (std.mem.indexOfScalar(usize, self.refuse, rg) != null) return error.ExceededMemoryBudget;
+        if (std.mem.indexOfScalar(usize, self.refuse, rg) != null) return self.with;
     }
 
     fn done(_: *anyopaque, _: usize, _: usize) void {}
@@ -264,6 +265,69 @@ test "a decline beside another worker's memory refusal is the attempt's reason, 
         try expectDecline(a, args, want, .byte_sum_top_h, error.KeyTooWide, 2);
         try testing.expectEqual(@as(usize, 2), reader.entered.load(.monotonic));
     }
+}
+
+test "a failed read or a host out of memory ends the query, whatever decline another worker met" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = try lateLongKey(a, "key", 512);
+    const mapped = [_]Input{.{ .name = "late-key.parquet", .bytes = fixture.bytes }};
+    const last = fixture.meta.row_groups.items[groups - 1];
+    const first = fixture.meta.row_groups.items[0];
+    for ([_]anyerror{ error.LocalReadFailed, error.OutOfMemory }) |failure|
+        for ([_][2]schema.RowGroup{ .{ first, last }, .{ last, first } }, 0..) |pair, failing| {
+            var meta = fixture.meta;
+            meta.row_groups.items = try a.dupe(schema.RowGroup, &pair);
+            meta.num_rows = 2 * 512;
+            var reader: RefusingWindow = .{
+                .window = .{ .bytes = fixture.bytes, .meta = &meta },
+                .refuse = &.{failing},
+                .with = failure,
+                .together = 2,
+            };
+            var input: [1]Input = undefined;
+            var args = byteArgs(&mapped, &.{meta});
+            args.parallelism = 2;
+            reader.arm(&args, &input);
+            try testing.expectEqual(.byte_sum_top_h, (try explainAggregate(testing.allocator, a, args)).record_path.?.layout);
+            try testing.expectError(failure, runMultiAggregate(testing.allocator, a, args));
+            try testing.expectEqual(@as(usize, 1), scan_execute.test_attempts.load(.monotonic));
+        };
+}
+
+test "the direct fold leaves a fault in the data to the established scan, and never a failed read" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = try lateLongKey(a, "key", 512);
+    const mapped = [_]Input{.{ .name = "healthy.parquet", .bytes = fixture.bytes }};
+    for ([_]anyerror{ error.LocalReadFailed, error.OutOfMemory }) |failure| for ([_]usize{ 1, 4 }) |jobs|
+        // A caller may hand over a reader it has started itself.
+        for ([_]bool{ true, false }) |starts| {
+            var reader: RefusingWindow = .{
+                .window = .{ .bytes = fixture.bytes, .meta = &fixture.meta },
+                .refuse = &.{0},
+                .with = failure,
+                .together = 1,
+            };
+            var input: [1]Input = undefined;
+            var args: MultiAggArgs = .{
+                .inputs = &mapped,
+                .metas = &.{fixture.meta},
+                .aggregate = "count(*) AS c",
+                .group_by = "v",
+                .min_bytes_per_worker = 1,
+                .max_memory = 512 << 20,
+                .direct_hash_fold = .force,
+                .parallelism = jobs,
+            };
+            reader.arm(&args, &input);
+            if (!starts) args.start_reads = null;
+            try testing.expectError(failure, runMultiAggregate(gpa, a, args));
+            try testing.expectEqual(@as(usize, 1), scan_execute.test_attempts.load(.monotonic));
+        };
 }
 
 test "the reason of an attempt is a decline whichever worker met it, and never hides an earlier fault" {

@@ -62,7 +62,8 @@ pub const RecordRun = struct {
     row_groups_full_match: usize = 0,
 };
 
-/// Scans `work` into `sinks` for `owner`, which it arms first: null is the direct fold, which takes its own refusals.
+/// Scans `work` into `sinks` for `owner`, which it arms first: null is the direct fold, which takes its own refusals
+/// and leaves every fault in the data to the established scan.
 pub fn runRecordWorkers(
     owner: ?Owner,
     gpa: std.mem.Allocator,
@@ -152,6 +153,11 @@ pub fn runRecordWorkersBlocks(
     const t0 = nowMonoNs();
     runWorkers(workers);
     releaseRegionsParallel(workers);
+    // The established scan meets the data the direct fold does not read, or finds a fault in, and reports the first.
+    if (owner == null) for (workers) |*w| if (w.err) |err| {
+        if (!w.endsQuery() and err != error.ExceededMemoryBudget and err != error.LaneOverflow)
+            w.err = error.DirectFoldFallback;
+    };
     if (firstWorkerFailure(workers, args.failure_probe)) |failure| {
         const e = failure.err;
         // Only an effectively parallel attempt can benefit from the deterministic serial retry.

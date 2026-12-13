@@ -226,8 +226,17 @@ pub const Worker = struct {
     /// A scalar query's string min/max winners, each copy drawn from the query's ledger before it is made.
     winners: ?*WinnerCharge = null,
     err: ?anyerror = null,
+    /// `err` is a gate's: the bytes of the row group never came.
+    read_failed: bool = false,
     profiler: ?*profile.Profiler = null,
     index: usize = 0,
+
+    /// Whether `err` ends the query: a read that failed, or the host out of memory. No other route mends either, and
+    /// one that reads the file another way, or needs less, would only hide it. An owner whose own ledger refused the
+    /// allocation turns this out-of-memory into its refusal.
+    pub fn endsQuery(w: *const Worker) bool {
+        return w.read_failed or w.err.? == error.OutOfMemory;
+    }
 };
 
 test "stream probe funding is independent of peer ledger pressure and unwinds every refusal" {

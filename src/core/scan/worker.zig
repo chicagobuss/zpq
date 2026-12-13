@@ -94,12 +94,15 @@ const WorkerFailureKey = struct {
     }
 };
 
-fn earliestFailure(workers: []const Worker, declines_only: bool) ?usize {
+fn earliestFailure(workers: []const Worker, among: enum { all, final, declines }) ?usize {
     var best: ?usize = null;
     var best_key: WorkerFailureKey = undefined;
     for (workers, 0..) |w, wi| if (w.err) |err| {
-        const declined = if (StopReason.of(err)) |reason| reason == .decline else false;
-        if (declines_only and !declined) continue;
+        switch (among) {
+            .all => {},
+            .final => if (!w.endsQuery()) continue,
+            .declines => if (StopReason.of(err) orelse continue != .decline) continue,
+        }
         const key = WorkerFailureKey.of(&w);
         if (best == null or key.less(best_key) or
             (!best_key.less(key) and std.mem.order(u8, @errorName(err), @errorName(workers[best.?].err.?)) == .lt))
@@ -112,15 +115,17 @@ fn earliestFailure(workers: []const Worker, declines_only: bool) ?usize {
 }
 
 /// Collect every failure, including refusals which must replay before a later decode error can be final. Where the
-/// first is a memory refusal and another worker met a decline, the decline is the reason: with any memory at all the
-/// same route would meet it again.
+/// first would run the query again, a failure that ends it wins (`Worker.endsQuery`): another route only hides it. Else
+/// a decline beats a memory refusal: with any memory at all the same route would meet it again.
 pub fn firstWorkerFailure(
     workers: []const Worker,
     probe: ?*FailureProbe,
 ) ?struct { err: anyerror, site: ?consumer.DecodeSite } {
-    if (earliestFailure(workers, false)) |first| {
-        const memory = workers[first].err.? == error.ExceededMemoryBudget;
-        const wi = if (memory) earliestFailure(workers, true) orelse first else first;
+    if (earliestFailure(workers, .all)) |first| {
+        const wi = if (StopReason.of(workers[first].err.?) == null)
+            first
+        else
+            earliestFailure(workers, .final) orelse earliestFailure(workers, .declines) orelse first;
         const w = &workers[wi];
         const site = if (consumer.isDecodeError(w.err.?)) w.failure else null;
         if (probe) |p| {
@@ -136,6 +141,7 @@ pub fn firstWorkerFailure(
 pub fn resetAttemptFlags(w: *Worker) void {
     // These classify this attempt only. Retained mappings and charged allocators survive optional phases.
     w.retired_decode_held = false;
+    w.read_failed = false;
     if (w.region) |*r| r.refused = false;
     if (w.scratch_region) |*r| r.refused = false;
     if (w.charged) |*c| {
@@ -356,7 +362,10 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
         if (item.agg_start == 0) {
             w.rows_scanned +|= if (item.subgroup) |s| @intCast(s.rows.hi - s.rows.lo) else rg.num_rows;
         }
-        if (gate) |g| try g.wait(g.ctx, item.rg);
+        if (gate) |g| g.wait(g.ctx, item.rg) catch |err| {
+            w.read_failed = err != error.ExceededMemoryBudget;
+            return err;
+        };
         const sub_agg_calls = w.agg_calls[item.agg_start .. item.agg_start + item.agg_len];
         // A sketch's count pass reads only the filter's columns and the keys.
         const columns = if (table != null and table.?.countOnly()) w.count_columns.? else item.columns;

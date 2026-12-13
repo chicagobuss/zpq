@@ -85,7 +85,7 @@ pub const State = struct {
     tasks: []Task,
 
     pub fn init(a: std.mem.Allocator, g: Geometry) !State {
-        _ = g.bytes() orelse return error.BitmapDomainDeclined;
+        _ = g.bytes() orelse return error.OutOfMemory;
         const copies: usize = if (g.private) g.workers else 1;
         const bits = try a.alloc(u64, g.groups * g.words * copies);
         errdefer a.free(bits);

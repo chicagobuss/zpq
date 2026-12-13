@@ -197,12 +197,11 @@ pub fn inlineMsdAnswer(
     }
     const sinks = arena.alloc(consumer.RecordSink, n_workers) catch return null;
     for (sinks, state.locals) |*sink, *local| sink.* = .{ .msd = local };
-    if (args.taken) |taken| taken.insert(.msd_records);
     var decoded_args = args;
     decoded_args.ledger = &state.decode_budget;
     decoded_args.decode_limit = working;
-    decoded_args.taken = null;
     const run = try runRecordWorkers(
+        .msd_records,
         gpa,
         arena,
         decoded_args,
@@ -437,12 +436,12 @@ fn runByteTop(
     ) catch return null) orelse
         return null;
     defer s.deinit();
-    if (args.taken) |taken| taken.insert(.integer_records);
-    const sinks = arena.alloc(consumer.RecordSink, n_workers) catch return error.ExceededMemoryBudget;
+    const sinks = arena.alloc(consumer.RecordSink, n_workers) catch return null;
     for (sinks, s.locals) |*sink, *local| sink.* = if (kind == .sum_top) .{ .byte_top = local } else .{ .byte_count_top = local };
     var decoded = args;
     decoded.decode_batch_rows = producer_rows;
     const run = try runRecordWorkers(
+        .integer_records,
         gpa,
         arena,
         decoded,
@@ -608,10 +607,10 @@ pub fn inlineByteAnswer(
         return null;
     state.wide_sums = args.record_answer and !args.typed_answer;
     errdefer state.deinit();
-    if (args.taken) |taken| taken.insert(.integer_records);
     const sinks = try arena.alloc(consumer.RecordSink, n_workers);
     for (sinks, state.locals) |*sink, *local| sink.* = .{ .bytes = local };
     const run = try runRecordWorkers(
+        .integer_records,
         gpa,
         arena,
         args,

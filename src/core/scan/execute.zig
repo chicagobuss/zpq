@@ -269,6 +269,7 @@ const scan_private_decode = @import("private_decode.zig");
 const PrivateDecode = scan_private_decode.PrivateDecode;
 const scan_types = @import("types.zig");
 const MultiAggArgs = scan_types.MultiAggArgs;
+const Owner = scan_types.Owner;
 const Input = scan_types.Input;
 const allRescannable = scan_types.allRescannable;
 const FastPath = scan_types.FastPath;
@@ -366,7 +367,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
             }
             var next = switch (reason) {
                 .memory => narrowed(args, attempt, taken, &chain, may_fit) orelse return e,
-                .decline => |why| afterDecline(args, attempt, taken, why),
+                .decline => |why| afterDecline(args, attempt, taken, why) orelse return e,
             };
             if (attempt.inputs.ptr == args.inputs.ptr) try rewindInputs(arena, &next);
             // A refused scan, and the reader it abandoned, gave back all they drew: the next runs on the whole of what
@@ -426,16 +427,6 @@ pub var test_estimate_restarts: std.atomic.Value(usize) = .init(0);
 /// Test-only counter: the scans the last `runMultiAggregate` ran, the one that answered included.
 pub var test_attempts: std.atomic.Value(usize) = .init(0);
 
-/// The layouts that scan into state of their own, each under the `FastPath` of its name. At most one scans in an
-/// attempt: an owner that has read anything answers or stops the attempt.
-const Owner = enum { grouped_distinct_strings, grouped_distinct_bitmap, shared_strings, msd_records, integer_records };
-
-fn armedOwner(taken: std.EnumSet(FastPath)) ?Owner {
-    return inline for (comptime std.enums.values(Owner)) |owner| {
-        if (taken.contains(@field(FastPath, @tagName(owner)))) break owner;
-    } else null;
-}
-
 fn withoutOwner(args: MultiAggArgs, attempt: MultiAggArgs, owner: Owner) MultiAggArgs {
     var next = attempt;
     switch (owner) {
@@ -457,14 +448,15 @@ fn withoutOwner(args: MultiAggArgs, attempt: MultiAggArgs, owner: Owner) MultiAg
 }
 
 /// The scan to run after `attempt` met data its owner cannot hold: the same query without that owner. Never a refusal
-/// and never the owner again, whatever memory it also ran out of. Owners arm only over inputs a scan can read again.
+/// and never the owner again, whatever memory it also ran out of. Null, the error then the query's own, where no owner
+/// scanned or its pages are gone.
 pub fn afterDecline(
     args: MultiAggArgs,
     attempt: MultiAggArgs,
     taken: std.EnumSet(FastPath),
     why: scan_types.StructuralDecline,
-) MultiAggArgs {
-    std.debug.assert(allRescannable(attempt.inputs));
+) ?MultiAggArgs {
+    if (!allRescannable(attempt.inputs)) return null;
     var next = attempt;
     // A direct fold that fell back before the owner ran would only fall back again.
     if (taken.contains(.direct_hash_fold)) next.direct_hash_fold = .off;
@@ -475,7 +467,7 @@ pub fn afterDecline(
         error.BitmapDomainDeclined,
         error.RetainedEncodingUnsupported,
         error.RetainedOwnershipViolation,
-        => withoutOwner(args, next, armedOwner(taken).?),
+        => withoutOwner(args, next, Owner.armed(taken) orelse return null),
     };
 }
 
@@ -536,7 +528,7 @@ pub fn narrowed(
         next.ordered_parts = false;
         return next;
     }
-    if (armedOwner(taken)) |owner| {
+    if (Owner.armed(taken)) |owner| {
         // Concurrent decode draws race with one another, so first the same owner with the least of them: a budget its
         // single decoder fits always answers. Retained pages and decoder scratch have been released.
         const serial = taken.contains(.decode_memory) and attempt.parallelism != 1;

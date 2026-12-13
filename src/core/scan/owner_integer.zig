@@ -509,7 +509,6 @@ fn runIntegerOwner(
     if (kind == .full) state.wide_sums = args.record_answer and !args.typed_answer;
     var state_live = true;
     errdefer if (state_live) state.deinit();
-    if (args.taken) |taken| taken.insert(.integer_records);
     const sinks = try arena.alloc(consumer.RecordSink, n_workers);
     for (sinks, state.locals) |*sink, *local| sink.* = if (radix) .{ .selected = .{
         .ctx = local,
@@ -521,6 +520,7 @@ fn runIntegerOwner(
         .count_top => .{ .integer_count_top = .{ .local = local } },
     };
     const run = try runRecordWorkers(
+        .integer_records,
         gpa,
         arena,
         args.*,

@@ -87,6 +87,30 @@ pub const FastPath = enum {
     direct_fold_headroom,
 };
 
+/// The layouts that scan into state of their own, each under the `FastPath` of its name. At most one scans in an
+/// attempt: an owner that has read anything answers or stops the attempt.
+pub const Owner = enum {
+    grouped_distinct_strings,
+    grouped_distinct_bitmap,
+    shared_strings,
+    msd_records,
+    integer_records,
+
+    /// `record_workers.runRecordWorkers` alone calls this, before it reads anything, so whatever an owner's scan or
+    /// finish reports, the attempt knows whose it is.
+    pub fn arm(owner: Owner, taken: *std.EnumSet(FastPath)) void {
+        switch (owner) {
+            inline else => |o| taken.insert(@field(FastPath, @tagName(o))),
+        }
+    }
+
+    pub fn armed(taken: std.EnumSet(FastPath)) ?Owner {
+        return inline for (comptime std.enums.values(Owner)) |owner| {
+            if (taken.contains(@field(FastPath, @tagName(owner)))) break owner;
+        } else null;
+    }
+};
+
 /// Data an owner's layout cannot hold, met only once its scan reads it. Never a memory refusal: the same owner meets
 /// the same data on any number of workers, so only another route answers (`execute.zig: afterDecline`).
 pub const StructuralDecline = error{

@@ -315,25 +315,27 @@ test "every structural decline is a stop reason, and no route after one is the o
     inline for (comptime std.meta.fieldNames(StructuralDecline)) |name| {
         const why = @field(StructuralDecline, name);
         try testing.expectEqual(StopReason{ .decline = why }, StopReason.of(why).?);
+        // With no owner scanning there is no route to leave: the error is the query's.
+        try testing.expectEqual(null, scan_execute.afterDecline(args, args, refused, why));
         var taken = refused;
         taken.insert(.shared_strings);
-        const no_strings = scan_execute.afterDecline(args, serial, taken, why);
+        const no_strings = scan_execute.afterDecline(args, serial, taken, why).?;
         try testing.expect(!no_strings.shared_strings);
         try testing.expectEqual(args.parallelism, no_strings.parallelism);
         taken = refused;
         taken.insert(.integer_records);
-        const no_records = scan_execute.afterDecline(args, serial, taken, why);
+        const no_records = scan_execute.afterDecline(args, serial, taken, why).?;
         try testing.expect(!no_records.integer_records and !no_records.byte_records and !no_records.msd_records);
         try testing.expectEqual(args.parallelism, no_records.parallelism);
         taken = refused;
         taken.insert(.msd_records);
-        try testing.expect(!scan_execute.afterDecline(args, args, taken, why).msd_records);
+        try testing.expect(!scan_execute.afterDecline(args, args, taken, why).?.msd_records);
         for ([_]FastPath{ .grouped_distinct_strings, .grouped_distinct_bitmap }) |owner| {
             taken = refused;
             taken.insert(owner);
             // The fold that fell back before the owner ran is not tried again either.
             taken.insert(.direct_hash_fold);
-            const next = scan_execute.afterDecline(args, args, taken, why);
+            const next = scan_execute.afterDecline(args, args, taken, why).?;
             try testing.expectEqual(.off, next.grouped_distinct_bitmap);
             try testing.expect(!next.serial_string_pairs);
             try testing.expectEqual(.off, next.direct_hash_fold);

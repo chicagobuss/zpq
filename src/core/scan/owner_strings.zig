@@ -205,7 +205,6 @@ pub fn inlineSharedStrings(
     const previous_block = ledger.block;
     ledger.block = expr_agg.SharedBudget.blockFor(args.max_memory, workers + state.parts.len);
     defer ledger.block = previous_block;
-    if (args.taken) |taken| taken.insert(.shared_strings);
     var decoded = args;
     // Record callbacks bypass automatic expression slicing. An unfiltered scan uses the sink's cache window: the
     // dense hash streams, and that window is the shared table's win. A filter's sink then hashes survivors in
@@ -226,6 +225,7 @@ pub fn inlineSharedStrings(
         test_last_workers.store(workers, .monotonic);
     }
     const run = try runRecordWorkers(
+        .shared_strings,
         gpa,
         arena,
         decoded,

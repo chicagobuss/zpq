@@ -407,11 +407,10 @@ fn bitmapAnswer(
     };
     defer ledger.release(worker_credit);
     armed.* = true;
-    if (args.taken) |taken| taken.insert(if (strings) .grouped_distinct_strings else .grouped_distinct_bitmap);
     var scan_args = args;
     scan_args.ledger = ledger;
     if (scan_args.decode_batch_rows == 0) scan_args.decode_batch_rows = owner_groups.batchRows(null);
-    const run = try runRecordWorkers(gpa, arena, scan_args, metas, plan, work, calls, keys, sinks, starts, outputs, timings);
+    const run = try runRecordWorkers(if (strings) .grouped_distinct_strings else .grouped_distinct_bitmap, gpa, arena, scan_args, metas, plan, work, calls, keys, sinks, starts, outputs, timings);
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
     if (strings) {
         for (state.bits, state.first, 0..) |count, first, i| {
@@ -1080,7 +1079,7 @@ fn PairPass(comptime Bits: type) type {
                 r.* = .{ .local = gl, .prefix = prefix, .count_rows = count_rows };
             }
             var pass_args = q.args;
-            if (rewind) try @import("input_rewind.zig").rewindInputs(pa, &pass_args) else if (q.args.taken) |taken| taken.insert(.integer_records);
+            if (rewind) try @import("input_rewind.zig").rewindInputs(pa, &pass_args);
             const pair_keys = try pa.alloc(expr_ast.Expr, identity.keys.len);
             for (pair_keys, identity.keys) |*k, ref| k.* = .{ .col_ref = ref };
             const pass_work = if (project_distinct) blk: {
@@ -1089,7 +1088,7 @@ fn PairPass(comptime Bits: type) type {
                 for (projected) |*item| item.columns = columns;
                 break :blk projected;
             } else q.work;
-            const pass_run = try runRecordWorkers(q.gpa, q.arena, pass_args, q.metas, q.plan, pass_work, q.calls, pair_keys, ws.sinks, ws.starts, q.outputs, timings);
+            const pass_run = try runRecordWorkers(.integer_records, q.gpa, q.arena, pass_args, q.metas, q.plan, pass_work, q.calls, pair_keys, ws.sinks, ws.starts, q.outputs, timings);
             const span = profile.Span.begin(profile.threadOf(q.args.profiler, .main));
             if (Bits == u64 and quote.dense_width != 0)
                 try P.Dense.finish(pairs_out.*.?, ws.reducers, quote.dense_width, quote.pairs.finish)
@@ -1715,7 +1714,7 @@ const PairCompanions = struct {
         const columns = try plan.forCalls(a, c.calls);
         const rescan_work = try a.dupe(WorkItem, work);
         for (rescan_work) |*item| item.columns = columns;
-        _ = try runRecordWorkers(gpa, a, rescan, metas, plan, rescan_work, c.calls, keys, sinks, starts, outputs, timings);
+        _ = try runRecordWorkers(.integer_records, gpa, a, rescan, metas, plan, rescan_work, c.calls, keys, sinks, starts, outputs, timings);
         for (1..c.workers) |w| for (c.states[0..stride], c.states[w * stride ..][0..stride]) |*dst, src|
             try dst.merge(src, c.a);
     }
@@ -1828,8 +1827,7 @@ fn compactPairRun(
     _ = ledger.drawExact(credit) orelse return null;
     var held: usize = 0;
     defer ledger.release(credit - held);
-    if (args.taken) |taken| taken.insert(.integer_records);
-    const run = try runRecordWorkers(gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings);
+    const run = try runRecordWorkers(.integer_records, gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings);
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
     try state.finish(reducers);
     const Receiver = struct {

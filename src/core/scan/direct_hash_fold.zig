@@ -3074,6 +3074,7 @@ fn runCharged(
     const t0 = nowMonoNs();
     if (consumed_reads) |cr| cr.* = true;
     const scan = record_workers.runRecordWorkers(
+        null,
         gpa,
         scratch,
         pass,

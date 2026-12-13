@@ -350,8 +350,8 @@ fn selectedCountBits(
         };
         sink.* = .{ .selected = .{ .ctx = adapter, .startFn = S.startErased, .batchFn = S.batchErased } };
     }
-    if (args.taken) |taken| taken.insert(.integer_records);
     const run = try runRecordWorkers(
+        .integer_records,
         gpa,
         arena,
         args,
@@ -587,8 +587,8 @@ pub fn inlinePackedAnswer(
         };
         sink.* = .{ .integer_count_top = .{ .local = local, .packing = packing } };
     }
-    if (args.taken) |taken| taken.insert(.integer_records);
     const run = try runRecordWorkers(
+        .integer_records,
         gpa,
         arena,
         args,

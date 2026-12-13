@@ -7,6 +7,7 @@ const expr_agg = @import("../expr/agg.zig");
 const expr_ast = @import("../expr/ast.zig");
 const types = @import("types.zig");
 const MultiAggArgs = types.MultiAggArgs;
+const Owner = types.Owner;
 const WorkItem = types.WorkItem;
 const BoundOutputColumn = types.BoundOutputColumn;
 const Worker = @import("worker_contracts.zig").Worker;
@@ -61,7 +62,9 @@ pub const RecordRun = struct {
     row_groups_full_match: usize = 0,
 };
 
+/// Scans `work` into `sinks` for `owner`, which it arms first: null is the direct fold, which takes its own refusals.
 pub fn runRecordWorkers(
+    owner: ?Owner,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     args: MultiAggArgs,
@@ -75,12 +78,13 @@ pub fn runRecordWorkers(
     outputs: []const BoundOutputColumn,
     timings: Timings,
 ) !RecordRun {
-    return runRecordWorkersBlocks(gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings, null);
+    return runRecordWorkersBlocks(owner, gpa, arena, args, metas, plan, work, calls, keys, sinks, starts, outputs, timings, null);
 }
 
 /// As `runRecordWorkers`, and with `blocks` set each worker claims a whole block of the work list at a time, through
 /// one shared cursor, and scans its items in order: block `b` is `work[blocks[b]..blocks[b + 1]]`. No table merges.
 pub fn runRecordWorkersBlocks(
+    owner: ?Owner,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     args: MultiAggArgs,
@@ -95,6 +99,7 @@ pub fn runRecordWorkersBlocks(
     timings: Timings,
     blocks: ?[]const usize,
 ) !RecordRun {
+    if (owner) |o| if (args.taken) |taken| o.arm(taken);
     const n = sinks.len;
     const workers = try arena.alloc(Worker, n);
     @memset(workers, undefined);

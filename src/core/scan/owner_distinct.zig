@@ -187,13 +187,13 @@ pub fn inlineDistinctAnswer(
                 credit,
             )) orelse return null;
             defer state.deinit();
-            if (args.taken) |taken| taken.insert(.integer_records);
             const sinks = try arena.alloc(consumer.RecordSink, n_workers);
             for (sinks, state.locals) |*sink, *local|
                 sink.* = if (c == .int64) .{ .integer_count_top = .{ .local = local } } else .{ .byte_count_top = local };
             var decoded = args;
             decoded.decode_batch_rows = batch_rows;
             const run = try runRecordWorkers(
+                .integer_records,
                 gpa,
                 arena,
                 decoded,

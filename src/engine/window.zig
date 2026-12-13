@@ -2059,9 +2059,14 @@ fn loadTableParallel(
     return .{ .table = .{ .rows = rows, .cols = cols, .elems = elems, .decs = decs }, .names = names };
 }
 
-/// Executes one window pass over an in-memory `Table`, returning `[]const Out` in original file row order
-/// using shared normalized-key parallel radix sort, fused `row_number`, funded worker selection, and clean
-/// fallback/rollback on tight budgets or unsupported keys.
+/// What a pass hands back.
+const PassRows = union(enum) {
+    /// One value per input row, in input order.
+    all: []const Out,
+};
+
+/// Executes one window pass over an in-memory `Table` using shared normalized-key parallel radix sort, fused
+/// `row_number`, funded worker selection, and clean fallback/rollback on tight budgets or unsupported keys.
 fn executePass(
     gpa: std.mem.Allocator,
     budget: *core_memory.SharedBudget,
@@ -2071,7 +2076,7 @@ fn executePass(
     pass: plan_types.Pass,
     threads_in: usize,
     tm: *PassTimings,
-) ![]const Out {
+) !PassRows {
     if (t.rows > std.math.maxInt(u32) - 1) return error.WindowTooManyRows;
     const threads = @max(@as(usize, 1), threads_in);
     tm.rows = t.rows;
@@ -2137,11 +2142,11 @@ fn executePass(
             for (vals, 0..) |*v, i| v.* = @intCast(i + 1);
             for (outs) |*o| o.* = i64Out(vals, null, false);
             tm.eval_ns = @intCast(nowMonoNs() - t0);
-            return outs;
+            return .{ .all = outs };
         }
         const outs = try columns(out_alloc, t, .{ .partition = part, .order = order, .descending = false, .calls = calls });
         tm.eval_ns = @intCast(nowMonoNs() - t0);
-        return outs;
+        return .{ .all = outs };
     }
 
     // Attempt shared normalized-key parallel radix sort (`Key64Row32` / `Key96Row32` / `Key128Row32` / `Key192Row32`).
@@ -2212,7 +2217,7 @@ fn executePass(
             .radix64 => switch (try runRadix(row_radix_sort.Key64Row32, .radix64, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
                 .fused => |outs| {
                     tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return outs;
+                    return .{ .all = outs };
                 },
                 .perm => |p| perm_opt = p,
                 .fallback => {},
@@ -2220,7 +2225,7 @@ fn executePass(
             .radix96 => switch (try runRadix(row_radix_sort.Key96Row32, .radix96, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
                 .fused => |outs| {
                     tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return outs;
+                    return .{ .all = outs };
                 },
                 .perm => |p| perm_opt = p,
                 .fallback => {},
@@ -2228,7 +2233,7 @@ fn executePass(
             .radix128 => switch (try runRadix(row_radix_sort.Key128Row32, .radix128, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
                 .fused => |outs| {
                     tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return outs;
+                    return .{ .all = outs };
                 },
                 .perm => |p| perm_opt = p,
                 .fallback => {},
@@ -2236,7 +2241,7 @@ fn executePass(
             .radix192 => switch (try runRadix(row_radix_sort.Key192Row32, .radix192, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
                 .fused => |outs| {
                     tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return outs;
+                    return .{ .all = outs };
                 },
                 .perm => |p| perm_opt = p,
                 .fallback => {},
@@ -2282,7 +2287,7 @@ fn executePass(
         const outs = try out_alloc.alloc(Out, calls.len);
         for (outs) |*o| o.* = i64Out(vals, null, false);
         tm.eval_ns = @intCast(nowMonoNs() - t_after_sort);
-        return outs;
+        return .{ .all = outs };
     }
 
     // General window evaluation: gather only referenced columns in parallel, evaluate calls, then scatter directly
@@ -2303,7 +2308,7 @@ fn executePass(
         m.col = try scatterColParallel(out_alloc, o.col, perm, o.nullable, threads);
     }
     tm.scatter_ns = @intCast(nowMonoNs() - t_after_eval);
-    return moved;
+    return .{ .all = moved };
 }
 
 /// Runs one window pass in memory (`src_key` -> `dst_key`) inside `store`, sharing unchanged input columns via
@@ -2352,8 +2357,31 @@ fn runToMemInner(
     defer out_arena.deinit();
 
     const out_alloc = if (single_owner) |o| o.allocator() else out_arena.allocator();
-    const results = try executePass(gpa, &store.budget, out_alloc, t_table, src.names, pass, threads, &tm);
+    const res = try executePass(gpa, &store.budget, out_alloc, t_table, src.names, pass, threads, &tm);
     const t_build = nowMonoNs();
+    const owner = single_owner;
+    single_owner = null;
+    try publish(gpa, store, src, dst_key, pass, res, owner);
+    tm.build_ns = @intCast(nowMonoNs() - t_build);
+    emitWindowTrace(tm, trace);
+}
+
+/// The table a pass leaves in the store: the source's columns shared as they are, then the calls' columns. The only
+/// place a pass result becomes a `MemTable`. Takes `single_owner`, the owner a single result was allocated into.
+fn publish(
+    gpa: std.mem.Allocator,
+    store: *mem_stage.Store,
+    src: *const mem_stage.MemTable,
+    dst_key: []const u8,
+    pass: plan_types.Pass,
+    res: PassRows,
+    single_owner_in: ?*mem_stage.ColOwner,
+) !void {
+    var single_owner = single_owner_in;
+    errdefer if (single_owner) |o| o.release();
+    const results = switch (res) {
+        .all => |outs| outs,
+    };
 
     const in_cols = src.cols.len;
     const total_cols = in_cols + results.len;
@@ -2439,9 +2467,7 @@ fn runToMemInner(
         dst.names[ci] = dst.elems[ci].name;
     }
     if (single_owner) |so| so.release();
-
-    tm.build_ns = @intCast(nowMonoNs() - t_build);
-    emitWindowTrace(tm, trace);
+    single_owner = null;
     try store.put(dst_key, dst);
 }
 
@@ -2473,7 +2499,9 @@ fn runLedgered(gpa: std.mem.Allocator, req: Request) !void {
     tm.load_ns = @intCast(nowMonoNs() - t_load);
     const t = loaded.table;
 
-    const results = try executePass(gpa, &ledger, a, t, loaded.names, req.pass, threads, &tm);
+    const results = switch (try executePass(gpa, &ledger, a, t, loaded.names, req.pass, threads, &tm)) {
+        .all => |outs| outs,
+    };
     emitWindowTrace(tm, req.trace);
 
     const all = try a.alloc(OutputCol, t.cols.len + results.len);
@@ -3230,7 +3258,7 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
             var out_arena = std.heap.ArenaAllocator.init(T.allocator);
             defer out_arena.deinit();
             var tm: PassTimings = .{};
-            const got = try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, c.pass, workers, &tm);
+            const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, c.pass, workers, &tm)).all;
             const want_mode: SortMode = if (c.expect_mode == .sample_sort and workers == 1) .block_sort else c.expect_mode;
             try T.expectEqual(want_mode, tm.mode);
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
@@ -3295,7 +3323,7 @@ test "window: sorted and heavy-skew partition controls match across worker count
             var out_arena = std.heap.ArenaAllocator.init(T.allocator);
             defer out_arena.deinit();
             var tm: PassTimings = .{};
-            const got = try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm);
+            const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm)).all;
             try T.expectEqual(SortMode.radix128, tm.mode);
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
             try expectColsEqual(oracle[0].col, got[0].col);

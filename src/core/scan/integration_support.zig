@@ -39,7 +39,6 @@ const mergeFoldedRefs = scan_merge.mergeFoldedRefs;
 const scan_execute = @import("execute.zig");
 const runMultiAggregate = scan_execute.runMultiAggregate;
 const Chain = scan_execute.Chain;
-const narrowed = scan_execute.narrowed;
 const explainAggregate = scan_execute.explainAggregate;
 const prepareAggregate = scan_execute.prepareAggregate;
 const scan_types = @import("types.zig");
@@ -61,6 +60,11 @@ const AggValue = output_values.AggValue;
 const DecValue = output_values.DecValue;
 const testing = std.testing;
 const test_fixtures = @import("../parquet/test_fixtures.zig");
+
+/// The attempt `runMultiAggregate` would make of `attempt` after a refusal, its inputs not yet rewound.
+pub fn narrowed(args: MultiAggArgs, attempt: MultiAggArgs, taken: std.EnumSet(FastPath), chain: *Chain, may_fit: bool) ?MultiAggArgs {
+    return (scan_execute.narrowed(args, attempt, taken, chain, may_fit) orelse return null).over(attempt);
+}
 
 /// The padding columns exist only to push fetch volume past the 2 MiB-per-worker threshold, so workers really spawn.
 pub const SPAWN_FIXTURE_AGG =

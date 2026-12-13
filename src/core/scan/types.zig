@@ -109,8 +109,9 @@ pub const Owner = enum {
     }
 };
 
-/// Data a route cannot hold, met only once its scan reads it. Never a memory refusal: the same route meets the same
-/// data on any number of workers, so only another answers (`execute.zig: afterDecline`).
+/// Why a route that had begun gave up for good, most often data it cannot hold, met only once its scan read it. Never a
+/// memory refusal to narrow: the same route would give up again on any number of workers, so only another answers
+/// (`execute.zig: afterDecline`).
 pub const StructuralDecline = error{
     /// A chunk whose pages are not the dictionary its footer declared, where the owner's keys are dictionary entries.
     LatePlainPage,
@@ -128,6 +129,12 @@ pub const StructuralDecline = error{
     LaneOverflow,
     /// A batch the direct fold does not read, or a fault in one, which the established scan reports as it always has.
     DirectFoldFallback,
+    /// More groups tie at a compact pair count's cut than it keeps: the pair owner that carries ordinals ranks them.
+    CompactTieOverflow,
+    /// The ranked passes of a grouped DISTINCT cannot answer, or not in what they may spend: one pass over all does.
+    CountRankedDistinctDeclined,
+    /// A census cut of a grouped DISTINCT gives way to the pair owner.
+    CensusDistinctHandoff,
 };
 
 /// Why a scan attempt that may run again stopped. Every other error is the query's.
@@ -368,6 +375,50 @@ pub const MultiAggArgs = struct {
     pub fn grouped(self: *const MultiAggArgs) bool {
         if (self.bound_aggregate) |bound| return bound.keys != null;
         return self.group_by != null;
+    }
+};
+
+/// The options a retry may change (`execute.zig: narrowed`, `afterDecline`). An attempt's inputs, and the reader behind
+/// them, are not among them: `runMultiAggregate` alone sets those, so choosing what runs next cannot bring back a reader
+/// that an earlier attempt closed.
+pub const RetryOptions = struct {
+    parallelism: usize,
+    charge_decode: bool,
+    scalar_union: bool,
+    decode_limit: ?usize,
+    shared_strings: bool,
+    direct_hash_fold: DirectFoldMode,
+    direct_fold_wide: bool,
+    direct_fold_serial: bool,
+    estimate_serial: bool,
+    integer_records: bool,
+    msd_records: bool,
+    byte_records: bool,
+    sketch_topk: ?SketchTopK,
+    partagg: bool,
+    ordered_parts: bool,
+    private_runs: bool,
+    distinct_pairs: @FieldType(MultiAggArgs, "distinct_pairs"),
+    compact_pairs: bool,
+    serial_string_pairs: bool,
+    grouped_distinct_bitmap: grouped_bitmap.Mode,
+    count_ranked_distinct: @FieldType(MultiAggArgs, "count_ranked_distinct"),
+    dense: bool,
+    partition_cost: bool,
+    plain_rules: bool,
+    spill: bool,
+
+    pub fn of(args: MultiAggArgs) RetryOptions {
+        var out: RetryOptions = undefined;
+        inline for (comptime std.meta.fieldNames(RetryOptions)) |name| @field(out, name) = @field(args, name);
+        return out;
+    }
+
+    /// `args` under these options, its inputs as they are.
+    pub fn over(options: RetryOptions, args: MultiAggArgs) MultiAggArgs {
+        var out = args;
+        inline for (comptime std.meta.fieldNames(RetryOptions)) |name| @field(out, name) = @field(options, name);
+        return out;
     }
 };
 

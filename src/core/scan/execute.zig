@@ -270,6 +270,7 @@ const PrivateDecode = scan_private_decode.PrivateDecode;
 const scan_types = @import("types.zig");
 const MultiAggArgs = scan_types.MultiAggArgs;
 const Owner = scan_types.Owner;
+const RetryOptions = scan_types.RetryOptions;
 const Input = scan_types.Input;
 const allRescannable = scan_types.allRescannable;
 const FastPath = scan_types.FastPath;
@@ -335,41 +336,25 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
             return r;
         } else |e0| {
             const e = if (args.ledger != null) merge_memory.refusal(e0) else e0;
-            if (e == error.CompactTieOverflow) {
-                core_memory.trimHeap();
-                if (args.ledger) |l| std.debug.assert(l.used.load(.monotonic) == ledger_before);
-                attempt.compact_pairs = false;
-                try rewindInputs(arena, &attempt);
-                continue;
-            }
-            if (e == error.CountRankedDistinctDeclined) {
-                attempt.count_ranked_distinct = .off;
-                try rewindInputs(arena, &attempt);
-                continue;
-            }
-            if (e == error.CensusDistinctHandoff) {
-                core_memory.trimHeap();
-                if (args.ledger) |l| std.debug.assert(l.used.load(.monotonic) == ledger_before);
-                attempt.sketch_topk = null;
-                census_handed_off = true;
-                try rewindInputs(arena, &attempt);
-                continue;
-            }
             const reason = StopReason.of(e) orelse return e;
             if (args.ledger != null and merge_memory.refused.load(.monotonic)) taken.insert(.merge_memory);
-            // What a refused scan freed goes back to the OS too, or the next scan's peak stands on its leftovers.
-            core_memory.trimHeap();
             may_fit = may_fit or taken.contains(.one_table_may_fit);
             if (taken.contains(.direct_fold_headroom)) chain.direct_fold_headroom = true;
-            var next = switch (reason) {
+            const next = switch (reason) {
                 .memory => narrowed(args, attempt, taken, &chain, may_fit) orelse return e,
                 .decline => |why| afterDecline(args, attempt, taken, why) orelse return e,
             };
-            if (attempt.inputs.ptr == args.inputs.ptr) try rewindInputs(arena, &next);
-            // A refused scan, and the reader it abandoned, gave back all they drew: the next runs on the whole of what
+            if (e == error.CensusDistinctHandoff) census_handed_off = true;
+            attempt = next.over(attempt);
+            // One unwind whatever stopped the scan, and the only place an attempt's inputs change. It always goes from
+            // the attempt's own inputs, so once a reader is closed no later attempt has it: rewinding again finds
+            // only mappings, and costs a copy of their list.
+            try rewindInputs(arena, &attempt);
+            // What a stopped scan freed goes back to the OS too, or the next scan's peak stands on its leftovers.
+            core_memory.trimHeap();
+            // A stopped scan, and the reader it abandoned, gave back all they drew: the next runs on the whole of what
             // the query has left.
             if (args.ledger) |l| std.debug.assert(l.used.load(.monotonic) == ledger_before);
-            attempt = next;
         }
     }
 }
@@ -423,7 +408,7 @@ pub var test_estimate_restarts: std.atomic.Value(usize) = .init(0);
 /// Test-only counter: the scans the last `runMultiAggregate` ran, the one that answered included.
 pub var test_attempts: std.atomic.Value(usize) = .init(0);
 
-fn withoutOwner(args: MultiAggArgs, attempt: MultiAggArgs, owner: Owner) MultiAggArgs {
+fn withoutOwner(args: MultiAggArgs, attempt: RetryOptions, owner: Owner) RetryOptions {
     var next = attempt;
     switch (owner) {
         .grouped_distinct_strings, .grouped_distinct_bitmap => next.grouped_distinct_bitmap = .off,
@@ -451,9 +436,9 @@ pub fn afterDecline(
     attempt: MultiAggArgs,
     taken: std.EnumSet(FastPath),
     why: scan_types.StructuralDecline,
-) ?MultiAggArgs {
+) ?RetryOptions {
     if (!allRescannable(attempt.inputs)) return null;
-    var next = attempt;
+    var next: RetryOptions = .of(attempt);
     switch (why) {
         error.LatePlainPage,
         error.KeyTooWide,
@@ -464,6 +449,9 @@ pub fn afterDecline(
         => return withoutOwner(args, next, Owner.armed(taken) orelse return null),
         error.LaneOverflow => next.direct_fold_wide = true,
         error.DirectFoldFallback => next.direct_hash_fold = .off,
+        error.CompactTieOverflow => next.compact_pairs = false,
+        error.CountRankedDistinctDeclined => next.count_ranked_distinct = .off,
+        error.CensusDistinctHandoff => next.sketch_topk = null,
     }
     return next;
 }
@@ -489,12 +477,12 @@ pub fn narrowed(
     taken: std.EnumSet(FastPath),
     chain: *Chain,
     may_fit: bool,
-) ?MultiAggArgs {
+) ?RetryOptions {
     // The single union is last, after both layouts of the decoder have already tried separate sets.
     if (attempt.scalar_union) return null;
     // A finished windowed source may already have discarded its pages. No budget retry can read it again.
     if (!allRescannable(attempt.inputs)) return null;
-    var next = attempt;
+    var next: RetryOptions = .of(attempt);
     // The same direct fold on one worker, which every -j runs alike, within the query's single estimate restart.
     if (taken.contains(.direct_fold_serial)) {
         if (!chain.estimate_restart_used) {

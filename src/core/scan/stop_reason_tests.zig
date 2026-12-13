@@ -18,6 +18,7 @@ const scan_types = @import("types.zig");
 const FastPath = scan_types.FastPath;
 const Input = scan_types.Input;
 const MultiAggArgs = scan_types.MultiAggArgs;
+const RetryOptions = scan_types.RetryOptions;
 const StopReason = scan_types.StopReason;
 const StructuralDecline = scan_types.StructuralDecline;
 const WorkItem = scan_types.WorkItem;
@@ -306,32 +307,38 @@ test "the reason of an attempt is a decline whichever worker met it, and never h
 test "every structural decline is a stop reason, and no route after one is the owner or a refusal" {
     try testing.expectEqual(StopReason.memory, StopReason.of(error.ExceededMemoryBudget).?);
     try testing.expectEqual(null, StopReason.of(error.OutOfMemory));
-    const args: MultiAggArgs = .{ .inputs = &.{}, .aggregate = "count(*)", .parallelism = 8 };
+    const args: MultiAggArgs = .{ .inputs = &.{}, .aggregate = "count(*)", .parallelism = 8, .sketch_topk = .{} };
     var serial = args;
     serial.parallelism = 1;
     serial.estimate_serial = true;
     // What else the attempt ran out of does not matter.
     const refused: std.EnumSet(FastPath) = .initMany(&.{ .decode_memory, .merge_memory, .plain_rule, .worker_tables });
-    inline for (comptime std.meta.fieldNames(StructuralDecline)) |name| {
-        const why = @field(StructuralDecline, name);
+    const routes = .{
+        .{ error.LaneOverflow, "direct_fold_wide", true },
+        .{ error.DirectFoldFallback, "direct_hash_fold", .off },
+        .{ error.CompactTieOverflow, "compact_pairs", false },
+        .{ error.CountRankedDistinctDeclined, "count_ranked_distinct", .off },
+        .{ error.CensusDistinctHandoff, "sketch_topk", null },
+    };
+    inline for (routes) |route| {
+        var want: RetryOptions = .of(args);
+        @field(want, route[1]) = route[2];
+        try testing.expectEqualDeep(want, scan_execute.afterDecline(args, args, refused, route[0]).?);
+    }
+    var named: usize = 0;
+    const declines = comptime blk: {
+        const names = std.meta.fieldNames(StructuralDecline);
+        var all: [names.len]StructuralDecline = undefined;
+        for (names, &all) |name, *why| why.* = @field(StructuralDecline, name);
+        break :blk all;
+    };
+    for (declines) |why| {
         try testing.expectEqual(StopReason{ .decline = why }, StopReason.of(why).?);
-        // The direct fold's own declines change only the fold, and no second one is the same scan.
-        if (why == error.LaneOverflow) {
-            const wide = scan_execute.afterDecline(args, args, refused, why).?;
-            try testing.expect(wide.direct_fold_wide and wide.direct_hash_fold == args.direct_hash_fold);
-            try testing.expectEqual(args.parallelism, wide.parallelism);
+        // With no owner scanning there is no route to leave and the error is the query's, unless it names its route.
+        if (scan_execute.afterDecline(args, args, refused, why)) |_| {
+            named += 1;
             continue;
         }
-        if (why == error.DirectFoldFallback) {
-            for ([_]scan_types.DirectFoldMode{ .auto, .force, .last_resort }) |mode| {
-                var folded = args;
-                folded.direct_hash_fold = mode;
-                try testing.expectEqual(.off, scan_execute.afterDecline(args, folded, refused, why).?.direct_hash_fold);
-            }
-            continue;
-        }
-        // With no owner scanning there is no route to leave: the error is the query's.
-        try testing.expectEqual(null, scan_execute.afterDecline(args, args, refused, why));
         var taken = refused;
         taken.insert(.shared_strings);
         const no_strings = scan_execute.afterDecline(args, serial, taken, why).?;
@@ -353,4 +360,10 @@ test "every structural decline is a stop reason, and no route after one is the o
             try testing.expect(!next.serial_string_pairs);
         }
     }
+    try testing.expectEqual(routes.len, named);
+}
+
+test "what runs next cannot name the inputs it reads, so it cannot reopen a closed reader" {
+    for (std.meta.fieldNames(RetryOptions)) |name|
+        for ([_][]const u8{ "inputs", "start_reads", "dict_probe" }) |reads| try testing.expect(!std.mem.eql(u8, name, reads));
 }

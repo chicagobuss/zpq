@@ -1,0 +1,26 @@
+{
+  "fixtures": [{"script": "tools/check/prepare_page_values.py", "files": ["indexed_values", "even_keys"]}],
+  "jobs": [1, 4, 16],
+  "cases": [
+    {
+      "id": "page-values:expression", "fixture": "indexed_values",
+      "sql": "SELECT count(*) AS n FROM '{path}' WHERE v IS NOT NULL AND v % 5 = 3",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE v IS NOT NULL AND v % 5 = 3"}
+    },
+    {
+      "id": "page-values:range", "fixture": "indexed_values", "trust_stats": true,
+      "sql": "SELECT count(*) AS n FROM '{path}' WHERE v >= 0 AND id = v",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE v >= 0 AND id = v"}
+    },
+    {
+      "id": "page-values:string", "fixture": "indexed_values",
+      "sql": "SELECT count(*) AS n FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2",
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE s IS NOT NULL AND TRY_CAST(s AS BIGINT) = 2"}
+    },
+    {
+      "id": "page-values:lookup", "fixture": "indexed_values",
+      "cli": ["query", "--query", "SELECT count(*) AS n FROM '{path}' f JOIN '{fixture:even_keys}' d ON f.v = d.k WHERE f.v IS NOT NULL"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' f JOIN '{fixture:even_keys}' d ON f.v = d.k WHERE f.v IS NOT NULL"}
+    }
+  ]
+}

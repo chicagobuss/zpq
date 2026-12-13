@@ -79,7 +79,8 @@ pub const FailureProbe = struct {
     };
     lock: std.Io.Mutex = .init,
     limit: usize = 0,
-    workers: []const Worker = &.{},
+    /// Outlives the probe. A pass's workers, inputs and calls may be gone before the replay: `capture` copies them.
+    arena: std.mem.Allocator,
     context: ?Context = null,
     /// Prepaid before stream workers start; probes never borrow a live worker's headroom.
     stream_budget: core_memory.SharedBudget = .{ .limit = 0 },
@@ -96,19 +97,21 @@ pub const FailureProbe = struct {
         p.stream_budget.parent = null;
     }
 
-    pub fn releaseGates(p: *FailureProbe) void {
-        for (p.workers) |w| if (w.failed_gate) |gate| gate.done(gate.ctx, w.failed_rg, w.items_per_rg);
-        p.workers = &.{};
-    }
-
-    pub fn capture(p: *FailureProbe, workers: []const Worker, wi: usize) void {
-        const w = &workers[wi];
+    /// Out of memory keeps the failure as its worker met it: there is no replay then.
+    pub fn capture(p: *FailureProbe, w: *const Worker) void {
+        p.context = null;
+        const input = &w.inputs[w.work[w.failed_item].file];
         // An unrescanable stream must probe before giving its failed row group back to the producer.
-        if (w.inputs[w.work[w.failed_item].file].gate != null and
-            w.inputs[w.work[w.failed_item].file].plan_bytes == null) return;
-        p.context = contextOf(w);
+        if (input.gate != null and input.plan_bytes == null) return;
+        var c = contextOf(w);
+        c.inputs = p.arena.dupe(Input, c.inputs) catch return;
+        c.calls = p.arena.dupe(expr_agg.AggCall, c.calls) catch return;
+        c.in.error_order = workerErrorRanks(w, p.arena, c.in.read.len) catch return;
+        c.in.error_ranks = null;
+        p.context = c;
     }
 
+    /// Borrows from the worker; `capture` keeps it past the pass.
     pub fn contextOf(w: *const Worker) Context {
         const site = w.failure.?;
         const item = w.work[w.failed_item];
@@ -262,7 +265,7 @@ test "stream probe funding is independent of peer ledger pressure and unwinds ev
         // Both orders: an idle peer, then one holding every unreserved byte, then idle again.
         for ([_]bool{ false, true, false }) |pressure| {
             var root: core_memory.SharedBudget = .{ .limit = limit };
-            var probe: FailureProbe = .{ .limit = limit };
+            var probe: FailureProbe = .{ .limit = limit, .arena = testing.allocator };
             try probe.reserveStream(&root, 128 << 10);
             const held = if (pressure) root.available() else 0;
             _ = root.drawExact(held).?;
@@ -281,7 +284,7 @@ test "stream probe funding is independent of peer ledger pressure and unwinds ev
         }
     }
     var small: core_memory.SharedBudget = .{ .limit = 1 };
-    var probe: FailureProbe = .{ .limit = 1 << 20 };
+    var probe: FailureProbe = .{ .limit = 1 << 20, .arena = testing.allocator };
     try testing.expectError(error.ExceededMemoryBudget, probe.reserveStream(&small, 128 << 10));
     try testing.expectEqual(@as(usize, 0), small.used.load(.monotonic));
 }

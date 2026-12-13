@@ -129,9 +129,8 @@ pub fn firstWorkerFailure(
         const w = &workers[wi];
         const site = if (consumer.isDecodeError(w.err.?)) w.failure else null;
         if (probe) |p| {
-            p.workers = workers;
             p.context = null;
-            if (site != null) p.capture(workers, wi);
+            if (site != null) p.capture(w);
         }
         return .{ .err = w.err.?, .site = site };
     }
@@ -173,24 +172,26 @@ fn workerRun(w: *Worker) void {
     workerRunErr(w, prof, &items) catch |e| {
         w.err = workerRefusal(w, e);
         w.failure = consumer.decodeFailure();
-        if (consumer.isDecodeError(e) and w.failure != null and w.failed_gate != null) {
-            const probe = w.failure_probe.?;
-            retireRegions(w);
-            probe.lock.lockUncancelable(blocking.io);
-            defer probe.lock.unlock(blocking.io);
-            const p = FailureProbe.contextOf(w);
-            var charged: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &probe.stream_budget };
-            const failure = consumer.canonicalDecodeFailure(
-                charged.allocator(),
-                p.in,
-                p.options,
-                p.calls,
-                p.scalar,
-                p.original,
-            );
-            w.err = failure.err;
-            w.failure = failure.site;
-            const gate = w.failed_gate.?;
+        if (w.failed_gate) |gate| {
+            if (w.failure != null) {
+                const probe = w.failure_probe.?;
+                retireRegions(w);
+                probe.lock.lockUncancelable(blocking.io);
+                defer probe.lock.unlock(blocking.io);
+                const p = FailureProbe.contextOf(w);
+                var charged: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &probe.stream_budget };
+                const failure = consumer.canonicalDecodeFailure(
+                    charged.allocator(),
+                    p.in,
+                    p.options,
+                    p.calls,
+                    p.scalar,
+                    p.original,
+                );
+                w.err = failure.err;
+                w.failure = failure.site;
+            }
+            // Nothing reads the row group after this: a probe past the workers' end replays stable mappings only.
             gate.done(gate.ctx, w.failed_rg, w.items_per_rg);
             w.failed_gate = null;
         }

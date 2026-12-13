@@ -473,8 +473,8 @@ noinline fn selectedAnswer(
     @memset(out_rows, &.{});
     output.group_rows = out_rows;
     try buildGroupRows(gpa, &output.slab, row_source, out_rows, workers, null);
-    // FailureProbe borrows Worker metadata through canonical diagnostics in prepareAggregate. Keep that query
-    // arena credit beside output schema/rows; the temporary bindings, sources and finish views are gone.
+    // The scan's workers stay in the query's arena until the query ends. Keep that
+    // credit beside output schema/rows; the temporary bindings, sources and finish views are gone.
     if (args.ledger != null) held.* = workers *| (@sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable)) +|
         outputs.len *| @sizeOf(GroupColType) +| names_credit +| slots.len *| per_row;
     var bytes_in: u64 = 0;

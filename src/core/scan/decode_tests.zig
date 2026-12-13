@@ -160,7 +160,7 @@ test "stream probe funding follows projected chunks and retains the fixed option
     const quote = streamProbeBytes(&inputs, &metas, &plan);
     try testing.expect(quote > 0 and quote < core_memory.lean_decode / 2);
     var budget: core_memory.SharedBudget = .{ .limit = 1 << 30 };
-    var probe: FailureProbe = .{ .limit = budget.limit };
+    var probe: FailureProbe = .{ .limit = budget.limit, .arena = a };
     try probe.reserveStream(&budget, quote);
     try testing.expectEqual(quote, budget.used.load(.monotonic));
     probe.releaseStream();

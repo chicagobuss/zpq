@@ -398,7 +398,7 @@ fn bitmapAnswer(
         s.* = .{ .state = &state, .worker = i, .domain = &domain, .keys = keys, .sources = sources, .value_column = calls[0].arg.?.col_ref.col_idx, .pairs = if (strings) &pairs else null };
         sink.* = .{ .selected = .{ .ctx = s, .startFn = BitmapSink.startErased, .batchFn = BitmapSink.batchErased } };
     }
-    // FailureProbe retains worker diagnostics until prepareAggregate has replayed its canonical error prefix.
+    // The scan's workers stay in the query's arena until the query ends.
     var worker_credit = workers *| (@sizeOf(Worker) +| @sizeOf(expr_agg.GroupTable));
     if (strings) worker_credit +|= outputs.len *| @sizeOf(GroupColType);
     _ = ledger.drawExact(worker_credit) orelse {

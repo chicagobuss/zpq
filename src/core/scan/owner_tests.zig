@@ -3442,6 +3442,62 @@ test "DISTINCT pair companions ride a key-ordered cut" {
     };
 }
 
+test "DISTINCT pair companions report a corrupt companion page as the established scan does" {
+    const gpa = testing.allocator;
+    var held = std.heap.ArenaAllocator.init(gpa);
+    defer held.deinit();
+    const a = held.allocator();
+    var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const rows = 4096;
+    const values = try a.alloc([3]i64, rows);
+    var columns: [3]expr_agg.OutputCol = undefined;
+    for (&columns, [_][]const u8{ "f", "k", "v" }, 0..) |*column, name, c| {
+        const lane = try a.alloc(i64, rows);
+        for (lane, values, 0..) |*x, *row, i| {
+            row.* = .{ @intCast(i % 7), @intCast(i * 17 % 61), @intCast(i) };
+            x.* = row[c];
+        }
+        column.* = .{ .name = name, .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = lane } } };
+    }
+    for (0..4) |_| try file.append(&columns, rows, .SNAPPY, .{}, .{ .parquet_version = .v1 });
+    _ = try file.finish(&columns);
+    const meta = try metadata.open(a, sink.buffer.items);
+    // Only the companion pass reads `v`: the pairs scan before it meets no fault.
+    const body = sink.buffer.items[@intCast(meta.row_groups.items[2].columns.items[2].meta_data.?.data_page_offset)..];
+    var header = thrift_mod.Reader.init(body);
+    const size: usize = @intCast((try schema.PageHeader.read(&header)).compressed_page_size);
+    @memset(body[header.pos..][0..@min(12, size)], 0xff);
+    for ([_]usize{ 1, 4 }) |workers| {
+        var diags: [2]@import("../diag.zig").Diag = .{ .{}, .{} };
+        var args: MultiAggArgs = .{
+            .diag = &diags[0],
+            .inputs = &.{.{ .name = "corrupt-companion", .bytes = sink.buffer.items }},
+            .metas = &.{meta},
+            .group_by = "f",
+            .aggregate = "count(DISTINCT k) AS d,sum(v) AS s",
+            .integer_records_min_rows = 0,
+            .min_bytes_per_worker = 1,
+            .parallelism = workers,
+            .grouped_distinct_bitmap = .off,
+            .plain_rules = false,
+            .max_memory = 512 << 20,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = 10 },
+        };
+        try testing.expectEqual(.pair_distinct, (try explainAggregate(gpa, a, args)).record_path.?.layout);
+        const got = if (runMultiAggregate(gpa, a, args)) |_| return error.TestUnexpectedResult else |e| e;
+        args.diag = &diags[1];
+        args.integer_records = false;
+        args.distinct_pairs = .off;
+        const want = if (runMultiAggregate(gpa, a, args)) |_| return error.TestUnexpectedResult else |e| e;
+        try testing.expect(consumer.isDecodeError(want));
+        try testing.expectEqual(want, got);
+        try testing.expectEqual(@as(usize, 2), diags[0].detail.decode.row_group);
+        try testing.expectEqualDeep(diags[1].detail, diags[0].detail);
+    }
+}
+
 test "DISTINCT pair companions' quote covers the live peak" {
     const gpa = testing.allocator;
     const bytes = (try loadFixture("ci/fixtures/parquet/packed_count_indexed.parquet")) orelse

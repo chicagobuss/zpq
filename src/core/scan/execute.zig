@@ -658,8 +658,7 @@ pub fn prepareAggregate(
     };
     consumer.setDecodeFailure(null);
 
-    var probe: FailureProbe = .{ .limit = args.max_memory };
-    defer probe.releaseGates();
+    var probe: FailureProbe = .{ .limit = args.max_memory, .arena = arena };
     var execution = args;
     execution.failure_probe = &probe;
     return prepareAggregateWithMetas(gpa, arena, execution, explain, metas, t_parse) catch |err| {

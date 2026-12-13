@@ -63,8 +63,8 @@ pub fn decodeEstimate(in: AggRowGroup, cols: []const bool, calls: []const expr_a
     const rows: usize = @intCast(@max(0, in.rg.num_rows));
     var total: usize = rows / 8 + 64; // selection
     for (cols, 0..) |needed, ci| {
-        if (!needed or ci >= in.rg.columns.items.len) continue;
-        const cm = in.rg.columns.items[ci].meta_data orelse continue;
+        if (!needed) continue;
+        const cm = in.rg.columnMeta(ci) orelse continue;
         const n: usize = @intCast(@max(0, cm.num_values));
         const levels = in.meta.getColumnLevels(cm.path_in_schema.items);
         const se = in.meta.getColumnSchema(cm.path_in_schema.items);

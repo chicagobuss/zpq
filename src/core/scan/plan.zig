@@ -629,8 +629,7 @@ pub fn wideKey(metas: []const schema.FileMetaData, work: []const WorkItem, col: 
     for (work) |item| {
         const rg = &metas[item.file].row_groups.items[item.rg];
         if (rg.num_rows <= 0) continue;
-        if (col >= rg.columns.items.len) return false;
-        const cm = rg.columns.items[col].meta_data orelse return false;
+        const cm = rg.columnMeta(col) orelse return false;
         const width: u64 = switch (cm.type) {
             .INT32, .FLOAT => 4,
             .INT64, .DOUBLE => 8,
@@ -649,8 +648,7 @@ pub fn filterSmall(metas: []const schema.FileMetaData, work: []const WorkItem, k
     const rg = &metas[work[0].file].row_groups.items[work[0].rg];
     const size = struct {
         fn of(r: *const schema.RowGroup, col: usize) i64 {
-            if (col >= r.columns.items.len) return 0;
-            const md = r.columns.items[col].meta_data orelse return 0;
+            const md = r.columnMeta(col) orelse return 0;
             return @max(0, md.total_uncompressed_size);
         }
     }.of;

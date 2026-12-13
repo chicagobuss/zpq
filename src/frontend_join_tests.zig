@@ -328,7 +328,7 @@ test "glob: an S3 pattern names the files the same pattern names locally, and no
     // The tree, as keys and as files. The keys after the first group have no local twin: a directory marker, a key
     // that ends in `/`, and an empty path component.
     const tree = [_][]const u8{
-        "top.parquet",       "dir/p1.parquet",          "dir/p2.parquet",     "dir/q1.parquet",
+        "top.parquet",        "dir/p1.parquet",            "dir/p2.parquet",  "dir/q1.parquet",
         "dir/sub/p1.parquet", "dir/sub/deeper/p9.parquet", "dirx/p1.parquet",
     };
     const s3_only = [_][]const u8{ "dir/", "dir/p3.parquet/", "dir//p4.parquet", "dir/sub/" };
@@ -395,8 +395,8 @@ test "glob: keys the listing escapes come back as they were written, and read" {
     // (S3 lists it as `&#9;`; a control byte in a key is refused when it is read, so that one is only listed). Each is
     // a real object, so a wrong key is a 404 on the footer read.
     const keys = [_][]const u8{
-        "amp/p&1.parquet",        "amp/p<2>.parquet", "amp/p\"3'.parquet", "amp/p&amp;4.parquet", "amp/t\t1.parquet",
-        "amp/p\xc3\xa9.parquet",  "amp/q1.parquet",   "a&b/p1.parquet",    "a&b/p2.parquet",      "amp/sub&/p1.parquet",
+        "amp/p&1.parquet",       "amp/p<2>.parquet", "amp/p\"3'.parquet", "amp/p&amp;4.parquet", "amp/t\t1.parquet",
+        "amp/p\xc3\xa9.parquet", "amp/q1.parquet",   "a&b/p1.parquet",    "a&b/p2.parquet",      "amp/sub&/p1.parquet",
     };
     var rows: i64 = 0;
     for (keys) |key| {
@@ -701,4 +701,67 @@ test "binder: If-Match accepts a weakened response ETag and detects a real repla
     _ = try serve(&fake, a, key, "many_tiny.parquet");
     try std.testing.expectError(error.AlignedJoinSnapshotChanged, input.openInputs(ctx, a, args, .{ .limit = 1 << 24 }));
     try std.testing.expectEqualStrings(path, diag.input orelse return error.TestUnexpectedResult);
+}
+
+test "windowed S3 join with joined columns does not read past rg.columns" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    if (comptime !@import("io/s3_window.zig").supported) return error.SkipZigTest;
+    const engine = @import("engine.zig");
+    const sql_parser = @import("core/expr/sql_parser.zig");
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fact_info = try serve(&fake, a, "w/fact.parquet", "full_match.parquet");
+    _ = try serve(&fake, a, "w/dim.parquet", "full_match.parquet");
+
+    // Force s3_windowed (!input.rescannable) so streamProbeBytes inspects the extended join read mask.
+    const lines = try a.allocSentinel(?[*:0]const u8, 5, null);
+    lines[0] = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
+    lines[1] = "AWS_REGION=us-east-1";
+    lines[2] = "AWS_ACCESS_KEY_ID=ak";
+    lines[3] = "AWS_SECRET_ACCESS_KEY=sk" ;
+    lines[4] = "ZPQ_S3_WINDOW_KIB=1";
+    const env: std.process.Environ = .{ .block = .{ .slice = lines } };
+
+    const queries = [_][]const u8{
+        "SELECT d.b, count(*) FROM 's3://bkt/w/fact.parquet' f " ++
+            "JOIN 's3://bkt/w/dim.parquet' d ON f.ts = d.ts WHERE d.b IS NOT NULL GROUP BY d.b",
+        "SELECT f.ts, d.b FROM 's3://bkt/w/fact.parquet' f JOIN 's3://bkt/w/dim.parquet' d ON f.ts = d.ts",
+    };
+    for (queries) |sql| {
+        var diag: Diag = .{};
+        var schemas = schemasFor(a, env, &diag);
+        defer schemas.deinit();
+        const js: sql_parser.Schemas = .{
+            .ctx = &schemas,
+            .footer = frontend.JoinSchemas.footer,
+            .prefetch = frontend.JoinSchemas.prefetch,
+        };
+        const pq = (try sql_parser.parseSqlJoinPlanRoot(a, sql, js, null, .{})).?;
+        const ctx = schemas.local.ctx.?;
+        const qa: engine.QueryArgs = .{
+            .inputs = &.{"s3://bkt/w/fact.parquet"},
+            .plan_source = engine.syntax_plan.source(pq.syntax.?),
+            .remote_footers = &schemas.local.remote,
+            .remote_read_policies = &schemas.local.read_policies,
+            .filter = pq.filter_str,
+            .select = pq.select_str,
+            .aggregate = pq.aggregate_str,
+            .group_by = pq.group_by_str,
+            .select_cols = pq.select_cols,
+            .result_order = pq.result_order,
+            .parallelism = 1,
+            .diag = &diag,
+        };
+        const exp = try engine.explainAggregate(ctx, a, qa);
+        try std.testing.expectEqual(.s3_windowed, exp.io_mode);
+        var res = try engine.runQuery(ctx, qa);
+        defer res.deinit(std.testing.allocator);
+        try std.testing.expectEqual(fact_info.rows, res.aggregate.rows_matched);
+    }
 }

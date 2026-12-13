@@ -1471,6 +1471,16 @@ pub const RowGroup = struct {
         return rg;
     }
 
+    /// The chunk for leaf `col_idx`, or null when `col_idx` names a virtual joined column past this row group's chunks.
+    pub inline fn columnChunk(self: *const RowGroup, col_idx: usize) ?*const ColumnChunk {
+        return if (col_idx < self.columns.items.len) &self.columns.items[col_idx] else null;
+    }
+
+    /// The column metadata for leaf `col_idx`, or null when missing or virtual (a joined column).
+    pub inline fn columnMeta(self: *const RowGroup, col_idx: usize) ?ColumnMetaData {
+        return (self.columnChunk(col_idx) orelse return null).meta_data;
+    }
+
     pub fn deinit(self: *RowGroup, allocator: std.mem.Allocator) void {
         for (self.columns.items) |*chunk| {
             chunk.deinit(allocator);

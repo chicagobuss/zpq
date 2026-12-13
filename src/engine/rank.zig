@@ -909,8 +909,7 @@ fn rowGroupBest(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ke
         .passthrough => |pt| pt.ci,
         .computed => return null,
     };
-    if (ci >= rg.columns.items.len) return null;
-    const cm = rg.columns.items[ci].meta_data orelse return null;
+    const cm = rg.columnMeta(ci) orelse return null;
     const st = statistics.chunkStats(rg, ci, meta, .corroborated);
     if (key.nulls_first) {
         const nulls = st.null_count orelse return null;

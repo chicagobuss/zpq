@@ -740,15 +740,15 @@ pub fn trimRetainedSuffix(gpa: std.mem.Allocator, sp: *FetchSpec, plan: RangePla
     for (meta.row_groups.items) |*rg| {
         if (plan.rowGroupColumns(rg, meta)) |cols| {
             for (cols, 0..) |needed, ci| {
-                if (!needed or ci >= rg.columns.items.len) continue;
-                const cm = rg.columns.items[ci].meta_data orelse continue;
+                if (!needed) continue;
+                const cm = rg.columnMeta(ci) orelse continue;
                 const start: u64 = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
                 noteSuffixOverlap(&lo, &hi, tail_lo, tail_hi, start, start + @as(u64, @intCast(cm.total_compressed_size)));
             }
         }
         if (plan.carriedFilters(rg, meta)) |carry| for (carry, 0..) |c, ci| {
-            if (!c or ci >= rg.columns.items.len) continue;
-            const cm = rg.columns.items[ci].meta_data orelse continue;
+            if (!c) continue;
+            const cm = rg.columnMeta(ci) orelse continue;
             const off = cm.bloom_filter_offset orelse continue;
             const len = cm.bloom_filter_length orelse continue;
             if (off < 4 or len <= 0) continue;
@@ -781,15 +781,15 @@ pub fn appendRgFetchRanges(
     total_size: u64,
 ) !void {
     for (cols, 0..) |needed, ci| {
-        if (!needed or ci >= rg.columns.items.len) continue;
-        const cm = rg.columns.items[ci].meta_data orelse continue;
+        if (!needed) continue;
+        const cm = rg.columnMeta(ci) orelse continue;
         const start: u64 = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
         const len: u64 = @intCast(cm.total_compressed_size);
         try ranges.append(arena, .{ .start = start, .end = start + len });
     }
     if (carry) |c| for (c, 0..) |on, ci| {
-        if (!on or ci >= rg.columns.items.len) continue;
-        const cm = rg.columns.items[ci].meta_data orelse continue;
+        if (!on) continue;
+        const cm = rg.columnMeta(ci) orelse continue;
         const off = cm.bloom_filter_offset orelse continue;
         const len = cm.bloom_filter_length orelse continue;
         if (off < 4 or len <= 0 or len > sbbf.max_filter_bytes) continue;

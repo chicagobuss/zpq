@@ -966,9 +966,8 @@ const RemoteFilePlan = struct {
             // a fetch job.
             try appendRgFetchRanges(self.builder.arena, &ranges, rg, cols, self.plan.carriedFilters(rg, meta), sp.total_size);
             for (cols, 0..) |needed, ci| {
-                if (!needed or ci >= rg.columns.items.len) continue;
-                if (!self.plan.isFilterCol(ci)) continue;
-                const cm = rg.columns.items[ci].meta_data orelse continue;
+                if (!needed or !self.plan.isFilterCol(ci)) continue;
+                const cm = rg.columnMeta(ci) orelse continue;
                 const start: u64 = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
                 const len: u64 = @intCast(cm.total_compressed_size);
                 try filter_ranges.append(self.builder.arena, .{ .start = start, .end = start + len });
@@ -1237,8 +1236,8 @@ pub fn planLocalReads(
                 rg_bytes +|= sp.len;
             }
             for (cols, 0..) |needed, ci| {
-                if (!needed or ci >= rg.columns.items.len) continue;
-                const chunk = rg.columns.items[ci];
+                if (!needed) continue;
+                const chunk = rg.columnChunk(ci) orelse continue;
                 const cm = chunk.meta_data orelse continue;
                 if (span == null) {
                     const start: u64 = @intCast(if (cm.dictionary_page_offset) |dp| @min(dp, cm.data_page_offset) else cm.data_page_offset);
@@ -1261,8 +1260,8 @@ pub fn planLocalReads(
             // and a parse over zeros past it could accept what the mapping refuses: then the file is mapped.
             const mapped: []const u8 = if (m_opt) |m| m.bytes else &.{};
             if (carry) |on_cols| for (on_cols, 0..) |on, ci| {
-                if (!on or ci >= rg.columns.items.len) continue;
-                const chunk = &rg.columns.items[ci];
+                if (!on) continue;
+                const chunk = rg.columnChunk(ci) orelse continue;
                 const cm = chunk.meta_data orelse continue;
                 const off = cm.bloom_filter_offset orelse continue;
                 if (off < 4) continue;

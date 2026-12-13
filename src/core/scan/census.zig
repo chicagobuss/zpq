@@ -41,8 +41,9 @@ pub fn streamProbeBytes(inputs: []const Input, metas: []const schema.FileMetaDat
             const read = plan.columns.forRowGroup(decision);
             for (read, 0..) |needed, ci| {
                 if (!needed) continue;
+                const chunk = rg.columnChunk(ci) orelse continue;
                 var unit: usize = std.heap.pageSize() * 4 +| read.len *| 16;
-                if (rg.columns.items[ci].meta_data) |cm| {
+                if (chunk.meta_data) |cm| {
                     const raw = std.math.cast(usize, @max(0, cm.total_uncompressed_size)) orelse
                         std.math.maxInt(usize);
                     const n = std.math.cast(usize, @max(0, cm.num_values)) orelse std.math.maxInt(usize);

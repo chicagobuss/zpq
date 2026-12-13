@@ -1371,163 +1371,146 @@ fn fillFixedEntries(
     spawnTasks(FillTask, tasks_buf[0..w], FillTask.run);
 }
 
-/// Fused parallel `row_number()` evaluation directly over sorted compact normalized-key entries:
-/// writes final `row_number` values directly in original file row order (`out_rn[entries[i].row]`),
-/// eliminating `perm`, input column gathers, `Runs` arrays, and reverse scatter.
-fn computeRowNumberFused(
+/// A sorted position's place in its partition: `row_number` is `in_part`, `rank` `in_part - in_peers + 1` and
+/// `dense_rank` `groups`.
+const Place = struct {
+    /// Positions since the partition's first and since the peer group's first, this one included.
+    in_part: u32 = 0,
+    in_peers: u32 = 0,
+    /// The partition's peer groups up to this position's.
+    groups: u32 = 0,
+
+    fn next(p: Place, new_part: bool, new_peers: bool) Place {
+        if (new_part) return .{ .in_part = 1, .in_peers = 1, .groups = 1 };
+        return .{
+            .in_part = p.in_part + 1,
+            .in_peers = if (new_peers) 1 else p.in_peers + 1,
+            .groups = p.groups + @intFromBool(new_peers),
+        };
+    }
+
+    /// The place at a chunk's end, from the place before the chunk (`prev`), whether the chunk's first position starts a
+    /// partition or a peer group, and `tail`, the chunk's end counted from the chunk's own start.
+    fn join(prev: Place, new_part: bool, new_peers: bool, tail: Place, len: usize) Place {
+        if (new_part or tail.in_part < len) return tail;
+        return .{
+            .in_part = prev.in_part + tail.in_part,
+            .in_peers = if (!new_peers and tail.in_peers == len) prev.in_peers + tail.in_peers else tail.in_peers,
+            .groups = prev.groups + tail.groups - @intFromBool(!new_peers),
+        };
+    }
+};
+
+/// Whether `evalFused` computes every call: each is a rank call.
+fn fusable(calls: []const Call) bool {
+    for (calls) |c| switch (c.func) {
+        .row_number, .rank, .dense_rank => {},
+        else => return false,
+    };
+    return calls.len > 0;
+}
+
+/// The pass's calls computed straight off entries sorted by (partition bytes, order bytes, row), each value written at
+/// its row: no permutation, gathered columns, `Runs` or scatter. A partition is a run equal on the first `part_bytes`,
+/// a peer group a run equal on all `key_bytes`, so the sort must be the partition then the ORDER BY. Chunks run in
+/// parallel: each first finds its last position's place counted from its own start, which chains into every chunk's
+/// starting place. Null when an output cannot be allocated.
+fn evalFused(
     comptime E: type,
+    a: std.mem.Allocator,
     entries: []const E,
     part_bytes: usize,
-    out_rn: []i64,
+    key_bytes: usize,
+    calls: []const Call,
     threads: usize,
-) void {
+) ?[]const Out {
     const n = entries.len;
-    if (n == 0) return;
-    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
-    if (part_bytes == 0) {
-        if (w <= 1) {
-            for (entries, 0..) |e, i| out_rn[e.row] = @intCast(i + 1);
-            return;
-        }
-        var cursor: std.atomic.Value(usize) = .init(0);
-        const NoPartTask = struct {
-            entries: []const E,
-            out_rn: []i64,
-            workers: usize,
-            cursor: *std.atomic.Value(usize),
-            fn run(t: *@This()) void {
-                while (true) {
-                    const wi = t.cursor.fetchAdd(1, .monotonic);
-                    if (wi >= t.workers) return;
-                    const lo = t.entries.len / t.workers * wi + @min(wi, t.entries.len % t.workers);
-                    const hi = t.entries.len / t.workers * (wi + 1) + @min(wi + 1, t.entries.len % t.workers);
-                    for (lo..hi) |i| t.out_rn[t.entries[i].row] = @intCast(i + 1);
-                }
-            }
+    // Calls of one function share one column.
+    var vals: [3]?[]i64 = @splat(null);
+    const outs = a.alloc(Out, calls.len) catch return null;
+    for (calls, outs) |c, *o| {
+        const k: usize = switch (c.func) {
+            .row_number => 0,
+            .rank => 1,
+            .dense_rank => 2,
+            else => unreachable,
         };
-        var tasks_buf: [256]NoPartTask = undefined;
-        for (tasks_buf[0..w]) |*t| t.* = .{ .entries = entries, .out_rn = out_rn, .workers = w, .cursor = &cursor };
-        spawnTasks(NoPartTask, tasks_buf[0..w], NoPartTask.run);
-        return;
+        if (vals[k] == null) vals[k] = a.alloc(i64, n) catch return null;
+        o.* = i64Out(vals[k].?, null, false);
     }
 
-    if (w <= 1) {
-        var r: i64 = 0;
-        for (entries, 0..) |e, i| {
-            if (i == 0 or !samePrefix(E, entries[i - 1], e, part_bytes)) {
-                r = 1;
-            } else {
-                r += 1;
-            }
-            out_rn[e.row] = r;
-        }
-        return;
-    }
-
-    // Two-pass parallel prefix:
-    // Pass 1: per chunk find whether all rows share one partition and the length of the trailing partition.
-    const ChunkInfo = struct {
+    const Task = struct {
+        entries: []const E,
+        part_bytes: usize,
+        key_bytes: usize,
+        vals: [3]?[]i64,
         lo: usize,
         hi: usize,
-        all_same: bool = false,
-        suffix_len: usize = 0,
-    };
-    var infos: [256]ChunkInfo = undefined;
-    for (0..w) |wi| {
-        infos[wi] = .{
-            .lo = n / w * wi + @min(wi, n % w),
-            .hi = n / w * (wi + 1) + @min(wi + 1, n % w),
-        };
-    }
+        start: Place = .{},
+        tail: Place = .{},
 
-    var scan_cursor: std.atomic.Value(usize) = .init(0);
-    const ScanTask = struct {
-        entries: []const E,
-        part_bytes: usize,
-        infos: []ChunkInfo,
-        cursor: *std.atomic.Value(usize),
-        fn run(t: *@This()) void {
-            while (true) {
-                const wi = t.cursor.fetchAdd(1, .monotonic);
-                if (wi >= t.infos.len) return;
-                const inf = &t.infos[wi];
-                if (inf.lo >= inf.hi) {
-                    inf.all_same = true;
-                    inf.suffix_len = 0;
-                    continue;
-                }
-                const last = t.entries[inf.hi - 1];
-                var j = inf.hi - 1;
-                while (j > inf.lo and samePrefix(E, t.entries[j - 1], last, t.part_bytes)) : (j -= 1) {}
-                inf.suffix_len = inf.hi - j;
-                inf.all_same = (j == inf.lo);
-            }
+        fn peers(t: *const @This()) bool {
+            return t.vals[1] != null or t.vals[2] != null;
         }
-    };
-    var stasks: [256]ScanTask = undefined;
-    for (stasks[0..w]) |*t| t.* = .{
-        .entries = entries,
-        .part_bytes = part_bytes,
-        .infos = infos[0..w],
-        .cursor = &scan_cursor,
-    };
-    spawnTasks(ScanTask, stasks[0..w], ScanTask.run);
 
-    // Main thread O(w): compute incoming partition count `carry[wi]` at `infos[wi].lo`.
-    var carries: [256]i64 = @splat(0);
-    var running: usize = 0;
-    for (0..w) |wi| {
-        const inf = infos[wi];
-        if (inf.lo >= inf.hi) continue;
-        if (wi > 0 and infos[wi - 1].hi > infos[wi - 1].lo and
-            samePrefix(E, entries[infos[wi - 1].hi - 1], entries[inf.lo], part_bytes))
-        {
-            carries[wi] = @intCast(running);
-            running = if (inf.all_same) running + inf.suffix_len else inf.suffix_len;
-        } else {
-            carries[wi] = 0;
-            running = inf.suffix_len;
-        }
-    }
-
-    // Pass 2: parallel direct write of `row_number` into original file order.
-    var write_cursor: std.atomic.Value(usize) = .init(0);
-    const WriteTask = struct {
-        entries: []const E,
-        part_bytes: usize,
-        infos: []const ChunkInfo,
-        carries: []const i64,
-        out_rn: []i64,
-        cursor: *std.atomic.Value(usize),
-        fn run(t: *@This()) void {
-            while (true) {
-                const wi = t.cursor.fetchAdd(1, .monotonic);
-                if (wi >= t.infos.len) return;
-                const inf = t.infos[wi];
-                if (inf.lo >= inf.hi) continue;
-                var r: i64 = t.carries[wi] + 1;
-                t.out_rn[t.entries[inf.lo].row] = r;
-                for (inf.lo + 1..inf.hi) |i| {
-                    if (samePrefix(E, t.entries[i - 1], t.entries[i], t.part_bytes)) {
-                        r += 1;
+        fn scan(t: *@This()) void {
+            var p: Place = .{ .in_part = 1, .in_peers = 1, .groups = 1 };
+            if (t.part_bytes == 0 and !t.peers()) {
+                p.in_part = @intCast(t.hi - t.lo);
+            } else {
+                const peer_cols = t.peers();
+                var open = true;
+                var j = t.hi - 1;
+                while (j > t.lo and samePrefix(E, t.entries[j - 1], t.entries[j], t.part_bytes)) : (j -= 1) {
+                    p.in_part += 1;
+                    if (!peer_cols) continue;
+                    if (samePrefix(E, t.entries[j - 1], t.entries[j], t.key_bytes)) {
+                        p.in_peers += @intFromBool(open);
                     } else {
-                        r = 1;
+                        open = false;
+                        p.groups += 1;
                     }
-                    t.out_rn[t.entries[i].row] = r;
                 }
+            }
+            t.tail = p;
+        }
+
+        fn write(t: *@This()) void {
+            const peer_cols = t.peers();
+            var p = t.start;
+            for (t.lo..t.hi) |i| {
+                const new_part = i == 0 or !samePrefix(E, t.entries[i - 1], t.entries[i], t.part_bytes);
+                const new_peers = new_part or (peer_cols and !samePrefix(E, t.entries[i - 1], t.entries[i], t.key_bytes));
+                p = p.next(new_part, new_peers);
+                const row = t.entries[i].row;
+                if (t.vals[0]) |o| o[row] = p.in_part;
+                if (t.vals[1]) |o| o[row] = p.in_part - p.in_peers + 1;
+                if (t.vals[2]) |o| o[row] = p.groups;
             }
         }
     };
-    var wtasks: [256]WriteTask = undefined;
-    for (wtasks[0..w]) |*t| t.* = .{
+    const w = @min(@as(usize, 256), @min(@max(@as(usize, 1), threads), @max(@as(usize, 1), n / 8192)));
+    var tasks: [256]Task = undefined;
+    for (tasks[0..w], 0..) |*t, wi| t.* = .{
         .entries = entries,
         .part_bytes = part_bytes,
-        .infos = infos[0..w],
-        .carries = carries[0..w],
-        .out_rn = out_rn,
-        .cursor = &write_cursor,
+        .key_bytes = key_bytes,
+        .vals = vals,
+        .lo = n / w * wi + @min(wi, n % w),
+        .hi = n / w * (wi + 1) + @min(wi + 1, n % w),
     };
-    spawnTasks(WriteTask, wtasks[0..w], WriteTask.run);
+    if (w > 1) {
+        spawnTasks(Task, tasks[0..w], Task.scan);
+        var prev: Place = .{};
+        for (tasks[0..w]) |*t| {
+            t.start = prev;
+            const new_part = t.lo == 0 or !samePrefix(E, entries[t.lo - 1], entries[t.lo], part_bytes);
+            const new_peers = new_part or !samePrefix(E, entries[t.lo - 1], entries[t.lo], key_bytes);
+            prev = Place.join(prev, new_part, new_peers, t.tail, t.hi - t.lo);
+        }
+    }
+    spawnTasks(Task, tasks[0..w], Task.write);
+    return outs;
 }
 
 fn extractPermParallel(comptime E: type, entries: []const E, perm: []u32, threads: usize) void {
@@ -1859,6 +1842,7 @@ const PassTimings = struct {
     mode: SortMode = .none,
     workers: usize = 1,
     rn_only: bool = false,
+    fused: bool = false,
     rows: usize = 0,
     load_ns: u64 = 0,
     sort_ns: u64 = 0,
@@ -1870,11 +1854,12 @@ const PassTimings = struct {
 fn emitWindowTrace(tm: PassTimings, trace: bool) void {
     if (!trace) return;
     std.debug.print(
-        "window_trace mode={s} workers={d} rn_only={} rows={d} load_ms={d:.2} sort_ms={d:.2} eval_ms={d:.2} scatter_ms={d:.2} build_ms={d:.2}\n",
+        "window_trace mode={s} workers={d} rn_only={} fused={} rows={d} load_ms={d:.2} sort_ms={d:.2} eval_ms={d:.2} scatter_ms={d:.2} build_ms={d:.2}\n",
         .{
             @tagName(tm.mode),
             tm.workers,
             tm.rn_only,
+            tm.fused,
             tm.rows,
             @as(f64, @floatFromInt(tm.load_ns)) / 1e6,
             @as(f64, @floatFromInt(tm.sort_ns)) / 1e6,
@@ -2065,8 +2050,8 @@ const PassRows = union(enum) {
     all: []const Out,
 };
 
-/// Executes one window pass over an in-memory `Table` using shared normalized-key parallel radix sort, fused
-/// `row_number`, funded worker selection, and clean fallback/rollback on tight budgets or unsupported keys.
+/// Executes one window pass over an in-memory `Table` using shared normalized-key parallel radix sort, fused rank
+/// calls (`evalFused`), funded worker selection, and clean fallback/rollback on tight budgets or unsupported keys.
 fn executePass(
     gpa: std.mem.Allocator,
     budget: *core_memory.SharedBudget,
@@ -2131,6 +2116,12 @@ fn executePass(
     }
     const rn_only = all_rn and part_prefix_matches;
     tm.rn_only = rn_only;
+    // The sort is the partition then the ORDER BY: key bytes split partitions and peers as `runs` does.
+    var sort_splits = part_prefix_matches and keys.len == part.len + order.len;
+    if (sort_splits) for (order, keys[part.len..]) |oc, k| {
+        sort_splits = sort_splits and k.col == oc;
+    };
+    const fused = sort_splits and fusable(calls);
 
     // Fast path 0: no sort keys at all (`OVER ()`).
     if (keys.len == 0) {
@@ -2177,8 +2168,9 @@ fn executePass(
                 g_specs: []const FixedKeySpec,
                 g_rows: usize,
                 g_part_bytes: usize,
-                g_rn_only: bool,
-                g_calls_len: usize,
+                g_key_bytes: usize,
+                g_fused: bool,
+                g_calls: []const Call,
                 g_threads: usize,
                 g_tm: *PassTimings,
             ) !union(enum) { fused: []const Out, perm: []u32, fallback } {
@@ -2197,13 +2189,12 @@ fn executePass(
                 g_tm.mode = mode;
                 g_tm.workers = funded_w;
 
-                if (g_rn_only) {
+                if (g_fused) {
                     const t_ev = nowMonoNs();
-                    const vals = g_out_alloc.alloc(i64, g_rows) catch return .fallback;
-                    computeRowNumberFused(E, entries, g_part_bytes, vals, g_threads);
-                    const outs = g_out_alloc.alloc(Out, g_calls_len) catch return .fallback;
-                    for (outs) |*o| o.* = i64Out(vals, null, false);
+                    const outs = evalFused(E, g_out_alloc, entries, g_part_bytes, g_key_bytes, g_calls, g_threads) orelse
+                        return .fallback;
                     g_tm.eval_ns = @intCast(nowMonoNs() - t_ev);
+                    g_tm.fused = true;
                     return .{ .fused = outs };
                 }
 
@@ -2214,37 +2205,21 @@ fn executePass(
         }.go;
 
         switch (radix_mode) {
-            .radix64 => switch (try runRadix(row_radix_sort.Key64Row32, .radix64, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
-                .fused => |outs| {
-                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return .{ .all = outs };
-                },
-                .perm => |p| perm_opt = p,
-                .fallback => {},
-            },
-            .radix96 => switch (try runRadix(row_radix_sort.Key96Row32, .radix96, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
-                .fused => |outs| {
-                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return .{ .all = outs };
-                },
-                .perm => |p| perm_opt = p,
-                .fallback => {},
-            },
-            .radix128 => switch (try runRadix(row_radix_sort.Key128Row32, .radix128, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
-                .fused => |outs| {
-                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return .{ .all = outs };
-                },
-                .perm => |p| perm_opt = p,
-                .fallback => {},
-            },
-            .radix192 => switch (try runRadix(row_radix_sort.Key192Row32, .radix192, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, rn_only, calls.len, threads, tm)) {
-                .fused => |outs| {
-                    tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
-                    return .{ .all = outs };
-                },
-                .perm => |p| perm_opt = p,
-                .fallback => {},
+            inline .radix64, .radix96, .radix128, .radix192 => |m| {
+                const E = switch (m) {
+                    .radix64 => row_radix_sort.Key64Row32,
+                    .radix96 => row_radix_sort.Key96Row32,
+                    .radix128 => row_radix_sort.Key128Row32,
+                    else => row_radix_sort.Key192Row32,
+                };
+                switch (try runRadix(E, m, gpa, budget, out_alloc, sa, t.cols, fixed_specs, t.rows, fi.part_bytes, fi.total_bytes, fused, calls, threads, tm)) {
+                    .fused => |outs| {
+                        tm.sort_ns = @intCast(@as(u64, @intCast(nowMonoNs() - t_sort)) -| tm.eval_ns);
+                        return .{ .all = outs };
+                    },
+                    .perm => |p| perm_opt = p,
+                    .fallback => {},
+                }
             },
             else => unreachable,
         }
@@ -3158,6 +3133,7 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
     const tbl: Table = .{ .rows = n, .cols = &cols, .elems = &elems, .decs = &decs };
 
     const rn_call = [_]plan_types.Call{.{ .func = .row_number }};
+    const rank_calls = [_]plan_types.Call{ .{ .func = .rank }, .{ .func = .dense_rank }, .{ .func = .row_number } };
     const multi_calls = [_]plan_types.Call{
         .{ .func = .row_number },
         .{ .func = .rank },
@@ -3206,6 +3182,31 @@ test "window: radix64/96/128/192, sample_sort, and fused row_number match block_
                 .results = &.{"rn"},
             },
             .expect_mode = .radix192,
+        },
+        // 4a. radix192 fused rank calls: peers over NULL, -0/+0 and NaN order keys
+        .{
+            .pass = .{
+                .partition = &.{"p"},
+                .order = &.{"f"},
+                .sort = &.{
+                    .{ .column = "p", .descending = false, .nulls_first = false },
+                    .{ .column = "f", .descending = true, .nulls_first = true },
+                },
+                .calls = &rank_calls,
+                .results = &.{ "rk", "drk", "rn" },
+            },
+            .expect_mode = .radix192,
+        },
+        // 4b. radix64 fused rank calls with no PARTITION BY
+        .{
+            .pass = .{
+                .partition = &.{},
+                .order = &.{"k32"},
+                .sort = &.{.{ .column = "k32", .descending = false, .nulls_first = false }},
+                .calls = &rank_calls,
+                .results = &.{ "rk", "drk", "rn" },
+            },
+            .expect_mode = .radix64,
         },
         // 4. radix192 general multi-call (peers, rank, dense_rank, sum, lag on f64 NaN/-0, lead on string)
         .{
@@ -3274,13 +3275,14 @@ test "window: sorted and heavy-skew partition controls match across worker count
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const n: usize = 16_384;
+    // Enough rows for eight chunks, so partitions and peer groups cross chunk borders.
+    const n: usize = 65_536;
     const p_vals = try a.alloc(i64, n);
     const o_vals = try a.alloc(i64, n);
     const elems = [_]schema.SchemaElement{ intElem(), intElem() };
     const decs = [_]?expr_ast.Dec{ null, null };
     const names = [_][]const u8{ "p", "o" };
-    const rn_call = [_]plan_types.Call{.{ .func = .row_number }};
+    const rank_calls = [_]plan_types.Call{ .{ .func = .row_number }, .{ .func = .rank }, .{ .func = .dense_rank }, .{ .func = .rank } };
     const pass: plan_types.Pass = .{
         .partition = &.{"p"},
         .order = &.{"o"},
@@ -3288,8 +3290,8 @@ test "window: sorted and heavy-skew partition controls match across worker count
             .{ .column = "p", .descending = false, .nulls_first = false },
             .{ .column = "o", .descending = true, .nulls_first = false },
         },
-        .calls = &rn_call,
-        .results = &.{"rn"},
+        .calls = &rank_calls,
+        .results = &.{ "rn", "rk", "drk", "rk2" },
     };
 
     const Shapes = enum { sorted, reverse_sorted, all_equal, heavy_skew };
@@ -3325,8 +3327,9 @@ test "window: sorted and heavy-skew partition controls match across worker count
             var tm: PassTimings = .{};
             const got = (try executePass(T.allocator, &budget, out_arena.allocator(), tbl, &names, pass, workers, &tm)).all;
             try T.expectEqual(SortMode.radix128, tm.mode);
+            try T.expect(tm.fused);
             try T.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-            try expectColsEqual(oracle[0].col, got[0].col);
+            for (oracle, got) |want, g| try expectColsEqual(want.col, g.col);
         }
     }
 }

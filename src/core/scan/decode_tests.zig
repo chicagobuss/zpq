@@ -175,6 +175,76 @@ test "stream probe funding follows projected chunks and retains the fixed option
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
 
+test "stream probe funding ignores virtual joined columns past rg.columns" {
+    const bytes = (try loadFixture("ci/fixtures/parquet/plain_values_corrupt.parquet")) orelse return error.SkipZigTest;
+    defer testing.allocator.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var metas = [_]schema.FileMetaData{try metadata.open(a, bytes)};
+    const Gate = struct {
+        fn wait(_: *anyopaque, _: usize) anyerror!void {
+            unreachable;
+        }
+        fn done(_: *anyopaque, _: usize, _: usize) void {
+            unreachable;
+        }
+    };
+    var marker: u8 = 0;
+    const inputs = [_]Input{.{
+        .name = "stream",
+        .bytes = &.{},
+        .gate = .{ .ctx = &marker, .wait = Gate.wait, .done = Gate.done },
+    }};
+    // Mirror engine/join.zig: extend the schema with a virtual build column that has no chunk in rg.columns.
+    metas[0].schema.items[0].num_children = (metas[0].schema.items[0].num_children orelse 0) + 1;
+    try metas[0].schema.append(a, .{
+        .name = "joined_label",
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .num_children = null,
+        .converted_type = .UTF8,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    const phys = try expr_parser.parseExprOnly(a, "s", &metas[0], null);
+    const phys_calls = [_]expr_agg.AggCall{.{
+        .func = .min,
+        .arg = phys,
+        .alias = "m",
+        .result = .bytes,
+        .where = null,
+    }};
+    const phys_plan = try agg_plan.Plan.init(
+        a,
+        .{ .filter = null, .calls = &phys_calls, .group_keys = null },
+        &metas,
+        .ignore,
+    );
+    const phys_quote = streamProbeBytes(&inputs, &metas, &phys_plan);
+    const virt = try expr_parser.parseExprOnly(a, "joined_label", &metas[0], null);
+    try testing.expectEqual(metas[0].row_groups.items[0].columns.items.len, virt.col_ref.col_idx);
+
+    const virt_keys = [_]expr_ast.Expr{virt};
+    const virt_only = try agg_plan.Plan.init(
+        a,
+        .{ .filter = null, .calls = &.{}, .group_keys = &virt_keys },
+        &metas,
+        .ignore,
+    );
+    try testing.expectEqual(@as(usize, 0), streamProbeBytes(&inputs, &metas, &virt_only));
+
+    const both = try agg_plan.Plan.init(
+        a,
+        .{ .filter = null, .calls = &phys_calls, .group_keys = &virt_keys },
+        &metas,
+        .ignore,
+    );
+    try testing.expectEqual(phys_quote, streamProbeBytes(&inputs, &metas, &both));
+}
+
 test "writer statistics: rewritten footers suppress pruning page indexes and trusted aggregate answers" {
     const path = "ci/fixtures/parquet/writer_stats.parquet";
     const original = (try loadFixture(path)) orelse return error.SkipZigTest;

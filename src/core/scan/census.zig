@@ -40,7 +40,8 @@ pub fn streamProbeBytes(inputs: []const Input, metas: []const schema.FileMetaDat
             if (decision == .skip) continue;
             const read = plan.columns.forRowGroup(decision);
             for (read, 0..) |needed, ci| {
-                if (!needed) continue;
+                // Virtual join columns live past the file's own chunks and cost this probe nothing.
+                if (!needed or ci >= rg.columns.items.len) continue;
                 var unit: usize = std.heap.pageSize() * 4 +| read.len *| 16;
                 if (rg.columns.items[ci].meta_data) |cm| {
                     const raw = std.math.cast(usize, @max(0, cm.total_uncompressed_size)) orelse

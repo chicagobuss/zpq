@@ -188,7 +188,7 @@ pub const Columns = struct {
     /// page-level always-match shortcut must still decode for real.
     consumed: []const bool,
     /// Columns whose decoded values must be the stored ones: `consumed`, and every column the outer filter reads
-    /// outside its mandatory conjuncts (`filter_ast.markNonMandatoryColumns`). Only the rest may have a page the filter
+    /// outside the page proof (`filter_ast.markNonMandatoryColumns`). Only the rest may have a page the filter
     /// is proven to pass filled with a stand-in value instead of decoded.
     preserve: []const bool,
 

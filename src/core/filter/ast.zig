@@ -524,15 +524,14 @@ pub fn leafColumn(f: Filter) ?usize {
     };
 }
 
-/// Mark every column some leaf of `f` reads outside its mandatory conjuncts: beneath an OR, where a row may pass
-/// although the leaf fails. What a page proves of a mandatory conjunct holds for every row that passes; a leaf under
-/// an OR proves nothing of its siblings, so a reader that stands proven values in for a column's real ones
-/// (consumer's page min-fill) must decode every column marked here.
+/// Page min-fill needs proof for every reader of the column. Only mandatory single-column
+/// predicates participate in the page proof. Expressions and lookups still need real values
+/// even directly under AND, as does every reader beneath OR.
 pub fn markNonMandatoryColumns(f: Filter, cols: []bool) void {
     switch (f) {
         .and_filter => |c| for (c.children) |child| markNonMandatoryColumns(child, cols),
-        .or_filter => |c| for (c.children) |child| markAllColumns(child, cols),
-        else => {},
+        .or_filter, .expr, .lookup => markAllColumns(f, cols),
+        .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => {},
     }
 }
 

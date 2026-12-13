@@ -804,10 +804,9 @@ fn selectsNoNull(sel: *const Sel, def_levels: []const u32, max_def: u32) bool {
 pub fn filterHist(ra: std.mem.Allocator, f: filter_ast.Filter, col: *Column, key: usize, lookup_len: usize) !usize {
     const hist = col.hist().?;
     var cols = [_]Column{col.dictColumn()};
-    const lookup = try ra.alloc(?usize, lookup_len);
-    @memset(lookup, null);
-    lookup[key] = 0;
+    const lookup = try filter_eval.singleLookup(ra, lookup_len, key);
     var sel = try Sel.init(ra, hist.len);
+    for (hist, 0..) |count, code| if (count == 0) sel.set(code, false);
     try filter_eval.evaluate(f, &.{ .cols = &cols, .num_rows = hist.len }, &sel, lookup, ra);
     const kept = try ra.alloc(u64, hist.len);
     var rows: u64 = 0;
@@ -937,36 +936,9 @@ fn entryKeyCodes(
 
 /// `e`, a key over column `c` alone, evaluated once per entry of `col`'s dictionary plus a trailing null entry.
 fn dictKeyExpr(ra: std.mem.Allocator, col: Column, e: expr_ast.Expr, c: expr_ast.ColRef, lookup_len: usize) !Column {
-    const n = col.dictLen();
-    const dl = try ra.alloc(u32, n + 1);
-    @memset(dl[0..n], 1);
-    dl[n] = 0;
-    const ext: Column = switch (col) {
-        inline else => |cc, tag| blk: {
-            const T = @TypeOf(cc.dict[0]);
-            const vals = try ra.alloc(T, n + 1);
-            @memcpy(vals[0..n], cc.dict);
-            vals[n] = std.mem.zeroes(T);
-            var ext_col: @TypeOf(cc) = .{ .values = vals, .def_levels = dl, .max_def = 1, .has_nulls = true };
-            // A DECIMAL key groups on its exact entries: without them every coded INT32/INT64-backed one was refused.
-            if (cc.dict_unscaled) |du| ext_col.unscaled = switch (du) {
-                inline else => |d, dtag| ext: {
-                    const U = @TypeOf(d[0]);
-                    const u = try ra.alloc(U, n + 1);
-                    @memcpy(u[0..n], d);
-                    u[n] = 0;
-                    break :ext @unionInit(filter_eval.Exact, @tagName(dtag), u);
-                },
-            };
-            break :blk @unionInit(Column, @tagName(tag), ext_col);
-        },
-    };
-    const cols = [_]Column{ext};
-    const fake: filter_eval.Batch = .{ .cols = &cols, .num_rows = n + 1 };
-    const lk = try ra.alloc(?usize, lookup_len);
-    @memset(lk, null);
-    lk[c.col_idx] = 0;
-    return expr_eval.evalGroupKeyExpr(ra, &fake, lk, e);
+    const cols = [_]Column{try col.dictColumnWithNull(ra)};
+    const fake: filter_eval.Batch = .{ .cols = &cols, .num_rows = col.dictLen() + 1 };
+    return expr_eval.evalGroupKeyExpr(ra, &fake, try filter_eval.singleLookup(ra, lookup_len, c.col_idx), e);
 }
 
 /// `agg.serializeRowKey` with each key column at its own row.

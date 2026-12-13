@@ -31,6 +31,7 @@ pub const Error = error{
 
 const expr_eval = @import("../expr/eval.zig");
 const expr_ast = @import("../expr/ast.zig");
+const plan_facts = @import("../expr/plan_facts.zig");
 
 inline fn rejectIfNested(col: anytype) Error!void {
     if (col.max_rep > 0) return error.NestedFilterNotSupported;
@@ -513,6 +514,32 @@ pub const Batch = struct {
             };
         }
 
+        /// The dictionary as a column of `dict.len + 1` rows with a trailing null entry, preserving exact DECIMALs.
+        pub fn dictColumnWithNull(self: Column, ra: std.mem.Allocator) !Column {
+            const n = self.dictLen();
+            const dl = try ra.alloc(u32, n + 1);
+            @memset(dl[0..n], 1);
+            dl[n] = 0;
+            return switch (self) {
+                inline else => |cc, tag| blk: {
+                    const T = @TypeOf(cc.dict[0]);
+                    const vals = try ra.alloc(T, n + 1);
+                    @memcpy(vals[0..n], cc.dict);
+                    vals[n] = std.mem.zeroes(T);
+                    var ext_col: @TypeOf(cc) = .{ .values = vals, .def_levels = dl, .max_def = 1, .has_nulls = true };
+                    if (cc.dict_unscaled) |du| ext_col.unscaled = switch (du) {
+                        inline else => |d, dtag| ext: {
+                            const u = try ra.alloc(@TypeOf(d[0]), n + 1);
+                            @memcpy(u[0..n], d);
+                            u[n] = 0;
+                            break :ext @unionInit(Exact, @tagName(dtag), u);
+                        },
+                    };
+                    break :blk @unionInit(Column, @tagName(tag), ext_col);
+                },
+            };
+        }
+
         pub fn dictLen(self: Column) usize {
             return switch (self) {
                 inline else => |c| c.dict.len,
@@ -908,7 +935,51 @@ fn withRowExact(x: ast.ExprCompare, batch: *const Batch, column_lookup: []const 
 /// common DECIMAL when either is DECIMAL, else an integer wide enough for UINT64 and BIGINT alike.
 fn evalExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
     if (try compareColumns(x, batch, sel, column_lookup, arena)) return;
+    if (try evalDictExprCompare(x, batch, sel, column_lookup, arena)) return;
     return evalExprCompareRows(x, batch, sel, column_lookup, arena);
+}
+
+/// One-column lookup table mapping `ci` to slot 0 and every other column to null.
+pub fn singleLookup(arena: std.mem.Allocator, len: usize, ci: usize) ![]?usize {
+    const lk = try arena.alloc(?usize, len);
+    @memset(lk, null);
+    lk[ci] = 0;
+    return lk;
+}
+
+/// Single-column expression predicate over a coded column: evaluate once per dictionary entry (plus a trailing
+/// null entry when nullable) and apply by code; any non-OOM fault falls back to row evaluation.
+fn evalDictExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!bool {
+    const ci = plan_facts.singleCompareCol(x) orelse return false;
+    const col = batch.cols[column_lookup[ci] orelse return error.BadColumn];
+    const codes = col.codes() orelse return false;
+    const ni = col.nullInfo();
+    if (ni.max_rep > 0) return error.NestedFilterNotSupported;
+    if (!sel.any()) return true;
+    const n_dict = col.dictLen();
+    if (n_dict > batch.num_rows) return false;
+    const nullable = ni.def_levels != null;
+    const n_eval = n_dict + @intFromBool(nullable);
+    const dict_cols = [_]Batch.Column{if (nullable) try col.dictColumnWithNull(arena) else col.dictColumn()};
+    const dict_lookup = try singleLookup(arena, column_lookup.len, ci);
+    var dict_sel = try selection.SelectionVector.init(arena, n_eval);
+    evalExprCompareRows(x, &.{ .cols = &dict_cols, .num_rows = n_eval }, &dict_sel, dict_lookup, arena) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    path_registry.note(.dict_filter);
+    const null_match = nullable and dict_sel.isActive(n_dict);
+    if (n_dict == 0) {
+        if (!null_match) @memset(sel.mask, 0);
+        return true;
+    }
+    const match = try arena.alloc(u8, n_dict);
+    for (match, 0..) |*m, k| m.* = @intFromBool(dict_sel.isActive(k));
+    if (!null_match) applyCodeMatch(codes, match, ni.def_levels, ni.max_def, sel) else if (ni.def_levels) |dl| {
+        var it = sel.iterator();
+        while (it.next()) |r| if (dl[r] == ni.max_def and match[codes[r]] == 0) sel.set(r, false);
+    }
+    return true;
 }
 
 /// `evalExprCompare` for any two sides, a row at a time at DuckDB's common type: the answer every fast path must give.
@@ -1150,10 +1221,8 @@ fn evalCodedLeaf(
     const n_dict = col.dictLen();
     const dict_cols = [_]Batch.Column{col.dictColumn()};
     const dict_batch: Batch = .{ .cols = &dict_cols, .num_rows = n_dict };
-    const dict_lookup = try arena.alloc(?usize, lookup_len);
+    const dict_lookup = try singleLookup(arena, lookup_len, col_idx);
     defer arena.free(dict_lookup);
-    @memset(dict_lookup, null);
-    dict_lookup[col_idx] = 0;
     var dict_sel = try selection.SelectionVector.init(arena, n_dict);
     defer dict_sel.deinit();
     try evaluate(filter, &dict_batch, &dict_sel, dict_lookup, arena);
@@ -1209,9 +1278,7 @@ fn evalAndCoded(
         const n_dict = col.dictLen();
         const dict_cols = [_]Batch.Column{col.dictColumn()};
         const dict_batch: Batch = .{ .cols = &dict_cols, .num_rows = n_dict };
-        const dict_lookup = try arena.alloc(?usize, column_lookup.len);
-        @memset(dict_lookup, null);
-        dict_lookup[ca] = 0;
+        const dict_lookup = try singleLookup(arena, column_lookup.len, ca);
         var dict_sel = try selection.SelectionVector.init(arena, n_dict);
         for (leaves.items[i..], i..) |b, j| {
             if (leafColumn(b) != ca) continue;
@@ -2284,5 +2351,151 @@ test "evalLeafStr word-wise evaluation matches scalar byte order across all oper
                 }
             }
         }
+    }
+}
+
+test "M3 WHERE: single-column expression evaluates once per dictionary entry, handles NULLs, unused faults, and plain chunks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. lower(s) = 'alpha' on a codes-only string dictionary: must take .dict_filter and match row path.
+    var s_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const lower_args = [_]*expr_ast.Expr{&s_ref};
+    var lower_s: expr_ast.Expr = .{ .call = .{ .func = .lower, .args = &lower_args, .result_type = .str, .depth = 2 } };
+    var lit_alpha: expr_ast.Expr = .{ .literal = .{ .str = "alpha" } };
+    const f_lower: ast.Filter = .{ .expr = .{ .op = .Eq, .left = &lower_s, .right = &lit_alpha } };
+    {
+        const cols = [_]Batch.Column{.{ .string = .{
+            .values = &.{},
+            .dict = &.{ "Alpha", "BETA", "alpha" },
+            .codes = &.{ 0, 1, 2, 1, 0, 2 },
+            .def_levels = &.{ 1, 1, 0, 1, 1, 1 },
+            .max_def = 1,
+            .has_nulls = true,
+        } }};
+        const batch: Batch = .{ .cols = &cols, .num_rows = 6 };
+        var sel = try selection.SelectionVector.init(a, 6);
+        var want = try selection.SelectionVector.init(a, 6);
+        _ = path_registry.drain();
+        try evaluate(f_lower, &batch, &sel, &.{0}, a);
+        const taken = path_registry.drain();
+        try std.testing.expect(taken.has(.dict_filter));
+        try evalExprCompareRows(f_lower.expr, &batch, &want, &.{0}, a);
+        try std.testing.expectEqualSlices(u64, want.mask, sel.mask);
+        // Rows 0 ('Alpha'), 4 ('Alpha'), 5 ('alpha') match; row 2 is NULL.
+        try std.testing.expectEqual(@as(usize, 3), sel.count());
+    }
+
+    // 2. NULL-preserving predicate: coalesce(s, 'alpha') = 'alpha' must keep NULL rows too!
+    {
+        const coal_args = [_]*expr_ast.Expr{ &s_ref, &lit_alpha };
+        var coal_s: expr_ast.Expr = .{ .call = .{ .func = .coalesce, .args = &coal_args, .result_type = .str, .depth = 2 } };
+        const f_coal: ast.Filter = .{ .expr = .{ .op = .Eq, .left = &coal_s, .right = &lit_alpha } };
+        const cols = [_]Batch.Column{.{ .string = .{
+            .values = &.{},
+            .dict = &.{ "beta", "alpha" },
+            .codes = &.{ 0, 1, 0, 0 },
+            .def_levels = &.{ 1, 1, 0, 1 },
+            .max_def = 1,
+            .has_nulls = true,
+        } }};
+        const batch: Batch = .{ .cols = &cols, .num_rows = 4 };
+        var sel = try selection.SelectionVector.init(a, 4);
+        var want = try selection.SelectionVector.init(a, 4);
+        _ = path_registry.drain();
+        try evaluate(f_coal, &batch, &sel, &.{0}, a);
+        try std.testing.expect(path_registry.drain().has(.dict_filter));
+        try evalExprCompareRows(f_coal.expr, &batch, &want, &.{0}, a);
+        try std.testing.expectEqualSlices(u64, want.mask, sel.mask);
+        // Row 1 ('alpha') and row 2 (NULL -> 'alpha') match.
+        try std.testing.expectEqual(@as(usize, 2), sel.count());
+        try std.testing.expect(sel.isActive(1) and sel.isActive(2));
+
+        // All-null dictionary (dict.len == 0): no OOB, NULL rows still kept by coalesce and dropped by lower.
+        const all_null = [_]Batch.Column{.{ .string = .{
+            .values = &.{},
+            .dict = &.{},
+            .codes = &.{ 0, 0, 0 },
+            .def_levels = &.{ 0, 0, 0 },
+            .max_def = 1,
+            .has_nulls = true,
+        } }};
+        const nb: Batch = .{ .cols = &all_null, .num_rows = 3 };
+        var s1 = try selection.SelectionVector.init(a, 3);
+        try evaluate(f_coal, &nb, &s1, &.{0}, a);
+        try std.testing.expectEqual(@as(usize, 3), s1.count());
+        var s2 = try selection.SelectionVector.init(a, 3);
+        try evaluate(f_lower, &nb, &s2, &.{0}, a);
+        try std.testing.expectEqual(@as(usize, 0), s2.count());
+    }
+
+    // 3. Unused faulting dictionary entry with CAST(s AS BIGINT) > 15: must NOT error when unused, MUST error when active.
+    {
+        const cast_args = [_]*expr_ast.Expr{&s_ref};
+        var cast_s: expr_ast.Expr = .{ .call = .{ .func = .cast_i64, .args = &cast_args, .result_type = .i64, .depth = 2 } };
+        var lit15: expr_ast.Expr = .{ .literal = .{ .i64 = 15 } };
+        const f_cast: ast.Filter = .{ .expr = .{ .op = .Gt, .left = &cast_s, .right = &lit15 } };
+        const cols = [_]Batch.Column{.{ .string = .{
+            .values = &.{},
+            .dict = &.{ "10", "20", "not_a_number" },
+            .codes = &.{ 0, 1, 2, 1 },
+        } }};
+        const batch: Batch = .{ .cols = &cols, .num_rows = 4 };
+        // Row 2 ('not_a_number') dropped by earlier conjunct -> must NOT error.
+        var sel = try selection.SelectionVector.init(a, 4);
+        sel.set(2, false);
+        try evaluate(f_cast, &batch, &sel, &.{0}, a);
+        try std.testing.expectEqual(@as(usize, 2), sel.count());
+        try std.testing.expect(sel.isActive(1) and sel.isActive(3));
+        // Row 2 active -> must raise ConversionInvalid.
+        var sel_all = try selection.SelectionVector.init(a, 4);
+        try std.testing.expectError(error.ConversionInvalid, evaluate(f_cast, &batch, &sel_all, &.{0}, a));
+    }
+
+    // 4. Unused faulting dictionary entry with integer division (100 // i > 25) and arithmetic (i * 2 + 1 > 10).
+    {
+        var i_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } };
+        var lit100: expr_ast.Expr = .{ .literal = .{ .i64 = 100 } };
+        var div_e: expr_ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &lit100, .right = &i_ref, .result_type = .i64, .depth = 2 } };
+        var lit25: expr_ast.Expr = .{ .literal = .{ .i64 = 25 } };
+        const f_div: ast.Filter = .{ .expr = .{ .op = .Gt, .left = &div_e, .right = &lit25 } };
+        const cols = [_]Batch.Column{.{
+            .i32 = .{
+                .values = &.{},
+                .dict = &.{ 2, 5, 0 },
+                .codes = &.{ 0, 1, 0, 1 }, // entry 2 (0) is unused in this row group
+            },
+        }};
+        const batch: Batch = .{ .cols = &cols, .num_rows = 4 };
+        var sel = try selection.SelectionVector.init(a, 4);
+        try evaluate(f_div, &batch, &sel, &.{0}, a);
+        try std.testing.expectEqual(@as(usize, 2), sel.count());
+        try std.testing.expect(sel.isActive(0) and sel.isActive(2));
+
+        // Same coded column with clean arithmetic takes .dict_filter.
+        var lit2: expr_ast.Expr = .{ .literal = .{ .i64 = 2 } };
+        var lit1: expr_ast.Expr = .{ .literal = .{ .i64 = 1 } };
+        var mul_e: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &i_ref, .right = &lit2, .result_type = .i64, .depth = 2 } };
+        var add_e: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &mul_e, .right = &lit1, .result_type = .i64, .depth = 3 } };
+        var lit10: expr_ast.Expr = .{ .literal = .{ .i64 = 10 } };
+        const f_arith: ast.Filter = .{ .expr = .{ .op = .Gt, .left = &add_e, .right = &lit10 } };
+        var sel2 = try selection.SelectionVector.init(a, 4);
+        _ = path_registry.drain();
+        try evaluate(f_arith, &batch, &sel2, &.{0}, a);
+        try std.testing.expect(path_registry.drain().has(.dict_filter));
+        try std.testing.expectEqual(@as(usize, 2), sel2.count());
+        try std.testing.expect(sel2.isActive(1) and sel2.isActive(3));
+    }
+
+    // 5. Plain chunk (codes == null): does not mark .dict_filter and matches expected rows.
+    {
+        const plain_cols = [_]Batch.Column{.{ .string = .{ .values = &.{ "Alpha", "Beta", "alpha" } } }};
+        const pb: Batch = .{ .cols = &plain_cols, .num_rows = 3 };
+        var psel = try selection.SelectionVector.init(a, 3);
+        _ = path_registry.drain();
+        try evaluate(f_lower, &pb, &psel, &.{0}, a);
+        try std.testing.expect(!path_registry.drain().has(.dict_filter));
+        try std.testing.expectEqual(@as(usize, 2), psel.count());
     }
 }

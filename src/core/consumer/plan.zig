@@ -998,9 +998,10 @@ fn markFilter(u: CodeUses, f: filter_ast.Filter) void {
             }
         },
         .expr => |e| {
-            plan_facts.markSet(u.value, e.left.*, true);
-            plan_facts.markSet(u.value, e.right.*, true);
+            if (plan_facts.singleCompareCol(e)) |ci| mark(u.code, ci) else {
+                plan_facts.markSet(u.value, e.left.*, true);
+                plan_facts.markSet(u.value, e.right.*, true);
+            }
         },
     }
 }
-

@@ -108,6 +108,36 @@ fn keyOf(ci: usize, keys: []const Expr) ?usize {
     return null;
 }
 
+/// The lone column `e` reads, if every column reference in `e` targets that column (excluding CASE).
+pub fn singleColRef(e: Expr) ?ast.ColRef {
+    var ref: ?ast.ColRef = null;
+    return if (collectCol(e, &ref)) ref else null;
+}
+
+/// The lone column index `x` reads across both sides, if any (excluding CASE).
+pub fn singleCompareCol(x: filter_ast.ExprCompare) ?usize {
+    var ref: ?ast.ColRef = null;
+    return if (collectCol(x.left.*, &ref) and collectCol(x.right.*, &ref))
+        (if (ref) |c| c.col_idx else null)
+    else
+        null;
+}
+
+fn collectCol(e: Expr, ref: *?ast.ColRef) bool {
+    return switch (e) {
+        .literal => true,
+        .col_ref => |c| if (ref.*) |p| p.col_idx == c.col_idx else blk: {
+            ref.* = c;
+            break :blk true;
+        },
+        .binop => |b| collectCol(b.left.*, ref) and collectCol(b.right.*, ref),
+        .call => |c| for (c.args) |a| {
+            if (!collectCol(a.*, ref)) break false;
+        } else true,
+        .case_ => false,
+    };
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The tree's answers: the reference, and the answer for a node without a program
 //

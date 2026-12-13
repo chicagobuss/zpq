@@ -1851,3 +1851,41 @@ test "foldFloatBatches admits checked INT and enforces cross-window first-fault 
         try testing.expectError(fc.want, foldFloatBatches(ra, testing.allocator, &tbl, &gids, comp, space, fc.calls, &batch, &lookup, &sel, .{}));
     }
 }
+
+test "M3 filterHist: unused dictionary entry faulting in CAST or integer division does not raise an error" {
+    const testing = std.testing;
+    const filter_ast = @import("../filter/ast.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. CAST(s AS BIGINT) > 15 with unused 'bad' entry (hist[2] == 0).
+    var s_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const cast_args = [_]*expr_ast.Expr{&s_ref};
+    var cast_s: expr_ast.Expr = .{ .call = .{ .func = .cast_i64, .args = &cast_args, .result_type = .i64, .depth = 2 } };
+    var lit15: expr_ast.Expr = .{ .literal = .{ .i64 = 15 } };
+    const f_cast: filter_ast.Filter = .{ .expr = .{ .op = .Gt, .left = &cast_s, .right = &lit15 } };
+    var str_col: Column = .{ .string = .{
+        .values = &.{},
+        .dict = &.{ "10", "20", "bad" },
+        .hist = &.{ 3, 2, 0 },
+    } };
+    const kept_s = try ac.filterHist(a, f_cast, &str_col, 0, 1);
+    try testing.expectEqual(@as(usize, 2), kept_s);
+    try testing.expectEqualSlices(u64, &.{ 0, 2, 0 }, str_col.hist().?);
+
+    // 2. 100 // i > 25 with unused 0 entry (hist[2] == 0).
+    var i_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } };
+    var lit100: expr_ast.Expr = .{ .literal = .{ .i64 = 100 } };
+    var div_e: expr_ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &lit100, .right = &i_ref, .result_type = .i64, .depth = 2 } };
+    var lit25: expr_ast.Expr = .{ .literal = .{ .i64 = 25 } };
+    const f_div: filter_ast.Filter = .{ .expr = .{ .op = .Gt, .left = &div_e, .right = &lit25 } };
+    var int_col: Column = .{ .i32 = .{
+        .values = &.{},
+        .dict = &.{ 2, 5, 0 },
+        .hist = &.{ 4, 3, 0 },
+    } };
+    const kept_i = try ac.filterHist(a, f_div, &int_col, 0, 1);
+    try testing.expectEqual(@as(usize, 4), kept_i);
+    try testing.expectEqualSlices(u64, &.{ 4, 0, 0 }, int_col.hist().?);
+}

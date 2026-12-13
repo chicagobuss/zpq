@@ -10,6 +10,7 @@
 const std = @import("std");
 const zpq = @import("../zpq.zig");
 const sql_setops = zpq.core.expr.sql_setops;
+const stage_plan = zpq.core.expr.stage_plan;
 const metadata = zpq.core.parquet.metadata;
 const schema = zpq.core.schema;
 const schema_tree = zpq.core.parquet.schema_tree;
@@ -423,10 +424,16 @@ pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]Col {
     const meta = try metadata.open(arena, m.bytes);
     const tree = try schema_tree.SchemaTree.build(arena, meta.schema.items);
     const cols = try arena.alloc(Col, tree.leaves.len);
-    for (tree.leaves, cols) |leaf, *c| {
+    for (tree.leaves, cols, 0..) |leaf, *c, ci| {
+        const kind: Kind = if (leaf.path.len != 1 or leaf.max_rep > 0)
+            .{ .plain = "nested" }
+        else if (metadata.leafSchemaElement(&meta, ci)) |elem|
+            try kindFromColType(arena, try stage_plan.ColType.fromElement(arena, elem))
+        else
+            .{ .plain = "unknown" };
         c.* = .{
             .name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]),
-            .kind = try classify(arena, leaf),
+            .kind = kind,
             .optional = leaf.repetition != .REQUIRED,
             .required_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
                 leaf.logical_type == null and leaf.converted_type == null,
@@ -447,38 +454,29 @@ fn nullItems(arena: std.mem.Allocator, sql: []const u8, ncols: usize) ?[]const b
     return out;
 }
 
-/// A column zpq does not rewrite, by its physical type and whatever annotates it, so two that differ in either are two kinds.
-fn signature(arena: std.mem.Allocator, leaf: schema_tree.PrimitiveNode) ![]const u8 {
-    const logical: []const u8 = if (leaf.logical_type) |lt| @tagName(lt) else if (leaf.converted_type) |ct| @tagName(ct) else "";
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ @tagName(leaf.type), logical });
-}
-
-fn classify(arena: std.mem.Allocator, leaf: schema_tree.PrimitiveNode) !Kind {
-    if (leaf.path.len != 1 or leaf.max_rep > 0) return .{ .plain = "nested" };
-    if (leaf.logical_type) |lt| switch (lt) {
-        .STRING => if (leaf.type == .BYTE_ARRAY) return .varchar,
-        .DATE => return .date,
-        .DECIMAL => |d| return .{ .decimal = .{ .precision = d.precision, .scale = d.scale } },
-        .INTEGER => |i| if (i.isSigned) return .int else return .{ .plain = try std.fmt.allocPrint(arena, "UINT{d}", .{i.bitWidth}) },
-        .TIMESTAMP => |t| {
-            const unit = @tagName(t.unit);
-            if (!t.isAdjustedToUTC and std.mem.eql(u8, unit, "MICROS")) return .timestamp;
-            return .{ .plain = try std.fmt.allocPrint(arena, "TIMESTAMP({s},{})", .{ unit, t.isAdjustedToUTC }) };
+fn kindFromColType(arena: std.mem.Allocator, ct: stage_plan.ColType) !Kind {
+    return switch (ct) {
+        .int => |w| switch (w) {
+            .i8, .i16, .i32, .i64 => .int,
+            .u8 => .{ .plain = "UINT8" },
+            .u16 => .{ .plain = "UINT16" },
+            .u32 => .{ .plain = "UINT32" },
+            .u64 => .{ .plain = "UINT64" },
         },
-        else => {},
-    } else if (leaf.converted_type) |ct| switch (ct) {
-        .UTF8 => return .varchar,
-        .DATE => return .date,
-        .DECIMAL => return .{ .decimal = .{ .precision = leaf.precision orelse 0, .scale = leaf.scale orelse 0 } },
-        .INT_8, .INT_16, .INT_32, .INT_64 => return .int,
-        .UINT_8, .UINT_16, .UINT_32, .UINT_64 => return .{ .plain = try std.fmt.allocPrint(arena, "{s}", .{@tagName(ct)}) },
-        else => {},
-    };
-    return switch (leaf.type) {
-        .INT32, .INT64 => if (leaf.logical_type == null and leaf.converted_type == null) .int else .{ .plain = try signature(arena, leaf) },
-        .DOUBLE => .double,
-        .BOOLEAN => .boolean,
-        else => .{ .plain = try signature(arena, leaf) },
+        .decimal => |d| .{ .decimal = .{ .precision = d.precision, .scale = d.scale } },
+        .float64 => .double,
+        .float32 => .{ .plain = "FLOAT/" },
+        .float16 => .{ .plain = "FIXED_LEN_BYTE_ARRAY(2)/FLOAT16" },
+        .string => .varchar,
+        .bool_ => .boolean,
+        .date => .date,
+        .timestamp => |t| if (!t.utc and t.unit == 1)
+            .timestamp
+        else
+            .{ .plain = try std.fmt.allocPrint(arena, "TIMESTAMP({s},{})", .{ stage_plan.timeUnitName(t.unit), t.utc }) },
+        .time => |t| .{ .plain = try std.fmt.allocPrint(arena, "TIME({s},{})", .{ stage_plan.timeUnitName(t.unit), t.utc }) },
+        .other => |sig| .{ .plain = sig },
+        .unknown => .{ .plain = "unknown" },
     };
 }
 
@@ -1329,4 +1327,42 @@ test "setops: bare NULL literal unifies with boolean/date/timestamp but empty ty
     const two_nulls = try bothNull(a, &.{bare_null}, &.{bare_null});
     try std.testing.expect(two_nulls[0].null_literal);
     try std.testing.expectEqual(Kind.boolean, (try r.unify(two_nulls, &.{typed_bool}))[0]);
+}
+
+test "setops: readColumns and unify accept equivalent v1/v2 annotations and refuse UTC vs local" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const noop = struct {
+        fn stage(_: *anyopaque, _: []const u8, _: []const u8, _: bool) anyerror!void {}
+        fn finish(_: *anyopaque, _: []const u8, _: Origin) anyerror!void {}
+        fn say(_: []const u8) void {}
+    };
+    var dummy: u8 = 0;
+    var r: Run = .{
+        .arena = a,
+        .dir = "",
+        .stager = .{ .ptr = &dummy, .stage = noop.stage, .finish = noop.finish, .say = noop.say },
+        .leaves = &.{},
+    };
+    const v1 = try readColumns(a, "ci/fixtures/parquet/union_ann_v1.parquet");
+    const v2 = try readColumns(a, "ci/fixtures/parquet/union_ann_v2.parquet");
+    const v2_dual = try readColumns(a, "ci/fixtures/parquet/union_ann_v2_dual.parquet");
+
+    // First 8 columns (id, ts_us, ts_ms, tm_us, tm_ms, u32, u8, js) match across v1, v2, and v2_dual.
+    _ = try r.unify(v1[0..8], v2[0..8]);
+    _ = try r.unify(v1[0..8], v2_dual[0..8]);
+    _ = try r.unify(v2[0..8], v2_dual[0..8]);
+
+    // UTC legacy ts_us (v1[1]) and modern UTC ts_us (v2[1]) must not unify with local ts_us_local (v2_dual[8]).
+    const ts_loc = v2_dual[8];
+    try std.testing.expectEqualStrings("ts_us_local", ts_loc.name);
+    try std.testing.expectError(error.SetOperationTypes, r.unify(&.{v1[1]}, &.{ts_loc}));
+    try std.testing.expectError(error.SetOperationTypes, r.unify(&.{v2[1]}, &.{ts_loc}));
+
+    // UTC legacy tm_us (v1[3]) and modern UTC tm_us (v2[3]) must not unify with local tm_us_local (v2_dual[9]).
+    const tm_loc = v2_dual[9];
+    try std.testing.expectEqualStrings("tm_us_local", tm_loc.name);
+    try std.testing.expectError(error.SetOperationTypes, r.unify(&.{v1[3]}, &.{tm_loc}));
+    try std.testing.expectError(error.SetOperationTypes, r.unify(&.{v2[3]}, &.{tm_loc}));
 }

@@ -19,6 +19,8 @@ const sql_setops = @import("sql_setops.zig");
 const sql_windows = @import("sql_windows.zig");
 const sql_names = @import("sql_names.zig");
 const expr_parser = @import("parser.zig");
+const pq_schema = @import("../schema.zig");
+const decimal = @import("../parquet/decimal.zig");
 const stack_guard = @import("../stack_guard.zig");
 
 pub const RelationId = u16;
@@ -36,6 +38,7 @@ pub const ColType = union(enum) {
     bool_,
     date,
     timestamp: struct { unit: u8, utc: bool },
+    time: struct { unit: u8, utc: bool },
     other: []const u8,
     unknown,
 
@@ -63,11 +66,92 @@ pub const ColType = union(enum) {
             .int => |w| w == b.int,
             .decimal => |d| d.precision == b.decimal.precision and d.scale == b.decimal.scale,
             .timestamp => |t| t.unit == b.timestamp.unit and t.utc == b.timestamp.utc,
+            .time => |t| t.unit == b.time.unit and t.utc == b.time.utc,
             .other => |s| std.mem.eql(u8, s, b.other),
             else => true,
         };
     }
+
+    /// Canonical leaf type for a Parquet schema element under Parquet 2.14.0 compatibility rules.
+    /// Legacy `ConvertedType` annotations map through `SchemaElement.effectiveLogicalType` so
+    /// v1 (`ConvertedType`-only) and v2 (`LogicalType`) writers classify equivalent columns alike,
+    /// while keeping UTC-adjusted legacy TIME/TIMESTAMP distinct from local (`isAdjustedToUTC=false`).
+    pub fn fromElement(a: std.mem.Allocator, elem: pq_schema.SchemaElement) !ColType {
+        const phys = elem.type orelse return .unknown;
+        if (decimal.kindFromSchema(&elem)) |dk| {
+            return .{ .decimal = .{ .precision = dk.precision, .scale = dk.scale } };
+        }
+        if (pq_schema.isFloat16(elem)) return .float16;
+        if (elem.effectiveLogicalType()) |lt| return switch (lt) {
+            .STRING => if (phys == .BYTE_ARRAY) .string else .{ .other = try opaqueSignature(a, elem) },
+            .DATE => if (phys == .INT32) .date else .{ .other = try opaqueSignature(a, elem) },
+            .TIMESTAMP => |ts| if (phys == .INT64) .{
+                .timestamp = .{ .unit = timeUnitCode(ts.unit), .utc = ts.isAdjustedToUTC },
+            } else .{ .other = try opaqueSignature(a, elem) },
+            .TIME => |tm| if ((tm.unit == .MILLIS and phys == .INT32) or (tm.unit != .MILLIS and phys == .INT64)) .{
+                .time = .{ .unit = timeUnitCode(tm.unit), .utc = tm.isAdjustedToUTC },
+            } else .{ .other = try opaqueSignature(a, elem) },
+            .INTEGER => |it| if (intWidthForElement(phys, it)) |w| .{ .int = w } else .{ .other = try opaqueSignature(a, elem) },
+            .UNKNOWN => .{ .other = try opaqueSignature(a, elem) },
+            else => .{ .other = try canonicalOther(a, elem, @tagName(lt)) },
+        };
+        if (elem.converted_type) |ct| return .{ .other = try canonicalOther(a, elem, @tagName(ct)) };
+        return switch (phys) {
+            .INT32 => .{ .int = .i32 },
+            .INT64 => .{ .int = .i64 },
+            .FLOAT => .float32,
+            .DOUBLE => .float64,
+            .BOOLEAN => .bool_,
+            .BYTE_ARRAY => .{ .other = "BYTE_ARRAY" },
+            else => .{ .other = try canonicalOther(a, elem, "") },
+        };
+    }
 };
+
+pub fn timeUnitName(unit: u8) []const u8 {
+    return switch (unit) {
+        0 => "MILLIS",
+        1 => "MICROS",
+        2 => "NANOS",
+        else => "UNKNOWN",
+    };
+}
+
+fn timeUnitCode(unit: pq_schema.TimeUnit) u8 {
+    return switch (unit) {
+        .MILLIS => 0,
+        .MICROS => 1,
+        .NANOS => 2,
+    };
+}
+
+fn intWidthForElement(phys: pq_schema.Type, it: pq_schema.IntType) ?IntWidth {
+    return switch (it.bitWidth) {
+        8 => if (phys == .INT32) (if (it.isSigned) .i8 else .u8) else null,
+        16 => if (phys == .INT32) (if (it.isSigned) .i16 else .u16) else null,
+        32 => if (phys == .INT32) (if (it.isSigned) .i32 else .u32) else null,
+        64 => if (phys == .INT64) (if (it.isSigned) .i64 else .u64) else null,
+        else => null,
+    };
+}
+
+fn canonicalOther(a: std.mem.Allocator, elem: pq_schema.SchemaElement, tag: []const u8) ![]const u8 {
+    const phys = @tagName(elem.type.?);
+    if (elem.type.? == .FIXED_LEN_BYTE_ARRAY) {
+        return std.fmt.allocPrint(a, "{s}({d})/{s}", .{ phys, elem.type_length orelse 0, tag });
+    }
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ phys, tag });
+}
+
+fn opaqueSignature(a: std.mem.Allocator, elem: pq_schema.SchemaElement) ![]const u8 {
+    const phys = @tagName(elem.type.?);
+    const lt = if (elem.logical_type) |l| @tagName(l) else "";
+    const ct = if (elem.converted_type) |c_| @tagName(c_) else "";
+    if (elem.logical_type_raw.len > 0) {
+        return std.fmt.allocPrint(a, "{s}({?d})/{s}/{s}/raw:{x}", .{ phys, elem.type_length, lt, ct, elem.logical_type_raw });
+    }
+    return std.fmt.allocPrint(a, "{s}({?d})/{s}/{s}", .{ phys, elem.type_length, lt, ct });
+}
 
 pub const ColMeta = struct {
     name: []const u8,
@@ -4948,4 +5032,124 @@ test "stage_plan Rule 7 folds COUNT(*) over non-null single-col SELECT DISTINCT 
         prov,
         .{},
     ).reason);
+}
+
+test "ColType.fromElement matches Parquet 2.14.0 v1/v2 annotations and distinguishes UTC from local" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const E = struct {
+        fn make(
+            name: []const u8,
+            phys: pq_schema.Type,
+            ct: ?pq_schema.ConvertedType,
+            lt: ?pq_schema.LogicalType,
+            raw: []const u8,
+        ) pq_schema.SchemaElement {
+            return .{
+                .type = phys,
+                .type_length = null,
+                .repetition_type = .OPTIONAL,
+                .name = name,
+                .num_children = null,
+                .converted_type = ct,
+                .logical_type = lt,
+                .logical_type_raw = raw,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+        }
+    };
+    const Pair = struct { v1: pq_schema.SchemaElement, v2: pq_schema.SchemaElement, want: ColType };
+    const equivalent = [_]Pair{
+        .{
+            .v1 = E.make("ts_us", .INT64, .TIMESTAMP_MICROS, null, ""),
+            .v2 = E.make("ts_us", .INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, ""),
+            .want = .{ .timestamp = .{ .unit = 1, .utc = true } },
+        },
+        .{
+            .v1 = E.make("ts_ms", .INT64, .TIMESTAMP_MILLIS, null, ""),
+            .v2 = E.make("ts_ms", .INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, ""),
+            .want = .{ .timestamp = .{ .unit = 0, .utc = true } },
+        },
+        .{
+            .v1 = E.make("tm_us", .INT64, .TIME_MICROS, null, ""),
+            .v2 = E.make("tm_us", .INT64, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, ""),
+            .want = .{ .time = .{ .unit = 1, .utc = true } },
+        },
+        .{
+            .v1 = E.make("tm_ms", .INT32, .TIME_MILLIS, null, ""),
+            .v2 = E.make("tm_ms", .INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, ""),
+            .want = .{ .time = .{ .unit = 0, .utc = true } },
+        },
+        .{
+            .v1 = E.make("u32", .INT32, .UINT_32, null, ""),
+            .v2 = E.make("u32", .INT32, null, .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } }, ""),
+            .want = .{ .int = .u32 },
+        },
+        .{
+            .v1 = E.make("u8", .INT32, .UINT_8, null, ""),
+            .v2 = E.make("u8", .INT32, null, .{ .INTEGER = .{ .bitWidth = 8, .isSigned = false } }, ""),
+            .want = .{ .int = .u8 },
+        },
+        .{
+            .v1 = E.make("u64", .INT64, .UINT_64, null, ""),
+            .v2 = E.make("u64", .INT64, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } }, ""),
+            .want = .{ .int = .u64 },
+        },
+        .{
+            .v1 = E.make("js", .BYTE_ARRAY, .JSON, null, ""),
+            .v2 = E.make("js", .BYTE_ARRAY, null, .{ .JSON = .{} }, ""),
+            .want = .{ .other = "BYTE_ARRAY/JSON" },
+        },
+        .{
+            .v1 = E.make("bs", .BYTE_ARRAY, .BSON, null, ""),
+            .v2 = E.make("bs", .BYTE_ARRAY, null, .{ .BSON = .{} }, ""),
+            .want = .{ .other = "BYTE_ARRAY/BSON" },
+        },
+        .{
+            .v1 = E.make("en", .BYTE_ARRAY, .ENUM, null, ""),
+            .v2 = E.make("en", .BYTE_ARRAY, null, .{ .ENUM = .{} }, ""),
+            .want = .{ .other = "BYTE_ARRAY/ENUM" },
+        },
+        .{
+            .v1 = E.make("dt", .INT32, .DATE, null, ""),
+            .v2 = E.make("dt", .INT32, null, .{ .DATE = .{} }, ""),
+            .want = .date,
+        },
+        .{
+            .v1 = E.make("s", .BYTE_ARRAY, .UTF8, null, ""),
+            .v2 = E.make("s", .BYTE_ARRAY, null, .{ .STRING = .{} }, ""),
+            .want = .string,
+        },
+    };
+    for (equivalent) |p| {
+        const c1 = try ColType.fromElement(a, p.v1);
+        const c2 = try ColType.fromElement(a, p.v2);
+        try T.expect(c1.eql(p.want));
+        try T.expect(c2.eql(p.want));
+        try T.expect(c1.eql(c2));
+    }
+
+    // Legacy TIMESTAMP/TIME are UTC-adjusted; local logical types must NOT match them.
+    const ts_v1_utc = try ColType.fromElement(a, E.make("t", .INT64, .TIMESTAMP_MICROS, null, ""));
+    const ts_v2_loc = try ColType.fromElement(a, E.make("t", .INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } }, ""));
+    try T.expect(!ts_v1_utc.eql(ts_v2_loc));
+
+    const tm_v1_utc = try ColType.fromElement(a, E.make("t", .INT64, .TIME_MICROS, null, ""));
+    const tm_v2_loc = try ColType.fromElement(a, E.make("t", .INT64, null, .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } }, ""));
+    try T.expect(!tm_v1_utc.eql(tm_v2_loc));
+
+    // LogicalType takes precedence over legacy ConvertedType (as DuckDB writes local TIMESTAMP with ConvertedType.TIMESTAMP_MICROS).
+    const duckdb_local_ts = try ColType.fromElement(a, E.make("t", .INT64, .TIMESTAMP_MICROS, .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } }, ""));
+    try T.expect(duckdb_local_ts.eql(ts_v2_loc));
+    try T.expect(!duckdb_local_ts.eql(ts_v1_utc));
+
+    // UNKNOWN preserves raw bytes and fallback ConvertedType.
+    const unk1 = try ColType.fromElement(a, E.make("x", .BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, "\x01\x02"));
+    const unk2 = try ColType.fromElement(a, E.make("x", .BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, "\x01\x03"));
+    try T.expect(!unk1.eql(unk2));
 }

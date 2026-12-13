@@ -16,7 +16,6 @@ const schema = zpq.core.schema;
 const metadata = zpq.core.parquet.metadata;
 const schema_tree = zpq.core.parquet.schema_tree;
 const column_mod = zpq.core.parquet.column;
-const decimal_mod = zpq.core.parquet.decimal;
 const core_memory = zpq.core.memory;
 const statistics = zpq.core.parquet.statistics;
 const consumer = zpq.core.consumer;
@@ -96,7 +95,7 @@ const FooterProvider = struct {
         for (tree.leaves, 0..) |leaf, ci| {
             if (leaf.path.len != 1 or leaf.max_rep > 0) continue;
             const elem = meta.getColumnSchema(leaf.path) orelse continue;
-            const col_type = try classifyLeaf(a, leaf, elem);
+            const col_type = try stage_plan.ColType.fromElement(a, elem);
             const non_null = leaf.repetition == .REQUIRED or meta.num_rows == 0 or allGroupsZeroNull(ci, &meta);
             const req_plain_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
                 leaf.logical_type == null and leaf.converted_type == null;
@@ -169,72 +168,6 @@ fn decodeSignedIntStat(phys: schema.Type, bytes: []const u8) ?i64 {
         .INT32 => if (bytes.len == 4) @as(i64, std.mem.readInt(i32, bytes[0..4], .little)) else null,
         .INT64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else null,
         else => null,
-    };
-}
-
-fn classifyLeaf(
-    a: std.mem.Allocator,
-    leaf: schema_tree.PrimitiveNode,
-    elem: schema.SchemaElement,
-) !stage_plan.ColType {
-    if (decimal_mod.kindFromSchema(&elem)) |dk| {
-        return .{ .decimal = .{ .precision = dk.precision, .scale = dk.scale } };
-    }
-    if (schema.isFloat16(elem)) return .float16;
-    if (leaf.type == .FLOAT) return .float32;
-    if (leaf.type == .DOUBLE) return .float64;
-    if (leaf.type == .BOOLEAN) return .bool_;
-    if (leaf.logical_type) |lt| switch (lt) {
-        .STRING => return .string,
-        .DATE => return .date,
-        .TIMESTAMP => |ts| {
-            const unit: u8 = switch (ts.unit) {
-                .MILLIS => 0,
-                .MICROS => 1,
-                .NANOS => 2,
-            };
-            return .{ .timestamp = .{ .unit = unit, .utc = ts.isAdjustedToUTC } };
-        },
-        .INTEGER => |it| {
-            if (leaf.type != .INT32 and leaf.type != .INT64) {
-                return .{ .other = try std.fmt.allocPrint(a, "{s}", .{@tagName(leaf.type)}) };
-            }
-            const width: stage_plan.IntWidth = switch (it.bitWidth) {
-                8 => if (it.isSigned) .i8 else .u8,
-                16 => if (it.isSigned) .i16 else .u16,
-                32 => if (it.isSigned) .i32 else .u32,
-                64 => if (it.isSigned) .i64 else .u64,
-                else => return .{ .other = try std.fmt.allocPrint(
-                    a,
-                    "int_{d}_{s}",
-                    .{ it.bitWidth, if (it.isSigned) "s" else "u" },
-                ) },
-            };
-            return .{ .int = width };
-        },
-        else => return .{ .other = try std.fmt.allocPrint(a, "logical:{s}", .{@tagName(lt)}) },
-    };
-    if (leaf.converted_type) |ct| switch (ct) {
-        .UTF8 => return .string,
-        .DATE => return .date,
-        .TIMESTAMP_MILLIS => return .{ .timestamp = .{ .unit = 0, .utc = true } },
-        .TIMESTAMP_MICROS => return .{ .timestamp = .{ .unit = 1, .utc = true } },
-        .INT_8 => return .{ .int = .i8 },
-        .INT_16 => return .{ .int = .i16 },
-        .INT_32 => return .{ .int = .i32 },
-        .INT_64 => return .{ .int = .i64 },
-        .UINT_8 => return .{ .int = .u8 },
-        .UINT_16 => return .{ .int = .u16 },
-        .UINT_32 => return .{ .int = .u32 },
-        .UINT_64 => return .{ .int = .u64 },
-        else => return .{ .other = try std.fmt.allocPrint(a, "conv:{s}", .{@tagName(ct)}) },
-    };
-    return switch (leaf.type) {
-        .INT32 => .{ .int = .i32 },
-        .INT64 => .{ .int = .i64 },
-        // Bytes with no STRING annotation: a set operation will not union them with a string (P2-7).
-        .BYTE_ARRAY => .{ .other = "BYTE_ARRAY" },
-        else => .{ .other = try std.fmt.allocPrint(a, "{s}", .{@tagName(leaf.type)}) },
     };
 }
 

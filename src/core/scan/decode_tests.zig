@@ -2309,3 +2309,149 @@ test "packed composite count survives releasing windows and late dictionary refu
         }
     };
 }
+
+test "minmax_zero_byte_tie: BINARY zero-byte ties match across -j and RG layouts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const rg_pairs = [_][2][]const u8{
+        .{ "a", "a\x00" },
+        .{ "a\x00", "a" },
+    };
+    for (rg_pairs) |pair| {
+        var sink: streaming.MemorySink = .{ .arena = a };
+        const cols = [_]expr_agg.OutputCol{.{
+            .name = "s",
+            .parquet_type = .BYTE_ARRAY,
+            .nullable = false,
+            .col = .{ .string = .{ .values = &pair } },
+        }};
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, pair.len, .UNCOMPRESSED, .{}, .{ .dictionary_bloom = false });
+        const inputs = [_]Input{.{ .name = "tie_single.parquet", .bytes = sink.buffer.items }};
+        for ([_]usize{ 1, 4, 16 }) |j| {
+            var res = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &inputs,
+                .aggregate = "min(s) AS mn, max(s) AS mx",
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+            });
+            defer res.deinit(testing.allocator);
+            try testing.expectEqualSlices(u8, "a", res.output.aggs[0].value.s);
+            try testing.expectEqualSlices(u8, "a\x00", res.output.aggs[1].value.s);
+        }
+    }
+
+    var multi_sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, multi_sink.sink());
+    defer file.deinit();
+    for (rg_pairs) |pair| {
+        const cols = [_]expr_agg.OutputCol{.{
+            .name = "s",
+            .parquet_type = .BYTE_ARRAY,
+            .nullable = false,
+            .col = .{ .string = .{ .values = &pair } },
+        }};
+        try file.append(&cols, pair.len, .UNCOMPRESSED, .{}, .{ .dictionary_bloom = false });
+    }
+    _ = try file.finish(&.{.{
+        .name = "s",
+        .parquet_type = .BYTE_ARRAY,
+        .nullable = false,
+        .col = .{ .string = .{ .values = &.{} } },
+    }});
+    const multi_inputs = [_]Input{.{ .name = "tie_multi.parquet", .bytes = multi_sink.buffer.items }};
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &multi_inputs,
+            .aggregate = "min(s) AS mn, max(s) AS mx",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, "a", res.output.aggs[0].value.s);
+        try testing.expectEqualSlices(u8, "a\x00", res.output.aggs[1].value.s);
+    }
+}
+
+test "streamed string min/max keeps ledger peak well below whole-column size and matches across -j" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rows: usize = 65_536;
+    const vals = try a.alloc([]const u8, n_rows);
+    const defs = try a.alloc(u32, n_rows);
+    const p48 = "https://example.com/catalog/section/0123456789ab";
+    var min_buf: [64]u8 = undefined;
+    var max_buf: [64]u8 = undefined;
+    @memcpy(min_buf[0..p48.len], p48);
+    @memset(min_buf[p48.len..], '0');
+    @memcpy(max_buf[0..p48.len], p48);
+    @memset(max_buf[p48.len..], '9');
+    const pad_long = try a.alloc(u8, 200);
+    @memset(pad_long, 'm');
+
+    for (vals, defs, 0..) |*v, *d, i| {
+        if (i % 97 == 0) {
+            v.* = "";
+            d.* = 0;
+        } else {
+            d.* = 1;
+            v.* = switch (i) {
+                1 => "",
+                2 => "a",
+                3 => "a\x00",
+                4 => p48,
+                5 => p48[0..16],
+                6 => p48[0..32],
+                7 => &min_buf,
+                8 => "\x80hi",
+                9 => "\xffhi",
+                else => try std.fmt.allocPrint(a, "https://example.com/catalog/section/{d:0>12}/{s}", .{ i, pad_long }),
+            };
+        }
+    }
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    const cols = [_]expr_agg.OutputCol{.{
+        .name = "s",
+        .parquet_type = .BYTE_ARRAY,
+        .nullable = true,
+        .col = .{ .string = .{ .values = vals, .def_levels = defs, .max_def = 1 } },
+    }};
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, n_rows, .UNCOMPRESSED, .{}, .{ .dictionary_bloom = false });
+    const meta = try metadata.open(a, sink.buffer.items);
+    const cm = meta.row_groups.items[0].columns.items[0].meta_data.?;
+    try testing.expect(cm.dictionary_page_offset == null);
+    const col_uncomp: usize = @intCast(cm.total_uncompressed_size);
+    if (col_uncomp <= 12 * 1024 * 1024) {
+        std.debug.print("unexpected col_uncomp={d}\n", .{col_uncomp});
+        return error.TestUnexpectedResult;
+    }
+
+    const inputs = [_]Input{.{ .name = "stream_minmax.parquet", .bytes = sink.buffer.items }};
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        var budget: core_memory.SharedBudget = .{ .limit = 8 * 1024 * 1024 };
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &inputs,
+            .aggregate = "min(s) AS mn, max(s) AS mx",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .max_memory = 8 * 1024 * 1024,
+            .decode_limit = 4 * 1024 * 1024,
+            .ledger = &budget,
+            .charge_decode = true,
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, "", res.output.aggs[0].value.s);
+        try testing.expectEqualSlices(u8, "\xffhi", res.output.aggs[1].value.s);
+        const peak = budget.peak.load(.monotonic);
+        if (peak >= col_uncomp) {
+            std.debug.print("j={d} peak={d} col_uncomp={d}\n", .{ j, peak, col_uncomp });
+            return error.TestUnexpectedResult;
+        }
+    }
+}

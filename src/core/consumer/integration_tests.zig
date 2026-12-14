@@ -127,7 +127,7 @@ const releaseSlicePool = pool_module.releaseSlicePool;
 const scan_plan = @import("plan.zig");
 const payloadColumns = scan_plan.payloadColumns;
 const plainValueEncodings = scan_plan.plainValueEncodings;
-const hashOnlyByteArray = scan_plan.hashOnlyByteArray;
+const ephemeralByteArray = scan_plan.ephemeralByteArray;
 const streamByteArray = scan_plan.streamByteArray;
 const streamWindowRows = scan_plan.streamWindowRows;
 const GatedFilter = scan_plan.GatedFilter;
@@ -2455,7 +2455,7 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
             .result = if (func == .count_distinct) .i64 else .bytes,
         };
         with_payload.grouped.calls = &.{call};
-        try std.testing.expect(hashOnlyByteArray(with_payload, 0));
+        try std.testing.expect(ephemeralByteArray(with_payload, 0));
         try std.testing.expect(!streamByteArray(no_filter, with_payload, 0));
     }
 
@@ -2467,7 +2467,45 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
         .result = .bytes,
     };
     const scalar_min: AggTarget = .{ .scalar = .{ .calls = &.{min_call}, .accumulators = &.{} } };
+    try std.testing.expect(streamByteArray(no_filter, scalar_min, 0));
+
+    const max_call: expr_agg.AggCall = .{
+        .func = .max,
+        .arg = key,
+        .where = null,
+        .alias = "mx",
+        .result = .bytes,
+    };
+    const scalar_max: AggTarget = .{ .scalar = .{ .calls = &.{max_call}, .accumulators = &.{} } };
+    try std.testing.expect(streamByteArray(no_filter, scalar_max, 0));
+
+    // A dictionary-covered scalar min stays on the coded dictionary path; mixed fallback streams.
+    columns[0].meta_data.?.encodings = .{ .items = &enc_dict, .capacity = enc_dict.len, .pointer_stability = .{} };
     try std.testing.expect(!streamByteArray(no_filter, scalar_min, 0));
+    columns[0].meta_data.?.encodings = .{ .items = &enc_plain, .capacity = enc_plain.len, .pointer_stability = .{} };
+    columns[0].meta_data.?.dictionary_page_offset = 4;
+    columns[0].meta_data.?.data_page_offset = 64;
+    columns[0].meta_data.?.encoding_stats = .{ .items = &stats, .capacity = stats.len, .pointer_stability = .{} };
+    try std.testing.expect(streamByteArray(no_filter, scalar_min, 0));
+    columns[0].meta_data.?.encoding_stats = null;
+    columns[0].meta_data.?.dictionary_page_offset = null;
+    columns[0].meta_data.?.data_page_offset = 0;
+
+    // A per-aggregate FILTER or `arg2` mentioning the column prevents streaming.
+    var min_filtered = min_call;
+    min_filtered.where = filter;
+    const scalar_min_filtered: AggTarget = .{ .scalar = .{ .calls = &.{min_filtered}, .accumulators = &.{} } };
+    try std.testing.expect(!streamByteArray(no_filter, scalar_min_filtered, 0));
+    const arg_max_call: expr_agg.AggCall = .{
+        .func = .arg_max,
+        .arg = other,
+        .arg2 = key,
+        .where = null,
+        .alias = "am",
+        .result = .bytes,
+    };
+    const scalar_min_and_argmax: AggTarget = .{ .scalar = .{ .calls = &.{ min_call, arg_max_call }, .accumulators = &.{} } };
+    try std.testing.expect(!streamByteArray(no_filter, scalar_min_and_argmax, 0));
 
     var delta = columns[0].meta_data.?;
     delta.encodings = .{ .items = &enc_delta, .capacity = enc_delta.len, .pointer_stability = .{} };

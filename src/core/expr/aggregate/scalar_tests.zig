@@ -1650,3 +1650,78 @@ fn testSharedInteger(a: std.mem.Allocator) !void {
     ));
     try std.testing.expectEqualDeep(before, states);
 }
+
+test "minmax_zero_byte_tie: short zero-byte ties, 16/32/48-byte shared prefixes, and high bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const p16 = "0123456789abcdef";
+    const p32 = p16 ++ "ghijklmnopqrstuv";
+    const p48 = p32 ++ "wxyzABCDEFGHIJKL";
+
+    const cases = [_]struct { vals: []const []const u8, defs: ?[]const u32 = null, min: []const u8, max: []const u8 }{
+        .{ .vals = &.{ "a", "a\x00" }, .min = "a", .max = "a\x00" },
+        .{ .vals = &.{ "a\x00", "a" }, .min = "a", .max = "a\x00" },
+        .{ .vals = &.{ "", "\x00" }, .min = "", .max = "\x00" },
+        .{ .vals = &.{ "\x00", "" }, .min = "", .max = "\x00" },
+        .{ .vals = &.{ "a", "a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00x" }, .min = "a", .max = "a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00x" },
+        .{ .vals = &.{ p16 ++ "b", p16 ++ "a", p16 }, .min = p16, .max = p16 ++ "b" },
+        .{ .vals = &.{ p32 ++ "\x00", p32, p32 ++ "\x80" }, .min = p32, .max = p32 ++ "\x80" },
+        .{ .vals = &.{ p48 ++ "\xff", p48 ++ "\x80", p48 ++ "\x00", p48 }, .min = p48, .max = p48 ++ "\xff" },
+        .{ .vals = &.{ "\x80a", "\xffa", "\x7fa" }, .min = "\x7fa", .max = "\xffa" },
+        .{ .vals = &.{ "", "z", "\x00" }, .defs = &.{ 0, 1, 1 }, .min = "\x00", .max = "z" },
+    };
+
+    for (cases) |c| {
+        var sel = try filter_selection.SelectionVector.init(a, c.vals.len);
+        const col: filter_eval.Batch.Column = .{ .string = .{
+            .values = c.vals,
+            .def_levels = c.defs,
+            .max_def = if (c.defs != null) 1 else 0,
+        } };
+        var s_min: Accumulator = .{ .min_bytes = null };
+        try foldMinMaxBytes(a, true, &s_min, col, &sel);
+        try testing.expectEqualSlices(u8, c.min, s_min.min_bytes.?);
+
+        var s_max: Accumulator = .{ .max_bytes = null };
+        try foldMinMaxBytes(a, false, &s_max, col, &sel);
+        try testing.expectEqualSlices(u8, c.max, s_max.max_bytes.?);
+    }
+
+    // Seeded long-prefix randomized comparison against std.mem.order up to 72 bytes.
+    var prng = std.Random.DefaultPrng.init(0x5eed16);
+    const r = prng.random();
+    const alphabet = [_]u8{ 0, 1, 'a', 'b', 0x80, 0xff };
+    const prefix_lens = [_]usize{ 0, 16, 32, 48 };
+    for (0..120) |_| {
+        const n = r.uintLessThan(usize, 200) + 1;
+        const vals = try a.alloc([]const u8, n);
+        const defs = try a.alloc(u32, n);
+        const shared = prefix_lens[r.uintLessThan(usize, prefix_lens.len)];
+        for (vals, defs) |*v, *d| {
+            const len = r.uintLessThan(usize, 73);
+            const buf = try a.alloc(u8, len);
+            for (buf, 0..) |*ch, k| {
+                ch.* = if (k < shared and r.uintLessThan(u8, 6) != 0) 'a' else alphabet[r.uintLessThan(usize, alphabet.len)];
+            }
+            v.* = buf;
+            d.* = @intFromBool(r.uintLessThan(u8, 5) != 0);
+        }
+        var sel = try filter_selection.SelectionVector.init(a, n);
+        for (0..n) |i| if (r.uintLessThan(u8, 3) == 0) sel.set(i, false);
+        const col: filter_eval.Batch.Column = .{ .string = .{ .values = vals, .def_levels = defs, .max_def = 1 } };
+        inline for (.{ true, false }) |is_min| {
+            var want: ?[]const u8 = null;
+            for (vals, defs, 0..) |v, d, i| {
+                if (!sel.isActive(i) or d != 1) continue;
+                const ord = if (want) |w| std.mem.order(u8, v, w) else .lt;
+                if (want == null or (is_min and ord == .lt) or (!is_min and ord == .gt)) want = v;
+            }
+            var state: Accumulator = if (is_min) .{ .min_bytes = null } else .{ .max_bytes = null };
+            try foldMinMaxBytes(a, is_min, &state, col, &sel);
+            const got = if (is_min) state.min_bytes else state.max_bytes;
+            if (want) |w| try testing.expectEqualSlices(u8, w, got.?) else try testing.expect(got == null);
+        }
+    }
+}

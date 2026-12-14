@@ -992,8 +992,8 @@ fn foldDistinct(
 /// a slice borrowed from the per-RG decode arena, so when it beats the
 /// accumulator's running winner we dup it into `persist` (freeing the prior
 /// owned copy). Rows compare first on their leading 16 bytes as one big-endian
-/// integer: a strictly lesser (greater) prefix decides it, and only an equal
-/// prefix pays the byte-by-byte compare, which mispredicted on every row.
+/// integer: a strictly lesser (greater) prefix decides it, and ties continue in
+/// 16-byte big-endian words before settling the tail with `std.mem.order`.
 /// (8 bytes left too many ties: keys like `category_0010` share 9.)
 pub fn foldMinMaxBytes(
     persist: std.mem.Allocator,
@@ -1029,7 +1029,7 @@ pub fn foldMinMaxBytesWithCharge(
             if (batch_winner) |win| {
                 if (if (is_min) vp > wp else vp < wp) continue;
                 if (vp == wp) {
-                    const ord = std.mem.order(u8, v, win);
+                    const ord = orderAfterPrefix16(v, win);
                     if (!((is_min and ord == .lt) or (!is_min and ord == .gt))) continue;
                 }
             }
@@ -1044,6 +1044,21 @@ pub fn foldMinMaxBytesWithCharge(
         else => unreachable,
     };
     try @import("accumulator.zig").considerWinnerWithCharge(persist, is_min, slot, cand, charge);
+}
+
+/// Byte order of `a` and `b` when `prefix16(a) == prefix16(b)`. Continues in 16-byte big-endian words while
+/// both slices have a full word left, then settles what remains with `std.mem.order` so zero-padded ties
+/// (`"a"` vs `"a\x00"`) compare by length.
+inline fn orderAfterPrefix16(a: []const u8, b: []const u8) std.math.Order {
+    const common = @min(a.len, b.len);
+    if (common < 16) return std.math.order(a.len, b.len);
+    var off: usize = 16;
+    while (off + 16 <= common) : (off += 16) {
+        const av = std.mem.readInt(u128, a[off..][0..16], .big);
+        const bv = std.mem.readInt(u128, b[off..][0..16], .big);
+        if (av != bv) return if (av < bv) .lt else .gt;
+    }
+    return std.mem.order(u8, a[off..], b[off..]);
 }
 
 /// The first 16 bytes of `s` as a big-endian integer, zero-padded: a strictly lesser prefix means a strictly lesser

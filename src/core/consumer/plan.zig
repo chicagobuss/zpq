@@ -207,17 +207,35 @@ fn bareColumn(e: expr_ast.Expr, ci: usize) bool {
     return e == .col_ref and e.col_ref.col_idx == ci;
 }
 
-/// The column is hashed and not kept as a value: a bare GROUP BY key, or `count(DISTINCT col)`, and neither
-/// a record projection nor any other aggregate.
-pub fn hashOnlyByteArray(target: AggTarget, ci: usize) bool {
+fn keepsNoBatchBytes(func: @FieldType(expr_agg.AggCall, "func")) bool {
+    return switch (func) {
+        .count_distinct, .min, .max => true,
+        else => false,
+    };
+}
+
+fn scalarMinMax(target: AggTarget, ci: usize) bool {
+    if (target != .scalar) return false;
+    for (target.scalar.calls) |call| {
+        if (call.func != .min and call.func != .max) continue;
+        if (call.arg) |arg| if (bareColumn(arg, ci)) return true;
+    }
+    return false;
+}
+
+/// The column's bytes need not outlive the batch: a bare GROUP BY key, or scalar `count(DISTINCT col)`, `min(col)`
+/// or `max(col)` (grouped `count(DISTINCT col)` too), with neither a record projection, `arg2`, per-aggregate FILTER
+/// nor any other aggregate on it.
+pub fn ephemeralByteArray(target: AggTarget, ci: usize) bool {
     switch (target) {
         .scalar => |s| {
             var saw = false;
             for (s.calls) |call| {
                 if (call.where) |w| if (filterMentions(w, ci)) return false;
+                if (call.arg2) |arg2| if (plan_facts.mentions(arg2, ci)) return false;
                 if (call.arg) |arg| {
                     if (plan_facts.mentions(arg, ci)) {
-                        if (call.func != .count_distinct or !bareColumn(arg, ci)) return false;
+                        if (!bareColumn(arg, ci) or !keepsNoBatchBytes(call.func)) return false;
                         saw = true;
                     }
                 }
@@ -235,6 +253,7 @@ pub fn hashOnlyByteArray(target: AggTarget, ci: usize) bool {
             }
             for (g.calls) |call| {
                 if (call.where) |w| if (filterMentions(w, ci)) return false;
+                if (call.arg2) |arg2| if (plan_facts.mentions(arg2, ci)) return false;
                 if (call.arg) |arg| {
                     if (plan_facts.mentions(arg, ci)) {
                         if (call.func != .count_distinct or !bareColumn(arg, ci)) return false;
@@ -337,7 +356,7 @@ pub fn fusion(in: AggRowGroup, target: AggTarget, ci: usize) ?Fusion {
     return .{ .like = like, .shared = true };
 }
 
-/// Filter-only or hash-only flat BYTE_ARRAY: the scan reads it a cache-sized window at a time instead of
+/// Filter-only or ephemeral flat BYTE_ARRAY: the scan reads it a cache-sized window at a time instead of
 /// decompressing the chunk into the row-group region.
 pub fn streamByteArray(in: AggRowGroup, target: AggTarget, ci: usize) bool {
     if (ci >= in.read.len or !in.read[ci] or ci >= in.rg.columns.items.len) return false;
@@ -361,7 +380,12 @@ pub fn streamByteArray(in: AggRowGroup, target: AggTarget, ci: usize) bool {
     // A complete dictionary already keeps hashed keys compact. Forcing it into string windows discards the
     // coded fold (including dense lanes) and repeatedly allocates expanded values. Mixed/PLAIN chunks still stream.
     if (target.codedKey(ci) and cacheDictionary(in, ci) != null) return false;
-    return hashOnlyByteArray(target, ci);
+    // A dictionary-covered chunk already folds scalar min/max over its dictionary entries without expanding
+    // row strings (`decodeAggColumnHist` / `updateOneCoded`). Mixed/PLAIN chunks still stream.
+    if (scalarMinMax(target, ci) and
+        (@import("../filter/membership.zig").dictionaryCoversChunk(&cm) or cacheDictionary(in, ci) != null))
+        return false;
+    return ephemeralByteArray(target, ci);
 }
 
 /// Rows of the widest streamed string that fit in one worker's L2. `maxInt` when nothing streams, so the

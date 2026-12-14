@@ -63,7 +63,6 @@ const scan_plan = @import("plan.zig");
 const payloadColumns = scan_plan.payloadColumns;
 const adviseGated = scan_plan.adviseGated;
 const plainValueEncodings = scan_plan.plainValueEncodings;
-const hashOnlyByteArray = scan_plan.hashOnlyByteArray;
 const streamByteArray = scan_plan.streamByteArray;
 const streamWindowRows = scan_plan.streamWindowRows;
 const fusion = scan_plan.fusion;

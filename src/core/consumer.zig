@@ -166,7 +166,6 @@ pub const releaseSlicePool = pool_module.releaseSlicePool;
 const scan_plan = @import("consumer/plan.zig");
 const payloadColumns = scan_plan.payloadColumns;
 const plainValueEncodings = scan_plan.plainValueEncodings;
-const hashOnlyByteArray = scan_plan.hashOnlyByteArray;
 const streamByteArray = scan_plan.streamByteArray;
 const streamWindowRows = scan_plan.streamWindowRows;
 const GatedFilter = scan_plan.GatedFilter;

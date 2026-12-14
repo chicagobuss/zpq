@@ -244,14 +244,21 @@ const Hash = struct {
 /// number is its key in the integer structures above, so a string key probes, chains and fills as an integer one.
 const Strings = struct {
     values: []const []const u8,
-    /// Open addressing by the bytes' hash (`Firsts`): a number, or `EMPTY`.
+    /// Each shard's open addressing by the bytes' hash (`Firsts`), side by side: a number, or `EMPTY`.
     table: []u32,
+    /// A string's shard is its hash's top bits (`shift` off), its home in the shard the low bits.
+    shards: []const Shard,
+    shift: u7 = 64,
+
+    const Shard = struct { at: usize, mask: usize };
 
     fn number(s: *const Strings, v: []const u8) ?u32 {
-        const mask = s.table.len - 1;
-        var i: usize = @intCast(std.hash.Wyhash.hash(0, v) & mask);
-        while (s.table[i] != EMPTY) : (i = (i + 1) & mask) {
-            if (std.mem.eql(u8, s.values[s.table[i]], v)) return s.table[i];
+        const h = std.hash.Wyhash.hash(0, v);
+        const shard = s.shards[@intCast(std.math.shr(u64, h, s.shift))];
+        var i: usize = @intCast(h & shard.mask);
+        while (s.table[shard.at + i] != EMPTY) : (i = (i + 1) & shard.mask) {
+            const n = s.table[shard.at + i];
+            if (std.mem.eql(u8, s.values[n], v)) return n;
         }
         return null;
     }
@@ -764,6 +771,8 @@ pub const Spec = struct {
     bloom: enum { auto, on, off } = .auto,
     /// Time the build's phases on stderr (`Tuning.join_trace`).
     trace: bool = false,
+    /// The shards a string key's numbering splits into (`Numbering`), forced for tests; null sizes them by the cache.
+    string_shards: ?usize = null,
     /// Where the Bloom filter is drawn: exactly its bytes, freed with the build. An arena's next block grows with
     /// what it already holds, so a small filter there could draw a block many times its size. Null draws on `a`.
     exact: ?std.mem.Allocator = null,
@@ -779,7 +788,7 @@ const Part = struct {
     /// A row the build's filter kept had a NULL key: `NOT IN` is then UNKNOWN for every probe row.
     null_key: bool = false,
     /// A numbered key's columns over the survivors, until they pack into `keys` (`packKeys`): an integer column's
-    /// values, or a string column's local dictionary and then its numbers.
+    /// values, or a string column's local dictionary, its codes mapped to numbers (`numberStrings`).
     key_cols: []KeyValues = &.{},
     local: []Local = &.{},
     lo: i64 = std.math.maxInt(i64),
@@ -1324,24 +1333,25 @@ fn unify(comptime T: type, c: *Ctx, p: usize) !Unified {
     return .{ .values = @unionInit(Dict, tag, try dict.toOwnedSlice(gpa)), .owned = true, .bytes = bytes };
 }
 
-/// String key column `col`'s values over every part, numbered into `a` (the build's), and each part's survivors as
-/// those numbers.
-fn numberStrings(a: std.mem.Allocator, c: *Ctx, col: usize) !Strings {
+/// String key column `col`'s values over every part, numbered into `a` (the build's), and each entry's number, which
+/// the parts' string locals map their codes to (`Local.global`) until the caller frees it.
+fn numberStrings(a: std.mem.Allocator, c: *Ctx, col: usize) !struct { Strings, []u32 } {
     var n: Numbering = .{ .c = c, .col = col };
     defer n.deinit();
     try n.run(a);
-    for (c.parts) |*part| {
-        const kv = &part.key_cols[col];
-        kv.ints = try c.gpa.alloc(i64, kv.strings.codes.len());
-        for (kv.ints, 0..) |*number, row| number.* = kv.strings.globalOf(row);
-    }
-    return .{ .values = n.values, .table = n.table };
+    if (c.spec.trace) std.debug.print("join build: strings {d} entries, {d} distinct, {d} shards, {d} workers\n", .{
+        if (c.parts.len == 1) n.dict(0).len else n.first.len, n.values.len, n.kept.len, n.workers,
+    });
+    defer n.numbers = &.{};
+    return .{ .{ .values = n.values, .table = n.table, .shards = n.kept, .shift = n.shift }, n.numbers };
 }
 
 /// A string key column being numbered (`numberStrings`). Its entries are the parts' local dictionaries end to end, and
-/// four passes number them: hash each entry; find each one's first appearance; number the first appearances in
-/// (row group, entry) order; give every other entry its first appearance's number. A pass writes only what it owns (a
-/// part's entries, the table of firsts) and reads only what earlier passes wrote: no number is read before it is final.
+/// four passes number them: hash each entry (by part); find each one's first appearance (by shard); number the first
+/// appearances in (row group, entry) order (by part, from running totals); give every other entry its first
+/// appearance's number (by part) and each shard's table its numbers. A pass writes only what it owns and reads only
+/// what earlier passes wrote, so finding equal strings runs on any number of workers and no number is read before it
+/// is final.
 const Numbering = struct {
     c: *Ctx,
     col: usize,
@@ -1353,10 +1363,15 @@ const Numbering = struct {
     hashes: []u64 = &.{},
     first: []u32 = &.{},
     numbers: []u32 = &.{},
-    firsts: Firsts = .{},
+    /// An entry's shard is its hash's top bits (`shift` off). `groups` of shards each take a worker in pass 2.
+    shards: []Firsts = &.{},
+    shift: u7 = 64,
+    groups: usize = 1,
+    workers: usize = 1,
     values: [][]const u8 = &.{},
     blob: []u8 = &.{},
     table: []u32 = &.{},
+    kept: []Strings.Shard = &.{},
 
     fn run(n: *Numbering, a: std.mem.Allocator) !void {
         const parts = n.c.parts.len;
@@ -1366,30 +1381,47 @@ const Numbering = struct {
         n.starts[0] = 0;
         for (0..parts) |p| n.starts[p + 1] = std.math.add(u32, n.starts[p], std.math.cast(u32, n.dict(p).len) orelse
             return error.JoinKeyRange) catch return error.JoinKeyRange;
-        n.hashes = try gpa.alloc(u64, n.starts[parts]);
-        n.first = try gpa.alloc(u32, n.starts[parts]);
-        for (0..parts) |p| n.hash(p);
-        n.firsts.slots = try gpa.alloc(u32, 16);
-        @memset(n.firsts.slots, EMPTY);
-        for (0..parts) |p| try n.findFirsts(p);
+        const entries = n.starts[parts];
+        // Shards so that each table of firsts, at most two slots an entry, fits a worker's L2: a function of the
+        // entries and the cache, never of `-j`, as the tables' sizes, and so the build's memory, follow from it.
+        const want = n.c.spec.string_shards orelse 1 + @as(usize, entries) * 8 / hw.l2BytesPerWorkerOrDefault();
+        const shards = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(want, 1, max_workers));
+        n.shift = 64 - @as(u7, std.math.log2_int(usize, shards));
+        n.workers = if (shards == 1) 1 else @min(n.c.spec.threads, max_workers);
+        n.groups = @min(shards, n.workers);
+        n.shards = try gpa.alloc(Firsts, shards);
+        @memset(n.shards, .{});
+        for (n.shards) |*t| {
+            t.slots = try gpa.alloc(u32, 16);
+            @memset(t.slots, EMPTY);
+        }
+        n.hashes = try gpa.alloc(u64, entries);
+        n.first = try gpa.alloc(u32, entries);
+        try parallel(parts, n.workers, n, hash);
+        try parallel(n.groups, n.workers, n, findFirsts);
         gpa.free(n.hashes);
         n.hashes = &.{};
-        n.numbers = try gpa.alloc(u32, n.starts[parts]);
+        n.numbers = try gpa.alloc(u32, entries);
         n.number_at = try gpa.alloc(u32, parts + 1);
         n.byte_at = try gpa.alloc(usize, parts + 1);
         n.number_at[0] = 0;
         n.byte_at[0] = 0;
-        for (0..parts) |p| n.count(p);
+        try parallel(parts, n.workers, n, count);
         for (1..parts + 1) |p| {
             n.number_at[p] += n.number_at[p - 1];
             n.byte_at[p] += n.byte_at[p - 1];
         }
         n.values = try a.alloc([]const u8, n.number_at[parts]);
         n.blob = try a.alloc(u8, n.byte_at[parts]);
-        n.table = try a.alloc(u32, n.firsts.slots.len);
-        for (0..parts) |p| n.number(p);
-        for (0..parts) |p| n.resolve(p);
-        for (n.firsts.slots, n.table) |f, *slot| slot.* = if (f == EMPTY) EMPTY else n.numbers[f];
+        n.kept = try a.alloc(Strings.Shard, shards);
+        var slots: usize = 0;
+        for (n.shards, n.kept) |t, *k| {
+            k.* = .{ .at = slots, .mask = t.slots.len - 1 };
+            slots += t.slots.len;
+        }
+        n.table = try a.alloc(u32, slots);
+        try parallel(parts, n.workers, n, number);
+        try parallel(parts + shards, n.workers, n, finish);
         for (n.c.parts, 0..) |*part, p| part.key_cols[n.col].strings.global = n.numbers[n.starts[p]..n.starts[p + 1]];
     }
 
@@ -1402,6 +1434,8 @@ const Numbering = struct {
         n.values = try a.alloc([]const u8, d.len);
         n.blob = try a.alloc(u8, bytes);
         n.table = try a.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(16, d.len * 2)));
+        n.kept = try a.alloc(Strings.Shard, 1);
+        n.kept[0] = .{ .at = 0, .mask = n.table.len - 1 };
         @memset(n.table, EMPTY);
         var at: usize = 0;
         for (d, n.values, 0..) |v, *out, i| {
@@ -1413,10 +1447,9 @@ const Numbering = struct {
     }
 
     fn deinit(n: *Numbering) void {
-        if (n.numbers.len != 0) for (n.c.parts) |*part| {
-            part.key_cols[n.col].strings.global = &.{};
-        };
-        for ([_][]u32{ n.starts, n.number_at, n.first, n.numbers, n.firsts.slots }) |s| n.c.gpa.free(s);
+        for (n.shards) |t| n.c.gpa.free(t.slots);
+        n.c.gpa.free(n.shards);
+        for ([_][]u32{ n.starts, n.number_at, n.first, n.numbers }) |s| n.c.gpa.free(s);
         n.c.gpa.free(n.byte_at);
         n.c.gpa.free(n.hashes);
     }
@@ -1436,17 +1469,22 @@ const Numbering = struct {
     }
 
     /// Pass 1: part `p`'s entries' hashes.
-    fn hash(n: *Numbering, p: usize) void {
+    fn hash(n: *Numbering, _: usize, p: usize) !void {
         for (n.dict(p), n.hashes[n.starts[p]..n.starts[p + 1]]) |v, *h| h.* = std.hash.Wyhash.hash(0, v);
     }
 
-    /// Pass 2: each of part `p`'s entries' first appearance, the parts before it walked already.
-    fn findFirsts(n: *Numbering, p: usize) !void {
-        for (n.dict(p), n.starts[p]..) |v, i| n.first[i] = try n.firsts.find(n, @intCast(i), v);
+    /// Pass 2: the first appearance of each entry in group `g`'s shards, walking every entry in order.
+    fn findFirsts(n: *Numbering, _: usize, g: usize) !void {
+        const lo = g * n.shards.len / n.groups;
+        const hi = (g + 1) * n.shards.len / n.groups;
+        for (0..n.c.parts.len) |p| for (n.dict(p), n.starts[p]..) |v, i| {
+            const shard: usize = @intCast(std.math.shr(u64, n.hashes[i], n.shift));
+            if (shard >= lo and shard < hi) n.first[i] = try n.shards[shard].find(n, @intCast(i), v);
+        };
     }
 
     /// Pass 3, before the running totals: part `p`'s first appearances and their bytes, counted.
-    fn count(n: *Numbering, p: usize) void {
+    fn count(n: *Numbering, _: usize, p: usize) !void {
         n.number_at[p + 1] = 0;
         n.byte_at[p + 1] = 0;
         for (n.dict(p), n.first[n.starts[p]..n.starts[p + 1]], n.starts[p]..) |v, f, i| if (f == i) {
@@ -1456,7 +1494,7 @@ const Numbering = struct {
     }
 
     /// Pass 3: part `p`'s first appearances numbered from where the parts before it end, their bytes into the blob.
-    fn number(n: *Numbering, p: usize) void {
+    fn number(n: *Numbering, _: usize, p: usize) !void {
         var next = n.number_at[p];
         var at = n.byte_at[p];
         for (n.dict(p), n.first[n.starts[p]..n.starts[p + 1]], n.starts[p]..) |v, f, i| if (f == i) {
@@ -1468,11 +1506,18 @@ const Numbering = struct {
         };
     }
 
-    /// Pass 4: part `p`'s other entries take their first appearance's number, which pass 3 wrote, maybe in another part.
-    fn resolve(n: *Numbering, p: usize) void {
-        for (n.first[n.starts[p]..n.starts[p + 1]], n.starts[p]..) |f, i| if (f != i) {
-            n.numbers[i] = n.numbers[f];
-        };
+    /// Pass 4, item `k`: a part's other entries take their first appearance's number, which pass 3 wrote, maybe in
+    /// another part; or a shard's table of firsts becomes its part of `table`, each first replaced by its number.
+    fn finish(n: *Numbering, _: usize, k: usize) !void {
+        if (k < n.c.parts.len) {
+            for (n.first[n.starts[k]..n.starts[k + 1]], n.starts[k]..) |f, i| if (f != i) {
+                n.numbers[i] = n.numbers[f];
+            };
+        } else {
+            const t = n.shards[k - n.c.parts.len];
+            for (t.slots, n.table[n.kept[k - n.c.parts.len].at..][0..t.slots.len]) |f, *slot|
+                slot.* = if (f == EMPTY) EMPTY else n.numbers[f];
+        }
     }
 };
 
@@ -1513,11 +1558,18 @@ const Firsts = struct {
 /// structure sees. Ranges whose product does not fit 63 bits refuse.
 fn packKeys(a: std.mem.Allocator, c: *Ctx, domains: []const KeyDomain) ![]const KeyColumn {
     const cols = try a.alloc(KeyColumn, domains.len);
+    // Each string column's numbers, which its parts' locals map their codes to until the keys are packed.
+    const numbers = try c.gpa.alloc([]u32, domains.len);
+    @memset(numbers, &.{});
+    defer {
+        for (numbers) |x| c.gpa.free(x);
+        c.gpa.free(numbers);
+    }
     var weight: u64 = 1;
     for (cols, domains, 0..) |*kc, domain, i| {
         kc.* = .{ .domain = domain, .weight = weight };
         if (domain.text()) {
-            kc.strings = try numberStrings(a, c, i);
+            kc.strings, numbers[i] = try numberStrings(a, c, i);
             kc.span = kc.strings.?.values.len;
         } else {
             var lo: i64 = std.math.maxInt(i64);
@@ -1545,10 +1597,12 @@ const PackPart = struct {
 
     fn run(self: @This(), _: usize, i: usize) !void {
         const part = &self.c.parts[i];
-        const keys = try self.c.gpa.alloc(i64, part.key_cols[0].ints.len);
+        const kv0 = part.key_cols[0];
+        const keys = try self.c.gpa.alloc(i64, if (self.cols[0].strings != null) kv0.strings.codes.len() else kv0.ints.len);
         defer self.c.gpa.free(keys);
         @memset(keys, 0);
-        for (self.cols, part.key_cols) |kc, kv| for (keys, kv.ints) |*k, v| {
+        for (self.cols, part.key_cols) |kc, kv| for (keys, 0..) |*k, r| {
+            const v: i64 = if (kc.strings != null) kv.strings.globalOf(r) else kv.ints[r];
             k.* += @intCast(@as(u64, @bitCast(v -% kc.lo)) * kc.weight);
         };
         for (keys) |k| {
@@ -2752,7 +2806,7 @@ test "a composite key packs its columns' places; a NULL, a value out of range or
     // The build's keys (10, "a"), (12, "b") and (14, "c"): an integer in [10, 15) weighing 1, a string weighing 5.
     const values = [_][]const u8{ "a", "b", "c" };
     var table: [16]u32 = @splat(EMPTY);
-    const strings: Strings = .{ .values = &values, .table = &table };
+    const strings: Strings = .{ .values = &values, .table = &table, .shards = &.{.{ .at = 0, .mask = 15 }} };
     for (values, 0..) |v, n| table[freeSlot(&table, std.hash.Wyhash.hash(0, v))] = @intCast(n);
     const cols = [_]KeyColumn{
         .{ .domain = .signed, .lo = 10, .span = 5 },
@@ -3123,7 +3177,12 @@ test "a hash built on any number of threads numbers its keys in (row group, row)
 
 /// Test parts for `numberStrings`: each row's string a `pool` index, each part's local dictionary in first-appearance
 /// order as `localDict` makes it. The codes are `gpa`'s (`Part.freeLarge`), the rest `aa`'s.
-fn testStringParts(gpa: std.mem.Allocator, aa: std.mem.Allocator, pool: []const []const u8, rows: []const []const u32) ![]Part {
+fn testStringParts(
+    gpa: std.mem.Allocator,
+    aa: std.mem.Allocator,
+    pool: []const []const u8,
+    rows: []const []const u32,
+) ![]Part {
     const parts = try aa.alloc(Part, rows.len);
     for (parts, rows) |*p, picks| {
         p.* = .{};
@@ -3144,7 +3203,7 @@ fn testStringParts(gpa: std.mem.Allocator, aa: std.mem.Allocator, pool: []const 
     return parts;
 }
 
-test "a string key's numbers are its first appearances in (row group, row) order, on any number of threads" {
+test "a string key's numbers are its first appearances in (row group, row) order, on any threads and shards" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -3184,22 +3243,45 @@ test "a string key's numbers are its first appearances in (row group, row) order
                 try want_values.append(aa, pool.items[pick]);
             }
         };
-        for ([_]usize{ 1, 16 }) |threads| {
+        for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 4, 64 }, .{ 16, 16 } }) |run| {
             const parts = try testStringParts(gpa, aa, pool.items, set);
             defer for (parts) |*p| p.freeLarge(gpa);
             const arenas = try aa.alloc(std.heap.ArenaAllocator, parts.len);
             for (arenas) |*ar| ar.* = .init(gpa);
             defer for (arenas) |*ar| ar.deinit();
-            var c: Ctx = .{ .arenas = arenas, .gpa = gpa, .workers = &.{}, .bytes = &.{}, .meta = undefined, .parts = parts, .filter_cols = &.{}, .late = &.{}, .plain = &.{}, .spec = .{ .kind = .semi, .build_name = "d", .key_name = "s", .key = 0, .payload = &.{}, .filter = null, .threads = threads, .budget = null } };
-            const s = try numberStrings(aa, &c, 0);
+            const spec: Spec = .{
+                .kind = .semi,
+                .build_name = "d",
+                .key_name = "s",
+                .key = 0,
+                .payload = &.{},
+                .filter = null,
+                .threads = run[0],
+                .budget = null,
+                .string_shards = run[1],
+            };
+            var c: Ctx = .{
+                .arenas = arenas,
+                .gpa = gpa,
+                .workers = &.{},
+                .bytes = &.{},
+                .meta = undefined,
+                .spec = spec,
+                .parts = parts,
+                .filter_cols = &.{},
+                .late = &.{},
+                .plain = &.{},
+            };
+            const s, const numbers = try numberStrings(aa, &c, 0);
+            defer gpa.free(numbers);
             try std.testing.expectEqual(want_values.items.len, s.values.len);
             for (want_values.items, s.values, 0..) |want, got, n| {
                 try std.testing.expectEqualStrings(want, got);
                 try std.testing.expectEqual(@as(?u32, @intCast(n)), s.number(want));
             }
             try std.testing.expectEqual(@as(?u32, null), s.number("absent"));
-            for (parts, set) |p, picks| for (picks, p.key_cols[0].ints) |pick, got| {
-                try std.testing.expectEqual(want_number.get(pool.items[pick]).?, got);
+            for (parts, set) |p, picks| for (picks, 0..) |pick, row| {
+                try std.testing.expectEqual(want_number.get(pool.items[pick]).?, p.key_cols[0].strings.globalOf(row));
             };
         }
     }

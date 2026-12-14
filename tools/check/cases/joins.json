@@ -173,6 +173,30 @@
    "copy": "COPY (SELECT (CASE WHEN k = 450 THEN NULL ELSE 'key' || (k % 300) END) AS dkey, (k % 3)::BIGINT AS dg FROM range(0, 900) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 128)"
   },
   {
+   "name": "skpair_dim",
+   "copy": "COPY (SELECT 'x' || ((r * 7) % 1000) AS ps, (r // 512)::INTEGER AS pi, r::BIGINT AS pv, (CASE WHEN r % 13 = 0 THEN NULL ELSE 'v' || (r % 97) END) AS pn FROM range(0, 8192) t(r)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 512)"
+  },
+  {
+   "name": "skpair_fact",
+   "copy": "COPY (SELECT f::BIGINT AS fid, 'x' || ((f * 13) % 1100) AS fs, (f % 17)::INTEGER AS fi FROM range(0, 20000) t(f)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"
+  },
+  {
+   "name": "sknull_dim",
+   "copy": "COPY (SELECT (CASE WHEN r % 101 = 0 THEN NULL ELSE 'x' || ((r * 7) % 900) END) AS ns FROM range(0, 6000) t(r)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 512)"
+  },
+  {
+   "name": "skuniq_dim",
+   "copy": "COPY (SELECT (CASE WHEN k = 0 THEN '' WHEN k % 97 = 5 THEN NULL ELSE 'x' || k END) AS us, k::BIGINT AS uv FROM range(0, 1200) t(k)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 128)"
+  },
+  {
+   "name": "skone_dim",
+   "copy": "COPY (SELECT 'x' || k AS os, k::BIGINT AS ov FROM range(0, 1000) t(k)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "skwide_dim",
+   "copy": "COPY (SELECT 'x' || i AS ws FROM range(0, 2000000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 262144)"
+  },
+  {
    "name": "mode_dim",
    "copy": "COPY (SELECT 'm' || k AS mk, 'mode' || k AS mname, (k * 11)::INTEGER AS mw FROM range(0, 4) t(k)) TO '{path}' (FORMAT PARQUET)"
   },
@@ -12157,6 +12181,175 @@
    "refuse": {
     "error": "exit 1",
     "diag": "join lookup keys are not unique after re-rooting"
+   }
+  },
+  {
+   "id": "join:strkey:pair-first-in-earlier-group",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT fid, pv, pn FROM '{fixture:skpair_fact}' f JOIN '{fixture:skpair_dim}' d ON f.fs = d.ps AND f.fi = d.pi ORDER BY fid"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT fid, pv, pn FROM '{fixture:skpair_fact}' f JOIN '{fixture:skpair_dim}' d ON f.fs = d.ps AND f.fi = d.pi ORDER BY fid"
+   }
+  },
+  {
+   "id": "join:strkey:pair-left",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT fi, count(*) AS n, count(pv) AS hit, sum(pv) AS s FROM '{fixture:skpair_fact}' f LEFT JOIN '{fixture:skpair_dim}' d ON f.fs = d.ps AND f.fi = d.pi GROUP BY fi ORDER BY fi"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT fi, count(*) AS n, count(pv) AS hit, sum(pv) AS s FROM '{fixture:skpair_fact}' f LEFT JOIN '{fixture:skpair_dim}' d ON f.fs = d.ps AND f.fi = d.pi GROUP BY fi ORDER BY fi"
+   }
+  },
+  {
+   "id": "join:strkey:semi-repeats-nulls",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs IN (SELECT ns FROM '{fixture:sknull_dim}')"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs IN (SELECT ns FROM '{fixture:sknull_dim}')"
+   }
+  },
+  {
+   "id": "join:strkey:anti-repeats",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs NOT IN (SELECT ns FROM '{fixture:sknull_dim}' WHERE ns IS NOT NULL)"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs NOT IN (SELECT ns FROM '{fixture:sknull_dim}' WHERE ns IS NOT NULL)"
+   }
+  },
+  {
+   "id": "join:strkey:inner-nulls-across-groups",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT us, uv, count(*) AS n FROM '{fixture:skpair_fact}' f JOIN '{fixture:skuniq_dim}' d ON f.fs = d.us GROUP BY us, uv ORDER BY us"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT us, uv, count(*) AS n FROM '{fixture:skpair_fact}' f JOIN '{fixture:skuniq_dim}' d ON f.fs = d.us GROUP BY us, uv ORDER BY us"
+   }
+  },
+  {
+   "id": "join:strkey:one-row-group-one-shard",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT ov, count(*) AS n FROM '{fixture:skpair_fact}' f JOIN '{fixture:skone_dim}' d ON f.fs = d.os GROUP BY ov ORDER BY ov"
+   ],
+   "axes": [
+    {
+     "jobs": 16
+    }
+   ],
+   "force": {
+    "ZPQ_JOIN_TRACE": "1"
+   },
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT ov, count(*) AS n FROM '{fixture:skpair_fact}' f JOIN '{fixture:skone_dim}' d ON f.fs = d.os GROUP BY ov ORDER BY ov",
+    "stderr_has": [
+     "join build: strings 1000 entries, 1000 distinct, 1 shards, 1 workers"
+    ]
+   }
+  },
+  {
+   "id": "join:strkey:numbering-workers",
+   "fixture": "skpair_fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs IN (SELECT ws FROM '{fixture:skwide_dim}')"
+   ],
+   "axes": [
+    {
+     "jobs": 4
+    }
+   ],
+   "force": {
+    "ZPQ_JOIN_TRACE": "1"
+   },
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(fid) AS s FROM '{fixture:skpair_fact}' f WHERE f.fs IN (SELECT ws FROM '{fixture:skwide_dim}')",
+    "stderr_has": [
+     "join build: strings 2000000 entries, 2000000 distinct, ",
+     " shards, 4 workers"
+    ]
    }
   },
   {

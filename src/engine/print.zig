@@ -329,10 +329,10 @@ pub const SlicedPrint = struct {
 };
 
 /// Print `rg` a slice of rows at a time when its decoded columns would take more than `o.budget`, or a limit is set:
-/// each slice's fetched columns decode (`consumer.SliceReader`), filter and print on memory of their own, and printing
-/// stops at the limit without decoding further. False, having printed nothing, when the row group fits (or has a
-/// column with no sliced form but fits); the caller then prints it whole. One that fits neither way is refused before
-/// anything decodes.
+/// each slice decodes its filter's columns, then the other fetched columns only if it keeps a row (`SliceColumns`),
+/// and filters and prints on memory of its own; printing stops at the limit without decoding further. False, having
+/// printed nothing, when the row group fits (or has a column with no sliced form but fits); the caller then prints it
+/// whole. One that fits neither way is refused before anything decodes.
 fn printRowGroupSliced(
     gpa: std.mem.Allocator,
     agg: *consumer.OutputAggregator,
@@ -380,6 +380,7 @@ fn printRowGroupSliced(
     defer pages.deinit();
     var readers: std.ArrayList(consumer.SliceReader) = .empty;
     defer for (readers.items) |*r| r.deinit();
+    var early: std.ArrayList(bool) = .empty;
     const lookup = try pages.allocator().alloc(?usize, fetch_arr.len);
     @memset(lookup, null);
     for (fetch_arr, 0..) |needed, ci| {
@@ -396,7 +397,9 @@ fn printRowGroupSliced(
         ) orelse unreachable; // every column was checked above
         lookup[ci] = readers.items.len;
         try readers.append(pages.allocator(), r);
+        try early.append(pages.allocator(), if (filter) |f| filter_ast.reads(f, ci) else false);
     }
+    var columns: SliceColumns = .{ .readers = readers.items, .early = early.items };
     // A slice takes a quarter of the budget. Under a limit the first slice is about twice the rows still wanted, and
     // each one after (a filter dropped rows) twice the last.
     const per_row = @max(1, est / num_rows);
@@ -411,29 +414,65 @@ fn printRowGroupSliced(
         const n = @min(slice_rows, num_rows - done);
         _ = slice.reset(.retain_capacity);
         const sa = slice.allocator();
-        const cols = try sa.alloc(filter_eval.Batch.Column, readers.items.len);
-        for (readers.items, cols) |*r, *c| c.* = try r.next(sa, n);
-        const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = n };
-        var sel = try filter_selection.SelectionVector.init(sa, n);
-        if (filter) |f| try filter_eval.evaluate(f, &batch, &sel, lookup, sa);
+        o.counts.rows_scanned += n;
+        done += n;
+        defer slice_rows = @min(max_rows, slice_rows *| 2);
+        // A slice that keeps no row would append and print nothing.
+        const kept = try columns.next(sa, n, filter, lookup) orelse continue;
         // The aggregator's buffers live on the slice's memory and go with it.
         agg.arena = sa;
         for (agg.cols) |*c| c.* = switch (c.*) {
             inline else => |_, tag| @unionInit(consumer.OutputAggregator.ColumnBuf, @tagName(tag), .{}),
         };
         agg.num_rows = 0;
-        o.counts.rows_scanned += n;
-        o.counts.rows_matched += try consumer.appendSliceRows(agg, &batch, lookup, &sel, output_specs, sa);
+        o.counts.rows_matched += try consumer.appendSliceRows(agg, &kept.batch, lookup, &kept.sel, output_specs, sa);
         try flushAggregator(agg, o.names, o.writer, o.is_jsonl, o.limit, o.total_printed);
         for (agg.cols) |*c| c.* = switch (c.*) {
             inline else => |_, tag| @unionInit(consumer.OutputAggregator.ColumnBuf, @tagName(tag), .{}),
         };
         agg.num_rows = 0;
-        done += n;
-        slice_rows = @min(max_rows, slice_rows *| 2);
     }
     return true;
 }
+
+/// One sliced row group's readers, in leaf order: the filter's columns (`early`) are read for every slice, the rest
+/// only for a slice that keeps a row. The rest trail by `owed` rows and pass them in one skip, so their pages wholly
+/// between kept slices go by their headers, never decompressed: a skip per slice would still decompress the page
+/// under each slice boundary.
+const SliceColumns = struct {
+    readers: []consumer.SliceReader,
+    early: []const bool,
+    owed: usize = 0,
+
+    const Kept = struct { batch: filter_eval.Batch, sel: filter_selection.SelectionVector };
+
+    /// The next `n` rows, on `sa`. Null when `filter` keeps none of them: only its columns were read.
+    fn next(
+        self: *SliceColumns,
+        sa: std.mem.Allocator,
+        n: usize,
+        filter: ?filter_ast.Filter,
+        lookup: []const ?usize,
+    ) !?Kept {
+        const cols = try sa.alloc(filter_eval.Batch.Column, self.readers.len);
+        for (self.readers, self.early, cols) |*r, e, *c| if (e) {
+            c.* = try r.next(sa, n);
+        };
+        const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = n };
+        var sel = try filter_selection.SelectionVector.init(sa, n);
+        if (filter) |f| try filter_eval.evaluate(f, &batch, &sel, lookup, sa);
+        if (sel.count() == 0) {
+            self.owed += n;
+            return null;
+        }
+        for (self.readers, self.early, cols) |*r, e, *c| if (!e) {
+            try r.skip(sa, self.owed);
+            c.* = try r.next(sa, n);
+        };
+        self.owed = 0;
+        return .{ .batch = batch, .sel = sel };
+    }
+};
 
 /// Print `rg` whole, or a slice of rows at a time when it would not fit (`printRowGroupSliced`): the serial loop's
 /// step, and the parallel writer's for a row group no producer took (`print_window`).

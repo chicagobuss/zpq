@@ -404,6 +404,84 @@ fn topnPrint(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: u
     return (try topnRun(gpa, env, c, j, path)).out;
 }
 
+/// Overwrite the values of every data page in row group 0, outside leaf `keep`, whose rows all lie before row `end`:
+/// decompressing one fails. Headers, levels and dictionaries are untouched, so a page passed by its header reads as
+/// before. Returns how many pages it damaged.
+fn poisonPagesBefore(bytes: []u8, meta: *const schema.FileMetaData, keep: usize, end: usize) !usize {
+    var poisoned: usize = 0;
+    for (meta.row_groups.items[0].columns.items, 0..) |chunk, ci| {
+        if (ci == keep) continue;
+        const md = chunk.meta_data.?;
+        var pos: usize = @intCast(md.dictionary_page_offset orelse md.data_page_offset);
+        const stop = pos + @as(usize, @intCast(md.total_compressed_size));
+        var row: usize = 0;
+        while (pos < stop) {
+            var r = thrift.Reader.init(bytes[pos..stop]);
+            const h = try schema.PageHeader.read(&r);
+            const body = pos + r.pos;
+            pos = body + @as(usize, @intCast(h.compressed_page_size));
+            // Flat leaves: a V1 page's values are its rows. A V2 page's levels precede its compressed values.
+            const rows: usize, const values: usize, const compressed = if (h.data_page_header_v2) |v2| .{
+                @intCast(v2.num_rows),
+                body + @as(usize, @intCast(v2.definition_levels_byte_length + v2.repetition_levels_byte_length)),
+                v2.is_compressed,
+            } else if (h.data_page_header) |v1| .{ @intCast(v1.num_values), body, true } else continue;
+            defer row += rows;
+            if (row + rows > end or !compressed or md.codec == .UNCOMPRESSED) continue;
+            // A Snappy length no varint ends in five bytes.
+            @memset(bytes[values..][0..5], 0xff);
+            poisoned += 1;
+        }
+    }
+    return poisoned;
+}
+
+test "a slice that keeps no row reads only the filter's columns, and the rows after it are those decoding every row gives" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    std.Io.Dir.cwd().access(std.testing.io, topn_gather_inputs[0], .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bytes = try metadata.readFileSlice(topn_gather_inputs[0], a);
+    const meta = try metadata.open(a, bytes);
+    // Under LIMIT 10 the first slices are rows 0-63, 64-191 and 192-447; `id = 945` is first kept by rows 448-959.
+    // Every other column's pages wholly before row 448 are damaged: read for the slices that keep nothing, they fail.
+    try std.testing.expect(try poisonPagesBefore(bytes, &meta, 0, 448) > 0);
+    const damaged = try std.fmt.allocPrint(a, "{s}/damaged.parquet", .{tmp.path});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = damaged, .data = bytes });
+    const out = try std.fmt.allocPrint(a, "{s}/out.jsonl", .{tmp.path});
+
+    const Run = struct {
+        fn print(input: []const u8, filter: []const u8, j: usize, path: []const u8) ![]u8 {
+            const fd = try local_fs.createFile(path);
+            {
+                defer local_fs.close(fd);
+                // Statistics would rule out a group that keeps no row before it is read.
+                const args: QueryArgs = .{ .inputs = &.{input}, .filter = filter, .parallelism = j, .scan_all = true };
+                _ = try runPrintTo(.{ .gpa = std.testing.allocator, .env = .empty, .io = std.testing.io }, args, .jsonl, 10, fd, 0);
+            }
+            return metadata.readFileSlice(path, std.testing.allocator);
+        }
+    };
+    for ([_]usize{ 1, 16 }) |j| {
+        // A slice keeping rows below 448 reads the damage, so the damage is real.
+        if (Run.print(damaged, "id < 5", j, out)) |got| {
+            gpa.free(got);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        for ([_][]const u8{ "id = 945", "id < 0" }) |filter| {
+            const want = try Run.print(topn_gather_inputs[0], filter, j, out);
+            defer gpa.free(want);
+            const got = try Run.print(damaged, filter, j, out);
+            defer gpa.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+}
+
 test "the parallel plain-row Top-N prints what reading every row group in order prints, at every -j" {
     if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
     std.Io.Dir.cwd().access(std.testing.io, topn_gather_inputs[1], .{}) catch return error.SkipZigTest;

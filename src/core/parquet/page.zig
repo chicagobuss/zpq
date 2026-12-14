@@ -670,9 +670,10 @@ pub const PageReader = struct {
         return .{ .header = header, .size = size };
     }
 
-    /// Move past a page `peek` returned, unread.
+    /// Move past a page `peek` returned, unread. It still counts in `ordinal`, so a later page's error names its own.
     pub fn pass(self: *PageReader, p: Peeked) void {
         self.pos += p.size;
+        self.ordinal +|= 1;
     }
 
     fn pageArgs(self: *const PageReader, header: schema.PageHeader, in: usize, out: usize) profile.Args {

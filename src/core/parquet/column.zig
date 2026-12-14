@@ -1303,7 +1303,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
         // When a caller needs codes or nothing, decline mixed pages and costly dictionaries by header alone.
         pub fn coveredDictionary(self: *Self, code_rows: ?usize) Error!?[]const T {
             try self.holdScratch();
-            var dict_at: ?usize = null;
+            // Where the dictionary is, and its number among the chunk's pages: the rewind restores both.
+            var dict_at: ?struct { pos: usize, ordinal: u32 } = null;
             while (try self.pages.peek()) |p| {
                 switch (p.header.type) {
                     .DICTIONARY_PAGE => {
@@ -1312,7 +1313,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                             const dh = p.header.dictionary_page_header orelse return error.UnexpectedPage;
                             if (!self.keepCodes(@intCast(dh.num_values), n)) return null;
                         }
-                        dict_at = self.pages.pos;
+                        dict_at = .{ .pos = self.pages.pos, .ordinal = self.pages.ordinal };
                     },
                     .INDEX_PAGE => {},
                     .DATA_PAGE, .DATA_PAGE_V2 => {
@@ -1325,7 +1326,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 }
                 self.pages.pass(p);
             }
-            self.pages.pos = dict_at orelse return null;
+            const at = dict_at orelse return null;
+            self.pages.pos = at.pos;
+            self.pages.ordinal = at.ordinal;
             try self.installDictionary((try self.pages.next()).?);
             return self.dictionary;
         }
@@ -1712,7 +1715,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
                     const lo = @min(self.gate_row -| self.gate_lead, gate.len);
                     if (!gate.anyInRange(lo, @min((self.gate_row +| rows) -| self.gate_lead, gate.len))) {
                         self.pages.pass(p);
-                        self.pages.ordinal +|= 1;
                         if (self.levels.max_def == 0)
                             try self.installDefaultPage(rows)
                         else
@@ -2292,6 +2294,43 @@ test "a second dictionary page, after data or after the first, is a corrupt chun
         var hist_reader = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, arena);
         try testing.expectError(error.UnexpectedDictionaryPage, hist_reader.readAllHistogram(n * 8, false));
     };
+}
+
+test "a decode error names its own page after pages passed by header, a covered dictionary or a gate" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const dict = std.mem.toBytes([3]i32{ 10, 20, 30 });
+    // Four indices at bit width 2, one RLE run: of index 2, or of index 3, past the dictionary's end.
+    const good = [_]u8{ 2, 4 << 1, 2 };
+    const bad = [_]u8{ 2, 4 << 1, 3 };
+    // Pages 0 (the dictionary) to 4; page 3 is damaged.
+    var chunk: std.ArrayList(u8) = .empty;
+    try appendPageForTest(arena, &chunk, true, 3, &dict);
+    for ([_][]const u8{ &good, &good, &bad, &good }) |body| try appendPageForTest(arena, &chunk, false, 4, body);
+    const flat: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
+    var out: [12]i32 = undefined;
+
+    // Pages 1 and 2 passed by their headers, as a slice reader's skip passes them.
+    var skipped = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
+    try testing.expectEqual(@as(?usize, 4), try skipped.passPageWithin(8));
+    try testing.expectEqual(@as(?usize, 4), try skipped.passPageWithin(4));
+    if (skipped.decode(out[0..4])) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(@as(?u32, 3), page_mod.last_page);
+
+    // Every page passed to check the dictionary covers them, then read from the dictionary again.
+    var covered = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
+    try testing.expect(try covered.coveredDictionary(null) != null);
+    if (covered.decode(out[0..12])) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(@as(?u32, 3), page_mod.last_page);
+
+    // Pages 1 and 2 hold no row the gate keeps, so they go unread.
+    var gate = try selection.SelectionVector.init(arena, 16);
+    gate.mask[0] = 0xff00;
+    var gated = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
+    gated.gate = &gate;
+    if (gated.decode(out[0..12])) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(@as(?u32, 3), page_mod.last_page);
 }
 
 test "PLAIN FIXED_LEN_BYTE_ARRAY decodes the same from V1 and V2 data pages" {

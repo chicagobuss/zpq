@@ -28,6 +28,12 @@ pub fn rowsThatFit(per_row: usize) usize {
 /// Last window `rowsThatFit` returned on this thread. A filtered-owner test compares it with the footer width.
 pub threadlocal var test_fit: usize = 0;
 
+/// The partitions only spread the locks here, so there are few: each keeps enough of a window's rows that the misses
+/// of their probes overlap (`Sink.windows`). A budget too small for them gets fewer.
+pub fn partBits(limit: usize) u6 {
+    return @min(partagg.partBits(limit), 7);
+}
+
 pub const State = struct {
     gpa: std.mem.Allocator,
     ledger: *memory.SharedBudget,
@@ -40,7 +46,7 @@ pub const State = struct {
     credit: usize,
 
     pub fn setupBytes(workers: usize, limit: usize) usize {
-        const parts: usize = @as(usize, 1) << @intCast(partagg.partBits(limit));
+        const parts: usize = @as(usize, 1) << @intCast(partBits(limit));
         return parts * @sizeOf(partagg.Part) + workers * (@sizeOf(Sink) + batchRows() * 16 +
             (parts * 2 + 1) * @sizeOf(u32));
     }
@@ -55,7 +61,7 @@ pub const State = struct {
     ) !?State {
         const credit = ledger.drawExact(setupBytes(workers, ledger.limit)) orelse return null;
         errdefer ledger.release(credit);
-        const bits = partagg.partBits(ledger.limit);
+        const bits = partBits(ledger.limit);
         const parts = try gpa.alloc(partagg.Part, @as(usize, 1) << @intCast(bits));
         errdefer gpa.free(parts);
         for (parts) |*p| {
@@ -69,10 +75,12 @@ pub const State = struct {
             for (locals) |*local| local.deinit(gpa);
             gpa.free(locals);
         }
+        const rows = batchRows();
+        std.debug.assert(std.math.isPowerOfTwo(rows)); // `Sink.windows` masks a hash into `ids`.
         for (locals) |*local| {
-            local.hashes = try gpa.alloc(u64, batchRows());
-            local.order = try gpa.alloc(u32, batchRows());
-            local.ids = try gpa.alloc(u32, batchRows());
+            local.hashes = try gpa.alloc(u64, rows);
+            local.order = try gpa.alloc(u32, rows);
+            local.ids = try gpa.alloc(u32, rows);
             local.counts = try gpa.alloc(u32, parts.len + 1);
             local.at = try gpa.alloc(u32, parts.len);
         }
@@ -188,6 +196,7 @@ pub const Sink = struct {
                 if (view.selected) |selected| for (0..n) |r| if (!selected.isActive(off + r)) sel.set(r, false);
                 const key = cols[ci];
                 @memset(self.counts, 0);
+                if (self.state.keys_only) @memset(self.ids, std.math.maxInt(u32));
                 for (0..n) |r| {
                     if (!sel.isActive(r)) continue;
                     const raw = try stringAt(key, r);
@@ -196,16 +205,32 @@ pub const Sink = struct {
                         continue;
                     }
                     const hash = std.hash.Wyhash.hash(0, raw orelse &.{});
+                    // A set needs a value once. Without this, a frequent one queues every worker on its partition's
+                    // lock. `ids` holds, by hash, a row this window has kept.
+                    if (self.state.keys_only) {
+                        const kept = &self.ids[@as(usize, @truncate(hash)) & (self.ids.len - 1)];
+                        if (kept.* < r and self.hashes[kept.*] == hash and
+                            std.mem.eql(u8, (try stringAt(key, kept.*)).?, raw.?))
+                        {
+                            sel.set(r, false);
+                            continue;
+                        }
+                        kept.* = @intCast(r);
+                    }
                     self.hashes[r] = hash;
                     self.counts[@as(usize, @intCast(hash >> self.state.shift)) + 1] += 1;
                 }
                 for (1..self.counts.len) |p| self.counts[p] += self.counts[p - 1];
                 @memcpy(self.at, self.counts[0..self.at.len]);
-                for (0..n) |r| if (sel.isActive(r)) {
-                    const p: usize = @intCast(self.hashes[r] >> self.state.shift);
-                    self.order[self.at[p]] = @intCast(r);
-                    self.at[p] += 1;
-                };
+                for (sel.mask, 0..) |word, w| {
+                    var bits = word;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const r = w * 64 + @ctz(bits);
+                        const p: usize = @intCast(self.hashes[r] >> self.state.shift);
+                        self.order[self.at[p]] = @intCast(r);
+                        self.at[p] += 1;
+                    }
+                }
                 for (self.state.calls) |call| if (call.arg) |arg| {
                     if (call.func == .count) continue;
                     const at_col = lookup[arg.col_ref.col_idx] orelse return error.BadColumn;
@@ -216,13 +241,15 @@ pub const Sink = struct {
                 // Stagger workers rather than row offsets: RG/window boundaries are commonly powers of two.
                 const first = self.phase;
                 self.phase = (first + 1) % self.state.parts.len;
-                for (0..self.state.parts.len) |step| {
+                // Take the free partitions first and wait only for those still busy on the second pass.
+                for ([_]bool{ false, true }) |wait| for (0..self.state.parts.len) |step| {
                     const p = (first + step) % self.state.parts.len;
-                    const rows = self.order[self.counts[p]..self.counts[p + 1]];
+                    const rows = self.order[self.counts[p]..self.at[p]];
                     if (rows.len == 0) continue;
                     const part = &self.state.parts[p];
-                    partagg.PartAgg.lock(part);
+                    if (wait) partagg.PartAgg.lock(part) else if (!part.lock.tryLock()) continue;
                     defer partagg.PartAgg.unlock(part);
+                    self.at[p] = self.counts[p];
                     for (rows) |r| part.table.prefetchStringSlot(self.hashes[r]);
                     for (rows) |r| part.table.prefetchStringKey(self.hashes[r]);
                     for (rows) |r| {
@@ -242,7 +269,7 @@ pub const Sink = struct {
                         self.state.calls,
                         if (part.table.compact.stride != 0) &part.table.compact else null,
                     );
-                }
+                };
             }
             off += n;
         }
@@ -356,6 +383,151 @@ test "shared strings keep one global identity across callbacks and gathered NULL
         try testing.expectEqual(@as(usize, 2), only.count());
     }
     try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+}
+
+/// One worker's keys-only sink over `windows`, each one batch. Returns the rows each left for the partition locks.
+fn keptRows(comptime n: usize, windows: [n]eval.Batch.Column, want: usize) ![n]usize {
+    const a = testing.allocator;
+    var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
+    defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch unreachable;
+    var state = (try State.init(a, &ledger, &.{}, 0, true, 1)).?;
+    defer state.deinit();
+    state.bind();
+    const local = &state.locals[0];
+    var kept: [n]usize = undefined;
+    for (windows, &kept) |col, *rows| {
+        const len = if (col.string.codes) |codes| codes.len else col.string.values.len;
+        try testing.expect(len <= local.hashes.len);
+        const batch: eval.Batch = .{ .cols = &.{col}, .num_rows = len };
+        try local.batch(.{ .batch = &batch }, &.{0});
+        rows.* = local.counts[state.parts.len];
+    }
+    try testing.expectEqual(want, state.count());
+    return kept;
+}
+
+test "scalar string DISTINCT takes a window's repeated value to the partition locks once" {
+    const saved = hw.test_cpu;
+    defer hw.test_cpu = saved;
+    // The smallest window, one between and the largest: `ids` is masked, so each has to be a power of two.
+    for ([_]usize{ 8 << 10, 100 << 10, 64 << 20 }, [_]usize{ 256, 1024, 16384 }) |l2, rows| {
+        hw.test_cpu = .{ .l2 = .{ .bytes = l2, .line_bytes = 64, .max_sharing = 1 } };
+        try testing.expectEqual(rows, batchRows());
+        const values = try testing.allocator.alloc([]const u8, rows);
+        defer testing.allocator.free(values);
+        for ([_][]const u8{ "", "one value wider than sixteen bytes" }) |value| {
+            @memset(values, value);
+            const col: eval.Batch.Column = .{ .string = .{ .values = values } };
+            // Each window starts over: it keeps one row of its own.
+            try testing.expectEqual([_]usize{ 1, 1 }, try keptRows(2, .{ col, col }, 1));
+        }
+    }
+}
+
+test "scalar string DISTINCT never keeps a NULL row beside empty and repeated strings" {
+    const dict = [_][]const u8{ "", "repeated", "other" };
+    // NULL rows carry codes outside the dictionary, or an empty placeholder: neither is a value.
+    const coded: eval.Batch.Column = .{ .string = .{
+        .values = &.{},
+        .dict = &dict,
+        .codes = &.{ 999, 0, 999, 0, 1, 999, 1, 2, 0, 1 },
+        .def_levels = &.{ 0, 1, 0, 1, 1, 0, 1, 1, 1, 1 },
+        .max_def = 1,
+    } };
+    try testing.expectEqual([_]usize{3}, try keptRows(1, .{coded}, 3));
+    const only_null: eval.Batch.Column = .{ .string = .{
+        .values = &.{ "", "", "" },
+        .def_levels = &.{ 0, 0, 0 },
+        .max_def = 1,
+    } };
+    try testing.expectEqual([_]usize{0}, try keptRows(1, .{only_null}, 0));
+    // The row that kept "repeated" in one window is NULL in the next, where the value comes back later: the first
+    // window's row must not stand for it.
+    const before: eval.Batch.Column = .{ .string = .{
+        .values = &.{ "other", "repeated", "repeated" },
+        .def_levels = &.{ 1, 1, 1 },
+        .max_def = 1,
+    } };
+    const after: eval.Batch.Column = .{ .string = .{
+        .values = &.{ "", "", "repeated", "repeated" },
+        .def_levels = &.{ 1, 0, 1, 1 },
+        .max_def = 1,
+    } };
+    try testing.expectEqual([_]usize{ 2, 2 }, try keptRows(2, .{ before, after }, 3));
+}
+
+test "scalar string DISTINCT counts a value again after another took its place in the window" {
+    const mask = batchRows() - 1;
+    const first = std.hash.Wyhash.hash(0, "0") & mask;
+    var buf: [20]u8 = undefined;
+    var i: usize = 1;
+    const rival = while (true) : (i += 1) {
+        const s = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        if (std.hash.Wyhash.hash(0, s) & mask == first) break s;
+    };
+    // The return takes the lock again, where the table finds it: one more row, no more values.
+    const col: eval.Batch.Column = .{ .string = .{ .values = &.{ "0", rival, "0", "0", rival } } };
+    try testing.expectEqual([_]usize{4}, try keptRows(1, .{col}, 2));
+}
+
+test "shared strings fill the free partitions while one is busy, then take its rows once" {
+    const a = testing.allocator;
+    const calls = [_]agg.AggCall{.{ .func = .count, .alias = "c", .result = .i64, .arg = null, .where = null }};
+    const distinct = 100;
+    var text: [distinct][8]u8 = undefined;
+    var values: [2 * distinct][]const u8 = undefined; // each value twice
+    for (&text, 0..) |*t, i| {
+        values[i] = try std.fmt.bufPrint(t, "key-{d}", .{i});
+        values[i + distinct] = values[i];
+    }
+    const Run = struct {
+        local: *Sink,
+        batch: *const eval.Batch,
+        failed: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(t: *@This()) void {
+            t.local.batch(.{ .batch = t.batch }, &.{0}) catch |e| {
+                t.failed = e;
+            };
+            t.done.store(true, .release);
+        }
+    };
+    var ledger: memory.SharedBudget = .{ .limit = 64 << 20 };
+    var state = (try State.init(a, &ledger, &calls, 0, false, 1)).?;
+    defer state.deinit();
+    state.bind();
+    // The busy partition is the one the worker comes to first.
+    const busy: usize = @intCast(std.hash.Wyhash.hash(0, values[0]) >> state.shift);
+    var elsewhere: usize = 0;
+    for (values[0..distinct]) |v| elsewhere += @intFromBool(std.hash.Wyhash.hash(0, v) >> state.shift != busy);
+    try testing.expect(elsewhere > 0 and elsewhere < distinct);
+    state.locals[0].phase = busy;
+    const batch: eval.Batch = .{ .cols = &.{.{ .string = .{ .values = &values } }}, .num_rows = values.len };
+    var task: Run = .{ .local = &state.locals[0], .batch = &batch };
+    {
+        partagg.PartAgg.lock(&state.parts[busy]);
+        const thread = std.Thread.spawn(.{}, Run.run, .{&task}) catch |e| {
+            partagg.PartAgg.unlock(&state.parts[busy]);
+            return e;
+        };
+        defer thread.join();
+        defer partagg.PartAgg.unlock(&state.parts[busy]);
+        // A contended lock is the worker waiting here, with nothing else left to do.
+        while (state.parts[busy].lock.state.load(.acquire) != .contended and !task.done.load(.acquire))
+            std.Thread.yield() catch {};
+        var filled: usize = 0;
+        for (state.parts, 0..) |*part, p| if (p != busy) {
+            partagg.PartAgg.lock(part);
+            defer partagg.PartAgg.unlock(part);
+            filled += part.table.groupCount();
+        };
+        try testing.expectEqual(elsewhere, filled);
+        try testing.expectEqual(@as(usize, 0), state.parts[busy].table.groupCount());
+    }
+    if (task.failed) |e| return e;
+    try testing.expectEqual(@as(usize, distinct), state.count());
+    for (state.parts) |*part| for (0..part.table.groupCount()) |g|
+        try testing.expectEqual(@as(u64, 2), part.table.readAcc(g, 0, 1).count);
 }
 
 test "shared strings return all occupied ledger credit after mid-insert refusal" {

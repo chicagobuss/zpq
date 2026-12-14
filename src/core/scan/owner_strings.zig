@@ -7,7 +7,6 @@ const agg_plan = @import("../agg_plan.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
-const partagg = @import("../partagg.zig");
 const string_table = @import("../string_table.zig");
 const ndv = @import("../ndv.zig");
 const owned_merge = @import("owned_merge.zig");
@@ -175,7 +174,7 @@ pub fn inlineSharedStrings(
     if (explain_only) return .{
         .layout = .shared_string_table,
         .reservation = quote,
-        .partitions = @as(usize, 1) << @intCast(partagg.partBits(args.max_memory)),
+        .partitions = @as(usize, 1) << @intCast(string_table.partBits(args.max_memory)),
         .workers = workers,
         .is_estimate = true,
     };

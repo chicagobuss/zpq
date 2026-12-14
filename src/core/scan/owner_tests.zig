@@ -4305,11 +4305,13 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
     const s13 = try a.alloc([]const u8, n_rows);
     const s22 = try a.alloc([]const u8, n_rows);
     const s22_dict = try a.alloc([]const u8, n_rows);
+    const s22_hot = try a.alloc([]const u8, n_rows);
     const defs = try a.alloc(u32, n_rows);
     for (0..n_rows) |i| {
         defs[i] = @intFromBool(i % 29 != 0);
         s13[i] = if (i % 31 == 0) "" else try std.fmt.allocPrint(a, "short-{d:0>7}", .{i});
         s22[i] = if (i % 31 == 0) "" else try std.fmt.allocPrint(a, "medium-string-{d:0>8}", .{i});
+        s22_hot[i] = if (i % 2 != 0) "" else s22[i];
         s22_dict[i] = try std.fmt.allocPrint(a, "dict-string-val-{d:0>6}", .{i % 16});
     }
     var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
@@ -4319,6 +4321,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
         .{ .name = "s13", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s13, .def_levels = defs, .max_def = 1 } } },
         .{ .name = "s22", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22, .def_levels = defs, .max_def = 1 } } },
         .{ .name = "s22_dict", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22_dict, .def_levels = defs, .max_def = 1 } } },
+        .{ .name = "s22_hot", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = s22_hot, .def_levels = defs, .max_def = 1 } } },
     };
     try file.append(&cols, n_rows, .SNAPPY, .{}, .{ .parquet_version = .v1 });
     _ = try file.finish(&cols);
@@ -4333,6 +4336,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
     for ([_]Case{
         .{ .agg = "count(DISTINCT s22) AS d", .meta = &meta, .layout = .shared_string_table },
         .{ .agg = "count(DISTINCT s22) AS d", .meta = &meta_nostats, .layout = .shared_string_table },
+        .{ .agg = "count(DISTINCT s22_hot) AS d", .meta = &meta, .layout = .shared_string_table },
         .{ .agg = "count(DISTINCT s13) AS d", .meta = &meta, .layout = .byte_distinct },
         .{ .agg = "count(DISTINCT s13) AS d", .meta = &meta_nostats, .layout = .byte_distinct },
         .{ .agg = "count(DISTINCT s22_dict) AS d", .meta = &meta, .layout = null },
@@ -4356,9 +4360,13 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
         try testing.expectEqual(c.layout, if (ex.record_path) |r| r.layout else null);
         if (ex.record_path) |r| {
             try testing.expectEqual(r.layout == .shared_string_table, r.is_estimate);
-            if (r.layout == .shared_string_table) try testing.expect(r.workers > 0);
+            if (r.layout == .shared_string_table) {
+                try testing.expect(r.workers > 0);
+                // Few enough that a window leaves each several rows, whatever the budget.
+                try testing.expectEqual(@as(usize, 128), r.partitions);
+            }
         }
-        for ([_]usize{ 1, 4 }) |j| {
+        for ([_]usize{ 1, 4, 16 }) |j| {
             var run_args = ref_args;
             run_args.parallelism = j;
             var got = try runMultiAggregate(gpa, a, run_args);

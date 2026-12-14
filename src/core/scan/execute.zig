@@ -823,6 +823,41 @@ fn initScanSet(
     }
 }
 
+/// Column index when `call` is a bare-column scalar string min/max.
+fn stringMinMaxCol(call: expr_agg.AggCall) ?usize {
+    if (call.func != .min and call.func != .max) return null;
+    const arg = call.arg orelse return null;
+    if (arg != .col_ref or arg.col_ref.physical_type != .BYTE_ARRAY) return null;
+    const ci = arg.col_ref.col_idx;
+    if (call.where) |w| if (filter_ast.reads(w, ci)) return null;
+    return ci;
+}
+
+fn sameStringMinMax(a: expr_agg.AggCall, b: expr_agg.AggCall) bool {
+    const ci = stringMinMaxCol(a) orelse return false;
+    return stringMinMaxCol(b) == ci;
+}
+
+/// Partition `agg_calls` into at most `requested_chunks` contiguous spans using the even split, moving a cut that
+/// falls directly between two neighbouring bare-column string min/max calls on the same column to the left.
+fn scalarChunkStarts(arena: std.mem.Allocator, agg_calls: []const expr_agg.AggCall, requested_chunks: usize) ![]usize {
+    const n = @min(@max(requested_chunks, 1), @max(agg_calls.len, 1));
+    const starts = try arena.alloc(usize, n + 1);
+    starts[0] = 0;
+    const base = agg_calls.len / n;
+    const rem = agg_calls.len % n;
+    var len: usize = 1;
+    for (1..n) |chunk_idx| {
+        var cut = chunk_idx * base + @min(chunk_idx, rem);
+        while (cut > starts[len - 1] and sameStringMinMax(agg_calls[cut - 1], agg_calls[cut])) cut -= 1;
+        if (cut <= starts[len - 1]) continue;
+        starts[len] = cut;
+        len += 1;
+    }
+    starts[len] = agg_calls.len;
+    return starts[0 .. len + 1];
+}
+
 fn buildWorkPhase(
     comptime explain: bool,
     arena: std.mem.Allocator,
@@ -854,11 +889,9 @@ fn buildWorkPhase(
     }
 
     // Each chunk of aggregates reads its own columns, the same in every row group, and so does its full-match subset.
+    const chunk_starts = try scalarChunkStarts(arena, agg_calls, chunks_per_rg);
+    chunks_per_rg = chunk_starts.len - 1;
     const chunk_columns = try arena.alloc(agg_plan.Columns, chunks_per_rg);
-    const base_chunk_size = agg_calls.len / chunks_per_rg;
-    const remainder = agg_calls.len % chunks_per_rg;
-    const chunk_starts = try arena.alloc(usize, chunks_per_rg + 1);
-    for (chunk_starts, 0..) |*start, chunk_idx| start.* = chunk_idx * base_chunk_size + @min(chunk_idx, remainder);
     for (chunk_columns, 0..) |*cols, chunk_idx| {
         cols.* = if (chunks_per_rg == 1)
             plan.columns
@@ -3361,6 +3394,45 @@ test "bound plans preserve scalar absence and grouped output without query text"
     var count: i128 = 0;
     for (grouped.output.group_rows.?) |row| count += row[1].i;
     try std.testing.expectEqual(@as(i128, meta.num_rows), count);
+}
+
+test "scalarChunkStarts moves only cuts between neighbouring same-column string min/max calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const s_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const t_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const x_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    const s_min: expr_agg.AggCall = .{ .func = .min, .arg = s_ref, .where = null, .alias = "s_min", .result = .bytes };
+    const s_max: expr_agg.AggCall = .{ .func = .max, .arg = s_ref, .where = null, .alias = "s_max", .result = .bytes };
+    const t_min: expr_agg.AggCall = .{ .func = .min, .arg = t_ref, .where = null, .alias = "t_min", .result = .bytes };
+    const t_max: expr_agg.AggCall = .{ .func = .max, .arg = t_ref, .where = null, .alias = "t_max", .result = .bytes };
+    const x_sum: expr_agg.AggCall = .{ .func = .sum, .arg = x_ref, .where = null, .alias = "x_sum", .result = .f64 };
+    const x_avg: expr_agg.AggCall = .{ .func = .avg, .arg = x_ref, .where = null, .alias = "x_avg", .result = .f64 };
+    const x_min: expr_agg.AggCall = .{ .func = .min, .arg = x_ref, .where = null, .alias = "x_min", .result = .f64 };
+    const x_max: expr_agg.AggCall = .{ .func = .max, .arg = x_ref, .where = null, .alias = "x_max", .result = .f64 };
+    var s_min_filtered = s_min;
+    s_min_filtered.where = .{ .string = .{ .col_idx = 0, .op = .Gt, .value = "a" } };
+
+    try testing.expectEqualSlices(usize, &.{ 0, 2 }, try scalarChunkStarts(a, &.{ s_min, s_max }, 2));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, try scalarChunkStarts(a, &.{ s_min, t_max }, 2));
+    // When other calls stand between, the base split is unchanged.
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, try scalarChunkStarts(a, &.{ s_min, x_sum, s_max }, 3));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, try scalarChunkStarts(
+        a,
+        &.{ s_min, x_sum, x_sum, x_sum, x_sum, x_sum, x_sum, x_sum, x_sum, s_max },
+        10,
+    ));
+    try testing.expectEqualSlices(usize, &.{ 0, 2, 3 }, try scalarChunkStarts(a, &.{ s_min, s_max, x_sum }, 2));
+    try testing.expectEqualSlices(usize, &.{ 0, 2, 3 }, try scalarChunkStarts(a, &.{ s_min, s_max, x_sum }, 3));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 3 }, try scalarChunkStarts(a, &.{ x_sum, s_min, s_max }, 2));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 3 }, try scalarChunkStarts(a, &.{ x_sum, s_min, s_max }, 3));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 4 }, try scalarChunkStarts(a, &.{ x_sum, x_min, s_max, s_min }, 4));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4 }, try scalarChunkStarts(a, &.{ x_sum, x_avg, x_min, x_max }, 4));
+    try testing.expectEqualSlices(usize, &.{ 0, 2, 4 }, try scalarChunkStarts(a, &.{ s_min, s_max, t_min, t_max }, 4));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4 }, try scalarChunkStarts(a, &.{ s_min, t_min, s_max, t_max }, 4));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, try scalarChunkStarts(a, &.{ s_min_filtered, s_max }, 2));
 }
 
 test {

@@ -2455,3 +2455,100 @@ test "streamed string min/max keeps ledger peak well below whole-column size and
         }
     }
 }
+
+test "minmax_shared_column_one_item: same-column string min/max share one work item and preserve answers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rows: usize = 512;
+    const s_vals = try a.alloc([]const u8, n_rows);
+    const x_vals = try a.alloc(f64, n_rows);
+    const y_vals = try a.alloc(i64, n_rows);
+    for (0..n_rows) |i| {
+        s_vals[i] = try std.fmt.allocPrint(a, "https://example.com/item/{d:0>6}", .{i});
+        x_vals[i] = @as(f64, @floatFromInt(i + 1)) * 0.125 + 1e-7 * @as(f64, @floatFromInt(i % 13));
+        y_vals[i] = @intCast(i % 29);
+    }
+
+    var sink: streaming.MemorySink = .{ .arena = a };
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = s_vals } } },
+        .{ .name = "x", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = x_vals } } },
+        .{ .name = "y", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = y_vals } } },
+    };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, n_rows, .UNCOMPRESSED, .{}, .{ .dictionary_bloom = false });
+    const inputs = [_]Input{.{ .name = "shared_col.parquet", .bytes = sink.buffer.items }};
+
+    // Neighbouring min(s), max(s) collapse to 1 work item at -j16.
+    const ex_pair = try explainAggregate(testing.allocator, a, .{
+        .inputs = &inputs,
+        .aggregate = "min(s) AS mn, max(s) AS mx",
+        .parallelism = 16,
+    });
+    try testing.expectEqual(@as(usize, 1), ex_pair.work_items);
+
+    // Non-neighbouring min(s), sum(x), max(s) keeps the base 3-item split at -j16; sum(x) bits match -j1.
+    const ex_sum = try explainAggregate(testing.allocator, a, .{
+        .inputs = &inputs,
+        .aggregate = "min(s) AS mn, sum(x) AS sx, max(s) AS mx",
+        .parallelism = 16,
+    });
+    try testing.expectEqual(@as(usize, 3), ex_sum.work_items);
+
+    var want_sum_bits: ?u64 = null;
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &inputs,
+            .aggregate = "min(s) AS mn, sum(x) AS sx, max(s) AS mx",
+            .parallelism = j,
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, "https://example.com/item/000000", res.output.aggs[0].value.s);
+        try testing.expectEqualSlices(u8, "https://example.com/item/000511", res.output.aggs[2].value.s);
+        const bits: u64 = @bitCast(res.output.aggs[1].value.f);
+        if (want_sum_bits) |w| try testing.expectEqual(w, bits) else want_sum_bits = bits;
+    }
+
+    // Non-neighbouring min(s), count(DISTINCT y), max(s) keeps the base 3-item split at -j16.
+    const ex_dist = try explainAggregate(testing.allocator, a, .{
+        .inputs = &inputs,
+        .aggregate = "min(s) AS mn, count(DISTINCT y) AS dy, max(s) AS mx",
+        .parallelism = 16,
+    });
+    try testing.expectEqual(@as(usize, 3), ex_dist.work_items);
+
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &inputs,
+            .aggregate = "min(s) AS mn, count(DISTINCT y) AS dy, max(s) AS mx",
+            .parallelism = j,
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, "https://example.com/item/000000", res.output.aggs[0].value.s);
+        try testing.expectEqual(@as(i128, 29), res.output.aggs[1].value.i);
+        try testing.expectEqualSlices(u8, "https://example.com/item/000511", res.output.aggs[2].value.s);
+    }
+
+    // sum(x), min(x), max(s), min(s) splits into 3 work items at -j16: x in 2 items, s in 1.
+    const ex_mixed = try explainAggregate(testing.allocator, a, .{
+        .inputs = &inputs,
+        .aggregate = "sum(x) AS sx, min(x) AS mnx, max(s) AS mxs, min(s) AS mns",
+        .parallelism = 16,
+    });
+    try testing.expectEqual(@as(usize, 3), ex_mixed.work_items);
+
+    for ([_]usize{ 1, 4, 16 }) |j| {
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &inputs,
+            .aggregate = "sum(x) AS sx, min(x) AS mnx, max(s) AS mxs, min(s) AS mns",
+            .parallelism = j,
+        });
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(want_sum_bits.?, @as(u64, @bitCast(res.output.aggs[0].value.f)));
+        try testing.expectEqual(@as(u64, @bitCast(x_vals[0])), @as(u64, @bitCast(res.output.aggs[1].value.f)));
+        try testing.expectEqualSlices(u8, "https://example.com/item/000511", res.output.aggs[2].value.s);
+        try testing.expectEqualSlices(u8, "https://example.com/item/000000", res.output.aggs[3].value.s);
+    }
+}

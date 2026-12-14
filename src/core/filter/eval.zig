@@ -477,6 +477,19 @@ pub const Batch = struct {
             return values[lo..][0..n];
         }
 
+        /// The exact unscaled integers a DECIMAL predicate reads, row for row: an `.i128` lane (an in-memory stage's,
+        /// an expression's) is them; a decoded lane carries them beside its own values (`ColumnT.unscaled`). Every lane
+        /// is listed, so a new one has to say here what it holds.
+        pub fn exact(self: Column) error{ TypeMismatch, DecimalUnavailable }!Exact {
+            return switch (self) {
+                .i128 => |c| .{ .i128 = c.values },
+                .i32 => |c| c.unscaled orelse error.TypeMismatch,
+                .i64 => |c| c.unscaled orelse error.TypeMismatch,
+                .f64 => |c| c.unscaled orelse error.DecimalUnavailable,
+                .f32, .string, .boolean => error.TypeMismatch,
+            };
+        }
+
         /// Null mask + nesting, independent of the value type — used by
         /// IS NULL / IS NOT NULL, which never touch values.
         pub fn levelsOnly(self: Column) bool {
@@ -624,20 +637,10 @@ pub fn evaluate(
         },
         .decimal => |leaf| {
             const col = batch.cols[column_lookup[leaf.col_idx] orelse return error.BadColumn];
-            switch (col) {
-                inline .f64, .i32, .i64 => |c, tag| {
-                    try rejectIfNested(c);
-                    const exact = c.unscaled orelse return if (tag == .f64)
-                        error.DecimalUnavailable
-                    else
-                        error.TypeMismatch;
-                    switch (exact) {
-                        inline else => |v| {
-                            evalLeafExact(@TypeOf(v[0]), v, c.def_levels, c.max_def, leaf.op, leaf.value, sel);
-                        },
-                    }
-                },
-                else => return error.TypeMismatch,
+            const ni = col.nullInfo();
+            if (ni.max_rep > 0) return error.NestedFilterNotSupported;
+            switch (try col.exact()) {
+                inline else => |v| evalLeafExact(@TypeOf(v[0]), v, ni.def_levels, ni.max_def, leaf.op, leaf.value, sel),
             }
         },
         .string => |leaf| {
@@ -1131,18 +1134,11 @@ const DecimalSide = struct {
 
     /// Null where the column holds no exact integers (the general path says why) or is nested.
     fn of(col: Batch.Column) ?DecimalSide {
-        switch (col) {
-            inline .i32, .i64, .f64 => |c| {
-                if (c.max_rep > 0) return null;
-                const ints = (if (c.codes != null) c.dict_unscaled else c.unscaled) orelse return null;
-                return .{ .codes = c.codes, .ints = ints, .def_levels = c.def_levels, .max_def = c.max_def };
-            },
-            .i128 => |c| {
-                if (c.max_rep > 0) return null;
-                return .{ .codes = c.codes, .ints = .{ .i128 = if (c.codes != null) c.dict else c.values }, .def_levels = c.def_levels, .max_def = c.max_def };
-            },
-            else => return null,
-        }
+        const ni = col.nullInfo();
+        if (ni.max_rep > 0) return null;
+        const codes = col.codes();
+        const ints = (if (codes != null) col.dictColumn() else col).exact() catch return null;
+        return .{ .codes = codes, .ints = ints, .def_levels = ni.def_levels, .max_def = ni.max_def };
     }
 
     inline fn at(s: DecimalSide, row: usize) i128 {

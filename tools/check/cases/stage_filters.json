@@ -1,0 +1,122 @@
+{
+ "fixtures": [{"script": "tools/check/prepare_stage_filters.py", "files": ["stage_nulls", "stage_required"]}],
+ "jobs": [1, 16],
+ "matrices": [
+  {
+   "defaults": {"sel": "count(*) AS n, min(id) AS lo, max(id) AS hi, sum(id) AS s", "osel": "count(*) AS n, min(id) AS lo, max(id) AS hi, sum(id) AS s"},
+   "vars": {
+    "data": {
+     "nulls":    {"f": "stage_nulls"},
+     "required": {"f": "stage_required"}
+    },
+    "route": {
+     "file": {"x": "${c}", "q": "SELECT ${sel} FROM '{fixture:${f}}' ${w}"},
+     "cte":  {"x": "v", "q": "WITH t AS (SELECT id, ${c} AS v FROM '{fixture:${f}}') SELECT ${sel} FROM t ${w}"}
+    },
+    "col": {
+     "i8":   {"c": "i8", "a": "-8", "m": "0", "z": "8"},
+     "i16":  {"c": "i16", "a": "-8000", "m": "0", "z": "8000"},
+     "i32":  {"c": "i32", "a": "-800000", "m": "0", "z": "800000"},
+     "i64":  {"c": "i64", "a": "-80000000000", "m": "0", "z": "80000000000"},
+     "u8":   {"c": "u8", "a": "33", "m": "121", "z": "209"},
+     "u16":  {"c": "u16", "a": "8700", "m": "31900", "z": "55100"},
+     "u32":  {"c": "u32", "a": "570000000", "m": "2090000000", "z": "3610000000"},
+     "u64":  {"c": "u64", "a": "2400000000000000000", "m": "8800000000000000000", "z": "15200000000000000000"},
+     "f4":   {"c": "f4", "a": "-4.0", "m": "0.0", "z": "4.0"},
+     "f8":   {"c": "f8", "a": "-2.0", "m": "0.0", "z": "2.0"},
+     "d9":   {"c": "d9", "a": "-10.00", "m": "0.00", "z": "10.00"},
+     "d18":  {"c": "d18", "a": "-10.0000", "m": "0.0000", "z": "10.0000"},
+     "d25":  {"c": "d25", "a": "-8000000000000000001.000", "m": "0.000", "z": "8000000000000000001.000"},
+     "d38":  {"c": "d38", "a": "-800000000000000000004.0000000000", "m": "0.0000000000", "z": "800000000000000000004.0000000000"},
+     "s":    {"c": "s", "a": "'v03'", "m": "'v11'", "z": "'v19'"},
+     "b":    {"c": "b", "a": "false", "m": "true", "z": "true"},
+     "dt":   {"c": "dt", "a": "DATE '2020-01-04'", "m": "DATE '2020-01-12'", "z": "DATE '2020-01-20'"},
+     "tms":  {"c": "tms", "a": "'03:00:03'", "m": "'11:00:11'", "z": "'19:00:19'"},
+     "tus":  {"c": "tus", "a": "'03:00:03'", "m": "'11:00:11'", "z": "'19:00:19'"},
+     "tns":  {"c": "tns", "a": "'03:00:03'", "m": "'11:00:11'", "z": "'19:00:19'"},
+     "tsms": {"c": "tsms", "a": "TIMESTAMP '2020-01-04 00:00:03'", "m": "TIMESTAMP '2020-01-12 00:00:11'", "z": "TIMESTAMP '2020-01-20 00:00:19'"},
+     "tsus": {"c": "tsus", "a": "TIMESTAMP '2020-01-04 00:00:03'", "m": "TIMESTAMP '2020-01-12 00:00:11'", "z": "TIMESTAMP '2020-01-20 00:00:19'"},
+     "tsns": {"c": "tsns", "a": "TIMESTAMP '2020-01-04 00:00:03'", "m": "TIMESTAMP '2020-01-12 00:00:11'", "z": "TIMESTAMP '2020-01-20 00:00:19'"},
+     "tsz":  {"c": "tsz", "a": "TIMESTAMP '2020-01-04 00:00:03'", "m": "TIMESTAMP '2020-01-12 00:00:11'", "z": "TIMESTAMP '2020-01-20 00:00:19'"}
+    },
+    "pred": {
+     "eq":            {"w": "WHERE ${x} = ${m}", "ow": "WHERE ${c} = ${m}"},
+     "ne":            {"w": "WHERE ${x} <> ${m}", "ow": "WHERE ${c} <> ${m}"},
+     "lt":            {"w": "WHERE ${x} < ${m}", "ow": "WHERE ${c} < ${m}"},
+     "ge":            {"w": "WHERE ${x} >= ${m}", "ow": "WHERE ${c} >= ${m}"},
+     "between":       {"w": "WHERE ${x} BETWEEN ${a} AND ${m}", "ow": "WHERE ${c} BETWEEN ${a} AND ${m}"},
+     "in":            {"w": "WHERE ${x} IN (${a}, ${m}, ${z})", "ow": "WHERE ${c} IN (${a}, ${m}, ${z})"},
+     "notin":         {"w": "WHERE ${x} NOT IN (${a}, ${m}, ${z})", "ow": "WHERE ${c} NOT IN (${a}, ${m}, ${z})"},
+     "isnull":        {"w": "WHERE ${x} IS NULL", "ow": "WHERE ${c} IS NULL"},
+     "notnull":       {"w": "WHERE ${x} IS NOT NULL", "ow": "WHERE ${c} IS NOT NULL"},
+     "and":           {"w": "WHERE ${x} >= ${a} AND ${x} < ${z}", "ow": "WHERE ${c} >= ${a} AND ${c} < ${z}"},
+     "or":            {"w": "WHERE ${x} < ${a} OR ${x} >= ${z}", "ow": "WHERE ${c} < ${a} OR ${c} >= ${z}"},
+     "not":           {"w": "WHERE NOT (${x} = ${m} OR ${x} < ${a})", "ow": "WHERE NOT (${c} = ${m} OR ${c} < ${a})"},
+     "col_col":       {"w": "WHERE ${x} >= ${x}", "ow": "WHERE ${c} >= ${c}"},
+     "filter_clause": {"sel": "count(*) FILTER (WHERE ${x} >= ${m}) AS n, sum(id) FILTER (WHERE ${x} >= ${m}) AS s, count(*) AS total", "w": "", "osel": "count(*) FILTER (WHERE ${c} >= ${m}) AS n, sum(id) FILTER (WHERE ${c} >= ${m}) AS s, count(*) AS total", "ow": ""}
+    }
+   },
+   "case": {"id": "${data}/${route}/${col}/${pred}", "fixture": "${f}", "cli": ["query", "--query", "${q}"], "oracle": {"compare": "ordered", "sql": "SELECT ${osel} FROM '{fixture:${f}}' ${ow}"}}
+  },
+  {
+   "defaults": {"sel": "count(*) AS n, min(id) AS lo, max(id) AS hi, sum(id) AS s", "osel": "count(*) AS n, min(id) AS lo, max(id) AS hi, sum(id) AS s"},
+   "vars": {
+    "data": {
+     "nulls":    {"f": "stage_nulls"},
+     "required": {"f": "stage_required"}
+    },
+    "route": {
+     "file": {"x": "${c}", "q": "SELECT ${sel} FROM '{fixture:${f}}' ${w}"},
+     "cte":  {"x": "v", "q": "WITH t AS (SELECT id, ${c} AS v FROM '{fixture:${f}}') SELECT ${sel} FROM t ${w}"}
+    },
+    "col": {
+     "s": {"c": "s", "a": "'v03'", "m": "'v11'", "z": "'v19'"}
+    },
+    "pred": {
+     "like":     {"w": "WHERE ${x} LIKE 'v1%'", "ow": "WHERE ${c} LIKE 'v1%'"},
+     "not_like": {"w": "WHERE ${x} NOT LIKE 'v1%'", "ow": "WHERE ${c} NOT LIKE 'v1%'"},
+     "like_end": {"w": "WHERE ${x} LIKE '%1x'", "ow": "WHERE ${c} LIKE '%1x'"}
+    }
+   },
+   "case": {"id": "${data}/${route}/${col}/${pred}", "fixture": "${f}", "cli": ["query", "--query", "${q}"], "oracle": {"compare": "ordered", "sql": "SELECT ${osel} FROM '{fixture:${f}}' ${ow}"}}
+  },
+  {
+   "defaults": {"sel": "count(*) AS n, min(id) AS lo, max(id) AS hi, sum(id) AS s", "osel": "count(*) AS n, min(id) AS lo, max(id) AS hi, sum(id) AS s"},
+   "vars": {
+    "data": {
+     "nulls": {"f": "stage_nulls"}
+    },
+    "route": {
+     "subquery":     {"x": "v", "q": "SELECT ${sel} FROM (SELECT id, ${c} AS v FROM '{fixture:${f}}') AS t ${w}"},
+     "second_stage": {"x": "v", "q": "WITH u AS (SELECT id, ${c} AS v FROM '{fixture:${f}}'), t AS (SELECT id, v FROM u ${w}) SELECT ${sel} FROM t"},
+     "top_stage":    {"x": "v", "q": "WITH t AS (SELECT id, ${c} AS v FROM '{fixture:${f}}' ORDER BY id LIMIT 1000) SELECT ${sel} FROM t ${w}"},
+     "window_stage": {"x": "v", "q": "WITH t AS (SELECT id, first_value(${c}) OVER (PARTITION BY id) AS v FROM '{fixture:${f}}') SELECT ${sel} FROM t ${w}"},
+     "window_sum":   {"x": "v", "q": "WITH t AS (SELECT id, sum(${c}) OVER (PARTITION BY id) AS v FROM '{fixture:${f}}') SELECT ${sel} FROM t ${w}"}
+    },
+    "col": {
+     "d9":  {"c": "d9", "a": "-10.00", "m": "0.00", "z": "10.00"},
+     "d18": {"c": "d18", "a": "-10.0000", "m": "0.0000", "z": "10.0000"},
+     "d25": {"c": "d25", "a": "-8000000000000000001.000", "m": "0.000", "z": "8000000000000000001.000"},
+     "d38": {"c": "d38", "a": "-800000000000000000004.0000000000", "m": "0.0000000000", "z": "800000000000000000004.0000000000"}
+    },
+    "pred": {
+     "eq":            {"w": "WHERE ${x} = ${m}", "ow": "WHERE ${c} = ${m}"},
+     "ne":            {"w": "WHERE ${x} <> ${m}", "ow": "WHERE ${c} <> ${m}"},
+     "lt":            {"w": "WHERE ${x} < ${m}", "ow": "WHERE ${c} < ${m}"},
+     "ge":            {"w": "WHERE ${x} >= ${m}", "ow": "WHERE ${c} >= ${m}"},
+     "between":       {"w": "WHERE ${x} BETWEEN ${a} AND ${m}", "ow": "WHERE ${c} BETWEEN ${a} AND ${m}"},
+     "in":            {"w": "WHERE ${x} IN (${a}, ${m}, ${z})", "ow": "WHERE ${c} IN (${a}, ${m}, ${z})"},
+     "notin":         {"w": "WHERE ${x} NOT IN (${a}, ${m}, ${z})", "ow": "WHERE ${c} NOT IN (${a}, ${m}, ${z})"},
+     "isnull":        {"w": "WHERE ${x} IS NULL", "ow": "WHERE ${c} IS NULL"},
+     "notnull":       {"w": "WHERE ${x} IS NOT NULL", "ow": "WHERE ${c} IS NOT NULL"},
+     "and":           {"w": "WHERE ${x} >= ${a} AND ${x} < ${z}", "ow": "WHERE ${c} >= ${a} AND ${c} < ${z}"},
+     "or":            {"w": "WHERE ${x} < ${a} OR ${x} >= ${z}", "ow": "WHERE ${c} < ${a} OR ${c} >= ${z}"},
+     "not":           {"w": "WHERE NOT (${x} = ${m} OR ${x} < ${a})", "ow": "WHERE NOT (${c} = ${m} OR ${c} < ${a})"},
+     "col_col":       {"w": "WHERE ${x} >= ${x}", "ow": "WHERE ${c} >= ${c}"},
+     "filter_clause": {"sel": "count(*) FILTER (WHERE ${x} >= ${m}) AS n, sum(id) FILTER (WHERE ${x} >= ${m}) AS s, count(*) AS total", "w": "", "osel": "count(*) FILTER (WHERE ${c} >= ${m}) AS n, sum(id) FILTER (WHERE ${c} >= ${m}) AS s, count(*) AS total", "ow": ""}
+    }
+   },
+   "case": {"id": "${data}/${route}/${col}/${pred}", "fixture": "${f}", "cli": ["query", "--query", "${q}"], "oracle": {"compare": "ordered", "sql": "SELECT ${osel} FROM '{fixture:${f}}' ${ow}"}}
+  }
+ ]
+}

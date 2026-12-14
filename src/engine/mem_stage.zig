@@ -2496,3 +2496,141 @@ test "mem_stage: tryLoadSimpleSelect has identical budget threshold across worke
     try t.expect(!(try tryAt(path, min_j1 - 64 * 1024, 4)));
     try t.expect(try tryAt(path, min_j1, 4));
 }
+
+test "mem_stage: every lane a loaded stage holds answers every filter kind" {
+    const t = std.testing;
+    const parser = @import("../core/filter/parser.zig");
+    const rows = 9;
+    const Spec = struct {
+        type: schema.Type,
+        logical: ?schema.LogicalType = null,
+        dec: ?expr_ast.Dec = null,
+        /// Rows 0..7 hold 0..7 in the column's unit, in order (a boolean: whether the row is 3); row 8 is NULL.
+        three: []const u8,
+        five: []const u8,
+    };
+    const specs = [_]Spec{
+        .{ .type = .INT32, .three = "3", .five = "5" },
+        .{
+            .type = .INT32,
+            .logical = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } },
+            .three = "3",
+            .five = "5",
+        },
+        .{ .type = .INT32, .logical = .{ .DATE = .{} }, .three = "'1970-01-04'", .five = "'1970-01-06'" },
+        .{ .type = .INT64, .three = "3", .five = "5" },
+        .{
+            .type = .INT64,
+            .logical = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .MICROS } },
+            .three = "'1970-01-01 00:00:00.000003'",
+            .five = "'1970-01-01 00:00:00.000005'",
+        },
+        .{ .type = .FLOAT, .three = "3", .five = "5" },
+        .{ .type = .DOUBLE, .three = "3", .five = "5" },
+        .{ .type = .BYTE_ARRAY, .logical = .{ .STRING = .{} }, .three = "'3'", .five = "'5'" },
+        .{ .type = .BOOLEAN, .three = "true", .five = "true" },
+        .{ .type = .INT32, .dec = .{ .precision = 9, .scale = 2 }, .three = "3.00", .five = "5.00" },
+        .{ .type = .INT64, .dec = .{ .precision = 18, .scale = 2 }, .three = "3.00", .five = "5.00" },
+        .{ .type = .FIXED_LEN_BYTE_ARRAY, .dec = .{ .precision = 38, .scale = 2 }, .three = "3.00", .five = "5.00" },
+    };
+
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // The writer makes its own private directory: the test's is not private under every umask.
+    const path = try std.fmt.allocPrint(a, "{s}/stage/lanes.parquet", .{tmp.path});
+
+    var store = Store.init(t.allocator, 64 << 20);
+    defer store.deinit();
+    const src = try MemTable.initEmpty(t.allocator, rows);
+    try src.allocArrays(specs.len);
+    for (specs, 0..) |spec, ci| {
+        const owner = try ColOwner.create(t.allocator, &store.budget);
+        const ca = owner.allocator();
+        const defs = try ca.alloc(u32, rows);
+        for (defs, 0..) |*d, i| d.* = @intFromBool(i != 8);
+        const lane: LaneTag = if (spec.dec != null) .i128 else lane_load.laneOf(spec.type);
+        src.cols[ci] = try lane_load.allocColumn(ca, lane, rows, defs, 1);
+        switch (src.cols[ci]) {
+            inline else => |c, tag| for (@constCast(c.values), 0..) |*v, i| {
+                v.* = switch (tag) {
+                    .i32, .i64 => @intCast(i),
+                    .i128 => @intCast(i * 100),
+                    .f32, .f64 => @floatFromInt(i),
+                    .string => try std.fmt.allocPrint(a, "{d}", .{i}),
+                    .boolean => i == 3,
+                };
+            },
+        }
+        src.owners[ci] = owner;
+        src.decs[ci] = spec.dec;
+        src.names[ci] = try std.fmt.allocPrint(a, "c{d}", .{ci});
+        var logical = spec.logical;
+        if (spec.dec) |d| logical = .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } };
+        src.elems[ci] = .{
+            .type = spec.type,
+            .type_length = if (spec.type == .FIXED_LEN_BYTE_ARRAY) 16 else null,
+            .repetition_type = .OPTIONAL,
+            .name = src.names[ci],
+            .num_children = null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+            .logical_type = logical,
+        };
+    }
+    try store.put("src", src);
+    try src.writeParquetFile(t.allocator, t.io, path, &store.budget, 1);
+
+    // The lanes under test are the loader's own, not the ones built above.
+    const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+    try t.expect(try tryLoadSimpleSelect(ctx, &store, "loaded", .{ .inputs = &.{path} }, 1));
+    const tbl = store.get("loaded").?;
+    const meta = try tbl.buildSyntheticMeta(a);
+    const lookup = try a.alloc(?usize, specs.len);
+    for (lookup, 0..) |*l, i| l.* = i;
+
+    const Rows = struct {
+        a: std.mem.Allocator,
+        table: *const MemTable,
+        meta: *const schema.FileMetaData,
+        lookup: []const ?usize,
+
+        fn count(self: @This(), comptime fmt: []const u8, args: anytype) !usize {
+            const filter = try parser.parse(self.a, try std.fmt.allocPrint(self.a, fmt, args), self.meta, null);
+            var sel = try filter_selection.SelectionVector.init(self.a, self.table.rows);
+            const batch: filter_eval.Batch = .{ .cols = self.table.cols, .num_rows = self.table.rows };
+            try filter_eval.evaluate(filter, &batch, &sel, self.lookup, self.a);
+            return sel.count();
+        }
+    };
+    const q: Rows = .{ .a = a, .table = tbl, .meta = &meta, .lookup = lookup };
+
+    var lanes: std.EnumSet(LaneTag) = .empty;
+    for (specs, tbl.cols, tbl.names) |spec, col, c| {
+        lanes.insert(switch (col) {
+            inline else => |_, tag| @field(LaneTag, @tagName(tag)),
+        });
+        const x = spec.three;
+        const y = spec.five;
+        // Each pair splits the eight present rows, and neither side takes the NULL.
+        for ([_]usize{
+            try q.count("{s} = {s}", .{ c, x }) + try q.count("{s} != {s}", .{ c, x }),
+            try q.count("{s} < {s}", .{ c, x }) + try q.count("{s} >= {s}", .{ c, x }),
+            try q.count("{s} IN ({s}, {s})", .{ c, x, y }) + try q.count("{s} NOT IN ({s}, {s})", .{ c, x, y }),
+            try q.count("{s} BETWEEN {s} AND {s}", .{ c, x, y }) +
+                try q.count("{s} < {s} OR {s} > {s}", .{ c, x, c, y }),
+        }) |split| try t.expectEqual(8, split);
+        try t.expectEqual(1, try q.count("{s} IS NULL", .{c}));
+        try t.expectEqual(8, try q.count("{s} IS NOT NULL", .{c}));
+        if (spec.type != .BOOLEAN) {
+            try t.expectEqual(1, try q.count("{s} = {s}", .{ c, x }));
+            try t.expectEqual(3, try q.count("{s} < {s}", .{ c, x }));
+        }
+        if (col == .string) try t.expectEqual(1, try q.count("{s} LIKE '3%'", .{c}));
+    }
+    // A lane added to the loader needs a column here, and so a filter that reads it.
+    try t.expectEqual(std.EnumSet(LaneTag).full, lanes);
+}

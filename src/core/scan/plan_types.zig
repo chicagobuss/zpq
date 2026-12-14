@@ -177,6 +177,8 @@ pub const AggregateExplanation = struct {
 pub const FoldDecline = enum {
     not_admitted,
     rows_fit_cache,
+    cut_spares_work,
+    codes_hash_less,
     incumbent_fits_cache,
     insufficient_headroom,
     incumbent_exceeds_cache,
@@ -191,6 +193,8 @@ pub const FoldDecline = enum {
         return switch (why) {
             .insufficient_headroom => true,
             .rows_fit_cache,
+            .cut_spares_work,
+            .codes_hash_less,
             .incumbent_fits_cache,
             .sample_budget,
             .dense_misses_less,

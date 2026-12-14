@@ -59,6 +59,7 @@ const KeyType = key_decode.KeyType;
 const keyTypeFromExpr = key_decode.keyTypeFromExpr;
 const owner_support = @import("owner_support.zig");
 const outputNamesBytes = owner_support.outputNamesBytes;
+const footerIntBounds = owner_support.footerIntBounds;
 const freeOwnedAccumulatorStrings = @import("owned_merge.zig").freeOwnedAccumulatorStrings;
 const sortSlotsByFirst = @import("slot_sort.zig").sortSlotsByFirst;
 const scan_rows = @import("rows.zig");
@@ -2860,8 +2861,9 @@ pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
 
 /// The most groups a union can prove and still let `selectForAuto` keep the incumbent, or null where every row its
 /// own group already fits (`rowsFitCache`). Past this many values the selector's incumbent groups pass the cache at
-/// any bound the union or the footers give, so a union read only for this fold may stop there. A DOUBLE key's
-/// stop depends on neither -j nor the host, as its route may not.
+/// any bound the union or the footers give (a coded key asks for its entries alone, `rows_per_entry`), so a union
+/// read only for this fold may stop there. A DOUBLE key's stop depends on neither -j nor the host, as its route may
+/// not.
 pub fn unionStop(layout: *const Layout, workers: usize) ?u64 {
     if (rowsFitCache(layout, layout.rows, workers)) return null;
     const is_f64 = layout.fast_mode.isFloatFast();
@@ -2872,9 +2874,12 @@ pub fn unionStop(layout: *const Layout, workers: usize) ?u64 {
 /// (`selectForAuto`), and a DOUBLE route may not depend on the host (`canonical_f64_cache_bytes`).
 const canonical_f64_l2_bytes: usize = 1 << 20;
 
+fn routeL2Bytes(is_f64: bool) usize {
+    return if (is_f64) canonical_f64_l2_bytes else hw.l2BytesPerWorkerOrDefault();
+}
+
 fn partitionCount(rows: usize, entry_bytes: usize, is_f64: bool) usize {
-    const l2 = if (is_f64) canonical_f64_l2_bytes else hw.l2BytesPerWorkerOrDefault();
-    const want = std.math.divCeil(usize, rows *| entry_bytes, @max(1, l2)) catch max_parts;
+    const want = std.math.divCeil(usize, rows *| entry_bytes, @max(1, routeL2Bytes(is_f64))) catch max_parts;
     return std.math.ceilPowerOfTwo(usize, std.math.clamp(want, min_parts, max_parts)) catch max_parts;
 }
 
@@ -3227,7 +3232,6 @@ pub const AutoDecision = struct {
     local_groups_per_row: ?f64 = null,
     incumbent_bytes: u64 = 0,
     cache_bytes: u64 = 0,
-    sketch_strategy: bool = false,
     dense_active: bool = false,
     effective_workers: usize = 0,
     est_live_peak: u64 = 0,
@@ -3745,7 +3749,7 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     const jd_s = if (d.join_dict_len) |v| std.fmt.bufPrint(&jd_buf, "{d}", .{v}) catch "null" else "null";
     const lg_s = if (d.local_groups_per_row) |v| std.fmt.bufPrint(&lg_buf, "{d:.4}", .{v}) catch "null" else "null";
     std.debug.print(
-        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"incumbent_bytes\":{d},\"cache_bytes\":{d},\"sketch_strategy\":{},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
+        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"incumbent_bytes\":{d},\"cache_bytes\":{d},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
         .{
             d.incumbent,
             d.use_direct,
@@ -3765,7 +3769,6 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
             lg_s,
             d.incumbent_bytes,
             d.cache_bytes,
-            d.sketch_strategy,
             d.dense_active,
             d.effective_workers,
             d.est_live_peak,
@@ -3792,9 +3795,40 @@ fn peakFits(est: LivePeakEstimate, avail: u64, incumbent_state: ?u64) bool {
     return est.peak +| est.peak / 64 <= avail and est.peak < incumbent_peak;
 }
 
-/// Auto route choice. An incumbent whose per-row state stays in cache keeps the query. Past cache, a probing
-/// incumbent (coded or hash) loses to the direct fold's L1 table and cache-friendly partitions; a dense incumbent
-/// loses only when the sampled rows repeat enough for the local table to absorb what the dense state misses.
+/// Whether the plan's cut does less than any fold of every row. The first keys of a bare LIMIT end at a prefix. A count
+/// cut reads the payload of the groups that can still make it alone, which pays until a filter has it read the filter
+/// and the keys twice; with no payload its first pass has read all the answer needs, and it spares only the copies of
+/// string keys.
+fn cutSparesWork(scan_plan: ScanPlan, calls: []const expr_agg.AggCall, filtered: bool, str_key: bool) bool {
+    return switch (scan_plan.dispatch.strategy) {
+        .first_keys => true,
+        .sketch => for (calls) |c| {
+            if (c.arg != null) break !filtered;
+        } else str_key,
+        .plain_hash, .partitioned_hash, .scalar => false,
+    };
+}
+
+/// A coded incumbent hashes each dictionary entry once a row group, the direct fold each row. Entry against row it
+/// pays more, its whole group state missing cache. Measured over 20M rows (fixed-width, string and join keys, one to
+/// five calls) the two meet between 5 and 22 rows an entry.
+const rows_per_entry = 8;
+
+/// The most groups the footers' integer bounds leave the keys room for; null where a key has none.
+fn footerKeySpan(args: MultiAggArgs, metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const KeyMeta) ?u64 {
+    if (args.scan_all) return null;
+    var groups: u64 = 1;
+    for (keys) |key| {
+        const b = footerIntBounds(metas, work, key.col) orelse return null;
+        groups *|= (std.math.cast(u64, b.hi - b.lo) orelse return null) +| 1 +| @intFromBool(key.nullable);
+    }
+    return groups;
+}
+
+/// Auto route choice. An incumbent that touches less than every row (`cutSparesWork`, `rows_per_entry`) or whose
+/// per-row state stays in cache keeps the query. Past cache, a probing incumbent loses to the direct fold's L1 table
+/// and cache-friendly partitions; a dense incumbent loses only when the sampled rows repeat enough for the local
+/// table to absorb what the dense state misses.
 pub fn selectForAuto(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -3824,7 +3858,6 @@ pub fn selectForAuto(
         .ndv_hi = if (ndv_stat) |s| s.hi else null,
         .covered_rows = if (ndv_stat) |s| s.covered_rows else 0,
         .entries = if (ndv_stat) |s| s.entries else null,
-        .sketch_strategy = scan_plan.dispatch.strategy == .sketch,
         .dense_active = dense_active,
         .effective_workers = eff_workers,
         .budget_available = avail,
@@ -3860,22 +3893,33 @@ pub fn selectForAuto(
         dec.reason = .rows_fit_cache;
         return dec;
     }
+    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    if (cutSparesWork(scan_plan, calls, args.filtered(), str_key)) {
+        dec.reason = .cut_spares_work;
+        return dec;
+    }
+    // A hash incumbent probes its table each row, as the fold does its own, and then merges far less: it wins while the
+    // table stays in L2 (measured to 400,000 plain keys), and from there the fold does, whatever L3 would hold.
+    if (footerKeySpan(args, metas, work, layout.keys)) |groups| {
+        if (groups *| incumbentGroupBytes(calls.len) <= routeL2Bytes(dec.is_f64)) {
+            dec.reason = .incumbent_fits_cache;
+            return dec;
+        }
+    }
+    const entries: ?u64 = if (join_info.coded) join_info.max_dict_len *| work.len else if (dict_covered) dec.entries else null;
+    if (!dense_active) if (entries) |n| if (n <= est_sel / rows_per_entry) {
+        dec.reason = .codes_hash_less;
+        return dec;
+    };
     const state_workers = incumbentWorkers(dec.is_f64, eff_workers);
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
-    // The groups one incumbent worker keeps hot: a join-published dictionary, or the dense domain, or its own merge
-    // table, which holds at most the groups the footers prove and at most what its share of the input brings (rows,
-    // or for a coded fold the dictionary entries it merges, plus the current row group's codes).
-    const proven_groups: u64 = if (ndv_stat) |s| if (s.confidence == .upper_bound) s.hi else est_sel else est_sel;
-    const incumbent_groups: u64 = if (join_info.coded)
-        join_info.max_dict_len
-    else if (dense_active)
-        ndv_hi
-    else if (dict_covered and dec.entries != null)
-        @min(proven_groups, dec.entries.? / state_workers) +| dec.entries.? / @max(1, work.len)
-    else
-        @min(proven_groups, est_sel / state_workers);
+    // The groups one incumbent worker keeps hot: the dense domain, or a table of its own, which holds at most the
+    // groups proven (by the footers, or a join-published dictionary) and at most its share of the rows.
+    const stat_groups: u64 = if (ndv_proven) ndv_hi else est_sel;
+    const proven_groups = if (join_info.coded) join_info.max_dict_len else stat_groups;
+    const incumbent_groups: u64 = if (dense_active) ndv_hi else @min(proven_groups, est_sel / state_workers);
     dec.incumbent_bytes = incumbent_groups *| incumbentGroupBytes(calls.len);
     if (dec.incumbent_bytes <= dec.cache_bytes) {
         dec.reason = .incumbent_fits_cache;
@@ -3903,7 +3947,6 @@ pub fn selectForAuto(
     const readable = for (args.inputs) |in| {
         if (!sampleReads(in)) break false;
     } else true;
-    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
     if (!dense_active and !str_key and readable) {
         const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 1.0, peak_workers, peak_merge_workers, work.len, decode, .{});
         if (peakFits(worst, avail, incumbent_state)) {
@@ -4554,9 +4597,11 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         cpu: hw.Cpu = roomy_cpu,
         dense: bool = false,
         stat: ndv.Stat,
+        strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash,
+        filter: ?[]const u8 = null,
         limit: usize = 512 << 20,
         reason: FoldDecline,
-        sampled: usize,
+        sampled: usize = 0,
     };
     const dense_stat: ndv.Stat = .{
         .lo = 4096,
@@ -4565,15 +4610,16 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         .covered_rows = @intCast(meta.num_rows),
         .entries = 4096 * 200,
     };
-    // 20,000 dictionary entries over 200 row groups and 4 workers: a 5,000-group merge table plus 100 codes (530 KB).
     const coded_stat: ndv.Stat = .{
         .lo = 5_000,
         .hi = 50_000,
         .confidence = .upper_bound,
         .covered_rows = @intCast(meta.num_rows),
-        .entries = 20_000,
+        .entries = 819_200 / rows_per_entry,
     };
-    // Unproven NDV: every selected row may be a group, so only the live-peak funding check can refuse.
+    var many_entries = coded_stat;
+    many_entries.entries.? += 1;
+    // No dictionary bounds the groups; the footers' key bounds (0 to 4095) still do.
     const unknown_stat: ndv.Stat = .{
         .lo = 4096,
         .hi = 819_200,
@@ -4586,12 +4632,19 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         .{ .dense = true, .stat = dense_stat, .reason = .incumbent_fits_cache, .sampled = 0 },
         // In 64 KiB it misses; every sampled key is new, so the local table would absorb nothing.
         .{ .cpu = tight_cpu, .dense = true, .stat = dense_stat, .reason = .dense_misses_less, .sampled = 4096 },
-        .{ .stat = coded_stat, .reason = .incumbent_fits_cache, .sampled = 0 },
-        // The same coded footers past a 64 KiB cache: the probing incumbent hands the query to the direct fold, on
-        // footers alone, since even the worst-case peak fits and no sample could change the route.
-        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = .incumbent_exceeds_cache, .sampled = 0 },
-        .{ .stat = unknown_stat, .limit = 2 << 20, .reason = .insufficient_headroom, .sampled = 0 },
-        .{ .stat = unknown_stat, .limit = 1 << 30, .reason = .incumbent_exceeds_cache, .sampled = 0 },
+        // A coded incumbent hashes entries, not rows: while they are few it keeps the query whatever the cache.
+        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = .codes_hash_less },
+        // One entry more hands it to the direct fold, on footers alone, since even the worst-case peak fits and no
+        // sample could change the route.
+        .{ .cpu = tight_cpu, .stat = many_entries, .reason = .incumbent_exceeds_cache },
+        // A plain key of 4,096 possible values fits the cache however many rows it has.
+        .{ .stat = unknown_stat, .reason = .incumbent_fits_cache },
+        .{ .cpu = tight_cpu, .stat = unknown_stat, .limit = 2 << 20, .reason = .insufficient_headroom },
+        .{ .cpu = tight_cpu, .stat = unknown_stat, .limit = 1 << 30, .reason = .incumbent_exceeds_cache },
+        // A cut that reads the payload of few groups keeps the query, unless a filter makes it read twice.
+        .{ .cpu = tight_cpu, .stat = unknown_stat, .strategy = .first_keys, .reason = .cut_spares_work },
+        .{ .cpu = tight_cpu, .stat = unknown_stat, .strategy = .sketch, .reason = .cut_spares_work },
+        .{ .cpu = tight_cpu, .stat = unknown_stat, .strategy = .sketch, .filter = "k >= 0", .reason = .incumbent_exceeds_cache },
     };
     for (cases) |c| {
         hw.test_cpu = c.cpu;
@@ -4599,13 +4652,16 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         var args = sel_args;
         args.max_memory = c.limit;
         args.ledger = &budget;
+        args.filter = c.filter;
+        var routed = sp;
+        routed.dispatch.strategy = c.strategy;
         const dec = try selectForAuto(
             gpa,
             a,
             args,
             &.{meta},
             &plan,
-            sp,
+            routed,
             work,
             calls,
             keys,
@@ -4623,10 +4679,16 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         try testing.expectEqual(c.sampled > 0, budget.peak.load(.monotonic) > 0);
     }
 
+    // A count alone leaves the cut no payload to spare, and only string keys to copy.
+    var cut = sp;
+    cut.dispatch.strategy = .sketch;
+    try testing.expect(!cutSparesWork(cut, calls[0..1], false, false));
+    try testing.expect(cutSparesWork(cut, calls[0..1], true, true));
+
     // With its worst-case peak at 75% of the credit, past the 60% margin, the fold still takes a query whose
     // incumbent estimates more: declining would hand it to a route that needs more memory. Measured on 8 DOUBLE sums
     // over 45M groups: a 16 GB fold declined at 24 GB and the ~27 GB incumbent refused after 104 s.
-    hw.test_cpu = roomy_cpu;
+    hw.test_cpu = tight_cpu;
     var probe: core_memory.SharedBudget = .{ .limit = 1 << 30 };
     var args = sel_args;
     args.max_memory = 1 << 30;
@@ -4640,13 +4702,13 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     const worst_layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
     const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
     const worst_table = worst -| worst_est.answer;
-    // Only a plain table spends what `group_bytes` prices; a sketch's few cells keep the margin.
+    // Only a plain table spends what `group_bytes` prices; shared partitions keep the margin.
     const Margin = struct { incumbent: ?u64, reason: FoldDecline, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
     for ([_]Margin{
         .{ .incumbent = null, .reason = .insufficient_headroom },
         .{ .incumbent = worst_table, .reason = .insufficient_headroom },
         .{ .incumbent = worst_table + 1, .reason = .incumbent_exceeds_cache },
-        .{ .incumbent = worst *| 1000, .reason = .insufficient_headroom, .strategy = .sketch },
+        .{ .incumbent = worst *| 1000, .reason = .insufficient_headroom, .strategy = .partitioned_hash },
     }) |c| {
         var budget: core_memory.SharedBudget = .{ .limit = tight_limit };
         args.max_memory = budget.limit;
@@ -5264,8 +5326,9 @@ test "direct_hash_fold: a union read for the fold alone stops past its cache bou
     const aggs = "count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad";
     const bound = canonical_f64_cache_bytes / incumbentGroupBytes(4);
     // Four files of 1Mi rows, eight row groups each, every group `per_rg` hashed keys sixteen times over, so the
-    // writer codes them. Disjoint groups' union passes the bound; shared, it stays within it while the footers'
-    // sum of entries passes it, so only the union keeps the incumbent.
+    // writer codes them, and a filter that keeps a third of the rows: too few an entry for the codes alone to keep the
+    // query (`rows_per_entry`). Disjoint groups' union passes the bound; shared, it stays within it while the
+    // footers' sum of entries passes it, so only the union keeps the incumbent.
     const rows = 1 << 20;
     const rg_rows = 1 << 17;
     const per_rg = 8192;
@@ -5306,6 +5369,7 @@ test "direct_hash_fold: a union read for the fold alone stops past its cache bou
                 .inputs = &inputs,
                 .metas = &metas,
                 .aggregate = aggs,
+                .filter = "d < 8",
                 .group_by = group_by,
                 .result_order = .{
                     .keys = &.{ .{ .column = count_col, .descending = true }, .{ .column = 0, .descending = false } },
@@ -7383,6 +7447,19 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     try testing.expect(int_admitted.direct_hash_fold.?.admitted);
     try testing.expectEqual(@as(@TypeOf(int_admitted.plan.dispatch.strategy), .sketch), int_admitted.plan.dispatch.strategy);
     try testing.expectEqualStrings("direct_hash_fold", int_admitted.strategyName());
+
+    // 3. The same query with a payload: the cut reads it for twenty groups, the fold would for every row.
+    const payload = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &int_inputs,
+        .aggregate = "count(*) AS c, max(k) AS m",
+        .group_by = "k",
+        .parallelism = 4,
+        .max_memory = 512 << 20,
+        .min_bytes_per_worker = 1,
+        .sketch_topk = .{},
+        .result_order = .{ .keys = &int_order, .limit = 20 },
+    });
+    try testing.expectEqualStrings("sketch", payload.strategyName());
 }
 
 test "P1 fix: query allows at most one estimate restart across direct_hash_fold and shared_string_table" {

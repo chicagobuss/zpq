@@ -148,6 +148,9 @@ pub const LaneKind = enum { sum, max, min };
 pub const KeyImage = union(enum) {
     /// INT32, INT64, BOOLEAN: the value. FLOAT, DOUBLE: canonical DOUBLE bits (`canonFloatBits`).
     leaf: expr_ast.ColRef,
+    /// DECIMAL stored as INT32 or INT64: its unscaled integer. A column has one scale, so equal integers are equal
+    /// values and their order is the values'.
+    unscaled: expr_ast.ColRef,
 
     /// Null for a key that has no such image; nothing else decides it.
     fn of(key: expr_ast.Expr) ?KeyImage {
@@ -158,20 +161,26 @@ pub const KeyImage = union(enum) {
                 .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => .{ .leaf = c },
                 else => null,
             },
-            .str, .dec => null,
+            .dec => switch (c.physical_type) {
+                .INT32, .INT64 => .{ .unscaled = c },
+                else => null,
+            },
+            .str => null,
         };
     }
 
     fn col(k: KeyImage) expr_ast.ColRef {
         return switch (k) {
-            .leaf => |c| c,
+            .leaf, .unscaled => |c| c,
         };
     }
 
     /// The batch column whose rows are the key's bits (`readNumericKeyBits`).
     fn column(k: KeyImage, view: *const eval.Batch, lookup: []const ?usize) !eval.Batch.Column {
+        const decoded = try validateBatchCol(view, lookup, k.col().col_idx, true);
         return switch (k) {
-            .leaf => |c| validateBatchCol(view, lookup, c.col_idx, true),
+            .leaf => decoded,
+            .unscaled => unscaledColumn(decoded, view.num_rows),
         };
     }
 
@@ -183,7 +192,23 @@ pub const KeyImage = union(enum) {
                 .{ .i = bits }
             else
                 .{ .i = @as(i64, @bitCast(bits)) },
+            .unscaled => |c| .{ .dec = .{ .v = @as(i64, @bitCast(bits)), .spec = c.dec.? } },
         };
+    }
+
+    /// The bytes of a value of the key in the answer, after its presence byte (`expr_agg.serializeRowKey`).
+    fn valueBytes(k: KeyImage) usize {
+        return switch (k) {
+            .leaf => 8,
+            .unscaled => 16,
+        };
+    }
+
+    fn write(k: KeyImage, bits: u64, dst: []u8) void {
+        switch (k) {
+            .leaf => std.mem.writeInt(u64, dst[0..8], bits, .little),
+            .unscaled => std.mem.writeInt(i128, dst[0..16], @as(i64, @bitCast(bits)), .little),
+        }
     }
 };
 
@@ -260,6 +285,8 @@ pub const Layout = struct {
     keys: Keys,
     calls: []const CallMeta,
     calls_raw: []const expr_agg.AggCall,
+    /// The bytes of a group's keys in the answer where every group's are one width (`expr_agg.fixedGroupStride`),
+    /// a NULL key padded to it; else 0, and they are framed as `expr_agg.serializeRowKey` frames them.
     key_stride_fixed: u8,
     rows: usize,
     fast_lanes: u8,
@@ -695,6 +722,9 @@ pub fn admit(
     const wants_f64 = for (calls) |call| {
         if ((call.func == .sum or call.func == .avg) and call.arg != null and call.arg.?.typeOf() == .f64) break true;
     } else false;
+    // The fold adds DOUBLEs partial by partial, the general grouping row by row, and partials can pass the largest
+    // DOUBLE where the rows' own order does not. Only a plain column's sums are the fold's.
+    if (wants_f64) for (keys.images()) |km| if (km.image != .leaf) return null;
 
     const pubs = try join_lookup.publishers(arena, plan.query.filter);
     const specs = try arena.alloc(CallSpec, calls.len);
@@ -1454,6 +1484,31 @@ fn validateBatchCol(view: *const eval.Batch, lookup: []const ?usize, col_idx: us
     return col;
 }
 
+/// A decoded DECIMAL column as the INT32 or INT64 column of its unscaled integers, coded where it is. A file that
+/// stores the column as bytes has neither, and its query takes another route.
+fn unscaledColumn(decoded: eval.Batch.Column, rows: usize) error{ BadColumn, DirectFoldFallback }!eval.Batch.Column {
+    switch (decoded) {
+        inline .f64, .i32, .i64 => |c| {
+            const coded = c.codes != null;
+            switch ((if (coded) c.dict_unscaled else c.unscaled) orelse return error.DirectFoldFallback) {
+                inline .i32, .i64 => |ints, tag| {
+                    if (!coded and ints.len < rows) return error.BadColumn;
+                    return @unionInit(eval.Batch.Column, @tagName(tag), .{
+                        .values = if (coded) &.{} else ints,
+                        .codes = c.codes,
+                        .dict = if (coded) ints else &.{},
+                        .def_levels = c.def_levels,
+                        .max_def = c.max_def,
+                        .has_nulls = c.has_nulls,
+                    });
+                },
+                .i128 => return error.DirectFoldFallback,
+            }
+        },
+        else => return error.DirectFoldFallback,
+    }
+}
+
 inline fn canonFloatBits(v: f64) u64 {
     const canon: f64 = if (std.math.isNan(v)) std.math.nan(f64) else if (v == 0.0) 0.0 else v;
     return @bitCast(canon);
@@ -1913,26 +1968,33 @@ fn fastKeyValue(layout: *const Layout, ep: anytype, k_idx: usize) AggValue {
 
 /// The bytes `writeFastKeys` writes for the entry at `ep`.
 fn keyBytes(layout: *const Layout, ep: anytype) usize {
-    if (@TypeOf(ep.key) != StrKey) return layout.key_stride_fixed;
-    return if (keyNull(ep.*, 0)) 1 else 5 + ep.key.len;
+    if (@TypeOf(ep.key) == StrKey) return if (keyNull(ep.*, 0)) 1 else 5 + ep.key.len;
+    if (layout.key_stride_fixed != 0) return layout.key_stride_fixed;
+    var n: usize = 0;
+    for (layout.keys.images(), 0..) |km, i|
+        n += 1 + if (fastKeyBits(layout, ep.*, i) == null) 0 else km.image.valueBytes();
+    return n;
 }
 
-/// The fixed key image (`expr_agg.fixedGroupStride`): per key a presence byte, then its 8 bytes, all zero for NULL.
-/// A string key is serialized (`expr_agg.serializeRowKey`): a presence byte, then its u32 length and bytes.
+/// Per key a presence byte, then its value (`KeyImage.write`). NULL has no value: in the fixed image
+/// (`Layout.key_stride_fixed`) zeros stand for it. A string's value is its u32 length and bytes.
 fn writeFastKeys(layout: *const Layout, e: anytype, dst: []u8) void {
     if (@TypeOf(e.key) == StrKey) {
         dst[0] = @intFromBool(!keyNull(e, 0));
         if (dst[0] == 0) return;
         std.mem.writeInt(u32, dst[1..5], e.key.len, .little);
         @memcpy(dst[5..], e.key.slice());
-    } else for (0..layout.keys.images().len) |ki| {
-        const slot = dst[ki * 9 ..][0..9];
-        const bits = fastKeyBits(layout, e, ki) orelse {
-            @memset(slot, 0);
-            continue;
-        };
-        slot[0] = 1;
-        std.mem.writeInt(u64, slot[1..9], bits, .little);
+        return;
+    }
+    var at: usize = 0;
+    for (layout.keys.images(), 0..) |km, i| {
+        const bits = fastKeyBits(layout, e, i);
+        dst[at] = @intFromBool(bits != null);
+        at += 1;
+        if (bits == null and layout.key_stride_fixed == 0) continue;
+        const value = dst[at..][0..km.image.valueBytes()];
+        if (bits) |b| km.image.write(b, value) else @memset(value, 0);
+        at += value.len;
     }
 }
 
@@ -2785,8 +2847,7 @@ fn runPhase2(
     const out_accs = try ca.alloc(expr_agg.Accumulator, n_groups * layout.calls.len);
     errdefer ca.free(out_accs);
     var key_len = n_groups * layout.key_stride_fixed;
-    if (S.spills) {
-        key_len = 0;
+    if (layout.key_stride_fixed == 0) {
         for (final_heap.items.items) |*e| key_len += keyBytes(layout, e);
         for (part_groups) |g| for (g) |*e| {
             key_len += keyBytes(layout, e);
@@ -3619,7 +3680,7 @@ fn estimatedAnswerBytesPerRow(
     var per_row: u64 = 0;
     for (outputs) |out| {
         per_row +|= @sizeOf(u32) + switch (out.source) {
-            .key => if (str_key) @as(u64, 16) else 8,
+            .key => |k_idx| if (str_key) @as(u64, 16) else layout.keys.images()[k_idx].image.valueBytes(),
             .agg => |a_idx| switch (layout.calls_raw[a_idx].func) {
                 .avg => if (layout.calls[a_idx].op == .avg_d) @as(u64, 24) else @as(u64, 16),
                 .sum => if (layout.calls[a_idx].op == .sum_d) @as(u64, 16) else @as(u64, 8),
@@ -3732,10 +3793,9 @@ fn estimateLivePeakBytes(
     const heap_bytes: u64 = if (layout.keep_limit) |k| 2 *| @as(u64, k) *| entry_bytes else 0;
     const merge_tables_bytes: u64 = merge_workers *| (merge_table_bytes +| grow_overlap +| heap_bytes);
 
-    const key_out: u64 = if (layout.key_stride_fixed != 0)
-        layout.key_stride_fixed
-    else
-        @intFromFloat(@ceil(keys.out));
+    // A string key's bytes are the sample's; any other key is priced present, the most it takes.
+    var key_out: u64 = @intFromFloat(@ceil(keys.out));
+    for (layout.keys.images()) |km| key_out += 1 + km.image.valueBytes();
     const part_groups_bytes: u64 = if (layout.keep_limit == null and full_envelope) est_groups *| entry_bytes else 0;
 
     // `runCharged`'s `scratch_arena` (ScanWorker states, Sink/Task/ReadAhead arrays, arena slack) stays live through 2b.
@@ -5014,6 +5074,118 @@ test "direct_hash_fold: DOUBLE rows folded as one-row partials match F64Sum.add 
     }
 }
 
+/// Three keys for one grouping (`k` BIGINT, `d` DECIMAL(18, 2) = k / 100) over `v`, in row groups of `rg_rows`.
+fn writeDoubleKeyFile(a: Allocator, k: []const i64, v: []const f64, rg_rows: usize) ![]const u8 {
+    const streaming = @import("../writer/streaming.zig");
+    const dec: expr_ast.Dec = .{ .precision = 18, .scale = 2 };
+    const sink = try a.create(streaming.MemorySink);
+    sink.* = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    var cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &.{} } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .i64 = .{ .values = &.{} } }, .parquet_type = .INT64, .nullable = false, .dec = dec },
+        .{ .name = "v", .col = .{ .f64 = .{ .values = &.{} } }, .parquet_type = .DOUBLE, .nullable = false },
+    };
+    var at: usize = 0;
+    while (at < k.len) : (at += rg_rows) {
+        const end = @min(k.len, at + rg_rows);
+        cols[0].col.i64.values = k[at..end];
+        cols[1].col.i64.values = k[at..end];
+        cols[2].col.f64.values = v[at..end];
+        try file.append(&cols, end - at, .UNCOMPRESSED, .{}, .{});
+    }
+    _ = try file.finish(&cols);
+    return sink.buffer.items;
+}
+
+/// The first group's `sum(v)` and `avg(v)`, in first-seen order, on the direct fold or off it; `folded` checks which
+/// route answered.
+fn firstGroupDouble(
+    gpa: Allocator,
+    a: Allocator,
+    bytes: []const u8,
+    key: []const u8,
+    jobs: usize,
+    fold: bool,
+    folded: bool,
+) ![2]f64 {
+    const inputs = [_]types.Input{.{ .name = "double-keys.parquet", .bytes = bytes }};
+    const res = try scan_execute.runMultiAggregate(gpa, a, .{
+        .inputs = &inputs,
+        .aggregate = "sum(v) AS s, avg(v) AS a",
+        .group_by = key,
+        .parallelism = jobs,
+        .direct_hash_fold = if (fold) .force else .off,
+    });
+    defer freeResult(res);
+    try testing.expectEqual(folded, res.timings.core.paths.has(.direct_hash_fold_f64));
+    const row = res.output.group_rows.?[0];
+    return .{ row[1].f, row[2].f };
+}
+
+test "direct_hash_fold: DOUBLE sums that overflow in partials stay finite under a DECIMAL or computed key" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Key 0 takes -1e308; keys 1 to 2047 fill the local table, so key 2048 flushes it; key 0 then takes 1e308 twice,
+    // which is infinity in a partial of its own. In row order the sum is 1e308, as it is exactly.
+    const fresh = 20_000;
+    const k = try a.alloc(i64, 4098 + fresh);
+    const v = try a.alloc(f64, k.len);
+    @memset(v, 0);
+    for (k, 0..) |*key, i| key.* = @intCast(switch (i) {
+        0...2047 => i,
+        2048...4094 => i - 2047,
+        4095 => 2048,
+        4096, 4097 => 0,
+        else => i - 2049,
+    });
+    v[0] = -1e308;
+    v[4096] = 1e308;
+    v[4097] = 1e308;
+    const exact = [2]f64{ 1e308, 1e308 / 3.0 };
+    const inf: [2]f64 = @splat(std.math.inf(f64));
+    for ([_]usize{ k.len, 8192 }) |rg_rows| {
+        const bytes = try writeDoubleKeyFile(a, k, v, rg_rows);
+        for ([_]usize{ 1, 16 }) |jobs| {
+            for ([_][]const u8{ "k + 1 AS g", "d" }) |key| for ([_]bool{ true, false }) |fold|
+                try testing.expectEqual(exact, try firstGroupDouble(gpa, a, bytes, key, jobs, fold, false));
+            try testing.expectEqual(exact, try firstGroupDouble(gpa, a, bytes, "k", jobs, false, false));
+            // A known fault, pinned so that a change to it shows: the fold loses a plain key's finite sum.
+            try testing.expectEqual(inf, try firstGroupDouble(gpa, a, bytes, "k", jobs, true, true));
+        }
+    }
+}
+
+test "direct_hash_fold: cancelling DOUBLE sums answer alike on every route under a DECIMAL or computed key" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n_rgs = 16;
+    const rg_rows = 32768;
+    const k = try a.alloc(i64, n_rgs * rg_rows);
+    const v = try a.alloc(f64, k.len);
+    @memset(v, 1);
+    for (k, 0..) |*key, i| key.* = @intCast(i * 1000003 + 1000);
+    const offsets = [_]usize{ 0, 11000, 11720, 12440, 13160, 13880 };
+    const vals = [_]f64{ 1e100, 1e30, 1, -1e100, -1e30, 2 };
+    for (0..n_rgs) |rg| for (offsets, vals) |off, val| for (0..720) |h| {
+        k[rg * rg_rows + off + h] = @intCast(h);
+        v[rg * rg_rows + off + h] = val;
+    };
+    const bytes = try writeDoubleKeyFile(a, k, v, rg_rows);
+    // The exact sum is 48. Every route loses some of it: row order all, the fold's partials a third.
+    for ([_]usize{ 1, 16 }) |jobs| {
+        for ([_][]const u8{ "k + 1 AS g", "d" }) |key| for ([_]bool{ true, false }) |fold|
+            try testing.expectEqual([2]f64{ 0, 0 }, try firstGroupDouble(gpa, a, bytes, key, jobs, fold, false));
+        try testing.expectEqual([2]f64{ 0, 0 }, try firstGroupDouble(gpa, a, bytes, "k", jobs, false, false));
+        try testing.expectEqual([2]f64{ 32, 32.0 / 96.0 }, try firstGroupDouble(gpa, a, bytes, "k", jobs, true, true));
+    }
+}
+
 test "direct_hash_fold: the host cache never moves a DOUBLE query between summation trees" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -5360,6 +5532,108 @@ test "direct_hash_fold: string keys with any bytes and length frame as serialize
     }
 }
 
+test "direct_hash_fold: a key image's value and frame are those the general grouping gives the same row" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const spec: expr_ast.Dec = .{ .precision = 18, .scale = 4 };
+    const def: []const u32 = &.{ 1, 1, 0, 1 };
+    const ints: []const i64 = &.{ std.math.minInt(i64), -1, 0, std.math.maxInt(i64) };
+    const small: []const i32 = &.{ -999_999_999, -1, 0, 999_999_999 };
+    const view: []const f64 = &.{ 0, 0, 0, 0 };
+    const Case = struct { ref: expr_ast.ColRef, col: eval.Batch.Column };
+    const cases = [_]Case{
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 },
+            .col = .{ .i64 = .{ .values = ints, .def_levels = def, .max_def = 1 } },
+        },
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64, .unsigned_64 = true },
+            .col = .{ .i64 = .{ .values = ints, .def_levels = def, .max_def = 1 } },
+        },
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT32, .unsigned_32 = true },
+            .col = .{ .i32 = .{ .values = small, .def_levels = def, .max_def = 1 } },
+        },
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .BOOLEAN },
+            .col = .{ .boolean = .{ .values = &.{ true, false, true, true }, .def_levels = def, .max_def = 1 } },
+        },
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .f64, .physical_type = .DOUBLE },
+            .col = .{ .f64 = .{ .values = &.{ -std.math.nan(f64), -0.0, 1, 1.5 }, .def_levels = def, .max_def = 1 } },
+        },
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .dec, .physical_type = .INT64, .dec = spec },
+            .col = .{ .f64 = .{ .values = view, .unscaled = .{ .i64 = ints }, .def_levels = def, .max_def = 1 } },
+        },
+        .{
+            .ref = .{ .col_idx = 0, .expr_type = .dec, .physical_type = .INT32, .dec = spec },
+            .col = .{ .i32 = .{ .values = small, .unscaled = .{ .i32 = small }, .def_levels = def, .max_def = 1 } },
+        },
+    };
+    const lookup: []const ?usize = &.{0};
+    const Entry = struct { key: [1]u64, first_and_null: u32 };
+    const framed: Layout = .{
+        .keys = .{ .each = &.{} },
+        .calls = &.{},
+        .calls_raw = &.{},
+        .key_stride_fixed = 0,
+        .rows = 4,
+        .fast_lanes = 0,
+        .keep_limit = null,
+    };
+    for (cases) |c| {
+        const batch: eval.Batch = .{ .cols = &.{c.col}, .num_rows = 4 };
+        const key: expr_ast.Expr = .{ .col_ref = c.ref };
+        const km: KeyMeta = .{ .image = KeyImage.of(key).?, .nullable = true };
+        const reader: OneKey = try .init(km, &batch, lookup);
+        const general = try expr_eval.evalGroupKeyExpr(a, &batch, lookup, key);
+        var layout = framed;
+        layout.keys = .{ .each = &.{km} };
+        var want: std.ArrayList(u8) = .empty;
+        for (0..4) |r| {
+            const key_bits = packKeys([1]u64, try reader.read(r), 0);
+            const entry: Entry = .{ .key = key_bits[0], .first_and_null = key_bits[1] };
+            try expr_agg.serializeRowKey(&want, a, &.{general}, r);
+            const got = try a.alloc(u8, keyBytes(&layout, &entry));
+            writeFastKeys(&layout, entry, got);
+            try testing.expectEqualSlices(u8, want.items, got);
+            const decoded = try key_decode.deserializeKeyColumn(a, want.items, 0, &.{keyTypeFromExpr(key)});
+            const value = fastKeyValue(&layout, &entry, 0);
+            // NaN is not equal to itself: the bits are.
+            if (decoded == .f) {
+                try testing.expectEqual(@as(u64, @bitCast(decoded.f)), @as(u64, @bitCast(value.f)));
+            } else try testing.expectEqual(decoded, value);
+        }
+    }
+
+    // A coded DECIMAL reads its dictionary's integers; bytes, or a column with no integers, take another route.
+    const coded: eval.Batch.Column = .{ .f64 = .{
+        .values = &.{},
+        .codes = &.{ 1, 0, 1 },
+        .dict = &.{ 0.5, -0.5 },
+        .dict_unscaled = .{ .i64 = &.{ 5000, -5000 } },
+    } };
+    const c = try unscaledColumn(coded, 3);
+    for ([_]i64{ -5000, 5000, -5000 }, 0..) |v, r|
+        try testing.expectEqual(@as(u64, @bitCast(v)), (try readNumericKeyBits(c, r, false)).?);
+    const wide: []const i128 = &.{1};
+    const one: []const f64 = &.{1};
+    try testing.expectError(
+        error.DirectFoldFallback,
+        unscaledColumn(.{ .f64 = .{ .values = one, .unscaled = .{ .i128 = wide } } }, 1),
+    );
+    try testing.expectError(error.DirectFoldFallback, unscaledColumn(.{ .f64 = .{ .values = one } }, 1));
+    const bytes: expr_ast.ColRef = .{
+        .col_idx = 0,
+        .expr_type = .dec,
+        .physical_type = .FIXED_LEN_BYTE_ARRAY,
+        .dec = spec,
+    };
+    try testing.expectEqual(null, KeyImage.of(.{ .col_ref = bytes }));
+}
+
 test "direct_hash_fold: a union read for the fold alone stops past its cache bound, and only for a lone key" {
     const a = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -5473,6 +5747,13 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
         .{ .name = "d3", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
         .{ .name = "d4", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &.{} } } },
         .{ .name = "d5", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+        .{
+            .name = "kd",
+            .parquet_type = .INT64,
+            .nullable = false,
+            .dec = .{ .precision = 18, .scale = 2 },
+            .col = .{ .i64 = .{ .values = &.{} } },
+        },
     };
 
     var sink: streaming.MemorySink = .{ .arena = a };
@@ -5543,6 +5824,7 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
         cols[12].col = .{ .f64 = .{ .values = d3 } };
         cols[13].col = .{ .f64 = .{ .values = d4, .def_levels = d4_def, .max_def = 1 } };
         cols[14].col = .{ .f64 = .{ .values = d5 } };
+        cols[15].col = .{ .i64 = .{ .values = k } };
         try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
     }
     _ = try file.finish(&cols_def);
@@ -5556,6 +5838,8 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
         .{ .name = "wide2", .agg = "sum(bw) AS s1, sum(bw2) AS s2", .group = "k", .expect_kind = .wide2 },
         .{ .name = "general", .agg = "sum(v2) AS s, min(v1) AS mn", .group = "kn", .expect_kind = .general },
         .{ .name = "general2", .agg = "sum(v2) AS s", .group = "kn, k2", .expect_kind = .general2 },
+        .{ .name = "int, DECIMAL key", .agg = "sum(v1) AS s", .group = "kd", .expect_kind = .int },
+        .{ .name = "general2, DECIMAL key", .agg = "sum(v2) AS s", .group = "kd, k2", .expect_kind = .general2 },
         .{ .name = "general8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "kn", .expect_kind = .general8 },
         .{ .name = "str", .agg = "sum(v1) AS s", .group = "s", .expect_kind = .str },
         .{ .name = "str8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "s", .expect_kind = .str8 },

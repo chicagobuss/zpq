@@ -943,7 +943,7 @@ fn stringsAfterFold(
     // faster there than in owner_strings' one copy per key, and owner_strings answers whatever the fold declines.
     if (args.direct_hash_fold != .auto or group_by_keys == null) return false;
     const fold_layout = try direct_hash_fold.admit(arena, args, metas, plan, work_items, agg_calls, group_by_keys, group_outputs);
-    return if (fold_layout) |l| l.fast_mode == .one_str else false;
+    return if (fold_layout) |l| l.keys == .str and !l.isF64() else false;
 }
 
 const FoldOrStringsPhase = struct {

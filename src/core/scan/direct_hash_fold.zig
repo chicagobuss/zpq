@@ -78,7 +78,6 @@ const MultiAggResult = scan_result.MultiAggResult;
 const position_counts = @import("position_counts.zig");
 const ndv = @import("../ndv.zig");
 
-const max_keys = 4;
 const max_calls = 16;
 /// Integer lanes: two in the fast entries, up to eight in the general one (`NumSpec`'s `n`).
 const max_fast_lanes = 8;
@@ -144,9 +143,75 @@ pub const LaneOp = enum {
 /// never overflows; a DOUBLE folds its order-preserving bits (`orderedF64`).
 pub const LaneKind = enum { sum, max, min };
 
+/// One GROUP BY key as the fold holds it: 64 bits. `column` says what a row's bits are read from, `value` makes the
+/// key of them again.
+pub const KeyImage = union(enum) {
+    /// INT32, INT64, BOOLEAN: the value. FLOAT, DOUBLE: canonical DOUBLE bits (`canonFloatBits`).
+    leaf: expr_ast.ColRef,
+
+    /// Null for a key that has no such image; nothing else decides it.
+    fn of(key: expr_ast.Expr) ?KeyImage {
+        if (key != .col_ref) return null;
+        const c = key.col_ref;
+        return switch (c.expr_type) {
+            .i64, .f64 => switch (c.physical_type) {
+                .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => .{ .leaf = c },
+                else => null,
+            },
+            .str, .dec => null,
+        };
+    }
+
+    fn col(k: KeyImage) expr_ast.ColRef {
+        return switch (k) {
+            .leaf => |c| c,
+        };
+    }
+
+    /// The batch column whose rows are the key's bits (`readNumericKeyBits`).
+    fn column(k: KeyImage, view: *const eval.Batch, lookup: []const ?usize) !eval.Batch.Column {
+        return switch (k) {
+            .leaf => |c| validateBatchCol(view, lookup, c.col_idx, true),
+        };
+    }
+
+    fn value(k: KeyImage, bits: u64) AggValue {
+        return switch (k) {
+            .leaf => |c| if (c.expr_type == .f64)
+                .{ .f = @bitCast(bits) }
+            else if (c.unsigned_64)
+                .{ .i = bits }
+            else
+                .{ .i = @as(i64, @bitCast(bits)) },
+        };
+    }
+};
+
 pub const KeyMeta = struct {
-    col: expr_ast.ColRef,
+    image: KeyImage,
     nullable: bool,
+};
+
+/// How a query's keys sit in one entry.
+pub const Keys = union(enum) {
+    /// One or two keys, a u64 and a NULL bit each.
+    each: []const KeyMeta,
+    /// Two INT32 keys that are never NULL, in one u64.
+    pair_i32: []const KeyMeta,
+    /// One string key, NULL-able (`StrKey`).
+    str: expr_ast.ColRef,
+
+    /// The keys held as 64-bit images: none for a string.
+    fn images(k: Keys) []const KeyMeta {
+        return switch (k) {
+            .each, .pair_i32 => |ks| ks,
+            .str => &.{},
+        };
+    }
+
+    fn two(k: Keys) bool {
+        return k == .each and k.each.len == 2;
+    }
 };
 
 const ValueSource = union(enum) {
@@ -192,12 +257,11 @@ pub const CallMeta = struct {
 };
 
 pub const Layout = struct {
-    keys: []const KeyMeta,
+    keys: Keys,
     calls: []const CallMeta,
     calls_raw: []const expr_agg.AggCall,
     key_stride_fixed: u8,
     rows: usize,
-    fast_mode: FastMode,
     fast_lanes: u8,
     /// Value source per integer/general lane (`null` iff `filtered_count` for `i < fast_lanes`).
     lane_values: [max_fast_lanes]?ValueMeta = @splat(null),
@@ -213,23 +277,10 @@ pub const Layout = struct {
     lane_kinds: [max_fast_lanes]LaneKind = @splat(.sum),
     lane_nullable: [max_fast_lanes]bool = @splat(false),
     keep_limit: ?usize,
-};
 
-pub const FastMode = enum {
-    none,
-    one_u64,
-    two_i32,
-    one_u64_f64,
-    two_i32_f64,
-    /// Two keys of any fixed width, each NULL-able, in the general or DOUBLE entry.
-    two_u64,
-    two_u64_f64,
-    /// One NULL-able string key (`StrKey`), in the general or DOUBLE entry.
-    one_str,
-    one_str_f64,
-
-    pub inline fn isFloatFast(m: FastMode) bool {
-        return m == .one_u64_f64 or m == .two_i32_f64 or m == .two_u64_f64 or m == .one_str_f64;
+    /// Whether the query sums DOUBLEs, in the DOUBLE entry (`F64Entry`).
+    pub fn isF64(l: *const Layout) bool {
+        return l.f64_len > 0;
     }
 };
 
@@ -568,7 +619,35 @@ fn classifyCall(
     };
 }
 
-/// Admit queries whose fixed-width numeric keys and aggregates can be folded directly from decoded batches.
+/// How the fold holds the GROUP BY keys `exprs` over `rows` rows, or null where it cannot.
+fn keysOf(
+    arena: Allocator,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    exprs: []const expr_ast.Expr,
+    rows: u64,
+) !?Keys {
+    if (exprs.len == 1 and exprs[0] == .col_ref) {
+        const c = exprs[0].col_ref;
+        if (c.expr_type == .str and c.physical_type == .BYTE_ARRAY)
+            return if (isLeafNullable(metas, work, c.col_idx) == null) null else .{ .str = c };
+    }
+    if (exprs.len == 0 or exprs.len > 2) return null;
+    const keys = try arena.alloc(KeyMeta, exprs.len);
+    var pair_i32 = exprs.len == 2;
+    for (exprs, keys) |e, *km| {
+        const image = KeyImage.of(e) orelse return null;
+        const nullable = isLeafNullable(metas, work, image.col().col_idx) orelse return null;
+        km.* = .{ .image = image, .nullable = nullable };
+        if (nullable or image.col().physical_type != .INT32) pair_i32 = false;
+    }
+    if (pair_i32) return .{ .pair_i32 = keys };
+    // Two NULL bits leave 30 bits of row ordinal (`ordMask`).
+    if (keys.len == 2 and rows >= 1 << 30) return null;
+    return .{ .each = keys };
+}
+
+/// Admit queries whose keys (`keysOf`) and aggregates can be folded directly from decoded batches.
 pub fn admit(
     arena: std.mem.Allocator,
     args: MultiAggArgs,
@@ -593,12 +672,6 @@ pub fn admit(
         if (!tally.add(metas[item.file].row_groups.items[item.rg].num_rows)) return null;
     }
 
-    const keys = keys_opt orelse return null;
-    if (keys.len == 0 or keys.len > max_keys) return null;
-    // One string key folds as a `StrKey`; every other key has a fixed image.
-    const str_key = keys.len == 1 and keys[0] == .col_ref and keys[0].col_ref.expr_type == .str and
-        keys[0].col_ref.physical_type == .BYTE_ARRAY;
-    const key_stride_fixed = if (str_key) 0 else expr_agg.fixedGroupStride(keys) orelse return null;
     if (calls.len > max_calls) return null;
 
     const outputs = outputs_opt orelse return null;
@@ -614,31 +687,9 @@ pub fn admit(
         }
     }
 
-    const key_metas = try arena.alloc(KeyMeta, keys.len);
-    var any_nullable_key = false;
-    for (keys, key_metas) |k, *km| {
-        if (k != .col_ref) return null;
-        const c = k.col_ref;
-        if (!str_key) switch (c.expr_type) {
-            .i64, .f64 => {},
-            .str, .dec => return null,
-        };
-        if (!str_key) switch (c.physical_type) {
-            .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN => {},
-            else => return null,
-        };
-        const nullable = isLeafNullable(metas, work, c.col_idx) orelse return null;
-        if (nullable) any_nullable_key = true;
-        km.* = .{ .col = c, .nullable = nullable };
-    }
-
     if (tally.rows >= fast_row_limit) return null;
-    // Two non-NULL INT32 keys pack into one u64; any other two keys take the general or DOUBLE entry, whose two NULL
-    // bits leave 30 bits of row ordinal.
-    const pair_i32 = key_metas.len == 2 and !any_nullable_key and
-        key_metas[0].col.physical_type == .INT32 and key_metas[1].col.physical_type == .INT32;
-    const two_u64 = key_metas.len == 2 and !pair_i32 and tally.rows < (1 << 30);
-    if (!(key_metas.len == 1 or pair_i32 or two_u64)) return null;
+    const exprs = keys_opt orelse return null;
+    const keys = (try keysOf(arena, metas, work, exprs, tally.rows)) orelse return null;
 
     // A DOUBLE sum or average puts the query in the DOUBLE entry, where every other call takes a general lane.
     const wants_f64 = for (calls) |call| {
@@ -662,7 +713,8 @@ pub fn admit(
     var f64_values: [max_f64_values]?ValueMeta = @splat(null);
     var f64_filters: [max_f64_values]?*const filter_ast.Filter = @splat(null);
 
-    var general = any_nullable_key or two_u64 or str_key;
+    // `IntSpec`'s entry holds one u64 and no NULL bit.
+    var general = keys == .str or keys.two() or (keys == .each and keys.each[0].nullable);
     for (specs, call_metas) |spec, *cm| {
         const slot: CallSlot = switch (spec.target) {
             .group_count => .group_count,
@@ -749,26 +801,12 @@ pub fn admit(
     if (fast_lanes > 2) general = true;
     if ((if (wants_f64) fast_lanes > 0 else general) and wide_lanes) return null;
 
-    const fast_mode: FastMode = if (wants_f64 and str_key)
-        .one_str_f64
-    else if (wants_f64)
-        (if (key_metas.len == 1) .one_u64_f64 else if (two_u64) .two_u64_f64 else .two_i32_f64)
-    else if (str_key)
-        .one_str
-    else if (key_metas.len == 1)
-        .one_u64
-    else if (two_u64)
-        .two_u64
-    else
-        .two_i32;
-
     return .{
-        .keys = key_metas,
+        .keys = keys,
         .calls = call_metas,
         .calls_raw = calls,
-        .key_stride_fixed = key_stride_fixed,
+        .key_stride_fixed = expr_agg.fixedGroupStride(exprs) orelse 0,
         .rows = tally.rows,
-        .fast_mode = fast_mode,
         .fast_lanes = fast_lanes,
         .lane_values = lane_values,
         .lane_filters = lane_filters,
@@ -1421,7 +1459,8 @@ inline fn canonFloatBits(v: f64) u64 {
     return @bitCast(canon);
 }
 
-fn readNumericKeyBits(col: eval.Batch.Column, row: usize, unsigned_32: bool) error{BadColumn}!?u64 {
+/// Inline: as a call it costs a one-key query up to a third of its time, and the compiler's own choice varies.
+inline fn readNumericKeyBits(col: eval.Batch.Column, row: usize, unsigned_32: bool) error{BadColumn}!?u64 {
     if (expr_agg.isRowNull(col, row)) return null;
     return switch (col) {
         .i32 => |c| blk: {
@@ -1491,8 +1530,13 @@ fn readFloatVal(col: eval.Batch.Column, row: usize) error{BadColumn}!f64 {
     };
 }
 
-/// A fast-mode key is two packed INT32 columns (never NULL once admitted) or one 64-bit column.
+/// What a key reader gives a row, for an entry whose key is a `K`.
+fn KeyCell(comptime K: type) type {
+    return if (K == StrKey) ?[]const u8 else if (K == [2]u64) [2]?u64 else ?u64;
+}
+
 const PairKey = struct {
+    const Cell = ?u64;
     k0: I32ColReader,
     k1: I32ColReader,
 
@@ -1502,8 +1546,13 @@ const PairKey = struct {
 };
 
 const OneKey = struct {
+    const Cell = ?u64;
     col: eval.Batch.Column,
     unsigned_32: bool,
+
+    fn init(km: KeyMeta, view: *const eval.Batch, lookup: []const ?usize) !OneKey {
+        return .{ .col = try km.image.column(view, lookup), .unsigned_32 = km.image.col().unsigned_32 };
+    }
 
     inline fn read(k: OneKey, r: usize) !?u64 {
         return readNumericKeyBits(k.col, r, k.unsigned_32);
@@ -1511,6 +1560,7 @@ const OneKey = struct {
 };
 
 const StrKeyReader = struct {
+    const Cell = ?[]const u8;
     col: eval.Batch.Column,
 
     inline fn read(k: StrKeyReader, r: usize) !?[]const u8 {
@@ -1525,6 +1575,7 @@ const StrKeyReader = struct {
 };
 
 const TwoKey = struct {
+    const Cell = [2]?u64;
     k: [2]OneKey,
 
     inline fn read(k: TwoKey, r: usize) ![2]?u64 {
@@ -1532,9 +1583,27 @@ const TwoKey = struct {
     }
 };
 
-fn oneKey(view: *const eval.Batch, lookup: []const ?usize, km: KeyMeta) !OneKey {
-    return .{ .col = try validateBatchCol(view, lookup, km.col.col_idx, true), .unsigned_32 = km.col.unsigned_32 };
-}
+/// The reader of a batch's keys, chosen once a batch. The scan and the selector's sample both read through it.
+const KeyReader = union(enum) {
+    one: OneKey,
+    two: TwoKey,
+    pair: PairKey,
+    str: StrKeyReader,
+
+    fn init(keys: Keys, view: *const eval.Batch, lookup: []const ?usize) !KeyReader {
+        switch (keys) {
+            .each => |ks| {
+                const first: OneKey = try .init(ks[0], view, lookup);
+                return if (ks.len == 1) .{ .one = first } else .{ .two = .{ .k = .{ first, try .init(ks[1], view, lookup) } } };
+            },
+            .pair_i32 => |ks| return .{ .pair = .{
+                .k0 = try .init(try ks[0].image.column(view, lookup)),
+                .k1 = try .init(try ks[1].image.column(view, lookup)),
+            } },
+            .str => |c| return .{ .str = .{ .col = try validateBatchCol(view, lookup, c.col_idx, true) } },
+        }
+    }
+};
 
 /// Evaluates `flt` over `sb.selected` into a batch-scoped SelectionVector in `scratch`.
 /// `FilterAdmitCtx` verifies every column and expression referenced by `flt` is read/published;
@@ -1620,27 +1689,12 @@ fn Sink(comptime S: type) type {
             const base_pos = w.item_row_base + sb.input_base;
             _ = w.scratch.reset(.retain_capacity);
             const vals = try S.Values.init(sb, lookup, lay, w.scratch.allocator());
-            if (S.Key == StrKey) {
-                const col = try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true);
-                return s.feed(sb, StrKeyReader{ .col = col }, vals, base_pos);
-            } else if (S.n_keys == 2) {
-                const k0 = try oneKey(view, lookup, lay.keys[0]);
-                const keys: TwoKey = .{ .k = .{ k0, try oneKey(view, lookup, lay.keys[1]) } };
-                return s.feed(sb, keys, vals, base_pos);
-            }
-            switch (lay.fast_mode) {
-                .two_i32, .two_i32_f64 => {
-                    const keys: PairKey = .{
-                        .k0 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true)),
-                        .k1 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[1].col.col_idx, true)),
-                    };
+            switch (try KeyReader.init(lay.keys, view, lookup)) {
+                inline else => |keys| {
+                    // `specKind` picks the entry by the keys.
+                    if (@TypeOf(keys).Cell != KeyCell(S.Key)) unreachable;
                     try s.feed(sb, keys, vals, base_pos);
                 },
-                .one_u64, .one_u64_f64 => {
-                    const keys = try oneKey(view, lookup, lay.keys[0]);
-                    try s.feed(sb, keys, vals, base_pos);
-                },
-                .two_u64, .two_u64_f64, .one_str, .one_str_f64, .none => unreachable,
             }
         }
 
@@ -1658,12 +1712,6 @@ fn Sink(comptime S: type) type {
             }
         }
     };
-}
-
-fn keyBitsToOrderValue(km: KeyMeta, bits: u64) AggValue {
-    if (km.col.expr_type == .f64) return .{ .f = @bitCast(bits) };
-    if (km.col.unsigned_64) return .{ .i = @as(i128, bits) };
-    return .{ .i = @as(i64, @bitCast(bits)) };
 }
 
 /// `ep` points at the entry, which outlives the value: a string key's value is a slice of it.
@@ -1847,9 +1895,10 @@ inline fn fastKeyBits(layout: *const Layout, e: anytype, k_idx: usize) ?u64 {
     const nullable = @hasField(@TypeOf(e), "first_and_null");
     if (nullable and keyNull(e, k_idx)) return null;
     const bits: u64 = if (nullable) e.key[if (e.key.len == 2) k_idx else 0] else e.key;
-    return switch (layout.fast_mode) {
-        .two_i32, .two_i32_f64 => @bitCast(unpackTwoI32(bits, k_idx, layout.keys[k_idx].col.unsigned_32)),
-        else => bits,
+    return switch (layout.keys) {
+        .pair_i32 => |ks| @bitCast(unpackTwoI32(bits, k_idx, ks[k_idx].image.col().unsigned_32)),
+        .each => bits,
+        .str => unreachable,
     };
 }
 
@@ -1858,10 +1907,7 @@ fn fastKeyValue(layout: *const Layout, ep: anytype, k_idx: usize) AggValue {
         return if (keyNull(ep.*, 0)) .null_val else .{ .s = ep.key.slice() };
     } else {
         const bits = fastKeyBits(layout, ep.*, k_idx) orelse return .null_val;
-        return switch (layout.fast_mode) {
-            .two_i32, .two_i32_f64 => .{ .i = @as(i64, @bitCast(bits)) },
-            else => keyBitsToOrderValue(layout.keys[k_idx], bits),
-        };
+        return layout.keys.images()[k_idx].image.value(bits);
     }
 }
 
@@ -1879,7 +1925,7 @@ fn writeFastKeys(layout: *const Layout, e: anytype, dst: []u8) void {
         if (dst[0] == 0) return;
         std.mem.writeInt(u32, dst[1..5], e.key.len, .little);
         @memcpy(dst[5..], e.key.slice());
-    } else for (0..layout.keys.len) |ki| {
+    } else for (0..layout.keys.images().len) |ki| {
         const slot = dst[ki * 9 ..][0..9];
         const bits = fastKeyBits(layout, e, ki) orelse {
             @memset(slot, 0);
@@ -1944,8 +1990,7 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
     return struct {
         const Entry = FastEntry(Lane, n_lanes);
         const Chunks = ChunkList(Entry, 128);
-        /// One u64 key: a lone key or a packed INT32 pair.
-        const n_keys = 1;
+        /// A lone key or a packed INT32 pair.
         const Key = u64;
         const spills = false;
         /// Integer lanes are exact, so partials may merge in any order.
@@ -2094,7 +2139,6 @@ fn GeneralLanes(comptime n: comptime_int) type {
 fn NumSpec(comptime K: type, comptime n: comptime_int) type {
     return struct {
         const Key = K;
-        const n_keys = keyCount(K);
         const spills = K == StrKey;
         const Entry = extern struct {
             key: K,
@@ -2150,7 +2194,6 @@ const F64Spec = F64SpecOf([1]u64, 1, 0);
 fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_int) type {
     return struct {
         const Key = K;
-        const n_keys = keyCount(K);
         const spills = K == StrKey;
         const Entry = F64Entry(K, nv, nl);
         const Chunks = OrderedChunkList(Entry, 64);
@@ -2492,9 +2535,9 @@ comptime {
 }
 
 fn specKind(layout: *const Layout) SpecKind {
-    const two = layout.fast_mode == .two_u64 or layout.fast_mode == .two_u64_f64;
-    const str = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
-    if (layout.fast_mode.isFloatFast() and layout.fast_lanes > 0) {
+    const two = layout.keys.two();
+    const str = layout.keys == .str;
+    if (layout.isF64() and layout.fast_lanes > 0) {
         const n = @max(layout.f64_len, layout.fast_lanes);
         return if (n <= 2)
             (if (two) .mix2_2 else if (str) .str_mix2 else .mix2)
@@ -2502,7 +2545,7 @@ fn specKind(layout: *const Layout) SpecKind {
             (if (two) .mix2_4 else if (str) .str_mix4 else .mix4)
         else if (two) .mix2_8 else if (str) .str_mix8 else .mix8;
     }
-    if (layout.fast_mode.isFloatFast()) return if (layout.f64_len <= 1)
+    if (layout.isF64()) return if (layout.f64_len <= 1)
         (if (two) .f64_2 else if (str) .str_f64 else .f64)
     else if (layout.f64_len == 2)
         (if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2)
@@ -2854,7 +2897,7 @@ fn incumbentGroupBytes(n_calls: usize) u64 {
 /// Whether the incumbent's state would stay in cache even with every selected row its own group. No group bound can
 /// then favour the direct fold, so auto mode skips it, and the union that would bound the groups.
 pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
-    const is_f64 = layout.fast_mode.isFloatFast();
+    const is_f64 = layout.isF64();
     const per_worker = rows / incumbentWorkers(is_f64, workers);
     return per_worker *| incumbentGroupBytes(layout.calls.len) <= incumbentCacheBytes(is_f64, workers);
 }
@@ -2866,7 +2909,7 @@ pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
 /// not.
 pub fn unionStop(layout: *const Layout, workers: usize) ?u64 {
     if (rowsFitCache(layout, layout.rows, workers)) return null;
-    const is_f64 = layout.fast_mode.isFloatFast();
+    const is_f64 = layout.isF64();
     return incumbentCacheBytes(is_f64, workers) / incumbentGroupBytes(layout.calls.len);
 }
 
@@ -2996,7 +3039,7 @@ fn runCharged(
     if (@import("builtin").is_test) _ = test_run_attempts.fetchAdd(1, .monotonic);
     const keys = keys_opt.?;
     const outputs = outputs_opt.?;
-    const is_f64 = layout.fast_mode.isFloatFast();
+    const is_f64 = layout.isF64();
     const entry_bytes: usize = switch (specKind(&layout)) {
         inline else => |k| @sizeOf(Spec(k).Entry),
     };
@@ -3181,8 +3224,8 @@ fn runCharged(
     if (args.probe_diag) {
         const peak = ledger.peak.load(.monotonic);
         std.debug.print(
-            "{{\"type\":\"probe_g_counters\",\"route\":\"direct_hash_fold\",\"partials_flushed\":{d},\"entries_merged\":{d},\"bytes_merged\":{d},\"n_parts\":{d},\"kept_groups\":{d},\"fast_mode\":\"{s}\",\"workers\":{d},\"merge_workers\":{d},\"ledger_peak\":{d},\"ledger_limit\":{d},\"leave_fallback\":{},\"left_fold\":{}}}\n",
-            .{ total_flushes, total_entries_merged, total_bytes_merged, n_parts, kept_slots.len, @tagName(layout.fast_mode), workers, merge_workers, peak, ledger.limit, leave_fallback, leave_fold },
+            "{{\"type\":\"probe_g_counters\",\"route\":\"direct_hash_fold\",\"partials_flushed\":{d},\"entries_merged\":{d},\"bytes_merged\":{d},\"n_parts\":{d},\"kept_groups\":{d},\"keys\":\"{s}\",\"workers\":{d},\"merge_workers\":{d},\"ledger_peak\":{d},\"ledger_limit\":{d},\"leave_fallback\":{},\"left_fold\":{}}}\n",
+            .{ total_flushes, total_entries_merged, total_bytes_merged, n_parts, kept_slots.len, @tagName(layout.keys), workers, merge_workers, peak, ledger.limit, leave_fallback, leave_fold },
         );
     }
     _ = t0;
@@ -3217,7 +3260,7 @@ pub const AutoDecision = struct {
     use_direct: bool,
     incumbent: []const u8 = "unknown",
     reason: FoldDecline,
-    fast_mode: FastMode = .none,
+    keys: []const u8 = "none",
     is_f64: bool = false,
     rows: u64 = 0,
     rg_count: usize = 0,
@@ -3296,24 +3339,9 @@ const SampleSink = struct {
     fn batchErased(ctx: *anyopaque, sb: SelectedBatch, lookup: []const ?usize) anyerror!void {
         const s: *SampleSink = @ptrCast(@alignCast(ctx));
         try sb.validate();
-        const view = sb.batch;
-        const n = view.num_rows;
-        if (n == 0) return;
-
-        const lay = s.layout;
-        switch (lay.fast_mode) {
-            .two_i32, .two_i32_f64 => try s.sampleRows(sb, PairKey{
-                .k0 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true)),
-                .k1 = try I32ColReader.init(try validateBatchCol(view, lookup, lay.keys[1].col.col_idx, true)),
-            }),
-            .one_u64, .one_u64_f64 => try s.sampleRows(sb, try oneKey(view, lookup, lay.keys[0])),
-            .two_u64, .two_u64_f64 => try s.sampleRows(sb, TwoKey{
-                .k = .{ try oneKey(view, lookup, lay.keys[0]), try oneKey(view, lookup, lay.keys[1]) },
-            }),
-            .one_str, .one_str_f64 => try s.sampleRows(sb, StrKeyReader{
-                .col = try validateBatchCol(view, lookup, lay.keys[0].col.col_idx, true),
-            }),
-            .none => return error.BadColumn,
+        if (sb.batch.num_rows == 0) return;
+        switch (try KeyReader.init(s.layout.keys, sb.batch, lookup)) {
+            inline else => |keys| try s.sampleRows(sb, keys),
         }
     }
 
@@ -3394,7 +3422,9 @@ fn sampleFirstRg(
     };
     defer ca.free(read);
     for (read, plan.filter_cols, plan.columns.read, 0..) |*r, f, whole, ci| {
-        const is_key = (ci == layout.keys[0].col.col_idx) or (layout.keys.len > 1 and ci == layout.keys[1].col.col_idx);
+        const is_key = for (keys) |k| {
+            if (k.col_ref.col_idx == ci) break true;
+        } else false;
         r.* = whole and (f or is_key);
     }
     const consumed = ca.alloc(bool, plan.filter_cols.len) catch |e| switch (charged.refusal(e)) {
@@ -3467,10 +3497,9 @@ fn sampleFirstRg(
         ) catch |e| switch (charged.refusal(e)) {
             error.SampleDone => break,
             error.ExceededMemoryBudget => return .budget,
-            else => |other| if (consumer.isDecodeError(other) or other == error.JoinNeedsWholeRowGroup)
-                return .unknown
-            else
-                return other,
+            error.OutOfMemory => return error.OutOfMemory,
+            // The route that answers instead meets the fault at its own row and reports it.
+            else => return .unknown,
         };
     }
 
@@ -3484,14 +3513,14 @@ fn sampleFirstRg(
     } };
 }
 
-fn footerDictCoveredRows(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const KeyMeta) u64 {
+fn footerDictCoveredRows(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const expr_ast.Expr) u64 {
     var covered: u64 = 0;
     for (work) |item| {
         const rg = &metas[item.file].row_groups.items[item.rg];
         if (rg.num_rows <= 0) continue;
         var all_coded = true;
-        for (keys) |km| {
-            const ci = km.col.col_idx;
+        for (keys) |key| {
+            const ci = key.col_ref.col_idx;
             if (ci >= rg.columns.items.len) {
                 all_coded = false;
                 break;
@@ -3511,13 +3540,14 @@ fn footerDictCoveredRows(metas: []const schema.FileMetaData, work: []const WorkI
 }
 
 /// `ndv.likelyEntries` of a lone key summed over the row groups to scan: a hint, with everything that says there.
-fn footerLikelyEntries(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const KeyMeta) ?u64 {
+fn footerLikelyEntries(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const expr_ast.Expr) ?u64 {
     if (keys.len != 1) return null;
     var entries: u64 = 0;
     for (work) |item| {
         const columns = metas[item.file].row_groups.items[item.rg].columns.items;
-        if (keys[0].col.col_idx >= columns.len) return null;
-        const cm = &(columns[keys[0].col.col_idx].meta_data orelse return null);
+        const ci = keys[0].col_ref.col_idx;
+        if (ci >= columns.len) return null;
+        const cm = &(columns[ci].meta_data orelse return null);
         entries +|= ndv.likelyEntries(cm) orelse return null;
     }
     return entries;
@@ -3528,13 +3558,13 @@ const JoinKeyInfo = struct {
     max_dict_len: u64 = 0,
 };
 
-fn inspectJoinKeyCoding(arena: std.mem.Allocator, plan: *const agg_plan.Plan, keys: []const KeyMeta) !JoinKeyInfo {
+fn inspectJoinKeyCoding(arena: std.mem.Allocator, plan: *const agg_plan.Plan, keys: []const expr_ast.Expr) !JoinKeyInfo {
     const pubs = try join_lookup.publishers(arena, plan.query.filter);
     if (pubs.len == 0) return .{};
     var info: JoinKeyInfo = .{};
-    for (keys) |km| {
+    for (keys) |key| {
         for (pubs) |j| {
-            if (j.virtualPayload(km.col.col_idx)) |pi| {
+            if (j.virtualPayload(key.col_ref.col_idx)) |pi| {
                 const p = j.payloads[pi];
                 if (!p.plain) {
                     info.coded = true;
@@ -3580,7 +3610,7 @@ fn estimatedAnswerBytesPerRow(
     const as_is = order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
         order.hidden.len == 0;
     const typed = args.typed_answer and as_is and layout.keep_limit == null;
-    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    const str_key = layout.keys == .str;
     const str_per_row: u64 = if (str_key) (std.mem.alignForward(u64, @max(@as(u64, 1), key_out), 16) +| 16) else 0;
     if (!typed) {
         const width: u64 = @max(outputs.len, args.result_width);
@@ -3589,10 +3619,7 @@ fn estimatedAnswerBytesPerRow(
     var per_row: u64 = 0;
     for (outputs) |out| {
         per_row +|= @sizeOf(u32) + switch (out.source) {
-            .key => |k_idx| blk: {
-                if (layout.keys[k_idx].col.expr_type == .str or layout.keys[k_idx].col.expr_type == .dec) break :blk @as(u64, 16);
-                break :blk @as(u64, 8);
-            },
+            .key => if (str_key) @as(u64, 16) else 8,
             .agg => |a_idx| switch (layout.calls_raw[a_idx].func) {
                 .avg => if (layout.calls[a_idx].op == .avg_d) @as(u64, 24) else @as(u64, 16),
                 .sum => if (layout.calls[a_idx].op == .sum_d) @as(u64, 16) else @as(u64, 8),
@@ -3661,7 +3688,7 @@ fn estimateLivePeakBytes(
         },
     };
     const entry_bytes = sizes.entry;
-    const n_parts: u64 = partitionCount(layout.rows, @intCast(entry_bytes), layout.fast_mode.isFloatFast());
+    const n_parts: u64 = partitionCount(layout.rows, @intCast(entry_bytes), layout.isF64());
     const part_header_bytes = sizes.header;
 
     // Worker local open-addressed tables + per-worker partition heads inside `SlabPool` (>= 64 KiB slabs).
@@ -3762,12 +3789,12 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     const jd_s = if (d.join_dict_len) |v| std.fmt.bufPrint(&jd_buf, "{d}", .{v}) catch "null" else "null";
     const lg_s = if (d.local_groups_per_row) |v| std.fmt.bufPrint(&lg_buf, "{d:.4}", .{v}) catch "null" else "null";
     std.debug.print(
-        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"fast_mode\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"incumbent_bytes\":{d},\"cache_bytes\":{d},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
+        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"keys\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"incumbent_bytes\":{d},\"cache_bytes\":{d},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
         .{
             d.incumbent,
             d.use_direct,
             @tagName(d.reason),
-            @tagName(d.fast_mode),
+            d.keys,
             d.is_f64,
             d.rows,
             d.rg_count,
@@ -3798,7 +3825,7 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
 /// domain), which only a plain table spends. A partitioned, sketched or first-keys table, and a string key that
 /// `owner_strings` answers in one shared table, hold far less, so those keep the margin.
 fn incumbentBytes(scan_plan: ScanPlan, layout: *const Layout) ?u64 {
-    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    const str_key = layout.keys == .str;
     return if (scan_plan.dispatch.strategy == .plain_hash and !str_key) scan_plan.group_bytes else null;
 }
 
@@ -3828,11 +3855,11 @@ fn cutSparesWork(scan_plan: ScanPlan, calls: []const expr_agg.AggCall, filtered:
 const rows_per_entry = 8;
 
 /// The most groups the footers' integer bounds leave the keys room for; null where a key has none.
-fn footerKeySpan(args: MultiAggArgs, metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const KeyMeta) ?u64 {
-    if (args.scan_all) return null;
+fn footerKeySpan(args: MultiAggArgs, metas: []const schema.FileMetaData, work: []const WorkItem, keys: Keys) ?u64 {
+    if (args.scan_all or keys == .str) return null;
     var groups: u64 = 1;
-    for (keys) |key| {
-        const b = footerIntBounds(metas, work, key.col) orelse return null;
+    for (keys.images()) |key| {
+        const b = footerIntBounds(metas, work, key.image.col()) orelse return null;
         groups *|= (std.math.cast(u64, b.hi - b.lo) orelse return null) +| 1 +| @intFromBool(key.nullable);
     }
     return groups;
@@ -3882,17 +3909,17 @@ pub fn selectForAuto(
     }
 
     const layout = (try admit(arena, args, metas, plan, work, calls, keys_opt, outputs_opt)) orelse return dec;
-    dec.fast_mode = layout.fast_mode;
-    dec.is_f64 = layout.fast_mode.isFloatFast();
+    dec.keys = @tagName(layout.keys);
+    dec.is_f64 = layout.isF64();
     dec.rows = layout.rows;
     if (ndv_stat == null) {
-        dec.covered_rows = footerDictCoveredRows(metas, work, layout.keys);
+        dec.covered_rows = footerDictCoveredRows(metas, work, keys_opt.?);
     }
     if (layout.rows > 0) if (dec.entries) |ents| {
         dec.dict_entries_per_row = @as(f64, @floatFromInt(ents)) / @as(f64, @floatFromInt(layout.rows));
     };
 
-    const join_info = try inspectJoinKeyCoding(arena, plan, layout.keys);
+    const join_info = try inspectJoinKeyCoding(arena, plan, keys_opt.?);
     dec.join_coded_key = join_info.coded;
     if (join_info.coded) dec.join_dict_len = join_info.max_dict_len;
 
@@ -3906,7 +3933,7 @@ pub fn selectForAuto(
         dec.reason = .rows_fit_cache;
         return dec;
     }
-    const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+    const str_key = layout.keys == .str;
     if (cutSparesWork(scan_plan, calls, args.filtered(), str_key)) {
         dec.reason = .cut_spares_work;
         return dec;
@@ -3923,7 +3950,7 @@ pub fn selectForAuto(
     const entries: ?u64 = if (join_info.coded)
         join_info.max_dict_len *| work.len
     else
-        proven orelse footerLikelyEntries(metas, work, layout.keys);
+        proven orelse footerLikelyEntries(metas, work, keys_opt.?);
     if (!dense_active) if (entries) |n| if (n <= est_sel / rows_per_entry) {
         dec.reason = .codes_hash_less;
         return dec;
@@ -5597,7 +5624,7 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                 try testing.expectEqual(tc.expect_kind, specKind(&layout));
 
                 const eff_workers = @max(1, @min(jobs, @max(@as(usize, 1), work.len)));
-                const str_key = layout.fast_mode == .one_str or layout.fast_mode == .one_str_f64;
+                const str_key = layout.keys == .str;
                 const decode = decodeBytes(&.{meta}, work);
                 const est = estimateLivePeakBytes(
                     &layout,
@@ -6892,7 +6919,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
             .{ .op = .sum_i, .slot = .{ .general_lane = 0 } },
         };
         const keys = [_]KeyMeta{
-            .{ .col = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 }, .nullable = false },
+            .{ .image = .{ .leaf = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 } }, .nullable = false },
         };
         const outputs = [_]BoundOutputColumn{
             .{ .source = .{ .key = 0 }, .name = "k" },
@@ -6901,13 +6928,12 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         };
         const lay: Layout = .{
             .rows = 6_001_215,
-            .fast_mode = .one_u64,
             .key_stride_fixed = 9,
             .fast_lanes = 1,
             .keep_limit = 20,
             .calls = &call_metas,
             .calls_raw = &cols_raw,
-            .keys = &keys,
+            .keys = .{ .each = &keys },
         };
         const avail: u64 = 78 << 20;
         const tight_args: MultiAggArgs = .{
@@ -6936,13 +6962,12 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         const item_bases = [_]u64{0};
         const layout: Layout = .{
             .rows = 1000,
-            .fast_mode = .one_u64,
             .key_stride_fixed = 9,
             .fast_lanes = 0,
             .keep_limit = null,
             .calls = &.{},
             .calls_raw = &.{},
-            .keys = &.{},
+            .keys = .{ .each = &.{} },
         };
         try fold.start(scratch, ca, &layout, min_parts, &item_bases, sinks, max_slab_bytes);
         try testing.expectEqual(@as(usize, 4), fold.ready);

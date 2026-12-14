@@ -3510,6 +3510,19 @@ fn footerDictCoveredRows(metas: []const schema.FileMetaData, work: []const WorkI
     return covered;
 }
 
+/// `ndv.likelyEntries` of a lone key summed over the row groups to scan: a hint, with everything that says there.
+fn footerLikelyEntries(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const KeyMeta) ?u64 {
+    if (keys.len != 1) return null;
+    var entries: u64 = 0;
+    for (work) |item| {
+        const columns = metas[item.file].row_groups.items[item.rg].columns.items;
+        if (keys[0].col.col_idx >= columns.len) return null;
+        const cm = &(columns[keys[0].col.col_idx].meta_data orelse return null);
+        entries +|= ndv.likelyEntries(cm) orelse return null;
+    }
+    return entries;
+}
+
 const JoinKeyInfo = struct {
     coded: bool = false,
     max_dict_len: u64 = 0,
@@ -3906,7 +3919,11 @@ pub fn selectForAuto(
             return dec;
         }
     }
-    const entries: ?u64 = if (join_info.coded) join_info.max_dict_len *| work.len else if (dict_covered) dec.entries else null;
+    const proven: ?u64 = if (dict_covered) dec.entries else null;
+    const entries: ?u64 = if (join_info.coded)
+        join_info.max_dict_len *| work.len
+    else
+        proven orelse footerLikelyEntries(metas, work, layout.keys);
     if (!dense_active) if (entries) |n| if (n <= est_sel / rows_per_entry) {
         dec.reason = .codes_hash_less;
         return dec;

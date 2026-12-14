@@ -201,6 +201,7 @@ pub const RuleKind = enum {
     count_only_single_partition_ntile,
     count_distinct_fold,
     inline_projection_derived_table,
+    grouped_projection,
 };
 
 pub const Action = union(enum) {
@@ -389,6 +390,7 @@ pub fn analyze(
         tryRule1(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule3(arena, root, parser_text, provider, lp, text_rewritten);
     if (first) |d| if (d.rule != null) return d;
+    if (!text_rewritten) if (tryGroupedProjection(arena, root, parser_text, provider, lp)) |d| return d;
     // Rules 5 and 6 come last: they admit what an earlier rule declined, but never replace its reason with theirs.
     if (tryRule56(arena, root, parser_text, provider, lp)) |d| if (d.rule != null or first == null) return d;
     return first orelse decline("no_applicable_stage_boundary_pattern");
@@ -1023,6 +1025,7 @@ fn bindExprWith(
         },
         c.LP_EXPR_FUNCTION => {
             const f = node.u.function;
+            if (f.order_by.count != 0) return error.UnsupportedSyntax;
             const acnt: usize = @intCast(f.args.count);
             const args = try arena.alloc(*const BoundExpr, acnt);
             for (0..acnt) |i| {
@@ -1447,25 +1450,32 @@ fn intFits(w: IntWidth, v: i128) bool {
 }
 
 fn boundContainsWindow(expr: *const BoundExpr) bool {
+    return containsWindowOrFilter(false, expr);
+}
+
+fn containsWindowOrFilter(comptime include_filter: bool, expr: *const BoundExpr) bool {
     return switch (expr.*) {
-        .unary => |u| boundContainsWindow(u.operand),
-        .binary => |b| boundContainsWindow(b.left) or boundContainsWindow(b.right),
-        .between => |bt| boundContainsWindow(bt.expr) or boundContainsWindow(bt.low) or boundContainsWindow(bt.high),
+        .unary => |u| containsWindowOrFilter(include_filter, u.operand),
+        .binary => |b| containsWindowOrFilter(include_filter, b.left) or
+            containsWindowOrFilter(include_filter, b.right) or
+            (b.escape != null and containsWindowOrFilter(include_filter, b.escape.?)),
+        .between => |bt| containsWindowOrFilter(include_filter, bt.expr) or
+            containsWindowOrFilter(include_filter, bt.low) or containsWindowOrFilter(include_filter, bt.high),
         .in_list => |iv| blk: {
-            if (boundContainsWindow(iv.expr)) break :blk true;
-            for (iv.values) |v| if (boundContainsWindow(v)) break :blk true;
+            if (containsWindowOrFilter(include_filter, iv.expr)) break :blk true;
+            for (iv.values) |v| if (containsWindowOrFilter(include_filter, v)) break :blk true;
             break :blk false;
         },
-        .cast => |ct| boundContainsWindow(ct.expr),
+        .cast => |ct| containsWindowOrFilter(include_filter, ct.expr),
         .case_ => |cs| blk: {
-            if (cs.operand != null and boundContainsWindow(cs.operand.?)) break :blk true;
-            for (cs.when_exprs) |w| if (boundContainsWindow(w)) break :blk true;
-            if (cs.else_expr != null and boundContainsWindow(cs.else_expr.?)) break :blk true;
+            if (cs.operand != null and containsWindowOrFilter(include_filter, cs.operand.?)) break :blk true;
+            for (cs.when_exprs) |w| if (containsWindowOrFilter(include_filter, w)) break :blk true;
+            if (cs.else_expr != null and containsWindowOrFilter(include_filter, cs.else_expr.?)) break :blk true;
             break :blk false;
         },
         .func => |f| blk: {
-            if (f.win != null) break :blk true;
-            for (f.args) |a| if (boundContainsWindow(a)) break :blk true;
+            if (f.win != null or (include_filter and f.has_filter)) break :blk true;
+            for (f.args) |a| if (containsWindowOrFilter(include_filter, a)) break :blk true;
             break :blk false;
         },
         else => false,
@@ -1486,6 +1496,7 @@ fn collectBoundRefs(
         .binary => |b| {
             try collectBoundRefs(arena, b.left, out);
             try collectBoundRefs(arena, b.right, out);
+            if (b.escape) |esc| try collectBoundRefs(arena, esc, out);
         },
         .between => |bt| {
             try collectBoundRefs(arena, bt.expr, out);
@@ -1579,6 +1590,7 @@ fn unwrapEnvelope(arena: std.mem.Allocator, root: *c.LpNode, parser_text: []cons
         const cte: *c.LpNode = w.ctes.items[0] orelse return null;
         if (cte.u.cte.columns.count != 0) return null;
         if (from.kind != c.LP_FROM_TABLE or from.u.from_table.schema != null) return null;
+        if (from.u.from_table.single_quoted != 0) return null;
         const cte_name = parseSqlAlias(arena, spanOrEmpty(cte.u.cte.name)) catch return null;
         const tbl_name = spanOrEmpty(from.u.from_table.name);
         if (!std.ascii.eqlIgnoreCase(cte_name, tbl_name)) return null;
@@ -3407,8 +3419,14 @@ fn tryRule3(
     };
 }
 
+fn plainGroupKey(expr: *const BoundExpr, items: []const BoundSelectItem) ?ColOrdinal {
+    if (expr.* != .col_ref or std.ascii.eqlIgnoreCase(expr.col_ref.name, "all")) return null;
+    for (items) |it| if (it.explicit_alias and std.ascii.eqlIgnoreCase(it.out_name, expr.col_ref.name)) return null;
+    return expr.col_ref.ordinal;
+}
+
 // ---------------------------------------------------------------------------
-// Rule 7: COUNT(*) over single-column SELECT DISTINCT -> COUNT(DISTINCT k)
+// Rule 7: COUNT(*) over one DISTINCT or GROUP BY key -> COUNT(DISTINCT k)
 // ---------------------------------------------------------------------------
 
 fn tryRule7CountDistinct(
@@ -3422,7 +3440,9 @@ fn tryRule7CountDistinct(
     if (env.inner.kind != c.LP_STMT_SELECT) return null;
     const os = env.outer.u.select;
     const ins = env.inner.u.select;
-    if (ins.distinct == 0) return null;
+    const grouped = ins.distinct == 0;
+    if (grouped and (ins.group_by.count != 1 or ins.result_columns.count != 1 or
+        ins.window_defs.count != 0 or os.window_defs.count != 0)) return null;
     const guard = stack_guard.Guard.start();
 
     if (os.distinct != 0) return decline("outer_distinct_unsupported");
@@ -3433,7 +3453,7 @@ fn tryRule7CountDistinct(
     if (os.limit != null) return decline("outer_limit_unsupported");
     if (os.result_columns.count != 1) return decline("outer_select_not_count_star");
 
-    if (ins.group_by.count != 0 or ins.having != null) return decline("inner_has_grouping");
+    if ((!grouped and ins.group_by.count != 0) or ins.having != null) return decline("inner_has_grouping");
     if (ins.order_by.count != 0 or ins.limit != null) return decline("inner_has_order_or_limit");
     if (ins.result_columns.count != 1) return decline("multi_col_distinct");
     const in_rc0: *c.LpNode = ins.result_columns.items[0] orelse return decline("multi_col_distinct");
@@ -3450,6 +3470,10 @@ fn tryRule7CountDistinct(
     const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false, false) catch |e|
         return decline(bindErrorReason(e));
     if (in_items.len != 1 or in_items[0].expr.* != .col_ref) return decline("non_column_distinct_expr");
+    if (grouped) {
+        const key = bindExpr(arena, ins.group_by.items[0], src.schema, guard) catch return null;
+        if (plainGroupKey(key, in_items) != in_items[0].expr.col_ref.ordinal) return null;
+    }
     const col_meta = src.meta.cols[in_items[0].expr.col_ref.ordinal];
     // COUNT(*) over SELECT DISTINCT counts the NULL group, while COUNT(DISTINCT k) omits it; require proven non-null.
     if (!col_meta.non_null) return decline("nullable_distinct_key");
@@ -3496,6 +3520,97 @@ fn oneNode(lp: *c.arena_t, node: *c.LpNode) ?c.LpNodeList {
     const items: [*c][*c]c.LpNode = @ptrCast(@alignCast(c.arena_alloc(lp, @sizeOf([*c]c.LpNode)) orelse return null));
     items[0] = node;
     return .{ .items = items, .count = 1, .capacity = 1 };
+}
+
+/// Keep the grouping intact. Only the result list of a single-reader stage shrinks.
+fn tryGroupedProjection(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    text: []const u8,
+    provider: SchemaProvider,
+    lp: *c.arena_t,
+) ?Decision {
+    const env = unwrapEnvelope(arena, root, text) orelse return null;
+    if (env.inner.kind != c.LP_STMT_SELECT) return null;
+    const ins = env.inner.u.select;
+    const os = root.u.select;
+    if (ins.group_by.count == 0 or ins.distinct != 0 or ins.window_defs.count != 0 or
+        ins.having != null or ins.order_by.count != 0 or ins.limit != null or os.window_defs.count != 0) return null;
+    const src = bindBaseSource(arena, env.inner, env.cte_name, 0, provider) orelse return null;
+    const guard = stack_guard.Guard.start();
+    const items = bindSelectList(arena, ins.result_columns, src.schema, guard, false, true) catch return null;
+    if (hasDuplicateOutputNames(items)) return null;
+    if (bindOpt(arena, ins.where, src.schema, guard) catch return null) |w| if (boundContainsWindow(w)) return null;
+    const keys = arena.alloc(bool, src.schema.cols.len) catch return null;
+    @memset(keys, false);
+    for (0..@intCast(ins.group_by.count)) |i| {
+        const g = bindExpr(arena, ins.group_by.items[i], src.schema, guard) catch return null;
+        keys[plainGroupKey(g, items) orelse return null] = true;
+    }
+    for (items) |it| {
+        if (boundContainsWindow(it.expr)) return null;
+        if (it.expr.* != .col_ref and !boundContainsAgg(it.expr)) return null;
+        if (it.expr.* == .col_ref and !keys[it.expr.col_ref.ordinal]) return null;
+    }
+
+    const derived = buildOutputSchemaAndAliases(arena, items, src.schema, 1, env.outer_qualifier) catch return null;
+    var refs: std.ArrayList(BoundRef) = .empty;
+    const reader = struct {
+        fn read(a: std.mem.Allocator, node: [*c]c.LpNode, schema: BoundSchema, out: *std.ArrayList(BoundRef)) !void {
+            const e = try bindExpr(a, node, schema, .start());
+            // The bound function records FILTER but omits its predicate's reads.
+            if (e.* == .star or containsWindowOrFilter(true, e)) return error.UnsupportedSyntax;
+            try collectBoundRefs(a, e, out);
+        }
+    };
+    for (0..@intCast(os.result_columns.count)) |i| {
+        const rc: *c.LpNode = os.result_columns.items[i] orelse return null;
+        if (rc.kind != c.LP_RESULT_COLUMN) return null;
+        reader.read(arena, rc.u.result_column.expr, derived.schema, &refs) catch return null;
+    }
+    for ([_][*c]c.LpNode{ os.where, os.having }) |n| {
+        if (n != null) reader.read(arena, n, derived.schema, &refs) catch return null;
+    }
+    for (0..@intCast(os.group_by.count)) |i|
+        reader.read(arena, os.group_by.items[i], derived.schema, &refs) catch return null;
+    for (0..@intCast(os.order_by.count)) |i|
+        reader.read(arena, os.order_by.items[i].*.u.order_term.expr, derived.schema, &refs) catch return null;
+    _ = parseLimitClause(os.limit) catch return null;
+
+    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
+    const copy = unwrapEnvelope(arena, q, text) orelse return null;
+    const list = &copy.inner.u.select.result_columns;
+    var kept: usize = 0;
+    for (items, 0..) |it, i| {
+        // Integer grouping routes can require the key in the output. Only prune variable-width text.
+        if (it.expr.* == .col_ref and it.expr.col_ref.col_type == .string) {
+            for (refs.items) |ref| {
+                if (ref.ordinal == i) break;
+            } else continue;
+        }
+        list.items[kept] = list.items[i];
+        kept += 1;
+    }
+    if (kept == items.len) return null;
+    if (kept == 0) {
+        // Counting saves text I/O but the extra state per group can slow queries near the memory limit.
+        if (items.len == 1) {
+            if (ins.group_by.count != 1) return null;
+            const rc: *c.LpNode = list.items[0] orelse return null;
+            if (rc.kind != c.LP_RESULT_COLUMN) return null;
+            rc.u.result_column.alias = null;
+            rc.u.result_column.expr = countStar(arena, lp) orelse return null;
+        }
+        // With multiple text keys, keep the first instead of adding aggregate state.
+        kept = 1;
+    }
+    list.count = @intCast(kept);
+    prepareForUnparse(arena, lp, q, false) catch return null;
+    return .{
+        .rule = .grouped_projection,
+        .reason = "omitted_unread_group_keys",
+        .action = .{ .rewritten_sql = .{ .sql = unparsed(arena, lp, q) orelse return null } },
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -4101,6 +4216,7 @@ fn testTableMeta(_: *anyopaque, _: std.mem.Allocator, path: []const u8) !?TableM
                 .max_i64 = 100,
             },
             .{ .name = "kind", .col_type = .string, .non_null = false },
+            .{ .name = "label", .col_type = .string, .non_null = false },
             .{
                 .name = "v_huge",
                 .col_type = .{ .int = .i64 },
@@ -5152,4 +5268,72 @@ test "ColType.fromElement matches Parquet 2.14.0 v1/v2 annotations and distingui
     const unk1 = try ColType.fromElement(a, E.make("x", .BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, "\x01\x02"));
     const unk2 = try ColType.fromElement(a, E.make("x", .BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, "\x01\x03"));
     try T.expect(!unk1.eql(unk2));
+}
+
+test "grouped projection keeps grouping, readers and aggregates" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var ctx: u8 = 0;
+    const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
+    for ([_][]const u8{
+        "WITH g AS (SELECT k_nn FROM 't.parquet' GROUP BY k_nn) SELECT count(*) FROM 'g'",
+        "WITH g AS (SELECT DISTINCT k_nn FROM 't.parquet') SELECT count(*) FROM 'g'",
+        "SELECT max(c ORDER BY kind) FROM (SELECT kind, count(*) AS c FROM 't.parquet' GROUP BY kind)",
+    }) |sql| try T.expect(analyze(arena.allocator(), sql, prov, .{}).rule == null);
+
+    const number = "SELECT count(*), sum(c), sum(s) FROM " ++
+        "(SELECT k_nn, count(*) c, sum(v_small) s FROM 't.parquet' GROUP BY k_nn)";
+    try T.expect(analyze(arena.allocator(), number, prov, .{}).rule == null);
+    const body = "SELECT kind, label, count(*) AS c FROM 't.parquet' GROUP BY kind, label";
+    for ([_][]const u8{
+        "SELECT label FROM (" ++ body ++ ") t",
+        "WITH t AS (" ++ body ++ ") SELECT count(*) FROM t WHERE label = 'x'",
+        "SELECT c FROM (" ++ body ++ ") t ORDER BY label",
+    }) |sql| {
+        const d = analyze(arena.allocator(), sql, prov, .{});
+        try T.expectEqual(RuleKind.grouped_projection, d.rule.?);
+        const rewritten = d.action.?.rewritten_sql.sql;
+        try T.expectEqual(1, std.mem.count(u8, rewritten, "kind"));
+        try T.expectEqual(3, std.mem.count(u8, rewritten, "label"));
+        try T.expect(std.mem.indexOf(u8, rewritten, "count(*)") != null);
+    }
+    const only = analyze(arena.allocator(), "SELECT count(*) FROM (SELECT k_nn FROM 't.parquet' GROUP BY k_nn)", prov, .{});
+    try T.expectEqual(RuleKind.count_distinct_fold, only.rule.?);
+    const nullable_sql = "SELECT count(*) FROM (SELECT k_null FROM 't' GROUP BY k_null)";
+    const nullable = analyze(arena.allocator(), nullable_sql, prov, .{});
+    try T.expect(nullable.rule == null);
+    const text_sql = "SELECT count(*) FROM (SELECT kind FROM 't' GROUP BY kind)";
+    const text = analyze(arena.allocator(), text_sql, prov, .{});
+    try T.expectEqual(RuleKind.grouped_projection, text.rule.?);
+    const sql_text = text.action.?.rewritten_sql.sql;
+    try T.expectEqual(1, std.mem.count(u8, sql_text, "kind"));
+    try T.expectEqual(2, std.mem.count(u8, sql_text, "(*)"));
+    const pair_sql = "SELECT count(*) FROM (SELECT kind, label FROM 't' GROUP BY kind, label)";
+    const pair = analyze(arena.allocator(), pair_sql, prov, .{});
+    try T.expectEqual(RuleKind.grouped_projection, pair.rule.?);
+    const pair_text = pair.action.?.rewritten_sql.sql;
+    try T.expectEqual(2, std.mem.count(u8, pair_text, "kind"));
+    try T.expectEqual(1, std.mem.count(u8, pair_text, "label"));
+    try T.expectEqual(1, std.mem.count(u8, pair_text, "(*)"));
+    for ([_][]const u8{
+        "SELECT max(c) FROM (SELECT kind, count(*) AS c FROM 'my filter/t.parquet' GROUP BY kind)",
+        "SELECT max(c) FROM (SELECT kind, count(*) FILTER (WHERE k_null > 0) AS c FROM 't' GROUP BY kind)",
+        "SELECT count(*) FROM (SELECT kind, k_null FROM 't' GROUP BY kind, k_null)",
+    }) |sql| try T.expectEqual(RuleKind.grouped_projection, analyze(arena.allocator(), sql, prov, .{}).rule.?);
+    for ([_][]const u8{
+        "SELECT * FROM (" ++ body ++ ")",
+        "SELECT 1 + count(*) FILTER (WHERE kind = 'x') FROM (" ++ body ++ ")",
+        "SELECT count(*) FROM (SELECT kind, count(*) AS c FROM 't' GROUP BY kind) WHERE 'a' LIKE 'a' ESCAPE kind",
+        "SELECT missing FROM (" ++ body ++ ")",
+        "SELECT count(*) FILTER (WHERE kind = 'x') FROM (" ++ body ++ ")",
+        "WITH t AS (" ++ body ++ ") SELECT a.c FROM t a JOIN t b ON a.c=b.c",
+        "SELECT count(*) FROM (" ++ body ++ " ORDER BY 1)",
+        "SELECT count(*) FROM (" ++ body ++ " LIMIT 1)",
+        "SELECT count(*) FROM (" ++ body ++ " UNION ALL " ++ body ++ ")",
+        "SELECT count(*) FROM (SELECT kind FROM 't.parquet' GROUP BY ALL)",
+        "SELECT count(*) FROM (SELECT kind FROM 't.parquet' GROUP BY 1)",
+        "SELECT count(*) FROM (SELECT kind AS k FROM 't.parquet' GROUP BY k)",
+        "SELECT count(*) FROM (SELECT DISTINCT kind FROM 't.parquet' GROUP BY kind)",
+    }) |sql| try T.expect(analyze(arena.allocator(), sql, prov, .{}).rule != .grouped_projection);
 }

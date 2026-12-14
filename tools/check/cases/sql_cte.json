@@ -3438,6 +3438,249 @@
      "decision=admit rule=inline_projection_derived_table"
     ]
    }
+  },
+  {
+   "id": "sql_cte:grouped-projection-nullable",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, max(c) AS m FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t",
+    "stderr_has": [
+     "decision=admit rule=grouped_projection"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-empty",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' WHERE id < 0 GROUP BY s) t",
+    "stderr_has": [
+     "decision=admit rule=grouped_projection"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-partial",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH t AS (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) SELECT max(g) AS m FROM t",
+    "stderr_has": [
+     "decision=admit rule=grouped_projection"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-count-only",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT s, g FROM '{fixture:cf}' GROUP BY s, g) t",
+    "stderr_has": [
+     "decision=admit rule=grouped_projection"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-fold",
+   "fixture": "f2",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT b FROM '{fixture:f2}' GROUP BY b) t",
+    "stderr_has": [
+     "decision=admit rule=count_distinct_fold"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-inner-filter",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT max(filtered) AS n FROM (SELECT s, count(*) FILTER (WHERE id > 10) AS filtered FROM '{fixture:cf}' GROUP BY s) t",
+    "stderr_has": [
+     "decision=admit rule=grouped_projection"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-outer-filter",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) FILTER (WHERE s = 's1') AS n FROM (SELECT s, count(*) AS c FROM '{fixture:cf}' GROUP BY s) t",
+    "stderr_has": [
+     "decision=decline"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-nullable-number",
+   "fixture": "f2",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT a FROM '{fixture:f2}' GROUP BY a) t",
+    "stderr_has": [
+     "decision=decline"
+    ]
+   }
+  },
+  {
+   "id": "sql_cte:grouped-projection-nullable-text",
+   "fixture": "cf",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t"
+   ],
+   "force": {
+    "ZPQ_STAGE_TRACE": "1"
+   },
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM (SELECT s FROM '{fixture:cf}' GROUP BY s) t",
+    "stderr_has": [
+     "decision=admit rule=grouped_projection"
+    ]
+   }
   }
  ]
 }

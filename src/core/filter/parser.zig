@@ -112,6 +112,8 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
     const level = Limits.groupLevel(depth) + 1;
     sides[0] = expr_parser.bindSyntaxIn(arena, left, file, diag, level) catch |err| return intoError(err);
     sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, level) catch |err| return intoError(err);
+    // Bind both sides for name errors first. A bare NULL compares as UNKNOWN even against text or dates.
+    if (left == .null_ or right == .null_) return unknown;
     if (expr_ast.Type.promote(sides[0].typeOf(), sides[1].typeOf()) == null)
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step; zpq's DOUBLE lane would compare other values.

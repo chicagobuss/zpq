@@ -414,9 +414,10 @@
       "n": 15,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+      "j1": "answered",
+      "rows": 33,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -515,11 +516,25 @@
       "suite": "ds",
       "n": 21,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "order": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+      "accept": [
+        {
+          "column": "inv_before",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "inv_after",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 32,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:StarWithItemsNotSupported"
     },
     {
       "suite": "ds",
@@ -712,9 +727,10 @@
       "n": 40,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+      "j1": "answered",
+      "rows": 44,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -815,10 +831,42 @@
       "suite": "ds",
       "n": 50,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
-      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+      "accept": [
+        {
+          "column": "30 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "31-60 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "61-90 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "91-120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": ">120 days",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",

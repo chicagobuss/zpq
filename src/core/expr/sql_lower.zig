@@ -34,9 +34,6 @@ pub const Lower = struct {
     ilike_escape: []const u8 = "",
     hidden: std.ArrayList(*const c.LpNode) = .empty,
     rows: std.ArrayList(syntax.RowKey) = .empty,
-    /// Set while WHERE lowers: a comparison that is not a column against a literal lowers as two expressions
-    /// (`expr_compare`). A FILTER or CASE condition, and anything inside an expression, keeps the literal grammar.
-    compare_expressions: bool = false,
 
     fn copy(self: *Lower, text: []const u8) ![]const u8 {
         return self.arena.dupe(u8, text);
@@ -58,13 +55,6 @@ pub const Lower = struct {
         const out = try self.arena.create(syntax.Expr);
         out.* = try self.expression(node, depth);
         return out;
-    }
-
-    pub fn expression(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
-        const compare = self.compare_expressions;
-        self.compare_expressions = false;
-        defer self.compare_expressions = compare;
-        return self.expressionAt(node, depth);
     }
 
     const Binary = struct {
@@ -136,7 +126,7 @@ pub const Lower = struct {
         }
     }
 
-    fn expressionAt(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
+    pub fn expression(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
         if (depth > parser.MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
         return switch (node.kind) {
             c.LP_RESULT_COLUMN => self.expression(node.u.result_column.expr orelse return error.SqlParseError, depth),
@@ -380,6 +370,14 @@ pub const Lower = struct {
                 return .{ .column = try self.name(f.args.items[0] orelse return error.BadOperator), .make_date = true };
         }
         return error.ExpressionInPredicate;
+    }
+
+    /// Keep column leaves for pruning and set lookup. Other left sides use expression comparisons.
+    fn leafOperand(self: *Lower, node: *const c.LpNode) Error!?syntax.Operand {
+        return self.operand(node) catch |err| switch (err) {
+            error.ExpressionInPredicate, error.ModuloNotSupported => null,
+            else => |e| return e,
+        };
     }
 
     /// Only a standalone literal is spelled for the shared exact/temporal value converters; no query is rebuilt. A
@@ -705,12 +703,11 @@ pub const Lower = struct {
                     c.LP_OP_GE => .GtEq,
                     else => return error.BadOperator,
                 };
-                if (!self.compare_expressions)
-                    break :blk .{ .comparison = .{ .operand = try self.operand(left), .op = op, .value = try self.literal(right) } };
                 // A constant side folds as it always has, refusing what DuckDB refuses (`i > 2147483647 + 1`); a column
                 // against it keeps the leaf whose statistics prune.
                 if (!(try readsColumn(right))) if (try self.literalOrNull(right)) |value| if (!beyondExactDouble(value)) {
-                    if (self.operand(left)) |column| break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } } else |_| {}
+                    if (try self.leafOperand(left)) |column|
+                        break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } };
                 };
                 if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| if (!beyondExactDouble(value)) {
                     if (right.kind == c.LP_EXPR_COLUMN_REF) {
@@ -744,31 +741,33 @@ pub const Lower = struct {
             },
             c.LP_EXPR_IN => blk: {
                 const list = node.u.in;
+                const x = list.expr orelse return error.BadOperator;
+                const not = list.is_not != 0;
+                const column = try self.leafOperand(x) orelse
+                    break :blk try self.comparisons(x, list.values, not, depth);
                 const values = try self.arena.alloc(syntax.Literal, @intCast(list.values.count));
                 for (values, 0..) |*out, i| {
                     const member = list.values.items[i] orelse return error.BadValue;
-                    // A member that is no literal (arithmetic on an exponent literal, or one past what an integer column
-                    // compares exactly): the list is its comparisons.
-                    const lit = (try self.literalOrNull(member)) orelse
-                        break :blk try self.comparisons(list.expr orelse return error.BadOperator, list.values, list.is_not != 0, depth);
-                    if (beyondExactDouble(lit)) {
-                        const target = list.expr orelse return error.BadOperator;
-                        break :blk try self.comparisons(target, list.values, list.is_not != 0, depth);
-                    }
-                    out.* = lit;
+                    const lit = try self.literalOrNull(member);
+                    if (lit == null or beyondExactDouble(lit.?))
+                        break :blk try self.comparisons(x, list.values, not, depth);
+                    out.* = lit.?;
                 }
-                break :blk .{ .in_list = .{ .operand = try self.operand(list.expr orelse return error.BadOperator), .values = values, .negate = list.is_not != 0 } };
+                break :blk .{ .in_list = .{ .operand = column, .values = values, .negate = not } };
             },
             c.LP_EXPR_BETWEEN => blk: {
                 const b = node.u.between;
+                const x = b.expr orelse return error.BadOperator;
+                const column = try self.leafOperand(x);
                 const low_node = b.low orelse return error.BadValue;
                 const high_node = b.high orelse return error.BadValue;
-                const low = try self.literalOrNull(low_node);
-                const high = try self.literalOrNull(high_node);
+                // Computed operands need expression bounds too. Division, for instance, is no filter literal.
+                const low = if (column != null) try self.literalOrNull(low_node) else null;
+                const high = if (column != null) try self.literalOrNull(high_node) else null;
                 if (low == null or high == null or beyondExactDouble(low.?) or beyondExactDouble(high.?)) {
-                    // A bound that is no literal: `x >= low AND x <= high`, or for NOT the other way round.
+                    // `x >= low AND x <= high`, or for NOT the other way round.
                     const sides = try self.arena.alloc(syntax.Expr, 3);
-                    sides[0] = try self.expression(b.expr orelse return error.BadOperator, depth + 1);
+                    sides[0] = try self.expression(x, depth + 1);
                     sides[1] = try self.expression(low_node, depth + 1);
                     sides[2] = try self.expression(high_node, depth + 1);
                     const not = b.is_not != 0;
@@ -778,7 +777,7 @@ pub const Lower = struct {
                     break :blk if (not) .{ .or_ = terms } else .{ .and_ = terms };
                 }
                 break :blk .{ .between = .{
-                    .operand = try self.operand(b.expr orelse return error.BadOperator),
+                    .operand = column.?,
                     .low = low.?,
                     .high = high.?,
                     .negate = b.is_not != 0,
@@ -801,7 +800,7 @@ pub const Lower = struct {
         return std.math.isFinite(d) and @abs(d) >= 9007199254740992.0;
     }
 
-    /// `x IN (m, ...)` as comparisons of expressions, for a list with a member no filter literal spells: an OR of `x = m`,
+    /// `x IN (m, ...)` as comparisons where a set lookup cannot apply: an OR of `x = m`,
     /// or for NOT IN an AND of `x <> m`, which is NULL where DuckDB's list is.
     fn comparisons(self: *Lower, x: *const c.LpNode, members: anytype, not: bool, depth: u32) Error!syntax.Predicate {
         const n: usize = @intCast(members.count);

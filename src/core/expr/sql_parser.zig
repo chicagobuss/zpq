@@ -1720,11 +1720,7 @@ fn lowerQuery(lower: *Lower, root: *const c.LpNode, cols: []const ast.SelectColu
         .aggregate = aggregate,
         .calls = calls.items,
         .keys = keys,
-        .filter = if (sel.where) |node| blk: {
-            lower.compare_expressions = true;
-            defer lower.compare_expressions = false;
-            break :blk try lower.predicate(node, 0);
-        } else null,
+        .filter = if (sel.where) |node| try lower.predicate(node, 0) else null,
         .select = if (aggregate or star) null else selected.items,
         .columns = if (star) &.{} else columns,
         .hidden = hidden,
@@ -2665,7 +2661,7 @@ test "regression: sql_parser refuses a comparison that reads a column on its val
     }
 }
 
-test "sql_parser: WHERE compares two expressions in the plan; FILTER and CASE conditions keep the literal grammar" {
+test "sql_parser: comparison plans keep literal leaves and bind expression operands" {
     const a = std.testing.allocator;
     for ([_][]const u8{
         "SELECT count(*) AS n FROM 't' WHERE s = t",
@@ -2691,6 +2687,18 @@ test "sql_parser: WHERE compares two expressions in the plan; FILTER and CASE co
     try std.testing.expect(rev.syntax.?.filter.?.comparison.op == .Gt);
     try std.testing.expectEqualStrings("n", rev.syntax.?.filter.?.comparison.operand.column);
     try std.testing.expectEqualStrings("3", rev.syntax.?.filter.?.comparison.value.text());
+    var leaves = try parseSqlPlan(a,
+        "SELECT sum(CASE WHEN n <= 3 THEN 1 END) AS c FROM 't' WHERE s IN ('x','y') AND n BETWEEN 1 AND 4");
+    defer leaves.deinit(a);
+    const terms = leaves.syntax.?.filter.?.and_;
+    try std.testing.expect(terms[0] == .in_list and terms[1] == .between);
+    try std.testing.expect(leaves.syntax.?.calls[0].arg.?.case_.whens[0].cond == .comparison);
+    var computed = try parseSqlPlan(a,
+        "SELECT sum(CASE WHEN a - b <= 30 THEN 1 END) AS c FROM 't' WHERE substring(s,1,2) IN ('13','31')");
+    defer computed.deinit(a);
+    const list = computed.syntax.?.filter.?.or_;
+    try std.testing.expect(list.len == 2 and list[0].expr_compare.left == list[1].expr_compare.left);
+    try std.testing.expect(computed.syntax.?.calls[0].arg.?.case_.whens[0].cond == .expr_compare);
     for ([_][]const u8{
         "SELECT count(*) FILTER (WHERE s <> t) AS n FROM 't'",
         "SELECT CASE WHEN s = t THEN 1 ELSE 0 END AS k FROM 't'",

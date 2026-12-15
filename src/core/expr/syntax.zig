@@ -118,8 +118,7 @@ pub const Predicate = union(enum) {
     in_list: struct { operand: Operand, values: []const Literal, negate: bool },
     between: struct { operand: Operand, low: Literal, high: Literal, negate: bool },
     boolean: []const u8,
-    /// A comparison of two expressions (`l_commitdate < l_receiptdate`, `price * (1 - discount) > 500`): WHERE's
-    /// comparisons that are not a column against a literal.
+    /// A comparison of two expressions (`l_commitdate < l_receiptdate`, `price * (1 - discount) > 500`).
     expr_compare: struct { left: *const Expr, op: filter.Operator, right: *const Expr },
 };
 

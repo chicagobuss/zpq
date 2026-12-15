@@ -354,6 +354,86 @@ test "fanout Invoke retries transient failures exactly once per split and report
     }
 }
 
+test "fanout Invoke waits for its own calls when Lambda has fewer slots than workers, and gives up when it has none" {
+    const workers = 128;
+    const Server = struct {
+        server: fake.FakeServer,
+        slots: usize,
+        refusal_ms: u64,
+        running: std.atomic.Value(usize) = .init(0),
+        most: std.atomic.Value(usize) = .init(0),
+        refused: std.atomic.Value(u64) = .init(0),
+        answered: std.atomic.Value(usize) = .init(0),
+        group: std.Io.Group = .init,
+        fn serve(self: *@This()) void {
+            while (true) {
+                const req = self.server.acceptRequest(a) catch return;
+                self.group.concurrent(io, answer, .{ self, req }) catch return;
+            }
+        }
+        fn answer(self: *@This(), accepted: fake.Request) std.Io.Cancelable!void {
+            var req = accepted;
+            defer _ = self.running.fetchSub(1, .acq_rel);
+            const before = self.running.fetchAdd(1, .acq_rel);
+            if (before >= self.slots) {
+                _ = self.refused.fetchAdd(1, .monotonic);
+                zpq.clock.sleepNs(self.refusal_ms * std.time.ns_per_ms);
+                return req.replyAndClose(a, 429, "x-amzn-ErrorType: TooManyRequestsException\r\n", "{\"Reason\":\"ConcurrentInvocationLimitExceeded\"}") catch {};
+            }
+            _ = self.most.fetchMax(before + 1, .monotonic);
+            // The first calls run for longer than three attempts last with nothing running.
+            if (self.answered.fetchAdd(1, .monotonic) < self.slots) zpq.clock.sleepNs(6 * std.time.ns_per_s);
+            req.replyAndClose(a, 200, "",
+                \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"count","name":"n"}],"agg":{"_a0":1}}
+            ) catch {};
+        }
+    };
+    // The last refuses more slowly than the shortest wait, so calls about to be refused are still out after it. This
+    // server closes every connection without saying so: calls sent on a kept one break, which is no sign of a free slot.
+    for ([_]usize{ 10, 0, 0 }, [_]u64{ 0, 0, 600 }) |slots, refusal_ms| {
+        var server: Server = .{ .server = try fake.FakeServer.start(), .slots = slots, .refusal_ms = refusal_ms };
+        defer server.server.deinit();
+        const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+        defer {
+            server.server.stop();
+            thread.join();
+            server.group.await(io) catch {};
+        }
+        var pool: zpq.io.invoke.Pool = undefined;
+        try pool.init(a);
+        defer pool.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const body = try std.json.Stringify.valueAlloc(scratch, zpq.fanout.Event{
+            .endpoints = &.{try std.fmt.allocPrint(scratch, "http://127.0.0.1:{d}", .{server.server.port})},
+            .workers = workers,
+            .request = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"unused\"],\"aggregate\":\"count(*) AS n\"}"),
+        }, .{});
+        const result = zpq.fanout.handle(io, a, .empty, &pool, body);
+        if (slots > 0) {
+            const text = try result;
+            defer a.free(text);
+            const parsed = try zpq.engine.fanout.parse(scratch, text);
+            try std.testing.expectEqual(@as(usize, workers), server.answered.load(.monotonic));
+            try std.testing.expectEqual(slots, server.most.load(.monotonic));
+            try std.testing.expectEqual(@as(f64, workers), try numeric(try get(try get(parsed, "agg"), "n")));
+            try std.testing.expectEqual(@as(f64, @floatFromInt(server.refused.load(.monotonic))), try numeric(try get(try get(parsed, "transport"), "throttle_retries")));
+        } else {
+            try std.testing.expectError(error.InvokeHttpFailed, result);
+            var buffer: [256]u8 = undefined;
+            const detail = pool.errorMessage(io, error.InvokeHttpFailed, &buffer);
+            try std.testing.expectStringStartsWith(detail, "InvokeHttpFailed: HTTP 429, AWS TooManyRequestsException, invoke 0, attempts 3, retries ");
+            // Every call was refused once, and then one at a time was sent again: not three times each, nor without end.
+            const refused = server.refused.load(.monotonic);
+            if (refused < workers or refused > workers + 16) {
+                std.debug.print("{d} refusals for {d} workers, refused after {d} ms; {s}\n", .{ refused, workers, refusal_ms, detail });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
 test "fanout Invoke permits function execution beyond S3 first-byte and body idle limits" {
     const Slow = struct {
         fn serve(server: *fake.FakeServer) void {

@@ -18,7 +18,9 @@
 
 - **Opening many S3 files no longer reads 1 MiB per footer, and a scan over many S3 files overlaps its fetch batches.** Answers and error messages are unchanged.
 
-- **`zpq fanout` chooses its own number of workers, and shares a glob's work by bytes.** Without `--workers` it used 32. It now uses one for each 128 MiB the query reads, up to `--concurrency` (128), and fewer than 32 only when each would read under 16 MiB. A glob's files are shared out by the bytes of the columns the query reads, where each row group counted the same before. Named files have no sizes without reading their footers, so their row groups (`--counts`) or their number stand in. A width the caller gives is used as it is, and answers are unchanged.
+- **`zpq fanout` chooses its own number of workers, and shares a glob's work by bytes.** Without `--workers` it used 32. It now uses one for each 128 MiB the query reads, up to `--concurrency` (128) or 32, whichever is more, and fewer than 32 only when each would read under 16 MiB. `--concurrency` still limits how many run at once. A glob's files are shared out by the bytes of the columns the query reads, where each row group counted the same before. Named files have no sizes without reading their footers, so their row groups (`--counts`) or their number stand in. A width the caller gives is used as it is, and answers are unchanged.
+
+- **`zpq fanout` no longer fails because its own workers hold every free Lambda slot.** A call that Lambda refused for want of concurrency (HTTP 429) was given up after three attempts, a few seconds, while the query's other calls were still running. It now waits for one of them to end and is sent again. When none is running, three refusals in a row still fail the query with Lambda's error.
 
 **Changed:**
 

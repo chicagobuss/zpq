@@ -44,8 +44,57 @@ const HttpFailure = struct {
     }
 };
 
+/// What one query's calls know of each other when Lambda refuses a call for want of a slot (HTTP 429: the account's or
+/// the function's concurrency is in use). While others of the query run, a refused call waits for one to end and is not
+/// charged an attempt: a query wider than the account allows then takes longer, and does not fail beside its own calls.
+const Slots = struct {
+    /// One refused call at a time waits and is sent again; those waiting are not `running`. Nothing but time tells a
+    /// call Lambda runs from one it is about to refuse, so a wait lasts twice the slowest refusal seen: a call that is
+    /// still out then, the one sent last included, has a slot.
+    turn: std.Io.Mutex = .init,
+    slowest_refusal_ms: std.atomic.Value(u32) = .init(0),
+    running: std.atomic.Value(u32) = .init(0),
+    /// Calls that were answered, less the refused calls sent in their place. A call whose connection broke is no
+    /// answer: one sent on a kept connection that had died says nothing about slots.
+    freed: std.atomic.Value(u32) = .init(0),
+    /// Refusals since a call was last answered, each with none of the query's calls running.
+    refusals: std.atomic.Value(u32) = .init(0),
+
+    fn ended(self: *Slots, io: std.Io, answered: bool, refused: bool, started_ms: u64) void {
+        if (refused) _ = self.slowest_refusal_ms.fetchMax(@intCast(@min(tls.deadlineFromNow(0) -| started_ms, invoke_ms)), .monotonic);
+        _ = self.running.fetchSub(1, .acq_rel);
+        if (!answered) return;
+        self.refusals.store(0, .release);
+        _ = self.freed.fetchAdd(1, .acq_rel);
+        io.futexWake(u32, &self.freed.raw, 1);
+    }
+
+    /// Whether a refused call may be sent again, after waiting for one of the query's calls to end, or for a backoff
+    /// where none does. False once `max_attempts` in a row were refused with nothing of the query running.
+    fn wait(self: *Slots, io: std.Io, deadline: u64) !bool {
+        try self.turn.lock(io);
+        defer self.turn.unlock(io);
+        const refusals = self.refusals.load(.acquire);
+        if (refusals + 1 >= max_attempts and self.running.load(.acquire) == 0) return false;
+        // AWS's backoff for throttling, from a base of 1000 ms, but never less than half of it.
+        const half = @as(u64, 500) << @intCast(@min(refusals, max_attempts - 2));
+        const backoff = half + retry.backoffMs(.{ .base_ms = half, .cap_ms = half }, 0);
+        const until = @min(deadline, tls.deadlineFromNow(@intCast(@max(backoff, 2 * self.slowest_refusal_ms.load(.monotonic)))));
+        while (self.freed.load(.acquire) == 0) {
+            const left = Client.remaining(until);
+            if (left == 0) {
+                if (self.running.load(.acquire) == 0 and self.refusals.fetchAdd(1, .acq_rel) + 1 >= max_attempts) return false;
+                break;
+            }
+            try io.futexWaitTimeout(u32, &self.freed.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } });
+        } else _ = self.freed.fetchSub(1, .acq_rel);
+        return Client.remaining(deadline) != 0;
+    }
+};
+
 pub const Pool = struct {
     connections: pool_mod.Pool(256) = undefined,
+    slots: Slots = .{},
     capability_key: [32]u8 = @splat(0),
     /// The structured plan versions the pinned Lambda advertised (`fanout.Transport.plan_versions`); 0 until asked.
     plan_versions: u8 = 0,
@@ -73,6 +122,7 @@ pub const Pool = struct {
         self.http_failure = null;
         self.changed_input.len = 0;
         self.retry_start = 0;
+        self.slots = .{};
         for (self.snapshotRetries()) |n| self.retry_start += n;
     }
     fn recordFailure(self: *Pool, io: std.Io, failure: HttpFailure) void {
@@ -228,11 +278,24 @@ pub const Client = struct {
         const invocation_deadline = tls.invocation_deadline_ms.load(.monotonic);
         const deadline = @min(tls.deadlineFromNow(invoke_ms), if (invocation_deadline == 0) std.math.maxInt(u64) else invocation_deadline);
         var fresh = false;
-        for (0..max_attempts) |attempt| {
+        var attempt: usize = 0;
+        while (true) {
             if (remaining(deadline) == 0) return error.RequestTimeout;
             var failure: Failure = .{};
-            return self.once(a, endpoint, index, body, fresh, deadline, attempt + 1, &failure) catch |err| {
-                if (failure.kind) |kind| if (try self.retryAfter(kind, attempt, deadline)) {
+            const started_ms = tls.deadlineFromNow(0);
+            _ = self.pool.slots.running.fetchAdd(1, .acq_rel);
+            const answer = self.once(a, endpoint, index, body, fresh, deadline, attempt + 1, &failure);
+            self.pool.slots.ended(self.io, if (answer) |_| true else |_| false, failure.kind == .throttle, started_ms);
+            return answer catch |err| {
+                if (failure.kind) |kind| if (kind == .throttle) {
+                    if (try self.pool.slots.wait(self.io, deadline)) {
+                        _ = self.pool.retry_counts[@backingInt(kind)].fetchAdd(1, .monotonic);
+                        fresh = false;
+                        continue;
+                    }
+                    if (failure.http) |*f| f.attempts = max_attempts;
+                } else if (try self.retryAfter(kind, attempt, deadline)) {
+                    attempt += 1;
                     if (failure.stale) self.pool.connections.noteRetry(self.io, .stale);
                     fresh = kind == .connect or kind == .handshake or kind == .transport;
                     continue;
@@ -241,7 +304,6 @@ pub const Client = struct {
                 return err;
             };
         }
-        unreachable;
     }
     const Failure = struct { kind: ?RetryKind = null, http: ?HttpFailure = null, stale: bool = false };
     fn remaining(deadline: u64) u32 {
@@ -249,8 +311,8 @@ pub const Client = struct {
     }
     fn retryAfter(self: *Client, kind: RetryKind, attempt: usize, deadline: u64) !bool {
         if (attempt + 1 == max_attempts or remaining(deadline) == 0) return false;
-        // AWS's standard full-jitter bases: 50 ms for transient errors, 1000 ms for throttling.
-        const policy: retry.Policy = .{ .base_ms = if (kind == .throttle) 1000 else 50, .cap_ms = 20_000 };
+        // AWS's standard full-jitter base for transient errors. A throttled call waits in `Slots` instead.
+        const policy: retry.Policy = .{ .base_ms = 50, .cap_ms = 20_000 };
         const delay = @min(retry.backoffMs(policy, @intCast(attempt)), remaining(deadline));
         if (delay != 0) try self.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
         if (remaining(deadline) == 0) return false;

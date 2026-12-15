@@ -30,8 +30,13 @@ Optional `--counts` hints affect balancing, never coverage. Glob inputs first ne
 Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, and
 files that store a column as two types), it knows the bytes of the columns the query reads: one worker for each 128 MiB,
 or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no sizes, and takes
-8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. The
-choice never passes `--concurrency` (128) once above 32. A join runs on 32.
+8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. A
+join runs on 32.
+
+`--concurrency` (128) is how many workers run at once. It also bounds the choice, but not below 32: with
+`--concurrency 10` a large query still uses 32 workers, ten at a time. Where the account or the function has fewer free
+slots than that, Lambda refuses the calls past them (HTTP 429), and each is sent again when one of the query's own calls
+ends. With none of them running, a query refused three times in a row fails with Lambda's error.
 
 ```sh
 zpq fanout --function zpq-worker:7 \

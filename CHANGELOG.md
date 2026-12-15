@@ -83,6 +83,8 @@
 
   Fan-out gives the same answers: where the workers' files store a column as two types, one worker reads every footer first and the coordinator sends the settled types to all of them. It refused FLOAT beside DOUBLE, and DECIMALs of different scales.
 
+- **A join's keys may be integers of any two types.** A join, a semi-join or `IN (SELECT ...)` between, say, a UINTEGER key and a BIGINT key was refused when the two types read differently. It now compares the values, so 2^64 - 1 does not match -1.
+
 - **Rows come from files that differ only in which columns may be NULL.** `SELECT *`, `ORDER BY` and a write to Parquet refused (`SchemaMismatch`) when one file declares a column REQUIRED and another OPTIONAL. They now read both, and a Parquet output declares the column OPTIONAL. Such a write decodes and encodes the files where a plain concatenation copies their bytes, so it still refuses a LIST or MAP column (`NestedReencodeNotSupported`).
 
 - **UNION ALL combines a column whose two files spell its type differently.** A file with the old ConvertedType annotation (`TIMESTAMP_MICROS`, `UINT_32`, `JSON`, ...) beside one with the matching LogicalType was refused as `SetOperationTypes`; the two now count as one type, and the output keeps the first branch's annotation. Annotations that differ in meaning stay refused: a UTC-adjusted TIMESTAMP or TIME beside a local one, a DATE beside an integer, text beside JSON.

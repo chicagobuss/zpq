@@ -3516,9 +3516,9 @@
      }
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "the join compares u with a key of another SQL type"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:review-u-f}', '{fixture:review-u-d}' WHERE u = s"
    }
   },
   {

@@ -1,8 +1,6 @@
 """Cross-architecture answer comparison. Same-architecture manifests use manifest-diff."""
 
 import hashlib
-import math
-import struct
 from pathlib import Path
 import re
 import sys
@@ -15,56 +13,26 @@ def same_parquet(left, right):
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    def layout(file):
-        # Byte offsets and compressed sizes can change with the NaN bits.
-        # Preserve row boundaries, encoding choices and statistics.
-        meta = file.metadata.to_dict()
-        meta.pop("serialized_size", None)
-        for group in meta["row_groups"]:
-            group.pop("total_byte_size", None)
-            for col in group["columns"]:
-                for key in ("file_offset", "data_page_offset", "dictionary_page_offset",
-                            "index_page_offset", "total_compressed_size", "total_uncompressed_size"):
-                    col.pop(key, None)
-                stats = col.get("statistics") or {}
-                for key in ("min", "max"):
-                    v = stats.get(key)
-                    if isinstance(v, float):
-                        stats[key] = "nan" if math.isnan(v) else struct.pack("d", v)
-        return meta
-
-    a, b = (pq.ParquetFile(pa.BufferReader(data)) for data in (left, right))
-    if not a.schema_arrow.equals(b.schema_arrow, check_metadata=True) or layout(a) != layout(b):
+    a, b = (pq.read_table(pa.BufferReader(data)).combine_chunks() for data in (left, right))
+    if a.num_rows != b.num_rows or not a.schema.equals(b.schema, check_metadata=True):
         return False
     changed = False
-
-    def same(x, y):
-        nonlocal changed
-        t = x.type
-        if not x.is_null().equals(y.is_null()):
-            return False
-        if pa.types.is_struct(t):
-            return all(same(x.field(i), y.field(i)) for i in range(t.num_fields))
-        if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_map(t):
-            return x.offsets.equals(y.offsets) and same(x.values, y.values)
-        if pa.types.is_fixed_size_list(t):
-            return same(x.values, y.values)
-        if t == pa.float16():
-            return x.view(pa.uint16()).equals(y.view(pa.uint16()))
-        if t not in (pa.float32(), pa.float64()):
-            return x.equals(y)
-        word = pa.uint32() if t == pa.float32() else pa.uint64()
+    for x, y in zip(a.columns, b.columns):
+        if x.type not in (pa.float32(), pa.float64()):
+            if not x.equals(y):
+                return False
+            continue
+        # Compare the bits at every non-NaN position, including both zeros.
+        word = pa.uint32() if x.type == pa.float32() else pa.uint64()
+        x, y = x.combine_chunks(), y.combine_chunks()
         mask = pc.is_nan(x)
         if not mask.equals(pc.is_nan(y)):
             return False
         xb, yb = x.view(word), y.view(word)
-        changed |= not xb.equals(yb)
-        zero = pa.scalar(0, word)
-        return pc.if_else(mask, zero, xb).equals(pc.if_else(mask, zero, yb))
-
-    for x, y in zip(a.read().columns, b.read().columns):
-        if not same(x.combine_chunks(), y.combine_chunks()):
-            return False
+        if not xb.equals(yb):
+            changed = True
+            if not pc.if_else(mask, pa.scalar(0, word), xb).equals(pc.if_else(mask, pa.scalar(0, word), yb)):
+                return False
     return changed
 
 

@@ -84,7 +84,7 @@ jq -e --arg sha "$sha" --arg mixed "$mixed" '.state |
   (.run.commit.link | endswith($sha)) and (.run.jobs | length == 1 and all(.status == "success")) and
   (any(.currentJob.steps[]; .summary=="Mixed files" and .status==$mixed)) and
   (all(.currentJob.steps[]; .status=="success" or
-    (.status=="skipped" and (.summary=="mlugg/setup-zig@v2" or (.summary=="Mixed files" and $mixed=="skipped"))))) and
+    (.status=="skipped" and .summary=="Mixed files" and $mixed=="skipped"))) and
   (["Set up job","actions/checkout@v4","Toolchain","Oracle","Commit tier","TPC answers","Complete job"] - [.currentJob.steps[] | select(.status=="success") | .summary] == [])' \
   "$work/view.json" >/dev/null || rc=1
 if ((rc)); then

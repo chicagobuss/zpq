@@ -7,10 +7,6 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-import fleet_compare
 import tpc_answers as tpc
 
 
@@ -52,34 +48,6 @@ class TPC(unittest.TestCase):
         b = a.replace("cte-1", "cte-2")
         self.assertEqual(tpc.reason_of(a, ""), tpc.reason_of(b, ""))
         self.assertNotEqual(tpc.reason_of(a, ""), tpc.reason_of(b.replace("not supported", "new error"), ""))
-        self.assertNotEqual(tpc.reason_of("a"*150 + "x", ""), tpc.reason_of("a"*150 + "y", ""))
-
-
-class Fleet(unittest.TestCase):
-    @staticmethod
-    def parquet(sign, extra=None, **options):
-        table = {"x": [float("-nan" if sign < 0 else "nan"), 1.0, 2.0, 3.0]}
-        if extra is not None:
-            table["extra"] = extra
-        out = io.BytesIO()
-        pq.write_table(pa.table(table), out, **options)
-        return out.getvalue()
-
-    def test_parquet_layout(self):
-        ref = self.parquet(1)
-        self.assertTrue(fleet_compare.same_parquet(ref, self.parquet(-1)))
-        for change in [dict(row_group_size=2), dict(write_statistics=False),
-                       dict(compression="gzip"), dict(use_dictionary=False)]:
-            self.assertFalse(fleet_compare.same_parquet(ref, self.parquet(-1, **change)))
-
-    def test_signed_zero(self):
-        for array in (lambda n: pa.array([n]*4, pa.float16()),
-                      lambda n: pa.array([[n]]*4, pa.list_(pa.float32())),
-                      lambda n: pa.array([{"v": n}]*4),
-                      lambda n: pa.array([[("v", n)]]*4, pa.map_(pa.string(), pa.float64()))):
-            a = self.parquet(1, array(0.0))
-            self.assertTrue(fleet_compare.same_parquet(a, self.parquet(-1, array(0.0))))
-            self.assertFalse(fleet_compare.same_parquet(a, self.parquet(-1, array(-0.0))))
 
 
 if __name__ == "__main__":

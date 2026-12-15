@@ -110,9 +110,15 @@ PY
 )
 report() { python3 -c "$report_py" "$work/view.json" "$work/last" "$base" "$repo" "$run" "$1"; }
 wait_run() {
+  local misses=0
   while :; do
-    view "$run" >"$work/view.json" || { web_login && view "$run" >"$work/view.json"; } || return 1
-    report 0 || return 1
+    if ! view "$run" >"$work/view.json" || ! report 0; then
+      ((++misses < 3)) || { echo "three consecutive failures reading run $run" >&2; return 1; }
+      web_login || true
+      sleep 3
+      continue
+    fi
+    misses=0
     [[ $(<"$work/last.status") == *" done" ]] && { done=true; break; }
     if declare -F runners_alive >/dev/null; then runners_alive || { echo "runner died during run $run" >&2; return 1; }; fi
     (($(date +%s) - start < secs)) || { echo "preflight: run $run passed ${timeout_min} min" >&2; exit 1; }

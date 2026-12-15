@@ -16,8 +16,8 @@
 //!   - but a dictionary with more than one entry in `rows_per_entry` rows codes nothing, and its
 //!     query is the fold's;
 //!   - a bare LIMIT's first keys, and a scalar query: their own routes;
-//!   - a count cut with aggregates beside the count, on keys no dictionary codes, and no filter: the
-//!     sketch finds the winners and computes the payload for those groups alone;
+//!   - a count cut with two or more aggregates beside the count, and no filter: the sketch finds the
+//!     winners and computes the payload for those groups alone;
 //!   - a filter that leaves fewer than one row in `rows_per_entry`: the incumbent groups the
 //!     survivors alone.
 //!   Every other incumbent (`owner_groups` included) keeps its query. The rule reads only the plan
@@ -3633,8 +3633,8 @@ const Incumbent = enum {
     /// A bare LIMIT's prefix: it stops before the last row, which no fold of every row does.
     first_keys,
     scalar,
-    /// An unfiltered count cut with aggregates beside the count: the sketch finds the winners and the payload is
-    /// computed for those groups alone, where the fold computes it for every group.
+    /// An unfiltered count cut with two or more aggregates beside the count: the sketch finds the winners and the
+    /// payload is computed for those groups alone, where the fold computes and holds it for every group.
     count_cut,
     /// A filter that leaves fewer than one row in `rows_per_entry`: the incumbent groups the survivors alone, where the
     /// fold decodes every row's key to find them.
@@ -3658,12 +3658,14 @@ fn classifyIncumbent(scan_plan: ScanPlan, dense_active: bool, coded: bool, cut_s
     };
 }
 
-/// Whether the plan's count cut keeps the payload for its winners: aggregates beside the count, and no filter, whose
-/// rows a second pass would read twice.
+/// Whether the plan's count cut is worth keeping for the payload it spares: two or more aggregates beside the count,
+/// which the fold would compute and hold for every group, and no filter, whose rows a second pass would read twice.
+/// One aggregate costs the fold less than the sketch's second pass.
 fn cutSparesPayload(calls: []const expr_agg.AggCall, filtered: bool) bool {
     if (filtered) return false;
-    for (calls) |c| if (c.arg != null) return true;
-    return false;
+    var payload: usize = 0;
+    for (calls) |c| payload += @intFromBool(c.arg != null);
+    return payload > 1;
 }
 
 /// Per-row bytes `answerBytesParallel` + unshown column `reserved` draw for Phase 2b output.
@@ -3946,7 +3948,7 @@ pub fn selectForAuto(
     // plan makes of it.
     const codes_nothing = !coding.ranged and if (coding.entries) |n| n *| rows_per_entry > layout.rows else false;
     const coded = dec.join_coded_key or coding.ranged or (coding.rows > 0 and !codes_nothing);
-    var incumbent = classifyIncumbent(scan_plan, dense_active, coded, coding.rows == 0 and cutSparesPayload(calls, args.filtered()));
+    var incumbent = classifyIncumbent(scan_plan, dense_active, coded, cutSparesPayload(calls, args.filtered()));
     if (incumbent == .hash_group_by and est_sel *| rows_per_entry < layout.rows) incumbent = .few_rows;
     dec.incumbent = incumbent;
     if (incumbent != .hash_group_by) {
@@ -4607,6 +4609,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     // How the key chunks read in the footers: no dictionary, one that proves its data pages (v1 signature), or one a
     // writer without encoding stats leaves behind (RLE_DICTIONARY with a dictionary page).
     const Footer = enum { plain, covered, legacy };
+    const wide_calls = try expr_parser.parseAggList(a, "count(*) AS c, sum(v) AS sv, max(v) AS mx", &meta, null);
     const Case = struct {
         dense: bool = false,
         strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash,
@@ -4617,6 +4620,8 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         entries: u64 = 0,
         /// The share of rows the filter passes, as the planner estimates it.
         share: f64 = 1.0,
+        /// Two aggregates beside the count, where the other cases have one.
+        wide: bool = false,
         /// The key's footer bounds span fewer values than the run codes by offset.
         narrow: bool = false,
     };
@@ -4652,8 +4657,12 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         .{ .filter = "k >= 0", .share = 0.1, .reason = .incumbent_kept },
         .{ .strategy = .partitioned_hash, .filter = "k >= 0", .share = 0.1, .reason = .incumbent_kept },
         .{ .filter = "k >= 0", .share = 0.2, .reason = .generic_hash },
-        // A count cut with a payload beside the count keeps its sketch: the payload is computed for the winners alone.
-        .{ .strategy = .sketch, .reason = .incumbent_kept },
+        // A count cut with two aggregates beside the count keeps its sketch, which computes them for the winners alone,
+        // whether or not a dictionary that codes nothing covers the key. With one, the fold takes it.
+        .{ .strategy = .sketch, .wide = true, .reason = .incumbent_kept },
+        .{ .footer = .covered, .entries = 819_200, .strategy = .sketch, .wide = true, .reason = .incumbent_kept },
+        .{ .footer = .covered, .entries = 819_200, .strategy = .sketch, .reason = .generic_hash },
+        .{ .strategy = .sketch, .reason = .generic_hash },
         // Short of memory it stays with the incumbent.
         .{ .limit = 2 << 20, .reason = .insufficient_headroom },
         .{ .limit = 1 << 30, .reason = .generic_hash },
@@ -4687,7 +4696,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
             args.filter = c.filter;
             var routed = sp;
             routed.dispatch.strategy = c.strategy;
-            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, calls, keys, &outputs, stat, c.share, c.dense, 4);
+            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, if (c.wide) wide_calls else calls, keys, &outputs, stat, c.share, c.dense, 4);
             try testing.expectEqual(c.reason, dec.reason);
             try testing.expectEqual(c.reason == .generic_hash, dec.use_direct);
             // Sampling draws on the ledger and gives every byte back.
@@ -7780,11 +7789,11 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     try testing.expectEqual(@as(@TypeOf(int_admitted.plan.dispatch.strategy), .sketch), int_admitted.plan.dispatch.strategy);
     try testing.expectEqualStrings("direct_hash_fold", int_admitted.strategyName());
 
-    // 3. The same query with a payload: the sketch finds the winners and computes the payload for them alone, where the
-    // fold computes it for every group, so the sketch keeps it. Filtered, it has no such saving and goes to the fold.
+    // 3. With two aggregates beside the count the sketch keeps it: it computes them for the winners alone, where the
+    // fold computes them for every group. Filtered, it has no such saving and goes to the fold.
     const payload = try scan_execute.explainAggregate(gpa, a, .{
         .inputs = &int_inputs,
-        .aggregate = "count(*) AS c, max(k) AS m",
+        .aggregate = "count(*) AS c, max(k) AS m, min(k) AS n",
         .group_by = "k",
         .parallelism = 4,
         .max_memory = 512 << 20,
@@ -7795,7 +7804,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     try testing.expectEqualStrings("sketch", payload.strategyName());
     const filtered = try scan_execute.explainAggregate(gpa, a, .{
         .inputs = &int_inputs,
-        .aggregate = "count(*) AS c, max(k) AS m",
+        .aggregate = "count(*) AS c, max(k) AS m, min(k) AS n",
         .group_by = "k",
         .filter = "k >= 0",
         .parallelism = 4,

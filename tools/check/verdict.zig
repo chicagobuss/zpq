@@ -2652,7 +2652,8 @@ fn asF(v: Val) ?f64 {
         .int => |n| blk: {
             const limit: i512 = 1 << 53;
             if (n > limit or n < -limit) return null;
-            break :blk @floatFromInt(n);
+            // LLVM on ARM cannot lower i512 directly. The guard makes i64 exact.
+            break :blk @floatFromInt(@as(i64, @intCast(n)));
         },
         else => null,
     };

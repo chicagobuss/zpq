@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run from the clean landing commit on the build host. A release or retry
-# checks an existing remote ref by dispatch, without pushing anything.
+# Run from the clean landing commit on the build host. Only land/* may be rewritten.
+# A release checks an existing remote ref without updating any branch.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 original=("$@")
@@ -9,9 +9,11 @@ case ${1:-} in
   --release) event=workflow_dispatch; release=(--release); shift ;;
   --retry) event=workflow_dispatch; shift ;;
 esac
-[[ $# == 1 && ( $1 == integ/* || $event == workflow_dispatch ) ]] && git check-ref-format "refs/heads/$1" ||
-  { echo "usage: $0 integ/BRANCH | --retry REF | --release REF" >&2; exit 2; }
-ref=$1
+[[ $# == 1 && ( $1 == integ/* || ${#release[@]} == 1 ) ]] && git check-ref-format "refs/heads/$1" ||
+  { echo "usage: $0 integ/BRANCH | --retry integ/BRANCH | --release REF" >&2; exit 2; }
+target=$1
+ref=$target
+if ((! ${#release[@]})); then ref=land/${target#integ/}; fi
 # shellcheck disable=SC1090
 source "${ZPQ_ANSWERS_CONFIG:-$HOME/.config/zpq/answers.conf}"
 if [[ -z ${ZPQ_LANDING_SCOPE:-} ]]; then
@@ -24,6 +26,16 @@ fi
 echo "build slot wait $(( $(date +%s) - ZPQ_LANDING_START ))s"
 [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo "land: dirty tree" >&2; exit 1; }
 sha=$(git rev-parse HEAD)
+remote_tip() {
+  git ls-remote --exit-code forgejo "refs/heads/$1" | cut -f1
+}
+if ((! ${#release[@]})); then
+  old=$(remote_tip "$target") || { echo "land: cannot read $target" >&2; exit 1; }
+  if [[ $event == workflow_dispatch && $(remote_tip "$ref") != "$sha" ]]; then
+    echo "land: retry requires $ref at $sha" >&2
+    exit 1
+  fi
+fi
 workflow=answers.yml unit=zpq-answers-$$ started=false
 stop_runners() {
   if [[ $started == true ]]; then
@@ -38,7 +50,7 @@ web_login
 before=$(latest_run)
 start=$(date +%s)
 if [[ $event == push ]]; then
-  git push forgejo "$sha:refs/heads/$ref"
+  git push forgejo "+$sha:refs/heads/$ref"
 else
   api -o /dev/null -X POST -H 'Content-Type: application/json' -d "$(jq -nc --arg ref "$ref" '{ref:$ref}')" \
     "$base/api/v1/repos/$repo/actions/workflows/$workflow/dispatches"
@@ -98,3 +110,14 @@ timeout 3600 bash tools/check/fleet.sh --inventory "$fleet_inventory" --landing 
   { echo "FAIL fleet $sha"; exit 1; }
 jq -e --arg sha "$sha" '.sha == $sha' zig-out/receipts/fleet.json >/dev/null
 echo "PASS answers and fleet $sha (Forgejo run $run)"
+if ((! ${#release[@]})); then
+  [[ $(git rev-parse HEAD) == "$sha" && $(remote_tip "$ref") == "$sha" ]] ||
+    { echo "land: HEAD or $ref changed during checks" >&2; exit 1; }
+  [[ $(remote_tip "$target") == "$old" ]] ||
+    { echo "land: $target moved during checks from $old, stopping" >&2; exit 1; }
+  git merge-base --is-ancestor "$old" "$sha" ||
+    { echo "land: $target at $old is not an ancestor of $sha" >&2; exit 1; }
+  git push forgejo "$sha:refs/heads/$target" ||
+    { echo "land: fast-forward rejected, check whether $target moved" >&2; exit 1; }
+  echo "land: $target now at $sha"
+fi

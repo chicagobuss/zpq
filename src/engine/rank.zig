@@ -2023,6 +2023,8 @@ const GatherTask = struct {
     mem: ReservedMem,
     bytes: std.ArrayList(u8) = .empty,
     err: ?anyerror = null,
+    /// Where `err` was raised when it is a decode error (`consumer.decodeFailure`).
+    failure: ?consumer.DecodeSite = null,
     /// The run route's read (`readWhole`): the chunk decoded whole by the serial heap's own function, the winners' values
     /// taken from it. Otherwise a page without a winner is passed over by its header and a fault in it goes unseen.
     whole: bool = false,
@@ -2052,6 +2054,7 @@ const GatherTask = struct {
         var decode: core_memory.Charged = .{ .child = t.mem.gpa, .budget = &t.mem.res.ledger };
         (if (t.whole) t.readWhole(decode.allocator()) else t.read(decode.allocator())) catch |e| {
             t.err = decode.refusal(e);
+            t.failure = consumer.decodeFailure();
         };
     }
 
@@ -3350,7 +3353,10 @@ fn gatherInto(
         task.run();
     };
     // The first failure in task order, so the error does not depend on which thread met it first.
-    for (tasks) |*task| if (task.err) |e| return e;
+    for (tasks) |*task| if (task.err) |e| {
+        consumer.setDecodeFailure(task.failure);
+        return e;
+    };
 
     // The answer's columns, in rank order, borrowing the tasks' strings.
     if (winners.len > 0) {

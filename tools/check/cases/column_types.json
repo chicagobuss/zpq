@@ -911,7 +911,8 @@
         "by-key": {"zsql": "SELECT p, max(h) AS b FROM '{path}' GROUP BY p"},
         "where": {"zsql": "SELECT count(*) AS c FROM '{path}' WHERE h > 1000"},
         "rows": {"zsql": "SELECT k, h FROM '{path}'"},
-        "top": {"zsql": "SELECT k, h FROM '{path}' ORDER BY h DESC LIMIT 3"}
+        "top": {"zsql": "SELECT k, h FROM '{path}' ORDER BY h DESC LIMIT 3"},
+        "ranked": {"zsql": "SELECT k, h FROM '{path}' ORDER BY k LIMIT 8000"}
       }
     },
     "case": {"id": "column-types:${pair}:inexact-${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "refuse": {"error": "IntegerNotDouble", "diag": "${said}", "exit": 1}}},

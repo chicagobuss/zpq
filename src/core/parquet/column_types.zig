@@ -109,10 +109,10 @@ const Kind = union(enum) {
 
 /// `metas` with every column whose files store unlike numbers declared at the one type that holds every value of them
 /// all. Integers: the wider where the signs agree, else BIGINT; unless the footers show that every UBIGINT value
-/// fits, each is checked as it decodes. Integers and floats: DOUBLE. DECIMALs, with integers or
-/// without: the DECIMAL of enough digits on both sides of the point, up to 38 in all. A column that has no such
-/// type stays as it is, for `refuse`. A field some file may leave empty is OPTIONAL in them all (`settleLevels`).
-/// Returns `metas` itself when the files agree; settling twice changes nothing.
+/// fits, each is checked as it decodes. Integers and floats: DOUBLE. DECIMALs, with integers or without: the DECIMAL
+/// of enough digits on both sides of the point, up to 38 in all. A column that has no such type stays as it is, for
+/// `refuse`. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas` itself when
+/// the files agree; settling twice changes nothing.
 pub fn settle(arena: std.mem.Allocator, metas: []const schema.FileMetaData) ![]const schema.FileMetaData {
     return settleLevels(arena, try settleTypes(arena, metas));
 }
@@ -294,6 +294,7 @@ fn settled(metas: []const schema.FileMetaData, leaf: usize, at: usize) ?schema.S
         return bare(unsigned.elem, .INT64);
     }
     if (unsigned.bits == 64) for (metas) |*m| if (bigintFit(m, leaf, at) == .over) return null;
+    // Also for the narrow ones, which decode to 64 bits where they are unsigned.
     return bare(unsigned.elem, .INT64);
 }
 
@@ -675,6 +676,7 @@ const Col = struct {
     converted: ?schema.ConvertedType = null,
 
     const signed16: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = true } } };
+    const uint16: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } } };
     const int32: Col = .{ .physical = .INT32 };
     const int64: Col = .{ .physical = .INT64 };
     const uint32: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } } };
@@ -760,6 +762,8 @@ test "column types: integers and floats settle at the type that holds both, in e
         .{ .x = .uint32, .y = .int64, .to = "BIGINT", .widens = true },
         .{ .x = .uint32, .y = .int32, .to = "BIGINT", .widens = true },
         .{ .x = .signed16, .y = .int32, .to = "INTEGER", .widens = false },
+        .{ .x = .signed16, .y = .uint16, .to = "BIGINT", .widens = true },
+        .{ .x = .uint16, .y = .int64, .to = "BIGINT", .widens = true },
         .{ .x = .uint32, .y = .uint64(null), .to = "UBIGINT", .widens = true },
         .{ .x = .{ .physical = .FLOAT }, .y = .{ .physical = .DOUBLE }, .to = "DOUBLE", .widens = true },
     };

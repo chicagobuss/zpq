@@ -67,6 +67,18 @@ pub const Spec = struct {
     /// `tied_rows`: the positions of the ORDER BY columns in the answer. A tie at the cut may pick other rows, never
     /// other ranks: when rows differ by position these columns must still match row by row.
     ranks: ?[]const usize = null,
+    /// `answer`: the same query with its outer LIMIT removed, taken from DuckDB's parse tree. The mode never cuts
+    /// `sql` to find a LIMIT.
+    whole: ?[]const u8 = null,
+    /// `answer`: the ORDER BY columns, in order. Absent means the query has no ORDER BY. An empty list is an error.
+    /// A column that is not in the output fails as "order not checked".
+    order: ?[]const SortCol = null,
+    /// `answer`: two accepted pairs, and no others. DuckDB's column is DOUBLE and zpq wrote DECIMAL, or DuckDB's
+    /// column is HUGEINT and zpq wrote BIGINT. The query column is cast to the written type, in `sql` and in
+    /// `whole`, and then compared exactly. A value that does not fit the cast fails the check.
+    accept: []const AcceptedDifference = &.{},
+    /// `answer`: these columns are DOUBLE and may differ by `max_ulps`. A sort column stays in order without that slack.
+    bound: ?DoubleBound = null,
     /// The answer comes from an engine that prints wide numbers as JSON strings (DuckDB's HUGEINT): a string in a
     /// numeric oracle column is read as that number. Never set for zpq, whose number output is pinned.
     text_numbers: bool = false,
@@ -80,6 +92,17 @@ pub const ColumnType = struct {
     name: []const u8,
     type: []const u8,
 };
+
+pub const SortCol = struct { column: []const u8, desc: bool = false };
+
+pub const AcceptedDifference = struct {
+    column: []const u8,
+    duck: []const u8,
+    written: []const u8,
+    why: []const u8,
+};
+
+pub const DoubleBound = struct { columns: []const []const u8, max_ulps: u32 };
 
 pub const FloatAggPolicy = struct {
     max_ulps: u32 = 4,
@@ -200,6 +223,7 @@ pub fn run(in_raw: Inputs, spec: Spec) !Reason {
         .{ "exact_ordered", modeDense },
         .{ "plan", modePlan },
         .{ "written_sql", modeWrittenSql },
+        .{ "answer", modeAnswer },
         .{ "conform", modeConform },
         .{ "footer", modeFooter },
         .{ "page_index", modePageIndex },
@@ -2436,6 +2460,521 @@ fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
     return null;
 }
 
+fn bareSql(sql: []const u8) []const u8 {
+    var s = std.mem.trim(u8, sql, " \t\r\n");
+    while (s.len > 0 and s[s.len - 1] == ';') s = std.mem.trim(u8, s[0 .. s.len - 1], " \t\r\n");
+    return s;
+}
+
+fn quoteIdent(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    var q: std.ArrayList(u8) = .empty;
+    try q.append(arena, '"');
+    for (name) |ch| {
+        if (ch == '"') try q.append(arena, '"');
+        try q.append(arena, ch);
+    }
+    try q.append(arena, '"');
+    return q.items;
+}
+
+fn sqlString(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var q: std.ArrayList(u8) = .empty;
+    try q.append(arena, '\'');
+    for (text) |ch| {
+        if (ch == '\'') try q.append(arena, '\'');
+        try q.append(arena, ch);
+    }
+    try q.append(arena, '\'');
+    return q.items;
+}
+
+fn selectList(arena: std.mem.Allocator, cols: []const []const u8) ![]const u8 {
+    var q: std.ArrayList(u8) = .empty;
+    for (cols, 0..) |c, i| {
+        if (i != 0) try q.appendSlice(arena, ", ");
+        try q.appendSlice(arena, try quoteIdent(arena, c));
+    }
+    return q.items;
+}
+
+fn scalarCount(in: Inputs, sql: []const u8) !i64 {
+    const t = try duck(in, sql);
+    if (t.rows.len != 1 or t.rows[0].len < 1 or t.rows[0][0] != .int) return error.BadOracleValue;
+    const n = t.rows[0][0].int;
+    if (n > std.math.maxInt(i64) or n < std.math.minInt(i64)) return error.BadOracleValue;
+    return @intCast(n);
+}
+
+/// Rows in `left` but not `right`, plus the reverse. Both arguments are complete SELECT statements.
+fn diffCount(in: Inputs, left: []const u8, right: []const u8) !i64 {
+    return scalarCount(in, try std.fmt.allocPrint(
+        in.arena,
+        "SELECT count(*) AS n FROM ((({s}) EXCEPT ALL ({s})) UNION ALL (({s}) EXCEPT ALL ({s})))",
+        .{ left, right, right, left },
+    ));
+}
+
+fn countOf(in: Inputs, source: []const u8) !i64 {
+    return scalarCount(in, try std.fmt.allocPrint(in.arena, "SELECT count(*) AS n FROM ({s})", .{source}));
+}
+
+const Schema = struct { names: []const []const u8, types: []const []const u8 };
+
+/// Names as the query wrote them. Wrapping it in a subquery renames a second `x` to `x_1`.
+fn describeQuery(in: Inputs, sql: []const u8) !Schema {
+    const t = try duck(in, try std.fmt.allocPrint(in.arena, "DESCRIBE {s}", .{sql}));
+    return schemaColumns(in, t, "column_name", "column_type");
+}
+
+/// Top-level columns of the file's own Parquet schema, in file order. A nested field stays inside its parent.
+fn describeFile(in: Inputs) !Schema {
+    const t = try duck(in, try std.fmt.allocPrint(
+        in.arena,
+        "SELECT name, duckdb_type, num_children FROM parquet_schema({s}) ORDER BY column_id",
+        .{try sqlString(in.arena, in.path)},
+    ));
+    if (t.rows.len == 0) return error.BadDescribe;
+    const ni = indexOf(t.names, "name") orelse return error.BadDescribe;
+    const ti = indexOf(t.names, "duckdb_type") orelse return error.BadDescribe;
+    const ci = indexOf(t.names, "num_children") orelse return error.BadDescribe;
+    const root = t.rows[0][ci];
+    if (root != .int or root.int < 0) return error.BadDescribe;
+    const n: usize = @intCast(root.int);
+    const names = try in.arena.alloc([]const u8, n);
+    const types_ = try in.arena.alloc([]const u8, n);
+    var i: usize = 1;
+    for (0..n) |k| {
+        if (i >= t.rows.len or t.rows[i][ni] != .text or t.rows[i][ti] != .text) return error.BadDescribe;
+        names[k] = t.rows[i][ni].text;
+        types_[k] = t.rows[i][ti].text;
+        i = try subtreeEnd(t.rows, ci, i);
+    }
+    return .{ .names = names, .types = types_ };
+}
+
+fn schemaColumns(in: Inputs, t: Table, name_col: []const u8, type_col: []const u8) !Schema {
+    const ni = indexOf(t.names, name_col) orelse return error.BadDescribe;
+    const ti = indexOf(t.names, type_col) orelse return error.BadDescribe;
+    const names = try in.arena.alloc([]const u8, t.rows.len);
+    const types_ = try in.arena.alloc([]const u8, t.rows.len);
+    for (t.rows, 0..) |row, i| {
+        if (row[ni] != .text or row[ti] != .text) return error.BadDescribe;
+        names[i] = row[ni].text;
+        types_[i] = row[ti].text;
+    }
+    return .{ .names = names, .types = types_ };
+}
+
+fn subtreeEnd(rows: []const []Val, children: usize, at: usize) error{BadDescribe}!usize {
+    if (at >= rows.len) return error.BadDescribe;
+    const n: usize = switch (rows[at][children]) {
+        .int => |v| if (v < 0) return error.BadDescribe else @intCast(v),
+        else => 0,
+    };
+    var i = at + 1;
+    for (0..n) |_| i = try subtreeEnd(rows, children, i);
+    return i;
+}
+
+fn isDecimalType(ty: []const u8) bool {
+    const prefix = "DECIMAL";
+    if (!std.mem.startsWith(u8, ty, prefix)) return false;
+    if (ty.len == prefix.len) return true;
+    if (ty[prefix.len] != '(' or ty[ty.len - 1] != ')') return false;
+    var comma = false;
+    var digits = false;
+    for (ty[prefix.len + 1 .. ty.len - 1]) |ch| switch (ch) {
+        '0'...'9' => digits = true,
+        ' ' => if (!comma or digits) return false,
+        ',' => {
+            if (comma or !digits) return false;
+            comma = true;
+            digits = false;
+        },
+        else => return false,
+    };
+    return comma and digits;
+}
+
+fn parquetSource(in: Inputs) ![]const u8 {
+    return std.fmt.allocPrint(in.arena, "SELECT * FROM read_parquet({s})", .{try sqlString(in.arena, in.path)});
+}
+
+fn isSortKey(spec: Spec, name: []const u8) bool {
+    const keys = spec.order orelse return false;
+    for (keys) |k| if (std.mem.eql(u8, k.column, name)) return true;
+    return false;
+}
+
+fn isBoundCol(spec: Spec, name: []const u8) bool {
+    const b = spec.bound orelse return false;
+    for (b.columns) |c| if (std.mem.eql(u8, c, name)) return true;
+    return false;
+}
+
+fn listedDifference(spec: Spec, column: []const u8, duck_ty: []const u8, written: []const u8) ?AcceptedDifference {
+    for (spec.accept) |a| {
+        if (a.why.len == 0) continue;
+        if (std.mem.eql(u8, a.column, column) and std.mem.eql(u8, a.duck, duck_ty) and
+            std.mem.eql(u8, a.written, written)) return a;
+    }
+    return null;
+}
+
+/// The type to cast this query column to, when the pair is one of the two accepted differences.
+fn acceptedCast(spec: Spec, column: []const u8) ?[]const u8 {
+    for (spec.accept) |a| {
+        if (a.why.len == 0 or !std.mem.eql(u8, a.column, column)) continue;
+        if (std.mem.eql(u8, a.duck, "DOUBLE") and isDecimalType(a.written)) return a.written;
+        if (std.mem.eql(u8, a.duck, "HUGEINT") and std.mem.eql(u8, a.written, "BIGINT")) return "BIGINT";
+    }
+    return null;
+}
+
+fn pairAllowed(a: AcceptedDifference) bool {
+    return (std.mem.eql(u8, a.duck, "DOUBLE") and isDecimalType(a.written)) or
+        (std.mem.eql(u8, a.duck, "HUGEINT") and std.mem.eql(u8, a.written, "BIGINT"));
+}
+
+fn asF(v: Val) ?f64 {
+    return switch (v) {
+        .float => |f| f,
+        .int => |n| blk: {
+            const limit: i512 = 1 << 53;
+            if (n > limit or n < -limit) return null;
+            break :blk @floatFromInt(n);
+        },
+        else => null,
+    };
+}
+
+/// A bound sort column is still ordered in the file. Equal values are a tie. Nulls come last, as DuckDB sorts them.
+fn follows(prev: Val, next: Val, desc: bool) bool {
+    if (compare.same(prev, next)) return true;
+    if (prev == .null) return false;
+    if (next == .null) return true;
+    const x = asF(prev) orelse return false;
+    const y = asF(next) orelse return false;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+    return if (desc) x >= y else x <= y;
+}
+
+fn rowAgrees(spec: Spec, names: []const []const u8, a: []Val, b: []Val) bool {
+    for (names, 0..) |name, i| {
+        if (isBoundCol(spec, name) and !isSortKey(spec, name)) {
+            if (a[i] == .null or b[i] == .null) return a[i] == .null and b[i] == .null;
+            const x = asF(a[i]) orelse return false;
+            const y = asF(b[i]) orelse return false;
+            if (!compare.withinUlps(x, y, spec.bound.?.max_ulps)) return false;
+            continue;
+        }
+        if (!compare.same(a[i], b[i])) return false;
+    }
+    return true;
+}
+
+fn queryField(v: std.json.Value, key: []const u8) ?[]const u8 {
+    if (v != .object) return null;
+    const field = v.object.get(key) orelse return null;
+    return if (field == .string) field.string else null;
+}
+
+/// True when the query itself names that output column: an explicit alias, or a bare column reference.
+/// A `SELECT *` expands to the columns it projects, and each of those is named. Read from DuckDB's parse tree.
+fn columnNamed(in: Inputs, sql: []const u8, n: usize) ![]bool {
+    const q = try std.fmt.allocPrint(
+        in.arena,
+        "SELECT json_serialize_sql({s})::VARCHAR AS tree",
+        .{try sqlString(in.arena, sql)},
+    );
+    const t = try duck(in, q);
+    if (t.rows.len != 1 or t.rows[0].len < 1 or t.rows[0][0] != .text) return error.BadDescribe;
+    const tree = try compare.parse(in.arena, t.rows[0][0].text);
+    const stmts = if (tree == .object) tree.object.get("statements") else null;
+    if (stmts == null or stmts.? != .array or stmts.?.array.items.len == 0) return error.BadDescribe;
+    var node = if (stmts.?.array.items[0] == .object) stmts.?.array.items[0].object.get("node") else null;
+    if (node == null) return error.BadDescribe;
+    var guard: u8 = 0;
+    while (guard < 8) : (guard += 1) {
+        const ty = queryField(node.?, "type") orelse return error.BadDescribe;
+        if (std.mem.eql(u8, ty, "SELECT_NODE")) break;
+        if (!std.mem.eql(u8, ty, "SET_OPERATION_NODE")) return error.BadDescribe;
+        node = if (node.? == .object) node.?.object.get("left") else null;
+        if (node == null) return error.BadDescribe;
+    } else return error.BadDescribe;
+    const list = if (node.? == .object) node.?.object.get("select_list") else null;
+    if (list == null or list.? != .array) return error.BadDescribe;
+    const items = list.?.array.items;
+    var stars: usize = 0;
+    var others: usize = 0;
+    for (items) |item| {
+        const ty = queryField(item, "type") orelse return error.BadDescribe;
+        if (std.mem.eql(u8, ty, "STAR")) stars += 1 else others += 1;
+    }
+    if (stars > 1) return error.BadDescribe;
+    if (stars == 0 and items.len != n) return error.BadDescribe;
+    if (stars == 1 and others > n) return error.BadDescribe;
+    const flags = try in.arena.alloc(bool, n);
+    var k: usize = 0;
+    for (items) |item| {
+        const ty = queryField(item, "type") orelse return error.BadDescribe;
+        if (std.mem.eql(u8, ty, "STAR")) {
+            const width = n - others;
+            @memset(flags[k..][0..width], true);
+            k += width;
+            continue;
+        }
+        if (k >= n) return error.BadDescribe;
+        const alias = queryField(item, "alias") orelse "";
+        flags[k] = alias.len != 0 or std.mem.eql(u8, ty, "COLUMN_REF");
+        k += 1;
+    }
+    if (k != n) return error.BadDescribe;
+    return flags;
+}
+
+fn schemasMatch(in: Inputs, spec: Spec, got: Schema, want: Schema, named: []const bool) !Reason {
+    if (got.names.len != want.names.len or got.types.len != want.types.len or named.len != want.names.len) return fail(
+        in,
+        "columns {s} ({s}), the query has {s} ({s})",
+        .{
+            try std.mem.join(in.arena, ", ", got.names),
+            try std.mem.join(in.arena, ", ", got.types),
+            try std.mem.join(in.arena, ", ", want.names),
+            try std.mem.join(in.arena, ", ", want.types),
+        },
+    );
+    for (got.names, want.names, got.types, want.types, named) |gn, wn, gt, wt, by_query| {
+        if (by_query and !std.mem.eql(u8, gn, wn)) return fail(in, "column {s}, the query has {s}", .{ gn, wn });
+        if (std.mem.eql(u8, gt, wt)) continue;
+        if (listedDifference(spec, wn, wt, gt)) |a| {
+            if (pairAllowed(a)) continue;
+            return fail(in, "accepted difference for {s} is {s} against {s}", .{ wn, a.duck, a.written });
+        }
+        return fail(in, "column {s} is {s}, the query is {s}", .{ wn, gt, wt });
+    }
+    return null;
+}
+
+/// zpq's rows against the query, loaded, so a tie can swap and a DOUBLE bound can move. Sort columns match exactly,
+/// and a bounded sort column is ordered in the file with no slack.
+fn checkLoaded(in: Inputs, file: []const u8, query: []const u8, spec: Spec) !Reason {
+    const z = duck(in, try std.fmt.allocPrint(in.arena, "SELECT * FROM ({s})", .{file})) catch |err|
+        return refusedReason(in, err);
+    const d = duck(in, try std.fmt.allocPrint(in.arena, "SELECT * FROM ({s})", .{query})) catch |err|
+        return refusedReason(in, err);
+    if (z.rows.len != d.rows.len) return fail(in, "{d} rows, the query has {d}", .{ z.rows.len, d.rows.len });
+    if (spec.order) |keys| {
+        for (keys) |k| {
+            const zi = indexOf(z.names, k.column) orelse return fail(in, "order not checked: {s}", .{k.column});
+            const di = indexOf(d.names, k.column) orelse return fail(in, "order not checked: {s}", .{k.column});
+            if (isBoundCol(spec, k.column)) {
+                for (0..z.rows.len -| 1) |r| if (!follows(z.rows[r][zi], z.rows[r + 1][zi], k.desc))
+                    return fail(in, "sort column {s} is out of order in the written file", .{k.column});
+            }
+            for (z.rows, d.rows, 0..) |zr, dr, r| if (!compare.same(zr[zi], dr[di])) return fail(
+                in,
+                "sort column {s} differs at row {d}",
+                .{ k.column, r },
+            );
+        }
+    }
+    const keys = spec.order orelse &.{};
+    var start: usize = 0;
+    while (start < z.rows.len) {
+        var end = start + 1;
+        if (keys.len != 0) {
+            while (end < z.rows.len) {
+                var tied = true;
+                for (keys) |k| {
+                    const zi = indexOf(z.names, k.column).?;
+                    if (!compare.same(z.rows[start][zi], z.rows[end][zi])) tied = false;
+                }
+                if (!tied) break;
+                end += 1;
+            }
+        } else end = z.rows.len;
+        var used = try in.arena.alloc(bool, end - start);
+        @memset(used, false);
+        for (z.rows[start..end]) |zr| {
+            var found = false;
+            for (d.rows[start..end], 0..) |dr, k| {
+                if (used[k]) continue;
+                if (!rowAgrees(spec, z.names, zr, dr)) continue;
+                used[k] = true;
+                found = true;
+                break;
+            }
+            if (!found) return fail(in, "a row inside a tie differs", .{});
+        }
+        start = end;
+    }
+    return null;
+}
+
+fn coverRows(in: Inputs, file: []const u8, whole: []const u8, names: []const []const u8, spec: Spec) !Reason {
+    const list = try selectList(in.arena, names);
+    const z = duck(in, try std.fmt.allocPrint(in.arena, "SELECT {s} FROM ({s})", .{ list, file })) catch |err|
+        return refusedReason(in, err);
+    const w = duck(in, try std.fmt.allocPrint(in.arena, "SELECT {s} FROM ({s})", .{ list, whole })) catch |err|
+        return refusedReason(in, err);
+    var used = try in.arena.alloc(bool, w.rows.len);
+    @memset(used, false);
+    for (z.rows) |zr| {
+        var found = false;
+        for (w.rows, 0..) |wr, k| {
+            if (used[k]) continue;
+            if (!rowAgrees(spec, z.names, zr, wr)) continue;
+            used[k] = true;
+            found = true;
+            break;
+        }
+        if (!found) return fail(in, "a written row is not in the whole answer", .{});
+    }
+    return null;
+}
+
+fn membershipGap(in: Inputs, file: []const u8, whole: []const u8, cols: []const []const u8) !i64 {
+    var pred: std.ArrayList(u8) = .empty;
+    for (cols, 0..) |c, i| {
+        if (i != 0) try pred.appendSlice(in.arena, " AND ");
+        const q = try quoteIdent(in.arena, c);
+        try pred.print(in.arena, "w.{s} IS NOT DISTINCT FROM z.{s}", .{ q, q });
+    }
+    return scalarCount(in, try std.fmt.allocPrint(
+        in.arena,
+        "SELECT count(*) AS n FROM (SELECT {s}, count(*) AS __zpq_n FROM ({s}) GROUP BY ALL) z " ++
+            "WHERE __zpq_n > (SELECT count(*) FROM ({s}) w WHERE {s})",
+        .{ try selectList(in.arena, cols), file, whole, pred.items },
+    ));
+}
+
+/// Give the query the file's column names, by position. Later checks select those names.
+fn renameSource(in: Inputs, source: []const u8, names: []const []const u8) ![]const u8 {
+    if (names.len == 0) return source;
+    var q: std.ArrayList(u8) = .empty;
+    try q.appendSlice(in.arena, "SELECT * FROM (");
+    try q.appendSlice(in.arena, source);
+    try q.appendSlice(in.arena, ") AS q(");
+    for (names, 0..) |name, i| {
+        if (i != 0) try q.appendSlice(in.arena, ", ");
+        try q.appendSlice(in.arena, try quoteIdent(in.arena, name));
+    }
+    try q.append(in.arena, ')');
+    return q.items;
+}
+
+/// Cast each accepted column to the type zpq wrote. `file_names` are the names on `source` (the file's names);
+/// `query_names` are the names the accept list uses, in the same positions.
+fn castSource(
+    in: Inputs,
+    spec: Spec,
+    source: []const u8,
+    file_names: []const []const u8,
+    query_names: []const []const u8,
+) ![]const u8 {
+    var any = false;
+    for (query_names) |name| if (acceptedCast(spec, name) != null) {
+        any = true;
+        break;
+    };
+    if (!any) return source;
+    var q: std.ArrayList(u8) = .empty;
+    try q.appendSlice(in.arena, "SELECT ");
+    for (file_names, query_names, 0..) |file_name, query_name, i| {
+        if (i != 0) try q.appendSlice(in.arena, ", ");
+        const quoted = try quoteIdent(in.arena, file_name);
+        if (acceptedCast(spec, query_name)) |ty|
+            try q.print(in.arena, "CAST({s} AS {s}) AS {s}", .{ quoted, ty, quoted })
+        else
+            try q.appendSlice(in.arena, quoted);
+    }
+    try q.print(in.arena, " FROM ({s})", .{source});
+    return q.items;
+}
+
+/// Sort columns in file order. `file_row_number` is the row's place in the Parquet file (from 0); the query side
+/// is `row_number`, from 1.
+fn orderGap(in: Inputs, query: []const u8, keys: []const SortCol) !i64 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var pred: std.ArrayList(u8) = .empty;
+    for (keys, 0..) |k, i| {
+        try names.append(in.arena, k.column);
+        if (i != 0) try pred.appendSlice(in.arena, " OR ");
+        const q = try quoteIdent(in.arena, k.column);
+        try pred.print(in.arena, "z.{s} IS DISTINCT FROM d.{s}", .{ q, q });
+    }
+    const list = try selectList(in.arena, names.items);
+    return scalarCount(in, try std.fmt.allocPrint(
+        in.arena,
+        "WITH z AS (SELECT file_row_number + 1 AS __rn, {s} FROM read_parquet({s}, file_row_number=true)), " ++
+            "d AS (SELECT row_number() OVER () AS __rn, {s} FROM ({s})) " ++
+            "SELECT count(*) AS n FROM z JOIN d USING (__rn) WHERE {s}",
+        .{ list, try sqlString(in.arena, in.path), list, query, pred.items },
+    ));
+}
+
+/// One written Parquet file against the query, in DuckDB. A column's name is compared only when the query gives
+/// it one. An accepted column is cast to the type zpq wrote, then rows, order, ties and LIMIT compare exactly.
+/// With no bound, a multiset match plus the sort columns in order is the whole check.
+fn modeAnswer(in: Inputs, spec: Spec) !Reason {
+    if (in.path.len == 0) return fail(in, "answer checks a parquet file", .{});
+    const sql = bareSql(try oracleSql(in, spec));
+    const file = try parquetSource(in);
+    const want = describeQuery(in, sql) catch |err| return refusedReason(in, err);
+    const got = describeFile(in) catch |err| return refusedReason(in, err);
+    const named = columnNamed(in, sql, want.names.len) catch
+        return fail(in, "the query's names could not be read", .{});
+    if (try schemasMatch(in, spec, got, want, named)) |why| return why;
+    if (spec.order) |keys| {
+        if (keys.len == 0) return fail(in, "order is empty", .{});
+        for (keys) |k| if (indexOf(got.names, k.column) == null) return fail(in, "order not checked: {s}", .{k.column});
+    }
+    if (spec.bound) |b| {
+        if (b.columns.len == 0) return fail(in, "bound names no column", .{});
+        for (b.columns) |c| {
+            const i = indexOf(want.names, c) orelse return fail(in, "bound names {s}, which is not a column", .{c});
+            if (!std.mem.eql(u8, want.types[i], "DOUBLE")) return fail(in, "bound on {s}, which is {s}", .{ c, want.types[i] });
+        }
+    }
+    // The file's names from here down. An unaliased count(*) is still count_star() on the query side until this.
+    const aligned = try renameSource(in, sql, got.names);
+    const query = try castSource(in, spec, aligned, got.names, want.names);
+    const zc = countOf(in, file) catch |err| return refusedReason(in, err);
+    const dc = countOf(in, query) catch |err| return refusedReason(in, err);
+    if (zc != dc) return fail(in, "{d} rows, the query has {d}", .{ zc, dc });
+    if (spec.whole) |raw| {
+        const whole_sql = bareSql(try fill(in, raw));
+        const wide = describeQuery(in, whole_sql) catch |err| return refusedReason(in, err);
+        const named_whole = columnNamed(in, whole_sql, wide.names.len) catch
+            return fail(in, "the query's names could not be read", .{});
+        if (try schemasMatch(in, spec, got, wide, named_whole)) |why| return why;
+        const aligned_whole = try renameSource(in, whole_sql, got.names);
+        const whole = try castSource(in, spec, aligned_whole, got.names, wide.names);
+        if (spec.bound != null) {
+            if (try coverRows(in, file, whole, got.names, spec)) |why| return why;
+        } else if (got.names.len != 0) {
+            const gap = membershipGap(in, file, whole, got.names) catch |err| return refusedReason(in, err);
+            if (gap != 0) return fail(in, "{d} written rows are not in the whole answer", .{gap});
+        }
+        if (spec.order) |keys| {
+            const gap = orderGap(in, query, keys) catch |err| return refusedReason(in, err);
+            if (gap != 0) return fail(in, "sort columns differ", .{});
+        }
+        return null;
+    }
+    if (spec.bound != null) return checkLoaded(in, file, query, spec);
+    if (got.names.len != 0) {
+        const gap = diffCount(in, file, query) catch |err| return refusedReason(in, err);
+        if (gap != 0) return fail(in, "{d} rows differ", .{gap});
+    }
+    if (spec.order) |keys| {
+        const gap = orderGap(in, query, keys) catch |err| return refusedReason(in, err);
+        if (gap != 0) return fail(in, "sort columns differ", .{});
+    }
+    return null;
+}
+
 /// A written Parquet file holds exactly the rows of `sql`: the same column names in order, and the same multiset
 /// of rows under each column's oracle type. An integer column may be written at another integer width (a sum
 /// kept in INT64, where the oracle widens to HUGEINT): its values compare exactly after the cast, and a wrapped
@@ -2479,14 +3018,8 @@ fn modeWrittenSql(in: Inputs, spec: Spec) !Reason {
             "integers", .{compare.show(in.arena, bad.rows[0][0])});
     }
     const written = try std.fmt.allocPrint(in.arena, "SELECT {s} FROM {s}", .{ cols.items, file });
-    const diff = try std.fmt.allocPrint(
-        in.arena,
-        "SELECT count(*) AS n FROM ((({s}) EXCEPT ALL ({s})) UNION ALL (({s}) EXCEPT ALL ({s})))",
-        .{ written, sql, sql, written },
-    );
-    const t = duck(in, diff) catch |err| return refusedReason(in, err);
-    if (t.rows[0][0] != .int or t.rows[0][0].int != 0)
-        return fail(in, "{s} rows differ from the oracle's", .{compare.show(in.arena, t.rows[0][0])});
+    const n = diffCount(in, written, sql) catch |err| return refusedReason(in, err);
+    if (n != 0) return fail(in, "{d} rows differ from the oracle's", .{n});
     return null;
 }
 

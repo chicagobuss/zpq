@@ -81,10 +81,25 @@ Then exactly one expectation, checked at the first point (a case with none, two,
 when the file loads, as is a file with no cases):
 
 - `oracle`: `{"compare": MODE, "sql": ...}` plus the mode's fields (`where`, `mean`, `epoch`, `pred`, `py_agg`,
-  `names`, `types`, `orders`, `row_count`, `duck_select`, `ranks`). The modes are in `verdict.zig`. `tied_rows`
+  `names`, `types`, `orders`, `row_count`, `duck_select`, `ranks`). The modes are in `verdict.zig`. NULL equals
+  only NULL, not an empty string and not the text NULL. Integers, DECIMALs, dates, times, booleans and strings
+  compare exactly. A DECIMAL average is `mean` (the exact mean, half away from zero, at the result's scale). `answer`
+  compares one written Parquet file with the query in DuckDB: the same DuckDB types, including at zero rows and
+  when two columns share a name. A column's name is compared only when the query gives it one, an alias or a bare
+  column reference, read from DuckDB's parse tree. An unaliased expression is matched by position. An `accept`
+  entry is one column whose query type is DOUBLE and whose written type is DECIMAL, or whose query type is HUGEINT
+  and whose written type is BIGINT: that column is cast to the written type on the query side, in `sql` and in
+  `whole`, and then compared exactly. A value the cast cannot hold fails the check. Any other pair is refused. Rows match with their repeats, and sort columns match in file
+  order. Rows may trade places only inside a tie. A sort column that is not in the output fails, and an empty
+  `order` fails. When `whole` is set, that text is the query with its outer LIMIT removed; each written row must
+  occur there at least as often, and the row count and the sort columns come from `sql`. A `bound` applies only to
+  a column DuckDB types as DOUBLE. Points at `-j1`, `-j16` and a tight memory limit are compared by this mode.
+  `typed` compares the type strings in the case
+  with the written file's type strings. `tied_rows`
   takes rows in any order where the query does not fix one and any tie at a `LIMIT` cut, but each printed row must
   occur in DuckDB's whole answer at least as often as it is printed, and the `ranks` columns (the ORDER BY
-  positions) must match row by row. `written_sql` checks a written file against a query: names, types (an integer
+  positions) must match row by row. Without `ranks`, an ORDER BY whose rows merely match as a multiset is not an
+  order check. `written_sql` checks a written file against a query: names, types (an integer
   at another width compares exactly) and the multiset of rows. `written_hash` checks the same multiset for files too
   big to load: each written column cast to the query's type, both sides folded to counts and hash sums in DuckDB.
   A cast must lose nothing: every written value must cast back from the query's type to itself (DOUBLE 1.4 as

@@ -1023,6 +1023,37 @@ fn contractClash(run: *Run, arena: std.mem.Allocator, fixture: []const u8, c: Ca
     return verdicts.clash(arena, &run.contracts, ids, c.contract, asserted);
 }
 
+fn judgeAnswer(
+    run: *Run,
+    arena: std.mem.Allocator,
+    file: File,
+    fixture: []const u8,
+    c: Case,
+    out_path: []const u8,
+) !?[]const u8 {
+    const spec = c.oracle orelse return null;
+    const in: verdict.Inputs = .{
+        .arena = arena,
+        .io = run.io,
+        .gpa = run.gpa,
+        .oracle = run.oracle,
+        .python = run.python,
+        .work = run.work,
+        .fixture = fixture,
+        .text = "",
+        .path = out_path,
+        .stderr = "",
+        .columns = c.query.columns,
+        .select = c.query.select != null,
+        .bless = run.bless,
+        .blessed = &run.blessed,
+    };
+    var with_schema = spec;
+    if (with_schema.schema == null) with_schema.schema = file.schema;
+    if (c.known_red != null) with_schema.took = null;
+    return verdict.run(in, with_schema);
+}
+
 fn checkCase(
     run: *Run,
     arena: std.mem.Allocator,
@@ -1042,6 +1073,7 @@ fn checkCase(
     }
     if (c.oracle) |o| {
         if (o.sql) |sql| c.oracle.?.sql = try substitute(arena, sql, fixture, fixtures);
+        if (o.whole) |sql| c.oracle.?.whole = try substitute(arena, sql, fixture, fixtures);
         if (o.setup) |sql| c.oracle.?.setup = try substitute(arena, sql, fixture, fixtures);
     }
     if (c.refuse) |r| if (r.binder_sql) |sql| {
@@ -1054,6 +1086,10 @@ fn checkCase(
         else => "parquet",
     };
     const out_path = try std.fmt.allocPrint(arena, "{s}/{s}-out.{s}", .{ run.work, key, extension });
+    // A CLI case can name `{out.SUFFIX}` and the verdict still reads `{out}`. Drop the previous case's file first,
+    // so a missing write fails instead of judging that file.
+    std.Io.Dir.cwd().deleteFile(run.io, out_path) catch {};
+    const answering = if (c.oracle) |o| std.mem.eql(u8, o.compare, "answer") else false;
     var first: ?Outcome = null;
     var alike: u64 = 0;
     for (points, 0..) |point, i| {
@@ -1080,7 +1116,29 @@ fn checkCase(
                 .{ i, try std.mem.join(arena, ",", c.took_alike.?), taken, alike },
             );
         }
-        if (first) |base| {
+        if (answering) switch (got) {
+            .refused => {
+                if (first) |base| if (base != .refused or !sameOutcome(base, got)) return try std.fmt.allocPrint(
+                    arena,
+                    "point {d} differs from point 0 ({s})",
+                    .{ i, describe(got) },
+                );
+                if (first == null) first = got;
+            },
+            .ok, .ok_cli => {
+                if (first) |base| if (base == .refused) return try std.fmt.allocPrint(
+                    arena,
+                    "point {d} differs from point 0 ({s})",
+                    .{ i, describe(got) },
+                );
+                if (try judgeAnswer(run, arena, file, fixture, c, out_path)) |why| return try std.fmt.allocPrint(
+                    arena,
+                    "point {d}: {s}",
+                    .{ i, why },
+                );
+                if (first == null) first = got;
+            },
+        } else if (first) |base| {
             if (!sameOutcome(base, got)) return try std.fmt.allocPrint(arena, "point {d} differs from point 0 ({s})", .{
                 i,
                 describe(got),
@@ -1191,6 +1249,8 @@ fn checkCase(
         .ok, .ok_cli => {},
     }
     if (c.same != null or c.safe != null) return null;
+    // Each answer point was judged against the query before the next point overwrote the file.
+    if (!answering) {
     const file_out = writes or switch (c.emit) {
         .answer_parquet, .rows_parquet, .copy, .mixed_orders => true,
         else => false,
@@ -1231,6 +1291,7 @@ fn checkCase(
             .{owner},
         );
     }
+    }
     if (c.typed) |typed| {
         const path = try std.fmt.allocPrint(arena, "{s}/{s}-typed.parquet", .{ run.work, key });
         var as_parquet = c;
@@ -1241,8 +1302,16 @@ fn checkCase(
             .refused => |x| return try std.fmt.allocPrint(arena, "typed write refused: {s}", .{x.line}),
             .ok, .ok_cli => {},
         }
-        var typed_in = in;
-        typed_in.path = path;
+        const typed_in: verdict.Inputs = .{
+            .arena = arena,
+            .io = run.io,
+            .gpa = run.gpa,
+            .oracle = run.oracle,
+            .python = run.python,
+            .work = run.work,
+            .fixture = fixture,
+            .path = path,
+        };
         if (try verdict.run(typed_in, .{ .compare = typed.compare })) |why| return why;
     }
     return null;
@@ -1883,6 +1952,19 @@ const self_typed_fixture =
     \\ "schema": ["v", "d", "ts"]
 ;
 
+const self_narrow_fixture =
+    \\"fixtures": [{"name": "narrow",
+    \\ "copy": "COPY (SELECT 1::TINYINT AS n, 1.4::FLOAT AS f) TO '{path}'"}],
+    \\ "schema": ["n", "f"]
+;
+
+const self_review_fixture =
+    \\"fixtures": [
+    \\ {"name": "decs", "copy": "COPY (SELECT * FROM (VALUES (1, 'A', 'B', 1.004::DECIMAL(5,3)), (1, 'B', 'A', 2.004::DECIMAL(5,3))) t(k, g, g_swap, d)) TO '{path}'"},
+    \\ {"name": "bigdec", "copy": "COPY (SELECT 9007199254740993::DECIMAL(18,0) AS a) TO '{path}'"}
+    \\]
+;
+
 const SelfCounts = struct { failed: usize, matched: usize, refusals: usize };
 
 fn selfCase(run: *Run, arena: std.mem.Allocator, extra: []const u8, cases: []const u8) !SelfCounts {
@@ -2128,6 +2210,88 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         "",
         "{\"id\": \"mode\", \"query\": {\"aggregate\": \"sum(id) AS s\"}, \"oracle\": {\"compare\": \"agregate\"}}",
     )).failed == 1, "an unknown compare mode fails", &problems);
+    // One answer mode. A bad comparison fails, and a real tie passes. These are the judge, not a data suite.
+    const AnswerCase = struct { json: []const u8, typed: bool = false, narrow: bool = false, review: bool = false, fail: bool, note: []const u8 };
+    const answer_cases = [_]AnswerCase{
+        .{ .json = "{\"id\":\"nulls\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT NULL::INTEGER AS v FROM '{path}' WHERE id IS NULL\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT ''::VARCHAR AS v\"}}", .fail = true, .note = "NULL against an empty string fails" },
+        .{ .json = "{\"id\":\"nulls\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT NULL::INTEGER AS v FROM '{path}' WHERE id IS NULL\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 'NULL'::VARCHAR AS v\"}}", .fail = true, .note = "NULL against the text NULL fails" },
+        .{ .json = "{\"id\":\"nulls\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT NULL::INTEGER AS v FROM '{path}' WHERE id IS NULL\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT NULL::BIGINT AS v\"}}", .fail = false, .note = "NULL against NULL passes" },
+        .{ .json = "{\"id\":\"billion\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1000000000::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1000000001::BIGINT AS n\"}}", .fail = true, .note = "1000000000 against 1000000001 fails" },
+        .{ .json = "{\"id\":\"billion\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1000000000::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1000000000::BIGINT AS n\"}}", .fail = false, .note = "the same integer passes" },
+        .{ .json = "{\"id\":\"dec\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.005::DECIMAL(5,3) AS d\"}}", .typed = true, .fail = true, .note = "a DECIMAL off by one in the last place fails" },
+        .{ .json = "{\"id\":\"dec\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.004::DECIMAL(5,3) AS d\"}}", .typed = true, .fail = false, .note = "the same DECIMAL passes" },
+        .{ .json = "{\"id\":\"mean\",\"fixture\":\"typed\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT avg(d) AS a, avg(d) AS b, avg(d) AS c, min(d) AS m FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT avg(d) AS a, avg(d) AS b, avg(d) AS c, min(d) AS m FROM '{path}'\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"},{\"column\":\"b\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"},{\"column\":\"c\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .typed = true, .fail = false, .note = "three DECIMAL averages match DuckDB rounded to the written scale" },
+        .{ .json = "{\"id\":\"mean\",\"fixture\":\"typed\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT avg(d) AS a FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT avg(d) AS a FROM '{path}'\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,2)\",\"why\":\"decimal average\"}]}}", .typed = true, .fail = true, .note = "a DECIMAL average accepted at another scale fails" },
+        .{ .json = "{\"id\":\"swap-mean\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT g_swap AS g, avg(d) AS a FROM '{path}' GROUP BY g_swap ORDER BY g_swap DESC\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = true, .note = "swapped group averages fail" },
+        .{ .json = "{\"id\":\"swap-tie\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT k, g_swap AS g, avg(d) AS a FROM '{path}' GROUP BY k, g_swap ORDER BY k, g_swap DESC\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"sql\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k, g ASC\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = true, .note = "swapped averages inside a tie fail" },
+        .{ .json = "{\"id\":\"mean-move\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g ORDER BY g DESC\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = false, .note = "a DECIMAL average still matches after its group moves" },
+        .{ .json = "{\"id\":\"mean-by\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g ORDER BY a ASC\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"a\"}],\"sql\":\"SELECT g, avg(d) AS a FROM '{path}' GROUP BY g ORDER BY a ASC\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = false, .note = "ordering by a DECIMAL average matches the rounded value" },
+        .{ .json = "{\"id\":\"mean-cut\",\"fixture\":\"decs\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k, g DESC LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"whole\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k\",\"sql\":\"SELECT k, g, avg(d) AS a FROM '{path}' GROUP BY k, g ORDER BY k, g ASC LIMIT 1\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(9,7)\",\"why\":\"decimal average\"}]}}", .review = true, .fail = false, .note = "a tied LIMIT cut may take the other group's average" },
+        .{ .json = "{\"id\":\"lossy\",\"fixture\":\"bigdec\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT a FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 9007199254740992.0::DOUBLE AS a\",\"accept\":[{\"column\":\"a\",\"duck\":\"DOUBLE\",\"written\":\"DECIMAL(18,0)\",\"why\":\"test implicit cast\"}]}}", .review = true, .fail = true, .note = "casting DOUBLE to the written DECIMAL does not hide a different integer" },
+        .{ .json = "{\"id\":\"dup-name\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS x, id AS x_1 FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS x, 1::INTEGER AS x\"}}", .fail = true, .note = "a second column named x is not the same as x_1" },
+        .{ .json = "{\"id\":\"bad-pair\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\",\"accept\":[{\"column\":\"n\",\"duck\":\"INTEGER\",\"written\":\"BIGINT\",\"why\":\"width\"}]}}", .fail = true, .note = "an accepted difference other than DOUBLE against DECIMAL, or HUGEINT against BIGINT, fails" },
+        .{ .json = "{\"id\":\"count-pos\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT count(*) FROM '{path}'\"}}", .fail = false, .note = "an unaliased count(*) matches by position" },
+        .{ .json = "{\"id\":\"count-pos\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 0::BIGINT\"}}", .fail = true, .note = "a wrong value in an unaliased count(*) fails" },
+        .{ .json = "{\"id\":\"alias\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) AS n FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT count(*) AS c FROM '{path}'\"}}", .fail = true, .note = "a wrong alias name fails" },
+        .{ .json = "{\"id\":\"sum-chg\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT sum(id) AS s FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT sum(id) + 1 AS s FROM '{path}'\",\"accept\":[{\"column\":\"s\",\"duck\":\"HUGEINT\",\"written\":\"BIGINT\",\"why\":\"integer sum\"}]}}", .fail = true, .note = "a changed BIGINT sum value fails" },
+        .{ .json = "{\"id\":\"sum-ok\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT sum(id) AS s FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT sum(id) AS s FROM '{path}'\",\"accept\":[{\"column\":\"s\",\"duck\":\"HUGEINT\",\"written\":\"BIGINT\",\"why\":\"integer sum\"}]}}", .fail = false, .note = "a HUGEINT sum cast to BIGINT matches" },
+        .{ .json = "{\"id\":\"sum-fit\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1::BIGINT AS s FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 9223372036854775808::HUGEINT AS s\",\"accept\":[{\"column\":\"s\",\"duck\":\"HUGEINT\",\"written\":\"BIGINT\",\"why\":\"integer sum\"}]}}", .fail = true, .note = "a HUGEINT that does not fit in BIGINT fails" },
+        .{ .json = "{\"id\":\"typed-skip\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 1\",\"emit\":\"rows_parquet\",\"typed\":{\"compare\":\"bogus_mode_never_run\"},\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS id\"}}", .fail = true, .note = "a typed check beside an answer is not skipped" },
+        .{ .json = "{\"id\":\"width\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::BIGINT AS n\"}}", .fail = true, .note = "INT32 against INT64 fails" },
+        .{ .json = "{\"id\":\"width\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = false, .note = "the same INTEGER passes" },
+        .{ .json = "{\"id\":\"wide\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "INT64 against INT32 fails" },
+        .{ .json = "{\"id\":\"dbl\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1.5::DOUBLE AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.5::DECIMAL(2,1) AS n\"}}", .fail = true, .note = "DOUBLE against DECIMAL fails" },
+        .{ .json = "{\"id\":\"dbl\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1.5::DOUBLE AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.5::DOUBLE AS n\"}}", .fail = false, .note = "DOUBLE against DOUBLE passes" },
+        .{ .json = "{\"id\":\"dup\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 2\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 2::INTEGER AS id\"}}", .fail = true, .note = "a missing duplicate fails" },
+        .{ .json = "{\"id\":\"dup\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 2\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT id FROM '{path}' WHERE id = 2 ORDER BY id DESC\"}}", .fail = false, .note = "the same rows in another order pass with no ORDER BY" },
+        .{ .json = "{\"id\":\"swap\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"sql\":\"SELECT id AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k DESC\"}}", .fail = true, .note = "two rows swapped across different sort keys fail" },
+        .{ .json = "{\"id\":\"tie-swap\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS v, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"sql\":\"SELECT id AS v, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k, id DESC\"}}", .fail = false, .note = "two tied rows swapped pass" },
+        .{ .json = "{\"id\":\"cut\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"whole\":\"SELECT 9::INTEGER AS id, 1::BIGINT AS k\",\"sql\":\"SELECT 9::INTEGER AS id, 1::BIGINT AS k\"}}", .fail = true, .note = "a wrong row at the LIMIT cut fails" },
+        .{ .json = "{\"id\":\"cut\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"whole\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k\",\"sql\":\"SELECT id, 1::BIGINT AS k FROM '{path}' WHERE id IS NOT NULL ORDER BY k LIMIT 1\"}}", .fail = false, .note = "another valid row from a tie at the cut passes" },
+        .{ .json = "{\"id\":\"ulp\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT v AS d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1.4000000000000001::DOUBLE AS d\"}}", .typed = true, .fail = true, .note = "a DOUBLE off by an ulp fails with no bound" },
+        .{ .json = "{\"id\":\"ulp\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT v AS d FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"bound\":{\"columns\":[\"d\"],\"max_ulps\":4},\"sql\":\"SELECT 1.4000000000000001::DOUBLE AS d\"}}", .typed = true, .fail = false, .note = "a named DOUBLE bound passes within its ulps" },
+        .{ .json = "{\"id\":\"int-bound\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1000000000::BIGINT AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"bound\":{\"columns\":[\"n\"],\"max_ulps\":1000},\"sql\":\"SELECT 1000000001::BIGINT AS n\"}}", .fail = true, .note = "a bound does not let an integer differ" },
+        .{ .json = "{\"id\":\"names\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS b\"}}", .fail = true, .note = "a wrong column name fails" },
+        .{ .json = "{\"id\":\"names\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS a\"}}", .fail = false, .note = "the column name passes" },
+        .{ .json = "{\"id\":\"zero-name\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a FROM '{path}' WHERE false\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS b WHERE false\"}}", .fail = true, .note = "a wrong name at zero rows fails" },
+        .{ .json = "{\"id\":\"zero-type\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE false\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::BIGINT AS n WHERE false\"}}", .fail = true, .note = "a wrong type at zero rows fails" },
+        .{ .json = "{\"id\":\"empty-order\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[],\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "an empty sort list fails" },
+        .{ .json = "{\"id\":\"missing-order\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"missing\"}],\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "a sort column that is not in the output fails" },
+        .{ .json = "{\"id\":\"float-bound\",\"fixture\":\"narrow\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT f FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"bound\":{\"columns\":[\"f\"],\"max_ulps\":4},\"sql\":\"SELECT f FROM '{path}'\"}}", .narrow = true, .fail = true, .note = "a bound on FLOAT fails" },
+        .{ .json = "{\"id\":\"cast-limit\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT d FROM '{path}' LIMIT 1\",\"oracle\":{\"compare\":\"answer\",\"whole\":\"SELECT d FROM '{path}'\",\"sql\":\"SELECT 1.00::DECIMAL(5,2) AS d\"}}", .typed = true, .fail = true, .note = "a LIMIT does not cast 1.004 to 1.00" },
+        .{ .json = "{\"id\":\"str-int\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT '1' AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "a string against an integer fails" },
+        .{ .json = "{\"id\":\"bool-int\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT true AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "a boolean against an integer fails" },
+        .{ .json = "{\"id\":\"int-text\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1 AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT '1'::VARCHAR AS n\"}}", .fail = true, .note = "an integer against text fails" },
+        .{ .json = "{\"id\":\"extra\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id AS a, id AS b FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS a\"}}", .fail = true, .note = "an extra column fails" },
+        .{ .json = "{\"id\":\"sublimit\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT ' LIMIT 100' AS s, id FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT ' LIMIT 100' AS s, id FROM '{path}' WHERE id = 1\"}}", .fail = false, .note = "a LIMIT inside the query is left as written" },
+        .{ .json = "{\"id\":\"ts\",\"fixture\":\"typed\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT ts FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT ts FROM '{path}'\"}}", .typed = true, .fail = false, .note = "a timestamp matches the query's type" },
+        .{ .json = "{\"id\":\"date\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT DATE '2024-01-01' AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT DATE '2024-01-02' AS d\"}}", .fail = true, .note = "a different date fails" },
+        .{ .json = "{\"id\":\"date\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT DATE '2024-01-01' AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT DATE '2024-01-01' AS d\"}}", .fail = false, .note = "the same date passes" },
+        .{ .json = "{\"id\":\"nan\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 'NaN'::DOUBLE AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 'NaN'::DOUBLE AS d\"}}", .fail = false, .note = "NaN matches NaN" },
+        .{ .json = "{\"id\":\"nan\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 'NaN'::DOUBLE AS d FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 'NaN'::VARCHAR AS d\"}}", .fail = true, .note = "NaN against the text NaN fails" },
+        .{ .json = "{\"id\":\"one\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT 1.0::DOUBLE AS n FROM '{path}' WHERE id = 1\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::INTEGER AS n\"}}", .fail = true, .note = "1.0 against integer 1 fails" },
+        .{ .json = "{\"id\":\"invert\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k DESC\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"bound\":{\"columns\":[\"k\"],\"max_ulps\":4},\"sql\":\"SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k\"}}", .fail = true, .note = "a bound does not hide a reversed sort" },
+        .{ .json = "{\"id\":\"tie-ulp\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT id, 1::BIGINT AS k, CASE WHEN id = 1 THEN 1.4::DOUBLE ELSE 2.4::DOUBLE END AS d FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k, id\",\"oracle\":{\"compare\":\"answer\",\"order\":[{\"column\":\"k\"}],\"bound\":{\"columns\":[\"d\"],\"max_ulps\":4},\"sql\":\"SELECT id, 1::BIGINT AS k, CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 2.4::DOUBLE END AS d FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k, id DESC\"}}", .fail = false, .note = "a tied row may swap, and its DOUBLE stays within the bound" },
+        .{ .json = "{\"id\":\"tiny\",\"fixture\":\"narrow\",\"emit\":\"rows_parquet\",\"sql\":\"SELECT n FROM '{path}'\",\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT 1::BIGINT AS n\"}}", .narrow = true, .fail = true, .note = "TINYINT against BIGINT fails" },
+        .{ .json = "{\"id\":\"axes\",\"emit\":\"answer_parquet\",\"sql\":\"SELECT count(*) AS c FROM '{path}'\",\"axes\":[{\"jobs\":1},{\"jobs\":16},{\"max_memory\":\"64MB\"}],\"oracle\":{\"compare\":\"answer\",\"sql\":\"SELECT count(*) AS c FROM '{path}'\"}}", .fail = false, .note = "the answer is the same at -j1, -j16 and a tight memory limit" },
+    };
+    for (answer_cases) |ac| {
+        const counts = if (ac.review)
+            try selfCaseOver(run, arena, self_review_fixture, "", ac.json)
+        else if (ac.narrow)
+            try selfCaseOver(run, arena, self_narrow_fixture, "", ac.json)
+        else if (ac.typed)
+            try selfCaseOver(run, arena, self_typed_fixture, "", ac.json)
+        else
+            try selfCase(run, arena, "", ac.json);
+        // A typed field is a second check, so a failure counts both.
+        const want: usize = if (!ac.fail) 0 else if (std.mem.indexOf(u8, ac.json, "\"typed\":") != null) 2 else 1;
+        expect(counts.failed == want, ac.note, &problems);
+    }
+    expect((try selfCase(run, arena, "",
+        \\{"id": "seed", "cli": ["query", "--query", "SELECT 2::BIGINT AS id, 1::BIGINT AS k FROM '{path}' WHERE id = 1", "-o", "{out}"], "oracle": {"compare": "answer", "sql": "SELECT 2::BIGINT AS id, 1::BIGINT AS k"}},
+        \\{"id": "stale", "cli": ["query", "--query", "SELECT 999::BIGINT AS id, 999::BIGINT AS k FROM '{path}' WHERE id = 1", "-o", "{out.parquet}"], "oracle": {"compare": "answer", "sql": "SELECT 2::BIGINT AS id, 1::BIGINT AS k"}}
+    )).failed == 1, "a CLI case does not read the previous case's file", &problems);
     problems += parity.selfTest();
     if (problems != 0) {
         std.debug.print("check: self-test found {d} guards that let a wrong result through\n", .{problems});

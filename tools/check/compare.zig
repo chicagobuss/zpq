@@ -1314,6 +1314,15 @@ test "nested values compare structurally and by exact number" {
     _ = zv;
 }
 
+test "answer values and written types are exact" {
+    try testing.expect(!same(.null, .{ .text = "" }));
+    try testing.expect(!same(.null, .{ .text = "NULL" }));
+    try testing.expect(same(.null, .null));
+    try testing.expect(!same(.{ .int = 1000000000 }, .{ .int = 1000000001 }));
+    try testing.expect(!same(try exactNumber("1.50"), try exactNumber("1.51")));
+    try testing.expect(same(try exactNumber("1.50"), try exactNumber("1.5")));
+}
+
 test "a wide integer converts to the f64 an exact conversion gives, ties and sticky bits included" {
     const two = @as(Big, 1);
     const cases = [_]Big{

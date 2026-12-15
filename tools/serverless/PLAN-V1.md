@@ -17,6 +17,10 @@ planner validate the query without running a scan. The response contains:
 - `groups`, the original group output names in key order;
 - `avg_decimal`, the DECIMAL type of each AVG's input by worker alias, `{}` with none. The coordinator finalizes a DECIMAL
   mean at that type (`Dec.avg`) and refuses a response without it, which a worker that predates it cannot send.
+- `column_types`, the settled type of each column the files store as unlike types: its leaf index and a Parquet `SchemaElement` in
+  base64, `[]` with none.
+  The coordinator adds a non-empty list to every worker query and refuses a worker that does not answer
+  `column_types_settled`.
 
 COUNT, SUM, MIN, MAX and AVG merge. DISTINCT and other holistic aggregates refuse
 preparation. Worker aliases `_aN`/`_gN` and AVG partial-state mode are separate

@@ -480,7 +480,7 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
     }
 }
 
-test "fanout parity: a column stored as two types merges where its workers print it alike, and refuses elsewhere" {
+test "fanout parity: a column stored as two types merges where one type holds both, and refuses elsewhere" {
     var fixture: Fixture = undefined;
     try fixture.start();
     defer fixture.stop();
@@ -493,7 +493,11 @@ test "fanout parity: a column stored as two types merges where its workers print
         .{ .types = .{ "INTEGER", "BIGINT" }, .values = .{ "i - 40", "3000000000 + i" }, .merges = true },
         .{ .types = .{ "INTEGER", "UINTEGER" }, .values = .{ "i - 40", "4294967295 - i" }, .merges = true },
         .{ .types = .{ "SMALLINT", "USMALLINT" }, .values = .{ "i - 40", "65535 - i" }, .merges = true },
-        .{ .types = .{ "FLOAT", "DOUBLE" }, .values = .{ "i + 0.1", "i + 0.1" }, .merges = false },
+        .{ .types = .{ "FLOAT", "DOUBLE" }, .values = .{ "i + 0.1", "i + 0.1" }, .merges = true },
+        .{ .types = .{ "BIGINT", "DOUBLE" }, .values = .{ "9007199254740992 - i", "i + 0.5" }, .merges = true },
+        .{ .types = .{ "DECIMAL(9,2)", "DECIMAL(18,4)" }, .values = .{ "i + 0.25", "i + 0.125" }, .merges = true },
+        .{ .types = .{ "INTEGER", "DECIMAL(9,2)" }, .values = .{ "i - 40", "i + 0.25" }, .merges = true },
+        .{ .types = .{ "VARCHAR", "BLOB" }, .values = .{ "'v' || i", "('w' || i)" }, .merges = true },
         .{ .types = .{ "TIMESTAMP_MS", "TIMESTAMP" }, .values = @splat("make_timestamp(i * 1000)"), .merges = false },
     };
     const aggregate = "count(*) AS c, min(h) AS mn, max(h) AS mx";
@@ -545,11 +549,11 @@ test "fanout parity: schema disagreement and plan version refusals before I/O" {
     const scratch = arena.allocator();
     try std.Io.Dir.cwd().createDirPath(io, "zig-out");
     const dec = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-schema-dec.parquet");
-    const big = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-schema-big.parquet");
+    const flag = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-schema-flag.parquet");
     defer std.Io.Dir.cwd().deleteFile(io, dec) catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, big) catch {};
-    _ = try duckdb(scratch, try std.mem.concat(scratch, u8, &.{ "COPY (SELECT 1.00::DECIMAL(15,2) AS x) TO '", dec, "' (FORMAT parquet); COPY (SELECT 1::BIGINT AS x) TO '", big, "' (FORMAT parquet);" }));
-    const mixed = try request(scratch, .{ .inputs = &.{ dec, big }, .aggregate = "count(*) AS c", .group_by = "x" });
+    defer std.Io.Dir.cwd().deleteFile(io, flag) catch {};
+    _ = try duckdb(scratch, try std.mem.concat(scratch, u8, &.{ "COPY (SELECT 1.00::DECIMAL(15,2) AS x) TO '", dec, "' (FORMAT parquet); COPY (SELECT true AS x) TO '", flag, "' (FORMAT parquet);" }));
+    const mixed = try request(scratch, .{ .inputs = &.{ dec, flag }, .aggregate = "count(*) AS c", .group_by = "x" });
     for ([_]?[]const u64{ null, &.{ 1, 1 }, &.{ 1, 0 } }) |hint| {
         try std.testing.expectError(error.SchemaMismatch, zpq.engine.fanout.run(scratch, a, client.transport(), mixed, .{ .workers = 2, .concurrency = 4, .counts = hint }));
     }

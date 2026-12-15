@@ -248,6 +248,8 @@ pub const QueryArgs = struct {
     input_snapshots: ?[]const ?SourceSnapshot = null,
     /// Fan-out preparation pins the worker to the same generations as every other partition.
     source_snapshots: ?*const SourceSnapshots = null,
+    /// The types a fan-out preparation settled the columns at, over files this worker does not read.
+    column_types: []const @import("../core/parquet/column_types.zig").Settled = &.{},
     observed_sources: ?*ObservedSources = null,
     pin_input_generation: bool = false,
     /// The SQL join binder's raw footers, borrowed for this query.

@@ -78,6 +78,7 @@ const Wire = struct {
     join: ?std.json.Value = null,
     alignment: ?std.json.Value = null,
     source_snapshots: ?std.json.Value = null,
+    column_types: ?std.json.Value = null,
     workers: ?std.json.Value = null,
 };
 
@@ -93,6 +94,7 @@ pub const Request = struct {
     join: ?std.json.Value = null,
     alignment: ?std.json.Value = null,
     source_snapshots: ?std.json.Value = null,
+    column_types: ?std.json.Value = null,
     workers: usize = 0,
     parsed: std.json.Parsed(Wire),
     sql: ?[]const u8 = null,
@@ -272,6 +274,11 @@ pub const Request = struct {
             if (v != .object) return q.bad("source_snapshots");
             if (!(req.operation.isPartial() or has_plan) or req.alignment != null) return error.ConflictingPlanFields;
             req.source_snapshots = v;
+        };
+        if (parsed.value.column_types) |v| if (v != .null) {
+            if (v != .array) return f.bad("column_types");
+            if (!has_plan) return error.ConflictingPlanFields;
+            req.column_types = v;
         };
         if (req.operation == .prepare_aggregate and req.join != null) {
             const w = parsed.value.workers orelse return f.bad("workers");

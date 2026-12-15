@@ -696,7 +696,7 @@ fn joinedMetas(
     diag: ?*Diag,
     prof: ?*profile.Thread,
 ) ![]const schema.FileMetaData {
-    const m = try column_types.settle(arena, try materializeMetas(arena, opened, diag, prof));
+    const m = try column_types.settleAs(arena, try materializeMetas(arena, opened, diag, prof), args.column_types);
     const j = args.join orelse return m;
     const out = try arena.dupe(schema.FileMetaData, m);
     for (out) |*meta| try j.extend(arena, meta);

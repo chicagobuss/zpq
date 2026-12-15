@@ -20,6 +20,7 @@ the CLI flags of the same name.
 | `ordered` | boolean | `false` is `--unordered`. Absent or `null`: ordered. |
 | `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, which bounds the S3 fetch window (a quarter of it, 64 MiB to 1 GiB), decoded row groups (half of it), and decoded structured plans (a plan that exceeds the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). Defaults to three quarters of the function's memory less the warm Bloom filter cache's share (a sixteenth, at most 256 MiB). |
 | `plan_version`, `plan` | integer (`1` or `2`), object | Structured aggregate plan sent by a coordinator after `prepare_aggregate`; version 2 encodes expressions and predicates as a flat node list (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
+| `column_types` | array of `{"column":0,"element":"..."}` | With `plan` only: the types the preparation settled on for the columns, by leaf index, that the query's files store as unlike types, each as a Parquet `SchemaElement` in base64. A worker reads its own files' columns as these and answers `"column_types_settled":true`. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
 | `profile_url` | string | Also upload the full profile trace to this S3 URL, as `--profile`. Implies `profile`. |
 | `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on S3 output. |

@@ -45,6 +45,8 @@ carry their input DECIMAL types in `avg_decimal` and finalize as one DECIMAL. Nu
 use checked decimal arithmetic and refuse overflow. Worker responses must carry `partial_version: 2` (and `avg_decimal`
 on `prepare_aggregate`) and agree on schema, plan and merge metadata; a coordinator refuses older `partial_version: 1`
 workers (`UnsupportedPartialVersion`), so upgrade coordinators and workers together.
+Files that store a column as two types give it the one type that holds both, as a query without fan-out does: the
+coordinator has one worker read every footer first (it does so for a glob anyway) and sends the types to the others.
 ORDER BY and LIMIT apply after merging, with NULLs last. Holistic aggregates and expressions over aggregates are
 refused by workers before input I/O. A failed worker never yields a partial answer.
 

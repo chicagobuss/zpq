@@ -114,16 +114,87 @@ const Kind = union(enum) {
 /// `refuse`. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas` itself when
 /// the files agree; settling twice changes nothing.
 pub fn settle(arena: std.mem.Allocator, metas: []const schema.FileMetaData) ![]const schema.FileMetaData {
-    return settleLevels(arena, try settleTypes(arena, metas));
+    return settleAs(arena, metas, &.{});
 }
 
-fn settleTypes(arena: std.mem.Allocator, metas: []const schema.FileMetaData) ![]const schema.FileMetaData {
-    if (agree(metas)) return metas;
+/// What a column, by leaf, settled at over every file of a query, for a process that reads only some of them.
+pub const Settled = struct { column: usize, element: schema.SchemaElement };
+
+/// `settle` over some of a query's files, with the types that all of them settled at.
+pub fn settleAs(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    types: []const Settled,
+) ![]const schema.FileMetaData {
+    return settleLevels(arena, try settleTypes(arena, metas, types));
+}
+
+/// What `metas`, `declared` once settled, say of the columns whose values the query reads and some file declares
+/// otherwise.
+pub fn changed(
+    arena: std.mem.Allocator,
+    declared: []const schema.FileMetaData,
+    metas: []const schema.FileMetaData,
+    reads: Reads,
+) ![]const Settled {
+    var out: std.ArrayList(Settled) = .empty;
+    if (agree(declared)) return out.items;
+    var it: schema.LeafIterator = .init(metas[0].schema.items);
+    while (it.next()) |leaf| {
+        if (leaf.index >= reads.values.len or !reads.values[leaf.index]) continue;
+        for (declared) |*m| {
+            if (same(&m.schema.items[it.pos - 1], leaf.element)) continue;
+            try out.append(arena, .{ .column = leaf.index, .element = leaf.element.* });
+            break;
+        }
+    }
+    return out.items;
+}
+
+/// The type `types` give a leaf, which must be one that each file's own settles at beside it: another process sent it.
+fn given(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    types: []const Settled,
+    leaf: usize,
+    at: usize,
+) !?schema.SchemaElement {
+    const to = for (types) |t| {
+        if (t.column == leaf) break t.element;
+    } else return null;
+    // A file without rows that stores the column so.
+    var other = metas[0];
+    other.row_groups = .empty;
+    other.schema = .fromOwnedSlice(try arena.dupe(schema.SchemaElement, metas[0].schema.items));
+    retype(&other.schema.items[at], &to);
+    const k = Kind.of(&to);
+    for (metas) |*m| {
+        const own = Kind.of(&m.schema.items[at]);
+        // Alone with it, a narrower unsigned type would settle at BIGINT.
+        if (k == .int and own == .int and !k.int.signed and !own.int.signed and own.int.bits <= k.int.bits) continue;
+        const both = settled(&.{ m.*, other }, leaf, at) orelse return error.SchemaMismatch;
+        if (!same(&both, &to)) return error.SchemaMismatch;
+    }
+    return other.schema.items[at];
+}
+
+fn settleTypes(
+    arena: std.mem.Allocator,
+    metas: []const schema.FileMetaData,
+    types: []const Settled,
+) ![]const schema.FileMetaData {
+    if (metas.len == 0 or (types.len == 0 and agree(metas))) return metas;
+    if (types.len != 0) {
+        // The scan refuses files of unlike shapes.
+        for (metas[1..]) |*m| if (m.schema.items.len != metas[0].schema.items.len) return metas;
+        const leaves = metadata.leafCount(&metas[0]);
+        for (types) |t| if (t.column >= leaves) return error.SchemaMismatch;
+    }
     const out = try arena.dupe(schema.FileMetaData, metas);
     var it: schema.LeafIterator = .init(metas[0].schema.items);
     while (it.next()) |leaf| {
         const at = it.pos - 1;
-        const to = settled(metas, leaf.index, at) orelse continue;
+        const to = try given(arena, metas, types, leaf.index, at) orelse settled(metas, leaf.index, at) orelse continue;
         for (out, metas) |*m, *from| {
             const e = &from.schema.items[at];
             if (same(e, &to)) continue;
@@ -529,16 +600,19 @@ pub fn unconverted(
 }
 
 /// What fan-out partials of a column can merge with, as a byte to compare. Workers open files of their own and answer
-/// in text: whole numbers merge exactly whatever the width, where any other type prints its values its own way.
+/// in text: whole numbers merge exactly whatever the width, where any other type prints its values its own way. Types
+/// that differ are settled by a preparation, which reads every footer (`changed`).
 fn mergeClass(e: *const schema.SchemaElement) u8 {
     const k = Kind.of(e);
     return switch (k) {
         .float => if (e.type == .FLOAT) 'f' else 'd',
-        .time => |t| 'h' + @as(u8, @backingInt(t.unit)),
-        .timestamp => |t| 't' + @as(u8, @backingInt(t.unit)),
+        // The old annotation alone is UTC by the format: `sameAnnotation` takes it for that.
+        .time, .timestamp => |t| @as(u8, if (k == .time) 130 else 140) + 2 * @as(u8, @backingInt(t.unit)) +
+            @intFromBool(t.utc orelse true),
         .int, .unknown => 0, // an unknown type's column holds nothing to merge
         .bytes => |b| switch (b) {
-            .text, .blob => 'b',
+            .text => 't',
+            .blob => 'b',
             .uuid => 'x',
             .interval => 'y',
         },
@@ -560,13 +634,12 @@ pub fn fingerprint(base: [16]u8, meta: *const schema.FileMetaData, reads: Reads)
 }
 
 /// Refuses a query that reads the values of a column two files store as types it cannot read as one: one file's values
-/// would be taken for another type's. For `.fanout`, `metas` are as the files declare them: a worker settles its own.
+/// would be taken for another type's.
 pub fn refuse(
     metas: []const schema.FileMetaData,
     reads: Reads,
     names: anytype,
     diag: ?*Diag,
-    comptime over: enum { one_query, fanout },
 ) error{SchemaMismatch}!void {
     if (agree(metas)) return;
     var it: schema.LeafIterator = .init(metas[0].schema.items);
@@ -587,7 +660,7 @@ pub fn refuse(
             // Types that differ still were not settled; of two integers, one is a UBIGINT that may not fit.
             const alike = if (k == .decimal and k0 == .decimal)
                 k.decimal == k0.decimal
-            else if (over == .fanout) mergeClass(e) == mergeClass(e0) else switch (k) {
+            else switch (k) {
                 .int, .bytes => std.meta.eql(k, k0),
                 inline .time, .timestamp => |t, tag| k0 == tag and t.alike(@field(k0, @tagName(tag))),
                 else => std.meta.activeTag(k) == std.meta.activeTag(k0),
@@ -603,7 +676,6 @@ pub fn refuse(
                 continue;
             }
             const why: @FieldType(@FieldType(@import("../diag.zig").Detail, "column_types"), "why") = why: {
-                if (over == .fanout and settled(metas, leaf.index, at) != null) break :why .fanout;
                 if (k == .time and k0 == .time) break :why .times;
                 if (decimals(metas, at)) break :why .too_many_digits;
                 if (k != .int or k0 != .int) break :why .types;
@@ -641,7 +713,7 @@ pub fn refuseRows(
         at.* = .{ .file = file, .element = i };
         return error.SchemaMismatch;
     }
-    try refuse(metas, .{ .any = fetch, .values = fetch }, names, diag, .one_query);
+    try refuse(metas, .{ .any = fetch, .values = fetch }, names, diag);
     for (metas[1..], 1..) |*m, file| {
         if (m.sameSchemaBytes(&metas[0])) continue;
         var leaf: usize = 0;
@@ -671,6 +743,7 @@ const testing = std.testing;
 
 const Col = struct {
     physical: schema.Type,
+    width: ?i32 = null,
     logical: ?schema.LogicalType = null,
     stats: ?schema.Statistics = null,
     converted: ?schema.ConvertedType = null,
@@ -711,6 +784,7 @@ const Col = struct {
         };
         var leaf = base;
         leaf.type = c.physical;
+        leaf.type_length = c.width;
         leaf.repetition_type = .OPTIONAL;
         leaf.name = "h";
         leaf.num_children = null;
@@ -776,7 +850,7 @@ test "column types: integers and floats settle at the type that holds both, in e
         }
         const reads = try readsValue(a, true);
         try testing.expectEqual(c.widens, widens(out, reads));
-        try refuse(out, reads, &two_names, null, .one_query);
+        try refuse(out, reads, &two_names, null);
         // The caller's footers are untouched, and a second settling changes nothing.
         try testing.expectEqual(order[0].physical, metas[0].schema.items[1].type.?);
         try testing.expectEqual(out.ptr, (try settle(a, out)).ptr);
@@ -823,7 +897,7 @@ test "column types: another spelling of a type is read as it is, and a column of
     for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
         const out = try settle(a, &metas);
-        const got = refuse(out, reads, &two_names, null, .one_query);
+        const got = refuse(out, reads, &two_names, null);
         const to = c.to orelse {
             try testing.expectError(error.SchemaMismatch, got);
             continue;
@@ -837,7 +911,7 @@ test "column types: another spelling of a type is read as it is, and a column of
     for ([_][3]Col{ .{ old, .micros, utc }, .{ .micros, old, utc }, .{ utc, .micros, old } }) |order| {
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a), try order[2].meta(a) };
         const names = two_names ++ [_]Name{.{ .name = "c.parquet" }};
-        try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &names, null, .one_query));
+        try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &names, null));
     }
 }
 
@@ -863,12 +937,12 @@ test "column types: UBIGINT joins signed integers unless its statistics show a v
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
         const out = try settle(a, &metas);
         var diag: Diag = .{};
-        const got = refuse(out, try readsValue(a, true), &two_names, &diag, .one_query);
+        const got = refuse(out, try readsValue(a, true), &two_names, &diag);
         if (c.why) |why| {
             try testing.expectError(error.SchemaMismatch, got);
             try testing.expectEqual(why, diag.detail.column_types.why);
             // A query that needs no value of it still answers.
-            try refuse(out, try readsValue(a, false), &two_names, null, .one_query);
+            try refuse(out, try readsValue(a, false), &two_names, null);
         } else {
             try got;
             for (out) |*m| try testing.expect(Kind.of(&m.schema.items[1]).int.signed);
@@ -897,7 +971,7 @@ test "column types: an unsigned column that starts narrower keeps its arithmetic
         const metas = [_]schema.FileMetaData{ try c.x.meta(a), try c.y.meta(a) };
         const out = try settle(a, &metas);
         for (out) |*m| try testing.expectEqualStrings(c.to, Kind.of(&m.schema.items[1]).name(&m.schema.items[1]));
-        try refuse(out, try readsValue(a, true), &two_names, null, .one_query);
+        try refuse(out, try readsValue(a, true), &two_names, null);
     }
 }
 
@@ -908,7 +982,7 @@ test "column types: unlike types are refused by name, and fan-out partials diffe
     const metas = [_]schema.FileMetaData{ try Col.meta(.millis, a), try Col.meta(.micros, a) };
     var diag: Diag = .{};
     const reads = try readsValue(a, true);
-    try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &two_names, &diag, .one_query));
+    try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &two_names, &diag));
     try testing.expectEqualStrings("h", diag.column.get());
     try testing.expectEqualStrings("b.parquet", diag.input.?);
     const d = diag.detail.column_types;
@@ -932,6 +1006,9 @@ test "column types: unlike types are refused by name, and fan-out partials diffe
         .{ .physical = .FLOAT },
         .{ .physical = .DOUBLE },
         .{ .physical = .BYTE_ARRAY },
+        .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } },
+        .{ .physical = .INT96 },
+        .{ .physical = .INT64, .converted = .TIMESTAMP_MICROS },
     };
     for (apart, 0..) |x, i| {
         try testing.expect(!std.meta.eql(whole, try of(a, base, x, reads)));
@@ -940,13 +1017,56 @@ test "column types: unlike types are refused by name, and fan-out partials diffe
     }
     const none = try readsValue(a, false);
     try testing.expectEqual(try of(a, base, .millis, none), try of(a, base, .micros, none));
-    const floats = [_]schema.FileMetaData{
-        try Col.meta(.{ .physical = .FLOAT }, a),
-        try Col.meta(.{ .physical = .DOUBLE }, a),
+}
+
+test "column types: files read apart settle at the types all the files did" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const dec9: Col = .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } };
+    const dec22: Col = .{
+        .physical = .FIXED_LEN_BYTE_ARRAY,
+        .width = 10,
+        .logical = .{ .DECIMAL = .{ .precision = 22, .scale = 3 } },
     };
-    try testing.expectError(error.SchemaMismatch, refuse(&floats, reads, &two_names, &diag, .fanout));
-    const ints = [_]schema.FileMetaData{ try Col.meta(.uint32, a), try Col.meta(.int64, a) };
-    try refuse(&ints, reads, &two_names, null, .fanout);
+    const nulls: Col = .{ .physical = .INT32, .logical = .{ .UNKNOWN = .{} } };
+    const text: Col = .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } };
+    const past = std.mem.toBytes(std.mem.nativeToLittle(u64, std.math.maxInt(u64)));
+    const over: Col = .uint64(.{ .min_value = &past, .max_value = &past, .null_count = 0 });
+    const cases = [_][2]Col{
+        .{ .int32, .int64 },
+        .{ .signed16, .uint16 },
+        .{ .uint32, over },
+        .{ .{ .physical = .FLOAT }, .{ .physical = .DOUBLE } },
+        .{ .int64, .{ .physical = .DOUBLE } },
+        .{ dec9, dec22 },
+        .{ dec9, .int64 },
+        .{ nulls, text },
+        .{ nulls, .micros },
+        .{ nulls, dec9 },
+        .{ text, .{ .physical = .BYTE_ARRAY } },
+    };
+    const reads = try readsValue(a, true);
+    for (cases) |c| for ([_][2]Col{ .{ c[0], c[1] }, .{ c[1], c[0] } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
+        const all = try settle(a, &metas);
+        const types = try changed(a, &metas, all, reads);
+        try testing.expectEqual(1, types.len);
+        for (&metas, all) |*alone, *with| {
+            const got = try settleAs(a, alone[0..1], types);
+            try testing.expect(same(&got[0].schema.items[1], &with.schema.items[1]));
+            try testing.expectEqual(with.stored == null, got[0].stored == null);
+        }
+        try testing.expectEqual(0, (try changed(a, &metas, all, try readsValue(a, false))).len);
+        // Types no settling gives these files, and a column they do not have.
+        const flag: Col = .{ .physical = .BOOLEAN };
+        const bad = [_]Settled{
+            .{ .column = 1, .element = types[0].element },
+            .{ .column = 0, .element = (try flag.meta(a)).schema.items[1] },
+            .{ .column = 0, .element = (try Col.meta(.signed16, a)).schema.items[1] },
+        };
+        for (bad) |b| try testing.expectError(error.SchemaMismatch, settleAs(a, &metas, &.{b}));
+    };
 }
 
 test "column types: a DECIMAL holds the digits of every file's DECIMALs and integers, up to 38" {
@@ -981,12 +1101,12 @@ test "column types: a DECIMAL holds the digits of every file's DECIMALs and inte
         const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a) };
         const out = try settle(a, &metas);
         const to = c.to orelse {
-            try testing.expectError(error.SchemaMismatch, refuse(out, reads, &two_names, null, .one_query));
+            try testing.expectError(error.SchemaMismatch, refuse(out, reads, &two_names, null));
             // count(*), count(h) and IS NULL read no value.
-            try refuse(out, try readsValue(a, false), &two_names, null, .one_query);
+            try refuse(out, try readsValue(a, false), &two_names, null);
             continue;
         };
-        try refuse(out, reads, &two_names, null, .one_query);
+        try refuse(out, reads, &two_names, null);
         for (out) |*m| {
             const e = &m.schema.items[1];
             try testing.expectEqual(to[0], e.type.?);

@@ -687,6 +687,26 @@ pub fn order(a: A, value: *V, order_by: ?[]const u8, limit: ?usize) !void {
 }
 
 pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V {
+    return runOnce(a, backing, transport, request, opts, false) catch |err| {
+        // Named files go to the workers unprepared. Where they store a column as two types, the partials differ unless a
+        // preparation, which reads every footer, names the type.
+        if (err != error.SchemaMismatch or !unprepared(request)) return err;
+        return runOnce(a, backing, transport, request, opts, true) catch |again| switch (again) {
+            error.UnsupportedPlanVersion, error.UnsupportedPartialVersion, error.InvalidWorkerResponse => err,
+            else => again,
+        };
+    };
+}
+
+/// Whether `runOnce` sends the request to its workers without a preparation.
+fn unprepared(request: V) bool {
+    if (request.object.get("join")) |v| if (v != .null) return false;
+    for (request.object.get("inputs").?.array.items) |url|
+        if (std.mem.indexOfScalar(u8, url.string, '*') != null) return false;
+    return true;
+}
+
+fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, prepare: bool) !V {
     const plan_started_ns = @import("../clock.zig").monoNs();
     if (opts.workers == 0 or opts.concurrency == 0 or opts.concurrency > 256) return error.NoWorkersOrInputs;
     if (request != .object) return error.UnsupportedFanoutQuery;
@@ -710,6 +730,7 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
     var payloads: std.ArrayList([]const u8) = .empty;
     var prepared: ?V = null;
     var pinned = false;
+    var typed = false;
     var named_parts: ?[]const Split = null;
     const joined = if (request.object.get("join")) |v| v != .null else false;
     const strategy = if (request.object.get("join_strategy")) |v| try string(v) else "auto";
@@ -753,7 +774,8 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
             }
         }
     }
-    if (aligned) {} else if (patterned) {
+    const planned = patterned or prepare;
+    if (aligned) {} else if (planned) {
         const plan_version = try planVersion(a, transport);
         // Version 1 is what some worker needs: a plan it cannot carry is refused here, before any preparation, wherever the
         // preparing worker is in the fleet and whether or not it can say so itself. Nothing has read an input yet.
@@ -773,6 +795,8 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
         const urls = try array(try member(p, "inputs"));
         const snapshots = if (remote) try member(p, "source_snapshots") else null;
         pinned = snapshots != null;
+        const column_types: ?V = if (p.object.get("column_types")) |v| (if ((try array(v)).len != 0) v else null) else null;
+        typed = column_types != null;
         const values = try array(try member(p, "row_group_counts"));
         const counts = try a.alloc(u64, values.len);
         for (values, counts) |v, *n| n.* = try std.fmt.parseInt(u64, v.number_string, 10);
@@ -797,6 +821,7 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
             try put(a, &payload, "inputs", selected);
             try put(a, &payload, "row_groups", ranges);
             if (snapshots) |sources| try put(a, &payload, "source_snapshots", try selectSnapshots(a, sources, selected.array.items));
+            if (column_types) |v| try put(a, &payload, "column_types", v);
             try put(a, &payload, "plan", try member(p, "plan"));
             try put(a, &payload, "plan_version", try number(a, plan_version));
             try payloads.append(a, try std.json.Stringify.valueAlloc(a, payload, .{}));
@@ -820,6 +845,8 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
             const ack = try member(answer, "source_snapshots_checked");
             if (ack != .bool or !ack.bool) return error.UnsupportedPlanVersion;
         }
+        // A worker that predates the field would answer in its own files' types.
+        if (typed and answer.object.get("column_types_settled") == null) return error.UnsupportedPlanVersion;
     }
     const scattered_ns = @import("../clock.zig").monoNs();
     if (named_parts) |parts| if (remote or joined) {
@@ -849,12 +876,12 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
     try put(a, &out, "decode_ms", .{ .float = @as(f64, @floatFromInt(scattered.decode_ns)) / 1e6 });
     try put(a, &out, "scatter_ms", .{ .float = @as(f64, @floatFromInt(scattered_ns - planned_ns)) / 1e6 });
     try put(a, &out, "merge_ms", .{ .float = @as(f64, @floatFromInt(@import("../clock.zig").monoNs() - scattered_ns)) / 1e6 });
-    try put(a, &out, "footer_ms", if (pinned or patterned or alignment_prepared) .null else .{ .integer = 0 });
+    try put(a, &out, "footer_ms", if (pinned or planned or alignment_prepared) .null else .{ .integer = 0 });
     try put(a, &out, "check_ms", .{ .integer = 0 });
     var payload_bytes: u64 = 0;
     for (payloads.items) |payload| payload_bytes += payload.len;
     try put(a, &out, "request_bytes", try number(a, payload_bytes));
-    try put(a, &out, "protocol", text(if (aligned) "aligned" else if (patterned) "plan" else "partial"));
+    try put(a, &out, "protocol", text(if (aligned) "aligned" else if (planned) "plan" else "partial"));
     var stats = seq(a);
     var response_bytes: usize = 0;
     for (answers, scattered.stats) |answer, stat| {

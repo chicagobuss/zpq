@@ -509,7 +509,7 @@ const RemoteInputs = struct {
     fn settledMetas(self: *const RemoteInputs, specs: []const FetchSpec) !Settled {
         const out = try self.arena.alloc(schema.FileMetaData, specs.len);
         for (specs, out) |sp, *m| m.* = sp.meta;
-        if (self.paths.len < 2) return .{ .remote = out, .all = out };
+        if (self.paths.len < 2 and self.args.column_types.len == 0) return .{ .remote = out, .all = out };
         const all = try self.arena.alloc(schema.FileMetaData, self.paths.len);
         for (self.inputs, all, self.mmaps, 0..) |in, *m, mapped, i| if (mapped != null) {
             // A footer that does not parse is reported where the scan parses it: here it has no rows to plan for.
@@ -522,7 +522,7 @@ const RemoteInputs = struct {
             if (self.args.row_groups) |r| try restrictRowGroups(self.arena, m, r[i], self.args.diag, self.paths[i]);
         };
         for (self.s3_indices.items, out) |idx, m| all[idx] = m;
-        const settled = try self.arena.dupe(schema.FileMetaData, try column_types.settle(self.arena, all));
+        const settled = try self.arena.dupe(schema.FileMetaData, try column_types.settleAs(self.arena, all, self.args.column_types));
         for (self.s3_indices.items, out) |idx, *m| m.* = settled[idx];
         return .{ .remote = out, .all = settled };
     }

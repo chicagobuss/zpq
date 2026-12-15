@@ -15,6 +15,7 @@ const metadata = @import("../core/parquet/metadata.zig");
 const column_types = @import("../core/parquet/column_types.zig");
 const statistics = @import("../core/parquet/statistics.zig");
 const schema = @import("../core/schema.zig");
+const thrift = @import("../core/thrift.zig");
 const lookup = @import("../core/join/lookup.zig");
 
 pub const Query = syntax.Query;
@@ -167,7 +168,9 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     const metas = try column_types.settle(a, declared);
     const bound = (try bound_args.boundAggregate(a, &metas[0])).?;
     const held: column_types.Reads = try .init(a, metadata.leafCount(&metas[0]), bound.calls, bound.keys, null);
-    try column_types.refuse(declared, held, opened.inputs, args.diag, .fanout);
+    try column_types.refuse(metas, held, opened.inputs, args.diag);
+    // A worker settles the files it reads, which may all store a column as one type where the rest do not.
+    const types_settled = try encodeColumnTypes(a, try column_types.changed(a, declared, metas, held));
     // Binding/refusals share the execution planner, while footer-only opening starts no column fetch or scan.
     _ = try scan.explainAggregate(ctx.gpa, a, .{
         .inputs = opened.inputs,
@@ -201,6 +204,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
         .inputs = args.inputs,
         .row_group_counts = counts,
         .source_snapshots = snapshots,
+        .column_types = types_settled,
         .aggregates = merge_columns,
         .groups = groups,
         .avg_decimal = avg_decimal,
@@ -216,6 +220,37 @@ pub fn decodeSnapshots(a: std.mem.Allocator, value: std.json.Value) !types.Sourc
     for (value.object.keys(), value.object.values()) |path, v| {
         const snapshot = try std.json.parseFromValueLeaky(types.SourceSnapshot, a, v, .{});
         out.putAssumeCapacity(path, snapshot);
+    }
+    return out;
+}
+
+/// A column's settled type between processes: its leaf index and its footer element, as Parquet writes one, in base64.
+const ColumnType = struct { column: u32, element: []const u8 };
+
+fn encodeColumnTypes(a: std.mem.Allocator, settled: []const column_types.Settled) ![]const ColumnType {
+    const out = try a.alloc(ColumnType, settled.len);
+    for (settled, out) |s, *o| {
+        var writer: thrift.Writer = .init(a);
+        var element = s.element;
+        element.name = "";
+        try element.write(&writer);
+        const text = try a.alloc(u8, std.base64.standard.Encoder.calcSize(writer.buffer.items.len));
+        o.* = .{
+            .column = @intCast(s.column),
+            .element = std.base64.standard.Encoder.encode(text, writer.buffer.items),
+        };
+    }
+    return out;
+}
+
+pub fn decodeColumnTypes(a: std.mem.Allocator, value: std.json.Value) ![]const column_types.Settled {
+    const wire = try std.json.parseFromValueLeaky([]const ColumnType, a, value, .{});
+    const out = try a.alloc(column_types.Settled, wire.len);
+    for (wire, out) |w, *o| {
+        const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(w.element));
+        try std.base64.standard.Decoder.decode(bytes, w.element);
+        var reader: thrift.Reader = .init(bytes);
+        o.* = .{ .column = w.column, .element = try schema.SchemaElement.read(&reader) };
     }
     return out;
 }
@@ -484,6 +519,51 @@ test "fanout plan: a preparation version 1 cannot carry is refused from its frag
     try refuseUnwritable(a, "sum(n + 1) AS s", "b AS g", "n > 1", plan_v1);
     // A fragment that does not parse, or is no merge, is the worker's to name, as it always was.
     for ([_][]const u8{ "sum(", "median(n) AS m", "", "nonesuch(n)" }) |text| try refuseUnwritable(a, text, null, null, plan_v1);
+}
+
+test "fanout plan: settled column types survive the wire, and a request's own nonsense is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain: schema.SchemaElement = .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "t",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var stamp = plain;
+    stamp.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } };
+    var dec = plain;
+    dec.type = .FIXED_LEN_BYTE_ARRAY;
+    dec.type_length = 16;
+    dec.logical_type = .{ .DECIMAL = .{ .precision = 22, .scale = 3 } };
+    const sent = [_]column_types.Settled{
+        .{ .column = 0, .element = plain },
+        .{ .column = 3, .element = stamp },
+        .{ .column = 9, .element = dec },
+    };
+    const json = try std.json.Stringify.valueAlloc(a, try encodeColumnTypes(a, &sent), .{});
+    const got = try decodeColumnTypes(a, try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}));
+    for (&sent, got) |*s, *g| {
+        try std.testing.expectEqual(s.column, g.column);
+        try std.testing.expectEqual(s.element.type, g.element.type);
+        try std.testing.expectEqual(s.element.type_length, g.element.type_length);
+        try std.testing.expect(s.element.sameAnnotation(&g.element));
+    }
+    for ([_][]const u8{
+        "[1]",
+        "[{\"column\":0}]",
+        "[{\"column\":-1,\"element\":\"AA==\"}]",
+        "[{\"column\":0,\"element\":\"!\"}]",
+        "[{\"column\":0,\"element\":\"FQ==\"}]",
+    }) |bad| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, bad, .{});
+        if (decodeColumnTypes(a, value)) |_| return error.TestUnexpectedResult else |_| {}
+    }
 }
 
 test "fanout plan: a digest is over the JSON the plan has always had, hashed as it is written" {

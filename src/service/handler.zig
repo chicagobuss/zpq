@@ -366,6 +366,13 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }
         else
             null;
+        const settled_types = if (req.column_types) |value|
+            engine.fanout_plan.decodeColumnTypes(plan_storage.allocator(), value) catch |err| {
+                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_storage.charged, err);
+                return rejectResponse(allocator, "bad_json", "BadFieldType", "field", "column_types");
+            }
+        else
+            &.{};
         const query_memory = engineShare(after_profiler, 0, plan_ledger.used.load(.monotonic)) orelse
             return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
         var qa: engine.QueryArgs = .{
@@ -394,6 +401,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .bloom_filters_enabled = req.bloom_filters_enabled,
             .row_groups = req.row_groups,
             .source_snapshots = if (planned_sources != null) &planned_sources.? else null,
+            .column_types = settled_types,
         };
         qa.profiler = profiler;
         qa.columnar_sink = columns;
@@ -1726,12 +1734,13 @@ fn runAggregate(
         pool: *PersistentPool,
         partial: ?[]const u8,
         pinned: bool,
+        typed: bool,
         observed: ?*const engine.ObservedSources,
         failure: ?anyerror = null,
         fn write(ctx: *anyopaque, ar: engine.AggResult) !void {
             const e: *@This() = @ptrCast(@alignCast(ctx));
             const total_ms = @divTrunc(nowMonoNs() - e.started, std.time.ns_per_ms);
-            aggregateResponse(e.writer, ar, total_ms, e.pool, e.partial, e.pinned, e.observed) catch |err| {
+            aggregateResponse(e.writer, ar, total_ms, e.pool, e.partial, e.pinned, e.typed, e.observed) catch |err| {
                 e.failure = err;
                 return err;
             };
@@ -1743,6 +1752,7 @@ fn runAggregate(
         .pool = pool,
         .partial = partial,
         .pinned = qa.source_snapshots != null,
+        .typed = qa.column_types.len != 0,
         .observed = args.observed_sources,
     };
     args.aggregate_sink = .{ .ctx = &envelope, .write_fn = Envelope.write };
@@ -1767,6 +1777,7 @@ fn runAggregate(
         pool,
         partial,
         qa.source_snapshots != null,
+        qa.column_types.len != 0,
         args.observed_sources,
     ) catch |err| {
         if (capped.hit) return resultTooLarge(allocator, result_cap);
@@ -1814,7 +1825,7 @@ fn writeDecimalList(w: *std.Io.Writer, names: []const []const u8) !void {
 }
 
 /// `runAggregate`'s response for `ar`, onto `w`.
-fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, pool: *PersistentPool, partial: ?[]const u8, pinned: bool, observed: ?*const engine.ObservedSources) !void {
+fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, pool: *PersistentPool, partial: ?[]const u8, pinned: bool, typed: bool, observed: ?*const engine.ObservedSources) !void {
     if (ar.output.group_cols != null) {
         try w.print("{{\"ok\":true,\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":{d},\"bytes_in\":{d},\"agg\":", .{
             ar.files_in,      ar.rows_in,           ar.rows_scanned,          ar.rows_matched,
@@ -1854,6 +1865,7 @@ fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, poo
     try w.writeByte(',');
     try writePoolStats(w, pool.stats());
     if (pinned) try w.writeAll(",\"source_snapshots_checked\":true");
+    if (typed) try w.writeAll(",\"column_types_settled\":true");
     if (observed) |sources| {
         try w.writeAll(",\"source_snapshots\":");
         try std.json.Stringify.value(sources.snapshots, .{}, w);
@@ -2098,7 +2110,7 @@ test "a released grouped Parquet answer has no phantom object in the service env
     };
     var writer: std.Io.Writer.Allocating = .init(a);
     defer writer.deinit();
-    try aggregateResponse(&writer.writer, ar, 0, &pool, null, false, null);
+    try aggregateResponse(&writer.writer, ar, 0, &pool, null, false, false, null);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("agg").?.array.items.len);

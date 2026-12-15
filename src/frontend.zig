@@ -1052,7 +1052,6 @@ fn printDetail(diag: *const Diag) void {
                 .times => ": one query cannot read both as one type;\n  query the files separately",
                 .over_bigint => ": they read together as BIGINT, and the UBIGINT holds a value over its maximum;\n" ++
                     "  query the files separately",
-                .fanout => ": fan-out workers cannot merge their answers;\n  run the query without fan-out",
             }});
         },
         .is_operand => diagnosticPrint("filter: only `IS NULL` / `IS NOT NULL` are supported after IS\n", .{}),

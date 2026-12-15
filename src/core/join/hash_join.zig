@@ -288,7 +288,8 @@ pub const Table = struct {
 
     pub fn deinit(self: *Table) void {
         const alloc = self.charged.allocator();
-        for (self.key_storage, self.keys) |st, kv| st.deinit(alloc, kv);
+        const n_stored = @min(self.key_storage.len, self.keys.len);
+        for (self.key_storage[0..n_stored], self.keys[0..n_stored]) |st, kv| st.deinit(alloc, kv);
         if (self.key_storage.len > 0) alloc.free(self.key_storage);
         if (self.keys.len > 0) alloc.free(self.keys);
         if (self.specs.len > 0) alloc.free(self.specs);
@@ -322,7 +323,16 @@ pub const Table = struct {
         var single_max_def: u32 = 0;
         var row_null: ?[]bool = null;
         for (self.specs, probe_keys, 0..) |spec, col, i| {
-            const p = prepareColumn(sa, spec.domain, spec.probe, spec.common_scale, col, probe_rows, null, false) catch |e|
+            const p = prepareColumn(
+                sa,
+                spec.domain,
+                spec.probe,
+                spec.common_scale,
+                col,
+                probe_rows,
+                null,
+                false,
+            ) catch |e|
                 return if (e == error.JoinKeyType) error.JoinKeyType else mapScratchErr(scratch, error.OutOfMemory);
             keys[i] = p.values;
             const ni = col.nullInfo();
@@ -655,10 +665,15 @@ fn buildInner(
     };
     defer if (row_null) |rn| alloc.free(rn);
 
-    table.keys = try alloc.alloc(KeyValues, specs.len);
-    for (table.keys) |*k| k.* = .{ .i32 = &.{} };
-    table.key_storage = try alloc.alloc(OwnedBuildKey, specs.len);
-    @memset(table.key_storage, .{});
+    const ks = try alloc.alloc(KeyValues, specs.len);
+    const kst = alloc.alloc(OwnedBuildKey, specs.len) catch |err| {
+        alloc.free(ks);
+        return err;
+    };
+    for (ks) |*k| k.* = .{ .i32 = &.{} };
+    @memset(kst, .{});
+    table.keys = ks;
+    table.key_storage = kst;
     for (specs, cols, 0..) |spec, col, ki| {
         const prep = try prepareColumn(
             alloc,
@@ -674,7 +689,7 @@ fn buildInner(
         table.key_storage[ki] = prep.storage;
     }
 
-    const max_buckets: usize = @as(usize, 1) << 32;
+    const max_buckets: usize = if (@bitSizeOf(usize) > 32) (@as(usize, 1) << 32) else (@as(usize, 1) << 30);
     const want_buckets = @min(max_buckets, @max(@as(usize, 16), rows +| (rows / 2)));
     const num_buckets = std.math.ceilPowerOfTwoAssert(usize, want_buckets);
     table.mask = @intCast(num_buckets - 1);
@@ -802,7 +817,7 @@ fn buildParallel(
     num_buckets: usize,
     threads: usize,
 ) !void {
-    const p_count = std.math.ceilPowerOfTwoAssert(usize, @min(threads, 32) * 2);
+    const p_count = std.math.ceilPowerOfTwoAssert(usize, @as(usize, @min(threads, 32)) * 2);
     const num_chunks = std.math.divCeil(usize, rows, BUILD_CHUNK_ROWS) catch unreachable;
     const w_count = @min(@min(threads, 64), num_chunks);
     const part_shift: u6 = @intCast(@ctz(num_buckets) - @ctz(p_count));
@@ -1681,4 +1696,83 @@ test "hash_join parallel build claims chunks across partial thread starts and en
         Table.build(gpa, &tight_str, &.{.{ .domain = .string }}, &.{.{ .string = .{ .values = &strs } }}, 2, 1),
     );
     try std.testing.expectEqual(@as(usize, 0), tight_str.used.load(.monotonic));
+}
+
+test "hash_join 32 and 64 worker threads plus small budget sweep 0..512" {
+    const gpa = std.testing.allocator;
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    const n_build = 70_000;
+    const b_keys = try gpa.alloc(i32, n_build);
+    defer gpa.free(b_keys);
+    for (b_keys, 0..) |*k, i| k.* = @intCast((i * 19) % 10_000);
+
+    var ht_1 = try Table.build(
+        gpa,
+        &ledger,
+        &.{.{ .domain = .i32 }},
+        &.{.{ .i32 = .{ .values = b_keys } }},
+        n_build,
+        1,
+    );
+    defer ht_1.deinit();
+    var ht_32 = try Table.build(
+        gpa,
+        &ledger,
+        &.{.{ .domain = .i32 }},
+        &.{.{ .i32 = .{ .values = b_keys } }},
+        n_build,
+        32,
+    );
+    defer ht_32.deinit();
+    var ht_64 = try Table.build(
+        gpa,
+        &ledger,
+        &.{.{ .domain = .i32 }},
+        &.{.{ .i32 = .{ .values = b_keys } }},
+        n_build,
+        64,
+    );
+    defer ht_64.deinit();
+
+    const p_keys = [_]i32{ 0, 19, 38, 190, 9999, 12345 };
+    const r1 = try collectAllPairs(gpa, &ledger, &ht_1, &.{.{ .i32 = .{ .values = &p_keys } }}, 6, null, 64);
+    defer r1.deinit(gpa);
+    const r32 = try collectAllPairs(gpa, &ledger, &ht_32, &.{.{ .i32 = .{ .values = &p_keys } }}, 6, null, 64);
+    defer r32.deinit(gpa);
+    const r64 = try collectAllPairs(gpa, &ledger, &ht_64, &.{.{ .i32 = .{ .values = &p_keys } }}, 6, null, 64);
+    defer r64.deinit(gpa);
+    try std.testing.expectEqualSlices(u32, r1.probe, r32.probe);
+    try std.testing.expectEqualSlices(u32, r1.build, r32.build);
+    try std.testing.expectEqualSlices(u32, r1.probe, r64.probe);
+    try std.testing.expectEqualSlices(u32, r1.build, r64.build);
+
+    const k_small = [_]i32{ 1, 2, 3, 4 };
+    const s_small = [_][]const u8{ "a", "b", "c", "d" };
+    for (0..513) |lim| {
+        var b1: core_memory.SharedBudget = .{ .limit = lim };
+        if (Table.build(gpa, &b1, &.{.{ .domain = .i32 }}, &.{.{ .i32 = .{ .values = &k_small } }}, 4, 1)) |t_val| {
+            var tmp = t_val;
+            tmp.deinit();
+        } else |err| {
+            try std.testing.expectEqual(error.JoinBuildExceedsBudget, err);
+        }
+        try std.testing.expectEqual(@as(usize, 0), b1.used.load(.monotonic));
+
+        var b2: core_memory.SharedBudget = .{ .limit = lim };
+        if (Table.build(
+            gpa,
+            &b2,
+            &.{ .{ .domain = .i32 }, .{ .domain = .string } },
+            &.{ .{ .i32 = .{ .values = &k_small } }, .{ .string = .{ .values = &s_small } } },
+            4,
+            1,
+        )) |t_val| {
+            var tmp = t_val;
+            tmp.deinit();
+        } else |err| {
+            try std.testing.expectEqual(error.JoinBuildExceedsBudget, err);
+        }
+        try std.testing.expectEqual(@as(usize, 0), b2.used.load(.monotonic));
+    }
 }

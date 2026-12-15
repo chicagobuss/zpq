@@ -2292,6 +2292,18 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         \\{"id": "seed", "cli": ["query", "--query", "SELECT 2::BIGINT AS id, 1::BIGINT AS k FROM '{path}' WHERE id = 1", "-o", "{out}"], "oracle": {"compare": "answer", "sql": "SELECT 2::BIGINT AS id, 1::BIGINT AS k"}},
         \\{"id": "stale", "cli": ["query", "--query", "SELECT 999::BIGINT AS id, 999::BIGINT AS k FROM '{path}' WHERE id = 1", "-o", "{out.parquet}"], "oracle": {"compare": "answer", "sql": "SELECT 2::BIGINT AS id, 1::BIGINT AS k"}}
     )).failed == 1, "a CLI case does not read the previous case's file", &problems);
+    expect((try selfCase(run, arena, "",
+        \\{"id": "old-ranks", "emit": "rows", "sql": "SELECT id AS n FROM '{path}' WHERE id = 1", "oracle": {"compare": "tied_rows", "ranks": [], "sql": "SELECT 1::INTEGER AS n"}}
+    )).failed == 1, "an empty ranks list fails", &problems);
+    expect((try selfCaseOver(run, arena, self_typed_fixture, "",
+        \\{"id": "old-cast", "fixture": "typed", "emit": "rows", "sql": "SELECT d FROM '{path}' LIMIT 1", "oracle": {"compare": "tied_rows", "sql": "SELECT 1.00::DECIMAL(5,2) AS d LIMIT 1"}}
+    )).failed == 1, "a LIMIT cast no longer rounds 1.004 to 1.00", &problems);
+    expect((try selfCase(run, arena, "",
+        \\{"id": "old-invert", "emit": "rows", "sql": "SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k DESC", "oracle": {"compare": "tied_rows", "ranks": [0], "double_sums": {"key": "k", "columns": ["k"], "max_ulps": 4}, "sql": "SELECT CASE WHEN id = 1 THEN 1.4000000000000001::DOUBLE ELSE 1.4000000000000004::DOUBLE END AS k FROM '{path}' WHERE id = 1 OR id = 2 ORDER BY k"}}
+    )).failed == 1, "a bound does not hide a reversed rank", &problems);
+    expect((try selfCaseOver(run, arena, self_narrow_fixture, "",
+        \\{"id": "old-float", "fixture": "narrow", "emit": "rows", "sql": "SELECT f FROM '{path}'", "oracle": {"compare": "tied_rows", "double_sums": {"key": "f", "columns": ["f"], "max_ulps": 4}, "sql": "SELECT f FROM '{path}'"}}
+    )).failed == 1, "a bound on FLOAT fails", &problems);
     problems += parity.selfTest();
     if (problems != 0) {
         std.debug.print("check: self-test found {d} guards that let a wrong result through\n", .{problems});

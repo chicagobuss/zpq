@@ -2387,7 +2387,12 @@ fn widthOf(type_name: []const u8, annotation: []const u8) u8 {
 /// multiset; with LIMIT, a cut through tied sort keys may pick any tied rows, so every zpq row must be a row of the
 /// oracle's whole answer (exactly). A DATE the oracle's view makes of stored days is compared as those days.
 fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
+    if (spec.ranks) |ranks| if (ranks.len == 0) return fail(in, "ranks is empty", .{});
     const t = oracleTable(in, spec) catch |err| return refusedReason(in, err);
+    if (spec.double_sums) |bounds| for (bounds.columns) |col| {
+        const i = indexOf(t.names, col) orelse return fail(in, "bound names {s}, which is not a column", .{col});
+        if (!std.ascii.eqlIgnoreCase(t.types[i], "DOUBLE")) return fail(in, "bound on {s}, which is {s}", .{ col, t.types[i] });
+    };
     const z = try zpqRows(in);
     const got = try in.arena.alloc([]Val, z.len);
     for (z, 0..) |row, i| {
@@ -2412,7 +2417,11 @@ fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
     const positional = for (got, t.rows) |g, w| {
         const equal = for (g, w, 0..) |a, b, c| {
             if (compare.same(a, b)) continue;
-            if (spec.double_sums) |bounds| if (c < t.names.len and a == .float and b == .float) {
+            const rank = for (spec.ranks orelse &.{}) |rc| {
+                if (rc == c) break true;
+            } else false;
+            // A bound never relaxes a sort column, so a reversed order cannot pass on ulps.
+            if (!rank) if (spec.double_sums) |bounds| if (c < t.names.len and a == .float and b == .float) {
                 const is_dbl_col = for (bounds.columns) |col| {
                     if (std.mem.eql(u8, col, t.names[c])) break true;
                 } else false;
@@ -2441,6 +2450,7 @@ fn modeTiedRows(in: Inputs, spec: Spec) !Reason {
         try q.appendSlice(in.arena, if (r == 0) "(" else ", (");
         for (row, t.types, 0..) |v, ty, c| {
             if (c != 0) try q.appendSlice(in.arena, ", ");
+            if (!valueFits(v, ty)) return fail(in, "{s} does not fit {s}", .{ compare.show(in.arena, v), ty });
             try sqlLiteral(in.arena, &q, v, ty);
         }
         try q.append(in.arena, ')');
@@ -3108,6 +3118,43 @@ fn timestampIn(v: Val, per_second: i64) !Val {
 
 /// A zpq value as a DuckDB literal of the oracle's column type. DATEs arrive as days since 1970-01-01, timestamps
 /// as integers in their type's unit.
+fn decimalScale(ty: []const u8) ?u16 {
+    if (!std.ascii.startsWithIgnoreCase(ty, "DECIMAL")) return null;
+    const open = std.mem.indexOfScalar(u8, ty, '(') orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, ty, open, ')') orelse return null;
+    var parts = std.mem.splitScalar(u8, ty[open + 1 .. close], ',');
+    _ = parts.next() orelse return null;
+    const scale = std.mem.trim(u8, parts.next() orelse return null, " \t");
+    if (parts.next() != null) return null;
+    return std.fmt.parseInt(u16, scale, 10) catch null;
+}
+
+fn isTextType(ty: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(ty, "VARCHAR") or std.ascii.eqlIgnoreCase(ty, "TEXT") or
+        std.ascii.eqlIgnoreCase(ty, "STRING") or std.ascii.eqlIgnoreCase(ty, "BLOB");
+}
+
+/// The printed value already has `ty`, so a later CAST cannot round it into that type. A DECIMAL fits when its
+/// scale is within the type's. An integer fits an integer. A DOUBLE may also be the integer an exact double prints.
+fn valueFits(v: Val, ty: []const u8) bool {
+    if (v == .null) return true;
+    if (decimalScale(ty)) |scale| return switch (v) {
+        .int => true,
+        .dec => |d| d.scale <= scale,
+        else => false,
+    };
+    if (isIntegerType(ty) or std.ascii.eqlIgnoreCase(ty, "DATE") or timestampUnit(ty) != null) return switch (v) {
+        .int => true,
+        .dec => |d| d.scale == 0,
+        else => false,
+    };
+    if (std.ascii.eqlIgnoreCase(ty, "BOOLEAN") or std.ascii.eqlIgnoreCase(ty, "BOOL")) return v == .boolean;
+    if (isTextType(ty)) return v == .text;
+    if (std.ascii.eqlIgnoreCase(ty, "DOUBLE") or std.ascii.eqlIgnoreCase(ty, "FLOAT") or std.ascii.eqlIgnoreCase(ty, "REAL"))
+        return v == .float or v == .int or v == .special or v == .dec;
+    return true;
+}
+
 fn sqlLiteral(arena: Allocator, q: *std.ArrayList(u8), v: Val, ty: []const u8) !void {
     switch (v) {
         .null => return q.print(arena, "CAST(NULL AS {s})", .{ty}),

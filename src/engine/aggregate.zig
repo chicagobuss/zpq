@@ -570,8 +570,8 @@ fn executeAggregateOver(
     var fingerprint = if (metas) |ms| if (ms.len > 0) metadata.valuesFingerprint(ms[0].schema.items) else null else null;
     if (fingerprint) |fp| if (scan_args.bound_aggregate) |bound| {
         const first = &metas.?[0];
-        const held: column_types.Reads = try .init(arena, metadata.leafCount(first), bound.calls, bound.keys, null);
-        fingerprint = column_types.fingerprint(fp, first, held);
+        const held: column_types.Reads = try .init(arena, metadata.leafCount(first), bound);
+        fingerprint = column_types.fingerprint(fp, first, held, joined != null);
     };
     if (joined) |j| if (fingerprint) |fp| {
         fingerprint = engine_join.replicaFingerprint(j, fp);

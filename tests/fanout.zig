@@ -539,6 +539,127 @@ test "fanout parity: a column stored as two types merges where one type holds bo
     };
 }
 
+/// A column `h` as one file stores it: the list of its values, and a literal to compare it with. No list: a file PyArrow
+/// wrote, as DuckDB has no such type or spells it apart.
+const Stored = struct { type: []const u8, values: ?[]const u8 = null, literal: []const u8 = "1" };
+const stored = [_]Stored{
+    .{ .type = "TINYINT", .values = "0, 1, 100, -128" },
+    .{ .type = "SMALLINT", .values = "0, 1, 100, -32768" },
+    .{ .type = "INTEGER", .values = "0, 1, 100, 2147483647", .literal = "2147483647" },
+    .{ .type = "BIGINT", .values = "0, 1, -1, 9007199254740992", .literal = "9007199254740992" },
+    .{ .type = "BIGINT", .values = "0, 1, -1, 9007199254740993" },
+    .{ .type = "UTINYINT", .values = "0, 1, 100, 255" },
+    .{ .type = "USMALLINT", .values = "0, 1, 100, 65535" },
+    .{ .type = "UINTEGER", .values = "0, 1, 100, 4294967295", .literal = "4294967295" },
+    .{ .type = "UBIGINT", .values = "0, 1, 100, 9007199254740992" },
+    .{ .type = "UBIGINT", .values = "0, 1, 100, 18446744073709551615", .literal = "18446744073709551615" },
+    .{ .type = "FLOAT", .values = "0, 1, 100, 0.1", .literal = "0.1" },
+    .{ .type = "DOUBLE", .values = "0, 1, 100, 0.1", .literal = "0.1" },
+    .{ .type = "DECIMAL(9,2)", .values = "0, 1, 100, 0.1", .literal = "0.1" },
+    .{ .type = "DECIMAL(18,2)", .values = "0, 1, 100, 9999999999.5" },
+    .{ .type = "DECIMAL(18,4)", .values = "0, 1, 100, 0.1234", .literal = "0.1234" },
+    .{ .type = "DECIMAL(38,0)", .values = "0, 1, 100, 99999999999999999999999999999999999999" },
+    .{ .type = "VARCHAR", .values = "'', '1', 'abc'", .literal = "'abc'" },
+    .{ .type = "BLOB", .values = "'', '1', 'abc'", .literal = "'abc'" },
+    .{ .type = "BOOLEAN", .values = "true, false", .literal = "true" },
+    .{ .type = "DATE", .values = "'1970-01-02', '2024-01-01'", .literal = "'2024-01-01'" },
+    .{ .type = "TIME", .values = "'00:00:01', '12:00:00'", .literal = "'12:00:00'" },
+    .{ .type = "TIMESTAMP_MS", .values = "'1970-01-01 00:00:01', '2024-01-01'", .literal = "1000" },
+    .{ .type = "TIMESTAMP", .values = "'1970-01-01 00:00:01', '2024-01-01'", .literal = "1000" },
+    .{ .type = "TIMESTAMPTZ", .values = "'1970-01-01 00:00:01+00', '2024-01-01 00:00:00+00'", .literal = "1000" },
+    .{ .type = "UUID", .values = "'b6d5f6a0-0000-4000-8000-000000000001'", .literal = "'abc'" },
+    .{ .type = "bigint" },
+    .{ .type = "null_type" },
+    .{ .type = "float16" },
+    .{ .type = "int96" },
+};
+/// Every place a query reads `h`, beside those that need none of its values. `$` is the literal.
+const shapes = [_]struct { aggregate: []const u8, group_by: ?[]const u8 = null, filter: ?[]const u8 = null }{
+    .{ .aggregate = "count(*) AS c, sum(g) AS s", .filter = "h = $" },
+    .{ .aggregate = "count(*) AS c", .filter = "h > $" },
+    .{ .aggregate = "count(*) AS c", .group_by = "g", .filter = "h IS NULL OR h <> $" },
+    .{ .aggregate = "count(*) FILTER (WHERE h = $) AS c, count(*) AS n" },
+    .{ .aggregate = "sum(CASE WHEN h = $ THEN 1 ELSE 0 END) AS s" },
+    .{ .aggregate = "min(h) AS a, max(h) AS b, count(h) AS c" },
+    .{ .aggregate = "sum(h) AS s, avg(h) AS m" },
+    .{ .aggregate = "sum(h + 1) AS s, max(h * 2) AS m" },
+    .{ .aggregate = "max(h) AS m", .group_by = "g" },
+    .{ .aggregate = "count(*) AS c", .group_by = "h" },
+    .{ .aggregate = "count(*) AS c", .group_by = "h + 1 AS x" },
+    .{ .aggregate = "count(h) AS c, count(*) AS n", .filter = "h IS NOT NULL" },
+};
+
+test "fanout parity: a column stored as any two types answers, or refuses, as on one node" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    const t = client.transport();
+    var state = std.heap.ArenaAllocator.init(a);
+    defer state.deinit();
+    const names = state.allocator();
+    try std.Io.Dir.cwd().createDirPath(io, "zig-out");
+    var paths: [stored.len][]const u8 = undefined;
+    var script: std.ArrayList(u8) = .empty;
+    for (stored, &paths, 0..) |x, *path, i| {
+        path.* = if (x.values) |values| made: {
+            const name = try std.fmt.allocPrint(names, "zig-out/fanout-stored-{d}.parquet", .{i});
+            const file = try zpq.test_scratch.filePath(names, name);
+            try script.print(names,
+                \\COPY (SELECT unnest([{s}, NULL]::{s}[]) AS h, unnest(range(5)) % 2 AS g) TO '{s}' (FORMAT PARQUET);
+            , .{ values, x.type, file });
+            break :made file;
+        } else try std.fmt.allocPrint(names, "ci/fixtures/parquet/mixed_{s}.parquet", .{x.type});
+    }
+    defer for (stored, paths) |x, path| if (x.values != null) std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    _ = try duckdb(names, script.items);
+    var answered: usize = 0;
+    var differ: usize = 0;
+    for (stored, paths, 0..) |x, first, i| for (stored, paths, 0..) |y, second, j| {
+        if (i == j) continue;
+        for (shapes) |shape| for ([_][]const u8{ x.literal, y.literal }, 0..) |literal, l| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const c: Case = .{
+                .inputs = &.{ first, second },
+                .aggregate = try std.mem.replaceOwned(u8, scratch, shape.aggregate, "$", literal),
+                .group_by = shape.group_by,
+                .filter = if (shape.filter) |f| try std.mem.replaceOwned(u8, scratch, f, "$", literal) else null,
+            };
+            const reads_literal = !std.mem.eql(u8, c.aggregate, shape.aggregate) or
+                (c.filter != null and !std.mem.eql(u8, c.filter.?, shape.filter.?));
+            if (l == 1 and (!reads_literal or std.mem.eql(u8, x.literal, y.literal))) continue;
+            const req = try request(scratch, c);
+            const body = try std.json.Stringify.valueAlloc(scratch, req, .{});
+            const whole = try zpq.engine.fanout.parse(scratch, try t.invoke(t.ctx, scratch, 0, body));
+            const want = whole.object.get("agg");
+            answered += @intFromBool(want != null);
+            // Named files go to the workers unprepared; a pattern is prepared first.
+            const patterns = [_][]const u8{
+                try std.mem.concat(scratch, u8, &.{ first[0 .. first.len - 1], "*" }),
+                try std.mem.concat(scratch, u8, &.{ second[0 .. second.len - 1], "*" }),
+            };
+            var globbed = c;
+            globbed.inputs = &patterns;
+            for ([_]V{ req, try request(scratch, globbed) }) |sent| {
+                const got = zpq.engine.fanout.run(scratch, a, t, sent, .{ .workers = 2, .concurrency = 2 });
+                if (got) |out| {
+                    if (want) |w| if (same(try get(out, "agg"), w)) continue;
+                } else |_| if (want == null) continue;
+                differ += 1;
+                std.debug.print("{s}, {s}: {s} by {s} where {s}\none node {s}\nfan-out  {s}\n", .{
+                    x.type,                                                                                y.type,                                                                                                         c.aggregate, c.group_by orelse "-", c.filter orelse "-",
+                    try std.json.Stringify.valueAlloc(scratch, want orelse try get(whole, "reason"), .{}), if (got) |out| try std.json.Stringify.valueAlloc(scratch, try get(out, "agg"), .{}) else |err| @errorName(err),
+                });
+            }
+        };
+    };
+    try std.testing.expectEqual(0, differ);
+    // Not all of them refused.
+    try std.testing.expect(answered > 3000);
+}
+
 test "fanout parity: schema disagreement and plan version refusals before I/O" {
     var fixture: Fixture = undefined;
     try fixture.start();

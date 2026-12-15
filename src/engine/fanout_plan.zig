@@ -167,7 +167,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     if (declared.len == 0) return error.NoInputs;
     const metas = try column_types.settle(a, declared);
     const bound = (try bound_args.boundAggregate(a, &metas[0])).?;
-    const held: column_types.Reads = try .init(a, metadata.leafCount(&metas[0]), bound.calls, bound.keys, null);
+    const held: column_types.Reads = try .init(a, metadata.leafCount(&metas[0]), bound);
     try column_types.refuse(metas, held, opened.inputs, args.diag);
     // A worker settles the files it reads, which may all store a column as one type where the rest do not.
     const types_settled = try encodeColumnTypes(a, try column_types.changed(a, declared, metas, held));

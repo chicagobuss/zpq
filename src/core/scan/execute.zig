@@ -1384,7 +1384,7 @@ fn prepareAggregateWithMetas(
     const differ = metas.ptr != declared.ptr;
     if (differ or column_types.anyStored(metas)) {
         const leaves = metadata.leafCount(meta0);
-        const reads: column_types.Reads = try .init(arena, leaves, agg_calls, group_by_keys, filter_opt);
+        const reads: column_types.Reads = try .init(arena, leaves, bound);
         if (differ) try column_types.refuse(metas, reads, args.inputs, args.diag);
         // A chunk widens as the row-group scan decodes it; a union of stored dictionaries would mix two widths.
         if (column_types.widens(metas, reads)) {

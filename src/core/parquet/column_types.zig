@@ -143,7 +143,7 @@ pub fn changed(
     while (it.next()) |leaf| {
         if (leaf.index >= reads.values.len or !reads.values[leaf.index]) continue;
         for (declared) |*m| {
-            if (same(&m.schema.items[it.pos - 1], leaf.element)) continue;
+            if (sameType(&m.schema.items[it.pos - 1], leaf.element)) continue;
             try out.append(arena, .{ .column = leaf.index, .element = leaf.element.* });
             break;
         }
@@ -173,7 +173,7 @@ fn given(
         // Alone with it, a narrower unsigned type would settle at BIGINT.
         if (k == .int and own == .int and !k.int.signed and !own.int.signed and own.int.bits <= k.int.bits) continue;
         const both = settled(&.{ m.*, other }, leaf, at) orelse return error.SchemaMismatch;
-        if (!same(&both, &to)) return error.SchemaMismatch;
+        if (!sameType(&both, &to)) return error.SchemaMismatch;
     }
     return other.schema.items[at];
 }
@@ -312,6 +312,14 @@ fn same(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
         return a.type != .FIXED_LEN_BYTE_ARRAY or a.type_length == b.type_length;
     const y = decimal.kindFromSchema(b) orelse return true;
     return x.scale == y.scale and x.precision == y.precision and a.type_length == b.type_length;
+}
+
+/// `same`, or an integer or text that two writers spell apart: BIGINT is INT64 with an annotation or without.
+fn sameType(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
+    if (same(a, b)) return true;
+    const k = Kind.of(a);
+    return (k == .int or k == .bytes) and a.type == b.type and a.type_length == b.type_length and
+        std.meta.eql(k, Kind.of(b));
 }
 
 fn settled(metas: []const schema.FileMetaData, leaf: usize, at: usize) ?schema.SchemaElement {
@@ -500,25 +508,20 @@ pub const Reads = struct {
     any: []const bool,
     values: []const bool,
 
-    pub fn init(
-        arena: std.mem.Allocator,
-        leaves: usize,
-        calls: []const expr_agg.AggCall,
-        keys: ?[]const expr_ast.Expr,
-        filter: ?filter_ast.Filter,
-    ) !Reads {
+    /// `bound` is the whole bound aggregate: a column read only by the WHERE clause counts too.
+    pub fn init(arena: std.mem.Allocator, leaves: usize, bound: anytype) !Reads {
         const r: Marks = .{ .any = try arena.alloc(bool, leaves), .values = try arena.alloc(bool, leaves) };
         @memset(r.any, false);
         @memset(r.values, false);
-        for (calls) |call| {
+        for (bound.calls) |call| {
             if (call.arg) |e| if (call.func == .count and e == .col_ref) {
                 e.collectColumns(r.any);
             } else r.expr(e);
             if (call.arg2) |e| r.expr(e);
             if (call.where) |f| r.predicate(f);
         }
-        if (keys) |ks| for (ks) |k| r.expr(k);
-        if (filter) |f| r.predicate(f);
+        if (bound.keys) |ks| for (ks) |k| r.expr(k);
+        if (bound.filter) |f| r.predicate(f);
         return .{ .any = r.any, .values = r.values };
     }
 };
@@ -600,36 +603,41 @@ pub fn unconverted(
     return out;
 }
 
-/// What fan-out partials of a column can merge with, as a byte to compare. Workers open files of their own and answer
-/// in text: whole numbers merge exactly whatever the width, where any other type prints its values its own way. Types
-/// that differ are settled by a preparation, which reads every footer (`changed`).
-fn mergeClass(e: *const schema.SchemaElement) u8 {
+/// What fan-out partials of a column can merge with, as a byte to compare. Each worker binds the query to its own
+/// files, and an expression overflows, a filter compares and a value prints by the type it finds there. Types that
+/// differ are settled by a preparation, which reads every footer (`changed`). A join has none, so under one (`joined`)
+/// integers merge whatever their width, as whole numbers do.
+fn mergeClass(e: *const schema.SchemaElement, joined: bool) u8 {
     const k = Kind.of(e);
     return switch (k) {
-        .float => if (e.type == .FLOAT) 'f' else 'd',
+        .int => |i| if (joined) 0 else 10 + i.bits / 4 + @intFromBool(i.signed),
+        .unknown => if (joined) 0 else @backingInt(std.meta.activeTag(k)),
+        .float => if (e.type == .FLOAT) 'f' else if (e.type == .DOUBLE or joined) 'd' else 'h',
         // The old annotation alone is UTC by the format: `sameAnnotation` takes it for that.
         .time, .timestamp => |t| @as(u8, if (k == .time) 130 else 140) + 2 * @as(u8, @backingInt(t.unit)) +
             @intFromBool(t.utc orelse true),
-        .int, .unknown => 0, // an unknown type's column holds nothing to merge
         .bytes => |b| switch (b) {
             .text => 't',
             .blob => 'b',
             .uuid => 'x',
             .interval => 'y',
         },
-        .boolean, .decimal, .date, .int96 => @as(u8, @backingInt(std.meta.activeTag(k))),
+        .boolean, .decimal, .date, .int96 => @backingInt(std.meta.activeTag(k)),
     };
 }
 
-/// `base` with the types of the columns whose values the partials hold (`reads`, of the calls and keys alone), so that
-/// workers whose partials would merge two types as one answer different fingerprints.
-pub fn fingerprint(base: [16]u8, meta: *const schema.FileMetaData, reads: Reads) [16]u8 {
+/// `base` with the types of the columns whose values the query reads, so that workers whose partials would merge two
+/// types as one answer different fingerprints.
+pub fn fingerprint(base: [16]u8, meta: *const schema.FileMetaData, reads: Reads, joined: bool) [16]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(&base);
     var it: schema.LeafIterator = .init(meta.schema.items);
     while (it.next()) |leaf| if (leaf.index < reads.values.len and reads.values[leaf.index]) {
-        h.update(&.{mergeClass(leaf.element)});
-        if (decimal.kindFromSchema(leaf.element)) |k| h.update(std.mem.asBytes(&std.mem.nativeToLittle(i32, k.scale)));
+        h.update(&.{mergeClass(leaf.element, joined)});
+        if (decimal.kindFromSchema(leaf.element)) |k| {
+            const digits = [_]i32{ k.scale, if (joined) 0 else k.precision };
+            for (digits) |d| h.update(std.mem.asBytes(&std.mem.nativeToLittle(i32, d)));
+        }
     };
     return h.finalResult()[0..16].*;
 }
@@ -998,13 +1006,22 @@ test "column types: unlike types are refused by name, and fan-out partials diffe
     const of = struct {
         fn of(arena: std.mem.Allocator, b: [16]u8, c: Col, r: Reads) ![16]u8 {
             const m = try c.meta(arena);
-            return fingerprint(b, &m, r);
+            return fingerprint(b, &m, r, false);
         }
     }.of;
-    const whole = try of(a, base, .int32, reads);
-    try testing.expectEqual(whole, try of(a, base, .int64, reads));
-    try testing.expectEqual(whole, try of(a, base, .uint64(null), reads));
+    // Integers merge whatever their width only where no preparation can settle them.
+    const narrow = try Col.meta(.int32, a);
+    const wide = try Col.meta(.int64, a);
+    try testing.expectEqual(fingerprint(base, &narrow, reads, true), fingerprint(base, &wide, reads, true));
+    const spelled: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } } };
+    try testing.expectEqual(try of(a, base, .int64, reads), try of(a, base, spelled, reads));
     const apart = [_]Col{
+        .int32,
+        .int64,
+        .uint64(null),
+        .{ .physical = .INT32, .logical = .{ .UNKNOWN = .{} } },
+        .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } },
+        .{ .physical = .INT64, .logical = .{ .DECIMAL = .{ .precision = 18, .scale = 2 } } },
         .millis,
         .micros,
         .{ .physical = .FLOAT },
@@ -1015,7 +1032,6 @@ test "column types: unlike types are refused by name, and fan-out partials diffe
         .{ .physical = .INT64, .converted = .TIMESTAMP_MICROS },
     };
     for (apart, 0..) |x, i| {
-        try testing.expect(!std.meta.eql(whole, try of(a, base, x, reads)));
         for (apart, 0..) |y, j|
             try testing.expectEqual(i == j, std.meta.eql(try of(a, base, x, reads), try of(a, base, y, reads)));
     }
@@ -1071,6 +1087,14 @@ test "column types: files read apart settle at the types all the files did" {
         };
         for (bad) |b| try testing.expectError(error.SchemaMismatch, settleAs(a, &metas, &.{b}));
     };
+    // BIGINT as two writers spell it: nothing to send, and either spelling is the other's type.
+    const spelled: Col = .{ .physical = .INT64, .logical = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } } };
+    const metas = [_]schema.FileMetaData{ try Col.meta(.int64, a), try spelled.meta(a) };
+    try testing.expectEqual(0, (try changed(a, &metas, try settle(a, &metas), reads)).len);
+    for (metas, [_]usize{ 1, 0 }) |m, other| {
+        const sent: Settled = .{ .column = 0, .element = metas[other].schema.items[1] };
+        _ = try settleAs(a, &.{m}, &.{sent});
+    }
 }
 
 test "column types: a DECIMAL holds the digits of every file's DECIMALs and integers, up to 38" {

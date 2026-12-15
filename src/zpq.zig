@@ -21,6 +21,7 @@ pub const core = struct {
     pub const huge_pages = @import("core/huge_pages.zig");
     pub const memory = @import("core/memory.zig");
     pub const join_lookup = @import("core/join/lookup.zig");
+    pub const hash_join = @import("core/join/hash_join.zig");
     pub const filter = struct {
         pub const ast = @import("core/filter/ast.zig");
         pub const encoded = @import("core/filter/encoded.zig");

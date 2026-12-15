@@ -296,6 +296,15 @@ def fail_lines(text):
 
 def reason_of(msg):
     text = " ".join(msg.split())
+    # The check keeps 180 characters of a diagnostic. A scratch directory is named
+    # with a pid and a clock, so once that cut lands inside the message a longer
+    # name drops a character off the end. A message that fits entirely is stable
+    # after the path is replaced, and the words after the path stay.
+    if ".zpq-cte-" in msg and len(msg) >= 180:
+        text, n = re.subn(r"/(?:mnt/fast|home|tmp)/\S+", "<path>", text, count=1)
+        if n:
+            at = text.find("<path>")
+            text = text[:at + len("<path>")]
     text = re.sub(r"/mnt/fast/\S+", "<path>", text)
     text = re.sub(r"/home/\S+", "<path>", text)
     text = re.sub(r"'[^']*?/([A-Za-z0-9_]+)\.parquet'", r"\1", text)
@@ -384,6 +393,14 @@ def refusal_kind(sql, jobs, memory):
     return m.group(1) if m else f"exit {r.returncode}"
 
 
+def shown_reason(text):
+    """The check's reason, without the point label a one-case file always prints."""
+    line = next((ln for ln in text.splitlines() if ln.startswith("FAIL")), "no failure")
+    parts = line.split(None, 2)
+    reason = parts[2] if line.startswith("FAIL") and len(parts) == 3 else line
+    return re.sub(r"^point \d+: ", "", reason)
+
+
 def show_mutations(q, work):
     """Four copies of one answered file, each of which the check must reject."""
     src = os.path.join(work, f"{q['suite']}{q['n']:02d}_j1-out.parquet")
@@ -447,8 +464,7 @@ def show_mutations(q, work):
         cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
                "--work", os.path.join(base, "work-" + label), "--no-cache", "--cases", case_path]
         r = subprocess.run(cmd, capture_output=True, text=True)
-        line = next((ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("FAIL")), "no failure")
-        reason = line.split(None, 2)[2] if line.startswith("FAIL") and len(line.split(None, 2)) == 3 else line
+        reason = shown_reason(r.stdout + r.stderr)
         who = f"{q['suite']} {q['n']}"
         if label == "drop" and dup_src != src:
             stem = os.path.basename(dup_src)[: -len("-out.parquet")]
@@ -456,11 +472,11 @@ def show_mutations(q, work):
             if m:
                 who = f"{m.group(1)} {int(m.group(2))}"
         shown.append({"change": label, "query": who, "result": reason})
-        print(line)
+        print(reason)
     return shown
 
 
-def judge(planned):
+def judge(planned, ledger_path=LEDGER):
     work = os.path.join(OUT, "work")
     accept = {}
     accept_ord = {}
@@ -586,17 +602,52 @@ def judge(planned):
                 cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
                        "--work", os.path.join(base, "work-sum"), "--no-cache", "--cases", case_path]
                 r = subprocess.run(cmd, capture_output=True, text=True)
-                line = next((ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("FAIL")), "no failure")
-                reason = line.split(None, 2)[2] if line.startswith("FAIL") and len(line.split(None, 2)) == 3 else line
+                reason = shown_reason(r.stdout + r.stderr)
                 shown.append({"change": "sum", "query": "h 12", "result": reason})
-                print(line)
+                print(reason)
                 break
         ledger["shown"] = shown
-    with open(LEDGER, "w") as f:
+    os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
+    with open(ledger_path, "w") as f:
         json.dump(ledger, f, indent=2)
         f.write("\n")
-    print(f"ledger {LEDGER} wrong={len(wrong)} crash={len(crash)} check_exit={code}")
+    print(f"ledger {ledger_path} wrong={len(wrong)} crash={len(crash)} check_exit={code}")
     return 1 if wrong or crash else 0
+
+
+def query_result(entry):
+    if entry is None:
+        return "absent"
+    return " ".join(f"{key}={entry[key]}" for key in ("j1", "j16", "mem", "order") if key in entry)
+
+
+def report_ledger(old, new):
+    """Print each query whose recorded result changed."""
+    oldq = {(q["suite"], q["n"]): q for q in old.get("queries", [])}
+    newq = {(q["suite"], q["n"]): q for q in new.get("queries", [])}
+    for key in sorted(set(oldq) | set(newq), key=lambda item: (item[0], item[1])):
+        before, after = oldq.get(key), newq.get(key)
+        if before == after:
+            continue
+        print(f"{key[0]} {key[1]}")
+        print(f"  old {query_result(before)}")
+        print(f"  new {query_result(after)}")
+    old_shown = old.get("shown") or []
+    new_shown = new.get("shown") or []
+    for index in range(max(len(old_shown), len(new_shown))):
+        before = old_shown[index] if index < len(old_shown) else None
+        after = new_shown[index] if index < len(new_shown) else None
+        if before == after:
+            continue
+        sample = after or before
+        print(f"{sample.get('query', '?')} shown {sample.get('change', '?')}")
+        print(f"  old {before.get('result') if before else 'absent'}")
+        print(f"  new {after.get('result') if after else 'absent'}")
+    for key in ("scale", "memory", "duckdb"):
+        if old.get(key) != new.get(key):
+            print(key)
+            print(f"  old {old.get(key)}")
+            print(f"  new {new.get(key)}")
 
 
 def main():
@@ -619,7 +670,32 @@ def main():
             print(f"{len(bad)} queries do not bind", file=sys.stderr)
             return 1
         return judge(planned)
-    print("use: plan | verify | run", file=sys.stderr)
+    if cmd == "--check":
+        before = open(LEDGER, "rb").read()
+        rerun = os.path.join(OUT, "tpc_ledger.json")
+        planned = load_planned()
+        bad = verify(planned)
+        if bad:
+            print(f"{len(bad)} queries do not bind", file=sys.stderr)
+            return 1
+        try:
+            code = judge(planned, rerun) or 0
+            produced = open(rerun, "rb").read()
+        finally:
+            # A failed check must keep failing. Put the committed file back
+            # even when judge wrote it or raised before returning.
+            current = open(LEDGER, "rb").read() if os.path.exists(LEDGER) else b""
+            if current != before:
+                with open(LEDGER, "wb") as f:
+                    f.write(before)
+        if before != produced:
+            report_ledger(json.loads(before), json.loads(produced))
+            print(rerun)
+        if code or before != produced:
+            return 1
+        print("ledger identical")
+        return 0
+    print("use: plan | verify | run | --check", file=sys.stderr)
     return 2
 
 

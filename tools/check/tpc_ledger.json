@@ -405,9 +405,9 @@
       "n": 14,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path> AS avg_sa",
-      "j16": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path> AS avg_sa",
-      "mem": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path> AS avg_sa"
+      "j1": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path>",
+      "j16": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path>",
+      "mem": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path>"
     },
     {
       "suite": "ds",
@@ -545,9 +545,9 @@
       "n": 24,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path> AS ssales) is not suppo",
-      "j16": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path> AS ssales) is not suppo",
-      "mem": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path> AS ssales) is not suppo"
+      "j1": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path>",
+      "j16": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path>",
+      "mem": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path>"
     },
     {
       "suite": "ds",

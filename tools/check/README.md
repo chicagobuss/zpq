@@ -10,6 +10,8 @@ decimal means rounded half away from zero.
 zpq-check --cases tools/check/cases/agg.json [--cases ...] [--only ID] [--no-cache]
 ```
 
+A landing checks TPC-H and TPC-DS with `python3 tools/check/tpc_answers.py --check`, which exits 0 only when that rerun matches `tools/check/tpc_ledger.json` byte for byte.
+
 DuckDB runs with `-no-init`, `threads=1`, and only `TZ` (UTC unless set), `LC_ALL=C` and `PATH` in its
 environment. Answers are cached under `~/.cache/zpq-check/oracle`, keyed by that configuration, the DuckDB
 binary's hash, the SQL verbatim, and the absolute path and hash of every file a quoted literal (or quoted name) in it

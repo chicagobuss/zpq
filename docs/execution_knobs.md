@@ -22,8 +22,9 @@ ledger funds its live peak. Every other route keeps its query: `dense_fold`; `co
 dictionary-coded on any row group, with encoding stats or without, a join-published coded dictionary, or an integer the
 footers bound to fewer than 4,096 values), unless the dictionary holds more than one entry in eight rows, which codes
 nothing; `owner_groups`; the first-keys prefix of a bare `LIMIT`; and a count cut with aggregates beside the count, on
-keys no dictionary codes, with no filter, which computes them for the winning groups alone. The rule reads only the
-plan and the file footers. The memory check after it prices the fold for the workers that will
+keys no dictionary codes, with no filter, which computes them for the winning groups alone; and a filter that leaves
+fewer than one row in eight, whose survivors the incumbent groups alone. The rule reads only the plan and the file
+footers. The memory check after it prices the fold for the workers that will
 run and the host's L2, so close to the memory limit the route can differ with `-j` or the machine, and the answer does
 not. A DOUBLE or FLOAT sum or average is priced on one worker and a fixed cache size, so its route and digits are the
 same at every `-j`. `0`/`off` disables the fold and keeps those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`

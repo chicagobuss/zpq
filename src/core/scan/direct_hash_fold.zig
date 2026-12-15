@@ -17,7 +17,9 @@
 //!     query is the fold's;
 //!   - a bare LIMIT's first keys, and a scalar query: their own routes;
 //!   - a count cut with aggregates beside the count, on keys no dictionary codes, and no filter: the
-//!     sketch finds the winners and computes the payload for those groups alone.
+//!     sketch finds the winners and computes the payload for those groups alone;
+//!   - a filter that leaves fewer than one row in `rows_per_entry`: the incumbent groups the
+//!     survivors alone.
 //!   Every other incumbent (`owner_groups` included) keeps its query. The rule reads only the plan
 //!   and the footers, never a cache size or a worker count.
 //! - The fold also needs query-ledger headroom for worker tables, partitions, live partials, and the
@@ -3634,6 +3636,9 @@ const Incumbent = enum {
     /// An unfiltered count cut with aggregates beside the count: the sketch finds the winners and the payload is
     /// computed for those groups alone, where the fold computes it for every group.
     count_cut,
+    /// A filter that leaves fewer than one row in `rows_per_entry`: the incumbent groups the survivors alone, where the
+    /// fold decodes every row's key to find them.
+    few_rows,
     hash_group_by,
 };
 
@@ -3941,7 +3946,8 @@ pub fn selectForAuto(
     // plan makes of it.
     const codes_nothing = !coding.ranged and if (coding.entries) |n| n *| rows_per_entry > layout.rows else false;
     const coded = dec.join_coded_key or coding.ranged or (coding.rows > 0 and !codes_nothing);
-    const incumbent = classifyIncumbent(scan_plan, dense_active, coded, coding.rows == 0 and cutSparesPayload(calls, args.filtered()));
+    var incumbent = classifyIncumbent(scan_plan, dense_active, coded, coding.rows == 0 and cutSparesPayload(calls, args.filtered()));
+    if (incumbent == .hash_group_by and est_sel *| rows_per_entry < layout.rows) incumbent = .few_rows;
     dec.incumbent = incumbent;
     if (incumbent != .hash_group_by) {
         dec.reason = .incumbent_kept;
@@ -4609,6 +4615,8 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         reason: FoldDecline,
         footer: Footer = .plain,
         entries: u64 = 0,
+        /// The share of rows the filter passes, as the planner estimates it.
+        share: f64 = 1.0,
         /// The key's footer bounds span fewer values than the run codes by offset.
         narrow: bool = false,
     };
@@ -4640,6 +4648,10 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         .{ .reason = .generic_hash },
         .{ .strategy = .partitioned_hash, .reason = .generic_hash },
         .{ .strategy = .sketch, .filter = "k >= 0", .reason = .generic_hash },
+        // A filter that leaves under one row in eight keeps the incumbent, which groups the survivors alone.
+        .{ .filter = "k >= 0", .share = 0.1, .reason = .incumbent_kept },
+        .{ .strategy = .partitioned_hash, .filter = "k >= 0", .share = 0.1, .reason = .incumbent_kept },
+        .{ .filter = "k >= 0", .share = 0.2, .reason = .generic_hash },
         // A count cut with a payload beside the count keeps its sketch: the payload is computed for the winners alone.
         .{ .strategy = .sketch, .reason = .incumbent_kept },
         // Short of memory it stays with the incumbent.
@@ -4675,7 +4687,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
             args.filter = c.filter;
             var routed = sp;
             routed.dispatch.strategy = c.strategy;
-            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, calls, keys, &outputs, stat, 1.0, c.dense, 4);
+            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, calls, keys, &outputs, stat, c.share, c.dense, 4);
             try testing.expectEqual(c.reason, dec.reason);
             try testing.expectEqual(c.reason == .generic_hash, dec.use_direct);
             // Sampling draws on the ledger and gives every byte back.

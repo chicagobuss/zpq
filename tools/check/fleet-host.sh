@@ -16,12 +16,24 @@ timing)
     done
   fi
   for lock in "$HOME/.cache/zpq-bench.lock" "$@"; do
-    if [ -e "$lock" ] && command -v flock >/dev/null && ! flock -n "$lock" true; then echo "timing lock $lock"; fi
+    if [ -e "$lock" ] && command -v flock >/dev/null && ! flock -sn "$lock" true; then echo "timing lock $lock"; fi
   done
   if pgrep -f '[v]erify.py full|[D]tier=full' >/dev/null; then echo "a full gate is running"; fi
   exit 0 ;;
 check)
   par=$2 nice=$3 mem=$4
+  shift 4
+  # Keep a timing reservation from starting between the probe and the
+  # last query. The controller may already hold a shared lock.
+  if command -v flock >/dev/null; then
+    fd=5
+    for lock in "$HOME/.cache/zpq-bench.lock" "$@"; do
+      [ -e "$lock" ] || continue
+      eval "exec $fd<\"\$lock\"" || exit 1
+      flock -sn "$fd" || exit 1
+      fd=$((fd + 1))
+    done
+  fi
   [ "$par" -gt 0 ] 2>/dev/null || par=$(( $(getconf _NPROCESSORS_ONLN) / 2 ))
   [ "$par" -ge 1 ] || par=1
   [ "$par" -le 6 ] || par=6

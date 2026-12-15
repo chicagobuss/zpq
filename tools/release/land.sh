@@ -59,20 +59,7 @@ mkdir -p "$runner_cache"
 bash -s -- "$runner_dir" "$runner_cache" "$secs" "$unit" <<<"$start_systemd"
 started=true
 echo "started $unit for $ref at $sha"
-for _ in {1..60}; do
-  candidate=$(api "$base/api/v1/repos/$repo/actions/tasks" |
-    jq -r --arg sha "$sha" --arg ref "$ref" --arg workflow "$workflow" --arg event "$event" --argjson before "$before" '
-      [.workflow_runs[] | select(.run_number > $before and .head_sha == $sha and .head_branch == $ref
-         and .workflow_id == $workflow and .event == $event) | .run_number] | max // empty')
-  if [[ -n $candidate ]]; then
-    view "$candidate" | jq -e --arg sha "$sha" '.state.run.commit.link | endswith($sha)' >/dev/null
-    run=$candidate
-    break
-  fi
-  sleep 3
-done
-[[ -n $run ]] || { echo "land: no fresh $workflow run for $ref at $sha" >&2; exit 1; }
-echo "run $base/$repo/actions/runs/$run"
+find_run
 rc=0
 wait_run || rc=1
 stop_runners
@@ -100,12 +87,7 @@ fi
 [[ $(git rev-parse HEAD) == "$sha" ]] || exit 1
 # The fleet's Python belongs to this runner. A checkout may have a
 # symlink to a contributor's venv, which fixtures.sh would update.
-export PYTHON=$runner_cache/fleet-venv/bin/python
-if [[ ! -x $PYTHON ]]; then
-  timeout 120 uv venv -q "$runner_cache/fleet-venv"
-fi
-timeout 300 uv pip install -q -p "$PYTHON" -r tools/check/requirements.txt
-timeout 600 bash tools/check/fixtures.sh
+fleet_fixtures
 timeout 3600 bash tools/check/fleet.sh --inventory "$fleet_inventory" --landing "${release[@]}" ||
   { echo "FAIL fleet $sha"; exit 1; }
 jq -e --arg sha "$sha" '.sha == $sha' zig-out/receipts/fleet.json >/dev/null

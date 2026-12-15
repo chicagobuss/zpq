@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by preflight.sh and land.sh. The caller supplies stop_runners, workflow and unit.
+# Sourced by preflight.sh, land.sh and nightly.sh. The caller supplies stop_runners, workflow and unit.
 set +x
 run= done=false
 config=${ZPQ_PREFLIGHT_CONFIG:-$HOME/.config/zpq/preflight.json}
@@ -44,7 +44,7 @@ web_login() {  # The run and job views (and cancel) are web-only on Forgejo 9; t
   csrf=$(web "$base/$repo/actions" | grep -oP "csrfToken: '\K[^']+") || { echo "preflight: web login failed" >&2; return 1; }
 }
 view() { web -X POST -H "X-Csrf-Token: $csrf" -H 'Content-Type: application/json' -d '{"logCursors":[]}' \
-  "$base/$repo/actions/runs/$1/jobs/0"; }
+  "$base/$repo/actions/runs/$1/jobs/${2:-0}"; }
 latest_run() { web "$base/$repo/actions?workflow=$workflow" | { grep -oP "/$repo/actions/runs/\K\d+" || echo 0; } | sort -n | tail -1; }
 
 start_systemd='set -eu
@@ -53,7 +53,7 @@ if systemctl --user is-active -q "$unit"; then echo "$unit is already active: an
 systemctl --user reset-failed "$unit" 2>/dev/null || true
 systemd-run --user -q --collect --unit="$unit" --working-directory="$dir" -p RuntimeMaxSec="$secs" \
   -p MemoryMax=2G -p TimeoutStopSec=90 --setenv=XDG_CACHE_HOME="$cache" \
-  "$dir/bin/forgejo-runner" --config "$dir/config.yml" daemon'
+  "${@:5}" "$dir/bin/forgejo-runner" --config "$dir/config.yml" daemon'
 stop_systemd='unit=$1
 systemctl --user stop "$unit" 2>/dev/null || true
 systemctl --user reset-failed "$unit" 2>/dev/null || true'
@@ -114,4 +114,30 @@ wait_run() {
   report 1
   echo "run $run: ${status% done} in $((wall / 60))m$((wall % 60))s wall ($base/$repo/actions/runs/$run)"
   [[ $status == "success done" ]]
+}
+
+find_run() {
+  for _ in {1..60}; do
+    candidate=$(api "$base/api/v1/repos/$repo/actions/tasks" |
+      jq -r --arg sha "$sha" --arg ref "$ref" --arg workflow "$workflow" --arg event "$event" --argjson before "$before" '
+        [.workflow_runs[] | select(.run_number > $before and .head_sha == $sha and .head_branch == $ref
+           and .workflow_id == $workflow and .event == $event) | .run_number] | max // empty')
+    if [[ -n $candidate ]]; then
+      view "$candidate" | jq -e --arg sha "$sha" '.state.run.commit.link | endswith($sha)' >/dev/null
+      run=$candidate
+      break
+    fi
+    sleep 3
+  done
+  [[ -n $run ]] || { echo "no fresh $workflow run for $ref at $sha" >&2; exit 1; }
+  echo "run $base/$repo/actions/runs/$run"
+}
+
+fleet_fixtures() {
+  export PYTHON=$runner_cache/fleet-venv/bin/python
+  if [[ ! -x $PYTHON ]]; then
+    timeout 120 uv venv -q "$runner_cache/fleet-venv"
+  fi
+  timeout 300 uv pip install -q -p "$PYTHON" -r tools/check/requirements.txt
+  timeout 600 bash tools/check/fixtures.sh
 }

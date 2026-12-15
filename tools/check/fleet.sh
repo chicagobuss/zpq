@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The fleet: each push's architecture check, pipelined; with --full, also the full tier's shards.
 #
-#   tools/check/fleet.sh [--host H]... [--landing] [--release] [--full] [--inventory FILE]
+#   tools/check/fleet.sh [--host H]... [--landing] [--sweep] [--release] [--full] [--inventory FILE]
 #
 # The inventory (ZPQ_FLEET, default ~/.config/zpq/fleet.json; tools/check/fleet.example.json shows every key) names
 # the hosts, each target's builders, the o11y feed and the timing locks. This repo names no machines.
@@ -18,10 +18,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 inventory=${ZPQ_FLEET:-${XDG_CONFIG_HOME:-$HOME/.config}/zpq/fleet.json}
-hosts=() release=0 full=0 landing=0
+hosts=() release=0 full=0 landing=0 sweep=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --host) hosts+=("$2"); shift 2 ;;
+    --sweep) sweep=1; landing=1; shift ;;
     --release) release=1; shift ;;
     --landing) landing=1; shift ;;
     --full) full=1; shift ;;
@@ -196,7 +197,7 @@ chk=$PWD/$ref/zig-out/bin/zpq-check
 # From the hosts' own layout (common/), so every path a diagnostic names is the same here and there.
 # The landing mini matrix is identical on all hosts. The unfiltered
 # fleet command and release checks keep the complete non-ClickBench set.
-if ((landing && !release)); then
+if ((landing && !release && !sweep)); then
   printf 'tools/check/cases/%s.json\n' agg agg_wide_sum avg_decimal cli_formats direct_hash_fold \
     double_accuracy exact_boundaries joins keyed_k0 ordered_parts sql_windows sql_grouping_sets \
     sql_aggs sql_casts sql_columns sql_scalar union_schema union_null writer_wire > "$W/cases"
@@ -259,7 +260,7 @@ check() {  # host: ship its bundle, run, fetch its manifest, compare it with the
     ssh "$h" "mkdir -p $d/common $d/zig-out" || return 1
     rsync -a --delete "$W/common/" "$h:$d/common/" && rsync -a --delete "$W/bundle/$t/zig-out/" "$h:$d/zig-out/" || return 1
     ssh "$h" "cd $d && sh common/tools/check/fleet-host.sh check $(field "$h" threads 0) $(field "$h" nice 10) \
-      '$(field "$h" memory_max "")'" || return 1
+      '$(field "$h" memory_max "")' $timing_locks" || return 1
     rsync -a --exclude=evidence "$h:$d/out/" "$W/hosts/$h/" || return 1
     [[ ! -e $W/hosts/$h/failed ]] || { echo "runs failed on $h: $(tr '\n' ' ' < "$W/hosts/$h/failed")"; return 1; }
     LC_ALL=C sort "$W/hosts/$h"/*.txt > "$R/answers-$h.txt"

@@ -29,6 +29,7 @@ pub const Error = error{
     JoinResidualNotSupported,
     AmbiguousJoinColumn,
     JoinColumnNeedsAlias,
+    JoinNestedColumn,
     UsingJoinNotSupported,
     ExistsSubquery,
     LeftJoinOn,
@@ -55,10 +56,11 @@ pub const Plan = struct {
     build_columns: []const []const u8,
     /// The names those go by in the probe query, when any is not its own (`publishedName`); else empty.
     build_columns_as: []const []const u8 = &.{},
-    /// Every IN of the probe's and the builds' queries is one a reduction wrote (`reduce`): an INNER edge whose keys
-    /// must be unique, as any INNER join's are, though no column of its table is read. A query that reduced holds no IN
-    /// of its own (its table count would not match).
+    /// This SEMI join is an IN `reduce` wrote (`Tables.reduced_mark`): an INNER edge whose keys must be unique, as any
+    /// INNER join's are, though no column of its table is read.
     reduced: bool = false,
+    /// How many INs `reduce` wrote into this plan's SQL. Each must come back as a plan with `reduced` set.
+    reduced_written: usize = 0,
     /// The join itself is a NOT EXISTS (`Exists`), not a NOT IN.
     not_exists: bool = false,
     /// The query's (other) NOT EXISTS conditions on the probe, and on the main build.
@@ -121,7 +123,18 @@ pub const Tables = struct {
     /// The FROM is as the query wrote it, so a table without an alias goes by its file's name. False for the binder's
     /// own text (a probe query, a build's filter), whose FROM has lost the alias the query gave it.
     user_from: bool = true,
+    /// The alias `reduce` gives the key of an IN it writes, by which `planSemi` tells it from one the query wrote: a
+    /// name the query spells nowhere (`reducedMark`).
+    reduced_mark: []const u8 = "__zpq_reduced_in",
 };
+
+/// `Tables.reduced_mark` for the query `sql`.
+pub fn reducedMark(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    try name.appendSlice(a, "__zpq_reduced_in");
+    while (std.ascii.findIgnoreCase(sql, name.items) != null) try name.append(a, '_');
+    return name.items;
+}
 
 fn stripQuotes(s: []const u8) []const u8 {
     if (s.len >= 2 and (s[0] == '\'' or s[0] == '"') and s[s.len - 1] == s[0]) return s[1 .. s.len - 1];
@@ -424,6 +437,7 @@ fn lowerExists(a: std.mem.Allocator, root: *c.LpNode) Error![]const Lowered {
             try kept.append(a, n);
             continue;
         }
+        try refuseNested(n);
         const sub_node: *c.LpNode = exists.u.exists.select orelse return error.ExistsSubquery;
         if (sub_node.kind != c.LP_STMT_SELECT) return error.ExistsSubquery;
         const sub = &sub_node.u.select;
@@ -654,7 +668,7 @@ fn create(a: std.mem.Allocator, kind: c_uint) !*c.LpNode {
 /// and otherwise read only by its own conjuncts, is a SEMI join of that other table, `x.m IN (SELECT l.k FROM l WHERE
 /// ...)`. Rewrites `sel.where` in place (the other conjuncts and the IN) and returns the position in `s.tables` of the
 /// table it took out, or null when no table reduces. `keep`, the probe-to-be, never reduces.
-fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts: []*c.LpNode, s: Sides, root: *c.LpNode, keep: usize, lowered: []const Lowered) Error!?usize {
+fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts: []*c.LpNode, s: Sides, root: *c.LpNode, keep: usize, lowered: []const Lowered, mark: []const u8) Error!?usize {
     var outside: u64 = 0;
     for (try columnRefs(root, a)) |ref| if (try s.at(ref)) |i| {
         outside |= @as(u64, 1) << @intCast(i);
@@ -687,9 +701,10 @@ fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts:
         const eq = (try keyEquality(s, conjuncts[key.?])).?;
         const l_ref = if (eq.l == l) eq.l_ref else eq.x_ref;
         const x_ref = if (eq.l == l) eq.x_ref else eq.l_ref;
-        // SELECT l.k FROM l WHERE <l's own conjuncts>
+        // SELECT l.k AS <mark> FROM l WHERE <l's own conjuncts>
         const rc = try create(a, c.LP_RESULT_COLUMN);
         rc.u.result_column.expr = l_ref;
+        rc.u.result_column.alias = (try a.dupeSentinel(u8, mark, 0)).ptr;
         const items = try a.alloc([*c]c.LpNode, 1);
         items[0] = rc;
         const sub = try create(a, c.LP_STMT_SELECT);
@@ -865,11 +880,28 @@ fn lowerUsing(a: std.mem.Allocator, root: *c.LpNode, t: Tables) Error!void {
     };
 }
 
+/// Refuses a three-part name (`d.s.v`: a struct's field by its table) anywhere in `root`, its subqueries and ONs too. The
+/// binder tells columns apart by their last part alone, so `d.s.v` would read as `d.v`.
+fn refuseNested(root: *c.LpNode) Error!void {
+    const Visit = struct {
+        fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
+            const found: *bool = @ptrCast(@alignCast(v.*.user_data));
+            if (node.*.kind == c.LP_EXPR_COLUMN_REF and node.*.u.column_ref.schema != null) found.* = true;
+            return 0;
+        }
+    };
+    var found = false;
+    var visitor: c.LpVisitor = .{ .user_data = &found, .enter = Visit.enter, .leave = null };
+    if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
+    if (found) return error.JoinNestedColumn;
+}
+
 /// Split `sql` into the probe query and the build specs: one build for a two-table join or an IN, one per dimension for
 /// a star (each joined to the probe by one key equality), after every filter-only table is reduced to an IN.
 pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     const p = try parse(sql);
     defer p.deinit();
+    try refuseNested(p.root);
     const lowered = try lowerExists(a, p.root);
     try lowerUsing(a, p.root, t);
     const sel = &p.root.u.select;
@@ -887,7 +919,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     // The tables still in play, by original index; filter-only ones reduce to INs one at a time.
     var live: std.ArrayList(usize) = .empty;
     for (0..list.items.len) |i| try live.append(a, i);
-    var reduced = false;
+    var reduced_written: usize = 0;
     // An OR whose every branch holds one key equality joins by it (`hoistOrs`): the WHERE then holds the equality,
     // each table's own conditions the branches imply, and the rest of the OR as a condition across tables.
     {
@@ -916,9 +948,9 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     while (live.items.len > 2) {
         const sides: Sides = .{ .t = t, .tables = live.items, .aliases = aliases };
         const keep = std.mem.indexOfScalar(usize, live.items, center).?;
-        const out = try reduce(a, sel, list.items, conjuncts.items, sides, p.root, keep, lowered) orelse break;
+        const out = try reduce(a, sel, list.items, conjuncts.items, sides, p.root, keep, lowered, t.reduced_mark) orelse break;
         _ = live.orderedRemove(out);
-        reduced = true;
+        reduced_written += 1;
         conjuncts.clearRetainingCapacity();
         try flatten(sel.where, &conjuncts, a);
     }
@@ -1147,7 +1179,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
         .build_columns = columns[main].items,
         .build_columns_as = tree.columnsAs(main),
         .build_dims = try tree.children(a, main),
-        .reduced = reduced,
+        .reduced_written = reduced_written,
         .semis = semis[probe].items,
         .build_semis = semis[main].items,
         .dims = dims.items,
@@ -1266,6 +1298,7 @@ fn planSemi(a: std.mem.Allocator, p: Parsed, sel: anytype, from: *c.LpNode, t: T
     var build_key: []const u8 = "";
     var fk_more: []const []const u8 = &.{};
     var build_key_more: []const []const u8 = &.{};
+    var reduced = false;
     var rest = lowered;
     if (semi == null) {
         fk = try columnOf(a, lowered[0].fks[0]);
@@ -1287,6 +1320,8 @@ fn planSemi(a: std.mem.Allocator, p: Parsed, sel: anytype, from: *c.LpNode, t: T
             const rc = sub.result_columns.items[0] orelse return error.UnsupportedJoin;
             const e = rc.*.u.result_column.expr orelse return error.UnsupportedJoin;
             if (e.*.kind != c.LP_EXPR_COLUMN_REF) return error.JoinKeyNotFound;
+            reduced = std.mem.eql(u8, span(rc.*.u.result_column.alias), t.reduced_mark);
+            if (reduced and semi.?.anti) return error.UnsupportedJoin;
             // The FK is the outer table's, by its qualifier when it has one.
             if (!qualifies(outer_name, n.u.in.expr)) return error.UnsupportedJoin;
             // Every name the subquery reads is its own table's: a qualifier naming another table, or a name only the
@@ -1332,6 +1367,7 @@ fn planSemi(a: std.mem.Allocator, p: Parsed, sel: anytype, from: *c.LpNode, t: T
         .build_columns = &.{},
         .fk_more = fk_more,
         .build_key_more = build_key_more,
+        .reduced = reduced,
         .not_exists = semi == null and lowered[0].anti,
         .semis = semis,
     };
@@ -1884,4 +1920,54 @@ test "bounded two-table RIGHT [OUTER] JOIN ... ON normalizes to the LEFT executo
     var rooted = t2;
     rooted.root = 0;
     try std.testing.expectError(error.UnsupportedJoin, plan(a, "SELECT count(*) AS n FROM 'd.parquet' d RIGHT JOIN 'f.parquet' f ON d.pk = f.fk", rooted));
+}
+
+test "a reduction's IN is told from the query's own by its alias, and a marked NOT IN refuses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Cols = struct {
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            const of = [_][]const []const u8{ &.{ "fk1", "fk2", "amt" }, &.{ "pk1", "bval" }, &.{ "pk2", "cval" } };
+            for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+            return false;
+        }
+        /// The tables of a query of `f` and `c` alone.
+        fn semi(ctx: *const anyopaque, table: usize, name: []const u8) bool {
+            return has(ctx, table * 2, name);
+        }
+    };
+    const t3: Tables = .{ .paths = &.{ "f.parquet", "b.parquet", "c.parquet" }, .has = Cols.has, .rows = &.{ 1000, 100, 50 }, .ctx = undefined };
+    const one = try plan(a, "SELECT b.bval, sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b, 'c.parquet' c WHERE f.fk1 = b.pk1 AND f.fk2 = c.pk2 AND c.cval > 2 GROUP BY b.bval", t3);
+    try std.testing.expectEqual(@as(usize, 1), one.reduced_written);
+    const t2: Tables = .{ .paths = &.{ "f.parquet", "c.parquet" }, .has = Cols.semi, .rows = &.{ 1000, 50 }, .ctx = undefined, .user_from = false };
+    try std.testing.expect((try plan(a, try a.dupeSentinel(u8, one.probe_sql, 0), t2)).reduced);
+    try std.testing.expect(!(try plan(a, "SELECT count(*) AS n FROM 'f.parquet' WHERE fk2 IN (SELECT pk2 FROM 'c.parquet')", t2)).reduced);
+    try std.testing.expectError(error.UnsupportedJoin, plan(a, "SELECT count(*) AS n FROM 'f.parquet' WHERE fk2 NOT IN (SELECT pk2 AS __zpq_reduced_in FROM 'c.parquet')", t2));
+    // The mark is never a name the query spells, whatever its case.
+    try std.testing.expectEqualStrings("__zpq_reduced_in__", try reducedMark(a, "SELECT k AS __ZPQ_reduced_in_"));
+}
+
+test "a join refuses a three-part name wherever the query has one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Any = struct {
+        fn has(_: *const anyopaque, _: usize, _: []const u8) bool {
+            return true;
+        }
+    };
+    const t: Tables = .{ .paths = &.{ "f.parquet", "d.parquet" }, .has = Any.has, .rows = &.{ 1000, 10 }, .ctx = undefined };
+    inline for (.{
+        "SELECT sum(d.d.v) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.x = d.k",
+        "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.x = d.k AND d.d.v = 1",
+        "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.x = d.\"d\".\"k\"",
+        "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.x = d.k AND d.d.v = 1",
+        "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.x = d.k GROUP BY f.x HAVING max(d.d.v) > 1",
+        "SELECT f.x AS x, count(*) AS n FROM 'f.parquet' f, 'd.parquet' d WHERE f.x = d.k GROUP BY f.x ORDER BY f.f.x",
+        "SELECT count(*) AS n FROM 'f.parquet' f WHERE f.f.x IN (SELECT k FROM 'd.parquet')",
+        "SELECT count(*) AS n FROM 'f.parquet' f WHERE f.x IN (SELECT d.d.k FROM 'd.parquet' d)",
+        "SELECT count(*) AS n FROM 'f.parquet' f WHERE f.x NOT IN (SELECT d.k FROM 'd.parquet' d WHERE d.d.v = 1)",
+        "SELECT count(*) AS n FROM 'f.parquet' f WHERE NOT EXISTS (SELECT 1 FROM 'd.parquet' d WHERE d.k = f.x AND d.d.v = 1)",
+    }) |sql| try std.testing.expectError(error.JoinNestedColumn, plan(a, sql, t));
 }

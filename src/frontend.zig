@@ -500,6 +500,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
                 "  name the item with AS\n",
             .{},
         ),
+        error.JoinNestedColumn => diagnosticPrint(
+            "zpq query: a join or an IN (SELECT ...) does not read a struct's field by a three-part name (t.s.v) in this release\n",
+            .{},
+        ),
         error.JoinRowsFloat => diagnosticPrint(
             "zpq query: the rows of a join do not show a FLOAT or DOUBLE column in this release ({s}):\n" ++
                 "  that needs rows grouped by a float's exact bits. Aggregate it, CAST it to a DECIMAL, or leave it out\n",

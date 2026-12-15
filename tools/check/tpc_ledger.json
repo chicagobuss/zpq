@@ -661,9 +661,10 @@
       "n": 33,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -931,9 +932,10 @@
       "n": 56,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+      "j1": "answered",
+      "rows": 37,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -968,9 +970,10 @@
       "n": 60,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",

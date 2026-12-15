@@ -883,9 +883,12 @@ pub fn parseSqlJoinPlanRoot(
     const markers = report.markers;
     const z = try allocator.dupeSentinel(u8, folded, 0);
     const paths = (try sql_join.tablesAdmit(allocator, z, admit)) orelse return null;
-    const first = try resolveJoin(allocator, z, paths, schemas, markers, false, root_path, true);
+    var tracker: ReducedTracker = .{ .mark = try sql_join.reducedMark(allocator, z) };
+    const first = try resolveJoin(allocator, z, paths, schemas, markers, &tracker, root_path, true);
     // A probe query that still holds `IN (SELECT ...)` semi-joins the probe itself, beside its NOT EXISTS joins.
-    const peeled = try peelSemis(allocator, first.probe_sql, schemas, markers, first.reduced);
+    const peeled = try peelSemis(allocator, first.probe_sql, schemas, markers, &tracker);
+    // An IN a reduction wrote that did not come back marked would join without its check for repeated keys.
+    if (tracker.read != tracker.written) return error.UnsupportedJoin;
     var pq = try parseFolded(true, allocator, peeled.rest, markers, null, true);
     const q = try allocator.create(syntax.Query);
     q.* = pq.syntax.?.*;
@@ -895,6 +898,13 @@ pub fn parseSqlJoinPlanRoot(
     return pq;
 }
 
+/// The INs `sql_join.reduce` wrote for one query, by the alias that marks them, and those read back as SEMI joins.
+const ReducedTracker = struct {
+    mark: []const u8,
+    written: usize = 0,
+    read: usize = 0,
+};
+
 const Resolved = struct {
     kind: syntax.JoinKind,
     fk: []const u8,
@@ -902,7 +912,7 @@ const Resolved = struct {
     build: syntax.Build,
     dims: []const syntax.Dim,
     probe_sql: []const u8,
-    /// Its INs are reductions' (`sql_join.Plan.reduced`): their builds' keys must be unique.
+    /// The join is an IN a reduction wrote (`sql_join.Plan.reduced`): its build's keys must be unique.
     reduced: bool,
     not_exists: bool,
     /// The probe's NOT EXISTS joins (`sql_join.Plan.semis`).
@@ -931,9 +941,8 @@ const Owners = struct {
     }
 };
 
-/// `unique_ins`: the query this one came out of reduced, so every IN in it is a reduction's too. `user_from`: `sql` is
-/// the query as written, not a piece the binder unparsed (`sql_join.Tables.user_from`).
-fn resolveJoin(a: std.mem.Allocator, sql: [:0]const u8, paths: []const []const u8, outer: Schemas, markers: literals.Markers, unique_ins: bool, root_path: ?[]const u8, user_from: bool) anyerror!Resolved {
+/// `user_from`: `sql` is the query as written, not a piece the binder unparsed (`sql_join.Tables.user_from`).
+fn resolveJoin(a: std.mem.Allocator, sql: [:0]const u8, paths: []const []const u8, outer: Schemas, markers: literals.Markers, tracker: *ReducedTracker, root_path: ?[]const u8, user_from: bool) anyerror!Resolved {
     // A subquery (`IN (SELECT ...)`, a snowflake hop) is one more turn of the cycle through `peelSemis` and `resolveBuild`.
     // The parser's stack bounds how many the query can nest; this counts them, and holds them to the thread's stack too.
     const guard = outer.guard orelse stack_guard.Guard.start();
@@ -958,30 +967,30 @@ fn resolveJoin(a: std.mem.Allocator, sql: [:0]const u8, paths: []const []const u
         };
         if (root == null) return error.UnsupportedJoin;
     }
-    const p = try sql_join.plan(a, sql, .{ .paths = paths, .has = Owners.has, .same_key = Owners.sameKey, .rows = rows, .ctx = &owners, .root = root, .user_from = user_from });
-    const unique = unique_ins or p.reduced;
-    const dims = try resolveDims(a, p.dims, schemas, markers, unique);
+    const p = try sql_join.plan(a, sql, .{ .paths = paths, .has = Owners.has, .same_key = Owners.sameKey, .rows = rows, .ctx = &owners, .root = root, .user_from = user_from, .reduced_mark = tracker.mark });
+    tracker.written += p.reduced_written;
+    const dims = try resolveDims(a, p.dims, schemas, markers, tracker);
     return .{
         .kind = switch (p.kind) {
             inline else => |k| @field(syntax.JoinKind, @tagName(k)),
         },
         .fk = p.fk,
         .fk_more = p.fk_more,
-        .build = try resolveBuild(a, p.build_path, p.build_key, p.build_key_more, p.build_columns, p.build_columns_as, p.build_where, p.build_dims, p.build_semis, schemas, markers, unique),
+        .build = try resolveBuild(a, p.build_path, p.build_key, p.build_key_more, p.build_columns, p.build_columns_as, p.build_where, p.build_dims, p.build_semis, schemas, markers, tracker),
         .dims = dims,
         .probe_sql = p.probe_sql,
-        .reduced = unique,
+        .reduced = p.reduced,
         .not_exists = p.not_exists,
-        .semis = try resolveExists(a, p.semis, schemas, markers),
+        .semis = try resolveExists(a, p.semis, schemas, markers, tracker),
     };
 }
 
-fn resolveDims(a: std.mem.Allocator, plan_dims: []const sql_join.Dim, schemas: Schemas, markers: literals.Markers, unique: bool) anyerror![]const syntax.Dim {
+fn resolveDims(a: std.mem.Allocator, plan_dims: []const sql_join.Dim, schemas: Schemas, markers: literals.Markers, tracker: *ReducedTracker) anyerror![]const syntax.Dim {
     const dims = try a.alloc(syntax.Dim, plan_dims.len);
     for (plan_dims, dims) |d, *out| out.* = .{
         .fk = d.fk,
         .fk_more = d.fk_more,
-        .build = try resolveBuild(a, d.path, d.key, d.key_more, d.columns, d.columns_as, d.where, d.dims, d.semis, schemas, markers, unique),
+        .build = try resolveBuild(a, d.path, d.key, d.key_more, d.columns, d.columns_as, d.where, d.dims, d.semis, schemas, markers, tracker),
         .left = d.left,
     };
     return dims;
@@ -989,13 +998,13 @@ fn resolveDims(a: std.mem.Allocator, plan_dims: []const sql_join.Dim, schemas: S
 
 /// One build: its own conjuncts, the SEMI joins the binder reduced onto it (tables of a chain) after its NOT EXISTS
 /// joins, and a snowflake's tables under it.
-fn resolveBuild(a: std.mem.Allocator, path: []const u8, key: []const u8, key_more: []const []const u8, columns: []const []const u8, columns_as: []const []const u8, where: ?[]const u8, plan_dims: []const sql_join.Dim, not_exists: []const sql_join.Exists, schemas: Schemas, markers: literals.Markers, unique: bool) anyerror!syntax.Build {
+fn resolveBuild(a: std.mem.Allocator, path: []const u8, key: []const u8, key_more: []const []const u8, columns: []const []const u8, columns_as: []const []const u8, where: ?[]const u8, plan_dims: []const sql_join.Dim, not_exists: []const sql_join.Exists, schemas: Schemas, markers: literals.Markers, tracker: *ReducedTracker) anyerror!syntax.Build {
     if (std.mem.indexOfScalar(u8, path, '*') != null) return error.JoinMultiFileBuild;
-    var build: syntax.Build = .{ .path = path, .key = key, .key_more = key_more, .columns = columns, .columns_as = columns_as, .dims = try resolveDims(a, plan_dims, schemas, markers, unique) };
-    build.semis = try resolveExists(a, not_exists, schemas, markers);
+    var build: syntax.Build = .{ .path = path, .key = key, .key_more = key_more, .columns = columns, .columns_as = columns_as, .dims = try resolveDims(a, plan_dims, schemas, markers, tracker) };
+    build.semis = try resolveExists(a, not_exists, schemas, markers, tracker);
     const w = where orelse return build;
     const text = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE {s}", .{ path, w });
-    const peeled = try peelSemis(a, text, schemas, markers, unique);
+    const peeled = try peelSemis(a, text, schemas, markers, tracker);
     build.semis = try std.mem.concat(a, syntax.Semi, &.{ build.semis, peeled.semis });
     build.filter = (try parseFolded(true, a, peeled.rest, markers, null, false)).syntax.?.filter;
     return build;
@@ -1003,12 +1012,12 @@ fn resolveBuild(a: std.mem.Allocator, path: []const u8, key: []const u8, key_mor
 
 /// The EXISTS joins of one table that the plan carries: a NOT EXISTS is an ANTI join whose NULLs match nothing, an
 /// EXISTS by a composite key a SEMI join. Their conditions are the query's own, so an IN among them is no reduction's.
-fn resolveExists(a: std.mem.Allocator, plan_semis: []const sql_join.Exists, schemas: Schemas, markers: literals.Markers) anyerror![]const syntax.Semi {
+fn resolveExists(a: std.mem.Allocator, plan_semis: []const sql_join.Exists, schemas: Schemas, markers: literals.Markers, tracker: *ReducedTracker) anyerror![]const syntax.Semi {
     const semis = try a.alloc(syntax.Semi, plan_semis.len);
     for (plan_semis, semis) |x, *out| out.* = .{
         .fk = x.fk,
         .fk_more = x.fk_more,
-        .build = try resolveBuild(a, x.path, x.key, x.key_more, &.{}, &.{}, x.where, &.{}, &.{}, schemas, markers, false),
+        .build = try resolveBuild(a, x.path, x.key, x.key_more, &.{}, &.{}, x.where, &.{}, &.{}, schemas, markers, tracker),
         .anti = x.anti,
         .not_exists = x.anti,
     };
@@ -1017,15 +1026,16 @@ fn resolveExists(a: std.mem.Allocator, plan_semis: []const sql_join.Exists, sche
 
 /// Every `IN (SELECT ...)` and `NOT IN (SELECT ...)` of `sql`, as SEMI and ANTI joins of its table, and the query left
 /// once they are out.
-fn peelSemis(a: std.mem.Allocator, sql: []const u8, schemas: Schemas, markers: literals.Markers, unique: bool) !struct { semis: []const syntax.Semi, rest: []const u8 } {
+fn peelSemis(a: std.mem.Allocator, sql: []const u8, schemas: Schemas, markers: literals.Markers, tracker: *ReducedTracker) !struct { semis: []const syntax.Semi, rest: []const u8 } {
     var rest = sql;
     var semis: std.ArrayList(syntax.Semi) = .empty;
     while (true) {
         const z = try a.dupeSentinel(u8, rest, 0);
         const inner = (try sql_join.tables(a, z)) orelse break;
-        const r = try resolveJoin(a, z, inner, schemas, markers, unique, null, false);
+        const r = try resolveJoin(a, z, inner, schemas, markers, tracker, null, false);
         const anti = r.kind == .anti;
-        try semis.append(a, .{ .fk = r.fk, .fk_more = r.fk_more, .build = r.build, .unique = unique and !anti, .anti = anti, .not_exists = r.not_exists });
+        if (r.reduced) tracker.read += 1;
+        try semis.append(a, .{ .fk = r.fk, .fk_more = r.fk_more, .build = r.build, .unique = r.reduced, .anti = anti, .not_exists = r.not_exists });
         try semis.appendSlice(a, r.semis);
         rest = r.probe_sql;
     }
@@ -3505,16 +3515,17 @@ test "the join binder counts the subqueries it is inside, and holds them to the 
         }
     };
     const open: Schemas = .{ .ctx = undefined, .footer = Unused.footer };
+    var tracker: ReducedTracker = .{ .mark = "__zpq_reduced_in" };
     // At the parser's own limit another subquery is refused before anything is read.
     var deepest = open;
     deepest.depth = c.LP_PARSER_STACK_LIMIT;
-    try std.testing.expectError(error.QueryTooDeep, resolveJoin(a, "SELECT 1", &.{}, deepest, report.markers, false, null, false));
+    try std.testing.expectError(error.QueryTooDeep, resolveJoin(a, "SELECT 1", &.{}, deepest, report.markers, &tracker, null, false));
     // So is one with no stack left to go on with.
     var starved = open;
     starved.guard = stack_guard.Guard.within(0);
-    try std.testing.expectError(error.QueryTooDeep, resolveJoin(a, "SELECT 1", &.{}, starved, report.markers, false, null, false));
+    try std.testing.expectError(error.QueryTooDeep, resolveJoin(a, "SELECT 1", &.{}, starved, report.markers, &tracker, null, false));
     // Short of both, the walk goes on to read the query, and whatever it makes of this one is not that refusal.
-    if (resolveJoin(a, "SELECT 1", &.{}, open, report.markers, false, null, false)) |_| {} else |err| try std.testing.expect(err != error.QueryTooDeep);
+    if (resolveJoin(a, "SELECT 1", &.{}, open, report.markers, &tracker, null, false)) |_| {} else |err| try std.testing.expect(err != error.QueryTooDeep);
 }
 
 /// `text` of the statement `sql` as `lp_expr_depth` measures it, parsed with no admission.
@@ -3805,4 +3816,156 @@ test "a staged query's user text is admitted before a stage runs, and a syntax e
     try admitText(a, "SELEKT 1", .{});
     try admitText(a, "SELECT count(*) AS n FROM 't' WHERE", .{});
     try std.testing.expectEqual(@as(usize, 0), said.items.len);
+}
+
+test "a reduction's IN needs unique keys, and the query's own IN takes repeats" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fakeFile = @import("parser_tests.zig").fakeFile;
+
+    var f = try fakeFile(a, &.{ "fk1", "fk2", "fk3", "amt" }, &.{ .INT64, .INT64, .INT64, .INT64 });
+    f.num_rows = 1000;
+    var b = try fakeFile(a, &.{ "pk1", "bcol", "tag" }, &.{ .INT64, .INT64, .INT64 });
+    b.num_rows = 100;
+    var c_tab = try fakeFile(a, &.{ "pk2", "cval" }, &.{ .INT64, .INT64 });
+    c_tab.num_rows = 50;
+    var d = try fakeFile(a, &.{ "pk3", "dval" }, &.{ .INT64, .INT64 });
+    d.num_rows = 10;
+
+    const TableMap = struct {
+        entries: []const struct { path: []const u8, meta: *const schema.FileMetaData },
+        fn footer(raw: *const anyopaque, path: []const u8) anyerror!*const schema.FileMetaData {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            for (self.entries) |e| if (std.mem.eql(u8, e.path, path)) return e.meta;
+            return error.FileNotFound;
+        }
+    };
+    const map: TableMap = .{ .entries = &.{
+        .{ .path = "f.parquet", .meta = &f },
+        .{ .path = "b.parquet", .meta = &b },
+        .{ .path = "c.parquet", .meta = &c_tab },
+        .{ .path = "d.parquet", .meta = &d },
+    } };
+    const schemas: Schemas = .{ .ctx = &map, .footer = TableMap.footer };
+
+    // TPC-DS 33/56/60 shape: 2 reduced dimensions on probe (`c`, `d`) + user IN on read build (`b`).
+    {
+        const pq = (try parseSqlJoinPlan(
+            a,
+            "SELECT b.bcol, sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b, 'c.parquet' c, 'd.parquet' d " ++
+                "WHERE b.tag IN (SELECT tag FROM 'b.parquet' WHERE bcol = 1) " ++
+                "AND f.fk1 = b.pk1 AND f.fk2 = c.pk2 AND c.cval > 2 AND f.fk3 = d.pk3 AND d.dval = 7 GROUP BY b.bcol",
+            schemas,
+        )).?;
+        const j = pq.syntax.?.join.?;
+        try std.testing.expectEqual(@as(usize, 2), j.semis.len);
+        try std.testing.expect(j.semis[0].unique);
+        try std.testing.expectEqualStrings("c.parquet", j.semis[0].build.path);
+        try std.testing.expect(j.semis[1].unique);
+        try std.testing.expectEqualStrings("d.parquet", j.semis[1].build.path);
+        try std.testing.expectEqual(@as(usize, 1), j.build.semis.len);
+        try std.testing.expect(!j.build.semis[0].unique);
+        try std.testing.expectEqualStrings("b.parquet", j.build.semis[0].build.path);
+    }
+
+    // User IN on probe beside 0, 1, and 2 reduced dims; includes same (fk, path, key) with different WHERE
+    // and user IN on build with identical (fk, path, key, where) as probe's reduced dim.
+    {
+        const zero = (try parseSqlJoinPlan(
+            a,
+            "SELECT b.bcol, sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b WHERE f.fk1 = b.pk1 AND f.fk2 IN (SELECT pk2 FROM 'c.parquet') GROUP BY b.bcol",
+            schemas,
+        )).?;
+        try std.testing.expectEqual(@as(usize, 1), zero.syntax.?.join.?.semis.len);
+        try std.testing.expect(!zero.syntax.?.join.?.semis[0].unique);
+
+        const one = (try parseSqlJoinPlan(
+            a,
+            "SELECT b.bcol, sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b, 'c.parquet' c " ++
+                "WHERE f.fk1 = b.pk1 AND f.fk2 = c.pk2 AND c.cval > 2 " ++
+                "AND f.fk2 IN (SELECT pk2 FROM 'c.parquet' WHERE cval > 9) GROUP BY b.bcol",
+            schemas,
+        )).?;
+        const s1 = one.syntax.?.join.?.semis;
+        try std.testing.expectEqual(@as(usize, 2), s1.len);
+        // The user's own IN (cval > 9) was already in WHERE; reduction appended cval > 2.
+        try std.testing.expect(!s1[0].unique);
+        try std.testing.expect(s1[1].unique);
+
+        const two = (try parseSqlJoinPlan(
+            a,
+            "SELECT b.bcol, sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b, 'c.parquet' c, 'd.parquet' d " ++
+                "WHERE f.fk1 = b.pk1 AND f.fk2 = c.pk2 AND c.cval > 2 AND f.fk3 = d.pk3 AND d.dval = 7 " ++
+                "AND b.tag IN (SELECT pk2 FROM 'c.parquet' WHERE cval > 2) GROUP BY b.bcol",
+            schemas,
+        )).?;
+        const j2 = two.syntax.?.join.?;
+        try std.testing.expectEqual(@as(usize, 2), j2.semis.len);
+        try std.testing.expect(j2.semis[0].unique);
+        try std.testing.expect(j2.semis[1].unique);
+        try std.testing.expectEqual(@as(usize, 1), j2.build.semis.len);
+        try std.testing.expect(!j2.build.semis[0].unique);
+    }
+
+    // Chained reduction c -> b -> f beside a user IN on b: reduced edge is unique, user IN is not.
+    {
+        var b2 = try fakeFile(a, &.{ "pk1", "fk2", "tag" }, &.{ .INT64, .INT64, .INT64 });
+        b2.num_rows = 100;
+        const map2: TableMap = .{ .entries = &.{
+            .{ .path = "f.parquet", .meta = &f },
+            .{ .path = "b.parquet", .meta = &b2 },
+            .{ .path = "c.parquet", .meta = &c_tab },
+            .{ .path = "d.parquet", .meta = &d },
+        } };
+        const schemas2: Schemas = .{ .ctx = &map2, .footer = TableMap.footer };
+        const chained = (try parseSqlJoinPlan(
+            a,
+            "SELECT sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b, 'c.parquet' c " ++
+                "WHERE f.fk1 = b.pk1 AND b.fk2 = c.pk2 AND c.cval = 1 " ++
+                "AND b.tag IN (SELECT pk3 FROM 'd.parquet' WHERE dval = 2)",
+            schemas2,
+        )).?;
+        const outer_semi = chained.syntax.?.join.?;
+        // Single reduced dimension (`b` -> `f`, main build = `b`) stays unique; user IN inside `b` stays non-unique.
+        try std.testing.expectEqualStrings("b.parquet", outer_semi.build.path);
+        try std.testing.expectEqual(@as(usize, 2), outer_semi.build.semis.len);
+        try std.testing.expect(!outer_semi.build.semis[0].unique);
+        try std.testing.expectEqualStrings("d.parquet", outer_semi.build.semis[0].build.path);
+        try std.testing.expect(outer_semi.build.semis[1].unique);
+        try std.testing.expectEqualStrings("c.parquet", outer_semi.build.semis[1].build.path);
+    }
+
+    // Plan preservation: star join with read dims picks identical build, dims, and reduced semis.
+    {
+        const star = (try parseSqlJoinPlan(
+            a,
+            "SELECT b.bcol, c.cval, sum(amt) AS s FROM 'f.parquet' f, 'b.parquet' b, 'c.parquet' c, 'd.parquet' d " ++
+                "WHERE f.fk1 = b.pk1 AND f.fk2 = c.pk2 AND f.fk3 = d.pk3 AND d.dval = 1 GROUP BY b.bcol, c.cval",
+            schemas,
+        )).?;
+        const j = star.syntax.?.join.?;
+        try std.testing.expectEqual(syntax.JoinKind.inner, j.kind);
+        try std.testing.expectEqualStrings("b.parquet", j.build.path);
+        try std.testing.expectEqual(@as(usize, 1), j.dims.len);
+        try std.testing.expectEqualStrings("c.parquet", j.dims[0].build.path);
+        try std.testing.expectEqual(@as(usize, 1), j.semis.len);
+        try std.testing.expect(j.semis[0].unique);
+        try std.testing.expectEqualStrings("d.parquet", j.semis[0].build.path);
+    }
+
+    // A user's alias that spells the mark makes no IN a reduction's.
+    {
+        const aliased = (try parseSqlJoinPlan(
+            a,
+            "SELECT count(*) AS n FROM 'f.parquet' f, 'd.parquet' d, 'b.parquet' b WHERE f.fk1 = d.pk3 AND f.fk2 = b.pk1 " ++
+                "AND f.fk3 IN (SELECT pk2 AS \"__zpq_reduced_in\" FROM 'c.parquet')",
+            schemas,
+        )).?;
+        const aj = aliased.syntax.?.join.?;
+        try std.testing.expectEqual(@as(usize, 2), aj.semis.len);
+        try std.testing.expect(!aj.semis[0].unique);
+        try std.testing.expectEqualStrings("c.parquet", aj.semis[0].build.path);
+        try std.testing.expect(aj.semis[1].unique);
+    }
 }

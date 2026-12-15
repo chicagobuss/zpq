@@ -51,6 +51,10 @@
 
 - **An `ORDER BY ... LIMIT` whose WHERE can fail on a row raises the error at every `-j`.** With a term such as `CAST(t AS BIGINT) >= 0`, a row the cast cannot read in a row group the ranking passed over by its statistics was never read at `-j1`, so the query answered, while at `-j16` the workers read that group and the query failed. Such a query now reads every row group, and fails at every `-j`, as DuckDB does.
 
+- **A join may carry an `IN (SELECT ...)` whose list repeats a value.** Beside a table the query only filters by, such a list was refused as "join lookup keys are not unique"; it now answers, once for each matching row, as `IN` means. A table the query joins must still hold each key once.
+
+- **A join, an `IN (SELECT ...)` or an `EXISTS` refuses a struct's field named with its table (`t.s.v`), as `JoinNestedColumn` (exit 1).** The binder told columns apart by the last part of the name, so where a table's alias was spelled like the struct, such a query could read another column of that name and answer wrongly. A query over one table reads struct fields as before.
+
 - **UNION ALL combines a column whose two files spell its type differently.** A file with the old ConvertedType annotation (`TIMESTAMP_MICROS`, `UINT_32`, `JSON`, ...) beside one with the matching LogicalType was refused as `SetOperationTypes`; the two now count as one type, and the output keeps the first branch's annotation. Annotations that differ in meaning stay refused: a UTC-adjusted TIMESTAMP or TIME beside a local one, a DATE beside an integer, text beside JSON.
 
 ## 0.6.4 — 2026-12-13

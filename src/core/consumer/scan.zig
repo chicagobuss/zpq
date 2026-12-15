@@ -2373,9 +2373,11 @@ fn scanRGSlicedExact(
     var matched: u64 = 0;
     while (done < num_rows) {
         var n = @min(rows_now, num_rows - done);
+        // A slice of a borrowed column lies inside one page or is at most 64 rows, so at most 64 of its values are copied.
+        // `took` doesn't count borrowed bytes: a longer slice from a page boundary could copy any number of pages.
         for (readers.items) |*r| if (r.borrow_page and r.raw.* == .bytes) {
             const left = r.raw.bytes.pageValuesLeft();
-            if (left > 0 and left < n) n = if (left >= 64) left / 64 * 64 else @min(n, 64);
+            if (left < n) n = if (left >= 64) left / 64 * 64 else @min(n, 64);
         };
         if (distinct_ci orelse rewrite_ci) |ci| {
             const at = lookup[ci] orelse return error.BadColumn;

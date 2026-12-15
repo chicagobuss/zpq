@@ -2456,6 +2456,58 @@ test "streamed string min/max keeps ledger peak well below whole-column size and
     }
 }
 
+test "grouped min over long PLAIN strings fits a memory limit smaller than the column" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const n_rows: usize = 40_000;
+    const groups = 8;
+    // 1,020-byte values: a page (1 MiB, 4 bytes of length each) ends after 1,024 rows, so slices start on page boundaries.
+    const pad: [1012]u8 = @splat('m');
+    const keys = try a.alloc(i64, n_rows);
+    const vals = try a.alloc([]const u8, n_rows);
+    var want: [groups][]const u8 = undefined;
+    for (keys, vals, 0..) |*k, *v, i| {
+        k.* = @intCast(i % groups);
+        // Descending, so every slice changes each group's minimum and the last rows hold the answer.
+        v.* = try std.fmt.allocPrint(a, "{d:0>8}{s}", .{ n_rows - i, &pad });
+        want[i % groups] = v.*;
+    }
+    var sink: streaming.MemorySink = .{ .arena = a };
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "g", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = keys } } },
+        .{ .name = "t", .parquet_type = .BYTE_ARRAY, .nullable = false, .col = .{ .string = .{ .values = vals } } },
+    };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, n_rows, .SNAPPY, .{}, .{ .dictionary_bloom = false });
+    const meta = try metadata.open(a, sink.buffer.items);
+    const cm = meta.row_groups.items[0].columns.items[1].meta_data.?;
+    const limit: usize = 8 << 20;
+    try testing.expect(cm.dictionary_page_offset == null);
+    try testing.expect(cm.total_uncompressed_size > 4 * limit);
+
+    const inputs = [_]Input{.{ .name = "grouped_min.parquet", .bytes = sink.buffer.items }};
+    for ([_]usize{ 1, 4 }) |j| {
+        var budget: core_memory.SharedBudget = .{ .limit = limit };
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &inputs,
+            .group_by = "g",
+            .aggregate = "min(t) AS m",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .max_memory = limit,
+            .decode_limit = limit / 2,
+            .ledger = &budget,
+            .charge_decode = true,
+        });
+        defer res.deinit(testing.allocator);
+        const rows = res.output.group_rows.?;
+        try testing.expectEqual(@as(usize, groups), rows.len);
+        for (rows) |row| try testing.expectEqualStrings(want[@intCast(row[0].i)], row[1].s);
+    }
+}
+
 test "minmax_shared_column_one_item: same-column string min/max share one work item and preserve answers" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

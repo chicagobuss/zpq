@@ -5,7 +5,13 @@
 #   fleet-host.sh check PAR NICE MEM  in a shipped check directory: every case file answers-only into out/
 #   fleet-host.sh deep MEM            in a shipped check directory: tools/check/deep.py with this host's legs, into out/
 set -u
+verify() (
+  cd zig-out || exit 1
+  if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS
+  else shasum -a 256 -c SHA256SUMS; fi
+)
 case $1 in
+verify) verify ;;
 timing)
   host=$2
   shift 2
@@ -21,6 +27,7 @@ timing)
   if pgrep -f '[v]erify.py full|[D]tier=full' >/dev/null; then echo "a full gate is running"; fi
   exit 0 ;;
 check)
+  verify || exit 1
   par=$2 nice=$3 mem=$4
   shift 4
   # Keep a timing reservation from starting between the probe and the

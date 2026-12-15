@@ -38,6 +38,10 @@ sha=$(git rev-parse HEAD) me=$(hostname -s)
 zig_version=$(sed -n 's/.*minimum_zig_version = "\(.*\)".*/\1/p' build.zig.zon)
 py=$(command -v "${PYTHON:-$PWD/.venv/bin/python}")
 R=zig-out/receipts W=zig-out/fleet
+# One coordinator per checkout. Never erase another run's receipts.
+mkdir -p zig-out
+exec 8>zig-out/fleet.lock
+flock -n 8 || { echo "fleet: checkout already in use" >&2; exit 1; }
 rm -rf "$R" "$W" && mkdir -p "$R" "$W"/{bundle,ref,hosts,log}
 t0=$(date +%s)
 # A run's background builds and checks die with it: a survivor would mark the next run's bundles ready.
@@ -91,11 +95,33 @@ probe() {  # host: why it must not be used, or nothing
 declare -A skip state target_of
 for h in "${hosts[@]}"; do state[$h]=$(load "$h"); ( probe "$h" | head -1 > "$W/log/probe-$h" ) & done
 wait
+# Keep each peer's shared source, warm cache, bundles and receipts together
+# under one lock from before rsync through the final evidence pull. The SSH
+# session holds it until the coordinator closes stdin. A lost lease fails.
+leases=()
+reserve() {
+  local h=$1 pid keep line
+  local lock='import fcntl, pathlib, sys
+p = pathlib.Path.home() / ".cache/zpq-fleet"
+p.mkdir(parents=True, exist_ok=True)
+with (p / "fleet.lock").open("a") as f:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("ready", flush=True)
+    sys.stdin.readline()'
+  coproc { if [[ $h == "$me" ]]; then exec python3 -c "$lock"
+           else exec ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$h" "python3 -c '$lock'"; fi; }
+  pid=$COPROC_PID
+  read -r -t 15 line <&"${COPROC[0]}" && [[ $line == ready ]] || return 1
+  exec {keep}>&"${COPROC[1]}"
+  leases+=("$pid")
+  unset COPROC COPROC_PID
+}
 free=()
 for h in "${hosts[@]}"; do
   why=$(cat "$W/log/probe-$h")
   [[ ${state[$h]} == offline ]] && why=offline
   if ((landing)) && [[ -z $why && $(load "$h" 3) == busy ]]; then why=busy; fi
+  if [[ -z $why ]] && ! reserve "$h" 2>"$W/log/reserve-$h"; then why="fleet busy or unreachable"; fi
   if [[ -n $why ]]; then skip[$h]=$why; phase "skip $h: $why"
   else free+=("$h"); target_of[$h]=$(field "$h" target x86_64-linux-musl); fi
 done
@@ -154,9 +180,10 @@ build() {  # target builder bundle-dir
     mkdir -p "$dst" && for s in "$HOME/$out"/*/; do cp -r "$s". "$dst/"; done
   else
     ssh "$b" "cd $src && timeout 2400 flock -w 120 \$HOME/.cache/zpq-build.lock flock -n \$HOME/.cache/zpq-bench.lock sh tools/check/fleet-build.sh $t $zig_version \$HOME/$out $compile_gb $steps" || return 1
-    mkdir -p "$dst" && for s in $steps; do rsync -a "$b:$out/${s%%:*}/" "$dst/" || return 1; done
+    mkdir -p "$dst" && for s in $steps; do rsync -a --checksum "$b:$out/${s%%:*}/" "$dst/" || return 1; done
   fi
-  [[ -x $dst/bin/zpq && -x $dst/bin/zpq-check ]]
+  [[ -x $dst/bin/zpq && -x $dst/bin/zpq-check ]] || return 1
+  (cd "$dst" && sha256sum bin/zpq bin/zpq-check > SHA256SUMS)
 }
 pids=()
 for b in $(printf '%s\n' ${builders[@]} | sort -u); do
@@ -184,7 +211,8 @@ race() {  # target builder: build; the first done claims the target
     [[ $(ls "$W/bundle" | grep -c "^$t.lost-") -lt $(wc -w <<< "${builders[$t]}") ]] || touch "$W/bundle/$t.failed"
   fi
 }
-for t in "${!need[@]}"; do for b in ${builders[$t]}; do race "$t" "$b" & done; done
+build_pids=()
+for t in "${!need[@]}"; do for b in ${builders[$t]}; do race "$t" "$b" & build_pids+=($!); done; done
 
 # What every host gets besides its binaries: case files, goldens, inputs, and the reference run's fixtures.
 mkdir -p "$W/common/data" "$W/common/tools" "$W/ref/evidence"
@@ -231,10 +259,11 @@ if [[ $reference == "$me" ]]; then
 else
   d=.cache/zpq-fleet/reference
   ssh "$reference" "mkdir -p $d"
-  rsync -a --delete "$W/common" "$W/ref" "$W/cases" "$ref/zig-out" "$reference:$d/"
+  rsync -a --checksum --delete "$W/common" "$W/ref" "$W/cases" "$ref/zig-out" "$reference:$d/"
   { declare -f run_reference; cat <<'REMOTE'
 set -eu
 cd .cache/zpq-fleet/reference
+sh common/tools/check/fleet-host.sh verify
 py=$HOME/.cache/zpq-fleet/reference-venv/bin/python
 [[ -x $py ]] || uv venv -q "${py%/bin/python}"
 uv pip install -q -p "$py" -r common/tools/check/requirements.txt
@@ -258,7 +287,7 @@ check() {  # host: ship its bundle, run, fetch its manifest, compare it with the
   if [[ $h == "$reference" ]]; then cp "$R/answers-reference.txt" "$R/answers-$h.txt"
   else
     ssh "$h" "mkdir -p $d/common $d/zig-out" || return 1
-    rsync -a --delete "$W/common/" "$h:$d/common/" && rsync -a --delete "$W/bundle/$t/zig-out/" "$h:$d/zig-out/" || return 1
+    rsync -a --checksum --delete "$W/common/" "$h:$d/common/" && rsync -a --checksum --delete "$W/bundle/$t/zig-out/" "$h:$d/zig-out/" || return 1
     ssh "$h" "cd $d && sh common/tools/check/fleet-host.sh check $(field "$h" threads 0) $(field "$h" nice 10) \
       '$(field "$h" memory_max "")' $timing_locks" || return 1
     rsync -a --exclude=evidence "$h:$d/out/" "$W/hosts/$h/" || return 1
@@ -291,7 +320,7 @@ for h in "${free[@]}"; do
   pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || true; done
-wait  # the repeated builds
+for p in "${build_pids[@]}"; do wait "$p" || true; done
 expect=(); for h in "${free[@]}"; do expect+=("arch-$h"); [[ $full == 0 || $h == "$me" ]] || expect+=("deep-$h"); done
 
 shard_stages() {
@@ -363,6 +392,7 @@ for t, b in builds.items():
 for h, why in kind("skip").items():
     print(f"fleet: SKIPPED {h}: {why}")
 PY
+for p in "${leases[@]}"; do kill -0 "$p" || { phase "lost fleet lock"; exit 1; }; done
 if ((landing)); then
   "$chk" verdict --dir "$R" --sha "$sha" --expect "$(IFS=,; echo "${expect[*]}")" || {
     grep -h 'manifest-diff:' "$R"/arch-*.log | grep -v 'identical answers' || true
@@ -382,4 +412,4 @@ PYTHON
   exit 0
 fi
 phase "done"
-exec "$chk" verdict --dir "$R" --sha "$sha" --expect "$(IFS=,; echo "${expect[*]}")"
+"$chk" verdict --dir "$R" --sha "$sha" --expect "$(IFS=,; echo "${expect[*]}")"

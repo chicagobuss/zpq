@@ -58,6 +58,7 @@ jobs:
           .venv/bin/python tools/check/mixed_files.py --short --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/mixed-draw
       - name: TPC answers
         run: |
+          .venv/bin/python tools/check/test_answer_gate.py
           .venv/bin/python tools/check/tpc_answers.py --check --generate \
             --checker "$PWD/zig-out/bin/zpq-check" --zpq "$PWD/zig-out/bin/zpq" \
             --python "$PWD/.venv/bin/python" --data "$PWD/zig-out/tpc/data" --out "$PWD/zig-out/tpc"

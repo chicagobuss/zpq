@@ -39,7 +39,7 @@ def fuzz(name, deadline):
         if name == "mixed_files":
             cmd += ["--long", "--duckdb", "/opt/duckdb/duckdb", "--workdir", str(draw)]
         else:
-            cmd += ["--queries", "5000", "--workers", "4", "--oracle", "duckdb", "--out", str(draw)]
+            cmd += ["--queries", "5000", "--workers", "4", "--oracle", "diff", "--out", str(draw)]
         replay = shlex.join(cmd)
         print(f"{name} seed {seed}", flush=True)
         with (out / "commands.txt").open("a") as seeds:
@@ -72,7 +72,7 @@ def fuzz(name, deadline):
             seen.update(issues)
         elif draw.exists():
             shutil.rmtree(draw)
-        if rc not in (0, 1) or (rc and not issues - {f"harness exit {rc}"}):
+        if f"harness exit {rc}" in issues:
             break
     return len(seen)
 

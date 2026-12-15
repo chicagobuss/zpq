@@ -11,14 +11,26 @@ import argparse, json, os, re, shutil, subprocess, sys
 
 DUCK = os.path.expanduser("~/.cache/zpq-duckdb2/bin-2.0.1/duckdb")
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DATA = os.path.expanduser("~/zpq-test-work/070-answer-checks/tpc")
-OUT = "/mnt/fast/zpq-out/070-answer-checks/tpc-run"
+
+
+def local_paths():
+    path = os.path.expanduser("~/.config/zpq/tpc.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+paths = local_paths()
+DATA = paths.get("data", os.path.join(ROOT, "zig-out/tpc/data"))
+OUT = paths.get("out", os.path.join(ROOT, "zig-out/tpc"))
 LEDGER = os.path.join(ROOT, "tools/check/tpc_ledger.json")
 SCALE = "0.1"
 MEMORY = "256MB"
-CHECK = "/mnt/fast/zpq-out/070-answer-checks/safe/bin/zpq-check"
-ZPQ = "/mnt/fast/zpq-out/070-answer-checks/fast/bin/zpq"
-PY = os.path.expanduser("~/code/zpq/.venv/bin/python")
+CHECK = paths.get("checker", os.path.join(ROOT, "zig-out/bin/zpq-check"))
+ZPQ = paths.get("zpq", os.path.join(ROOT, "zig-out/bin/zpq"))
+PY = paths.get("python", sys.executable)
+
 
 TABLES = {
     "h": ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"],
@@ -283,13 +295,27 @@ def verify(planned):
 def run_check(files, work):
     os.makedirs(work, exist_ok=True)
     cmd = [CHECK, "--zpq", ZPQ, "--duckdb", DUCK, "--python", PY, "--work", work, "--no-cache", "--case-jobs", "2"]
+    # A second pass reruns only accepted type pairs. Invalidate exactly
+    # these outputs so we cannot count an old answer after a failed run.
     for path in files:
+        ident = os.path.splitext(os.path.basename(path))[0]
+        try:
+            os.remove(os.path.join(work, ident + "-out.parquet"))
+        except FileNotFoundError:
+            pass
         cmd.extend(["--cases", path])
     log_path = os.path.join(work, "check.log")
     with open(log_path, "w") as log:
         r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=1800)
-    text = open(log_path).read()
-    return r.returncode, text
+    with open(log_path) as log:
+        text = log.read()
+    expected = {os.path.splitext(os.path.basename(p))[0] for p in files}
+    failures = fail_lines(text)
+    counts = re.findall(r"^check: (\d+)/(\d+) checks match$", text, re.M)
+    if (r.returncode != int(bool(failures)) or not failures.keys() <= expected
+            or counts != [(str(len(files) - len(failures)), str(len(files)))]):
+        raise RuntimeError(f"incomplete check (exit {r.returncode}, {len(files)} expected), see {log_path}")
+    return failures
 
 
 def fail_lines(text):
@@ -300,48 +326,43 @@ def fail_lines(text):
         if line.startswith("FAIL "):
             body = line[5:]
             ident, _, msg = body.partition("  ")
+            if not msg or ident in out:
+                raise RuntimeError("invalid failure line: " + line)
             out[ident] = msg
         elif ident and line and not line.startswith("check:"):
             out[ident] += "\n" + line
     return out
 
 
-def reason_of(msg, sql, jobs=None, memory=None):
-    # zpq-check clips stderr to 180 bytes before FAIL is printed. A long
-    # output path can swallow even the reason after a CTE name. Recover
-    # the original diagnostic for clipped paths, never guess its suffix.
-    if len(msg.encode()) >= 180 and "/" in msg:
-        result = refusal(sql, jobs, memory)
-        if result.returncode <= 0 or not result.stderr.strip():
-            raise RuntimeError("clipped refusal did not repeat: " + msg)
-        msg = result.stderr.strip()
-    # Preserve the original 180-byte SQL excerpt. Its first data root
-    # occupied 48 bytes. Account for that width before collapsing spaces.
-    # Generated CTE names include a pid and clock, so clip SQL at that
-    # filename. For a join refusal keep the reason following the name.
-    delta = 48 - len(DATA.encode())
+def reason_of(msg, sql):
+    # Preserve the full message including its error name. Express a parser
+    # column in the SQL with the data root replaced by the same placeholder.
     location = re.search(r"sql parse error: (\d+):(\d+):", msg)
     if location:
         line, column = map(int, location.groups())
         before = sql.splitlines()[line - 1].encode()[:column - 1]
-        column += before.count(DATA.encode()) * delta
+        column = len(before.replace(DATA.encode(), b"<data>")) + 1
         msg = msg[:location.start(2)] + str(column) + msg[location.end(2):]
-    if "HAVING " in msg:
-        if ".zpq-cte-" in msg:
-            msg = re.sub(r"/\S*\.zpq-cte-.*", "<path>", msg, count=1, flags=re.S)
-        elif DATA in msg:
-            budget = 180 - delta
-            msg = msg.encode()[:budget].decode(errors="ignore")
-    text = re.sub(r"/\S*\.zpq-cte-\S*", "<path>", msg)
-    for root in (DATA, OUT):
-        text = re.sub(re.escape(root) + r"/\S*", "<path>", text)
-    text = " ".join(text.split())
-    text = re.sub(r"'[^']*?/([A-Za-z0-9_]+)\.parquet'", r"\1", text)
-    m = re.search(r"zpq query: ([A-Z][A-Za-z0-9]+)\s*$", text.strip())
-    if m:
-        return m.group(1)
-    text = re.sub(r"^(zpq query: |sql: )", "", text)
-    return text[:140]
+    msg = re.sub(r"/[^'\n]*?/\.zpq-cte-[0-9a-f-]+/", "<cte>/", msg)
+    return " ".join(msg.replace(DATA + "/", "<data>/").replace(OUT + "/", "<out>/").split())
+
+
+def ledger_label(msg, sql, jobs=None, memory=None):
+    # The checker clips stderr at 180 bytes. A final newline can disappear
+    # in fail_lines. Ask for the original when the cut might hide a suffix.
+    if len(msg.encode()) >= 179:
+        result = refusal(sql, jobs, memory)
+        if result.returncode not in (1, 2) or not result.stderr.strip():
+            raise RuntimeError("clipped refusal did not repeat: " + msg)
+        msg = result.stderr
+    reason = reason_of(msg, sql)
+    # The original ledger contains abbreviated labels. Only an exact match
+    # for a complete approved diagnostic may use one of those labels.
+    with open(os.path.join(ROOT, "tools/check/tpc_refusals.json")) as f:
+        labels = json.load(f)
+    if reason not in labels:
+        raise RuntimeError("new refusal: " + reason)
+    return labels[reason]
 
 
 def point_files(planned):
@@ -378,12 +399,6 @@ def columns_of_file(path):
         name, ty, kids = rows[i][0], rows[i][1], int(rows[i][2] or 0)
         cols.append((name, ty))
         i += 1 + kids
-        # Nested children are not a flat count; skip a subtree by walking.
-        # num_children on a top-level field counts its immediate children only when the
-        # schema is a leaf. For a leaf, kids is 0. Nested fields are not TPC outputs.
-        if kids:
-            # Re-walk properly below; this branch is unused for scalar TPC columns.
-            pass
     return cols
 
 
@@ -416,21 +431,13 @@ def refusal(sql, jobs, memory):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=90)
 
 
-def refusal_kind(sql, jobs, memory):
-    try:
-        r = refusal(sql, jobs, memory)
-    except subprocess.TimeoutExpired:
-        return "timeout"
-    err = (r.stderr or "") + (r.stdout or "")
-    m = re.search(r"\(([A-Z][A-Za-z0-9]+)\)", err)
-    if r.returncode < 0 or r.returncode >= 128:
-        return "signal"
-    return m.group(1) if m else f"exit {r.returncode}"
-
-
-def shown_reason(text):
-    """The check's reason, without the point label a one-case file always prints."""
-    line = next((ln for ln in text.splitlines() if ln.startswith("FAIL")), "no failure")
+def shown_reason(result):
+    text = result.stdout + result.stderr
+    if result.returncode != 1 or "check: 0/1 checks match" not in text:
+        raise RuntimeError("mutation was not rejected: " + text)
+    line = next(ln for ln in text.splitlines() if ln.startswith("FAIL "))
+    if not re.search(r"  point 0: ", line):
+        raise RuntimeError("mutation did not reach comparison: " + line)
     parts = line.split(None, 2)
     reason = parts[2] if line.startswith("FAIL") and len(parts) == 3 else line
     return re.sub(r"^point \d+: ", "", reason)
@@ -499,7 +506,7 @@ def show_mutations(q, work):
         cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
                "--work", os.path.join(base, "work-" + label), "--no-cache", "--cases", case_path]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        reason = shown_reason(r.stdout + r.stderr)
+        reason = shown_reason(r)
         who = f"{q['suite']} {q['n']}"
         if label == "drop" and dup_src != src:
             stem = os.path.basename(dup_src)[: -len("-out.parquet")]
@@ -517,8 +524,7 @@ def judge(planned, ledger_path=LEDGER):
     accept_ord = {}
     files = point_files(planned)
     write_cases(planned, accept, accept_ord)
-    code, text = run_check(files, work)
-    fails = fail_lines(text)
+    fails = run_check(files, work)
     # Discover DOUBLE/DECIMAL and HUGEINT/BIGINT columns and run those points again.
     for q in planned:
         for point, sql, dest in (("j1", q["sql"], accept), ("ord", q["added_sql"], accept_ord)):
@@ -542,14 +548,9 @@ def judge(planned, ledger_path=LEDGER):
                     again.append(os.path.join(OUT, "cases", f"{q['suite']}{q['n']:02d}_{point}.json"))
             if q["added_sql"] and (key in accept or key in accept_ord):
                 again.append(os.path.join(OUT, "cases", f"{q['suite']}{q['n']:02d}_ord.json"))
-        code2, text2 = run_check(again, work)
-        fails.update(fail_lines(text2))
-        # A point that now passes leaves its old failure behind.
         for path in again:
-            ident = os.path.splitext(os.path.basename(path))[0]
-            if ident not in fail_lines(text2):
-                fails.pop(ident, None)
-        del code2
+            fails.pop(os.path.splitext(os.path.basename(path))[0], None)
+        fails.update(run_check(again, work))
     rows = []
     wrong = []
     crash = []
@@ -565,50 +566,53 @@ def judge(planned, ledger_path=LEDGER):
             ident = f"{q['suite']}{q['n']:02d}_{point}"
             path = os.path.join(work, ident + "-out.parquet")
             msg = fails.get(ident)
-            if msg and "point " in msg and "zpq signal" in msg:
-                entry[point] = "signal"
-                crash.append((q, msg))
-            elif msg and msg.startswith("zpq signal"):
+            if msg and "zpq signal" in msg:
                 entry[point] = "signal"
                 crash.append((q, msg))
             elif msg and (msg.startswith("zpq timeout") or "zpq timeout" in msg):
                 entry[point] = "timeout"
+                wrong.append((q, point, msg))
             elif msg and "point " in msg and "the query is" in msg:
                 entry[point] = "type: " + " ".join(msg.split())
+                wrong.append((q, point, msg))
             elif msg and "point " in msg:
                 entry[point] = "wrong: " + " ".join(msg.split())
                 wrong.append((q, point, " ".join(msg.split())))
             elif msg:
-                entry[point] = "refused:" + reason_of(msg, q["sql"], jobs, memory)
+                entry[point] = "refused:" + ledger_label(msg, q["sql"], jobs, memory)
             elif os.path.exists(path):
                 entry[point] = "answered"
                 if point == "j1":
                     entry["rows"] = int(duck(f"SELECT count(*) FROM read_parquet('{path}')").strip().splitlines()[-1])
             else:
-                entry[point] = "refused:" + refusal_kind(q["sql"], jobs, memory)
+                raise RuntimeError("missing answer: " + ident)
         if q["added_sql"]:
             ident = f"{q['suite']}{q['n']:02d}_ord"
             msg = fails.get(ident)
-            if msg and "point " in msg:
+            if msg and any(k in msg for k in ("point ", "zpq signal", "zpq timeout")):
+                wrong.append((q, "order", msg))
                 entry["order"] = "wrong: " + " ".join(msg.split())
             elif msg:
-                entry["order"] = "refused:" + reason_of(msg, q["added_sql"])
+                entry["order"] = "refused:" + ledger_label(msg, q["added_sql"])
             elif os.path.exists(os.path.join(work, ident + "-out.parquet")):
                 entry["order"] = "answered"
             else:
-                entry["order"] = "refused"
+                raise RuntimeError("missing answer: " + ident)
         rows.append(entry)
         print(f"{q['suite']} {q['n']:3} {entry.get('j1')} / {entry.get('j16')} / {entry.get('mem')} rows={entry.get('rows', '-')}")
+    if wrong or crash:
+        print(f"wrong={len(wrong)} crash={len(crash)}", file=sys.stderr)
+        return 1
     ledger = {"scale": SCALE, "memory": MEMORY, "duckdb": "2.0.1", "queries": rows}
     # The four copies are of an answer the check accepted, so the failure is the copy.
     shown_q = None
     for q, e in zip(planned, rows):
-        if e.get("j1") == "answered" and e.get("rows", 0) >= 2 and not str(e.get("j1", "")).startswith("wrong"):
+        if e.get("j1") == "answered" and e.get("rows", 0) >= 2:
             q = dict(q)
             q["accept"] = e.get("accept") or []
             shown_q = q
             break
-    if shown_q and not crash:
+    if shown_q:
         shown = show_mutations(shown_q, work)
         for q, e in zip(planned, rows):
             if q["suite"] == "h" and q["n"] == 12 and e.get("j1") == "answered":
@@ -637,7 +641,7 @@ def judge(planned, ledger_path=LEDGER):
                 cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
                        "--work", os.path.join(base, "work-sum"), "--no-cache", "--cases", case_path]
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-                reason = shown_reason(r.stdout + r.stderr)
+                reason = shown_reason(r)
                 shown.append({"change": "sum", "query": "h 12", "result": reason})
                 print(reason)
                 break
@@ -646,8 +650,8 @@ def judge(planned, ledger_path=LEDGER):
     with open(ledger_path, "w") as f:
         json.dump(ledger, f, indent=2)
         f.write("\n")
-    print(f"ledger {ledger_path} wrong={len(wrong)} crash={len(crash)} check_exit={code}")
-    return 1 if wrong or crash else 0
+    print(f"ledger {ledger_path}")
+    return 0
 
 
 def query_result(entry):
@@ -731,20 +735,14 @@ def main():
         if bad:
             print(f"{len(bad)} queries do not bind", file=sys.stderr)
             return 1
-        try:
-            code = judge(planned, rerun) or 0
-            produced = open(rerun, "rb").read()
-        finally:
-            # A failed check must keep failing. Put the committed file back
-            # even when judge wrote it or raised before returning.
-            current = open(LEDGER, "rb").read() if os.path.exists(LEDGER) else b""
-            if current != before:
-                with open(LEDGER, "wb") as f:
-                    f.write(before)
+        if os.path.realpath(rerun) == os.path.realpath(LEDGER):
+            raise ValueError("--out must not overwrite the committed ledger")
+        if judge(planned, rerun):
+            return 1
+        produced = open(rerun, "rb").read()
         if before != produced:
             report_ledger(json.loads(before), json.loads(produced))
             print(rerun)
-        if code or before != produced:
             return 1
         print("ledger identical")
         return 0

@@ -36,16 +36,25 @@ if ((! ${#release[@]})); then
     exit 1
   fi
 fi
-workflow=answers.yml unit=zpq-answers-$$ started=false
+workflow=answers.yml unit=zpq-answers-runner started=false
 stop_runners() {
   if [[ $started == true ]]; then
     bash -s -- "$unit" <<<"$stop_systemd"
     started=false
     echo "stopped $unit"
+    bash -s -- "$runner_volume" <<<"$check_containers"
   fi
 }
 # shellcheck source=tools/release/forgejo.sh
 source tools/release/forgejo.sh
+runners_alive() { systemctl --user is-active -q "$unit"; }
+if runners_alive; then echo "$unit already active" >&2; exit 1; fi
+bash -s -- "$runner_volume" <<<"$check_containers"
+if [[ $event == workflow_dispatch ]]; then
+  remote_sha=$(api -G --data-urlencode "sha=$ref" -d 'limit=1&stat=false&verification=false&files=false' \
+    "$base/api/v1/repos/$repo/commits" | jq -er '.[0].sha')
+  [[ $remote_sha == "$sha" ]] || { echo "land: $ref is not at $sha" >&2; exit 1; }
+fi
 web_login
 before=$(latest_run)
 start=$(date +%s)
@@ -61,7 +70,8 @@ started=true
 echo "started $unit for $ref at $sha"
 find_run
 rc=0
-wait_run || rc=1
+wait_run inspect
+[[ $status == "success done" ]] || rc=1
 stop_runners
 jq -r '.state.currentJob.steps[] | select(.status != "success" and .status != "skipped") |
        "  \(.summary)  \(.status)"' "$work/view.json"
@@ -73,7 +83,9 @@ fi
 jq -e --arg sha "$sha" --arg mixed "$mixed" '.state |
   (.run.commit.link | endswith($sha)) and (.run.jobs | length == 1 and all(.status == "success")) and
   (any(.currentJob.steps[]; .summary=="Mixed files" and .status==$mixed)) and
-  (["Commit tier","TPC answers"] - [.currentJob.steps[] | select(.status=="success") | .summary] == [])' \
+  (all(.currentJob.steps[]; .status=="success" or
+    (.status=="skipped" and (.summary=="mlugg/setup-zig@v2" or (.summary=="Mixed files" and $mixed=="skipped"))))) and
+  (["Set up job","actions/checkout@v4","Toolchain","Oracle","Commit tier","TPC answers","Complete job"] - [.currentJob.steps[] | select(.status=="success") | .summary] == [])' \
   "$work/view.json" >/dev/null || rc=1
 if ((rc)); then
   web "$base/$repo/actions/runs/$run/jobs/0/logs" |

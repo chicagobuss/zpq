@@ -47,6 +47,15 @@ view() { web -X POST -H "X-Csrf-Token: $csrf" -H 'Content-Type: application/json
   "$base/$repo/actions/runs/$1/jobs/${2:-0}"; }
 latest_run() { web "$base/$repo/actions?workflow=$workflow" | { grep -oP "/$repo/actions/runs/\K\d+" || echo 0; } | sort -n | tail -1; }
 
+# Only the answers runners have a dedicated bind mount. Check it before
+# starting and after stopping. Never touch another runner's containers.
+check_containers='set -eu
+cache=$1
+ids=$(docker ps -q --filter name=FORGEJO-ACTIONS-TASK- --filter "volume=$cache")
+if [ -n "$ids" ]; then
+  echo "answer job containers still active: $ids" >&2
+  exit 1
+fi'
 start_systemd='set -eu
 dir=$1 cache=$2 secs=$3 unit=$4
 if systemctl --user is-active -q "$unit"; then echo "$unit is already active: another pre-flight?" >&2; exit 1; fi
@@ -69,7 +78,7 @@ cleanup() {
     done
     ((n < 3)) && echo "cancelled run $run" || echo "preflight: could not cancel run $run" >&2
   fi
-  stop_runners
+  stop_runners || rc=1
   rm -rf "$work"
   exit "$rc"
 }
@@ -102,9 +111,10 @@ PY
 report() { python3 -c "$report_py" "$work/view.json" "$work/last" "$base" "$repo" "$run" "$1"; }
 wait_run() {
   while :; do
-    view "$run" >"$work/view.json" || { web_login; view "$run" >"$work/view.json"; }
-    report 0
+    view "$run" >"$work/view.json" || { web_login && view "$run" >"$work/view.json"; } || return 1
+    report 0 || return 1
     [[ $(<"$work/last.status") == *" done" ]] && { done=true; break; }
+    if declare -F runners_alive >/dev/null; then runners_alive || { echo "runner died during run $run" >&2; return 1; }; fi
     (($(date +%s) - start < secs)) || { echo "preflight: run $run passed ${timeout_min} min" >&2; exit 1; }
     sleep 20
   done
@@ -113,7 +123,7 @@ wait_run() {
   echo
   report 1
   echo "run $run: ${status% done} in $((wall / 60))m$((wall % 60))s wall ($base/$repo/actions/runs/$run)"
-  [[ $status == "success done" ]]
+  [[ ${1:-} == inspect || $status == "success done" ]]
 }
 
 find_run() {
@@ -123,10 +133,11 @@ find_run() {
         [.workflow_runs[] | select(.run_number > $before and .head_sha == $sha and .head_branch == $ref
            and .workflow_id == $workflow and .event == $event) | .run_number] | max // empty')
     if [[ -n $candidate ]]; then
-      view "$candidate" | jq -e --arg sha "$sha" '.state.run.commit.link | endswith($sha)' >/dev/null
       run=$candidate
+      view "$candidate" | jq -e --arg sha "$sha" '.state.run.commit.link | endswith($sha)' >/dev/null
       break
     fi
+    if declare -F runners_alive >/dev/null; then runners_alive || { echo "runner failed to start" >&2; return 1; }; fi
     sleep 3
   done
   [[ -n $run ]] || { echo "no fresh $workflow run for $ref at $sha" >&2; exit 1; }
@@ -136,8 +147,8 @@ find_run() {
 fleet_fixtures() {
   export PYTHON=$runner_cache/fleet-venv/bin/python
   if [[ ! -x $PYTHON ]]; then
-    timeout 120 uv venv -q "$runner_cache/fleet-venv"
+    timeout 120 uv venv -q "$runner_cache/fleet-venv" || return 1
   fi
-  timeout 300 uv pip install -q -p "$PYTHON" -r tools/check/requirements.txt
+  timeout 300 uv pip install -q -p "$PYTHON" -r tools/check/requirements.txt || return 1
   timeout 600 bash tools/check/fixtures.sh
 }

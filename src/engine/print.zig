@@ -1345,7 +1345,7 @@ fn printRows(
             .counts = &t.core,
             .scratch = &print_scratch,
         };
-        if (try print_window.plan(ctx, arena, args, opened, metas, filter_opt, limit, format == .parquet)) |p| {
+        if (try print_window.plan(ctx, arena, args, opened, metas, filter_opt, limit, stdout_writer.parquet != null)) |p| {
             try print_window.run(ctx, arena, args, p, agg, filter_opt, fetch_arr, output_specs, sliced, &t.core);
             return .{ .rows = total_printed, .groups = p.counts.groups, .pruned = p.counts.pruned };
         }

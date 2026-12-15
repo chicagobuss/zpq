@@ -1,6 +1,7 @@
 //! Row output without ORDER BY or LIMIT, its row groups decoded in parallel. Producers decode, filter and project a
 //! row group each into a slot of their own; one writer prints the slots in input order through the serial printer, so
-//! the bytes are those of `-j1`. A row group the serial loop would print in slices, or one refused memory beside the
+//! the bytes are those of `-j1`; rows captured into memory (`mem_stage.Capture`) are copied there by the producers and
+//! accepted in the same order. A row group the serial loop would print in slices, or one refused memory beside the
 //! others in flight, is printed by the writer in its turn exactly as that loop prints it.
 const std = @import("std");
 const profile = @import("../profile.zig");
@@ -16,6 +17,7 @@ const filter_prune = @import("../core/filter/prune.zig");
 const engine_types = @import("types.zig");
 const engine_write_window = @import("write_window.zig");
 const engine_print = @import("print.zig");
+const mem_stage = @import("mem_stage.zig");
 const Context = engine_types.Context;
 const QueryArgs = engine_types.QueryArgs;
 const OpenedInputs = @import("input.zig").OpenedInputs;
@@ -133,12 +135,15 @@ pub fn run(
         .fetch_arr = fetch_arr,
         .output_specs = output_specs,
         .whole_budget = out.budget,
-        // Text from the first row on: an offset's skipped rows are counted off by the writer, a row at a time.
-        .preformat = out.writer.parquet == null and out.writer.columnar == null and out.writer.skip_remaining == 0,
+        // From the first row on: an offset's skipped rows are counted off by the writer, a row at a time.
+        .ahead = if (out.writer.parquet != null or out.writer.columnar != null or out.writer.skip_remaining > 0)
+            .nothing
+        else if (out.writer.mem_capture != null) .table else .text,
         .out = out,
         .profiler = args.profiler,
     };
     w.out.counts = &w.counts;
+    if (out.writer.mem_capture) |capture| capture.threads = p.threads;
     try runWindowed(PrintCtx, &w, p.jobs.len, producers);
     core.decode_ns += w.counts.decode_ns;
     core.eval_ns += w.counts.eval_ns;
@@ -193,10 +198,12 @@ const Slot = struct {
     /// Left to the writer, which prints it as the serial loop does, in its turn; its input is the writer's to release.
     deferred: bool = false,
     timings: consumer.Timings = .{},
-    /// The rows printed by the producer (`PrintCtx.preformat`), each a JSON array's with its separating comma; the
+    /// The rows printed by the producer (`PrintCtx.ahead`), each a JSON array's with its separating comma; the
     /// complete ones counted in `rows`. Up to the failing value when `err` came from printing it, as -j1 prints.
     text: ?std.Io.Writer.Allocating = null,
     rows: usize = 0,
+    /// The rows copied into the capture's ledger by the producer.
+    table: ?*mem_stage.MemTable = null,
     /// The column printing failed on.
     diag: Diag = .{},
     err: ?anyerror = null,
@@ -236,8 +243,8 @@ const PrintCtx = struct {
     output_specs: []const consumer.OutputCol,
     /// A row group whose `estimate` passes it is printed in slices by the serial printer, so the writer takes it.
     whole_budget: usize,
-    /// Producers print their rows to text, so the writer only copies it out in order.
-    preformat: bool,
+    /// What producers make of their rows, so the writer only passes it on in order.
+    ahead: enum { nothing, text, table },
     /// After a failure nothing more prints: producers still in the window pass their row groups over.
     stop: std.atomic.Value(bool) = .init(false),
     profiler: ?*profile.Profiler = null,
@@ -305,7 +312,18 @@ fn printProducer(w: *PrintCtx, i: usize) void {
     };
     slot.failure = consumer.decodeFailure();
     job.leave();
-    if (!w.preformat) return;
+    switch (w.ahead) {
+        .nothing => return,
+        .table => {
+            if (slot.matched == 0) return;
+            // Refused, the rows stay for the writer, whose own copy is what declines the capture.
+            slot.table = w.out.writer.mem_capture.?.copyRange(&slot.agg, w.out.names, 0, slot.matched) catch return;
+            slot.arena.?.deinit();
+            slot.arena = null;
+            return;
+        },
+        .text => {},
+    }
     format(w, slot) catch |e| {
         // Text refused beside the rows in flight: the writer prints the rows, which are still whole.
         if (slot.charged.refused.load(.monotonic)) {
@@ -331,6 +349,12 @@ fn format(w: *PrintCtx, slot: *Slot) !void {
     const flushed = out.flush();
     try printing;
     try flushed;
+}
+
+fn takeTable(w: *PrintCtx, slot: *Slot, table: *mem_stage.MemTable) !void {
+    slot.table = null;
+    w.out.total_printed.* += table.rows;
+    try w.out.writer.mem_capture.?.acceptTable(table);
 }
 
 /// Copy a producer's text out: the rows the serial printer would print here, byte for byte.
@@ -389,13 +413,15 @@ fn printWriter(w: *PrintCtx) void {
                 if (job.arrive()) |_| {
                     printDeferred(w, job) catch |e| fail(w, e, consumer.decodeFailure());
                 } else |e| fail(w, e, null);
-            } else if (slot.arena != null or slot.text != null) {
+            } else if (slot.arena != null or slot.text != null or slot.table != null) {
                 w.counts.rows_scanned += @intCast(job.rg.num_rows);
                 w.counts.rows_matched += slot.matched;
                 const span = profile.Span.begin(prof);
                 const o = w.out;
                 const printed = if (slot.text) |*t|
                     writeText(w, t.written(), slot.rows)
+                else if (slot.table) |table|
+                    takeTable(w, slot, table)
                 else
                     engine_print.flushAggregator(&slot.agg, o.names, o.writer, o.is_jsonl, null, o.total_printed);
                 printed catch |e| fail(w, e, slot.failure);
@@ -411,6 +437,8 @@ fn printWriter(w: *PrintCtx) void {
         slot.arena = null;
         if (slot.text) |*t| t.deinit();
         slot.text = null;
+        if (slot.table) |table| table.deinit();
+        slot.table = null;
         w.window.post(w.io);
     }
 }

@@ -386,6 +386,8 @@ pub const Capture = struct {
     built: ?*MemTable = null,
     /// Multi-batch accumulator when streaming rows (non-ORDER BY); single-shot Top-N populates `built` directly.
     batches: std.ArrayList(*MemTable) = .empty,
+    /// Workers that merge the batches.
+    threads: usize = 1,
 
     pub fn deinit(self: *Capture) void {
         if (self.built) |b| b.deinit();
@@ -421,11 +423,22 @@ pub const Capture = struct {
         hi: usize,
     ) !void {
         if (self.declined) return error.MemCaptureDeclined;
-        const tbl = captureAggregatorRange(self.store.gpa, &self.store.budget, agg, names, lo, hi) catch {
+        return self.acceptTable(self.copyRange(agg, names, lo, hi) catch {
             self.declined = true;
             self.deinit();
             return error.MemCaptureDeclined;
-        };
+        });
+    }
+
+    /// The rows as a table of the store's ledger, for `acceptTable`. Workers may call it at once: the tables all stay
+    /// until the merge, which asks for more room than any one of them, so whether the capture fits doesn't depend on
+    /// who came first.
+    pub fn copyRange(self: *const Capture, agg: *const consumer.OutputAggregator, names: []const []const u8, lo: usize, hi: usize) !*MemTable {
+        return captureAggregatorRange(self.store.gpa, &self.store.budget, agg, names, lo, hi);
+    }
+
+    /// Takes over `tbl`, the next rows in order.
+    pub fn acceptTable(self: *Capture, tbl: *MemTable) !void {
         if (self.built == null and self.batches.items.len == 0) {
             self.built = tbl;
         } else {
@@ -466,7 +479,7 @@ pub const Capture = struct {
             try self.store.put(self.key, empty_tbl);
             return;
         }
-        const merged = mergeMemTables(self.store.gpa, &self.store.budget, self.batches.items) catch {
+        const merged = mergeMemTables(self.store.gpa, &self.store.budget, self.batches.items, self.threads) catch {
             self.declined = true;
             self.deinit();
             return error.MemCaptureDeclined;
@@ -577,34 +590,58 @@ pub fn captureAggregatorRange(
     return tbl;
 }
 
-fn mergeMemTables(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, parts: []const *MemTable) !*MemTable {
+/// One table of `parts`' rows in order, each part's columns copied into their place by `threads` workers.
+fn mergeMemTables(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, parts: []const *MemTable, threads: usize) !*MemTable {
     std.debug.assert(parts.len > 0);
     const first = parts[0];
     const ncols = first.cols.len;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var merge: PartMerge = .{
+        .parts = parts,
+        .row_at = try arena.alloc(usize, parts.len),
+        .text_at = try arena.alloc(usize, ncols * parts.len),
+        .out = try arena.alloc(Column, ncols),
+    };
     var total_rows: usize = 0;
-    for (parts) |p| total_rows = std.math.add(usize, total_rows, p.rows) catch return error.ExceededMemoryBudget;
+    for (parts, merge.row_at) |p, *at| {
+        at.* = total_rows;
+        total_rows = std.math.add(usize, total_rows, p.rows) catch return error.ExceededMemoryBudget;
+    }
+    const workers = try arena.alloc(PartMerge.Worker, @max(1, @min(threads, ncols * parts.len, total_rows / PartMerge.worker_rows)));
+    for (first.cols) |c| if (c == .string) {
+        merge.run(workers, .measure);
+        break;
+    };
 
     var need_bytes: usize = 0;
-    for (0..ncols) |ci| {
+    const text_bytes = try arena.alloc(usize, ncols);
+    const max_defs = try arena.alloc(u32, ncols);
+    for (first.cols, text_bytes, max_defs, 0..) |col, *text, *max_def, ci| {
         var any_null = false;
+        max_def.* = 0;
         for (parts) |p| {
-            switch (p.cols[ci]) {
-                inline else => |x| if (x.has_nulls) {
-                    any_null = true;
-                },
-            }
+            const has_nulls = switch (p.cols[ci]) {
+                inline else => |x| x.has_nulls,
+            };
+            if (!has_nulls) continue;
+            any_null = true;
+            max_def.* = @max(max_def.*, p.cols[ci].nullInfo().max_def);
         }
-        switch (first.cols[ci]) {
-            inline else => |x, tag| {
-                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
-                need_bytes +|= total_rows *| @sizeOf(T);
-                if (any_null) need_bytes +|= total_rows *| @sizeOf(u32);
-                if (comptime tag == .string) {
-                    for (parts) |p| for (p.cols[ci].string.values) |s| {
-                        need_bytes +|= s.len;
-                    };
-                }
-            },
+        if (any_null) {
+            max_def.* = @max(max_def.*, 1);
+            need_bytes +|= total_rows *| @sizeOf(u32);
+        }
+        text.* = 0;
+        if (col == .string) for (merge.text_at[ci * parts.len ..][0..parts.len]) |*at| {
+            const n = at.*;
+            at.* = text.*;
+            text.* += n;
+        };
+        need_bytes +|= text.*;
+        switch (col) {
+            inline else => |x| need_bytes +|= total_rows *| @sizeOf(std.meta.Elem(@TypeOf(x.values))),
         }
     }
     if (need_bytes *| 2 > budget.available()) return error.ExceededMemoryBudget;
@@ -619,72 +656,96 @@ fn mergeMemTables(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, par
     tbl.names = try gpa.alloc([]const u8, ncols);
     tbl.owners = try gpa.alloc(*ColOwner, ncols);
     const ma = tbl.meta_arena.allocator();
-    for (0..ncols) |ci| {
+    merge.text = try arena.alloc([]u8, ncols);
+    for (first.cols, 0..) |col, ci| {
         const owner = try ColOwner.create(gpa, budget);
         tbl.owners[ci] = owner;
         owned_count = ci + 1;
         const ca = owner.allocator();
-
         tbl.elems[ci] = try cloneSchemaElem(ma, first.elems[ci], first.names[ci]);
         tbl.names[ci] = tbl.elems[ci].name;
-
-        var any_null = false;
-        var max_def: u32 = 0;
-        for (parts) |p| switch (p.cols[ci]) {
-            inline else => |x| if (x.has_nulls) {
-                any_null = true;
-                max_def = @max(max_def, x.max_def);
-            },
-        };
-        if (any_null and max_def == 0) max_def = 1;
-
-        switch (first.cols[ci]) {
-            inline else => |x, tag| {
-                const T = @typeInfo(@TypeOf(x.values)).pointer.child;
-                const vals = try ca.alloc(T, total_rows);
-                const defs: ?[]u32 = if (any_null) try ca.alloc(u32, total_rows) else null;
-                var blob: []u8 = &.{};
-                var blob_at: usize = 0;
-                if (comptime tag == .string) {
-                    var str_bytes: usize = 0;
-                    for (parts) |p| for (p.cols[ci].string.values) |s| {
-                        str_bytes += s.len;
-                    };
-                    blob = try ca.alloc(u8, str_bytes);
-                }
-                var row_at: usize = 0;
-                for (parts) |p| {
-                    const pc = @field(p.cols[ci], @tagName(tag));
-                    if (comptime tag == .string) {
-                        for (pc.values, 0..) |s, ri| {
-                            if (s.len > 0) @memcpy(blob[blob_at..][0..s.len], s);
-                            vals[row_at + ri] = blob[blob_at..][0..s.len];
-                            blob_at += s.len;
-                        }
-                    } else if (p.rows > 0) {
-                        @memcpy(vals[row_at..][0..p.rows], pc.values);
-                    }
-                    if (defs) |d| {
-                        if (pc.def_levels) |src_d| {
-                            for (src_d, 0..) |dv, ri| d[row_at + ri] = if (dv < pc.max_def) 0 else max_def;
-                        } else {
-                            @memset(d[row_at..][0..p.rows], max_def);
-                        }
-                    }
-                    row_at += p.rows;
-                }
-                tbl.cols[ci] = @unionInit(Column, @tagName(tag), .{
-                    .values = vals,
-                    .def_levels = defs,
-                    .max_def = if (defs != null) max_def else 0,
-                    .has_nulls = any_null,
-                });
-            },
+        switch (col) {
+            inline else => |x, tag| tbl.cols[ci] = @unionInit(Column, @tagName(tag), .{
+                .values = try ca.alloc(std.meta.Elem(@TypeOf(x.values)), total_rows),
+                .def_levels = if (max_defs[ci] > 0) try ca.alloc(u32, total_rows) else null,
+                .max_def = max_defs[ci],
+                .has_nulls = max_defs[ci] > 0,
+            }),
         }
+        merge.text[ci] = if (col == .string) try ca.alloc(u8, text_bytes[ci]) else &.{};
     }
+    @memcpy(merge.out, tbl.cols);
+    merge.run(workers, .copy);
     unpublished = false;
     return tbl;
 }
+
+/// `mergeMemTables`' copying: a job is one column of one part, whose place in the merged table is known beforehand.
+const PartMerge = struct {
+    /// Below this many rows a worker costs more than it copies.
+    const worker_rows = 16_384;
+
+    parts: []const *MemTable,
+    row_at: []usize,
+    /// By column, then part: the string bytes of it (`measure`), then where they go.
+    text_at: []usize,
+    out: []Column,
+    text: [][]u8 = &.{},
+    cursor: std.atomic.Value(usize) = .init(0),
+
+    const Pass = enum { measure, copy };
+    const Worker = struct {
+        m: *PartMerge,
+        pass: Pass,
+
+        fn go(w: *Worker) void {
+            const m = w.m;
+            while (true) {
+                const job = m.cursor.fetchAdd(1, .monotonic);
+                if (job >= m.text_at.len) return;
+                const ci = job / m.parts.len;
+                const part = job % m.parts.len;
+                switch (w.pass) {
+                    .measure => if (m.parts[part].cols[ci] == .string) {
+                        var n: usize = 0;
+                        for (m.parts[part].cols[ci].string.values) |s| n += s.len;
+                        m.text_at[job] = n;
+                    },
+                    .copy => m.copy(ci, part),
+                }
+            }
+        }
+    };
+
+    fn run(m: *PartMerge, workers: []Worker, pass: Pass) void {
+        m.cursor.store(0, .monotonic);
+        @memset(workers, .{ .m = m, .pass = pass });
+        spawnTasks(Worker, workers, Worker.go);
+    }
+
+    fn copy(m: *const PartMerge, ci: usize, part: usize) void {
+        const at = m.row_at[part];
+        const n = m.parts[part].rows;
+        switch (m.out[ci]) {
+            inline else => |dst, tag| {
+                const from = @field(m.parts[part].cols[ci], @tagName(tag));
+                const vals = @constCast(dst.values)[at..][0..n];
+                if (comptime tag == .string) {
+                    var text = m.text[ci][m.text_at[ci * m.parts.len + part]..];
+                    for (from.values, vals) |s, *v| {
+                        if (s.len > 0) @memcpy(text[0..s.len], s);
+                        v.* = text[0..s.len];
+                        text = text[s.len..];
+                    }
+                } else @memcpy(vals, from.values);
+                const defs = @constCast(dst.def_levels orelse return)[at..][0..n];
+                if (from.def_levels) |levels| {
+                    for (levels, defs) |level, *d| d.* = if (level < from.max_def) 0 else dst.max_def;
+                } else @memset(defs, dst.max_def);
+            },
+        }
+    }
+};
 
 /// Loads bare passthrough columns from local Parquet files directly into `Store` in parallel under `store.budget`,
 /// avoiding an intermediate scratch Parquet file. Returns `false` if the shape is unsupported or budget is tight,
@@ -2313,7 +2374,7 @@ test "mem_stage: mergeMemTables gives back everything on OOM at every allocation
     var fail_index: usize = 0;
     while (fail_index < 200) : (fail_index += 1) {
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
-        if (mergeMemTables(failing.allocator(), &budget, &.{ p0, p1 })) |merged| {
+        if (mergeMemTables(failing.allocator(), &budget, &.{ p0, p1 }, 1)) |merged| {
             defer merged.deinit();
             try t.expectEqual(@as(usize, 4), merged.rows);
             try t.expectEqualSlices(i64, &.{ 10, 0, 30, 40 }, merged.cols[0].i64.values);
@@ -2378,28 +2439,8 @@ test "mem_stage: captureAggregatorRange gives back everything on OOM at every al
     try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
 
-test "mem_stage: tryLoadSimpleSelect has identical budget threshold across worker counts" {
-    const t = std.testing;
-    const test_scratch = @import("../test_scratch.zig");
-    const rg_rows: usize = 8192;
-    const n_rgs: usize = 4;
-
-    // 1. Canonical buildJobOrder places non-string columns before string columns in ascending (ci, ri) order.
-    const dummy_cols = [_]Column{
-        .{ .string = .{ .values = &.{} } },
-        .{ .i64 = .{ .values = &.{} } },
-        .{ .string = .{ .values = &.{} } },
-        .{ .f64 = .{ .values = &.{} } },
-    };
-    const order = try lane_load.buildJobOrder(t.allocator, &dummy_cols, 2);
-    defer t.allocator.free(order);
-    try t.expectEqualSlices(usize, &.{ 2, 3, 6, 7, 0, 1, 4, 5 }, order);
-
-    // 2. Write a 4-RG Parquet file with nullable STRING col BEFORE nullable INT64 col.
-    var build_arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer build_arena.deinit();
-    const ba = build_arena.allocator();
-
+/// A file of `n_rgs` row groups alike: a nullable STRING column before a nullable INT64 one.
+fn testFile(ba: std.mem.Allocator, dir: []const u8, rg_rows: usize, n_rgs: usize) ![]const u8 {
     const s_vals = try ba.alloc([]const u8, rg_rows);
     const s_defs = try ba.alloc(u32, rg_rows);
     const i_vals = try ba.alloc(i64, rg_rows);
@@ -2436,14 +2477,115 @@ test "mem_stage: tryLoadSimpleSelect has identical budget threshold across worke
     }
     _ = try pfile.finish(&chunk_cols);
 
+    const path = try std.fmt.allocPrint(ba, "{s}/detmem_4rg.parquet", .{dir});
+    {
+        const f = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, msink.buffer.items);
+    }
+    return path;
+}
+
+test "mem_stage: a capture holds the same rows at every worker count" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testFile(arena, tmp.path, 8192, 6);
+    const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+
+    for ([_]?[]const u8{ null, "x > 20000", "s is not null", "x < 0" }) |filter| {
+        for ([_]u64{ 0, 9000 }) |offset| {
+            var serial = Store.init(t.allocator, 256 << 20);
+            defer serial.deinit();
+            for ([_]usize{ 1, 2, 16 }) |threads| {
+                var store = Store.init(t.allocator, 256 << 20);
+                defer store.deinit();
+                const into = if (threads == 1) &serial else &store;
+                var capture: Capture = .{ .store = into, .key = "t" };
+                defer capture.deinit();
+                _ = try @import("print.zig").runPrintTo(ctx, .{ .inputs = &.{path}, .filter = filter, .select = "s, x, x * 2 as y", .parallelism = threads, .mem_capture = &capture }, .parquet, null, undefined, offset);
+                // Every row group pruned, there is nothing to share out.
+                try t.expectEqual(if (into.get("t").?.rows == 0) 1 else threads, capture.threads);
+                const want = serial.get("t").?;
+                const got = into.get("t").?;
+                try t.expectEqual(want.rows, got.rows);
+                if (filter == null) try t.expectEqual(6 * 8192 - offset, got.rows);
+                for (want.cols, got.cols) |w, g| {
+                    try t.expectEqual(w.nullInfo().max_def, g.nullInfo().max_def);
+                    if (w.nullInfo().def_levels) |levels| try t.expectEqualSlices(u32, levels, g.nullInfo().def_levels.?);
+                    switch (w) {
+                        .i64 => |x| try t.expectEqualSlices(i64, x.values, g.i64.values),
+                        .string => |x| for (x.values, g.string.values) |a, b| try t.expectEqualStrings(a, b),
+                        else => unreachable,
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "mem_stage: a capture fits or fails at the same budget at every worker count, and gives it all back" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testFile(arena_state.allocator(), tmp.path, 2048, 6);
+    const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+    const run = struct {
+        fn run(c: engine_types.Context, file: []const u8, select: []const u8, limit: usize, threads: usize) !void {
+            var store = Store.init(t.allocator, limit);
+            defer store.deinit();
+            defer {
+                store.remove("t");
+                std.debug.assert(store.budget.used.load(.monotonic) == 0);
+            }
+            var capture: Capture = .{ .store = &store, .key = "t" };
+            defer capture.deinit();
+            _ = try @import("print.zig").runPrintTo(c, .{ .inputs = &.{file}, .select = select, .parallelism = threads, .mem_capture = &capture }, .parquet, null, undefined, 0);
+        }
+    }.run;
+
+    var fits: usize = 0;
+    var limit: usize = 64 << 10;
+    while (limit < 4 << 20) : (limit += limit / 7) {
+        const serial = run(ctx, path, "s, x", limit, 1);
+        if (serial) |_| fits += 1 else |e| try t.expectEqual(error.MemCaptureDeclined, e);
+        for ([_]usize{ 2, 16 }) |threads| try t.expectEqual(serial, run(ctx, path, "s, x", limit, threads));
+    }
+    try t.expect(fits > 0);
+    // The last row of each row group overflows.
+    const failing = "s, x + 9223372036854765570 as y";
+    const want = run(ctx, path, failing, 4 << 20, 1);
+    try t.expect(std.meta.isError(want));
+    for ([_]usize{ 2, 16 }) |threads| try t.expectEqual(want, run(ctx, path, failing, 4 << 20, threads));
+}
+
+test "mem_stage: tryLoadSimpleSelect has identical budget threshold across worker counts" {
+    const t = std.testing;
+    const test_scratch = @import("../test_scratch.zig");
+    const rg_rows: usize = 8192;
+    const n_rgs: usize = 4;
+
+    // 1. Canonical buildJobOrder places non-string columns before string columns in ascending (ci, ri) order.
+    const dummy_cols = [_]Column{
+        .{ .string = .{ .values = &.{} } },
+        .{ .i64 = .{ .values = &.{} } },
+        .{ .string = .{ .values = &.{} } },
+        .{ .f64 = .{ .values = &.{} } },
+    };
+    const order = try lane_load.buildJobOrder(t.allocator, &dummy_cols, 2);
+    defer t.allocator.free(order);
+    try t.expectEqualSlices(usize, &.{ 2, 3, 6, 7, 0, 1, 4, 5 }, order);
+
+    var build_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer build_arena.deinit();
     var tmp = test_scratch.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(ba, "{s}/detmem_4rg.parquet", .{tmp.path});
-    {
-        const f = try std.Io.Dir.cwd().createFile(t.io, path, .{});
-        defer f.close(t.io);
-        try f.writeStreamingAll(t.io, msink.buffer.items);
-    }
+    const path = try testFile(build_arena.allocator(), tmp.path, rg_rows, n_rgs);
 
     const tryAt = struct {
         fn run(fpath: []const u8, limit: usize, tw: usize) !bool {

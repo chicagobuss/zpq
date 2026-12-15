@@ -20,7 +20,7 @@ nullable keys), expression, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY` shape
 queries whose plan without it is the generic hash route (`hash_group_by`, plain, partitioned or sketched), when the
 ledger funds its live peak. Every other route keeps its query: `dense_fold`; `coded_group_by` (a key the footers show
 dictionary-coded on any row group, with encoding stats or without, a join-published coded dictionary, or an integer the
-footers bound to fewer than 4,096 values), unless the dictionary holds more than one entry in eight rows, which codes
+footers bound to at most 4,096 values), unless the dictionary holds more than one entry in eight rows, which codes
 nothing; `owner_groups`; the first-keys prefix of a bare `LIMIT`; a count cut with two or more aggregates beside the
 count, with no filter, which computes them for the winning groups alone; and a filter that leaves fewer than one row in
 eight, whose survivors the incumbent groups alone. The rule reads only the plan and the file

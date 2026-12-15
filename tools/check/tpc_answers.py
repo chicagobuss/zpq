@@ -7,7 +7,7 @@ parquet files the way the coverage probe rewrites them. Neither the queries
 nor the data are committed.
 """
 
-import json, os, re, shutil, subprocess, sys
+import argparse, json, os, re, shutil, subprocess, sys
 
 DUCK = os.path.expanduser("~/.cache/zpq-duckdb2/bin-2.0.1/duckdb")
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -18,7 +18,7 @@ SCALE = "0.1"
 MEMORY = "256MB"
 CHECK = "/mnt/fast/zpq-out/070-answer-checks/safe/bin/zpq-check"
 ZPQ = "/mnt/fast/zpq-out/070-answer-checks/fast/bin/zpq"
-PY = "/home/usercode/zpq/.venv/bin/python"
+PY = os.path.expanduser("~/code/zpq/.venv/bin/python")
 
 TABLES = {
     "h": ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"],
@@ -39,6 +39,18 @@ def duck(sql, timeout=120):
     if r.returncode:
         raise RuntimeError(r.stderr.strip()[:500])
     return r.stdout
+
+
+def generate():
+    """Build the ledger's inputs with the same CLI that supplies the query text."""
+    for suite, ext, fn in (("h", "tpch", "dbgen"), ("ds", "tpcds", "dsdgen")):
+        directory = os.path.join(DATA, suite)
+        os.makedirs(directory, exist_ok=True)
+        sql = ["SET threads=2", "SET memory_limit='3GB'", f"INSTALL {ext}", f"LOAD {ext}", f"CALL {fn}(sf={SCALE})"]
+        for table in TABLES[suite]:
+            path = os.path.join(directory, table + ".parquet").replace("'", "''")
+            sql.append(f"COPY {table} TO '{path}' (FORMAT PARQUET)")
+        duck("; ".join(sql), timeout=300)
 
 
 def rewrite(sql, tables, directory):
@@ -275,7 +287,7 @@ def run_check(files, work):
         cmd.extend(["--cases", path])
     log_path = os.path.join(work, "check.log")
     with open(log_path, "w") as log:
-        r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
+        r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=1800)
     text = open(log_path).read()
     return r.returncode, text
 
@@ -294,19 +306,36 @@ def fail_lines(text):
     return out
 
 
-def reason_of(msg):
-    text = " ".join(msg.split())
-    # The check keeps 180 characters of a diagnostic. A scratch directory is named
-    # with a pid and a clock, so once that cut lands inside the message a longer
-    # name drops a character off the end. A message that fits entirely is stable
-    # after the path is replaced, and the words after the path stay.
-    if ".zpq-cte-" in msg and len(msg) >= 180:
-        text, n = re.subn(r"/(?:mnt/fast|home|tmp)/\S+", "<path>", text, count=1)
-        if n:
-            at = text.find("<path>")
-            text = text[:at + len("<path>")]
-    text = re.sub(r"/mnt/fast/\S+", "<path>", text)
-    text = re.sub(r"/home/\S+", "<path>", text)
+def reason_of(msg, sql, jobs=None, memory=None):
+    # zpq-check clips stderr to 180 bytes before FAIL is printed. A long
+    # output path can swallow even the reason after a CTE name. Recover
+    # the original diagnostic for clipped paths, never guess its suffix.
+    if len(msg.encode()) >= 180 and "/" in msg:
+        result = refusal(sql, jobs, memory)
+        if result.returncode <= 0 or not result.stderr.strip():
+            raise RuntimeError("clipped refusal did not repeat: " + msg)
+        msg = result.stderr.strip()
+    # Preserve the original 180-byte SQL excerpt. Its first data root
+    # occupied 48 bytes. Account for that width before collapsing spaces.
+    # Generated CTE names include a pid and clock, so clip SQL at that
+    # filename. For a join refusal keep the reason following the name.
+    delta = 48 - len(DATA.encode())
+    location = re.search(r"sql parse error: (\d+):(\d+):", msg)
+    if location:
+        line, column = map(int, location.groups())
+        before = sql.splitlines()[line - 1].encode()[:column - 1]
+        column += before.count(DATA.encode()) * delta
+        msg = msg[:location.start(2)] + str(column) + msg[location.end(2):]
+    if "HAVING " in msg:
+        if ".zpq-cte-" in msg:
+            msg = re.sub(r"/\S*\.zpq-cte-.*", "<path>", msg, count=1, flags=re.S)
+        elif DATA in msg:
+            budget = 180 - delta
+            msg = msg.encode()[:budget].decode(errors="ignore")
+    text = re.sub(r"/\S*\.zpq-cte-\S*", "<path>", msg)
+    for root in (DATA, OUT):
+        text = re.sub(re.escape(root) + r"/\S*", "<path>", text)
+    text = " ".join(text.split())
     text = re.sub(r"'[^']*?/([A-Za-z0-9_]+)\.parquet'", r"\1", text)
     m = re.search(r"zpq query: ([A-Z][A-Za-z0-9]+)\s*$", text.strip())
     if m:
@@ -377,13 +406,19 @@ def type_pairs(q, work, point, sql):
     return pairs
 
 
-def refusal_kind(sql, jobs, memory):
+def refusal(sql, jobs, memory):
     target = os.path.join(OUT, "refuse.parquet")
-    cmd = [ZPQ, "query", "--query", sql, "-o", target, "-j", str(jobs)]
+    cmd = [ZPQ, "query", "--query", sql, "-o", target]
+    if jobs:
+        cmd += ["-j", str(jobs)]
     if memory:
         cmd += ["--max-memory", memory]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+
+
+def refusal_kind(sql, jobs, memory):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        r = refusal(sql, jobs, memory)
     except subprocess.TimeoutExpired:
         return "timeout"
     err = (r.stderr or "") + (r.stdout or "")
@@ -463,7 +498,7 @@ def show_mutations(q, work):
             json.dump({"cases": [body]}, f)
         cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
                "--work", os.path.join(base, "work-" + label), "--no-cache", "--cases", case_path]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         reason = shown_reason(r.stdout + r.stderr)
         who = f"{q['suite']} {q['n']}"
         if label == "drop" and dup_src != src:
@@ -544,7 +579,7 @@ def judge(planned, ledger_path=LEDGER):
                 entry[point] = "wrong: " + " ".join(msg.split())
                 wrong.append((q, point, " ".join(msg.split())))
             elif msg:
-                entry[point] = "refused:" + reason_of(msg)
+                entry[point] = "refused:" + reason_of(msg, q["sql"], jobs, memory)
             elif os.path.exists(path):
                 entry[point] = "answered"
                 if point == "j1":
@@ -557,7 +592,7 @@ def judge(planned, ledger_path=LEDGER):
             if msg and "point " in msg:
                 entry["order"] = "wrong: " + " ".join(msg.split())
             elif msg:
-                entry["order"] = "refused:" + reason_of(msg)
+                entry["order"] = "refused:" + reason_of(msg, q["added_sql"])
             elif os.path.exists(os.path.join(work, ident + "-out.parquet")):
                 entry["order"] = "answered"
             else:
@@ -601,7 +636,7 @@ def judge(planned, ledger_path=LEDGER):
                     json.dump({"cases": [body]}, f)
                 cmd = [CHECK, "--zpq", wrapper, "--duckdb", DUCK, "--python", PY,
                        "--work", os.path.join(base, "work-sum"), "--no-cache", "--cases", case_path]
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
                 reason = shown_reason(r.stdout + r.stderr)
                 shown.append({"change": "sum", "query": "h 12", "result": reason})
                 print(reason)
@@ -651,8 +686,26 @@ def report_ledger(old, new):
 
 
 def main():
+    global DATA, OUT, CHECK, ZPQ, DUCK, PY
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("command", nargs="?", choices=["plan", "verify", "run"])
+    mode.add_argument("--check", action="store_true", help="rerun and compare the committed ledger")
+    parser.add_argument("--generate", action="store_true", help="regenerate the scale 0.1 Parquet inputs")
+    parser.add_argument("--out", default=OUT)
+    parser.add_argument("--data", default=DATA, help="directory containing h/ and ds/")
+    parser.add_argument("--checker", default=CHECK)
+    parser.add_argument("--zpq", default=ZPQ)
+    parser.add_argument("--duckdb", default=DUCK)
+    parser.add_argument("--python", default=PY)
+    args = parser.parse_args()
+    OUT = os.path.abspath(args.out)
+    DATA = os.path.abspath(args.data)
+    CHECK, ZPQ, DUCK, PY = args.checker, args.zpq, args.duckdb, args.python
     os.makedirs(OUT, exist_ok=True)
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "plan"
+    if args.generate:
+        generate()
+    cmd = "--check" if args.check else args.command or "plan"
     if cmd == "plan":
         for q in load_planned():
             mark = "limit" if q["whole"] else "full"

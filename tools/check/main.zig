@@ -1157,7 +1157,7 @@ fn checkCase(
                 try std.fmt.allocPrint(
                     run.keep,
                     "{s}\t{s}\n",
-                    .{ c.id, &(try outcomeDigest(arena, base, fixture, out_path)) },
+                    .{ c.id, &(try outcomeDigest(arena, run.io, base, fixture, out_path)) },
                 ),
             );
         }
@@ -1413,11 +1413,16 @@ fn hostDependent(c: Case) bool {
 
 /// What a host's answer is, for comparing hosts: the bytes, or the refusal's kind, exit and diagnostic, with this
 /// run's own paths taken out.
-fn outcomeDigest(arena: std.mem.Allocator, o: Outcome, fixture: []const u8, out_path: []const u8) ![64]u8 {
+fn outcomeDigest(arena: std.mem.Allocator, io: std.Io, o: Outcome, fixture: []const u8, out_path: []const u8) ![64]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const bytes = switch (o) {
+        .ok => |b| b,
+        .ok_cli => |x| try verdict.unpathed(arena, x.bytes, fixture, out_path),
+        .refused => "",
+    };
+    h.update(bytes);
     switch (o) {
-        .ok => |bytes| h.update(bytes),
-        .ok_cli => |x| h.update(try verdict.unpathed(arena, x.bytes, fixture, out_path)),
+        .ok, .ok_cli => {},
         .refused => |x| {
             h.update(try std.fmt.allocPrint(arena, "refused {s} exit {d}\n", .{ x.kind, x.code }));
             h.update(try verdict.unpathed(arena, x.diag, fixture, out_path));
@@ -1426,7 +1431,16 @@ fn outcomeDigest(arena: std.mem.Allocator, o: Outcome, fixture: []const u8, out_
     }
     var digest: [32]u8 = undefined;
     h.final(&digest);
-    return std.fmt.bytesToHex(digest, .lower);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    // Preserve the original digest. The fleet retrieves only mismatches
+    // from ARM to check the NaN rule against the actual answer bytes.
+    if (std.c.getenv("ZPQ_FLEET_EVIDENCE")) |dir| {
+        if (std.mem.startsWith(u8, bytes, "PAR1") or std.mem.indexOf(u8, bytes, "nan\"") != null) {
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.span(dir), &hex });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        }
+    }
+    return hex;
 }
 
 fn sameOutcome(a: Outcome, b: Outcome) bool {

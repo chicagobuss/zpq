@@ -558,6 +558,10 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     if (tier == .commit) safe_cfg.fanout_cli = fast.cli;
     const safe = artifacts(b, safe_cfg, .ReleaseSafe);
     const runner = safe.check;
+    // Reuse these exact artifacts for answer checks after the tier.
+    const check_bins = b.step("check-binaries", "Install the tier's CLI and correctness runner");
+    check_bins.dependOn(&b.addInstallArtifact(fast.cli, .{}).step);
+    check_bins.dependOn(&b.addInstallArtifact(runner, .{}).step);
     const dir = "zig-out/receipts";
     const parquet_dir = b.graph.environ_map.get("ZPQ_TEST_PARQUET_DIR") orelse "zig-out";
     // The correctness runner's fixtures sit at one fixed path per host, whatever the worktree: the oracle cache keys a

@@ -10,7 +10,7 @@ decimal means rounded half away from zero.
 zpq-check --cases tools/check/cases/agg.json [--cases ...] [--only ID] [--no-cache]
 ```
 
-A landing checks TPC-H and TPC-DS with `python3 tools/check/tpc_answers.py --check`, which exits 0 only when that rerun matches `tools/check/tpc_ledger.json` byte for byte.
+A landing checks TPC-H and TPC-DS with `.venv/bin/python tools/check/tpc_answers.py --check --generate`, which exits 0 only when that rerun matches `tools/check/tpc_ledger.json` byte for byte.
 
 DuckDB runs with `-no-init`, `threads=1`, and only `TZ` (UTC unless set), `LC_ALL=C` and `PATH` in its
 environment. Answers are cached under `~/.cache/zpq-check/oracle`, keyed by that configuration, the DuckDB
@@ -325,6 +325,27 @@ The gates are build.zig steps; CI and the justfile call them.
 | commit | `zig build check -Dtier=commit` | fixtures, core unit tests, the runner's self-test, the bench's rules, `grammar` (the committed `parse.c` and `parse.h` are what `lp_parse.y` makes: `tools/grammar.sh check`), `release-checks` (the packaging checks release.yml and Verify run that need no build or network: `tools/generate_cli_docs.py --check`, which includes the manual's pin (the page's digest; the gzip digest depends on the zlib build and is checked only when packaging), `tools/package_release.py --check-docs`, which includes the CHANGELOG section a release publishes, and `tools/check/test_runner_paths.py`), `cross-macos` (the CLI, the runner and the core tests type-checked for the shipped Macs, nothing run: `zig build cross-macos`), `wasm-compile` (the serial and threaded browser reactors type-checked for wasm32-wasi, where `usize` is 32 bits: `zig build wasm-compile`), every commit-tier case file against the cached oracle, `keyed-k0` (grouped-answer comparisons, below) |
 | full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the R fuzzer at a fixed seed, ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
+
+### Landing, nightly and release checks
+
+Run `tools/release/land.sh integ/0.7.0` on the configured Linux build host from a clean checkout. It pushes HEAD to Forgejo, starts the repository runner on demand, waits for the new Answers run for this branch and SHA, then stops its runner. A skipped or absent run fails. The job runs the commit tier and the TPC ledger check. Set `MIXED_FILES: 'on'` in `.github/workflows/answers.yml` with the column type fix and mixed-files stage. That adds a fresh-seed short draw after the commit tier's fixed seed 70. The script also runs `tools/check/fleet.sh --landing` outside the job so CI never needs SSH access to the fleet. A landing needs both verdicts. Busy or offline hosts are named, and at least one ARM and two x86 hosts must agree. Use `tools/release/land.sh --retry integ/0.7.0` to dispatch again on an already pushed commit.
+
+The landing mini matrix runs the same 18 complete case files plus the direct fold’s widening cases and all-route DOUBLE check on every available host. The list in `fleet.sh` covers aggregates, numeric boundaries, joins, grouped and window queries, schema differences across files, and Parquet writes. A plain `tools/check/fleet.sh` or a release runs every non-ClickBench case file. Release coverage fails on any skipped host in the eligible inventory.
+
+The fleet compares x86 hosts byte for byte. Between ARM and x86, FLOAT and DOUBLE NaNs compare equal regardless of sign or payload, and all other values, including signed zero, must keep their bits. Only the text cases `sql_casts:varchar:nan-sign`, `sql_scalar:math:asin` and `sql_scalar:math:acos` may also differ between ARM and x86 by the strings `-nan` and `nan`.
+
+The host uses the release preflight config plus `~/.config/zpq/answers.conf` (override with `ZPQ_ANSWERS_CONFIG`). Set the shell variables `runner_dir`, `runner_cache`, `build_slot`, `cpus` and `fleet_inventory` there. The `build_slot` executable takes a command and holds one of the configured host build locks for its lifetime. The inventory lists only eligible hosts. Register the runner once at repository scope with the Docker label `zpq-answers`. Keep capacity at one and restrict job containers to the build CPUs and 14 GiB without swap. Drop `DAC_OVERRIDE` and `DAC_READ_SEARCH` so read-only directory checks work as root. Supply Zig 0.17.1 and DuckDB 2.0.1 in the image under `/opt/zig` and `/opt/duckdb`, and mount a dedicated cache writable by the container user at `/root/.cache`. The runner directory has the same layout as a systemd preflight runner. Install uv on the host. The command keeps a private Python environment with the pinned requirements in the runner cache.
+
+The TPC script keeps the existing local defaults. To generate the scale 0.1 inputs and repeat the check with the tier's own binaries, run the following from the repository root. Omit `--generate` to use prepared inputs. Set `--duckdb` to override the pinned CLI path.
+
+```sh
+zig build check-binaries -Dtier=commit
+.venv/bin/python tools/check/tpc_answers.py --check --generate \
+  --checker "$PWD/zig-out/bin/zpq-check" --zpq "$PWD/zig-out/bin/zpq" \
+  --python "$PWD/.venv/bin/python" --data "$PWD/zig-out/tpc/data" --out "$PWD/zig-out/tpc"
+```
+
+### Tier details
 
 The commit and full tiers strip their optimized native executables and shared library (`ReleaseSafe`/`ReleaseFast`,
 including `cpu-parity` baseline artifacts) by default; full-tier Debug unit tests keep debug symbols. Run with

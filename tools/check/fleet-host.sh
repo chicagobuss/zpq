@@ -35,7 +35,8 @@ check)
   if [ -n "$mem" ] && command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 2>/dev/null; then
     cap="systemd-run --user --scope --quiet -p MemoryMax=$mem -p MemorySwapMax=0"
   fi
-  rm -rf out && mkdir out && top=$(pwd)
+  rm -rf out && mkdir -p out/evidence && top=$(pwd)
+  export ZPQ_FLEET_EVIDENCE=$top/out/evidence
   # The runner bounds each CLI point with GNU timeout; a Mac has none, so a shim gives it gtimeout, or else a Perl
   # alarm that survives exec (a timed-out point then reads as a signal, still a failure).
   if ! command -v timeout >/dev/null; then

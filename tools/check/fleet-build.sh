@@ -12,20 +12,15 @@ shift 4
 base=$HOME/.cache/zpq-fleet
 mkdir -p "$base"
 z=$base/zig-$v/zig
+if [ ! -x "$z" ] && [ -x "$base/zig-$v-$(uname -m)-linux/zig" ]; then z=$base/zig-$v-$(uname -m)-linux/zig; fi
+if [ ! -x "$z" ] && [ -x "$HOME/.zvm/$v/zig" ]; then z=$HOME/.zvm/$v/zig; fi
 if [ ! -x "$z" ]; then  # two builds on one host may fetch at once: each unpacks privately, the first rename wins
   tmp=$(mktemp -d "$base/zig-fetch.XXXXXX")
   curl -sfL "https://ziglang.org/download/$v/zig-$(uname -m)-linux-$v.tar.xz" | tar -xJ --strip-components=1 -C "$tmp"
   mv -T "$tmp" "$base/zig-$v" 2>/dev/null || rm -rf "$tmp"
 fi
 export ZIG_GLOBAL_CACHE_DIR=$base/zig-global ZIG_LOCAL_CACHE_DIR=$base/zig-local
-# One build of a target per builder: an earlier run's survivor would write into this one's output. The pid file's
-# process is that survivor only if it still runs this script for this target (a pid is reused).
-old=$(cat "$out.pid" 2>/dev/null || true)
-if [ -n "$old" ] && tr '\0' ' ' < "/proc/$old/cmdline" 2>/dev/null | grep -q "fleet-build.sh $t "; then
-  pkill -P "$old" || true
-  kill "$old" || true
-fi
-mkdir -p "$(dirname "$out")" && echo $$ > "$out.pid"
+# Never stop another build. Each builder serializes its own invocations.
 rm -rf "$out" && mkdir -p "$out"
 # Each compile is capped where the user manager allows, at fleet.sh's compile_gb (which its placement budgets for):
 # a runaway build fails alone, the host never OOMs.
@@ -34,12 +29,8 @@ cap=""
 if command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 2>/dev/null; then
   cap="systemd-run --user --scope --quiet -p MemoryMax=${gb}G -p MemorySwapMax=0"
 fi
-pids=""
+
 for s in "$@"; do
-  $cap nice -n 10 "$z" build "${s%%:*}" -Dtarget="$t" -Doptimize="${s##*:}" --prefix "$out/${s%%:*}" \
-    > "$out/${s%%:*}.log" 2>&1 &
-  pids="$pids $!"
+  $cap nice -n 10 "$z" build -Dstrip=true "${s%%:*}" -Dtarget="$t" -Doptimize="${s##*:}" --prefix "$out/${s%%:*}" \
+    -j8 --maxrss "$((gb * 1073741824))" > "$out/${s%%:*}.log" 2>&1 || { tail -30 "$out/${s%%:*}.log"; exit 1; }
 done
-rc=0
-for p in $pids; do wait "$p" || rc=1; done
-exit $rc

@@ -545,21 +545,18 @@ fn runStage(
                 .cons = cons,
                 .cursor = .init(0),
             };
-            if (w_count > 1) {
-                const W = struct {
-                    ctx: *RunnerCtx,
-                    worker: usize,
-                    fn go(w: *@This()) void {
-                        runWorker(w.ctx, w.worker);
-                    }
-                };
-                const ws = try gpa.alloc(W, w_count);
-                defer gpa.free(ws);
-                for (ws, 0..) |*w, i| w.* = .{ .ctx = &ctx, .worker = i };
-                _ = spawn.runTree(W, ws, .{ .stack_size = 1 << 20 }, W.go);
-            }
-            // Every other worker is done: what a failed spawn left is worker 0's.
-            runWorker(&ctx, 0);
+            const W = struct {
+                ctx: *RunnerCtx,
+                worker: usize,
+                fn go(w: *@This()) void {
+                    runWorker(w.ctx, w.worker);
+                }
+            };
+            const ws = try gpa.alloc(W, w_count);
+            defer gpa.free(ws);
+            for (ws, 0..) |*w, i| w.* = .{ .ctx = &ctx, .worker = i };
+            // The workers that start take every job; with none, worker 0 runs them here.
+            if (w_count == 1 or !spawn.runTree(W, ws, .{ .stack_size = 1 << 20 }, W.go)) ws[0].go();
             if (ctx.first_err) |e| return e;
         }
     }

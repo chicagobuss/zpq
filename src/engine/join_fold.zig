@@ -427,21 +427,40 @@ fn gather(dst: *Column, defs: []u32, nulls: *bool, at: usize, src: Column, idx: 
     } else if (nulls.*) @memset(defs[at..][0..idx.len], 1);
     switch (dst.*) {
         inline else => |d, to| {
+            const T = std.meta.Elem(@TypeOf(d.values));
             const out = @constCast(d.values)[at..][0..idx.len];
             switch (src) {
-                inline else => |s, from| if (comptime from == to) {
+                inline else => |s, from| if (comptime from == to or (from == .i32 and to == .i64)) {
                     if (s.codesOnly()) {
-                        for (idx, out) |r, *v| v.* = s.dict[s.codes.?[r]];
-                    } else for (idx, out) |r, *v| v.* = s.values[r];
-                } else if (comptime from == .i32 and to == .i64) {
-                    for (idx, out) |r, *v| v.* = @as(u32, @bitCast(s.values[r]));
+                        for (idx, out) |r, *v| v.* = widen(T, s.dict[s.codes.?[r]]);
+                    } else for (idx, out) |r, *v| v.* = widen(T, s.values[r]);
                 } else return error.BadColumn,
             }
         },
     }
 }
 
+/// A stored value as the buffer holds it: an unsigned integer stored as INT32 is the only one wider there.
+inline fn widen(comptime T: type, v: anytype) T {
+    return if (T == @TypeOf(v)) v else @as(u32, @bitCast(v));
+}
+
 const testing = std.testing;
+
+test "gather reads an unsigned column by its values or by its codes alone" {
+    const big: i32 = @bitCast(@as(u32, 4_000_000_000));
+    for ([_]Column{
+        .{ .i32 = .{ .values = &.{ 7, big, 7 } } },
+        .{ .i32 = .{ .values = &.{}, .dict = &.{ 7, big }, .codes = &.{ 0, 1, 0 } } },
+    }) |src| {
+        var out: [2]i64 = undefined;
+        var defs: [2]u32 = undefined;
+        var nulls = false;
+        var dst: Column = .{ .i64 = .{ .values = &out } };
+        try gather(&dst, &defs, &nulls, 0, src, &.{ 2, 1 });
+        try testing.expectEqual([_]i64{ 7, 4_000_000_000 }, out);
+    }
+}
 
 fn writeTestFile(a: std.mem.Allocator, path: []const u8, cols: anytype) !void {
     const fd = try engine_write.createFile(path);
@@ -453,7 +472,7 @@ fn writeTestFile(a: std.mem.Allocator, path: []const u8, cols: anytype) !void {
             i32 => .{ "i32", .INT32 },
             i64 => .{ "i64", .INT64 },
             f64 => .{ "f64", .DOUBLE },
-            else => .{ "boolean", .BOOLEAN },
+            else => .{ "string", .BYTE_ARRAY },
         };
         o.* = .{ .name = "kgfv"[i..][0..1], .col = @unionInit(Column, tag, .{ .values = values }), .parquet_type = stored, .nullable = false };
     }
@@ -478,7 +497,7 @@ test "a join folds into the groups of its stored rows, the same at every thread 
     var tmp = test_scratch.tmpDir(.{});
     defer tmp.cleanup();
     // Five values of `g` in the first file and one a row in the others, so some batches group by code and some don't.
-    // The second file stores `k` as BIGINT, the fourth `v` as BOOLEAN. A fifth is the build side, a sixth has no row.
+    // The second file stores `k` as BIGINT, the fourth `v` as bytes. A fifth is the build side, a sixth has no row.
     const n = 20_000;
     var paths: [6][]const u8 = undefined;
     for (&paths, 0..) |*path, i| path.* = try std.fmt.allocPrint(a, "{s}/{d}.parquet", .{ tmp.path, i });
@@ -494,7 +513,7 @@ test "a join folds into the groups of its stored rows, the same at every thread 
         }
         if (file == 1) try writeTestFile(a, paths[1], .{ &k64, &g, &f, &v }) else try writeTestFile(a, paths[file], .{ &k32, &g, &f, &v });
     }
-    try writeTestFile(a, paths[3], .{ &k32, &g, &f, &@as([n]bool, @splat(true)) });
+    try writeTestFile(a, paths[3], .{ &k32, &g, &f, &@as([n][]const u8, @splat("x")) });
     for (k64[0..1200], g[0..1200], 0..) |*kv, *gv, i| {
         kv.* = @intCast(i % 600);
         gv.* = 4;
@@ -535,8 +554,12 @@ test "a join folds into the groups of its stored rows, the same at every thread 
     }
     steps[0].build = .{ .parquet = paths[5..6] };
     try testing.expectEqual(@as(usize, 0), (try groupTestJoin(a, &budget, plan, "sum(f) as s")).len);
-    plan.probe = .{ .parquet = paths[2..4] };
-    try testing.expectError(error.SchemaMismatch, groupTestJoin(a, &budget, plan, "sum(v) as s"));
-    try testing.expectEqualStrings(paths[3], diag.input.?);
-    try testing.expectEqualStrings(paths[2], diag.detail.column_types.first_input);
+    // Whichever file comes first, unlike types are refused by name: `sum` never binds to bytes.
+    for ([2][2][]const u8{ .{ paths[2], paths[3] }, .{ paths[3], paths[2] } }) |pair| {
+        plan.probe = .{ .parquet = &pair };
+        diag = .{};
+        try testing.expectError(error.SchemaMismatch, groupTestJoin(a, &budget, plan, "sum(v) as s"));
+        try testing.expectEqualStrings(pair[1], diag.input.?);
+        try testing.expectEqualStrings(pair[0], diag.detail.column_types.first_input);
+    }
 }

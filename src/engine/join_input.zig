@@ -435,10 +435,16 @@ pub fn joinedSchema(gpa: std.mem.Allocator, arena: std.mem.Allocator, plan: Plan
     for (0..plan.steps.len + 1) |side| {
         var meta = try SideMeta.open(gpa, if (side == 0) plan.probe else plan.steps[side - 1].build);
         defer meta.deinit();
+        const need = try gpa.alloc(bool, meta.elems.len);
+        defer gpa.free(need);
+        @memset(need, false);
         for (plan.outputs, elems) |out, *e| if (out.side == side) {
             if (out.col >= meta.elems.len) return error.BadColumn;
+            need[out.col] = true;
             e.* = try mem_stage.cloneSchemaElem(arena, meta.elems[out.col], out.name);
         };
+        // Before a query binds to the first file's types: unlike ones are the same refusal in either file order.
+        if (meta.pq) |*pq| try pq.checkReads(need, plan.diag);
     }
     return mem_stage.metaOf(arena, elems, 0);
 }

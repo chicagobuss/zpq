@@ -790,7 +790,7 @@ fn testContentDigest(gpa: std.mem.Allocator, bytes: []const u8) !TestDigest {
             if (start + len > bytes.len) return error.MissingChunkBytes;
             const n: usize = @intCast(cm.num_values);
             if (n != rg.num_rows) return error.ShortDecode;
-            const levels = meta.getColumnLevels(cm.path_in_schema.items);
+            const levels = meta.storedLevels(cm.path_in_schema.items);
             const bits: ?[]const u8 = if (cm.bloom_filter_offset) |off| blk: {
                 const end = @as(usize, @intCast(off)) + @as(usize, @intCast(cm.bloom_filter_length orelse 0));
                 if (off < 0 or end > bytes.len) return error.BadBloomFilter;
@@ -809,7 +809,7 @@ fn testContentDigest(gpa: std.mem.Allocator, bytes: []const u8) !TestDigest {
                     var r = column_mod.ColumnChunkReader(T).init(bytes[start..][0..len], cm.codec, levels, a);
                     if (t == .INT96) r.type_length = 12;
                     if (t == .FIXED_LEN_BYTE_ARRAY)
-                        r.type_length = consumer.flbaWidth(meta.getColumnSchema(cm.path_in_schema.items));
+                        r.type_length = consumer.flbaWidth(meta.storedSchema(cm.path_in_schema.items));
                     const values = try a.alloc(T, n);
                     const def = try a.alloc(u32, n);
                     @memset(def, @intCast(levels.max_def));

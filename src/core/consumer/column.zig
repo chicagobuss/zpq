@@ -465,10 +465,10 @@ pub fn decodeColumnTWithOptions(
     return decodeWithReader(T, &reader, num_leaves);
 }
 
-/// Fixed byte width of a FIXED_LEN_BYTE_ARRAY column from its SchemaElement
+/// Fixed byte width of a FIXED_LEN_BYTE_ARRAY chunk from its file's element
 /// (0 if absent). Used to drive `decodeFlbaColumn`.
-pub fn flbaWidth(se: ?schema.SchemaElement) usize {
-    if (se) |s| if (s.type_length) |t| return @intCast(t);
+pub fn flbaWidth(se: ?schema.StoredElement) usize {
+    if (se) |s| if (s.element.type_length) |t| return @intCast(t);
     return 0;
 }
 
@@ -599,7 +599,7 @@ pub fn codedCol(comptime T: type, c: anytype, dict: []const T, levels: schema.Le
 /// Leaf `ci`'s DECIMAL kind, or null when it is no decimal.
 pub fn decimalKind(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ci: usize) ?decimal_mod.Kind {
     const cm = rg.columns.items[ci].meta_data orelse return null;
-    const se = meta.getColumnSchema(cm.path_in_schema.items) orelse return null;
+    const se = meta.settledSchema(cm.path_in_schema.items) orelse return null;
     return decimal_mod.exactKind(&se);
 }
 
@@ -615,9 +615,9 @@ pub fn decodeDecimalI128(
     const cm = rg.columns.items[kept_ci].meta_data orelse return error.ColumnMetaMissing;
     if (meta.widened(cm.path_in_schema.items)) |w| {
         const own = meta.asStored();
-        const from = decimal_mod.kindFromSchema(&w.from) orelse {
+        const from = decimal_mod.kindFromSchema(&w.from.element) orelse {
             const ints = try decodeWriteColumn(ra, rg, &own, src, kept_ci, decode_options_in, null);
-            const c = try toDecimal(i128, ra, ints, w.from, w.to.scale orelse 0);
+            const c = try toDecimal(i128, ra, ints, w.from.element, w.to.scale orelse 0);
             return liftLevels(ra, withValues(i128, c, if (c.unscaled) |x| x.i128 else &.{}, &.{}), w.lift);
         };
         const c = try decodeDecimalI128(ra, rg, &own, src, kept_ci, decode_options_in);
@@ -633,10 +633,10 @@ pub fn decodeDecimalI128(
     if (buf_off + len > src.bytes.len) return error.MissingChunkBytes;
     const chunk = src.bytes[buf_off .. buf_off + len];
 
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const n_leaves: usize = @intCast(cm.num_values);
-    const se = meta.getColumnSchema(cm.path_in_schema.items) orelse return error.SchemaLookupFailed;
-    const kind = decimal_mod.exactKind(&se) orelse return error.SchemaLookupFailed;
+    const se = meta.storedSchema(cm.path_in_schema.items) orelse return error.SchemaLookupFailed;
+    const kind = decimal_mod.exactKind(&se.element) orelse return error.SchemaLookupFailed;
     return decimal_mod.decodeColumnAsI128WithOptions(
         ra,
         chunk,
@@ -685,7 +685,7 @@ pub fn decodePhysical(
     ra: std.mem.Allocator,
     chunk: []const u8,
     cm: schema.ColumnMetaData,
-    schema_elem: ?schema.SchemaElement,
+    schema_elem: ?schema.StoredElement,
     levels: schema.Levels,
     n_leaves: usize,
     prune_info: ?PruningInfo,
@@ -807,7 +807,7 @@ fn widenType(
     col: filter_eval.Batch.Column,
     w: schema.FileMetaData.Widened,
 ) !filter_eval.Batch.Column {
-    const from = w.from;
+    const from = w.from.element;
     if (from.isNullType()) return nullsOf(a, col, w.to);
     if (decimal_mod.kindFromSchema(&w.to)) |k| return .{ .f64 = switch (k.physical) {
         .INT32 => try toDecimal(i32, a, col, from, k.scale),
@@ -1068,17 +1068,17 @@ pub fn decodeWriteColumn(
     if (buf_off + len > src.bytes.len) return error.MissingChunkBytes;
     const chunk = src.bytes[buf_off .. buf_off + len];
 
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const n_leaves: usize = @intCast(cm.num_values);
 
     // DECIMAL columns, whatever their backing: the f64 view, with the exact unscaled values beside it that filters,
     // expressions and aggregates read (`decodeColumnExact`).
-    const schema_elem = meta.getColumnSchema(cm.path_in_schema.items);
-    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se) else null;
+    const schema_elem = meta.storedSchema(cm.path_in_schema.items);
+    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se.element) else null;
 
     const decoded: filter_eval.Batch.Column = if (dec_kind) |k| .{
         .f64 = try decimal_mod.decodeColumnExact(ra, chunk, cm.codec, levels, n_leaves, k, decode_options, null),
-    } else if (schema_elem != null and schema.isFloat16(schema_elem.?)) .{
+    } else if (schema_elem != null and schema.isFloat16(schema_elem.?.element)) .{
         // FLOAT16 (FLBA(2), IEEE half) → f64 lane for numeric agg/filter.
         .f64 = try decodeFloat16ColumnAsF64(ra, chunk, cm.codec, levels, n_leaves, decode_options),
     } else try decodePhysical(ra, chunk, cm, schema_elem, levels, n_leaves, null, decode_options, null);
@@ -1098,7 +1098,7 @@ pub fn chunkDictionary(
 ) !?[]const []const u8 {
     const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
     if (cm.type != .BYTE_ARRAY) return null;
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     if (levels.max_rep > 0) return null;
     const start: usize = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
     const len: usize = @intCast(cm.total_compressed_size);
@@ -1134,9 +1134,9 @@ pub fn decodeWriteColumnMaybeCoded(
     };
     const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
     const decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
-    const se = meta.getColumnSchema(cm.path_in_schema.items);
-    const converted = if (se) |e| decimal_mod.exactKind(&e) != null or schema.isFloat16(e) else false;
+    const levels = meta.storedLevels(cm.path_in_schema.items);
+    const se = meta.storedSchema(cm.path_in_schema.items);
+    const converted = if (se) |e| decimal_mod.exactKind(&e.element) != null or schema.isFloat16(e.element) else false;
     if (!decode_options.encoded or converted or levels.max_rep > 0)
         return decodeWriteColumn(ra, rg, meta, src, ci, decode_options, prof);
     const start: usize = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
@@ -1185,22 +1185,23 @@ test "a widened column keeps every value, or names the first it cannot" {
         .max_def = 1,
         .has_nulls = true,
     };
-    const f = (try widen(a, .{ .i64 = fits }, .{ .from = plain, .to = double })).f64;
+    const f = (try widen(a, .{ .i64 = fits }, .{ .from = .{ .element = plain }, .to = double })).f64;
     try std.testing.expectEqual(@as(f64, most), f.values[0]);
     try std.testing.expectEqual(@as(f64, -most), f.values[2]);
     const past: filter_eval.ColumnT(i64) = .{ .values = &.{ 1, most + 1, most + 3 } };
-    try std.testing.expectError(error.IntegerNotDouble, widen(a, .{ .i64 = past }, .{ .from = plain, .to = double }));
+    const rounds: schema.FileMetaData.Widened = .{ .from = .{ .element = plain }, .to = double };
+    try std.testing.expectError(error.IntegerNotDouble, widen(a, .{ .i64 = past }, rounds));
     try std.testing.expectEqual(@as(?i128, most + 1), page_mod.last_value);
     const top: filter_eval.ColumnT(i64) = .{ .values = &.{}, .codes = &.{ 0, 0 }, .dict = &.{std.math.minInt(i64)} };
     // A NULL's lane past the BIGINT maximum is no value; a value past it is an error.
     var ids: filter_eval.ColumnT(i64) = .{ .values = &.{ most, -1, 7 }, .def_levels = &defs, .max_def = 1 };
-    const checked: schema.FileMetaData.Widened = .{ .from = ubigint, .to = plain };
+    const checked: schema.FileMetaData.Widened = .{ .from = .{ .element = ubigint }, .to = plain };
     try std.testing.expect(checked.converts());
     try expectEqualSlices(i64, ids.values, (try widen(a, .{ .i64 = ids }, checked)).i64.values);
     ids.def_levels = null;
     try std.testing.expectError(error.IntegerNotBigint, widen(a, .{ .i64 = ids }, checked));
     try std.testing.expectEqual(@as(?i128, std.math.maxInt(u64)), page_mod.last_value);
-    const u = (try widen(a, .{ .i64 = top }, .{ .from = ubigint, .to = double })).f64;
+    const u = (try widen(a, .{ .i64 = top }, .{ .from = .{ .element = ubigint }, .to = double })).f64;
     try expectEqualSlices(f64, &.{9223372036854775808}, u.dict);
 
     var dec9 = plain;
@@ -1211,10 +1212,10 @@ test "a widened column keeps every value, or names the first it cannot" {
     dec22.type_length = 16;
     dec22.logical_type = .{ .DECIMAL = .{ .precision = 22, .scale = 3 } };
     const cents: filter_eval.ColumnT(f64) = .{ .values = &.{ 1.25, -0.5 }, .unscaled = .{ .i32 = &.{ 125, -50 } } };
-    const d = (try widen(a, .{ .f64 = cents }, .{ .from = dec9, .to = dec22 })).f64;
+    const d = (try widen(a, .{ .f64 = cents }, .{ .from = .{ .element = dec9 }, .to = dec22 })).f64;
     try expectEqualSlices(i128, &.{ 1250, -500 }, d.unscaled.?.i128);
     try expectEqualSlices(f64, &.{ 1.25, -0.5 }, d.values);
-    const whole = (try widen(a, .{ .i64 = top }, .{ .from = ubigint, .to = dec22 })).f64;
+    const whole = (try widen(a, .{ .i64 = top }, .{ .from = .{ .element = ubigint }, .to = dec22 })).f64;
     try expectEqualSlices(i128, &.{9223372036854775808000}, whole.dict_unscaled.?.i128);
     // Its rows are still codes: no list of values, not an empty one.
     try std.testing.expect(whole.unscaled == null and whole.codes != null);
@@ -1223,9 +1224,10 @@ test "a widened column keeps every value, or names the first it cannot" {
     var dec10 = plain;
     dec10.logical_type = .{ .DECIMAL = .{ .precision = 18, .scale = 17 } };
     const wide: filter_eval.ColumnT(i64) = .{ .values = &.{ 1, 1000 }, .def_levels = &.{ 1, 0 }, .max_def = 1 };
-    _ = try widen(a, .{ .i64 = wide }, .{ .from = plain, .to = dec10 });
+    const scaled: schema.FileMetaData.Widened = .{ .from = .{ .element = plain }, .to = dec10 };
+    _ = try widen(a, .{ .i64 = wide }, scaled);
     const bad: filter_eval.ColumnT(i64) = .{ .values = &.{1000} };
-    try std.testing.expectError(error.DecimalOverflow, widen(a, .{ .i64 = bad }, .{ .from = plain, .to = dec10 }));
+    try std.testing.expectError(error.DecimalOverflow, widen(a, .{ .i64 = bad }, scaled));
     // So is one past what the widest lane holds.
     const huge: filter_eval.Exact = .{ .i128 = &.{std.math.maxInt(i128) / 10} };
     try expectEqualSlices(i128, &.{std.math.maxInt(i128) / 10 * 10}, try scaleUp(i128, a, huge, 10, false, null, 0));

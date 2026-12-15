@@ -392,7 +392,7 @@ fn planStatFold(
         .max => if (!vetted.max_exact) return null,
         else => if (!vetted.min_exact or !vetted.max_exact) return null,
     }
-    const lane = statFoldLane(call, cm.type, file_meta.getColumnSchema(cm.path_in_schema.items)) orelse return null;
+    const lane = statFoldLane(call, cm.type, file_meta.settledSchema(cm.path_in_schema.items)) orelse return null;
     // Bounds leave NaN out. A min skips NaN anyway (and an all-NaN chunk has no bounds), but a max or a constant sum
     // can take them only when the chunk is known to hold none.
     if (lane == .float and call.func != .min) {
@@ -451,8 +451,8 @@ fn statArgColumn(call: AggCall) ?usize {
 }
 
 fn columnLevelsForStats(file_meta: *const schema.FileMetaData, cm: *const schema.ColumnMetaData) ?schema.Levels {
-    _ = file_meta.getColumnSchema(cm.path_in_schema.items) orelse return null;
-    return file_meta.getColumnLevels(cm.path_in_schema.items);
+    _ = file_meta.settledSchema(cm.path_in_schema.items) orelse return null;
+    return file_meta.storedLevels(cm.path_in_schema.items);
 }
 
 /// Non-null rows of chunk `col_idx` (meta `cm`), from its null_count. A count `chunkStats` refuses, one outside the

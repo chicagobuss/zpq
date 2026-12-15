@@ -1550,6 +1550,11 @@ pub const COLUMN_ORDER_IEEE_754_TOTAL: i16 = 2;
 /// Chronological INT96 order: signed i32 Julian day, then signed i64 nanoseconds of day.
 pub const COLUMN_ORDER_INT96_TIMESTAMP: i16 = 3;
 
+/// A leaf as its own file declares it. What a file wrote, its pages, dictionaries, statistics and page indexes, is read
+/// by this, and nothing else is accepted in its place: the element a query settled on (`SchemaElement`) may have
+/// another type, width, scale or sign.
+pub const StoredElement = struct { element: SchemaElement };
+
 pub const FileMetaData = struct {
     version: i32,
     schema: std.ArrayList(SchemaElement),
@@ -1593,13 +1598,13 @@ pub const FileMetaData = struct {
     }
 
     pub const Widened = struct {
-        from: SchemaElement,
+        from: StoredElement,
         to: SchemaElement,
         /// What the file's definition levels are in the settled schema, when a field it requires is OPTIONAL there.
         lift: ?Lift = null,
 
         pub fn converts(w: *const Widened) bool {
-            return w.from.converts(&w.to);
+            return w.from.element.converts(&w.to);
         }
     };
 
@@ -1615,7 +1620,7 @@ pub const FileMetaData = struct {
         // Settling only ever makes a field OPTIONAL, so equal depths are equal levels.
         const lift = if (from.max_def == to.max_def) null else self.liftOf(from, to);
         if (lift == null and !from.element.converts(to.element)) return null;
-        return .{ .from = from.element.*, .to = to.element.*, .lift = lift };
+        return .{ .from = .{ .element = from.element.* }, .to = to.element.*, .lift = lift };
     }
 
     fn liftOf(self: *const FileMetaData, from: LeafIterator.Leaf, to: LeafIterator.Leaf) Lift {
@@ -1717,7 +1722,7 @@ pub const FileMetaData = struct {
                 for (meta.row_groups.items) |*rg| {
                     if (leaf.index >= rg.columns.items.len) continue;
                     if (rg.columns.items[leaf.index].meta_data) |*cm|
-                        cm.writer_stats = writers.policy(meta.created_by, cm.type, leaf.element.*);
+                        cm.writer_stats = writers.policy(meta.created_by, cm.type, .{ .element = leaf.element.* });
                 }
             }
         }
@@ -1840,27 +1845,29 @@ pub const FileMetaData = struct {
         return true;
     }
 
-    /// Levels of the first leaf whose path is exactly `path`, or {0, 0} when no leaf has it.
-    pub fn getColumnLevels(self: *const FileMetaData, path: []const []const u8) Levels {
+    /// The file's own levels of the first leaf whose path is exactly `path`, or {0, 0} when no leaf has it.
+    pub fn storedLevels(self: *const FileMetaData, path: []const []const u8) Levels {
         // Pages hold the file's own levels, whatever the schema was settled at.
         if (self.stored != null) if (self.asStored().leafAtPath(path)) |leaf|
             return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
-        return self.settledLevels(path);
+        const alike = self.settledLevels(path);
+        return .{ .max_def = alike.max_def, .max_rep = alike.max_rep };
     }
 
     /// The levels of `path` in `schema`, which a query's output declares.
-    pub fn settledLevels(self: *const FileMetaData, path: []const []const u8) Levels {
+    pub fn settledLevels(self: *const FileMetaData, path: []const []const u8) SettledLevels {
         const leaf = self.leafAtPath(path) orelse return .{ .max_def = 0, .max_rep = 0 };
         return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
     }
 
-    /// The element the file itself declares for `path`: what its pages, dictionaries and statistics hold.
-    pub fn storedSchema(self: *const FileMetaData, path: []const []const u8) ?SchemaElement {
-        return if (self.stored == null) self.getColumnSchema(path) else self.asStored().getColumnSchema(path);
+    /// The file's own element of the first leaf whose path is exactly `path`.
+    pub fn storedSchema(self: *const FileMetaData, path: []const []const u8) ?StoredElement {
+        const own = if (self.stored == null) self.settledSchema(path) else self.asStored().settledSchema(path);
+        return .{ .element = own orelse return null };
     }
 
-    /// Schema element of the first leaf whose path is exactly `path`.
-    pub fn getColumnSchema(self: *const FileMetaData, path: []const []const u8) ?SchemaElement {
+    /// What the query reads that leaf as: the type all its files settled on, or the file's own when they agree.
+    pub fn settledSchema(self: *const FileMetaData, path: []const []const u8) ?SchemaElement {
         const leaf = self.leafAtPath(path) orelse return null;
         return leaf.element.*;
     }
@@ -2072,7 +2079,15 @@ pub fn pathEql(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
+/// A leaf's greatest levels in its own file, which its pages are decoded by.
 pub const Levels = struct {
+    max_def: i32,
+    max_rep: i32,
+};
+
+/// Those of the schema a query settled on, which a chunk's levels are converted to once decoded (`Lift`): a type apart,
+/// so that no page is read by them.
+pub const SettledLevels = struct {
     max_def: i32,
     max_rep: i32,
 };

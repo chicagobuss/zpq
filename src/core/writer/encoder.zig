@@ -2770,7 +2770,7 @@ test "encodeColumn string with mixed nulls writes valid OPTIONAL page" {
     const chunk = file_bytes[chunk_start .. chunk_start + chunk_len];
 
     const path_arr: [1][]const u8 = .{"string_nullable"};
-    const levels = meta.getColumnLevels(&path_arr);
+    const levels = meta.storedLevels(&path_arr);
 
     var reader = column.ColumnChunkReader([]const u8).init(chunk, col.codec, levels, arena);
     const num_rows: usize = @intCast(col.num_values);

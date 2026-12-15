@@ -367,7 +367,7 @@ fn handleS3(
             // Use the column-chunk's full path_in_schema so nested
             // columns (struct.field) resolve to correct max_def.
             // Single-element paths (flat columns) work identically.
-            const levels = meta.getColumnLevels(col_meta.path_in_schema.items);
+            const levels = meta.storedLevels(col_meta.path_in_schema.items);
 
             // For flat / struct columns, num_values == num_rows.
             // For LIST/MAP, num_values is the LEAF count which can
@@ -387,7 +387,7 @@ fn handleS3(
                 .DOUBLE => .{ .f64 = try consumer.decodeColumnT(f64, ra, chunk, col_meta.codec, levels, n_leaves) },
                 .BYTE_ARRAY => .{ .string = try consumer.decodeColumnT([]const u8, ra, chunk, col_meta.codec, levels, n_leaves) },
                 .BOOLEAN => .{ .boolean = try consumer.decodeColumnT(bool, ra, chunk, col_meta.codec, levels, n_leaves) },
-                .FIXED_LEN_BYTE_ARRAY => .{ .string = try consumer.decodeFlbaColumn(ra, chunk, col_meta.codec, levels, n_leaves, consumer.flbaWidth(meta.getColumnSchema(col_meta.path_in_schema.items))) },
+                .FIXED_LEN_BYTE_ARRAY => .{ .string = try consumer.decodeFlbaColumn(ra, chunk, col_meta.codec, levels, n_leaves, consumer.flbaWidth(meta.storedSchema(col_meta.path_in_schema.items))) },
                 else => return error.UnsupportedColumnType,
             };
             try consumer.checkRowShape(decoded, num_rows);
@@ -465,7 +465,7 @@ fn aggregateInt8(allocator: std.mem.Allocator, file_bytes: []const u8, _: ?filte
     defer arena.deinit();
 
     const path_arr: [1][]const u8 = .{TARGET_COLUMN};
-    const levels = meta.getColumnLevels(&path_arr);
+    const levels = meta.storedLevels(&path_arr);
 
     for (meta.row_groups.items) |rg| {
         _ = arena.reset(.retain_capacity);

@@ -24,16 +24,16 @@ pub fn decodeAggColumnCoded(
     scratch: *DecodeScratch,
 ) !?filter_eval.Batch.Column {
     if (meta.widened(cm.path_in_schema.items)) |w| {
-        if (w.from.isNullType()) return null;
+        if (w.from.element.isNullType()) return null;
         const own = meta.asStored();
         const col = (try decodeAggColumnCoded(ra, chunk, cm, &own, decode_options, scratch)) orelse return null;
         return try widen(ra, col, w);
     }
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     if (levels.max_rep > 0) return null;
     const n_leaves: usize = @intCast(cm.num_values);
-    const schema_elem = meta.getColumnSchema(cm.path_in_schema.items);
-    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se) else null;
+    const schema_elem = meta.storedSchema(cm.path_in_schema.items);
+    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se.element) else null;
     if (dec_kind) |k| {
         return switch (k.physical) {
             inline .INT32, .INT64 => |p| blk: {
@@ -83,10 +83,10 @@ pub fn decodeAggColumnCoded(
             else => null,
         };
     }
-    if (schema_elem != null and schema.isFloat16(schema_elem.?)) return null;
+    if (schema_elem != null and schema.isFloat16(schema_elem.?.element)) return null;
     return switch (cm.type) {
         .INT32 => blk: {
-            if (schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?)) {
+            if (schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?.element)) {
                 const r = (try decodeCodes(i32, ra, chunk, cm.codec, levels, n_leaves, decode_options, scratch)) orelse
                     break :blk null;
                 switch (r) {
@@ -131,17 +131,17 @@ pub fn decodeAggColumnHist(
     firsts: bool,
 ) !?filter_eval.Batch.Column {
     if (meta.widened(cm.path_in_schema.items)) |w| {
-        if (w.from.isNullType()) return null;
+        if (w.from.element.isNullType()) return null;
         const own = meta.asStored();
         const col = (try decodeAggColumnHist(ra, chunk, cm, &own, decode_options, scratch, num_rows, firsts)) orelse
             return null;
         return try widen(ra, col, w);
     }
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     if (levels.max_rep > 0) return null;
     const n_leaves: usize = @intCast(cm.num_values);
-    const schema_elem = meta.getColumnSchema(cm.path_in_schema.items);
-    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se) else null;
+    const schema_elem = meta.storedSchema(cm.path_in_schema.items);
+    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se.element) else null;
     if (firsts) {
         if (dec_kind != null) return null;
         // The reader declines a key chunk at its first null row, after allocating and folding up to it, and the chunk
@@ -153,7 +153,7 @@ pub fn decodeAggColumnHist(
         }
         switch (cm.type) {
             .INT64, .BYTE_ARRAY => {},
-            .INT32 => if (schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?)) return null,
+            .INT32 => if (schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?.element)) return null,
             else => return null,
         }
     }
@@ -183,12 +183,12 @@ pub fn decodeAggColumnHist(
             else => null,
         };
     }
-    if (schema_elem != null and schema.isFloat16(schema_elem.?)) return null;
+    if (schema_elem != null and schema.isFloat16(schema_elem.?.element)) return null;
     return switch (cm.type) {
         .INT32 => blk: {
             const r = (try histOf(i32, ra, chunk, cm.codec, levels, n_leaves, decode_options, scratch, firsts)) orelse
                 break :blk null;
-            const unsigned = schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?);
+            const unsigned = schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?.element);
             switch (r) {
                 .hist => |h| {
                     if (unsigned) {
@@ -272,7 +272,7 @@ pub fn decodeLevelsOnly(
         const own = meta.asStored();
         return decodeLevelsOnly(ra, chunk, cm, &own, decode_options, scratch, num_rows);
     }
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const n_leaves: usize = @intCast(cm.num_values);
     var dl: ?[]u32 = null;
     if (levels.max_def > 0) {
@@ -298,7 +298,7 @@ pub fn decodeLevelsOnly(
                     scratch,
                 );
                 reader.type_length = switch (t) {
-                    .FIXED_LEN_BYTE_ARRAY => flbaWidth(meta.getColumnSchema(cm.path_in_schema.items)),
+                    .FIXED_LEN_BYTE_ARRAY => flbaWidth(meta.storedSchema(cm.path_in_schema.items)),
                     .INT96 => int96_mod.INT96_WIDTH,
                     else => 0,
                 };
@@ -349,10 +349,10 @@ pub fn decodeAggColumn(
         const own = meta.asStored();
         return widen(ra, try decodeAggColumn(ra, chunk, cm, &own, prune_info, decode_options, scratch), w);
     }
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const n_leaves: usize = @intCast(cm.num_values);
-    const schema_elem = meta.getColumnSchema(cm.path_in_schema.items);
-    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se) else null;
+    const schema_elem = meta.storedSchema(cm.path_in_schema.items);
+    const dec_kind: ?decimal_mod.Kind = if (schema_elem) |se| decimal_mod.exactKind(&se.element) else null;
 
     if (dec_kind) |k| return decimal_mod.decodeAggregateColumn(
         ra,
@@ -364,7 +364,7 @@ pub fn decodeAggColumn(
         decode_options,
         scratch,
     );
-    if (schema_elem != null and schema.isFloat16(schema_elem.?)) return .{
+    if (schema_elem != null and schema.isFloat16(schema_elem.?.element)) return .{
         .f64 = try decodeFloat16ColumnAsF64Pruned(
             ra,
             chunk,
@@ -376,7 +376,7 @@ pub fn decodeAggColumn(
             scratch,
         ),
     };
-    if (cm.type == .INT32 and schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?)) return .{
+    if (cm.type == .INT32 and schema_elem != null and schema.isUnsignedIntTo32(schema_elem.?.element)) return .{
         .i64 = try decodeU32ColumnAsI64Pruned(ra, chunk, cm.codec, levels, n_leaves, prune_info, decode_options, scratch),
     };
     return consumer_column.decodePhysical(ra, chunk, cm, schema_elem, levels, n_leaves, prune_info, decode_options, scratch);

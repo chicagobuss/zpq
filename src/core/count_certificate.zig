@@ -87,7 +87,7 @@ fn secondaryHint(sources: []const Source, ci: usize) ?IntegerRange {
         ).bounds orelse
             return null;
         const cm = source.rg.columns.items[ci].meta_data orelse return null;
-        const elem = source.meta.getColumnSchema(cm.path_in_schema.items) orelse return null;
+        const elem = source.meta.settledSchema(cm.path_in_schema.items) orelse return null;
         if (!@import("parquet/statistics.zig").signedIntOrder(elem)) return null;
         const lo: i64, const hi: i64 = switch (cm.type) {
             .INT32 => if (bounds.min.len == 4 and bounds.max.len == 4)

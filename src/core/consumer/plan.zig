@@ -65,7 +65,7 @@ fn baseColumns(a: std.mem.Allocator, in: AggRowGroup, target: AggTarget) ![]bool
             for (key_cols, 0..) |is_key, ci| {
                 if (!is_key or base[ci] or ci >= in.rg.columns.items.len) continue;
                 const cm = in.rg.columns.items[ci].meta_data orelse continue;
-                if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) base[ci] = true;
+                if (in.meta.storedLevels(cm.path_in_schema.items).max_rep != 0) base[ci] = true;
             }
         },
         .scalar => {},
@@ -88,7 +88,7 @@ pub fn adviseGated(in: AggRowGroup, ci: usize, gate: *const filter_selection.Sel
     const kept = ws.kept orelse return;
     if (in.subgroup != null or ci >= kept.len or ci >= in.rg.columns.items.len) return;
     const cm = in.rg.columns.items[ci].meta_data orelse return;
-    if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return;
+    if (in.meta.storedLevels(cm.path_in_schema.items).max_rep != 0) return;
     const start = std.math.cast(usize, cm.dictionary_page_offset orelse cm.data_page_offset) orelse return;
     const len = std.math.cast(usize, cm.total_compressed_size) orelse return;
     const origin = std.math.cast(usize, in.src.byte_origin) orelse return;
@@ -138,7 +138,7 @@ pub fn payloadColumns(a: std.mem.Allocator, in: AggRowGroup, target: AggTarget) 
     var any = false;
     for (base, in.read, 0..) |*b, r, ci| {
         const flat = ci < in.rg.columns.items.len and if (in.rg.columns.items[ci].meta_data) |cm|
-            in.meta.getColumnLevels(cm.path_in_schema.items).max_rep == 0
+            in.meta.storedLevels(cm.path_in_schema.items).max_rep == 0
         else
             false;
         b.* = r and !b.* and flat;
@@ -373,7 +373,7 @@ pub fn fusion(in: AggRowGroup, target: AggTarget, ci: usize) ?Fusion {
     if (ci >= in.read.len or !in.read[ci] or ci >= in.rg.columns.items.len) return null;
     const cm = in.rg.columns.items[ci].meta_data orelse return null;
     if (cm.type != .BYTE_ARRAY) return null;
-    if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
+    if (in.meta.storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
     if (!reusableByteEncodings(cm.encodings.items)) return null;
     if (!filterMentions(filter, ci)) return null;
     if (@import("../filter/membership.zig").dictionaryLikely(&cm)) return null;
@@ -402,7 +402,7 @@ pub fn streamByteArray(in: AggRowGroup, target: AggTarget, ci: usize, workers: u
     if (ci >= in.read.len or !in.read[ci] or ci >= in.rg.columns.items.len) return false;
     const cm = in.rg.columns.items[ci].meta_data orelse return false;
     if (cm.type != .BYTE_ARRAY) return false;
-    if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return false;
+    if (in.meta.storedLevels(cm.path_in_schema.items).max_rep != 0) return false;
     if (!reusableByteEncodings(cm.encodings.items)) return false;
     if (fusion(in, target, ci) != null) return true;
     const filtered = if (in.filter) |f| filterMentions(f, ci) else false;
@@ -565,7 +565,7 @@ pub const GatedFilter = struct {
             if (first[ci] == std.math.maxInt(usize) or !in.read[ci] or ci >= in.rg.columns.items.len) continue;
             if (first[ci] == 0 or page_indexes[ci] != null) continue;
             const cm = in.rg.columns.items[ci].meta_data orelse continue;
-            if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) continue;
+            if (in.meta.storedLevels(cm.path_in_schema.items).max_rep != 0) continue;
             if (@import("../filter/membership.zig").dictionaryCoversChunk(&cm)) continue;
             if (emptinessWant(filter, ci)) |want| if (want != .absent) continue;
             const sole_only = for (conjuncts) |k| {
@@ -763,7 +763,7 @@ pub fn plainLengthColumn(
     const want = emptinessWant(filter, ci) orelse return null;
     if (want == .absent) return null;
     if (!plainValueEncodings(cm.encodings.items)) return null;
-    const levels = in.meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = in.meta.storedLevels(cm.path_in_schema.items);
     if (levels.max_rep != 0) return null;
     const n: usize = @intCast(cm.num_values);
     // The caller's options already carry the chunk's inflate cap. An empty literal would decode a page the

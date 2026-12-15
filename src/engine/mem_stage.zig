@@ -887,7 +887,7 @@ pub fn tryLoadSimpleSelect(
                     };
                     const sink: lane_load.Sink = .{ .col = w.cols[oi], .defs = w.col_defs[oi], .has_nulls = &w.col_has_nulls[oi], .kind = w.leaf_kinds[oi] };
                     const opts = column_mod.chunkOptions(.{ .fast_levels = w.fast_levels }, meta, cm);
-                    lane_load.decodeChunk(w.gpa, w.budget, &scratch_arena, w.reset_mode, sink, job, chunk, cm, meta.getColumnLevels(cm.path_in_schema.items), opts, span.row_start, span.num_rows, error.MemTableUnsupported) catch |e| {
+                    lane_load.decodeChunk(w.gpa, w.budget, &scratch_arena, w.reset_mode, sink, job, chunk, cm, meta.storedLevels(cm.path_in_schema.items), opts, span.row_start, span.num_rows, error.MemTableUnsupported) catch |e| {
                         job.err = e;
                     };
                 }

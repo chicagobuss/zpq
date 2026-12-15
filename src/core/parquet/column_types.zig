@@ -132,6 +132,12 @@ fn readsApart(e: *const schema.SchemaElement, to: *const schema.SchemaElement) b
     return k == .int and k.int.bits < 32 and !std.meta.eql(k, Kind.of(to));
 }
 
+/// Whether some file's elements are kept apart from the settled ones: nothing converts where none are.
+pub fn anyStored(metas: []const schema.FileMetaData) bool {
+    for (metas) |*m| if (m.stored != null) return true;
+    return false;
+}
+
 /// Whether some column of `read` (by leaf) in `m` is read by its file's own element and then converted, in its values
 /// or in its levels.
 pub fn converted(m: *const schema.FileMetaData, read: ?[]const bool) bool {
@@ -977,8 +983,8 @@ test "column types: rows of files that require a field and files that may leave 
         try testing.expectEqual(@as(i32, 1), m.settledLevels(&flat).max_def);
         try testing.expectEqual(@as(i32, 3), m.settledLevels(&deep).max_def);
         // The pages keep the levels their file declares.
-        try testing.expectEqual(from.getColumnLevels(&flat), m.getColumnLevels(&flat));
-        try testing.expectEqual(from.getColumnLevels(&deep), m.getColumnLevels(&deep));
+        try testing.expectEqual(from.storedLevels(&flat), m.storedLevels(&flat));
+        try testing.expectEqual(from.storedLevels(&deep), m.storedLevels(&deep));
     }
     try testing.expectEqual(@as(u8, 1), out[0].widened(&flat).?.lift.?.map[0]);
     try testing.expect(out[1].widened(&flat) == null);

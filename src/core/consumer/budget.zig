@@ -66,8 +66,8 @@ pub fn decodeEstimate(in: AggRowGroup, cols: []const bool, calls: []const expr_a
         if (!needed) continue;
         const cm = in.rg.columnMeta(ci) orelse continue;
         const n: usize = @intCast(@max(0, cm.num_values));
-        const levels = in.meta.getColumnLevels(cm.path_in_schema.items);
-        const se = in.meta.getColumnSchema(cm.path_in_schema.items);
+        const levels = in.meta.storedLevels(cm.path_in_schema.items);
+        const se = in.meta.settledSchema(cm.path_in_schema.items);
         const decimal = if (se) |e| decimal_mod.exactKind(&e) != null else false;
         const lane: usize = switch (cm.type) {
             .BOOLEAN => 1,

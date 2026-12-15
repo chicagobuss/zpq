@@ -458,7 +458,7 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         const cols = try arena.alloc(Column, rg.columns.items.len);
         for (rg.columns.items, cols, 0..) |chunk, *out, ci| {
             const cm = chunk.meta_data orelse return error.EncryptedMetadataUnsupported;
-            const elem = meta.getColumnSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+            const elem = (meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata).element;
             const encs = try arena.alloc([]const u8, cm.encodings.items.len);
             for (cm.encodings.items, encs) |e, *name| name.* = try encodingName(arena, e);
             const st = cm.statistics;

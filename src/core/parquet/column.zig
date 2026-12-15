@@ -162,7 +162,7 @@ pub fn chunkOptions(o: DecodeOptions, meta: *const schema.FileMetaData, cm: sche
     var x = o;
     x.page_bytes_limit = @min(o.page_bytes_limit, inflateLimit(cm));
     if (cm.type == .INT32) if (meta.storedSchema(cm.path_in_schema.items)) |se| {
-        x.int_range = IntRange.of(se);
+        x.int_range = IntRange.of(se.element);
     };
     return x;
 }
@@ -2163,7 +2163,7 @@ test "chunk-start seek installs a dictionary only when one actually leads the ch
         defer arena.deinit();
 
         const path: [1][]const u8 = .{case.column};
-        const levels = meta.getColumnLevels(&path);
+        const levels = meta.storedLevels(&path);
 
         if (case.expect_dictionary) {
             var reader = ColumnChunkReader([]const u8).init(chunk, col.codec, levels, arena.allocator());
@@ -2443,7 +2443,7 @@ test "malformed-file fixtures decode or fail cleanly instead of trapping" {
         const cm = meta.row_groups.items[0].columns.items[0].meta_data.?;
         const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
         const chunk = bytes[start..][0..@intCast(cm.total_compressed_size)];
-        const got = try decodeChunkForTest(i32, arena, chunk, cm.codec, meta.getColumnLevels(cm.path_in_schema.items), @intCast(cm.num_values), null);
+        const got = try decodeChunkForTest(i32, arena, chunk, cm.codec, meta.storedLevels(cm.path_in_schema.items), @intCast(cm.num_values), null);
         try testing.expectEqual(@as(usize, 21186), got.values.len);
         for (got.values, got.defs) |v, d| {
             try testing.expectEqual(@as(i32, 0), v);
@@ -2456,7 +2456,7 @@ test "malformed-file fixtures decode or fail cleanly instead of trapping" {
         const cm = meta.row_groups.items[0].columns.items[1].meta_data.?;
         const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
         const chunk = bytes[start..][0..@intCast(cm.total_compressed_size)];
-        var reader = ColumnChunkReader([]const u8).init(chunk, cm.codec, meta.getColumnLevels(cm.path_in_schema.items), arena);
+        var reader = ColumnChunkReader([]const u8).init(chunk, cm.codec, meta.storedLevels(cm.path_in_schema.items), arena);
         var values: [25][]const u8 = undefined;
         var defs: [25]u32 = undefined;
         try testing.expectError(error.BadPageCount, reader.decodeWithLevels(&values, &defs));
@@ -2478,7 +2478,7 @@ test "a file whose schema root carries a physical type decodes its columns" {
         const cm = col.meta_data.?;
         const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
         const chunk = bytes[start..][0..@intCast(cm.total_compressed_size)];
-        const got = try decodeChunkForTest(i64, arena, chunk, cm.codec, meta.getColumnLevels(cm.path_in_schema.items), @intCast(cm.num_values), null);
+        const got = try decodeChunkForTest(i64, arena, chunk, cm.codec, meta.storedLevels(cm.path_in_schema.items), @intCast(cm.num_values), null);
         try testing.expectEqualSlices(i64, &w, got.values);
     }
 }
@@ -2541,7 +2541,7 @@ test "scratch-backed decode matches arena decode across chunks sharing one scrat
 
         for (meta.row_groups.items) |rg| for (rg.columns.items) |cc| {
             const cm = cc.meta_data orelse continue;
-            const levels = meta.getColumnLevels(cm.path_in_schema.items);
+            const levels = meta.storedLevels(cm.path_in_schema.items);
             if (levels.max_rep > 0) continue;
             const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
             const chunk = file_bytes[start..][0..@intCast(cm.total_compressed_size)];
@@ -2608,7 +2608,7 @@ test "decode int8 column from the bench fixture" {
     defer arena.deinit();
 
     const path: [1][]const u8 = .{"int8"};
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     var reader = ColumnChunkReader(i32).init(chunk, col.codec, levels, arena.allocator());
 
     // Decode all values from this row group's column chunk. Polars
@@ -2672,7 +2672,7 @@ test "decode bool column from the bench fixture" {
     defer arena.deinit();
 
     const path: [1][]const u8 = .{"bool"};
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     var reader = ColumnChunkReader(bool).init(chunk, col.codec, levels, arena.allocator());
 
     const expected: usize = @intCast(col.num_values);
@@ -2724,7 +2724,7 @@ test "decode string_dict_low column from the bench fixture" {
     defer arena.deinit();
 
     const path: [1][]const u8 = .{"string_dict_low"};
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     var reader = ColumnChunkReader([]const u8).init(chunk, col.codec, levels, arena.allocator());
 
     const expected: usize = @intCast(col.num_values);
@@ -2779,7 +2779,7 @@ test "decode int32_nullable column (with actual nulls) from the bench fixture" {
     defer arena.deinit();
 
     const path: [1][]const u8 = .{"int32_nullable"};
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     try testing.expectEqual(@as(i32, 1), levels.max_def);
 
     var reader = ColumnChunkReader(i32).init(chunk, col.codec, levels, arena.allocator());
@@ -2849,7 +2849,7 @@ test "decode string_nullable column (with actual nulls) from the bench fixture" 
     defer arena.deinit();
 
     const path: [1][]const u8 = .{"string_nullable"};
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     try testing.expectEqual(@as(i32, 1), levels.max_def);
 
     var reader = ColumnChunkReader([]const u8).init(chunk, col.codec, levels, arena.allocator());
@@ -2912,7 +2912,7 @@ fn lz4FixtureChunk(
     try testing.expectEqual(schema.CompressionCodec.LZ4, cm.codec);
     const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
     const chunk = f.bytes[start..][0..@intCast(cm.total_compressed_size)];
-    const levels = f.meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = f.meta.storedLevels(cm.path_in_schema.items);
     return decodeChunkForTest(T, arena, chunk, cm.codec, levels, @intCast(cm.num_values), null);
 }
 

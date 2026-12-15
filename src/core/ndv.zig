@@ -116,7 +116,7 @@ fn planReads(
                 w.* = false;
                 continue;
             };
-            const flat = cm.path_in_schema.items.len == 1 and m.getColumnLevels(cm.path_in_schema.items).max_rep == 0;
+            const flat = cm.path_in_schema.items.len == 1 and m.storedLevels(cm.path_in_schema.items).max_rep == 0;
             if (!flat) return null;
             c.* +|= @intCast(@max(0, cm.total_compressed_size));
             if (dictBytes(cm)) |n| d.* +|= n else w.* = false;
@@ -389,7 +389,7 @@ pub fn collectRetaining(
             stats_present = stats_present and cm.encoding_stats != null;
             col_sizes[ki] +|= @intCast(@max(0, cm.total_compressed_size));
             raw_key_bytes +|= @intCast(@max(0, cm.total_uncompressed_size));
-            const flat = cm.path_in_schema.items.len == 1 and m.getColumnLevels(cm.path_in_schema.items).max_rep == 0;
+            const flat = cm.path_in_schema.items.len == 1 and m.storedLevels(cm.path_in_schema.items).max_rep == 0;
             if (!flat) return stat;
             const covers = fullCoverage(&cm);
             if (dictBytes(cm)) |n| dict_sizes[ki] +|= n else full[ki] = false;
@@ -564,7 +564,7 @@ pub fn retainIdentity(
                 flat = false;
                 break;
             };
-            if (m.getColumnLevels(cm.path_in_schema.items).max_rep != 0) {
+            if (m.storedLevels(cm.path_in_schema.items).max_rep != 0) {
                 flat = false;
                 break;
             }
@@ -903,10 +903,10 @@ fn unionBoundForIdentity(
     if (refs.len > 0) {
         const first = refs[0];
         const cm0 = metas[first.file].row_groups.items[first.rg].columns.items[col].meta_data.?;
-        const se0 = metas[first.file].getColumnSchema(cm0.path_in_schema.items) orelse return null;
+        const se0 = metas[first.file].settledSchema(cm0.path_in_schema.items) orelse return null;
         for (refs) |ref| {
             const cm = metas[ref.file].row_groups.items[ref.rg].columns.items[col].meta_data.?;
-            const se = metas[ref.file].getColumnSchema(cm.path_in_schema.items) orelse return null;
+            const se = metas[ref.file].settledSchema(cm.path_in_schema.items) orelse return null;
             // The entries are what the file stores: two that convert to one type may hold equal bits for other values.
             if (metas[ref.file].widened(cm.path_in_schema.items)) |w| if (w.converts()) return null;
             const bytes = dictSlice(files[ref.file], ref.rg, cm) orelse return null;

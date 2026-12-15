@@ -168,7 +168,7 @@ fn colSize(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usi
     if (cm.total_uncompressed_size < 0) return .{ .fixed = 16, .insufficient = true };
     const uncomp: usize = nonNegToUsize(cm.total_uncompressed_size);
 
-    const elem = meta.getColumnSchema(cm.path_in_schema.items);
+    const elem = meta.settledSchema(cm.path_in_schema.items);
     if (elem) |e| {
         if (decimal_mod.exactKind(&e) != null) return .{ .fixed = 16, .chunk_bytes = uncomp };
         if (schema.isFloat16(e)) return .{ .fixed = 8, .chunk_bytes = uncomp };

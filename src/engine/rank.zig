@@ -923,7 +923,7 @@ fn rowGroupBest(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ke
         return if (rg.num_rows > 0 and nulls == rg.num_rows) .null else null;
     };
     const bytes = if (key.descending) b.max else b.min;
-    const elem = meta.getColumnSchema(cm.path_in_schema.items) orelse return null;
+    const elem = meta.settledSchema(cm.path_in_schema.items) orelse return null;
     if (elem.type == null or elem.type.? != cm.type) return null;
     switch (cm.type) {
         .INT32, .INT64 => {

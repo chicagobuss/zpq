@@ -102,7 +102,7 @@ pub const Plan = struct {
         for (columns, 0..) |*col, oi| {
             const ci = if (kept) |k| k[oi] else oi;
             const cm0 = first.rg.columns.items[ci].meta_data orelse return null;
-            const elem = first.meta.getColumnSchema(cm0.path_in_schema.items) orelse return null;
+            const elem = (first.meta.storedSchema(cm0.path_in_schema.items) orelse return null).element;
             if (schema.isFloat16(elem)) return null;
             col.* = .{ .ci = ci, .elem = elem, .maps = try a.alloc([]const u32, sources.len) };
             @memset(col.maps, &.{});
@@ -145,8 +145,8 @@ pub const Plan = struct {
             for (sources, 0..) |s, si| {
                 const chunk = &s.rg.columns.items[ci];
                 const cm = chunk.meta_data orelse return null;
-                const se = s.meta.getColumnSchema(cm.path_in_schema.items) orelse return null;
-                const levels = s.meta.getColumnLevels(cm.path_in_schema.items);
+                const se = (s.meta.storedSchema(cm.path_in_schema.items) orelse return null).element;
+                const levels = s.meta.storedLevels(cm.path_in_schema.items);
                 if (chunk.encrypted or chunk.file_path != null or levels.max_rep != 0 or
                     cm.num_values != s.rg.num_rows or cm.type != cm0.type or cm.codec != cm0.codec or
                     fast.writerPolicy(chunk, s.meta) != .trust or !compatible(elem, se)) return null;
@@ -371,7 +371,7 @@ fn rebuildFilter(a: std.mem.Allocator, sources: []const Source, ci: usize, fpp: 
         const sa = scratch.allocator();
         const cm = s.rg.columns.items[ci].meta_data.?;
         const range = fast.chunkRange(&cm, s.bytes.len) orelse return error.InvalidColumnOffsets;
-        const levels = s.meta.getColumnLevels(cm.path_in_schema.items);
+        const levels = s.meta.storedLevels(cm.path_in_schema.items);
         switch (cm.type) {
             inline else => |tag| {
                 const T = switch (tag) {
@@ -384,7 +384,7 @@ fn rebuildFilter(a: std.mem.Allocator, sources: []const Source, ci: usize, fpp: 
                 };
                 var reader = @import("../parquet/column.zig").ColumnChunkReader(T).init(s.bytes[range.start..][0..range.len], cm.codec, levels, sa);
                 if (T == []const u8) reader.type_length = if (tag == .INT96) 12 else if (tag == .FIXED_LEN_BYTE_ARRAY)
-                    @intCast((s.meta.getColumnSchema(cm.path_in_schema.items).?).type_length.?)
+                    @intCast(s.meta.storedSchema(cm.path_in_schema.items).?.element.type_length.?)
                 else
                     0;
                 const leaves = try reader.readAll(@intCast(cm.num_values));
@@ -488,7 +488,7 @@ fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.Colu
     if (h.data_page_header) |dh| {
         plain = try compression.decompress(a, body, cm.codec, @intCast(h.uncompressed_page_size));
         present = @intCast(dh.num_values);
-        const max_def = meta.getColumnLevels(cm.path_in_schema.items).max_def;
+        const max_def = meta.storedLevels(cm.path_in_schema.items).max_def;
         if (max_def > 0) {
             if (dh.definition_level_encoding != .RLE or plain.len < 4) return error.BadPageHeader;
             const len = std.mem.readInt(u32, plain[0..4], .little);

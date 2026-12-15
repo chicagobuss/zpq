@@ -76,7 +76,7 @@ pub fn loadPageIndexes(ra: std.mem.Allocator, in: AggRowGroup, stats: agg_plan.S
         var off_reader = thrift.Reader.init(off_bytes);
         const offset_index = schema.OffsetIndex.read(ra, &off_reader) catch continue;
         const cm = chunk_meta.meta_data orelse continue;
-        const levels = in.meta.getColumnLevels(cm.path_in_schema.items);
+        const levels = in.meta.storedLevels(cm.path_in_schema.items);
         const elem = in.meta.storedSchema(cm.path_in_schema.items);
         if (!statistics.pageIndexWriterUsable(&col_index, cm, elem, in.meta.created_by)) continue;
         const trust: statistics.Trust = if (stats == .trust) .plausible else .corroborated;
@@ -219,10 +219,10 @@ pub fn pagePruning(
 
 fn columnCanCompact(in: AggRowGroup, ci: usize) bool {
     const cm = in.rg.columns.items[ci].meta_data orelse return false;
-    if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return false;
+    if (in.meta.storedLevels(cm.path_in_schema.items).max_rep != 0) return false;
     // Exact DECIMAL and INT96 decoders read whole chunks, not kept rows (`decodeAggColumn`).
     if (cm.type == .INT96) return false;
-    if (in.meta.getColumnSchema(cm.path_in_schema.items)) |se| if (decimal_mod.exactKind(&se) != null) return false;
+    if (in.meta.settledSchema(cm.path_in_schema.items)) |se| if (decimal_mod.exactKind(&se) != null) return false;
     return true;
 }
 

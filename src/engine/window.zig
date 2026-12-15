@@ -2085,7 +2085,7 @@ fn loadTableParallel(
                     };
                     const sink: lane_load.Sink = .{ .col = w.cols[job.ci], .defs = w.defs_arr[job.ci], .has_nulls = &w.has_nulls[job.ci], .kind = w.kinds[job.ci] };
                     const opts = column_mod.chunkOptions(.{}, w.meta, cm);
-                    lane_load.decodeChunk(w.gpa, w.budget, &scratch, w.reset_mode, sink, job, chunk, cm, w.meta.getColumnLevels(cm.path_in_schema.items), opts, w.rg_offsets[job.ri], n, error.WindowColumnType) catch |e| {
+                    lane_load.decodeChunk(w.gpa, w.budget, &scratch, w.reset_mode, sink, job, chunk, cm, w.meta.storedLevels(cm.path_in_schema.items), opts, w.rg_offsets[job.ri], n, error.WindowColumnType) catch |e| {
                         job.err = e;
                     };
                 }

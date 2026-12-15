@@ -951,7 +951,7 @@ test "chunk paths compare by segment: a top-level column named a.b is not the fi
     try testing.expectEqual(@as(usize, 2), (try leafPathSegments(arena, &meta, 1)).?.len);
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "a.b"));
     try testing.expectEqual(@as(usize, 1), try resolveColumn(&meta, "b"));
-    try testing.expectEqualStrings("b", meta.getColumnSchema((try leafPathSegments(arena, &meta, 1)).?).?.name);
+    try testing.expectEqualStrings("b", meta.settledSchema((try leafPathSegments(arena, &meta, 1)).?).?.name);
 
     // Swapped, or both chunks claiming one of the two: each path names the other leaf.
     const bad = [_][]const []const []const u8{
@@ -974,10 +974,10 @@ test "a chunk's path finds its leaf, not a group that shares the path" {
     group.repetition_type = .OPTIONAL;
     const elems = [_]schema.SchemaElement{ group, leafForTest("x"), leafForTest("g") };
     const meta = try openFooter(arena, try chunkPathFooterForTest(arena, &elems, &.{ &.{ "g", "x" }, &.{"g"} }));
-    try testing.expectEqual(schema.Levels{ .max_def = 0, .max_rep = 0 }, meta.getColumnLevels(&.{"g"}));
-    try testing.expectEqual(@as(?schema.Type, .INT64), meta.getColumnSchema(&.{"g"}).?.type);
-    try testing.expectEqual(schema.Levels{ .max_def = 1, .max_rep = 0 }, meta.getColumnLevels(&.{ "g", "x" }));
-    try testing.expect(meta.getColumnSchema(&.{ "g", "x", "y" }) == null);
+    try testing.expectEqual(schema.Levels{ .max_def = 0, .max_rep = 0 }, meta.storedLevels(&.{"g"}));
+    try testing.expectEqual(@as(?schema.Type, .INT64), meta.settledSchema(&.{"g"}).?.type);
+    try testing.expectEqual(schema.Levels{ .max_def = 1, .max_rep = 0 }, meta.storedLevels(&.{ "g", "x" }));
+    try testing.expect(meta.settledSchema(&.{ "g", "x", "y" }) == null);
 }
 
 test "footer open rejects counts, offsets and sizes no valid file can have" {
@@ -1637,16 +1637,16 @@ test "the leaf index answers every path lookup as the schema walk does" {
         walk.leaf_index = null;
         var leaves: schema.LeafIterator = .init(meta.schema.items);
         while (leaves.next()) |leaf| {
-            const want = walk.getColumnSchema(leaf.path);
-            const got = meta.getColumnSchema(leaf.path);
+            const want = walk.settledSchema(leaf.path);
+            const got = meta.settledSchema(leaf.path);
             try testing.expectEqual(want == null, got == null);
             if (want) |w| try testing.expectEqualStrings(w.name, got.?.name);
-            try testing.expectEqual(walk.getColumnLevels(leaf.path), meta.getColumnLevels(leaf.path));
+            try testing.expectEqual(walk.storedLevels(leaf.path), meta.storedLevels(leaf.path));
             checked += 1;
         }
         const missing = [_][]const u8{ "no", "such", "column" };
-        try testing.expect(meta.getColumnSchema(&missing) == null);
-        try testing.expectEqual(walk.getColumnLevels(&missing), meta.getColumnLevels(&missing));
+        try testing.expect(meta.settledSchema(&missing) == null);
+        try testing.expectEqual(walk.storedLevels(&missing), meta.storedLevels(&missing));
     }
     std.debug.print("leaf index: {d} leaves of {d} files agree with the walk\n", .{ checked, names.items.len });
     try testing.expect(checked > 500);

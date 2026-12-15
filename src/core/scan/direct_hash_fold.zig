@@ -3721,6 +3721,9 @@ fn decodeBytes(metas: []const schema.FileMetaData, work: []const WorkItem) u64 {
         for (item.columns.read, 0..) |read, col| if (read and col < rg.columns.items.len) {
             const cm = rg.columns.items[col].meta_data orelse continue;
             const levels: u64 = if (meta.leafAt(col, &walk)) |leaf| (if (leaf.max_def != 0) rows *| 4 else 0) else 0;
+            // A chunk that converts is decoded beside the lane of the settled type, a DECIMAL's two at most.
+            const converts = if (meta.widened(cm.path_in_schema.items)) |w| w.converts() else false;
+            if (converts) bytes +|= rows *| 24;
             bytes +|= levels +| switch (cm.type) {
                 .BOOLEAN => rows,
                 .INT32, .FLOAT => rows *| 4,

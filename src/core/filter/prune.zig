@@ -115,8 +115,9 @@ fn widenedRange(
     if (fm.stored == null or col_idx >= rg.columns.items.len) return null;
     const cm = rg.columns.items[col_idx].meta_data orelse return null;
     const w = fm.widened(cm.path_in_schema.items) orelse return null;
-    const from = w.from;
-    if (cm.type != .INT32 or w.to.type != .INT64 or decimal_mod.kindFromSchema(&from) != null) return null;
+    const from = w.from.element;
+    if (cm.type != .INT32 or w.to.type != .INT64) return null;
+    if (decimal_mod.kindFromSchema(&from) != null or decimal_mod.kindFromSchema(&w.to) != null) return null;
     const own = fm.asStored();
     const b = statistics.chunkStats(rg, col_idx, &own, trust).bounds orelse return null;
     if (b.min.len != 4 or b.max.len != 4) return null;
@@ -189,10 +190,10 @@ fn flatLeaf(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const schem
     const fm = file_meta orelse return null;
     if (col_idx >= rg.columns.items.len) return null;
     const cm = rg.columns.items[col_idx].meta_data orelse return null;
-    // getColumnLevels reports {0, 0} for a path it cannot find; resolve the element first so that can't pass as flat.
-    const elem = fm.getColumnSchema(cm.path_in_schema.items) orelse return null;
+    // storedLevels reports {0, 0} for a path it cannot find; resolve the element first so that can't pass as flat.
+    const elem = fm.settledSchema(cm.path_in_schema.items) orelse return null;
     if (elem.type == null or elem.type.? != cm.type) return null;
-    if (fm.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
+    if (fm.storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
     if (cm.num_values != rg.num_rows) return null;
     return elem;
 }
@@ -247,8 +248,8 @@ fn pruneNullCheck(
 fn isFloat16Col(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const schema.FileMetaData) bool {
     const fm = file_meta orelse return false;
     const meta = rg.columns.items[col_idx].meta_data orelse return false;
-    const elem = fm.getColumnSchema(meta.path_in_schema.items) orelse return false;
-    return schema.isFloat16(elem);
+    const elem = fm.storedSchema(meta.path_in_schema.items) orelse return false;
+    return schema.isFloat16(elem.element);
 }
 
 fn readNumericBound(comptime T: type, bytes: []const u8, float16: bool) ?T {
@@ -342,8 +343,8 @@ fn decimalKind(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const sc
     const fm = file_meta orelse return null;
     if (col_idx >= rg.columns.items.len) return null;
     const meta = rg.columns.items[col_idx].meta_data orelse return null;
-    const elem = fm.getColumnSchema(meta.path_in_schema.items) orelse return null;
-    return decimal_mod.kindFromSchema(&elem);
+    const elem = fm.storedSchema(meta.path_in_schema.items) orelse return null;
+    return decimal_mod.kindFromSchema(&elem.element);
 }
 
 /// Pruning for DECIMAL columns, on the exact unscaled bounds the leaf's literal is compared with.

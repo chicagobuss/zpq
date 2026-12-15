@@ -276,7 +276,7 @@ pub const ParquetSource = struct {
                             job,
                             chunk,
                             cm,
-                            meta.getColumnLevels(cm.path_in_schema.items),
+                            meta.storedLevels(cm.path_in_schema.items),
                             opts,
                             sp.row_start - w.base_row,
                             sp.num_rows,

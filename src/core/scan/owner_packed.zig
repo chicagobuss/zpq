@@ -115,7 +115,7 @@ pub fn inlineSelectedCount(
         for (keys) |key| {
             if (key != .col_ref) return null;
             const cm = rg.columns.items[key.col_ref.col_idx].meta_data orelse return null;
-            if (metas[item.file].getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
+            if (metas[item.file].storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
         }
     }
     if (rows < args.integer_records_min_rows) return null;

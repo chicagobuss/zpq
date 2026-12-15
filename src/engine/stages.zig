@@ -94,7 +94,7 @@ const FooterProvider = struct {
         var cols: std.ArrayList(stage_plan.ColMeta) = .empty;
         for (tree.leaves, 0..) |leaf, ci| {
             if (leaf.path.len != 1 or leaf.max_rep > 0) continue;
-            const elem = meta.getColumnSchema(leaf.path) orelse continue;
+            const elem = meta.settledSchema(leaf.path) orelse continue;
             const col_type = try stage_plan.ColType.fromElement(a, elem);
             const non_null = leaf.repetition == .REQUIRED or meta.num_rows == 0 or allGroupsZeroNull(ci, &meta);
             const req_plain_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
@@ -214,7 +214,7 @@ fn readScalarI64(arena: std.mem.Allocator, path: []const u8) !i64 {
     const len: usize = @intCast(cm.total_compressed_size);
     if (start > m.bytes.len or len > m.bytes.len - start) return error.MissingChunkBytes;
     const chunk = m.bytes[start..][0..len];
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const opts = column_mod.chunkOptions(.{}, &meta, cm);
     var reader = column_mod.ColumnChunkReader(i64).initWithOptions(chunk, cm.codec, levels, arena, opts, null);
     const got = try reader.readAll(1);
@@ -318,7 +318,7 @@ fn readScalarCutoffLiteral(arena: std.mem.Allocator, path: []const u8) !?[]const
     const len: usize = @intCast(cm.total_compressed_size);
     if (start > m.bytes.len or len > m.bytes.len - start) return error.MissingChunkBytes;
     const chunk = m.bytes[start..][0..len];
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const opts = column_mod.chunkOptions(.{}, &meta, cm);
 
     switch (cm.type) {

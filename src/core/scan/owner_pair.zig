@@ -260,7 +260,7 @@ fn inlineBitmapAnswer(
         const meta = &metas[item.file];
         const rg = &meta.row_groups.items[item.rg];
         const cm = rg.columns.items[x.col_idx].meta_data orelse return null;
-        if (meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
+        if (meta.storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
         rows +|= @intCast(rg.num_rows);
         if (strings) {
             if (cm.total_uncompressed_size < 0 or cm.total_compressed_size < 0) return null;
@@ -557,7 +557,7 @@ pub fn inlinePairAnswer(
         if (c.expr_type != .i64 and c.expr_type != .str) return null;
         for (work) |item| {
             const cm = metas[item.file].row_groups.items[item.rg].columns.items[c.col_idx].meta_data orelse return null;
-            if (metas[item.file].getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
+            if (metas[item.file].storedLevels(cm.path_in_schema.items).max_rep != 0) return null;
         }
     }
     // Rescannable readers retain a complete mapping for planning/replay. Union only dictionary pages from that

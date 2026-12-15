@@ -160,10 +160,10 @@ pub const SliceReader = struct {
         enterChunk(rg, ci);
         const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
         const decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
-        const levels = meta.getColumnLevels(cm.path_in_schema.items);
+        const levels = meta.storedLevels(cm.path_in_schema.items);
         const wide = meta.widened(cm.path_in_schema.items);
-        const se = if (wide) |w| w.from else meta.getColumnSchema(cm.path_in_schema.items);
-        const dec: ?decimal_mod.Kind = if (se) |e| decimal_mod.exactKind(&e) else null;
+        const se = meta.storedSchema(cm.path_in_schema.items);
+        const dec: ?decimal_mod.Kind = if (se) |e| decimal_mod.exactKind(&e.element) else null;
         if (dec) |k| {
             if (cm.type == .FIXED_LEN_BYTE_ARRAY and
                 (k.byte_width == 0 or k.byte_width > decimal_mod.MAX_FLBA_BYTE_WIDTH))
@@ -238,7 +238,7 @@ pub const SliceReader = struct {
             .levels = levels,
             .dec = dec,
             .exact_only = decode_options.decimal_exact_only,
-            .float16 = if (se) |e| schema.isFloat16(e) else false,
+            .float16 = if (se) |e| schema.isFloat16(e.element) else false,
             .int96 = cm.type == .INT96,
             .wide = wide,
             .left = @intCast(cm.num_values),
@@ -321,7 +321,7 @@ pub const SliceReader = struct {
     /// Whether leaf `ci` has a sliced form (what `init` returns non-null for).
     pub fn supports(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, ci: usize) bool {
         const cm = rg.columns.items[ci].meta_data orelse return false;
-        return meta.getColumnLevels(cm.path_in_schema.items).max_rep == 0;
+        return meta.storedLevels(cm.path_in_schema.items).max_rep == 0;
     }
 
     /// The next `n` rows (fewer only at the chunk's end), on `a`.
@@ -395,7 +395,7 @@ pub const SliceReader = struct {
     ) !filter_eval.Batch.Column {
         var w = widening;
         w.lift = null;
-        if (w.from.isNullType()) return widen(a, col, w);
+        if (w.from.element.isNullType()) return widen(a, col, w);
         switch (col) {
             inline .i32, .i64, .f32, .f64 => |c, tag| {
                 if (c.dict.len == 0) return widen(a, col, w);

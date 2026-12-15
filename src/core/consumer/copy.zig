@@ -226,7 +226,7 @@ fn buildFilter(
     const cm = chunk.meta_data orelse return null;
     const range = fastpath.chunkRange(&cm, std.math.maxInt(usize)) orelse return error.InvalidColumnOffsets;
     const bytes = try sourceBytes(src, range);
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     // A decode error names this chunk, whichever thread builds its filter.
     types.enterChunk(rg, ci);
     const n: usize = @intCast(cm.num_values);

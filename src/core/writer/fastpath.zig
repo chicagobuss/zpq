@@ -350,7 +350,7 @@ fn offsetDelta(new_start: usize, src_start: usize) i64 {
 pub fn writerPolicy(src: *const schema.ColumnChunk, file_meta: ?*const schema.FileMetaData) writer_statistics.Policy {
     const cm = src.meta_data orelse return .trust;
     const fm = file_meta orelse return cm.writer_stats;
-    return writer_statistics.policy(fm.created_by, cm.type, fm.getColumnSchema(cm.path_in_schema.items));
+    return writer_statistics.policy(fm.created_by, cm.type, fm.storedSchema(cm.path_in_schema.items));
 }
 
 /// Copy one chunk's payloads verbatim, removing only affected page-header statistics. Offsets and size totals

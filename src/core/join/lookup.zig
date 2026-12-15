@@ -721,7 +721,7 @@ pub fn column(j: *const Join, p: usize, at: []const u32, sel: *const selection.S
             }
             if (gate.count() == 0) continue;
             const cm = rg.columns.items[d.leaf].meta_data orelse return error.ColumnMetaMissing;
-            const levels = d.meta.getColumnLevels(cm.path_in_schema.items);
+            const levels = d.meta.storedLevels(cm.path_in_schema.items);
             const opts = column_mod.chunkOptions(.{ .fast_levels = true, .row_gate = &gate }, d.meta, cm);
             const decoded = try @import("../consumer/column.zig").decodeColumnTWithOptions([]const u8, sa, try chunkOf(d.bytes, cm), cm.codec, levels, gate.len, opts);
             kept = sel.iterator();
@@ -966,11 +966,11 @@ fn chunkOf(bytes: []const u8, cm: schema.ColumnMetaData) ![]const u8 {
 fn decodeValues(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize) !filter_eval.Batch.Column {
     const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
     const chunk = try chunkOf(bytes, cm);
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     const rows: usize = @intCast(rg.num_rows);
     const options = column_mod.chunkOptions(.{}, meta, cm);
     const decode = @import("../consumer/column.zig").decodeColumnTWithOptions;
-    if (meta.getColumnSchema(cm.path_in_schema.items)) |e| if (decimal.kindFromSchema(&e)) |k|
+    if (meta.storedSchema(cm.path_in_schema.items)) |e| if (decimal.kindFromSchema(&e.element)) |k|
         return .{ .f64 = try decimal.decodeColumnExact(a, chunk, cm.codec, levels, rows, k, options, null) };
     return switch (cm.type) {
         .INT32 => .{ .i32 = try decode(i32, a, chunk, cm.codec, levels, rows, options) },
@@ -1033,7 +1033,7 @@ fn exactOf(col: filter_eval.Batch.Column) !filter_eval.Batch.Column {
 fn codedLocal(comptime T: type, a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize, keep: []const u32) !?Local {
     const cm = rg.columns.items[ci].meta_data orelse return null;
     if (cm.dictionary_page_offset == null) return null;
-    const levels = meta.getColumnLevels(cm.path_in_schema.items);
+    const levels = meta.storedLevels(cm.path_in_schema.items);
     if (levels.max_rep != 0) return null;
     const options = column_mod.chunkOptions(.{ .any_dictionary = true }, meta, cm);
     var r = column_mod.ColumnChunkReader(T).initWithOptions(try chunkOf(bytes, cm), cm.codec, levels, a, options, null);
@@ -1191,7 +1191,7 @@ const LateLocal = struct {
         const rg = &c.meta.row_groups.items[rg_index];
         if (c.spec.defers(pi)) {
             const cm = rg.columns.items[c.spec.payload[pi]].meta_data orelse return error.ColumnMetaMissing;
-            const levels = c.meta.getColumnLevels(cm.path_in_schema.items);
+            const levels = c.meta.storedLevels(cm.path_in_schema.items);
             var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(try chunkOf(c.bytes, cm), cm.codec, levels, sa, column_mod.chunkOptions(.{}, c.meta, cm), null);
             // A deferred payload reads no value here, only which survivors hold NULL.
             if (try reader.readAllLevels(@intCast(rg.num_rows))) |validity| {
@@ -2143,7 +2143,7 @@ pub fn fetch(ctx: *const anyopaque, p: usize, key: i64, a: std.mem.Allocator) an
         gate.clearAll();
         gate.set(loc.row, true);
         const cm = rg.columns.items[d.leaf].meta_data orelse return error.ColumnMetaMissing;
-        const levels = d.meta.getColumnLevels(cm.path_in_schema.items);
+        const levels = d.meta.storedLevels(cm.path_in_schema.items);
         const options = column_mod.chunkOptions(.{ .fast_levels = true, .row_gate = &gate }, d.meta, cm);
         const col = try @import("../consumer/column.zig").decodeColumnTWithOptions([]const u8, sa, try chunkOf(d.bytes, cm), cm.codec, levels, gate.len, options);
         return .{ .bytes = try a.dupe(u8, col.values[loc.row]) };

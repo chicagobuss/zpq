@@ -93,7 +93,7 @@ pub fn pageWriterUsable(
     ci: *const schema.ColumnIndex,
     page: usize,
     cm: schema.ColumnMetaData,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     created_by: ?[]const u8,
 ) bool {
     if (page >= ci.null_pages.items.len or page >= ci.min_values.items.len or page >= ci.max_values.items.len)
@@ -112,7 +112,7 @@ pub fn pageWriterUsable(
 pub fn pageIndexWriterUsable(
     ci: *const schema.ColumnIndex,
     cm: schema.ColumnMetaData,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     created_by: ?[]const u8,
 ) bool {
     for (0..ci.null_pages.items.len) |page| if (!pageWriterUsable(ci, page, cm, elem, created_by)) return false;
@@ -123,9 +123,9 @@ pub fn pageIndexWriterUsable(
 fn valuesAddUp(rg: *const schema.RowGroup, cm: schema.ColumnMetaData, file_meta: ?*const schema.FileMetaData) bool {
     if (cm.num_values < rg.num_rows) return false;
     const fm = file_meta orelse return true;
-    // getColumnLevels reports {0, 0} for a path it cannot find; resolve the element first so that can't pass as flat.
-    _ = fm.getColumnSchema(cm.path_in_schema.items) orelse return true;
-    return fm.getColumnLevels(cm.path_in_schema.items).max_rep > 0 or cm.num_values == rg.num_rows;
+    // storedLevels reports {0, 0} for a path it cannot find; resolve the element first so that can't pass as flat.
+    _ = fm.storedSchema(cm.path_in_schema.items) orelse return true;
+    return fm.storedLevels(cm.path_in_schema.items).max_rep > 0 or cm.num_values == rg.num_rows;
 }
 
 /// Whether a writer that saw a non-null value would have recorded bounds for it. Not for an order zpq cannot read
@@ -139,8 +139,8 @@ fn boundsExpected(
     file_meta: ?*const schema.FileMetaData,
 ) bool {
     if (cm.type == .INT96 or !boundsReadable(rg, col_idx, file_meta)) return false;
-    const elem = if (file_meta) |fm| fm.getColumnSchema(cm.path_in_schema.items) else null;
-    const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?));
+    const elem = if (file_meta) |fm| fm.storedSchema(cm.path_in_schema.items) else null;
+    const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?.element));
     const nan_count = cm.statistics.?.nan_count orelse return true;
     return !float or nan_count == 0;
 }
@@ -149,8 +149,9 @@ fn boundsExpected(
 /// cannot read (a width the type does not have, a DECIMAL too wide, NaN) are not judged; every reader declines them.
 /// Without a schema element INT32/INT64 are taken as signed, so an unsigned chunk spanning 2^31 loses its bounds
 /// rather than being misread.
-pub fn boundsInverted(physical: schema.Type, elem: ?schema.SchemaElement, min: []const u8, max: []const u8) bool {
-    if (elem) |e| {
+pub fn boundsInverted(physical: schema.Type, elem: ?schema.StoredElement, min: []const u8, max: []const u8) bool {
+    if (elem) |stored| {
+        const e = stored.element;
         if (decimal_mod.kindFromSchema(&e)) |k| {
             const lo = decimal_mod.statToI128(min, k) orelse return false;
             const hi = decimal_mod.statToI128(max, k) orelse return false;
@@ -198,7 +199,7 @@ fn writtenBounds(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const 
     if (stats.min_value) |min| if (stats.max_value) |max| return .{ .min = min, .max = max };
     const min = stats.min orelse return null;
     const max = stats.max orelse return null;
-    const elem = (file_meta orelse return null).getColumnSchema(cm.path_in_schema.items) orelse return null;
+    const elem = ((file_meta orelse return null).storedSchema(cm.path_in_schema.items) orelse return null).element;
     if (elem.type == null or elem.type.? != cm.type) return null;
     if (!deprecatedOrderIsTypeOrder(elem)) return null;
     return .{ .min = min, .max = max };
@@ -219,16 +220,16 @@ pub fn boundsReadable(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*c
     // TYPE_ORDER has no INT96 bounds; chronological INT96 statistics are not implemented.
     if (cm.type == .INT96) return false;
     const fm = file_meta orelse return true;
-    const elem = fm.getColumnSchema(cm.path_in_schema.items);
+    const elem = fm.storedSchema(cm.path_in_schema.items);
     if (fm.column_orders) |co| {
         if (col_idx >= co.items.len) return false;
-        const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?));
+        const float = cm.type == .FLOAT or cm.type == .DOUBLE or (elem != null and schema.isFloat16(elem.?.element));
         const total = float and co.items[col_idx] == schema.COLUMN_ORDER_IEEE_754_TOTAL;
         if (co.items[col_idx] != schema.COLUMN_ORDER_TYPE_DEFINED and !total) return false;
     }
     // The query compares by the type the files were settled at, not the one these bounds are written in.
     if (fm.widened(cm.path_in_schema.items)) |w| if (w.converts()) return false;
-    const e = elem orelse return true;
+    const e = (elem orelse return true).element;
     if (e.logical_type) |lt| if (lt == .UNKNOWN) return false;
     if (e.converted_type) |ct| if (ct == .INTERVAL) return false;
     return true;
@@ -308,7 +309,7 @@ pub fn pageIndexIsPlausible(
     ci: *const schema.ColumnIndex,
     oi: *const schema.OffsetIndex,
     cm: schema.ColumnMetaData,
-    elem: ?schema.SchemaElement,
+    elem: ?schema.StoredElement,
     levels: schema.Levels,
     rg_rows: i64,
     trust: Trust,
@@ -476,8 +477,8 @@ test "pageIndexIsPlausible: corpus page indexes are kept except the ones their f
             var orr = thrift.Reader.init(bytes[oo..][0..@intCast(chunk.offset_index_length.?)]);
             const offset_index = try schema.OffsetIndex.read(arena.allocator(), &orr);
             indexed += 1;
-            const levels = meta.getColumnLevels(cm.path_in_schema.items);
-            const elem = meta.getColumnSchema(cm.path_in_schema.items);
+            const levels = meta.storedLevels(cm.path_in_schema.items);
+            const elem = meta.storedSchema(cm.path_in_schema.items);
             const trust: Trust = .corroborated;
             const plausible = pageIndexIsPlausible(&col_index, &offset_index, cm, elem, levels, rg.num_rows, trust);
             if (!plausible) rejected += 1;
@@ -835,8 +836,9 @@ test "pageIndexIsPlausible: inverted page bounds are refused under any trust, co
         const ci = try Fx.index(a, c.pages);
         cm.type = c.type;
         cm.statistics = .{ .null_count = 20 };
+        const elem: ?schema.StoredElement = if (c.elem) |e| .{ .element = e } else null;
         for ([_]Trust{ .corroborated, .plausible }, [_]bool{ c.strict, c.trusted }) |trust, want| {
-            testing.expectEqual(want, pageIndexIsPlausible(&ci, &oi, cm, c.elem, optional, 20, trust)) catch |err| {
+            testing.expectEqual(want, pageIndexIsPlausible(&ci, &oi, cm, elem, optional, 20, trust)) catch |err| {
                 std.debug.print("page bounds case {d} under {t}\n", .{ i, trust });
                 return err;
             };

@@ -347,7 +347,7 @@ fn bindSets(a: std.mem.Allocator, meta: *const schema.FileMetaData, sets: []cons
         };
         const elem = metadata.leafSchemaElement(meta, col) orelse return error.BadMetadata;
         const path = (try metadata.leafPathSegments(a, meta, col)) orelse return error.BadMetadata;
-        const levels = meta.getColumnLevels(path);
+        const levels = meta.storedLevels(path);
         if (levels.max_rep > 0) {
             problem.set("SET {s}: UPDATE of a repeated (LIST/MAP) column is not supported", .{s.column});
             return error.UpdateRefused;
@@ -472,7 +472,7 @@ fn editChunk(
 ) !?ChunkEdit {
     const c = &rg.columns.items[as.col];
     const cm = c.meta_data orelse return error.ColumnMetaMissing;
-    const elem = meta.getColumnSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+    const elem = (meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata).element;
     const start: u64 = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
     const pages = page_edit.walkPages(a, file, start, @intCast(cm.total_compressed_size)) catch |err| {
         if (err == error.UnsupportedPage) problem.set("SET {s}: a page of row group {d} cannot be read", .{ as.name, rgi });
@@ -482,7 +482,7 @@ fn editChunk(
     elem_ptr.* = elem;
     const chunk: page_edit.Chunk = .{
         .elem = elem_ptr,
-        .levels = meta.getColumnLevels(cm.path_in_schema.items),
+        .levels = meta.storedLevels(cm.path_in_schema.items),
         .codec = cm.codec,
         .type_length = if (elem.type_length) |t| @intCast(t) else 0,
     };
@@ -904,7 +904,7 @@ fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.F
         };
     };
     const cm = rg.columns.items[e.col].meta_data.?;
-    const elem = meta.getColumnSchema(cm.path_in_schema.items);
+    const elem = meta.storedSchema(cm.path_in_schema.items);
     if (ci.boundary_order != .UNORDERED and !stillOrdered(&ci, cm.type, elem, ci.boundary_order == .ASCENDING))
         ci.boundary_order = .UNORDERED;
     var w = thrift.Writer.init(a);
@@ -929,7 +929,12 @@ fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.F
 }
 
 /// Whether the non-null pages' bounds still run in the declared direction.
-fn stillOrdered(ci: *const schema.ColumnIndex, physical: schema.Type, elem: ?schema.SchemaElement, ascending: bool) bool {
+fn stillOrdered(
+    ci: *const schema.ColumnIndex,
+    physical: schema.Type,
+    elem: ?schema.StoredElement,
+    ascending: bool,
+) bool {
     var prev: ?usize = null;
     for (ci.null_pages.items, 0..) |is_null, k| {
         if (is_null) continue;
@@ -1073,7 +1078,7 @@ fn patchColumnMeta(
     if (patch.find(fields, 7)) |f| try b.putInt(7, i64, (try patch.int(i64, f)) + e.compressed_delta);
     const cm = rg.columns.items[ci].meta_data.?;
     if (cm.statistics) |st| {
-        const elem = meta.getColumnSchema(cm.path_in_schema.items);
+        const elem = meta.storedSchema(cm.path_in_schema.items);
         var w = thrift.Writer.init(a);
         const new = chunkStats(st, cm.type, elem, e);
         try new.write(&w);
@@ -1088,7 +1093,12 @@ fn patchColumnMeta(
 /// The chunk's statistics after its edits: the null count moved, the bounds widened to every edited page's, exactness
 /// cleared where a bound's value may have been edited away. The deprecated pair and the distinct count are dropped, as
 /// is a float's NaN count, which this writer does not recount.
-fn chunkStats(st: schema.Statistics, physical: schema.Type, elem: ?schema.SchemaElement, e: *const ChunkEdit) schema.Statistics {
+fn chunkStats(
+    st: schema.Statistics,
+    physical: schema.Type,
+    elem: ?schema.StoredElement,
+    e: *const ChunkEdit,
+) schema.Statistics {
     var out = st;
     out.min = null;
     out.max = null;

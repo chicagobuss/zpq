@@ -176,9 +176,9 @@ fn target(fm: *const schema.FileMetaData, rg: *const schema.RowGroup, fi: u32, r
     const cm = chunk.meta_data orelse return null;
     if (cm.type != .FLOAT and cm.type != .DOUBLE) return null;
     if (cm.statistics) |st| if (st.nan_count != null) return null;
-    const elem = fm.getColumnSchema(cm.path_in_schema.items) orelse return null;
+    const elem = fm.settledSchema(cm.path_in_schema.items) orelse return null;
     if (elem.type == null or elem.type.? != cm.type) return null;
-    const levels = fm.getColumnLevels(cm.path_in_schema.items);
+    const levels = fm.storedLevels(cm.path_in_schema.items);
     if (levels.max_rep != 0) return null;
     // The chunk starts at its dictionary page when it has one, else at its first data page.
     if (cm.data_page_offset < 4 or cm.total_compressed_size <= 0) return null;

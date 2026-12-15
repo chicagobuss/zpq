@@ -1373,7 +1373,7 @@ test "parse double-quoted identifiers resolve like bare" {
 
     // SQL-standard `"col"` quoting must resolve to the same leaf as bare
     // `col`, on both the comparison path (resolveCol) and the schema-lookup
-    // path (getColumnSchema) — the two sites the quoting fix had to cover.
+    // path (settledSchema) — the two sites the quoting fix had to cover.
     const cmp = try parse(a, "\"id\" = 5", &meta, null);
     try testing.expect(cmp == .int32);
     try testing.expectEqual(@as(i32, 5), cmp.int32.value);

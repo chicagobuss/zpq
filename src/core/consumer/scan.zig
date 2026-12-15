@@ -770,10 +770,10 @@ pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !u
             else => 8,
         };
         whole_values +|= n *| lane;
-        if (in.meta.getColumnLevels(cm.path_in_schema.items).max_def > 0)
+        if (in.meta.storedLevels(cm.path_in_schema.items).max_def > 0)
             whole_values +|= if (dictionary != null) n / 8 +| 8 else n *| 4;
         largest_chunk = @max(largest_chunk, @as(usize, @intCast(@max(0, cm.total_uncompressed_size))));
-        if (in.meta.getColumnSchema(cm.path_in_schema.items)) |se|
+        if (in.meta.settledSchema(cm.path_in_schema.items)) |se|
             if (decimal_mod.exactKind(&se) != null) return 0;
         switch (cm.type) {
             .BYTE_ARRAY => {
@@ -884,7 +884,7 @@ fn exactTileRows(in: AggRowGroup, target: AggTarget) usize {
             .BOOLEAN => 1,
             else => 8,
         };
-        if (in.meta.getColumnLevels(cm.path_in_schema.items).max_def > 0) per_row += 4;
+        if (in.meta.storedLevels(cm.path_in_schema.items).max_def > 0) per_row += 4;
     }
     const rows = std.mem.alignBackward(usize, (l2 - l2 / 4) / per_row, 64);
     return @max(rows, 1024);

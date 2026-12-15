@@ -1215,7 +1215,7 @@ fn checkDecimalFixture(
 
     // Recognise the column as DECIMAL.
     const path: [1][]const u8 = .{"value"};
-    const elem = meta.getColumnSchema(&path) orelse return error.SchemaLookupFailed;
+    const elem = meta.settledSchema(&path) orelse return error.SchemaLookupFailed;
     const kind = kindFromSchema(&elem) orelse return error.NotRecognisedAsDecimal;
 
     try testing.expectEqual(expected_physical, kind.physical);
@@ -1231,7 +1231,7 @@ fn checkDecimalFixture(
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     const n_leaves: usize = @intCast(col.num_values);
     const column = try decodeColumnAsF64(arena.allocator(), chunk, col.codec, levels, n_leaves, kind);
 
@@ -1333,7 +1333,7 @@ test "decodeColumnAsI128 returns exact unscaled integers (int64 fixture)" {
 
     const col = meta.row_groups.items[0].columns.items[0].meta_data.?;
     const path: [1][]const u8 = .{"value"};
-    const elem = meta.getColumnSchema(&path) orelse return error.SchemaLookupFailed;
+    const elem = meta.settledSchema(&path) orelse return error.SchemaLookupFailed;
     const kind = kindFromSchema(&elem) orelse return error.NotRecognisedAsDecimal;
 
     const chunk_start: usize = if (col.dictionary_page_offset) |dp| @intCast(dp) else @intCast(col.data_page_offset);
@@ -1342,7 +1342,7 @@ test "decodeColumnAsI128 returns exact unscaled integers (int64 fixture)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     const column = try decodeColumnAsI128(arena.allocator(), chunk, col.codec, levels, @intCast(col.num_values), kind);
 
     try testing.expectEqual(@as(usize, 24), column.values.len);
@@ -1367,7 +1367,7 @@ test "decodeColumnAsI128 returns exact unscaled integers (byte_array fixture)" {
 
     const col = meta.row_groups.items[0].columns.items[0].meta_data.?;
     const path: [1][]const u8 = .{"value"};
-    const elem = meta.getColumnSchema(&path) orelse return error.SchemaLookupFailed;
+    const elem = meta.settledSchema(&path) orelse return error.SchemaLookupFailed;
     const kind = kindFromSchema(&elem) orelse return error.NotRecognisedAsDecimal;
 
     const chunk_start: usize = if (col.dictionary_page_offset) |dp| @intCast(dp) else @intCast(col.data_page_offset);
@@ -1376,7 +1376,7 @@ test "decodeColumnAsI128 returns exact unscaled integers (byte_array fixture)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const levels = meta.getColumnLevels(&path);
+    const levels = meta.storedLevels(&path);
     const column = try decodeColumnAsI128(arena.allocator(), chunk, col.codec, levels, @intCast(col.num_values), kind);
 
     try testing.expectEqual(@as(usize, 24), column.values.len);

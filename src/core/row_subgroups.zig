@@ -41,7 +41,7 @@ pub fn supported(rg: *const schema.RowGroup, meta: *const schema.FileMetaData, r
         if (ci >= rg.columns.items.len) return false;
         const cm = rg.columns.items[ci].meta_data orelse return false;
         // Optional nested structs can have one value per row too; only flat leaves have independent row seeks.
-        if (cm.path_in_schema.items.len != 1 or meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0 or
+        if (cm.path_in_schema.items.len != 1 or meta.storedLevels(cm.path_in_schema.items).max_rep != 0 or
             cm.num_values != rg.num_rows) return false;
     }
     return true;
@@ -104,7 +104,7 @@ pub const Group = struct {
             const cm = rg.columns.items[ci].meta_data.?;
             const chunk = try chunkBytes(bytes, cm);
             const options = column.chunkOptions(.{ .page_bytes_limit = column.inflateLimit(cm) }, meta, cm);
-            const levels = meta.getColumnLevels(cm.path_in_schema.items);
+            const levels = meta.storedLevels(cm.path_in_schema.items);
             switch (cm.type) {
                 inline .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .INT96 => |tag| {
                     const T, const name = switch (tag) {
@@ -154,8 +154,8 @@ fn adviseChunk(bytes: []const u8) void {
     }
 }
 
-fn columnWidth(se: ?schema.SchemaElement) usize {
-    return if (se) |s| std.math.cast(usize, s.type_length orelse 0) orelse 0 else 0;
+fn columnWidth(se: ?schema.StoredElement) usize {
+    return if (se) |s| std.math.cast(usize, s.element.type_length orelse 0) orelse 0 else 0;
 }
 
 fn chunkBytes(bytes: []const u8, cm: schema.ColumnMetaData) ![]const u8 {

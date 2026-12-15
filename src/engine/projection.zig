@@ -340,7 +340,7 @@ pub fn rowSortKey(
     if (e == .col_ref) {
         const ci = e.col_ref.col_idx;
         const path = (try metadata.leafPathSegments(arena, meta, ci)) orelse return error.UnknownColumn;
-        if (meta.getColumnLevels(path).max_rep > 0) {
+        if (meta.storedLevels(path).max_rep > 0) {
             Diag.setColumn(diag, display);
             return error.NestedRowOutputNotSupported;
         }

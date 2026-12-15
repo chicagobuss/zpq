@@ -43,7 +43,7 @@ test "bool_or and bool_and are max and min, of a BOOLEAN only" {
 
 pub fn fakeFile(arena: std.mem.Allocator, names: []const []const u8, types: []const schema.Type) !schema.FileMetaData {
     // Build a minimal FileMetaData with a flat schema: one root group +
-    // one leaf per name. Enough for findColumnIndex / getColumnSchema.
+    // one leaf per name. Enough for findColumnIndex / settledSchema.
     var elems: std.ArrayList(schema.SchemaElement) = .empty;
     try elems.append(arena, .{
         .type = null,

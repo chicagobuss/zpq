@@ -114,107 +114,113 @@ fn emitRecords(
     return records.emit(window, lookup, legacy_offset, &ones);
 }
 
-/// Fold one decoded or materialized batch into `table`: tries `codePlainKeys` +
-/// `groupedCodedWithContext` when `try_coded` is set, then falls back to materializing any
-/// coded columns, evaluating key expressions, and folding via `foldGroupedBatch`.
-/// Returns `true` when the coded path handled the batch, `false` when the row path ran.
-pub fn foldGroupedChunk(
-    sa: std.mem.Allocator,
+/// Folds decoded or computed rows into a group table, a chunk at a time: by dictionary code where that serves
+/// (`agg_coded`), else row by row. The fields hold for every chunk of one worker; `fold` takes what changes.
+///
+/// Float sums and averages, `string_agg` and `arg_min`/`arg_max` depend on the order partial tables merge in. Where
+/// `orderSensitive(calls)` (scan/plan.zig), the caller gives each block of chunks its own table and merges them in
+/// block order, as `BlockMerge` does for the scan. Float sums also depend on where chunks are cut: cut them the same
+/// way at every thread count, at multiples of 64 rows.
+pub const ChunkFold = struct {
+    /// Owns what outlives a chunk: string min/max winners and the like.
     gpa: std.mem.Allocator,
     table: *expr_agg.GroupTable,
     calls: []const expr_agg.AggCall,
     keys: []const expr_ast.Expr,
-    cols: []filter_eval.Batch.Column,
-    num_rows: usize,
+    /// Where `fold`'s `cols` holds each leaf column the keys and calls name.
     lookup: []const ?usize,
-    sel: *filter_selection.SelectionVector,
-    pos_base: u64,
+    /// The leaf columns the keys and calls read (`agg_plan.consumedColumns`); `lookup` may have entries past them. Null
+    /// works them out again for each chunk.
+    consumed: ?[]const bool = null,
+    /// Charged for a wide product of coded keys. Null sends such a product to the row path.
     budget: ?*DecodeBudget,
-    fold_context: expr_agg.FoldContext,
+    /// Without a `winner_charge`, string min/max winners and distinct sketches escape the memory limit.
+    context: expr_agg.FoldContext,
+    expr_batch_rows: ?usize = null,
+    /// Whether to group by code first. Only where the order chunks evaluate in cannot change the error a query
+    /// reports: where `chunksKeepErrors(calls, keys)`.
     try_coded: bool,
-    may_gather: bool,
-) !bool {
-    return foldGroupedChunkOpts(
-        sa,
-        gpa,
-        table,
-        calls,
-        keys,
-        cols,
-        num_rows,
-        null,
-        lookup,
-        sel,
-        pos_base,
-        budget,
-        fold_context,
-        try_coded,
-        may_gather,
-    );
-}
+    /// Whether the row path may gather a sparse selection first (`foldGroupedBatch`).
+    may_gather: bool = true,
 
-fn foldGroupedChunkOpts(
-    sa: std.mem.Allocator,
-    gpa: std.mem.Allocator,
-    table: *expr_agg.GroupTable,
-    calls: []const expr_agg.AggCall,
-    keys: []const expr_ast.Expr,
-    cols: []filter_eval.Batch.Column,
-    num_rows: usize,
-    expr_batch_rows: ?usize,
-    lookup: []const ?usize,
-    sel: *filter_selection.SelectionVector,
-    pos_base: u64,
-    budget: ?*DecodeBudget,
-    fold_context: expr_agg.FoldContext,
-    try_coded: bool,
-    may_gather: bool,
-) !bool {
-    const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = num_rows, .expr_batch_rows = expr_batch_rows };
-    if (try_coded) {
-        try agg_coded.codePlainKeys(sa, keys, cols, lookup);
-        if (try agg_coded.groupedCodedWithContext(
-            sa,
-            gpa,
-            calls,
-            keys,
-            table,
-            pos_base,
+    /// Fold the rows of `cols` that `sel` keeps. Returns whether they grouped by code. After an error the table may
+    /// hold part of the chunk.
+    ///
+    /// Row `r` first appears at `first_pos + r`, which orders the groups: the chunks' ranges must not overlap, and
+    /// must rise in input order. A join's chunk can hold more rows than the probe rows it came from, so a probe
+    /// row's own position is not enough.
+    ///
+    /// Only the columns the keys and calls read are looked at; any other entry of `cols` may be an empty placeholder.
+    /// A sketch table clears bits of `sel`. Everything allocated on `scratch` may go once this returns.
+    pub fn fold(
+        f: ChunkFold,
+        scratch: std.mem.Allocator,
+        cols: []const filter_eval.Batch.Column,
+        num_rows: usize,
+        sel: *filter_selection.SelectionVector,
+        first_pos: u64,
+    ) !bool {
+        // Coding and materializing replace columns with `scratch` memory: in a copy, so the caller's never dangle.
+        const consumed = f.consumed orelse try agg_plan.consumedColumns(scratch, f.calls, f.keys, f.lookup.len);
+        var own: std.ArrayList(filter_eval.Batch.Column) = try .initCapacity(scratch, cols.len);
+        const lookup = try scratch.alloc(?usize, f.lookup.len);
+        for (f.lookup, lookup, 0..) |from, *to, ci| {
+            to.* = null;
+            if (ci < consumed.len and consumed[ci]) if (from) |pos| {
+                to.* = own.items.len;
+                try own.append(scratch, cols[pos]);
+            };
+        }
+        const batch: filter_eval.Batch = .{
+            .cols = own.items,
+            .num_rows = num_rows,
+            .expr_batch_rows = f.expr_batch_rows,
+        };
+        if (f.try_coded) {
+            try agg_coded.codePlainKeys(scratch, f.keys, own.items, lookup);
+            if (try agg_coded.groupedCodedWithContext(
+                scratch,
+                f.gpa,
+                f.calls,
+                f.keys,
+                f.table,
+                first_pos,
+                &batch,
+                lookup,
+                sel,
+                f.budget,
+                null,
+                f.context,
+            )) return true;
+        }
+        // A refused dictionary product may leave one key coded and another PLAIN. The ordinary key
+        // resolver reads value lanes, so materialize before crossing that fallback boundary.
+        for (own.items) |*col| col.* = try agg_coded.materialize(scratch, col.*);
+        const key_cols = try scratch.alloc(filter_eval.Batch.Column, f.keys.len);
+        const keyed = batch.restrictedTo(sel);
+        for (f.keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(scratch, &keyed, lookup, k);
+        const ids = try scratch.alloc(u32, num_rows);
+        @memset(ids, 0);
+        var resolver = expr_agg.GroupKeyResolver.init(key_cols);
+        defer resolver.deinit(scratch);
+        try foldGroupedBatch(
+            scratch,
+            f.gpa,
+            &resolver,
+            f.table,
+            f.calls,
+            key_cols,
             &batch,
             lookup,
             sel,
-            budget,
-            null,
-            fold_context,
-        )) return true;
+            ids,
+            first_pos,
+            f.context,
+            f.may_gather,
+        );
+        return false;
     }
-    // A refused dictionary product may leave one key coded and another PLAIN. The ordinary key
-    // resolver reads value lanes, so materialize before crossing that fallback boundary.
-    for (cols) |*col| col.* = try agg_coded.materialize(sa, col.*);
-    const key_cols = try sa.alloc(filter_eval.Batch.Column, keys.len);
-    const keyed = batch.restrictedTo(sel);
-    for (keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(sa, &keyed, lookup, k);
-    const ids = try sa.alloc(u32, num_rows);
-    @memset(ids, 0);
-    var resolver = expr_agg.GroupKeyResolver.init(key_cols);
-    defer resolver.deinit(sa);
-    try foldGroupedBatch(
-        sa,
-        gpa,
-        &resolver,
-        table,
-        calls,
-        key_cols,
-        &batch,
-        lookup,
-        sel,
-        ids,
-        pos_base,
-        fold_context,
-        may_gather,
-    );
-    return false;
-}
+};
 
 /// Group keys and aggregates over the rows `sel` kept. A sparse selection is gathered first, so `resolveBatch`
 /// walks survivors and each group's first row stays the original ordinal (`pos + ordinals[i]`). A sketch clears
@@ -657,18 +663,23 @@ pub fn probeDecodeFailure(
     return decode_order.probe(SliceReader, isDecodeError, a, check_in, options, only);
 }
 
+fn cacheExpressionsSafe(target: AggTarget) bool {
+    return chunksKeepErrors(target.calls(), if (target == .grouped) target.grouped.keys else &.{});
+}
+
 // Checked arithmetic keeps its expression-major error order. A forced cache window may change only when
 // fault-free expressions are evaluated; memory-driven slicing otherwise retains its existing admission.
-fn cacheExpressionsSafe(target: AggTarget) bool {
-    for (target.calls()) |call| if (call.arg) |arg| {
-        if (arg == .col_ref and (arg.col_ref.unsigned_64 or arg.col_ref.expr_type == .dec)) return false;
-        if (arg != .col_ref and !plan_facts.floatTreeSafe(arg)) return false;
-    };
-    if (target == .grouped) for (target.grouped.keys) |key| {
-        if (key == .col_ref and (key.col_ref.unsigned_64 or key.col_ref.expr_type == .dec)) return false;
-        if (key != .col_ref and !plan_facts.floatTreeSafe(key)) return false;
-    };
+/// Whether folding in chunks, by code or by row, cannot change which error a query reports: no key or argument is
+/// DECIMAL, unsigned 64-bit or checked arithmetic.
+pub fn chunksKeepErrors(calls: []const expr_agg.AggCall, keys: []const expr_ast.Expr) bool {
+    for (calls) |call| if (call.arg) |arg| if (!faultFree(arg)) return false;
+    for (keys) |key| if (!faultFree(key)) return false;
     return true;
+}
+
+fn faultFree(e: expr_ast.Expr) bool {
+    if (e == .col_ref) return !e.col_ref.unsigned_64 and e.col_ref.expr_type != .dec;
+    return plan_facts.floatTreeSafe(e);
 }
 
 fn cacheFilterNodes(f: filter_ast.Filter) usize {
@@ -2647,24 +2658,20 @@ fn scanRGSlicedExact(
                 };
                 const try_coded = !discovering and decode_options.encoded and (rewrite_ci != null or
                     (ws.decode_batch_rows != 0 and cacheExpressionsSafe(target)));
+                const chunks: ChunkFold = .{
+                    .gpa = gpa,
+                    .table = g.table,
+                    .calls = g.calls,
+                    .keys = g.keys,
+                    .lookup = lookup,
+                    .consumed = in.consumed,
+                    .budget = ws.budget,
+                    .context = ws.fold_context,
+                    .expr_batch_rows = ws.expr_batch_rows,
+                    .try_coded = try_coded,
+                };
                 // First appearance counts rows from the row group's start, as when it decodes whole.
-                _ = try foldGroupedChunkOpts(
-                    sa,
-                    gpa,
-                    g.table,
-                    g.calls,
-                    g.keys,
-                    cols,
-                    n,
-                    ws.expr_batch_rows,
-                    lookup,
-                    &sel,
-                    g.pos_base + done,
-                    ws.budget,
-                    ws.fold_context,
-                    try_coded,
-                    true,
-                );
+                _ = try chunks.fold(sa, cols, n, &sel, g.pos_base + done);
             },
         }
         if (discovering and target.grouped.table.discoveryDone(target.grouped.pos_base + done + n)) break;
@@ -2945,7 +2952,7 @@ fn testScalarCache(backing: std.mem.Allocator) !void {
             .sum_f => |expected| {
                 try testing.expectEqual(expected != null, g.sum_f != null);
                 if (expected) |v| {
-                    try testing.expectEqual(@as(u64, @bitCast(v.sum)), @as(u64, @bitCast(g.sum_f.?.sum)));
+                    try testing.expectEqual(@as(u64, @bitCast(v.sum)), @as(u64, @bitCast(g.sum_f.?.result())));
                     try testing.expectEqual(@as(u64, @bitCast(v.comp)), @as(u64, @bitCast(g.sum_f.?.comp)));
                 }
             },
@@ -3026,7 +3033,7 @@ test "foldScalarFloatPlan enforces cross-window first-fault parity and skips a l
     for (mix_calls, &want) |c, *w| try expr_agg.updateOne(a, a, w, c, &batch, &lookup, &sel);
     try testing.expect(try foldScalarFloatPlan(a, a, &mix_calls, &got, &.{ false, false }, &batch, &lookup, &sel, null));
     try testing.expectEqual(want[0].sum_i, got[0].sum_i);
-    try testing.expectEqual(@as(u64, @bitCast(want[1].sum_f.?.sum)), @as(u64, @bitCast(got[1].sum_f.?.sum)));
+    try testing.expectEqual(@as(u64, @bitCast(want[1].sum_f.?.result())), @as(u64, @bitCast(got[1].sum_f.?.sum)));
 
     // A DECIMAL sibling keeps its exact fold without disabling either shared lane.
     const price: expr_ast.Expr = .{ .literal = .{ .dec = .{
@@ -3076,113 +3083,123 @@ test "foldScalarFloatPlan enforces cross-window first-fault parity and skips a l
     try testing.expectError(error.DivisionByZero, foldScalarFloatPlan(a, a, &c_two_roots, &acc3, &.{ false, false }, &batch, &lookup, &sel, null));
 }
 
-test "foldGroupedChunk: coded path, row fallback, and unreferenced dummy columns" {
-    const testing = std.testing;
-    const gpa = testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const sa = arena.allocator();
-
-    const k_expr = expr_ast.Expr{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
-    const v_expr = expr_ast.Expr{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
-    const keys = [_]expr_ast.Expr{k_expr};
+const ChunkFoldTest = struct {
+    const Column = filter_eval.Batch.Column;
+    const keys = [_]expr_ast.Expr{.{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } }};
+    const value: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
     const calls = [_]expr_agg.AggCall{
         .{ .func = .count, .arg = null, .result = .i64, .where = null, .alias = "c" },
-        .{ .func = .sum, .arg = v_expr, .result = .i64, .where = null, .alias = "s" },
+        .{ .func = .sum, .arg = value, .result = .i64, .where = null, .alias = "s" },
     };
-    const lookup = [_]?usize{ 0, 1, 2 };
+    /// No key or call reads this one.
+    const placeholder: Column = .{ .string = .{ .values = &.{} } };
 
-    // 1. Low-span integer keys hit codePlainKeys + groupedCodedWithContext -> returns true.
-    // Includes an unreferenced zero-length dummy column at slot 1.
-    const k_low = [_]i64{ 10, 20, 10, 20, 10 };
-    const v_low = [_]i64{ 1, 2, 3, 4, 5 };
-    var cols_low = [_]filter_eval.Batch.Column{
-        .{ .i64 = .{ .values = &k_low } },
-        .{ .string = .{ .values = &.{} } },
-        .{ .i64 = .{ .values = &v_low } },
-    };
-    var sel_low = try filter_selection.SelectionVector.init(sa, k_low.len);
-    var tbl_coded = expr_agg.GroupTable.init(gpa, 16 << 20);
-    defer tbl_coded.deinit();
-    try testing.expect(try foldGroupedChunk(
-        sa,
-        gpa,
-        &tbl_coded,
-        &calls,
-        &keys,
-        &cols_low,
-        k_low.len,
-        &lookup,
-        &sel_low,
-        0,
-        null,
-        .{},
-        true,
-        false,
-    ));
-    try testing.expectEqual(@as(usize, 2), tbl_coded.groupCount());
-    try testing.expectEqual(@as(u64, 3), tbl_coded.accumulators.items[0].count);
-    try testing.expectEqual(@as(?i128, 9), tbl_coded.accumulators.items[1].sum_i);
-    try testing.expectEqual(@as(u64, 2), tbl_coded.accumulators.items[2].count);
-    try testing.expectEqual(@as(?i128, 6), tbl_coded.accumulators.items[3].sum_i);
+    fn over(table: *expr_agg.GroupTable, try_coded: bool) ChunkFold {
+        return .{
+            .gpa = std.testing.allocator,
+            .table = table,
+            .calls = &calls,
+            .keys = &keys,
+            .lookup = &.{ 0, 1, 2 },
+            .budget = null,
+            .context = .{},
+            .try_coded = try_coded,
+        };
+    }
 
-    // 2. Wide-span keys (>4096 span) refuse coding and fall back to row path -> returns false.
-    const k_wide = [_]i64{ 0, 10_000, 0 };
-    const v_wide = [_]i64{ 7, 8, 9 };
-    var cols_wide = [_]filter_eval.Batch.Column{
-        .{ .i64 = .{ .values = &k_wide } },
-        .{ .string = .{ .values = &.{} } },
-        .{ .i64 = .{ .values = &v_wide } },
-    };
-    var sel_wide = try filter_selection.SelectionVector.init(sa, k_wide.len);
-    var tbl_fallback = expr_agg.GroupTable.init(gpa, 16 << 20);
-    defer tbl_fallback.deinit();
-    try testing.expect(!try foldGroupedChunk(
-        sa,
-        gpa,
-        &tbl_fallback,
-        &calls,
-        &keys,
-        &cols_wide,
-        k_wide.len,
-        &lookup,
-        &sel_wide,
-        0,
-        null,
-        .{},
-        true,
-        false,
-    ));
-    try testing.expectEqual(@as(usize, 2), tbl_fallback.groupCount());
-    try testing.expectEqual(@as(u64, 2), tbl_fallback.accumulators.items[0].count);
-    try testing.expectEqual(@as(?i128, 16), tbl_fallback.accumulators.items[1].sum_i);
+    fn expectGroup(table: *const expr_agg.GroupTable, group: usize, count: u64, sum: i128) !void {
+        try std.testing.expectEqual(count, table.accumulators.items[group * calls.len].count);
+        try std.testing.expectEqual(@as(?i128, sum), table.accumulators.items[group * calls.len + 1].sum_i);
+    }
+};
 
-    // 3. `try_coded = false` skips coding even for low-span keys -> returns false, identical answer.
-    var cols_nocode = [_]filter_eval.Batch.Column{
-        .{ .i64 = .{ .values = &k_low } },
-        .{ .string = .{ .values = &.{} } },
-        .{ .i64 = .{ .values = &v_low } },
+test "ChunkFold groups by code or by row, a chunk after another, and leaves the caller's columns alone" {
+    const testing = std.testing;
+    const T = ChunkFoldTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const values = [_]i64{ 1, 2, 3, 4, 5 };
+    const narrow = [_]i64{ 10, 20, 10, 20, 10 };
+    // Too wide a range to code without a dictionary.
+    const wide = [_]i64{ 10, 10_000, 10, 10_000, 10 };
+    const cases = [_]struct { keys: []const i64, try_coded: bool, coded: bool }{
+        .{ .keys = &narrow, .try_coded = true, .coded = true },
+        .{ .keys = &wide, .try_coded = true, .coded = false },
+        .{ .keys = &narrow, .try_coded = false, .coded = false },
     };
-    var sel_nocode = try filter_selection.SelectionVector.init(sa, k_low.len);
-    var tbl_nocode = expr_agg.GroupTable.init(gpa, 16 << 20);
-    defer tbl_nocode.deinit();
-    try testing.expect(!try foldGroupedChunk(
-        sa,
-        gpa,
-        &tbl_nocode,
-        &calls,
-        &keys,
-        &cols_nocode,
-        k_low.len,
-        &lookup,
-        &sel_nocode,
-        0,
-        null,
-        .{},
-        false,
-        true,
-    ));
-    try testing.expectEqual(@as(usize, 2), tbl_nocode.groupCount());
-    try testing.expectEqual(@as(u64, 3), tbl_nocode.accumulators.items[0].count);
-    try testing.expectEqual(@as(?i128, 9), tbl_nocode.accumulators.items[1].sum_i);
+    for (cases) |case| {
+        const cols = [_]T.Column{
+            .{ .i64 = .{ .values = case.keys } },
+            T.placeholder,
+            .{ .i64 = .{ .values = &values } },
+        };
+        var table = expr_agg.GroupTable.init(testing.allocator, 16 << 20);
+        defer table.deinit();
+        const chunks = T.over(&table, case.try_coded);
+        for (0..2) |i| {
+            // The same columns again, once the memory of the first chunk is gone.
+            _ = arena.reset(.free_all);
+            var sel = try filter_selection.SelectionVector.init(arena.allocator(), values.len);
+            const coded = try chunks.fold(arena.allocator(), &cols, values.len, &sel, i * values.len);
+            try testing.expectEqual(case.coded, coded);
+        }
+        try testing.expect(cols[0].i64.codes == null);
+        try testing.expectEqual(@as(usize, 2), table.groupCount());
+        try T.expectGroup(&table, 0, 6, 18);
+        try T.expectGroup(&table, 1, 4, 12);
+    }
+}
+
+test "regression: ChunkFold gathers a sparse selection past a placeholder column" {
+    const testing = std.testing;
+    const T = ChunkFoldTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+    const cols = [_]T.Column{
+        .{ .i64 = .{ .values = &.{ 10, 20, 10, 20, 10 } } },
+        T.placeholder,
+        .{ .i64 = .{ .values = &.{ 1, 2, 3, 4, 5 } } },
+    };
+    var sel = try filter_selection.SelectionVector.init(sa, 5);
+    sel.mask[0] = 0b11010;
+    var table = expr_agg.GroupTable.init(testing.allocator, 16 << 20);
+    defer table.deinit();
+    try testing.expect(!try T.over(&table, false).fold(sa, &cols, 5, &sel, 0));
+    try testing.expectEqual(@as(usize, 2), table.groupCount());
+    try T.expectGroup(&table, 0, 2, 6);
+    try T.expectGroup(&table, 1, 1, 5);
+}
+
+test "regression: ChunkFold evaluates a computed argument in batches past a placeholder column" {
+    const testing = std.testing;
+    const T = ChunkFoldTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+    const rows = 1024;
+    const ks = try sa.alloc(i64, rows);
+    const vs = try sa.alloc(f64, rows);
+    for (ks, vs, 0..) |*k, *v, i| {
+        k.* = @intCast(i % 2);
+        v.* = @floatFromInt(i);
+    }
+    var x: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    const calls = [_]expr_agg.AggCall{.{
+        .func = .sum,
+        .arg = .{ .binop = .{ .op = .add, .left = &x, .right = &x, .result_type = .f64, .depth = 2 } },
+        .result = .f64,
+        .where = null,
+        .alias = "s",
+    }};
+    const cols = [_]T.Column{ .{ .i64 = .{ .values = ks } }, T.placeholder, .{ .f64 = .{ .values = vs } } };
+    var sel = try filter_selection.SelectionVector.init(sa, rows);
+    var table = expr_agg.GroupTable.init(testing.allocator, 16 << 20);
+    defer table.deinit();
+    var chunks = T.over(&table, true);
+    chunks.calls = &calls;
+    chunks.expr_batch_rows = 128;
+    try testing.expect(try chunks.fold(sa, &cols, rows, &sel, 0));
+    try testing.expectEqual(@as(f64, 2 * 512 * 511), table.accumulators.items[0].sum_f.?.result());
+    try testing.expectEqual(@as(f64, 2 * 512 * 512), table.accumulators.items[1].sum_f.?.result());
 }

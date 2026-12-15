@@ -303,7 +303,7 @@ fn preserveColumns(arena: std.mem.Allocator, query: Query, consumed: []const boo
 }
 
 /// Columns `calls`' arguments and FILTERs, and the GROUP BY keys, read.
-fn consumedColumns(
+pub fn consumedColumns(
     arena: std.mem.Allocator,
     calls: []const expr_agg.AggCall,
     group_keys: ?[]const expr_ast.Expr,

@@ -710,7 +710,13 @@ fn buildInner(
     if (threads <= 1 or rows < 65_536) {
         buildSerial(table, row_null, rows);
     } else {
-        try buildParallel(table, alloc, row_null, rows, num_buckets, threads);
+        // A parallel build needs 16 bytes a row more. Refused, it has linked no row yet, and the serial one needs none.
+        buildParallel(table, alloc, row_null, rows, num_buckets, threads) catch |err| switch (err) {
+            error.OutOfMemory => {
+                table.charged.refused.store(false, .monotonic);
+                buildSerial(table, row_null, rows);
+            },
+        };
     }
 }
 
@@ -1775,4 +1781,24 @@ test "hash_join 32 and 64 worker threads plus small budget sweep 0..512" {
         }
         try std.testing.expectEqual(@as(usize, 0), b2.used.load(.monotonic));
     }
+}
+
+test "hash_join parallel build refused its extra memory builds serially" {
+    const gpa = std.testing.allocator;
+    const rows = 70_000;
+    const keys = try gpa.alloc(i32, rows);
+    defer gpa.free(keys);
+    for (keys, 0..) |*k, i| k.* = @intCast((i * 17) % 10_000);
+    const cols = [_]Batch.Column{.{ .i32 = .{ .values = keys } }};
+
+    var roomy: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    var want = try Table.build(gpa, &roomy, &.{.{ .domain = .i32 }}, &cols, rows, 1);
+    defer want.deinit();
+    // Room for the table and nothing more.
+    var tight: core_memory.SharedBudget = .{ .limit = roomy.used.load(.monotonic) };
+    var got = try Table.build(gpa, &tight, &.{.{ .domain = .i32 }}, &cols, rows, 16);
+    defer got.deinit();
+    try std.testing.expectEqualSlices(u32, want.buckets, got.buckets);
+    try std.testing.expectEqualSlices(u32, want.next, got.next);
+    try std.testing.expect(!got.charged.refused.load(.monotonic));
 }

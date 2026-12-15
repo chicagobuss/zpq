@@ -483,12 +483,15 @@ pub const SchemaElement = struct {
 
     /// Whether a chunk of this element holds other bits than one of `to` would for the same values.
     pub fn converts(from: *const SchemaElement, to: *const SchemaElement) bool {
+        // Its physical type says nothing, and a value in it is an error.
+        if (from.isNullType()) return !to.isNullType();
         if (from.type != to.type or from.type_length != to.type_length) return true;
         const kind = @import("parquet/decimal.zig").kindFromSchema;
-        // A DECIMAL and a FLOAT16 decode to other lanes than their storage, which a column of NULLs may share.
-        if ((kind(from) == null) != (kind(to) == null) or isFloat16(from.*) != isFloat16(to.*)) return true;
-        // The same bits, unless a value is past the BIGINT maximum: those are checked.
-        const a = kind(from) orelse return isUnsignedInt64(from.*) and !isUnsignedInt64(to.*);
+        const a = kind(from) orelse {
+            // An integer is no DECIMAL's unscaled value. To another integer type its bits stay, unless it is a
+            // UBIGINT past the BIGINT maximum: those are checked.
+            return kind(to) != null or (isUnsignedInt64(from.*) and !isUnsignedInt64(to.*));
+        };
         return a.scale != (kind(to) orelse return true).scale;
     }
 

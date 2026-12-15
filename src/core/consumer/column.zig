@@ -1220,6 +1220,18 @@ test "a widened column keeps every value, or names the first it cannot" {
     // Its rows are still codes: no list of values, not an empty one.
     try std.testing.expect(whole.unscaled == null and whole.codes != null);
 
+    // A null type's column holds no value, whatever its physical type shares with the settled one.
+    var nothing = plain;
+    nothing.type = .INT32;
+    nothing.logical_type = .{ .UNKNOWN = .{} };
+    var date = nothing;
+    date.logical_type = .{ .DATE = .{} };
+    const empty: schema.FileMetaData.Widened = .{ .from = .{ .element = nothing }, .to = date };
+    const days: filter_eval.ColumnT(i32) = .{ .values = &.{ 0, 0 }, .def_levels = &.{ 0, 0 }, .max_def = 1 };
+    try std.testing.expectEqual(2, (try widen(a, .{ .i32 = days }, empty)).i32.values.len);
+    const held: filter_eval.ColumnT(i32) = .{ .values = &.{ 0, 19723 }, .def_levels = &.{ 0, 1 }, .max_def = 1 };
+    try std.testing.expectError(error.UnexpectedPage, widen(a, .{ .i32 = held }, empty));
+
     // A value past the DECIMAL's lane: an error, unless it is a NULL's.
     var dec10 = plain;
     dec10.logical_type = .{ .DECIMAL = .{ .precision = 18, .scale = 17 } };

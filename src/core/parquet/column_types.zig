@@ -308,7 +308,8 @@ fn agree(metas: []const schema.FileMetaData) bool {
 
 fn same(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
     if (a.type != b.type or !a.sameAnnotation(b)) return false;
-    const x = decimal.kindFromSchema(a) orelse return true;
+    const x = decimal.kindFromSchema(a) orelse
+        return a.type != .FIXED_LEN_BYTE_ARRAY or a.type_length == b.type_length;
     const y = decimal.kindFromSchema(b) orelse return true;
     return x.scale == y.scale and x.precision == y.precision and a.type_length == b.type_length;
 }
@@ -866,6 +867,8 @@ test "column types: another spelling of a type is read as it is, and a column of
     const date: Col = .{ .physical = .INT32, .logical = .{ .DATE = .{} } };
     const text: Col = .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } };
     const blob: Col = .{ .physical = .BYTE_ARRAY };
+    const fixed: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 4 };
+    const fixed8: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 8 };
     const uuid: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .logical = .{ .UUID = .{} } };
     const utc: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
         .isAdjustedToUTC = true,
@@ -880,11 +883,12 @@ test "column types: another spelling of a type is read as it is, and a column of
     const cents: Col = .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } };
     const cases = [_]struct { x: Col, y: Col, to: ?[]const u8, converted: bool = false }{
         .{ .x = bigint, .y = .int64, .to = "BIGINT" },
-        .{ .x = nulls, .y = date, .to = "DATE" }, // both INT32
+        .{ .x = nulls, .y = date, .to = "DATE", .converted = true }, // both INT32
         .{ .x = nulls, .y = cents, .to = "DECIMAL", .converted = true },
         .{ .x = nulls, .y = text, .to = "VARCHAR", .converted = true },
         .{ .x = nulls, .y = .micros, .to = "TIMESTAMP (microseconds)", .converted = true },
         .{ .x = text, .y = blob, .to = "BLOB" },
+        .{ .x = fixed, .y = fixed8, .to = "BLOB", .converted = true },
         .{ .x = text, .y = uuid, .to = null },
         .{ .x = date, .y = .micros, .to = null },
         .{ .x = nulls, .y = int96, .to = "INT96 TIMESTAMP", .converted = true },

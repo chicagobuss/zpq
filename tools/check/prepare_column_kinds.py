@@ -34,11 +34,12 @@ KINDS = {
     "text": (pa.string(), lambda i: "v%d" % (i % 300)),
     "bytes": (pa.binary(), lambda i: b"v%d" % (i % 300)),
     "fixed": (pa.binary(4), lambda i: b"v%03d" % (i % 300)),
+    "fixed8": (pa.binary(8), lambda i: b"v%07d" % (i % 300)),
     "uuid": (pa.uuid(), lambda i: uuid.UUID(int=i % 300 << 64).bytes),
 }
 PAIRS = [(a, b) for k in KINDS if k not in ("null", "zoned", "half") for a, b in (("null", k), (k, "null"))]
-PAIRS += [("text", "bytes"), ("bytes", "text"), ("fixed", "bytes"), ("text", "fixed"), ("int96", "nanos"),
-          ("nanos", "int96"), ("half", "float"), ("double", "half"), ("int", "half"), ("decimal", "int"),
+PAIRS += [("text", "bytes"), ("bytes", "text"), ("fixed", "bytes"), ("text", "fixed"), ("fixed", "fixed8"),
+          ("int96", "nanos"), ("nanos", "int96"), ("half", "float"), ("double", "half"), ("int", "half"), ("decimal", "int"),
           ("text", "uuid"), ("uuid", "fixed"), ("stamp", "zoned"), ("stamp", "text")]
 
 

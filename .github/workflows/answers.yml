@@ -7,9 +7,9 @@ on:
 permissions:
   contents: read
 
-# Switch to 'on' in the landing that includes column type settlement.
+# The commit tier draws seed 70. This step draws the day's seed, so landings cover more shapes over time.
 env:
-  MIXED_FILES: 'off'
+  MIXED_FILES: 'on'
 
 jobs:
   answers:
@@ -55,7 +55,8 @@ jobs:
       - name: Mixed files
         if: env.MIXED_FILES == 'on'
         run: |
-          .venv/bin/python tools/check/mixed_files.py --short --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/mixed-draw
+          .venv/bin/python tools/check/mixed_files.py --short --check "$PWD/zig-out/bin/zpq-check" \
+            --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/mixed-draw
       - name: TPC answers
         run: |
           .venv/bin/python tools/check/test_answer_gate.py

@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Write mixed Parquet files and one zpq-check case per query.
+
+The pair's row is the widened type of h, or "refuses". A cast in the oracle
+SQL is a type zpq writes and DuckDB's union does not. A missing --seed is
+today's date. A repro is the work directory plus `zpq-check --only ID`.
+"""
+
+import argparse, datetime, decimal, json, os, random, re, resource, shutil, subprocess, sys, time
+
+TYPES = ["i32", "i64", "u32", "u64", "f32", "f64", "dec0", "dec2", "dec4",
+         "date", "tsms", "tsus", "tsns", "bool", "str", "bytes"]
+SIGNED = ("i16", "i32", "i64")
+UNSIGNED = ("u16", "u32", "u64")
+INTS = SIGNED + UNSIGNED
+DEC = {"dec0": (9, 0), "dec2": (9, 2), "dec4": (18, 4)}
+DIGITS = {"i16": 5, "i32": 10, "i64": 19, "u16": 5, "u32": 10, "u64": 20}
+# FLOAT is read as DOUBLE. Everything else is the type DuckDB already uses for one file.
+SQL = {"i16": "SMALLINT", "i32": "INTEGER", "i64": "BIGINT", "u16": "USMALLINT",
+       "u32": "UINTEGER", "u64": "UBIGINT", "f32": "DOUBLE", "f64": "DOUBLE",
+       "date": "DATE", "tsms": "TIMESTAMP_MS", "tsus": "TIMESTAMP", "tsns": "TIMESTAMP_NS",
+       "bool": "BOOLEAN", "str": "VARCHAR", "bytes": "BLOB"}
+# Integer pairs that answer, and the type they widen to.
+OWED = {
+    frozenset(("i16", "i32")): "INTEGER", frozenset(("i16", "i64")): "BIGINT",
+    frozenset(("i32", "i64")): "BIGINT", frozenset(("i16", "u16")): "BIGINT",
+    frozenset(("i16", "u32")): "BIGINT", frozenset(("i32", "u32")): "BIGINT",
+    frozenset(("i64", "u32")): "BIGINT", frozenset(("u16", "i32")): "BIGINT",
+    frozenset(("u16", "i64")): "BIGINT", frozenset(("u16", "u32")): "UINTEGER",
+}
+FLOAT_REFUSE = ("i32", "i64", "u32", "u64")  # beside FLOAT. i16 and u16 widen to DOUBLE.
+BIGINT_MAX = 9223372036854775807
+WIDTH = (("i16", "i32"), ("i32", "i16"), ("u16", "u32"), ("u32", "u16"),
+         ("i16", "u16"), ("u16", "i16"))
+TEMPORAL = ("date", "tsms", "tsus", "tsns")
+
+
+def bounds(name):
+    """Every end of the type. Nothing is dropped."""
+    D = decimal.Decimal
+    i64_max = BIGINT_MAX
+    if name == "i16":
+        return [-32768, -1, 0, 1, 7, 32767]
+    if name == "i32":
+        return [-2147483648, -1, 0, 1, 7, 2147483647]
+    if name == "i64":
+        return [-i64_max - 1, -1, 0, 1, 7, 4294967303, i64_max]
+    if name == "u16":
+        return [0, 1, 7, 32768, 65535]
+    if name == "u32":
+        return [0, 1, 7, 2147483648, 4294967295]
+    if name == "u64":
+        return [0, 1, 7, i64_max + 1, 18446744073709551615]
+    if name in ("f32", "f64"):
+        return [float("nan"), -0.0, 0.0, float("inf"), float("-inf"), -1.0, 1.5]
+    if name == "dec0":
+        return [D(-999999999), D(-1), D(0), D(1), D(7), D(999999999)]
+    if name == "dec2":
+        return [D("-9999999.99"), D("-1.00"), D("0.00"), D("1.50"), D("7.00")]
+    if name == "dec4":
+        return [D("-1.0000"), D("0.0000"), D("1.5000"), D("7.0000")]
+    if name == "date":
+        return [datetime.date(1969, 12, 31), datetime.date(1970, 1, 1), datetime.date(1970, 1, 2)]
+    if name.startswith("ts"):
+        return [datetime.datetime(1970, 1, 1), datetime.datetime(1970, 1, 1, 0, 0, 1),
+                datetime.datetime(1969, 12, 31, 23, 59, 59)]
+    if name == "bool":
+        return [False, True]
+    if name == "str":
+        return ["", "a", "z", "7"]
+    if name == "bytes":
+        return [b"\x00\x00\x00\x00", b"\x00\x00\x00\x01", b"\xff\xff\xff\xff"]
+    raise KeyError(name)
+
+
+def values_of(spec):
+    if "h_values" in spec:
+        return list(spec["h_values"])
+    return [v for v in bounds(spec["type"]) if v is not None]
+
+
+def exact_in_double(specs):
+    for spec in specs:
+        if spec["type"] not in ("i64", "u64"):
+            continue
+        for v in values_of(spec):
+            if isinstance(v, bool) or not isinstance(v, int):
+                continue
+            if abs(v) > 2**53 or int(float(v)) != v:
+                return False
+    return True
+
+
+def fits_bigint(specs):
+    for spec in specs:
+        if spec["type"] == "u64" and any(v > BIGINT_MAX for v in values_of(spec) if isinstance(v, int)):
+            return False
+    return True
+
+
+def dec_union(a, b):
+    def ps(t):
+        return DEC[t] if t in DEC else (DIGITS[t], 0)
+    (p1, s1), (p2, s2) = ps(a), ps(b)
+    scale = max(s1, s2)
+    return "DECIMAL(%d,%d)" % (max(p1 - s1, p2 - s2) + scale, scale)
+
+
+def pair_type(a, b, specs):
+    """The widened type of h, or 'refuses'. One row of the table."""
+    if a == "null" or b == "null":
+        other = b if a == "null" else a
+        return SQL[other] if other != "null" else "INTEGER"
+    if a == b:
+        return SQL[a]
+    pair = frozenset((a, b))
+    if "bool" in pair and pair & set(INTS):
+        return "refuses"
+    if "f32" in pair and pair & set(FLOAT_REFUSE):
+        return "refuses"
+    if "f32" in pair and pair & {"i16", "u16"}:
+        return "DOUBLE"
+    if pair & {"f32", "f64"} and pair & set(DEC):
+        return "refuses"
+    if pair <= {"f32", "f64"}:
+        return "DOUBLE"
+    if "f64" in pair and pair & set(INTS):
+        return "DOUBLE" if exact_in_double(specs) else "refuses"
+    if "u64" in pair and pair & set(SIGNED):
+        return "BIGINT" if fits_bigint(specs) else "refuses"
+    if "u64" in pair and pair & {"u16", "u32"}:
+        return "BIGINT" if fits_bigint(specs) else "UBIGINT"
+    if pair <= set(DEC) or (pair & set(DEC) and pair & set(INTS)):
+        return dec_union(a, b)
+    if pair in OWED:
+        return OWED[pair]
+    if pair == frozenset(("str", "bytes")):
+        return "BLOB"
+    return "refuses"
+
+
+def set_type(types, specs):
+    uniq = list(dict.fromkeys(types))
+    if len(uniq) == 1:
+        return SQL[uniq[0]]
+    got = None
+    for i, a in enumerate(uniq):
+        for b in uniq[i + 1:]:
+            t = pair_type(a, b, specs)
+            if t == "refuses":
+                return "refuses"
+            if got is None:
+                got = t
+            elif t != got:
+                return None
+    return got
+
+
+def arrow_type(name):
+    import pyarrow as pa
+    return {"i16": pa.int16(), "i32": pa.int32(), "i64": pa.int64(),
+            "u16": pa.uint16(), "u32": pa.uint32(), "u64": pa.uint64(),
+            "f32": pa.float32(), "f64": pa.float64(),
+            "dec0": pa.decimal128(9, 0), "dec2": pa.decimal128(9, 2), "dec4": pa.decimal128(18, 4),
+            "date": pa.date32(), "tsms": pa.timestamp("ms"), "tsus": pa.timestamp("us"),
+            "tsns": pa.timestamp("ns"), "bool": pa.bool_(), "str": pa.string(),
+            "bytes": pa.binary(4), "null": pa.null()}[name]
+
+
+def write_files(directory, specs):
+    """One file per spec. Every boundary value, and NULL when the file is nullable."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    os.makedirs(directory, exist_ok=True)
+    k = 0
+    for i, spec in enumerate(specs):
+        vals = values_of(spec)
+        if spec.get("nullable"):
+            vals = vals + [None]
+        rows_h, rows_k, rows_v = [], [], []
+        for j, h in enumerate(vals):
+            rows_h.append(h)
+            rows_k.append(k + j)
+            rows_v.append(None if h is None else j % 5)
+        k += len(vals)
+        path = os.path.join(directory, "f%d.parquet" % i)
+        h_type = arrow_type(spec["type"])
+        required = bool(spec.get("required"))
+        schema = pa.schema([
+            pa.field("h", h_type, nullable=not required),
+            pa.field("k", pa.int64(), nullable=not required),
+            pa.field("v", pa.int64(), nullable=not required),
+        ])
+        table = pa.table({"h": pa.array(rows_h, type=h_type),
+                          "k": pa.array(rows_k, type=pa.int64()),
+                          "v": pa.array(rows_v, type=pa.int64())}, schema=schema)
+        pq.write_table(table, path, compression="SNAPPY")
+    sample = [v for v in values_of(specs[0]) if v is not None][:2]
+    dim_type = arrow_type(specs[0]["type"])
+    if not sample:
+        sample, dim_type = [None], pa.null()
+    dim = os.path.join(directory, "dim", "dim.parquet")
+    os.makedirs(os.path.dirname(dim), exist_ok=True)
+    pq.write_table(pa.table({"h": pa.array(sample, type=dim_type),
+                             "k": pa.array(list(range(len(sample))), type=pa.int64())}),
+                   dim, compression="SNAPPY")
+    return dim
+
+
+def queries():
+    """name, SQL, whether the output column is h, order keys."""
+    g = "{path}"
+    body = [
+        ("group1", "SELECT h, count(*) AS c FROM '%s' GROUP BY h" % g, True, None),
+        ("group2", "SELECT h, k, count(*) AS c FROM '%s' GROUP BY h, k" % g, True, None),
+        ("distinct", "SELECT count(DISTINCT h) AS n FROM '%s'" % g, False, None),
+        ("sum", "SELECT sum(v) AS s FROM '%s'" % g, False, None),
+        ("min", "SELECT min(h) AS n FROM '%s'" % g, True, None),
+        ("max", "SELECT max(h) AS n FROM '%s'" % g, True, None),
+        ("avg", "SELECT avg(v) AS a FROM '%s'" % g, False, None),
+        ("filter", "SELECT count(*) AS n FROM '%s' WHERE h IS NOT NULL" % g, False, None),
+        ("order", "SELECT h, k FROM '%s' ORDER BY k LIMIT 4" % g, True, [{"column": "k"}]),
+        ("order_h", "SELECT h FROM '%s' ORDER BY h LIMIT 4" % g, True, [{"column": "h"}]),
+        ("star", "SELECT * FROM '%s'" % g, True, None),
+        ("join", "SELECT count(*) AS n FROM '%s' t JOIN '{dim}' d ON t.h = d.h" % g, False, None),
+    ]
+    wrapped = [("sub_" + name, "SELECT * FROM (%s) s" % sql, outputs_h, None)
+               for name, sql, outputs_h, _ in body]
+    return body + wrapped
+
+
+def oracle_sql(sql, typ, outputs_h):
+    out = sql.replace("'{path}'", "read_parquet('{path}', union_by_name=true)")
+    # zpq's SUM of integers is BIGINT. DuckDB's is HUGEINT.
+    out = out.replace("sum(v)", "CAST(sum(v) AS BIGINT)")
+    if not outputs_h or not typ or typ == "refuses":
+        return out
+    out = out.replace("min(h)", "CAST(min(h) AS %s)" % typ)
+    out = out.replace("max(h)", "CAST(max(h) AS %s)" % typ)
+    out = out.replace("SELECT h,", "SELECT CAST(h AS %s) AS h," % typ)
+    out = out.replace("SELECT h FROM", "SELECT CAST(h AS %s) AS h FROM" % typ)
+    out = out.replace("SELECT * FROM read_parquet",
+                      "SELECT CAST(h AS %s) AS h, k, v FROM read_parquet" % typ)
+    return out
+
+
+def reads_values(name):
+    """count, IS NULL, and aggregates of v answer for every pair. h = a literal reads h."""
+    return name not in ("filter", "sub_filter", "sum", "avg", "sub_sum", "sub_avg")
+
+
+def where_literal(types):
+    """A literal for h when every file is numeric, so h is read only in WHERE."""
+    nums = set(INTS) | set(DEC) | {"f32", "f64"}
+    if any(t not in nums and t != "null" for t in types):
+        return None
+    if not any(t in nums for t in types):
+        return None
+    return "0.1" if any(t in ("f32", "f64") for t in types) else "0"
+
+
+# A CLI refusal is "exit 1" unless the message ends in "(Name)". Schema mismatch does not.
+JOIN_KEY = set(INTS) | {"date", "tsms", "tsus", "tsns", "str"}
+
+
+def error_name(types, specs):
+    """IntegerNotDouble, or a schema mismatch the CLI prints without its name."""
+    saw_double = False
+    for i, a in enumerate(types):
+        for b in types[i + 1:]:
+            if a == b or "null" in (a, b):
+                continue
+            if pair_type(a, b, specs) != "refuses":
+                continue
+            pair = frozenset((a, b))
+            if "f64" in pair and pair & set(INTS) and not exact_in_double(specs):
+                saw_double = True
+            else:
+                return "schema"
+    return "double" if saw_double else "schema"
+
+
+def one_join_domain(types):
+    real = [t for t in types if t != "null"]
+    if not real:
+        return False
+    if all(t in set(INTS) for t in real):
+        return True
+    return len(set(real)) == 1 and real[0] in JOIN_KEY
+
+
+def join_refusal(types, specs):
+    """The join's message, or None when the keys compare."""
+    # The build key is the first file. An all-null column is stored as the null type.
+    if types[0] not in JOIN_KEY or all(v is None for v in values_of(specs[0])):
+        return "key"
+    if error_name(types, specs) == "schema" and set_type(types, specs) == "refuses":
+        return "schema"
+    if not one_join_domain(types):
+        return "types"
+    return None
+
+
+def limit_hits_inexact(specs):
+    """ORDER BY k LIMIT 4 reads the first four rows. A later inexact integer stays unread."""
+    seen = 0
+    for spec in specs:
+        vals = values_of(spec) + ([None] if spec.get("nullable") else [])
+        for v in vals:
+            if seen >= 4:
+                return False
+            seen += 1
+            if spec["type"] in ("i64", "u64") and isinstance(v, int) and not isinstance(v, bool) and int(float(v)) != v:
+                return True
+    return False
+
+
+def refusal(kind):
+    if kind == "double":
+        return {"error": "IntegerNotDouble", "diag": "cannot hold", "exit": 1}
+    if kind == "key":
+        return {"error": "exit 1", "diag": "the join's key h is not an integer", "exit": 1}
+    if kind == "types":
+        return {"error": "exit 1", "diag": "a join's keys must share one", "exit": 1}
+    return {"error": "exit 1", "diag": "schema mismatch across inputs", "also": "column `h` is", "exit": 1}
+
+
+def count_oracle(glob, nfiles, wrapped):
+    """IS NOT NULL does not unify h. Count each file, then add the counts."""
+    directory = os.path.dirname(glob)
+    parts = []
+    for i in range(nfiles):
+        path = os.path.join(directory, "f%d.parquet" % i).replace("'", "''")
+        parts.append("SELECT count(*) AS n FROM read_parquet('%s') WHERE h IS NOT NULL" % path)
+    body = "SELECT CAST(coalesce(sum(n), 0) AS BIGINT) AS n FROM (%s)" % " UNION ALL ".join(parts)
+    return "SELECT * FROM (%s) s" % body if wrapped else body
+
+
+def case_for(ident, glob, sql, outputs_h, order, typ, name, types, specs):
+    kind = None
+    if name in ("join", "sub_join"):
+        kind = join_refusal(types, specs)
+    elif reads_values(name) and typ == "refuses":
+        kind = error_name(types, specs)
+        if kind == "double" and name in ("order", "sub_order") and not limit_hits_inexact(specs):
+            kind, typ = None, "DOUBLE"
+    if kind:
+        body = {"id": ident, "input": glob, "timeout_s": 60,
+                "cli": ["query", "--query", sql, "-o", "{out}"], "refuse": refusal(kind)}
+        return body
+    if name in ("filter", "sub_filter"):
+        sql_oracle = count_oracle(glob, len(specs), name.startswith("sub_"))
+    else:
+        sql_oracle = oracle_sql(sql, typ, outputs_h and reads_values(name))
+    body = {"id": ident, "input": glob, "timeout_s": 60,
+            "cli": ["query", "--query", sql, "-o", "{out}"],
+            "oracle": {"compare": "answer", "sql": sql_oracle}}
+    if order:
+        body["oracle"]["order"] = order
+    return body
+
+
+def short_names(types, rng):
+    """One shape from the whole list. A timestamp pair also takes min and max."""
+    pool = [q[0] for q in queries()]
+    names = set(rng.sample(pool, 1))
+    if len(types) >= 2 and all(t in TEMPORAL for t in types):
+        names.update(("min", "max"))
+    return names
+
+
+def add_set(cases, directory, specs, label, names):
+    dim = write_files(directory, specs)
+    glob = os.path.join(directory, "*.parquet")
+    typ = set_type([s["type"] for s in specs], specs)
+    catalog = list(queries())
+    if "nnull" in names:
+        catalog.append(("nnull", "SELECT count(*) AS n FROM '{path}' WHERE h IS NULL", False, None))
+    lit = where_literal([s["type"] for s in specs])
+    if lit and "where" in names:
+        catalog.append(("where", "SELECT count(*) AS n FROM '{path}' WHERE h = %s" % lit, False, None))
+    for name, sql, outputs_h, order in catalog:
+        if name not in names:
+            continue
+        sql = sql.replace("{dim}", dim.replace("'", "''"))
+        cases.append(case_for("%s-%s" % (label, name), glob, sql, outputs_h, order, typ, name,
+                              [s["type"] for s in specs], specs))
+
+
+def spec(type_name, values=None, nullable=False, required=False):
+    s = {"type": type_name, "nullable": nullable, "required": required}
+    if values is not None:
+        s["h_values"] = values
+    return s
+
+
+def build(work, mode, seed):
+    all_names = {q[0] for q in queries()}
+    shape_rng = random.Random(seed)
+    cases = []
+    n = 0
+    def emit(specs, label, pin=()):
+        nonlocal n
+        types = [s["type"] for s in specs]
+        names = all_names if mode == "long" else short_names(types, shape_rng)
+        if where_literal(types):
+            pin = tuple(pin) + ("where",)
+        add_set(cases, os.path.join(work, "files", "%04d-%s" % (n, label)), specs, label, names | set(pin))
+        n += 1
+    for a in TYPES:
+        for b in TYPES:
+            if a == b:
+                continue
+            emit([spec(a), spec(b, nullable=True)], "%s-%s" % (a, b))
+    for a, b in WIDTH:
+        emit([spec(a), spec(b, nullable=True)], "%s-%s" % (a, b))
+    signed_vals, fit_vals, over_vals = [-1, 0, 1, 7], [0, 1, 7, 2**62], [0, 1, 2**63, 2**64 - 1]
+    for signed in SIGNED:
+        for order in ((signed, "u64"), ("u64", signed)):
+            for kind, wide in (("fit", fit_vals), ("over", over_vals)):
+                specs = [spec(t, wide if t == "u64" else signed_vals) for t in order]
+                emit(specs, "ubigint-%s-%s-%s" % (order[0], order[1], kind))
+    float_vals, exact_vals, inexact_vals = [0.0, 1.0, 7.0], [0, 1, 7, 2**53], [0, 1, 2**53 + 1]
+    for wide in ("i64", "u64"):
+        for order in ((wide, "f64"), ("f64", wide)):
+            for kind, vals in (("exact", exact_vals), ("inexact", inexact_vals)):
+                specs = [spec(t, vals if t == wide else float_vals) for t in order]
+                emit(specs, "double-%s-%s-%s" % (order[0], order[1], kind))
+    for order in (("f32", "f64"), ("f64", "f32")):
+        emit([spec(t, values=[0.1]) for t in order], "tenths-%s-%s" % order, ("where",))
+    null_pins = ("min", "group1", "star", "nnull")
+    for side in ("first", "second"):
+        specs = [spec("null", values=[None, None, None]), spec("i32")]
+        if side == "second":
+            specs.reverse()
+        emit(specs, "null-%s" % side, null_pins)
+    req, opt = spec("i32", values=[1, 7], required=True), spec("i32", values=[None, None], nullable=True)
+    pins = ("group1", "star", "order_h", "nnull")
+    emit([req, opt], "req-opt", pins)
+    emit([opt, req], "opt-req", pins)
+    if mode == "long":
+        rng = random.Random(seed)
+        for i in range(30):
+            k = rng.choice((2, 2, 3, 4))
+            chosen = [rng.choice(TYPES) for _ in range(k)]
+            emit([spec(t, nullable=(j == k - 1)) for j, t in enumerate(chosen)], "rand%d" % i)
+    return cases
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--short", action="store_true")
+    ap.add_argument("--long", action="store_true")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--workdir", default=None)
+    ap.add_argument("--duckdb", default=os.environ.get("ZPQ_DUCKDB", "duckdb"))
+    ap.add_argument("--zpq", default=os.environ.get("ZPQ_BIN", "zpq"))
+    ap.add_argument("--check", default=os.environ.get("ZPQ_CHECK", "zpq-check"))
+    ap.add_argument("--python", default=sys.executable)
+    args = ap.parse_args()
+    if args.workdir:
+        args.workdir = os.path.abspath(args.workdir)
+    for name in ("duckdb", "zpq", "check"):  # zpq-check takes paths; a bare name is looked up on PATH
+        found = shutil.which(getattr(args, name))
+        if not found:
+            ap.error("--%s: no program %s" % (name, getattr(args, name)))
+        setattr(args, name, os.path.abspath(found))
+    mode = "long" if args.long else "short"
+    seed = args.seed if args.seed is not None else int(time.strftime("%Y%m%d"))
+    work = args.workdir or os.path.join("/tmp", "mixed-files-%d" % os.getpid())
+    if os.path.isdir(work):
+        if os.listdir(work) and not os.path.exists(os.path.join(work, "mixedfiles.json")):
+            ap.error("--workdir %s holds something else" % work)
+        shutil.rmtree(work)
+    os.makedirs(work)
+    path = os.path.join(work, "mixedfiles.json")
+    open(path, "w").close()
+    cases = build(work, mode, seed)
+    with open(path, "w") as f:
+        json.dump({"jobs": [1, 16], "cases": cases}, f)
+        f.write("\n")
+    judge = os.path.join(work, "judge")
+    os.makedirs(judge)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cmd = [args.check, "--cases", path, "--duckdb", args.duckdb, "--zpq", args.zpq,
+           "--python", args.python, "--work", judge, "--no-cache"]
+    print("seed %d" % seed)
+    print("cases %d" % len(cases))
+    print(" ".join(cmd))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    started = time.time()
+    proc = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    elapsed = time.time() - started
+    sys.stdout.write(proc.stdout)
+    match = re.search(r"check: (\d+)/(\d+) checks match", proc.stdout)
+    judged = int(match.group(2)) if match else None
+    expect = len(cases) * 2
+    print("elapsed %.2fs" % elapsed)
+    print("judged %s checks, wrote %d cases (%d checks at -j1 and -j16)" % (judged, len(cases), expect))
+    if judged != expect:
+        print("zpq-check did not judge every case")
+        return 2
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

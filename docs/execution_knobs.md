@@ -20,9 +20,10 @@ nullable keys), expression, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY` shape
 queries whose plan without it is the generic hash route (`hash_group_by`, plain, partitioned or sketched), when the
 ledger funds its live peak. Every other route keeps its query: `dense_fold`, `coded_group_by` (a dictionary-coded key on
 any row group, or a join-published coded dictionary), `owner_groups`, and the first-keys prefix of a bare `LIMIT`. The
-choice reads the plan and the file footers, never a cache size or a worker count, so a query takes the same route at
-every `-j` and on every host; only the headroom check reads the memory budget. `0`/`off` disables the fold and keeps
-those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
+rule reads only the plan and the file footers. The memory check after it prices the fold for the workers that will
+run and the host's L2, so close to the memory limit the route can differ with `-j` or the machine, and the answer does
+not. A DOUBLE or FLOAT sum or average is priced on one worker and a fixed cache size, so its route and digits are the
+same at every `-j`. `0`/`off` disables the fold and keeps those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
 routes use Neumaier compensated binary64 summation, carrying the compensation term through partial merges and
 finalization. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting
 for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only

@@ -10,11 +10,13 @@
 //! - The fold answers exactly the queries whose plan without it is the generic hash route: no dense
 //!   domain, no dictionary-coded key (a footer dictionary on any row group, or a join-published
 //!   one), and not a first-keys cut. Every other incumbent (`dense_fold`, `coded_group_by`,
-//!   `owner_groups`, first keys) keeps its query. That choice reads the plan and the footers, never
-//!   a cache size or a worker count, so it is the same at every `-j` and on every host.
+//!   `owner_groups`, first keys) keeps its query. That rule reads only the plan and the footers.
 //! - The fold also needs query-ledger headroom for worker tables, partitions, live partials, and the
 //!   Phase 2 merge peak, estimated from the budget, the rows and a bounded sample of the keys; a
-//!   query that lacks it keeps the incumbent.
+//!   query that lacks it keeps the incumbent. That check prices the fold for the workers that will
+//!   run and the host's L2, so close to the memory limit the route can differ with `-j` or the
+//!   machine; the answer does not. A DOUBLE or FLOAT sum or average is priced on one worker and a
+//!   fixed cache size (`canonical_f64_l2_bytes`), so its route and digits are the same at every `-j`.
 //! - Grouped DOUBLE `SUM`/`AVG` (`direct_hash_fold_f64`) uses Neumaier compensated binary64
 //!   summation over deterministic `(work_item, sub)` partition chunk ordering, guaranteeing bit-exact
 //!   determinism across repeats and `-j` worker counts for a given memory setting and route.
@@ -5169,6 +5171,118 @@ test "direct_hash_fold: the route is the same with the cache sizes hidden, with 
     }
 }
 
+test "direct_hash_fold: a FLOAT sum and a DOUBLE sum take the same route and bytes at -j 1 and -j 16 where the fold stops fitting" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = hw.test_x86_typical;
+
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 65,536 keys in 4-row bursts over 16 row groups, with values that cancel across scales: the fold's partials and
+    // the incumbent's running sums round differently, so a route that moved with `-j` would move the answer bits.
+    const n_rgs = 16;
+    const rg_rows = 16384;
+    const pattern = [_]f32{ 1e30, 0.1, -1e30, 1.0, 3.3e-3, -0.7, 2.5e25, -2.5e25 };
+    const keys = [_]expr_agg.OutputCol{.{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = &.{} } } }};
+    var bytes: [2][]const u8 = undefined;
+    for (&bytes, [_]bool{ true, false }) |*out, is_float| {
+        const def = keys ++ [_]expr_agg.OutputCol{if (is_float)
+            .{ .name = "v", .parquet_type = .FLOAT, .nullable = false, .col = .{ .f32 = .{ .values = &.{} } } }
+        else
+            .{ .name = "v", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } }};
+        var sink: streaming.MemorySink = .{ .arena = a };
+        var file = try consumer.AggregateFile.init(a, sink.sink());
+        defer file.deinit();
+        const k = try a.alloc(i64, rg_rows);
+        const v32 = try a.alloc(f32, rg_rows);
+        const v64 = try a.alloc(f64, rg_rows);
+        for (0..n_rgs) |g| {
+            for (0..rg_rows) |j| {
+                const i = g * rg_rows + j;
+                k[j] = @bitCast((i / 4) *% 1000003);
+                v32[j] = pattern[i % pattern.len] * @as(f32, @floatFromInt(1 + i % 13));
+                v64[j] = v32[j];
+            }
+            var cols = def;
+            cols[0].col = .{ .i64 = .{ .values = k } };
+            cols[1].col = if (is_float) .{ .f32 = .{ .values = v32 } } else .{ .f64 = .{ .values = v64 } };
+            try file.append(&cols, rg_rows, .UNCOMPRESSED, .{}, .{});
+        }
+        _ = try file.finish(&def);
+        out.* = sink.buffer.items;
+    }
+
+    // `min_bytes_per_worker = 1` lets `-j 16` run 16 workers over these small files.
+    const order = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false }};
+    for (bytes) |data| {
+        const inputs = [_]types.Input{.{ .name = "float_sum.parquet", .bytes = data }};
+        var took_fold = false;
+        var left_fold = false;
+        // From a limit where the query still runs on either route to well past the one where the fold begins to fit.
+        var limit: usize = 12 << 20;
+        while (limit <= 30 << 20) : (limit += 2 << 20) {
+            var route: [2]bool = undefined;
+            var peak: [2]u64 = undefined;
+            var answer: [2][]u64 = undefined;
+            for ([_]usize{ 1, 16 }, 0..) |jobs, ji| {
+                var budget: core_memory.SharedBudget = .{ .limit = limit };
+                const args: MultiAggArgs = .{
+                    .inputs = &inputs,
+                    .aggregate = "sum(v) AS s",
+                    .group_by = "k",
+                    .parallelism = jobs,
+                    .min_bytes_per_worker = 1,
+                    .max_memory = budget.limit,
+                    .ledger = &budget,
+                    .result_order = .{ .keys = &order },
+                };
+                const explained = try scan_execute.explainAggregate(gpa, a, args);
+                const priced = explained.direct_hash_fold orelse return error.TestUnexpectedResult;
+                peak[ji] = priced.peak_bytes_estimate;
+                try testing.expectEqual(jobs, priced.workers);
+                var res = try scan_execute.runMultiAggregate(gpa, a, args);
+                defer freeResult(res);
+                route[ji] = res.timings.core.paths.has(.direct_hash_fold);
+                try res.output.applyResultOrder(gpa, args.result_order);
+                answer[ji] = try a.alloc(u64, res.output.group_rows.?.len);
+                for (res.output.group_rows.?, answer[ji]) |row, *b| b.* = @bitCast(row[1].f);
+            }
+            // One worker and a fixed cache size price the fold, so the estimate, the route and the bits agree.
+            try testing.expectEqual(peak[0], peak[1]);
+            try testing.expectEqual(route[0], route[1]);
+            try testing.expectEqualSlices(u64, answer[0], answer[1]);
+            took_fold = took_fold or route[0];
+            left_fold = left_fold or !route[0];
+        }
+        // The sweep crosses the limit where the fold stops fitting.
+        try testing.expect(took_fold and left_fold);
+    }
+
+    // Control: a count is priced for the workers that will run, so at this limit one worker fits and sixteen do not.
+    const inputs = [_]types.Input{.{ .name = "float_sum.parquet", .bytes = bytes[1] }};
+    var admitted: [2]bool = undefined;
+    var peaks: [2]u64 = undefined;
+    for ([_]usize{ 1, 16 }, &admitted, &peaks) |jobs, *fits, *peak| {
+        const explained = try scan_execute.explainAggregate(gpa, a, .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS s",
+            .group_by = "k",
+            .parallelism = jobs,
+            .min_bytes_per_worker = 1,
+            .max_memory = 20 << 20,
+        });
+        const priced = explained.direct_hash_fold orelse return error.TestUnexpectedResult;
+        fits.* = priced.admitted;
+        peak.* = priced.peak_bytes_estimate;
+    }
+    try testing.expect(admitted[0] and !admitted[1]);
+    try testing.expect(peaks[0] < peaks[1]);
+}
+
 fn wideDecimal(name: []const u8, precision: u8, scale: u8) expr_agg.OutputCol {
     return .{
         .name = name,
@@ -7782,7 +7896,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
     }
 
     // (b) Reverse end-to-end query order starting in `shared_string_table` (scalar count(DISTINCT s),
-    // where `stringsAfterFold == false`): over tight budgets at `-j 4`, at most 1 estimate restart fires.
+    // which the shared-strings owner tries before the fold): over tight budgets at `-j 4`, at most 1 estimate restart fires.
     var saw_strings_serial_restart = false;
     for ([_]usize{ 56 << 20, 48 << 20, 40 << 20, 32 << 20, 24 << 20, 18 << 20 }) |lim| {
         var budget: core_memory.SharedBudget = .{ .limit = lim };

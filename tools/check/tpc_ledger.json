@@ -1,0 +1,1347 @@
+{
+  "scale": "0.1",
+  "memory": "256MB",
+  "duckdb": "2.0.1",
+  "queries": [
+    {
+      "suite": "h",
+      "n": 1,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_qty",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(19,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg_price",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(19,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg_disc",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(19,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 2,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "h",
+      "n": 3,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 10,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 4,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "h",
+      "n": 5,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 6,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 7,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 8,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 2,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 9,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 175,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 10,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 20,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 11,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM '<path> AS",
+      "j16": "refused:HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM '<path> AS",
+      "mem": "refused:HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM '<path> AS"
+    },
+    {
+      "suite": "h",
+      "n": 12,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "high_line_count",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "low_line_count",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 2,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 13,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of o_custkey twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of o_custkey twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of o_custkey twice: this build joins N:1 only"
+    },
+    {
+      "suite": "h",
+      "n": 14,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 15,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "h",
+      "n": 16,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 2762,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 17,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "h",
+      "n": 18,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two"
+    },
+    {
+      "suite": "h",
+      "n": 19,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "h",
+      "n": 20,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "h",
+      "n": 21,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "h",
+      "n": 22,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "ds",
+      "n": 1,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 2,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 3,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 15,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 4,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 5,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 6,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported",
+      "order": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 7,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 8,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 9,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 10,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "ds",
+      "n": 11,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 12,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 13,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 14,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path> AS avg_sa",
+      "j16": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path> AS avg_sa",
+      "mem": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path> AS avg_sa"
+    },
+    {
+      "suite": "ds",
+      "n": 15,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+    },
+    {
+      "suite": "ds",
+      "n": 16,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "order": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "ds",
+      "n": 17,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 18,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "agg1",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg5",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg6",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg7",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(16,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "refused:GroupingSetsGrouping",
+      "j16": "refused:GroupingSetsGrouping",
+      "mem": "refused:GroupingSetsGrouping",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 19,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 10,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 20,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 21,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "order": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+    },
+    {
+      "suite": "ds",
+      "n": 22,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 23,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 24,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path> AS ssales) is not suppo",
+      "j16": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path> AS ssales) is not suppo",
+      "mem": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path> AS ssales) is not suppo"
+    },
+    {
+      "suite": "ds",
+      "n": 25,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 26,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 27,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 28,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 29,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 30,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 31,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (ws1_web_sales): that needs rows grouped by a float's exact bits. Ag",
+      "j16": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (ws1_web_sales): that needs rows grouped by a float's exact bits. Ag",
+      "mem": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (ws1_web_sales): that needs rows grouped by a float's exact bits. Ag"
+    },
+    {
+      "suite": "ds",
+      "n": 32,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 33,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 34,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 51,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 35,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "ds",
+      "n": 36,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped",
+      "order": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 37,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of cs_item_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of cs_item_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of cs_item_sk twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 38,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 39,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (mean): that needs rows grouped by a float's exact bits. Aggregate i",
+      "j16": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (mean): that needs rows grouped by a float's exact bits. Aggregate i",
+      "mem": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (mean): that needs rows grouped by a float's exact bits. Aggregate i"
+    },
+    {
+      "suite": "ds",
+      "n": 40,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+    },
+    {
+      "suite": "ds",
+      "n": 41,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 42,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 43,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 44,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss",
+      "j16": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss",
+      "mem": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss",
+      "order": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss"
+    },
+    {
+      "suite": "ds",
+      "n": 45,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 46,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 47,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
+      "order": "refused:'<path> holds a key of i_category twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 48,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "sum(ss_quantity)",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 49,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "j16": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "mem": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY"
+    },
+    {
+      "suite": "ds",
+      "n": 50,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "j16": "refused:a predicate comparison over an expression is not supported; compare a column with a literal",
+      "mem": "refused:a predicate comparison over an expression is not supported; compare a column with a literal"
+    },
+    {
+      "suite": "ds",
+      "n": 51,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "order": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two"
+    },
+    {
+      "suite": "ds",
+      "n": 52,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 11,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 53,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_quarterly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:StarWithItemsNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 54,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a comparison takes a literal on its right, not a column or an expression of one zpq query: invalid value in filter",
+      "j16": "refused:a comparison takes a literal on its right, not a column or an expression of one zpq query: invalid value in filter",
+      "mem": "refused:a comparison takes a literal on its right, not a column or an expression of one zpq query: invalid value in filter"
+    },
+    {
+      "suite": "ds",
+      "n": 55,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 20,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 56,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 57,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
+      "order": "refused:'<path> holds a key of i_category twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 58,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 59,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 60,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
+      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 61,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 62,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:StarWithItemsNotSupported",
+      "j16": "refused:StarWithItemsNotSupported",
+      "mem": "refused:StarWithItemsNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 63,
+      "order_not_checked": [],
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:StarWithItemsNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 64,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 65,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 66,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 67,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:StarWithItemsNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 68,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 69,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "ds",
+      "n": 70,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:GroupingSetsGrouping",
+      "j16": "refused:GroupingSetsGrouping",
+      "mem": "refused:GroupingSetsGrouping",
+      "order": "refused:GroupingSetsGrouping"
+    },
+    {
+      "suite": "ds",
+      "n": 71,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 58,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 72,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
+      "j16": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
+      "mem": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table"
+    },
+    {
+      "suite": "ds",
+      "n": 73,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:unknown scalar function in expression"
+    },
+    {
+      "suite": "ds",
+      "n": 74,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 75,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
+      "j16": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
+      "mem": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table"
+    },
+    {
+      "suite": "ds",
+      "n": 76,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 77,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 78,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "j16": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "mem": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "order": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY"
+    },
+    {
+      "suite": "ds",
+      "n": 79,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:JoinRowsShape",
+      "j16": "refused:JoinRowsShape",
+      "mem": "refused:JoinRowsShape",
+      "order": "refused:JoinRowsShape"
+    },
+    {
+      "suite": "ds",
+      "n": 80,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
+      "j16": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
+      "mem": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table"
+    },
+    {
+      "suite": "ds",
+      "n": 81,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 82,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of inv_item_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of inv_item_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of inv_item_sk twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 83,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (sr_item_qty): that needs rows grouped by a float's exact bits. Aggr",
+      "j16": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (sr_item_qty): that needs rows grouped by a float's exact bits. Aggr",
+      "mem": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (sr_item_qty): that needs rows grouped by a float's exact bits. Aggr"
+    },
+    {
+      "suite": "ds",
+      "n": 84,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only",
+      "order": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 85,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped",
+      "order": "refused:ColumnMustBeGrouped"
+    },
+    {
+      "suite": "ds",
+      "n": 86,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:GroupingSetsGrouping",
+      "j16": "refused:GroupingSetsGrouping",
+      "mem": "refused:GroupingSetsGrouping",
+      "order": "refused:GroupingSetsGrouping"
+    },
+    {
+      "suite": "ds",
+      "n": 87,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 88,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 89,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:unexpected character in expression",
+      "j16": "refused:unexpected character in expression",
+      "mem": "refused:unexpected character in expression",
+      "order": "refused:StarWithItemsNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 90,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+    },
+    {
+      "suite": "ds",
+      "n": 91,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of cr_returning_customer_sk twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of cr_returning_customer_sk twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of cr_returning_customer_sk twice: this build joins N:1 only",
+      "order": "refused:sql parse error: 1:1276: near \"~\": syntax error zpq query: invalid SQL; check the syntax shown above"
+    },
+    {
+      "suite": "ds",
+      "n": 92,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported",
+      "order": "refused:SubqueryNotSupported"
+    },
+    {
+      "suite": "ds",
+      "n": 93,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "j16": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
+      "mem": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY"
+    },
+    {
+      "suite": "ds",
+      "n": 94,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
+      "order": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+    },
+    {
+      "suite": "ds",
+      "n": 95,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only",
+      "j16": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only",
+      "mem": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only",
+      "order": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only"
+    },
+    {
+      "suite": "ds",
+      "n": 96,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:JoinRowsShape"
+    },
+    {
+      "suite": "ds",
+      "n": 97,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two"
+    },
+    {
+      "suite": "ds",
+      "n": 98,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "answered",
+      "rows": 250,
+      "j16": "answered",
+      "mem": "answered"
+    },
+    {
+      "suite": "ds",
+      "n": 99,
+      "order_not_checked": [],
+      "accept": [],
+      "j1": "refused:StarWithItemsNotSupported",
+      "j16": "refused:StarWithItemsNotSupported",
+      "mem": "refused:StarWithItemsNotSupported"
+    }
+  ],
+  "shown": [
+    {
+      "change": "value",
+      "query": "h 1",
+      "result": "2 rows differ"
+    },
+    {
+      "change": "drop",
+      "query": "ds 67",
+      "result": "99 rows, the query has 100"
+    },
+    {
+      "change": "swap",
+      "query": "h 1",
+      "result": "sort columns differ"
+    },
+    {
+      "change": "type",
+      "query": "h 1",
+      "result": "column sum_qty is VARCHAR, the query is DECIMAL(38,2)"
+    },
+    {
+      "change": "alias",
+      "query": "h 1",
+      "result": "column sum_qty_wrong, the query has sum_qty"
+    },
+    {
+      "change": "sum",
+      "query": "h 12",
+      "result": "4 rows differ"
+    }
+  ]
+}

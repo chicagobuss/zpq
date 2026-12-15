@@ -864,11 +864,11 @@ fn nullsOf(a: std.mem.Allocator, col: filter_eval.Batch.Column, to: schema.Schem
         .max_rep = max_rep,
         .has_nulls = rows != 0,
     } };
-    if (decimal_mod.kindFromSchema(&to)) |k| {
+    if (decimal_mod.exactKind(&to)) |k| {
         var c = try as.of(f64);
         c.unscaled = switch (k.physical) {
             .INT32 => try as.exact(i32),
-            .INT64 => try as.exact(i64),
+            .INT64, .INT96 => try as.exact(i64),
             else => try as.exact(i128),
         };
         return .{ .f64 = c };

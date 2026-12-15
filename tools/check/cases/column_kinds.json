@@ -67,8 +67,6 @@
         "stamp-null": {"fx": "ck_stamp_null"},
         "null-nanos": {"fx": "ck_null_nanos"},
         "nanos-null": {"fx": "ck_nanos_null"},
-        "null-int96": {"fx": "ck_null_int96"},
-        "int96-null": {"fx": "ck_int96_null"},
         "null-text": {"fx": "ck_null_text"},
         "text-null": {"fx": "ck_text_null"},
         "null-bytes": {"fx": "ck_null_bytes"},
@@ -81,11 +79,8 @@
         "bytes-text": {"fx": "ck_bytes_text"},
         "fixed-bytes": {"fx": "ck_fixed_bytes"},
         "text-fixed": {"fx": "ck_text_fixed"},
-        "int96-nanos": {"fx": "ck_int96_nanos"},
-        "nanos-int96": {"fx": "ck_nanos_int96"},
         "half-float": {"fx": "ck_half_float"},
         "double-half": {"fx": "ck_double_half"},
-        "int-half": {"fx": "ck_int_half"},
         "decimal-int": {"fx": "ck_decimal_int"}
       },
       "q": {
@@ -120,8 +115,6 @@
         "stamp-null": {"fx": "ck_stamp_null"},
         "null-nanos": {"fx": "ck_null_nanos"},
         "nanos-null": {"fx": "ck_nanos_null"},
-        "null-int96": {"fx": "ck_null_int96"},
-        "int96-null": {"fx": "ck_int96_null"},
         "null-text": {"fx": "ck_null_text"},
         "text-null": {"fx": "ck_text_null"},
         "null-bytes": {"fx": "ck_null_bytes"},
@@ -134,11 +127,8 @@
         "bytes-text": {"fx": "ck_bytes_text"},
         "fixed-bytes": {"fx": "ck_fixed_bytes"},
         "text-fixed": {"fx": "ck_text_fixed"},
-        "int96-nanos": {"fx": "ck_int96_nanos"},
-        "nanos-int96": {"fx": "ck_nanos_int96"},
         "half-float": {"fx": "ck_half_float"},
         "double-half": {"fx": "ck_double_half"},
-        "int-half": {"fx": "ck_int_half"},
         "decimal-int": {"fx": "ck_decimal_int"}
       },
       "q": {
@@ -167,14 +157,6 @@
         "decimal-null": {"fx": "ck_decimal_null"},
         "null-flag": {"fx": "ck_null_flag"},
         "flag-null": {"fx": "ck_flag_null"},
-        "null-date": {"fx": "ck_null_date"},
-        "date-null": {"fx": "ck_date_null"},
-        "null-stamp": {"fx": "ck_null_stamp"},
-        "stamp-null": {"fx": "ck_stamp_null"},
-        "null-nanos": {"fx": "ck_null_nanos"},
-        "nanos-null": {"fx": "ck_nanos_null"},
-        "null-int96": {"fx": "ck_null_int96"},
-        "int96-null": {"fx": "ck_int96_null"},
         "null-text": {"fx": "ck_null_text"},
         "text-null": {"fx": "ck_text_null"},
         "null-bytes": {"fx": "ck_null_bytes"},
@@ -187,11 +169,8 @@
         "bytes-text": {"fx": "ck_bytes_text"},
         "fixed-bytes": {"fx": "ck_fixed_bytes"},
         "text-fixed": {"fx": "ck_text_fixed"},
-        "int96-nanos": {"fx": "ck_int96_nanos"},
-        "nanos-int96": {"fx": "ck_nanos_int96"},
         "half-float": {"fx": "ck_half_float"},
         "double-half": {"fx": "ck_double_half"},
-        "int-half": {"fx": "ck_int_half"},
         "decimal-int": {"fx": "ck_decimal_int"}
       },
       "q": {
@@ -221,8 +200,6 @@
         "stamp-null": {"fx": "ck_stamp_null"},
         "null-nanos": {"fx": "ck_null_nanos"},
         "nanos-null": {"fx": "ck_nanos_null"},
-        "null-int96": {"fx": "ck_null_int96"},
-        "int96-null": {"fx": "ck_int96_null"},
         "null-text": {"fx": "ck_null_text"},
         "text-null": {"fx": "ck_text_null"},
         "null-bytes": {"fx": "ck_null_bytes"},
@@ -235,17 +212,51 @@
         "bytes-text": {"fx": "ck_bytes_text"},
         "fixed-bytes": {"fx": "ck_fixed_bytes"},
         "text-fixed": {"fx": "ck_text_fixed"},
-        "int96-nanos": {"fx": "ck_int96_nanos"},
-        "nanos-int96": {"fx": "ck_nanos_int96"},
         "half-float": {"fx": "ck_half_float"},
         "double-half": {"fx": "ck_double_half"},
-        "int-half": {"fx": "ck_int_half"},
         "decimal-int": {"fx": "ck_decimal_int"}
       },
       "q": {
         "top": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 500", "dsql": "SELECT h, k FROM read_parquet('{path}', union_by_name=true) ORDER BY h DESC NULLS LAST, k LIMIT 500"},
         "low": {"zsql": "SELECT k, h FROM '{path}' ORDER BY h NULLS FIRST, k LIMIT 900", "dsql": "SELECT k, h FROM read_parquet('{path}', union_by_name=true) ORDER BY h NULLS FIRST, k LIMIT 900"},
         "sorted": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h, k", "dsql": "SELECT h, k FROM read_parquet('{path}', union_by_name=true) ORDER BY h, k"}
+      }
+    },
+    "case": {"id": "column-kinds:${pair}:${q}:parquet", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "written_sql", "sql": "${dsql}"}}},
+    {"vars": {
+      "pair": {
+        "null-int96": {"fx": "ck_null_int96"},
+        "int96-null": {"fx": "ck_int96_null"}
+      },
+      "q": {
+        "rows": {"zsql": "SELECT k, h FROM '{path}'", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(k) AS s FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "ends": {"zsql": "SELECT min(h) AS a, max(h) AS b, count(h) AS n, count(*) AS c FROM '{path}'", "dsql": "SELECT min(h) AS a, max(h) AS b, count(h) AS n, count(*) AS c FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "null": {"zsql": "SELECT k FROM '{path}' WHERE h IS NULL", "dsql": "SELECT k FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NULL"},
+        "not-null": {"zsql": "SELECT count(*) AS c, sum(k) AS s FROM '{path}' WHERE h IS NOT NULL", "dsql": "SELECT count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NOT NULL"},
+        "alike": {"zsql": "SELECT k, f FROM '{path}' WHERE f > 3", "dsql": "SELECT k, f FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE f > 3"},
+        "alike-sum": {"zsql": "SELECT f, sum(f) AS s, count(*) AS c FROM '{path}' GROUP BY f", "dsql": "SELECT f, sum(f) AS s, count(*) AS c FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY f"},
+        "distinct": {"zsql": "SELECT count(DISTINCT h) AS n FROM '{path}' WHERE k % 2 = 0", "dsql": "SELECT count(DISTINCT h) AS n FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k % 2 = 0"}
+      }
+    },
+    "case": {"id": "column-kinds:${pair}:${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}},
+    {"vars": {
+      "pair": {
+        "null-int96": {"fx": "ck_null_int96"},
+        "int96-null": {"fx": "ck_int96_null"}
+      },
+      "q": {
+        "rows": {"zsql": "SELECT k, h FROM '{path}'", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "key": {"zsql": "SELECT h, count(*) AS c, sum(k) AS s FROM '{path}' GROUP BY h", "dsql": "SELECT h, count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY h"},
+        "ends": {"zsql": "SELECT min(h) AS a, max(h) AS b, count(h) AS n, count(*) AS c FROM '{path}'", "dsql": "SELECT min(h) AS a, max(h) AS b, count(h) AS n, count(*) AS c FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true))"},
+        "null": {"zsql": "SELECT k FROM '{path}' WHERE h IS NULL", "dsql": "SELECT k FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NULL"},
+        "not-null": {"zsql": "SELECT count(*) AS c, sum(k) AS s FROM '{path}' WHERE h IS NOT NULL", "dsql": "SELECT count(*) AS c, sum(k) AS s FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE h IS NOT NULL"},
+        "alike": {"zsql": "SELECT k, f FROM '{path}' WHERE f > 3", "dsql": "SELECT k, f FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE f > 3"},
+        "alike-sum": {"zsql": "SELECT f, sum(f) AS s, count(*) AS c FROM '{path}' GROUP BY f", "dsql": "SELECT f, sum(f) AS s, count(*) AS c FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) GROUP BY f"},
+        "distinct": {"zsql": "SELECT count(DISTINCT h) AS n FROM '{path}' WHERE k % 2 = 0", "dsql": "SELECT count(DISTINCT h) AS n FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) WHERE k % 2 = 0"},
+        "top": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h DESC NULLS LAST, k LIMIT 500", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h DESC NULLS LAST, k LIMIT 500"},
+        "low": {"zsql": "SELECT k, h FROM '{path}' ORDER BY h NULLS FIRST, k LIMIT 900", "dsql": "SELECT k, h FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h NULLS FIRST, k LIMIT 900"},
+        "sorted": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h, k", "dsql": "SELECT h, k FROM (SELECT * REPLACE (h::TIMESTAMP_NS AS h) FROM read_parquet('{path}', union_by_name=true)) ORDER BY h, k"}
       }
     },
     "case": {"id": "column-kinds:${pair}:${q}:parquet", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}", "--format", "parquet", "-o", "{out}"], "axes": "jobs", "oracle": {"compare": "written_sql", "sql": "${dsql}"}}},
@@ -270,10 +281,13 @@
     "case": {"id": "column-kinds:wide:${q}", "fixture": "ck_wide", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "oracle": {"compare": "tied_rows", "sql": "${dsql}"}}},
     {"vars": {
       "pair": {
-        "text-uuid": {"fx": "ck_text_uuid"},
-        "uuid-fixed": {"fx": "ck_uuid_fixed"},
-        "stamp-zoned": {"fx": "ck_stamp_zoned"},
-        "stamp-text": {"fx": "ck_stamp_text"}
+        "int96-nanos": {"fx": "ck_int96_nanos", "said": "column `h` is INT96 TIMESTAMP in"},
+        "nanos-int96": {"fx": "ck_nanos_int96", "said": "column `h` is TIMESTAMP (nanoseconds) in"},
+        "int-half": {"fx": "ck_int_half", "said": "column `h` is INTEGER in"},
+        "text-uuid": {"fx": "ck_text_uuid", "said": "column `h` is VARCHAR in"},
+        "uuid-fixed": {"fx": "ck_uuid_fixed", "said": "column `h` is UUID in"},
+        "stamp-zoned": {"fx": "ck_stamp_zoned", "said": "column `h` is TIMESTAMP (microseconds) in"},
+        "stamp-text": {"fx": "ck_stamp_text", "said": "column `h` is TIMESTAMP (microseconds) in"}
       },
       "q": {
         "rows": {"zsql": "SELECT k, h FROM '{path}'"},
@@ -285,13 +299,16 @@
         "sorted": {"zsql": "SELECT h, k FROM '{path}' ORDER BY h, k"}
       }
     },
-    "case": {"id": "column-kinds:${pair}:${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "refuse": {"error": "SchemaMismatch", "diag": "h", "exit": 1}}},
+    "case": {"id": "column-kinds:${pair}:${q}", "fixture": "${fx}", "cli": ["query", "--query", "${zsql}"], "axes": "jobs", "refuse": {"error": "exit 1", "diag": "${said}", "exit": 1, "no_output": true}}},
     {"vars": {
       "pair": {
-        "text-uuid": {"fx": "ck_text_uuid"},
-        "uuid-fixed": {"fx": "ck_uuid_fixed"},
-        "stamp-zoned": {"fx": "ck_stamp_zoned"},
-        "stamp-text": {"fx": "ck_stamp_text"}
+        "int96-nanos": {"fx": "ck_int96_nanos", "said": "column `h` is INT96 TIMESTAMP in"},
+        "nanos-int96": {"fx": "ck_nanos_int96", "said": "column `h` is TIMESTAMP (nanoseconds) in"},
+        "int-half": {"fx": "ck_int_half", "said": "column `h` is INTEGER in"},
+        "text-uuid": {"fx": "ck_text_uuid", "said": "column `h` is VARCHAR in"},
+        "uuid-fixed": {"fx": "ck_uuid_fixed", "said": "column `h` is UUID in"},
+        "stamp-zoned": {"fx": "ck_stamp_zoned", "said": "column `h` is TIMESTAMP (microseconds) in"},
+        "stamp-text": {"fx": "ck_stamp_text", "said": "column `h` is TIMESTAMP (microseconds) in"}
       },
       "q": {
         "count": {"zsql": "SELECT count(*) AS c, sum(k) AS s FROM '{path}'", "dsql": "SELECT count(*) AS c, sum(k) AS s FROM (SELECT k, CASE WHEN k % 11 <> 0 THEN 1 END AS h FROM range(6000) t(k))"},

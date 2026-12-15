@@ -22,11 +22,27 @@ const Kind = union(enum) {
     /// By scale: the digits after the point.
     decimal: i32,
     date,
-    time: Unit,
-    timestamp: Unit,
+    time: Clock,
+    timestamp: Clock,
+    /// The old timestamps, whose range no INT64 of nanoseconds holds.
+    int96,
     bytes: enum { text, blob, uuid, interval },
     /// An annotation zpq does not read, or the null type of a column that holds nothing.
     unknown,
+
+    const Clock = struct {
+        unit: Unit,
+        /// Null where only the old annotation says: writers gave it to local times too.
+        utc: ?bool,
+
+        fn of(e: *const schema.SchemaElement, t: anytype) Clock {
+            return .{ .unit = t.unit, .utc = if (e.logical_type == null) null else t.isAdjustedToUTC };
+        }
+
+        fn alike(a: Clock, b: Clock) bool {
+            return a.unit == b.unit and (a.utc orelse b.utc) == (b.utc orelse a.utc);
+        }
+    };
 
     fn of(e: *const schema.SchemaElement) Kind {
         const physical = e.type orelse return .unknown;
@@ -36,7 +52,7 @@ const Kind = union(enum) {
         switch (physical) {
             .BOOLEAN => return .boolean,
             .FLOAT, .DOUBLE => return .float,
-            .INT96 => return .{ .timestamp = .NANOS },
+            .INT96 => return .int96,
             .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => return .{
                 .bytes = if (e.converted_type == .INTERVAL) .interval else switch (e.effectiveLogicalType() orelse
                     return .{ .bytes = .blob }) {
@@ -51,8 +67,8 @@ const Kind = union(enum) {
         return switch (e.effectiveLogicalType() orelse return .{ .int = .{ .bits = bits, .signed = true } }) {
             .INTEGER => |i| .{ .int = .{ .bits = if (bits == 64) 64 else @intCast(i.bitWidth), .signed = i.isSigned } },
             .DATE => .date,
-            .TIME => |t| .{ .time = t.unit },
-            .TIMESTAMP => |t| .{ .timestamp = t.unit },
+            .TIME => |t| .{ .time = .of(e, t) },
+            .TIMESTAMP => |t| .{ .timestamp = .of(e, t) },
             else => .unknown,
         };
     }
@@ -69,16 +85,17 @@ const Kind = union(enum) {
             .boolean => "BOOLEAN",
             .decimal => "DECIMAL",
             .date => "DATE",
-            .time => |u| switch (u) {
-                .MILLIS => "TIME (milliseconds)",
-                .MICROS => "TIME (microseconds)",
-                .NANOS => "TIME (nanoseconds)",
+            .time => |t| switch (t.unit) {
+                .MILLIS => if (t.utc orelse true) "TIME (milliseconds, UTC)" else "TIME (milliseconds)",
+                .MICROS => if (t.utc orelse true) "TIME (microseconds, UTC)" else "TIME (microseconds)",
+                .NANOS => if (t.utc orelse true) "TIME (nanoseconds, UTC)" else "TIME (nanoseconds)",
             },
-            .timestamp => |u| switch (u) {
-                .MILLIS => "TIMESTAMP (milliseconds)",
-                .MICROS => "TIMESTAMP (microseconds)",
-                .NANOS => "TIMESTAMP (nanoseconds)",
+            .timestamp => |t| switch (t.unit) {
+                .MILLIS => if (t.utc orelse true) "TIMESTAMP (milliseconds, UTC)" else "TIMESTAMP (milliseconds)",
+                .MICROS => if (t.utc orelse true) "TIMESTAMP (microseconds, UTC)" else "TIMESTAMP (microseconds)",
+                .NANOS => if (t.utc orelse true) "TIMESTAMP (nanoseconds, UTC)" else "TIMESTAMP (nanoseconds)",
             },
+            .int96 => "INT96 TIMESTAMP",
             .bytes => |b| switch (b) {
                 .text => "VARCHAR",
                 .blob => "BLOB",
@@ -299,11 +316,11 @@ fn settledOther(metas: []const schema.FileMetaData, at: usize) ?schema.SchemaEle
         if (std.meta.activeTag(k) != std.meta.activeTag(k0)) return null;
         const alike = e.type == o.type and e.type_length == o.type_length and e.sameAnnotation(o);
         switch (k) {
-            .boolean, .date => {},
-            .time, .timestamp => {
-                if (!std.meta.eql(k, k0)) return null;
-                // INT96 counts nanoseconds as an INT64 of them does.
-                if (o.type == .INT96) out = e.* else if (e.type != .INT96 and !alike) return null;
+            .boolean, .date, .int96 => {},
+            inline .time, .timestamp => |t, tag| {
+                const t0 = @field(k0, @tagName(tag));
+                if (!t.alike(t0)) return null;
+                if (t0.utc == null) out = e.*;
             },
             .bytes => |b| {
                 if (alike) continue;
@@ -516,15 +533,15 @@ fn mergeClass(e: *const schema.SchemaElement) u8 {
     const k = Kind.of(e);
     return switch (k) {
         .float => if (e.type == .FLOAT) 'f' else 'd',
-        .time => |u| 'h' + @as(u8, @backingInt(u)),
-        .timestamp => |u| 't' + @as(u8, @backingInt(u)),
+        .time => |t| 'h' + @as(u8, @backingInt(t.unit)),
+        .timestamp => |t| 't' + @as(u8, @backingInt(t.unit)),
         .int, .unknown => 0, // an unknown type's column holds nothing to merge
         .bytes => |b| switch (b) {
             .text, .blob => 'b',
-            .uuid => 'u',
-            .interval => 'i',
+            .uuid => 'x',
+            .interval => 'y',
         },
-        .boolean, .decimal, .date => @as(u8, @backingInt(std.meta.activeTag(k))),
+        .boolean, .decimal, .date, .int96 => @as(u8, @backingInt(std.meta.activeTag(k))),
     };
 }
 
@@ -570,13 +587,23 @@ pub fn refuse(
             const alike = if (k == .decimal and k0 == .decimal)
                 k.decimal == k0.decimal
             else if (over == .fanout) mergeClass(e) == mergeClass(e0) else switch (k) {
-                .int, .time, .timestamp, .bytes => std.meta.eql(k, k0),
+                .int, .bytes => std.meta.eql(k, k0),
+                inline .time, .timestamp => |t, tag| k0 == tag and t.alike(@field(k0, @tagName(tag))),
                 else => std.meta.activeTag(k) == std.meta.activeTag(k0),
             };
-            if (alike) continue;
+            if (alike) {
+                // The next file's times are compared with one that says whether its own are in UTC.
+                switch (k0) {
+                    .time, .timestamp => |t| if (t.utc == null) {
+                        known = file;
+                    },
+                    else => {},
+                }
+                continue;
+            }
             const why: @FieldType(@FieldType(@import("../diag.zig").Detail, "column_types"), "why") = why: {
                 if (over == .fanout and settled(metas, leaf.index, at) != null) break :why .fanout;
-                if (k == .time and k0 == .time) break :why .time_units;
+                if (k == .time and k0 == .time) break :why .times;
                 if (decimals(metas, at)) break :why .too_many_digits;
                 if (k != .int or k0 != .int) break :why .types;
                 for (metas) |*u| if (bigintFit(u, leaf.index, at) == .over) break :why .over_bigint;
@@ -645,6 +672,7 @@ const Col = struct {
     physical: schema.Type,
     logical: ?schema.LogicalType = null,
     stats: ?schema.Statistics = null,
+    converted: ?schema.ConvertedType = null,
 
     const signed16: Col = .{ .physical = .INT32, .logical = .{ .INTEGER = .{ .bitWidth = 16, .isSigned = true } } };
     const int32: Col = .{ .physical = .INT32 };
@@ -685,6 +713,7 @@ const Col = struct {
         leaf.name = "h";
         leaf.num_children = null;
         leaf.logical_type = c.logical;
+        leaf.converted_type = c.converted;
         var m: schema.FileMetaData = .{
             .version = 2,
             .schema = .empty,
@@ -760,14 +789,31 @@ test "column types: another spelling of a type is read as it is, and a column of
     const text: Col = .{ .physical = .BYTE_ARRAY, .logical = .{ .STRING = .{} } };
     const blob: Col = .{ .physical = .BYTE_ARRAY };
     const uuid: Col = .{ .physical = .FIXED_LEN_BYTE_ARRAY, .logical = .{ .UUID = .{} } };
+    const utc: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
+        .isAdjustedToUTC = true,
+        .unit = .{ .MICROS = .{} },
+    } } };
+    const nanos: Col = .{ .physical = .INT64, .logical = .{ .TIMESTAMP = .{
+        .isAdjustedToUTC = false,
+        .unit = .{ .NANOS = .{} },
+    } } };
+    const old: Col = .{ .physical = .INT64, .converted = .TIMESTAMP_MICROS };
+    const int96: Col = .{ .physical = .INT96 };
+    const cents: Col = .{ .physical = .INT32, .logical = .{ .DECIMAL = .{ .precision = 9, .scale = 2 } } };
     const cases = [_]struct { x: Col, y: Col, to: ?[]const u8, converted: bool = false }{
         .{ .x = bigint, .y = .int64, .to = "BIGINT" },
-        .{ .x = nulls, .y = date, .to = "DATE", .converted = true },
+        .{ .x = nulls, .y = date, .to = "DATE" }, // both INT32
+        .{ .x = nulls, .y = cents, .to = "DECIMAL", .converted = true },
         .{ .x = nulls, .y = text, .to = "VARCHAR", .converted = true },
         .{ .x = nulls, .y = .micros, .to = "TIMESTAMP (microseconds)", .converted = true },
         .{ .x = text, .y = blob, .to = "BLOB" },
         .{ .x = text, .y = uuid, .to = null },
         .{ .x = date, .y = .micros, .to = null },
+        .{ .x = nulls, .y = int96, .to = "INT96 TIMESTAMP", .converted = true },
+        .{ .x = int96, .y = nanos, .to = null },
+        .{ .x = utc, .y = .micros, .to = null },
+        .{ .x = old, .y = .micros, .to = "TIMESTAMP (microseconds)" },
+        .{ .x = old, .y = utc, .to = "TIMESTAMP (microseconds, UTC)" },
     };
     const reads = try readsValue(a, true);
     for (cases) |c| for ([_][2]Col{ .{ c.x, c.y }, .{ c.y, c.x } }) |order| {
@@ -783,6 +829,12 @@ test "column types: another spelling of a type is read as it is, and a column of
         // What is not converted keeps the paths that copy, cache or prune a chunk as its file wrote it.
         try testing.expectEqual(c.converted, converted(&out[0], null) or converted(&out[1], null));
     };
+    // An old annotation beside both says nothing of the other two, whichever file has it.
+    for ([_][3]Col{ .{ old, .micros, utc }, .{ .micros, old, utc }, .{ utc, .micros, old } }) |order| {
+        const metas = [_]schema.FileMetaData{ try order[0].meta(a), try order[1].meta(a), try order[2].meta(a) };
+        const names = two_names ++ [_]Name{.{ .name = "c.parquet" }};
+        try testing.expectError(error.SchemaMismatch, refuse(try settle(a, &metas), reads, &names, null, .one_query));
+    }
 }
 
 test "column types: UBIGINT joins signed integers unless its statistics show a value that does not fit" {

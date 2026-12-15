@@ -1049,7 +1049,7 @@ fn printDetail(diag: *const Diag) void {
                     "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
                 .too_many_digits => ": one DECIMAL that holds both needs more than 38 digits;\n" ++
                     "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
-                .time_units => ": one query cannot read both as one type;\n  query the files separately",
+                .times => ": one query cannot read both as one type;\n  query the files separately",
                 .over_bigint => ": they read together as BIGINT, and the UBIGINT holds a value over its maximum;\n" ++
                     "  query the files separately",
                 .fanout => ": fan-out workers cannot merge their answers;\n  run the query without fan-out",

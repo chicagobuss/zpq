@@ -687,11 +687,12 @@ pub fn order(a: A, value: *V, order_by: ?[]const u8, limit: ?usize) !void {
 }
 
 pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V {
-    return runOnce(a, backing, transport, request, opts, false) catch |err| {
-        // Named files go to the workers unprepared. Where they store a column as two types, the partials differ unless a
-        // preparation, which reads every footer, names the type.
-        if (err != error.SchemaMismatch or !unprepared(request)) return err;
-        return runOnce(a, backing, transport, request, opts, true) catch |again| switch (again) {
+    return runOnce(a, backing, transport, request, opts, null) catch |err| {
+        // Named files go to the workers unprepared. Where they store a column as two types, the partials differ, or a
+        // worker refuses what its own file's type cannot do (`h + 1` past an INTEGER, where both files make a BIGINT),
+        // unless a preparation, which reads every footer, names the type.
+        if ((err != error.SchemaMismatch and err != error.WorkerRefused) or !unprepared(request)) return err;
+        return runOnce(a, backing, transport, request, opts, err) catch |again| switch (again) {
             error.UnsupportedPlanVersion, error.UnsupportedPartialVersion, error.InvalidWorkerResponse => err,
             else => again,
         };
@@ -706,7 +707,8 @@ fn unprepared(request: V) bool {
     return true;
 }
 
-fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, prepare: bool) !V {
+/// `refused` is what the same request came to unprepared: this run prepares it first.
+fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, refused: ?anyerror) !V {
     const plan_started_ns = @import("../clock.zig").monoNs();
     if (opts.workers == 0 or opts.concurrency == 0 or opts.concurrency > 256) return error.NoWorkersOrInputs;
     if (request != .object) return error.UnsupportedFanoutQuery;
@@ -774,7 +776,7 @@ fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, pr
             }
         }
     }
-    const planned = patterned or prepare;
+    const planned = patterned or refused != null;
     if (aligned) {} else if (planned) {
         const plan_version = try planVersion(a, transport);
         // Version 1 is what some worker needs: a plan it cannot carry is refused here, before any preparation, wherever the
@@ -797,6 +799,8 @@ fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, pr
         pinned = snapshots != null;
         const column_types: ?V = if (p.object.get("column_types")) |v| (if ((try array(v)).len != 0) v else null) else null;
         typed = column_types != null;
+        // The files agree on every type: the workers would refuse again.
+        if (!typed) if (refused) |err| if (err == error.WorkerRefused) return err;
         const values = try array(try member(p, "row_group_counts"));
         const counts = try a.alloc(u64, values.len);
         for (values, counts) |v, *n| n.* = try std.fmt.parseInt(u64, v.number_string, 10);

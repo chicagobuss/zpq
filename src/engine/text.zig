@@ -1252,7 +1252,7 @@ test "writeAggregateExplanationJson labels reservation_is_estimate, funded_worke
             },
             .direct_hash_fold = .{
                 .admitted = true,
-                .reason = .incumbent_exceeds_cache,
+                .reason = .generic_hash,
                 .peak_bytes_estimate = 49620576,
                 .workers = 2,
             },
@@ -1269,7 +1269,7 @@ test "writeAggregateExplanationJson labels reservation_is_estimate, funded_worke
     try std.testing.expect(std.mem.indexOf(u8, json, "\"strategy\":\"shared_string_table\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"funded_workers\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"reservation_is_estimate\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"direct_hash_fold\":{\"admitted\":true,\"reason\":\"incumbent_exceeds_cache\",\"peak_bytes_estimate\":49620576,\"workers\":2}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"direct_hash_fold\":{\"admitted\":true,\"reason\":\"generic_hash\",\"peak_bytes_estimate\":49620576,\"workers\":2}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"direct_hash_fold\"") != null);
 
     var ex_fold = ex;

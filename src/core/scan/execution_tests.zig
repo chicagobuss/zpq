@@ -806,6 +806,7 @@ test "runMultiAggregate: behind heavy keys a census cut certifies on a short pre
                 .parallelism = parallelism,
                 .min_bytes_per_worker = 1,
                 .result_order = cut,
+                .direct_hash_fold = .off,
             };
             var want = try runMultiAggregate(testing.allocator, arena, args);
             defer want.deinit(testing.allocator);
@@ -1732,6 +1733,7 @@ test "page-pruned row groups decode just their kept rows, with the answers of wh
                 .parallelism = j,
                 .min_bytes_per_worker = 1,
                 .compaction = &compaction,
+                .direct_hash_fold = .off,
             };
             compaction.enabled = false;
             var want = try runMultiAggregate(testing.allocator, a, args);

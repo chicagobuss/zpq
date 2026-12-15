@@ -296,14 +296,14 @@ copies before generating.
 From the repository root, keep a narrow Debug test running while editing. Pass a substring of the test name.
 
 ```sh
-just test-core-watch 'direct_hash_fold: selector protects incumbents'
+just test-core-watch 'direct_hash_fold: the fold takes the generic hash route'
 ```
 
 The recipe prepares the pinned fixtures and runs the core test target directly with Zig's watcher and incremental
 compiler. In a checkout with fixtures ready, run the same target directly.
 
 ```sh
-zig build test-core -Doptimize=Debug -Dtest-filter='direct_hash_fold: selector protects incumbents' --watch -fincremental
+zig build test-core -Doptimize=Debug -Dtest-filter='direct_hash_fold: the fold takes the generic hash route' --watch -fincremental
 ```
 
 Before every hand-back, run the complete ReleaseSafe core suite with the pinned fixtures.

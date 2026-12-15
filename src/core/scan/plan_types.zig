@@ -124,7 +124,7 @@ pub const Planning = struct {
         /// A first-keys cut whose footers say its codes resolve many entries: no bound can change it.
         prefix_cut,
         /// No choice turns on the union: no count cut, dense fold or count(DISTINCT), and mapped, no first-keys
-        /// rule, integer or selected-count owner, MSD layout, direct fold, or partition rule its headers leave open.
+        /// rule, integer or selected-count owner, MSD layout, or partition rule its headers leave open.
         no_choice,
         /// The union was wanted for the dense fold alone, which the footers or headers say would decline it.
         fold_declines,
@@ -173,34 +173,24 @@ pub const AggregateExplanation = struct {
     }
 };
 
-/// Why auto mode kept the incumbent; `incumbent_exceeds_cache` is why it did not.
+/// Why auto mode kept the incumbent; `generic_hash` is why it did not.
 pub const FoldDecline = enum {
     not_admitted,
-    rows_fit_cache,
-    cut_spares_work,
-    codes_hash_less,
-    incumbent_fits_cache,
+    /// The plan without the fold is not the generic hash route: dense, coded, first keys, or an owner's.
+    incumbent_kept,
     insufficient_headroom,
-    incumbent_exceeds_cache,
+    /// The fold's use: the plan without it is the generic hash route, and the ledger funds the fold.
+    generic_hash,
     sample_budget,
     sample_unknown,
-    dense_misses_less,
-    spilled_keys_unfolded,
 
     /// Whether a query no other route fits may still end on this fold, on one worker (`FastPath.direct_fold_headroom`).
     /// A DOUBLE sum's last digits follow its route, so there only where nothing but memory kept the fold out.
     pub fn armsLastResort(why: FoldDecline, is_f64: bool) bool {
         return switch (why) {
             .insufficient_headroom => true,
-            .rows_fit_cache,
-            .cut_spares_work,
-            .codes_hash_less,
-            .incumbent_fits_cache,
-            .sample_budget,
-            .dense_misses_less,
-            .spilled_keys_unfolded,
-            => !is_f64,
-            .not_admitted, .sample_unknown, .incumbent_exceeds_cache => false,
+            .incumbent_kept, .sample_budget => !is_f64,
+            .not_admitted, .sample_unknown, .generic_hash => false,
         };
     }
 };

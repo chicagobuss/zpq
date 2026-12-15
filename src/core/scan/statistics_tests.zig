@@ -1872,6 +1872,7 @@ test "runMultiAggregate: workers that move to partition runs mid-scan answer as 
             .min_bytes_per_worker = 1,
             .result_order = cut,
             .spill = false,
+            .direct_hash_fold = .off,
         };
         var want = try runMultiAggregate(testing.allocator, arena, args);
         defer want.deinit(testing.allocator);

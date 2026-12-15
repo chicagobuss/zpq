@@ -16,17 +16,17 @@ memory budget and reported as `cache_rows` on the `msd_fold` profile event.
 
 `ZPQ_DIRECT_HASH_FOLD` controls the adaptive direct hash-group fold over decoded batches (`direct_hash_fold` and
 `direct_hash_fold_f64` in `--summary=json` `paths`), covering eligible numeric, single-string, two-key (including
-nullable keys), expression, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY` shapes. Unset or `auto` runs the planner's
-fixed selector, giving admitted
-`dense_fold`, `coded_group_by`, `ordered_parts`, `owner_groups`, and join coded-dictionary paths priority and selecting
-direct fold only in its prequalified region with funded ledger headroom; `0`/`off` disables it and keeps incumbent
-routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
+nullable keys), expression, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY` shapes. Unset or `auto` takes exactly the
+queries whose plan without it is the generic hash route (`hash_group_by`, plain, partitioned or sketched), when the
+ledger funds its live peak. Every other route keeps its query: `dense_fold`, `coded_group_by` (a dictionary-coded key on
+any row group, or a join-published coded dictionary), `owner_groups`, and the first-keys prefix of a bare `LIMIT`. The
+choice reads the plan and the file footers, never a cache size or a worker count, so a query takes the same route at
+every `-j` and on every host; only the headroom check reads the memory budget. `0`/`off` disables the fold and keeps
+those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
 routes use Neumaier compensated binary64 summation, carrying the compensation term through partial merges and
 finalization. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting
 for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only
-`-0.0` values returns `-0.0` consistently across zpq routes. The selector judges how often a long PLAIN-encoded string
-key repeats from a sample of the input's first rows, so keys that repeat only in cycles longer than that sample (say,
-daily snapshots each sorted by key) can take the direct fold where the shared string table would have been faster.
+`-0.0` values returns `-0.0` consistently across zpq routes.
 
 The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
 its overrides are in the catalog too.

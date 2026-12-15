@@ -1053,6 +1053,7 @@ test "phase-four replay policies decline releasing gates before certificate resi
                 .dense = false,
                 .scan_all = true,
                 .min_bytes_per_worker = 1,
+                .direct_hash_fold = .off,
                 .result_order = .{ .keys = if (first) &.{} else &.{.{ .column = 1, .descending = true }}, .limit = 3 },
             };
             var want = try runMultiAggregate(testing.allocator, a, args);

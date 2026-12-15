@@ -971,30 +971,12 @@ const EarlyOwnerPhase = struct {
     integer_needs_union: bool = false,
 };
 
-fn stringsAfterFold(
-    arena: std.mem.Allocator,
-    args: MultiAggArgs,
-    metas: []const schema.FileMetaData,
-    plan: *const agg_plan.Plan,
-    work_items: []const WorkItem,
-    agg_calls: []const expr_agg.AggCall,
-    group_by_keys: ?[]const expr_ast.Expr,
-    group_outputs: ?[]const BoundOutputColumn,
-) !bool {
-    // A grouped string key the direct fold admits asks its selector before owner_strings: keys that barely repeat fold
-    // faster there than in owner_strings' one copy per key, and owner_strings answers whatever the fold declines.
-    if (args.direct_hash_fold != .auto or group_by_keys == null) return false;
-    const fold_layout = try direct_hash_fold.admit(arena, args, metas, plan, work_items, agg_calls, group_by_keys, group_outputs);
-    return if (fold_layout) |l| l.keys == .str and !l.isF64() else false;
-}
-
-const FoldOrStringsPhase = struct {
+const FoldPhase = struct {
     answer: ?MultiAggResult = null,
     direct_hash_fold: ?plan_types.DirectFoldExplain = null,
-    string_path: ?RecordAdmission = null,
 };
 
-fn tryFoldThenSharedStrings(
+fn tryFold(
     comptime explain: bool,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -1015,10 +997,9 @@ fn tryFoldThenSharedStrings(
     n_workers: usize,
     membership_stats: membership.Stats,
     t: Timings,
-    strings_after_fold: bool,
     already_owned: bool,
-) !FoldOrStringsPhase {
-    var out: FoldOrStringsPhase = .{};
+) !FoldPhase {
+    var out: FoldPhase = .{};
     if (args.direct_hash_fold == .auto and (!explain or !already_owned)) {
         const dense_active = scan_plan.dispatch.strategy == .plain_hash and
             !scan_plan.dispatch.use_blocks and
@@ -1080,39 +1061,6 @@ fn tryFoldThenSharedStrings(
             if (args.taken) |taken| taken.insert(.direct_fold_headroom);
         }
     }
-    if (strings_after_fold and (!explain or !already_owned)) {
-        if (explain) {
-            out.string_path = try inlineSharedStrings(
-                gpa,
-                arena,
-                args,
-                metas,
-                plan,
-                work_items,
-                agg_calls,
-                group_by_keys,
-                group_outputs,
-                n_workers,
-                t,
-                true,
-            );
-        } else if (try inlineSharedStrings(
-            gpa,
-            arena,
-            args,
-            metas,
-            plan,
-            work_items,
-            agg_calls,
-            group_by_keys,
-            group_outputs,
-            n_workers,
-            t,
-            false,
-        )) |result| {
-            out.answer = result;
-        }
-    }
     return out;
 }
 
@@ -1129,16 +1077,13 @@ fn tryEarlyOwners(
     group_outputs: ?[]const BoundOutputColumn,
     n_workers: usize,
     t: Timings,
-    strings_after_fold: bool,
     pair_after_census: bool,
 ) !EarlyOwnerPhase {
-    if (!strings_after_fold) {
-        if (explain) {
-            if (try inlineSharedStrings(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) |path|
-                return .{ .record_path = path };
-        } else if (try inlineSharedStrings(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, false)) |result|
-            return .{ .answer = result };
-    }
+    if (explain) {
+        if (try inlineSharedStrings(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, true)) |path|
+            return .{ .record_path = path };
+    } else if (try inlineSharedStrings(gpa, arena, args.*, metas, plan, work_items, agg_calls, group_by_keys, group_outputs, n_workers, t, false)) |result|
+        return .{ .answer = result };
 
     if (explain) {
         if (try inlineDistinctAnswer(gpa, arena, args.*, metas, plan, work_items, agg_calls, n_workers, t, true)) |path|
@@ -1223,8 +1168,6 @@ fn probeAggregateInputs(
     msd_probe: ?u64,
     /// Some choice made after the probe reads the union over mapped inputs (`prepareAggregateWithMetas`).
     later_union_choice: bool,
-    /// The direct fold reads the union over mapped inputs only up to this many values (`direct_hash_fold.unionStop`).
-    fold_union_stop: ?u64,
     domain: *?agg_dense.Domain,
 ) !ProbePhase {
     var planning_released = false;
@@ -1244,25 +1187,15 @@ fn probeAggregateInputs(
         const union_matters = first == .sketch or want or for (agg_calls) |c| {
             if (c.func == .count_distinct) break true;
         } else false;
-        // Read for the fold alone, the union stops past the fold's bound: no larger union could keep the incumbent, and
-        // whether the whole union passes it does not depend on -j (`ndv.UnionLimit`). A limit is a lone key's: keys
-        // together count no entries, so one would skip their union outright.
         const others = union_matters or first == .first_keys or later_union_choice;
-        const fold_limit: ?ndv.UnionLimit = if (fold_union_stop) |stop| if (others or keys.len != 1) null else .{
-            .entries = std.math.maxInt(u64),
-            .values = stop,
-            .recur = std.math.maxInt(u64),
-        } else null;
-        const mapped_matters = others or fold_union_stop != null;
         // A global group bound refines nothing for prefix discovery, unless the footers say the codes may resolve few
         // entries in all: the cost rules may then group plainly (`fewEntries`), and the union decides it.
         const guess = ndv.footerEntries(metas, keys) orelse std.math.maxInt(u64);
         const prefix = first == .first_keys and guess > few_entries;
-        const matters = if (plan_inputs.readers) union_matters else mapped_matters;
+        const matters = if (plan_inputs.readers) union_matters else others;
         const allow_union = args.ndv_union and !prefix and matters;
-        // Mapped, the headers decide whether the partition rule could still turn on the union, as they do past a
-        // fold's stop.
-        const recheck = args.ndv_union and !prefix and !plan_inputs.readers and (!matters or fold_limit != null);
+        // Mapped, the headers decide whether the partition rule could still turn on the union.
+        const recheck = args.ndv_union and !prefix and !plan_inputs.readers and !matters;
         planning_why = if (!args.ndv_union)
             .union_disabled
         else if (prefix) .prefix_cut else if (!allow_union) .no_choice else null;
@@ -1319,7 +1252,7 @@ fn probeAggregateInputs(
             allow_union,
             if (want) domain else null,
             // A prefix plan reads the union only for `fewEntries`: none past its entries, and none past its values.
-            .{ .fold_only = fold_only, .limit = if (first == .first_keys) few_union else fold_limit },
+            .{ .fold_only = fold_only, .limit = if (first == .first_keys) few_union else null },
         );
         const repartition = recheck and !ndv_stat.?.union_complete and
             scan_plan_impl.unionCanRepartition(plan_inputs.*, dispatch.tables, ndv_stat.?);
@@ -1452,7 +1385,6 @@ fn prepareAggregateWithMetas(
         )) |result| return result;
         if (args.direct_hash_fold == .last_resort) return error.DirectFoldFallback;
     }
-    const strings_after_fold = try stringsAfterFold(arena, args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs);
     var plan_inputs: PlanInputs = .{
         .args = args,
         .metas = metas,
@@ -1473,7 +1405,7 @@ fn prepareAggregateWithMetas(
     };
     const pair_after_census = n_distinct >= 2 and args.distinct_pairs == .auto and
         scan_plan_impl.planAggregate(plan_inputs).dispatch.distinct_census;
-    const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, strings_after_fold, pair_after_census);
+    const early = try tryEarlyOwners(explain, gpa, arena, &args, metas, &plan, work_items.items, agg_calls, group_by_keys, group_outputs, n_workers, t, pair_after_census);
     if (!explain) if (early.answer) |result| return result;
     var explained_record_path = early.record_path;
     const pair_record_path = early.pair_path;
@@ -1493,17 +1425,6 @@ fn prepareAggregateWithMetas(
             (args.integer_records and group_outputs != null and
                 owner_packed.ranksByCount(args, agg_calls, group_outputs.?)) or
             try oneWorkerCuts(arena, plan_inputs));
-    // The direct fold's incumbent guards read it too, but only up to the bound past which it cannot keep the incumbent.
-    const fold_union_stop: ?u64 = if (union_choices and args.direct_hash_fold == .auto) if (try direct_hash_fold.admit(
-        arena,
-        args,
-        metas,
-        &plan,
-        work_items.items,
-        agg_calls,
-        group_by_keys,
-        group_outputs,
-    )) |layout| direct_hash_fold.unionStop(&layout, @min(n_workers, work_items.items.len)) else null else null;
     const probe = try probeAggregateInputs(
         explain,
         gpa,
@@ -1516,7 +1437,6 @@ fn prepareAggregateWithMetas(
         &plan_inputs,
         msd_probe,
         later_union_choice,
-        fold_union_stop,
         &domain,
     );
     const ndv_stat = probe.ndv_stat;
@@ -1773,7 +1693,7 @@ fn prepareAggregateWithMetas(
         plan_inputs.sample_unread = plan_inputs.sampled_pass == null;
         scan_plan = planAggregate(plan_inputs);
     }
-    const fold_or_strings = try tryFoldThenSharedStrings(
+    const fold_phase = try tryFold(
         explain,
         gpa,
         arena,
@@ -1794,12 +1714,10 @@ fn prepareAggregateWithMetas(
         n_workers,
         membership_stats,
         t,
-        strings_after_fold,
         explained_record_path != null,
     );
-    if (!explain) if (fold_or_strings.answer) |result| return result;
-    const explained_fold = fold_or_strings.direct_hash_fold;
-    if (explained_record_path == null) explained_record_path = fold_or_strings.string_path;
+    if (!explain) if (fold_phase.answer) |result| return result;
+    const explained_fold = fold_phase.direct_hash_fold;
     scan_plan.facts.probe_ranges = probe_facts.probe_ranges;
     scan_plan.facts.probe_bytes = probe_facts.probe_bytes;
     scan_plan.facts.probe_capped = probe_facts.probe_capped;

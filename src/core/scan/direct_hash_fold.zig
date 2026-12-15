@@ -7,11 +7,14 @@
 //! slab materialization when `LIMIT` is bounded.
 //!
 //! Planner entry contract (`selectForAuto`):
-//! - Existing eligible `dense_fold`, `coded_group_by`, `ordered_parts`, `owner_groups`, and join
-//!   coded-dictionary paths have priority by default.
-//! - Direct hash overrides the incumbent only in a prequalified high-cardinality / skewed region
-//!   with measured end-to-end win over that actual incumbent and sufficient query-ledger headroom
-//!   for worker tables, partitions, live partials, and Phase 2 merge peak.
+//! - The fold answers exactly the queries whose plan without it is the generic hash route: no dense
+//!   domain, no dictionary-coded key (a footer dictionary on any row group, or a join-published
+//!   one), and not a first-keys cut. Every other incumbent (`dense_fold`, `coded_group_by`,
+//!   `owner_groups`, first keys) keeps its query. That choice reads the plan and the footers, never
+//!   a cache size or a worker count, so it is the same at every `-j` and on every host.
+//! - The fold also needs query-ledger headroom for worker tables, partitions, live partials, and the
+//!   Phase 2 merge peak, estimated from the budget, the rows and a bounded sample of the keys; a
+//!   query that lacks it keeps the incumbent.
 //! - Grouped DOUBLE `SUM`/`AVG` (`direct_hash_fold_f64`) uses Neumaier compensated binary64
 //!   summation over deterministic `(work_item, sub)` partition chunk ordering, guaranteeing bit-exact
 //!   determinism across repeats and `-j` worker counts for a given memory setting and route.
@@ -59,7 +62,6 @@ const KeyType = key_decode.KeyType;
 const keyTypeFromExpr = key_decode.keyTypeFromExpr;
 const owner_support = @import("owner_support.zig");
 const outputNamesBytes = owner_support.outputNamesBytes;
-const footerIntBounds = owner_support.footerIntBounds;
 const freeOwnedAccumulatorStrings = @import("owned_merge.zig").freeOwnedAccumulatorStrings;
 const sortSlotsByFirst = @import("slot_sort.zig").sortSlotsByFirst;
 const scan_rows = @import("rows.zig");
@@ -2950,49 +2952,8 @@ fn cachedLocalCap(entry_bytes: usize) usize {
     return std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
 }
 
-/// The direct fold and a coded or hash incumbent sum DOUBLE in different Neumaier trees, so the host and `-j` may
-/// never move a DOUBLE query between them: DOUBLE routes price the incumbent's whole merge table against this one
-/// cache size (a typical server core complex's L3) on every host. Integer answers are exact on either route.
-const canonical_f64_cache_bytes: u64 = 32 << 20;
-
-/// The cache an incumbent worker keeps resident: its L2, its share of L3 when larger, or conservative
-/// arch defaults when neither L2 nor L3 could be discovered.
-fn incumbentCacheBytes(is_f64: bool, workers: usize) u64 {
-    if (is_f64) return canonical_f64_cache_bytes;
-    return hw.lastLevelBytesPerActiveWorker(workers);
-}
-
-/// Workers splitting the incumbent's groups: one for DOUBLE, whose route may not depend on `-j`.
-fn incumbentWorkers(is_f64: bool, workers: usize) u64 {
-    return if (is_f64) 1 else @max(1, workers);
-}
-
-/// Per-group incumbent state, as `agg_dense.numericFits` prices it.
-fn incumbentGroupBytes(n_calls: usize) u64 {
-    return @sizeOf(u64) + @as(u64, n_calls) * @sizeOf(expr_agg.Accumulator);
-}
-
-/// Whether the incumbent's state would stay in cache even with every selected row its own group. No group bound can
-/// then favour the direct fold, so auto mode skips it, and the union that would bound the groups.
-pub fn rowsFitCache(layout: *const Layout, rows: u64, workers: usize) bool {
-    const is_f64 = layout.isF64();
-    const per_worker = rows / incumbentWorkers(is_f64, workers);
-    return per_worker *| incumbentGroupBytes(layout.calls.len) <= incumbentCacheBytes(is_f64, workers);
-}
-
-/// The most groups a union can prove and still let `selectForAuto` keep the incumbent, or null where every row its
-/// own group already fits (`rowsFitCache`). Past this many values the selector's incumbent groups pass the cache at
-/// any bound the union or the footers give (a coded key asks for its entries alone, `rows_per_entry`), so a union
-/// read only for this fold may stop there. A DOUBLE key's stop depends on neither -j nor the host, as its route may
-/// not.
-pub fn unionStop(layout: *const Layout, workers: usize) ?u64 {
-    if (rowsFitCache(layout, layout.rows, workers)) return null;
-    const is_f64 = layout.isF64();
-    return incumbentCacheBytes(is_f64, workers) / incumbentGroupBytes(layout.calls.len);
-}
-
 /// The L2 a DOUBLE fold sizes its partitions by: its memory estimate picks its route under a tight budget
-/// (`selectForAuto`), and a DOUBLE route may not depend on the host (`canonical_f64_cache_bytes`).
+/// (`selectForAuto`), and a DOUBLE route may not depend on the host.
 const canonical_f64_l2_bytes: usize = 1 << 20;
 
 fn routeL2Bytes(is_f64: bool) usize {
@@ -3336,7 +3297,7 @@ fn runCharged(
 
 pub const AutoDecision = struct {
     use_direct: bool,
-    incumbent: []const u8 = "unknown",
+    incumbent: ?Incumbent = null,
     reason: FoldDecline,
     keys: []const u8 = "none",
     is_f64: bool = false,
@@ -3344,15 +3305,10 @@ pub const AutoDecision = struct {
     rg_count: usize = 0,
     ndv_hi: ?u64 = null,
     covered_rows: u64 = 0,
-    entries: ?u64 = null,
-    dict_entries_per_row: ?f64 = null,
     join_coded_key: bool = false,
-    join_dict_len: ?u64 = null,
     sample_rows: u64 = 0,
     sample_distinct: u64 = 0,
     local_groups_per_row: ?f64 = null,
-    incumbent_bytes: u64 = 0,
-    cache_bytes: u64 = 0,
     dense_active: bool = false,
     effective_workers: usize = 0,
     est_live_peak: u64 = 0,
@@ -3370,7 +3326,6 @@ const SampleStats = struct {
     /// String keys: the bytes the sampled rows' keys serialize to, and those of the ones that spill (`StrKey`).
     key_bytes: u64 = 0,
     spill_bytes: u64 = 0,
-    spilled: u64 = 0,
 };
 
 const SampleOutcome = union(enum) {
@@ -3388,7 +3343,6 @@ const SampleSink = struct {
     sampled: usize = 0,
     key_bytes: u64 = 0,
     spill_bytes: u64 = 0,
-    spilled: u64 = 0,
 
     fn insert(self: *SampleSink, key: u64, key_is_null: bool) !void {
         if (self.sampled >= sample_row_limit) return error.SampleDone;
@@ -3439,10 +3393,7 @@ const SampleSink = struct {
         if (@TypeOf(keys) == ?[]const u8) {
             const str = keys orelse "";
             s.key_bytes += if (keys == null) 1 else 5 + str.len;
-            if (str.len > inline_str_bytes) {
-                s.spilled += 1;
-                s.spill_bytes += str.len;
-            }
+            if (str.len > inline_str_bytes) s.spill_bytes += str.len;
             return s.insert(std.hash.Wyhash.hash(0, str), keys == null);
         }
         if (@TypeOf(keys) == ?u64) return s.insert(keys orelse 0, keys == null);
@@ -3587,7 +3538,6 @@ fn sampleFirstRg(
         .distinct = @intCast(state.distinct),
         .key_bytes = state.key_bytes,
         .spill_bytes = state.spill_bytes,
-        .spilled = state.spilled,
     } };
 }
 
@@ -3617,63 +3567,34 @@ fn footerDictCoveredRows(metas: []const schema.FileMetaData, work: []const WorkI
     return covered;
 }
 
-/// `ndv.likelyEntries` of a lone key summed over the row groups to scan: a hint, with everything that says there.
-fn footerLikelyEntries(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const expr_ast.Expr) ?u64 {
-    if (keys.len != 1) return null;
-    var entries: u64 = 0;
-    for (work) |item| {
-        const columns = metas[item.file].row_groups.items[item.rg].columns.items;
-        const ci = keys[0].col_ref.col_idx;
-        if (ci >= columns.len) return null;
-        const cm = &(columns[ci].meta_data orelse return null);
-        entries +|= ndv.likelyEntries(cm) orelse return null;
-    }
-    return entries;
+/// Whether a join publishes a coded dictionary for any of the keys.
+fn joinKeyCoded(arena: std.mem.Allocator, plan: *const agg_plan.Plan, keys: []const expr_ast.Expr) !bool {
+    const pubs = try join_lookup.publishers(arena, plan.query.filter);
+    for (keys) |key| for (pubs) |j| {
+        if (j.virtualPayload(key.col_ref.col_idx)) |pi| if (!j.payloads[pi].plain) return true;
+    };
+    return false;
 }
 
-const JoinKeyInfo = struct {
-    coded: bool = false,
-    max_dict_len: u64 = 0,
+/// The route a query takes without the fold, as far as the plan and the footers say. Only `hash_group_by` is the
+/// fold's to take: it names the generic hash route whether the plan runs it plain, partitioned, sketched or in
+/// ordered parts.
+const Incumbent = enum {
+    dense_fold,
+    /// A dictionary codes the key on some row group, or a join publishes it coded.
+    coded_group_by,
+    /// A bare LIMIT's prefix: it stops before the last row, which no fold of every row does.
+    first_keys,
+    scalar,
+    hash_group_by,
 };
 
-fn inspectJoinKeyCoding(arena: std.mem.Allocator, plan: *const agg_plan.Plan, keys: []const expr_ast.Expr) !JoinKeyInfo {
-    const pubs = try join_lookup.publishers(arena, plan.query.filter);
-    if (pubs.len == 0) return .{};
-    var info: JoinKeyInfo = .{};
-    for (keys) |key| {
-        for (pubs) |j| {
-            if (j.virtualPayload(key.col_ref.col_idx)) |pi| {
-                const p = j.payloads[pi];
-                if (!p.plain) {
-                    info.coded = true;
-                    const dlen: u64 = switch (p.dict) {
-                        inline else => |v| v.len,
-                    };
-                    info.max_dict_len = @max(info.max_dict_len, dlen);
-                }
-            }
-        }
-    }
-    return info;
-}
-
-fn classifyIncumbent(
-    scan_plan: ScanPlan,
-    dense_active: bool,
-    dict_covered: bool,
-    join_coded: bool,
-) []const u8 {
-    if (dense_active) return "dense_fold";
-    const coded = dict_covered or join_coded;
-    if (scan_plan.dispatch.use_blocks) {
-        return if (coded) "coded_group_by+ordered_parts" else "hash_group_by+ordered_parts";
-    }
+fn classifyIncumbent(scan_plan: ScanPlan, dense_active: bool, coded: bool) Incumbent {
+    if (dense_active) return .dense_fold;
     return switch (scan_plan.dispatch.strategy) {
-        .sketch => "sketch",
-        .partitioned_hash => "partitioned_hash",
-        .first_keys => "first_keys",
-        .plain_hash => if (coded) "coded_group_by" else "hash_group_by",
-        .scalar => "scalar",
+        .first_keys => .first_keys,
+        .scalar => .scalar,
+        .plain_hash, .partitioned_hash, .sketch => if (coded) .coded_group_by else .hash_group_by,
     };
 }
 
@@ -3859,19 +3780,13 @@ fn estimateLivePeakBytes(
 fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     if (!args.probe_diag) return;
     var ndv_buf: [32]u8 = undefined;
-    var ent_buf: [32]u8 = undefined;
-    var dr_buf: [32]u8 = undefined;
-    var jd_buf: [32]u8 = undefined;
     var lg_buf: [32]u8 = undefined;
     const ndv_s = if (d.ndv_hi) |v| std.fmt.bufPrint(&ndv_buf, "{d}", .{v}) catch "null" else "null";
-    const ent_s = if (d.entries) |v| std.fmt.bufPrint(&ent_buf, "{d}", .{v}) catch "null" else "null";
-    const dr_s = if (d.dict_entries_per_row) |v| std.fmt.bufPrint(&dr_buf, "{d:.4}", .{v}) catch "null" else "null";
-    const jd_s = if (d.join_dict_len) |v| std.fmt.bufPrint(&jd_buf, "{d}", .{v}) catch "null" else "null";
     const lg_s = if (d.local_groups_per_row) |v| std.fmt.bufPrint(&lg_buf, "{d:.4}", .{v}) catch "null" else "null";
     std.debug.print(
-        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"keys\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"entries\":{s},\"dict_entries_per_row\":{s},\"join_coded_key\":{},\"join_dict_len\":{s},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"incumbent_bytes\":{d},\"cache_bytes\":{d},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
+        "{{\"type\":\"probe_g_selector\",\"incumbent\":\"{s}\",\"use_direct\":{},\"reason\":\"{s}\",\"keys\":\"{s}\",\"is_f64\":{},\"rows\":{d},\"rg_count\":{d},\"ndv_hi\":{s},\"covered_rows\":{d},\"join_coded_key\":{},\"sample_rows\":{d},\"sample_distinct\":{d},\"local_groups_per_row\":{s},\"dense_active\":{},\"effective_workers\":{d},\"est_live_peak\":{d},\"budget_available\":{d},\"ledger_peak\":{d}}}\n",
         .{
-            d.incumbent,
+            if (d.incumbent) |i| @tagName(i) else "unknown",
             d.use_direct,
             @tagName(d.reason),
             d.keys,
@@ -3880,15 +3795,10 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
             d.rg_count,
             ndv_s,
             d.covered_rows,
-            ent_s,
-            dr_s,
             d.join_coded_key,
-            jd_s,
             d.sample_rows,
             d.sample_distinct,
             lg_s,
-            d.incumbent_bytes,
-            d.cache_bytes,
             d.dense_active,
             d.effective_workers,
             d.est_live_peak,
@@ -3915,40 +3825,9 @@ fn peakFits(est: LivePeakEstimate, avail: u64, incumbent_state: ?u64) bool {
     return est.peak +| est.peak / 64 <= avail and est.peak < incumbent_peak;
 }
 
-/// Whether the plan's cut does less than any fold of every row. The first keys of a bare LIMIT end at a prefix. A count
-/// cut reads the payload of the groups that can still make it alone, which pays until a filter has it read the filter
-/// and the keys twice; with no payload its first pass has read all the answer needs, and it spares only the copies of
-/// string keys.
-fn cutSparesWork(scan_plan: ScanPlan, calls: []const expr_agg.AggCall, filtered: bool, str_key: bool) bool {
-    return switch (scan_plan.dispatch.strategy) {
-        .first_keys => true,
-        .sketch => for (calls) |c| {
-            if (c.arg != null) break !filtered;
-        } else str_key,
-        .plain_hash, .partitioned_hash, .scalar => false,
-    };
-}
-
-/// A coded incumbent hashes each dictionary entry once a row group, the direct fold each row. Entry against row it
-/// pays more, its whole group state missing cache. Measured over 20M rows (fixed-width, string and join keys, one to
-/// five calls) the two meet between 5 and 22 rows an entry.
-const rows_per_entry = 8;
-
-/// The most groups the footers' integer bounds leave the keys room for; null where a key has none.
-fn footerKeySpan(args: MultiAggArgs, metas: []const schema.FileMetaData, work: []const WorkItem, keys: Keys) ?u64 {
-    if (args.scan_all or keys == .str) return null;
-    var groups: u64 = 1;
-    for (keys.images()) |key| {
-        const b = footerIntBounds(metas, work, key.image.col()) orelse return null;
-        groups *|= (std.math.cast(u64, b.hi - b.lo) orelse return null) +| 1 +| @intFromBool(key.nullable);
-    }
-    return groups;
-}
-
-/// Auto route choice. An incumbent that touches less than every row (`cutSparesWork`, `rows_per_entry`) or whose
-/// per-row state stays in cache keeps the query. Past cache, a probing incumbent loses to the direct fold's L1 table
-/// and cache-friendly partitions; a dense incumbent loses only when the sampled rows repeat enough for the local
-/// table to absorb what the dense state misses.
+/// Auto route choice: the fold takes a query exactly when the plan without it is the generic hash route
+/// (`Incumbent`), and the ledger funds its live peak. The incumbent comes from the plan and the footers, so the choice
+/// reads no cache size and no worker count; only the headroom check does, where the budget is the limit.
 pub fn selectForAuto(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -3976,8 +3855,6 @@ pub fn selectForAuto(
         .reason = .not_admitted,
         .rg_count = work.len,
         .ndv_hi = if (ndv_stat) |s| s.hi else null,
-        .covered_rows = if (ndv_stat) |s| s.covered_rows else 0,
-        .entries = if (ndv_stat) |s| s.entries else null,
         .dense_active = dense_active,
         .effective_workers = eff_workers,
         .budget_available = avail,
@@ -3992,71 +3869,29 @@ pub fn selectForAuto(
     dec.keys = @tagName(layout.keys);
     dec.is_f64 = layout.isF64();
     dec.rows = layout.rows;
-    if (ndv_stat == null) {
-        dec.covered_rows = footerDictCoveredRows(metas, work, keys_opt.?);
+    dec.covered_rows = footerDictCoveredRows(metas, work, keys_opt.?);
+    dec.join_coded_key = try joinKeyCoded(arena, plan, keys_opt.?);
+    const incumbent = classifyIncumbent(scan_plan, dense_active, dec.covered_rows > 0 or dec.join_coded_key);
+    dec.incumbent = incumbent;
+    if (incumbent != .hash_group_by) {
+        dec.reason = .incumbent_kept;
+        return dec;
     }
-    if (layout.rows > 0) if (dec.entries) |ents| {
-        dec.dict_entries_per_row = @as(f64, @floatFromInt(ents)) / @as(f64, @floatFromInt(layout.rows));
-    };
-
-    const join_info = try inspectJoinKeyCoding(arena, plan, keys_opt.?);
-    dec.join_coded_key = join_info.coded;
-    if (join_info.coded) dec.join_dict_len = join_info.max_dict_len;
-
-    const dict_covered = layout.rows > 0 and dec.covered_rows == layout.rows;
-    dec.incumbent = classifyIncumbent(scan_plan, dense_active, dict_covered, join_info.coded);
 
     const frac = std.math.clamp(pass_share, 0.0, 1.0);
     const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
-    dec.cache_bytes = incumbentCacheBytes(dec.is_f64, eff_workers);
-    if (rowsFitCache(&layout, est_sel, eff_workers)) {
-        dec.reason = .rows_fit_cache;
-        return dec;
-    }
     const str_key = layout.keys == .str;
-    if (cutSparesWork(scan_plan, calls, args.filtered(), str_key)) {
-        dec.reason = .cut_spares_work;
-        return dec;
-    }
-    // A hash incumbent probes its table each row, as the fold does its own, and then merges far less: it wins while the
-    // table stays in L2 (measured to 400,000 plain keys), and from there the fold does, whatever L3 would hold.
-    if (footerKeySpan(args, metas, work, layout.keys)) |groups| {
-        if (groups *| incumbentGroupBytes(calls.len) <= routeL2Bytes(dec.is_f64)) {
-            dec.reason = .incumbent_fits_cache;
-            return dec;
-        }
-    }
-    const proven: ?u64 = if (dict_covered) dec.entries else null;
-    const entries: ?u64 = if (join_info.coded)
-        join_info.max_dict_len *| work.len
-    else
-        proven orelse footerLikelyEntries(metas, work, keys_opt.?);
-    if (!dense_active) if (entries) |n| if (n <= est_sel / rows_per_entry) {
-        dec.reason = .codes_hash_less;
-        return dec;
-    };
-    const state_workers = incumbentWorkers(dec.is_f64, eff_workers);
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
-    // The groups one incumbent worker keeps hot: the dense domain, or a table of its own, which holds at most the
-    // groups proven (by the footers, or a join-published dictionary) and at most its share of the rows.
-    const stat_groups: u64 = if (ndv_proven) ndv_hi else est_sel;
-    const proven_groups = if (join_info.coded) join_info.max_dict_len else stat_groups;
-    const incumbent_groups: u64 = if (dense_active) ndv_hi else @min(proven_groups, est_sel / state_workers);
-    dec.incumbent_bytes = incumbent_groups *| incumbentGroupBytes(calls.len);
-    if (dec.incumbent_bytes <= dec.cache_bytes) {
-        dec.reason = .incumbent_fits_cache;
-        return dec;
-    }
-
-    // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
     const peak_workers: usize = if (dec.is_f64 or serial) 1 else eff_workers;
     const peak_merge_workers: usize = if (dec.is_f64 or serial) 1 else requested_workers;
     const incumbent_state = incumbentBytes(scan_plan, &layout);
     const outputs = outputs_opt orelse return dec;
     const decode = decodeBytes(metas, work);
+
+    // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
     dec.est_live_peak = min_peak.peak;
     if (!peakFits(min_peak, avail, incumbent_state)) {
@@ -4064,19 +3899,18 @@ pub fn selectForAuto(
         return dec;
     }
 
-    // Past a probing incumbent's cache, the sample only tightens the peak estimate, which grows with the groups per
-    // row: when the worst case (every row its own partial) fits, the sample cannot change the route, so its decode is
-    // skipped. A dense incumbent and a string key decide from the sample itself, and an input the sample cannot read
-    // declines as it always has.
+    // The sample only tightens the peak estimate, which grows with the groups per row: when the worst case (every row
+    // its own partial) fits, it cannot change the route, so its decode is skipped. A string key decides from the
+    // sample itself, and an input the sample cannot read declines as it always has.
     const readable = for (args.inputs) |in| {
         if (!sampleReads(in)) break false;
     } else true;
-    if (!dense_active and !str_key and readable) {
+    if (!str_key and readable) {
         const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 1.0, peak_workers, peak_merge_workers, work.len, decode, .{});
         if (peakFits(worst, avail, incumbent_state)) {
             dec.est_live_peak = worst.peak;
             dec.use_direct = true;
-            dec.reason = .incumbent_exceeds_cache;
+            dec.reason = .generic_hash;
             return dec;
         }
     }
@@ -4095,33 +3929,9 @@ pub fn selectForAuto(
     };
     dec.sample_rows = stats.sampled;
     dec.sample_distinct = stats.distinct;
-    const lg = @as(f64, @floatFromInt(stats.distinct)) / @as(f64, @floatFromInt(stats.sampled));
-    dec.local_groups_per_row = lg;
-
-    // A dense fold spends one indexed access per row, so the local table must absorb (`1 - lg` of the rows) at least
-    // the share whose dense state misses cache (`1 - resident`).
-    if (dense_active) {
-        const resident = @as(f64, @floatFromInt(dec.cache_bytes)) / @as(f64, @floatFromInt(dec.incumbent_bytes));
-        if (lg > resident) {
-            dec.reason = .dense_misses_less;
-            return dec;
-        }
-    }
-
-    // A key that spills costs every partial a slab copy. With most sampled keys spilled and too few local repeats to
-    // keep the table (`WorkerState.flush`: under 1.25 rows a group), each row pays one: no more than any route pays
-    // when keys barely repeat across the input, but many times what an incumbent that stores each key once pays when
-    // they do. n rows of the input's G groups repeat about n^2 / 2G times, so more repeats than 1.25 rows a group would
-    // give, by three standard deviations, mean the copies do not pay.
     const sampled: f64 = @floatFromInt(stats.sampled);
-    if (stats.spilled * 2 > stats.sampled and lg * 5 > 4) {
-        const repeats: f64 = @floatFromInt(stats.sampled - stats.distinct);
-        const expect = sampled * sampled * 1.25 / (2 * @as(f64, @floatFromInt(@max(1, est_sel))));
-        if (repeats > expect + 3 * @sqrt(expect)) {
-            dec.reason = .spilled_keys_unfolded;
-            return dec;
-        }
-    }
+    const lg = @as(f64, @floatFromInt(stats.distinct)) / sampled;
+    dec.local_groups_per_row = lg;
 
     // Full live-peak funding check (worker tables + partitions + partials + merge peak), as `peakFits` funds it.
     const est_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, lg, peak_workers, peak_merge_workers, work.len, decode, .{
@@ -4135,7 +3945,7 @@ pub fn selectForAuto(
     }
 
     dec.use_direct = true;
-    dec.reason = .incumbent_exceeds_cache;
+    dec.reason = .generic_hash;
     return dec;
 }
 
@@ -4633,7 +4443,7 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
     }
 }
 
-test "direct_hash_fold: selector protects incumbents and rolls back sampling budget" {
+test "direct_hash_fold: the fold takes the generic hash route at any cache size and rolls back sampling budget" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -4712,37 +4522,22 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         .accumulators = &.{},
     };
 
-    // Per-row incumbent state is 8 + 2 * 48 = 104 bytes a group. A worker keeps 1 MiB resident on the roomy host and
-    // 64 KiB on the tight one (no L3), so the same footers move across the route boundary with the cache alone.
-    const roomy_cpu: hw.Cpu = .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 1 } };
-    const tight_cpu: hw.Cpu = .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 } };
+    // The route reads the plan and the footers, never the cache a worker keeps: every case answers alike on a host with
+    // a roomy cache, a tight one (no L3), and none discovered.
+    const hosts = [_]?hw.Cpu{
+        .{ .l2 = .{ .bytes = 1 << 20, .max_sharing = 1 } },
+        .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 } },
+        .{},
+    };
     defer hw.test_cpu = null;
     const Case = struct {
-        cpu: hw.Cpu = roomy_cpu,
         dense: bool = false,
-        stat: ndv.Stat,
         strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash,
         filter: ?[]const u8 = null,
         limit: usize = 512 << 20,
         reason: FoldDecline,
-        sampled: usize = 0,
+        coded: bool = false,
     };
-    const dense_stat: ndv.Stat = .{
-        .lo = 4096,
-        .hi = 4096,
-        .confidence = .upper_bound,
-        .covered_rows = @intCast(meta.num_rows),
-        .entries = 4096 * 200,
-    };
-    const coded_stat: ndv.Stat = .{
-        .lo = 5_000,
-        .hi = 50_000,
-        .confidence = .upper_bound,
-        .covered_rows = @intCast(meta.num_rows),
-        .entries = 819_200 / rows_per_entry,
-    };
-    var many_entries = coded_stat;
-    many_entries.entries.? += 1;
     // No dictionary bounds the groups; the footers' key bounds (0 to 4095) still do.
     const unknown_stat: ndv.Stat = .{
         .lo = 4096,
@@ -4752,67 +4547,50 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
         .entries = 0,
     };
     const cases = [_]Case{
-        // A 4,096-group dense domain (426 KB) stays resident in 1 MiB without sampling.
-        .{ .dense = true, .stat = dense_stat, .reason = .incumbent_fits_cache, .sampled = 0 },
-        // In 64 KiB it misses; every sampled key is new, so the local table would absorb nothing.
-        .{ .cpu = tight_cpu, .dense = true, .stat = dense_stat, .reason = .dense_misses_less, .sampled = 4096 },
-        // A coded incumbent hashes entries, not rows: while they are few it keeps the query whatever the cache.
-        .{ .cpu = tight_cpu, .stat = coded_stat, .reason = .codes_hash_less },
-        // One entry more hands it to the direct fold, on footers alone, since even the worst-case peak fits and no
-        // sample could change the route.
-        .{ .cpu = tight_cpu, .stat = many_entries, .reason = .incumbent_exceeds_cache },
-        // A plain key of 4,096 possible values fits the cache however many rows it has.
-        .{ .stat = unknown_stat, .reason = .incumbent_fits_cache },
-        .{ .cpu = tight_cpu, .stat = unknown_stat, .limit = 2 << 20, .reason = .insufficient_headroom },
-        .{ .cpu = tight_cpu, .stat = unknown_stat, .limit = 1 << 30, .reason = .incumbent_exceeds_cache },
-        // A cut that reads the payload of few groups keeps the query, unless a filter makes it read twice.
-        .{ .cpu = tight_cpu, .stat = unknown_stat, .strategy = .first_keys, .reason = .cut_spares_work },
-        .{ .cpu = tight_cpu, .stat = unknown_stat, .strategy = .sketch, .reason = .cut_spares_work },
-        .{ .cpu = tight_cpu, .stat = unknown_stat, .strategy = .sketch, .filter = "k >= 0", .reason = .incumbent_exceeds_cache },
+        // Every plan but the generic hash route keeps its query: a dense domain, a dictionary, a first-keys prefix.
+        .{ .dense = true, .reason = .incumbent_kept },
+        .{ .coded = true, .reason = .incumbent_kept },
+        .{ .coded = true, .strategy = .sketch, .reason = .incumbent_kept },
+        .{ .strategy = .first_keys, .reason = .incumbent_kept },
+        // The generic hash route, plain, partitioned or sketched, with or without a filter, goes to the fold.
+        .{ .reason = .generic_hash },
+        .{ .strategy = .partitioned_hash, .reason = .generic_hash },
+        .{ .strategy = .sketch, .reason = .generic_hash },
+        .{ .strategy = .sketch, .filter = "k >= 0", .reason = .generic_hash },
+        // Short of memory it stays with the incumbent.
+        .{ .limit = 2 << 20, .reason = .insufficient_headroom },
+        .{ .limit = 1 << 30, .reason = .generic_hash },
     };
+    const cm = &meta.row_groups.items[0].columns.items[0].meta_data.?;
+    const plain_encodings = cm.encodings.items;
+    const plain_stats = cm.encoding_stats;
     for (cases) |c| {
-        hw.test_cpu = c.cpu;
-        var budget: core_memory.SharedBudget = .{ .limit = c.limit };
-        var args = sel_args;
-        args.max_memory = c.limit;
-        args.ledger = &budget;
-        args.filter = c.filter;
-        var routed = sp;
-        routed.dispatch.strategy = c.strategy;
-        const dec = try selectForAuto(
-            gpa,
-            a,
-            args,
-            &.{meta},
-            &plan,
-            routed,
-            work,
-            calls,
-            keys,
-            &outputs,
-            c.stat,
-            1.0,
-            c.dense,
-            4,
-        );
-        try testing.expectEqual(c.reason, dec.reason);
-        try testing.expectEqual(c.reason == .incumbent_exceeds_cache, dec.use_direct);
-        try testing.expectEqual(c.sampled, dec.sample_rows);
-        // Sampling draws on the ledger and gives every byte back.
-        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-        try testing.expectEqual(c.sampled > 0, budget.peak.load(.monotonic) > 0);
+        // Every row group's key chunk is dictionary-coded, as `membership.dictionaryCoversChunk` reads the footer.
+        cm.encodings.items = if (c.coded) try a.dupe(schema.Encoding, &.{ .PLAIN_DICTIONARY, .RLE }) else plain_encodings;
+        cm.encoding_stats = if (c.coded) null else plain_stats;
+        for (hosts) |host| {
+            hw.test_cpu = host;
+            var budget: core_memory.SharedBudget = .{ .limit = c.limit };
+            var args = sel_args;
+            args.max_memory = c.limit;
+            args.ledger = &budget;
+            args.filter = c.filter;
+            var routed = sp;
+            routed.dispatch.strategy = c.strategy;
+            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, calls, keys, &outputs, unknown_stat, 1.0, c.dense, 4);
+            try testing.expectEqual(c.reason, dec.reason);
+            try testing.expectEqual(c.reason == .generic_hash, dec.use_direct);
+            // Sampling draws on the ledger and gives every byte back.
+            try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        }
     }
-
-    // A count alone leaves the cut no payload to spare, and only string keys to copy.
-    var cut = sp;
-    cut.dispatch.strategy = .sketch;
-    try testing.expect(!cutSparesWork(cut, calls[0..1], false, false));
-    try testing.expect(cutSparesWork(cut, calls[0..1], true, true));
+    cm.encodings.items = plain_encodings;
+    cm.encoding_stats = plain_stats;
 
     // With its worst-case peak at 75% of the credit, past the 60% margin, the fold still takes a query whose
     // incumbent estimates more: declining would hand it to a route that needs more memory. Measured on 8 DOUBLE sums
     // over 45M groups: a 16 GB fold declined at 24 GB and the ~27 GB incumbent refused after 104 s.
-    hw.test_cpu = tight_cpu;
+    hw.test_cpu = .{};
     var probe: core_memory.SharedBudget = .{ .limit = 1 << 30 };
     var args = sel_args;
     args.max_memory = 1 << 30;
@@ -4831,7 +4609,7 @@ test "direct_hash_fold: selector protects incumbents and rolls back sampling bud
     for ([_]Margin{
         .{ .incumbent = null, .reason = .insufficient_headroom },
         .{ .incumbent = worst_table, .reason = .insufficient_headroom },
-        .{ .incumbent = worst_table + 1, .reason = .incumbent_exceeds_cache },
+        .{ .incumbent = worst_table + 1, .reason = .generic_hash },
         .{ .incumbent = worst *| 1000, .reason = .insufficient_headroom, .strategy = .partitioned_hash },
     }) |c| {
         var budget: core_memory.SharedBudget = .{ .limit = tight_limit };
@@ -5318,7 +5096,7 @@ test "direct_hash_fold: a key stored as INT32 in one file and INT64 in another k
     }
 }
 
-test "direct_hash_fold: the host cache never moves a DOUBLE query between summation trees" {
+test "direct_hash_fold: the route is the same with the cache sizes hidden, with two sets of them, and at any -j" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -5359,28 +5137,35 @@ test "direct_hash_fold: the host cache never moves a DOUBLE query between summat
         .parallelism = 4,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
     };
-    // The integer twin moves between routes with the cache; the DOUBLE query must not, and must keep its bits.
-    var answers: [4]MultiAggResult = undefined;
+    // The same query takes the same route with the cache sizes hidden and with two different sets, and at any -j: the
+    // integer sums, and the DOUBLE sums, whose bits follow their route.
+    var answers: [18]MultiAggResult = undefined;
     var n_answers: usize = 0;
     defer for (answers[0..n_answers]) |res| freeResult(res);
     defer hw.test_cpu = null;
-    for ([_][]const u8{ "count(*) AS s", "sum(d) AS s" }) |agg| for ([_]usize{ 64 << 20, 64 << 10 }) |bytes| {
-        hw.test_cpu = .{ .l2 = .{ .bytes = bytes, .max_sharing = 1 }, .l3 = .{ .bytes = bytes } };
-        var args = base;
-        args.aggregate = agg;
-        answers[n_answers] = try scan_execute.runMultiAggregate(gpa, a, args);
-        n_answers += 1;
-        try answers[n_answers - 1].output.applyResultOrder(gpa, args.result_order);
-    };
+    const hosts = [_]hw.Cpu{ .{}, .{ .l2 = .{ .bytes = 64 << 20, .max_sharing = 1 }, .l3 = .{ .bytes = 64 << 20 } }, .{ .l2 = .{ .bytes = 64 << 10, .max_sharing = 1 }, .l3 = .{ .bytes = 64 << 10 } } };
     const took = struct {
         fn direct(res: MultiAggResult) bool {
             return res.timings.core.paths.has(.direct_hash_fold);
         }
     }.direct;
-    try testing.expect(took(answers[0]) != took(answers[1]));
-    try testing.expectEqual(took(answers[2]), took(answers[3]));
-    for (answers[2].output.group_rows.?, answers[3].output.group_rows.?) |x, y| {
-        try testing.expectEqual(@as(u64, @bitCast(x[1].f)), @as(u64, @bitCast(y[1].f)));
+    for ([_][]const u8{ "count(*) AS s", "sum(d) AS s" }) |agg| {
+        const first = n_answers;
+        for (hosts) |host| for ([_]usize{ 1, 4, 16 }) |jobs| {
+            hw.test_cpu = host;
+            var args = base;
+            args.aggregate = agg;
+            args.parallelism = jobs;
+            answers[n_answers] = try scan_execute.runMultiAggregate(gpa, a, args);
+            n_answers += 1;
+            try answers[n_answers - 1].output.applyResultOrder(gpa, args.result_order);
+            try testing.expectEqual(took(answers[first]), took(answers[n_answers - 1]));
+        };
+        if (std.mem.startsWith(u8, agg, "sum")) for (answers[first + 1 .. n_answers]) |other| {
+            for (answers[first].output.group_rows.?, other.output.group_rows.?) |x, y| {
+                try testing.expectEqual(@as(u64, @bitCast(x[1].f)), @as(u64, @bitCast(y[1].f)));
+            }
+        };
     }
 }
 
@@ -5764,91 +5549,6 @@ test "direct_hash_fold: a key image's value and frame are those the general grou
         .dec = spec,
     };
     try testing.expectEqual(null, KeyImage.of(.{ .col_ref = bytes }));
-}
-
-test "direct_hash_fold: a union read for the fold alone stops past its cache bound, and only for a lone key" {
-    const a = testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    const streaming = @import("../writer/streaming.zig");
-    // DOUBLE lanes price the incumbent on the canonical cache, so the bound does not depend on the host.
-    const aggs = "count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad";
-    const bound = canonical_f64_cache_bytes / incumbentGroupBytes(4);
-    // Four files of 1Mi rows, eight row groups each, every group `per_rg` hashed keys sixteen times over, so the
-    // writer codes them, and a filter that keeps a third of the rows: too few an entry for the codes alone to keep the
-    // query (`rows_per_entry`). Disjoint groups' union passes the bound; shared, it stays within it while the
-    // footers' sum of entries passes it, so only the union keeps the incumbent.
-    const rows = 1 << 20;
-    const rg_rows = 1 << 17;
-    const per_rg = 8192;
-    const groups = 4 * rows / rg_rows;
-    try testing.expect(groups * per_rg > bound and 2 * per_rg <= bound);
-    const Fold = struct { stopped: bool, complete: bool, direct: bool };
-    const fold = struct {
-        fn run(gpa: std.mem.Allocator, ar: std.mem.Allocator, disjoint: bool, group_by: []const u8) !Fold {
-            var inputs: [4]types.Input = undefined;
-            var metas: [4]schema.FileMetaData = undefined;
-            for (&inputs, &metas, 0..) |*in, *meta, f| {
-                const k = try ar.alloc(i64, rows);
-                const k2 = try ar.alloc(i64, rows);
-                const d = try ar.alloc(f64, rows);
-                for (k, k2, d, 0..) |*kv, *k2v, *dv, i| {
-                    const g = f * (rows / rg_rows) + i / rg_rows;
-                    const j: u64 = (@as(u64, i) *% 0x9E3779B97F4A7C15) >> 51;
-                    const base: u64 = if (disjoint) g * per_rg else 0;
-                    kv.* = @intCast((base + j) * 7919 + 1);
-                    k2v.* = 0;
-                    dv.* = @as(f64, @floatFromInt(i % 97)) * 0.25;
-                }
-                const cols = [_]expr_agg.OutputCol{
-                    .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
-                    .{ .name = "k2", .col = .{ .i64 = .{ .values = k2 } }, .parquet_type = .INT64, .nullable = false },
-                    .{ .name = "d", .col = .{ .f64 = .{ .values = d } }, .parquet_type = .DOUBLE, .nullable = false },
-                };
-                const sink = try ar.create(streaming.MemorySink);
-                sink.* = .{ .arena = ar };
-                _ = try consumer.writeAggregateRows(ar, sink.sink(), &cols, rows, .SNAPPY, .{}, .{});
-                in.* = .{ .name = "fold-union.parquet", .bytes = sink.buffer.items };
-                meta.* = try metadata.open(ar, sink.buffer.items);
-                try testing.expectEqual(@as(usize, rows / rg_rows), meta.row_groups.items.len);
-            }
-            const two = std.mem.indexOfScalar(u8, group_by, ',') != null;
-            const count_col: usize = if (two) 2 else 1;
-            const args: MultiAggArgs = .{
-                .inputs = &inputs,
-                .metas = &metas,
-                .aggregate = aggs,
-                .filter = "d < 8",
-                .group_by = group_by,
-                .result_order = .{
-                    .keys = &.{ .{ .column = count_col, .descending = true }, .{ .column = 0, .descending = false } },
-                    .limit = 10,
-                },
-                .parallelism = 4,
-                .min_bytes_per_worker = 1,
-                .max_memory = 8 << 30,
-            };
-            const stat = (try scan_execute.explainAggregate(gpa, ar, args)).plan.ndv_stat.?;
-            try testing.expectEqual(stat.rows, stat.covered_rows);
-            var res = try scan_execute.runMultiAggregate(gpa, ar, args);
-            defer freeResult(res);
-            return .{
-                .stopped = stat.union_attempted and !stat.union_complete,
-                .complete = stat.union_complete,
-                .direct = res.timings.core.paths.has(.direct_hash_fold),
-            };
-        }
-    }.run;
-    // Past the bound the union stops, and the fold takes the query as the whole union would have let it.
-    const past = try fold(a, aa, true, "k");
-    try testing.expect(past.stopped and past.direct);
-    // Within it the union completes and keeps the incumbent.
-    const within = try fold(a, aa, false, "k");
-    try testing.expect(within.complete and !within.direct);
-    // Two keys bound no entries, so a limit would skip their union: it runs whole and keeps the incumbent.
-    const pair = try fold(a, aa, false, "k, k2");
-    try testing.expect(pair.complete and !pair.direct);
 }
 
 test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 1.02x across kinds, LIMIT/no-LIMIT, and -j1/4/16" {
@@ -6265,25 +5965,6 @@ test "direct_hash_fold: no-LIMIT Phase-2b answer draw refusal falls back to incu
         }
     }
     try testing.expect(saw_phase2b_fallback);
-}
-
-test "direct_hash_fold: unknown cache defaults match explicit defaults and DOUBLE canonical cache stays fixed" {
-    defer hw.test_cpu = null;
-    for ([_]usize{ 1, 4, 16, 64 }) |workers| {
-        hw.test_cpu = .{};
-        const unknown_int = incumbentCacheBytes(false, workers);
-        const unknown_f64 = incumbentCacheBytes(true, workers);
-
-        hw.test_cpu = .{
-            .l2 = .{ .bytes = hw.default_l2_bytes_per_worker, .max_sharing = 1 },
-            .l3 = .{ .bytes = hw.default_l3_bytes },
-        };
-        try testing.expectEqual(incumbentCacheBytes(false, workers), unknown_int);
-        try testing.expectEqual(canonical_f64_cache_bytes, unknown_f64);
-
-        hw.test_cpu = hw.test_x86_typical;
-        try testing.expectEqual(canonical_f64_cache_bytes, incumbentCacheBytes(true, workers));
-    }
 }
 
 test "direct_hash_fold: classifyCall allowlist, ValueMeta helpers, R5b/R5c filter admission, and zero sentinel ColRef" {
@@ -7505,7 +7186,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
             try testing.expect(unsampled_serial > 169_000_000);
             if (limit == (512 << 20)) {
                 try testing.expect(dec.use_direct);
-                try testing.expectEqual(.incumbent_exceeds_cache, dec.reason);
+                try testing.expectEqual(.generic_hash, dec.reason);
             }
 
             var run_budget: core_memory.SharedBudget = .{ .limit = limit };
@@ -7626,7 +7307,7 @@ test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and t
     }
 }
 
-test "W6: DOUBLE last-resort stays off on cache/cost declines so --max-memory cannot flip DOUBLE answers" {
+test "W6: a DOUBLE query whose incumbent is kept never falls back to the fold, so --max-memory cannot flip its answer" {
     const saved_cpu = hw.test_cpu;
     defer hw.test_cpu = saved_cpu;
     hw.test_cpu = hw.test_x86_typical;
@@ -7654,7 +7335,8 @@ test "W6: DOUBLE last-resort stays off on cache/cost declines so --max-memory ca
     for (0..n_rgs) |ri| {
         for (0..rg_rows) |j| {
             const idx: u64 = @intCast(ri * rg_rows + j);
-            k_buf[j] = @bitCast(idx *% 1000003 +% 1000);
+            // 1,024 keys repeat 32 times in every row group, so the writer codes them and the coded incumbent keeps the query.
+            k_buf[j] = @intCast(1000 + idx *% 1000003 % 1024);
             v_buf[j] = 1.0;
         }
         for (0..720) |h| {
@@ -7679,11 +7361,12 @@ test "W6: DOUBLE last-resort stays off on cache/cost declines so --max-memory ca
             .limit = 720,
             .having = if (with_having) &having_gt10 else null,
         };
+        var first: ?[]u64 = null;
         for ([_]usize{ 1, 4, 16 }) |jobs| {
-            // 32 MiB: auto declines via rows_fit_cache (larger budgets take hash_group_by).
-            // Must refuse rather than falling back to direct_hash_fold_f64 with a different reduction tree.
-            {
-                var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+            // Whatever the budget, the coded incumbent answers: neither a headroom decline nor the last resort hands
+            // a DOUBLE sum to the fold's different reduction tree.
+            for ([_]usize{ 32 << 20, 512 << 20 }) |limit| {
+                var budget: core_memory.SharedBudget = .{ .limit = limit };
                 const args: MultiAggArgs = .{
                     .inputs = &inputs,
                     .aggregate = "sum(v) AS s",
@@ -7694,31 +7377,14 @@ test "W6: DOUBLE last-resort stays off on cache/cost declines so --max-memory ca
                     .result_order = order,
                 };
                 test_run_attempts.store(0, .monotonic);
-                try testing.expectError(error.ExceededMemoryBudget, scan_execute.runMultiAggregate(gpa, a, args));
-                try testing.expectEqual(@as(usize, 0), test_run_attempts.load(.monotonic));
-                try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-            }
-
-            // 512 MiB: answers via incumbent hash_group_by without direct_hash_fold.
-            {
-                var budget: core_memory.SharedBudget = .{ .limit = 512 << 20 };
-                const args: MultiAggArgs = .{
-                    .inputs = &inputs,
-                    .aggregate = "sum(v) AS s",
-                    .group_by = "k",
-                    .parallelism = jobs,
-                    .max_memory = budget.limit,
-                    .ledger = &budget,
-                    .result_order = order,
-                };
-                test_run_attempts.store(0, .monotonic);
-                const res = try scan_execute.runMultiAggregate(gpa, a, args);
-                errdefer freeResult(res);
+                var res = try scan_execute.runMultiAggregate(gpa, a, args);
+                defer freeResult(res);
                 try testing.expect(!res.timings.core.paths.has(.direct_hash_fold));
                 try testing.expectEqual(@as(usize, 0), test_run_attempts.load(.monotonic));
-                freeResult(res);
-                budget.release(budget.used.load(.monotonic));
-                try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+                try res.output.applyResultOrder(gpa, order);
+                const bits = try a.alloc(u64, res.output.group_rows.?.len);
+                for (res.output.group_rows.?, bits) |row, *b| b.* = @bitCast(row[1].f);
+                if (first) |expected| try testing.expectEqualSlices(u64, expected, bits) else first = bits;
             }
         }
     }
@@ -7804,9 +7470,8 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     const a = arena.allocator();
     const streaming = @import("../writer/streaming.zig");
 
-    // 1. Wide 40B string GROUP BY with enough unique keys to exceed cache: direct_hash_fold wins first,
-    // so explain must report strategy direct_hash_fold (no shared_string_table record_path); when fold
-    // declines on insufficient headroom, explain falls through to shared_string_table.
+    // 1. Wide 40B string GROUP BY with unique keys: the shared string table owns it before the fold is asked, at any
+    // budget, so explain reports that owner and no fold decision.
     const rg_rows: usize = 32768;
     const n_rgs: usize = 16;
     var str_sink: streaming.MemorySink = .{ .arena = a };
@@ -7836,39 +7501,24 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
         .{ .column = 0, .descending = false },
     };
 
-    const str_admitted = try scan_execute.explainAggregate(gpa, a, .{
-        .inputs = &str_inputs,
-        .aggregate = "count(*) AS c, sum(v) AS n",
-        .group_by = "s",
-        .parallelism = 4,
-        .max_memory = 512 << 20,
-        .min_bytes_per_worker = 1,
-        .result_order = .{ .keys = &str_order, .limit = 20 },
-    });
-    try testing.expect(str_admitted.direct_hash_fold != null);
-    try testing.expect(str_admitted.direct_hash_fold.?.admitted);
-    try testing.expect(str_admitted.record_path == null);
-    try testing.expectEqualStrings("direct_hash_fold", str_admitted.strategyName());
-    try testing.expect(str_admitted.direct_hash_fold.?.workers >= 1);
-    try testing.expectEqual(str_admitted.direct_hash_fold.?.workers, str_admitted.workers);
+    for ([_]usize{ 512 << 20, 32 << 20 }) |limit| {
+        const owned = try scan_execute.explainAggregate(gpa, a, .{
+            .inputs = &str_inputs,
+            .aggregate = "count(*) AS c, sum(v) AS n",
+            .group_by = "s",
+            .parallelism = 4,
+            .max_memory = limit,
+            .min_bytes_per_worker = 1,
+            .result_order = .{ .keys = &str_order, .limit = 20 },
+        });
+        try testing.expect(owned.direct_hash_fold == null);
+        try testing.expect(owned.record_path != null);
+        try testing.expectEqual(@as(@TypeOf(owned.record_path.?.layout), .shared_string_table), owned.record_path.?.layout);
+        try testing.expectEqualStrings("shared_string_table", owned.strategyName());
+    }
 
-    const str_declined = try scan_execute.explainAggregate(gpa, a, .{
-        .inputs = &str_inputs,
-        .aggregate = "count(*) AS c, sum(v) AS n",
-        .group_by = "s",
-        .parallelism = 4,
-        .max_memory = 32 << 20,
-        .min_bytes_per_worker = 1,
-        .result_order = .{ .keys = &str_order, .limit = 20 },
-    });
-    try testing.expect(str_declined.direct_hash_fold != null);
-    try testing.expect(!str_declined.direct_hash_fold.?.admitted);
-    try testing.expect(str_declined.record_path != null);
-    try testing.expectEqual(@as(@TypeOf(str_declined.record_path.?.layout), .shared_string_table), str_declined.record_path.?.layout);
-    try testing.expectEqualStrings("shared_string_table", str_declined.strategyName());
-
-    // 2. High-NDV INT64 COUNT top-20 with tiebreak (incumbent sketch): direct_hash_fold admits, so
-    // strategyName must report direct_hash_fold rather than sketch.
+    // 2. High-NDV INT64 COUNT top-20 with tiebreak (incumbent sketch, the generic hash route): direct_hash_fold admits,
+    // so strategyName must report direct_hash_fold rather than sketch.
     var int_sink: streaming.MemorySink = .{ .arena = a };
     var int_file = try consumer.AggregateFile.init(a, int_sink.sink());
     defer int_file.deinit();
@@ -7906,7 +7556,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     try testing.expectEqual(@as(@TypeOf(int_admitted.plan.dispatch.strategy), .sketch), int_admitted.plan.dispatch.strategy);
     try testing.expectEqualStrings("direct_hash_fold", int_admitted.strategyName());
 
-    // 3. The same query with a payload: the cut reads it for twenty groups, the fold would for every row.
+    // 3. The same query with a payload: a sketch is the generic hash route too, so the fold takes it as well.
     const payload = try scan_execute.explainAggregate(gpa, a, .{
         .inputs = &int_inputs,
         .aggregate = "count(*) AS c, max(k) AS m",
@@ -7917,7 +7567,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
         .sketch_topk = .{},
         .result_order = .{ .keys = &int_order, .limit = 20 },
     });
-    try testing.expectEqualStrings("sketch", payload.strategyName());
+    try testing.expectEqualStrings("direct_hash_fold", payload.strategyName());
 }
 
 test "P1 fix: query allows at most one estimate restart across direct_hash_fold and shared_string_table" {
@@ -8012,9 +7662,9 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
     }
     try testing.expect(saw_order2_reverse);
 
-    // Order 1 end-to-end (direct_hash_fold -> shared_string_table) on exact 1M-row glarge_skew geometry at 96M -j4:
-    // direct_hash_fold runs parallel (4w), restarts serially (1w, restarts=1), overruns again, and
-    // shared_strings runs once serially (1w) without a second estimate restart.
+    // The same order on exact 1M-row glarge_skew geometry at 96M -j4: shared_strings runs parallel (4w), restarts
+    // serially (1w, restarts=1) and overruns again, and direct_hash_fold gets one serial attempt (1w) without a second
+    // estimate restart.
     {
         hw.test_cpu = hw.test_x86_typical;
         var o1_arena = std.heap.ArenaAllocator.init(gpa);
@@ -8065,9 +7715,9 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         }));
         try testing.expectEqual(@as(usize, 0), o1_budget.used.load(.monotonic));
         try testing.expectEqual(@as(usize, 1), scan_execute.test_estimate_restarts.load(.monotonic));
-        try testing.expectEqual(@as(usize, 2), test_run_attempts.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
         try testing.expectEqual(@as(usize, 1), test_last_workers.load(.monotonic));
-        try testing.expectEqual(@as(usize, 1), owner_strings.test_run_calls.load(.monotonic));
+        try testing.expectEqual(@as(usize, 2), owner_strings.test_run_calls.load(.monotonic));
         try testing.expectEqual(@as(usize, 1), owner_strings.test_last_workers.load(.monotonic));
         hw.test_cpu = small_cache;
     }
@@ -8088,6 +7738,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
             .max_memory = 160 << 20,
             .min_bytes_per_worker = 1,
             .estimate_serial = true,
+            .direct_hash_fold = .force,
             .ledger = &ok_budget,
             .result_order = .{ .keys = &order, .limit = 20 },
         });

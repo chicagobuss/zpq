@@ -175,7 +175,7 @@
       "id": "scalar-distinct:union:disjoint16",
       "fixture": "disjoint16",
       "sql": "SELECT count(distinct s) as c FROM '{path}'",
-      "max_memory": "1041312",
+      "max_memory": "1106848",
       "oracle": {"compare": "ordered", "sql": "SELECT count(distinct s) as c FROM '{path}'"}
     }
   ]

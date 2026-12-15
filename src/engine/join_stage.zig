@@ -1,0 +1,1140 @@
+//! Hash join stage runner: streams probe chunks through hash tables into a `Consumer` or `JoinSink`.
+//!
+//! Companion modules:
+//!   - `join_input.zig`: plan descriptors, consumer seam (`MatchedBatch`, `Consumer`), build loading, schema checks.
+//!   - `join_sink.zig`: bounded `2 * workers` reorder sink assembling `MemTable` or spilling to Parquet.
+
+const std = @import("std");
+const schema = @import("../core/schema.zig");
+const expr_ast = @import("../core/expr/ast.zig");
+const core_memory = @import("../core/memory.zig");
+const spawn = @import("../core/spawn.zig");
+const hash_join = @import("../core/join/hash_join.zig");
+const engine_types = @import("types.zig");
+const mem_stage = @import("mem_stage.zig");
+const join_input = @import("join_input.zig");
+const join_sink = @import("join_sink.zig");
+
+pub const CHUNK_ROWS = join_input.CHUNK_ROWS;
+pub const Error = join_input.Error;
+pub const Input = join_input.Input;
+pub const KeyPair = join_input.KeyPair;
+pub const StepSpec = join_input.StepSpec;
+pub const OutCol = join_input.OutCol;
+pub const Plan = join_input.Plan;
+pub const MatchedBatch = join_input.MatchedBatch;
+pub const Consumer = join_input.Consumer;
+pub const Result = join_sink.Result;
+
+const Column = join_input.Column;
+const RgSpan = join_input.RgSpan;
+const SideMeta = join_input.SideMeta;
+const BuiltStep = join_input.BuiltStep;
+const JoinSink = join_sink.JoinSink;
+
+const PAIR_BUF_CAP: usize = 32_768;
+
+const ProbeChunkDesc = struct { chunk_id: usize, mem_lo: usize, num_rows: usize };
+
+const RunnerCtx = struct {
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    io: std.Io,
+    plan: Plan,
+    probe_meta: SideMeta,
+    probe_need: []const bool,
+    steps: []const BuiltStep,
+    build_cols: []const []const Column,
+    pq_rg_list: []const RgSpan,
+    chunks: []const ProbeChunkDesc,
+    cons: Consumer,
+    cursor: std.atomic.Value(usize),
+    err_lock: std.Io.Mutex = .init,
+    first_err: ?anyerror = null,
+
+    fn setError(self: *RunnerCtx, e: anyerror) void {
+        self.err_lock.lockUncancelable(self.io);
+        if (self.first_err == null) self.first_err = e;
+        self.err_lock.unlock(self.io);
+        if (self.cons.on_abort) |abort_fn| abort_fn(self.cons.ptr);
+    }
+
+    fn hasError(self: *RunnerCtx) bool {
+        self.err_lock.lockUncancelable(self.io);
+        const has = self.first_err != null;
+        self.err_lock.unlock(self.io);
+        return has;
+    }
+};
+
+const WorkerBuffers = struct {
+    buf_arena: std.heap.ArenaAllocator,
+    charged: core_memory.Charged,
+    cascade_arenas: []std.heap.ArenaAllocator,
+    cascade_inited: usize = 0,
+    scratches: []hash_join.ProbeScratch,
+    pairs: []hash_join.Pairs,
+    side_stacks: [][][]u32,
+    mb_slices: [][]const u32,
+    key_cols_buf: [][]Column,
+
+    fn init(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, steps: []const StepSpec) !WorkerBuffers {
+        const k = steps.len;
+        var ba = std.heap.ArenaAllocator.init(gpa);
+        errdefer ba.deinit();
+        const a = ba.allocator();
+        const scratches = try a.alloc(hash_join.ProbeScratch, k);
+        for (scratches) |*sc| sc.* = hash_join.ProbeScratch.init(gpa, budget);
+        const pairs = try a.alloc(hash_join.Pairs, k);
+        for (pairs) |*p| p.* = .{ .probe = try a.alloc(u32, PAIR_BUF_CAP), .build = try a.alloc(u32, PAIR_BUF_CAP) };
+        const side_stacks = try a.alloc([][]u32, k);
+        for (side_stacks, 0..) |*arr, s| {
+            arr.* = try a.alloc([]u32, s + 2);
+            for (arr.*) |*b| b.* = try a.alloc(u32, PAIR_BUF_CAP);
+        }
+        const key_cols_buf = try a.alloc([]Column, k);
+        for (steps, key_cols_buf) |sp, *kc| kc.* = try a.alloc(Column, sp.keys.len);
+        return .{
+            .buf_arena = ba,
+            .charged = .{ .child = gpa, .budget = budget },
+            .cascade_arenas = try a.alloc(std.heap.ArenaAllocator, k),
+            .scratches = scratches,
+            .pairs = pairs,
+            .side_stacks = side_stacks,
+            .mb_slices = try a.alloc([]const u32, k + 1),
+            .key_cols_buf = key_cols_buf,
+        };
+    }
+
+    fn initCascadeArenas(self: *WorkerBuffers) void {
+        for (self.cascade_arenas) |*ca| {
+            ca.* = std.heap.ArenaAllocator.init(self.charged.allocator());
+            self.cascade_inited += 1;
+        }
+    }
+
+    fn deinit(self: *WorkerBuffers) void {
+        for (self.cascade_arenas[0..self.cascade_inited]) |*ca| ca.deinit();
+        for (self.scratches) |*sc| sc.deinit();
+        self.buf_arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn runWorker(ctx: *RunnerCtx) void {
+    var wb = WorkerBuffers.init(ctx.gpa, ctx.budget, ctx.plan.steps) catch |e| {
+        ctx.setError(e);
+        return;
+    };
+    wb.initCascadeArenas();
+    defer wb.deinit();
+
+    const ncols = ctx.probe_meta.elems.len;
+    const probe_cols = wb.buf_arena.allocator().alloc(Column, ncols) catch |e| {
+        ctx.setError(e);
+        return;
+    };
+    const rg_cols = wb.buf_arena.allocator().alloc(Column, ncols) catch |e| {
+        ctx.setError(e);
+        return;
+    };
+    var rg_charged: core_memory.Charged = .{ .child = ctx.gpa, .budget = ctx.budget };
+    var rg_arena = std.heap.ArenaAllocator.init(rg_charged.allocator());
+    defer rg_arena.deinit();
+
+    const pq_mode = ctx.probe_meta.pq != null;
+    while (!ctx.hasError()) {
+        const job_idx = ctx.cursor.fetchAdd(1, .monotonic);
+        if (pq_mode) {
+            if (job_idx >= ctx.pq_rg_list.len) return;
+            processParquetRg(ctx, &wb, &rg_charged, &rg_arena, rg_cols, probe_cols, job_idx) catch |e| {
+                ctx.setError(e);
+                return;
+            };
+        } else {
+            if (job_idx >= ctx.chunks.len) return;
+            const desc = ctx.chunks[job_idx];
+            if (ctx.cons.wait_window) |wf| wf(ctx.cons.ptr, desc.chunk_id) catch |e| {
+                ctx.setError(e);
+                return;
+            };
+            for (ctx.probe_meta.mem_tbl.?.cols, 0..) |c, ci| {
+                probe_cols[ci] = if (ctx.probe_need[ci]) (c.sliceRows(desc.mem_lo, desc.num_rows) catch |e| {
+                    ctx.setError(e);
+                    return;
+                }) else c;
+            }
+            processProbeChunk(ctx, &wb, desc.chunk_id, probe_cols, desc.num_rows) catch |e| {
+                ctx.setError(e);
+                return;
+            };
+        }
+    }
+}
+
+fn processParquetRg(
+    ctx: *RunnerCtx,
+    wb: *WorkerBuffers,
+    rg_charged: *core_memory.Charged,
+    rg_arena: *std.heap.ArenaAllocator,
+    full_rg_cols: []Column,
+    probe_cols: []Column,
+    rg_idx: usize,
+) !void {
+    const pq = &ctx.probe_meta.pq.?;
+    const sp = ctx.pq_rg_list[rg_idx];
+    if (sp.num_rows == 0 or sp.num_chunks == 0) return;
+
+    if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, sp.chunk_base);
+    _ = rg_arena.reset(.free_all);
+    pq.decodeRgs(
+        ctx.gpa,
+        ctx.budget,
+        rg_arena,
+        &.{sp},
+        sp.row_start,
+        sp.num_rows,
+        ctx.probe_need,
+        full_rg_cols,
+        null,
+        1,
+    ) catch |e| {
+        return if (e == error.OutOfMemory or rg_charged.refused.load(.monotonic)) error.ExceededMemoryBudget else e;
+    };
+
+    for (0..sp.num_chunks) |sub| {
+        const chunk_id = sp.chunk_base + sub;
+        if (sub > 0) if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, chunk_id);
+        const lo = sub * CHUNK_ROWS;
+        const n = @min(CHUNK_ROWS, sp.num_rows - lo);
+        for (ctx.probe_need, 0..) |needed, ci| {
+            probe_cols[ci] = if (needed) try full_rg_cols[ci].sliceRows(lo, n) else undefined;
+        }
+        try processProbeChunk(ctx, wb, chunk_id, probe_cols, n);
+    }
+}
+
+fn processProbeChunk(
+    ctx: *RunnerCtx,
+    wb: *WorkerBuffers,
+    chunk_id: usize,
+    probe_cols: []const Column,
+    rows: usize,
+) !void {
+    const step0 = &ctx.steps[0];
+    const keys0 = wb.key_cols_buf[0];
+    for (ctx.plan.steps[0].keys, 0..) |kp, ki| keys0[ki] = probe_cols[kp.left_col];
+
+    const chunk0 = try step0.table.prepareProbe(&wb.scratches[0], keys0, rows);
+    if (ctx.steps.len == 1) if (ctx.cons.consume_count) |cc| {
+        try cc(ctx.cons.ptr, chunk_id, try step0.table.countMatches(&chunk0, null));
+        try ctx.cons.finish_chunk(ctx.cons.ptr, chunk_id);
+        return;
+    };
+
+    var cursor0: hash_join.Cursor = .{};
+    var pairs0 = &wb.pairs[0];
+    while (true) {
+        pairs0.len = 0;
+        const done = try step0.table.probe(&chunk0, null, &cursor0, pairs0);
+        if (pairs0.len > 0) {
+            const side_rows = wb.side_stacks[0];
+            @memcpy(side_rows[0][0..pairs0.len], pairs0.probe[0..pairs0.len]);
+            @memcpy(side_rows[1][0..pairs0.len], pairs0.build[0..pairs0.len]);
+            try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, 1, side_rows, pairs0.len);
+        }
+        if (done) break;
+    }
+    try ctx.cons.finish_chunk(ctx.cons.ptr, chunk_id);
+}
+
+fn cascadeOrEmit(
+    ctx: *RunnerCtx,
+    wb: *WorkerBuffers,
+    chunk_id: usize,
+    probe_cols: []const Column,
+    step_idx: usize,
+    prev_rows: [][]u32,
+    prev_len: usize,
+) !void {
+    if (step_idx == ctx.steps.len) {
+        for (prev_rows, wb.mb_slices) |r, *dst| dst.* = r[0..prev_len];
+        const mb: MatchedBatch = .{
+            .chunk_id = chunk_id,
+            .probe_cols = probe_cols,
+            .build_cols = ctx.build_cols,
+            .side_rows = wb.mb_slices,
+            .len = prev_len,
+        };
+        return ctx.cons.consume(ctx.cons.ptr, &mb);
+    }
+
+    _ = wb.cascade_arenas[step_idx].reset(.retain_capacity);
+    const ca = wb.cascade_arenas[step_idx].allocator();
+    const step = &ctx.steps[step_idx];
+    const kcols = wb.key_cols_buf[step_idx];
+    for (ctx.plan.steps[step_idx].keys, 0..) |kp, ki| {
+        const src = if (kp.left_step == 0) probe_cols[kp.left_col] else ctx.steps[kp.left_step - 1].cols[kp.left_col];
+        kcols[ki] = gatherColumn(ca, src, prev_rows[kp.left_step][0..prev_len]) catch |e| {
+            return if (e == error.OutOfMemory and wb.charged.refused.load(.monotonic))
+                error.ExceededMemoryBudget
+            else
+                e;
+        };
+    }
+
+    const pchunk = try step.table.prepareProbe(&wb.scratches[step_idx], kcols, prev_len);
+    var cursor: hash_join.Cursor = .{};
+    var pairs = &wb.pairs[step_idx];
+    const next_rows = wb.side_stacks[step_idx];
+    while (true) {
+        pairs.len = 0;
+        const done = try step.table.probe(&pchunk, null, &cursor, pairs);
+        if (pairs.len > 0) {
+            for (0..step_idx + 1) |s| {
+                const pr = prev_rows[s];
+                const nr = next_rows[s];
+                for (pairs.probe[0..pairs.len], 0..) |idx, k| nr[k] = pr[idx];
+            }
+            @memcpy(next_rows[step_idx + 1][0..pairs.len], pairs.build[0..pairs.len]);
+            try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, step_idx + 1, next_rows, pairs.len);
+        }
+        if (done) break;
+    }
+}
+
+fn gatherColumn(a: std.mem.Allocator, src: Column, idx: []const u32) !Column {
+    const n = idx.len;
+    const src_ni = src.nullInfo();
+    const defs: ?[]u32 = if (src_ni.def_levels) |dl| blk: {
+        var any = false;
+        const out_d = try a.alloc(u32, n);
+        for (idx, out_d) |r, *d| {
+            const v: u32 = @intFromBool(dl[r] >= src_ni.max_def);
+            if (v == 0) any = true;
+            d.* = v;
+        }
+        break :blk if (any) out_d else null;
+    } else null;
+
+    switch (src) {
+        inline else => |c, tag| {
+            const T = @typeInfo(@TypeOf(c.values)).pointer.child;
+            const out_v = try a.alloc(T, n);
+            if (c.codesOnly()) {
+                for (idx, out_v) |r, *d| d.* = c.dict[c.codes.?[r]];
+            } else {
+                for (idx, out_v) |r, *d| d.* = c.values[r];
+            }
+            return @unionInit(Column, @tagName(tag), .{
+                .values = out_v,
+                .def_levels = defs,
+                .max_def = @intFromBool(defs != null),
+                .has_nulls = defs != null,
+            });
+        },
+    }
+}
+
+fn runStage(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    budget: *core_memory.SharedBudget,
+    plan: Plan,
+    ext_cons: ?Consumer,
+) !?Result {
+    if (plan.steps.len == 0) return error.BadColumn;
+    var probe_meta = try SideMeta.open(gpa, plan.probe);
+    defer probe_meta.deinit();
+
+    const probe_need = try gpa.alloc(bool, probe_meta.elems.len);
+    defer gpa.free(probe_need);
+    @memset(probe_need, false);
+    for (plan.outputs) |oc| {
+        if (oc.side > plan.steps.len) return error.BadColumn;
+        if (oc.side == 0) {
+            if (oc.col >= probe_meta.elems.len) return error.BadColumn;
+            probe_need[oc.col] = true;
+        }
+    }
+    for (plan.steps, 0..) |st, si| for (st.keys) |kp| {
+        if (kp.left_step > si) return error.BadColumn;
+        if (kp.left_step == 0) {
+            if (kp.left_col >= probe_meta.elems.len) return error.BadColumn;
+            probe_need[kp.left_col] = true;
+        }
+    };
+
+    var built_steps = try gpa.alloc(BuiltStep, plan.steps.len);
+    defer gpa.free(built_steps);
+    var built_count: usize = 0;
+    defer for (built_steps[0..built_count]) |*bs| bs.deinit();
+
+    for (plan.steps, 0..) |st, si| {
+        built_steps[si] = try join_input.buildStep(
+            gpa,
+            budget,
+            si,
+            st,
+            probe_meta,
+            built_steps[0..si],
+            plan.outputs,
+            plan.steps[si + 1 ..],
+            plan.threads,
+        );
+        built_count = si + 1;
+    }
+
+    const out_elems = try gpa.alloc(schema.SchemaElement, plan.outputs.len);
+    defer gpa.free(out_elems);
+    const out_decs = try gpa.alloc(?expr_ast.Dec, plan.outputs.len);
+    defer gpa.free(out_decs);
+    for (plan.outputs, 0..) |oc, oi| {
+        const elems = if (oc.side == 0) probe_meta.elems else built_steps[oc.side - 1].elems;
+        const decs = if (oc.side == 0) probe_meta.decs else built_steps[oc.side - 1].decs;
+        if (oc.col >= elems.len) return error.BadColumn;
+        out_elems[oi] = elems[oc.col];
+        out_decs[oi] = decs[oc.col];
+    }
+
+    var sink_opt: ?JoinSink = if (ext_cons == null)
+        try JoinSink.init(gpa, io, budget, plan.outputs, out_elems, out_decs, plan.spill_path, plan.threads)
+    else
+        null;
+    defer if (sink_opt) |*s| s.deinit();
+    const cons = ext_cons orelse sink_opt.?.asConsumer();
+
+    var any_empty = false;
+    for (built_steps[0..built_count]) |bs| if (bs.table.num_rows == 0) {
+        any_empty = true;
+    };
+    if (!any_empty and probe_meta.rows > 0) {
+        const build_cols = try gpa.alloc([]const Column, built_count);
+        defer gpa.free(build_cols);
+        for (built_steps[0..built_count], 0..) |bs, i| build_cols[i] = bs.cols;
+
+        var chunks_list: std.ArrayList(ProbeChunkDesc) = .empty;
+        defer chunks_list.deinit(gpa);
+        const pq_rgs: []const RgSpan = if (probe_meta.pq) |pq| pq.rg_spans else &.{};
+        if (probe_meta.mem_tbl) |tbl| {
+            var lo: usize = 0;
+            var cid: usize = 0;
+            while (lo < tbl.rows) {
+                const hi = @min(tbl.rows, lo + CHUNK_ROWS);
+                try chunks_list.append(gpa, .{ .chunk_id = cid, .mem_lo = lo, .num_rows = hi - lo });
+                lo = hi;
+                cid += 1;
+            }
+        }
+        const num_jobs = if (probe_meta.pq != null) pq_rgs.len else chunks_list.items.len;
+        if (num_jobs > 0) {
+            const w_count = @min(@max(@as(usize, 1), plan.threads), num_jobs);
+            var ctx: RunnerCtx = .{
+                .gpa = gpa,
+                .budget = budget,
+                .io = io,
+                .plan = plan,
+                .probe_meta = probe_meta,
+                .probe_need = probe_need,
+                .steps = built_steps[0..built_count],
+                .build_cols = build_cols,
+                .pq_rg_list = pq_rgs,
+                .chunks = chunks_list.items,
+                .cons = cons,
+                .cursor = .init(0),
+            };
+            if (w_count > 1) {
+                const W = struct {
+                    ctx: *RunnerCtx,
+                    fn go(w: *@This()) void {
+                        runWorker(w.ctx);
+                    }
+                };
+                const ws = try gpa.alloc(W, w_count);
+                defer gpa.free(ws);
+                for (ws) |*w| w.* = .{ .ctx = &ctx };
+                _ = spawn.runTree(W, ws, .{ .stack_size = 1 << 20 }, W.go);
+                runWorker(&ctx);
+            } else {
+                runWorker(&ctx);
+            }
+            if (ctx.first_err) |e| return e;
+        }
+    }
+    if (sink_opt) |*s| return try s.finalize();
+    return null;
+}
+
+pub fn runWithConsumer(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    budget: *core_memory.SharedBudget,
+    plan: Plan,
+    cons: Consumer,
+) !void {
+    _ = try runStage(gpa, io, budget, plan, cons);
+}
+
+pub fn run(gpa: std.mem.Allocator, io: std.Io, budget: *core_memory.SharedBudget, plan: Plan) !Result {
+    return (try runStage(gpa, io, budget, plan, null)).?;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const local_fs = @import("../local_fs.zig");
+const consumer = @import("../core/consumer.zig");
+const expr_agg = @import("../core/expr/agg.zig");
+const engine_write = @import("write.zig");
+const test_scratch = @import("../test_scratch.zig");
+
+const TestColDef = struct {
+    name: []const u8,
+    elem: schema.SchemaElement,
+    dec: ?expr_ast.Dec = null,
+    col: Column,
+};
+
+fn buildTestMemTable(
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    defs: []const TestColDef,
+    rows: usize,
+) !*mem_stage.MemTable {
+    const tbl = try gpa.create(mem_stage.MemTable);
+    errdefer gpa.destroy(tbl);
+    tbl.* = .{
+        .gpa = gpa,
+        .rows = rows,
+        .cols = try gpa.alloc(Column, defs.len),
+        .elems = try gpa.alloc(schema.SchemaElement, defs.len),
+        .decs = try gpa.alloc(?expr_ast.Dec, defs.len),
+        .names = try gpa.alloc([]const u8, defs.len),
+        .owners = try gpa.alloc(*mem_stage.ColOwner, defs.len),
+        .meta_arena = std.heap.ArenaAllocator.init(gpa),
+    };
+    const ma = tbl.meta_arena.allocator();
+    for (defs, 0..) |d, i| {
+        const owner = try mem_stage.ColOwner.create(gpa, budget);
+        tbl.owners[i] = owner;
+        const ca = owner.allocator();
+        tbl.elems[i] = try mem_stage.cloneSchemaElem(ma, d.elem, d.name);
+        tbl.names[i] = tbl.elems[i].name;
+        tbl.decs[i] = d.dec;
+
+        const ni = d.col.nullInfo();
+        const dl: ?[]u32 = if (ni.def_levels) |src_dl| blk: {
+            const copy = try ca.alloc(u32, rows);
+            @memcpy(copy, src_dl[0..rows]);
+            break :blk copy;
+        } else null;
+
+        tbl.cols[i] = switch (d.col) {
+            .string => |sc| blk: {
+                var tb: usize = 0;
+                for (sc.values[0..rows]) |s| tb += s.len;
+                const blob = if (tb > 0) try ca.alloc(u8, tb) else @as([]u8, &.{});
+                const vals = try ca.alloc([]const u8, rows);
+                var at: usize = 0;
+                for (sc.values[0..rows], vals) |s, *dst| {
+                    if (s.len > 0) {
+                        @memcpy(blob[at..][0..s.len], s);
+                        dst.* = blob[at..][0..s.len];
+                        at += s.len;
+                    } else {
+                        dst.* = &.{};
+                    }
+                }
+                break :blk .{ .string = .{
+                    .values = vals,
+                    .def_levels = dl,
+                    .max_def = ni.max_def,
+                    .has_nulls = sc.has_nulls,
+                } };
+            },
+            inline else => |sc, tag| blk: {
+                const T = @typeInfo(@TypeOf(sc.values)).pointer.child;
+                const vals = try ca.alloc(T, rows);
+                @memcpy(vals, sc.values[0..rows]);
+                break :blk @unionInit(Column, @tagName(tag), .{
+                    .values = vals,
+                    .def_levels = dl,
+                    .max_def = ni.max_def,
+                    .has_nulls = sc.has_nulls,
+                });
+            },
+        };
+    }
+    return tbl;
+}
+
+fn testElem(name: []const u8, phys: schema.Type, nullable: bool, lt: ?schema.LogicalType) schema.SchemaElement {
+    return .{
+        .name = name,
+        .type = phys,
+        .type_length = null,
+        .repetition_type = if (nullable) .OPTIONAL else .REQUIRED,
+        .num_children = null,
+        .logical_type = lt,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+}
+
+fn testDecElem(name: []const u8, precision: i32, scale: i32) schema.SchemaElement {
+    return .{
+        .name = name,
+        .type = .FIXED_LEN_BYTE_ARRAY,
+        .type_length = 16,
+        .repetition_type = .REQUIRED,
+        .num_children = null,
+        .precision = precision,
+        .scale = scale,
+        .field_id = null,
+        .logical_type = .{ .DECIMAL = .{ .scale = scale, .precision = precision } },
+    };
+}
+
+fn expectMemTablesEqual(a: *const mem_stage.MemTable, b: *const mem_stage.MemTable) !void {
+    try std.testing.expectEqual(a.rows, b.rows);
+    try std.testing.expectEqual(a.cols.len, b.cols.len);
+    for (0..a.cols.len) |ci| {
+        try std.testing.expectEqual(@as(std.meta.Tag(Column), a.cols[ci]), @as(std.meta.Tag(Column), b.cols[ci]));
+        switch (a.cols[ci]) {
+            .f64 => |ac| {
+                const bc = b.cols[ci].f64;
+                for (ac.values[0..a.rows], bc.values[0..b.rows]) |av, bv| {
+                    try std.testing.expectEqual(@as(u64, @bitCast(av)), @as(u64, @bitCast(bv)));
+                }
+            },
+            .f32 => |ac| {
+                const bc = b.cols[ci].f32;
+                for (ac.values[0..a.rows], bc.values[0..b.rows]) |av, bv| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(av)), @as(u32, @bitCast(bv)));
+                }
+            },
+            .string => |ac| {
+                const bc = b.cols[ci].string;
+                for (ac.values[0..a.rows], bc.values[0..b.rows]) |av, bv| {
+                    try std.testing.expectEqualStrings(av, bv);
+                }
+            },
+            inline else => |ac, tag| {
+                const bc = @field(b.cols[ci], @tagName(tag));
+                try std.testing.expectEqualSlices(@TypeOf(ac.values[0]), ac.values[0..a.rows], bc.values[0..b.rows]);
+            },
+        }
+        const adl = a.cols[ci].nullInfo().def_levels;
+        const bdl = b.cols[ci].nullInfo().def_levels;
+        if (adl != null and bdl != null) {
+            try std.testing.expectEqual(a.rows, adl.?.len);
+            for (0..a.rows) |r| {
+                const an = adl.?[r] < a.cols[ci].nullInfo().max_def;
+                const bn = bdl.?[r] < b.cols[ci].nullInfo().max_def;
+                try std.testing.expectEqual(an, bn);
+            }
+        } else if (adl != null or bdl != null) {
+            const non_null_dl = adl orelse bdl.?;
+            const md = if (adl != null) a.cols[ci].nullInfo().max_def else b.cols[ci].nullInfo().max_def;
+            for (non_null_dl[0..a.rows]) |d| try std.testing.expect(d >= md);
+        }
+    }
+}
+
+test "join_stage single-step types, cross-scale decimal keys, and 3-table cascade" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    const p_id = [_]i32{ 1, 2, 3, 2 };
+    const p_dec = [_]i128{ 10, 25, 30, 25 }; // scale 1: 1.0, 2.5, 3.0, 2.5
+    const p_tag = [_][]const u8{ "alpha", "beta", "gamma", "delta" };
+    const p_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "pid", .elem = testElem("pid", .INT32, false, null), .col = .{ .i32 = .{ .values = &p_id } } },
+        .{
+            .name = "pdec",
+            .elem = testDecElem("pdec", 10, 1),
+            .dec = .{ .precision = 10, .scale = 1 },
+            .col = .{ .i128 = .{ .values = &p_dec } },
+        },
+        .{
+            .name = "ptag",
+            .elem = testElem("ptag", .BYTE_ARRAY, false, .{ .STRING = .{} }),
+            .col = .{ .string = .{ .values = &p_tag } },
+        },
+    }, 4);
+    defer p_tbl.deinit();
+
+    const b0_id = [_]i64{ 2, 1, 2 };
+    const b0_dec = [_]i128{ 2500, 1000, 9999 }; // scale 3: 2.500, 1.000, 9.999
+    const b0_sub = [_]i32{ 20, 10, 30 };
+    const b0_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "b0k", .elem = testElem("b0k", .INT64, false, null), .col = .{ .i64 = .{ .values = &b0_id } } },
+        .{
+            .name = "b0_dec",
+            .elem = testDecElem("b0_dec", 12, 3),
+            .dec = .{ .precision = 12, .scale = 3 },
+            .col = .{ .i128 = .{ .values = &b0_dec } },
+        },
+        .{
+            .name = "b0_sub",
+            .elem = testElem("b0_sub", .INT32, false, null),
+            .col = .{ .i32 = .{ .values = &b0_sub } },
+        },
+    }, 3);
+    defer b0_tbl.deinit();
+
+    const b1_sub = [_]i32{ 10, 20 };
+    const b1_name = [_][]const u8{ "one", "two" };
+    const b1_dl = [_]u32{ 1, 0 };
+    const b1_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "b1k", .elem = testElem("b1k", .INT32, false, null), .col = .{ .i32 = .{ .values = &b1_sub } } },
+        .{
+            .name = "b1_name",
+            .elem = testElem("b1_name", .BYTE_ARRAY, true, .{ .STRING = .{} }),
+            .col = .{ .string = .{ .values = &b1_name, .def_levels = &b1_dl, .max_def = 1, .has_nulls = true } },
+        },
+    }, 2);
+    defer b1_tbl.deinit();
+
+    const res = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &.{
+            .{
+                .build = .{ .mem = b0_tbl },
+                .keys = &.{
+                    .{ .left_step = 0, .left_col = 0, .right_col = 0 },
+                    .{ .left_step = 0, .left_col = 1, .right_col = 1 },
+                },
+            },
+            .{
+                .build = .{ .mem = b1_tbl },
+                .keys = &.{.{ .left_step = 1, .left_col = 2, .right_col = 0 }},
+            },
+        },
+        .outputs = &.{
+            .{ .side = 0, .col = 2, .name = "tag" },
+            .{ .side = 1, .col = 2, .name = "sub" },
+            .{ .side = 2, .col = 1, .name = "bname" },
+        },
+        .threads = 2,
+    });
+    defer res.deinit(gpa);
+
+    const out = res.mem;
+    try t.expectEqual(@as(usize, 3), out.rows);
+    for ([_][]const u8{ "alpha", "beta", "delta" }, out.cols[0].string.values) |exp_s, got_s| {
+        try t.expectEqualStrings(exp_s, got_s);
+    }
+    try t.expectEqualSlices(i32, &.{ 10, 20, 20 }, out.cols[1].i32.values);
+    try t.expectEqual(@as(u32, 1), out.cols[2].string.def_levels.?[0]);
+    try t.expectEqual(@as(u32, 0), out.cols[2].string.def_levels.?[1]);
+    try t.expectEqual(@as(u32, 0), out.cols[2].string.def_levels.?[2]);
+    try t.expectEqualStrings("one", out.cols[2].string.values[0]);
+}
+
+test "join_stage 4-table cascade across multiple intermediate probe refills (PAIR_BUF_CAP)" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    // Probe: 100 rows (pk = 1) -> step 0 (10 rows, b0k = 1) => 1,000 rows into step 1.
+    // Step 1 (80 rows, 40 matching b1_next = 0 and 40 matching b1_next = 1) => 40,000 rows (> PAIR_BUF_CAP=32,768),
+    // forcing cascadeOrEmit(step_idx=1) to probe twice while recursing into step_idx=2 each iteration.
+    // Step 2 matches half of b1_tag (even indices) => 20,000 final rows.
+    const p_k = try gpa.alloc(i32, 100);
+    defer gpa.free(p_k);
+    @memset(p_k, 1);
+    const p_w = try gpa.alloc(i64, 100);
+    defer gpa.free(p_w);
+    for (p_w, 0..) |*w, i| w.* = @intCast(i);
+    const p_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "pk", .elem = testElem("pk", .INT32, false, null), .col = .{ .i32 = .{ .values = p_k } } },
+        .{ .name = "pw", .elem = testElem("pw", .INT64, false, null), .col = .{ .i64 = .{ .values = p_w } } },
+    }, 100);
+    defer p_tbl.deinit();
+
+    const b0_k: [10]i32 = @splat(1);
+    const b0_next = [_]i32{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+    const b0_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "b0k", .elem = testElem("b0k", .INT32, false, null), .col = .{ .i32 = .{ .values = &b0_k } } },
+        .{
+            .name = "b0_next",
+            .elem = testElem("b0_next", .INT32, false, null),
+            .col = .{ .i32 = .{ .values = &b0_next } },
+        },
+    }, 10);
+    defer b0_tbl.deinit();
+
+    const b1_k = try gpa.alloc(i32, 80);
+    defer gpa.free(b1_k);
+    const b1_next = try gpa.alloc(i32, 80);
+    defer gpa.free(b1_next);
+    for (0..80) |i| {
+        b1_k[i] = @intCast(i % 2);
+        b1_next[i] = @intCast(i % 2);
+    }
+    const b1_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "b1k", .elem = testElem("b1k", .INT32, false, null), .col = .{ .i32 = .{ .values = b1_k } } },
+        .{
+            .name = "b1_next",
+            .elem = testElem("b1_next", .INT32, false, null),
+            .col = .{ .i32 = .{ .values = b1_next } },
+        },
+    }, 80);
+    defer b1_tbl.deinit();
+
+    const b2_k = [_]i32{0};
+    const b2_val = [_]i64{7};
+    const b2_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "b2k", .elem = testElem("b2k", .INT32, false, null), .col = .{ .i32 = .{ .values = &b2_k } } },
+        .{ .name = "b2v", .elem = testElem("b2v", .INT64, false, null), .col = .{ .i64 = .{ .values = &b2_val } } },
+    }, 1);
+    defer b2_tbl.deinit();
+
+    const res = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &.{
+            .{ .build = .{ .mem = b0_tbl }, .keys = &.{.{ .left_step = 0, .left_col = 0, .right_col = 0 }} },
+            .{ .build = .{ .mem = b1_tbl }, .keys = &.{.{ .left_step = 1, .left_col = 1, .right_col = 0 }} },
+            .{ .build = .{ .mem = b2_tbl }, .keys = &.{.{ .left_step = 2, .left_col = 1, .right_col = 0 }} },
+        },
+        .outputs = &.{
+            .{ .side = 0, .col = 1, .name = "pw" },
+            .{ .side = 3, .col = 1, .name = "b2v" },
+        },
+        .threads = 2,
+    });
+    defer res.deinit(gpa);
+
+    try t.expectEqual(@as(usize, 20_000), res.mem.rows);
+    var sum_pw: i64 = 0;
+    for (res.mem.cols[0].i64.values, res.mem.cols[1].i64.values) |pw, b2v| {
+        try t.expectEqual(@as(i64, 7), b2v);
+        sum_pw += pw;
+    }
+    // Each probe row (pw=0..99, sum=4950) keeps b0_next in {0,1} (10) -> half of 40 b1 matches have b1_next=0 => 200x.
+    try t.expectEqual(@as(i64, 4950 * 200), sum_pw);
+}
+
+test "join_stage deterministic across thread counts including f64, strings, and partial pool start" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    const n_probe = 140_000;
+    const p_k = try gpa.alloc(i32, n_probe);
+    defer gpa.free(p_k);
+    const p_f = try gpa.alloc(f64, n_probe);
+    defer gpa.free(p_f);
+    for (0..n_probe) |i| {
+        p_k[i] = @intCast((i * 13) % 100);
+        p_f[i] = if (i % 7 == 0) -0.0 else @as(f64, @floatFromInt(i)) * 0.25;
+    }
+    const p_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "k", .elem = testElem("k", .INT32, false, null), .col = .{ .i32 = .{ .values = p_k } } },
+        .{ .name = "f", .elem = testElem("f", .DOUBLE, false, null), .col = .{ .f64 = .{ .values = p_f } } },
+    }, n_probe);
+    defer p_tbl.deinit();
+
+    const n_build = 100;
+    const b_k = try gpa.alloc(i32, n_build);
+    defer gpa.free(b_k);
+    const b_s = try gpa.alloc([]const u8, n_build);
+    defer gpa.free(b_s);
+    var sb_buf: [100][16]u8 = undefined;
+    for (0..n_build) |i| {
+        b_k[i] = @intCast((i * 2) % 60);
+        b_s[i] = try std.fmt.bufPrint(&sb_buf[i], "val_{d:03}", .{i});
+    }
+    const b_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "bk", .elem = testElem("bk", .INT32, false, null), .col = .{ .i32 = .{ .values = b_k } } },
+        .{
+            .name = "bs",
+            .elem = testElem("bs", .BYTE_ARRAY, false, .{ .STRING = .{} }),
+            .col = .{ .string = .{ .values = b_s } },
+        },
+    }, n_build);
+    defer b_tbl.deinit();
+
+    const outs = [_]OutCol{
+        .{ .side = 0, .col = 0, .name = "k" },
+        .{ .side = 0, .col = 1, .name = "f" },
+        .{ .side = 1, .col = 1, .name = "bs" },
+    };
+    const steps = [_]StepSpec{.{ .build = .{ .mem = b_tbl }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }};
+
+    const r1 = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &steps,
+        .outputs = &outs,
+        .threads = 1,
+    });
+    defer r1.deinit(gpa);
+    const r8 = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &steps,
+        .outputs = &outs,
+        .threads = 8,
+    });
+    defer r8.deinit(gpa);
+    try expectMemTablesEqual(r1.mem, r8.mem);
+
+    spawn.injectFailureAfter(1);
+    defer spawn.resetFailure();
+    const rpart = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &steps,
+        .outputs = &outs,
+        .threads = 8,
+    });
+    defer rpart.deinit(gpa);
+    try t.expect(spawn.failuresInjected() > 0);
+    spawn.resetFailure();
+    try expectMemTablesEqual(r1.mem, rpart.mem);
+}
+
+test "join_stage heavy skew across refills, zero-row, and zero-column outputs" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+
+    const b_skew = try gpa.alloc(i32, 400);
+    defer gpa.free(b_skew);
+    @memset(b_skew, 7);
+    const p_skew = try gpa.alloc(i32, 400);
+    defer gpa.free(p_skew);
+    @memset(p_skew, 7);
+
+    const p_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "k", .elem = testElem("k", .INT32, false, null), .col = .{ .i32 = .{ .values = p_skew } } },
+    }, 400);
+    defer p_tbl.deinit();
+    const b_tbl = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "bk", .elem = testElem("bk", .INT32, false, null), .col = .{ .i32 = .{ .values = b_skew } } },
+    }, 400);
+    defer b_tbl.deinit();
+
+    const r_skew = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &.{.{ .build = .{ .mem = b_tbl }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 0, .name = "pk" }, .{ .side = 1, .col = 0, .name = "bk" } },
+        .threads = 2,
+    });
+    defer r_skew.deinit(gpa);
+    try t.expectEqual(@as(usize, 160_000), r_skew.mem.rows);
+
+    const r_zcol = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &.{.{ .build = .{ .mem = b_tbl }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{},
+        .threads = 1,
+    });
+    defer r_zcol.deinit(gpa);
+    try t.expectEqual(@as(usize, 160_000), r_zcol.mem.rows);
+    try t.expectEqual(@as(usize, 0), r_zcol.mem.cols.len);
+
+    const b_nomatch = try buildTestMemTable(gpa, &budget, &.{
+        .{ .name = "bk", .elem = testElem("bk", .INT32, false, null), .col = .{ .i32 = .{ .values = &.{999} } } },
+    }, 1);
+    defer b_nomatch.deinit();
+    const r_empty = try run(gpa, t.io, &budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &.{.{ .build = .{ .mem = b_nomatch }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{.{ .side = 0, .col = 0, .name = "pk" }},
+        .threads = 2,
+    });
+    defer r_empty.deinit(gpa);
+    try t.expectEqual(@as(usize, 0), r_empty.mem.rows);
+}
+
+test "join_stage spills transparently to Parquet under tight budget with exact readback parity" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    const spill_path = try std.fmt.allocPrint(gpa, "{s}/spill/spill.parquet", .{tmp.path});
+    defer gpa.free(spill_path);
+
+    var big_budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    const n_rows = 20_000;
+    const pk = try gpa.alloc(i64, n_rows);
+    defer gpa.free(pk);
+    const pv = try gpa.alloc(i64, n_rows);
+    defer gpa.free(pv);
+    for (0..n_rows) |i| {
+        pk[i] = @intCast(i % 500);
+        pv[i] = @intCast(i * 3);
+    }
+    const p_tbl = try buildTestMemTable(gpa, &big_budget, &.{
+        .{ .name = "pk", .elem = testElem("pk", .INT64, false, null), .col = .{ .i64 = .{ .values = pk } } },
+        .{ .name = "pv", .elem = testElem("pv", .INT64, false, null), .col = .{ .i64 = .{ .values = pv } } },
+    }, n_rows);
+    defer p_tbl.deinit();
+
+    const bk = try gpa.alloc(i64, 1500);
+    defer gpa.free(bk);
+    const bs = try gpa.alloc([]const u8, 1500);
+    defer gpa.free(bs);
+    var bufs: [1500][24]u8 = undefined;
+    for (0..1500) |i| {
+        bk[i] = @intCast(i % 500);
+        bs[i] = try std.fmt.bufPrint(&bufs[i], "spill_row_{d:04}", .{i});
+    }
+    const b_tbl = try buildTestMemTable(gpa, &big_budget, &.{
+        .{ .name = "bk", .elem = testElem("bk", .INT64, false, null), .col = .{ .i64 = .{ .values = bk } } },
+        .{
+            .name = "bs",
+            .elem = testElem("bs", .BYTE_ARRAY, false, .{ .STRING = .{} }),
+            .col = .{ .string = .{ .values = bs } },
+        },
+    }, 1500);
+    defer b_tbl.deinit();
+
+    const outs = [_]OutCol{
+        .{ .side = 0, .col = 0, .name = "pk" },
+        .{ .side = 0, .col = 1, .name = "pv" },
+        .{ .side = 1, .col = 1, .name = "bs" },
+    };
+    const steps = [_]StepSpec{.{ .build = .{ .mem = b_tbl }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }};
+
+    const ref_res = try run(gpa, t.io, &big_budget, .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &steps,
+        .outputs = &outs,
+        .threads = 2,
+    });
+    defer ref_res.deinit(gpa);
+    try t.expectEqual(@as(usize, 60_000), ref_res.mem.rows);
+
+    {
+        var tight: core_memory.SharedBudget = .{ .limit = 2 << 20 };
+        const sp_res = try run(gpa, t.io, &tight, .{
+            .probe = .{ .mem = p_tbl },
+            .steps = &steps,
+            .outputs = &outs,
+            .spill_path = spill_path,
+            .threads = 2,
+        });
+        defer sp_res.deinit(gpa);
+        try t.expect(sp_res == .spilled);
+
+        var store = mem_stage.Store.init(gpa, 32 << 20);
+        defer store.deinit();
+        const ctx: engine_types.Context = .{ .gpa = gpa, .io = t.io, .env = .empty };
+        const loaded = try mem_stage.tryLoadSimpleSelect(ctx, &store, "back", .{ .inputs = &.{sp_res.spilled} }, 2);
+        try t.expect(loaded);
+        try expectMemTablesEqual(ref_res.mem, store.get("back").?);
+    }
+}
+
+test "join_stage streams Parquet inputs, custom Consumer seam (Step 2d), and budget refusals" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p_path = try std.fmt.allocPrint(gpa, "{s}/probe.parquet", .{tmp.path});
+    defer gpa.free(p_path);
+    const b_path = try std.fmt.allocPrint(gpa, "{s}/build.parquet", .{tmp.path});
+    defer gpa.free(b_path);
+
+    {
+        var arena_s = std.heap.ArenaAllocator.init(gpa);
+        defer arena_s.deinit();
+        const a = arena_s.allocator();
+        const pk = [_]i32{ 1, 2, 3, 2 };
+        const pv = [_]i64{ 10, 20, 30, 40 };
+        var p_cols = [_]expr_agg.OutputCol{
+            .{ .name = "pk", .col = .{ .i32 = .{ .values = &pk } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "pv", .col = .{ .i64 = .{ .values = &pv } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd1 = try engine_write.createFile(p_path);
+        defer local_fs.close(fd1);
+        var s1: engine_write.FdSink = .{ .fd = fd1 };
+        var f1 = try consumer.AggregateFile.init(a, s1.sink());
+        defer f1.deinit();
+        try f1.append(&p_cols, 4, .SNAPPY, .{}, .{});
+        try f1.append(&p_cols, 4, .SNAPPY, .{}, .{});
+        _ = try f1.finish(&p_cols);
+
+        const bk = [_]i32{ 2, 1 };
+        const bw = [_]i64{ 5, 7 };
+        var b_cols = [_]expr_agg.OutputCol{
+            .{ .name = "bk", .col = .{ .i32 = .{ .values = &bk } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "bw", .col = .{ .i64 = .{ .values = &bw } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd2 = try engine_write.createFile(b_path);
+        defer local_fs.close(fd2);
+        var s2: engine_write.FdSink = .{ .fd = fd2 };
+        var f2 = try consumer.AggregateFile.init(a, s2.sink());
+        defer f2.deinit();
+        try f2.append(&b_cols, 2, .SNAPPY, .{}, .{});
+        _ = try f2.finish(&b_cols);
+    }
+
+    var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+    const plan: Plan = .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
+        .threads = 2,
+    };
+
+    const pq_res = try run(gpa, t.io, &budget, plan);
+    defer pq_res.deinit(gpa);
+    try t.expectEqual(@as(usize, 6), pq_res.mem.rows);
+    var sum_prod: i64 = 0;
+    for (pq_res.mem.cols[0].i64.values, pq_res.mem.cols[1].i64.values) |pv, bw| sum_prod += pv * bw;
+    try t.expectEqual(@as(i64, 2 * (10 * 7 + 20 * 5 + 40 * 5)), sum_prod);
+
+    const FoldState = struct {
+        io: std.Io,
+        lock: std.Io.Mutex = .init,
+        sum: i64 = 0,
+        cnt: u64 = 0,
+        fn consume(ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var local: i64 = 0;
+            const pvals = batch.probe_cols[1].i64.values;
+            const bvals = batch.build_cols[0][1].i64.values;
+            for (batch.side_rows[0][0..batch.len], batch.side_rows[1][0..batch.len]) |pr, br| {
+                local += pvals[pr] * bvals[br];
+            }
+            self.lock.lockUncancelable(self.io);
+            self.sum += local;
+            self.cnt += batch.len;
+            self.lock.unlock(self.io);
+        }
+        fn finish(_: *anyopaque, _: usize) anyerror!void {}
+        fn countFn(ptr: *anyopaque, _: usize, c: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.lock.lockUncancelable(self.io);
+            self.cnt += c;
+            self.lock.unlock(self.io);
+        }
+    };
+    var fold: FoldState = .{ .io = t.io };
+    try runWithConsumer(gpa, t.io, &budget, plan, .{
+        .ptr = &fold,
+        .consume = FoldState.consume,
+        .finish_chunk = FoldState.finish,
+    });
+    try t.expectEqual(sum_prod, fold.sum);
+    try t.expectEqual(@as(u64, 6), fold.cnt);
+
+    var cfold: FoldState = .{ .io = t.io };
+    try runWithConsumer(gpa, t.io, &budget, plan, .{
+        .ptr = &cfold,
+        .consume = FoldState.consume,
+        .finish_chunk = FoldState.finish,
+        .consume_count = FoldState.countFn,
+    });
+    try t.expectEqual(@as(u64, 6), cfold.cnt);
+
+    var zero_b: core_memory.SharedBudget = .{ .limit = 16 };
+    try t.expectError(error.JoinBuildExceedsBudget, run(gpa, t.io, &zero_b, plan));
+    try t.expectEqual(@as(usize, 0), zero_b.used.load(.monotonic));
+}

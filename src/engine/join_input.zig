@@ -1,0 +1,436 @@
+//! Join stage plan descriptors, streaming consumer seam, and build-side schema/data loading.
+
+const std = @import("std");
+const local_fs = @import("../local_fs.zig");
+const schema = @import("../core/schema.zig");
+const metadata = @import("../core/parquet/metadata.zig");
+const schema_tree = @import("../core/parquet/schema_tree.zig");
+const column_mod = @import("../core/parquet/column.zig");
+const decimal_mod = @import("../core/parquet/decimal.zig");
+const expr_ast = @import("../core/expr/ast.zig");
+const filter_eval = @import("../core/filter/eval.zig");
+const core_memory = @import("../core/memory.zig");
+const spawn = @import("../core/spawn.zig");
+const hash_join = @import("../core/join/hash_join.zig");
+const engine_types = @import("types.zig");
+const mem_stage = @import("mem_stage.zig");
+const lane_load = @import("lane_load.zig");
+
+pub const Column = filter_eval.Batch.Column;
+pub const LaneTag = lane_load.LaneTag;
+pub const CHUNK_ROWS: usize = 65_536;
+
+pub const Error = error{ JoinAborted, BadColumn } ||
+    hash_join.BuildError ||
+    hash_join.ProbeError ||
+    engine_types.Error;
+
+pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: []const []const u8 };
+pub const KeyPair = struct { left_step: usize = 0, left_col: usize, right_col: usize };
+pub const StepSpec = struct { build: Input, keys: []const KeyPair };
+pub const OutCol = struct { side: usize, col: usize, name: []const u8 };
+
+pub const Plan = struct {
+    probe: Input,
+    steps: []const StepSpec,
+    outputs: []const OutCol,
+    spill_path: ?[]const u8 = null,
+    threads: usize = 1,
+};
+
+/// Joined row batch handed to a consumer without materializing combined tuples first.
+/// `side_rows[0]` indexes `probe_cols`; `side_rows[1 + s]` indexes `build_cols[s]`.
+pub const MatchedBatch = struct {
+    chunk_id: usize,
+    probe_cols: []const Column,
+    build_cols: []const []const Column,
+    side_rows: []const []const u32,
+    len: usize,
+};
+
+pub const Consumer = struct {
+    ptr: *anyopaque,
+    consume: *const fn (ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void,
+    finish_chunk: *const fn (ptr: *anyopaque, chunk_id: usize) anyerror!void,
+    wait_window: ?*const fn (ptr: *anyopaque, chunk_id: usize) anyerror!void = null,
+    consume_count: ?*const fn (ptr: *anyopaque, chunk_id: usize, count: u64) anyerror!void = null,
+    on_abort: ?*const fn (ptr: *anyopaque) void = null,
+};
+
+pub fn laneFor(elem: schema.SchemaElement, dec: ?expr_ast.Dec) LaneTag {
+    return if (dec != null) .i128 else lane_load.laneOf(elem.type.?);
+}
+
+pub const RgSpan = struct {
+    file: usize,
+    rg: usize,
+    row_start: usize,
+    num_rows: usize,
+    chunk_base: usize,
+    num_chunks: usize,
+};
+
+pub const ParquetSource = struct {
+    arena: std.heap.ArenaAllocator,
+    mmaps: []local_fs.Mapped,
+    metas: []schema.FileMetaData,
+    leaf_elems: []schema.SchemaElement,
+    leaf_decs: []?expr_ast.Dec,
+    leaf_kinds: []?decimal_mod.Kind,
+    rg_spans: []RgSpan,
+    total_rows: usize,
+
+    pub fn open(gpa: std.mem.Allocator, paths: []const []const u8) !ParquetSource {
+        if (paths.len == 0) return error.NoInputs;
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        const mmaps = try a.alloc(local_fs.Mapped, paths.len);
+        const metas = try a.alloc(schema.FileMetaData, paths.len);
+        var mapped: usize = 0;
+        errdefer for (mmaps[0..mapped]) |m| m.unmap();
+        for (paths, 0..) |path, fi| {
+            mmaps[fi] = try local_fs.mapFile(path);
+            mapped = fi + 1;
+            metas[fi] = try metadata.open(a, mmaps[fi].bytes);
+            if (fi > 0 and metadata.schemaMismatch(metas[0].schema.items, metas[fi].schema.items, .exact) != null) {
+                return error.SchemaMismatch;
+            }
+        }
+
+        const tree = try schema_tree.SchemaTree.build(a, metas[0].schema.items);
+        const ncols = tree.leaves.len;
+        const leaf_elems = try a.alloc(schema.SchemaElement, ncols);
+        const leaf_decs = try a.alloc(?expr_ast.Dec, ncols);
+        const leaf_kinds = try a.alloc(?decimal_mod.Kind, ncols);
+        for (tree.leaves, 0..) |leaf, ci| {
+            if (leaf.path.len != 1 or leaf.max_rep > 0 or ci + 1 >= metas[0].schema.items.len) return error.BadColumn;
+            const elem = metas[0].schema.items[ci + 1];
+            if ((elem.num_children orelse 0) > 0 or elem.repetition_type == .REPEATED or elem.type == null) {
+                return error.BadColumn;
+            }
+            const dk = decimal_mod.kindFromSchema(&elem);
+            leaf_decs[ci] = if (dk) |k| blk: {
+                if (!expr_ast.Dec.valid(k.precision, k.scale)) return error.JoinKeyType;
+                break :blk .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) };
+            } else null;
+            leaf_elems[ci] = elem;
+            leaf_kinds[ci] = dk;
+        }
+
+        var spans: std.ArrayList(RgSpan) = .empty;
+        var total_rows: usize = 0;
+        var total_chunks: usize = 0;
+        for (metas, 0..) |*m, fi| for (m.row_groups.items, 0..) |*rg, ri| {
+            if (rg.num_rows < 0) return error.BadColumn;
+            const nr: usize = @intCast(rg.num_rows);
+            const nc = if (nr == 0) 0 else std.math.divCeil(usize, nr, CHUNK_ROWS) catch unreachable;
+            try spans.append(a, .{
+                .file = fi,
+                .rg = ri,
+                .row_start = total_rows,
+                .num_rows = nr,
+                .chunk_base = total_chunks,
+                .num_chunks = nc,
+            });
+            total_rows += nr;
+            total_chunks += nc;
+        };
+        return .{
+            .arena = arena_state,
+            .mmaps = mmaps,
+            .metas = metas,
+            .leaf_elems = leaf_elems,
+            .leaf_decs = leaf_decs,
+            .leaf_kinds = leaf_kinds,
+            .rg_spans = try spans.toOwnedSlice(a),
+            .total_rows = total_rows,
+        };
+    }
+
+    pub fn deinit(self: *ParquetSource) void {
+        for (self.mmaps) |m| m.unmap();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Decodes `need` columns across `rgs` (`rows_total` rows from `base_row`) into `cols_out`.
+    /// When `shared_arena` is null, allocates persistent per-column `ColOwner`s into `owners_out`.
+    pub fn decodeRgs(
+        self: *const ParquetSource,
+        gpa: std.mem.Allocator,
+        budget: *core_memory.SharedBudget,
+        shared_arena: ?*std.heap.ArenaAllocator,
+        rgs: []const RgSpan,
+        base_row: usize,
+        rows_total: usize,
+        need: []const bool,
+        cols_out: []Column,
+        owners_out: ?[]?*mem_stage.ColOwner,
+        threads: usize,
+    ) !void {
+        var tmp = std.heap.ArenaAllocator.init(gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+
+        var need_list: std.ArrayList(usize) = .empty;
+        for (need, 0..) |n, ci| if (n) try need_list.append(a, ci);
+        const need_idx = need_list.items;
+        if (need_idx.len == 0) return;
+
+        const col_defs = try a.alloc(?[]u32, need_idx.len);
+        const col_hn = try a.alloc(std.atomic.Value(bool), need_idx.len);
+        const tmp_cols = try a.alloc(Column, need_idx.len);
+        const dst_allocs = try a.alloc(std.mem.Allocator, need_idx.len);
+        for (need_idx, 0..) |ci, oi| {
+            const ca = if (shared_arena) |sa| sa.allocator() else blk: {
+                const owner = try mem_stage.ColOwner.create(gpa, budget);
+                owners_out.?[ci] = owner;
+                break :blk owner.allocator();
+            };
+            dst_allocs[oi] = ca;
+            col_hn[oi] = .init(false);
+            const elem = self.leaf_elems[ci];
+            const nl = (elem.repetition_type orelse .REQUIRED) != .REQUIRED;
+            col_defs[oi] = if (nl and rows_total > 0) try ca.alloc(u32, rows_total) else null;
+            tmp_cols[oi] = try lane_load.allocColumn(
+                ca,
+                laneFor(elem, self.leaf_decs[ci]),
+                rows_total,
+                col_defs[oi],
+                @intFromBool(nl),
+            );
+        }
+
+        const n_rgs = rgs.len;
+        const n_jobs = need_idx.len * n_rgs;
+        if (n_jobs > 0 and rows_total > 0) {
+            const jobs = try a.alloc(lane_load.Job, n_jobs);
+            for (0..need_idx.len) |oi| for (0..n_rgs) |ri| {
+                jobs[oi * n_rgs + ri] = .{ .ci = oi, .ri = ri };
+            };
+            defer for (jobs) |*j| j.release(gpa);
+
+            const order = try lane_load.buildJobOrder(a, tmp_cols, n_rgs);
+            var cursor: std.atomic.Value(usize) = .init(0);
+            const W = struct {
+                gpa: std.mem.Allocator,
+                budget: *core_memory.SharedBudget,
+                src: *const ParquetSource,
+                rgs: []const RgSpan,
+                base_row: usize,
+                need_idx: []const usize,
+                cols: []Column,
+                col_defs: []const ?[]u32,
+                col_hn: []std.atomic.Value(bool),
+                jobs: []lane_load.Job,
+                order: []const usize,
+                cursor: *std.atomic.Value(usize),
+
+                fn run(w: *@This()) void {
+                    var sc: core_memory.Charged = .{ .child = w.gpa, .budget = w.budget };
+                    var sa = std.heap.ArenaAllocator.init(sc.allocator());
+                    defer sa.deinit();
+                    while (true) {
+                        const slot = w.cursor.fetchAdd(1, .monotonic);
+                        if (slot >= w.order.len) return;
+                        const job = &w.jobs[w.order[slot]];
+                        const sp = w.rgs[job.ri];
+                        if (sp.num_rows == 0) continue;
+                        const oi = job.ci;
+                        const ci = w.need_idx[oi];
+                        const meta = &w.src.metas[sp.file];
+                        const cm = meta.row_groups.items[sp.rg].columns.items[ci].meta_data orelse {
+                            job.err = error.BadColumn;
+                            continue;
+                        };
+                        const chunk = lane_load.chunkOf(w.src.mmaps[sp.file].bytes, cm) catch |e| {
+                            job.err = e;
+                            continue;
+                        };
+                        const sink: lane_load.Sink = .{
+                            .col = w.cols[oi],
+                            .defs = w.col_defs[oi],
+                            .has_nulls = &w.col_hn[oi],
+                            .kind = w.src.leaf_kinds[ci],
+                        };
+                        const opts = column_mod.chunkOptions(.{ .fast_levels = false }, meta, cm);
+                        lane_load.decodeChunk(
+                            w.gpa,
+                            w.budget,
+                            &sa,
+                            .free_all,
+                            sink,
+                            job,
+                            chunk,
+                            cm,
+                            meta.getColumnLevels(cm.path_in_schema.items),
+                            opts,
+                            sp.row_start - w.base_row,
+                            sp.num_rows,
+                            error.BadColumn,
+                        ) catch |e| {
+                            job.err = e;
+                        };
+                    }
+                }
+            };
+            const nw = @min(@as(usize, 64), @min(@max(threads, 1), order.len));
+            const ws = try a.alloc(W, nw);
+            for (ws) |*w| w.* = .{
+                .gpa = gpa,
+                .budget = budget,
+                .src = self,
+                .rgs = rgs,
+                .base_row = base_row,
+                .need_idx = need_idx,
+                .cols = tmp_cols,
+                .col_defs = col_defs,
+                .col_hn = col_hn,
+                .jobs = jobs,
+                .order = order,
+                .cursor = &cursor,
+            };
+            if (nw > 1) _ = spawn.runTree(W, ws, .{ .stack_size = 1 << 20 }, W.run);
+            W.run(&ws[0]);
+            for (jobs) |j| if (j.err) |e| return if (e == error.OutOfMemory) error.ExceededMemoryBudget else e;
+
+            const row_starts = try a.alloc(usize, n_rgs);
+            for (rgs, row_starts) |sp, *rs| rs.* = sp.row_start - base_row;
+            for (0..need_idx.len) |oi| {
+                if (tmp_cols[oi] == .string) {
+                    const jslice = jobs[oi * n_rgs ..][0..n_rgs];
+                    try lane_load.mergeText(gpa, dst_allocs[oi], tmp_cols[oi].string.values, jslice, row_starts);
+                }
+                lane_load.settle(&tmp_cols[oi], col_hn[oi].load(.monotonic));
+            }
+        }
+        for (need_idx, 0..) |ci, oi| cols_out[ci] = tmp_cols[oi];
+    }
+};
+
+pub const SideMeta = struct {
+    elems: []const schema.SchemaElement,
+    decs: []const ?expr_ast.Dec,
+    mem_tbl: ?*const mem_stage.MemTable = null,
+    pq: ?ParquetSource = null,
+    rows: usize,
+
+    pub fn open(gpa: std.mem.Allocator, input: Input) !SideMeta {
+        return switch (input) {
+            .mem => |tbl| .{ .elems = tbl.elems, .decs = tbl.decs, .mem_tbl = tbl, .rows = tbl.rows },
+            .parquet => |paths| blk: {
+                const pq = try ParquetSource.open(gpa, paths);
+                break :blk .{ .elems = pq.leaf_elems, .decs = pq.leaf_decs, .pq = pq, .rows = pq.total_rows };
+            },
+        };
+    }
+
+    pub fn deinit(self: *SideMeta) void {
+        if (self.pq) |*pq| pq.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const BuiltStep = struct {
+    gpa: std.mem.Allocator,
+    cols: []Column,
+    owners: []?*mem_stage.ColOwner,
+    elems: []const schema.SchemaElement,
+    decs: []const ?expr_ast.Dec,
+    table: hash_join.Table,
+    meta: SideMeta,
+
+    pub fn deinit(self: *BuiltStep) void {
+        self.table.deinit();
+        for (self.owners) |o_opt| if (o_opt) |o| o.release();
+        if (self.owners.len > 0) self.gpa.free(self.owners);
+        if (self.cols.len > 0) self.gpa.free(self.cols);
+        self.meta.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn buildStep(
+    gpa: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    step_idx: usize,
+    spec: StepSpec,
+    probe_meta: SideMeta,
+    prior_steps: []const BuiltStep,
+    outputs: []const OutCol,
+    later_steps: []const StepSpec,
+    threads: usize,
+) !BuiltStep {
+    var meta = try SideMeta.open(gpa, spec.build);
+    errdefer meta.deinit();
+
+    const ncols = meta.elems.len;
+    const keep_cols = try gpa.alloc(bool, ncols);
+    defer gpa.free(keep_cols);
+    @memset(keep_cols, false);
+    for (outputs) |oc| if (oc.side == step_idx + 1) {
+        if (oc.col >= ncols) return error.BadColumn;
+        keep_cols[oc.col] = true;
+    };
+    for (later_steps) |later| for (later.keys) |kp| if (kp.left_step == step_idx + 1) {
+        if (kp.left_col >= ncols) return error.BadColumn;
+        keep_cols[kp.left_col] = true;
+    };
+
+    const cols = try gpa.alloc(Column, ncols);
+    errdefer gpa.free(cols);
+    const owners = try gpa.alloc(?*mem_stage.ColOwner, ncols);
+    errdefer gpa.free(owners);
+    @memset(owners, null);
+    errdefer for (owners) |o_opt| if (o_opt) |o| o.release();
+
+    const need_load = try gpa.alloc(bool, ncols);
+    defer gpa.free(need_load);
+    @memcpy(need_load, keep_cols);
+
+    const key_specs = try gpa.alloc(hash_join.KeySpec, spec.keys.len);
+    defer gpa.free(key_specs);
+    for (spec.keys, 0..) |kp, ki| {
+        if (kp.left_step > step_idx) return error.BadColumn;
+        const left_elems = if (kp.left_step == 0) probe_meta.elems else prior_steps[kp.left_step - 1].elems;
+        if (kp.left_col >= left_elems.len or kp.right_col >= ncols) return error.BadColumn;
+        key_specs[ki] = try hash_join.KeySpec.resolvePair(left_elems[kp.left_col], meta.elems[kp.right_col]);
+        need_load[kp.right_col] = true;
+    }
+
+    if (meta.mem_tbl) |tbl| {
+        @memcpy(cols, tbl.cols);
+    } else if (meta.pq) |*pq| {
+        pq.decodeRgs(gpa, budget, null, pq.rg_spans, 0, pq.total_rows, need_load, cols, owners, threads) catch |e| {
+            return if (e == error.OutOfMemory or e == error.ExceededMemoryBudget)
+                error.JoinBuildExceedsBudget
+            else
+                e;
+        };
+    }
+
+    const b_key_cols = try gpa.alloc(Column, spec.keys.len);
+    defer gpa.free(b_key_cols);
+    for (spec.keys, 0..) |kp, ki| b_key_cols[ki] = cols[kp.right_col];
+
+    var table = try hash_join.Table.build(gpa, budget, key_specs, b_key_cols, meta.rows, threads);
+    errdefer table.deinit();
+
+    for (owners, 0..) |*o_opt, ci| if (!keep_cols[ci]) {
+        if (o_opt.*) |o| {
+            o.release();
+            o_opt.* = null;
+        }
+    };
+    return .{
+        .gpa = gpa,
+        .cols = cols,
+        .owners = owners,
+        .elems = meta.elems,
+        .decs = meta.decs,
+        .table = table,
+        .meta = meta,
+    };
+}

@@ -2506,6 +2506,31 @@ test "grouped min over long PLAIN strings fits a memory limit smaller than the c
         try testing.expectEqual(@as(usize, groups), rows.len);
         for (rows) |row| try testing.expectEqualStrings(want[@intCast(row[0].i)], row[1].s);
     }
+
+    // Filtered over the same column: `filterPhase` must clamp page boundaries too so it borrows instead of copying 40 MB.
+    var want_filt: [groups][]const u8 = undefined;
+    for (vals, 0..) |v, i| if (std.mem.order(u8, v, "00020000") == .gt) {
+        want_filt[i % groups] = v;
+    };
+    for ([_]usize{ 1, 4 }) |j| {
+        var budget: core_memory.SharedBudget = .{ .limit = limit };
+        var res = try runMultiAggregate(testing.allocator, a, .{
+            .inputs = &inputs,
+            .group_by = "g",
+            .aggregate = "min(t) AS m",
+            .filter = "t > '00020000'",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .max_memory = limit,
+            .decode_limit = limit / 2,
+            .ledger = &budget,
+            .charge_decode = true,
+        });
+        defer res.deinit(testing.allocator);
+        const rows = res.output.group_rows.?;
+        try testing.expectEqual(@as(usize, groups), rows.len);
+        for (rows) |row| try testing.expectEqualStrings(want_filt[@intCast(row[0].i)], row[1].s);
+    }
 }
 
 test "minmax_shared_column_one_item: same-column string min/max share one work item and preserve answers" {

@@ -58,6 +58,30 @@ pub const SelectionVector = struct {
         };
     }
 
+    /// Window `lo..lo+n`: borrows whole mask words when aligned, else copies and shifts into `a` with tail padding clear.
+    pub fn window(self: SelectionVector, a: std.mem.Allocator, lo: usize, n: usize) !SelectionVector {
+        if (self.alignedWindow(lo, n)) |w| return w else |_| {}
+        if (lo > self.len or n > self.len - lo or self.mask.len < (self.len + 63) / 64)
+            return error.UnalignedSelectionWindow;
+        const words = (n + 63) / 64;
+        const mask = try a.alloc(u64, words);
+        const base = lo / 64;
+        const shift: u6 = @intCast(lo % 64);
+        if (shift == 0) {
+            @memcpy(mask, self.mask[base..][0..words]);
+        } else {
+            const rshift: u6 = @intCast(64 - @as(usize, shift));
+            for (mask, 0..) |*dst, i| {
+                const w0 = self.mask[base + i];
+                const w1 = if (base + i + 1 < self.mask.len) self.mask[base + i + 1] else 0;
+                dst.* = (w0 >> shift) | (w1 << rshift);
+            }
+        }
+        const extra = words * 64 - n;
+        if (extra > 0) mask[words - 1] &= ~@as(u64, 0) >> @intCast(extra);
+        return .{ .allocator = a, .len = n, .mask = mask, .owned = true };
+    }
+
     /// Visits active row indices, clipping padding and borrowed storage to the logical row count.
     pub fn iterator(self: SelectionVector) Iterator {
         return .{ .words = self.mask[0..@min(self.mask.len, self.len / 64 + @intFromBool(self.len % 64 != 0))], .len = self.len };
@@ -255,6 +279,51 @@ test "borrowed selection windows reject shifted or interior partial words" {
     try std.testing.expectError(error.UnalignedSelectionWindow, s.alignedWindow(1, 64));
     try std.testing.expectError(error.UnalignedSelectionWindow, s.alignedWindow(64, 1));
     try std.testing.expectError(error.UnalignedSelectionWindow, s.alignedWindow(128, 2));
+}
+
+test "SelectionVector.window borrows when aligned and shifts accurately otherwise" {
+    var prng = std.Random.DefaultPrng.init(19);
+    const r = prng.random();
+    var s = try SelectionVector.init(testing.allocator, 257);
+    defer s.deinit();
+    for (0..s.len) |i| if (r.boolean()) s.set(i, false);
+
+    // Aligned windows borrow `s.mask` without allocating.
+    var aligned = try s.window(testing.allocator, 64, 128);
+    defer aligned.deinit();
+    try testing.expect(!aligned.owned);
+    var tail = try s.window(testing.allocator, 192, 65);
+    defer tail.deinit();
+    try testing.expect(!tail.owned);
+
+    // Out-of-bounds still refuses.
+    try testing.expectError(error.UnalignedSelectionWindow, s.window(testing.allocator, 250, 8));
+    try testing.expectError(error.UnalignedSelectionWindow, s.window(testing.allocator, 258, 0));
+
+    // Unaligned starts, interior partial ends, and zero-length windows match bit-for-bit with clear padding.
+    const cases = [_][2]usize{
+        .{ 0, 0 },    .{ 59, 0 },  .{ 0, 59 },   .{ 64, 1 },   .{ 64, 63 },
+        .{ 59, 5 },   .{ 59, 64 }, .{ 59, 130 }, .{ 63, 194 }, .{ 128, 128 },
+        .{ 200, 57 }, .{ 256, 1 },
+    };
+    for (cases) |c| {
+        var w = try s.window(testing.allocator, c[0], c[1]);
+        defer w.deinit();
+        var want: usize = 0;
+        for (0..c[1]) |i| {
+            const active = s.isActive(c[0] + i);
+            try testing.expectEqual(active, w.isActive(i));
+            want += @intFromBool(active);
+        }
+        try testing.expectEqual(want, w.count());
+        var it = w.iterator();
+        var seen: usize = 0;
+        while (it.next()) |idx| {
+            try testing.expect(s.isActive(c[0] + idx));
+            seen += 1;
+        }
+        try testing.expectEqual(want, seen);
+    }
 }
 
 test "SelectionVector range clears and tests match the per-row reference" {

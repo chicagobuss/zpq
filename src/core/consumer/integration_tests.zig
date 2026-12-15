@@ -2641,3 +2641,237 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
     const with_num_sib: AggTarget = .{ .scalar = .{ .calls = &.{ min_call, sib_num_sum }, .accumulators = &.{} } };
     try std.testing.expect(streamByteArray(pair_in, with_num_sib, 0, 4));
 }
+
+test "filtered grouped regexp_replace over non-64-aligned dictionary-to-PLAIN pages" {
+    const testing = std.testing;
+    const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
+    const regex = @import("../expr/regex.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 240 rows: two RLE_DICTIONARY pages of 100 and 17 rows (both non-multiples of 64) followed by a 123-row PLAIN page.
+    const dict_vals = [_][]const u8{ "k0-12", "k1-34", "k2-56", "k3-78" };
+    const plain_vals = [_][]const u8{ "p0-99", "p1-88", "p2-77", "p3-66" };
+    const n_rows: usize = 240;
+
+    // Column 0: g = i % 5 (PLAIN INT64).
+    var g_body: std.ArrayList(u8) = .empty;
+    for (0..n_rows) |i| try g_body.appendSlice(a, &std.mem.toBytes(@as(i64, @intCast(i % 5))));
+    const g_page = try pageForTest(a, .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = @intCast(g_body.items.len),
+        .compressed_page_size = @intCast(g_body.items.len),
+        .crc = null,
+        .data_page_header = .{
+            .num_values = n_rows,
+            .encoding = .PLAIN,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+    }, g_body.items);
+
+    // Column 1: s (DICTIONARY_PAGE + 100-row dict page + 17-row dict page + 123-row PLAIN page).
+    var dict_body: std.ArrayList(u8) = .empty;
+    for (dict_vals) |v| {
+        try dict_body.appendSlice(a, &std.mem.toBytes(@as(u32, @intCast(v.len))));
+        try dict_body.appendSlice(a, v);
+    }
+    var s_chunk: std.ArrayList(u8) = .empty;
+    try s_chunk.appendSlice(a, try pageForTest(a, .{
+        .type = .DICTIONARY_PAGE,
+        .uncompressed_page_size = @intCast(dict_body.items.len),
+        .compressed_page_size = @intCast(dict_body.items.len),
+        .crc = null,
+        .data_page_header = null,
+        .dictionary_page_header = .{ .num_values = dict_vals.len, .encoding = .PLAIN, .is_sorted = null },
+        .data_page_header_v2 = null,
+    }, dict_body.items));
+    const s_data_offset = s_chunk.items.len;
+    for ([_][2]usize{ .{ 0, 100 }, .{ 100, 17 } }) |span| {
+        const codes = try a.alloc(u32, span[1]);
+        for (codes, 0..) |*c, i| c.* = @intCast((span[0] + i) % 4);
+        var pbody: std.ArrayList(u8) = .empty;
+        try pbody.append(a, 2);
+        try pbody.appendSlice(a, try hybrid_rle.encode(a, codes, 2));
+        try s_chunk.appendSlice(a, try pageForTest(a, .{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = @intCast(pbody.items.len),
+            .compressed_page_size = @intCast(pbody.items.len),
+            .crc = null,
+            .data_page_header = .{
+                .num_values = @intCast(span[1]),
+                .encoding = .RLE_DICTIONARY,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+            .dictionary_page_header = null,
+            .data_page_header_v2 = null,
+        }, pbody.items));
+    }
+    var plain_body: std.ArrayList(u8) = .empty;
+    for (117..n_rows) |i| {
+        const v = plain_vals[i % 4];
+        try plain_body.appendSlice(a, &std.mem.toBytes(@as(u32, @intCast(v.len))));
+        try plain_body.appendSlice(a, v);
+    }
+    try s_chunk.appendSlice(a, try pageForTest(a, .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = @intCast(plain_body.items.len),
+        .compressed_page_size = @intCast(plain_body.items.len),
+        .crc = null,
+        .data_page_header = .{
+            .num_values = 123,
+            .encoding = .PLAIN,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+    }, plain_body.items));
+
+    var file_buf: std.ArrayList(u8) = .empty;
+    const g_off: i64 = 0;
+    try file_buf.appendSlice(a, g_page);
+    const s_off: i64 = @intCast(file_buf.items.len);
+    try file_buf.appendSlice(a, s_chunk.items);
+
+    var enc_plain = [_]schema.Encoding{.PLAIN};
+    var enc_mixed = [_]schema.Encoding{ .RLE_DICTIONARY, .PLAIN };
+    var g_path = [_][]const u8{"g"};
+    var s_path = [_][]const u8{"s"};
+    var cols = [_]schema.ColumnChunk{
+        .{
+            .file_path = null,
+            .file_offset = g_off,
+            .meta_data = .{
+                .type = .INT64,
+                .encodings = .{ .items = &enc_plain, .capacity = enc_plain.len, .pointer_stability = .{} },
+                .path_in_schema = .{ .items = &g_path, .capacity = 1, .pointer_stability = .{} },
+                .codec = .UNCOMPRESSED,
+                .num_values = n_rows,
+                .total_uncompressed_size = @intCast(g_page.len),
+                .total_compressed_size = @intCast(g_page.len),
+                .data_page_offset = g_off,
+                .index_page_offset = null,
+                .dictionary_page_offset = null,
+                .statistics = null,
+            },
+        },
+        .{
+            .file_path = null,
+            .file_offset = s_off,
+            .meta_data = .{
+                .type = .BYTE_ARRAY,
+                .encodings = .{ .items = &enc_mixed, .capacity = enc_mixed.len, .pointer_stability = .{} },
+                .path_in_schema = .{ .items = &s_path, .capacity = 1, .pointer_stability = .{} },
+                .codec = .UNCOMPRESSED,
+                .num_values = n_rows,
+                .total_uncompressed_size = @intCast(s_chunk.items.len),
+                .total_compressed_size = @intCast(s_chunk.items.len),
+                .data_page_offset = s_off + @as(i64, @intCast(s_data_offset)),
+                .index_page_offset = null,
+                .dictionary_page_offset = s_off,
+                .statistics = null,
+            },
+        },
+    };
+    var elems = [_]schema.SchemaElement{ fl_test_elem, fl_test_elem, fl_test_elem };
+    elems[0].name = "schema";
+    elems[0].type = null;
+    elems[0].num_children = 2;
+    elems[1].name = "g";
+    elems[1].type = .INT64;
+    elems[1].repetition_type = .REQUIRED;
+    elems[2].name = "s";
+    elems[2].type = .BYTE_ARRAY;
+    elems[2].repetition_type = .REQUIRED;
+    var rgs = [_]schema.RowGroup{.{
+        .columns = .{ .items = &cols, .capacity = cols.len, .pointer_stability = .{} },
+        .total_byte_size = @intCast(file_buf.items.len),
+        .num_rows = n_rows,
+    }};
+    const meta: schema.FileMetaData = .{
+        .version = 1,
+        .schema = .{ .items = &elems, .capacity = elems.len, .pointer_stability = .{} },
+        .num_rows = n_rows,
+        .row_groups = .{ .items = &rgs, .capacity = 1, .pointer_stability = .{} },
+        .created_by = null,
+    };
+
+    const rep_compiled = try a.create(regex.Replace);
+    rep_compiled.* = try .compile(a, "-[0-9]+", "-#", "");
+    var s_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    var pat: expr_ast.Expr = .{ .literal = .{ .str = "-[0-9]+" } };
+    var rep: expr_ast.Expr = .{ .literal = .{ .str = "-#" } };
+    const rr_args = [_]*expr_ast.Expr{ &s_ref, &pat, &rep };
+    const keys = [_]expr_ast.Expr{.{ .call = .{ .func = .regexp_replace, .args = &rr_args, .result_type = .str, .depth = 2, .replace = rep_compiled } }};
+    const calls = [_]expr_agg.AggCall{
+        .{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 },
+        .{ .func = .min, .arg = s_ref, .where = null, .alias = "m", .result = .bytes },
+    };
+    const filter: filter_ast.Filter = .{ .int64 = .{ .col_idx = 0, .op = .Gt, .value = 0 } };
+    var table = expr_agg.GroupTable.init(testing.allocator, 1 << 20);
+    defer table.deinit();
+    var scratch = DecodeScratch.init(testing.allocator);
+    defer scratch.deinit();
+    var rg_arena = RowGroupArena.init(testing.allocator);
+    defer rg_arena.deinit();
+    var timings: Timings = .{};
+    var budget: DecodeBudget = .{ .limit = 1 << 20 };
+    var ledger: core_memory.SharedBudget = .{ .limit = 1 << 20 };
+    var charged: core_memory.Charged = .{ .child = testing.allocator, .budget = &ledger };
+
+    const kept = try scanRGForAgg(
+        testing.allocator,
+        .{
+            .rg = &rgs[0],
+            .file_index = 0,
+            .rg_index = 0,
+            .meta = &meta,
+            .src = .{ .bytes = file_buf.items, .byte_origin = 0 },
+            .filter = filter,
+            .read = &.{ true, true },
+            .consumed = &.{ false, true },
+        },
+        .prune,
+        .{ .encoded = true, .fast_levels = true },
+        .{ .grouped = .{ .calls = &calls, .keys = &keys, .table = &table, .pos_base = 0 } },
+        .{
+            .scratch = &scratch,
+            .rg_arena = &rg_arena,
+            .timings = &timings,
+            .budget = &budget,
+            .ledger = &ledger,
+            .charged = charged.allocator(),
+            .force_sliced = true,
+        },
+    );
+    try testing.expectEqual(@as(u64, 192), kept);
+    try testing.expectEqual(@as(usize, 8), table.groupCount());
+
+    // Exact expected counts per group across dict (0..117) and PLAIN (117..240) where i % 5 != 0.
+    var want_dict = [_]u64{ 0, 0, 0, 0 };
+    var want_plain = [_]u64{ 0, 0, 0, 0 };
+    for (0..n_rows) |i| if (i % 5 != 0) {
+        if (i < 117) want_dict[i % 4] += 1 else want_plain[i % 4] += 1;
+    };
+    for (0..table.groupCount()) |gi| {
+        const raw_key = table.keyAt(gi);
+        try testing.expectEqual(@as(u8, 1), raw_key[0]);
+        const key = raw_key[5..];
+        const accs = table.accumulators.items[gi * calls.len ..][0..calls.len];
+        const cnt = accs[0].count;
+        const min_s = accs[1].stringValue().?;
+        const idx = key[1] - '0';
+        if (key[0] == 'k') {
+            try testing.expectEqual(want_dict[idx], cnt);
+            try testing.expectEqualStrings(dict_vals[idx], min_s);
+        } else {
+            try testing.expectEqual(want_plain[idx], cnt);
+            try testing.expectEqualStrings(plain_vals[idx], min_s);
+        }
+    }
+}

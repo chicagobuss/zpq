@@ -1587,6 +1587,26 @@ fn filterSurvivors(
     return survivors;
 }
 
+/// Next slice length from `done` of `num_rows`: respects `cap`, keeps every borrowed byte-array slice inside one
+/// page or at most 64 rows, stays 64-aligned except where `page_cap` stops at a dictionary/PLAIN page border, and
+/// re-aligns `done` to 64 on the next slice so `survivors.window` returns to borrowing whole words.
+fn nextSliceRows(
+    readers: []const SliceReader,
+    cap: usize,
+    done: usize,
+    num_rows: usize,
+    page_cap: ?usize,
+) usize {
+    var n = @min(cap, num_rows - done);
+    if (done % 64 != 0) n = @min(n, 64 - done % 64);
+    for (readers) |*r| if (r.borrow_page and r.raw.* == .bytes) {
+        const left = r.raw.bytes.pageValuesLeft();
+        if (left < n) n = if (left >= 64) left / 64 * 64 else @min(n, 64);
+    };
+    if (page_cap) |left| n = @min(n, left);
+    return n;
+}
+
 /// Read `columns` a slice at a time and clear from `survivors` the rows the conjuncts they complete reject (the
 /// whole filter, without a gated plan). `gate`: read them at `survivors`, which earlier phases have finished.
 fn filterPhase(
@@ -1656,28 +1676,22 @@ fn filterPhase(
     defer _ = slice.reset(.retain_capacity);
     // A memory granule over the filter's own columns; it never changes which rows survive. A streamed string
     // keeps that granule inside one worker's L2, so the copied page is reused instead of the whole chunk.
-    const step: usize = @min(@as(usize, 1 << 16), stream_rows);
+    const step: usize = sliceRows(@min(@as(usize, 1 << 16), stream_rows), num_rows);
     var done: usize = 0;
     while (done < num_rows) {
         _ = slice.reset(.retain_capacity);
         const sa = slice.allocator();
-        var n = @min(step, num_rows - done);
-        for (readers.items) |*r| if (r.borrow_page and r.raw.* == .bytes) {
-            const left = r.raw.bytes.pageValuesLeft();
-            if (left > 0 and left < n) n = left;
-        };
+        const n = nextSliceRows(readers.items, step, done, num_rows, null);
         defer done += n;
         const cols = try sa.alloc(filter_eval.Batch.Column, readers.items.len);
         for (readers.items, cols) |*r, *c| c.* = try r.next(sa, n);
         const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = n, .expr_batch_rows = ws.expr_batch_rows };
         // Whole words evaluate in place, at the rows earlier phases kept. Bits past `n` are clear only at the end.
-        const in_place = survivors.alignedWindow(done, n) catch null;
-        var sel = in_place orelse try filter_selection.SelectionVector.init(sa, n);
+        var sel = try survivors.alignedWindow(done, n);
         if (gated) |g| {
             g.at = done;
             try g.narrow(which, &batch, &sel, lookup, sa);
         } else try filter_eval.evaluate(in.filter.?, &batch, &sel, lookup, sa);
-        if (in_place == null) for (0..n) |i| if (!sel.isActive(i)) survivors.set(done + i, false);
     }
     if (gated) |g| for (g.done, which) |*d, w| {
         d.* = d.* or w;
@@ -2372,13 +2386,7 @@ fn scanRGSlicedExact(
     var took: ?usize = null;
     var matched: u64 = 0;
     while (done < num_rows) {
-        var n = @min(rows_now, num_rows - done);
-        // A slice of a borrowed column lies inside one page or is at most 64 rows, so at most 64 of its values are copied.
-        // `took` doesn't count borrowed bytes: a longer slice from a page boundary could copy any number of pages.
-        for (readers.items) |*r| if (r.borrow_page and r.raw.* == .bytes) {
-            const left = r.raw.bytes.pageValuesLeft();
-            if (left < n) n = if (left >= 64) left / 64 * 64 else @min(n, 64);
-        };
+        var page_cap: ?usize = null;
         if (distinct_ci orelse rewrite_ci) |ci| {
             const at = lookup[ci] orelse return error.BadColumn;
             const reader = &readers.items[at];
@@ -2397,9 +2405,10 @@ fn scanRGSlicedExact(
                 }
                 if (rewrite_ci != null and raw.active != .rle_dict) {
                     raw.options.any_dictionary = false;
-                } else n = @min(n, raw.pageValuesLeft());
+                } else page_cap = raw.pageValuesLeft();
             }
         }
+        const n = nextSliceRows(readers.items, rows_now, done, num_rows, page_cap);
         defer done += n;
         if (on_region) ws.rg_arena.nextRowGroup() else _ = slice.reset(.retain_capacity);
         defer if (ws.ledger) |l| {
@@ -2419,7 +2428,7 @@ fn scanRGSlicedExact(
         }
         const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = n, .expr_batch_rows = ws.expr_batch_rows };
         var sel = if (payload != null)
-            try survivors.alignedWindow(done, n)
+            try survivors.window(sa, done, n)
         else
             try filter_selection.SelectionVector.init(sa, n);
         if (payload == null) if (in.filter) |f| try filter_eval.evaluate(f, &batch, &sel, lookup, sa);

@@ -463,6 +463,7 @@ test "split heap retains one owner when replacement allocations fail" {
     try std.testing.expectEqual(large.allocations, large.deallocations);
 }
 
+extern fn mi_malloc(size: usize) ?*anyopaque;
 extern fn mi_malloc_aligned(size: usize, alignment: usize) ?*anyopaque;
 extern fn mi_realloc_aligned(p: ?*anyopaque, size: usize, alignment: usize) ?*anyopaque;
 extern fn mi_usable_size(p: ?*const anyopaque) usize;
@@ -489,6 +490,59 @@ fn miRemap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: u
 
 fn miFree(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
     mi_free(memory.ptr);
+}
+
+/// BoringSSL's allocations in a musl release build, through the hooks its `crypto/mem.cc` declares weak. Without them
+/// they reach static musl's `malloc`, which is Zig's `SmpAllocator`: its lock spins without yielding, so with more
+/// threads opening connections than CPUs, one descheduled while it held the lock left the others burning their time
+/// slices, and a fan-out coordinator sent nothing for up to a second. BoringSSL's record buffers and `std.Thread`'s
+/// spawn call libc's `malloc` directly and still go there; alone, they seldom meet. mimalloc keeps pages per thread,
+/// which costs about 0.11 MB for each open connection (measured to 192). The hooks replace BoringSSL's own wiping of
+/// freed blocks, so `free` wipes keys and plaintext.
+const tls_heap = struct {
+    fn alloc(size: usize) callconv(.c) ?*anyopaque {
+        return mi_malloc(size);
+    }
+
+    fn free(block: *anyopaque) callconv(.c) void {
+        std.crypto.secureZero(u8, @as([*]u8, @ptrCast(block))[0..mi_usable_size(block)]);
+        mi_free(block);
+    }
+
+    fn usableSize(block: *anyopaque) callconv(.c) usize {
+        return mi_usable_size(block);
+    }
+};
+comptime {
+    if (use_mimalloc) {
+        @export(&tls_heap.alloc, .{ .name = "OPENSSL_memory_alloc" });
+        @export(&tls_heap.free, .{ .name = "OPENSSL_memory_free" });
+        @export(&tls_heap.usableSize, .{ .name = "OPENSSL_memory_get_size" });
+    }
+}
+
+test "BoringSSL allocates from mimalloc in a musl release build, and a freed block is wiped" {
+    if (comptime !use_mimalloc) return;
+    const boringssl = struct {
+        extern fn OPENSSL_malloc(size: usize) ?*anyopaque;
+        extern fn OPENSSL_realloc(block: ?*anyopaque, size: usize) ?*anyopaque;
+        extern fn OPENSSL_free(block: ?*anyopaque) void;
+    };
+    const size = 200;
+    const first: [*]u8 = @ptrCast(boringssl.OPENSSL_malloc(size).?);
+    try std.testing.expect(mi_is_in_heap_region(first));
+    @memset(first[0..size], 0xa5);
+    const grown: [*]u8 = @ptrCast(boringssl.OPENSSL_realloc(first, 64 * size).?);
+    defer boringssl.OPENSSL_free(grown);
+    try std.testing.expect(std.mem.allEqual(u8, grown[0..size], 0xa5));
+    // `realloc` freed `first`. mimalloc hands the block out again, its first words since used by its free list.
+    var blocks: [4096]?*anyopaque = @splat(null);
+    defer for (blocks) |block| if (block) |b| boringssl.OPENSSL_free(b);
+    for (&blocks) |*block| {
+        block.* = boringssl.OPENSSL_malloc(size);
+        if (block.* == @as(?*anyopaque, first)) break;
+    } else return error.BlockNotReused;
+    try std.testing.expect(std.mem.allEqual(u8, first[2 * @sizeOf(usize) .. size], 0));
 }
 
 fn ownHeap(mode: @TypeOf(builtin.mode), abi: std.Target.Abi, link_libc: bool, single_threaded: bool) bool {

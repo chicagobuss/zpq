@@ -196,24 +196,15 @@ pub const ChunkFold = struct {
         // A refused dictionary product may leave one key coded and another PLAIN. The ordinary key
         // resolver reads value lanes, so materialize before crossing that fallback boundary.
         for (own.items) |*col| col.* = try agg_coded.materialize(scratch, col.*);
-        const key_cols = try scratch.alloc(filter_eval.Batch.Column, f.keys.len);
-        const keyed = batch.restrictedTo(sel);
-        for (f.keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(scratch, &keyed, lookup, k);
-        const ids = try scratch.alloc(u32, num_rows);
-        @memset(ids, 0);
-        var resolver = expr_agg.GroupKeyResolver.init(key_cols);
-        defer resolver.deinit(scratch);
-        try foldGroupedBatch(
+        try foldGroupedRows(
             scratch,
             f.gpa,
-            &resolver,
             f.table,
             f.calls,
-            key_cols,
+            f.keys,
             &batch,
             lookup,
             sel,
-            ids,
             first_pos,
             f.context,
             f.may_gather,
@@ -221,6 +212,31 @@ pub const ChunkFold = struct {
         return false;
     }
 };
+
+/// `foldGroupedBatch` over `batch`'s values: the keys evaluated, and resolved by a resolver of this batch alone, whose
+/// memo points into `arena`.
+fn foldGroupedRows(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    table: *expr_agg.GroupTable,
+    calls: []const expr_agg.AggCall,
+    keys: []const expr_ast.Expr,
+    batch: *const filter_eval.Batch,
+    lookup: []const ?usize,
+    sel: *filter_selection.SelectionVector,
+    pos: u64,
+    ctx: expr_agg.FoldContext,
+    may_gather: bool,
+) !void {
+    const key_cols = try arena.alloc(filter_eval.Batch.Column, keys.len);
+    const keyed = batch.restrictedTo(sel);
+    for (keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(arena, &keyed, lookup, k);
+    const ids = try arena.alloc(u32, batch.num_rows);
+    @memset(ids, 0);
+    var resolver = expr_agg.GroupKeyResolver.init(key_cols);
+    defer resolver.deinit(arena);
+    try foldGroupedBatch(arena, gpa, &resolver, table, calls, key_cols, batch, lookup, sel, ids, pos, ctx, may_gather);
+}
 
 /// Group keys and aggregates over the rows `sel` kept. A sparse selection is gathered first, so `resolveBatch`
 /// walks survivors and each group's first row stays the original ordinal (`pos + ordinals[i]`). A sketch clears
@@ -244,7 +260,7 @@ pub fn foldGroupedBatch(
 ) !void {
     path_registry.note(.hash_group_by);
     const kept = sel.count();
-    if (may_gather and table.sketch == null and kept != 0 and kept != sel.len and sel.len <= std.math.maxInt(u32)) {
+    if (may_gather and table.sketch == null and kept != sel.len and sel.len <= std.math.maxInt(u32)) {
         if (try gatherUnder(arena, batch.cols, key_cols, sel, kept)) |g| {
             try resolver.resolveBatch(arena, table, g.key_cols, calls, pos, &g.sel, ids, g.ordinals);
             if (!table.countOnly()) for (calls, 0..) |_, i| {
@@ -559,15 +575,8 @@ fn foldGroupedWindows(
         }
         const win_cols = try wa.alloc(filter_eval.Batch.Column, cols.len);
         for (cols, win_cols) |c, *o| o.* = sliceColumn(c, off, n);
-        var win: filter_eval.Batch = .{ .cols = win_cols, .num_rows = n };
-        const key_cols = try wa.alloc(filter_eval.Batch.Column, g.keys.len);
-        const keyed = win.restrictedTo(&win_sel);
-        for (g.keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(wa, &keyed, lookup, k);
-        const ids = try wa.alloc(u32, n);
-        @memset(ids, 0);
-        var resolver = expr_agg.GroupKeyResolver.init(key_cols);
-        defer resolver.deinit(wa);
-        try foldGroupedBatch(wa, gpa, &resolver, g.table, g.calls, key_cols, &win, lookup, &win_sel, ids, pos, ctx, true);
+        const win: filter_eval.Batch = .{ .cols = win_cols, .num_rows = n };
+        try foldGroupedRows(wa, gpa, g.table, g.calls, g.keys, &win, lookup, &win_sel, pos, ctx, true);
         try part.pump(local, g.table, @intCast(win_sel.count()));
         off += n;
     }
@@ -1424,7 +1433,6 @@ fn scanRGForAggImpl(
                 .batch = &batch,
                 .lookup = lookup,
                 .sel = &sel,
-                .batch_rows = batch_rows,
                 .selected = selected,
                 .t_eval_end = t_eval_end,
                 .prof = prof,
@@ -1507,7 +1515,6 @@ const WholeGrouped = struct {
     batch: *const filter_eval.Batch,
     lookup: []?usize,
     sel: *filter_selection.SelectionVector,
-    batch_rows: usize,
     selected: usize,
     t_eval_end: i64,
     prof: ?*profile.Thread,
@@ -1524,7 +1531,6 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
     const batch = c.batch.*;
     const lookup = c.lookup;
     const sel = c.sel;
-    const batch_rows = c.batch_rows;
     const selected = c.selected;
     const t_eval_end = c.t_eval_end;
     const prof = c.prof;
@@ -1581,63 +1587,10 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
     }
     // The row path reads values: gather any column decoded as codes only, but not one only the outer filter
     // read, which it has evaluated already.
-    ws.timings.paths.mark(.hash_group_by);
     for (lookup, 0..) |at, ci| if (at) |pos| if (ci < in.consumed.len and in.consumed[ci]) {
         batch_cols.items[pos] = try agg_coded.materialize(ra, batch_cols.items[pos]);
     };
-    var key_cols = try ra.alloc(filter_eval.Batch.Column, g.keys.len);
-    for (g.keys, 0..) |key_expr, idx| {
-        key_cols[idx] = try expr_eval.evalGroupKeyExpr(ra, &batch.restrictedTo(sel), lookup, key_expr);
-    }
-
-    const group_id_arr = try ra.alloc(u32, batch_rows);
-    @memset(group_id_arr, 0);
-
-    // Never cached across row groups: the resolver's memo holds pointers into `ra`.
-    var key_resolver = expr_agg.GroupKeyResolver.init(key_cols);
-    defer key_resolver.deinit(ra);
-
-    const sparse = g.table.sketch == null and sel.count() != sel.len and
-        sel.len <= std.math.maxInt(u32);
-    if (sparse) if (try gatherUnder(ra, batch.cols, key_cols, sel, sel.count())) |gathered| {
-        try key_resolver.resolveBatch(
-            ra,
-            g.table,
-            gathered.key_cols,
-            g.calls,
-            g.pos_base,
-            &gathered.sel,
-            group_id_arr,
-            gathered.ordinals,
-        );
-        if (!g.table.countOnly()) for (g.calls, 0..) |_, i| {
-            try expr_agg.updateTableGroupedWithContext(
-                ra,
-                gpa,
-                g.table,
-                group_id_arr,
-                i,
-                g.calls,
-                &gathered.batch,
-                lookup,
-                &gathered.sel,
-                ws.fold_context,
-            );
-        };
-    } else {
-        try key_resolver.resolveBatch(ra, g.table, key_cols, g.calls, g.pos_base, sel, group_id_arr, null);
-        try expr_agg.sinkSketchRows(g.table, group_id_arr, sel);
-        if (!g.table.countOnly()) for (g.calls, 0..) |_, i| {
-            try expr_agg.updateTableGroupedWithContext(ra, gpa, g.table, group_id_arr, i, g.calls, &batch, lookup, sel, ws.fold_context);
-        };
-    } else {
-        try key_resolver.resolveBatch(ra, g.table, key_cols, g.calls, g.pos_base, sel, group_id_arr, null);
-        try expr_agg.sinkSketchRows(g.table, group_id_arr, sel);
-        // A sketch's count pass has read no aggregate's columns, and has no group to fold into.
-        if (!g.table.countOnly()) for (g.calls, 0..) |_, i| {
-            try expr_agg.updateTableGroupedWithContext(ra, gpa, g.table, group_id_arr, i, g.calls, &batch, lookup, sel, ws.fold_context);
-        };
-    }
+    try foldGroupedRows(ra, gpa, g.table, g.calls, g.keys, &batch, lookup, sel, g.pos_base, ws.fold_context, true);
     // A partitioned table folded in windows and returned above.
     return false;
 }

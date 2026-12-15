@@ -405,14 +405,19 @@ pub fn schemaMismatch(
         if (i == 0) continue;
         if (!std.ascii.eqlIgnoreCase(a.name, b.name)) return i;
         if (match == .values) continue;
-        const ka = decimal.kindFromSchema(a);
-        const kb = decimal.kindFromSchema(b);
-        if ((ka == null) != (kb == null)) return i;
-        if (ka) |x| if (x.scale != kb.?.scale or x.precision != kb.?.precision) return i;
-        if (a.type != b.type or a.repetition_type != b.repetition_type) return i;
-        if (a.type_length != b.type_length or !a.sameAnnotation(b)) return i;
+        if (!sameDeclaration(a, b)) return i;
     }
     return null;
+}
+
+/// Whether `a` and `b` agree on everything but their names and children.
+pub fn sameDeclaration(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
+    const ka = decimal.kindFromSchema(a);
+    const kb = decimal.kindFromSchema(b);
+    if ((ka == null) != (kb == null)) return false;
+    if (ka) |x| if (x.scale != kb.?.scale or x.precision != kb.?.precision) return false;
+    if (a.type != b.type or a.repetition_type != b.repetition_type) return false;
+    return a.type_length == b.type_length and a.sameAnnotation(b);
 }
 
 /// A digest of `elements` as `schemaMismatch(.., .values)` compares them, so that two inputs' fingerprints are equal

@@ -2067,7 +2067,7 @@ const GatherTask = struct {
         const rg = &meta.row_groups.items[g.rg];
         const src: consumer.RGSrc = .{ .bytes = t.inputs[g.file].bytes, .byte_origin = 0 };
         const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
-        const max_def = meta.getColumnLevels(cm.path_in_schema.items).max_def;
+        const max_def = meta.settledLevels(cm.path_in_schema.items).max_def;
         var late = std.heap.ArenaAllocator.init(dg);
         defer late.deinit();
         const col = try consumer.decodeOutputChunk(late.allocator(), rg, meta, src, ci, t.buf, t.options);

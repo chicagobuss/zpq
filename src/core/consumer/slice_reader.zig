@@ -21,6 +21,7 @@ const DecodeScratch = column_mod.DecodeScratch;
 const SliceScratch = @import("../parquet/page.zig").SliceScratch;
 const flbaWidth = @import("column.zig").flbaWidth;
 const widen = @import("column.zig").widen;
+const liftLevels = @import("column.zig").liftLevels;
 const valuesCol = @import("column.zig").valuesCol;
 const codedCol = @import("column.zig").codedCol;
 const chunkDictionary = @import("column.zig").chunkDictionary;
@@ -375,15 +376,26 @@ pub const SliceReader = struct {
 
     pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !filter_eval.Batch.Column {
         const col = try self.nextStored(a, n_want);
-        return if (self.wide) |w| self.widened(a, col, w) else col;
+        const w = self.wide orelse return col;
+        const wide = if (w.converts()) try self.widened(a, col, w) else col;
+        switch (wide) {
+            inline else => |c, tag| return @unionInit(
+                filter_eval.Batch.Column,
+                @tagName(tag),
+                try liftLevels(a, c, w.lift),
+            ),
+        }
     }
 
     fn widened(
         self: *SliceReader,
         a: std.mem.Allocator,
         col: filter_eval.Batch.Column,
-        w: schema.FileMetaData.Widened,
+        widening: schema.FileMetaData.Widened,
     ) !filter_eval.Batch.Column {
+        var w = widening;
+        w.lift = null;
+        if (w.from.isNullType()) return widen(a, col, w);
         switch (col) {
             inline .i32, .i64, .f32, .f64 => |c, tag| {
                 if (c.dict.len == 0) return widen(a, col, w);
@@ -398,7 +410,7 @@ pub const SliceReader = struct {
                 rows.dict_unscaled = null;
                 var out = try widen(a, @unionInit(filter_eval.Batch.Column, @tagName(tag), rows), w);
                 switch (out) {
-                    inline .i64, .f64 => |*o, lane| {
+                    inline .i64, .f32, .f64 => |*o, lane| {
                         const entries = @field(self.wide_dict.?, @tagName(lane));
                         // A chunk has one dictionary, whichever slice asked for it first.
                         invariant.assert(entries.dict.len == c.dict.len);

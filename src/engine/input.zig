@@ -497,21 +497,34 @@ const RemoteInputs = struct {
     membership_stats: *membership.Stats,
     footer_resident_peak: *u64,
 
-    /// The S3 inputs' footers with each column at the type all the query's inputs settle on: the query binds and
-    /// prunes by it, and reads only what was planned here.
-    fn settledMetas(self: *const RemoteInputs, specs: []const FetchSpec) ![]schema.FileMetaData {
+    /// Footers with each column at the type all the query's inputs settle on: the query binds and prunes by it, and
+    /// reads only what was planned here.
+    const Settled = struct {
+        /// The S3 inputs', in the order of their specs.
+        remote: []schema.FileMetaData,
+        /// Every input's, in the order given: what the scan decides by, so the fetch has to decide by it too.
+        all: []schema.FileMetaData,
+    };
+
+    fn settledMetas(self: *const RemoteInputs, specs: []const FetchSpec) !Settled {
         const out = try self.arena.alloc(schema.FileMetaData, specs.len);
         for (specs, out) |sp, *m| m.* = sp.meta;
-        if (self.paths.len < 2) return out;
+        if (self.paths.len < 2) return .{ .remote = out, .all = out };
         const all = try self.arena.alloc(schema.FileMetaData, self.paths.len);
-        for (self.inputs, all, self.mmaps) |in, *m, mapped| if (mapped != null) {
-            // A footer that does not parse is reported where the scan parses it.
-            m.* = scan.scan_footers.parseFooter(self.arena, in.bytes) catch return out;
+        for (self.inputs, all, self.mmaps, 0..) |in, *m, mapped, i| if (mapped != null) {
+            // A footer that does not parse is reported where the scan parses it: here it has no rows to plan for.
+            m.* = scan.scan_footers.parseFooter(self.arena, in.bytes) catch empty: {
+                var e = specs[0].meta;
+                e.row_groups = .empty;
+                e.num_rows = 0;
+                break :empty e;
+            };
+            if (self.args.row_groups) |r| try restrictRowGroups(self.arena, m, r[i], self.args.diag, self.paths[i]);
         };
         for (self.s3_indices.items, out) |idx, m| all[idx] = m;
-        const settled = try column_types.settle(self.arena, all);
+        const settled = try self.arena.dupe(schema.FileMetaData, try column_types.settle(self.arena, all));
         for (self.s3_indices.items, out) |idx, *m| m.* = settled[idx];
-        return out;
+        return .{ .remote = out, .all = settled };
     }
 
     fn open(self: *const RemoteInputs) !?OpenedInputs {
@@ -671,9 +684,13 @@ const RemoteInputs = struct {
         if (self.args.row_groups) |ranges| for (self.s3_indices.items, specs) |idx, *sp| {
             try restrictRowGroups(self.arena, &sp.meta, ranges[idx], self.args.diag, self.paths[idx]);
         };
-        const metas_for_plan = try self.settledMetas(specs);
+        const settled = try self.settledMetas(specs);
+        const metas_for_plan = settled.remote;
         // Fetch planning binds the same virtual columns as the scan, without changing cached raw footers.
-        if (self.args.join) |j| for (metas_for_plan) |*m| try j.extend(self.arena, m);
+        if (self.args.join) |j| {
+            for (metas_for_plan) |*m| try j.extend(self.arena, m);
+            if (settled.all.ptr != metas_for_plan.ptr) for (settled.all) |*m| try j.extend(self.arena, m);
+        }
 
         // Bloom filters first: what they prove lands on the footers' chunks, so the plan below and the scan workers
         // after it prune the same row groups.
@@ -700,7 +717,7 @@ const RemoteInputs = struct {
         var n_merged: usize = 0;
         var n_rgs: usize = 0;
         var n_rgs_pruned: usize = 0;
-        const plan = try planRanges(self.arena, self.args, metas_for_plan);
+        const plan = try planRanges(self.arena, self.args, settled.all);
         // Bloom has already copied what it needed. Keep only suffix bytes a planned range still overlaps.
         for (specs) |*sp| trimRetainedSuffix(self.ctx.gpa, sp, plan, &account);
 
@@ -729,8 +746,9 @@ const RemoteInputs = struct {
             const rg_first = try self.arena.alloc(usize, sp.meta.row_groups.items.len + 1);
             for (sp.meta.row_groups.items, 0..) |*rg, ri| {
                 rg_first[ri] = ranges.items.len;
-                const cols = plan.rowGroupColumns(rg, &sp.meta) orelse continue;
-                try appendRgFetchRanges(self.arena, &ranges, rg, cols, plan.carriedFilters(rg, &sp.meta), sp.total_size);
+                const cols = plan.rowGroupColumns(sp.file_index, ri) orelse continue;
+                const carry = plan.carriedFilters(sp.file_index, ri);
+                try appendRgFetchRanges(self.arena, &ranges, rg, cols, carry, sp.total_size);
             }
             rg_first[sp.meta.row_groups.items.len] = ranges.items.len;
             const gap_cap = coalescer.s3CoalesceGap(sp.rtt_ns, s3.connectionBytesPerS(self.ctx.env));
@@ -971,7 +989,7 @@ const RemoteFilePlan = struct {
         const rg_first = try self.builder.arena.alloc(usize, meta.row_groups.items.len + 1);
         for (meta.row_groups.items, sp.rg_columns, 0..) |*rg, *rg_cols, ri| {
             rg_first[ri] = ranges.items.len;
-            rg_cols.* = self.plan.rowGroupColumns(rg, meta);
+            rg_cols.* = self.plan.rowGroupColumns(sp.file_index, ri);
             self.n_rgs.* += 1;
             const cols = rg_cols.* orelse {
                 self.n_rgs_pruned.* += 1;
@@ -981,7 +999,8 @@ const RemoteFilePlan = struct {
             // compact buffer covers it and offset rebasing can find it. Bytes at or past tail_start are
             // satisfied by copying from the tail below (no re-fetch); only the sub-tail_start portion becomes
             // a fetch job.
-            try appendRgFetchRanges(self.builder.arena, &ranges, rg, cols, self.plan.carriedFilters(rg, meta), sp.total_size);
+            const carry = self.plan.carriedFilters(sp.file_index, ri);
+            try appendRgFetchRanges(self.builder.arena, &ranges, rg, cols, carry, sp.total_size);
             for (cols, 0..) |needed, ci| {
                 if (!needed or !self.plan.isFilterCol(ci)) continue;
                 const cm = rg.columnMeta(ci) orelse continue;
@@ -1226,12 +1245,12 @@ pub fn planLocalReads(
     var total: u64 = 0;
     var largest: u64 = 0;
     var exact = true;
-    for (files, metas, opened.mmaps) |*file, *meta, m_opt| {
+    for (files, metas, opened.mmaps, 0..) |*file, *meta, m_opt, fi| {
         const file_size: u64 = if (m_opt) |m| m.bytes.len else 0;
         total += file_size;
         const per_rg = try arena.alloc(?[]local_reader.Range, meta.row_groups.items.len);
-        for (meta.row_groups.items, per_rg) |*rg, *rgs| {
-            const cols = plan.rowGroupColumns(rg, meta) orelse {
+        for (meta.row_groups.items, per_rg, 0..) |*rg, *rgs, ri| {
+            const cols = plan.rowGroupColumns(fi, ri) orelse {
                 rgs.* = null;
                 continue;
             };
@@ -1240,7 +1259,7 @@ pub fn planLocalReads(
             defer largest = @max(largest, rg_bytes);
             // A write may copy this row group (`carry`): exactly the bytes the copy reads must be planned, since the
             // reader's buffer holds zeros everywhere else.
-            const carry = plan.carriedFilters(rg, meta);
+            const carry = plan.carriedFilters(fi, ri);
             // Every leaf kept, the copy may take the row group's bounding span whole, gaps between chunks included
             // (`copyRG`, `fastpath.rowGroupByteRange`); a span that does not resolve fails that copy either way.
             const span: ?fastpath.ByteRange = if (carry != null and allSet(cols, rg.columns.items.len))

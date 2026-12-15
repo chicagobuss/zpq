@@ -7,6 +7,7 @@ const decimal_mod = @import("../parquet/decimal.zig");
 const SliceScratch = @import("../parquet/page.zig").SliceScratch;
 const thrift = @import("../thrift.zig");
 const metadata = @import("../parquet/metadata.zig");
+const column_types = @import("../parquet/column_types.zig");
 const std = @import("std");
 const schema = @import("../schema.zig");
 const filter_ast = @import("../filter/ast.zig");
@@ -723,7 +724,7 @@ fn wholeFloatTreeBytes(e: expr_ast.Expr) usize {
 /// IDs share the stable L2 worker budget; pages/dictionaries use the decoder's separate bounded buffers.
 pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !usize {
     // These sizes are the stored types', which a settled column's values outgrow as they widen.
-    if (in.meta.stored != null) return 0;
+    if (column_types.converted(in.meta, in.read)) return 0;
     const join = join_lookup.inFilter(in.filter);
     if (exactTileTarget(in, target)) return if (join) 0 else exactTileRows(in, target);
     var computed = false;

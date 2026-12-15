@@ -242,7 +242,7 @@ fn buildFilter(
             cm.codec,
             levels,
             n,
-            flbaWidth(meta.getColumnSchema(cm.path_in_schema.items)),
+            flbaWidth(meta.storedSchema(cm.path_in_schema.items)),
         ) },
         else => return null,
     };

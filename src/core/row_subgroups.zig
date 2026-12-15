@@ -117,7 +117,7 @@ pub const Group = struct {
                     };
                     var r = column.ColumnChunkReader(T).initWithOptions(chunk, cm.codec, levels, a, options, null);
                     if (T == []const u8) r.type_length = if (tag == .INT96) 12 else if (tag == .FIXED_LEN_BYTE_ARRAY)
-                        columnWidth(meta.getColumnSchema(cm.path_in_schema.items))
+                        columnWidth(meta.storedSchema(cm.path_in_schema.items))
                     else
                         0;
                     if (!try r.seekAndInstallDictionaryPage(col.dictionary_offset.?, col.chunk_offset)) return null;

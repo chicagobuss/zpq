@@ -1085,7 +1085,7 @@ pub fn prunePage(
             if (col >= col_indexes.len or col >= rg.columns.items.len) return .unknown;
             const ci = col_indexes[col] orelse return .unknown;
             const cm = rg.columns.items[col].meta_data orelse return .unknown;
-            const elem = if (file_meta) |fm| fm.getColumnSchema(cm.path_in_schema.items) else null;
+            const elem = if (file_meta) |fm| fm.storedSchema(cm.path_in_schema.items) else null;
             const writer = if (file_meta) |fm| fm.created_by else null;
             if (!statistics.pageWriterUsable(&ci, page_idx, cm, elem, writer)) return .unknown;
         },

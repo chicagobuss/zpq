@@ -846,10 +846,6 @@ fn runPrintSinkOver(
     if (metas.len == 0) return .{};
     const meta0 = &metas[0];
 
-    for (metas[1..]) |*m| {
-        if (metadata.schemaMismatch(meta0.schema.items, m.schema.items, .exact) != null) return error.SchemaMismatch;
-    }
-
     const tree0 = try schema_tree.SchemaTree.build(arena, meta0.schema.items);
 
     var projection_args = args;
@@ -857,6 +853,8 @@ fn runPrintSinkOver(
     var proj = try planProjection(arena, projection_args, meta0);
     const filter_opt = proj.filter;
     const output_specs = proj.output_specs;
+    var parting: ?column_types.Parting = null;
+    try column_types.refuseRows(metas, proj.fetch, opened.inputs, args.diag, &parting);
     if (limit != 0) _ = try loadLocalMembership(arena, opened, metas, filter_opt, args.scan_all, true);
     parse_span.end(.parse_query, profile.args(.{}));
     if (args.profiler) |p| p.setColumnsFromMeta(meta0);

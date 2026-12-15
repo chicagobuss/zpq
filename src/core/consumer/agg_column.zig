@@ -24,6 +24,7 @@ pub fn decodeAggColumnCoded(
     scratch: *DecodeScratch,
 ) !?filter_eval.Batch.Column {
     if (meta.widened(cm.path_in_schema.items)) |w| {
+        if (w.from.isNullType()) return null;
         const own = meta.asStored();
         const col = (try decodeAggColumnCoded(ra, chunk, cm, &own, decode_options, scratch)) orelse return null;
         return try widen(ra, col, w);
@@ -130,6 +131,7 @@ pub fn decodeAggColumnHist(
     firsts: bool,
 ) !?filter_eval.Batch.Column {
     if (meta.widened(cm.path_in_schema.items)) |w| {
+        if (w.from.isNullType()) return null;
         const own = meta.asStored();
         const col = (try decodeAggColumnHist(ra, chunk, cm, &own, decode_options, scratch, num_rows, firsts)) orelse
             return null;

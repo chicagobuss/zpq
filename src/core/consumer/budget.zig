@@ -77,6 +77,10 @@ pub fn decodeEstimate(in: AggRowGroup, cols: []const bool, calls: []const expr_a
             .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => 24, // slice, or a decimal's f64 view and i128
         };
         total +|= n *| lane;
+        // A chunk of another type is decoded beside the settled lane it converts to.
+        if (in.meta.widened(cm.path_in_schema.items)) |w| if (w.converts()) {
+            total +|= n *| 24;
+        };
         if (cm.type == .BYTE_ARRAY or cm.type == .FIXED_LEN_BYTE_ARRAY) {
             total +|= @intCast(@max(0, cm.total_uncompressed_size));
         }

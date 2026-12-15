@@ -43,7 +43,8 @@ pub fn chunkStats(
     if (col_idx >= rg.columns.items.len) return .{};
     const cm = rg.columns.items[col_idx].meta_data orelse return .{};
     const stats = cm.statistics orelse return .{};
-    const elem = if (file_meta) |fm| fm.getColumnSchema(cm.path_in_schema.items) else null;
+    // Vetted as the file declares them, whatever type the query reads the column at.
+    const elem = if (file_meta) |fm| fm.storedSchema(cm.path_in_schema.items) else null;
     const raw = rawBounds(stats);
     const created_by = if (file_meta) |fm| fm.created_by else null;
     if (!writer_statistics.usable(
@@ -226,7 +227,7 @@ pub fn boundsReadable(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*c
         if (co.items[col_idx] != schema.COLUMN_ORDER_TYPE_DEFINED and !total) return false;
     }
     // The query compares by the type the files were settled at, not the one these bounds are written in.
-    if (fm.widened(cm.path_in_schema.items) != null) return false;
+    if (fm.widened(cm.path_in_schema.items)) |w| if (w.converts()) return false;
     const e = elem orelse return true;
     if (e.logical_type) |lt| if (lt == .UNKNOWN) return false;
     if (e.converted_type) |ct| if (ct == .INTERVAL) return false;

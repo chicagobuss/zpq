@@ -205,7 +205,7 @@ pub fn initOutputAggregator(
     }
     // A named passthrough is its leaf renamed and flat (`OutputCol.Passthrough`).
     for (output_specs, schemas, paths) |spec, *elem, *path| if (spec == .passthrough) if (spec.passthrough.name) |name| {
-        renameLeaf(elem, name, meta.getColumnLevels(path.*).max_def);
+        renameLeaf(elem, name, meta.settledLevels(path.*).max_def);
         const one = try arena.alloc([]const u8, 1);
         one[0] = name;
         path.* = one;

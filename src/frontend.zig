@@ -897,15 +897,21 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
         });
         return;
     };
-    if (err == error.IntegerNotDouble) if (at.value) |value| {
-        diagnosticPrint("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n" ++
+    if (at.value) |value| {
+        const why: ?[]const u8 = if (err == error.IntegerNotDouble)
             "  and a DOUBLE cannot hold it exactly;\n" ++
-            "  its files store integers and DOUBLEs, which one query reads as DOUBLE: read each file in its own\n" ++
-            "  SELECT, CAST the column to one type, and combine them with UNION ALL (IntegerNotDouble)\n", .{
-            at.column.get(), value, at.input, at.row_group,
+                "  its files store integers and DOUBLEs, which one query reads as DOUBLE: read each file in its own\n "
+        else if (err == error.IntegerNotBigint)
+            "  which is past the BIGINT maximum;\n" ++
+                "  its files store signed integers and UBIGINTs, which one query reads as BIGINT: read each file\n" ++
+                "  in its own"
+        else
+            null;
+        if (why) |text| return diagnosticPrint("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n{s}" ++
+            " SELECT, CAST the column to one type, and combine them with UNION ALL ({s})\n", .{
+            at.column.get(), value, at.input, at.row_group, text, @errorName(err),
         });
-        return;
-    };
+    }
     diagnosticPrint("zpq query: cannot decode input file {s}\n  row group {d}, column `{s}`{s}:\n  {s} ({s})\n", .{
         at.input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
     });
@@ -936,6 +942,7 @@ fn decodeCause(err: anyerror) []const u8 {
         .{ "InvalidColumnOffsets", "the chunk's offsets lie outside the file" },
         .{ "ColumnMetaMissing", "the chunk has no column metadata" },
         .{ "IntegerNotDouble", "an integer that its column's type, DOUBLE, cannot hold exactly" },
+        .{ "IntegerNotBigint", "an integer past the maximum of its column's type, BIGINT" },
     };
     for (causes) |c| if (std.mem.eql(u8, c[0], @errorName(err))) return c[1];
     return "the chunk cannot be read";
@@ -1045,8 +1052,6 @@ fn printDetail(diag: *const Diag) void {
                 .time_units => ": one query cannot read both as one type;\n  query the files separately",
                 .over_bigint => ": they read together as BIGINT, and the UBIGINT holds a value over its maximum;\n" ++
                     "  query the files separately",
-                .no_statistics => ": they read together as BIGINT, and no statistics show the UBIGINT values fit;\n" ++
-                    "  write that file with statistics, or query the files separately",
                 .fanout => ": fan-out workers cannot merge their answers;\n  run the query without fan-out",
             }});
         },

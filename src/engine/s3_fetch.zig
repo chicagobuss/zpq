@@ -207,31 +207,41 @@ pub const READ_CONCURRENCY: usize = s3.S3_FIRST_WAVE;
 pub const PAR1: [4]u8 = .{ 'P', 'A', 'R', '1' };
 
 /// What the S3 planner fetches from each row group.
-pub const RangePlan = union(enum) {
-    /// Aggregates and GROUP BY: the very plan the scan workers follow, made from the same footers, so a chunk left
-    /// unfetched is one no worker reads.
-    aggregate: agg_plan.Plan,
-    /// Write and print evaluate the filter in every row group they keep, so a kept row group needs all of `columns`.
-    /// `carry`: the columns whose Bloom filters a write's byte copy keeps; null when no row group is copied.
-    projection: struct {
-        filter: ?filter_ast.Filter,
-        columns: []const bool,
-        carry: ?[]const bool = null,
-        /// Leaves the filter reads. Empty when there is no filter.
-        filter_cols: []const bool = &.{},
-    },
+pub const RangePlan = struct {
+    /// The footers the query was bound to, one per input. Row groups are named by their place in them, so that none
+    /// is judged by a footer of other types than the filter's (`column_types.settle`).
+    files: []const schema.FileMetaData,
+    reads: Reads,
+
+    const Reads = union(enum) {
+        /// Aggregates and GROUP BY: the very plan the scan workers follow, made from the same footers, so a chunk left
+        /// unfetched is one no worker reads.
+        aggregate: agg_plan.Plan,
+        /// Write and print evaluate the filter in every row group they keep, so a kept row group needs all of
+        /// `columns`. `carry`: the columns whose Bloom filters a write's byte copy keeps; null when no row group is
+        /// copied.
+        projection: struct {
+            filter: ?filter_ast.Filter,
+            columns: []const bool,
+            carry: ?[]const bool = null,
+            /// Leaves the filter reads. Empty when there is no filter.
+            filter_cols: []const bool = &.{},
+        },
+    };
 
     /// Every column some row group may fetch.
     pub fn columns(self: *const RangePlan) []const bool {
-        return switch (self.*) {
+        return switch (self.reads) {
             .aggregate => |*p| p.columns.read,
             .projection => |p| p.columns,
         };
     }
 
-    /// The columns to fetch from `rg`, or null when statistics prune it.
-    pub fn rowGroupColumns(self: *const RangePlan, rg: *const schema.RowGroup, meta: *const schema.FileMetaData) ?[]const bool {
-        switch (self.*) {
+    /// The columns to fetch from row group `ri` of input `file`, or null when statistics prune it.
+    pub fn rowGroupColumns(self: *const RangePlan, file: usize, ri: usize) ?[]const bool {
+        const meta = &self.files[file];
+        const rg = &meta.row_groups.items[ri];
+        switch (self.reads) {
             .aggregate => |*p| {
                 const decision = p.decide(rg, meta);
                 return if (decision == .skip) null else p.columns.forRowGroup(decision);
@@ -243,14 +253,12 @@ pub const RangePlan = union(enum) {
         }
     }
 
-    /// The columns of `rg` whose Bloom filters the output will carry, or null: a write copies a row group only when
-    /// there is no filter or statistics prove every row passes it (the same rule `runWrite` applies).
-    pub fn carriedFilters(
-        self: *const RangePlan,
-        rg: *const schema.RowGroup,
-        meta: *const schema.FileMetaData,
-    ) ?[]const bool {
-        const p = switch (self.*) {
+    /// The columns of that row group whose Bloom filters the output will carry, or null: a write copies a row group
+    /// only when there is no filter or statistics prove every row passes it (the same rule `runWrite` applies).
+    pub fn carriedFilters(self: *const RangePlan, file: usize, ri: usize) ?[]const bool {
+        const meta = &self.files[file];
+        const rg = &meta.row_groups.items[ri];
+        const p = switch (self.reads) {
             .aggregate => return null,
             .projection => |p| p,
         };
@@ -260,7 +268,7 @@ pub const RangePlan = union(enum) {
     }
 
     pub fn isFilterCol(self: *const RangePlan, ci: usize) bool {
-        const mask = switch (self.*) {
+        const mask = switch (self.reads) {
             .aggregate => |*p| p.filter_cols,
             .projection => |p| p.filter_cols,
         };
@@ -268,16 +276,18 @@ pub const RangePlan = union(enum) {
     }
 };
 
-/// Plan the S3 fetch from whatever args are set. `metas` are the S3 inputs' footers, parsed against the same schema.
-/// Plan the S3 fetch from whatever args are set. `metas` are the S3 inputs' footers, parsed against the same schema.
+/// Plan the fetch from whatever args are set. `metas` are every input's footers, in the order given and settled at the
+/// query's column types: what is left out must be what the scan, which decides by the same footers, does not read.
 pub fn planRanges(arena: std.mem.Allocator, args: QueryArgs, metas: []const schema.FileMetaData) !RangePlan {
     const meta0 = &metas[0];
     if (args.kind() != .rows) {
-        if (try args.boundAggregate(arena, meta0)) |bound| return .{ .aggregate = try .init(arena, .{
-            .filter = bound.filter,
-            .calls = bound.calls,
-            .group_keys = bound.keys,
-        }, metas, .fromFlags(args.scan_all, args.trust_stats)) };
+        if (try args.boundAggregate(arena, meta0)) |bound| return .{ .files = metas, .reads = .{
+            .aggregate = try .init(arena, .{
+                .filter = bound.filter,
+                .calls = bound.calls,
+                .group_keys = bound.keys,
+            }, metas, .fromFlags(args.scan_all, args.trust_stats)),
+        } };
         const filter: ?filter_ast.Filter = if (args.filter) |fs|
             (if (fs.len > 0) try bindFilter(arena, fs, meta0, args) else null)
         else
@@ -300,11 +310,11 @@ pub fn planRanges(arena: std.mem.Allocator, args: QueryArgs, metas: []const sche
             .filter = if (filter) |*f| f else null,
         };
         _ = try roots.attach(arena, meta0, null);
-        return .{ .aggregate = try .init(arena, .{
+        return .{ .files = metas, .reads = .{ .aggregate = try .init(arena, .{
             .filter = filter,
             .calls = calls,
             .group_keys = group_keys,
-        }, metas, .fromFlags(args.scan_all, args.trust_stats)) };
+        }, metas, .fromFlags(args.scan_all, args.trust_stats)) } };
     }
 
     // The write and print paths decode exactly these leaves.
@@ -312,12 +322,12 @@ pub fn planRanges(arena: std.mem.Allocator, args: QueryArgs, metas: []const sche
     const copies = args.output != null and proj.select_items == null and !proj.any_computed and
         (proj.filter == null or !args.scan_all);
     const filter = if (args.scan_all) null else proj.filter;
-    return .{ .projection = .{
+    return .{ .files = metas, .reads = .{ .projection = .{
         .filter = filter,
         .columns = proj.fetch,
         .carry = if (copies) proj.kept else null,
         .filter_cols = try filterColumnMask(arena, filter, proj.fetch.len),
-    } };
+    } } };
 }
 
 fn filterColumnMask(arena: std.mem.Allocator, filter: ?filter_ast.Filter, n: usize) ![]const bool {
@@ -391,7 +401,7 @@ pub fn orderFilterFirst(arena: std.mem.Allocator, jobs: []s3.FetchJob, filters: 
 pub const FetchSpec = struct {
     url: s3.Url,
     path: ?[]const u8 = null,
-    /// Index into the query's inputs, for profile spans.
+    /// Index into the query's inputs, and so into a range plan's files.
     file_index: usize = 0,
     footer_only: bool = false,
     retain_binder_tail: bool = false,
@@ -736,9 +746,8 @@ pub fn trimRetainedSuffix(gpa: std.mem.Allocator, sp: *FetchSpec, plan: RangePla
     const tail_hi = tail_lo + sp.tail.len;
     var lo: u64 = tail_hi;
     var hi: u64 = tail_lo;
-    const meta = &sp.meta;
-    for (meta.row_groups.items) |*rg| {
-        if (plan.rowGroupColumns(rg, meta)) |cols| {
+    for (sp.meta.row_groups.items, 0..) |*rg, ri| {
+        if (plan.rowGroupColumns(sp.file_index, ri)) |cols| {
             for (cols, 0..) |needed, ci| {
                 if (!needed) continue;
                 const cm = rg.columnMeta(ci) orelse continue;
@@ -746,7 +755,7 @@ pub fn trimRetainedSuffix(gpa: std.mem.Allocator, sp: *FetchSpec, plan: RangePla
                 noteSuffixOverlap(&lo, &hi, tail_lo, tail_hi, start, start + @as(u64, @intCast(cm.total_compressed_size)));
             }
         }
-        if (plan.carriedFilters(rg, meta)) |carry| for (carry, 0..) |c, ci| {
+        if (plan.carriedFilters(sp.file_index, ri)) |carry| for (carry, 0..) |c, ci| {
             if (!c) continue;
             const cm = rg.columnMeta(ci) orelse continue;
             const off = cm.bloom_filter_offset orelse continue;
@@ -1177,9 +1186,9 @@ test "S3 range plan: GROUP BY with no aggregates plans like the scan" {
     const plan = try planRanges(arena, .{ .inputs = &.{}, .aggregate = "", .group_by = "b", .filter = "ts >= 500" }, &metas);
     // ts (0) is filter-only; b (1) is the key.
     try std.testing.expectEqualSlices(bool, &.{ true, true, false, false, false, false }, plan.columns());
-    const rgs = metas[0].row_groups.items;
-    try std.testing.expectEqual(@as(?[]const bool, null), plan.rowGroupColumns(&rgs[0], &metas[0]));
-    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, false }, plan.rowGroupColumns(&rgs[7], &metas[0]).?);
+    try std.testing.expectEqual(@as(?[]const bool, null), plan.rowGroupColumns(0, 0));
+    const kept = plan.rowGroupColumns(0, 7).?;
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, false }, kept);
 }
 
 test "S3 Bloom reads keep the Lambda calibration in-region and measure a distant link" {

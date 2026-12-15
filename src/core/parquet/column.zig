@@ -161,7 +161,7 @@ pub const DecodeOptions = struct {
 pub fn chunkOptions(o: DecodeOptions, meta: *const schema.FileMetaData, cm: schema.ColumnMetaData) DecodeOptions {
     var x = o;
     x.page_bytes_limit = @min(o.page_bytes_limit, inflateLimit(cm));
-    if (cm.type == .INT32) if (meta.getColumnSchema(cm.path_in_schema.items)) |se| {
+    if (cm.type == .INT32) if (meta.storedSchema(cm.path_in_schema.items)) |se| {
         x.int_range = IntRange.of(se);
     };
     return x;

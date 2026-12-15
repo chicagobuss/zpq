@@ -208,8 +208,13 @@ fn runWriteOver(
     const meta0 = &metas[0];
     // Same name is not enough: a byte-copy concatenation (and a shared footer) is only valid when the columns are
     // structurally identical, or the footer lies about the copied bytes.
-    for (metas[1..], 1..) |*m, i| {
-        const at = metadata.schemaMismatch(meta0.schema.items, m.schema.items, .exact) orelse continue;
+    const tree0 = try schema_tree.SchemaTree.build(arena, meta0.schema.items);
+
+    // 3. Parse --columns / --select / --filter against meta0 into the output columns and the leaves they read.
+    var proj = try planProjection(arena, args, meta0);
+    var parting: ?column_types.Parting = null;
+    column_types.refuseRows(metas, proj.fetch, opened.inputs, args.diag, &parting) catch |err| {
+        const at, const i, const m = if (parting) |p| .{ p.element, p.file, &metas[p.file] } else return err;
         // Name the input and the column where they part, as a scan's refusal does.
         if (at < meta0.schema.items.len and at < m.schema.items.len) {
             var first: Text = .{};
@@ -223,12 +228,8 @@ fn runWriteOver(
                 .other = other,
             } });
         }
-        return error.SchemaMismatch;
-    }
-    const tree0 = try schema_tree.SchemaTree.build(arena, meta0.schema.items);
-
-    // 3. Parse --columns / --select / --filter against meta0 into the output columns and the leaves they read.
-    var proj = try planProjection(arena, args, meta0);
+        return err;
+    };
     const blooms = try resolveBlooms(arena, args, &proj, meta0);
     const kept_set = proj.kept_set;
     const kept_arr = proj.kept;
@@ -276,7 +277,7 @@ fn runWriteOver(
     // A file whose columns were settled at other types than it stores is re-encoded: its chunks are not what the output
     // declares.
     const settled = for (metas) |*m| {
-        if (m.stored != null) break true;
+        if (column_types.converted(m, fetch_arr)) break true;
     } else false;
     const copies = !settled and copiesOnly(args, proj, blooms);
     const range_copy: ?local_reader.Reason = if (shares and copies) .range_copy else null;
@@ -793,7 +794,7 @@ const WriteRows = struct {
                         // in for a re-encode when the requested --codec already
                         // matches every kept column (else re-encode to honor it).
                         // ...and only when its bounds are in the TYPE_DEFINED_ORDER the re-encoded row groups declare.
-                        if (bytecopy_ok and meta_p.stored == null and d == .always_match and
+                        if (bytecopy_ok and d == .always_match and !column_types.converted(meta_p, self.fetch_arr) and
                             keptColumnsUseCodec(src_rg, self.kept_arr, self.args.codec orelse .SNAPPY) and
                             meta_p.keptLeavesTypeDefined(self.kept_arr))
                             passthrough = true;
@@ -1066,7 +1067,7 @@ pub fn buildSelectSchema(
                 copy.num_children = 0;
                 if (pt.name) |name| {
                     const path = (try metadata.leafPathSegments(arena, meta, pt.ci)) orelse return error.SchemaMismatch;
-                    consumer.renameLeaf(&copy, name, meta.getColumnLevels(path).max_def);
+                    consumer.renameLeaf(&copy, name, meta.settledLevels(path).max_def);
                 }
                 try out.append(arena, copy);
             },

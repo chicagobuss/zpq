@@ -63,7 +63,7 @@
 
   To keep 0.6's answers, quote the number: `h = '5000'` and `h > '5000'` compare as text in both versions. To compare as numbers, cast the column: `CAST(h AS BIGINT) > 5000`, or `TRY_CAST`, which makes a text that is no number NULL.
 
-- **A column that two files of one query store as two number types has one type for the whole query.** It used to be read by the first file's type, or each file by its own, so such a query could answer incorrectly, refuse, or depend on the order of the files. Now grouped, `DISTINCT`, filtered, joined, sorted and `SELECT *` queries read:
+- **A column that the files of one query store as different types has one type for the whole query.** It used to be read by the first file's type, or each file by its own, so such a query could answer incorrectly, refuse, or depend on the order of the files. Now grouped, `DISTINCT`, filtered, joined, sorted and `SELECT *` queries read:
 
   | The files store | The query reads |
   |---|---|
@@ -74,10 +74,15 @@
   | integers and DOUBLE | DOUBLE |
   | TINYINT, SMALLINT, UTINYINT or USMALLINT, and FLOAT | DOUBLE |
   | DECIMALs of different precision or scale, with integers or without | the DECIMAL with digits enough for all of them, up to 38 |
+  | a column that holds nothing but NULLs (Parquet's null type), and any other | the other's type |
+  | text, and bytes of any length | BLOB |
+  | TIMESTAMP_NS, and INT96 timestamps | TIMESTAMP_NS |
 
-  No value is rounded. A BIGINT or UBIGINT value that a DOUBLE cannot hold exactly stops the query with an error that names the file and the value (`IntegerNotDouble`).
+  No value is rounded. A BIGINT or UBIGINT value that a DOUBLE cannot hold exactly stops the query with an error that names the file and the value (`IntegerNotDouble`). So does a UBIGINT value past the BIGINT maximum beside signed integers (`IntegerNotBigint`).
 
-  A query that reads the values of any other mix is refused (`SchemaMismatch`), naming both files, their types and the CAST to use: FLOAT with an INTEGER, UINTEGER, BIGINT or UBIGINT, DECIMAL with FLOAT or DOUBLE, signed integers with a UBIGINT column that holds (or whose statistics do not rule out) values past the BIGINT maximum, DECIMALs that need more than 38 digits, times or timestamps of different units, and BOOLEAN, text, dates or timestamps with anything else. `count(*)`, `count(x)`, `x IS NULL` and the query's other columns still answer. **DuckDB reads BOOLEAN beside an integer as that integer; zpq refuses it.** To read such files together, read each in its own `SELECT`, `CAST` the column there, and combine them with `UNION ALL`.
+  A query that reads the values of any other mix is refused (`SchemaMismatch`), naming both files, their types and the CAST to use: FLOAT with an INTEGER, UINTEGER, BIGINT or UBIGINT, DECIMAL with FLOAT or DOUBLE, signed integers with a UBIGINT column whose statistics show a value past the BIGINT maximum, DECIMALs that need more than 38 digits, times or timestamps of different units or of which only one is in UTC, UUID with text or bytes, and BOOLEAN, text, dates or timestamps with anything else. `count(*)`, `count(x)`, `x IS NULL` and the query's other columns still answer. **DuckDB reads BOOLEAN beside an integer as that integer; zpq refuses it.** To read such files together, read each in its own `SELECT`, `CAST` the column there, and combine them with `UNION ALL`.
+
+- **Rows come from files that differ only in which columns may be NULL.** `SELECT *`, `ORDER BY` and a write to Parquet refused (`SchemaMismatch`) when one file declares a column REQUIRED and another OPTIONAL. They now read both, and a Parquet output declares the column OPTIONAL. Such a write decodes and encodes the files where a plain concatenation copies their bytes, so it still refuses a LIST or MAP column (`NestedReencodeNotSupported`).
 
 - **UNION ALL combines a column whose two files spell its type differently.** A file with the old ConvertedType annotation (`TIMESTAMP_MICROS`, `UINT_32`, `JSON`, ...) beside one with the matching LogicalType was refused as `SetOperationTypes`; the two now count as one type, and the output keeps the first branch's annotation. Annotations that differ in meaning stay refused: a UTC-adjusted TIMESTAMP or TIME beside a local one, a DATE beside an integer, text beside JSON.
 

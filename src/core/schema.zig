@@ -473,11 +473,20 @@ pub const SchemaElement = struct {
         return la == .DECIMAL or std.meta.eql(la, lb);
     }
 
+    /// Whether this is the format's null type: a column that holds nothing but NULLs.
+    pub fn isNullType(self: *const SchemaElement) bool {
+        const lt = self.logical_type orelse return false;
+        if (lt != .UNKNOWN) return false;
+        // An annotation this reader does not interpret reads as UNKNOWN too.
+        return @backingInt(self.rawLogicalType() orelse return true) == 11;
+    }
+
     /// Whether a chunk of this element holds other bits than one of `to` would for the same values.
     pub fn converts(from: *const SchemaElement, to: *const SchemaElement) bool {
         if (from.type != to.type or from.type_length != to.type_length) return true;
         const kind = @import("parquet/decimal.zig").kindFromSchema;
-        const a = kind(from) orelse return false;
+        // The same bits, unless a value is past the BIGINT maximum: those are checked.
+        const a = kind(from) orelse return isUnsignedInt64(from.*) and !isUnsignedInt64(to.*);
         return a.scale != (kind(to) orelse return true).scale;
     }
 
@@ -1560,6 +1569,8 @@ pub const FileMetaData = struct {
     /// The elements the file declares, when `schema` was settled with other files' (`parquet/column_types.zig`): a
     /// chunk is read by these and its values then widened to what `schema` says. Null when the two are the same.
     stored: ?[]const SchemaElement = null,
+    /// `leaf_index` over `stored`, when the two schemas give a leaf other levels.
+    stored_index: ?*const LeafIndex = null,
     /// `schema` as the footer spells it, so files written alike compare in one step (`sameSchemaBytes`). Empty once
     /// `schema` is edited.
     schema_bytes: []const u8 = &.{},
@@ -1575,19 +1586,58 @@ pub const FileMetaData = struct {
         if (self.stored) |items| {
             m.schema = .fromOwnedSlice(@constCast(items));
             m.stored = null;
+            if (self.stored_index) |ix| m.leaf_index = ix;
+            m.stored_index = null;
         }
         return m;
     }
 
-    pub const Widened = struct { from: SchemaElement, to: SchemaElement };
+    pub const Widened = struct {
+        from: SchemaElement,
+        to: SchemaElement,
+        /// What the file's definition levels are in the settled schema, when a field it requires is OPTIONAL there.
+        lift: ?Lift = null,
+
+        pub fn converts(w: *const Widened) bool {
+            return w.from.converts(&w.to);
+        }
+    };
+
+    pub const Lift = struct { max_def: u8, map: [max_schema_depth + 2]u8 };
 
     /// The file's own element of the leaf at `path` and the one it was settled at, when its values must convert from
-    /// the one to the other (`SchemaElement.converts`).
+    /// the one to the other (`SchemaElement.converts`) or its levels must.
     pub fn widened(self: *const FileMetaData, path: []const []const u8) ?Widened {
         if (self.stored == null) return null;
-        const to = self.getColumnSchema(path) orelse return null;
-        const from = self.asStored().getColumnSchema(path) orelse return null;
-        return if (from.converts(&to)) .{ .from = from, .to = to } else null;
+        const own = self.asStored();
+        const to = self.leafAtPath(path) orelse return null;
+        const from = own.leafAtPath(path) orelse return null;
+        // Settling only ever makes a field OPTIONAL, so equal depths are equal levels.
+        const lift = if (from.max_def == to.max_def) null else self.liftOf(from, to);
+        if (lift == null and !from.element.converts(to.element)) return null;
+        return .{ .from = from.element.*, .to = to.element.*, .lift = lift };
+    }
+
+    fn liftOf(self: *const FileMetaData, from: LeafIterator.Leaf, to: LeafIterator.Leaf) Lift {
+        var out: Lift = .{ .max_def = to.max_def, .map = @splat(0) };
+        out.map[from.max_def] = to.max_def;
+        if (from.max_def == 0) return out;
+        var a: LeafIterator = .init(self.stored.?);
+        var b: LeafIterator = .init(self.schema.items);
+        while (a.next()) |x| {
+            const y = b.next() orelse break;
+            if (x.index != from.index) continue;
+            // A value that ends above an OPTIONAL or REPEATED field of the file's holds every field before it.
+            var above: [2]u8 = .{ 0, 0 };
+            for (a.group_levels[0..a.depth], b.group_levels[0..a.depth]) |g, h| {
+                if (g[0] > above[0]) out.map[above[0]] = above[1];
+                above = .{ g[0], h[0] };
+            }
+            if (x.max_def > above[0]) out.map[above[0]] = above[1];
+            std.debug.assert(y.max_def == to.max_def);
+            break;
+        }
+        return out;
     }
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !FileMetaData {
@@ -1792,8 +1842,21 @@ pub const FileMetaData = struct {
 
     /// Levels of the first leaf whose path is exactly `path`, or {0, 0} when no leaf has it.
     pub fn getColumnLevels(self: *const FileMetaData, path: []const []const u8) Levels {
+        // Pages hold the file's own levels, whatever the schema was settled at.
+        if (self.stored != null) if (self.asStored().leafAtPath(path)) |leaf|
+            return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
+        return self.settledLevels(path);
+    }
+
+    /// The levels of `path` in `schema`, which a query's output declares.
+    pub fn settledLevels(self: *const FileMetaData, path: []const []const u8) Levels {
         const leaf = self.leafAtPath(path) orelse return .{ .max_def = 0, .max_rep = 0 };
         return .{ .max_def = leaf.max_def, .max_rep = leaf.max_rep };
+    }
+
+    /// The element the file itself declares for `path`: what its pages, dictionaries and statistics hold.
+    pub fn storedSchema(self: *const FileMetaData, path: []const []const u8) ?SchemaElement {
+        return if (self.stored == null) self.getColumnSchema(path) else self.asStored().getColumnSchema(path);
     }
 
     /// Schema element of the first leaf whose path is exactly `path`.

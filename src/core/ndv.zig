@@ -907,6 +907,8 @@ fn unionBoundForIdentity(
         for (refs) |ref| {
             const cm = metas[ref.file].row_groups.items[ref.rg].columns.items[col].meta_data.?;
             const se = metas[ref.file].getColumnSchema(cm.path_in_schema.items) orelse return null;
+            // The entries are what the file stores: two that convert to one type may hold equal bits for other values.
+            if (metas[ref.file].widened(cm.path_in_schema.items)) |w| if (w.converts()) return null;
             const bytes = dictSlice(files[ref.file], ref.rg, cm) orelse return null;
             const h = header(bytes, files[ref.file].headerLimit()) orelse return null;
             page_need = @max(page_need, @as(u64, @intCast(h.uncompressed_page_size)) +|

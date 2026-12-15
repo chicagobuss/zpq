@@ -8,6 +8,7 @@
 const std = @import("std");
 const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const statistics = @import("../core/parquet/statistics.zig");
 const consumer = @import("../core/consumer.zig");
 const scan = @import("../core/scan.zig");
@@ -56,7 +57,7 @@ fn narrowTo(
     // Mapped whole: a gated input releases a row group's bytes as it is read.
     for (inputs) |in| if (in.gate != null) return;
     // One binding serves every file, as the scan's does.
-    for (metas) |*m| if (m.stored != null) return;
+    for (metas) |*m| if (column_types.converted(m, null)) return;
     for (metas[1..]) |*m| if (metadata.schemaMismatch(metas[0].schema.items, m.schema.items, .exact) != null) return;
 
     const j = (args.join orelse return).main.join;

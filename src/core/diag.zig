@@ -78,7 +78,7 @@ pub const Detail = union(enum) {
         first_input: []const u8,
         first_type: []const u8,
         other_type: []const u8,
-        why: enum { types, time_units, too_many_digits, over_bigint, no_statistics, fanout },
+        why: enum { types, time_units, too_many_digits, over_bigint, fanout },
     },
     /// A filter follows IS with something other than NULL or NOT NULL.
     is_operand,

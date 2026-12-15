@@ -140,6 +140,7 @@ test "bound frontend: S3 range planning and read cuts share one checked binding"
     changed.schema.items = try ar.dupe(schema.SchemaElement, meta.schema.items);
     changed.schema.items[1].name = "different_column";
     changed.leaf_index = null;
+    changed.schema_bytes = &.{};
     _ = try args.bound(ar, &changed);
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectError(error.SchemaMismatch, scan.explainAggregate(a, ar, .{

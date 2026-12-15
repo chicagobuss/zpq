@@ -1785,7 +1785,7 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
                 const example = try std.mem.join(arena, ".", path);
                 Diag.set(diag, name, .{ .nested_selected = .{
                     .example = .of(example),
-                    .repeated = file.getColumnLevels(path).max_rep > 0,
+                    .repeated = file.settledLevels(path).max_rep > 0,
                 } });
                 return error.NestedColumnSelected;
             }
@@ -1829,7 +1829,7 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
             .utc = columnUtc(&elem),
             .nullable = blk: {
                 const path = (try metadata.leafPathSegments(arena, file, col_idx)) orelse break :blk true;
-                break :blk file.getColumnLevels(path).max_def > 0;
+                break :blk file.settledLevels(path).max_def > 0;
             },
         },
     };

@@ -618,12 +618,12 @@ pub fn decodeDecimalI128(
         const from = decimal_mod.kindFromSchema(&w.from) orelse {
             const ints = try decodeWriteColumn(ra, rg, &own, src, kept_ci, decode_options_in, null);
             const c = try toDecimal(i128, ra, ints, w.from, w.to.scale orelse 0);
-            return withValues(i128, c, if (c.unscaled) |x| x.i128 else &.{}, &.{});
+            return liftLevels(ra, withValues(i128, c, if (c.unscaled) |x| x.i128 else &.{}, &.{}), w.lift);
         };
         const c = try decodeDecimalI128(ra, rg, &own, src, kept_ci, decode_options_in);
         const up = decimal_mod.pow10((w.to.scale orelse 0) - from.scale);
         const exact = try scaleUp(i128, ra, .{ .i128 = c.values }, up, false, c.def_levels, c.max_def);
-        return withValues(i128, c, exact, &.{});
+        return liftLevels(ra, withValues(i128, c, exact, &.{}), w.lift);
     }
     const decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
     const start: usize = if (cm.dictionary_page_offset) |dp| @intCast(dp) else @intCast(cm.data_page_offset);
@@ -779,7 +779,36 @@ pub fn widen(
     w: schema.FileMetaData.Widened,
 ) !filter_eval.Batch.Column {
     if (col.levelsOnly()) return col;
+    const wide = if (w.converts()) try widenType(a, col, w) else col;
+    switch (wide) {
+        inline else => |c, tag| return @unionInit(
+            filter_eval.Batch.Column,
+            @tagName(tag),
+            try liftLevels(a, c, w.lift),
+        ),
+    }
+}
+
+/// `c`, read by its file's levels, with the levels of the schema its columns were settled at.
+pub fn liftLevels(a: std.mem.Allocator, c: anytype, lift: ?schema.FileMetaData.Lift) !@TypeOf(c) {
+    const l = lift orelse return c;
+    var out = c;
+    out.max_def = l.max_def;
+    if (c.def_levels) |levels| {
+        const lifted = try a.alloc(u32, levels.len);
+        for (lifted, levels) |*o, d| o.* = l.map[d];
+        out.def_levels = lifted;
+    }
+    return out;
+}
+
+fn widenType(
+    a: std.mem.Allocator,
+    col: filter_eval.Batch.Column,
+    w: schema.FileMetaData.Widened,
+) !filter_eval.Batch.Column {
     const from = w.from;
+    if (from.isNullType()) return nullsOf(a, col, w.to);
     if (decimal_mod.kindFromSchema(&w.to)) |k| return .{ .f64 = switch (k.physical) {
         .INT32 => try toDecimal(i32, a, col, from, k.scale),
         .INT64 => try toDecimal(i64, a, col, from, k.scale),
@@ -792,9 +821,66 @@ pub fn widen(
         else
             .{ .i64 = try widenLanes(i64, a, c, unsigned) },
         // An unsigned column these decoders widened already.
-        .i64 => |c| if (w.to.type == .DOUBLE) .{ .f64 = try exactDoubles(a, c, schema.isUnsignedInt64(from)) } else col,
-        .f32 => |c| .{ .f64 = try widenLanes(f64, a, c, false) },
+        .i64 => |c| if (w.to.type == .DOUBLE)
+            .{ .f64 = try exactDoubles(a, c, schema.isUnsignedInt64(from)) }
+        else if (schema.isUnsignedInt64(from)) .{ .i64 = try checkBigints(c) } else col,
+        .f32 => |c| if (w.to.type == .DOUBLE) .{ .f64 = try widenLanes(f64, a, c, false) } else col,
+        // A FLOAT16 is read into DOUBLEs; a FLOAT holds each exactly.
+        .f64 => |c| if (w.to.type == .FLOAT) .{ .f32 = try widenLanes(f32, a, c, false) } else col,
         else => col,
+    };
+}
+
+/// The rows of `col`, a null type's column, as NULLs of the type `to`.
+fn nullsOf(a: std.mem.Allocator, col: filter_eval.Batch.Column, to: schema.SchemaElement) !filter_eval.Batch.Column {
+    const rows, const levels, const max_def, const rep, const max_rep = switch (col) {
+        inline else => |c| .{ c.rowCount(), c.def_levels, c.max_def, c.rep_levels, c.max_rep },
+    };
+    // The format has no value for it to hold.
+    for (levels orelse if (rows == 0) &.{} else return error.UnexpectedPage) |d| {
+        if (d == max_def) return error.UnexpectedPage;
+    }
+    const as: struct {
+        a: std.mem.Allocator,
+        rows: usize,
+        shape: filter_eval.ColumnT(bool),
+
+        fn of(self: @This(), comptime T: type) !filter_eval.ColumnT(T) {
+            const values = try self.a.alloc(T, self.rows);
+            @memset(values, defaultVal(T));
+            return withValues(T, self.shape, values, &.{});
+        }
+
+        fn exact(self: @This(), comptime T: type) !filter_eval.Exact {
+            const ints = try self.a.alloc(T, self.rows);
+            @memset(ints, 0);
+            return @unionInit(filter_eval.Exact, @typeName(T), ints);
+        }
+    } = .{ .a = a, .rows = rows, .shape = .{
+        .values = &.{},
+        .def_levels = levels,
+        .max_def = max_def,
+        .rep_levels = rep,
+        .max_rep = max_rep,
+        .has_nulls = rows != 0,
+    } };
+    if (decimal_mod.kindFromSchema(&to)) |k| {
+        var c = try as.of(f64);
+        c.unscaled = switch (k.physical) {
+            .INT32 => try as.exact(i32),
+            .INT64 => try as.exact(i64),
+            else => try as.exact(i128),
+        };
+        return .{ .f64 = c };
+    }
+    if (schema.isFloat16(to)) return .{ .f64 = try as.of(f64) };
+    return switch (to.type orelse return error.TypeMismatch) {
+        .BOOLEAN => .{ .boolean = try as.of(bool) },
+        .INT32 => .{ .i32 = try as.of(i32) },
+        .INT64, .INT96 => .{ .i64 = try as.of(i64) },
+        .FLOAT => .{ .f32 = try as.of(f32) },
+        .DOUBLE => .{ .f64 = try as.of(f64) },
+        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => .{ .string = try as.of([]const u8) },
     };
 }
 
@@ -821,6 +907,24 @@ fn exactDoubles(a: std.mem.Allocator, c: filter_eval.ColumnT(i64), unsigned: boo
     return withValues(f64, c, out[0], out[1]);
 }
 
+/// `c`, a UBIGINT column's lanes, or an error at the first value past the BIGINT maximum.
+fn checkBigints(c: filter_eval.ColumnT(i64)) !filter_eval.ColumnT(i64) {
+    const def: ?[]const u32 = if (c.codes == null) c.def_levels else null;
+    for ([_][]const i64{ c.values, c.dict }, 0..) |ints, of| {
+        var past: u64 = 0;
+        for (ints) |v| past |= @bitCast(v);
+        if (past >> 63 == 0) continue;
+        for (ints, 0..) |v, i| {
+            if (v >= 0) continue;
+            // A NULL's lane holds anything.
+            if (of == 0) if (def) |levels| if (levels[i] < c.max_def) continue;
+            page_mod.last_value = @as(u64, @bitCast(v));
+            return error.IntegerNotBigint;
+        }
+    }
+    return c;
+}
+
 /// `c`'s rows, levels and codes over other values.
 fn withValues(comptime To: type, c: anytype, values: []const To, dict: []const To) filter_eval.ColumnT(To) {
     return .{
@@ -844,9 +948,12 @@ fn widenValues(comptime To: type, a: std.mem.Allocator, values: anytype, unsigne
     if (@TypeOf(values[0]) == i32 and unsigned) {
         for (out, values) |*o, v| {
             const u: u32 = @bitCast(v);
-            o.* = if (To == f64) @floatFromInt(u) else u;
+            o.* = if (@typeInfo(To) == .float) @floatFromInt(u) else u;
         }
-    } else for (out, values) |*o, v| o.* = if (To == f64 and @typeInfo(@TypeOf(v)) == .int) @floatFromInt(v) else v;
+    } else for (out, values) |*o, v| o.* = switch (@typeInfo(@TypeOf(v))) {
+        .int => if (@typeInfo(To) == .float) @floatFromInt(v) else v,
+        else => @floatCast(v),
+    };
     return out;
 }
 
@@ -882,7 +989,10 @@ fn toDecimal(
                 if (exact) |x| try view(T, a, x, scale) else kept.values,
                 if (dict) |x| try view(T, a, x, scale) else kept.dict,
             );
-            if (exact) |x| out.unscaled = @unionInit(Exact, @typeName(T), x);
+            // A coded column has no values yet, and an empty list would pass for them.
+            if (exact) |x| if (c.codes == null) {
+                out.unscaled = @unionInit(Exact, @typeName(T), x);
+            };
             if (dict) |x| if (x.len != 0) {
                 out.dict_unscaled = @unionInit(Exact, @typeName(T), x);
             };
@@ -915,7 +1025,8 @@ fn scaleUp(
             const out = try a.alloc(T, vs.len);
             for (vs, out, 0..) |v, *o, i| {
                 const exact: i128 = if (unsigned and V != i128) @as(@Int(.unsigned, @bitSizeOf(V)), @bitCast(v)) else v;
-                o.* = std.math.cast(T, std.math.mul(i128, exact, up) catch std.math.maxInt(i128)) orelse o: {
+                const scaled: ?i128 = std.math.mul(i128, exact, up) catch null;
+                o.* = (if (scaled) |s| std.math.cast(T, s) else null) orelse o: {
                     // A NULL's lane holds anything.
                     if (def_levels) |d| if (d[i] < max_def) break :o 0;
                     return error.DecimalOverflow;
@@ -1081,6 +1192,14 @@ test "a widened column keeps every value, or names the first it cannot" {
     try std.testing.expectError(error.IntegerNotDouble, widen(a, .{ .i64 = past }, .{ .from = plain, .to = double }));
     try std.testing.expectEqual(@as(?i128, most + 1), page_mod.last_value);
     const top: filter_eval.ColumnT(i64) = .{ .values = &.{}, .codes = &.{ 0, 0 }, .dict = &.{std.math.minInt(i64)} };
+    // A NULL's lane past the BIGINT maximum is no value; a value past it is an error.
+    var ids: filter_eval.ColumnT(i64) = .{ .values = &.{ most, -1, 7 }, .def_levels = &defs, .max_def = 1 };
+    const checked: schema.FileMetaData.Widened = .{ .from = ubigint, .to = plain };
+    try std.testing.expect(checked.converts());
+    try expectEqualSlices(i64, ids.values, (try widen(a, .{ .i64 = ids }, checked)).i64.values);
+    ids.def_levels = null;
+    try std.testing.expectError(error.IntegerNotBigint, widen(a, .{ .i64 = ids }, checked));
+    try std.testing.expectEqual(@as(?i128, std.math.maxInt(u64)), page_mod.last_value);
     const u = (try widen(a, .{ .i64 = top }, .{ .from = ubigint, .to = double })).f64;
     try expectEqualSlices(f64, &.{9223372036854775808}, u.dict);
 
@@ -1097,6 +1216,8 @@ test "a widened column keeps every value, or names the first it cannot" {
     try expectEqualSlices(f64, &.{ 1.25, -0.5 }, d.values);
     const whole = (try widen(a, .{ .i64 = top }, .{ .from = ubigint, .to = dec22 })).f64;
     try expectEqualSlices(i128, &.{9223372036854775808000}, whole.dict_unscaled.?.i128);
+    // Its rows are still codes: no list of values, not an empty one.
+    try std.testing.expect(whole.unscaled == null and whole.codes != null);
 
     // A value past the DECIMAL's lane: an error, unless it is a NULL's.
     var dec10 = plain;
@@ -1105,4 +1226,9 @@ test "a widened column keeps every value, or names the first it cannot" {
     _ = try widen(a, .{ .i64 = wide }, .{ .from = plain, .to = dec10 });
     const bad: filter_eval.ColumnT(i64) = .{ .values = &.{1000} };
     try std.testing.expectError(error.DecimalOverflow, widen(a, .{ .i64 = bad }, .{ .from = plain, .to = dec10 }));
+    // So is one past what the widest lane holds.
+    const huge: filter_eval.Exact = .{ .i128 = &.{std.math.maxInt(i128) / 10} };
+    try expectEqualSlices(i128, &.{std.math.maxInt(i128) / 10 * 10}, try scaleUp(i128, a, huge, 10, false, null, 0));
+    try std.testing.expectError(error.DecimalOverflow, scaleUp(i128, a, huge, 100, false, null, 0));
+    try expectEqualSlices(i128, &.{0}, try scaleUp(i128, a, huge, 100, false, &.{0}, 1));
 }

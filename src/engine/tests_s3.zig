@@ -555,6 +555,23 @@ fn fakeS3AggregateJsonEnv(
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const urls = try a.alloc([]const u8, keys.len);
+    for (keys, urls) |k, *u| u.* = try std.fmt.allocPrint(a, "s3://bkt/{s}", .{k});
+    return fakeS3AggregateJsonAt(gpa, fake, urls, args, window_kib, extra);
+}
+
+/// As `fakeS3AggregateJsonEnv`, over `inputs` as they are: URLs of the fake server's objects, local paths, or both.
+fn fakeS3AggregateJsonAt(
+    gpa: std.mem.Allocator,
+    fake: *fake_s3.FakeS3,
+    inputs: []const []const u8,
+    args: QueryArgs,
+    window_kib: ?u32,
+    extra: []const [*:0]const u8,
+) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
     var lines: std.ArrayList(?[*:0]const u8) = .empty;
     try lines.append(a, try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0));
     try lines.appendSlice(a, &.{ "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" });
@@ -562,11 +579,13 @@ fn fakeS3AggregateJsonEnv(
     if (window_kib) |k| try lines.append(a, try std.fmt.allocPrintSentinel(a, "ZPQ_S3_WINDOW_KIB={d}", .{k}, 0));
     const block = try a.allocSentinel(?[*:0]const u8, lines.items.len, null);
     @memcpy(block, lines.items);
-    const urls = try a.alloc([]const u8, keys.len);
-    for (keys, urls) |k, *u| u.* = try std.fmt.allocPrint(a, "s3://bkt/{s}", .{k});
     var q = args;
-    q.inputs = urls;
-    var res = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = block } }, .io = std.testing.io }, q);
+    q.inputs = inputs;
+    return aggregateJson(gpa, .{ .gpa = gpa, .env = .{ .block = .{ .slice = block } }, .io = std.testing.io }, q);
+}
+
+fn aggregateJson(gpa: std.mem.Allocator, ctx: Context, q: QueryArgs) ![]u8 {
+    var res = try runQuery(ctx, q);
     defer res.deinit(gpa);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
@@ -584,6 +603,47 @@ fn fakeS3AggregateJsonEnv(
         try aw.writer.writeByte(';');
     }
     return aw.toOwnedSlice();
+}
+
+test "an S3 scan plans its reads by the types the files settle on, as the scan itself does" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    // The integers 100 to 2400, as a DECIMAL of scale 2 in one file and of scale 4 in the other: 7.00 reads as 70000,
+    // past the bounds the first file gives in its own scale.
+    const keys = [_][]const u8{ "d/legacy_decimal_s2.parquet", "d/legacy_decimal_s4.parquet" };
+    var local: [keys.len][]const u8 = undefined;
+    for (keys, &local) |key, *path| {
+        path.* = try std.fs.path.join(a, &.{ "ci/fixtures/parquet", std.fs.path.basename(key) });
+        try fake.serveBytes(key, try metadata.readFileSlice(path.*, a));
+    }
+    // Past the footer alone, so that the rows are really fetched.
+    const probe = [_][*:0]const u8{"ZPQ_S3_FOOTER_PROBE=64"};
+    for ([_]QueryArgs{
+        .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(value) AS s", .filter = "value = 7.00" },
+        .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(value) AS s", .filter = "value > 0.2 AND value <= 9.5" },
+        .{ .inputs = &.{}, .aggregate = "count(*) AS n, min(value) AS lo, max(value) AS hi" },
+    }) |q| for ([_]bool{ false, true }) |trust| {
+        var args = q;
+        args.trust_stats = trust;
+        const remote = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, args, null, &probe);
+        defer gpa.free(remote);
+        args.inputs = &local;
+        const here = try aggregateJson(gpa, .{ .gpa = gpa, .env = .empty, .io = std.testing.io }, args);
+        defer gpa.free(here);
+        try std.testing.expectEqualStrings(here, remote);
+        try std.testing.expect(std.mem.find(u8, here, "n=0;") == null);
+        // One file here and one there: the fetch must not leave out what the local file makes the scan decode.
+        const both = [_][]const u8{ local[0], "s3://bkt/d/legacy_decimal_s4.parquet" };
+        const mixed = try fakeS3AggregateJsonAt(gpa, &fake, &both, args, null, &probe);
+        defer gpa.free(mixed);
+        try std.testing.expectEqualStrings(here, mixed);
+    };
 }
 
 test "a windowed S3 aggregate answers exactly as the up-front fetch does, whatever the window" {

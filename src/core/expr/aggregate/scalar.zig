@@ -1054,17 +1054,22 @@ inline fn orderAfterPrefix16(a: []const u8, b: []const u8) std.math.Order {
     if (common < 16) return std.math.order(a.len, b.len);
     var off: usize = 16;
     while (off + 16 <= common) : (off += 16) {
-        const av = std.mem.readInt(u128, a[off..][0..16], .big);
-        const bv = std.mem.readInt(u128, b[off..][0..16], .big);
+        const av = be128(a[off..][0..16]);
+        const bv = be128(b[off..][0..16]);
         if (av != bv) return if (av < bv) .lt else .gt;
     }
     return std.mem.order(u8, a[off..], b[off..]);
 }
 
+/// Two 8-byte loads: as one `readInt(u128)`, LLVM can read the 16 bytes one at a time.
+inline fn be128(p: *const [16]u8) u128 {
+    return (@as(u128, std.mem.readInt(u64, p[0..8], .big)) << 64) | std.mem.readInt(u64, p[8..16], .big);
+}
+
 /// The first 16 bytes of `s` as a big-endian integer, zero-padded: a strictly lesser prefix means a strictly lesser
 /// string in byte order, an equal one decides nothing.
 pub inline fn prefix16(s: []const u8) u128 {
-    if (s.len >= 16) return std.mem.readInt(u128, s[0..16], .big);
+    if (s.len >= 16) return be128(s[0..16]);
     if (s.len >= 8) {
         // Bytes 8.. come from the last 8 bytes, shifted past the ones the first load already has; no copy, and no
         // read beyond the slice.

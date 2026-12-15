@@ -37,6 +37,7 @@ const Diag = @import("../core/diag.zig").Diag;
 const agg_plan = @import("../core/agg_plan.zig");
 const system = @import("../core/system.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const schema_tree = @import("../core/parquet/schema_tree.zig");
 const thrift = @import("../core/thrift.zig");
 const expr_agg = @import("../core/expr/agg.zig");
@@ -567,6 +568,11 @@ fn executeAggregateOver(
         }
     }.check };
     var fingerprint = if (metas) |ms| if (ms.len > 0) metadata.valuesFingerprint(ms[0].schema.items) else null else null;
+    if (fingerprint) |fp| if (scan_args.bound_aggregate) |bound| {
+        const first = &metas.?[0];
+        const held: column_types.Reads = try .init(arena, metadata.leafCount(first), bound.calls, bound.keys, null);
+        fingerprint = column_types.fingerprint(fp, first, held);
+    };
     if (joined) |j| if (fingerprint) |fp| {
         fingerprint = engine_join.replicaFingerprint(j, fp);
     };
@@ -690,7 +696,7 @@ fn joinedMetas(
     diag: ?*Diag,
     prof: ?*profile.Thread,
 ) ![]const schema.FileMetaData {
-    const m = try materializeMetas(arena, opened, diag, prof);
+    const m = try column_types.settle(arena, try materializeMetas(arena, opened, diag, prof));
     const j = args.join orelse return m;
     const out = try arena.dupe(schema.FileMetaData, m);
     for (out) |*meta| try j.extend(arena, meta);

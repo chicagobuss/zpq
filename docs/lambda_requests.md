@@ -69,7 +69,7 @@ parsing. The answer is the aggregate response plus:
 | Field | Meaning |
 |-------|---------|
 | `partial_version` | `2`. Version 1 had no `avg_decimal`: a coordinator reads only version 2 and refuses any other (`UnsupportedPartialVersion`), so no partial of another version is merged as if it carried the types. |
-| `schema_fingerprint` | 32 hex digits: the first 16 bytes of SHA-256 over the inputs' schema as the aggregate's schema check compares inputs (element count, nesting, names in lower case, DECIMAL scale). Two workers' fingerprints are equal when one worker reading both their inputs would accept them together. |
+| `schema_fingerprint` | 32 hex digits: the first 16 bytes of SHA-256 over the inputs' schema as the aggregate's schema check compares inputs (element count, nesting, names in lower case, DECIMAL scale), and over the types of the columns whose values the answer holds, whole numbers of any width alike. Two workers' fingerprints are equal when one worker reading both their inputs would accept them together. |
 | `plan_digest` | 32 hex digits: the first 16 bytes of SHA-256 over the plan's JSON. |
 | `aggregates`, `groups` | As in the `prepare_aggregate` response: each aggregate's merge function and output name, and the group output names. |
 | `avg_decimal` | The DECIMAL type each AVG over a DECIMAL reads, by answer name (`{"_a0":{"precision":18,"scale":2}}`), `{}` with none. The coordinator finalizes the merged exact sum and count at `DECIMAL(q, s + q - p)`, `q = min(38, p + 4)`, rounded once half away from zero, and answers it as a JSON number with every digit; an AVG of anything else is a double. Workers whose types differ are refused (`MergeMismatch`). |

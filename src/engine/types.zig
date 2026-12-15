@@ -426,7 +426,8 @@ pub const AggResult = struct {
     text_kinds: []const TextKind = &.{},
     /// What each answer column needs to print as CSV (`writeAggregateText`), owned in `Context.gpa`.
     answer_types: []const AnswerType = &.{},
-    /// `metadata.valuesFingerprint` of the first input's schema, when the scan parsed its footers here (always for a
+    /// `metadata.valuesFingerprint` of the first input's schema and, for a bound plan, the types of the columns whose
+    /// values the answer holds (`column_types.fingerprint`), when the scan parsed its footers here (always for a
     /// syntax plan). The scan refuses inputs whose schemas differ under `.values`, so it stands for every input.
     schema_fingerprint: ?[16]u8 = null,
 

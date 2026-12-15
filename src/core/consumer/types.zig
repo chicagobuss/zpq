@@ -97,6 +97,7 @@ pub fn enterChunk(rg: *const schema.RowGroup, column: usize) void {
     decode_site = .{ .rg = rg, .column = column };
     page_mod.last_page = null;
     page_mod.last_encoding = null;
+    page_mod.last_value = null;
 }
 
 /// This thread's decode site, with the page it last began, for a worker to hand over with its error.
@@ -104,6 +105,7 @@ pub fn decodeFailure() ?DecodeSite {
     var site = decode_site orelse return null;
     site.page = page_mod.last_page;
     site.encoding = page_mod.last_encoding;
+    site.value = page_mod.last_value;
     return site;
 }
 
@@ -112,6 +114,7 @@ pub fn setDecodeFailure(site: ?DecodeSite) void {
     decode_site = site;
     page_mod.last_page = if (site) |s| s.page else null;
     page_mod.last_encoding = if (site) |s| s.encoding else null;
+    page_mod.last_value = if (site) |s| s.value else null;
 }
 
 /// After a failure ended a query over `metas`, whose `inputs` each have a `name`: this thread's decode site as the
@@ -144,6 +147,7 @@ pub fn resolveDecodeFailure(diag: ?*Diag, metas: []const schema.FileMetaData, in
         .column = path,
         .page = site.page,
         .encoding = site.encoding,
+        .value = site.value,
     } };
 }
 
@@ -156,7 +160,7 @@ pub fn isDecodeError(err: anyerror) bool {
         "SizeMismatch",         "NegativeSize",               "MissingChunkBytes",        "UnexpectedEndOfChunk",
         "LevelOutOfRange",      "IntOutOfRange",              "PageLargerThanChunk",      "UnsupportedEncoding",
         "UnsupportedPageType",  "PageValueCountExceedsChunk", "DictionaryLargerThanPage", "UnsupportedCodec",
-        "InvalidColumnOffsets", "ColumnMetaMissing",
+        "InvalidColumnOffsets", "ColumnMetaMissing",          "IntegerNotDouble",
     };
     for (names) |n| if (std.mem.eql(u8, n, @errorName(err))) return true;
     return false;

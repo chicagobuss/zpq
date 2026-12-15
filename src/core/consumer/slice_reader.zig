@@ -20,6 +20,7 @@ const DecodeOptions = column_mod.DecodeOptions;
 const DecodeScratch = column_mod.DecodeScratch;
 const SliceScratch = @import("../parquet/page.zig").SliceScratch;
 const flbaWidth = @import("column.zig").flbaWidth;
+const widen = @import("column.zig").widen;
 const valuesCol = @import("column.zig").valuesCol;
 const codedCol = @import("column.zig").codedCol;
 const chunkDictionary = @import("column.zig").chunkDictionary;
@@ -84,6 +85,10 @@ pub const SliceReader = struct {
     dec_dict: ?struct { src: usize, len: usize, scaled: []f64 } = null,
     float16: bool,
     int96: bool,
+    /// How its values widen to the type the query reads (`FileMetaData.widened`).
+    wide: ?schema.FileMetaData.Widened = null,
+    /// The chunk's dictionary widened, on `held`: slices share it, as they share the stored one.
+    wide_dict: ?filter_eval.Batch.Column = null,
     left: usize,
     /// Data pages `skip` passed over without decompressing them.
     pages_passed: usize = 0,
@@ -155,7 +160,8 @@ pub const SliceReader = struct {
         const cm = rg.columns.items[ci].meta_data orelse return error.ColumnMetaMissing;
         const decode_options = column_mod.chunkOptions(decode_options_in, meta, cm);
         const levels = meta.getColumnLevels(cm.path_in_schema.items);
-        const se = meta.getColumnSchema(cm.path_in_schema.items);
+        const wide = meta.widened(cm.path_in_schema.items);
+        const se = if (wide) |w| w.from else meta.getColumnSchema(cm.path_in_schema.items);
         const dec: ?decimal_mod.Kind = if (se) |e| decimal_mod.exactKind(&e) else null;
         if (dec) |k| {
             if (cm.type == .FIXED_LEN_BYTE_ARRAY and
@@ -233,6 +239,7 @@ pub const SliceReader = struct {
             .exact_only = decode_options.decimal_exact_only,
             .float16 = if (se) |e| schema.isFloat16(e) else false,
             .int96 = cm.type == .INT96,
+            .wide = wide,
             .left = @intCast(cm.num_values),
             .site = .{ .rg = rg, .column = ci },
         };
@@ -367,6 +374,46 @@ pub const SliceReader = struct {
     }
 
     pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !filter_eval.Batch.Column {
+        const col = try self.nextStored(a, n_want);
+        return if (self.wide) |w| self.widened(a, col, w) else col;
+    }
+
+    fn widened(
+        self: *SliceReader,
+        a: std.mem.Allocator,
+        col: filter_eval.Batch.Column,
+        w: schema.FileMetaData.Widened,
+    ) !filter_eval.Batch.Column {
+        switch (col) {
+            inline .i32, .i64, .f32, .f64 => |c, tag| {
+                if (c.dict.len == 0) return widen(a, col, w);
+                if (self.wide_dict == null) {
+                    var whole: @TypeOf(c) = .{ .values = &.{}, .dict = c.dict };
+                    whole.dict_unscaled = c.dict_unscaled;
+                    const entries = @unionInit(filter_eval.Batch.Column, @tagName(tag), whole);
+                    self.wide_dict = try widen(self.held, entries, w);
+                }
+                var rows = c;
+                rows.dict = &.{};
+                rows.dict_unscaled = null;
+                var out = try widen(a, @unionInit(filter_eval.Batch.Column, @tagName(tag), rows), w);
+                switch (out) {
+                    inline .i64, .f64 => |*o, lane| {
+                        const entries = @field(self.wide_dict.?, @tagName(lane));
+                        // A chunk has one dictionary, whichever slice asked for it first.
+                        invariant.assert(entries.dict.len == c.dict.len);
+                        o.dict = entries.dict;
+                        o.dict_unscaled = entries.dict_unscaled;
+                    },
+                    else => return error.TypeMismatch,
+                }
+                return out;
+            },
+            else => return col,
+        }
+    }
+
+    fn nextStored(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !filter_eval.Batch.Column {
         enterChunk(self.site.rg, self.site.column);
         const n = @min(n_want, self.left);
         self.left -= n;

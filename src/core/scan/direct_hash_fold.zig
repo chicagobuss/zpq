@@ -646,25 +646,16 @@ fn classifyCall(
     };
 }
 
-/// The physical type that holds the key column `c` as every file stores it, or null where a file stores it as another
-/// type than it was bound as, from the first file. The fold reads a key's bits from whichever lane a file decodes it
-/// to and gives them back as `c`'s type, so a BIGINT beside a DOUBLE would split its groups; the other routes refuse
-/// such a column (TypeMismatch). INT32 and INT64 of one signedness and one DECIMAL widen to the same bits.
+/// The physical type that holds the key column `c` as every file stores it, or null where no one type does. The files
+/// agree on its type by now (`column_types`), but not on how they store a DECIMAL, or a column that holds only NULLs.
 fn keyStorage(metas: []const schema.FileMetaData, c: expr_ast.ColRef) ?schema.Type {
     var held = c.physical_type;
     var walk: schema.LeafIterator = undefined;
     for (metas) |*m| {
-        const elem = (m.leafAt(c.col_idx, &walk) orelse return null).element;
-        const stored = elem.type orelse return null;
-        if (stored != c.physical_type) {
-            for ([_]schema.Type{ stored, c.physical_type }) |t| if (t != .INT32 and t != .INT64) return null;
-            held = .INT64;
-        }
-        if (schema.isUnsignedInt64(elem.*) != c.unsigned_64 or schema.isUnsignedIntTo32(elem.*) != c.unsigned_32)
-            return null;
-        const kind = decimal_mod.exactKind(elem);
-        if ((kind == null) != (c.dec == null)) return null;
-        if (kind) |k| if (k.precision != c.dec.?.precision or k.scale != c.dec.?.scale) return null;
+        const stored = (m.leafAt(c.col_idx, &walk) orelse return null).element.type orelse return null;
+        if (stored == c.physical_type) continue;
+        for ([_]schema.Type{ stored, c.physical_type }) |t| if (t != .INT32 and t != .INT64) return null;
+        held = .INT64;
     }
     return held;
 }
@@ -5221,13 +5212,13 @@ test "direct_hash_fold: a key column stored as another type in a second file tak
     const n = 4096;
     const k = try a.alloc(i64, n);
     const bits = try a.alloc(i64, n);
-    const b = try a.alloc(f64, n);
-    for (k, bits, b, 0..) |*key, *int, *dbl, i| {
+    const b = try a.alloc(bool, n);
+    for (k, bits, b, 0..) |*key, *int, *flag, i| {
         key.* = @intCast(i);
-        int.* = @intCast(i % 13);
-        dbl.* = @floatFromInt(i % 13);
+        int.* = @intCast(i % 2);
+        flag.* = i % 2 == 1;
     }
-    // `b` is DOUBLE in the first file and BIGINT in the second; `d` is DECIMAL(18, 2) in both.
+    // `b` is BOOLEAN in the first file and BIGINT in the second; `d` is DECIMAL(18, 2) in both.
     var files: [2][]const u8 = undefined;
     for (&files, 0..) |*bytes, f| {
         const sink = try a.create(streaming.MemorySink);
@@ -5244,7 +5235,7 @@ test "direct_hash_fold: a key column stored as another type in a second file tak
                 .dec = .{ .precision = 18, .scale = 2 },
             },
             if (f == 0)
-                .{ .name = "b", .col = .{ .f64 = .{ .values = b } }, .parquet_type = .DOUBLE, .nullable = false }
+                .{ .name = "b", .col = .{ .boolean = .{ .values = b } }, .parquet_type = .BOOLEAN, .nullable = false }
             else
                 .{ .name = "b", .col = .{ .i64 = .{ .values = bits } }, .parquet_type = .INT64, .nullable = false },
         };
@@ -5257,7 +5248,7 @@ test "direct_hash_fold: a key column stored as another type in a second file tak
         .{ .name = "drift-1.parquet", .bytes = files[1] },
     };
     for ([_][]const u8{ "k, b", "d, b", "b" }) |keys| for ([_]usize{ 1, 16 }) |jobs| {
-        try testing.expectError(error.TypeMismatch, scan_execute.runMultiAggregate(gpa, a, .{
+        try testing.expectError(error.SchemaMismatch, scan_execute.runMultiAggregate(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c",
             .group_by = keys,

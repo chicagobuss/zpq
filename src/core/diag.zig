@@ -70,6 +70,16 @@ pub const Detail = union(enum) {
     ambiguous_column: struct { parser: enum { filter, expression }, hint: []const u8 },
     /// Input `file` (`Diag.input`) has `other` where input 0, `first_input`, has `Diag.column`.
     schema_mismatch: struct { file: usize, first_input: []const u8, other: Text },
+    /// `Diag.column` is `first_type` in `first_input` and `other_type` in `Diag.input`, which one query cannot read as
+    /// one column: two unlike types; TIME in two units, which no CAST brings together; or a UBIGINT beside signed
+    /// integers that holds a value over the BIGINT maximum, or has no statistics to show that it holds none.
+    /// `fanout`: workers print the two types' values unlike.
+    column_types: struct {
+        first_input: []const u8,
+        first_type: []const u8,
+        other_type: []const u8,
+        why: enum { types, time_units, too_many_digits, over_bigint, no_statistics, fanout },
+    },
     /// A filter follows IS with something other than NULL or NOT NULL.
     is_operand,
     /// A filter applies LIKE to `Diag.column`, whose physical type (static) is `type_name`.
@@ -96,6 +106,7 @@ pub const Detail = union(enum) {
         column: Text,
         page: ?u32,
         encoding: ?@import("schema.zig").Encoding = null,
+        value: ?i128 = null,
     },
     /// The S3 request behind the error failed: which one, at what point, and how.
     s3_request: S3Failure,

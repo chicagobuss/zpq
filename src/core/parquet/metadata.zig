@@ -382,8 +382,8 @@ pub fn findColumnIndex(
 
 /// How alike two inputs' schemas must be for one query to read both through input 0's binding.
 pub const SchemaMatch = enum {
-    /// Each input is decoded with its own footer (aggregation): the same names (any letter case), nesting and DECIMAL
-    /// scale, which every DECIMAL type in the query is bound at.
+    /// Each input is decoded with its own footer (aggregation): the same names (any letter case) and nesting.
+    /// `column_types` compares the types of the columns a query reads.
     values,
     /// One output footer describes every input's rows, byte-copied or re-encoded: every physical and logical attribute.
     exact,
@@ -404,11 +404,11 @@ pub fn schemaMismatch(
         // `spark_schema`. Only the tree below it is compared.
         if (i == 0) continue;
         if (!std.ascii.eqlIgnoreCase(a.name, b.name)) return i;
+        if (match == .values) continue;
         const ka = decimal.kindFromSchema(a);
         const kb = decimal.kindFromSchema(b);
         if ((ka == null) != (kb == null)) return i;
-        if (ka) |x| if (x.scale != kb.?.scale or (match == .exact and x.precision != kb.?.precision)) return i;
-        if (match == .values) continue;
+        if (ka) |x| if (x.scale != kb.?.scale or x.precision != kb.?.precision) return i;
         if (a.type != b.type or a.repetition_type != b.repetition_type) return i;
         if (a.type_length != b.type_length or !a.sameAnnotation(b)) return i;
     }
@@ -417,9 +417,9 @@ pub fn schemaMismatch(
 
 /// A digest of `elements` as `schemaMismatch(.., .values)` compares them, so that two inputs' fingerprints are equal
 /// when that check passes between them and differ when it fails (up to a SHA-256 collision, the first 16 bytes kept).
-/// It covers the element count and, per element, its child count and, below the root, its name in lower case and
-/// whether it is a DECIMAL and at what scale. Fan-out workers answer it beside their partials, so a coordinator can
-/// refuse inputs that one worker reading them all would have refused.
+/// It covers the element count and, per element, its child count and, below the root, its name in lower case. Fan-out
+/// workers answer it beside their partials, so a coordinator can refuse inputs that one worker reading them all would
+/// have refused.
 pub fn valuesFingerprint(elements: []const schema.SchemaElement) [16]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const put = struct {
@@ -441,12 +441,6 @@ pub fn valuesFingerprint(elements: []const schema.SchemaElement) [16]u8 {
             h.update(std.ascii.lowerString(buf[0..n], rest[0..n]));
             rest = rest[n..];
         }
-        if (decimal.kindFromSchema(e)) |k| {
-            put(&h, 1);
-            var scale: [8]u8 = undefined;
-            std.mem.writeInt(i64, &scale, k.scale, .little);
-            h.update(&scale);
-        } else put(&h, 0);
     }
     var out: [32]u8 = undefined;
     h.final(&out);
@@ -1560,8 +1554,7 @@ test "valuesFingerprint is equal exactly where schemaMismatch(.values) passes" {
         try std.testing.expectEqual(same, std.mem.eql(u8, &valuesFingerprint(x), &valuesFingerprint(y)));
         if (!same) differ += 1;
     };
-    // The cases mix both outcomes: root name, letter case, physical type and precision match; scale, decimal-ness,
-    // names, counts and nesting do not.
+    // The cases mix both outcomes: root name, letter case and types match; names, counts and nesting do not.
     try std.testing.expect(differ > 0 and differ < variants.len * variants.len);
 }
 

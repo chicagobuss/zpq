@@ -589,6 +589,7 @@ fn atDataPrecision(a: std.mem.Allocator, args: QueryArgs, b: *const Bound, p: *c
     const meta = try a.create(schema.FileMetaData);
     meta.* = b.meta.*;
     meta.schema = .fromOwnedSlice(items);
+    meta.schema_bytes = &.{};
     const again = try Bound.ofMeta(a, args, b.fetch.len, meta);
     if (again.q.calls.len != b.q.calls.len) return b.*;
     for (again.q.calls, b.q.calls) |x, y| if (x.func != y.func or x.result != y.result)

@@ -459,10 +459,11 @@ pub const Prepared = struct {
             if (!lane_ok) continue;
             const via = j.payloads[q].via;
             // A fetch reads a build row by its integer key: a string or composite key's columns stay GROUP BY keys.
-            const by_via = via != null and via.?.inner.ownKey() and isKey(keys, j.virtual_base + via.?.fk);
+            const by_via = via != null and via.?.inner.ownKey() and
+                via.?.inner.fk_read != .no_top_bit and isKey(keys, j.virtual_base + via.?.fk);
             const f: expr_ast.Fetch = if (by_via)
                 fetchOf(j.virtual_base + via.?.fk, via.?.inner, via.?.p)
-            else if (j.domain == .signed and j.ownKey() and isKey(keys, j.fk_leaf))
+            else if (j.domain == .signed and j.fk_read != .no_top_bit and j.ownKey() and isKey(keys, j.fk_leaf))
                 fetchOf(j.fk_leaf, j, q)
             else
                 continue;
@@ -634,13 +635,15 @@ fn leafOf(arena: std.mem.Allocator, meta: *const schema.FileMetaData, l: Leaf, d
             Diag.setColumn(diag, name);
             return err;
         };
-        // Each FK column compares with its key column only within one SQL domain (`lookup.KeyDomain`).
+        // Each FK column must compare with its key column (`lookup.KeyDomain.reads`).
         const key: ?lookup.KeyDomain = if (i == 0) j.domain else if (i < j.cols.len) j.cols[i].domain else null;
         const own = if (metadata.leafSchemaElement(meta, leaf.*)) |e| lookup.KeyDomain.of(e) else null;
-        if (key == null or own == null or !own.?.eql(key.?)) {
+        const read = (if (key != null and own != null) own.?.reads(key.?) else null) orelse {
             Diag.setColumn(diag, name);
             return error.JoinKeyTypeMismatch;
-        }
+        };
+        if (i == 0) j.fk_read = read;
+        if (i < j.cols.len) @constCast(j.cols)[i].fk_read = read;
     }
     if (j.publishes) {
         j.fk_leaf = leaves[0];

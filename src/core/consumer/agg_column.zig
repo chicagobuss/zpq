@@ -23,6 +23,11 @@ pub fn decodeAggColumnCoded(
     decode_options: DecodeOptions,
     scratch: *DecodeScratch,
 ) !?filter_eval.Batch.Column {
+    if (meta.widened(cm.path_in_schema.items)) |w| {
+        const own = meta.asStored();
+        const col = (try decodeAggColumnCoded(ra, chunk, cm, &own, decode_options, scratch)) orelse return null;
+        return try widen(ra, col, w);
+    }
     const levels = meta.getColumnLevels(cm.path_in_schema.items);
     if (levels.max_rep > 0) return null;
     const n_leaves: usize = @intCast(cm.num_values);
@@ -109,6 +114,7 @@ pub fn decodeAggColumnCoded(
 }
 
 const codedOrValues = consumer_column.codedOrValues;
+const widen = consumer_column.widen;
 
 /// `decodeAggColumnCoded` folded straight into a code histogram, or null when the chunk doesn't qualify (the caller
 /// then decodes it afresh). Decimal and unsigned-INT32 dictionaries convert once per entry. `firsts` (a GROUP BY key,
@@ -123,6 +129,12 @@ pub fn decodeAggColumnHist(
     num_rows: usize,
     firsts: bool,
 ) !?filter_eval.Batch.Column {
+    if (meta.widened(cm.path_in_schema.items)) |w| {
+        const own = meta.asStored();
+        const col = (try decodeAggColumnHist(ra, chunk, cm, &own, decode_options, scratch, num_rows, firsts)) orelse
+            return null;
+        return try widen(ra, col, w);
+    }
     const levels = meta.getColumnLevels(cm.path_in_schema.items);
     if (levels.max_rep > 0) return null;
     const n_leaves: usize = @intCast(cm.num_values);
@@ -254,7 +266,10 @@ pub fn decodeLevelsOnly(
     scratch: *DecodeScratch,
     num_rows: usize,
 ) !filter_eval.Batch.Column {
-    _ = num_rows;
+    if (meta.widened(cm.path_in_schema.items) != null) {
+        const own = meta.asStored();
+        return decodeLevelsOnly(ra, chunk, cm, &own, decode_options, scratch, num_rows);
+    }
     const levels = meta.getColumnLevels(cm.path_in_schema.items);
     const n_leaves: usize = @intCast(cm.num_values);
     var dl: ?[]u32 = null;
@@ -328,6 +343,10 @@ pub fn decodeAggColumn(
     decode_options: DecodeOptions,
     scratch: *DecodeScratch,
 ) !filter_eval.Batch.Column {
+    if (meta.widened(cm.path_in_schema.items)) |w| {
+        const own = meta.asStored();
+        return widen(ra, try decodeAggColumn(ra, chunk, cm, &own, prune_info, decode_options, scratch), w);
+    }
     const levels = meta.getColumnLevels(cm.path_in_schema.items);
     const n_leaves: usize = @intCast(cm.num_values);
     const schema_elem = meta.getColumnSchema(cm.path_in_schema.items);

@@ -88,7 +88,11 @@ fn pruneLookup(rg: *const schema.RowGroup, l: ast.Lookup, file_meta: ?*const sch
     const j = l.join;
     if (j.kind != .inner and j.kind != .semi) return .unknown;
     if (j.cols.len != 0 or l.more.len != 0 or (j.domain != .signed and j.domain != .date)) return .unknown;
+    // The bounds below read as signed.
+    if (j.fk_read != .same) return .unknown;
     const cm = (if (l.col_idx < rg.columns.items.len) rg.columns.items[l.col_idx].meta_data else null) orelse return .unknown;
+    if (widenedRange(rg, l.col_idx, file_meta, .corroborated)) |w|
+        return if (w[1] < j.lo or w[0] > j.hi) .skip else .unknown;
     const b = statistics.chunkStats(rg, l.col_idx, file_meta, .corroborated).bounds orelse return .unknown;
     const range: ?[2]i64 = switch (cm.type) {
         .INT32 => if (encoded.readFixedLE(i32, b.min)) |lo| if (encoded.readFixedLE(i32, b.max)) |hi| .{ lo, hi } else null else null,
@@ -99,18 +103,54 @@ fn pruneLookup(rg: *const schema.RowGroup, l: ast.Lookup, file_meta: ?*const sch
     return if (r[1] < j.lo or r[0] > j.hi) .skip else .unknown;
 }
 
+/// The bounds of an integer chunk stored narrower than its column was settled at (`column_types.settle`), read as the
+/// file declares them. `statistics.chunkStats` gives none: their bytes are not the settled type's.
+fn widenedRange(
+    rg: *const schema.RowGroup,
+    col_idx: usize,
+    file_meta: ?*const schema.FileMetaData,
+    trust: statistics.Trust,
+) ?[2]i64 {
+    const fm = file_meta orelse return null;
+    if (fm.stored == null or col_idx >= rg.columns.items.len) return null;
+    const cm = rg.columns.items[col_idx].meta_data orelse return null;
+    const w = fm.widened(cm.path_in_schema.items) orelse return null;
+    const from = w.from;
+    if (cm.type != .INT32 or w.to.type != .INT64 or decimal_mod.kindFromSchema(&from) != null) return null;
+    const own = fm.asStored();
+    const b = statistics.chunkStats(rg, col_idx, &own, trust).bounds orelse return null;
+    if (b.min.len != 4 or b.max.len != 4) return null;
+    if (statistics.signedIntOrder(from)) return .{
+        std.mem.readInt(i32, b.min[0..4], .little),
+        std.mem.readInt(i32, b.max[0..4], .little),
+    };
+    const lt = from.effectiveLogicalType() orelse return null;
+    if (lt != .INTEGER or lt.INTEGER.isSigned) return null;
+    return .{ std.mem.readInt(u32, b.min[0..4], .little), std.mem.readInt(u32, b.max[0..4], .little) };
+}
+
 /// A comparison leaf's decision from statistics alone.
 fn valueStats(rg: *const schema.RowGroup, leaf: ast.Filter, file_meta: ?*const schema.FileMetaData) Decision {
     return switch (leaf) {
         .int32 => |l| pruneNumeric(i32, rg, leafStats(rg, l, file_meta), l, .INT32, file_meta),
-        .int64 => |l| pruneNumeric(i64, rg, leafStats(rg, l, file_meta), l, .INT64, file_meta),
-        .uint64 => |l| pruneUnsigned(rg, leafStats(rg, l, file_meta), l.col_idx, l.op, l.value),
+        .int64 => |l| if (widenedRange(rg, l.col_idx, file_meta, trustOf(l.trust_stats))) |w|
+            overlap(encoded.rangeOverlapsValue(i64, l.op, w[0], w[1], l.value))
+        else
+            pruneNumeric(i64, rg, leafStats(rg, l, file_meta), l, .INT64, file_meta),
+        .uint64 => |l| if (widenedRange(rg, l.col_idx, file_meta, trustOf(l.trust_stats))) |w|
+            overlap(encoded.rangeOverlapsValue(u64, l.op, @intCast(w[0]), @intCast(w[1]), l.value))
+        else
+            pruneUnsigned(rg, leafStats(rg, l, file_meta), l.col_idx, l.op, l.value),
         .float => |l| pruneNumeric(f32, rg, leafStats(rg, l, file_meta), l, .FLOAT, file_meta),
         .double => |l| pruneNumeric(f64, rg, leafStats(rg, l, file_meta), l, .DOUBLE, file_meta),
         .decimal => |l| pruneDecimal(rg, leafStats(rg, l, file_meta), l.col_idx, l.op, l.value, file_meta),
         .string => |l| pruneBytes(rg, leafStats(rg, l, file_meta), l.col_idx, l.op, l.value, file_meta),
         else => unreachable,
     };
+}
+
+fn overlap(yes: bool) Decision {
+    return if (yes) .keep else .skip;
 }
 
 fn leafStats(rg: *const schema.RowGroup, leaf: anytype, file_meta: ?*const schema.FileMetaData) statistics.ChunkStats {

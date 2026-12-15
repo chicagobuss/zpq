@@ -225,6 +225,8 @@ pub fn boundsReadable(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*c
         const total = float and co.items[col_idx] == schema.COLUMN_ORDER_IEEE_754_TOTAL;
         if (co.items[col_idx] != schema.COLUMN_ORDER_TYPE_DEFINED and !total) return false;
     }
+    // The query compares by the type the files were settled at, not the one these bounds are written in.
+    if (fm.widened(cm.path_in_schema.items) != null) return false;
     const e = elem orelse return true;
     if (e.logical_type) |lt| if (lt == .UNKNOWN) return false;
     if (e.converted_type) |ct| if (ct == .INTERVAL) return false;

@@ -117,8 +117,8 @@ pub const Tables = struct {
     rows: []const u64,
     ctx: *const anyopaque,
     root: ?usize = null,
-    /// Whether two columns can be parts of one composite key: both of a type a key takes, and the same one. Null
-    /// takes every pair.
+    /// Whether two columns can be parts of one composite key: both of a type a key takes, and types that compare as
+    /// one. Null takes every pair.
     same_key: ?*const fn (ctx: *const anyopaque, table: usize, name: []const u8, other: usize, other_name: []const u8) bool = null,
     /// The FROM is as the query wrote it, so a table without an alias goes by its file's name. False for the binder's
     /// own text (a probe query, a build's filter), whose FROM has lost the alias the query gave it.

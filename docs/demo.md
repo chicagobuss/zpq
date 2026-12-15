@@ -285,9 +285,10 @@ What zpq is for:
   92% of CLI aggregate time per `perf record`. Swap to libzstd's
   `ZSTD_decompress` C API gave a 10× speedup.) Further headroom is in
   SIMD on the value-decode loop.
-* **Writer schema drift is handled case-insensitively only** — if a
-  workload reorders columns or adds optional fields, the CLI errors
-  with `SchemaMismatch`. Schema evolution is a real follow-up.
+* **Writer schema drift covers letter case and number types only** — files may
+  store one column as integers of different widths, as FLOAT and DOUBLE, or as
+  different DECIMALs, but if a workload reorders columns or adds optional
+  fields, the CLI errors with `SchemaMismatch`. Schema evolution is a real follow-up.
 
 Native fan-out runs one aggregate across Lambda workers, or across a list of local Lambda Invoke endpoints:
 

@@ -27,6 +27,7 @@ const Diag = @import("../core/diag.zig").Diag;
 const agg_plan = @import("../core/agg_plan.zig");
 const system = @import("../core/system.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const schema_tree = @import("../core/parquet/schema_tree.zig");
 const thrift = @import("../core/thrift.zig");
 const expr_agg = @import("../core/expr/agg.zig");
@@ -839,7 +840,7 @@ fn runPrintSinkOver(
     open_span.end(.open_inputs, profile.args(.{args.inputs.len}));
 
     const parse_span = profile.Span.begin(prof);
-    const metas = try materializeMetas(arena, opened, args.diag, prof);
+    const metas = try column_types.settle(arena, try materializeMetas(arena, opened, args.diag, prof));
     consumer.setDecodeFailure(null);
     errdefer consumer.resolveDecodeFailure(args.diag, metas, opened.inputs);
     if (metas.len == 0) return .{};

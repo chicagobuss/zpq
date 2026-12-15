@@ -467,6 +467,8 @@ test "row-group scratch keeps at most an eighth of the ledger it is charged to" 
 /// The ordinal in its column chunk (0 the first, a dictionary page counted) of the page this thread last began to
 /// read: where a decode error was raised, for its message (`consumer.decodeFailure`).
 pub threadlocal var last_page: ?u32 = null;
+/// The value a decode refused (`error.IntegerNotDouble`), for the same message.
+pub threadlocal var last_value: ?i128 = null;
 /// Encoding of that page, copied into the failure site before a worker exits.
 pub threadlocal var last_encoding: ?schema.Encoding = null;
 

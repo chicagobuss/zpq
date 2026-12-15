@@ -897,6 +897,15 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
         });
         return;
     };
+    if (err == error.IntegerNotDouble) if (at.value) |value| {
+        diagnosticPrint("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n" ++
+            "  and a DOUBLE cannot hold it exactly;\n" ++
+            "  its files store integers and DOUBLEs, which one query reads as DOUBLE: read each file in its own\n" ++
+            "  SELECT, CAST the column to one type, and combine them with UNION ALL (IntegerNotDouble)\n", .{
+            at.column.get(), value, at.input, at.row_group,
+        });
+        return;
+    };
     diagnosticPrint("zpq query: cannot decode input file {s}\n  row group {d}, column `{s}`{s}:\n  {s} ({s})\n", .{
         at.input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
     });
@@ -926,6 +935,7 @@ fn decodeCause(err: anyerror) []const u8 {
         .{ "UnsupportedCodec", "the chunk's compression codec is one zpq cannot decompress" },
         .{ "InvalidColumnOffsets", "the chunk's offsets lie outside the file" },
         .{ "ColumnMetaMissing", "the chunk has no column metadata" },
+        .{ "IntegerNotDouble", "an integer that its column's type, DOUBLE, cannot hold exactly" },
     };
     for (causes) |c| if (std.mem.eql(u8, c[0], @errorName(err))) return c[1];
     return "the chunk cannot be read";
@@ -1023,6 +1033,23 @@ fn printDetail(diag: *const Diag) void {
         .schema_mismatch => |m| diagnosticPrint("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
             m.first_input, m.file, diag.input.?, name, m.other.get(),
         }),
+        .column_types => |t| {
+            diagnosticPrint("column `{s}` is {s} in {s} but {s} in {s}", .{
+                name, t.first_type, t.first_input, t.other_type, diag.input.?,
+            });
+            diagnosticPrint("{s}\n", .{switch (t.why) {
+                .types => ": one query cannot read both as one type;\n" ++
+                    "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
+                .too_many_digits => ": one DECIMAL that holds both needs more than 38 digits;\n" ++
+                    "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
+                .time_units => ": one query cannot read both as one type;\n  query the files separately",
+                .over_bigint => ": they read together as BIGINT, and the UBIGINT holds a value over its maximum;\n" ++
+                    "  query the files separately",
+                .no_statistics => ": they read together as BIGINT, and no statistics show the UBIGINT values fit;\n" ++
+                    "  write that file with statistics, or query the files separately",
+                .fanout => ": fan-out workers cannot merge their answers;\n  run the query without fan-out",
+            }});
+        },
         .is_operand => diagnosticPrint("filter: only `IS NULL` / `IS NOT NULL` are supported after IS\n", .{}),
         .like_non_string => |l| diagnosticPrint(
             "filter: LIKE applies only to string columns (got {s} for `{s}`)\n",

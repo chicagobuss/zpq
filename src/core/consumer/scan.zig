@@ -722,6 +722,8 @@ fn wholeFloatTreeBytes(e: expr_ast.Expr) usize {
 /// Admit only computed fault-free float trees. Decoded inputs, all DAG results, key codes, selection and group
 /// IDs share the stable L2 worker budget; pages/dictionaries use the decoder's separate bounded buffers.
 pub fn automaticCacheRows(in: AggRowGroup, target: AggTarget, workers: usize) !usize {
+    // These sizes are the stored types', which a settled column's values outgrow as they widen.
+    if (in.meta.stored != null) return 0;
     const join = join_lookup.inFilter(in.filter);
     if (exactTileTarget(in, target)) return if (join) 0 else exactTileRows(in, target);
     var computed = false;

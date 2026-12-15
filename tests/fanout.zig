@@ -480,6 +480,61 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
     }
 }
 
+test "fanout parity: a column stored as two types merges where its workers print it alike, and refuses elsewhere" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(io, "zig-out");
+    const pairs = [_]struct { types: [2][]const u8, values: [2][]const u8, merges: bool }{
+        .{ .types = .{ "INTEGER", "BIGINT" }, .values = .{ "i - 40", "3000000000 + i" }, .merges = true },
+        .{ .types = .{ "INTEGER", "UINTEGER" }, .values = .{ "i - 40", "4294967295 - i" }, .merges = true },
+        .{ .types = .{ "SMALLINT", "USMALLINT" }, .values = .{ "i - 40", "65535 - i" }, .merges = true },
+        .{ .types = .{ "FLOAT", "DOUBLE" }, .values = .{ "i + 0.1", "i + 0.1" }, .merges = false },
+        .{ .types = .{ "TIMESTAMP_MS", "TIMESTAMP" }, .values = @splat("make_timestamp(i * 1000)"), .merges = false },
+    };
+    const aggregate = "count(*) AS c, min(h) AS mn, max(h) AS mx";
+    for (pairs, 0..) |pair, p| for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var paths: [2][]const u8 = undefined;
+        for (order, &paths, 0..) |t, *path, f| {
+            const name = try std.fmt.allocPrint(scratch, "zig-out/fanout-types-{d}{d}{d}.parquet", .{ p, order[0], f });
+            path.* = try zpq.test_scratch.filePath(scratch, name);
+            _ = try duckdb(scratch, try std.fmt.allocPrint(scratch,
+                \\COPY (SELECT ({s})::{s} AS h, i % 3 AS g FROM range(4096) t(i)) TO '{s}'
+                \\(FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+            , .{ pair.values[t], pair.types[t], path.* }));
+        }
+        defer for (paths) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        for ([_]Case{
+            .{ .inputs = &paths, .aggregate = aggregate },
+            .{ .inputs = &paths, .aggregate = aggregate, .group_by = "g" },
+            .{ .inputs = &paths, .aggregate = "count(*) AS c", .group_by = "h" },
+            .{ .inputs = &paths, .aggregate = "count(*) AS c, count(h) AS n", .group_by = "g" },
+        }, 0..) |c, shape| for ([_]?[]const u64{ null, &.{ 2, 2 } }) |hint| {
+            const req = try request(scratch, c);
+            const opt: zpq.engine.fanout.Options = .{ .workers = 4, .concurrency = 4, .counts = hint };
+            const out = zpq.engine.fanout.run(scratch, a, client.transport(), req, opt);
+            if (!pair.merges and shape < 3) {
+                try std.testing.expectError(error.SchemaMismatch, out);
+                continue;
+            }
+            const by = c.group_by orelse "";
+            const sep = if (c.group_by != null) "," else "";
+            const ref = try zpq.engine.fanout.parse(scratch, try duckdb(scratch, try std.fmt.allocPrint(scratch,
+                \\SELECT {s}{s}{s} FROM read_parquet(['{s}','{s}'], union_by_name=true) {s};
+            , .{ by, sep, c.aggregate, paths[0], paths[1], if (c.group_by != null) "GROUP BY ALL" else "" })));
+            const got = try get(try out, "agg");
+            if (!same(got, if (c.group_by == null) ref.array.items[0] else ref)) {
+                std.debug.print("{s} first: {s} by {s}\n", .{ pair.types[order[0]], c.aggregate, by });
+                return error.AnswerMismatch;
+            }
+        };
+    };
+}
+
 test "fanout parity: schema disagreement and plan version refusals before I/O" {
     var fixture: Fixture = undefined;
     try fixture.start();
@@ -823,6 +878,88 @@ test "fanout fixture: CLI joins S3 and local tables and an S3 glob" {
             return error.AnswerMismatch;
         }
     }
+}
+
+test "fanout fixture: CLI reads a column stored as two types from S3, or from S3 and a local file" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(io, "zig-out");
+    // The narrow file's rows lie apart from the wide one's, so bounds read as the other type would prune them.
+    const pairs = [_]struct { types: [2][]const u8, values: [2][]const u8, filters: []const []const u8 = &.{} }{
+        .{
+            .types = .{ "INTEGER", "BIGINT" },
+            .values = .{ "i - 9000", "5000000000 + i" },
+            .filters = &.{ "h < -8000", "h = -7", "h >= 5000000100", "h IN (-7, 5000000007)" },
+        },
+        .{
+            .types = .{ "UINTEGER", "INTEGER" },
+            .values = .{ "4294967295 - i", "i - 9000" },
+            .filters = &.{ "h < -8000", "h = 4294967290", "h > 4294960000", "h IN (-7, 4294967290)" },
+        },
+        .{
+            .types = .{ "FLOAT", "DOUBLE" },
+            .values = .{ "i + 0.5", "0.25 - i" },
+            .filters = &.{ "h < -8000", "h = 7.5", "h > 8000", "h IN (7.5, -6.75)" },
+        },
+        .{ .types = .{ "TIMESTAMP_MS", "TIMESTAMP" }, .values = @splat("make_timestamp(i * 1000)") },
+    };
+    for (pairs, 0..) |pair, p| for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var local: [2][]const u8 = undefined;
+        var bytes: [2][]const u8 = undefined;
+        for (order, &local, &bytes, 0..) |t, *path, *object, f| {
+            const name = try std.fmt.allocPrint(scratch, "zig-out/s3-types-{d}{d}{d}.parquet", .{ p, order[0], f });
+            path.* = try zpq.test_scratch.filePath(scratch, name);
+            _ = try duckdb(scratch, try std.fmt.allocPrint(scratch,
+                \\COPY (SELECT ({s})::{s} AS h FROM range(8192) t(i)) TO '{s}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+            , .{ pair.values[t], pair.types[t], path.* }));
+            object.* = try fake.paddedParquet(scratch, path.*, 2 << 20);
+        }
+        defer for (local) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var store: fake.FakeS3 = undefined;
+        try store.startPair(bytes[0], bytes[1], 0);
+        defer store.deinit();
+        var env_map: std.process.Environ.Map = .{ .allocator = scratch, .array_hash_map = .empty };
+        defer env_map.deinit();
+        try env_map.put("S3_ENDPOINT_URL", try std.fmt.allocPrint(scratch, "http://127.0.0.1:{d}", .{store.port}));
+        try env_map.put("S3_ACCESS_KEY_ID", "fake");
+        try env_map.put("S3_SECRET_ACCESS_KEY", "fake");
+        try env_map.put("S3_REGION", "us-east-1");
+        try env_map.put("PATH", "/usr/bin:/bin");
+        const remote = [2][]const u8{ "s3://test/fact.parquet", "s3://test/dimension.parquet" };
+        for ([_][2][]const u8{ remote, .{ remote[0], local[1] }, .{ local[0], remote[1] } }) |inputs| {
+            // Fetched up front, then through a window of a row group at a time.
+            for ([_][]const u8{ "262144", "1" }) |window| {
+                try env_map.put("ZPQ_S3_WINDOW_KIB", window);
+                const aggregate = "count(*) AS c, min(h) AS mn, max(h) AS mx, count(DISTINCT h) AS d";
+                for (0..pair.filters.len + 1) |i| {
+                    const filter = if (i == 0) null else pair.filters[i - 1];
+                    var argv: std.ArrayList([]const u8) = .empty;
+                    try argv.appendSlice(scratch, &.{ opts.cli_bin, "query", inputs[0], inputs[1] });
+                    try argv.appendSlice(scratch, &.{ "--aggregate", aggregate });
+                    if (filter) |f| try argv.appendSlice(scratch, &.{ "--filter", f });
+                    const result = try std.process.run(scratch, io, .{ .argv = argv.items, .environ_map = &env_map });
+                    if (pair.filters.len == 0) {
+                        try std.testing.expect(result.term == .exited and result.term.exited != 0);
+                        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "column `h` is TIMESTAMP") != null);
+                        continue;
+                    }
+                    const where = if (filter != null) "WHERE " else "";
+                    const ref = try duckdb(scratch, try std.fmt.allocPrint(scratch,
+                        \\SELECT {s} FROM read_parquet(['{s}','{s}'], union_by_name=true) {s}{s};
+                    , .{ aggregate, local[0], local[1], where, filter orelse "" }));
+                    const want = (try zpq.engine.fanout.parse(scratch, ref)).array.items[0];
+                    if (result.term == .exited and result.term.exited == 0 and
+                        same(try zpq.engine.fanout.parse(scratch, result.stdout), want)) continue;
+                    std.debug.print("{s} first, {s} then {s}, window {s}, {s}: {s}{s}\n", .{
+                        pair.types[order[0]], inputs[0],     inputs[1],     window,
+                        filter orelse "all",  result.stdout, result.stderr,
+                    });
+                    return error.AnswerMismatch;
+                }
+            }
+        }
+    };
 }
 
 test "fanout fixture: CLI join S3 errors match plain query diagnostics" {

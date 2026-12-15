@@ -12,6 +12,7 @@ const scan = @import("../core/scan.zig");
 const memory = @import("../core/memory.zig");
 const input = @import("input.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const statistics = @import("../core/parquet/statistics.zig");
 const schema = @import("../core/schema.zig");
 const lookup = @import("../core/join/lookup.zig");
@@ -161,9 +162,12 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     bound_args = bound_args.withPlanCache(&cache);
     var opened = try input.openInputs(ctx, a, bound_args, .{ .limit = args.max_memory, .footer_only = true });
     defer opened.deinit();
-    const metas = try input.materializeMetas(a, opened, args.diag, null);
-    if (metas.len == 0) return error.NoInputs;
+    const declared = try input.materializeMetas(a, opened, args.diag, null);
+    if (declared.len == 0) return error.NoInputs;
+    const metas = try column_types.settle(a, declared);
     const bound = (try bound_args.boundAggregate(a, &metas[0])).?;
+    const held: column_types.Reads = try .init(a, metadata.leafCount(&metas[0]), bound.calls, bound.keys, null);
+    try column_types.refuse(declared, held, opened.inputs, args.diag, .fanout);
     // Binding/refusals share the execution planner, while footer-only opening starts no column fetch or scan.
     _ = try scan.explainAggregate(ctx.gpa, a, .{
         .inputs = opened.inputs,

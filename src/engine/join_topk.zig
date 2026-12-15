@@ -56,6 +56,7 @@ fn narrowTo(
     // Mapped whole: a gated input releases a row group's bytes as it is read.
     for (inputs) |in| if (in.gate != null) return;
     // One binding serves every file, as the scan's does.
+    for (metas) |*m| if (m.stored != null) return;
     for (metas[1..]) |*m| if (metadata.schemaMismatch(metas[0].schema.items, m.schema.items, .exact) != null) return;
 
     const j = (args.join orelse return).main.join;

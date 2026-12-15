@@ -12,6 +12,7 @@ const local_fs = @import("../local_fs.zig");
 const schema = @import("../core/schema.zig");
 const schema_tree = @import("../core/parquet/schema_tree.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const compression = @import("../core/parquet/compression.zig");
 const consumer = @import("../core/consumer.zig");
 const core_memory = @import("../core/memory.zig");
@@ -201,7 +202,7 @@ fn runWriteOver(
     // 2. Parse meta of every file (cheap; serial), validate schemas
     //    against meta[0].
     const t_parse_start = nowMonoNs();
-    const metas = try materializeMetas(arena, opened, args.diag, prof);
+    const metas = try column_types.settle(arena, try materializeMetas(arena, opened, args.diag, prof));
     consumer.setDecodeFailure(null);
     errdefer consumer.resolveDecodeFailure(args.diag, metas, opened.inputs);
     const meta0 = &metas[0];
@@ -272,7 +273,13 @@ fn runWriteOver(
     // A descriptor the caller handed over is probed only when zpq may empty it (its publication's own staging file).
     const owned_out: ?local_fs.fd_t = made_fd orelse if (args.output_restartable) args.output_fd else null;
     const shares = !out_is_s3 and try sharesBlocks(ctx, opened, owned_out);
-    const range_copy: ?local_reader.Reason = if (shares and copiesOnly(args, proj, blooms)) .range_copy else null;
+    // A file whose columns were settled at other types than it stores is re-encoded: its chunks are not what the output
+    // declares.
+    const settled = for (metas) |*m| {
+        if (m.stored != null) break true;
+    } else false;
+    const copies = !settled and copiesOnly(args, proj, blooms);
+    const range_copy: ?local_reader.Reason = if (shares and copies) .range_copy else null;
     const io_mapped = mapped orelse range_copy;
     const io = try input.chooseLocalIo(ctx.gpa, arena, args, opened, metas, io_policy, whole, io_mapped, prof);
     through_reader.* = io.choice.mode != .mmap;
@@ -331,7 +338,7 @@ fn runWriteOver(
     // copied row-group data (N chunks, M<N columns). Routing it through the
     // encoder makes the footer match what's written. (`--columns` keeps the
     // fast lossless subset path via `kept_set`.)
-    var need_encoder = filter_opt != null or select_schema;
+    var need_encoder = filter_opt != null or select_schema or settled;
     // Byte-copied bounds keep their source's column order. Inputs that disagree on one leave no footer that is
     // truthful for every row group, so re-encode, which writes every bound in TYPE_DEFINED_ORDER.
     if (!need_encoder) {
@@ -786,7 +793,7 @@ const WriteRows = struct {
                         // in for a re-encode when the requested --codec already
                         // matches every kept column (else re-encode to honor it).
                         // ...and only when its bounds are in the TYPE_DEFINED_ORDER the re-encoded row groups declare.
-                        if (bytecopy_ok and d == .always_match and
+                        if (bytecopy_ok and meta_p.stored == null and d == .always_match and
                             keptColumnsUseCodec(src_rg, self.kept_arr, self.args.codec orelse .SNAPPY) and
                             meta_p.keptLeavesTypeDefined(self.kept_arr))
                             passthrough = true;

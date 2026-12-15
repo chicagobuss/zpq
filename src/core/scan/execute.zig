@@ -16,6 +16,7 @@ const consumer = @import("../consumer.zig");
 const agg_plan = @import("../agg_plan.zig");
 const read_ahead = @import("read_ahead.zig");
 const metadata = @import("../parquet/metadata.zig");
+const column_types = @import("../parquet/column_types.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_parser = @import("../expr/parser.zig");
 const program = @import("../expr/program.zig");
@@ -603,15 +604,7 @@ fn joinPaths(args: MultiAggArgs) MultiAggArgs {
     var out = args;
     const bound_filter = if (args.bound_aggregate) |b| b.filter else null;
     if (!join_lookup.inFilter(bound_filter)) return out;
-    out.shared_strings = false;
-    out.integer_records = false;
-    out.msd_records = false;
-    out.byte_records = false;
-    out.private_runs = false;
-    out.distinct_pairs = .off;
-    out.grouped_distinct_bitmap = .off;
-    out.count_ranked_distinct = .off;
-    out.dense = false;
+    out = rowGroupPaths(out);
     // A group-join folds in every pass that reaches a row group, so its query takes the one established pass. The
     // hot certificate samples its keys from the probe's own chunks, where a build column has none.
     // Its rows fold into the build's slots, so no group table holds them, plain or partitioned: the table choice,
@@ -622,6 +615,21 @@ fn joinPaths(args: MultiAggArgs) MultiAggArgs {
         out.partition_cost = false;
     };
     if (out.sketch_topk) |*cfg| cfg.hot = false;
+    return out;
+}
+
+/// The established row-group scan alone: no strategy that decodes chunks its own way.
+fn rowGroupPaths(args: MultiAggArgs) MultiAggArgs {
+    var out = args;
+    out.shared_strings = false;
+    out.integer_records = false;
+    out.msd_records = false;
+    out.byte_records = false;
+    out.private_runs = false;
+    out.distinct_pairs = .off;
+    out.grouped_distinct_bitmap = .off;
+    out.count_ranked_distinct = .off;
+    out.dense = false;
     return out;
 }
 
@@ -700,6 +708,7 @@ fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMetaDa
     // Columns are bound by leaf index against file 0, so the nesting must match too: the same names in the same order
     // can still put a leaf under a group in one file and at the top level in another.
     for (metas[1..], 1..) |*m, i| {
+        if (m.sameSchemaBytes(meta0)) continue;
         const at = metadata.schemaMismatch(meta0.schema.items, m.schema.items, .values) orelse continue;
         if (at >= m.schema.items.len or at >= meta0.schema.items.len) return error.SchemaMismatch;
         Diag.setInput(args.diag, args.inputs[i].name, null);
@@ -1352,9 +1361,10 @@ fn prepareAggregateWithMetas(
     arena: std.mem.Allocator,
     initial_args: MultiAggArgs,
     comptime explain: bool,
-    metas: []const schema.FileMetaData,
+    declared: []const schema.FileMetaData,
     t_parse: i64,
 ) !if (explain) AggregateExplanation else MultiAggResult {
+    var metas = try column_types.settle(arena, declared);
     var args = initial_args;
     var t: Timings = .{};
     const prof = profile.threadOf(args.profiler, .main);
@@ -1370,6 +1380,15 @@ fn prepareAggregateWithMetas(
     const error_group_keys = bound.error_keys;
     const error_outputs = bound.error_outputs;
     const agg_sources = bound.sources;
+    const reads: column_types.Reads = try .init(arena, metadata.leafCount(meta0), agg_calls, group_by_keys, filter_opt);
+    // `settle` gives the same list back when the files agree.
+    if (metas.ptr != declared.ptr) try column_types.refuse(metas, reads, args.inputs, args.diag, .one_query);
+    // A chunk widens as the row-group scan decodes it; a union of stored dictionaries would mix two widths.
+    if (column_types.widens(metas, reads)) {
+        args = rowGroupPaths(args);
+        args.ndv_union = false;
+        metas = try column_types.unconverted(arena, metas, reads);
+    }
     if (!explain) if (args.diag) |diag| {
         diag.execution_started = true;
     };

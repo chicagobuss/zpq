@@ -1005,7 +1005,7 @@ test "regression: an input with no row groups first keeps the re-encode guards o
     try std.testing.expectEqual(want.aggregate.output.aggs[0].value.f, got.aggregate.output.aggs[0].value.f);
 }
 
-test "regression: inputs whose legacy DECIMAL scales differ are refused on every path" {
+test "regression: inputs whose legacy DECIMAL scales differ are read at one scale on every path" {
     const dir = "ci/fixtures/parquet/";
     std.Io.Dir.cwd().access(std.testing.io, dir ++ "legacy_decimal_s2.parquet", .{}) catch return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -1016,16 +1016,21 @@ test "regression: inputs whose legacy DECIMAL scales differ are refused on every
     const out = try std.fmt.bufPrint(&path_buf, "{s}/out.parquet", .{tmp.path});
     const inputs: []const []const u8 = &.{ dir ++ "legacy_decimal_s2.parquet", dir ++ "legacy_decimal_s4.parquet" };
 
-    const refused = [_]QueryArgs{
-        .{ .inputs = inputs, .aggregate = "sum(value) AS s" },
-        .{ .inputs = inputs, .output = out },
-        .{ .inputs = inputs, .output = out, .filter = "value > 1" },
-    };
-    for (refused) |args| try std.testing.expectError(error.SchemaMismatch, runQuery(ctx, args));
-    // The same file twice still reads as one schema.
-    var r = try runQuery(ctx, .{ .inputs = &.{ inputs[0], inputs[0] }, .aggregate = "count(*) AS n" });
-    defer r.deinit(gpa);
-    try std.testing.expectEqual(@as(i128, 48), r.aggregate.output.aggs[0].value.i);
+    // 1 to 24 at scale 2, then the same unscaled integers at scale 4.
+    try expectDecimalSum(ctx, .{ .inputs = inputs, .aggregate = "sum(value) AS s" }, 303_0000);
+    for ([_]?[]const u8{ null, "value > 1" }, [_]i128{ 303_0000, 299_0000 }) |filter, want| {
+        var w = try runQuery(ctx, .{ .inputs = inputs, .output = out, .filter = filter });
+        w.deinit(gpa);
+        try expectDecimalSum(ctx, .{ .inputs = &.{out}, .aggregate = "sum(value) AS s" }, want);
+    }
+}
+
+fn expectDecimalSum(ctx: Context, args: QueryArgs, at_scale_4: i128) !void {
+    var r = try runQuery(ctx, args);
+    defer r.deinit(ctx.gpa);
+    const sum = r.aggregate.output.aggs[0].value.dec;
+    try std.testing.expectEqual(at_scale_4, sum.v);
+    try std.testing.expectEqual(4, sum.spec.scale);
 }
 
 test "a byte copy writes every ColumnIndex, then every OffsetIndex, after its row groups" {
@@ -1101,7 +1106,7 @@ test "a byte-copy concatenation names the input and column whose schema differs"
     const inputs: []const []const u8 = &.{
         dir ++ "legacy_decimal_s2.parquet",
         dir ++ "legacy_decimal_s2.parquet",
-        dir ++ "legacy_decimal_s4.parquet",
+        dir ++ "decimal_precision40.parquet",
     };
     var diag: Diag = .{};
     try std.testing.expectError(error.SchemaMismatch, runQuery(ctx, .{ .inputs = inputs, .output = out, .diag = &diag }));

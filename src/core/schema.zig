@@ -473,6 +473,14 @@ pub const SchemaElement = struct {
         return la == .DECIMAL or std.meta.eql(la, lb);
     }
 
+    /// Whether a chunk of this element holds other bits than one of `to` would for the same values.
+    pub fn converts(from: *const SchemaElement, to: *const SchemaElement) bool {
+        if (from.type != to.type or from.type_length != to.type_length) return true;
+        const kind = @import("parquet/decimal.zig").kindFromSchema;
+        const a = kind(from) orelse return false;
+        return a.scale != (kind(to) orelse return true).scale;
+    }
+
     /// The union arm `logical_type_raw` holds, when it holds one.
     pub fn rawLogicalType(self: *const SchemaElement) ?RawLogicalType {
         if (self.logical_type_raw.len == 0) return null;
@@ -1549,6 +1557,38 @@ pub const FileMetaData = struct {
     /// made row output and re-encoded writes quadratic in the column count. Null on a footer built in memory; lookups
     /// then walk the schema. Indexed schemas must keep their shape.
     leaf_index: ?*const LeafIndex = null,
+    /// The elements the file declares, when `schema` was settled with other files' (`parquet/column_types.zig`): a
+    /// chunk is read by these and its values then widened to what `schema` says. Null when the two are the same.
+    stored: ?[]const SchemaElement = null,
+    /// `schema` as the footer spells it, so files written alike compare in one step (`sameSchemaBytes`). Empty once
+    /// `schema` is edited.
+    schema_bytes: []const u8 = &.{},
+
+    /// Whether the two footers spell their schemas alike. False says nothing: alike schemas can be spelled differently.
+    pub fn sameSchemaBytes(self: *const FileMetaData, other: *const FileMetaData) bool {
+        return self.schema_bytes.len != 0 and std.mem.eql(u8, self.schema_bytes, other.schema_bytes);
+    }
+
+    /// This file as it declares itself.
+    pub fn asStored(self: *const FileMetaData) FileMetaData {
+        var m = self.*;
+        if (self.stored) |items| {
+            m.schema = .fromOwnedSlice(@constCast(items));
+            m.stored = null;
+        }
+        return m;
+    }
+
+    pub const Widened = struct { from: SchemaElement, to: SchemaElement };
+
+    /// The file's own element of the leaf at `path` and the one it was settled at, when its values must convert from
+    /// the one to the other (`SchemaElement.converts`).
+    pub fn widened(self: *const FileMetaData, path: []const []const u8) ?Widened {
+        if (self.stored == null) return null;
+        const to = self.getColumnSchema(path) orelse return null;
+        const from = self.asStored().getColumnSchema(path) orelse return null;
+        return if (from.converts(&to)) .{ .from = from, .to = to } else null;
+    }
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !FileMetaData {
         const saved_id = reader.last_field_id;
@@ -1574,6 +1614,7 @@ pub const FileMetaData = struct {
             switch (field.id) {
                 1 => meta.version = try reader.readZigZag(i32),
                 2 => {
+                    const start = reader.pos;
                     const header = try reader.readByte();
                     var size = @as(usize, header >> 4);
                     if (size == 0xF) size = try reader.readVarInt(usize);
@@ -1585,6 +1626,8 @@ pub const FileMetaData = struct {
                     while (i < size) : (i += 1) {
                         try meta.schema.append(allocator, try SchemaElement.read(reader));
                     }
+                    // A footer that repeats the field appends to the list: these bytes are then not all of it.
+                    meta.schema_bytes = if (meta.schema.items.len == size) reader.data[start..reader.pos] else &.{};
                 },
                 3 => meta.num_rows = try reader.readZigZag(i64),
                 4 => {
@@ -2261,6 +2304,52 @@ test "FileMetaData writes column_orders and reads them back" {
     var r = thrift.Reader.init(w.bytes());
     const back = try FileMetaData.read(a, &r);
     try std.testing.expectEqualSlices(i16, &.{ COLUMN_ORDER_TYPE_DEFINED, 3, 0 }, back.column_orders.?.items);
+}
+
+test "footers that spell their schemas alike compare by the bytes, and by nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root = blankElement("schema");
+    root.num_children = 1;
+    var leaf = blankElement("h");
+    leaf.type = .INT64;
+    leaf.repetition_type = .OPTIONAL;
+    var narrow = leaf;
+    narrow.type = .INT32;
+    var read: [3]FileMetaData = undefined;
+    // The row counts differ, the schemas only in the third.
+    for (&read, [_]SchemaElement{ leaf, leaf, narrow }, 0..) |*back, e, n| {
+        var meta: FileMetaData = .{
+            .version = 1,
+            .schema = .empty,
+            .num_rows = @intCast(n),
+            .created_by = null,
+            .row_groups = .empty,
+        };
+        try meta.schema.appendSlice(a, &.{ root, e });
+        // Built in memory, it has no bytes to compare.
+        try std.testing.expect(!meta.sameSchemaBytes(&meta));
+        var w: thrift.Writer = .init(a);
+        try meta.write(&w);
+        var r = thrift.Reader.init(w.bytes());
+        back.* = try FileMetaData.read(a, &r);
+    }
+    try std.testing.expect(read[0].sameSchemaBytes(&read[1]));
+    try std.testing.expect(!read[0].sameSchemaBytes(&read[2]));
+}
+
+fn blankElement(name: []const u8) SchemaElement {
+    return .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = name,
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
 }
 
 test "outputColumnOrders: zpq's own bounds are type-defined, copied bounds keep their source's order" {

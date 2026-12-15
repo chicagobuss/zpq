@@ -284,27 +284,50 @@ pub const KeyColumn = struct {
     span: u64 = 0,
     weight: u64 = 1,
 
+    /// How the probe's column reads as this one (`Join.fk_read`).
+    fk_read: KeyRead = .same,
+
     /// `v`'s weighted place in the range; null for a value outside it, which no build row holds.
     fn place(k: KeyColumn, v: anytype) ?u64 {
         const at: u64 = if (@TypeOf(v) == []const u8)
             (k.strings orelse return null).number(v) orelse return null
-        else if (v < k.lo)
-            return null
-        else
-            @bitCast(@as(i64, v) -% k.lo);
+        else at: {
+            const key = k.fk_read.key(v) orelse return null;
+            if (key < k.lo) return null;
+            break :at @bitCast(key -% k.lo);
+        };
         return if (at < k.span) at * k.weight else null;
     }
 };
 
-/// The SQL domain a key's stored integers compare in. Two keys join only within one: the same integers mean the same
-/// value there, where a timestamp in another unit, an unsigned value over a signed one or a DECIMAL of another scale
-/// would match integers that are not equal values (or miss ones that are). A DECIMAL key is not in this release: the
-/// build reads a DECIMAL as its f64 view. Strings compare by their bytes, as DuckDB's do, and bytes with no type
+/// How a foreign key's stored integer reads as the build's key, which is held in 64 bits: its own value, or for a
+/// 64-bit unsigned key its bits.
+pub const KeyRead = enum {
+    /// Sign-extended.
+    same,
+    /// A 32-bit unsigned key, whose value every wider integer holds.
+    zero_extend,
+    /// A 64-bit unsigned key and a signed one: with the top bit set, one is above 2^63 and the other negative.
+    no_top_bit,
+
+    fn key(read: KeyRead, v: anytype) ?i64 {
+        return switch (read) {
+            .same => v,
+            .zero_extend => if (@TypeOf(v) == i32) @as(u32, @bitCast(v)) else v,
+            .no_top_bit => if (v < 0) null else v,
+        };
+    }
+};
+
+/// The SQL domain a key's stored integers compare in. Two keys join only within one, or as integers of either sign
+/// (`reads`): the same integers mean the same value there, where a timestamp in another unit or a DECIMAL of another
+/// scale would match integers that are not equal values (or miss ones that are). A DECIMAL key is not in this release:
+/// the build reads a DECIMAL as its f64 view. Strings compare by their bytes, as DuckDB's do, and bytes with no type
 /// (a BLOB) only with their like.
 pub const KeyDomain = union(enum) {
     /// Plain or signed integers, of any width (they widen to i64 exactly).
     signed,
-    /// Unsigned integers, stored in this physical type: an INT32 and an INT64 differ above 2^31.
+    /// Unsigned integers, stored in this physical type: one past the signed range has its top bit set.
     unsigned: schema.Type,
     date,
     timestamp: struct { unit: std.meta.Tag(schema.TimeUnit), utc: bool },
@@ -331,8 +354,21 @@ pub const KeyDomain = union(enum) {
         };
     }
 
-    pub fn eql(a: KeyDomain, b: KeyDomain) bool {
-        return std.meta.eql(a, b);
+    /// How a foreign key of this domain reads as a `key` of the build's; null where the two do not compare.
+    pub fn reads(fk: KeyDomain, key: KeyDomain) ?KeyRead {
+        if (!fk.integer() or !key.integer()) return if (std.meta.eql(fk, key)) .same else null;
+        if (fk.own() == .zero_extend) return .zero_extend;
+        const wide: KeyDomain = .{ .unsigned = .INT64 };
+        return if (std.meta.eql(fk, wide) == std.meta.eql(key, wide)) .same else .no_top_bit;
+    }
+
+    /// How the build reads a key of this domain.
+    fn own(d: KeyDomain) KeyRead {
+        return if (std.meta.eql(d, .{ .unsigned = .INT32 })) .zero_extend else .same;
+    }
+
+    fn integer(d: KeyDomain) bool {
+        return d == .signed or d == .unsigned;
     }
 
     fn text(d: KeyDomain) bool {
@@ -342,8 +378,10 @@ pub const KeyDomain = union(enum) {
 
 pub const Join = struct {
     kind: Kind,
-    /// The build key's domain: the probe's FK must be in it (`KeyDomain`).
+    /// The build key's domain: the probe's FK must compare with it (`KeyDomain.reads`).
     domain: KeyDomain = .signed,
+    /// How the probe's FK reads as the key, set when the probe query binds; a composite key's are its columns'.
+    fk_read: KeyRead = .same,
     /// For messages: the build file and its key column.
     build_name: []const u8,
     key_name: []const u8,
@@ -391,7 +429,7 @@ pub const Join = struct {
 
     /// The slot of a one-column foreign key's value: an integer is its own key, a string its number.
     fn slotOf(j: *const Join, v: anytype) ?u32 {
-        if (@TypeOf(v) != []const u8) return j.slot(v);
+        if (@TypeOf(v) != []const u8) return j.slot(j.fk_read.key(v) orelse return null);
         if (j.cols.len != 1) return null;
         return j.slot(@intCast(j.cols[0].place(v) orelse return null));
     }
@@ -421,6 +459,7 @@ pub fn extend(j: *Join, a: std.mem.Allocator, meta: *schema.FileMetaData) !void 
     j.virtual_base = leaves;
     // The caller's copy of the footer may share its schema list with another: extend a list of its own.
     meta.schema = try meta.schema.clone(a);
+    meta.schema_bytes = &.{};
     for (j.payloads) |p| {
         var e = p.element;
         e.repetition_type = if (j.kind == .left or p.nulls != null) .OPTIONAL else .REQUIRED;
@@ -476,9 +515,9 @@ pub fn inFilter(filter: ?filter_ast.Filter) bool {
 
 // ---------------------------------------------------------------- probe
 
-fn keyAt(comptime T: type, c: filter_eval.ColumnT(T), r: usize) ?i64 {
+fn keyAt(read: KeyRead, comptime T: type, c: filter_eval.ColumnT(T), r: usize) ?i64 {
     if (c.def_levels) |dl| if (dl[r] < c.max_def) return null;
-    return @intCast(c.values[r]);
+    return read.key(c.values[r]);
 }
 
 /// Slots of `fk`'s selected rows into `out` (`EMPTY` where no build key matches), dictionary-direct when `fk` is coded:
@@ -593,7 +632,9 @@ pub fn moreColumns(a: std.mem.Allocator, cols: []const Column, lookup: []const ?
 pub fn narrow(j: *const Join, fk: Column, more: []const Column, sel: *Selection, a: std.mem.Allocator, capture: ?[]u32) filter_eval.Error!void {
     if (j.ownKey() and j.keys == .dense and (j.kind == .inner or j.kind == .semi)) switch (fk) {
         inline .i32, .i64 => |c| if (c.codes == null) {
-            narrowDense(j.keys.dense, c, sel, capture);
+            switch (j.fk_read) {
+                inline else => |read| narrowDense(read, j.keys.dense, c, sel, capture),
+            }
             return;
         },
         else => {},
@@ -624,7 +665,7 @@ pub fn narrow(j: *const Join, fk: Column, more: []const Column, sel: *Selection,
 
 /// A plain dense probe can narrow each selection word while capturing its slots. No temporary slot array or
 /// second row pass is needed; inactive rows stay untouched, as in `slotsOf`.
-fn narrowDense(d: Dense, c: anytype, sel: *selection.SelectionVector, capture: ?[]u32) void {
+fn narrowDense(comptime read: KeyRead, d: Dense, c: anytype, sel: *selection.SelectionVector, capture: ?[]u32) void {
     const T = @TypeOf(c.values[0]);
     for (sel.mask, 0..) |*word, wi| {
         var bits = word.*;
@@ -632,7 +673,7 @@ fn narrowDense(d: Dense, c: anytype, sel: *selection.SelectionVector, capture: ?
         while (bits != 0) : (bits &= bits - 1) {
             const bit: u6 = @intCast(@ctz(bits));
             const r = wi * 64 + bit;
-            const at = if (keyAt(T, c, r)) |key| d.slot(key) orelse EMPTY else EMPTY;
+            const at = if (keyAt(read, T, c, r)) |key| d.slot(key) orelse EMPTY else EMPTY;
             if (capture) |out| out[r] = at;
             kept &= ~(@as(u64, @intFromBool(at == EMPTY)) << bit);
         }
@@ -883,6 +924,8 @@ const Ctx = struct {
     bytes: []const u8,
     meta: *const schema.FileMetaData,
     spec: Spec,
+    /// By key column: how its stored integers read (`KeyDomain.own`).
+    reads: []const KeyRead,
     parts: []Part,
     /// By leaf: what the filter reads, the key among it. These decode first, with the filter (`buildPart`).
     filter_cols: []const bool,
@@ -1073,8 +1116,8 @@ fn buildPart(c: *Ctx, worker: usize, rg_index: usize) !void {
     var it = sel.iterator();
     while (it.next()) |r| {
         const k: ?i64 = switch (key_col) {
-            .i32 => |kc| keyAt(i32, kc, r),
-            .i64 => |kc| keyAt(i64, kc, r),
+            .i32 => |kc| keyAt(c.reads[0], i32, kc, r),
+            .i64 => |kc| keyAt(c.reads[0], i64, kc, r),
             // A string's key is its number among the build's, known once every part is read (`packKeys`).
             .string => |kc| if (kc.def_levels != null and kc.def_levels.?[r] < kc.max_def) null else 0,
             else => return error.JoinKeyType,
@@ -1103,7 +1146,7 @@ fn buildPart(c: *Ctx, worker: usize, rg_index: usize) !void {
         for (part.key_cols, 0..) |*kv, i| switch (if (i == 0) key_col else key_more[i - 1]) {
             inline .i32, .i64 => |kc| {
                 kv.ints = try c.gpa.alloc(i64, keep.items.len);
-                for (keep.items, kv.ints) |r, *v| v.* = kc.values[r];
+                for (keep.items, kv.ints) |r, *v| v.* = c.reads[i].key(kc.values[r]).?;
             },
             .string => |kc| kv.strings = try c.keepLocal(a, try localDict([]const u8, sa, kc, keep.items)),
             else => return error.JoinKeyType,
@@ -1825,10 +1868,12 @@ fn holdsPlain(meta: *const schema.FileMetaData, leaf: usize, filter_col: bool) b
 /// allocate (`engine/join.zig`), so a build that does not fit refuses while it builds.
 pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, spec: Spec) !*Join {
     const domains = try a.alloc(KeyDomain, 1 + spec.key_more.len);
-    for (domains, 0..) |*d, i| {
+    const reads = try a.alloc(KeyRead, domains.len);
+    for (domains, reads, 0..) |*d, *read, i| {
         const leaf = if (i == 0) spec.key else spec.key_more[i - 1];
         const element = metadata.leafSchemaElement(meta, leaf) orelse return error.JoinKeyType;
         d.* = KeyDomain.of(element) orelse return error.JoinKeyType;
+        read.* = d.own();
     }
     const domain = domains[0];
     const parts = try a.alloc(Part, meta.row_groups.items.len);
@@ -1862,7 +1907,7 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     const plain = try gpa.alloc(bool, spec.payload.len);
     defer gpa.free(plain);
     for (spec.payload, plain) |leaf, *pl| pl.* = parts.len != 0 and holdsPlain(meta, leaf, filter_cols[leaf]);
-    var ctx: Ctx = .{ .arenas = arenas, .gpa = gpa, .workers = &workers, .bytes = bytes, .meta = meta, .spec = spec, .parts = parts, .filter_cols = filter_cols, .late = late.items, .plain = plain };
+    var ctx: Ctx = .{ .arenas = arenas, .gpa = gpa, .workers = &workers, .bytes = bytes, .meta = meta, .spec = spec, .reads = reads, .parts = parts, .filter_cols = filter_cols, .late = late.items, .plain = plain };
     const trace = spec.trace;
     var t = @import("../../clock.zig").monoNs();
     if (trace) t = lap("start", t);
@@ -2647,7 +2692,10 @@ pub const GroupJoin = struct {
         switch (out) {
             .key => |k| {
                 const leaf = g.keys[k];
-                const p = j.virtualPayload(leaf) orelse return .{ .i = keyOfSlot(j, s) };
+                const p = j.virtualPayload(leaf) orelse {
+                    const key = keyOfSlot(j, s);
+                    return .{ .i = if (j.domain == .unsigned) @as(u64, @bitCast(key)) else key };
+                };
                 if (j.payloads[p].isNull(s)) return .null_val;
                 const code = j.payloads[p].codes.get(s);
                 if (decimal.kindFromSchema(&j.payloads[p].element)) |dk| return .{ .dec = .{
@@ -3267,6 +3315,7 @@ test "a string key's numbers are its first appearances in (row group, row) order
                 .bytes = &.{},
                 .meta = undefined,
                 .spec = spec,
+                .reads = &.{},
                 .parts = parts,
                 .filter_cols = &.{},
                 .late = &.{},
@@ -3302,4 +3351,28 @@ test "a Bloom filter never refuses a key its build holds" {
         for (0..n) |i| refused += @intFromBool(!h.mayHold(@intCast(i * 31 + 7)));
         if (n >= 100) try std.testing.expect(refused * 100 >= n * 90);
     }
+}
+
+test "join keys: integers of either sign compare by value" {
+    const expectEqual = std.testing.expectEqual;
+    const u32_key: KeyDomain = .{ .unsigned = .INT32 };
+    const u64_key: KeyDomain = .{ .unsigned = .INT64 };
+    const date: KeyDomain = .date;
+    const signed: KeyDomain = .signed;
+    try expectEqual(@as(?KeyRead, .zero_extend), u32_key.reads(.signed));
+    try expectEqual(@as(?KeyRead, .zero_extend), u32_key.reads(u32_key));
+    try expectEqual(@as(?KeyRead, .zero_extend), u32_key.reads(u64_key));
+    try expectEqual(@as(?KeyRead, .no_top_bit), u64_key.reads(.signed));
+    try expectEqual(@as(?KeyRead, .no_top_bit), u64_key.reads(u32_key));
+    try expectEqual(@as(?KeyRead, .same), u64_key.reads(u64_key));
+    try expectEqual(@as(?KeyRead, .no_top_bit), signed.reads(u64_key));
+    try expectEqual(@as(?KeyRead, .same), signed.reads(u32_key));
+    try expectEqual(@as(?KeyRead, .same), date.reads(.date));
+    try expectEqual(@as(?KeyRead, null), date.reads(.signed));
+    try expectEqual(@as(?KeyRead, null), signed.reads(.string));
+
+    try expectEqual(@as(?i64, 4294967295), KeyRead.zero_extend.key(@as(i32, -1)));
+    try expectEqual(@as(?i64, -1), KeyRead.same.key(@as(i32, -1)));
+    try expectEqual(@as(?i64, null), KeyRead.no_top_bit.key(@as(i64, -1)));
+    try expectEqual(@as(?i64, 7), KeyRead.no_top_bit.key(@as(i64, 7)));
 }

@@ -13,6 +13,7 @@ const coalescer = @import("../io/coalescer.zig");
 const meta_cache_mod = @import("../io/meta_cache.zig");
 const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const scan = @import("../core/scan.zig");
 const consumer = @import("../core/consumer.zig");
 const system = @import("../core/system.zig");
@@ -496,6 +497,23 @@ const RemoteInputs = struct {
     membership_stats: *membership.Stats,
     footer_resident_peak: *u64,
 
+    /// The S3 inputs' footers with each column at the type all the query's inputs settle on: the query binds and
+    /// prunes by it, and reads only what was planned here.
+    fn settledMetas(self: *const RemoteInputs, specs: []const FetchSpec) ![]schema.FileMetaData {
+        const out = try self.arena.alloc(schema.FileMetaData, specs.len);
+        for (specs, out) |sp, *m| m.* = sp.meta;
+        if (self.paths.len < 2) return out;
+        const all = try self.arena.alloc(schema.FileMetaData, self.paths.len);
+        for (self.inputs, all, self.mmaps) |in, *m, mapped| if (mapped != null) {
+            // A footer that does not parse is reported where the scan parses it.
+            m.* = scan.scan_footers.parseFooter(self.arena, in.bytes) catch return out;
+        };
+        for (self.s3_indices.items, out) |idx, m| all[idx] = m;
+        const settled = try column_types.settle(self.arena, all);
+        for (self.s3_indices.items, out) |idx, *m| m.* = settled[idx];
+        return out;
+    }
+
     fn open(self: *const RemoteInputs) !?OpenedInputs {
         var windowed = false;
         const creds = try credentialsFromEnv(self.ctx.env);
@@ -653,8 +671,7 @@ const RemoteInputs = struct {
         if (self.args.row_groups) |ranges| for (self.s3_indices.items, specs) |idx, *sp| {
             try restrictRowGroups(self.arena, &sp.meta, ranges[idx], self.args.diag, self.paths[idx]);
         };
-        const metas_for_plan = try self.arena.alloc(schema.FileMetaData, specs.len);
-        for (specs, metas_for_plan) |sp, *m| m.* = sp.meta;
+        const metas_for_plan = try self.settledMetas(specs);
         // Fetch planning binds the same virtual columns as the scan, without changing cached raw footers.
         if (self.args.join) |j| for (metas_for_plan) |*m| try j.extend(self.arena, m);
 

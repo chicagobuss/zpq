@@ -927,12 +927,12 @@ const Owners = struct {
         return true;
     }
 
-    /// `sql_join.Tables.same_key`: the lookup's own rule for what a key column is (`KeyDomain`).
+    /// `sql_join.Tables.same_key`: the lookup's own rule for which keys compare (`KeyDomain`).
     fn sameKey(raw: *const anyopaque, table: usize, name: []const u8, other: usize, other_name: []const u8) bool {
         const self: *const Owners = @ptrCast(@alignCast(raw));
         const a = self.domain(table, name) orelse return false;
         const b = self.domain(other, other_name) orelse return false;
-        return a.eql(b);
+        return a.reads(b) != null;
     }
 
     fn domain(self: *const Owners, table: usize, name: []const u8) ?KeyDomain {

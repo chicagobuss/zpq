@@ -16,7 +16,7 @@ pub fn run(init: std.process.Init, iter: *std.process.Args.Iterator, gpa: std.me
     var filter: ?[]const u8 = null;
     var order_by: ?[]const u8 = null;
     var limit: ?usize = null;
-    var workers: usize = 32;
+    var workers: ?usize = null;
     var concurrency: usize = 128;
     var raw_request: ?[]const u8 = null;
     while (iter.next()) |arg| {

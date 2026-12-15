@@ -12,6 +12,9 @@ fragment grammar parses these fields. Footer-only opening and the execution
 planner validate the query without running a scan. The response contains:
 
 - `inputs` and `row_group_counts`, in input order;
+- `read_bytes`, per input, the compressed bytes of the columns the query reads, less the row groups its statistics prune. The
+  coordinator chooses the width and balances the split by it; a worker that predates it omits it, and the split goes
+  by row groups.
 - `plan_version: 1` and `plan`, the schema-independent tagged syntax;
 - `aggregates`, with each merge function and original output name;
 - `groups`, the original group output names in key order;

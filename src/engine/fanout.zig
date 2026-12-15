@@ -14,20 +14,33 @@ const A = std.mem.Allocator;
 pub const Run = struct { input: usize, start: u64, end: u64, of: u64 };
 pub const Split = struct { runs: []const Run };
 
-pub fn split(a: A, counts: []const u64, workers: usize) ![]const Split {
+/// Cuts the inputs' row groups into at most `workers` contiguous parts of near-equal weight, none of them empty. `counts`
+/// holds each input's row groups, spread evenly over its weight; without `weights` every row group weighs the same.
+pub fn split(a: A, counts: []const u64, weights: ?[]const u64, workers: usize) ![]const Split {
     if (workers == 0 or counts.len == 0) return error.NoWorkersOrInputs;
-    var total: u64 = 0;
-    for (counts) |count| total = try std.math.add(u64, total, @max(1, count));
+    if (weights) |w| if (w.len != counts.len) return error.InvalidCounts;
+    const total = try totalOf(counts, 1);
+    const weight = if (weights) |w| try totalOf(w, 1) else total;
     const n: usize = @intCast(@min(workers, total));
     const out = try a.alloc(Split, n);
     var input: usize = 0;
     var file_base: u64 = 0;
-    for (out, 0..) |*part, k| {
-        const lo: u64 = @intCast(@as(u128, k) * total / n);
-        const hi: u64 = @intCast(@as(u128, k + 1) * total / n);
+    // The file the next cut falls in, with the row groups and the weight before it.
+    var at: struct { input: usize = 0, units: u64 = 0, weight: u64 = 0 } = .{};
+    var pos: u64 = 0;
+    for (out, 1..) |*part, k| {
+        const target: u64 = @intCast(@as(u128, k) * weight / n);
+        const hi = while (true) {
+            const units = @max(1, counts[at.input]);
+            const heavy = if (weights) |w| @max(1, w[at.input]) else units;
+            const into = target - at.weight;
+            if (into <= heavy) break at.units + @as(u64, @intCast((@as(u128, into) * units + heavy / 2) / heavy));
+            at = .{ .input = at.input + 1, .units = at.units + units, .weight = at.weight + heavy };
+        };
+        // One row group at least for this part, and for each part after it.
+        const end_pos = std.math.clamp(hi, pos + 1, total - (n - k));
         var runs: std.ArrayList(Run) = .empty;
-        var pos = lo;
-        while (pos < hi) {
+        while (pos < end_pos) {
             const units = @max(1, counts[input]);
             const file_end = file_base + units;
             if (pos >= file_end) {
@@ -35,13 +48,47 @@ pub fn split(a: A, counts: []const u64, workers: usize) ![]const Split {
                 input += 1;
                 continue;
             }
-            const end = @min(hi, file_end);
+            const end = @min(end_pos, file_end);
             try runs.append(a, .{ .input = input, .start = pos - file_base, .end = end - file_base, .of = units });
             pos = end;
         }
         part.* = .{ .runs = try runs.toOwnedSlice(a) };
     }
     return out;
+}
+
+/// The sum of `values`, each counted as at least `least`.
+fn totalOf(values: []const u64, least: u64) !u64 {
+    var total: u64 = 0;
+    for (values) |v| total = try std.math.add(u64, total, @max(least, v));
+    return total;
+}
+
+/// What a worker reads before another is worth its cost. Each spends about a tenth of a second opening files and
+/// draining its last requests: shares this size cost a tenth more worker time in all than far larger ones, and shares
+/// of half this size a fifth more. A Lambda sandbox also slows down after a burst of reading
+/// (docs/lambda_capabilities.md), which a share this size mostly stays within.
+const worker_bytes: u64 = 128 << 20;
+/// A query too small to fill `few_workers` at `worker_bytes` is still answered sooner by them, until they read so
+/// little that the fixed tenth of a second is most of their time.
+const few_workers: usize = 32;
+const few_worker_bytes: u64 = 16 << 20;
+/// Opening a file costs a round trip, one of several in flight: a worker could have read about this much instead.
+const file_bytes: u64 = 256 << 10;
+/// Stands in for what a query reads of one row group when no footer has been read: a few of the columns of a 128 MiB
+/// row group. It only ever adds workers.
+const unread_row_group_bytes: u64 = 8 << 20;
+
+/// How many workers read `bytes` when the caller names no number. More than `concurrency` would queue for one another,
+/// and a worker's second piece costs its fixed time again.
+fn width(bytes: u64, concurrency: usize) usize {
+    const few = @min(few_workers, bytes / few_worker_bytes);
+    return @intCast(@max(1, few, @min(concurrency, bytes / worker_bytes)));
+}
+
+/// `width` for inputs whose footers nobody has read: `row_groups` of them, or as many as there are files.
+fn unreadWidth(row_groups: u64, concurrency: usize) usize {
+    return @max(few_workers, width(row_groups *| unread_row_group_bytes, concurrency));
 }
 
 /// No provider types cross the seam. Every call returns bytes allocated from its own request arena.
@@ -451,13 +498,13 @@ pub fn merge(a: A, answers: []const V) !V {
 test "fanout: fractional split is contiguous, balanced and includes empty inputs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const runs = try split(arena.allocator(), &.{ 3, 0, 2 }, 2);
+    const runs = try split(arena.allocator(), &.{ 3, 0, 2 }, null, 2);
     try std.testing.expectEqual(2, runs.len);
     try std.testing.expectEqualDeep(Run{ .input = 0, .start = 0, .end = 3, .of = 3 }, runs[0].runs[0]);
     try std.testing.expectEqual(2, runs[1].runs.len);
     try std.testing.expectEqual(1, runs[1].runs[0].of);
     // Planning huge footer hints must not allocate or iterate once per row group.
-    try std.testing.expectEqual(3, (try split(arena.allocator(), &.{1 << 50}, 3)).len);
+    try std.testing.expectEqual(3, (try split(arena.allocator(), &.{1 << 50}, null, 3)).len);
 }
 
 test "fanout: exact wide and decimal sum, AVG partial state, schema refusal" {
@@ -559,7 +606,8 @@ test "fanout: partial versions are explicit, and no partial of another is read a
 
 pub const Options = struct {
     changed_input: ?*diag.Text = null,
-    workers: usize = 32,
+    /// Null lets the coordinator choose (`width`); a number is used as it is.
+    workers: ?usize = null,
     concurrency: usize = 128,
     counts: ?[]const u64 = null,
     order_by: ?[]const u8 = null,
@@ -699,6 +747,19 @@ pub fn run(a: A, backing: A, transport: Transport, request: V, opts: Options) !V
     };
 }
 
+/// What each prepared file costs to read, in bytes: its planned columns and its opening. Null from a worker that predates
+/// `read_bytes`.
+fn readWeights(a: A, prepared: V, files: usize) !?[]const u64 {
+    const listed = try array(prepared.object.get("read_bytes") orelse return null);
+    if (listed.len != files) return error.InvalidWorkerResponse;
+    const out = try a.alloc(u64, files);
+    for (listed, out) |v, *w| {
+        if (v != .number_string) return error.InvalidWorkerResponse;
+        w.* = file_bytes +| (std.fmt.parseInt(u64, v.number_string, 10) catch return error.InvalidWorkerResponse);
+    }
+    return out;
+}
+
 /// Whether `runOnce` sends the request to its workers without a preparation.
 fn unprepared(request: V) bool {
     if (request.object.get("join")) |v| if (v != .null) return false;
@@ -710,7 +771,7 @@ fn unprepared(request: V) bool {
 /// `refused` is what the same request came to unprepared: this run prepares it first.
 fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, refused: ?anyerror) !V {
     const plan_started_ns = @import("../clock.zig").monoNs();
-    if (opts.workers == 0 or opts.concurrency == 0 or opts.concurrency > 256) return error.NoWorkersOrInputs;
+    if ((opts.workers orelse 1) == 0 or opts.concurrency == 0 or opts.concurrency > 256) return error.NoWorkersOrInputs;
     if (request != .object) return error.UnsupportedFanoutQuery;
     for ([_][]const u8{ "sql", "row_groups" }) |key| if (request.object.get(key)) |v| {
         if (v != .null) return error.UnsupportedFanoutQuery;
@@ -756,7 +817,7 @@ fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, re
             prep_request.object = try request.object.clone(a);
             try put(a, &prep_request, "operation", text("prepare_aggregate"));
             try put(a, &prep_request, "plan_version", try number(a, 1));
-            try put(a, &prep_request, "workers", try number(a, opts.workers));
+            try put(a, &prep_request, "workers", try number(a, opts.workers orelse few_workers));
             const selection = try parse(a, try transport.invoke(transport.ctx, a, 0, try std.json.Stringify.valueAlloc(a, prep_request, .{})));
             alignment_prepared = true;
             var usable = true;
@@ -805,8 +866,11 @@ fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, re
         const counts = try a.alloc(u64, values.len);
         for (values, counts) |v, *n| n.* = try std.fmt.parseInt(u64, v.number_string, 10);
         if (counts.len != urls.len) return error.InvalidWorkerResponse;
+        const weights = try readWeights(a, p, counts.len);
+        const workers = opts.workers orelse
+            if (weights) |w| width(try totalOf(w, 0), opts.concurrency) else unreadWidth(try totalOf(counts, 1), opts.concurrency);
         // Exact zero-row ranges still invoke workers, validating empty inputs and their schemas.
-        for (try split(a, counts, opts.workers)) |part| {
+        for (try split(a, counts, weights, workers)) |part| {
             var payload = object();
             for (request.object.keys(), request.object.values()) |key, v| {
                 if (std.mem.eql(u8, key, "aggregate") or std.mem.eql(u8, key, "group_by") or
@@ -831,13 +895,18 @@ fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, re
             try payloads.append(a, try std.json.Stringify.valueAlloc(a, payload, .{}));
         }
     } else {
+        if (opts.counts) |counts| if (counts.len != inputs.len) return error.InvalidCounts;
+        // Each worker of a join reads the build table again, so only the caller adds them.
+        const workers = opts.workers orelse if (joined) few_workers else unreadWidth(
+            if (opts.counts) |counts| try totalOf(counts, 1) else inputs.len,
+            opts.concurrency,
+        );
         const counts = opts.counts orelse blk: {
             const hints = try a.alloc(u64, inputs.len);
-            @memset(hints, @intCast(opts.workers / inputs.len + @intFromBool(opts.workers % inputs.len != 0)));
+            @memset(hints, @intCast(workers / inputs.len + @intFromBool(workers % inputs.len != 0)));
             break :blk hints;
         };
-        if (counts.len != inputs.len) return error.InvalidCounts;
-        named_parts = try split(a, counts, opts.workers);
+        named_parts = try split(a, counts, null, workers);
         for (named_parts.?) |part| try payloads.append(a, try partialPayload(a, request, part));
     }
     const planned_ns = @import("../clock.zig").monoNs();
@@ -956,12 +1025,113 @@ test "fanout: float ordering includes mixed numeric tokens, infinities and DuckD
     try std.testing.expectEqual(.eq, try compare(.{ .float = -0.0 }, .{ .float = 0.0 }));
 }
 
+test "fanout: a weighted split balances bytes, leaves no worker empty and covers every row group once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One file holds as much as the other three: by row groups the second worker would read three quarters of the bytes.
+    const even = try split(a, &.{ 2, 2, 2, 6 }, &.{ 100, 100, 100, 300 }, 2);
+    try std.testing.expectEqualDeep(&[_]Run{.{ .input = 3, .start = 0, .end = 6, .of = 6 }}, even[1].runs);
+    const cases = [_]struct { counts: []const u64, weights: []const u64 }{
+        .{ .counts = &.{ 1, 1, 1, 1, 1, 1 }, .weights = &.{ 1 << 40, 1, 1, 1, 1, 1 } },
+        .{ .counts = &.{ 1, 1, 1, 1, 1, 1 }, .weights = &.{ 1, 1, 1, 1, 1, 1 << 40 } },
+        .{ .counts = &.{ 5, 0, 3, 1 }, .weights = &.{ 0, 0, 0, 0 } },
+        .{ .counts = &.{ 40, 0, 7 }, .weights = &.{ 11, 1 << 62, 13 } },
+    };
+    for (cases) |c| for (1..60) |workers| {
+        const parts = try split(a, c.counts, c.weights, workers);
+        try std.testing.expectEqual(@min(workers, try totalOf(c.counts, 1)), parts.len);
+        var input: usize = 0;
+        var next: u64 = 0;
+        for (parts) |part| {
+            try std.testing.expect(part.runs.len > 0);
+            for (part.runs) |r| {
+                if (r.input != input) {
+                    try std.testing.expectEqual(@max(1, c.counts[input]), next);
+                    try std.testing.expectEqual(input + 1, r.input);
+                    input = r.input;
+                    next = 0;
+                }
+                try std.testing.expectEqual(next, r.start);
+                try std.testing.expect(r.end > r.start);
+                next = r.end;
+            }
+        }
+        try std.testing.expectEqual(c.counts.len - 1, input);
+        try std.testing.expectEqual(@max(1, c.counts[input]), next);
+    };
+    try std.testing.expectError(error.InvalidCounts, split(a, &.{ 1, 1 }, &.{1}, 1));
+}
+
+test "fanout: the width follows the bytes, stays within the concurrency and is small for a small query" {
+    for ([_]struct { bytes: u64, concurrency: usize, workers: usize }{
+        .{ .bytes = 0, .concurrency = 128, .workers = 1 },
+        .{ .bytes = 31 << 20, .concurrency = 128, .workers = 1 },
+        .{ .bytes = 160 << 20, .concurrency = 128, .workers = 10 },
+        .{ .bytes = 1 << 30, .concurrency = 128, .workers = 32 },
+        .{ .bytes = 4 << 30, .concurrency = 128, .workers = 32 },
+        .{ .bytes = 8 << 30, .concurrency = 128, .workers = 64 },
+        .{ .bytes = 24 << 30, .concurrency = 128, .workers = 128 },
+        .{ .bytes = 24 << 30, .concurrency = 256, .workers = 192 },
+        .{ .bytes = 24 << 30, .concurrency = 4, .workers = 32 },
+    }) |c| try std.testing.expectEqual(c.workers, width(c.bytes, c.concurrency));
+    try std.testing.expectEqual(32, unreadWidth(1, 128));
+    try std.testing.expectEqual(100, unreadWidth(1600, 128));
+    try std.testing.expectEqual(128, unreadWidth(std.math.maxInt(u64), 128));
+}
+
+test "fanout: a preparation's bytes set the width and the split, one without them splits by row groups, and a caller's width stands" {
+    const Mock = struct {
+        prepared: []const u8,
+        mutex: std.Io.Mutex = .init,
+        ranges: [32][]const u8 = undefined,
+        queries: usize = 0,
+        fn invoke(raw: *anyopaque, a: A, index: usize, bytes: []const u8) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const payload = try parse(a, bytes);
+            const operation = if (payload.object.get("operation")) |op| op.string else "";
+            if (std.mem.eql(u8, operation, "capabilities")) return a.dupe(u8, lists("[1,2]"));
+            if (std.mem.eql(u8, operation, "prepare_aggregate")) return a.dupe(u8, self.prepared);
+            self.mutex.lockUncancelable(std.testing.io);
+            defer self.mutex.unlock(std.testing.io);
+            self.ranges[index] = try std.json.Stringify.valueAlloc(std.testing.allocator, try member(payload, "row_groups"), .{});
+            self.queries += 1;
+            return a.dupe(u8, "{\"agg\":{\"_a0\":1}}");
+        }
+    };
+    const head = "{\"plan_version\":2,\"plan\":{},\"inputs\":[\"x\",\"y\"],\"row_group_counts\":[4,4],\"aggregates\":[{\"function\":\"count\",\"name\":\"n\"}],\"groups\":[],\"avg_decimal\":{}";
+    for ([_]struct { read_bytes: []const u8, workers: ?usize, ranges: []const []const u8 }{
+        // With their opening, 64 MiB each: eight workers at 16 MiB. Then 16 MiB each: two.
+        .{ .read_bytes = ",\"read_bytes\":[66846720,66846720]}", .workers = null, .ranges = &.{ "[[0,1]]", "[[1,2]]", "[[2,3]]", "[[3,4]]", "[[0,1]]", "[[1,2]]", "[[2,3]]", "[[3,4]]" } },
+        .{ .read_bytes = ",\"read_bytes\":[16515072,16515072]}", .workers = null, .ranges = &.{ "[[0,4]]", "[[0,4]]" } },
+        .{ .read_bytes = ",\"read_bytes\":[0,66846720]}", .workers = 2, .ranges = &.{ "[[0,4],[0,2]]", "[[2,4]]" } },
+        .{ .read_bytes = "}", .workers = 2, .ranges = &.{ "[[0,4]]", "[[0,4]]" } },
+        .{ .read_bytes = "}", .workers = null, .ranges = &.{ "[[0,1]]", "[[1,2]]", "[[2,3]]", "[[3,4]]", "[[0,1]]", "[[1,2]]", "[[2,3]]", "[[3,4]]" } },
+        .{ .read_bytes = ",\"read_bytes\":[1]}", .workers = null, .ranges = &.{} },
+        .{ .read_bytes = ",\"read_bytes\":[1,-1]}", .workers = null, .ranges = &.{} },
+    }) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var mock: Mock = .{ .prepared = try std.mem.concat(a, u8, &.{ head, c.read_bytes }) };
+        defer for (mock.ranges[0..mock.queries]) |r| std.testing.allocator.free(r);
+        const out = run(a, std.heap.smp_allocator, .{ .ctx = &mock, .invoke = Mock.invoke }, try parse(a, count_request), .{ .workers = c.workers });
+        if (c.ranges.len == 0) {
+            try std.testing.expectError(error.InvalidWorkerResponse, out);
+            continue;
+        }
+        _ = try out;
+        try std.testing.expectEqual(c.ranges.len, mock.queries);
+        for (c.ranges, mock.ranges[0..mock.queries]) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+}
+
 test "fanout: splits preserve coverage for every footer count and malformed hints refuse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     for ([_]u64{ 0, 1, 3, 8, 100 }) |hint| {
-        const parts = try split(alloc, &.{hint}, 16);
+        const parts = try split(alloc, &.{hint}, null, 16);
         for (0..33) |actual| {
             var covered: [33]u8 = @splat(0);
             for (parts) |part| for (part.runs) |r| {
@@ -972,8 +1142,8 @@ test "fanout: splits preserve coverage for every footer count and malformed hint
             for (covered[0..actual]) |n| try std.testing.expectEqual(1, n);
         }
     }
-    try std.testing.expectError(error.NoWorkersOrInputs, split(alloc, &.{1}, 0));
-    try std.testing.expectError(error.Overflow, split(alloc, &.{ std.math.maxInt(u64), 1 }, 1));
+    try std.testing.expectError(error.NoWorkersOrInputs, split(alloc, &.{1}, null, 0));
+    try std.testing.expectError(error.Overflow, split(alloc, &.{ std.math.maxInt(u64), 1 }, null, 1));
 }
 
 test "fanout: only explicit immutable transport acknowledgement is cached; bool versions refuse" {

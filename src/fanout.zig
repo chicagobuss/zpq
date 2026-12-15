@@ -12,7 +12,7 @@ pub const Event = struct {
     endpoints: []const []const u8 = &.{},
     region: ?[]const u8 = null,
     sign_endpoints: bool = false,
-    workers: usize = 32,
+    workers: ?usize = null,
     concurrency: usize = 128,
     request: std.json.Value,
     counts: ?[]const u64 = null,

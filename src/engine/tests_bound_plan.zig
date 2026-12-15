@@ -294,6 +294,33 @@ test "syntax: SQL hands the engine owned nodes and separate aliases and output s
     }
 }
 
+test "fanout preparation: read_bytes is the columns the query reads, less the row groups statistics prune" {
+    const a = std.testing.allocator;
+    const ctx: types.Context = .{ .gpa = a, .env = .empty, .io = std.testing.io };
+    var state = std.heap.ArenaAllocator.init(a);
+    defer state.deinit();
+    const ar = state.allocator();
+    const meta = try metadata.open(ar, try metadata.readFileSlice(fixture, ar));
+    var n_bytes: u64 = 0;
+    for (meta.row_groups.items) |rg| for (rg.columns.items) |col| {
+        const cm = col.meta_data.?;
+        if (std.mem.eql(u8, cm.path_in_schema.items[0], "n")) n_bytes += @intCast(cm.total_compressed_size);
+    };
+    try std.testing.expect(n_bytes > 0);
+    for ([_]struct { aggregate: []const u8, filter: ?[]const u8, want: u64 }{
+        .{ .aggregate = "sum(n) AS s", .filter = null, .want = n_bytes },
+        .{ .aggregate = "count(*) AS c", .filter = null, .want = 0 },
+        .{ .aggregate = "sum(n) AS s", .filter = "ts < -1000000", .want = 0 },
+    }) |c| {
+        const prepared = try @import("fanout_plan.zig").prepare(ctx, .{ .inputs = &.{ fixture, fixture }, .parallelism = 1, .aggregate = c.aggregate, .filter = c.filter }, 1 << 20, 2);
+        defer a.free(prepared);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, ar, prepared, .{});
+        const read = value.object.get("read_bytes").?.array.items;
+        try std.testing.expectEqual(2, read.len);
+        for (read) |v| try std.testing.expectEqual(c.want, @as(u64, @intCast(v.integer)));
+    }
+}
+
 test "syntax: native fanout preparation and structured workers share exact aggregate semantics" {
     const a = std.testing.allocator;
     const ctx: types.Context = .{ .gpa = a, .env = .empty, .io = std.testing.io };

@@ -253,6 +253,20 @@ pub const RangePlan = struct {
         }
     }
 
+    /// The compressed bytes of the column chunks to fetch from input `file`.
+    pub fn fileBytes(self: *const RangePlan, file: usize) u64 {
+        var bytes: u64 = 0;
+        for (self.files[file].row_groups.items, 0..) |*rg, ri| {
+            const fetched = self.rowGroupColumns(file, ri) orelse continue;
+            for (fetched, 0..) |needed, ci| if (needed) {
+                const chunk = rg.columnChunk(ci) orelse continue;
+                const cm = chunk.meta_data orelse continue;
+                bytes +|= @intCast(@max(0, cm.total_compressed_size));
+            };
+        }
+        return bytes;
+    }
+
     /// The columns of that row group whose Bloom filters the output will carry, or null: a write copies a row group
     /// only when there is no filter or statistics prove every row passes it (the same rule `runWrite` applies).
     pub fn carriedFilters(self: *const RangePlan, file: usize, ri: usize) ?[]const bool {

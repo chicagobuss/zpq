@@ -11,6 +11,7 @@ const limits = @import("../core/limits.zig");
 const scan = @import("../core/scan.zig");
 const memory = @import("../core/memory.zig");
 const input = @import("input.zig");
+const s3_fetch = @import("s3_fetch.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const column_types = @import("../core/parquet/column_types.zig");
 const statistics = @import("../core/parquet/statistics.zig");
@@ -188,6 +189,9 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     });
     const counts = try a.alloc(u32, metas.len);
     for (metas, counts) |meta, *count| count.* = std.math.cast(u32, meta.row_groups.items.len) orelse return error.RowGroupOutOfRange;
+    const reads = try s3_fetch.planRanges(a, bound_args, metas);
+    const read_bytes = try a.alloc(u64, metas.len);
+    for (read_bytes, 0..) |*bytes, file| bytes.* = reads.fileBytes(file);
     var snapshots: std.json.ArrayHashMap(types.SourceSnapshot) = .{};
     for (args.inputs, opened.snapshots) |path, snapshot| if (snapshot) |s| try snapshots.map.put(a, path, s);
     try opened.intact();
@@ -203,6 +207,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
         .plan = plan,
         .inputs = args.inputs,
         .row_group_counts = counts,
+        .read_bytes = read_bytes,
         .source_snapshots = snapshots,
         .column_types = types_settled,
         .aggregates = merge_columns,

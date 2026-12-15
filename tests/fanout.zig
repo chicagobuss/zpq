@@ -757,7 +757,7 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
                 .columns = if (simple) @as([]const []const u8, &.{}) else @as([]const []const u8, &.{"region"}),
             } },
         }, .{}));
-        const parts = try zpq.engine.fanout.split(scratch, &.{4}, 1);
+        const parts = try zpq.engine.fanout.split(scratch, &.{4}, null, 1);
         const probe = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, try zpq.engine.fanout.partialPayload(scratch, req, parts[0])));
         if (probe.object.get("error") != null) {
             std.debug.print("join {s} worker: {s}\n", .{ kind, try std.json.Stringify.valueAlloc(scratch, probe, .{}) });

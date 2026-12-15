@@ -27,8 +27,14 @@ parallel and merges their partial states. It makes no footer or capability call 
 Optional `--counts` hints affect balancing, never coverage. Glob inputs first negotiate structured plan versions
 (`structured_plan_versions: [1, 2]`) and prepare the inputs through a worker.
 
+Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, and
+files that store a column as two types), it knows the bytes of the columns the query reads: one worker for each 128 MiB,
+or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no sizes, and takes
+8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. The
+choice never passes `--concurrency` (128) once above 32. A join runs on 32.
+
 ```sh
-zpq fanout --function zpq-worker:7 --workers 32 \
+zpq fanout --function zpq-worker:7 \
   --input s3://bucket/lineitem.parquet \
   --aggregate "sum(l_quantity) AS qty, avg(l_discount) AS disc, count(*) AS n" \
   --group-by "l_returnflag, l_linestatus" --order-by "l_returnflag, l_linestatus"
@@ -53,10 +59,10 @@ refused by workers before input I/O. A failed worker never yields a partial answ
 The same `zpq-lambda` binary coordinates events containing `"operation":"fanout"`:
 
 ```json
-{"operation":"fanout","function":"zpq-worker:7","workers":32,"request":{"inputs":["s3://bucket/data.parquet"],"aggregate":"count(*) AS n"}}
+{"operation":"fanout","function":"zpq-worker:7","request":{"inputs":["s3://bucket/data.parquet"],"aggregate":"count(*) AS n"}}
 ```
 
-Events also accept `endpoints`, `sign_endpoints`, `region`, `counts` (or `row_group_counts`), `concurrency`, `order_by` and `limit`. The CLI accepts a complete
+Events also accept `workers`, `endpoints`, `sign_endpoints`, `region`, `counts` (or `row_group_counts`), `concurrency`, `order_by` and `limit`. The CLI accepts a complete
 worker request as `--request JSON`. `zig build test-fanout -Doptimize=ReleaseSafe` exercises real worker processes
 behind localhost Runtime and Invoke APIs and compares answers with whole-query execution and DuckDB 2.0.
 

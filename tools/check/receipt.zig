@@ -335,8 +335,49 @@ pub fn stageMain(arena: Allocator, io: std.Io, gpa: Allocator, args: []const []c
     const v = try assess(arena, io, out_dir, stage_name, receipt.header.sha);
     const verdict = v.why;
     std.debug.print("{s}: {s} ({d:.0}s; {s})\n", .{ stage_name, if (verdict == null) "pass" else "FAIL", seconds, verdict orelse v.note orelse "ok" });
-    if (verdict != null) std.debug.print("{s}\n", .{log[log.len -| 3000..]});
+    if (verdict != null) {
+        std.debug.print("{s}\n", .{log[log.len -| 3000..]});
+        // The failing test is wherever the runner printed it, often far above the log's tail.
+        if (failedTests(arena, log) catch null) |names| std.debug.print("{s}", .{names});
+    }
     return 0;
+}
+
+/// One `failed: <test>` line per test the runner marked FAIL. Off a terminal it prints `N/M name...` before the
+/// test and `FAIL (Error)` after it, with the test's own prints on the name's line. On a terminal the name is on
+/// the `...FAIL` line.
+fn failedTests(arena: Allocator, log: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pending: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (std.mem.eql(u8, line, "OK") or std.mem.endsWith(u8, line, "...OK") or std.mem.endsWith(u8, line, "...SKIP")) {
+            pending = "";
+        } else if (std.mem.startsWith(u8, line, "FAIL (")) {
+            if (pending.len > 0) try out.print(arena, "failed: {s}\n", .{pending});
+            pending = "";
+        } else if (runnerName(line, "...FAIL")) |name| {
+            try out.print(arena, "failed: {s}\n", .{name});
+            pending = "";
+        } else if (runnerName(line, "...")) |name| pending = name;
+    }
+    return out.items;
+}
+
+/// The test name on an `N/M name<mark>` line, before the first `mark`.
+fn runnerName(line: []const u8, mark: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    if (line.len == 0 or line[0] < '0' or line[0] > '9') return null;
+    while (i < line.len and line[i] >= '0' and line[i] <= '9') i += 1;
+    if (i == 0 or i >= line.len or line[i] != '/') return null;
+    i += 1;
+    const n = i;
+    while (i < line.len and line[i] >= '0' and line[i] <= '9') i += 1;
+    if (i == n or i >= line.len or line[i] != ' ') return null;
+    const body = line[i + 1 ..];
+    const at = std.mem.indexOf(u8, body, mark) orelse return null;
+    return if (at == 0) null else body[0..at];
 }
 
 /// Null when OTHER's answers are REF's, case for case; else what differs. An empty manifest proves nothing.
@@ -595,6 +636,27 @@ test "a macOS unit run passes by the needs its tests named, and the same log fai
         const ring = try assess(a, io, dir, "units-core", sha);
         try testing.expectEqual(available == false, ring.why == null);
     }
+}
+
+test "a failed stage names each test the runner marked FAIL, including one whose print shares the name's line" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const log =
+        "1/3 a...OK\n" ++
+        "2/3 frontend_join_tests.test.sql_open: a four-table S3 join...sql_open four-table round 0: 4 connections\n" ++
+        "expected 0, found 1\n" ++
+        "FAIL (TestExpectedEqual)\n" ++
+        "trace.zig:1:1: 0x1 in run\n" ++
+        "3/4 later...OK\n" ++
+        "4/4 other.test...FAIL (TestUnexpectedResult)\n" ++
+        "2 passed; 0 skipped; 2 failed.\n";
+    const names = try failedTests(a, log);
+    try testing.expectEqualStrings(
+        "failed: frontend_join_tests.test.sql_open: a four-table S3 join\nfailed: other.test\n",
+        names,
+    );
+    try testing.expectEqualStrings("", try failedTests(a, "1/1 a...OK\nAll 1 tests passed.\n"));
 }
 
 test "counts come from each runner's own summary, and a log without one ran nothing" {

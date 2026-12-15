@@ -1055,21 +1055,18 @@ test "sql_open: a four-table S3 join reads each footer once and lists each glob 
     const globbed = try std.mem.replaceOwned(u8, a, exact, "s3://bkt/s/t0.parquet", "s3://bkt/g/*.parquet");
     var first_gets: u32 = 0;
     for ([_][]const u8{ exact, globbed }, 0..) |sql, round| {
-        const conns = fake.conns;
         const gets = fake.gets;
         const requests = fake.requests_seen.load(.monotonic);
         try std.testing.expectEqual(@as(u64, 3000), try opened.run(a, sql));
         try std.testing.expectEqual(@as(u32, 1), attempts);
         const sent_gets = fake.gets - gets;
         const lists = fake.requests_seen.load(.monotonic) - requests - sent_gets;
-        std.debug.print("sql_open four-table round {d}: {d} connections, {d} GETs, {d} LISTs\n", .{
-            round, fake.conns - conns, sent_gets, lists,
-        });
+        std.debug.print("sql_open four-table round {d}: {d} GETs, {d} LISTs\n", .{ round, sent_gets, lists });
+        // The cold round's every request is a GET, and the glob adds one LIST. A warm pool opens another socket
+        // when every connection it already holds is still busy, and that socket carries one of these same GETs,
+        // so the connection count moves with the machine and the GET count does not.
         try std.testing.expectEqual(@as(u32, @intCast(round)), lists);
-        // The pool the first run opened serves every read of the second; only the LIST, which has its own client,
-        // connects. The glob costs that one LIST and no GET.
         if (round == 0) first_gets = sent_gets;
-        if (round == 1) try std.testing.expectEqual(@as(usize, lists), fake.conns - conns);
         try std.testing.expectEqual(first_gets, sent_gets);
     }
 }

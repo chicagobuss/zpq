@@ -386,13 +386,22 @@ const SpillFileState = struct {
     fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*SpillFileState {
         if (std.fs.path.dirname(path)) |dir| if (dir.len > 0) try setops.ensureScratchDir(io, dir);
         const owned_path = try gpa.dupe(u8, path);
+        const fd = engine_write.createFile(owned_path) catch |err| {
+            gpa.free(owned_path);
+            return err;
+        };
+        return initFromFd(gpa, owned_path, fd);
+    }
+
+    /// Takes ownership of `owned_path` (allocated with `gpa`) and `fd`, cleaning both up on error.
+    fn initFromFd(gpa: std.mem.Allocator, owned_path: []u8, fd: local_fs.fd_t) !*SpillFileState {
         errdefer gpa.free(owned_path);
-        const fd = try engine_write.createFile(owned_path);
         errdefer {
             local_fs.close(fd);
             local_fs.removeFile(owned_path);
         }
         const st = try gpa.create(SpillFileState);
+        errdefer gpa.destroy(st);
         st.* = .{
             .gpa = gpa,
             .path = owned_path,
@@ -402,10 +411,8 @@ const SpillFileState = struct {
             .arena = std.heap.ArenaAllocator.init(gpa),
             .pq = undefined,
         };
-        st.pq = consumer.AggregateFile.init(st.arena.allocator(), st.sink.sink()) catch |err| {
-            st.deinitRemoving();
-            return err;
-        };
+        errdefer st.arena.deinit();
+        st.pq = try consumer.AggregateFile.init(st.arena.allocator(), st.sink.sink());
         return st;
     }
 
@@ -538,12 +545,24 @@ pub const JoinSink = struct {
         }
     }
 
+    fn waitForTurn(self: *JoinSink, chunk_id: usize) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.aborted) return error.JoinAborted;
+        if (chunk_id == self.next_commit) return false;
+        while (!self.aborted and chunk_id != self.next_commit) {
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.aborted) return error.JoinAborted;
+        return true;
+    }
+
     fn consumeErased(ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void {
         const self: *JoinSink = @ptrCast(@alignCast(ptr));
         if (batch.len == 0) return;
         const slot = &self.slots[batch.chunk_id % self.window];
         var off: usize = 0;
-        var step: usize = if (self.spill_path != null and self.budget.limit <= (8 << 20))
+        var step: usize = if (self.spill_path != null and self.budget.limit <= (64 << 20))
             @as(usize, 4096)
         else
             batch.len;
@@ -561,6 +580,7 @@ pub const JoinSink = struct {
                     try self.flushOrderedSlot(batch.chunk_id, slot);
                     continue;
                 }
+                if (try self.waitForTurn(batch.chunk_id)) continue;
                 if (step > 1) {
                     step = @max(@as(usize, 1), n / 2);
                     continue;
@@ -693,7 +713,7 @@ pub const JoinSink = struct {
             }
             const cols = try src.outputColsWindow(tmp.allocator(), self.outputs, self.elems, self.decs, lo, hi);
             try sp.pq.append(cols, hi - lo, .SNAPPY, .{}, .{
-                .workers = if (avail < (4 << 20)) 1 else self.workers,
+                .workers = if (avail < (8 << 20)) 1 else self.workers,
                 .budget = avail,
                 .ledger = self.budget,
             });
@@ -781,4 +801,22 @@ fn appendColRows(
             bytes_est.* += n * @sizeOf(@TypeOf(sc.values[0]));
         },
     }
+}
+
+test "SpillFileState cleans up without crashing when AggregateFile header write fails" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const test_scratch = @import("../test_scratch.zig");
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fmt.allocPrint(gpa, "{s}/spill_fail.parquet", .{tmp.path});
+    const wfd = try engine_write.createFile(path);
+    local_fs.close(wfd);
+    const rdonly_fd = try local_fs.openRead(path);
+
+    try t.expectError(error.WriteFailed, SpillFileState.initFromFd(gpa, path, rdonly_fd));
+    const check = try std.fmt.allocPrint(gpa, "{s}/spill_fail.parquet", .{tmp.path});
+    defer gpa.free(check);
+    try t.expectError(error.FileNotFound, local_fs.openRead(check));
 }

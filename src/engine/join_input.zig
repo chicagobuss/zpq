@@ -20,10 +20,18 @@ pub const Column = filter_eval.Batch.Column;
 pub const LaneTag = lane_load.LaneTag;
 pub const CHUNK_ROWS: usize = 65_536;
 
-pub const Error = error{ JoinAborted, BadColumn } ||
+pub const Error = error{ JoinAborted, BadColumn, UnsupportedColumnType } ||
     hash_join.BuildError ||
     hash_join.ProbeError ||
     engine_types.Error;
+
+/// Non-decimal `FIXED_LEN_BYTE_ARRAY` and `INT96` columns cannot be decoded through `lane_load.laneOf`,
+/// which reads them as length-prefixed `BYTE_ARRAY`. Refuse them explicitly wherever read.
+pub fn validateReadableColumn(elem: schema.SchemaElement, dec: ?expr_ast.Dec) !void {
+    const phys = elem.type orelse return error.BadColumn;
+    if (phys == .INT96) return error.UnsupportedColumnType;
+    if (phys == .FIXED_LEN_BYTE_ARRAY and dec == null) return error.UnsupportedColumnType;
+}
 
 pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: []const []const u8 };
 pub const KeyPair = struct { left_step: usize = 0, left_col: usize, right_col: usize };
@@ -175,7 +183,10 @@ pub const ParquetSource = struct {
         const a = tmp.allocator();
 
         var need_list: std.ArrayList(usize) = .empty;
-        for (need, 0..) |n, ci| if (n) try need_list.append(a, ci);
+        for (need, 0..) |n, ci| if (n) {
+            try validateReadableColumn(self.leaf_elems[ci], self.leaf_decs[ci]);
+            try need_list.append(a, ci);
+        };
         const need_idx = need_list.items;
         if (need_idx.len == 0) return;
 
@@ -276,7 +287,21 @@ pub const ParquetSource = struct {
                     }
                 }
             };
-            const nw = @min(@as(usize, 64), @min(@max(threads, 1), order.len));
+            var max_chunk_bytes: usize = 0;
+            for (need_idx) |ci| {
+                const elem = self.leaf_elems[ci];
+                const lane = laneFor(elem, self.leaf_decs[ci]);
+                const nullable = (elem.repetition_type orelse .REQUIRED) != .REQUIRED;
+                for (rgs) |sp| {
+                    if (sp.num_rows == 0) continue;
+                    const cm = self.metas[sp.file].row_groups.items[sp.rg].columns.items[ci].meta_data orelse continue;
+                    const uncomp: usize = @intCast(@max(0, cm.total_uncompressed_size));
+                    const est = lane_load.chunkScratchBytes(sp.num_rows, uncomp, lane, nullable);
+                    max_chunk_bytes = @max(max_chunk_bytes, est);
+                }
+            }
+            const funded = lane_load.fundedWorkers(threads, order.len, budget.available(), max_chunk_bytes);
+            const nw = @min(@as(usize, 64), funded);
             const ws = try a.alloc(W, nw);
             for (ws) |*w| w.* = .{
                 .gpa = gpa,
@@ -403,6 +428,7 @@ pub fn buildStep(
     if (meta.mem_tbl) |tbl| {
         @memcpy(cols, tbl.cols);
     } else if (meta.pq) |*pq| {
+        for (need_load, 0..) |n, ci| if (n) try validateReadableColumn(meta.elems[ci], meta.decs[ci]);
         pq.decodeRgs(gpa, budget, null, pq.rg_spans, 0, pq.total_rows, need_load, cols, owners, threads) catch |e| {
             return if (e == error.OutOfMemory or e == error.ExceededMemoryBudget)
                 error.JoinBuildExceedsBudget

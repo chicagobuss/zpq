@@ -9,6 +9,7 @@ const schema = @import("../core/schema.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const core_memory = @import("../core/memory.zig");
 const spawn = @import("../core/spawn.zig");
+const consumer = @import("../core/consumer.zig");
 const hash_join = @import("../core/join/hash_join.zig");
 const engine_types = @import("types.zig");
 const mem_stage = @import("mem_stage.zig");
@@ -46,6 +47,11 @@ const RunnerCtx = struct {
     steps: []const BuiltStep,
     build_cols: []const []const Column,
     pq_rg_list: []const RgSpan,
+    pq_rg_ests: []const usize = &.{},
+    decode_budget: ?*consumer.DecodeBudget = null,
+    decode_order_mu: std.Io.Mutex = .init,
+    decode_order_cond: std.Io.Condition = .init,
+    next_decode_rg: usize = 0,
     chunks: []const ProbeChunkDesc,
     cons: Consumer,
     cursor: std.atomic.Value(usize),
@@ -56,6 +62,9 @@ const RunnerCtx = struct {
         self.err_lock.lockUncancelable(self.io);
         if (self.first_err == null) self.first_err = e;
         self.err_lock.unlock(self.io);
+        self.decode_order_mu.lockUncancelable(self.io);
+        self.decode_order_cond.broadcast(self.io);
+        self.decode_order_mu.unlock(self.io);
         if (self.cons.on_abort) |abort_fn| abort_fn(self.cons.ptr);
     }
 
@@ -183,10 +192,41 @@ fn processParquetRg(
 ) !void {
     const pq = &ctx.probe_meta.pq.?;
     const sp = ctx.pq_rg_list[rg_idx];
-    if (sp.num_rows == 0 or sp.num_chunks == 0) return;
+    const has_work = sp.num_rows > 0 and sp.num_chunks > 0;
+    if (has_work) if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, sp.chunk_base);
 
-    if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, sp.chunk_base);
-    _ = rg_arena.reset(.free_all);
+    const db_opt = ctx.decode_budget;
+    const est = if (ctx.pq_rg_ests.len > rg_idx) ctx.pq_rg_ests[rg_idx] else 0;
+    if (db_opt != null) {
+        ctx.decode_order_mu.lockUncancelable(ctx.io);
+        while (!ctx.hasError() and rg_idx != ctx.next_decode_rg) {
+            ctx.decode_order_cond.waitUncancelable(ctx.io, &ctx.decode_order_mu);
+        }
+        ctx.decode_order_mu.unlock(ctx.io);
+        if (ctx.hasError()) return error.JoinAborted;
+    }
+    var held_est: usize = 0;
+    if (db_opt) |db| {
+        defer {
+            ctx.decode_order_mu.lockUncancelable(ctx.io);
+            ctx.next_decode_rg = rg_idx + 1;
+            ctx.decode_order_cond.broadcast(ctx.io);
+            ctx.decode_order_mu.unlock(ctx.io);
+        }
+        if (has_work and est > 0) {
+            db.acquire(est) catch |e| {
+                return if (e == error.RowGroupTooLarge) error.ExceededMemoryBudget else e;
+            };
+            held_est = est;
+        }
+    }
+    defer if (db_opt) |db| if (held_est > 0) db.release(held_est);
+    defer _ = rg_arena.reset(.free_all);
+
+    if (!has_work) return;
+    if (ctx.hasError()) return error.JoinAborted;
+
+    rg_charged.refused.store(false, .monotonic);
     pq.decodeRgs(
         ctx.gpa,
         ctx.budget,
@@ -364,6 +404,11 @@ fn runStage(
             probe_need[kp.left_col] = true;
         }
     };
+    if (probe_meta.pq != null) {
+        for (probe_need, 0..) |n, ci| if (n) {
+            try join_input.validateReadableColumn(probe_meta.elems[ci], probe_meta.decs[ci]);
+        };
+    }
 
     var built_steps = try gpa.alloc(BuiltStep, plan.steps.len);
     defer gpa.free(built_steps);
@@ -397,8 +442,15 @@ fn runStage(
         out_decs[oi] = decs[oc.col];
     }
 
+    const avail_after_build = budget.available();
+    const budget_workers: usize = if (ext_cons == null)
+        @max(@as(usize, 1), (avail_after_build -| (4 << 20)) / (8 << 20))
+    else
+        @max(@as(usize, 1), avail_after_build / (2 << 20));
+    const max_workers = @min(@max(@as(usize, 1), plan.threads), budget_workers);
+
     var sink_opt: ?JoinSink = if (ext_cons == null)
-        try JoinSink.init(gpa, io, budget, plan.outputs, out_elems, out_decs, plan.spill_path, plan.threads)
+        try JoinSink.init(gpa, io, budget, plan.outputs, out_elems, out_decs, plan.spill_path, max_workers)
     else
         null;
     defer if (sink_opt) |*s| s.deinit();
@@ -428,7 +480,42 @@ fn runStage(
         }
         const num_jobs = if (probe_meta.pq != null) pq_rgs.len else chunks_list.items.len;
         if (num_jobs > 0) {
-            const w_count = @min(@max(@as(usize, 1), plan.threads), num_jobs);
+            const w_count = @min(max_workers, num_jobs);
+            const pq_rg_ests: []usize = if (probe_meta.pq != null)
+                try gpa.alloc(usize, pq_rgs.len)
+            else
+                @as([]usize, &.{});
+            defer if (probe_meta.pq != null) gpa.free(pq_rg_ests);
+
+            var decode_budget_val: consumer.DecodeBudget = undefined;
+            var decode_budget_ptr: ?*consumer.DecodeBudget = null;
+            if (probe_meta.pq) |pq| {
+                var max_rg_est: usize = 0;
+                for (pq_rgs, 0..) |sp, ri| {
+                    if (sp.num_rows == 0 or sp.num_chunks == 0) {
+                        pq_rg_ests[ri] = 0;
+                    } else {
+                        const agg_rg: consumer.AggRowGroup = .{
+                            .src = .{ .bytes = pq.mmaps[sp.file].bytes, .byte_origin = 0 },
+                            .file_index = sp.file,
+                            .rg_index = sp.rg,
+                            .meta = &pq.metas[sp.file],
+                            .rg = &pq.metas[sp.file].row_groups.items[sp.rg],
+                            .filter = null,
+                            .read = probe_need,
+                            .consumed = probe_need,
+                        };
+                        const est = consumer.decodeEstimate(agg_rg, probe_need, &.{}, false);
+                        pq_rg_ests[ri] = est;
+                        max_rg_est = @max(max_rg_est, est);
+                    }
+                }
+                const avail = budget.available();
+                const base_share = if (ext_cons == null) avail / 3 else (avail * 3) / 4;
+                const decode_limit = @min(avail, @max(base_share, max_rg_est));
+                decode_budget_val = .{ .limit = decode_limit, .workers = w_count };
+                decode_budget_ptr = &decode_budget_val;
+            }
             var ctx: RunnerCtx = .{
                 .gpa = gpa,
                 .budget = budget,
@@ -439,6 +526,8 @@ fn runStage(
                 .steps = built_steps[0..built_count],
                 .build_cols = build_cols,
                 .pq_rg_list = pq_rgs,
+                .pq_rg_ests = pq_rg_ests,
+                .decode_budget = decode_budget_ptr,
                 .chunks = chunks_list.items,
                 .cons = cons,
                 .cursor = .init(0),
@@ -484,7 +573,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, budget: *core_memory.SharedBudget
 // ============================================================================
 
 const local_fs = @import("../local_fs.zig");
-const consumer = @import("../core/consumer.zig");
 const expr_agg = @import("../core/expr/agg.zig");
 const engine_write = @import("write.zig");
 const test_scratch = @import("../test_scratch.zig");
@@ -1137,4 +1225,312 @@ test "join_stage streams Parquet inputs, custom Consumer seam (Step 2d), and bud
     var zero_b: core_memory.SharedBudget = .{ .limit = 16 };
     try t.expectError(error.JoinBuildExceedsBudget, run(gpa, t.io, &zero_b, plan));
     try t.expectEqual(@as(usize, 0), zero_b.used.load(.monotonic));
+}
+
+test "join_stage DecodeBudget throttles multi-RG Parquet decode across workers and refuses single oversized RG" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p_path = try std.fmt.allocPrint(gpa, "{s}/probe8.parquet", .{tmp.path});
+    defer gpa.free(p_path);
+    const b_path = try std.fmt.allocPrint(gpa, "{s}/build.parquet", .{tmp.path});
+    defer gpa.free(b_path);
+    const sp_path = try std.fmt.allocPrint(gpa, "{s}/spill/out.parquet", .{tmp.path});
+    defer gpa.free(sp_path);
+
+    const rg_rows = 4096;
+    {
+        var arena_s = std.heap.ArenaAllocator.init(gpa);
+        defer arena_s.deinit();
+        const a = arena_s.allocator();
+        const pk = try a.alloc(i32, rg_rows);
+        const pv = try a.alloc(i64, rg_rows);
+        const dl = try a.alloc(u32, rg_rows);
+        for (0..rg_rows) |i| {
+            pk[i] = @intCast(i % 64);
+            pv[i] = @intCast(i * 11);
+            dl[i] = if (i % 13 == 0) 0 else 1;
+        }
+        var p_cols = [_]expr_agg.OutputCol{
+            .{
+                .name = "pk",
+                .col = .{ .i32 = .{ .values = pk, .def_levels = dl, .max_def = 1, .has_nulls = true } },
+                .parquet_type = .INT32,
+                .nullable = true,
+            },
+            .{ .name = "pv", .col = .{ .i64 = .{ .values = pv } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd1 = try engine_write.createFile(p_path);
+        defer local_fs.close(fd1);
+        var s1: engine_write.FdSink = .{ .fd = fd1 };
+        var f1 = try consumer.AggregateFile.init(a, s1.sink());
+        defer f1.deinit();
+        for (0..8) |_| try f1.append(&p_cols, rg_rows, .SNAPPY, .{}, .{});
+        _ = try f1.finish(&p_cols);
+
+        const bk = [_]i32{ 0, 1, 2, 3, 4 };
+        const bw = [_]i64{ 10, 20, 30, 40, 50 };
+        var b_cols = [_]expr_agg.OutputCol{
+            .{ .name = "bk", .col = .{ .i32 = .{ .values = &bk } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "bw", .col = .{ .i64 = .{ .values = &bw } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd2 = try engine_write.createFile(b_path);
+        defer local_fs.close(fd2);
+        var s2: engine_write.FdSink = .{ .fd = fd2 };
+        var f2 = try consumer.AggregateFile.init(a, s2.sink());
+        defer f2.deinit();
+        try f2.append(&b_cols, 5, .SNAPPY, .{}, .{});
+        _ = try f2.finish(&b_cols);
+    }
+
+    var big_b: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+    const r1 = try run(gpa, t.io, &big_b, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
+        .threads = 1,
+    });
+    defer r1.deinit(gpa);
+
+    // Tight budget (~512 KiB) fits ~2 RGs at once; 8 workers must throttle via DecodeBudget without refusing.
+    var tight_b: core_memory.SharedBudget = .{ .limit = 512 << 10 };
+    const r8 = try run(gpa, t.io, &tight_b, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
+        .spill_path = sp_path,
+        .threads = 8,
+    });
+    defer r8.deinit(gpa);
+    switch (r8) {
+        .mem => |m| try expectMemTablesEqual(r1.mem, m),
+        .spilled => |p| {
+            var store = mem_stage.Store.init(gpa, 32 << 20);
+            defer store.deinit();
+            const ctx: engine_types.Context = .{ .gpa = gpa, .io = t.io, .env = .empty };
+            try t.expect(try mem_stage.tryLoadSimpleSelect(ctx, &store, "back", .{ .inputs = &.{p} }, 2));
+            try expectMemTablesEqual(r1.mem, store.get("back").?);
+        },
+    }
+
+    // Budget smaller than a single RG (~64 KiB) must refuse cleanly with zero leaked budget credit.
+    var too_small: core_memory.SharedBudget = .{ .limit = 64 << 10 };
+    try t.expectError(error.ExceededMemoryBudget, run(gpa, t.io, &too_small, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
+        .spill_path = sp_path,
+        .threads = 8,
+    }));
+    try t.expectEqual(@as(usize, 0), too_small.used.load(.monotonic));
+
+    // With ext_cons != null and tight 4 MiB DecodeBudget, multiple workers run concurrently and throttle cleanly.
+    const SumCons = struct {
+        io: std.Io,
+        lock: std.Io.Mutex = .init,
+        sum: i64 = 0,
+        cnt: u64 = 0,
+        fn consume(ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var local: i64 = 0;
+            const pvals = batch.probe_cols[1].i64.values;
+            const bvals = batch.build_cols[0][1].i64.values;
+            for (batch.side_rows[0][0..batch.len], batch.side_rows[1][0..batch.len]) |pr, br| {
+                local += pvals[pr] * bvals[br];
+            }
+            self.lock.lockUncancelable(self.io);
+            self.sum += local;
+            self.cnt += batch.len;
+            self.lock.unlock(self.io);
+        }
+        fn finish(_: *anyopaque, _: usize) anyerror!void {}
+    };
+    var sc1: SumCons = .{ .io = t.io };
+    var b_c1: core_memory.SharedBudget = .{ .limit = 4 << 20 };
+    try runWithConsumer(gpa, t.io, &b_c1, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
+        .threads = 1,
+    }, .{ .ptr = &sc1, .consume = SumCons.consume, .finish_chunk = SumCons.finish });
+
+    var sc8: SumCons = .{ .io = t.io };
+    var b_c8: core_memory.SharedBudget = .{ .limit = 4 << 20 };
+    try runWithConsumer(gpa, t.io, &b_c8, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
+        .threads = 8,
+    }, .{ .ptr = &sc8, .consume = SumCons.consume, .finish_chunk = SumCons.finish });
+    try t.expectEqual(sc1.cnt, sc8.cnt);
+    try t.expectEqual(sc1.sum, sc8.sum);
+    try t.expectEqual(@as(usize, 0), b_c8.used.load(.monotonic));
+}
+
+test "join_stage spills at tight budget regardless of worker count for in-memory inputs" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p_rows: usize = 200_000;
+    const b_rows: usize = 20_000;
+    const pk = try gpa.alloc(i32, p_rows);
+    defer gpa.free(pk);
+    const pv = try gpa.alloc(i64, p_rows);
+    defer gpa.free(pv);
+    for (0..p_rows) |i| {
+        pk[i] = @intCast(i % 10_000);
+        pv[i] = @intCast(i * 3 + 1);
+    }
+    const bk = try gpa.alloc(i32, b_rows);
+    defer gpa.free(bk);
+    const bv = try gpa.alloc(i64, b_rows);
+    defer gpa.free(bv);
+    for (0..b_rows) |i| {
+        bk[i] = @intCast(i);
+        bv[i] = @intCast(i * 7 + 5);
+    }
+
+    // Separate budget for preloaded in-memory input tables, then tight 4 MiB join stage budget.
+    var input_b: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    const i32_elem = testElem("k", .INT32, false, null);
+    const i64_elem = testElem("v", .INT64, false, null);
+    const p_tbl = try buildTestMemTable(gpa, &input_b, &.{
+        .{ .name = "pk", .elem = i32_elem, .col = .{ .i32 = .{ .values = pk } } },
+        .{ .name = "pv", .elem = i64_elem, .col = .{ .i64 = .{ .values = pv } } },
+    }, p_rows);
+    defer p_tbl.deinit();
+    const b_tbl = try buildTestMemTable(gpa, &input_b, &.{
+        .{ .name = "bk", .elem = i32_elem, .col = .{ .i32 = .{ .values = bk } } },
+        .{ .name = "bv", .elem = i64_elem, .col = .{ .i64 = .{ .values = bv } } },
+    }, b_rows);
+    defer b_tbl.deinit();
+
+    const sp1 = try std.fmt.allocPrint(gpa, "{s}/spill1/sp1.parquet", .{tmp.path});
+    defer gpa.free(sp1);
+    const sp16 = try std.fmt.allocPrint(gpa, "{s}/spill16/sp16.parquet", .{tmp.path});
+    defer gpa.free(sp16);
+
+    const plan_base: Plan = .{
+        .probe = .{ .mem = p_tbl },
+        .steps = &.{.{ .build = .{ .mem = b_tbl }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
+    };
+    var p1 = plan_base;
+    p1.spill_path = sp1;
+    p1.threads = 1;
+    var p16 = plan_base;
+    p16.spill_path = sp16;
+    p16.threads = 16;
+
+    var b1: core_memory.SharedBudget = .{ .limit = 4 << 20 };
+    const r1 = try run(gpa, t.io, &b1, p1);
+    defer r1.deinit(gpa);
+    try t.expect(r1 == .spilled);
+    try t.expectEqual(@as(usize, 0), b1.used.load(.monotonic));
+
+    var b16: core_memory.SharedBudget = .{ .limit = 4 << 20 };
+    const r16 = try run(gpa, t.io, &b16, p16);
+    defer r16.deinit(gpa);
+    try t.expect(r16 == .spilled);
+    try t.expectEqual(@as(usize, 0), b16.used.load(.monotonic));
+
+    var store = mem_stage.Store.init(gpa, 64 << 20);
+    defer store.deinit();
+    const ctx: engine_types.Context = .{ .gpa = gpa, .io = t.io, .env = .empty };
+    try t.expect(try mem_stage.tryLoadSimpleSelect(ctx, &store, "m1", .{ .inputs = &.{r1.spilled} }, 2));
+    try t.expect(try mem_stage.tryLoadSimpleSelect(ctx, &store, "m16", .{ .inputs = &.{r16.spilled} }, 2));
+    try expectMemTablesEqual(store.get("m1").?, store.get("m16").?);
+}
+
+test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when read" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var flba_elem = testElem("flba", .FIXED_LEN_BYTE_ARRAY, false, null);
+    flba_elem.type_length = 8;
+    try t.expectError(
+        error.UnsupportedColumnType,
+        join_input.validateReadableColumn(testElem("i96", .INT96, false, null), null),
+    );
+    try t.expectError(
+        error.UnsupportedColumnType,
+        join_input.validateReadableColumn(flba_elem, null),
+    );
+    try join_input.validateReadableColumn(
+        testDecElem("dec", 38, 2),
+        .{ .precision = 38, .scale = 2 },
+    );
+
+    const p_path = try std.fmt.allocPrint(gpa, "{s}/flba_probe.parquet", .{tmp.path});
+    defer gpa.free(p_path);
+    const b_path = try std.fmt.allocPrint(gpa, "{s}/flba_build.parquet", .{tmp.path});
+    defer gpa.free(b_path);
+
+    {
+        var arena_s = std.heap.ArenaAllocator.init(gpa);
+        defer arena_s.deinit();
+        const a = arena_s.allocator();
+        const pk = [_]i32{ 1, 2 };
+        const fb = [_][]const u8{ "\x04\x00\x00\x00" ++ "0000", "\x04\x00\x00\x00" ++ "1111" };
+        var p_cols = [_]expr_agg.OutputCol{
+            .{ .name = "pk", .col = .{ .i32 = .{ .values = &pk } }, .parquet_type = .INT32, .nullable = false },
+            .{
+                .name = "fb",
+                .col = .{ .string = .{ .values = &fb } },
+                .parquet_type = .FIXED_LEN_BYTE_ARRAY,
+                .type_length = 8,
+                .nullable = false,
+            },
+        };
+        const fd1 = try engine_write.createFile(p_path);
+        defer local_fs.close(fd1);
+        var s1: engine_write.FdSink = .{ .fd = fd1 };
+        var f1 = try consumer.AggregateFile.init(a, s1.sink());
+        defer f1.deinit();
+        try f1.append(&p_cols, 2, .UNCOMPRESSED, .{}, .{});
+        _ = try f1.finish(&p_cols);
+
+        const bk = [_]i32{1};
+        const bv = [_]i64{42};
+        var b_cols = [_]expr_agg.OutputCol{
+            .{ .name = "bk", .col = .{ .i32 = .{ .values = &bk } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "bv", .col = .{ .i64 = .{ .values = &bv } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd2 = try engine_write.createFile(b_path);
+        defer local_fs.close(fd2);
+        var s2: engine_write.FdSink = .{ .fd = fd2 };
+        var f2 = try consumer.AggregateFile.init(a, s2.sink());
+        defer f2.deinit();
+        try f2.append(&b_cols, 1, .UNCOMPRESSED, .{}, .{});
+        _ = try f2.finish(&b_cols);
+    }
+
+    var budget: core_memory.SharedBudget = .{ .limit = 16 << 20 };
+    // Reading the unannotated 8-byte FLBA output column must fail cleanly instead of decoding corrupt bytes.
+    try t.expectError(error.UnsupportedColumnType, run(gpa, t.io, &budget, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 1, .name = "fb" }, .{ .side = 1, .col = 1, .name = "bv" } },
+    }));
+
+    // Unreferenced FLBA columns in the same file do not block reading other columns.
+    const ok = try run(gpa, t.io, &budget, .{
+        .probe = .{ .parquet = &.{p_path} },
+        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .outputs = &.{ .{ .side = 0, .col = 0, .name = "pk" }, .{ .side = 1, .col = 1, .name = "bv" } },
+    });
+    defer ok.deinit(gpa);
+    try t.expectEqual(@as(usize, 1), ok.mem.rows);
+    try t.expectEqual(@as(i64, 42), ok.mem.cols[1].i64.values[0]);
+}
+
+test {
+    _ = join_sink;
+    _ = join_input;
 }

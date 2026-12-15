@@ -24,7 +24,8 @@ const fanout_plan = @import("fanout_plan.zig");
 
 /// Footers of the local files a join names, for the SQL frontend's binder (`sql_parser.parseSqlJoinPlan`). Each is
 /// read once; the build reads its file again here (`prepare`). The plan the binder returns borrows nothing of them, so
-/// the caller unmaps them (`deinit`) once it has the plan.
+/// the caller unmaps them (`deinit`) once it has the plan. Every path kept here is a copy: a caller may hand in a slice
+/// of the parser's own arena, which goes with the parse while these maps serve the next one.
 pub const LocalSchemas = struct {
     arena: std.mem.Allocator,
     ctx: ?types.Context = null,
@@ -57,14 +58,17 @@ pub const LocalSchemas = struct {
         const opened = try open(self.arena, path);
         self.maps.appendAssumeCapacity(opened.map.?);
         m.* = opened.meta;
-        try self.seen.put(self.arena, path, m);
+        try self.seen.put(self.arena, try self.arena.dupe(u8, path), m);
         return m;
     }
 
     /// The footers of remote `files` (one bucket), fetched together: their reads go out in parallel over one pool,
     /// under the S3 read concurrency. Joining callers also retain suffix data within the binder's budget.
-    pub fn fetchMany(self: *LocalSchemas, files: []const []const u8) !void {
+    pub fn fetchMany(self: *LocalSchemas, paths: []const []const u8) !void {
         const ctx = self.ctx orelse return;
+        // The diagnostic of a failed read names its file, and outlives `remote_arena`: the names are the query's.
+        const files = try self.arena.alloc([]const u8, paths.len);
+        for (paths, files) |path, *f| f.* = try self.arena.dupe(u8, path);
         if (self.pin_remote) for (files) |path| {
             if (self.read_policies.contains(path)) continue;
             const policy = try self.arena.create(s3.ReadPolicy);
@@ -92,7 +96,7 @@ pub const LocalSchemas = struct {
         for (files, opened.metas, opened.snapshots, opened.inputs) |f, m, snapshot, in| {
             const entry = try keep.create(types.RemoteFooter);
             entry.* = .{ .meta = m, .snapshot = snapshot.?, .rtt_ns = opened.footer_rtt_ns, .tail = in.bytes };
-            self.remote.putAssumeCapacity(f, entry);
+            self.remote.putAssumeCapacity(try keep.dupe(u8, f), entry);
         }
     }
 

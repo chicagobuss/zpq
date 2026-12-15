@@ -89,9 +89,11 @@ pub const JoinSchemas = struct {
     /// nothing else (no ETag or size is kept), and the engine opens each one itself, so there is no check to carry.
     pub fn listing(self: *JoinSchemas, pattern: []const u8) ![][]const u8 {
         if (!std.mem.startsWith(u8, pattern, "s3://")) return expandGlob(self.arena, self.io, pattern, self.env, self.diag);
-        const hit = try self.listed.getOrPut(self.arena, pattern);
-        if (!hit.found_existing) hit.value_ptr.* = expandGlob(self.arena, self.io, pattern, self.env, self.diag);
-        return hit.value_ptr.*;
+        if (self.listed.get(pattern)) |names| return names;
+        const names = expandGlob(self.arena, self.io, pattern, self.env, self.diag);
+        // The map outlives this bind (`JoinMemo`), and `pattern` may not outlive the parse.
+        try self.listed.put(self.arena, try self.arena.dupe(u8, pattern), names);
+        return names;
     }
 
     /// `Schemas.prefetch`: the footers of every S3 file the join's tables name, in one batch. A failure leaves them to
@@ -1052,6 +1054,7 @@ fn causeName(diag: *const Diag) []const u8 {
 /// Plain paths (no glob char) pass through as a single-element slice.
 /// Only `*` is supported as a wildcard, in the basename only — covers
 /// the duckdb-style `prefix/*.parquet` shape we want for the demo.
+/// The paths returned are in `arena`, a plain one's copy included: callers keep them in maps and diagnostics.
 pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env: std.process.Environ, diag: ?*Diag) ![][]const u8 {
     // s3:// patterns: handled separately. Plain s3 URLs (no glob char)
     // pass through; globbed s3 URLs go through ListObjectsV2.
@@ -1061,7 +1064,7 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
 
     if (std.mem.indexOfScalar(u8, pattern, '*') == null) {
         const single = try arena.alloc([]const u8, 1);
-        single[0] = pattern;
+        single[0] = try arena.dupe(u8, pattern);
         return single;
     }
 
@@ -1141,7 +1144,7 @@ fn expandS3Glob(
 ) ![][]const u8 {
     if (std.mem.indexOfScalar(u8, pattern, '*') == null) {
         const single = try arena.alloc([]const u8, 1);
-        single[0] = pattern;
+        single[0] = try arena.dupe(u8, pattern);
         return single;
     }
 

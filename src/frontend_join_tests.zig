@@ -234,6 +234,122 @@ test "binder: the retry's bind reads nothing, lists nothing, and still reports a
     try std.testing.expect(retry.local.remote_seen);
 }
 
+/// A path as the parser hands one to the binder: bytes of its own arena, gone when the parse ends. Under
+/// `-Dparser-guard` a later read of them faults; in every build they are overwritten first, so a map that kept the
+/// slice no longer finds it.
+const ParsedPath = struct {
+    const c = @import("liteparser_c");
+    arena: *c.arena_t,
+    path: []u8,
+
+    fn init(path: [:0]const u8) !ParsedPath {
+        const arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        errdefer c.arena_destroy(arena);
+        const copy = c.arena_strdup(arena, path) orelse return error.OutOfMemory;
+        return .{ .arena = arena, .path = copy[0..path.len] };
+    }
+
+    fn deinit(self: ParsedPath) void {
+        @memset(self.path, '#');
+        c.arena_destroy(self.arena);
+    }
+};
+
+test "binder: a local footer is found again after the parse that named its file has gone" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const LocalSchemas = engine.join.LocalSchemas;
+    var schemas: LocalSchemas = .{ .arena = arena_state.allocator() };
+    defer schemas.deinit();
+    var found: [2]*const @import("core/schema.zig").FileMetaData = undefined;
+    for (&found) |*meta| {
+        const parsed: ParsedPath = try .init(fixtures ++ "decimal_precision40.parquet");
+        defer parsed.deinit();
+        meta.* = try LocalSchemas.footer(&schemas, parsed.path);
+    }
+    try std.testing.expectEqual(found[0], found[1]);
+    try std.testing.expectEqual(@as(usize, 1), schemas.maps.items.len);
+}
+
+test "binder: an S3 footer and its read policy are found again after the parse, the footer after its binder too" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const served = try serve(&fake, a, "t/mid.parquet", "group_order.parquet");
+    const env = try fakeEnv(a, &fake);
+    const url = "s3://bkt/t/mid.parquet";
+    const LocalSchemas = engine.join.LocalSchemas;
+    var remote_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer remote_arena.deinit();
+    var diag: Diag = .{};
+    var remote: engine.types.RemoteFooters = .empty;
+    {
+        var bind_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer bind_arena.deinit();
+        var first = schemasFor(bind_arena.allocator(), env, &diag).local;
+        first.remote_arena = remote_arena.allocator();
+        for (0..2) |_| {
+            const parsed: ParsedPath = try .init(url);
+            defer parsed.deinit();
+            const meta = try LocalSchemas.footer(&first, parsed.path);
+            try std.testing.expectEqual(served.rows, meta.num_rows);
+        }
+        try std.testing.expectEqualStrings(url, first.read_policies.get(url).?.path);
+        try std.testing.expectEqual(@as(u32, 1), first.read_policies.count());
+        // An object that changes between its footer's two reads is named in the diagnostic.
+        _ = try serve(&fake, a, "t/wide.parquet", "many_tiny.parquet");
+        fake.get_etag = .omit_conditional;
+        const changed: ParsedPath = try .init("s3://bkt/t/wide.parquet");
+        const failed = LocalSchemas.footer(&first, changed.path);
+        changed.deinit();
+        try std.testing.expectError(error.AlignedJoinSnapshotChanged, failed);
+        try std.testing.expectEqualStrings("s3://bkt/t/wide.parquet", diag.input orelse "unnamed");
+        remote = first.remote;
+    }
+    const gets = fake.gets;
+    var next = schemasFor(a, env, &diag).local;
+    next.remote = remote;
+    try std.testing.expectEqual(served.rows, (try LocalSchemas.footer(&next, url)).num_rows);
+    try std.testing.expectEqual(gets, fake.gets);
+}
+
+test "binder: a listing is found again, and a failed file named, after the parse" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(std.testing.allocator);
+    defer fake.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    _ = try serve(&fake, a, "g/a.parquet", "group_order.parquet");
+    var diag: Diag = .{};
+    var schemas = schemasFor(a, try fakeEnv(a, &fake), &diag);
+    defer schemas.deinit();
+    for ([_][:0]const u8{ "s3://bkt/g/*.parquet", "s3://bkt/g/a.parquet" }) |pattern| for (0..2) |_| {
+        const parsed: ParsedPath = try .init(pattern);
+        defer parsed.deinit();
+        try frontend.JoinSchemas.prefetch(&schemas, &.{parsed.path});
+        _ = try frontend.JoinSchemas.footer(&schemas, parsed.path);
+    };
+    try std.testing.expectEqual(@as(u32, 2), schemas.listed.count());
+    try std.testing.expectEqualStrings("s3://bkt/g/a.parquet", (try schemas.listing("s3://bkt/g/a.parquet"))[0]);
+    // One LIST and one footer read.
+    try std.testing.expectEqual(@as(u32, 2), fake.requests_seen.load(.monotonic));
+
+    const missing: ParsedPath = try .init(fixtures ++ "no_such_file.parquet");
+    const failed = frontend.JoinSchemas.footer(&schemas, missing.path);
+    missing.deinit();
+    try std.testing.expect(std.meta.isError(failed));
+    try std.testing.expectEqualStrings(fixtures ++ "no_such_file.parquet", diag.input orelse "unnamed");
+}
+
 test "binder: a glob of many files keeps no more footer reads in flight than the S3 read concurrency" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     var fake: fake_s3.FakeS3 = undefined;

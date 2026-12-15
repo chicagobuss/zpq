@@ -17,6 +17,11 @@ diffed against upstream here.
   `grammar` stage of the check tiers) fails when they differ from what the grammar makes. Local change to the grammar
   from upstream's: `lp_parser_stack_limit` returns `LP_PARSER_STACK_LIMIT` (`liteparser.h`) where upstream has 1000.
   Edit the `.y`, never `parse.c`.
+- `zpq/guard_alloc.c` is zpq's own, and `arena.c` is compiled as it stands. `-Dparser-guard` (off by default; Linux and
+  macOS) compiles `arena.c` with `malloc`, `calloc` and `free` renamed to the ones in that file, which map each block on
+  its own and make it unreadable when it is freed. A slice of a query that outlived its parse then faults where it is
+  read. In an ordinary build the same read depends on the C library: glibc leaves the bytes in place and musl unmaps
+  them, so a glibc test can pass over what crashes a release.
 
 ## snappy (`vendor/snappy`, google/snappy 1.2.1)
 

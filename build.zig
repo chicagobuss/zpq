@@ -41,6 +41,14 @@ pub fn build(b: *std.Build) void {
     // walks and fault injection. `zig build check` and the unit tests compile it in; a release build leaves it out.
     const expr_parity = b.option(bool, "expr-parity", "Compile in the expression program's parity check (default false; the check tiers and unit tests always do)") orelse false;
 
+    // Test machinery too: the SQL parser's freed memory becomes unreadable, so a slice that outlived its parse faults at
+    // its first use in every build (vendor/liteparser/zpq/guard_alloc.c).
+    const parser_guard = b.option(bool, "parser-guard", "Make the SQL parser's freed memory unreadable (default false; the check tiers' tests always do; Linux and macOS)") orelse false;
+    if (parser_guard and !canGuardParser(target)) {
+        std.log.err("-Dparser-guard needs mmap: not on {s}", .{@tagName(target.result.os.tag)});
+        std.process.exit(1);
+    }
+
     // Release artifacts ship stripped (tools/package_release.py, the release smoke and serverless/aws.sh
     // pass `-Dstrip=true`): debug info carries the builder's absolute paths into public binaries and makes their bytes
     // depend on where they were built. Off by default so local builds keep the symbols profilers and stack traces use.
@@ -76,6 +84,7 @@ pub fn build(b: *std.Build) void {
         .sql = sql,
         .strip = strip,
         .expr_parity = expr_parity,
+        .parser_guard = parser_guard,
         .revision = b.option([]const u8, "revision", "Revision recorded in the artifact manifest") orelse
             @import("tools/build_revision.zig").current(b),
         .test_filters = test_filters,
@@ -225,6 +234,7 @@ const Config = struct {
     sql: bool,
     strip: bool,
     expr_parity: bool,
+    parser_guard: bool,
     revision: []const u8,
     test_filters: []const []const u8,
     duckdb: []const u8,
@@ -254,11 +264,11 @@ const Artifacts = struct {
 
 fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts {
     const target = cfg.target;
-    var deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, false);
+    var deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, false, cfg.parser_guard);
     deps.profile = cfg.profile;
     deps.version = cfg.version;
 
-    var libzpq_deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, true);
+    var libzpq_deps = CoreDeps.init(b, target, optimize, cfg.fetch_prebuilt, true, cfg.parser_guard);
     libzpq_deps.profile = cfg.profile;
     libzpq_deps.version = cfg.version;
 
@@ -514,6 +524,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     // The tiers hold every query to its expression program, so what they build carries the check.
     var cfg = release_cfg;
     cfg.expr_parity = true;
+    // The tests, the runner that binds every case in process, and the CLI `cpu-parity` runs the cases through read freed
+    // parser memory as a fault. The CLI the other stages run is the one that ships, without the guard.
+    cfg.parser_guard = canGuardParser(cfg.target);
     const Tier = enum { edit, commit, full };
     const tier = b.option(Tier, "tier", "Gate to run with `check`: edit, commit (default) or full") orelse .commit;
     const shard = b.option([]const u8, "shard", "Run one full-tier shard of tools/check/shards.json");
@@ -536,8 +549,10 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         cfg.strip;
     var opt_cfg = cfg;
     opt_cfg.strip = strip_opt;
+    opt_cfg.parser_guard = release_cfg.parser_guard;
     const fast = artifacts(b, opt_cfg, .ReleaseFast);
     var safe_cfg = opt_cfg;
+    safe_cfg.parser_guard = cfg.parser_guard;
     // The full tier and standalone test-fanout exercise a ReleaseSafe CLI; the commit tier shares fast.cli.
     if (tier == .commit) safe_cfg.fanout_cli = fast.cli;
     const safe = artifacts(b, safe_cfg, .ReleaseSafe);
@@ -770,6 +785,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         // layout.json (one file, and most of the sweep's time) needed about 1300 s on the slowest runner seen.
         var base_cfg = opt_cfg;
         base_cfg.target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
+        base_cfg.parser_guard = cfg.parser_guard;
         const base_check = artifacts(b, base_cfg, .ReleaseSafe).check;
         const base_cli = artifacts(b, base_cfg, .ReleaseFast).cli;
         for (parts, 1..) |files, i| if (add(b, &stages, wanted, runner, dir, tier_name, b.fmt("cpu-parity-{d}", .{i}), "plain", 2400)) |r| {
@@ -1059,6 +1075,8 @@ const CoreDeps = struct {
         fetch_prebuilt: bool,
         /// BoringSSL compiled from source, position-independent, for a shared library; else the pinned prebuilts.
         boringssl_from_source: bool,
+        /// `-Dparser-guard`.
+        parser_guard: bool,
     ) CoreDeps {
         // BoringSSL from source is the shared library's (libzpq) build: see `archivePic`.
         const shared = boringssl_from_source;
@@ -1076,23 +1094,36 @@ const CoreDeps = struct {
             // nested a few hundred deep overflowed a Debug thread. The optimized modes keep their checks.
             .sanitize_c = if (optimize == .debug) .off else null,
         });
+        const liteparser_flags = std.mem.concat(b.allocator, []const u8, &.{ &.{
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-Wno-sign-compare",
+            "-Wno-unused-variable",
+            "-DNDEBUG",
+        }, archiveFlags(target, shared) }) catch @panic("OOM");
+        // The arena's own allocations, renamed on the command line: upstream's file stays as it is.
+        const guard_flags: []const []const u8 = if (parser_guard)
+            &.{ "-Dmalloc=zpq_guard_malloc", "-Dcalloc=zpq_guard_calloc", "-Dfree=zpq_guard_free" }
+        else
+            &.{};
+        liteparser_mod.addCSourceFile(.{
+            .file = b.path("vendor/liteparser/arena.c"),
+            .flags = std.mem.concat(b.allocator, []const u8, &.{ liteparser_flags, guard_flags }) catch @panic("OOM"),
+        });
+        if (parser_guard) liteparser_mod.addCSourceFile(.{
+            .file = b.path("vendor/liteparser/zpq/guard_alloc.c"),
+            .flags = liteparser_flags,
+        });
         liteparser_mod.addCSourceFiles(.{
             .root = b.path("vendor/liteparser"),
             .files = &.{
-                "arena.c",
                 "liteparser.c",
                 "lp_tokenize.c",
                 "lp_unparse.c",
                 "parse.c",
             },
-            .flags = std.mem.concat(b.allocator, []const u8, &.{ &.{
-                "-Wall",
-                "-Wextra",
-                "-Wno-unused-parameter",
-                "-Wno-sign-compare",
-                "-Wno-unused-variable",
-                "-DNDEBUG",
-            }, archiveFlags(target, shared) }) catch @panic("OOM"),
+            .flags = liteparser_flags,
         });
         liteparser_mod.addIncludePath(b.path("vendor/liteparser"));
 
@@ -1124,6 +1155,14 @@ const CoreDeps = struct {
         };
     }
 };
+
+/// Whether `-Dparser-guard` can be built for `target`.
+fn canGuardParser(target: std.Build.ResolvedTarget) bool {
+    return switch (target.result.os.tag) {
+        .linux, .macos => true,
+        else => false,
+    };
+}
 
 const CoreOptions = struct {
     /// Compile the SQL frontend (`build_options.enable_sql`) and link
@@ -1554,7 +1593,7 @@ fn validPrerelease(pre: []const u8) bool {
 const WasmEngine = struct { root: *std.Build.Module, core: Core, deps: CoreDeps };
 
 fn wasmEngine(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, threaded: bool) WasmEngine {
-    var deps = CoreDeps.init(b, target, optimize, false, false);
+    var deps = CoreDeps.init(b, target, optimize, false, false, false);
     deps.profile = false;
     const core = addCoreModule(b, deps, target, optimize, .{ .sql = true });
     core.zpq.single_threaded = !threaded;

@@ -235,6 +235,14 @@ depth limit and stack it ran with, and the SQL (`--cache`, default `~/.cache/zpq
   asserts that refusal for its only such call. A case whose call the scan cannot see cites its row (`"contract":
   "contract:int96:sum"`). `--contracts-only` checks every case this way and runs no query.
 
+## Freed parser memory
+
+The SQL parser builds a query in a C arena that goes when the parse ends, and the binder hands slices of it around. One
+kept past the parse is a use after free that a glibc build may answer through: the bytes are often still there. The
+tiers build their unit tests, the runner and the CLI of the `cpu-parity` stages with `-Dparser-guard=true`
+(`vendor/liteparser/zpq/guard_alloc.c`), where that read faults. It sees the parser's memory alone, not a Zig arena's.
+`zig build cli -Dparser-guard=true` makes such a CLI to reproduce one.
+
 ## Expression program parity
 
 A bound query's expressions and conditions are also built into one flat program, beside the trees

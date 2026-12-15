@@ -145,6 +145,8 @@ pub fn inlineDistinctAnswer(
         const meta = &metas[item.file];
         const rg = &meta.row_groups.items[item.rg];
         const cm = rg.columns.items[key.col_idx].meta_data orelse return null;
+        // A file that stores the column as another type has no lane of the codec's to read.
+        if (cm.type != key.physical_type) return null;
         if (meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
         if (codec == .bytes) if (cm.statistics) |st| {
             for ([_]?[]const u8{ st.min_value, st.max_value, st.min, st.max }) |bound| if (bound) |bytes|

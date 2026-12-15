@@ -184,6 +184,9 @@ pub fn inlineIntegerAnswer(
         start.* = @intCast(rows);
         const meta = &metas[item.file];
         const rg = &meta.row_groups.items[item.rg];
+        // A file that stores the key as another type, INT32 included, has no i64 lane to read.
+        const cm = rg.columns.items[key.col_idx].meta_data orelse return null;
+        if (cm.type != .INT64) return null;
         const n = rg.num_rows;
         if (n < 0) return null;
         rows +|= @intCast(n);

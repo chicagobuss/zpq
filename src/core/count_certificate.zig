@@ -60,13 +60,14 @@ pub const Sample = struct {
     }
 };
 
-fn integer(col: @import("filter/eval.zig").Batch.Column, row: usize) ?i64 {
+/// A file may store the column as another type than the one it was bound as: no sample, so no certificate.
+fn integer(col: @import("filter/eval.zig").Batch.Column, row: usize) error{SampleUnsupported}!?i64 {
     return switch (col) {
         inline .i32, .i64 => |c| if (c.def_levels != null and c.def_levels.?[row] < c.max_def)
             null
         else
             c.values[row],
-        else => unreachable,
+        else => error.SampleUnsupported,
     };
 }
 
@@ -183,7 +184,7 @@ fn sampleSource(s: *const SampleTasks, i: usize, result: *Sample) !void {
         const n: usize = @intCast(hi - lo);
         const ks = try first.next(scratch.allocator(), n);
         const fs = if (other) |*r| try r.next(scratch.allocator(), n) else null;
-        for (0..n) |r| try result.add(s.a, integer(ks, r), if (fs) |f| integer(f, r) else 0);
+        for (0..n) |r| try result.add(s.a, try integer(ks, r), if (fs) |f| try integer(f, r) else 0);
         position = hi;
     }
 }

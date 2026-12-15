@@ -646,6 +646,29 @@ fn classifyCall(
     };
 }
 
+/// The physical type that holds the key column `c` as every file stores it, or null where a file stores it as another
+/// type than it was bound as, from the first file. The fold reads a key's bits from whichever lane a file decodes it
+/// to and gives them back as `c`'s type, so a BIGINT beside a DOUBLE would split its groups; the other routes refuse
+/// such a column (TypeMismatch). INT32 and INT64 of one signedness and one DECIMAL widen to the same bits.
+fn keyStorage(metas: []const schema.FileMetaData, c: expr_ast.ColRef) ?schema.Type {
+    var held = c.physical_type;
+    var walk: schema.LeafIterator = undefined;
+    for (metas) |*m| {
+        const elem = (m.leafAt(c.col_idx, &walk) orelse return null).element;
+        const stored = elem.type orelse return null;
+        if (stored != c.physical_type) {
+            for ([_]schema.Type{ stored, c.physical_type }) |t| if (t != .INT32 and t != .INT64) return null;
+            held = .INT64;
+        }
+        if (schema.isUnsignedInt64(elem.*) != c.unsigned_64 or schema.isUnsignedIntTo32(elem.*) != c.unsigned_32)
+            return null;
+        const kind = decimal_mod.exactKind(elem);
+        if ((kind == null) != (c.dec == null)) return null;
+        if (kind) |k| if (k.precision != c.dec.?.precision or k.scale != c.dec.?.scale) return null;
+    }
+    return held;
+}
+
 /// How the fold holds the GROUP BY keys `exprs` over `rows` rows, or null where it cannot.
 fn keysOf(
     arena: Allocator,
@@ -656,17 +679,20 @@ fn keysOf(
 ) !?Keys {
     if (exprs.len == 1 and exprs[0] == .col_ref) {
         const c = exprs[0].col_ref;
-        if (c.expr_type == .str and c.physical_type == .BYTE_ARRAY)
+        if (c.expr_type == .str and c.physical_type == .BYTE_ARRAY) {
+            if (keyStorage(metas, c) == null) return null;
             return if (isLeafNullable(metas, work, c.col_idx) == null) null else .{ .str = c };
+        }
     }
     if (exprs.len == 0 or exprs.len > 2) return null;
     const keys = try arena.alloc(KeyMeta, exprs.len);
     var pair_i32 = exprs.len == 2;
     for (exprs, keys) |e, *km| {
         const image = KeyImage.of(e) orelse return null;
+        const stored = keyStorage(metas, image.col()) orelse return null;
         const nullable = isLeafNullable(metas, work, image.col().col_idx) orelse return null;
         km.* = .{ .image = image, .nullable = nullable };
-        if (nullable or image.col().physical_type != .INT32) pair_i32 = false;
+        if (nullable or stored != .INT32) pair_i32 = false;
     }
     if (pair_i32) return .{ .pair_i32 = keys };
     // Two NULL bits leave 30 bits of row ordinal (`ordMask`).
@@ -5183,6 +5209,118 @@ test "direct_hash_fold: cancelling DOUBLE sums answer alike on every route under
             try testing.expectEqual([2]f64{ 0, 0 }, try firstGroupDouble(gpa, a, bytes, key, jobs, fold, false));
         try testing.expectEqual([2]f64{ 0, 0 }, try firstGroupDouble(gpa, a, bytes, "k", jobs, false, false));
         try testing.expectEqual([2]f64{ 32, 32.0 / 96.0 }, try firstGroupDouble(gpa, a, bytes, "k", jobs, true, true));
+    }
+}
+
+test "direct_hash_fold: a key column stored as another type in a second file takes the route that refuses it" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+    const n = 4096;
+    const k = try a.alloc(i64, n);
+    const bits = try a.alloc(i64, n);
+    const b = try a.alloc(f64, n);
+    for (k, bits, b, 0..) |*key, *int, *dbl, i| {
+        key.* = @intCast(i);
+        int.* = @intCast(i % 13);
+        dbl.* = @floatFromInt(i % 13);
+    }
+    // `b` is DOUBLE in the first file and BIGINT in the second; `d` is DECIMAL(18, 2) in both.
+    var files: [2][]const u8 = undefined;
+    for (&files, 0..) |*bytes, f| {
+        const sink = try a.create(streaming.MemorySink);
+        sink.* = .{ .arena = a };
+        var file = try consumer.AggregateFile.init(a, sink.sink());
+        defer file.deinit();
+        var cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = k } }, .parquet_type = .INT64, .nullable = false },
+            .{
+                .name = "d",
+                .col = .{ .i64 = .{ .values = k } },
+                .parquet_type = .INT64,
+                .nullable = false,
+                .dec = .{ .precision = 18, .scale = 2 },
+            },
+            if (f == 0)
+                .{ .name = "b", .col = .{ .f64 = .{ .values = b } }, .parquet_type = .DOUBLE, .nullable = false }
+            else
+                .{ .name = "b", .col = .{ .i64 = .{ .values = bits } }, .parquet_type = .INT64, .nullable = false },
+        };
+        try file.append(&cols, n, .UNCOMPRESSED, .{}, .{});
+        _ = try file.finish(&cols);
+        bytes.* = sink.buffer.items;
+    }
+    const inputs = [_]types.Input{
+        .{ .name = "drift-0.parquet", .bytes = files[0] },
+        .{ .name = "drift-1.parquet", .bytes = files[1] },
+    };
+    for ([_][]const u8{ "k, b", "d, b", "b" }) |keys| for ([_]usize{ 1, 16 }) |jobs| {
+        try testing.expectError(error.TypeMismatch, scan_execute.runMultiAggregate(gpa, a, .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c",
+            .group_by = keys,
+            .parallelism = jobs,
+            .direct_hash_fold = .force,
+        }));
+    };
+}
+
+test "direct_hash_fold: a key stored as INT32 in one file and INT64 in another keeps every value, in either order" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+    const dec: expr_ast.Dec = .{ .precision = 9, .scale = 2 };
+    // Cut to 32 bits, 2^32 + 7 would be the other file's 7.
+    const wide = [_]i64{ 7, (1 << 32) + 7, std.math.minInt(i64), std.math.maxInt(i64), 1 << 31, -5 };
+    const small = [_]i32{ 7, -5, std.math.minInt(i32), std.math.maxInt(i32), 0, 7 };
+    const dec_wide = [_]i64{ 7, 999_999_999, -999_999_999, 0, 7, -5 };
+    const dec_small = [_]i32{ 7, -5, 999_999_999, -999_999_999, 0, 7 };
+    var files: [2][]const u8 = undefined;
+    for (&files, 0..) |*bytes, f| {
+        const sink = try a.create(streaming.MemorySink);
+        sink.* = .{ .arena = a };
+        var file = try consumer.AggregateFile.init(a, sink.sink());
+        defer file.deinit();
+        const t: schema.Type = if (f == 0) .INT32 else .INT64;
+        const ints: @FieldType(expr_agg.OutputCol, "col") =
+            if (f == 0) .{ .i32 = .{ .values = &small } } else .{ .i64 = .{ .values = &wide } };
+        const decs: @FieldType(expr_agg.OutputCol, "col") =
+            if (f == 0) .{ .i32 = .{ .values = &dec_small } } else .{ .i64 = .{ .values = &dec_wide } };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = ints, .parquet_type = t, .nullable = false },
+            .{ .name = "m", .col = ints, .parquet_type = t, .nullable = false },
+            .{ .name = "d", .col = decs, .parquet_type = t, .nullable = false, .dec = dec },
+        };
+        try file.append(&cols, small.len, .UNCOMPRESSED, .{}, .{});
+        _ = try file.finish(&cols);
+        bytes.* = sink.buffer.items;
+    }
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        const inputs = [_]types.Input{
+            .{ .name = "first.parquet", .bytes = files[order[0]] },
+            .{ .name = "second.parquet", .bytes = files[order[1]] },
+        };
+        for ([_][]const u8{ "k", "d", "k, m", "k, d" }) |keys| for ([_]usize{ 1, 16 }) |jobs| {
+            var args: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = "count(*) AS c",
+                .group_by = keys,
+                .parallelism = jobs,
+                .direct_hash_fold = .off,
+            };
+            const want = try scan_execute.runMultiAggregate(gpa, a, args);
+            defer freeResult(want);
+            args.direct_hash_fold = .force;
+            const got = try scan_execute.runMultiAggregate(gpa, a, args);
+            defer freeResult(got);
+            try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+            try testing.expect(!want.timings.core.paths.has(.direct_hash_fold));
+            try testing.expectEqualDeep(want.output.group_rows.?, got.output.group_rows.?);
+        };
     }
 }
 

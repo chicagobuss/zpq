@@ -1755,6 +1755,34 @@ test "page-pruned row groups decode just their kept rows, with the answers of wh
             try testing.expectEqual(want.rows_matched, got.rows_matched);
         };
     }
+
+    // Scalar string min/max with a memory budget still takes page-index compaction when <= 50% of rows survive.
+    if (metadata.readFileSlice("data/parquet-testing/data/alltypes_tiny_pages_plain.parquet", testing.allocator)) |bytes| {
+        defer testing.allocator.free(bytes);
+        const inputs = [_]Input{.{ .name = "tiny_pages_plain.parquet", .bytes = bytes }};
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .filter = "id >= 3000 AND id < 3100",
+            .aggregate = "min(string_col) AS mn, max(date_string_col) AS mx",
+            .parallelism = 4,
+            .min_bytes_per_worker = 1,
+            .max_memory = 64 * 1024 * 1024,
+            .decode_limit = 64 * 1024 * 1024,
+            .compaction = &compaction,
+        };
+        compaction.enabled = false;
+        var want = try runMultiAggregate(testing.allocator, a, args);
+        defer want.deinit(testing.allocator);
+        compaction.enabled = true;
+        const before = compaction.row_groups.load(.monotonic);
+        var got = try runMultiAggregate(testing.allocator, a, args);
+        defer got.deinit(testing.allocator);
+        try testing.expect(compaction.row_groups.load(.monotonic) > before);
+        try testing.expectEqualDeep(want.output.aggs, got.output.aggs);
+    } else |err| if (err != error.FileNotFound) return err;
 }
 
 test "page-pruned DECIMAL and INT96 columns decode whole and answer as with compaction off" {

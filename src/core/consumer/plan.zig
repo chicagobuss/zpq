@@ -214,13 +214,53 @@ fn keepsNoBatchBytes(func: @FieldType(expr_agg.AggCall, "func")) bool {
     };
 }
 
-fn scalarMinMax(target: AggTarget, ci: usize) bool {
+fn foldsFromDictionary(in: AggRowGroup, target: AggTarget, ci: usize, cm: *const schema.ColumnMetaData) bool {
+    if (target.codedKey(ci)) return cacheDictionary(in, ci) != null;
     if (target != .scalar) return false;
     for (target.scalar.calls) |call| {
         if (call.func != .min and call.func != .max) continue;
-        if (call.arg) |arg| if (bareColumn(arg, ci)) return true;
+        if (call.arg) |arg| if (bareColumn(arg, ci))
+            return @import("../filter/membership.zig").dictionaryCoversChunk(cm) or cacheDictionary(in, ci) != null;
     }
     return false;
+}
+
+fn siblingFoldsFromDictionary(in: AggRowGroup, target: AggTarget, skip_ci: usize) bool {
+    if (target != .scalar) return false;
+    for (in.read, 0..) |needed, ci| {
+        if (!needed or ci == skip_ci or ci >= in.rg.columns.items.len) continue;
+        const cm = in.rg.columns.items[ci].meta_data orelse continue;
+        if (cm.type == .BYTE_ARRAY and foldsFromDictionary(in, target, ci, &cm)) return true;
+    }
+    return false;
+}
+
+/// True when `cm` has no dictionary page and consists of a single data page.
+fn singleDataPage(in: AggRowGroup, cm: *const schema.ColumnMetaData) bool {
+    if (cm.dictionary_page_offset != null or cm.total_compressed_size <= 0) return false;
+    const absolute = std.math.cast(usize, cm.data_page_offset) orelse return false;
+    const origin = std.math.cast(usize, in.src.byte_origin) orelse return false;
+    if (absolute < origin) return false;
+    const start = absolute - origin;
+    const len: usize = @intCast(cm.total_compressed_size);
+    if (start > in.src.bytes.len or len > in.src.bytes.len - start) return false;
+    var pages = page_mod.PageReader.init(in.src.bytes[start..][0..len], cm.codec, std.heap.page_allocator);
+    const first = (pages.peek() catch return false) orelse return false;
+    if (first.header.type != .DATA_PAGE and first.header.type != .DATA_PAGE_V2) return false;
+    pages.pass(first);
+    return pages.pos >= len;
+}
+
+fn scalarMinMaxOnly(target: AggTarget, ci: usize) bool {
+    if (target != .scalar) return false;
+    var saw = false;
+    for (target.scalar.calls) |call| {
+        if (call.arg) |arg| if (bareColumn(arg, ci)) {
+            if (call.func != .min and call.func != .max) return false;
+            saw = true;
+        };
+    }
+    return saw;
 }
 
 /// The column's bytes need not outlive the batch: a bare GROUP BY key, or scalar `count(DISTINCT col)`, `min(col)`
@@ -358,7 +398,7 @@ pub fn fusion(in: AggRowGroup, target: AggTarget, ci: usize) ?Fusion {
 
 /// Filter-only or ephemeral flat BYTE_ARRAY: the scan reads it a cache-sized window at a time instead of
 /// decompressing the chunk into the row-group region.
-pub fn streamByteArray(in: AggRowGroup, target: AggTarget, ci: usize) bool {
+pub fn streamByteArray(in: AggRowGroup, target: AggTarget, ci: usize, workers: usize) bool {
     if (ci >= in.read.len or !in.read[ci] or ci >= in.rg.columns.items.len) return false;
     const cm = in.rg.columns.items[ci].meta_data orelse return false;
     if (cm.type != .BYTE_ARRAY) return false;
@@ -377,23 +417,31 @@ pub fn streamByteArray(in: AggRowGroup, target: AggTarget, ci: usize) bool {
     if (target == .grouped) for (target.grouped.calls) |call| {
         if (call.func == .count_distinct or call.result == .bytes) return false;
     };
-    // A complete dictionary already keeps hashed keys compact. Forcing it into string windows discards the
-    // coded fold (including dense lanes) and repeatedly allocates expanded values. Mixed/PLAIN chunks still stream.
-    if (target.codedKey(ci) and cacheDictionary(in, ci) != null) return false;
-    // A dictionary-covered chunk already folds scalar min/max over its dictionary entries without expanding
-    // row strings (`decodeAggColumnHist` / `updateOneCoded`). Mixed/PLAIN chunks still stream.
-    if (scalarMinMax(target, ci) and
-        (@import("../filter/membership.zig").dictionaryCoversChunk(&cm) or cacheDictionary(in, ci) != null))
-        return false;
-    return ephemeralByteArray(target, ci);
+    // A complete dictionary keeps hashed keys compact or folds scalar min/max from dictionary entries.
+    if (foldsFromDictionary(in, target, ci, &cm)) return false;
+    if (!ephemeralByteArray(target, ci)) return false;
+    // Streaming pushes the work item onto `scanRGSlicedExact`, where dictionary string min/max siblings lose coded
+    // folding, and small saved allocations (`rg_arena` slice pointers plus compressed multi-page buffers) do not
+    // amortize per-slice reader and filter-window setup — especially at low worker counts.
+    if (scalarMinMaxOnly(target, ci)) {
+        if (siblingFoldsFromDictionary(in, target, ci)) return false;
+        const slice_bytes = @as(usize, @intCast(@max(cm.num_values, 0))) *| @sizeOf([]const u8);
+        const page_bytes: usize = if (cm.codec == .UNCOMPRESSED or singleDataPage(in, &cm))
+            0
+        else
+            @intCast(@max(cm.total_uncompressed_size, 0));
+        const floor: usize = if (workers <= 2) 32 << 20 else 8 << 20;
+        if (slice_bytes +| page_bytes < floor) return false;
+    }
+    return true;
 }
 
 /// Rows of the widest streamed string that fit in one worker's L2. `maxInt` when nothing streams, so the
 /// caller keeps the window it already chose. At least one float-sum block: a shorter window would split a block.
-pub fn streamWindowRows(in: AggRowGroup, target: AggTarget, num_rows: usize) usize {
+pub fn streamWindowRows(in: AggRowGroup, target: AggTarget, num_rows: usize, workers: usize) usize {
     var per: usize = 0;
     for (in.read, 0..) |needed, ci| {
-        if (!needed or !streamByteArray(in, target, ci)) continue;
+        if (!needed or !streamByteArray(in, target, ci, workers)) continue;
         const cm = in.rg.columns.items[ci].meta_data orelse continue;
         const n: usize = @intCast(@max(cm.num_values, 1));
         const bytes: usize = @intCast(@max(cm.total_uncompressed_size, 1));

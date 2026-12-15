@@ -931,6 +931,8 @@ const DecodePlan = struct {
     reserved: usize = 0,
     /// The whole-decode estimate, which a restart over slices charges when a column outgrows its footer's.
     full_estimate: usize = 0,
+    /// Pre-pruned page indexes from `planDecode` when page-index pruning keeps <= 50% of rows.
+    pruned: ?pruning.PrunedPages = null,
 };
 
 fn rewriteInput(target: AggTarget) ?usize {
@@ -968,7 +970,7 @@ fn planDecode(
             b,
             handled_via_stats,
             per_row *| rows,
-            streamWindowRows(in, target, rows),
+            streamWindowRows(in, target, rows, b.workers),
         );
         return .{ .kept = kept orelse return error.NestedNotSupported };
     }
@@ -993,8 +995,8 @@ fn planDecode(
         (ws.decode_batch_rows != 0 and (discovering or cacheExpressionsSafe(target) or exact));
     // A filter-only or hash-only string is hashed or compared per page. Decoding the chunk whole faults the
     // decompressed bytes into the row-group region and holds them until the scan releases every region.
-    const stream_rows = streamWindowRows(in, target, num_rows);
-    const stream = stream_rows != std.math.maxInt(usize);
+    const stream_rows = streamWindowRows(in, target, num_rows, b.workers);
+    var stream = stream_rows != std.math.maxInt(usize);
     const keep_dictionary = if (rewriteInput(target)) |ci| blk: {
         if (ci >= in.rg.columns.items.len) break :blk false;
         const cm = in.rg.columns.items[ci].meta_data orelse break :blk false;
@@ -1006,6 +1008,18 @@ fn planDecode(
     if (join_lookup.inFilter(in.filter) and !joinSliceable(target)) {
         if (fits_share and admitWhole(ws, full)) return plan;
         return error.ExceededMemoryBudget;
+    }
+    if (stream and !keep_dictionary and !force_cache and fits_share and admitWhole(ws, full)) {
+        const maybe = pruning.prunePagesForCompaction(ws.rg_arena.allocator(), in, stats, target, ws.compaction) catch |err| blk: {
+            if (refusedDraw(ws, err)) break :blk null;
+            return err;
+        };
+        if (maybe) |pruned| {
+            plan.pruned = pruned;
+            stream = false;
+        } else {
+            ws.rg_arena.nextRowGroup();
+        }
     }
     const whole = !keep_dictionary and !stream and !force_cache and fits_share and admitWhole(ws, full);
     if (whole) return plan;
@@ -1107,9 +1121,9 @@ fn scanRGForAggImpl(
     const ra = ws.rg_arena.allocator();
 
     const prune_span = profile.Span.begin(prof);
-    const page_indexes = try loadPageIndexes(ra, in, stats);
-    var sel = try filter_selection.SelectionVector.init(ra, num_rows);
-    const filter_pages = try pruneFilterPages(ra, in, page_indexes, stats, &sel);
+    const page_indexes = if (plan.pruned) |p| p.page_indexes else try loadPageIndexes(ra, in, stats);
+    var sel = if (plan.pruned) |p| p.sel else try filter_selection.SelectionVector.init(ra, num_rows);
+    const filter_pages = if (plan.pruned) |p| p.filter_pages else try pruneFilterPages(ra, in, page_indexes, stats, &sel);
     // Page pruning left few rows: decode just those, and let them stand for the row group from here on.
     const keep = try compactRows(ra, in, page_indexes, &sel, target, ws.compaction);
     const batch_rows = if (keep != null) sel.count() else num_rows;
@@ -1219,7 +1233,7 @@ fn scanRGForAggImpl(
                 b,
                 handled_via_stats,
                 full_estimate,
-                streamWindowRows(in, target, num_rows),
+                streamWindowRows(in, target, num_rows, b.workers),
             )) |kept|
                 return kept;
             return err;
@@ -1613,6 +1627,7 @@ fn filterPhase(
         }
         var r = try SliceReader.initPooled(a, side, in.rg, in.meta, in.src, ci, options, pool) orelse
             return null;
+        r.borrow_page = true;
         if (coded) r.exact_codes = true;
         if (fusion(in, target, ci)) |f| {
             const fused = try a.create(SliceReader.Fused);
@@ -1643,10 +1658,15 @@ fn filterPhase(
     // keeps that granule inside one worker's L2, so the copied page is reused instead of the whole chunk.
     const step: usize = @min(@as(usize, 1 << 16), stream_rows);
     var done: usize = 0;
-    while (done < num_rows) : (done += step) {
+    while (done < num_rows) {
         _ = slice.reset(.retain_capacity);
         const sa = slice.allocator();
-        const n = @min(step, num_rows - done);
+        var n = @min(step, num_rows - done);
+        for (readers.items) |*r| if (r.borrow_page and r.raw.* == .bytes) {
+            const left = r.raw.bytes.pageValuesLeft();
+            if (left > 0 and left < n) n = left;
+        };
+        defer done += n;
         const cols = try sa.alloc(filter_eval.Batch.Column, readers.items.len);
         for (readers.items, cols) |*r, *c| c.* = try r.next(sa, n);
         const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = n, .expr_batch_rows = ws.expr_batch_rows };
@@ -1697,10 +1717,11 @@ fn openSlicedPayload(
         // reads; a column shared by the filter and an aggregate still needs its value lane here.
         if (payload != null and ci < in.consumed.len and !in.consumed[ci]) continue;
         var options = decode_options;
+        const workers = if (ws.budget) |b| b.workers else 1;
         // A streamed string is compared or hashed from its bytes. Codes would take the dictionary fast path on a
         // pure-dictionary window and the value path on the next, which is not how the whole chunk folds.
-        options.any_dictionary = rewriteInput(target) == ci or (target.codedKey(ci) and !streamByteArray(in, target, ci)) or
-            (decode_options.encoded and scalarByteDistinct(in, target) == ci);
+        options.any_dictionary = rewriteInput(target) == ci or (target.codedKey(ci) and !streamByteArray(in, target, ci, workers)) or
+            (decode_options.encoded and scalarByteDistinct(in, target, workers) == ci);
         options.decimal_exact_only = target.exactInputs();
         const late = if (payload) |p| p[ci] else false;
         const held = if (deferred) |d| d[ci] else false;
@@ -1740,6 +1761,7 @@ fn openSlicedPayload(
             r.retainPayloads(owner);
             r.raw.bytes.pages.prof = ws.timings.prof;
         };
+        if (!(target == .grouped and target.grouped.records != null)) r.borrow_page = true;
         lookup[ci] = readers.items.len;
         try readers.append(pages, r);
     }
@@ -1747,14 +1769,14 @@ fn openSlicedPayload(
 
 /// The streamed scalar string DISTINCT can keep its source codes through the fold. Other calls retain their
 /// established decode and expression/error ordering.
-fn scalarByteDistinct(in: AggRowGroup, target: AggTarget) ?usize {
+fn scalarByteDistinct(in: AggRowGroup, target: AggTarget, workers: usize) ?usize {
     if (in.filter != null or target != .scalar or target.scalar.calls.len != 1) return null;
     const call = target.scalar.calls[0];
     if (call.func != .count_distinct or call.where != null) return null;
     const arg = call.arg orelse return null;
     if (arg != .col_ref or arg.col_ref.physical_type != .BYTE_ARRAY or arg.col_ref.expr_type != .str) return null;
     const ci = arg.col_ref.col_idx;
-    return if (streamByteArray(in, target, ci)) ci else null;
+    return if (streamByteArray(in, target, ci, workers)) ci else null;
 }
 
 /// One dictionary's observed codes, retained until its row group ends. The accumulator owns exact copies of the
@@ -2003,7 +2025,7 @@ test "dictionary rewrite grouping and scalar distinct read mixed pages with null
         var acc = [_]expr_agg.Accumulator{.{ .distinct = .{} }};
         defer acc[0].distinct.deinit(a);
         const target: AggTarget = .{ .scalar = .{ .calls = &call, .accumulators = &acc } };
-        try t.expectEqual(@as(?usize, 2), scalarByteDistinct(input, target));
+        try t.expectEqual(@as(?usize, 2), scalarByteDistinct(input, target, 1));
         var scratch = DecodeScratch.init(a);
         defer scratch.deinit();
         var region = RowGroupArena.init(a);
@@ -2209,7 +2231,7 @@ fn scanRGSlicedExact(
     const side = ws.charged orelse gpa;
     // Bitmap admission is optional; its refusal must not mark the decoder's allocator as refused.
     const seen_alloc = ws.planning_charged orelse side;
-    const distinct_ci = if (decode_options.encoded) scalarByteDistinct(in, target) else null;
+    const distinct_ci = if (decode_options.encoded) scalarByteDistinct(in, target, if (ws.budget) |b| b.workers else 1) else null;
     // A join's build columns publish per slice from the slots its lookup captured on the filter pass; a group-join
     // folds the slices into one partial for the row group. Neither has a reader to window pages by.
     const join = join_lookup.ofFilter(in.filter);
@@ -2351,6 +2373,10 @@ fn scanRGSlicedExact(
     var matched: u64 = 0;
     while (done < num_rows) {
         var n = @min(rows_now, num_rows - done);
+        for (readers.items) |*r| if (r.borrow_page and r.raw.* == .bytes) {
+            const left = r.raw.bytes.pageValuesLeft();
+            if (left > 0 and left < n) n = if (left >= 64) left / 64 * 64 else @min(n, 64);
+        };
         if (distinct_ci orelse rewrite_ci) |ci| {
             const at = lookup[ci] orelse return error.BadColumn;
             const reader = &readers.items[at];
@@ -2377,7 +2403,7 @@ fn scanRGSlicedExact(
         defer if (ws.ledger) |l| {
             const kept = if (on_region) ws.region.?.end else slice.queryCapacity();
             if (took == null) took = @max(1, kept / n);
-            rows_now = sliceRows(@min(@min(reserved, l.sliceAvailable() / 2 + kept) / took.?, forced), num_rows);
+            rows_now = sliceRows(@min(@min(reserved, l.sliceAvailable() / 2 + kept) / took.?, @min(forced, stream_rows)), num_rows);
         };
         const sa = if (on_region) ws.rg_arena.allocator() else slice.allocator();
         const cols = try sa.alloc(filter_eval.Batch.Column, readers.items.len + published);

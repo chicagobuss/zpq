@@ -2395,29 +2395,29 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
     };
     const key: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
     const scalar_filter: AggTarget = .{ .scalar = .{ .calls = &.{}, .accumulators = &.{} } };
-    try std.testing.expect(streamByteArray(in, scalar_filter, 0));
-    const rows = streamWindowRows(in, scalar_filter, 100_000);
+    try std.testing.expect(streamByteArray(in, scalar_filter, 0, 4));
+    const rows = streamWindowRows(in, scalar_filter, 100_000, 4);
     // 130 bytes of string per row into 1 MiB of L2. The window is that many rows, not the chunk.
     try std.testing.expectEqual(@as(usize, (1 << 20) / 130), rows);
     // Regression (9bcb030 on reads-sf1 B6_string_eq, 2x slower): a filter-only string whose dictionary covers the
     // chunk keeps the whole-chunk coded decode, its predicate evaluated per dictionary entry.
     var enc_dict = [_]schema.Encoding{ .PLAIN_DICTIONARY, .RLE };
     columns[0].meta_data.?.encodings = .{ .items = &enc_dict, .capacity = enc_dict.len, .pointer_stability = .{} };
-    try std.testing.expect(!streamByteArray(in, scalar_filter, 0));
-    try std.testing.expectEqual(std.math.maxInt(usize), streamWindowRows(in, scalar_filter, 100_000));
+    try std.testing.expect(!streamByteArray(in, scalar_filter, 0, 4));
+    try std.testing.expectEqual(std.math.maxInt(usize), streamWindowRows(in, scalar_filter, 100_000, 4));
     columns[0].meta_data.?.encodings = .{ .items = &enc_plain, .capacity = enc_plain.len, .pointer_stability = .{} };
     // Polars (q12's l_shipmode): a dictionary page, RLE_DICTIONARY and PLAIN, no encoding stats. The pages tell a
     // coded decode whether the dictionary covers them, so the string keeps it. Stats that show a PLAIN data page say
     // it does not, and the string streams.
     columns[0].meta_data.?.dictionary_page_offset = 4;
     columns[0].meta_data.?.data_page_offset = 64;
-    try std.testing.expect(!streamByteArray(in, scalar_filter, 0));
+    try std.testing.expect(!streamByteArray(in, scalar_filter, 0, 4));
     var stats = [_]schema.PageEncodingStats{
         .{ .page_type = @backingInt(schema.PageType.DICTIONARY_PAGE), .encoding = @backingInt(schema.Encoding.PLAIN), .count = 1 },
         .{ .page_type = @backingInt(schema.PageType.DATA_PAGE), .encoding = @backingInt(schema.Encoding.PLAIN), .count = 1 },
     };
     columns[0].meta_data.?.encoding_stats = .{ .items = &stats, .capacity = stats.len, .pointer_stability = .{} };
-    try std.testing.expect(streamByteArray(in, scalar_filter, 0));
+    try std.testing.expect(streamByteArray(in, scalar_filter, 0, 4));
     columns[0].meta_data.?.encoding_stats = null;
     columns[0].meta_data.?.dictionary_page_offset = null;
     columns[0].meta_data.?.data_page_offset = 0;
@@ -2433,7 +2433,7 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
     no_filter.filter = null;
     no_filter.consumed = &.{true};
     const scalar_distinct: AggTarget = .{ .scalar = .{ .calls = &.{distinct}, .accumulators = &.{} } };
-    try std.testing.expect(streamByteArray(no_filter, scalar_distinct, 0));
+    try std.testing.expect(streamByteArray(no_filter, scalar_distinct, 0, 4));
 
     var table: expr_agg.GroupTable = undefined;
     const grouped: AggTarget = .{ .grouped = .{
@@ -2442,7 +2442,7 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
         .table = &table,
         .pos_base = 0,
     } };
-    try std.testing.expect(streamByteArray(no_filter, grouped, 0));
+    try std.testing.expect(streamByteArray(no_filter, grouped, 0, 4));
     var other = key;
     other.col_ref.col_idx = 1;
     for ([_]@FieldType(expr_agg.AggCall, "func"){ .count_distinct, .min, .max }) |func| {
@@ -2456,7 +2456,7 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
         };
         with_payload.grouped.calls = &.{call};
         try std.testing.expect(ephemeralByteArray(with_payload, 0));
-        try std.testing.expect(!streamByteArray(no_filter, with_payload, 0));
+        try std.testing.expect(!streamByteArray(no_filter, with_payload, 0, 4));
     }
 
     const min_call: expr_agg.AggCall = .{
@@ -2467,7 +2467,7 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
         .result = .bytes,
     };
     const scalar_min: AggTarget = .{ .scalar = .{ .calls = &.{min_call}, .accumulators = &.{} } };
-    try std.testing.expect(streamByteArray(no_filter, scalar_min, 0));
+    try std.testing.expect(streamByteArray(no_filter, scalar_min, 0, 4));
 
     const max_call: expr_agg.AggCall = .{
         .func = .max,
@@ -2477,16 +2477,16 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
         .result = .bytes,
     };
     const scalar_max: AggTarget = .{ .scalar = .{ .calls = &.{max_call}, .accumulators = &.{} } };
-    try std.testing.expect(streamByteArray(no_filter, scalar_max, 0));
+    try std.testing.expect(streamByteArray(no_filter, scalar_max, 0, 4));
 
-    // A dictionary-covered scalar min stays on the coded dictionary path; mixed fallback streams.
+    // A dictionary-covered scalar min stays on the coded dictionary path; mixed fallback streams when big enough.
     columns[0].meta_data.?.encodings = .{ .items = &enc_dict, .capacity = enc_dict.len, .pointer_stability = .{} };
-    try std.testing.expect(!streamByteArray(no_filter, scalar_min, 0));
+    try std.testing.expect(!streamByteArray(no_filter, scalar_min, 0, 4));
     columns[0].meta_data.?.encodings = .{ .items = &enc_plain, .capacity = enc_plain.len, .pointer_stability = .{} };
     columns[0].meta_data.?.dictionary_page_offset = 4;
     columns[0].meta_data.?.data_page_offset = 64;
     columns[0].meta_data.?.encoding_stats = .{ .items = &stats, .capacity = stats.len, .pointer_stability = .{} };
-    try std.testing.expect(streamByteArray(no_filter, scalar_min, 0));
+    try std.testing.expect(streamByteArray(no_filter, scalar_min, 0, 4));
     columns[0].meta_data.?.encoding_stats = null;
     columns[0].meta_data.?.dictionary_page_offset = null;
     columns[0].meta_data.?.data_page_offset = 0;
@@ -2495,7 +2495,7 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
     var min_filtered = min_call;
     min_filtered.where = filter;
     const scalar_min_filtered: AggTarget = .{ .scalar = .{ .calls = &.{min_filtered}, .accumulators = &.{} } };
-    try std.testing.expect(!streamByteArray(no_filter, scalar_min_filtered, 0));
+    try std.testing.expect(!streamByteArray(no_filter, scalar_min_filtered, 0, 4));
     const arg_max_call: expr_agg.AggCall = .{
         .func = .arg_max,
         .arg = other,
@@ -2505,11 +2505,139 @@ test "filter-only and hash-only strings stream a cache-sized window, other strin
         .result = .bytes,
     };
     const scalar_min_and_argmax: AggTarget = .{ .scalar = .{ .calls = &.{ min_call, arg_max_call }, .accumulators = &.{} } };
-    try std.testing.expect(!streamByteArray(no_filter, scalar_min_and_argmax, 0));
+    try std.testing.expect(!streamByteArray(no_filter, scalar_min_and_argmax, 0, 4));
 
     var delta = columns[0].meta_data.?;
     delta.encodings = .{ .items = &enc_delta, .capacity = enc_delta.len, .pointer_stability = .{} };
     columns[0].meta_data = delta;
-    try std.testing.expect(!streamByteArray(in, scalar_filter, 0));
-    try std.testing.expectEqual(std.math.maxInt(usize), streamWindowRows(in, scalar_filter, 100_000));
+    try std.testing.expect(!streamByteArray(in, scalar_filter, 0, 4));
+    try std.testing.expectEqual(std.math.maxInt(usize), streamWindowRows(in, scalar_filter, 100_000, 4));
+
+    // Unified saved_bytes floor: slice_bytes + (0 if UNCOMPRESSED/single-page else total_uncompressed_size)
+    // must meet 8 MiB at workers >= 4, or 32 MiB at workers <= 2.
+    columns[0].meta_data.?.encodings = .{ .items = &enc_plain, .capacity = enc_plain.len, .pointer_stability = .{} };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var page_buf: std.ArrayList(u8) = .empty;
+    for (0..2) |_| {
+        var tw = thrift.Writer.init(a);
+        const h: schema.PageHeader = .{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = 8,
+            .compressed_page_size = 8,
+            .crc = null,
+            .data_page_header_v2 = null,
+            .data_page_header = .{
+                .num_values = 100,
+                .encoding = .PLAIN,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+            .dictionary_page_header = null,
+        };
+        try h.write(&tw);
+        try page_buf.appendSlice(a, tw.bytes());
+        try page_buf.appendSlice(a, "12345678");
+    }
+    const one_page_len = page_buf.items.len / 2;
+    columns[0].meta_data.?.total_compressed_size = @intCast(one_page_len);
+    var one_page_in = no_filter;
+    one_page_in.src = .{ .bytes = page_buf.items, .byte_origin = 0 };
+    // Single-page compressed chunk: page_bytes = 0, so small num_values stays whole even with large page_bytes.
+    columns[0].meta_data.?.num_values = 4_096;
+    columns[0].meta_data.?.total_uncompressed_size = 40 << 20;
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 1));
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 4));
+    try std.testing.expect(streamByteArray(one_page_in, scalar_distinct, 0, 4));
+    // Single-page 1M rows (16 MiB slice array) streams at >= 4 workers and stays whole at <= 2 workers.
+    columns[0].meta_data.?.num_values = 1_000_000;
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 2));
+    try std.testing.expect(streamByteArray(one_page_in, scalar_min, 0, 4));
+
+    // Multi-page compressed chunk: exact boundary checks at 8 MiB (workers = 4) and 32 MiB (workers = 1, 2).
+    columns[0].meta_data.?.num_values = 1_000;
+    const slice_bytes: i64 = @intCast(1_000 * @sizeOf([]const u8));
+    columns[0].meta_data.?.total_compressed_size = @intCast(page_buf.items.len);
+    const saved_uncomp = columns[0].meta_data.?.total_uncompressed_size;
+    columns[0].meta_data.?.total_uncompressed_size = (8 << 20) - slice_bytes - 1;
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 4));
+    columns[0].meta_data.?.total_uncompressed_size = (8 << 20) - slice_bytes;
+    try std.testing.expect(streamByteArray(one_page_in, scalar_min, 0, 4));
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 2));
+    columns[0].meta_data.?.total_uncompressed_size = (32 << 20) - slice_bytes - 1;
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 1));
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 2));
+    columns[0].meta_data.?.total_uncompressed_size = (32 << 20) - slice_bytes;
+    try std.testing.expect(streamByteArray(one_page_in, scalar_min, 0, 1));
+    try std.testing.expect(streamByteArray(one_page_in, scalar_min, 0, 2));
+
+    // Uncompressed multi-page chunk: page_bytes = 0, so only slice_bytes counts toward the floor.
+    columns[0].meta_data.?.codec = .UNCOMPRESSED;
+    columns[0].meta_data.?.total_uncompressed_size = 40 << 20;
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 4));
+    columns[0].meta_data.?.num_values = 600_000;
+    try std.testing.expect(!streamByteArray(one_page_in, scalar_min, 0, 2));
+    try std.testing.expect(streamByteArray(one_page_in, scalar_min, 0, 4));
+    columns[0].meta_data.?.num_values = 2_200_000;
+    try std.testing.expect(streamByteArray(one_page_in, scalar_min, 0, 1));
+    columns[0].meta_data.?.codec = .SNAPPY;
+    columns[0].meta_data.?.num_values = 1000;
+    columns[0].meta_data.?.total_uncompressed_size = saved_uncomp;
+
+    // A work item that also folds a dictionary-covered string min/max keeps its PLAIN string min/max whole;
+    // dictionary numeric and plain numeric siblings leave PLAIN string min/max streaming.
+    var dict_col = columns[0];
+    dict_col.meta_data.?.encodings = .{ .items = &enc_dict, .capacity = enc_dict.len, .pointer_stability = .{} };
+    var dict_int_col = columns[0];
+    dict_int_col.meta_data.?.type = .INT32;
+    dict_int_col.meta_data.?.encodings = .{ .items = &enc_dict, .capacity = enc_dict.len, .pointer_stability = .{} };
+    var double_col = columns[0];
+    double_col.meta_data.?.type = .DOUBLE;
+    double_col.meta_data.?.encodings = .{ .items = &enc_plain, .capacity = enc_plain.len, .pointer_stability = .{} };
+    var pair_cols = [_]schema.ColumnChunk{ columns[0], dict_col };
+    var pair_elems = [_]schema.SchemaElement{ fl_test_elem, fl_test_elem, fl_test_elem };
+    pair_elems[0].name = "schema";
+    pair_elems[0].type = null;
+    pair_elems[0].num_children = 2;
+    pair_elems[1].name = "k";
+    pair_elems[1].type = .BYTE_ARRAY;
+    pair_elems[1].repetition_type = .REQUIRED;
+    pair_elems[2].name = "d";
+    pair_elems[2].type = .BYTE_ARRAY;
+    pair_elems[2].repetition_type = .REQUIRED;
+    var pair_rg = group;
+    pair_rg.columns = .{ .items = &pair_cols, .capacity = 2, .pointer_stability = .{} };
+    var pair_groups = [_]schema.RowGroup{pair_rg};
+    const pair_meta: schema.FileMetaData = .{
+        .version = 1,
+        .schema = .{ .items = &pair_elems, .capacity = 3, .pointer_stability = .{} },
+        .num_rows = 1000,
+        .row_groups = .{ .items = &pair_groups, .capacity = 1, .pointer_stability = .{} },
+        .created_by = null,
+    };
+    const sib_col_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const sib_dict_min: expr_agg.AggCall = .{ .func = .min, .arg = sib_col_ref, .where = null, .alias = "dm", .result = .bytes };
+    const sib_int_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64 } };
+    const sib_int_sum: expr_agg.AggCall = .{ .func = .sum, .arg = sib_int_ref, .where = null, .alias = "is", .result = .i64 };
+    const sib_num_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    const sib_num_sum: expr_agg.AggCall = .{ .func = .sum, .arg = sib_num_ref, .where = null, .alias = "xs", .result = .f64 };
+    const pair_in: AggRowGroup = .{
+        .rg = &pair_groups[0],
+        .meta = &pair_meta,
+        .src = .{ .bytes = page_buf.items, .byte_origin = 0 },
+        .filter = null,
+        .read = &.{ true, true },
+        .consumed = &.{ true, true },
+    };
+    const with_dict_sib: AggTarget = .{ .scalar = .{ .calls = &.{ min_call, sib_dict_min }, .accumulators = &.{} } };
+    try std.testing.expect(!streamByteArray(pair_in, with_dict_sib, 0, 4));
+    pair_cols[1] = dict_int_col;
+    pair_elems[2].type = .INT32;
+    const with_dict_int_sib: AggTarget = .{ .scalar = .{ .calls = &.{ min_call, sib_int_sum }, .accumulators = &.{} } };
+    try std.testing.expect(streamByteArray(pair_in, with_dict_int_sib, 0, 4));
+    pair_cols[1] = double_col;
+    pair_elems[2].type = .DOUBLE;
+    const with_num_sib: AggTarget = .{ .scalar = .{ .calls = &.{ min_call, sib_num_sum }, .accumulators = &.{} } };
+    try std.testing.expect(streamByteArray(pair_in, with_num_sib, 0, 4));
 }

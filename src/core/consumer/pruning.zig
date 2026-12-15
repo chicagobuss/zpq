@@ -217,6 +217,15 @@ pub fn pagePruning(
 }
 
 
+fn columnCanCompact(in: AggRowGroup, ci: usize) bool {
+    const cm = in.rg.columns.items[ci].meta_data orelse return false;
+    if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return false;
+    // Exact DECIMAL and INT96 decoders read whole chunks, not kept rows (`decodeAggColumn`).
+    if (cm.type == .INT96) return false;
+    if (in.meta.getColumnSchema(cm.path_in_schema.items)) |se| if (decimal_mod.exactKind(&se) != null) return false;
+    return true;
+}
+
 /// The selected runs of a page-pruned row group, when decoding just them is worth it: a filter's page index left at
 /// most half of the rows, and every column the row group decodes can be read page by page (a page index, one value per
 /// row). Their rows, in order, then stand for the row group: page pruning already deselected the rest, and a compact
@@ -235,12 +244,7 @@ pub fn compactRows(
     if (kept * 2 > sel.len) return null;
     for (in.read, 0..) |needed, ci| {
         if (!needed or ci >= in.rg.columns.items.len) continue;
-        if (page_indexes[ci] == null) return null;
-        const cm = in.rg.columns.items[ci].meta_data orelse return null;
-        if (in.meta.getColumnLevels(cm.path_in_schema.items).max_rep != 0) return null;
-        // Exact DECIMAL and INT96 decoders read whole chunks, not kept rows (`decodeAggColumn`).
-        if (cm.type == .INT96) return null;
-        if (in.meta.getColumnSchema(cm.path_in_schema.items)) |se| if (decimal_mod.exactKind(&se) != null) return null;
+        if (page_indexes[ci] == null or !columnCanCompact(in, ci)) return null;
     }
     var ranges: std.ArrayList(RowRange) = .empty;
     var at: usize = 0;
@@ -252,4 +256,43 @@ pub fn compactRows(
     }
     if (control) |c| _ = c.row_groups.fetchAdd(1, .monotonic);
     return ranges.items;
+}
+
+pub const PrunedPages = struct {
+    page_indexes: []?PageIndex,
+    sel: filter_selection.SelectionVector,
+    filter_pages: FilterPages,
+};
+
+/// When the outer filter's page indexes leave at most half the rows and every read column can compact,
+/// return the already-loaded page indexes, selection vector, and filter-page verdicts on `ra` so callers
+/// avoid loading and pruning them a second time. Returns null otherwise.
+pub fn prunePagesForCompaction(
+    ra: std.mem.Allocator,
+    in: AggRowGroup,
+    stats: agg_plan.StatsUse,
+    target: AggTarget,
+    control: ?*@import("workspace.zig").CompactionControl,
+) !?PrunedPages {
+    if (in.filter == null or stats == .ignore or (control != null and !control.?.enabled)) return null;
+    if (target == .grouped and target.grouped.records != null) return null;
+    const num_rows: usize = @intCast(@max(0, in.rg.num_rows));
+    if (num_rows == 0) return null;
+    var any_read = false;
+    for (in.read, 0..) |needed, ci| {
+        if (!needed or ci >= in.rg.columns.items.len) continue;
+        any_read = true;
+        const chunk = in.rg.columns.items[ci];
+        if (chunk.column_index_offset == null or chunk.offset_index_offset == null) return null;
+        if (!columnCanCompact(in, ci)) return null;
+    }
+    if (!any_read) return null;
+    const page_indexes = try loadPageIndexes(ra, in, stats);
+    for (in.read, 0..) |needed, ci| {
+        if (needed and ci < page_indexes.len and page_indexes[ci] == null) return null;
+    }
+    var sel = try filter_selection.SelectionVector.init(ra, num_rows);
+    const filter_pages = try pruneFilterPages(ra, in, page_indexes, stats, &sel);
+    if (sel.count() * 2 > sel.len) return null;
+    return .{ .page_indexes = page_indexes, .sel = sel, .filter_pages = filter_pages };
 }

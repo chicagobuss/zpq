@@ -95,6 +95,8 @@ pub const SliceReader = struct {
     fused: ?*Fused = null,
     /// Rows of this reader's sequence delivered so far.
     taken: usize = 0,
+    /// When set, a whole-slice decode lying within the active page borrows the page's buffer instead of calling `copyBytes`.
+    borrow_page: bool = false,
 
     /// The LIKE leaf itself (ILIKE's fold included), matched as the filter matches it.
     pub const Prefilter = filter_ast.LikeMatch;
@@ -666,7 +668,8 @@ pub const SliceReader = struct {
     }
 
     /// Byte arrays a page at a time: each page's values are copied onto `a` before the next page is read, and a
-    /// drained page's bytes are freed, so the reader holds one page however many the slice spans.
+    /// drained page's bytes are freed, so the reader holds one page however many the slice spans. When `borrow_page`
+    /// is set and the whole slice fits inside the active page, values borrow the page buffer instead of copying.
     fn decodeBytes(
         self: *SliceReader,
         r: *column_mod.ColumnChunkReader([]const u8),
@@ -696,7 +699,9 @@ pub const SliceReader = struct {
                 };
             } else if (self.fused) |f| {
                 try self.copyWanted(a, f, dst, if (def) |d| d[got..][0..want] else null, f.row0 + got);
-            } else _ = try copyBytes(a, dst);
+            } else if (!self.borrow_page or got != 0 or want != values.len) {
+                _ = try copyBytes(a, dst);
+            }
             got += k;
         }
         return got;
@@ -1139,5 +1144,99 @@ test "chunkDictionary gives a string chunk's dictionary only when every data pag
                 } else return error.TestValueNotInDictionary;
             }
         }
+    }
+}
+
+test "SliceReader borrow_page skips slice copies inside a page and copies across pages" {
+    const testing = std.testing;
+    const bytes = metadata.readFileSlice("ci/fixtures/parquet/topn_gather_a.parquet", testing.allocator) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer testing.allocator.free(bytes);
+    var meta = try metadata.open(testing.allocator, bytes);
+    defer meta.deinit(testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src: RGSrc = .{ .bytes = bytes, .byte_origin = 0 };
+    const rg = &meta.row_groups.items[1];
+    // Column 2 switches from dictionary to PLAIN mid-chunk with ~40-row pages.
+    var whole_reader = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
+    defer whole_reader.deinit();
+    const want = (try whole_reader.next(a, @intCast(rg.num_rows))).string;
+
+    // Clamped to `pageValuesLeft()`, each slice borrows page/dictionary memory without copying to the slice arena.
+    var borrowed = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
+    defer borrowed.deinit();
+    borrowed.borrow_page = true;
+    var slice = std.heap.ArenaAllocator.init(testing.allocator);
+    defer slice.deinit();
+    var done: usize = 0;
+    var saw_multi_page = false;
+    var within_page_slices: usize = 0;
+    var within_page_u8_bytes: usize = 0;
+    const Counter = struct {
+        inner: std.mem.Allocator,
+        u8_bytes: *usize,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (alignment.toByteUnits() == 1) self.u8_bytes.* += len;
+            return self.inner.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawResize(buf, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawRemap(buf, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(buf, alignment, ret_addr);
+        }
+    };
+    while (done < want.values.len) {
+        _ = slice.reset(.free_all);
+        var n: usize = @min(16, want.values.len - done);
+        const left = borrowed.raw.bytes.pageValuesLeft();
+        if (left > 0 and left < n) {
+            n = left;
+            saw_multi_page = true;
+        }
+        var slice_u8_bytes: usize = 0;
+        var counter: Counter = .{ .inner = slice.allocator(), .u8_bytes = &slice_u8_bytes };
+        const ca: std.mem.Allocator = .{
+            .ptr = &counter,
+            .vtable = &.{ .alloc = Counter.alloc, .resize = Counter.resize, .remap = Counter.remap, .free = Counter.free },
+        };
+        const got = (try borrowed.next(ca, n)).string;
+        if (left > 0) {
+            within_page_slices += 1;
+            within_page_u8_bytes += slice_u8_bytes;
+        }
+        for (got.values, 0..) |v, i| {
+            const null_want = want.def_levels.?[done + i] < want.max_def;
+            try testing.expectEqual(null_want, got.def_levels.?[i] < got.max_def);
+            if (!null_want) try testing.expectEqualStrings(want.values[done + i], v);
+        }
+        done += n;
+    }
+    try testing.expect(saw_multi_page);
+    try testing.expect(within_page_slices > 0);
+    try testing.expectEqual(@as(usize, 0), within_page_u8_bytes);
+
+    // An unclamped slice spanning pages must copy out of pages before advancing so page resets never dangle.
+    var cross = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
+    defer cross.deinit();
+    cross.borrow_page = true;
+    _ = slice.reset(.free_all);
+    const got_all = (try cross.next(slice.allocator(), want.values.len)).string;
+    for (got_all.values, 0..) |v, i| {
+        const null_want = want.def_levels.?[i] < want.max_def;
+        try testing.expectEqual(null_want, got_all.def_levels.?[i] < got_all.max_def);
+        if (!null_want) try testing.expectEqualStrings(want.values[i], v);
     }
 }

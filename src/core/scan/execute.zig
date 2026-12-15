@@ -3433,6 +3433,9 @@ test "scalarChunkStarts moves only cuts between neighbouring same-column string 
     try testing.expectEqualSlices(usize, &.{ 0, 2, 4 }, try scalarChunkStarts(a, &.{ s_min, s_max, t_min, t_max }, 4));
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4 }, try scalarChunkStarts(a, &.{ s_min, t_min, s_max, t_max }, 4));
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, try scalarChunkStarts(a, &.{ s_min_filtered, s_max }, 2));
+    // A run of same-column calls starting at 0 must stop and drop at 0 without underflowing cut - 1.
+    try testing.expectEqualSlices(usize, &.{ 0, 3, 4 }, try scalarChunkStarts(a, &.{ s_min, s_max, s_min, x_sum }, 4));
+    try testing.expectEqualSlices(usize, &.{ 0, 3 }, try scalarChunkStarts(a, &.{ s_min, s_max, s_min }, 3));
 }
 
 test {

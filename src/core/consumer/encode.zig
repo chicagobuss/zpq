@@ -1633,8 +1633,8 @@ test "grouped key dictionaries keep later-key codes with and without dense lanes
         .consumed = &.{ true, true },
     };
     try testing.expect(cacheDictionary(in, 1) != null);
-    try testing.expect(!streamByteArray(in, target, 1));
-    try testing.expectEqual(std.math.maxInt(usize), streamWindowRows(in, target, ints.len));
+    try testing.expect(!streamByteArray(in, target, 1, 4));
+    try testing.expectEqual(std.math.maxInt(usize), streamWindowRows(in, target, ints.len, 4));
     const cm = rg.columns.items[1].meta_data.?;
     const start: usize = @intCast(cm.dictionary_page_offset.?);
     const chunk = capture.bytes.items[start..][0..@intCast(cm.total_compressed_size)];

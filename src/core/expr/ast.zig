@@ -605,6 +605,119 @@ pub const Temporal = enum {
     ts_ns,
 };
 
+/// What a value is to a comparison. Numbers compare with numbers, text with text, and a date or time only with one of
+/// its own type and unit: zpq converts neither, and DuckDB refuses a number beside it.
+pub const Comparand = enum {
+    /// An integer or DECIMAL.
+    exact,
+    /// An AVG of DECIMALs: a DECIMAL that compares with another exactly, but a DOUBLE beside a FLOAT, as DuckDB's is.
+    mean,
+    float,
+    double,
+    boolean,
+    string,
+    date,
+    ts_ms,
+    ts_us,
+    ts_ns,
+    time_ms,
+    time_us,
+    time_ns,
+
+    /// What to write where a date or time met a number.
+    pub const hint = "compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`)\n" ++
+        "  and a TIME with its text (`t > '12:00:00'`); epoch_us(ts) is a TIMESTAMP as a number";
+
+    pub fn ofElement(e: *const schema.SchemaElement) Comparand {
+        if (schema.isFloat16(e.*)) return .float;
+        switch (e.type orelse return .exact) {
+            .BOOLEAN => return .boolean,
+            .FLOAT => return .float,
+            .DOUBLE => return .double,
+            .INT96 => return .ts_ns,
+            else => {},
+        }
+        return switch (e.effectiveLogicalType() orelse return .exact) {
+            .DATE => .date,
+            .TIME => |t| switch (t.unit) {
+                .MILLIS => .time_ms,
+                .MICROS => .time_us,
+                .NANOS => .time_ns,
+            },
+            .TIMESTAMP => |t| switch (t.unit) {
+                .MILLIS => .ts_ms,
+                .MICROS => .ts_us,
+                .NANOS => .ts_ns,
+            },
+            else => .exact,
+        };
+    }
+
+    pub fn of(file: *const schema.FileMetaData, e: Expr) Comparand {
+        if (e.isBoolean()) return .boolean;
+        if (e.temporal()) |t| return switch (t) {
+            inline else => |unit| @field(Comparand, @tagName(unit)),
+        };
+        if (timeOfDay(file, e)) |t| return t;
+        if (e.float32() != .none or e.isFloat16()) return .float;
+        return switch (e.typeOf()) {
+            .str => .string,
+            .f64 => .double,
+            .i64, .dec => .exact,
+        };
+    }
+
+    /// The TIME an expression stands for, which the integer lane does not say.
+    fn timeOfDay(file: *const schema.FileMetaData, e: Expr) ?Comparand {
+        switch (e) {
+            .col_ref => |c| {
+                const elem = @import("../parquet/metadata.zig").leafSchemaElement(file, c.col_idx) orelse return null;
+                const kind = ofElement(&elem);
+                return if (kind.isTime()) kind else null;
+            },
+            .call => |c| if (c.func == .coalesce or c.func == .least or c.func == .greatest) {
+                for (c.args) |arg| if (timeOfDay(file, arg.*)) |t| return t;
+            },
+            .case_ => |k| {
+                for (k.whens) |w| if (w.then) |x| if (timeOfDay(file, x.*)) |t| return t;
+                if (k.else_) |x| return timeOfDay(file, x.*);
+            },
+            .literal, .binop => {},
+        }
+        return null;
+    }
+
+    /// A DATE, TIMESTAMP or TIME.
+    pub fn isTime(self: Comparand) bool {
+        return switch (self) {
+            .exact, .mean, .float, .double, .boolean, .string => false,
+            else => true,
+        };
+    }
+
+    pub fn comparable(a: Comparand, b: Comparand) bool {
+        return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string);
+    }
+
+    /// Its SQL type, where that is one.
+    pub fn name(self: Comparand) []const u8 {
+        return switch (self) {
+            .exact, .mean => "a number",
+            .float => "FLOAT",
+            .double => "DOUBLE",
+            .boolean => "BOOLEAN",
+            .string => "VARCHAR",
+            .date => "DATE",
+            .ts_ms => "TIMESTAMP_MS",
+            .ts_us => "TIMESTAMP",
+            .ts_ns => "TIMESTAMP_NS",
+            .time_ms => "TIME (milliseconds)",
+            .time_us => "TIME",
+            .time_ns => "TIME (nanoseconds)",
+        };
+    }
+};
+
 /// The units of `date_diff`, by DuckDB's names (singular or plural): it counts the boundaries of the unit between two times.
 pub const DiffPart = enum {
     year,
@@ -813,6 +926,12 @@ pub const Expr = union(enum) {
             .case_ => |c| c.temporal,
             .literal, .binop => null,
         };
+    }
+
+    /// A FLOAT16 column, which DuckDB reads as a FLOAT. `float32` leaves it out, so its arithmetic still answers.
+    pub fn isFloat16(self: Expr) bool {
+        return self == .col_ref and self.col_ref.expr_type == .f64 and
+            self.col_ref.physical_type == .FIXED_LEN_BYTE_ARRAY;
     }
 
     /// INT96 shares the exact integer lane with DECIMAL but counts nanoseconds.
@@ -1311,8 +1430,6 @@ pub const CmpOp = enum {
 pub const HavingLiteral = union(enum) {
     null,
     number: []const u8,
-    /// `CAST(5 AS BIGINT)`: a number that compares with numbers (and BOOLEAN) only.
-    typed: []const u8,
     string: []const u8,
     moment: struct { type: enum { date, timestamp, boolean }, v: i64 },
 };
@@ -1322,10 +1439,21 @@ pub const HavingLiteral = union(enum) {
 pub const Having = union(enum) {
     all: []const Having,
     any: []const Having,
-    cmp: struct { column: usize, op: CmpOp, literal: HavingLiteral },
+    cmp: struct { column: usize, op: CmpOp, literal: HavingLiteral, in: ?*Common = null },
     /// One result column against another (`HAVING sum(a) > avg(a) * 1000`): both are result row columns.
-    cmp_col: struct { left: usize, op: CmpOp, right: usize },
+    cmp_col: struct { left: usize, op: CmpOp, right: usize, in: ?*Common = null },
     null_check: struct { column: usize, is_not: bool },
+
+    /// The floating types that the values of a comparison, or of a whole IN list or BETWEEN, have among them: a DOUBLE
+    /// makes it one in DOUBLE, else a FLOAT makes it one in FLOAT, and without either it is exact, as in DuckDB. The
+    /// parser shares one between the leaves; the columns' types, known once the query binds, fill it
+    /// (`result_program.checkHaving`).
+    pub const Common = struct {
+        float: bool = false,
+        double: bool = false,
+        /// The nanoseconds in one tick of the column that a TIMESTAMP constant, in microseconds, compares with.
+        ns_per_tick: u32 = std.time.ns_per_us,
+    };
 
     /// The predicate's negation, structurally (De Morgan, leaves flipped), never a complement of the rows it passes.
     pub fn negated(self: Having, arena: std.mem.Allocator) std.mem.Allocator.Error!Having {
@@ -1335,8 +1463,8 @@ pub const Having = union(enum) {
                 for (terms, out) |t, *o| o.* = try t.negated(arena);
                 break :blk if (self == .all) .{ .any = out } else .{ .all = out };
             },
-            .cmp => |c| .{ .cmp = .{ .column = c.column, .op = c.op.negate(), .literal = c.literal } },
-            .cmp_col => |c| .{ .cmp_col = .{ .left = c.left, .op = c.op.negate(), .right = c.right } },
+            .cmp => |c| .{ .cmp = .{ .column = c.column, .op = c.op.negate(), .literal = c.literal, .in = c.in } },
+            .cmp_col => |c| .{ .cmp_col = .{ .left = c.left, .op = c.op.negate(), .right = c.right, .in = c.in } },
             .null_check => |n| .{ .null_check = .{ .column = n.column, .is_not = !n.is_not } },
         };
     }

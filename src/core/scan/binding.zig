@@ -215,33 +215,40 @@ pub fn bindGroupOutputs(
     return bound;
 }
 
-/// Refuse a HAVING literal its result column cannot compare with, before any row is read.
+/// Refuse a HAVING comparison whose sides do not compare, before any row is read.
 pub fn checkHavingLanes(
     arena: std.mem.Allocator,
+    meta: *const schema.FileMetaData,
     having: expr_ast.Having,
     outputs: ?[]const BoundOutputColumn,
     agg_calls: []const expr_agg.AggCall,
     keys: ?[]const expr_ast.Expr,
 ) !void {
     const result_program = @import("../result_program.zig");
-    const Lane = result_program.Lane;
+    const Lane = expr_ast.Comparand;
     const aggLane = struct {
-        fn of(call: expr_agg.AggCall) Lane {
-            if (call.result == .bytes) return .string;
+        fn of(m: *const schema.FileMetaData, call: expr_agg.AggCall) Lane {
             if (call.as_date) return .date;
-            return if (call.func == .min or call.func == .max) Lane.ofExpr(call.arg orelse return .number) else .number;
+            const picks = call.func == .min or call.func == .max or call.func == .arg_min or call.func == .arg_max;
+            if (picks) if (call.arg) |x| return .of(m, x);
+            return switch (call.result) {
+                .bytes => .string,
+                .avg_dec => .mean,
+                .f64, .avg_f64 => .double,
+                .i64, .dec => .exact,
+            };
         }
     }.of;
     const lanes = if (outputs) |outs| blk: {
         const l = try arena.alloc(Lane, outs.len);
         for (outs, l) |o, *lane| lane.* = switch (o.source) {
-            .key => |k| if (keyTypeFromExpr(keys.?[k]) == .string) .string else Lane.ofExpr(keys.?[k]),
-            .agg => |a| aggLane(agg_calls[a]),
+            .key => |k| .of(meta, keys.?[k]),
+            .agg => |a| aggLane(meta, agg_calls[a]),
         };
         break :blk l;
     } else blk: {
         const l = try arena.alloc(Lane, agg_calls.len);
-        for (agg_calls, l) |call, *lane| lane.* = aggLane(call);
+        for (agg_calls, l) |call, *lane| lane.* = aggLane(meta, call);
         break :blk l;
     };
     try result_program.checkHaving(having, lanes);

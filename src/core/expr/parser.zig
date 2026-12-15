@@ -1409,6 +1409,8 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
         return;
     }
     if (e.isBoolean()) return t.append("BOOLEAN");
+    const kind = ast.Comparand.of(file, e);
+    if (kind.isTime()) return t.append(kind.name());
     switch (e.typeOf()) {
         .str => t.append("VARCHAR"),
         .f64 => t.append(if (e.float32() == .exact) "FLOAT" else "DOUBLE"),
@@ -1473,6 +1475,8 @@ fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
 /// named in `diag` by the comparison over the sides' types.
 pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_ast.Operator, l: ast.Expr, r: ast.Expr) error{TypeMismatch} {
     const d = noteMismatch(diag) orelse return error.TypeMismatch;
+    const lt = ast.Comparand.of(file, l);
+    const rt = ast.Comparand.of(file, r);
     appendType(&d.what, file, l);
     d.what.append(switch (op) {
         .Eq => " = ",
@@ -1483,8 +1487,10 @@ pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_as
         .GtEq => " >= ",
     });
     appendType(&d.what, file, r);
-    if (l.temporal() != null and r.temporal() != null)
-        d.hint = "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP";
+    if (lt.isTime() and rt.isTime())
+        d.hint = "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP"
+    else if (lt.isTime() or rt.isTime())
+        d.hint = ast.Comparand.hint;
     return error.TypeMismatch;
 }
 

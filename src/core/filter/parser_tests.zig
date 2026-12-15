@@ -1218,6 +1218,53 @@ test "regression: a FLOAT literal past f32's range compares exactly, not as the 
     }
 }
 
+test "a FLOAT column compares with a SQL DOUBLE exactly, and with any other number as a FLOAT" {
+    const eval = @import("eval.zig");
+    const selection = @import("selection.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var meta = try synthFileMeta(a);
+    defer meta.deinit(a);
+    meta.schema.items[3].type = .FLOAT; // score
+    const below = std.math.nextAfter(f32, 0.1, 0);
+    const above = std.math.nextAfter(f32, 0.1, 1);
+    const vals = [_]f32{ below, 0.1, above, std.math.nan(f32), 5, 0 };
+    const cols = [_]eval.Batch.Column{.{ .f32 = .{ .values = &vals } }};
+    const lookup = [_]?usize{ null, null, 0 };
+    const ops = [_]ast.Operator{ .Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq };
+    // At, beside and far from a value; below DOUBLE's reach of one, past FLOAT's range and under its smallest number.
+    for ([_][]const u8{
+        "0.1",            "1e-1",  "1.0000000149011612e-1", "9.999999e-2", "5", "5e0",
+        "5.0000000001e0", "1e-50", "-1e-50",                "1e39",        "0.10000000000000000000000000000000000000001",
+    }) |text| {
+        const double = text.len > 40 or std.mem.indexOfScalar(u8, text, 'e') != null;
+        const wide = if (double) try std.fmt.parseFloat(f64, text) else @as(f64, try std.fmt.parseFloat(f32, text));
+        for (ops) |op| for ([_]bool{ false, true }) |negated| {
+            const leaf: syntax.Predicate = .{ .comparison = .{
+                .operand = .{ .column = "score" },
+                .op = op,
+                .value = .{ .sql_number = text },
+            } };
+            const f = try bindSyntax(a, if (negated) .{ .not_ = &leaf } else leaf, &meta, null);
+            var sel = try selection.SelectionVector.init(a, vals.len);
+            try eval.evaluate(f, &.{ .cols = &cols, .num_rows = vals.len }, &sel, &lookup, a);
+            for (vals, 0..) |v, i| testing.expectEqual(ast.applyOp(f64, v, op, wide) != negated, sel.isActive(i)) catch |err| {
+                std.debug.print("{s}{t} {s}: row {d}\n", .{ if (negated) "NOT " else "", op, text, i });
+                return err;
+            };
+        };
+    }
+    // A DOUBLE that no FLOAT equals adds nothing to a list, and leaves it the set it is.
+    const members = [_]syntax.Literal{ .{ .sql_number = "1e-1" }, .{ .sql_number = "5e0" }, .{ .sql_number = "0e0" } };
+    const list = try bindSyntax(a, .{ .in_list = .{
+        .operand = .{ .column = "score" },
+        .values = &members,
+        .negate = false,
+    } }, &meta, null);
+    try testing.expect(list.or_filter.in_set != null);
+}
+
 test "fuzz-lite: nested predicates select exactly the rows three-valued logic passes" {
     const eval = @import("eval.zig");
     const selection = @import("selection.zig");

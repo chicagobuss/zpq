@@ -655,7 +655,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.HavingTypeMismatch => diagnosticPrint(
-            "zpq query: HAVING compares a result with a literal of another type, or a FLOAT with a number that FLOAT does not have\n",
+            "zpq query: HAVING compares a result with a value of another type: a number compares with numbers, text with\n" ++
+                "text, and a date or time with one of its own type and unit, as in max(ts) > TIMESTAMP '2024-01-31 12:00:00'\n" ++
+                "or max(CAST(d AS TIMESTAMP)) = max(ts); for a TIME, count the rows instead:\n" ++
+                "count(*) FILTER (WHERE t > '12:00:00') > 0\n",
             .{},
         ),
         error.FilterTooDeep => diagnosticPrint(

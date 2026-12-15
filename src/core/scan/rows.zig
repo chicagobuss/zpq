@@ -540,6 +540,7 @@ fn stateTruth(src: *const RowSource, slot: MergedSlot, h: expr_ast.Having) ?bool
             const order = @import("../result_program.zig").compareLiteral(
                 stateValue(src, slot, c.column),
                 c.literal,
+                c.in,
             ) orelse return null;
             return c.op.holds(order);
         },

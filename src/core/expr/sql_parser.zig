@@ -2185,9 +2185,14 @@ fn HavingBuilder(comptime Sel: type) type {
                     const reads_left = try isResult(left);
                     if (!reads_left and !(try isResult(right))) return self.unsupported(node);
                     if (try self.literal(left)) |lit| {
-                        return .{ .cmp = .{ .column = try self.term(right), .op = cmp.flip(), .literal = lit } };
+                        return .{ .cmp = .{
+                            .column = try self.term(right),
+                            .op = cmp.flip(),
+                            .literal = lit,
+                            .in = try self.common(),
+                        } };
                     }
-                    return self.leaf(try self.term(left), cmp, right);
+                    return self.leaf(try self.term(left), cmp, right, try self.common());
                 },
                 c.LP_EXPR_UNARY_OP => {
                     if (node.u.unary.op != c.LP_UOP_NOT) return self.unsupported(node);
@@ -2198,18 +2203,20 @@ fn HavingBuilder(comptime Sel: type) type {
                     const b = node.u.between;
                     const column = try self.term(b.expr orelse return self.unsupported(node));
                     const terms = try self.arena.alloc(ast.Having, 2);
-                    terms[0] = try self.leaf(column, .ge, b.low orelse return self.unsupported(node));
-                    terms[1] = try self.leaf(column, .le, b.high orelse return self.unsupported(node));
+                    const in = try self.common();
+                    terms[0] = try self.leaf(column, .ge, b.low orelse return self.unsupported(node), in);
+                    terms[1] = try self.leaf(column, .le, b.high orelse return self.unsupported(node), in);
                     const range: ast.Having = .{ .all = terms };
                     return if (b.is_not != 0) range.negated(self.arena) else range;
                 },
                 c.LP_EXPR_IN => {
                     const in = node.u.in;
+                    const one = try self.common();
                     if (in.select != null or in.values.count == 0) return self.unsupported(node);
                     const column = try self.term(in.expr orelse return self.unsupported(node));
                     const terms = try self.arena.alloc(ast.Having, @intCast(in.values.count));
                     for (terms, 0..) |*t, i| {
-                        t.* = try self.leaf(column, .eq, in.values.items[i] orelse return self.unsupported(node));
+                        t.* = try self.leaf(column, .eq, in.values.items[i] orelse return self.unsupported(node), one);
                     }
                     const list: ast.Having = .{ .any = terms };
                     return if (in.is_not != 0) list.negated(self.arena) else list;
@@ -2237,9 +2244,16 @@ fn HavingBuilder(comptime Sel: type) type {
         }
 
         /// Result `column` against `node`: a literal, another result, or an expression over results and numbers.
-        fn leaf(self: *Self, column: usize, op: ast.CmpOp, node: *c.LpNode) !ast.Having {
-            if (try self.literal(node)) |lit| return .{ .cmp = .{ .column = column, .op = op, .literal = lit } };
-            return .{ .cmp_col = .{ .left = column, .op = op, .right = try self.term(node) } };
+        fn leaf(self: *Self, column: usize, op: ast.CmpOp, node: *c.LpNode, in: *ast.Having.Common) !ast.Having {
+            if (try self.literal(node)) |lit|
+                return .{ .cmp = .{ .column = column, .op = op, .literal = lit, .in = in } };
+            return .{ .cmp_col = .{ .left = column, .op = op, .right = try self.term(node), .in = in } };
+        }
+
+        fn common(self: *Self) !*ast.Having.Common {
+            const in = try self.arena.create(ast.Having.Common);
+            in.* = .{};
+            return in;
         }
 
         /// `node` as a HAVING literal, or null when it is none: a number (a minus sign folded in), a string, a boolean,
@@ -2254,9 +2268,9 @@ fn HavingBuilder(comptime Sel: type) type {
                     if (Lower.constantIsNull(node) == true) return .null;
                     var constants: Lower = .{ .arena = self.arena, .lp_arena = self.lp_arena };
                     return switch (constants.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null) {
-                        .typed_int => |i| .{ .typed = try std.fmt.allocPrint(self.arena, "{d}", .{i.v}) },
-                        .typed_dec => |d| .{ .typed = try d.v.format(self.arena) },
-                        .double => |text| .{ .typed = text },
+                        .typed_int => |i| .{ .number = try std.fmt.allocPrint(self.arena, "{d}", .{i.v}) },
+                        .typed_dec => |d| .{ .number = try d.v.format(self.arena) },
+                        .double => |text| .{ .number = text },
                         .text => |text| .{ .string = try self.arena.dupe(u8, text) },
                         .boolean => |b| .{ .moment = .{ .type = .boolean, .v = @intFromBool(b) } },
                         .date => |m| .{ .moment = .{ .type = .date, .v = m.days } },
@@ -2731,7 +2745,6 @@ test "sql_parser: comparison plans keep literal leaves and bind expression opera
     for ([_][]const u8{
         "SELECT count(*) AS n FROM 't' WHERE s = t",
         "SELECT count(*) AS n FROM 't' WHERE n + 1 > m * 2 AND s = 'x'",
-        "SELECT count(*) AS n FROM 't' WHERE 1e20 < n",
     }) |sql| {
         var q = try parseSqlPlan(a, sql);
         defer q.deinit(a);
@@ -2752,6 +2765,10 @@ test "sql_parser: comparison plans keep literal leaves and bind expression opera
     try std.testing.expect(rev.syntax.?.filter.?.comparison.op == .Gt);
     try std.testing.expectEqualStrings("n", rev.syntax.?.filter.?.comparison.operand.column);
     try std.testing.expectEqualStrings("3", rev.syntax.?.filter.?.comparison.value.text());
+    // A DOUBLE too: binding knows the column's type, so it picks the type they compare in.
+    var double = try parseSqlPlan(a, "SELECT count(*) AS n FROM 't' WHERE 1e20 < n");
+    defer double.deinit(a);
+    try std.testing.expectEqualStrings("1e20", double.syntax.?.filter.?.comparison.value.text());
     var leaves = try parseSqlPlan(a,
         "SELECT sum(CASE WHEN n <= 3 THEN 1 END) AS c FROM 't' WHERE s IN ('x','y') AND n BETWEEN 1 AND 4");
     defer leaves.deinit(a);

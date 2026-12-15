@@ -806,7 +806,7 @@ const Side = struct {
 
     /// A FLOAT value as DuckDB has it (`Expr.float32`); FLOAT arithmetic refused when the comparison bound.
     fn isFloat32(e: expr_ast.Expr) bool {
-        return e.float32() == .exact;
+        return e.float32() == .exact or e.isFloat16();
     }
 
     fn int(s: Side, v: Value) i128 {

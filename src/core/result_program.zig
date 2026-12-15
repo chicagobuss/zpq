@@ -16,6 +16,9 @@ const scan = @import("scan.zig");
 const schema = @import("schema.zig");
 const expr_ast = @import("expr/ast.zig");
 const expr_agg = @import("expr/agg.zig");
+const isDoubleNumber = @import("filter/parser.zig").isDoubleNumber;
+const Comparand = expr_ast.Comparand;
+const Common = expr_ast.Having.Common;
 const core_memory = @import("memory.zig");
 const BorrowedSpan = @import("scan/types.zig").BorrowedSpan;
 
@@ -307,11 +310,11 @@ pub const ResultProgram = struct {
             },
             .null_check => |nc| return isNull(row.at(nc.column)) != nc.is_not,
             .cmp => |c| {
-                const ord = compareLiteral(row.at(c.column), c.literal) orelse return null;
+                const ord = compareLiteral(row.at(c.column), c.literal, c.in) orelse return null;
                 return c.op.holds(ord);
             },
             .cmp_col => |c| {
-                const ord = compareCells(row.at(c.left), row.at(c.right)) orelse return null;
+                const ord = compareCells(row.at(c.left), row.at(c.right), c.in) orelse return null;
                 return c.op.holds(ord);
             },
         }
@@ -337,6 +340,8 @@ pub const ResultProgram = struct {
         const types = try arena.alloc(scan.GroupColType, width);
         const ints = try arena.alloc(?expr_ast.IntType, width);
         const programs = try arena.alloc(?*const Compiled, width);
+        const means = try arena.alloc(bool, width);
+        @memset(means, false);
         var raw: usize = 0;
         // Without GROUP BY every scanned column is an aggregate (`.named`); with it, the `.agg` ones are, and each takes
         // the next call, as the scan binds them.
@@ -352,6 +357,7 @@ pub const ResultProgram = struct {
                 if (next_call < self.calls.len) {
                     const source = if (next_call < self.sources.len) self.sources[next_call] else null;
                     ints[j] = scan.GroupColType.intType(self.calls[next_call], source);
+                    means[j] = self.calls[next_call].result == .avg_dec;
                 }
                 next_call += 1;
             }
@@ -368,9 +374,14 @@ pub const ResultProgram = struct {
             if (std.ascii.eqlIgnoreCase(self.columnName(i), self.columnName(j))) return error.DuplicateOutputColumn;
         };
         if (self.order.having) |h| {
-            const lanes = try arena.alloc(Lane, width);
-            for (lanes, types) |*lane, t| lane.* = Lane.of(t);
-            try checkHaving(h.*, lanes);
+            const columns = try arena.alloc(Comparand, width);
+            for (columns, types, 0..) |*kind, t, j| {
+                kind.* = comparand(t);
+                if (kind.* == .exact) for (means, 0..) |mean, k| {
+                    if (mean and self.readsThrough(j, self.scanColumn(k).?, 0)) kind.* = .mean;
+                };
+            }
+            try checkHaving(h.*, columns);
         }
         try self.widen(gpa, out, col_types, programs, types);
 
@@ -595,6 +606,7 @@ pub const Number = union(enum) {
     float: f64,
 
     pub fn parse(text: []const u8) ?Number {
+        if (isDoubleNumber(text)) return .{ .float = std.fmt.parseFloat(f64, text) catch return null };
         if (std.fmt.parseInt(i128, text, 10)) |v| return .{ .int = v } else |_| {}
         const dot = std.mem.indexOfScalar(u8, text, '.');
         const exp = std.mem.indexOfAny(u8, text, "eE");
@@ -614,56 +626,30 @@ pub const Number = union(enum) {
         const f = std.fmt.parseFloat(f64, text) catch return null;
         return .{ .float = f };
     }
-
-    fn asF64(self: Number) f64 {
-        return switch (self) {
-            .int => |v| @floatFromInt(v),
-            .dec => |d| @as(f64, @floatFromInt(d.unscaled)) / std.math.pow(f64, 10, @floatFromInt(d.scale)),
-            .float => |f| f,
-        };
-    }
 };
 
 /// How `v` orders against `lit`, or null when the comparison is UNKNOWN: `v` NULL, a NULL literal, or kinds that do
-/// not compare (refused when the query binds, see `checkHaving`). Integers and DECIMALs compare exactly against
-/// integer and decimal literals; anything with a double compares as doubles, NaN above every number as zpq orders
-/// floats; an AVG compares its mean, a DECIMAL of its own type.
-pub fn compareLiteral(v: scan.AggValue, lit: expr_ast.HavingLiteral) ?std.math.Order {
-    if (lit == .null) return null;
-    if (lit == .string) return switch (v) {
-        .s => |s| std.mem.order(u8, s, lit.string),
-        else => null,
-    };
-    if (lit == .moment) return if (v == .i) std.math.order(v.i, lit.moment.v) else null;
-    if (lit == .typed) return orderCells(CellNumber.of(v) orelse return null, switch (Number.parse(lit.typed) orelse return null) {
-        .int => |i| .{ .exact = .{ .v = i, .scale = 0 } },
-        .dec => |d| .{ .exact = .{ .v = d.unscaled, .scale = d.scale } },
-        .float => |f| .{ .float = f },
-    });
-    const num = Number.parse(lit.number) orelse return null;
-    return switch (v) {
-        .null_val, .s => null,
-        .i => |i| exactOrder(i, 0, num),
-        .dec => |d| exactOrder(d.v, d.spec.scale, num),
-        .f => |f| floatOrder(f, num.asF64()),
-        .avg => |a| if (a.count == 0 or a.sum == null) null else floatOrder(a.sum.? / @as(f64, @floatFromInt(a.count)), num.asF64()),
-        .avg_dec => |a| if (a.mean) |m| exactOrder(m, a.spec.avg().scale, num) else null,
+/// not compare (refused when the query binds, see `checkHaving`). `in` is the type they compare in: without one
+/// exactly, or in DOUBLE when either is a double.
+pub fn compareLiteral(v: scan.AggValue, lit: expr_ast.HavingLiteral, in: ?*const Common) ?std.math.Order {
+    return switch (lit) {
+        .null => null,
+        .string => |s| if (v == .s) std.mem.order(u8, v.s, s) else null,
+        .moment => |m| {
+            const cell = CellNumber.of(v) orelse return null;
+            if (m.type != .timestamp) return std.math.order(cell.exact.v, m.v);
+            const tick: i128 = if (in) |c| c.ns_per_tick else std.time.ns_per_us;
+            return std.math.order(cell.exact.v * tick, @as(i128, m.v) * std.time.ns_per_us);
+        },
+        .number => |text| orderCells(CellNumber.of(v) orelse return null, switch (Number.parse(text) orelse return null) {
+            .int => |i| .{ .exact = .{ .v = i, .scale = 0 } },
+            .dec => |d| .{ .exact = .{ .v = d.unscaled, .scale = d.scale } },
+            .float => |f| .{ .float = f },
+        }, in),
     };
 }
 
-/// `unscaled / 10^scale` against `num`, exactly unless `num` is a double.
-fn exactOrder(unscaled: i128, scale: u8, num: Number) std.math.Order {
-    const lit_unscaled: i128, const lit_scale: u8 = switch (num) {
-        .int => |i| .{ i, 0 },
-        .dec => |d| .{ d.unscaled, d.scale },
-        .float => |f| return floatOrder(@as(f64, @floatFromInt(unscaled)) / std.math.pow(f64, 10, @floatFromInt(scale)), f),
-    };
-    const top = @max(scale, lit_scale);
-    const a = @as(i256, unscaled) * @as(i256, expr_ast.pow10(top - scale));
-    const b = @as(i256, lit_unscaled) * @as(i256, expr_ast.pow10(top - lit_scale));
-    return std.math.order(a, b);
-}
-
+/// NaN is above every number, as zpq orders floats.
 fn floatOrder(a: f64, b: f64) std.math.Order {
     if (std.math.isNan(a) or std.math.isNan(b)) {
         return if (std.math.isNan(a) == std.math.isNan(b)) .eq else if (std.math.isNan(a)) .gt else .lt;
@@ -696,19 +682,23 @@ const CellNumber = union(enum) {
 };
 
 /// How two result values of one HAVING comparison order, or null when it is UNKNOWN: either is NULL, or the kinds do
-/// not compare (refused before any row is read, see `checkHaving`). Exact against exact, else as doubles.
-pub fn compareCells(a: scan.AggValue, b: scan.AggValue) ?std.math.Order {
+/// not compare (refused before any row is read, see `checkHaving`). They compare as `compareLiteral` says.
+pub fn compareCells(a: scan.AggValue, b: scan.AggValue, in: ?*const Common) ?std.math.Order {
     if (a == .s or b == .s) return if (a == .s and b == .s) std.mem.order(u8, a.s, b.s) else null;
-    return orderCells(CellNumber.of(a) orelse return null, CellNumber.of(b) orelse return null);
+    return orderCells(CellNumber.of(a) orelse return null, CellNumber.of(b) orelse return null, in);
 }
 
-fn orderCells(x: CellNumber, y: CellNumber) std.math.Order {
-    if (x == .exact and y == .exact) {
-        const num: Number = if (y.exact.scale == 0)
-            .{ .int = y.exact.v }
-        else
-            .{ .dec = .{ .unscaled = y.exact.v, .scale = y.exact.scale } };
-        return exactOrder(x.exact.v, x.exact.scale, num);
+fn orderCells(x: CellNumber, y: CellNumber, in: ?*const Common) std.math.Order {
+    const common: Common = if (in) |c| c.* else .{};
+    if (!common.double) {
+        if (common.float) return floatOrder(@as(f32, @floatCast(x.asF64())), @as(f32, @floatCast(y.asF64())));
+        if (x == .exact and y == .exact) {
+            const top = @max(x.exact.scale, y.exact.scale);
+            return std.math.order(
+                @as(i256, x.exact.v) * @as(i256, expr_ast.pow10(top - x.exact.scale)),
+                @as(i256, y.exact.v) * @as(i256, expr_ast.pow10(top - y.exact.scale)),
+            );
+        }
     }
     return floatOrder(x.asF64(), y.asF64());
 }
@@ -1106,73 +1096,49 @@ fn computeDerived(
     }
 }
 
-/// What a result column holds, for checking HAVING literals against it before any row is read.
-pub const Lane = enum {
-    number,
-    /// A FLOAT, which compares with an exact number in FLOAT.
-    float,
-    string,
-    date,
-    timestamp,
-    boolean,
-    /// A time, or a timestamp in another unit or with a time zone: no typed literal compares with it.
-    other,
+/// What a result column is to HAVING's comparisons.
+fn comparand(t: scan.GroupColType) Comparand {
+    if (t.lane == .string) return .string;
+    if (t.source) |e| return .ofElement(&e);
+    return if (t.lane == .f64 or t.lane == .avg) .double else .exact;
+}
 
-    fn of(t: scan.GroupColType) Lane {
-        if (t.lane == .string) return .string;
-        const src = t.source orelse return .number;
-        if (src.type == .BOOLEAN) return .boolean;
-        if (src.type == .FLOAT) return .float;
-        if (src.type == .INT96) return .other;
-        return switch (src.effectiveLogicalType() orelse return .number) {
-            .DATE => .date,
-            .TIME => .other,
-            .TIMESTAMP => |ts| if (ts.unit == .MICROS and !ts.isAdjustedToUTC) .timestamp else .other,
-            else => .number,
-        };
-    }
-
-    /// The lane of a key, or of the argument MIN and MAX return.
-    pub fn ofExpr(e: expr_ast.Expr) Lane {
-        if (e.isBoolean()) return .boolean;
-        if (e.float32() != .none) return .float;
-        return switch (e.temporal() orelse return .number) {
-            .date => .date,
-            .ts_us => if (e.isUtc()) .other else .timestamp,
-            .ts_ms, .ts_ns => .other,
-        };
-    }
-};
-
-/// Refuse a HAVING leaf whose literal cannot compare with its column: a string against a number or the reverse, a date,
-/// timestamp or boolean against any other type, or a number literal that is none.
-pub fn checkHaving(h: expr_ast.Having, lanes: []const Lane) error{HavingTypeMismatch}!void {
-    switch (h) {
-        .all, .any => |terms| for (terms) |t| try checkHaving(t, lanes),
-        .null_check => {},
-        .cmp => |c| switch (c.literal) {
-            .null => {},
-            .string => if (lanes[c.column] != .string) return error.HavingTypeMismatch,
-            .number => |text| if (lanes[c.column] == .string or Number.parse(text) == null) return error.HavingTypeMismatch,
-            .typed => |text| switch (lanes[c.column]) {
-                .number, .boolean => {},
-                // zpq compares in DOUBLE, so only a number that FLOAT has too compares as it would in FLOAT.
-                .float => switch (Number.parse(text) orelse return error.HavingTypeMismatch) {
-                    .float => {},
-                    .int, .dec => {
-                        const wide = std.fmt.parseFloat(f64, text) catch return error.HavingTypeMismatch;
-                        if (@as(f32, @floatCast(wide)) != wide) return error.HavingTypeMismatch;
-                    },
-                },
-                else => return error.HavingTypeMismatch,
-            },
-            .moment => |m| if (lanes[c.column] != @as(Lane, switch (m.type) {
-                .date => .date,
-                .timestamp => .timestamp,
-                .boolean => .boolean,
-            })) return error.HavingTypeMismatch,
+/// Refuse a HAVING leaf whose sides do not compare: a string against a number, or a date or time against anything but
+/// its own type and unit, the rule of a comparison in WHERE. Also tells each leaf the type it compares in.
+pub fn checkHaving(h: expr_ast.Having, columns: []const Comparand) error{HavingTypeMismatch}!void {
+    const sides: [2]Comparand, const in = switch (h) {
+        .all, .any => |terms| {
+            for (terms) |t| try checkHaving(t, columns);
+            return;
         },
-        .cmp_col => |c| if ((lanes[c.left] == .string) != (lanes[c.right] == .string)) return error.HavingTypeMismatch,
+        .null_check => return,
+        .cmp => |c| .{ .{ columns[c.column], switch (c.literal) {
+            .null => return,
+            .string => .string,
+            .number => |text| if ((Number.parse(text) orelse return error.HavingTypeMismatch) == .float) .double else .exact,
+            .moment => |m| switch (m.type) {
+                .date => .date,
+                .timestamp => {
+                    const common = c.in orelse return error.HavingTypeMismatch;
+                    common.ns_per_tick = switch (columns[c.column]) {
+                        .ts_ms => std.time.ns_per_ms,
+                        .ts_us => std.time.ns_per_us,
+                        .ts_ns => 1,
+                        else => return error.HavingTypeMismatch,
+                    };
+                    return;
+                },
+                // TRUE compares with a BOOLEAN only.
+                .boolean => if (columns[c.column] == .boolean) .boolean else return error.HavingTypeMismatch,
+            },
+        } }, c.in },
+        .cmp_col => |c| .{ .{ columns[c.left], columns[c.right] }, c.in },
+    };
+    if (!sides[0].comparable(sides[1])) return error.HavingTypeMismatch;
+    const common = in orelse return;
+    for (sides, [_]Comparand{ sides[1], sides[0] }) |s, other| {
+        if (s == .float) common.float = true;
+        if (s == .double or (s == .mean and other == .float)) common.double = true;
     }
 }
 
@@ -1383,20 +1349,20 @@ test "HAVING literals compare exactly against integers and DECIMALs, as doubles 
     }.n;
     const O = std.math.Order;
     const dec: scan.AggValue = .{ .dec = .{ .v = 12345, .spec = .{ .precision = 10, .scale = 2 } } }; // 123.45
-    try std.testing.expectEqual(@as(?O, .eq), compareLiteral(dec, lit("123.45")));
-    try std.testing.expectEqual(@as(?O, .eq), compareLiteral(dec, lit("123.4500")));
-    try std.testing.expectEqual(@as(?O, .gt), compareLiteral(dec, lit("123")));
-    try std.testing.expectEqual(@as(?O, .lt), compareLiteral(dec, lit("123.451")));
+    try std.testing.expectEqual(@as(?O, .eq), compareLiteral(dec, lit("123.45"), null));
+    try std.testing.expectEqual(@as(?O, .eq), compareLiteral(dec, lit("123.4500"), null));
+    try std.testing.expectEqual(@as(?O, .gt), compareLiteral(dec, lit("123"), null));
+    try std.testing.expectEqual(@as(?O, .lt), compareLiteral(dec, lit("123.451"), null));
     // Past 2^53 a double cannot tell these apart; the exact comparison can.
     const big: scan.AggValue = .{ .i = (1 << 60) + 1 };
-    try std.testing.expectEqual(@as(?O, .gt), compareLiteral(big, lit("1152921504606846976")));
-    try std.testing.expectEqual(@as(?O, .lt), compareLiteral(.{ .i = 100000 }, lit("100000.5")));
-    try std.testing.expectEqual(@as(?O, .gt), compareLiteral(.{ .f = std.math.nan(f64) }, lit("1e300")));
-    try std.testing.expectEqual(@as(?O, .eq), compareLiteral(.{ .avg = .{ .sum = 7, .count = 2 } }, lit("3.5")));
-    try std.testing.expectEqual(@as(?O, null), compareLiteral(.{ .avg = .{ .sum = null, .count = 0 } }, lit("0")));
-    try std.testing.expectEqual(@as(?O, null), compareLiteral(.null_val, lit("0")));
-    try std.testing.expectEqual(@as(?O, .lt), compareLiteral(.{ .s = "abc" }, .{ .string = "abd" }));
-    try std.testing.expectError(error.HavingTypeMismatch, checkHaving(.{ .cmp = .{ .column = 0, .op = .eq, .literal = .{ .string = "x" } } }, &.{.number}));
+    try std.testing.expectEqual(@as(?O, .gt), compareLiteral(big, lit("1152921504606846976"), null));
+    try std.testing.expectEqual(@as(?O, .lt), compareLiteral(.{ .i = 100000 }, lit("100000.5"), null));
+    try std.testing.expectEqual(@as(?O, .gt), compareLiteral(.{ .f = std.math.nan(f64) }, lit("1e300"), null));
+    try std.testing.expectEqual(@as(?O, .eq), compareLiteral(.{ .avg = .{ .sum = 7, .count = 2 } }, lit("3.5"), null));
+    try std.testing.expectEqual(@as(?O, null), compareLiteral(.{ .avg = .{ .sum = null, .count = 0 } }, lit("0"), null));
+    try std.testing.expectEqual(@as(?O, null), compareLiteral(.null_val, lit("0"), null));
+    try std.testing.expectEqual(@as(?O, .lt), compareLiteral(.{ .s = "abc" }, .{ .string = "abd" }, null));
+    try std.testing.expectError(error.HavingTypeMismatch, checkHaving(.{ .cmp = .{ .column = 0, .op = .eq, .literal = .{ .string = "x" } } }, &.{.exact}));
 }
 
 test "HAVING keeps only TRUE groups before the cut; without GROUP BY it may leave no row" {
@@ -1546,16 +1512,16 @@ test "an avg_state pair compares exactly, to the digit, past what a double holds
             .spec = .{ .precision = 38, .scale = 0 },
         } };
         const want: std.math.Order = if (mean == exact) .eq else .gt;
-        try std.testing.expectEqual(@as(?std.math.Order, want), compareLiteral(value, .{ .number = "9007199254740992" }));
-        try std.testing.expectEqual(@as(?std.math.Order, want), compareCells(value, .{ .dec = .{ .v = exact, .spec = .{ .precision = 38, .scale = 0 } } }));
+        try std.testing.expectEqual(@as(?std.math.Order, want), compareLiteral(value, .{ .number = "9007199254740992" }, null));
+        try std.testing.expectEqual(@as(?std.math.Order, want), compareCells(value, .{ .dec = .{ .v = exact, .spec = .{ .precision = 38, .scale = 0 } } }, null));
     }
     // No values is no mean, so UNKNOWN.
     const none: scan.AggValue = .{ .avg_dec = .{ .sum = null, .count = 0, .mean = null, .spec = .{ .precision = 38, .scale = 0 } } };
-    try std.testing.expectEqual(@as(?std.math.Order, null), compareLiteral(none, .{ .number = "0" }));
+    try std.testing.expectEqual(@as(?std.math.Order, null), compareLiteral(none, .{ .number = "0" }, null));
     // At the scale avg answers (DECIMAL(22, 6) for a DECIMAL(18, 2) argument), not the argument's.
     const cents: scan.AggValue = .{ .avg_dec = .{ .sum = 203, .count = 2, .mean = 1_015_000, .spec = .{ .precision = 18, .scale = 2 } } };
-    try std.testing.expectEqual(@as(?std.math.Order, .eq), compareLiteral(cents, .{ .number = "1.015" }));
-    try std.testing.expectEqual(@as(?std.math.Order, .gt), compareLiteral(cents, .{ .number = "1.01" }));
+    try std.testing.expectEqual(@as(?std.math.Order, .eq), compareLiteral(cents, .{ .number = "1.015" }, null));
+    try std.testing.expectEqual(@as(?std.math.Order, .gt), compareLiteral(cents, .{ .number = "1.01" }, null));
 }
 
 fn threeColumnOutput(gpa: std.mem.Allocator, keys: []const []const u8, a: []const scan.AggValue, b: []const scan.AggValue) !scan.AggOutput {
@@ -1675,6 +1641,44 @@ test "HAVING reads its columns first: a group it drops is never evaluated" {
     try std.testing.expectError(error.IntegerOverflowMul, without.finish(gpa, &all, &col_types));
 }
 
+test "HAVING compares in the type that DuckDB gives the two sides" {
+    const f: scan.AggValue = .{ .f = @as(f32, 0.1) };
+    const cents = struct {
+        fn of(v: i128) scan.AggValue {
+            return .{ .dec = .{ .v = v, .spec = .{ .precision = 4, .scale = 1 } } };
+        }
+    }.of;
+    var in: Common = .{};
+    const tenth: expr_ast.Having = .{ .cmp = .{ .column = 0, .op = .eq, .literal = .{ .number = "0.1" }, .in = &in } };
+    try checkHaving(tenth, &.{.float});
+    try std.testing.expectEqual(Common{ .float = true }, in);
+    try std.testing.expectEqual(@as(?std.math.Order, .eq), compareLiteral(f, .{ .number = "0.1" }, &in));
+    // A DOUBLE anywhere in a list makes the whole list one of DOUBLEs.
+    const five: expr_ast.Having = .{ .cmp = .{ .column = 0, .op = .eq, .literal = .{ .number = "5e0" }, .in = &in } };
+    try checkHaving(.{ .any = &.{ tenth, five } }, &.{.float});
+    try std.testing.expectEqual(@as(?std.math.Order, .gt), compareLiteral(f, .{ .number = "0.1" }, &in));
+    // Two results: a FLOAT and a DECIMAL in FLOAT, but a DECIMAL that is an AVG in DOUBLE.
+    for ([_]struct { Comparand, std.math.Order }{ .{ .exact, .eq }, .{ .mean, .gt } }) |c| {
+        var two: Common = .{};
+        const having: expr_ast.Having = .{ .cmp_col = .{ .left = 0, .op = .eq, .right = 1, .in = &two } };
+        try checkHaving(having, &.{ .float, c[0] });
+        try std.testing.expectEqual(@as(?std.math.Order, c[1]), compareCells(f, cents(1), &two));
+    }
+    // A TIMESTAMP constant compares with any unit of one; a number with none, nor one unit with another.
+    for ([_]struct { Comparand, i128 }{ .{ .ts_ms, 5 }, .{ .ts_us, 5_000 }, .{ .ts_ns, 5_000_000 } }) |c| {
+        var one: Common = .{};
+        const at: expr_ast.HavingLiteral = .{ .moment = .{ .type = .timestamp, .v = 5_000 } };
+        try checkHaving(.{ .cmp = .{ .column = 0, .op = .eq, .literal = at, .in = &one } }, &.{c[0]});
+        try std.testing.expectEqual(@as(?std.math.Order, .eq), compareLiteral(.{ .i = c[1] }, at, &one));
+        try std.testing.expectEqual(@as(?std.math.Order, .gt), compareLiteral(.{ .i = c[1] + 1 }, at, &one));
+        try std.testing.expectError(error.HavingTypeMismatch, checkHaving(tenth, &.{c[0]}));
+    }
+    const units: expr_ast.Having = .{ .cmp_col = .{ .left = 0, .op = .eq, .right = 1, .in = &in } };
+    for ([_][2]Comparand{ .{ .date, .ts_us }, .{ .ts_ms, .ts_us }, .{ .time_ms, .time_us }, .{ .ts_us, .exact }, .{ .double, .time_us } }) |sides|
+        try std.testing.expectError(error.HavingTypeMismatch, checkHaving(units, &sides));
+    try checkHaving(units, &.{ .ts_ms, .ts_ms });
+}
+
 test "HAVING compares two result columns, and a derived column against a literal" {
     const gpa = std.testing.allocator;
     var out = try threeColumnOutput(gpa, &.{ "a", "b", "c", "d" }, &.{ dec2(1050), dec2(300), .null_val, dec2(900) }, &.{ .{ .i = 4 }, .{ .i = 0 }, .{ .i = 5 }, .{ .i = 100 } });
@@ -1696,11 +1700,11 @@ test "HAVING compares two result columns, and a derived column against a literal
     try std.testing.expectEqual(@as(usize, 2), out.group_rows.?.len);
     try std.testing.expectEqualStrings("a", out.group_rows.?[0][0].s);
     try std.testing.expectEqualStrings("b", out.group_rows.?[1][0].s);
-    try std.testing.expectError(error.HavingTypeMismatch, checkHaving(.{ .cmp_col = .{ .left = 0, .op = .eq, .right = 1 } }, &.{ .string, .number }));
-    try std.testing.expectEqual(@as(?std.math.Order, .gt), compareCells(dec2(1050), .{ .i = 10 }));
-    try std.testing.expectEqual(@as(?std.math.Order, .eq), compareCells(dec2(1000), .{ .f = 10 }));
-    try std.testing.expectEqual(@as(?std.math.Order, null), compareCells(.null_val, .{ .i = 1 }));
-    try std.testing.expectEqual(@as(?std.math.Order, .lt), compareCells(.{ .s = "a" }, .{ .s = "b" }));
+    try std.testing.expectError(error.HavingTypeMismatch, checkHaving(.{ .cmp_col = .{ .left = 0, .op = .eq, .right = 1 } }, &.{ .string, .exact }));
+    try std.testing.expectEqual(@as(?std.math.Order, .gt), compareCells(dec2(1050), .{ .i = 10 }, null));
+    try std.testing.expectEqual(@as(?std.math.Order, .eq), compareCells(dec2(1000), .{ .f = 10 }, null));
+    try std.testing.expectEqual(@as(?std.math.Order, null), compareCells(.null_val, .{ .i = 1 }, null));
+    try std.testing.expectEqual(@as(?std.math.Order, .lt), compareCells(.{ .s = "a" }, .{ .s = "b" }, null));
 }
 
 fn evalPostInts(

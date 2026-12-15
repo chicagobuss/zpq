@@ -620,8 +620,7 @@ pub const Lower = struct {
         if (minus) child = child.u.unary.operand orelse return null;
         if (child.kind != c.LP_EXPR_LITERAL_FLOAT or !std.ascii.eqlIgnoreCase(type_text, "DOUBLE")) return null;
         const token = std.mem.span(child.u.literal.value);
-        // A cast that the query's author wrote keeps the plan it has.
-        if (std.mem.indexOfAny(u8, token, "eE") == null or sql_values.written.len == 0) return null;
+        if (std.mem.indexOfAny(u8, token, "eE") == null) return null;
         return .{ .double = try std.fmt.allocPrint(self.arena, "{s}{s}", .{ if (minus) "-" else "", token }) };
     }
 
@@ -706,12 +705,7 @@ pub const Lower = struct {
             error.BadValue, error.OutOfMemory => |e| return e,
         };
         return switch (value) {
-            .int => |i| blk: {
-                const text = try std.fmt.allocPrint(self.arena, "{d}", .{i.v});
-                break :blk if (std.math.cast(i64, i.v) != null) .{ .sql_int = text } else .{ .sql_number = text };
-            },
-            // As a DECIMAL it compares with numbers only, as a column of its type does: a bare 5 is also a DATE's day.
-            .typed_int => |i| .{ .sql_typed = try std.fmt.allocPrint(self.arena, "DECIMAL '{d}'", .{i.v}) },
+            inline .int, .typed_int => |i| sqlIntOrNumber(try std.fmt.allocPrint(self.arena, "{d}", .{i.v})),
             .dec => |d| .{ .sql_number = try d.format(self.arena) },
             .typed_dec => |d| blk: {
                 const text = try d.v.format(self.arena);
@@ -727,7 +721,7 @@ pub const Lower = struct {
                 "TIMESTAMP '{s}'",
                 .{try lits.formatTimestamp(self.arena, m)},
             ) },
-            .double => |text| .{ .sql_typed = try std.fmt.allocPrint(self.arena, "DOUBLE {s}", .{text}) },
+            .double => |text| .{ .sql_number = text },
             .boolean => |b| .{ .sql_bool = b },
             .text => |s| .{ .sql_string = try std.fmt.allocPrint(
                 self.arena,
@@ -842,11 +836,11 @@ pub const Lower = struct {
                 };
                 // A constant side folds as it always has, refusing what DuckDB refuses (`i > 2147483647 + 1`); a column
                 // against it keeps the leaf whose statistics prune.
-                if (!(try readsColumn(right))) if (try self.literalOrNull(right)) |value| if (!beyondExactDouble(value)) {
+                if (!(try readsColumn(right))) if (try self.literalOrNull(right)) |value| {
                     if (try self.leafOperand(left)) |column|
                         break :blk .{ .comparison = .{ .operand = column, .op = op, .value = value } };
                 };
-                if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| if (!beyondExactDouble(value)) {
+                if (!(try readsColumn(left))) if (try self.literalOrNull(left)) |value| {
                     if (right.kind == c.LP_EXPR_COLUMN_REF) {
                         const reversed: filter.Operator = switch (op) {
                             .Eq, .NotEq => op,
@@ -885,11 +879,10 @@ pub const Lower = struct {
                 const values = try self.arena.alloc(syntax.Literal, @intCast(list.values.count));
                 for (values, 0..) |*out, i| {
                     const member = list.values.items[i] orelse return error.BadValue;
-                    const lit = try self.literalOrNull(member);
-                    if (lit == null or beyondExactDouble(lit.?))
+                    out.* = try self.literalOrNull(member) orelse
                         break :blk try self.comparisons(x, list.values, not, depth);
-                    out.* = lit.?;
                 }
+                try self.inOneType(values);
                 break :blk .{ .in_list = .{ .operand = column, .values = values, .negate = not } };
             },
             c.LP_EXPR_BETWEEN => blk: {
@@ -901,22 +894,25 @@ pub const Lower = struct {
                 // Computed operands need expression bounds too. Division, for instance, is no filter literal.
                 const low = if (column != null) try self.literalOrNull(low_node) else null;
                 const high = if (column != null) try self.literalOrNull(high_node) else null;
-                if (low == null or high == null or beyondExactDouble(low.?) or beyondExactDouble(high.?)) {
+                if (low == null or high == null) {
                     // `x >= low AND x <= high`, or for NOT the other way round.
                     const sides = try self.arena.alloc(syntax.Expr, 3);
                     sides[0] = try self.side(x, depth + 1);
                     sides[1] = try self.side(low_node, depth + 1);
                     sides[2] = try self.side(high_node, depth + 1);
+                    try self.sidesInOneType(&.{ low_node, high_node }, sides[1..]);
                     const not = b.is_not != 0;
                     const terms = try self.arena.alloc(syntax.Predicate, 2);
                     terms[0] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Lt else .GtEq, .right = &sides[1] } };
                     terms[1] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Gt else .LtEq, .right = &sides[2] } };
                     break :blk if (not) .{ .or_ = terms } else .{ .and_ = terms };
                 }
+                var bounds = [_]syntax.Literal{ low.?, high.? };
+                try self.inOneType(&bounds);
                 break :blk .{ .between = .{
                     .operand = column.?,
-                    .low = low.?,
-                    .high = high.?,
+                    .low = bounds[0],
+                    .high = bounds[1],
                     .negate = b.is_not != 0,
                 } };
             },
@@ -924,17 +920,43 @@ pub const Lower = struct {
         };
     }
 
-    /// Whether `lit` is a float literal with an exponent of 2^53 or more: a 64-bit column's comparison with it is not
-    /// the exact one a leaf makes, as the column converts to DOUBLE and rounds there, so DuckDB's answer is the
-    /// expression's (`filter/parser.zig integerLiteral` refuses it).
-    fn beyondExactDouble(lit: syntax.Literal) bool {
-        const value = switch (lit) {
-            .sql_number => |s| s,
-            else => return false,
+    /// The members of one IN list, or the bounds of one BETWEEN, compare in one type in DuckDB: a DOUBLE among them
+    /// makes DOUBLEs of the other numbers (`f IN (0.1, 5e0)` finds no FLOAT 0.1).
+    fn inOneType(self: *Lower, values: []syntax.Literal) error{OutOfMemory}!void {
+        for (values) |v| {
+            if (filters.isDoubleNumber(numberOf(v) orelse continue)) break;
+        } else return;
+        for (values) |*v| {
+            const text = numberOf(v.*) orelse continue;
+            v.* = .{ .sql_number = try self.doubled(text) };
+        }
+    }
+
+    /// `inOneType` of the `members` that are bound as the expressions `sides`.
+    fn sidesInOneType(self: *Lower, members: []const [*c]c.LpNode, sides: []syntax.Expr) error{OutOfMemory}!void {
+        const values = try self.arena.alloc(syntax.Literal, members.len);
+        for (members, values) |m, *v| v.* = (self.literalOrNull(m) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else null) orelse .sql_null;
+        for (values) |v| {
+            if (filters.isDoubleNumber(numberOf(v) orelse continue)) break;
+        } else return;
+        for (values, sides) |v, *s| {
+            const text = numberOf(v) orelse continue;
+            s.* = try filters.numberExpr(self.arena, try self.doubled(text));
+        }
+    }
+
+    fn numberOf(v: syntax.Literal) ?[]const u8 {
+        return switch (v) {
+            .sql_int, .sql_number => |s| s,
+            .sql_typed => |s| if (filters.typedLiteral(s)) |t| (if (t.kind == .decimal) t.text else null) else null,
+            else => null,
         };
-        if (std.mem.indexOfAny(u8, value, "eE") == null) return false;
-        const d = std.fmt.parseFloat(f64, value) catch return false;
-        return std.math.isFinite(d) and @abs(d) >= 9007199254740992.0;
+    }
+
+    /// The number `text` as the DOUBLE constant of its value.
+    fn doubled(self: *Lower, text: []const u8) error{OutOfMemory}![]const u8 {
+        return if (filters.isDoubleNumber(text)) text else std.fmt.allocPrint(self.arena, "{s}e0", .{text});
     }
 
     /// `x IN (m, ...)` as comparisons where a set lookup cannot apply: an OR of `x = m`,
@@ -944,8 +966,10 @@ pub const Lower = struct {
         const sides = try self.arena.alloc(syntax.Expr, 1 + n);
         sides[0] = try self.side(x, depth + 1);
         const terms = try self.arena.alloc(syntax.Predicate, n);
+        for (sides[1..], 0..) |*member, i|
+            member.* = try self.side(members.items[i] orelse return error.BadValue, depth + 1);
+        try self.sidesInOneType(members.items[0..n], sides[1..]);
         for (terms, 0..) |*term, i| {
-            sides[1 + i] = try self.side(members.items[i] orelse return error.BadValue, depth + 1);
             term.* = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .NotEq else .Eq, .right = &sides[1 + i] } };
         }
         return if (not) .{ .and_ = terms } else .{ .or_ = terms };

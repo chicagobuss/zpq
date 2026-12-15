@@ -20,6 +20,7 @@ const ast = @import("ast.zig");
 const syntax = @import("../expr/syntax.zig");
 const in_set = @import("in_set.zig");
 const schema = @import("../schema.zig");
+const expr_ast = @import("../expr/ast.zig");
 const metadata = @import("../parquet/metadata.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const diag_mod = @import("../diag.zig");
@@ -107,7 +108,6 @@ fn intoError(err: @import("../expr/parser.zig").Error) Error {
 /// times in the same unit. The sides hang one level below the group this predicate, `depth` bind levels deep, is in.
 fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator, right: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Filter {
     const expr_parser = @import("../expr/parser.zig");
-    const expr_ast = @import("../expr/ast.zig");
     const sides = try arena.alloc(expr_ast.Expr, 2);
     const level = Limits.groupLevel(depth) + 1;
     sides[0] = expr_parser.bindSyntaxIn(arena, left, file, diag, level) catch |err| return intoError(err);
@@ -127,7 +127,7 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
             side.call.args[0].* == .literal and sides[1 - i].temporal() == .ts_us and !sides[1 - i].isUtc())
             side.* = expr_parser.asTimestamp(arena, file, side.*) catch |err| return intoError(err);
     }
-    if (!std.meta.eql(sides[0].temporal(), sides[1].temporal()))
+    if (!expr_ast.Comparand.of(file, sides[0]).comparable(.of(file, sides[1])))
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
 }
@@ -759,8 +759,8 @@ pub fn bindInSet(
     return set;
 }
 
-/// What the binder's constant leaves always answer for a present row: true for `exactLeaf`'s `<= maxInt` and
-/// `buildUnsignedLeaf`'s `>= 0`, false for `> maxInt` and `< 0`; null for any other leaf.
+/// What the binder's constant leaves always answer for a present row: true for `exactLeaf`'s `<= maxInt`,
+/// `buildUnsignedLeaf`'s `>= 0` and `floatLeaf`'s `>= -inf`, false for their negations; null for any other leaf.
 fn constantLeaf(comptime T: type, leaf: ast.Leaf(T)) ?bool {
     switch (@typeInfo(T)) {
         .int => |info| if (info.signedness == .unsigned) {
@@ -775,6 +775,14 @@ fn constantLeaf(comptime T: type, leaf: ast.Leaf(T)) ?bool {
             return switch (leaf.op) {
                 .LtEq => true,
                 .Gt => false,
+                else => null,
+            };
+        },
+        .float => {
+            if (leaf.value != -std.math.inf(T)) return null;
+            return switch (leaf.op) {
+                .GtEq => true,
+                .Lt => false,
                 else => null,
             };
         },
@@ -1427,7 +1435,7 @@ fn buildLeafFilter(col_idx: usize, op: ast.Operator, val_str: []const u8, parque
     return switch (parquet_type) {
         .INT32 => .{ .int32 = try integerLeaf(i32, col_idx, op, val_str) },
         .INT64 => .{ .int64 = try integerLeaf(i64, col_idx, op, val_str) },
-        .FLOAT => .{ .float = try floatLeaf(col_idx, op, val_str) },
+        .FLOAT => .{ .float = try floatLeaf(col_idx, op, val_str, false) },
         .DOUBLE => .{ .double = .{
             .col_idx = col_idx,
             .op = op,
@@ -1455,30 +1463,41 @@ fn buildLeafFilter(col_idx: usize, op: ast.Operator, val_str: []const u8, parque
     };
 }
 
-/// A FLOAT literal binds as the f32 it rounds to, the cast SQL makes of it, unless it is finite and past f32's range.
-/// Rounded, it became an infinity: `f > 3.5e38` missed a stored +inf and `f = 3.5e38` matched it. Such a literal lies
-/// strictly between every finite f32 and the infinity on its side, so each comparison with it is one with a bound
-/// f32 has: past the top, `f < v` is `f <= floatMax` and `f > v` is `f > floatMax` (+inf and NaN, above every
-/// number); `=` matches nothing (`f < -inf`) and `!=` every present row (`f >= -inf`). Each negates into its
-/// complement, so NOT stays exact.
-fn floatLeaf(col_idx: usize, op: ast.Operator, val_str: []const u8) Error!ast.Leaf(f32) {
+/// Whether SQL reads a number as a DOUBLE: one with an exponent, or with a point and more digits than a DECIMAL has.
+/// Any other is an integer or DECIMAL. Digits alone past an integer's range are a DOUBLE too, which no column type can
+/// tell from the exact number: it is past them all.
+pub fn isDoubleNumber(text: []const u8) bool {
+    var digits: usize = 0;
+    var point = false;
+    for (text) |ch| switch (ch) {
+        '0'...'9' => digits += 1,
+        '.' => point = true,
+        'e', 'E' => return digits > 0,
+        '+', '-', '_' => {},
+        else => return false,
+    };
+    return point and digits > 38;
+}
+
+/// The leaf of a FLOAT column against a number, which compares as the FLOAT it rounds to. A SQL DOUBLE (`double`)
+/// compares as it is, so one that no FLOAT equals lies strictly between two neighbours, and each comparison with it is
+/// one with a neighbour: `f < v` is `f <= below`, `f > v` is `f >= above`, `=` matches nothing (`f < -inf`) and `!=`
+/// every present row (`f >= -inf`). So does a number past FLOAT's range, which rounding would make an infinity. Each
+/// negates into its complement, so NOT stays exact.
+fn floatLeaf(col_idx: usize, op: ast.Operator, val_str: []const u8, double: bool) Error!ast.Leaf(f32) {
     const rounded = std.fmt.parseFloat(f32, val_str) catch return error.BadValue;
     const wide = std.fmt.parseFloat(f64, val_str) catch return error.BadValue;
-    if (!std.math.isInf(rounded) or std.math.isInf(wide)) return .{ .col_idx = col_idx, .op = op, .value = rounded };
-    const top = std.math.floatMax(f32);
     const inf = std.math.inf(f32);
-    const bound: struct { op: ast.Operator, value: f32 } = if (wide > 0) switch (op) {
-        .Eq => .{ .op = .Lt, .value = -inf },
-        .NotEq => .{ .op = .GtEq, .value = -inf },
-        .Lt, .LtEq => .{ .op = .LtEq, .value = top },
-        .Gt, .GtEq => .{ .op = .Gt, .value = top },
-    } else switch (op) {
-        .Eq => .{ .op = .Lt, .value = -inf },
-        .NotEq => .{ .op = .GtEq, .value = -inf },
-        .Lt, .LtEq => .{ .op = .Lt, .value = -top },
-        .Gt, .GtEq => .{ .op = .GtEq, .value = -top },
+    const past = std.math.isInf(rounded) and !std.math.isInf(wide);
+    if (rounded == wide or std.math.isNan(wide) or !(past or double))
+        return .{ .col_idx = col_idx, .op = op, .value = rounded };
+    const below = if (rounded < wide) rounded else std.math.nextAfter(f32, rounded, -inf);
+    return switch (op) {
+        .Eq => .{ .col_idx = col_idx, .op = .Lt, .value = -inf },
+        .NotEq => .{ .col_idx = col_idx, .op = .GtEq, .value = -inf },
+        .Lt, .LtEq => .{ .col_idx = col_idx, .op = .LtEq, .value = below },
+        .Gt, .GtEq => .{ .col_idx = col_idx, .op = .GtEq, .value = std.math.nextAfter(f32, below, inf) },
     };
-    return .{ .col_idx = col_idx, .op = bound.op, .value = bound.value };
 }
 
 /// Strip one matching pair of surrounding quotes from a string literal so
@@ -1538,6 +1557,33 @@ fn refuseStringLiteral(diag: ?*Diag, col: []const u8, kind: enum { number, boole
     return error.TypeMismatch;
 }
 
+fn refuseTimeAgainstNumber(diag: ?*Diag, col: []const u8, kind: expr_ast.Comparand) Error {
+    var what = diag_mod.Text.of(kind.name());
+    what.append(" compared with a number");
+    Diag.set(diag, col, .{ .type_mismatch = .{ .what = what, .hint = expr_ast.Comparand.hint } });
+    return error.TypeMismatch;
+}
+
+/// Whether a column's values may round on the way to DOUBLE, where DuckDB compares them with the DOUBLE `number`: an
+/// exact comparison with it would answer otherwise, so the expression's is the one to make. A 64-bit integer rounds
+/// past 2^53, which only a number as large can tell.
+fn roundsAsDouble(elem: *const schema.SchemaElement, number: f64) bool {
+    if (decimal_mod.kindFromSchema(elem)) |k| return k.precision > 15;
+    // A BOOLEAN's leaf takes only TRUE and FALSE.
+    if (elem.type == .BOOLEAN) return true;
+    if (elem.type != .INT64 and elem.type != .INT32) return false;
+    return std.math.isFinite(number) and @abs(number) >= 9007199254740992.0;
+}
+
+/// The constant that `text`, a number behind its sign, is in an expression.
+pub fn numberExpr(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!syntax.Expr {
+    const minus = text[0] == '-';
+    const value = try arena.create(syntax.Expr);
+    const digits = text[@intFromBool(minus or text[0] == '+')..];
+    value.* = .{ .number = .{ .token = digits, .floating = std.mem.indexOfAny(u8, digits, ".eE") != null } };
+    return if (minus) .{ .negate = value } else value.*;
+}
+
 /// Bind a structured comparison leaf using the literal's syntax tag rather than re-reading its spelling:
 /// raw `--filter` tokens (`.flag`) preserve unquoted-word text semantics; SQL numbers/booleans against VARCHAR either
 /// cast whole INT64 equalities to `CAST(col AS BIGINT)` or refuse with `TypeMismatch`.
@@ -1553,13 +1599,34 @@ fn bindSyntaxComparison(
 ) Error!ast.Filter {
     if (isNullSyntaxLiteral(lit)) return unknown;
     const is_str = !operand.make_date and isStringColumn(&operand.elem);
-    if (lit == .sql_typed) if (std.mem.cutPrefix(u8, lit.sql_typed, "DOUBLE ")) |number| {
-        if (operand.elem.type == .DOUBLE) return buildOperandComparison(arena, file, operand, op, number, diag);
-        // Any other column converts to DOUBLE, and may round there.
-        const minus = number[0] == '-';
-        const value: syntax.Expr = .{ .number = .{ .token = number[@intFromBool(minus)..], .floating = true } };
-        return bindExprCompare(arena, .{ .column = col_name }, op, if (minus) .{ .negate = &value } else value, file, diag, depth);
-    };
+    const kind: expr_ast.Comparand = if (operand.make_date) .date else .ofElement(&operand.elem);
+    // A number means nothing as a date, quoted or not. `--filter` alone takes one, as the column's ticks.
+    if (kind.isTime() and lit == .sql_string) {
+        if (std.fmt.parseInt(i128, stripStringQuotes(lit.sql_string), 10)) |_| return error.BadValue else |_| {}
+    }
+    if (!is_str and (lit == .sql_int or lit == .sql_number)) {
+        const text = lit.text();
+        const double = isDoubleNumber(text);
+        if (kind.isTime()) return refuseTimeAgainstNumber(diag, operand.elem.name, kind);
+        if (operand.elem.type == .FLOAT)
+            return markStored(.{ .float = try floatLeaf(operand.col_idx, op, text, double) });
+        const d = std.fmt.parseFloat(f64, text) catch return error.BadValue;
+        // FLOAT16 reads as FLOAT, in the DOUBLE lane.
+        if (kind == .float) return .{ .double = .{
+            .col_idx = operand.col_idx,
+            .op = op,
+            .value = if (double) d else std.fmt.parseFloat(f32, text) catch return error.BadValue,
+        } };
+        if (double) {
+            if (roundsAsDouble(&operand.elem, d)) {
+                const value = try numberExpr(arena, text);
+                return bindExprCompare(arena, .{ .column = col_name }, op, value, file, diag, depth);
+            }
+            // The digits that the DOUBLE has, not those written past them.
+            const shortest = if (std.math.isFinite(d)) try std.fmt.allocPrint(arena, "{e}", .{d}) else text;
+            return buildOperandComparison(arena, file, operand, op, shortest, diag);
+        }
+    }
     return switch (lit) {
         .flag => |s| if (s.len == 0) error.BadValue else buildOperandComparison(arena, file, operand, op, s, diag),
         .sql_string, .sql_typed => |s| if (s.len == 0)

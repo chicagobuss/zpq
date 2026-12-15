@@ -95,15 +95,28 @@
 
 - **UNION ALL combines a column whose two files spell its type differently.** A file with the old ConvertedType annotation (`TIMESTAMP_MICROS`, `UINT_32`, `JSON`, ...) beside one with the matching LogicalType was refused as `SetOperationTypes`; the two now count as one type, and the output keeps the first branch's annotation. Annotations that differ in meaning stay refused: a UTC-adjusted TIMESTAMP or TIME beside a local one, a DATE beside an integer, text beside JSON.
 
+- **A date or time no longer compares with a number, nor with another unit, where DuckDB refuses it or zpq compared stored counts.** These queries answered, by the count of days, milliseconds or microseconds that the file stores, and are now refused with a message that says what to write:
+
+  - A DATE, TIMESTAMP or TIME against a number, in `WHERE`, `CASE`, `IN`, `BETWEEN` or `HAVING` (`ts > 5`, `max(dt) >= 19782`), and `ts > '5'`: write the date (`ts > TIMESTAMP '2024-01-31 12:00:00'`, `dt > DATE '2024-01-31'`, `t > '12:00:00'`), or make the column a number: `epoch_us(ts) > 5`, or `epoch_ns(ts)` for the nanoseconds of an INT96 column.
+  - A TIME column against a number column (`t > i`), as a DATE and a TIMESTAMP already were.
+  - In `HAVING`, a date or time result against a number result (`max(ts) > max(i)`, `avg(t) = max(t)`): compare `max(epoch_us(ts))`.
+  - In `HAVING`, two results of different types or units: a DATE and a TIMESTAMP, or a TIMESTAMP in milliseconds and one in microseconds. `WHERE` already refused the columns. Cast one: `max(CAST(dt AS TIMESTAMP)) = max(ts)`.
+
+  `--filter` still reads a whole number against a date or time column as its stored count.
+
 **Queries that now answer:**
 
 - **A subquery can stand for a value:** `WHERE x > (SELECT avg(y) FROM 'f.parquet')`, also in `HAVING`, `SELECT`, `CASE`, `BETWEEN` and an `IN` list. It may read the query's `WITH` tables. No row gives NULL, and more than one is refused (`SubqueryRows`). A subquery that reads a column of the query around it is refused by name, and so is a value zpq cannot compare yet: a FLOAT, a TIME, a timestamp with a time zone or nanoseconds, NaN or an infinity. TPC-H queries 11 and 15 and TPC-DS queries 24 and 44 now run.
 
-- **A constant cast to its type works in a comparison:** `WHERE b > CAST(5 AS BIGINT)`, `s = CAST('a' AS VARCHAR)`, `flag = CAST(TRUE AS BOOLEAN)`. `HAVING` takes such constants too, a DATE, TIMESTAMP or BOOLEAN among them. So do a constant quotient (`n > 7 / 2`) and, in `HAVING`, constant arithmetic and `BETWEEN` two results (`sum(n) BETWEEN 1 AND count(*)`).
+- **A constant cast to its type works in a comparison:** `WHERE b > CAST(5 AS BIGINT)`, `s = CAST('a' AS VARCHAR)`, `flag = CAST(TRUE AS BOOLEAN)`. `HAVING` takes such constants too, a DATE, TIMESTAMP or BOOLEAN among them, and compares a TIMESTAMP with a result of any timestamp unit. So do a constant quotient (`n > 7 / 2`) and, in `HAVING`, constant arithmetic and `BETWEEN` two results (`sum(n) BETWEEN 1 AND count(*)`).
 
 **Wrong answers fixed:**
 
 - A join on two UBIGINT columns with a `GROUP BY` on the key printed keys past the BIGINT maximum as negative numbers.
+- A FLOAT compared with a number now compares as DuckDB does, in `WHERE` and `HAVING`. With a DOUBLE constant (one with an exponent) it compares in DOUBLE: over a FLOAT 0.1, `f > 1e-1` found no row and `f = 1e-1` found one; it is the other way round. With an integer or DECIMAL, `HAVING` compares in FLOAT, as `WHERE` did: `max(f) = 0.1` and `max(f) = max(i)` dropped groups that are equal. `--filter` still rounds every number to FLOAT.
+- An `IN` list or a `BETWEEN` that mixes a DOUBLE constant with other numbers compares in DOUBLE, as in DuckDB: `f IN (0.1, 5e0)` found a FLOAT 0.1.
+- `HAVING` dropped groups where a DOUBLE result met a DECIMAL past 2^53, or a DECIMAL result a DOUBLE past 2^53 (`max(d) = 9007199254740993.000000`).
+- A constant with a decimal point and more than 38 digits is a DOUBLE in a comparison with a DECIMAL or integer column, as in DuckDB. It was compared digit by digit.
 
 ## 0.6.4 — 2026-12-13
 

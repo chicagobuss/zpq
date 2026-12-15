@@ -10,7 +10,7 @@
     {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}}
   ]},
   "cases": [
-    {"id": "int96-dict:range", "fixture": "parts", "axes": "paths", "sql": "SELECT count(*) AS n FROM '{path}' WHERE t >= 86399999999999 AND t < 86400000000002", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE ns >= 86399999999999 AND ns < 86400000000002"}},
+    {"id": "int96-dict:range", "fixture": "parts", "axes": "paths", "sql": "SELECT count(*) AS n FROM '{path}' WHERE t >= '1970-01-01 23:59:59.999999999' AND t < '1970-01-02 00:00:00.000000002'", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE ns >= 86399999999999 AND ns < 86400000000002"}},
     {"id": "int96-dict:groups", "fixture": "parts", "axes": "paths", "sql": "SELECT t, count(*) AS n FROM '{path}' GROUP BY t ORDER BY n DESC, t LIMIT 8", "oracle": {"compare": "ordered", "sql": "SELECT ns AS t, count(*) AS n FROM '{path}' GROUP BY ns ORDER BY n DESC, ns LIMIT 8"}},
     {"id": "int96-dict:parts-distinct", "fixture": "parts", "axes": "paths", "sql": "SELECT count(DISTINCT t) AS d FROM '{path}'", "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT ns) AS d FROM '{path}'"}},
     {"id": "int96-dict:parts-distinct-grouped", "fixture": "parts", "axes": "paths", "sql": "SELECT ns % 3 AS k, count(DISTINCT t) AS d FROM '{path}' GROUP BY k ORDER BY k", "oracle": {"compare": "ordered", "sql": "SELECT ns % 3 AS k, count(DISTINCT ns) AS d FROM '{path}' GROUP BY k ORDER BY k"}},

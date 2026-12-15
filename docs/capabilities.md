@@ -24,8 +24,11 @@ not rounded to it. In SQL a literal may be typed and a constant folded: `DATE '1
 from zero, as in DuckDB), `DATE '1998-12-01' - INTERVAL '90' DAY` (DuckDB adds an interval to a DATE as a TIMESTAMP,
 the months first with the day clamped to the month's length), `.06 - 0.01`, `24 + 1`. Leading-dot (`.5`, `1.`),
 exponent (`1e2`, `1e-2`), and digit-separator (`1_000`, `1_000.5`) numeric literals are accepted in SELECT, WHERE
-(including integer comparisons, `IN`, and `BETWEEN`), window `ORDER BY`, and `--select`/`--aggregate` fragments. A typed literal compares with a
-column of its own kind: DATE and TIMESTAMP with DATE and TIMESTAMP columns (a TIMESTAMP against a DATE keeps its time of
+(including integer comparisons, `IN`, and `BETWEEN`), window `ORDER BY`, and `--select`/`--aggregate` fragments. A number with an exponent, or
+with a point and more than 38 digits, is a DOUBLE, as in DuckDB; any other is an integer or a DECIMAL. A FLOAT column
+compares with a DOUBLE as it is (`f = 1e-1` finds no FLOAT 0.1) and with any other number in FLOAT (`f = 0.1` finds it);
+one DOUBLE in an `IN` list or a `BETWEEN` makes the whole of it DOUBLE. `--filter` rounds every number to FLOAT there.
+A typed literal compares with a column of its own kind: DATE and TIMESTAMP with DATE and TIMESTAMP columns (a TIMESTAMP against a DATE keeps its time of
 day, as DuckDB compares them as TIMESTAMPs), DECIMAL with a numeric column. Against any other column it is refused
 (`TypedLiteralColumn`), as is an INTERVAL anywhere but added to or subtracted from a DATE or TIMESTAMP literal, a
 fraction of a whole-number unit, a cast to another type, and `/` or `%` in a constant. Constants keep DuckDB's types and
@@ -44,7 +47,8 @@ INTERVAL in DuckDB, which zpq does not compute, and the rest of arithmetic on a 
 refuses: both are refused (`TypeMismatch`), naming the operator and the operands' types.
 In SQL a WHERE comparison may also set two expressions against each other (`l_commitdate < l_receiptdate`,
 `l_extendedprice * (1 - l_discount) > 50000`, `abs(a - 25) < z`). Numbers of any lane compare exactly unless one side is
-DOUBLE, strings byte by byte, and times only with times in the same unit. A FLOAT column, or abs, coalesce, least,
+DOUBLE, strings byte by byte, and dates and times only with those of the same type and unit, never with a number
+(`TypeMismatch`; `epoch_us(ts)` is a TIMESTAMP's number). A FLOAT column, or abs, coalesce, least,
 greatest, floor, ceil or CASE of FLOATs alone, compares as FLOAT; FLOAT arithmetic (`f + i`, `round(f)`) is refused,
 since SQL rounds each of its steps to FLOAT and zpq computes in DOUBLE. A row where either side is NULL passes neither
 the comparison nor its NOT. A side is evaluated only over the rows earlier conjuncts kept, so `z > 0 AND b / z > 3`
@@ -370,7 +374,8 @@ column of an integer, DECIMAL, DOUBLE/FLOAT, DATE, timestamp of any unit (a mill
 UUID or INTERVAL column and an INT96 timestamp are refused, as DuckDB hashes them at a width zpq does not read; each
 group's sketch is 1 KB, held against `--max-memory`), conditional `agg(...) FILTER (WHERE ...)`, and
 `GROUP BY`. In SQL, GROUP BY keys may be expressions (bound by value, not spelling), SELECT positions or aliases (a
-column of the name wins, as in DuckDB); `HAVING` compares aggregates or keys with literals, or with one another (only
+column of the name wins, as in DuckDB); `HAVING` compares aggregates or keys with literals, or with one another,
+in the types `WHERE` does: a date or time only with one of its own type and unit, a TIMESTAMP literal with any unit (only
 TRUE keeps a group; without GROUP BY the one group may be dropped); ORDER BY may rank by aggregates or keys the SELECT
 list lacks, or by an expression of the keys (`GROUP BY k ORDER BY k * 2`: one more key, which cannot change the groups).
 A SELECT item, a HAVING comparison or an ORDER BY term may be an expression over aggregates: `+ - * /`, unary minus,

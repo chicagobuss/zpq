@@ -18,9 +18,12 @@ memory budget and reported as `cache_rows` on the `msd_fold` profile event.
 `direct_hash_fold_f64` in `--summary=json` `paths`), covering eligible numeric, single-string, two-key (including
 nullable keys), expression, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY` shapes. Unset or `auto` takes exactly the
 queries whose plan without it is the generic hash route (`hash_group_by`, plain, partitioned or sketched), when the
-ledger funds its live peak. Every other route keeps its query: `dense_fold`, `coded_group_by` (a dictionary-coded key on
-any row group, or a join-published coded dictionary), `owner_groups`, and the first-keys prefix of a bare `LIMIT`. The
-rule reads only the plan and the file footers. The memory check after it prices the fold for the workers that will
+ledger funds its live peak. Every other route keeps its query: `dense_fold`; `coded_group_by` (a key the footers show
+dictionary-coded on any row group, with encoding stats or without, a join-published coded dictionary, or an integer the
+footers bound to fewer than 4,096 values), unless the dictionary holds more than one entry in eight rows, which codes
+nothing; `owner_groups`; the first-keys prefix of a bare `LIMIT`; and a count cut with aggregates beside the count, on
+keys no dictionary codes, with no filter, which computes them for the winning groups alone. The rule reads only the
+plan and the file footers. The memory check after it prices the fold for the workers that will
 run and the host's L2, so close to the memory limit the route can differ with `-j` or the machine, and the answer does
 not. A DOUBLE or FLOAT sum or average is priced on one worker and a fixed cache size, so its route and digits are the
 same at every `-j`. `0`/`off` disables the fold and keeps those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`

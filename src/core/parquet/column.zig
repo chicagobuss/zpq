@@ -464,6 +464,11 @@ fn unsplitByteStreamSplit(arena: std.mem.Allocator, encoded: []const u8, width: 
     return out;
 }
 
+/// A chunk's dictionary codes pay while its entries are at most one in this many rows: past that, codes buy nothing
+/// over values, and the per-entry work rivals the per-row. The reader keeps no codes past it unless a consumer asks;
+/// the fold's route choice (`direct_hash_fold.rows_per_entry`) weighs a coded incumbent by the same count.
+pub const dictionary_rows_per_entry: usize = 8;
+
 pub fn ColumnChunkReader(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -823,7 +828,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
         }
 
         fn keepCodes(self: *const Self, entries: usize, leaves: usize) bool {
-            return entries != 0 and (self.options.any_dictionary or entries <= leaves / 8);
+            return entries != 0 and (self.options.any_dictionary or entries <= leaves / dictionary_rows_per_entry);
         }
 
         fn readAllCodesImpl(self: *Self, num_leaves: usize) (Error || error{ShortDecode})!?CodedOrValues {

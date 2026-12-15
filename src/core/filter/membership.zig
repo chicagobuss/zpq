@@ -1053,6 +1053,22 @@ pub fn dictionaryLikely(cm: *const schema.ColumnMetaData) bool {
     return false;
 }
 
+/// Whether the footers say the chunk's data pages are dictionary-encoded: what `dictionaryCoversChunk` proves, or, where
+/// a writer left the encoding stats out, its dictionary page and nothing but dictionary and level encodings listed. The
+/// second is a hint: a writer may fall back to PLAIN pages without saying so. It only chooses a route, and wrong it costs
+/// time, never an answer. `ndv.likelyEntries` takes its entry count from the same shape.
+pub fn dictionaryCodesChunk(cm: *const schema.ColumnMetaData) bool {
+    if (dictionaryCoversChunk(cm)) return true;
+    if (cm.encoding_stats != null or cm.dictionary_page_offset == null) return false;
+    var dictionary = false;
+    for (cm.encodings.items) |e| switch (e) {
+        .PLAIN_DICTIONARY, .RLE_DICTIONARY => dictionary = true,
+        .RLE, .BIT_PACKED => {},
+        else => return false,
+    };
+    return dictionary;
+}
+
 pub fn dictionaryCoversChunk(cm: *const schema.ColumnMetaData) bool {
     const DICTIONARY_PAGE = @backingInt(schema.PageType.DICTIONARY_PAGE);
     const plain_dictionary = @backingInt(schema.Encoding.PLAIN_DICTIONARY);

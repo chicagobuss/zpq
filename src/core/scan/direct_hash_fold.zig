@@ -7,10 +7,19 @@
 //! slab materialization when `LIMIT` is bounded.
 //!
 //! Planner entry contract (`selectForAuto`):
-//! - The fold answers exactly the queries whose plan without it is the generic hash route: no dense
-//!   domain, no dictionary-coded key (a footer dictionary on any row group, or a join-published
-//!   one), and not a first-keys cut. Every other incumbent (`dense_fold`, `coded_group_by`,
-//!   `owner_groups`, first keys) keeps its query. That rule reads only the plan and the footers.
+//! - The fold answers exactly the queries whose plan without it is the generic hash route. Each line
+//!   is a fact about the plan or the footers, and the route that keeps a query it holds for:
+//!   - a dense domain: `dense_fold`;
+//!   - a key the run codes: `coded_group_by` for a dictionary the footers show on some row group
+//!     (`membership.dictionaryCodesChunk`, with encoding stats or without), a join-published coded
+//!     key, or an integer the footers bound to fewer than `agg_coded.max_int_range` values;
+//!   - but a dictionary with more than one entry in `rows_per_entry` rows codes nothing, and its
+//!     query is the fold's;
+//!   - a bare LIMIT's first keys, and a scalar query: their own routes;
+//!   - a count cut with aggregates beside the count, on keys no dictionary codes, and no filter: the
+//!     sketch finds the winners and computes the payload for those groups alone.
+//!   Every other incumbent (`owner_groups` included) keeps its query. The rule reads only the plan
+//!   and the footers, never a cache size or a worker count.
 //! - The fold also needs query-ledger headroom for worker tables, partitions, live partials, and the
 //!   Phase 2 merge peak, estimated from the budget, the rows and a bounded sample of the keys; a
 //!   query that lacks it keeps the incumbent. That check prices the fold for the workers that will
@@ -81,6 +90,8 @@ const Timings = scan_result.Timings;
 const MultiAggResult = scan_result.MultiAggResult;
 const position_counts = @import("position_counts.zig");
 const ndv = @import("../ndv.zig");
+const agg_coded = @import("../expr/agg_coded.zig");
+const column_mod = @import("../parquet/column.zig");
 
 const max_calls = 16;
 /// Integer lanes: two in the fast entries, up to eight in the general one (`NumSpec`'s `n`).
@@ -3543,30 +3554,61 @@ fn sampleFirstRg(
     } };
 }
 
-fn footerDictCoveredRows(metas: []const schema.FileMetaData, work: []const WorkItem, keys: []const expr_ast.Expr) u64 {
-    var covered: u64 = 0;
+/// What the footers say about how the run codes the keys, row group by row group: a key is coded where a dictionary
+/// the footers show (`membership.dictionaryCodesChunk`) covers its chunk, and everywhere when it is an integer whose
+/// footer bounds span fewer than `agg_coded.max_int_range` values (`codeIntRange` codes it by offset).
+const KeyCoding = struct {
+    /// Rows of the row groups whose every key is coded.
+    rows: u64 = 0,
+    /// A lone key's dictionary entries over the row groups, where the headers or the footers count them.
+    entries: ?u64 = null,
+    /// Every key is a small integer range.
+    ranged: bool = false,
+};
+
+/// Whether the footers bound an integer key to fewer values than `agg_coded.max_int_range`.
+fn rangeKey(args: MultiAggArgs, metas: []const schema.FileMetaData, work: []const WorkItem, key: expr_ast.ColRef) bool {
+    if (args.scan_all or key.expr_type != .i64 or key.unsigned_64) return false;
+    const b = owner_support.footerIntBounds(metas, work, key) orelse return false;
+    return b.hi - b.lo < agg_coded.max_int_range;
+}
+
+fn footerKeyCoding(
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    work: []const WorkItem,
+    keys: []const expr_ast.Expr,
+    proven_entries: ?u64,
+) KeyCoding {
+    var ranged_buf: [16]bool = undefined;
+    if (keys.len > ranged_buf.len) return .{};
+    const ranged = ranged_buf[0..keys.len];
+    var range_keys: usize = 0;
+    for (keys, ranged) |key, *r| {
+        r.* = rangeKey(args, metas, work, key.col_ref);
+        range_keys += @intFromBool(r.*);
+    }
+    var out: KeyCoding = .{ .ranged = range_keys == keys.len };
+    var likely: ?u64 = if (keys.len == 1 and !out.ranged) 0 else null;
     for (work) |item| {
         const rg = &metas[item.file].row_groups.items[item.rg];
         if (rg.num_rows <= 0) continue;
         var all_coded = true;
-        for (keys) |key| {
+        for (keys, ranged) |key, r| {
+            if (r) continue;
             const ci = key.col_ref.col_idx;
-            if (ci >= rg.columns.items.len) {
+            const cm = if (ci < rg.columns.items.len) rg.columns.items[ci].meta_data else null;
+            if (cm == null or !membership.dictionaryCodesChunk(&cm.?)) {
                 all_coded = false;
+                likely = null;
                 break;
             }
-            const cm = rg.columns.items[ci].meta_data orelse {
-                all_coded = false;
-                break;
-            };
-            if (!membership.dictionaryCoversChunk(&cm)) {
-                all_coded = false;
-                break;
-            }
+            if (likely) |n| likely = if (ndv.likelyEntries(&cm.?)) |e| n +| e else null;
         }
-        if (all_coded) covered +|= @intCast(rg.num_rows);
+        if (all_coded) out.rows +|= @intCast(rg.num_rows);
     }
-    return covered;
+    out.entries = proven_entries orelse likely;
+    return out;
 }
 
 /// Whether a join publishes a coded dictionary for any of the keys.
@@ -3583,21 +3625,40 @@ fn joinKeyCoded(arena: std.mem.Allocator, plan: *const agg_plan.Plan, keys: []co
 /// ordered parts.
 const Incumbent = enum {
     dense_fold,
-    /// A dictionary codes the key on some row group, or a join publishes it coded.
+    /// The run codes the key: a dictionary on some row group with more rows than entries to pay for, an integer
+    /// range the footers bound, or a join publishing it coded.
     coded_group_by,
     /// A bare LIMIT's prefix: it stops before the last row, which no fold of every row does.
     first_keys,
     scalar,
+    /// An unfiltered count cut with aggregates beside the count: the sketch finds the winners and the payload is
+    /// computed for those groups alone, where the fold computes it for every group.
+    count_cut,
     hash_group_by,
 };
 
-fn classifyIncumbent(scan_plan: ScanPlan, dense_active: bool, coded: bool) Incumbent {
+/// How many rows a dictionary entry must have on average before the run's codes pay: a coded incumbent hashes each
+/// entry once a row group and the fold each row, so it loses where entries come near rows. The reader's own limit for
+/// keeping a chunk's codes (`column.dictionary_rows_per_entry`), the crossover measured over 20M rows of fixed-width,
+/// string and join keys.
+const rows_per_entry = column_mod.dictionary_rows_per_entry;
+
+fn classifyIncumbent(scan_plan: ScanPlan, dense_active: bool, coded: bool, cut_spares_payload: bool) Incumbent {
     if (dense_active) return .dense_fold;
     return switch (scan_plan.dispatch.strategy) {
         .first_keys => .first_keys,
         .scalar => .scalar,
-        .plain_hash, .partitioned_hash, .sketch => if (coded) .coded_group_by else .hash_group_by,
+        .plain_hash, .partitioned_hash => if (coded) .coded_group_by else .hash_group_by,
+        .sketch => if (coded) .coded_group_by else if (cut_spares_payload) .count_cut else .hash_group_by,
     };
+}
+
+/// Whether the plan's count cut keeps the payload for its winners: aggregates beside the count, and no filter, whose
+/// rows a second pass would read twice.
+fn cutSparesPayload(calls: []const expr_agg.AggCall, filtered: bool) bool {
+    if (filtered) return false;
+    for (calls) |c| if (c.arg != null) return true;
+    return false;
 }
 
 /// Per-row bytes `answerBytesParallel` + unshown column `reserved` draw for Phase 2b output.
@@ -3871,17 +3932,22 @@ pub fn selectForAuto(
     dec.keys = @tagName(layout.keys);
     dec.is_f64 = layout.isF64();
     dec.rows = layout.rows;
-    dec.covered_rows = footerDictCoveredRows(metas, work, keys_opt.?);
+    const frac = std.math.clamp(pass_share, 0.0, 1.0);
+    const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
+    const coding = footerKeyCoding(args, metas, work, keys_opt.?, if (ndv_stat) |st| st.entries else null);
+    dec.covered_rows = coding.rows;
     dec.join_coded_key = try joinKeyCoded(arena, plan, keys_opt.?);
-    const incumbent = classifyIncumbent(scan_plan, dense_active, dec.covered_rows > 0 or dec.join_coded_key);
+    // A dictionary near as big as the rows it codes pays nothing: its key is no coded incumbent's, whichever cut the
+    // plan makes of it.
+    const codes_nothing = !coding.ranged and if (coding.entries) |n| n *| rows_per_entry > layout.rows else false;
+    const coded = dec.join_coded_key or coding.ranged or (coding.rows > 0 and !codes_nothing);
+    const incumbent = classifyIncumbent(scan_plan, dense_active, coded, coding.rows == 0 and cutSparesPayload(calls, args.filtered()));
     dec.incumbent = incumbent;
     if (incumbent != .hash_group_by) {
         dec.reason = .incumbent_kept;
         return dec;
     }
 
-    const frac = std.math.clamp(pass_share, 0.0, 1.0);
-    const est_sel: u64 = @intFromFloat(@as(f64, @floatFromInt(layout.rows)) * frac);
     const str_key = layout.keys == .str;
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
@@ -4458,7 +4524,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     const v = try a.alloc(i64, rows_per_rg);
     const d = try a.alloc(f64, rows_per_rg);
     for (0..rows_per_rg) |i| {
-        k[i] = @intCast(i);
+        k[i] = @intCast(i * 5);
         v[i] = @intCast(i * 3);
         d[i] = @as(f64, @floatFromInt(i)) * 0.5;
     }
@@ -4532,13 +4598,19 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         .{},
     };
     defer hw.test_cpu = null;
+    // How the key chunks read in the footers: no dictionary, one that proves its data pages (v1 signature), or one a
+    // writer without encoding stats leaves behind (RLE_DICTIONARY with a dictionary page).
+    const Footer = enum { plain, covered, legacy };
     const Case = struct {
         dense: bool = false,
         strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash,
         filter: ?[]const u8 = null,
         limit: usize = 512 << 20,
         reason: FoldDecline,
-        coded: bool = false,
+        footer: Footer = .plain,
+        entries: u64 = 0,
+        /// The key's footer bounds span fewer values than the run codes by offset.
+        narrow: bool = false,
     };
     // No dictionary bounds the groups; the footers' key bounds (0 to 4095) still do.
     const unknown_stat: ndv.Stat = .{
@@ -4551,14 +4623,25 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     const cases = [_]Case{
         // Every plan but the generic hash route keeps its query: a dense domain, a dictionary, a first-keys prefix.
         .{ .dense = true, .reason = .incumbent_kept },
-        .{ .coded = true, .reason = .incumbent_kept },
-        .{ .coded = true, .strategy = .sketch, .reason = .incumbent_kept },
+        .{ .footer = .covered, .reason = .incumbent_kept },
+        .{ .footer = .covered, .strategy = .sketch, .reason = .incumbent_kept },
+        // A writer that leaves out the encoding stats still has a dictionary the run codes.
+        .{ .footer = .legacy, .reason = .incumbent_kept },
+        .{ .footer = .legacy, .strategy = .partitioned_hash, .reason = .incumbent_kept },
         .{ .strategy = .first_keys, .reason = .incumbent_kept },
+        // A dictionary with an entry for one row in eight or more codes nothing: the fold takes it.
+        .{ .footer = .covered, .entries = 819_200, .reason = .generic_hash },
+        .{ .footer = .legacy, .entries = 400_000, .reason = .generic_hash },
+        .{ .footer = .covered, .entries = 4096, .reason = .incumbent_kept },
+        // An integer key the footers bound to a few thousand values is coded by offset, dictionary or none.
+        .{ .narrow = true, .reason = .incumbent_kept },
+        .{ .narrow = true, .strategy = .sketch, .reason = .incumbent_kept },
         // The generic hash route, plain, partitioned or sketched, with or without a filter, goes to the fold.
         .{ .reason = .generic_hash },
         .{ .strategy = .partitioned_hash, .reason = .generic_hash },
-        .{ .strategy = .sketch, .reason = .generic_hash },
         .{ .strategy = .sketch, .filter = "k >= 0", .reason = .generic_hash },
+        // A count cut with a payload beside the count keeps its sketch: the payload is computed for the winners alone.
+        .{ .strategy = .sketch, .reason = .incumbent_kept },
         // Short of memory it stays with the incumbent.
         .{ .limit = 2 << 20, .reason = .insufficient_headroom },
         .{ .limit = 1 << 30, .reason = .generic_hash },
@@ -4566,10 +4649,23 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     const cm = &meta.row_groups.items[0].columns.items[0].meta_data.?;
     const plain_encodings = cm.encodings.items;
     const plain_stats = cm.encoding_stats;
+    const plain_dictionary = cm.dictionary_page_offset;
+    const wide_stats = cm.statistics;
+    var narrow_stats = cm.statistics.?;
+    narrow_stats.min_value = &std.mem.toBytes(@as(i32, 0));
+    narrow_stats.max_value = &std.mem.toBytes(@as(i32, 100));
     for (cases) |c| {
-        // Every row group's key chunk is dictionary-coded, as `membership.dictionaryCoversChunk` reads the footer.
-        cm.encodings.items = if (c.coded) try a.dupe(schema.Encoding, &.{ .PLAIN_DICTIONARY, .RLE }) else plain_encodings;
-        cm.encoding_stats = if (c.coded) null else plain_stats;
+        cm.statistics = if (c.narrow) narrow_stats else wide_stats;
+        // Every row group's key chunk is dictionary-coded, as `membership.dictionaryCodesChunk` reads the footer.
+        cm.encodings.items = switch (c.footer) {
+            .plain => plain_encodings,
+            .covered => try a.dupe(schema.Encoding, &.{ .PLAIN_DICTIONARY, .RLE }),
+            .legacy => try a.dupe(schema.Encoding, &.{ .RLE_DICTIONARY, .RLE }),
+        };
+        cm.encoding_stats = if (c.footer == .plain) plain_stats else null;
+        cm.dictionary_page_offset = if (c.footer == .legacy) 4 else plain_dictionary;
+        var stat = unknown_stat;
+        stat.entries = c.entries;
         for (hosts) |host| {
             hw.test_cpu = host;
             var budget: core_memory.SharedBudget = .{ .limit = c.limit };
@@ -4579,7 +4675,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
             args.filter = c.filter;
             var routed = sp;
             routed.dispatch.strategy = c.strategy;
-            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, calls, keys, &outputs, unknown_stat, 1.0, c.dense, 4);
+            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, calls, keys, &outputs, stat, 1.0, c.dense, 4);
             try testing.expectEqual(c.reason, dec.reason);
             try testing.expectEqual(c.reason == .generic_hash, dec.use_direct);
             // Sampling draws on the ledger and gives every byte back.
@@ -4588,6 +4684,8 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     }
     cm.encodings.items = plain_encodings;
     cm.encoding_stats = plain_stats;
+    cm.dictionary_page_offset = plain_dictionary;
+    cm.statistics = wide_stats;
 
     // With its worst-case peak at 75% of the credit, past the 60% margin, the fold still takes a query whose
     // incumbent estimates more: declining would hand it to a route that needs more memory. Measured on 8 DOUBLE sums
@@ -7670,7 +7768,8 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     try testing.expectEqual(@as(@TypeOf(int_admitted.plan.dispatch.strategy), .sketch), int_admitted.plan.dispatch.strategy);
     try testing.expectEqualStrings("direct_hash_fold", int_admitted.strategyName());
 
-    // 3. The same query with a payload: a sketch is the generic hash route too, so the fold takes it as well.
+    // 3. The same query with a payload: the sketch finds the winners and computes the payload for them alone, where the
+    // fold computes it for every group, so the sketch keeps it. Filtered, it has no such saving and goes to the fold.
     const payload = try scan_execute.explainAggregate(gpa, a, .{
         .inputs = &int_inputs,
         .aggregate = "count(*) AS c, max(k) AS m",
@@ -7681,7 +7780,19 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
         .sketch_topk = .{},
         .result_order = .{ .keys = &int_order, .limit = 20 },
     });
-    try testing.expectEqualStrings("direct_hash_fold", payload.strategyName());
+    try testing.expectEqualStrings("sketch", payload.strategyName());
+    const filtered = try scan_execute.explainAggregate(gpa, a, .{
+        .inputs = &int_inputs,
+        .aggregate = "count(*) AS c, max(k) AS m",
+        .group_by = "k",
+        .filter = "k >= 0",
+        .parallelism = 4,
+        .max_memory = 512 << 20,
+        .min_bytes_per_worker = 1,
+        .sketch_topk = .{},
+        .result_order = .{ .keys = &int_order, .limit = 20 },
+    });
+    try testing.expectEqualStrings("direct_hash_fold", filtered.strategyName());
 }
 
 test "P1 fix: query allows at most one estimate restart across direct_hash_fold and shared_string_table" {

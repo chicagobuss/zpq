@@ -177,6 +177,17 @@ pub fn footerEntries(metas: []const schema.FileMetaData, keys: []const expr.Expr
     return n;
 }
 
+/// A guess at a chunk's dictionary entries where no encoding stats prove that its data pages use the dictionary: it
+/// has a dictionary page, and lists no encoding a data page could have fallen back to. A writer may fall back without
+/// listing it, so this only ever chooses a route: wrong, it costs time, never an answer. Take no proof from it. The
+/// writer's own distinct count, where it stored one, beats the dictionary's size.
+pub fn likelyEntries(cm: *const schema.ColumnMetaData) ?u64 {
+    if (cm.encoding_stats != null or !membership.dictionaryCodesChunk(cm)) return null;
+    const stored = storedEntries(cm.*) orelse return null;
+    const distinct = (cm.statistics orelse return stored).distinct_count orelse return stored;
+    return std.math.cast(u64, distinct) orelse stored;
+}
+
 /// The dictionary bytes `collect` will read with these arguments, from footers alone: every key chunk's whole
 /// dictionary page where its key is unioned, its header otherwise. A reader that reads these first, and `collect`
 /// waiting for them (`File.wait`), plans from the same facts as a mapping does.
@@ -1118,6 +1129,26 @@ test "ndv: partial coverage, missing null counts, unavailable pages and probe bu
     try std.testing.expectEqual(@as(u64, 0), nullBound(rg1, 1, &meta));
     cm.encoding_stats = null;
     try std.testing.expect(!fullCoverage(cm));
+}
+
+test "ndv: a chunk without encoding stats hints at its entries until it lists a fallback" {
+    const a = std.testing.allocator;
+    const metadata = @import("parquet/metadata.zig");
+    var state = std.heap.ArenaAllocator.init(a);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_][]const u8{ "v1", "v2" }) |version| {
+        const path = try std.fmt.allocPrint(arena, "ci/fixtures/parquet/duckdb_{s}_dictionary.parquet", .{version});
+        const meta = try metadata.open(arena, try metadata.readFileSlice(path, arena));
+        var cm = meta.row_groups.items[0].columns.items[0].meta_data.?;
+        try std.testing.expect(!fullCoverage(&cm));
+        try std.testing.expectEqual(@as(?u64, 400), likelyEntries(&cm));
+        // With no count stored, the dictionary's size gives one.
+        cm.statistics.?.distinct_count = null;
+        try std.testing.expectEqual(@as(?u64, dictBytes(cm).? / 8), likelyEntries(&cm));
+        try cm.encodings.append(arena, .PLAIN);
+        try std.testing.expectEqual(@as(?u64, null), likelyEntries(&cm));
+    }
 }
 
 test "ndv: allocation failures release dictionary scratch and the shared set" {

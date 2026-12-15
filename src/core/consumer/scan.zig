@@ -114,6 +114,108 @@ fn emitRecords(
     return records.emit(window, lookup, legacy_offset, &ones);
 }
 
+/// Fold one decoded or materialized batch into `table`: tries `codePlainKeys` +
+/// `groupedCodedWithContext` when `try_coded` is set, then falls back to materializing any
+/// coded columns, evaluating key expressions, and folding via `foldGroupedBatch`.
+/// Returns `true` when the coded path handled the batch, `false` when the row path ran.
+pub fn foldGroupedChunk(
+    sa: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    table: *expr_agg.GroupTable,
+    calls: []const expr_agg.AggCall,
+    keys: []const expr_ast.Expr,
+    cols: []filter_eval.Batch.Column,
+    num_rows: usize,
+    lookup: []const ?usize,
+    sel: *filter_selection.SelectionVector,
+    pos_base: u64,
+    budget: ?*DecodeBudget,
+    fold_context: expr_agg.FoldContext,
+    try_coded: bool,
+    may_gather: bool,
+) !bool {
+    return foldGroupedChunkOpts(
+        sa,
+        gpa,
+        table,
+        calls,
+        keys,
+        cols,
+        num_rows,
+        null,
+        lookup,
+        sel,
+        pos_base,
+        budget,
+        fold_context,
+        try_coded,
+        may_gather,
+    );
+}
+
+fn foldGroupedChunkOpts(
+    sa: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    table: *expr_agg.GroupTable,
+    calls: []const expr_agg.AggCall,
+    keys: []const expr_ast.Expr,
+    cols: []filter_eval.Batch.Column,
+    num_rows: usize,
+    expr_batch_rows: ?usize,
+    lookup: []const ?usize,
+    sel: *filter_selection.SelectionVector,
+    pos_base: u64,
+    budget: ?*DecodeBudget,
+    fold_context: expr_agg.FoldContext,
+    try_coded: bool,
+    may_gather: bool,
+) !bool {
+    const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = num_rows, .expr_batch_rows = expr_batch_rows };
+    if (try_coded) {
+        try agg_coded.codePlainKeys(sa, keys, cols, lookup);
+        if (try agg_coded.groupedCodedWithContext(
+            sa,
+            gpa,
+            calls,
+            keys,
+            table,
+            pos_base,
+            &batch,
+            lookup,
+            sel,
+            budget,
+            null,
+            fold_context,
+        )) return true;
+    }
+    // A refused dictionary product may leave one key coded and another PLAIN. The ordinary key
+    // resolver reads value lanes, so materialize before crossing that fallback boundary.
+    for (cols) |*col| col.* = try agg_coded.materialize(sa, col.*);
+    const key_cols = try sa.alloc(filter_eval.Batch.Column, keys.len);
+    const keyed = batch.restrictedTo(sel);
+    for (keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(sa, &keyed, lookup, k);
+    const ids = try sa.alloc(u32, num_rows);
+    @memset(ids, 0);
+    var resolver = expr_agg.GroupKeyResolver.init(key_cols);
+    defer resolver.deinit(sa);
+    try foldGroupedBatch(
+        sa,
+        gpa,
+        &resolver,
+        table,
+        calls,
+        key_cols,
+        &batch,
+        lookup,
+        sel,
+        ids,
+        pos_base,
+        fold_context,
+        may_gather,
+    );
+    return false;
+}
+
 /// Group keys and aggregates over the rows `sel` kept. A sparse selection is gathered first, so `resolveBatch`
 /// walks survivors and each group's first row stays the original ordinal (`pos + ordinals[i]`). A sketch clears
 /// the caller's selection as it counts, which a gathered copy would not, so that path keeps the mask.
@@ -2543,49 +2645,24 @@ fn scanRGSlicedExact(
                         continue;
                     }
                 };
-                if (!discovering and decode_options.encoded and (rewrite_ci != null or
-                    (ws.decode_batch_rows != 0 and cacheExpressionsSafe(target))))
-                {
-                    try agg_coded.codePlainKeys(sa, g.keys, cols, lookup);
-                    if (try agg_coded.groupedCodedWithContext(
-                        sa,
-                        gpa,
-                        g.calls,
-                        g.keys,
-                        g.table,
-                        g.pos_base + done,
-                        window.batch,
-                        lookup,
-                        &sel,
-                        ws.budget,
-                        null,
-                        ws.fold_context,
-                    )) continue;
-                }
-                // A refused dictionary product may leave one key coded and another PLAIN. The ordinary key
-                // resolver reads value lanes, so materialize before crossing that fallback boundary.
-                for (cols) |*col| col.* = try agg_coded.materialize(sa, col.*);
-                const key_cols = try sa.alloc(filter_eval.Batch.Column, g.keys.len);
-                const keyed = batch.restrictedTo(&sel);
-                for (g.keys, key_cols) |k, *kc| kc.* = try expr_eval.evalGroupKeyExpr(sa, &keyed, lookup, k);
-                const ids = try sa.alloc(u32, n);
-                @memset(ids, 0);
-                var resolver = expr_agg.GroupKeyResolver.init(key_cols);
-                defer resolver.deinit(sa);
+                const try_coded = !discovering and decode_options.encoded and (rewrite_ci != null or
+                    (ws.decode_batch_rows != 0 and cacheExpressionsSafe(target)));
                 // First appearance counts rows from the row group's start, as when it decodes whole.
-                try foldGroupedBatch(
+                _ = try foldGroupedChunkOpts(
                     sa,
                     gpa,
-                    &resolver,
                     g.table,
                     g.calls,
-                    key_cols,
-                    window.batch,
+                    g.keys,
+                    cols,
+                    n,
+                    ws.expr_batch_rows,
                     lookup,
                     &sel,
-                    ids,
                     g.pos_base + done,
+                    ws.budget,
                     ws.fold_context,
+                    try_coded,
                     true,
                 );
             },
@@ -2997,4 +3074,115 @@ test "foldScalarFloatPlan enforces cross-window first-fault parity and skips a l
     };
     var acc3 = [_]expr_agg.Accumulator{ .init(c_two_roots[0]), .init(c_two_roots[1]) };
     try testing.expectError(error.DivisionByZero, foldScalarFloatPlan(a, a, &c_two_roots, &acc3, &.{ false, false }, &batch, &lookup, &sel, null));
+}
+
+test "foldGroupedChunk: coded path, row fallback, and unreferenced dummy columns" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const sa = arena.allocator();
+
+    const k_expr = expr_ast.Expr{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    const v_expr = expr_ast.Expr{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    const keys = [_]expr_ast.Expr{k_expr};
+    const calls = [_]expr_agg.AggCall{
+        .{ .func = .count, .arg = null, .result = .i64, .where = null, .alias = "c" },
+        .{ .func = .sum, .arg = v_expr, .result = .i64, .where = null, .alias = "s" },
+    };
+    const lookup = [_]?usize{ 0, 1, 2 };
+
+    // 1. Low-span integer keys hit codePlainKeys + groupedCodedWithContext -> returns true.
+    // Includes an unreferenced zero-length dummy column at slot 1.
+    const k_low = [_]i64{ 10, 20, 10, 20, 10 };
+    const v_low = [_]i64{ 1, 2, 3, 4, 5 };
+    var cols_low = [_]filter_eval.Batch.Column{
+        .{ .i64 = .{ .values = &k_low } },
+        .{ .string = .{ .values = &.{} } },
+        .{ .i64 = .{ .values = &v_low } },
+    };
+    var sel_low = try filter_selection.SelectionVector.init(sa, k_low.len);
+    var tbl_coded = expr_agg.GroupTable.init(gpa, 16 << 20);
+    defer tbl_coded.deinit();
+    try testing.expect(try foldGroupedChunk(
+        sa,
+        gpa,
+        &tbl_coded,
+        &calls,
+        &keys,
+        &cols_low,
+        k_low.len,
+        &lookup,
+        &sel_low,
+        0,
+        null,
+        .{},
+        true,
+        false,
+    ));
+    try testing.expectEqual(@as(usize, 2), tbl_coded.groupCount());
+    try testing.expectEqual(@as(u64, 3), tbl_coded.accumulators.items[0].count);
+    try testing.expectEqual(@as(?i128, 9), tbl_coded.accumulators.items[1].sum_i);
+    try testing.expectEqual(@as(u64, 2), tbl_coded.accumulators.items[2].count);
+    try testing.expectEqual(@as(?i128, 6), tbl_coded.accumulators.items[3].sum_i);
+
+    // 2. Wide-span keys (>4096 span) refuse coding and fall back to row path -> returns false.
+    const k_wide = [_]i64{ 0, 10_000, 0 };
+    const v_wide = [_]i64{ 7, 8, 9 };
+    var cols_wide = [_]filter_eval.Batch.Column{
+        .{ .i64 = .{ .values = &k_wide } },
+        .{ .string = .{ .values = &.{} } },
+        .{ .i64 = .{ .values = &v_wide } },
+    };
+    var sel_wide = try filter_selection.SelectionVector.init(sa, k_wide.len);
+    var tbl_fallback = expr_agg.GroupTable.init(gpa, 16 << 20);
+    defer tbl_fallback.deinit();
+    try testing.expect(!try foldGroupedChunk(
+        sa,
+        gpa,
+        &tbl_fallback,
+        &calls,
+        &keys,
+        &cols_wide,
+        k_wide.len,
+        &lookup,
+        &sel_wide,
+        0,
+        null,
+        .{},
+        true,
+        false,
+    ));
+    try testing.expectEqual(@as(usize, 2), tbl_fallback.groupCount());
+    try testing.expectEqual(@as(u64, 2), tbl_fallback.accumulators.items[0].count);
+    try testing.expectEqual(@as(?i128, 16), tbl_fallback.accumulators.items[1].sum_i);
+
+    // 3. `try_coded = false` skips coding even for low-span keys -> returns false, identical answer.
+    var cols_nocode = [_]filter_eval.Batch.Column{
+        .{ .i64 = .{ .values = &k_low } },
+        .{ .string = .{ .values = &.{} } },
+        .{ .i64 = .{ .values = &v_low } },
+    };
+    var sel_nocode = try filter_selection.SelectionVector.init(sa, k_low.len);
+    var tbl_nocode = expr_agg.GroupTable.init(gpa, 16 << 20);
+    defer tbl_nocode.deinit();
+    try testing.expect(!try foldGroupedChunk(
+        sa,
+        gpa,
+        &tbl_nocode,
+        &calls,
+        &keys,
+        &cols_nocode,
+        k_low.len,
+        &lookup,
+        &sel_nocode,
+        0,
+        null,
+        .{},
+        false,
+        true,
+    ));
+    try testing.expectEqual(@as(usize, 2), tbl_nocode.groupCount());
+    try testing.expectEqual(@as(u64, 3), tbl_nocode.accumulators.items[0].count);
+    try testing.expectEqual(@as(?i128, 9), tbl_nocode.accumulators.items[1].sum_i);
 }

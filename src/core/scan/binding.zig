@@ -12,7 +12,9 @@ const Error = scan_types.Error;
 const MultiAggArgs = scan_types.MultiAggArgs;
 const BoundOutputColumn = scan_types.BoundOutputColumn;
 const ColSource = scan_types.ColSource;
+const GroupColType = scan_types.GroupColType;
 const keyTypeFromExpr = @import("key_decode.zig").keyTypeFromExpr;
+const computedAnswer = @import("owner_support.zig").computedAnswer;
 const worker_contracts = @import("worker_contracts.zig");
 const Worker = worker_contracts.Worker;
 const decodeProjectionOrder = worker_contracts.decodeProjectionOrder;
@@ -439,6 +441,44 @@ fn leafLabel(arena: std.mem.Allocator, meta: *const schema.FileMetaData, leaf_id
 
 /// The schema element for the `leaf_idx`-th primitive column, for the type an output column carries over from its
 /// source. Names come from `leafLabel`; key framing must not depend on this.
+/// What each output column of a GROUP BY answer holds: its lane, and the column whose values it passes through.
+pub fn groupColTypes(
+    arena: std.mem.Allocator,
+    outputs: []const BoundOutputColumn,
+    keys: []const expr_ast.Expr,
+    calls: []const expr_agg.AggCall,
+    sources: []const ?schema.SchemaElement,
+    meta: *const schema.FileMetaData,
+) ![]GroupColType {
+    const out_types = try arena.alloc(GroupColType, outputs.len);
+    for (outputs, out_types) |out, *ct| ct.* = switch (out.source) {
+        .key => |k_idx| key: {
+            // A derived column's lane is its own: a fetched build column (`expr_ast.Fetch`) is no integer key's.
+            const kt = keyTypeFromExpr(out.derived orelse keys[k_idx]);
+            break :key .{
+                .nullable = true,
+                .lane = switch (kt) {
+                    .i64, .u64 => .i64,
+                    .f64 => .f64,
+                    .string => .string,
+                    .dec => .dec,
+                },
+                .dec = if (out.derived) |d| d.decSpec() else if (kt == .dec) kt.dec else null,
+                // A fetched build column passes its own values through, as a bare key does: its DATE or TIMESTAMP
+                // is the answer's. The key that stands in for it until the fetch is another column.
+                .source = if (out.derived) |d|
+                    (if (d == .col_ref) leafSchemaElem(meta, d.col_ref.col_idx) else null)
+                else if (keys[k_idx] == .col_ref)
+                    leafSchemaElem(meta, keys[k_idx].col_ref.col_idx)
+                else
+                    computedAnswer(keys[k_idx]),
+            };
+        },
+        .agg => |a_idx| GroupColType.ofAgg(calls[a_idx], sources[a_idx]),
+    };
+    return out_types;
+}
+
 pub fn leafSchemaElem(meta: *const schema.FileMetaData, leaf_idx: usize) schema.SchemaElement {
     // Callers resolved `leaf_idx` from this same schema.
     return metadata.leafSchemaElement(meta, leaf_idx) orelse

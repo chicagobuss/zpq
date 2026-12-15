@@ -27,6 +27,7 @@ pub const projection = @import("engine/projection.zig");
 pub const syntax_plan = @import("engine/syntax_plan.zig");
 pub const join = @import("engine/join.zig");
 pub const join_stage = @import("engine/join_stage.zig");
+pub const join_fold = @import("engine/join_fold.zig");
 pub const window = @import("engine/window.zig");
 pub const mem_stage = @import("engine/mem_stage.zig");
 /// Multi-stage SQL: the stage-rewrite dispatcher and the CTE, set-operation and window runners it hands to.

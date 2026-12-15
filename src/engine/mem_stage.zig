@@ -126,6 +126,29 @@ pub fn cloneSchemaElem(a: std.mem.Allocator, elem: schema.SchemaElement, name_ov
     return out;
 }
 
+/// The metadata of a table of `leaves`, for binding a query to; it names no row group.
+pub fn metaOf(arena: std.mem.Allocator, leaves: []const schema.SchemaElement, rows: usize) !schema.FileMetaData {
+    var elems: std.ArrayList(schema.SchemaElement) = try .initCapacity(arena, leaves.len + 1);
+    elems.appendAssumeCapacity(.{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "schema",
+        .num_children = @intCast(leaves.len),
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    elems.appendSliceAssumeCapacity(leaves);
+    return .{
+        .version = 2,
+        .schema = elems,
+        .num_rows = @intCast(rows),
+        .row_groups = .empty,
+        .created_by = schema.ZPQ_CREATED_BY,
+    };
+}
+
 /// An in-memory columnar table whose columns are individually owned (`ColOwner`) under the query's `SharedBudget`.
 pub const MemTable = struct {
     gpa: std.mem.Allocator,
@@ -185,26 +208,7 @@ pub const MemTable = struct {
 
     /// Synthesizes a valid `schema.FileMetaData` describing this table for zpq's standard SQL/expression binders.
     pub fn buildSyntheticMeta(self: *const MemTable, arena: std.mem.Allocator) !schema.FileMetaData {
-        var elems: std.ArrayList(schema.SchemaElement) = .empty;
-        try elems.ensureTotalCapacityPrecise(arena, self.elems.len + 1);
-        elems.appendAssumeCapacity(.{
-            .type = null,
-            .type_length = null,
-            .repetition_type = null,
-            .name = "schema",
-            .num_children = @intCast(self.elems.len),
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        });
-        for (self.elems) |e| elems.appendAssumeCapacity(e);
-        return .{
-            .version = 2,
-            .schema = elems,
-            .num_rows = @intCast(self.rows),
-            .row_groups = .empty,
-            .created_by = schema.ZPQ_CREATED_BY,
-        };
+        return metaOf(arena, self.elems, self.rows);
     }
 
     pub fn outputCol(self: *const MemTable, ci: usize, name_override: ?[]const u8) expr_agg.OutputCol {

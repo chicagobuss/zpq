@@ -200,9 +200,10 @@ pub fn decodeChunk(
     }
 }
 
-fn recordLevels(sink: Sink, got: ?[]const u32, max_def: u32, row_start: usize, n: usize) void {
+pub fn recordLevels(sink: Sink, got: ?[]const u32, max_def: u32, row_start: usize, n: usize) void {
     const defs = sink.defs orelse return;
-    const dl = got orelse return @memset(defs[row_start..][0..n], max_def);
+    // No levels: every row holds a value, also in a file that requires a column other files leave NULL.
+    const dl = got orelse return @memset(defs[row_start..][0..n], @max(max_def, sink.col.nullInfo().max_def));
     @memcpy(defs[row_start..][0..n], dl);
     for (dl) |d| if (d < max_def) {
         sink.has_nulls.store(true, .monotonic);

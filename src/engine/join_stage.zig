@@ -56,28 +56,37 @@ const RunnerCtx = struct {
     cons: Consumer,
     cursor: std.atomic.Value(usize),
     err_lock: std.Io.Mutex = .init,
+    /// The error of the lowest job that failed, `err_job`, which a single worker would have met. Jobs from `fail_job`
+    /// on stop; those below it run on.
     first_err: ?anyerror = null,
+    err_job: usize = 0,
+    fail_job: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
 
-    fn setError(self: *RunnerCtx, e: anyerror) void {
+    fn setError(self: *RunnerCtx, job: usize, e: anyerror) void {
         self.err_lock.lockUncancelable(self.io);
-        // A worker the sink aborted can get here before the one whose error aborted it.
-        if (self.first_err == null or self.first_err.? == error.JoinAborted) self.first_err = e;
+        // A worker the consumer aborted can get here before the one whose error aborted it.
+        if (self.first_err == null or (e != error.JoinAborted and
+            (self.first_err.? == error.JoinAborted or job < self.err_job)))
+        {
+            self.first_err = e;
+            self.err_job = job;
+        }
+        _ = self.fail_job.fetchMin(job, .release);
         self.err_lock.unlock(self.io);
         self.decode_order_mu.lockUncancelable(self.io);
         self.decode_order_cond.broadcast(self.io);
         self.decode_order_mu.unlock(self.io);
-        if (self.cons.on_abort) |abort_fn| abort_fn(self.cons.ptr);
+        if (self.cons.on_abort) |abort_fn| abort_fn(self.cons.ptr, job);
     }
 
-    fn hasError(self: *RunnerCtx) bool {
-        self.err_lock.lockUncancelable(self.io);
-        const has = self.first_err != null;
-        self.err_lock.unlock(self.io);
-        return has;
+    fn stopped(self: *RunnerCtx, job: usize) bool {
+        return job >= self.fail_job.load(.acquire);
     }
 };
 
 const WorkerBuffers = struct {
+    worker: usize,
+    job: usize = 0,
     buf_arena: std.heap.ArenaAllocator,
     charged: core_memory.Charged,
     cascade_arenas: []std.heap.ArenaAllocator,
@@ -88,7 +97,7 @@ const WorkerBuffers = struct {
     mb_slices: [][]const u32,
     key_cols_buf: [][]Column,
 
-    fn init(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, steps: []const StepSpec) !WorkerBuffers {
+    fn init(gpa: std.mem.Allocator, budget: *core_memory.SharedBudget, steps: []const StepSpec, worker: usize) !WorkerBuffers {
         const k = steps.len;
         var ba = std.heap.ArenaAllocator.init(gpa);
         errdefer ba.deinit();
@@ -105,6 +114,7 @@ const WorkerBuffers = struct {
         const key_cols_buf = try a.alloc([]Column, k);
         for (steps, key_cols_buf) |sp, *kc| kc.* = try a.alloc(Column, sp.keys.len);
         return .{
+            .worker = worker,
             .buf_arena = ba,
             .charged = .{ .child = gpa, .budget = budget },
             .cascade_arenas = try a.alloc(std.heap.ArenaAllocator, k),
@@ -131,9 +141,9 @@ const WorkerBuffers = struct {
     }
 };
 
-fn runWorker(ctx: *RunnerCtx) void {
-    var wb = WorkerBuffers.init(ctx.gpa, ctx.budget, ctx.plan.steps) catch |e| {
-        ctx.setError(e);
+fn runWorker(ctx: *RunnerCtx, worker: usize) void {
+    var wb = WorkerBuffers.init(ctx.gpa, ctx.budget, ctx.plan.steps, worker) catch |e| {
+        ctx.setError(0, e);
         return;
     };
     wb.initCascadeArenas();
@@ -141,45 +151,43 @@ fn runWorker(ctx: *RunnerCtx) void {
 
     const ncols = ctx.probe_meta.elems.len;
     const probe_cols = wb.buf_arena.allocator().alloc(Column, ncols) catch |e| {
-        ctx.setError(e);
+        ctx.setError(0, e);
         return;
     };
     const rg_cols = wb.buf_arena.allocator().alloc(Column, ncols) catch |e| {
-        ctx.setError(e);
+        ctx.setError(0, e);
         return;
     };
     var rg_charged: core_memory.Charged = .{ .child = ctx.gpa, .budget = ctx.budget };
     var rg_arena = std.heap.ArenaAllocator.init(rg_charged.allocator());
     defer rg_arena.deinit();
 
-    const pq_mode = ctx.probe_meta.pq != null;
-    while (!ctx.hasError()) {
-        const job_idx = ctx.cursor.fetchAdd(1, .monotonic);
-        if (pq_mode) {
-            if (job_idx >= ctx.pq_rg_list.len) return;
-            processParquetRg(ctx, &wb, &rg_charged, &rg_arena, rg_cols, probe_cols, job_idx) catch |e| {
-                ctx.setError(e);
-                return;
-            };
-        } else {
-            if (job_idx >= ctx.chunks.len) return;
-            const desc = ctx.chunks[job_idx];
-            if (ctx.cons.wait_window) |wf| wf(ctx.cons.ptr, desc.chunk_id) catch |e| {
-                ctx.setError(e);
-                return;
-            };
-            for (ctx.probe_meta.mem_tbl.?.cols, 0..) |c, ci| {
-                probe_cols[ci] = if (ctx.probe_need[ci]) (c.sliceRows(desc.mem_lo, desc.num_rows) catch |e| {
-                    ctx.setError(e);
-                    return;
-                }) else c;
-            }
-            processProbeChunk(ctx, &wb, desc.chunk_id, probe_cols, desc.num_rows) catch |e| {
-                ctx.setError(e);
-                return;
-            };
-        }
+    const jobs = if (ctx.probe_meta.pq != null) ctx.pq_rg_list.len else ctx.chunks.len;
+    while (true) {
+        const job = ctx.cursor.fetchAdd(1, .monotonic);
+        if (job >= jobs or ctx.stopped(job)) return;
+        runJob(ctx, &wb, &rg_charged, &rg_arena, rg_cols, probe_cols, job) catch |e| return ctx.setError(job, e);
     }
+}
+
+fn runJob(
+    ctx: *RunnerCtx,
+    wb: *WorkerBuffers,
+    rg_charged: *core_memory.Charged,
+    rg_arena: *std.heap.ArenaAllocator,
+    rg_cols: []Column,
+    probe_cols: []Column,
+    job: usize,
+) !void {
+    wb.job = job;
+    if (ctx.cons.start_job) |start| try start(ctx.cons.ptr, wb.worker, job);
+    if (ctx.probe_meta.pq != null) return processParquetRg(ctx, wb, rg_charged, rg_arena, rg_cols, probe_cols, job);
+    const desc = ctx.chunks[job];
+    if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, desc.chunk_id);
+    for (ctx.probe_meta.mem_tbl.?.cols, ctx.probe_need, probe_cols) |c, needed, *dst|
+        dst.* = if (needed) try c.sliceRows(desc.mem_lo, desc.num_rows) else c;
+    try processProbeChunk(ctx, wb, desc.chunk_id, probe_cols, desc.num_rows);
+    if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, job);
 }
 
 fn processParquetRg(
@@ -200,11 +208,11 @@ fn processParquetRg(
     const est = if (ctx.pq_rg_ests.len > rg_idx) ctx.pq_rg_ests[rg_idx] else 0;
     if (db_opt != null) {
         ctx.decode_order_mu.lockUncancelable(ctx.io);
-        while (!ctx.hasError() and rg_idx != ctx.next_decode_rg) {
+        while (!ctx.stopped(rg_idx) and rg_idx != ctx.next_decode_rg) {
             ctx.decode_order_cond.waitUncancelable(ctx.io, &ctx.decode_order_mu);
         }
         ctx.decode_order_mu.unlock(ctx.io);
-        if (ctx.hasError()) return error.JoinAborted;
+        if (ctx.stopped(rg_idx)) return error.JoinAborted;
     }
     var held_est: usize = 0;
     if (db_opt) |db| {
@@ -224,8 +232,11 @@ fn processParquetRg(
     defer if (db_opt) |db| if (held_est > 0) db.release(held_est);
     defer _ = rg_arena.reset(.free_all);
 
-    if (!has_work) return;
-    if (ctx.hasError()) return error.JoinAborted;
+    if (!has_work) {
+        if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, rg_idx);
+        return;
+    }
+    if (ctx.stopped(rg_idx)) return error.JoinAborted;
 
     rg_charged.refused.store(false, .monotonic);
     pq.decodeRgs(
@@ -253,6 +264,7 @@ fn processParquetRg(
         }
         try processProbeChunk(ctx, wb, chunk_id, probe_cols, n);
     }
+    if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, rg_idx);
 }
 
 fn processProbeChunk(
@@ -299,8 +311,10 @@ fn cascadeOrEmit(
     prev_len: usize,
 ) !void {
     if (step_idx == ctx.steps.len) {
+        if (ctx.stopped(wb.job)) return error.JoinAborted;
         for (prev_rows, wb.mb_slices) |r, *dst| dst.* = r[0..prev_len];
         const mb: MatchedBatch = .{
+            .worker = wb.worker,
             .chunk_id = chunk_id,
             .probe_cols = probe_cols,
             .build_cols = ctx.build_cols,
@@ -387,6 +401,7 @@ fn runStage(
     if (plan.steps.len == 0) return error.BadColumn;
     var probe_meta = try SideMeta.open(gpa, plan.probe);
     defer probe_meta.deinit();
+    probe_meta.diag = plan.diag;
 
     const probe_need = try gpa.alloc(bool, probe_meta.elems.len);
     defer gpa.free(probe_need);
@@ -405,11 +420,7 @@ fn runStage(
             probe_need[kp.left_col] = true;
         }
     };
-    if (probe_meta.pq != null) {
-        for (probe_need, 0..) |n, ci| if (n) {
-            try join_input.validateReadableColumn(probe_meta.elems[ci], probe_meta.decs[ci]);
-        };
-    }
+    if (probe_meta.pq) |*pq| try pq.checkReads(probe_need, plan.diag);
 
     var built_steps = try gpa.alloc(BuiltStep, plan.steps.len);
     defer gpa.free(built_steps);
@@ -444,10 +455,10 @@ fn runStage(
     }
 
     const avail_after_build = budget.available();
-    const budget_workers: usize = if (ext_cons == null)
-        @max(@as(usize, 1), (avail_after_build -| (4 << 20)) / (8 << 20))
+    const budget_workers: usize = if (ext_cons) |c|
+        @max(@as(usize, 1), avail_after_build / c.worker_bytes)
     else
-        @max(@as(usize, 1), avail_after_build / (2 << 20));
+        @max(@as(usize, 1), (avail_after_build -| (4 << 20)) / (8 << 20));
     const max_workers = @min(@max(@as(usize, 1), plan.threads), budget_workers);
 
     var sink_opt: ?JoinSink = if (ext_cons == null)
@@ -482,6 +493,7 @@ fn runStage(
         const num_jobs = if (probe_meta.pq != null) pq_rgs.len else chunks_list.items.len;
         if (num_jobs > 0) {
             const w_count = @min(max_workers, num_jobs);
+            if (cons.begin) |begin| try begin(cons.ptr, w_count, num_jobs);
             const pq_rg_ests: []usize = if (probe_meta.pq != null)
                 try gpa.alloc(usize, pq_rgs.len)
             else
@@ -536,18 +548,18 @@ fn runStage(
             if (w_count > 1) {
                 const W = struct {
                     ctx: *RunnerCtx,
+                    worker: usize,
                     fn go(w: *@This()) void {
-                        runWorker(w.ctx);
+                        runWorker(w.ctx, w.worker);
                     }
                 };
                 const ws = try gpa.alloc(W, w_count);
                 defer gpa.free(ws);
-                for (ws) |*w| w.* = .{ .ctx = &ctx };
+                for (ws, 0..) |*w, i| w.* = .{ .ctx = &ctx, .worker = i };
                 _ = spawn.runTree(W, ws, .{ .stack_size = 1 << 20 }, W.go);
-                runWorker(&ctx);
-            } else {
-                runWorker(&ctx);
             }
+            // Every other worker is done: what a failed spawn left is worker 0's.
+            runWorker(&ctx, 0);
             if (ctx.first_err) |e| return e;
         }
     }
@@ -1531,7 +1543,7 @@ test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when
     try t.expectEqual(@as(i64, 42), ok.mem.cols[1].i64.values[0]);
 }
 
-test "join_stage reports the error that aborted it, not the abort" {
+test "join_stage reports the lowest failed job's error, never the abort it caused" {
     const Cons = struct {
         fn consume(_: *anyopaque, _: *const MatchedBatch) anyerror!void {}
         fn finish(_: *anyopaque, _: usize) anyerror!void {}
@@ -1544,12 +1556,17 @@ test "join_stage reports the error that aborted it, not the abort" {
     ctx.decode_order_mu = .init;
     ctx.decode_order_cond = .init;
     ctx.cons = .{ .ptr = &none, .consume = Cons.consume, .finish_chunk = Cons.finish };
-    ctx.setError(error.JoinAborted);
-    try std.testing.expect(ctx.hasError());
-    ctx.setError(error.WriteFailed);
-    ctx.setError(error.JoinAborted);
-    ctx.setError(error.ExceededMemoryBudget);
+    ctx.fail_job = .init(std.math.maxInt(usize));
+    ctx.setError(4, error.JoinAborted);
+    try std.testing.expect(ctx.stopped(4) and !ctx.stopped(3));
+    ctx.setError(6, error.WriteFailed);
+    ctx.setError(3, error.JoinAborted);
+    ctx.setError(7, error.ExceededMemoryBudget);
     try std.testing.expectEqual(error.WriteFailed, ctx.first_err.?);
+    // A lower job's error is the one a single worker would have met.
+    ctx.setError(5, error.ExceededMemoryBudget);
+    try std.testing.expectEqual(error.ExceededMemoryBudget, ctx.first_err.?);
+    try std.testing.expect(ctx.stopped(3) and !ctx.stopped(2));
 }
 
 test {

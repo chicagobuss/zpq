@@ -6,6 +6,11 @@ const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const schema_tree = @import("../core/parquet/schema_tree.zig");
 const column_mod = @import("../core/parquet/column.zig");
+const column_types = @import("../core/parquet/column_types.zig");
+const decodeAggColumn = @import("../core/consumer/agg_column.zig").decodeAggColumn;
+const checkRowShape = @import("../core/consumer/column.zig").checkRowShape;
+const expr_eval = @import("../core/expr/eval.zig");
+const Diag = @import("../core/diag.zig").Diag;
 const decimal_mod = @import("../core/parquet/decimal.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const filter_eval = @import("../core/filter/eval.zig");
@@ -44,11 +49,14 @@ pub const Plan = struct {
     outputs: []const OutCol,
     spill_path: ?[]const u8 = null,
     threads: usize = 1,
+    diag: ?*Diag = null,
 };
 
 /// Joined row batch handed to a consumer without materializing combined tuples first.
 /// `side_rows[0]` indexes `probe_cols`; `side_rows[1 + s]` indexes `build_cols[s]`.
 pub const MatchedBatch = struct {
+    /// Which of the runner's workers hands it over, below the `workers` of `Consumer.begin`.
+    worker: usize = 0,
     chunk_id: usize,
     probe_cols: []const Column,
     build_cols: []const []const Column,
@@ -62,7 +70,17 @@ pub const Consumer = struct {
     finish_chunk: *const fn (ptr: *anyopaque, chunk_id: usize) anyerror!void,
     wait_window: ?*const fn (ptr: *anyopaque, chunk_id: usize) anyerror!void = null,
     consume_count: ?*const fn (ptr: *anyopaque, chunk_id: usize, count: u64) anyerror!void = null,
-    on_abort: ?*const fn (ptr: *anyopaque) void = null,
+    /// Job `job` failed. The jobs below it still run, so the error reported is the first in input order.
+    on_abort: ?*const fn (ptr: *anyopaque, job: usize) void = null,
+    /// Once, when the inputs are open and the builds done. A job is what one worker takes at a time, in input order: a
+    /// Parquet probe's row group, or a chunk of a probe in memory. Neither depends on `workers`.
+    begin: ?*const fn (ptr: *anyopaque, workers: usize, jobs: usize) anyerror!void = null,
+    /// Around each job, one with no rows too. `start_job` may wait for the jobs below to finish: the worker holds no
+    /// decoded rows yet, so none of them waits for it. The job's rows are readable until `finish_job` returns.
+    start_job: ?*const fn (ptr: *anyopaque, worker: usize, job: usize) anyerror!void = null,
+    finish_job: ?*const fn (ptr: *anyopaque, worker: usize, job: usize) anyerror!void = null,
+    /// What a worker needs beside its decoded rows. A tight limit runs fewer workers.
+    worker_bytes: usize = 2 << 20,
 };
 
 pub fn laneFor(elem: schema.SchemaElement, dec: ?expr_ast.Dec) LaneTag {
@@ -80,8 +98,10 @@ pub const RgSpan = struct {
 
 pub const ParquetSource = struct {
     arena: std.heap.ArenaAllocator,
+    paths: []const []const u8,
     mmaps: []local_fs.Mapped,
-    metas: []schema.FileMetaData,
+    /// Every column at the one type its files settle at (`column_types.settle`).
+    metas: []const schema.FileMetaData,
     leaf_elems: []schema.SchemaElement,
     leaf_decs: []?expr_ast.Dec,
     leaf_kinds: []?decimal_mod.Kind,
@@ -102,19 +122,19 @@ pub const ParquetSource = struct {
             mmaps[fi] = try local_fs.mapFile(path);
             mapped = fi + 1;
             metas[fi] = try metadata.open(a, mmaps[fi].bytes);
-            if (fi > 0 and metadata.schemaMismatch(metas[0].schema.items, metas[fi].schema.items, .exact) != null) {
+            if (metadata.schemaMismatch(metas[0].schema.items, metas[fi].schema.items, .values) != null)
                 return error.SchemaMismatch;
-            }
         }
+        const settled = try column_types.settle(a, metas);
 
-        const tree = try schema_tree.SchemaTree.build(a, metas[0].schema.items);
+        const tree = try schema_tree.SchemaTree.build(a, settled[0].schema.items);
         const ncols = tree.leaves.len;
         const leaf_elems = try a.alloc(schema.SchemaElement, ncols);
         const leaf_decs = try a.alloc(?expr_ast.Dec, ncols);
         const leaf_kinds = try a.alloc(?decimal_mod.Kind, ncols);
         for (tree.leaves, 0..) |leaf, ci| {
-            if (leaf.path.len != 1 or leaf.max_rep > 0 or ci + 1 >= metas[0].schema.items.len) return error.BadColumn;
-            const elem = metas[0].schema.items[ci + 1];
+            if (leaf.path.len != 1 or leaf.max_rep > 0 or ci + 1 >= settled[0].schema.items.len) return error.BadColumn;
+            const elem = settled[0].schema.items[ci + 1];
             if ((elem.num_children orelse 0) > 0 or elem.repetition_type == .REPEATED or elem.type == null) {
                 return error.BadColumn;
             }
@@ -147,8 +167,9 @@ pub const ParquetSource = struct {
         };
         return .{
             .arena = arena_state,
+            .paths = paths,
             .mmaps = mmaps,
-            .metas = metas,
+            .metas = settled,
             .leaf_elems = leaf_elems,
             .leaf_decs = leaf_decs,
             .leaf_kinds = leaf_kinds,
@@ -161,6 +182,17 @@ pub const ParquetSource = struct {
         for (self.mmaps) |m| m.unmap();
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// Refuses a read of a column no lane holds, or of one whose files share no type (naming both in `diag`).
+    pub fn checkReads(self: *const ParquetSource, need: []const bool, diag: ?*Diag) !void {
+        for (need, self.leaf_elems, self.leaf_decs) |n, elem, dec| if (n) try validateReadableColumn(elem, dec);
+        if (self.metas.len < 2) return;
+        var tmp = std.heap.ArenaAllocator.init(self.arena.child_allocator);
+        defer tmp.deinit();
+        const names = try tmp.allocator().alloc(struct { name: []const u8 }, self.paths.len);
+        for (names, self.paths) |*n, path| n.* = .{ .name = path };
+        try column_types.refuse(self.metas, .{ .any = need, .values = need }, names, diag);
     }
 
     /// Decodes `need` columns across `rgs` (`rows_total` rows from `base_row`) into `cols_out`.
@@ -267,6 +299,12 @@ pub const ParquetSource = struct {
                             .kind = w.src.leaf_kinds[ci],
                         };
                         const opts = column_mod.chunkOptions(.{ .fast_levels = false }, meta, cm);
+                        if (meta.widened(cm.path_in_schema.items)) |wide| if (wide.converts()) {
+                            decodeConverted(&sa, sink, chunk, cm, meta, &wide.from.element, opts, sp.row_start - w.base_row, sp.num_rows) catch |e| {
+                                job.err = e;
+                            };
+                            continue;
+                        };
                         lane_load.decodeChunk(
                             w.gpa,
                             w.budget,
@@ -335,12 +373,45 @@ pub const ParquetSource = struct {
     }
 };
 
+/// `lane_load.decodeChunk` for a chunk whose file stores another type (`from`) than its column settled at: decoded and
+/// converted as a scan's is.
+fn decodeConverted(
+    scratch: *std.heap.ArenaAllocator,
+    sink: lane_load.Sink,
+    chunk: []const u8,
+    cm: schema.ColumnMetaData,
+    meta: *const schema.FileMetaData,
+    from: *const schema.SchemaElement,
+    opts: column_mod.DecodeOptions,
+    row_start: usize,
+    n: usize,
+) !void {
+    _ = scratch.reset(.free_all);
+    const a = scratch.allocator();
+    var decode_scratch = column_mod.DecodeScratch.init(a);
+    const got = try decodeAggColumn(a, chunk, cm, meta, null, opts, &decode_scratch);
+    checkRowShape(got, n) catch return error.BadColumn;
+    lane_load.recordLevels(sink, got.nullInfo().def_levels, got.nullInfo().max_def, row_start, n);
+    switch (sink.col) {
+        // Only a column of no type becomes text, and it is all NULL.
+        .string => |c| if (from.isNullType()) @memset(@constCast(c.values)[row_start..][0..n], "") else return error.BadColumn,
+        .i128 => |c| @memcpy(@constCast(c.values)[row_start..][0..n], (try expr_eval.unscaledView(a, got)).values),
+        inline else => |c, tag| switch (got) {
+            inline else => |g, stored| if (comptime stored == tag)
+                @memcpy(@constCast(c.values)[row_start..][0..n], g.values)
+            else
+                return error.BadColumn,
+        },
+    }
+}
+
 pub const SideMeta = struct {
     elems: []const schema.SchemaElement,
     decs: []const ?expr_ast.Dec,
     mem_tbl: ?*const mem_stage.MemTable = null,
     pq: ?ParquetSource = null,
     rows: usize,
+    diag: ?*Diag = null,
 
     pub fn open(gpa: std.mem.Allocator, input: Input) !SideMeta {
         return switch (input) {
@@ -357,6 +428,20 @@ pub const SideMeta = struct {
         self.* = undefined;
     }
 };
+
+/// The schema of a plan's joined rows, a leaf for each output in order, for a query over them to bind to.
+pub fn joinedSchema(gpa: std.mem.Allocator, arena: std.mem.Allocator, plan: Plan) !schema.FileMetaData {
+    const elems = try arena.alloc(schema.SchemaElement, plan.outputs.len);
+    for (0..plan.steps.len + 1) |side| {
+        var meta = try SideMeta.open(gpa, if (side == 0) plan.probe else plan.steps[side - 1].build);
+        defer meta.deinit();
+        for (plan.outputs, elems) |out, *e| if (out.side == side) {
+            if (out.col >= meta.elems.len) return error.BadColumn;
+            e.* = try mem_stage.cloneSchemaElem(arena, meta.elems[out.col], out.name);
+        };
+    }
+    return mem_stage.metaOf(arena, elems, 0);
+}
 
 pub const BuiltStep = struct {
     gpa: std.mem.Allocator,
@@ -390,6 +475,7 @@ pub fn buildStep(
 ) !BuiltStep {
     var meta = try SideMeta.open(gpa, spec.build);
     errdefer meta.deinit();
+    meta.diag = probe_meta.diag;
 
     const ncols = meta.elems.len;
     const keep_cols = try gpa.alloc(bool, ncols);
@@ -428,7 +514,7 @@ pub fn buildStep(
     if (meta.mem_tbl) |tbl| {
         @memcpy(cols, tbl.cols);
     } else if (meta.pq) |*pq| {
-        for (need_load, 0..) |n, ci| if (n) try validateReadableColumn(meta.elems[ci], meta.decs[ci]);
+        try pq.checkReads(need_load, meta.diag);
         pq.decodeRgs(gpa, budget, null, pq.rg_spans, 0, pq.total_rows, need_load, cols, owners, threads) catch |e| {
             return if (e == error.OutOfMemory or e == error.ExceededMemoryBudget)
                 error.JoinBuildExceedsBudget

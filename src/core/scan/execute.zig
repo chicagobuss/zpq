@@ -2552,29 +2552,7 @@ fn prepareAggregateWithMetas(
 
         const outputs = group_outputs.?;
 
-        const col_types = try arena.alloc(GroupColType, outputs.len);
-        for (outputs, col_types) |out, *ct| ct.* = switch (out.source) {
-            .key => |k_idx| .{
-                .nullable = true,
-                // A derived column's lane is its own: a fetched build column (`expr_ast.Fetch`) is no integer key's.
-                .lane = switch (if (out.derived) |d| keyTypeFromExpr(d) else key_types[k_idx]) {
-                    .i64, .u64 => .i64,
-                    .f64 => .f64,
-                    .string => .string,
-                    .dec => .dec,
-                },
-                .dec = if (out.derived) |d| d.decSpec() else if (key_types[k_idx] == .dec) key_types[k_idx].dec else null,
-                // A fetched build column passes its own values through, as a bare key does: its DATE or TIMESTAMP
-                // is the answer's. The key that stands in for it until the fetch is another column.
-                .source = if (out.derived) |d|
-                    (if (d == .col_ref) leafSchemaElem(meta0, d.col_ref.col_idx) else null)
-                else if (keys[k_idx] == .col_ref)
-                    leafSchemaElem(meta0, keys[k_idx].col_ref.col_idx)
-                else
-                    owner_support.computedAnswer(keys[k_idx]),
-            },
-            .agg => |a_idx| GroupColType.ofAgg(agg_calls[a_idx], agg_sources[a_idx]),
-        };
+        const col_types = try scan_binding.groupColTypes(arena, outputs, keys, agg_calls, agg_sources, meta0);
         group_col_types = col_types;
 
         var slots: std.ArrayList(MergedSlot) = .empty;

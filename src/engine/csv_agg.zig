@@ -18,7 +18,6 @@ const consumer = @import("../core/consumer.zig");
 const core_memory = @import("../core/memory.zig");
 const blocking = @import("../core/blocking.zig");
 const system = @import("../core/system.zig");
-const csv_scan = @import("../core/csv/scan.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_eval = @import("../core/filter/eval.zig");
 const filter_selection = @import("../core/filter/selection.zig");
@@ -28,13 +27,11 @@ const expr_eval = @import("../core/expr/eval.zig");
 const agg_coded = @import("../core/expr/agg_coded.zig");
 const scan = @import("../core/scan.zig");
 const execute = @import("../core/scan/execute.zig");
-const scan_types = @import("../core/scan/types.zig");
 const scan_rows = @import("../core/scan/rows.zig");
 const key_decode = @import("../core/scan/key_decode.zig");
 const owned_merge = @import("../core/scan/owned_merge.zig");
 const slot_sort = @import("../core/scan/slot_sort.zig");
 const binding = @import("../core/scan/binding.zig");
-const owner_support = @import("../core/scan/owner_support.zig");
 const output_values = @import("../core/scan/output_values.zig");
 const MergedSlot = @import("../core/scan/count_cut.zig").MergedSlot;
 const local_fs = @import("../local_fs.zig");
@@ -746,24 +743,7 @@ fn foldOnce(
         const outputs = ab.q.outputs.?;
         const key_types = try pass.alloc(key_decode.KeyType, ks.len);
         for (ks, key_types) |k, *kt| kt.* = key_decode.keyTypeFromExpr(k);
-        const col_types = try pass.alloc(scan.GroupColType, outputs.len);
-        for (outputs, col_types) |out, *ct| ct.* = switch (out.source) {
-            .key => |k_idx| .{
-                .nullable = true,
-                .lane = switch (key_types[k_idx]) {
-                    .i64, .u64 => .i64,
-                    .f64 => .f64,
-                    .string => .string,
-                    .dec => .dec,
-                },
-                .dec = if (key_types[k_idx] == .dec) key_types[k_idx].dec else null,
-                .source = if (out.derived != null) null else if (ks[k_idx] == .col_ref)
-                    binding.leafSchemaElem(ab.meta, ks[k_idx].col_ref.col_idx)
-                else
-                    owner_support.computedAnswer(ks[k_idx]),
-            },
-            .agg => |a_idx| scan.GroupColType.ofAgg(out_calls[a_idx], ab.q.sources[a_idx]),
-        };
+        const col_types = try binding.groupColTypes(pass, outputs, ks, out_calls, ab.q.sources, ab.meta);
         group_col_types = col_types;
         const slots = try pass.alloc(MergedSlot, merged.groupCount());
         for (slots, 0..) |*s, g| s.* = .{ .key = merged.keyAt(g), .first = merged.first.items[g], .idx = g };

@@ -519,7 +519,7 @@ pub const JoinSink = struct {
         };
     }
 
-    fn onAbortErased(ptr: *anyopaque) void {
+    fn onAbortErased(ptr: *anyopaque, _: usize) void {
         const self: *JoinSink = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.io);
         self.aborted = true;

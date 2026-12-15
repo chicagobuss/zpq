@@ -197,6 +197,7 @@ pub fn mergeInPlace(
     defer index.deinit();
     try slots.ensureTotalCapacity(lists, slots.items.len + refs.len);
     for (refs, 0..) |ref, ri| {
+        if (ri + 16 < refs.len) tables[refs[ri + 16].table].prefetchGroup(refs[ri + 16].group, calls.len);
         const gt = &tables[ref.table];
         const key = gt.keyAt(ref.group);
         const gop = index.getOrPut(key, if (hashes) |hs| hs[ri] else std.hash.Wyhash.hash(0, key));

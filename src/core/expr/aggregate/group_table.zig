@@ -243,6 +243,19 @@ pub const GroupTable = struct {
         return self.fixed_keys[g * s ..][0..s];
     }
 
+    /// Starts loading what a merge reads of group `g`, of `n` calls, so a walk in hash order doesn't stall on each.
+    pub inline fn prefetchGroup(self: *const GroupTable, g: usize, n: usize) void {
+        if (self.string_views.items.len != 0)
+            @prefetch(&self.string_views.items[g], .{})
+        else if (self.fixed_stride != 0)
+            @prefetch(&self.fixed_keys[g * self.fixed_stride], .{});
+        @prefetch(&self.first.items[g], .{});
+        if (self.compact.stride != 0)
+            @prefetch(&self.compact.words.items[g * self.compact.stride], .{ .rw = .write })
+        else
+            @prefetch(self.accumulators.items.ptr + g * n, .{ .rw = .write });
+    }
+
     /// After a census admit pass over a fixed-width table: the groups whose fingerprint `census` did not admit. Each
     /// was grouped only for its row in the prefix, so with a census bound below 2 it is a key of that one row.
     pub fn unadmittedGroups(self: *const GroupTable, census: *const Census) usize {

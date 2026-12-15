@@ -60,7 +60,8 @@ const RunnerCtx = struct {
 
     fn setError(self: *RunnerCtx, e: anyerror) void {
         self.err_lock.lockUncancelable(self.io);
-        if (self.first_err == null) self.first_err = e;
+        // A worker the sink aborted can get here before the one whose error aborted it.
+        if (self.first_err == null or self.first_err.? == error.JoinAborted) self.first_err = e;
         self.err_lock.unlock(self.io);
         self.decode_order_mu.lockUncancelable(self.io);
         self.decode_order_cond.broadcast(self.io);
@@ -1528,6 +1529,27 @@ test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when
     defer ok.deinit(gpa);
     try t.expectEqual(@as(usize, 1), ok.mem.rows);
     try t.expectEqual(@as(i64, 42), ok.mem.cols[1].i64.values[0]);
+}
+
+test "join_stage reports the error that aborted it, not the abort" {
+    const Cons = struct {
+        fn consume(_: *anyopaque, _: *const MatchedBatch) anyerror!void {}
+        fn finish(_: *anyopaque, _: usize) anyerror!void {}
+    };
+    var none: u8 = 0;
+    var ctx: RunnerCtx = undefined;
+    ctx.io = std.testing.io;
+    ctx.err_lock = .init;
+    ctx.first_err = null;
+    ctx.decode_order_mu = .init;
+    ctx.decode_order_cond = .init;
+    ctx.cons = .{ .ptr = &none, .consume = Cons.consume, .finish_chunk = Cons.finish };
+    ctx.setError(error.JoinAborted);
+    try std.testing.expect(ctx.hasError());
+    ctx.setError(error.WriteFailed);
+    ctx.setError(error.JoinAborted);
+    ctx.setError(error.ExceededMemoryBudget);
+    try std.testing.expectEqual(error.WriteFailed, ctx.first_err.?);
 }
 
 test {

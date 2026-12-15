@@ -76,6 +76,7 @@
     "sql_star.json": 1,
     "sql_strings.json": 2,
     "sql_sugar.json": 3,
+    "sql_values.json": 14,
     "sql_windows.json": 8,
     "stage_filters.json": 52,
     "stats_order.json": 7,

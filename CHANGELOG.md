@@ -89,6 +89,12 @@
 
 - **UNION ALL combines a column whose two files spell its type differently.** A file with the old ConvertedType annotation (`TIMESTAMP_MICROS`, `UINT_32`, `JSON`, ...) beside one with the matching LogicalType was refused as `SetOperationTypes`; the two now count as one type, and the output keeps the first branch's annotation. Annotations that differ in meaning stay refused: a UTC-adjusted TIMESTAMP or TIME beside a local one, a DATE beside an integer, text beside JSON.
 
+**Queries that now answer:**
+
+- **A subquery can stand for a value:** `WHERE x > (SELECT avg(y) FROM 'f.parquet')`, also in `HAVING`, `SELECT`, `CASE`, `BETWEEN` and an `IN` list. It may read the query's `WITH` tables. No row gives NULL, and more than one is refused (`SubqueryRows`). A subquery that reads a column of the query around it is refused by name, and so is a value zpq cannot compare yet: a FLOAT, a TIME, a timestamp with a time zone or nanoseconds, NaN or an infinity. TPC-H queries 11 and 15 and TPC-DS queries 24 and 44 now run.
+
+- **A constant cast to its type works in a comparison:** `WHERE b > CAST(5 AS BIGINT)`, `s = CAST('a' AS VARCHAR)`, `flag = CAST(TRUE AS BOOLEAN)`. `HAVING` takes such constants too, a DATE, TIMESTAMP or BOOLEAN among them. So do a constant quotient (`n > 7 / 2`) and, in `HAVING`, constant arithmetic and `BETWEEN` two results (`sum(n) BETWEEN 1 AND count(*)`).
+
 **Wrong answers fixed:**
 
 - A join on two UBIGINT columns with a `GROUP BY` on the key printed keys past the BIGINT maximum as negative numbers.

@@ -356,7 +356,7 @@ fn excludeList(arena: std.mem.Allocator, rest: []const u8) Error![]const []const
 
 /// Whether the item ends in `AS name`: the last `AS` outside parentheses and quotes, with one name after it (a bare word or
 /// a double-quoted name, spaces and doubled quotes allowed).
-fn hasAlias(item: []const u8) bool {
+pub fn hasAlias(item: []const u8) bool {
     var depth: usize = 0;
     var i: usize = 0;
     var last_as: ?usize = null;

@@ -434,6 +434,9 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
         const refused = zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, .{ .inputs = &.{"missing.parquet"}, .aggregate = agg }), .{ .workers = 4, .concurrency = 4 });
         if (refused) |_| return error.ExpectedRefusal else |_| {}
     }
+    // A fan-out takes expressions, not a query: its worker refuses a subquery, as it does any value it does not read.
+    const value: Case = .{ .inputs = &.{full}, .aggregate = "count(*) AS n", .filter = "n > (SELECT avg(n) FROM '" ++ full ++ "')" };
+    try std.testing.expectError(error.WorkerRefused, zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, value), .{ .workers = 4, .concurrency = 4 }));
     const ordered: Case = .{ .inputs = &.{grouped}, .aggregate = "sum(i) AS si, count(*) AS c", .group_by = "k" };
     const ordered_out = try zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, ordered), .{ .workers = 8, .concurrency = 4, .order_by = "si DESC, k", .limit = 5 });
     const expected = try oracleWithOrder(scratch, ordered, "ORDER BY si DESC, k LIMIT 5");

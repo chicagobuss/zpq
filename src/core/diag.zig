@@ -8,6 +8,8 @@ const std = @import("std");
 pub const Diag = struct {
     /// The column or output name the error is about.
     column: Text = .{},
+    /// The last name that `UnknownColumn` was returned for, as written.
+    unknown: Text = .{},
     /// The input file the error is about. Borrowed from the query's input list, which the caller owns.
     input: ?[]const u8 = null,
     /// The lower-level error behind the one returned: why `input` could not be opened or read as Parquet.

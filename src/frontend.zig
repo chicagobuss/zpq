@@ -655,7 +655,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             .{},
         ),
         error.HavingTypeMismatch => diagnosticPrint(
-            "zpq query: HAVING compares a result with a literal of another type\n",
+            "zpq query: HAVING compares a result with a literal of another type, or a FLOAT with a number that FLOAT does not have\n",
             .{},
         ),
         error.FilterTooDeep => diagnosticPrint(

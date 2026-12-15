@@ -125,9 +125,10 @@
       "n": 11,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM '<path> AS",
-      "j16": "refused:HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM '<path> AS",
-      "mem": "refused:HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM '<path> AS"
+      "j1": "answered",
+      "rows": 2541,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -176,9 +177,10 @@
       "n": 15,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -345,9 +347,9 @@
       "n": 9,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "refused:a select item that holds a subquery needs an alias (AS name) zpq query: a computed select item needs an alias (AS name)",
+      "j16": "refused:a select item that holds a subquery needs an alias (AS name) zpq query: a computed select item needs an alias (AS name)",
+      "mem": "refused:a select item that holds a subquery needs an alias (AS name) zpq query: a computed select item needs an alias (AS name)"
     },
     {
       "suite": "ds",
@@ -405,9 +407,9 @@
       "n": 14,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path>",
-      "j16": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path>",
-      "mem": "refused:HAVING sum(ss_quantity * ss_list_price) > (SELECT average_sales FROM '<path>"
+      "j1": "refused:PostAggNotSupported",
+      "j16": "refused:PostAggNotSupported",
+      "mem": "refused:PostAggNotSupported"
     },
     {
       "suite": "ds",
@@ -560,9 +562,10 @@
       "n": 24,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path>",
-      "j16": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path>",
-      "mem": "refused:HAVING sum(netpaid) > (SELECT 0.05 * avg(netpaid) FROM '<path>"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -768,10 +771,11 @@
       "n": 44,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss",
-      "j16": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss",
-      "mem": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss",
-      "order": "refused:HAVING avg(ss_net_profit) > 0.9 * (SELECT avg(ss_net_profit) AS rank_col FROM '<path> AS store_sales WHERE ss"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",
@@ -912,9 +916,9 @@
       "n": 54,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a comparison takes a literal on its right, not a column or an expression of one zpq query: invalid value in filter",
-      "j16": "refused:a comparison takes a literal on its right, not a column or an expression of one zpq query: invalid value in filter",
-      "mem": "refused:a comparison takes a literal on its right, not a column or an expression of one zpq query: invalid value in filter"
+      "j1": "refused:ColumnMustBeGrouped",
+      "j16": "refused:ColumnMustBeGrouped",
+      "mem": "refused:ColumnMustBeGrouped"
     },
     {
       "suite": "ds",

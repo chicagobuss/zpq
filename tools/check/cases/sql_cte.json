@@ -3178,18 +3178,27 @@
    }
   },
   {
-   "id": "sql_cte:refuse:scalar-subquery",
+   "id": "sql_cte:scalar-subquery",
    "fixture": "cf",
    "cli": [
     "query",
     "--query",
-    "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT g, s FROM c WHERE s > (SELECT avg(s) FROM c)",
-    "--summary=json"
+    "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT g, s FROM c WHERE s > (SELECT avg(s) FROM c) ORDER BY g"
    ],
-   "refuse": {
-    "error": "SubqueryNotSupported",
-    "diag": "subqueries are not supported",
-    "exit": 2
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT g, s FROM c WHERE s > (SELECT avg(s) FROM c) ORDER BY g"
    }
   },
   {

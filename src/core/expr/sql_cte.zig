@@ -405,7 +405,7 @@ fn inlineable(sql: []const u8) ?Inline {
 }
 
 /// The alias after a table reference that ends at `from`.
-fn aliasAt(text: []const u8, from: usize) ?[]const u8 {
+pub fn aliasAt(text: []const u8, from: usize) ?[]const u8 {
     if (!aliasFollows(text, from)) return null;
     const w = setops.nextWord(text, from);
     const name = nameAt(text, if (setops.eql(w.word, "as")) w.end else from) orelse return null;
@@ -441,7 +441,7 @@ fn reads(inner: []const u8, names: []const []const u8) bool {
 }
 
 /// A word or a double-quoted name after `from`, spaces skipped.
-fn nameAt(text: []const u8, from: usize) ?struct { text: []const u8, end: usize } {
+pub fn nameAt(text: []const u8, from: usize) ?struct { text: []const u8, end: usize } {
     const s = skipSpace(text, from);
     if (s >= text.len) return null;
     if (text[s] == '"') {
@@ -462,14 +462,14 @@ fn sameName(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(unquote(a), unquote(b));
 }
 
-fn skipSpace(text: []const u8, from: usize) usize {
+pub fn skipSpace(text: []const u8, from: usize) usize {
     var i = from;
     while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
     return i;
 }
 
 /// Just past the `)` that closes the `(` at `open`, or null when none does.
-fn closing(text: []const u8, open: usize) ?usize {
+pub fn closing(text: []const u8, open: usize) ?usize {
     var depth: usize = 0;
     var i = open;
     while (i < text.len) {
@@ -489,7 +489,7 @@ fn closing(text: []const u8, open: usize) ?usize {
 }
 
 /// A parenthesized query: SELECT or WITH first, under any parentheses of its own.
-fn isQuery(inner: []const u8) bool {
+pub fn isQuery(inner: []const u8) bool {
     var i = skipSpace(inner, 0);
     while (i < inner.len and inner[i] == '(') i = skipSpace(inner, i + 1);
     const w = setops.wordAt(inner, i);
@@ -497,7 +497,7 @@ fn isQuery(inner: []const u8) bool {
 }
 
 /// The words that end a FROM clause at its level.
-fn endsFrom(word: []const u8) bool {
+pub fn endsFrom(word: []const u8) bool {
     const enders = [_][]const u8{ "where", "group", "having", "order", "limit", "offset", "qualify", "window", "union", "intersect", "except" };
     for (enders) |e| if (std.ascii.eqlIgnoreCase(word, e)) return true;
     return false;

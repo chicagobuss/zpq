@@ -227,13 +227,15 @@ pub fn checkHavingLanes(
     const Lane = result_program.Lane;
     const aggLane = struct {
         fn of(call: expr_agg.AggCall) Lane {
-            return if (call.result == .bytes) .string else .number;
+            if (call.result == .bytes) return .string;
+            if (call.as_date) return .date;
+            return if (call.func == .min or call.func == .max) Lane.ofExpr(call.arg orelse return .number) else .number;
         }
     }.of;
     const lanes = if (outputs) |outs| blk: {
         const l = try arena.alloc(Lane, outs.len);
         for (outs, l) |o, *lane| lane.* = switch (o.source) {
-            .key => |k| if (keyTypeFromExpr(keys.?[k]) == .string) .string else .number,
+            .key => |k| if (keyTypeFromExpr(keys.?[k]) == .string) .string else Lane.ofExpr(keys.?[k]),
             .agg => |a| aggLane(agg_calls[a]),
         };
         break :blk l;

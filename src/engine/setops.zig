@@ -446,7 +446,12 @@ pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]Col {
 /// Which of the first `ncols` select items of the row query `sql` are the NULL literal, or null when that is not known
 /// (an item list that is not one query's plain SELECT, or has a star in it).
 fn nullItems(arena: std.mem.Allocator, sql: []const u8, ncols: usize) ?[]const bool {
-    const query = zpq.core.expr.sql_parser.parseSqlPlan(arena, sql) catch return null;
+    const sql_parser = zpq.core.expr.sql_parser;
+    // A branch this cannot read may still run as a query of its own, which says what is refused.
+    const saved = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = sql_parser.muteDiagnostics;
+    defer sql_parser.diagnostic_fn = saved;
+    const query = sql_parser.parseSqlPlan(arena, sql) catch return null;
     const items = (query.syntax orelse return null).select orelse return null;
     if (items.len != ncols) return null;
     const out = arena.alloc(bool, ncols) catch return null;
@@ -524,14 +529,14 @@ fn isLowerHex(s: []const u8) bool {
 }
 
 /// True only for zpq's generated scratch directory names:
-/// `.zpq-(cte|setop|ntile|prefix|window-<idx>)-<pid>-<hex>-<seq>`.
+/// `.zpq-(cte|setop|ntile|prefix|value|window-<idx>)-<pid>-<hex>-<seq>`.
 /// Arbitrary user directories that happen to start with `.zpq-` (such as `.zpq-results`) return false.
 pub fn isScratchName(path: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, path, "/\\");
     if (trimmed.len == 0) return false;
     const base = std.fs.path.basename(trimmed);
     const body = if (std.mem.startsWith(u8, base, ".zpq-")) base[".zpq-".len..] else return false;
-    const after_kind = inline for (.{ "cte-", "setop-", "ntile-", "prefix-" }) |prefix| {
+    const after_kind = inline for (.{ "cte-", "setop-", "ntile-", "prefix-", "value-" }) |prefix| {
         if (std.mem.startsWith(u8, body, prefix)) break body[prefix.len..];
     } else if (std.mem.startsWith(u8, body, "window-")) blk: {
         const rest = body["window-".len..];
@@ -1123,6 +1128,7 @@ test "setops: scratchDirPath matches isScratchName for every registered scratch 
         ".zpq-setop-",
         ".zpq-ntile-",
         ".zpq-prefix-",
+        ".zpq-value-",
         ".zpq-window-0-",
         ".zpq-window-7-",
     }) |prefix| {

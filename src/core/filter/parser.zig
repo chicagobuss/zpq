@@ -489,6 +489,7 @@ pub fn resolveCol(file: *const schema.FileMetaData, name: []const u8, diag: ?*Di
             Diag.setColumn(diag, name);
             return if (op == '%') error.ModuloNotSupported else error.ExpressionInPredicate;
         };
+        if (err == error.UnknownColumn) if (diag) |d| d.unknown.set(ident);
         return err;
     };
     var walk: schema.LeafIterator = undefined;
@@ -1552,6 +1553,13 @@ fn bindSyntaxComparison(
 ) Error!ast.Filter {
     if (isNullSyntaxLiteral(lit)) return unknown;
     const is_str = !operand.make_date and isStringColumn(&operand.elem);
+    if (lit == .sql_typed) if (std.mem.cutPrefix(u8, lit.sql_typed, "DOUBLE ")) |number| {
+        if (operand.elem.type == .DOUBLE) return buildOperandComparison(arena, file, operand, op, number, diag);
+        // Any other column converts to DOUBLE, and may round there.
+        const minus = number[0] == '-';
+        const value: syntax.Expr = .{ .number = .{ .token = number[@intFromBool(minus)..], .floating = true } };
+        return bindExprCompare(arena, .{ .column = col_name }, op, if (minus) .{ .negate = &value } else value, file, diag, depth);
+    };
     return switch (lit) {
         .flag => |s| if (s.len == 0) error.BadValue else buildOperandComparison(arena, file, operand, op, s, diag),
         .sql_string, .sql_typed => |s| if (s.len == 0)

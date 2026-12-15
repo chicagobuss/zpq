@@ -10,17 +10,20 @@ const literals = @import("sql_literals.zig");
 const sql_join = @import("sql_join.zig");
 const sql_setops = @import("sql_setops.zig");
 const sql_names = @import("sql_names.zig");
+const sql_values = @import("sql_values.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
 const KeyDomain = @import("../join/lookup.zig").KeyDomain;
 
 // CLI machine diagnostics use the same parser messages without mixing prose into JSON stderr.
 pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
-fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    if (diagnostic_fn) |report| {
-        var buffer: [2048]u8 = undefined;
-        report(std.fmt.bufPrint(&buffer, fmt, args) catch return);
-    } else std.debug.print(fmt, args);
+/// Never inlined: its buffers would be in the frame of every function that reports, and some of those nest.
+pub noinline fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
+    if (diagnostic_fn == null and sql_values.written.len == 0) return std.debug.print(fmt, args);
+    var buffer: [8192]u8 = undefined;
+    var shown: [8192]u8 = undefined;
+    const text = sql_values.asWritten(&shown, std.fmt.bufPrint(&buffer, fmt, args) catch return);
+    if (diagnostic_fn) |report| report(text) else std.debug.print("{s}", .{text});
 }
 
 /// Stack a parse must have left, beyond the guard's margin: the parser keeps its own stack on the heap and every walk
@@ -379,14 +382,18 @@ fn rowsAsGroups(root: *c.LpNode, lp_arena: *c.arena_t) !bool {
         }
         try pushGroupTerm(sel, lp_arena, expr);
     }
-    // The grammar's own `ORDER BY count(*)` term, taken from a statement parsed for it.
+    c.lp_list_push(lp_arena, &sel.order_by, try orderByCount(lp_arena));
+    return true;
+}
+
+/// The grammar's own `ORDER BY count(*)` term, taken from a statement parsed for it.
+fn orderByCount(lp_arena: *c.arena_t) !*c.LpNode {
     var msg: [*c]const u8 = null;
     const stmts = c.lp_parse_all("SELECT 1 FROM t ORDER BY count(*)", lp_arena, &msg);
     if (stmts == null or stmts.*.count != 1) return error.SqlParseError;
     const counted = stmts.*.items[0] orelse return error.SqlParseError;
     if (counted.*.u.select.order_by.count != 1) return error.SqlParseError;
-    c.lp_list_push(lp_arena, &sel.order_by, counted.*.u.select.order_by.items[0]);
-    return true;
+    return counted.*.u.select.order_by.items[0] orelse error.SqlParseError;
 }
 
 /// Whether two unparsed expressions are written alike: names and keywords without regard to case, but the contents
@@ -1143,7 +1150,20 @@ pub fn admitText(
     _ = try parseAll(text, lp_arena, &message, admit);
 }
 
-fn muteDiagnostics(_: []const u8) void {}
+pub fn muteDiagnostics(_: []const u8) void {}
+
+/// Refuses `sql` where it does not parse, saying where, and a query too deep or too big for `admit`.
+pub fn checkSyntax(arena: std.mem.Allocator, sql: []const u8, admit: Admit) !void {
+    var report: literals.Report = .{};
+    const text = try arena.dupeSentinel(u8, try fold(arena, sql, &report), 0);
+    const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp_arena);
+    var message: [*c]const u8 = null;
+    const stmts = try parseAll(text, lp_arena, &message, admit);
+    if (stmts != null and stmts.*.count > 0) return;
+    if (message) |m| diagnosticPrint("sql parse error: {s}\n", .{std.mem.span(m)});
+    return error.SqlParseError;
+}
 
 /// `parseSqlPlanWith` under the default limits.
 pub fn parseSqlPlan(allocator: std.mem.Allocator, sql: []const u8) !ParsedQuery {
@@ -1461,9 +1481,13 @@ fn planRoot(
     while (i < @as(usize, @intCast(root.*.u.select.result_columns.count))) : (i += 1) {
         const rc = root.*.u.select.result_columns.items[i] orelse continue;
         try selectColumn(rc, lp_arena, allocator, &select_cols[col_idx]);
-        const has_agg = (try analyzeExpr(rc)).has_agg;
+        const info = try analyzeExpr(rc);
+        const has_agg = info.has_agg;
         // An expression over aggregates is computed after the groups are complete, not by the scan.
-        const derived = has_agg and !isAggregateCall(selectExpr(root.*.u.select, i) orelse return error.SqlParseError);
+        const item = selectExpr(root.*.u.select, i) orelse return error.SqlParseError;
+        // So is a subquery's value beside aggregates, which reads no row.
+        const value = sql_values.written.len > 0 and is_aggregate and !info.has_bare_col;
+        const derived = if (has_agg) !isAggregateCall(item) else value and !try groupedExpr(allocator, root.*.u.select, lp_arena, item);
         if (derived) {
             select_cols[col_idx].role = .derived;
         } else if (has_group_by) select_cols[col_idx].role = if (has_agg) .agg else .key;
@@ -1489,7 +1513,13 @@ fn planRoot(
             .hidden = &hidden,
             .lower = lowering,
         };
-        col.post = try builder.build(selectExpr(sel, idx) orelse return error.SqlParseError, 0);
+        const item = selectExpr(sel, idx) orelse return error.SqlParseError;
+        col.post = try builder.build(item, 0);
+        // A result row computed here starts from the scan's: a constant alone reads a count that nothing shows.
+        if (hidden.items.len == 0) {
+            const term = try orderByCount(lp_arena);
+            _ = try hiddenAgg(allocator, lp_arena, term.u.order_term.expr orelse return error.SqlParseError, &hidden, lowering);
+        }
     };
     var result_order = try resultOrder(allocator, sel, lp_arena, select_cols, is_aggregate, has_group_by, &hidden, lowering, &post);
     errdefer freeResultOrder(allocator, result_order);
@@ -1940,6 +1970,13 @@ const PostBuilder = struct {
                 } };
             },
             c.LP_EXPR_FUNCTION => try self.call(node, depth),
+            c.LP_EXPR_CAST => blk: {
+                var constants: Lower = .{ .arena = self.arena, .lp_arena = self.lp_arena };
+                if (try constants.resultNumber(node)) |number| break :blk number;
+                if (sql_values.written.len == 0) return postUnsupported(self.lp_arena, node, "the expression");
+                diagnosticPrint("sql: beside an aggregate or GROUP BY, a subquery in SELECT must give a number\n", .{});
+                return error.PostAggNotSupported;
+            },
             else => return postUnsupported(self.lp_arena, node, "the expression"),
         };
         return out;
@@ -2039,7 +2076,8 @@ fn hiddenTerm(
     const text = std.mem.span(text_c);
     const name = if (clause == .order_by) "ORDER BY" else "HAVING";
     const info = try analyzeExpr(expr);
-    if (!has_group_by and (clause == .order_by or !info.has_agg)) {
+    const constant = clause == .having and !info.has_agg and !info.has_bare_col;
+    if (!has_group_by and !constant and (clause == .order_by or !info.has_agg)) {
         diagnosticPrint("sql: {s} {s} must name a result column (by position, alias or expression)\n", .{ name, text });
         return if (clause == .order_by) error.OrderByNotSupported else error.ColumnMustBeGrouped;
     }
@@ -2053,7 +2091,7 @@ fn hiddenTerm(
     }
     // Written alike, one slot: `ORDER BY count(*) DESC, count(*)` computes one aggregate.
     for (hidden.items, 0..) |h, i| if (std.mem.eql(u8, h.expr, text)) return i;
-    if (info.has_agg and !isAggregateCall(expr)) {
+    if (constant or (info.has_agg and !isAggregateCall(expr))) {
         // The aggregates it reads are hidden columns of their own, added first.
         var builder: PostBuilder = .{
             .allocator = allocator,
@@ -2144,16 +2182,12 @@ fn HavingBuilder(comptime Sel: type) type {
                         c.LP_OP_GE => .ge,
                         else => return self.unsupported(node),
                     };
-                    if (try self.literal(right)) |lit| {
-                        if (try self.literal(left) != null) return self.unsupported(node);
-                        return .{ .cmp = .{ .column = try self.term(left), .op = cmp, .literal = lit } };
-                    }
+                    const reads_left = try isResult(left);
+                    if (!reads_left and !(try isResult(right))) return self.unsupported(node);
                     if (try self.literal(left)) |lit| {
                         return .{ .cmp = .{ .column = try self.term(right), .op = cmp.flip(), .literal = lit } };
                     }
-                    // Two results compared: each an aggregate or key, or an expression over them.
-                    if (!(try isResult(left)) or !(try isResult(right))) return self.unsupported(node);
-                    return .{ .cmp_col = .{ .left = try self.term(left), .op = cmp, .right = try self.term(right) } };
+                    return self.leaf(try self.term(left), cmp, right);
                 },
                 c.LP_EXPR_UNARY_OP => {
                     if (node.u.unary.op != c.LP_UOP_NOT) return self.unsupported(node);
@@ -2163,11 +2197,9 @@ fn HavingBuilder(comptime Sel: type) type {
                 c.LP_EXPR_BETWEEN => {
                     const b = node.u.between;
                     const column = try self.term(b.expr orelse return self.unsupported(node));
-                    const lo = try self.literal(b.low orelse return self.unsupported(node)) orelse return self.unsupported(node);
-                    const hi = try self.literal(b.high orelse return self.unsupported(node)) orelse return self.unsupported(node);
                     const terms = try self.arena.alloc(ast.Having, 2);
-                    terms[0] = .{ .cmp = .{ .column = column, .op = .ge, .literal = lo } };
-                    terms[1] = .{ .cmp = .{ .column = column, .op = .le, .literal = hi } };
+                    terms[0] = try self.leaf(column, .ge, b.low orelse return self.unsupported(node));
+                    terms[1] = try self.leaf(column, .le, b.high orelse return self.unsupported(node));
                     const range: ast.Having = .{ .all = terms };
                     return if (b.is_not != 0) range.negated(self.arena) else range;
                 },
@@ -2177,9 +2209,7 @@ fn HavingBuilder(comptime Sel: type) type {
                     const column = try self.term(in.expr orelse return self.unsupported(node));
                     const terms = try self.arena.alloc(ast.Having, @intCast(in.values.count));
                     for (terms, 0..) |*t, i| {
-                        const v = in.values.items[i] orelse return self.unsupported(node);
-                        const lit = try self.literal(v) orelse return self.unsupported(node);
-                        t.* = .{ .cmp = .{ .column = column, .op = .eq, .literal = lit } };
+                        t.* = try self.leaf(column, .eq, in.values.items[i] orelse return self.unsupported(node));
                     }
                     const list: ast.Having = .{ .any = terms };
                     return if (in.is_not != 0) list.negated(self.arena) else list;
@@ -2206,9 +2236,34 @@ fn HavingBuilder(comptime Sel: type) type {
             return if (op == c.LP_OP_AND) .{ .all = operands.items } else .{ .any = operands.items };
         }
 
-        /// `node` as a HAVING literal, or null when it is none: a number (a minus sign folded in), a string or NULL.
+        /// Result `column` against `node`: a literal, another result, or an expression over results and numbers.
+        fn leaf(self: *Self, column: usize, op: ast.CmpOp, node: *c.LpNode) !ast.Having {
+            if (try self.literal(node)) |lit| return .{ .cmp = .{ .column = column, .op = op, .literal = lit } };
+            return .{ .cmp_col = .{ .left = column, .op = op, .right = try self.term(node) } };
+        }
+
+        /// `node` as a HAVING literal, or null when it is none: a number (a minus sign folded in), a string, a boolean,
+        /// NULL, or a cast of one.
         fn literal(self: *Self, node: *c.LpNode) !?ast.HavingLiteral {
             switch (node.kind) {
+                c.LP_EXPR_LITERAL_BOOL => return .{ .moment = .{
+                    .type = .boolean,
+                    .v = @intFromBool(std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true")),
+                } },
+                c.LP_EXPR_CAST => {
+                    if (Lower.constantIsNull(node) == true) return .null;
+                    var constants: Lower = .{ .arena = self.arena, .lp_arena = self.lp_arena };
+                    return switch (constants.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null) {
+                        .typed_int => |i| .{ .typed = try std.fmt.allocPrint(self.arena, "{d}", .{i.v}) },
+                        .typed_dec => |d| .{ .typed = try d.v.format(self.arena) },
+                        .double => |text| .{ .typed = text },
+                        .text => |text| .{ .string = try self.arena.dupe(u8, text) },
+                        .boolean => |b| .{ .moment = .{ .type = .boolean, .v = @intFromBool(b) } },
+                        .date => |m| .{ .moment = .{ .type = .date, .v = m.days } },
+                        .timestamp => |m| .{ .moment = .{ .type = .timestamp, .v = @as(i64, m.days) * std.time.us_per_day + m.micros } },
+                        else => null,
+                    };
+                },
                 c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => {
                     return .{ .number = try self.arena.dupe(u8, std.mem.span(node.u.literal.value)) };
                 },
@@ -3108,13 +3163,16 @@ test "sql_parser lowers HAVING to result columns, hidden terms and literals" {
     try std.testing.expectEqual(@as(usize, 1), g.result_order.having.?.cmp.column);
     try std.testing.expectEqualStrings("count(*), sum(x) AS " ++ hidden_alias ++ "0", g.aggregate_str.?);
 
-    // Two results compare as columns; a constant on one side is neither a literal nor a result.
+    // Two results compare as columns, and so do a result and constant arithmetic.
     const cols = try parseSqlQuery(a, "SELECT k, count(*) FROM 't' GROUP BY k HAVING count(*) > sum(x)");
     defer cols.deinit(a);
     try std.testing.expectEqual(ast.CmpOp.gt, cols.result_order.having.?.cmp_col.op);
     try std.testing.expectEqual(@as(usize, 1), cols.result_order.having.?.cmp_col.left);
     try std.testing.expectEqual(@as(usize, 2), cols.result_order.having.?.cmp_col.right);
-    try std.testing.expectError(error.HavingNotSupported, parseSqlQuery(a, "SELECT k, count(*) FROM 't' GROUP BY k HAVING count(*) > 1 + 1"));
+    const sum = try parseSqlQuery(a, "SELECT k, count(*) FROM 't' GROUP BY k HAVING count(*) > 1 + 1");
+    defer sum.deinit(a);
+    try std.testing.expectEqual(ast.CmpOp.gt, sum.result_order.having.?.cmp_col.op);
+    try std.testing.expectError(error.HavingNotSupported, parseSqlQuery(a, "SELECT k, count(*) FROM 't' GROUP BY k HAVING 2 > 1 + 1"));
     try std.testing.expectError(error.ColumnMustBeGrouped, parseSqlQuery(a, "SELECT k, count(*) FROM 't' GROUP BY k HAVING z > 1"));
 }
 

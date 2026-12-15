@@ -1,5 +1,8 @@
 //! Copy the SQL parser's borrowed C nodes into owned, schema-independent syntax.
 const std = @import("std");
+const ast = @import("ast.zig");
+const sql_values = @import("sql_values.zig");
+const parser_text = @import("sql_parser.zig");
 const c = @import("liteparser_c");
 const syntax = @import("syntax.zig");
 const parser = @import("parser.zig");
@@ -58,7 +61,7 @@ pub const Lower = struct {
     }
 
     const Binary = struct {
-        op: @import("ast.zig").Op,
+        op: ast.Op,
         left: ?*const c.LpNode,
         right: ?*const c.LpNode,
     };
@@ -82,7 +85,7 @@ pub const Lower = struct {
         if (f.args.count != 2 or f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0)
             return null;
         const name_ = std.mem.span(f.name);
-        const op: @import("ast.zig").Op = if (std.mem.eql(u8, name_, "//") or
+        const op: ast.Op = if (std.mem.eql(u8, name_, "//") or
             std.mem.eql(u8, name_, "\"//\"")) .intdiv else if (std.ascii.eqlIgnoreCase(name_, "mod")) .mod else return null;
         return .{ .op = op, .left = f.args.items[0], .right = f.args.items[1] };
     }
@@ -321,7 +324,8 @@ pub const Lower = struct {
             .{ .spelling = "BOOL", .name = "cast$boolean" },
         };
         for (names) |n| if (std.mem.eql(u8, upper, n.spelling)) return .{ .name = n.name };
-        if (!std.mem.eql(u8, upper, "DECIMAL") and !std.mem.eql(u8, upper, "NUMERIC")) return null;
+        if (!std.mem.eql(u8, upper, "DECIMAL") and !std.mem.eql(u8, upper, "NUMERIC") and !std.mem.eql(u8, upper, "DEC"))
+            return null;
         // DECIMAL alone is DECIMAL(18, 3), DECIMAL(p) is DECIMAL(p, 0).
         if (open == t.len) return .{ .name = "cast$decimal", .precision = 18, .scale = 3 };
         const close = std.mem.indexOfScalar(u8, t, ')') orelse return null;
@@ -347,6 +351,12 @@ pub const Lower = struct {
 
     fn unsupportedCast(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
         const lenient = node.u.cast.is_try != 0;
+        // The value of a subquery: its author wrote no cast to be told of.
+        if (sql_values.written.len > 0 and (constantIsNull(node) == true or try self.foldsToValue(node))) {
+            const type_text = std.mem.span(node.u.cast.type_name);
+            parser_text.diagnosticPrint("sql: a subquery's {s} value compares with a column or an aggregate; in an expression, cast it\n", .{type_text});
+            return error.UnsupportedColumnType;
+        }
         const args = try self.arena.alloc(*const syntax.Expr, 2);
         args[0] = try self.ptr(node.u.cast.expr orelse return error.SqlParseError, depth + 1);
         const type_name = try self.arena.create(syntax.Expr);
@@ -446,8 +456,8 @@ pub const Lower = struct {
     };
 
     /// A constant tree's value. Integers keep DuckDB's width (INTEGER, BIGINT, HUGEINT) so an overflow DuckDB would
-    /// raise is refused here, not folded to a value; a number with a fraction is an exact decimal; `/` is DOUBLE there
-    /// and `%` is no operator here, so both refuse.
+    /// raise is refused here, not folded to a value; a number with a fraction is an exact decimal; `%` is no operator
+    /// here and refuses.
     const ConstError = error{ BadValue, NullConstant, OutOfMemory };
 
     const Const = union(enum) {
@@ -457,8 +467,14 @@ pub const Lower = struct {
         date: lits.Moment,
         timestamp: lits.Moment,
         /// `CAST(.. AS DECIMAL(p, s))`: the value at its scale.
-        typed_dec: lits.Dec,
+        typed_dec: struct { v: lits.Dec, precision: u8 },
+        /// `CAST(.. AS BIGINT)` and the other integer types, the unsigned ones too.
+        typed_int: struct { v: i128, type: IntType },
+        /// `CAST(1.5e0 AS DOUBLE)`: the literal as written.
+        double: []const u8,
+        boolean: bool,
     };
+    const IntType = ast.IntType;
 
     fn number(c_: Const) ?lits.Dec {
         return switch (c_) {
@@ -471,7 +487,7 @@ pub const Lower = struct {
     /// The value of a constant tree. The tree is as deep as the query writes it, so it is folded from a stack of the
     /// operations still waiting for an operand, in memory, never by recursion: the left operand before the right, and an
     /// error is the first the evaluation order would raise.
-    fn constant(self: *Lower, root: *const c.LpNode) ConstError!Const {
+    pub fn constant(self: *Lower, root: *const c.LpNode) ConstError!Const {
         const Op = struct { node: *const c.LpNode, step: u2 = 0, left: Const = undefined };
         var waiting: std.ArrayList(Op) = .empty;
         defer waiting.deinit(self.arena);
@@ -500,7 +516,12 @@ pub const Lower = struct {
                     value = .{ .text = std.mem.span(node.u.literal.value) };
                     _ = waiting.pop();
                 },
-                c.LP_EXPR_UNARY_OP, c.LP_EXPR_CAST => if (step == 0) {
+                // A NULL under a cast or an operator: the comparison binds as the expression it is, at its type.
+                c.LP_EXPR_LITERAL_NULL => return error.NullConstant,
+                c.LP_EXPR_UNARY_OP, c.LP_EXPR_CAST => if (try self.castLiteral(node)) |cast| {
+                    value = cast;
+                    _ = waiting.pop();
+                } else if (step == 0) {
                     waiting.items[at].step = 1;
                     const inner = if (node.kind == c.LP_EXPR_CAST) node.u.cast.expr else node.u.unary.operand;
                     try waiting.append(self.arena, .{ .node = inner orelse return error.BadValue });
@@ -511,6 +532,8 @@ pub const Lower = struct {
                 c.LP_EXPR_BINARY_OP => switch (step) {
                     0 => {
                         const op = node.u.binary.op;
+                        // A quotient is a DOUBLE, whose arithmetic is the expression's.
+                        if (op == c.LP_OP_DIV) return error.NullConstant;
                         if (op != c.LP_OP_ADD and op != c.LP_OP_SUB and op != c.LP_OP_MUL) return error.BadValue;
                         waiting.items[at].step = 1;
                         try waiting.append(self.arena, .{ .node = node.u.binary.left orelse return error.BadValue });
@@ -531,6 +554,12 @@ pub const Lower = struct {
         return value;
     }
 
+    /// Whether arithmetic over `v` is not folded: its type decides the result's, and where it overflows, so it binds as
+    /// the expression it is.
+    fn typed(v: Const) bool {
+        return v == .typed_int or v == .typed_dec or v == .double;
+    }
+
     /// A unary plus or minus of a folded number.
     fn signed(op: anytype, inner: Const) ConstError!Const {
         const negate = switch (op) {
@@ -539,9 +568,10 @@ pub const Lower = struct {
             else => return error.BadValue,
         };
         if (!negate) return switch (inner) {
-            .int, .dec, .typed_dec => inner,
+            .int, .dec, .typed_int, .typed_dec, .double => inner,
             else => error.BadValue, // DuckDB's `+` takes no text, date or timestamp
         };
+        if (typed(inner)) return error.NullConstant;
         return switch (inner) {
             // `-2147483648` is an INTEGER though `2147483648` is a BIGINT: the type follows the signed value.
             .int => |i| blk: {
@@ -558,6 +588,7 @@ pub const Lower = struct {
         // `DATE - DATE` is the BIGINT number of days between them.
         if (op == c.LP_OP_SUB and l == .date and r == .date)
             return .{ .int = .{ .v = l.date.days - r.date.days, .width = .i64 } };
+        if (typed(l) or typed(r)) return error.NullConstant;
         if (l == .int and r == .int) {
             const v = (switch (op) {
                 c.LP_OP_ADD => std.math.add(i128, l.int.v, r.int.v),
@@ -578,6 +609,22 @@ pub const Lower = struct {
         }) orelse return error.BadValue };
     }
 
+    /// The cast of a literal that only its own type takes: `CAST(-1.5e0 AS DOUBLE)`, `CAST(TRUE AS BOOLEAN)`.
+    fn castLiteral(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!?Const {
+        if (node.kind != c.LP_EXPR_CAST or node.u.cast.is_try != 0 or node.u.cast.type_name == null) return null;
+        const type_text = std.mem.trim(u8, std.mem.span(node.u.cast.type_name), " ");
+        var child: *const c.LpNode = node.u.cast.expr orelse return null;
+        if (child.kind == c.LP_EXPR_LITERAL_BOOL and std.ascii.eqlIgnoreCase(type_text, "BOOLEAN"))
+            return .{ .boolean = std.ascii.eqlIgnoreCase(std.mem.span(child.u.literal.value), "true") };
+        const minus = child.kind == c.LP_EXPR_UNARY_OP and child.u.unary.op == c.LP_UOP_MINUS;
+        if (minus) child = child.u.unary.operand orelse return null;
+        if (child.kind != c.LP_EXPR_LITERAL_FLOAT or !std.ascii.eqlIgnoreCase(type_text, "DOUBLE")) return null;
+        const token = std.mem.span(child.u.literal.value);
+        // A cast that the query's author wrote keeps the plan it has.
+        if (std.mem.indexOfAny(u8, token, "eE") == null or sql_values.written.len == 0) return null;
+        return .{ .double = try std.fmt.allocPrint(self.arena, "{s}{s}", .{ if (minus) "-" else "", token }) };
+    }
+
     /// `CAST(child AS type)` of the folded `child`.
     fn castConstant(node: *const c.LpNode, child: Const) ConstError!Const {
         const lenient = node.u.cast.is_try != 0;
@@ -585,7 +632,8 @@ pub const Lower = struct {
         const open = std.mem.indexOfScalar(u8, type_text, '(');
         const base = std.mem.trim(u8, type_text[0 .. open orelse type_text.len], " ");
         const is_date = std.ascii.eqlIgnoreCase(base, "date");
-        if (is_date or std.ascii.eqlIgnoreCase(base, "timestamp") or std.ascii.eqlIgnoreCase(base, "datetime")) {
+        const is_ms = std.ascii.eqlIgnoreCase(base, "timestamp_ms");
+        if (is_date or is_ms or std.ascii.eqlIgnoreCase(base, "timestamp") or std.ascii.eqlIgnoreCase(base, "datetime")) {
             if (open != null) return error.BadValue;
             const at: lits.Moment = switch (child) {
                 // A TRY_CAST of text that is no time is NULL, which no literal spells.
@@ -593,32 +641,63 @@ pub const Lower = struct {
                 .date, .timestamp => |m| .{ .days = m.days, .micros = if (is_date) 0 else m.micros },
                 else => return error.BadValue,
             };
-            // A DATE past TIMESTAMP's range does not convert to one.
+            // A DATE past TIMESTAMP's range does not convert to one. Microseconds do not fit a TIMESTAMP_MS.
             if (!is_date and !lits.inTimestampRange(at)) return error.BadValue;
+            if (is_ms and @mod(at.micros, 1000) != 0) return error.BadValue;
             return if (is_date) .{ .date = at } else .{ .timestamp = at };
         }
-        // A TRY_CAST to a DECIMAL folds to no literal here.
+        // A TRY_CAST to a number folds to no literal here.
         if (lenient) return error.BadValue;
-        const is_dec = std.ascii.eqlIgnoreCase(base, "decimal") or std.ascii.eqlIgnoreCase(base, "numeric") or std.ascii.eqlIgnoreCase(base, "dec");
-        if (!is_dec) return error.BadValue;
-        var precision: u32 = 18;
-        var scale: u32 = 3;
-        if (open) |o| {
-            const close = std.mem.indexOfScalar(u8, type_text, ')') orelse return error.BadValue;
-            var it = std.mem.splitScalar(u8, type_text[o + 1 .. close], ',');
-            precision = std.fmt.parseInt(u32, std.mem.trim(u8, it.next() orelse return error.BadValue, " "), 10) catch return error.BadValue;
-            scale = if (it.next()) |sc| std.fmt.parseInt(u32, std.mem.trim(u8, sc, " "), 10) catch return error.BadValue else 0;
-            if (it.next() != null) return error.BadValue;
-        }
-        if (precision < 1 or precision > lits.Dec.max_digits or scale > precision) return error.BadValue;
+        if (intTarget(type_text)) |t| return if (child == .int and t.holds(child.int.v))
+            .{ .typed_int = .{ .v = child.int.v, .type = t } }
+        else
+            error.BadValue;
+        if (child == .text and std.ascii.eqlIgnoreCase(type_text, "VARCHAR")) return child;
+        const target = decTarget(type_text) orelse return error.BadValue;
         // A string takes an exponent; a bare literal with one is a DOUBLE in DuckDB, and no exact decimal.
         const source = switch (child) {
             .text => |t| lits.Dec.parse(t, true) orelse return error.BadValue,
             else => number(child) orelse return error.BadValue,
         };
-        const at_scale = source.rescale(scale) orelse return error.BadValue;
-        if (at_scale.digits() > precision) return error.BadValue;
-        return .{ .typed_dec = at_scale };
+        const at_scale = source.rescale(target.scale) orelse return error.BadValue;
+        if (at_scale.digits() > target.precision) return error.BadValue;
+        return .{ .typed_dec = .{ .v = at_scale, .precision = target.precision } };
+    }
+
+    fn decTarget(type_text: []const u8) ?ast.Dec {
+        const t = numericTargetOf(type_text) orelse return null;
+        return if (ast.Dec.valid(t.precision, t.scale)) .{ .precision = t.precision, .scale = t.scale } else null;
+    }
+
+    /// `CAST(<number or NULL> AS <numeric type>)` as a constant of an expression over results; null for anything else.
+    pub fn resultNumber(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!?ast.PostExpr {
+        if (node.kind != c.LP_EXPR_CAST or node.u.cast.is_try != 0) return null;
+        const type_text = std.mem.trim(u8, std.mem.span(node.u.cast.type_name orelse return null), " ");
+        if (constantIsNull(node) == true) {
+            if (intTarget(type_text)) |t| return .{ .typed = .{ .type = .{ .int = t }, .v = null } };
+            if (decTarget(type_text)) |d| return .{ .typed = .{ .type = .{ .dec = d }, .v = null } };
+            return if (std.ascii.eqlIgnoreCase(type_text, "DOUBLE")) .{ .typed = .{ .type = .float, .v = null } } else null;
+        }
+        const value = self.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        return switch (value) {
+            .typed_int => |i| .{ .typed = .{ .type = .{ .int = i.type }, .v = i.v } },
+            .typed_dec => |d| .{ .typed = .{
+                .type = .{ .dec = .{ .precision = d.precision, .scale = @intCast(d.v.scale) } },
+                .v = @intCast(d.v.mant),
+            } },
+            .double => |text| .{ .number = text },
+            else => null,
+        };
+    }
+
+    fn intTarget(type_text: []const u8) ?IntType {
+        const names = .{
+            .{ "TINYINT", .i8 },  .{ "SMALLINT", .i16 }, .{ "INTEGER", .i32 },   .{ "INT", .i32 },
+            .{ "BIGINT", .i64 },  .{ "UTINYINT", .u8 },  .{ "USMALLINT", .u16 }, .{ "UINTEGER", .u32 },
+            .{ "UBIGINT", .u64 },
+        };
+        inline for (names) |n| if (std.ascii.eqlIgnoreCase(type_text, n[0])) return n[1];
+        return null;
     }
 
     fn folded(self: *Lower, node: *const c.LpNode) !?syntax.Literal {
@@ -631,9 +710,11 @@ pub const Lower = struct {
                 const text = try std.fmt.allocPrint(self.arena, "{d}", .{i.v});
                 break :blk if (std.math.cast(i64, i.v) != null) .{ .sql_int = text } else .{ .sql_number = text };
             },
+            // As a DECIMAL it compares with numbers only, as a column of its type does: a bare 5 is also a DATE's day.
+            .typed_int => |i| .{ .sql_typed = try std.fmt.allocPrint(self.arena, "DECIMAL '{d}'", .{i.v}) },
             .dec => |d| .{ .sql_number = try d.format(self.arena) },
             .typed_dec => |d| blk: {
-                const text = try d.format(self.arena);
+                const text = try d.v.format(self.arena);
                 break :blk .{ .sql_typed = try std.fmt.allocPrint(self.arena, "DECIMAL '{s}'", .{text}) };
             },
             .date => |m| .{ .sql_typed = try std.fmt.allocPrint(
@@ -646,38 +727,94 @@ pub const Lower = struct {
                 "TIMESTAMP '{s}'",
                 .{try lits.formatTimestamp(self.arena, m)},
             ) },
-            .text => error.BadValue,
+            .double => |text| .{ .sql_typed = try std.fmt.allocPrint(self.arena, "DOUBLE {s}", .{text}) },
+            .boolean => |b| .{ .sql_bool = b },
+            .text => |s| .{ .sql_string = try std.fmt.allocPrint(
+                self.arena,
+                "'{s}'",
+                .{try std.mem.replaceOwned(u8, self.arena, s, "'", "''")},
+            ) },
         };
+    }
+
+    /// Whether a literal, or a NULL cast to a type of `constant`'s, is NULL; null for anything else.
+    pub fn constantIsNull(node: *const c.LpNode) ?bool {
+        var at = node;
+        var cast = false;
+        while (at.kind == c.LP_EXPR_CAST and at.u.cast.is_try == 0) : (cast = true) {
+            const type_text = std.mem.trim(u8, std.mem.span(at.u.cast.type_name orelse return null), " ");
+            for ([_][]const u8{ "DOUBLE", "VARCHAR", "BOOLEAN", "DATE", "TIMESTAMP", "TIMESTAMP_MS" }) |n| {
+                if (std.ascii.eqlIgnoreCase(type_text, n)) break;
+            } else if (intTarget(type_text) == null and decTarget(type_text) == null) return null;
+            at = at.u.cast.expr orelse return null;
+        }
+        return switch (at.kind) {
+            c.LP_EXPR_LITERAL_NULL => true,
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BOOL => if (cast) null else false,
+            else => null,
+        };
+    }
+
+    /// One side of a comparison. A constant of an unsigned type or TIMESTAMP_MS, which no expression casts to, is the
+    /// same value in the wider type that one does, and only its value matters here.
+    fn side(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Expr {
+        if (node.kind == c.LP_EXPR_CAST and numericTarget(node.u.cast.type_name, false) == null) {
+            if (constantIsNull(node) == true) return .null_;
+            if (try self.foldsToValue(node)) switch (self.constant(node) catch unreachable) {
+                .timestamp => return self.castCall(node, .{ .name = "cast$timestamp" }, depth),
+                .typed_int => |i| if (std.math.cast(i64, i.v) != null) return self.castCall(node, .{ .name = "cast$bigint" }, depth),
+                else => {},
+            };
+        }
+        return self.expression(node, depth);
+    }
+
+    /// Whether `node` is the cast of a literal, to a value.
+    fn foldsToValue(self: *Lower, node: *const c.LpNode) error{OutOfMemory}!bool {
+        if (node.kind != c.LP_EXPR_CAST) return false;
+        _ = self.constant(node) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        return true;
+    }
+
+    /// A predicate that keeps every row, or none; or for null one that is neither true nor false, under NOT too.
+    fn always(self: *Lower, keep: ?bool) Error!syntax.Predicate {
+        const sides = try self.arena.alloc(syntax.Expr, 2);
+        @memset(sides, .{ .number = .{ .token = "1", .floating = false } });
+        if (keep == null) sides[1] = .null_;
+        return .{ .expr_compare = .{ .left = &sides[0], .op = if (keep orelse true) .Eq else .NotEq, .right = &sides[1] } };
     }
 
     pub fn predicate(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Predicate {
         if (depth > filters.MAX_GROUP_DEPTH) return error.FilterTooDeep;
+        if (node.kind == c.LP_EXPR_UNARY_OP) {
+            if (node.u.unary.op != c.LP_UOP_NOT) return error.BadOperator;
+            const out = try self.arena.create(syntax.Predicate);
+            out.* = try self.predicate(node.u.unary.operand orelse return error.BadOperator, depth + 1);
+            return .{ .not_ = out };
+        }
+        if (node.kind == c.LP_EXPR_BINARY_OP and (node.u.binary.op == c.LP_OP_AND or node.u.binary.op == c.LP_OP_OR))
+            return self.chain(node, node.u.binary.op, depth);
+        return self.singlePredicate(node, depth);
+    }
+
+    /// A predicate of no others. Never inlined: predicates nest, and this frame need not.
+    noinline fn singlePredicate(self: *Lower, node: *const c.LpNode, depth: u32) Error!syntax.Predicate {
         return switch (node.kind) {
             c.LP_EXPR_COLUMN_REF => .{ .boolean = try self.name(node) },
             // Reuse the constant-comparison path (`1 = 1` / `1 <> 1`) rather than adding a second constant filter.
-            c.LP_EXPR_LITERAL_BOOL => blk: {
-                const sides = try self.arena.alloc(syntax.Expr, 2);
-                const one: syntax.Expr = .{ .number = .{ .token = "1", .floating = false } };
-                sides[0] = one;
-                sides[1] = one;
-                const is_true = std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true");
-                break :blk .{ .expr_compare = .{ .left = &sides[0], .op = if (is_true) .Eq else .NotEq, .right = &sides[1] } };
-            },
-            c.LP_EXPR_UNARY_OP => blk: {
-                if (node.u.unary.op != c.LP_UOP_NOT) return error.BadOperator;
-                const out = try self.arena.create(syntax.Predicate);
-                out.* = try self.predicate(node.u.unary.operand orelse return error.BadOperator, depth + 1);
-                break :blk .{ .not_ = out };
+            c.LP_EXPR_LITERAL_BOOL => self.always(std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true")),
+            c.LP_EXPR_CAST => blk: {
+                if (try self.castLiteral(node)) |value| if (value == .boolean) break :blk try self.always(value.boolean);
+                break :blk if (constantIsNull(node) == true) try self.always(null) else error.BadOperator;
             },
             c.LP_EXPR_BINARY_OP => blk: {
                 const b = node.u.binary;
                 const left: *const c.LpNode = b.left orelse return error.BadOperator;
                 const right: *const c.LpNode = b.right orelse return error.BadOperator;
-                if (b.op == c.LP_OP_AND or b.op == c.LP_OP_OR) {
-                    break :blk try self.chain(node, b.op, depth);
-                }
                 if (b.op == c.LP_OP_IS or b.op == c.LP_OP_ISNOT) {
                     if (right.kind != c.LP_EXPR_LITERAL_NULL) return error.BadOperator;
+                    const is_null = constantIsNull(left) orelse if (try self.foldsToValue(left)) false else null;
+                    if (is_null) |yes| break :blk try self.always(yes == (b.op == c.LP_OP_IS));
                     break :blk .{ .null_check = .{ .column = try self.name(left), .is_not = b.op == c.LP_OP_ISNOT } };
                 }
                 if (b.op == c.LP_OP_LIKE) {
@@ -722,8 +859,8 @@ pub const Lower = struct {
                     }
                 };
                 const sides = try self.arena.alloc(syntax.Expr, 2);
-                sides[0] = try self.expression(left, depth + 1);
-                sides[1] = try self.expression(right, depth + 1);
+                sides[0] = try self.side(left, depth + 1);
+                sides[1] = try self.side(right, depth + 1);
                 break :blk .{ .expr_compare = .{ .left = &sides[0], .op = op, .right = &sides[1] } };
             },
             // A function that is a BOOLEAN (`starts_with(s, 'x')`) is true where it is: a comparison of the expression with 1.
@@ -767,9 +904,9 @@ pub const Lower = struct {
                 if (low == null or high == null or beyondExactDouble(low.?) or beyondExactDouble(high.?)) {
                     // `x >= low AND x <= high`, or for NOT the other way round.
                     const sides = try self.arena.alloc(syntax.Expr, 3);
-                    sides[0] = try self.expression(x, depth + 1);
-                    sides[1] = try self.expression(low_node, depth + 1);
-                    sides[2] = try self.expression(high_node, depth + 1);
+                    sides[0] = try self.side(x, depth + 1);
+                    sides[1] = try self.side(low_node, depth + 1);
+                    sides[2] = try self.side(high_node, depth + 1);
                     const not = b.is_not != 0;
                     const terms = try self.arena.alloc(syntax.Predicate, 2);
                     terms[0] = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .Lt else .GtEq, .right = &sides[1] } };
@@ -805,10 +942,10 @@ pub const Lower = struct {
     fn comparisons(self: *Lower, x: *const c.LpNode, members: anytype, not: bool, depth: u32) Error!syntax.Predicate {
         const n: usize = @intCast(members.count);
         const sides = try self.arena.alloc(syntax.Expr, 1 + n);
-        sides[0] = try self.expression(x, depth + 1);
+        sides[0] = try self.side(x, depth + 1);
         const terms = try self.arena.alloc(syntax.Predicate, n);
         for (terms, 0..) |*term, i| {
-            sides[1 + i] = try self.expression(members.items[i] orelse return error.BadValue, depth + 1);
+            sides[1 + i] = try self.side(members.items[i] orelse return error.BadValue, depth + 1);
             term.* = .{ .expr_compare = .{ .left = &sides[0], .op = if (not) .NotEq else .Eq, .right = &sides[1 + i] } };
         }
         return if (not) .{ .and_ = terms } else .{ .or_ = terms };
@@ -1049,6 +1186,6 @@ test "a deep constant tree folds from a worklist, left operand first, with the s
     try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT 9223372036854775807 + 1"));
 
     // The left operand is read first, so its NULL (a TRY_CAST that is no date) answers before the right operand's refusal.
-    try std.testing.expectEqual(@as(?[]const u8, null), try foldedFirst(a, lp_arena, "SELECT TRY_CAST('x' AS DATE) + (1 / 2)"));
-    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT (1 / 2) + TRY_CAST('x' AS DATE)"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try foldedFirst(a, lp_arena, "SELECT TRY_CAST('x' AS DATE) + (1 || 2)"));
+    try std.testing.expectError(error.BadValue, foldedFirst(a, lp_arena, "SELECT (1 || 2) + TRY_CAST('x' AS DATE)"));
 }

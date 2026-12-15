@@ -36,6 +36,7 @@ const sql_columns = zpq.core.expr.sql_columns;
 const sql_grouping = zpq.core.expr.sql_grouping;
 const sql_parser = zpq.core.expr.sql_parser;
 const sql_setops = zpq.core.expr.sql_setops;
+const sql_values = zpq.core.expr.sql_values;
 const sql_windows = zpq.core.expr.sql_windows;
 
 pub const Host = struct {
@@ -201,6 +202,25 @@ fn emitTrace(env: std.process.Environ, dec: stage_plan.Decision, elapsed_ns: i64
     );
 }
 
+/// The value of a column chunk of one row, or null for NULL.
+fn oneValue(comptime T: type, arena: std.mem.Allocator, file: []const u8, meta: *const schema.FileMetaData) !?T {
+    const cm = meta.row_groups.items[0].columns.items[0].meta_data orelse return error.ColumnMetaMissing;
+    const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
+    const len: usize = @intCast(cm.total_compressed_size);
+    if (start > file.len or len > file.len - start) return error.MissingChunkBytes;
+    const levels = meta.storedLevels(cm.path_in_schema.items);
+    const opts = column_mod.chunkOptions(.{}, meta, cm);
+    const chunk = file[start..][0..len];
+    var reader = column_mod.ColumnChunkReader(T).initWithOptions(chunk, cm.codec, levels, arena, opts, null);
+    if (cm.type == .FIXED_LEN_BYTE_ARRAY) if (meta.settledSchema(cm.path_in_schema.items)) |e| {
+        reader.type_length = @intCast(e.type_length orelse 0);
+    };
+    const got = try reader.readAll(1);
+    if (got.def_levels) |dl| if (dl.len > 0 and dl[0] < levels.max_def) return null;
+    if (got.values.len != 1) return error.ShortDecode;
+    return got.values[0];
+}
+
 fn readScalarI64(arena: std.mem.Allocator, path: []const u8) !i64 {
     const m = try local_fs.mapFile(path);
     defer m.unmap();
@@ -208,18 +228,7 @@ fn readScalarI64(arena: std.mem.Allocator, path: []const u8) !i64 {
     if (meta.num_rows != 1 or meta.row_groups.items.len != 1 or meta.row_groups.items[0].columns.items.len != 1) {
         return error.UnexpectedResult;
     }
-    const rg = &meta.row_groups.items[0];
-    const cm = rg.columns.items[0].meta_data orelse return error.ColumnMetaMissing;
-    const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
-    const len: usize = @intCast(cm.total_compressed_size);
-    if (start > m.bytes.len or len > m.bytes.len - start) return error.MissingChunkBytes;
-    const chunk = m.bytes[start..][0..len];
-    const levels = meta.storedLevels(cm.path_in_schema.items);
-    const opts = column_mod.chunkOptions(.{}, &meta, cm);
-    var reader = column_mod.ColumnChunkReader(i64).initWithOptions(chunk, cm.codec, levels, arena, opts, null);
-    const got = try reader.readAll(1);
-    if (got.values.len != 1) return error.ShortDecode;
-    return got.values[0];
+    return (try oneValue(i64, arena, m.bytes, &meta)) orelse error.ShortDecode;
 }
 
 fn executeNtileAction(
@@ -312,55 +321,16 @@ fn readScalarCutoffLiteral(arena: std.mem.Allocator, path: []const u8) !?[]const
     if (meta.num_rows != 1 or meta.row_groups.items.len != 1 or meta.row_groups.items[0].columns.items.len != 1) {
         return error.UnexpectedResult;
     }
-    const rg = &meta.row_groups.items[0];
-    const cm = rg.columns.items[0].meta_data orelse return error.ColumnMetaMissing;
-    const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
-    const len: usize = @intCast(cm.total_compressed_size);
-    if (start > m.bytes.len or len > m.bytes.len - start) return error.MissingChunkBytes;
-    const chunk = m.bytes[start..][0..len];
-    const levels = meta.storedLevels(cm.path_in_schema.items);
-    const opts = column_mod.chunkOptions(.{}, &meta, cm);
-
+    const cm = meta.row_groups.items[0].columns.items[0].meta_data orelse return error.ColumnMetaMissing;
     switch (cm.type) {
-        .INT32 => {
-            var reader = column_mod.ColumnChunkReader(i32).initWithOptions(chunk, cm.codec, levels, arena, opts, null);
-            const got = try reader.readAll(1);
-            if (got.values.len != 1) return error.ShortDecode;
-            if (got.def_levels) |dl| if (dl.len > 0 and dl[0] < levels.max_def) return error.UnexpectedNullCutoff;
-            return try std.fmt.allocPrint(arena, "{d}", .{got.values[0]});
-        },
-        .INT64 => {
-            var reader = column_mod.ColumnChunkReader(i64).initWithOptions(chunk, cm.codec, levels, arena, opts, null);
-            const got = try reader.readAll(1);
-            if (got.values.len != 1) return error.ShortDecode;
-            if (got.def_levels) |dl| if (dl.len > 0 and dl[0] < levels.max_def) return error.UnexpectedNullCutoff;
-            return try std.fmt.allocPrint(arena, "{d}", .{got.values[0]});
+        inline .INT32, .INT64 => |t| {
+            const v = try oneValue(if (t == .INT32) i32 else i64, arena, m.bytes, &meta);
+            return try std.fmt.allocPrint(arena, "{d}", .{v orelse return error.UnexpectedNullCutoff});
         },
         .BYTE_ARRAY => {
-            var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(
-                chunk,
-                cm.codec,
-                levels,
-                arena,
-                opts,
-                null,
-            );
-            const got = try reader.readAll(1);
-            if (got.values.len != 1) return error.ShortDecode;
-            if (got.def_levels) |dl| if (dl.len > 0 and dl[0] < levels.max_def) return error.UnexpectedNullCutoff;
-            const s = got.values[0];
-            if (std.mem.indexOfScalar(u8, s, 0) != null) return error.UnsupportedCutoffValue;
-            var buf: std.ArrayList(u8) = .empty;
-            try buf.append(arena, '\'');
-            for (s) |ch| {
-                if (ch == '\'') {
-                    try buf.appendSlice(arena, "''");
-                } else {
-                    try buf.append(arena, ch);
-                }
-            }
-            try buf.append(arena, '\'');
-            return buf.items;
+            const text = (try oneValue([]const u8, arena, m.bytes, &meta)) orelse return error.UnexpectedNullCutoff;
+            if (std.mem.indexOfScalar(u8, text, 0) != null) return error.UnsupportedCutoffValue;
+            return try std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, text, "'", "''")});
         },
         else => return error.UnsupportedCutoffType,
     }
@@ -394,6 +364,121 @@ fn executePrefixCutoffAction(
 
     const sql = try std.mem.concat(req.arena, u8, &.{ act.sql_before, cutoff_lit, act.sql_after });
     try req.host.run_rewritten(req.host.ctx, sql, false);
+    return true;
+}
+
+/// The value a subquery left in the file at `path`, as a constant of its type.
+fn readValue(req: Request, path: []const u8) ![]const u8 {
+    const arena = req.arena;
+    const m = try local_fs.mapFile(path);
+    defer m.unmap();
+    const meta = try metadata.open(arena, m.bytes);
+    const tree = try schema_tree.SchemaTree.build(arena, meta.schema.items);
+    if (tree.leaves.len != 1 or tree.leaves[0].path.len != 1) {
+        req.stager.say("sql: a subquery used as a value must give one column\n");
+        return error.SubqueryNotSupported;
+    }
+    if (meta.num_rows > 1) {
+        req.stager.say("sql: a subquery used as a value gives more than one row\n");
+        return error.SubqueryRows;
+    }
+    const elem = meta.settledSchema(tree.leaves[0].path) orelse return error.ColumnMetaMissing;
+    const ty = try stage_plan.ColType.fromElement(arena, elem);
+    const Cell = sql_values.Cell;
+    const cell: Cell = if (meta.num_rows == 0) .null else switch (elem.type.?) {
+        .BOOLEAN => if (try oneValue(bool, arena, m.bytes, &meta)) |v| .{ .boolean = v } else .null,
+        .DOUBLE => if (try oneValue(f64, arena, m.bytes, &meta)) |v| .{ .double = v } else .null,
+        // An unsigned column stores its bits in a signed one.
+        inline .INT32, .INT64 => |t| int: {
+            const v = try oneValue(if (t == .INT32) i32 else i64, arena, m.bytes, &meta) orelse break :int .null;
+            break :int .{ .int = if (ty.isUnsignedInt()) @as(if (t == .INT32) u32 else u64, @bitCast(v)) else v };
+        },
+        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => if (try oneValue([]const u8, arena, m.bytes, &meta)) |v|
+            if (ty == .decimal) .{ .int = zpq.core.parquet.decimal.flbaToI128(v) } else .{ .text = v }
+        else
+            .null,
+        else => .null,
+    };
+    return try sql_values.spell(arena, ty, cell) orelse {
+        req.stager.say("sql: a subquery gives a value that zpq cannot compare yet: FLOAT, TIME, TIMESTAMP with a\n" ++
+            "  time zone or nanoseconds, BLOB or a nested type, NaN, an infinity, text with NUL or a year before 1\n");
+        return error.SubqueryNotSupported;
+    };
+}
+
+/// `err`, or the refusal of a subquery (`text`) that reads the query around it (`outer`): a table only `outer` names,
+/// or an unknown column that one of `outer`'s tables has.
+fn correlated(req: Request, outer: []const u8, text: []const u8, err: anyerror) anyerror {
+    if (err != error.UnknownColumn and err != error.UnsupportedJoin) return err;
+    const unknown = if (err == error.UnsupportedJoin or req.diag == null) "" else req.diag.?.unknown.get();
+    const own = try sql_values.tables(req.arena, text);
+    const name = next: for (try sql_values.tables(req.arena, outer)) |t| {
+        const mine = for (own) |o| {
+            if (std.ascii.eqlIgnoreCase(o.name, t.name)) break true;
+        } else false;
+        if (!mine) if (sql_values.qualified(text, t.name) orelse sql_values.qualified(unknown, t.name)) |read|
+            break read;
+        if (unknown.len == 0) continue;
+        const columns = req.host.table_columns(req.host.ctx, req.arena, t.path) catch continue;
+        for (columns) |c| if (std.ascii.eqlIgnoreCase(c, metadata.unquoteIdent(unknown))) break :next unknown;
+    } else return err;
+    req.stager.say(try std.fmt.allocPrint(req.arena, "sql: a subquery that reads a column of the query around it " ++
+        "(`{s}`) is not supported yet\n", .{name}));
+    return error.SubqueryNotSupported;
+}
+
+/// Runs each scalar subquery of `sql`, and then `sql` with their values in their places. False where it has none.
+fn runValues(req: Request, sql: []const u8) !bool {
+    const sites = try sql_values.find(req.arena, sql);
+    if (sites.len == 0) return false;
+    if (req.explain) {
+        req.stager.say("zpq query: --explain is not supported for a query with a subquery used as a value\n");
+        return error.BadArgs;
+    }
+    // The query around them is read before they run, blanked in place so that a message names the place the user wrote.
+    const blank = try req.arena.dupe(u8, sql);
+    for (sites) |s| {
+        if (s.unnamed) {
+            req.stager.say("sql: a select item that holds a subquery needs an alias (AS name)\n");
+            return error.SelectAliasRequired;
+        }
+        for (blank[s.start..s.end]) |*ch| if (ch.* != '\n') {
+            ch.* = ' ';
+        };
+        @memcpy(blank[s.start..][0..4], "NULL");
+    }
+    if (!sql_windows.mentions(blank)) try sql_parser.checkSyntax(req.arena, blank, req.admit);
+
+    const constants = try req.arena.alloc([]const u8, sites.len);
+    {
+        const dir = try setops.scratchDirPath(req.arena, &.{sql}, scratchDirHint(req.output), ".zpq-value-");
+        defer std.Io.Dir.cwd().deleteTree(req.io, dir) catch {};
+        // Neither a subquery nor the query around it reads this directory: both keep the user's input options.
+        req.host.set_cte_dir(req.host.ctx, dir);
+        for (sites, constants, 0..) |s, *constant, i| {
+            const text = std.mem.trim(u8, sql[s.start..s.end], " \t\r\n");
+            constant.* = for (sites[0..i], constants[0..i]) |before, ran| {
+                if (std.mem.eql(u8, text, std.mem.trim(u8, sql[before.start..before.end], " \t\r\n"))) break ran;
+            } else ran: {
+                const path = try std.fmt.allocPrint(req.arena, "{s}/value{d}.parquet", .{ dir, i });
+                req.stager.stage(req.stager.ptr, text, path, true) catch |err| return correlated(req, blank, text, err);
+                if (req.mem_store) |store| _ = try store.materializeToDisk(req.io, path, req.threads);
+                break :ran try readValue(req, path);
+            };
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    for (sites, constants) |s, constant| {
+        try out.print(req.arena, "{s}{s}", .{ sql[at..s.start], constant });
+        at = s.end;
+    }
+    try out.appendSlice(req.arena, sql[at..]);
+    const before = sql_values.written;
+    sql_values.written = constants;
+    defer sql_values.written = before;
+    defer req.host.set_cte_dir(req.host.ctx, null);
+    try req.stager.finish(req.stager.ptr, out.items, .user);
     return true;
 }
 
@@ -570,6 +655,9 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         return err;
     };
 
+    if (combination == null and sets == null and try runValues(req, stripped))
+        return .{ .handled = true, .query = expanded };
+
     if (combination == null and sets == null and sql_windows.mentions(stripped)) {
         if (req.explain) {
             req.stager.say("zpq query: --explain is not supported for a query with window functions\n");
@@ -605,7 +693,8 @@ pub fn dispatch(req: Request) !DispatchOutcome {
                 error.WindowNotSupported => {
                     var buf: [440]u8 = undefined;
                     const msg = std.fmt.bufPrint(&buf, "sql: {s}\n", .{why.text()}) catch "";
-                    req.stager.say(msg);
+                    var shown: [buf.len]u8 = undefined;
+                    req.stager.say(sql_values.asWritten(&shown, msg));
                 },
                 error.SelectAliasRequired => req.stager.say(
                     "sql: a select item of a window query needs an alias (AS name)\n",

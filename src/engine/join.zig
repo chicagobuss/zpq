@@ -997,6 +997,7 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
     for (tasks) |*t| if (t.err) |err| {
         if (args.diag) |d| {
             d.column = t.diag.column;
+            d.unknown = t.diag.unknown;
             d.input = t.diag.input;
             d.cause = t.diag.cause;
             d.detail = t.diag.detail;

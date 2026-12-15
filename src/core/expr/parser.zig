@@ -1789,6 +1789,7 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
                 } });
                 return error.NestedColumnSelected;
             }
+            if (diag) |d| d.unknown.set(name);
         }
         return err;
     };

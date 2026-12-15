@@ -369,7 +369,7 @@ pub const ResultProgram = struct {
         };
         if (self.order.having) |h| {
             const lanes = try arena.alloc(Lane, width);
-            for (lanes, types) |*lane, t| lane.* = if (t.lane == .string) .string else .number;
+            for (lanes, types) |*lane, t| lane.* = Lane.of(t);
             try checkHaving(h.*, lanes);
         }
         try self.widen(gpa, out, col_types, programs, types);
@@ -553,7 +553,7 @@ pub const ResultProgram = struct {
     fn postReads(self: ResultProgram, e: *const expr_ast.PostExpr, raw: usize, depth: usize) bool {
         return switch (e.*) {
             .col => |c| self.readsThrough(c.column, raw, depth),
-            .number => false,
+            .number, .typed => false,
             .neg, .abs => |x| self.postReads(x, raw, depth),
             .binary => |b| self.postReads(b.left, raw, depth) or self.postReads(b.right, raw, depth),
             .round => |r| self.postReads(r.value, raw, depth),
@@ -634,6 +634,12 @@ pub fn compareLiteral(v: scan.AggValue, lit: expr_ast.HavingLiteral) ?std.math.O
         .s => |s| std.mem.order(u8, s, lit.string),
         else => null,
     };
+    if (lit == .moment) return if (v == .i) std.math.order(v.i, lit.moment.v) else null;
+    if (lit == .typed) return orderCells(CellNumber.of(v) orelse return null, switch (Number.parse(lit.typed) orelse return null) {
+        .int => |i| .{ .exact = .{ .v = i, .scale = 0 } },
+        .dec => |d| .{ .exact = .{ .v = d.unscaled, .scale = d.scale } },
+        .float => |f| .{ .float = f },
+    });
     const num = Number.parse(lit.number) orelse return null;
     return switch (v) {
         .null_val, .s => null,
@@ -693,8 +699,10 @@ const CellNumber = union(enum) {
 /// not compare (refused before any row is read, see `checkHaving`). Exact against exact, else as doubles.
 pub fn compareCells(a: scan.AggValue, b: scan.AggValue) ?std.math.Order {
     if (a == .s or b == .s) return if (a == .s and b == .s) std.mem.order(u8, a.s, b.s) else null;
-    const x = CellNumber.of(a) orelse return null;
-    const y = CellNumber.of(b) orelse return null;
+    return orderCells(CellNumber.of(a) orelse return null, CellNumber.of(b) orelse return null);
+}
+
+fn orderCells(x: CellNumber, y: CellNumber) std.math.Order {
     if (x == .exact and y == .exact) {
         const num: Number = if (y.exact.scale == 0)
             .{ .int = y.exact.v }
@@ -761,6 +769,7 @@ const Compiled = struct {
         int: i128,
         dec: i128,
         float: f64,
+        null,
         neg: *const Compiled,
         arith: struct { op: expr_ast.PostOp, left: *const Compiled, right: *const Compiled },
         round: struct { value: *const Compiled, digits: i32 },
@@ -854,6 +863,11 @@ fn compile(
             .dec => |d| .{ .ty = .{ .dec = literalDec(d.unscaled, d.scale) }, .node = .{ .dec = d.unscaled } },
             .float => |f| .{ .ty = .float, .node = .{ .float = f } },
         },
+        .typed => |t| switch (t.type) {
+            .int => |i| .{ .ty = .{ .int = i }, .node = if (t.v) |v| .{ .int = v } else .null },
+            .dec => |d| .{ .ty = .{ .dec = d }, .node = if (t.v) |v| .{ .dec = v } else .null },
+            .float => .{ .ty = .float, .node = .null },
+        },
         .neg => |inner| blk: {
             const v = try compile(arena, inner.*, types, facts);
             // `-2147483648` is the literal INTEGER minimum, not the negation of a BIGINT.
@@ -937,6 +951,7 @@ fn eval(node: *const Compiled, row: []const scan.AggValue) Error!?Raw {
         },
         .int, .dec => |v| return .{ .i = v },
         .float => |f| return .{ .f = f },
+        .null => return null,
         .neg => |inner| {
             const v = (try eval(inner, row)) orelse return null;
             return switch (node.ty) {
@@ -1092,10 +1107,45 @@ fn computeDerived(
 }
 
 /// What a result column holds, for checking HAVING literals against it before any row is read.
-pub const Lane = enum { number, string };
+pub const Lane = enum {
+    number,
+    /// A FLOAT, which compares with an exact number in FLOAT.
+    float,
+    string,
+    date,
+    timestamp,
+    boolean,
+    /// A time, or a timestamp in another unit or with a time zone: no typed literal compares with it.
+    other,
 
-/// Refuse a HAVING leaf whose literal cannot compare with its column: a string against a number or the reverse, or a
-/// number literal that is none.
+    fn of(t: scan.GroupColType) Lane {
+        if (t.lane == .string) return .string;
+        const src = t.source orelse return .number;
+        if (src.type == .BOOLEAN) return .boolean;
+        if (src.type == .FLOAT) return .float;
+        if (src.type == .INT96) return .other;
+        return switch (src.effectiveLogicalType() orelse return .number) {
+            .DATE => .date,
+            .TIME => .other,
+            .TIMESTAMP => |ts| if (ts.unit == .MICROS and !ts.isAdjustedToUTC) .timestamp else .other,
+            else => .number,
+        };
+    }
+
+    /// The lane of a key, or of the argument MIN and MAX return.
+    pub fn ofExpr(e: expr_ast.Expr) Lane {
+        if (e.isBoolean()) return .boolean;
+        if (e.float32() != .none) return .float;
+        return switch (e.temporal() orelse return .number) {
+            .date => .date,
+            .ts_us => if (e.isUtc()) .other else .timestamp,
+            .ts_ms, .ts_ns => .other,
+        };
+    }
+};
+
+/// Refuse a HAVING leaf whose literal cannot compare with its column: a string against a number or the reverse, a date,
+/// timestamp or boolean against any other type, or a number literal that is none.
 pub fn checkHaving(h: expr_ast.Having, lanes: []const Lane) error{HavingTypeMismatch}!void {
     switch (h) {
         .all, .any => |terms| for (terms) |t| try checkHaving(t, lanes),
@@ -1103,9 +1153,26 @@ pub fn checkHaving(h: expr_ast.Having, lanes: []const Lane) error{HavingTypeMism
         .cmp => |c| switch (c.literal) {
             .null => {},
             .string => if (lanes[c.column] != .string) return error.HavingTypeMismatch,
-            .number => |text| if (lanes[c.column] != .number or Number.parse(text) == null) return error.HavingTypeMismatch,
+            .number => |text| if (lanes[c.column] == .string or Number.parse(text) == null) return error.HavingTypeMismatch,
+            .typed => |text| switch (lanes[c.column]) {
+                .number, .boolean => {},
+                // zpq compares in DOUBLE, so only a number that FLOAT has too compares as it would in FLOAT.
+                .float => switch (Number.parse(text) orelse return error.HavingTypeMismatch) {
+                    .float => {},
+                    .int, .dec => {
+                        const wide = std.fmt.parseFloat(f64, text) catch return error.HavingTypeMismatch;
+                        if (@as(f32, @floatCast(wide)) != wide) return error.HavingTypeMismatch;
+                    },
+                },
+                else => return error.HavingTypeMismatch,
+            },
+            .moment => |m| if (lanes[c.column] != @as(Lane, switch (m.type) {
+                .date => .date,
+                .timestamp => .timestamp,
+                .boolean => .boolean,
+            })) return error.HavingTypeMismatch,
         },
-        .cmp_col => |c| if (lanes[c.left] != lanes[c.right]) return error.HavingTypeMismatch,
+        .cmp_col => |c| if ((lanes[c.left] == .string) != (lanes[c.right] == .string)) return error.HavingTypeMismatch,
     }
 }
 

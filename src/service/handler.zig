@@ -2300,6 +2300,15 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
                 " WHERE id = 6) SELECT count(*) AS n, sum(id) AS s FROM u",
             .cli = "{\"n\":3,\"s\":9}\n",
         },
+        .{
+            .sql = "SELECT id, b FROM " ++ f ++ " WHERE b > (SELECT avg(b) FROM " ++ f ++ " WHERE id < 6) ORDER BY id",
+            .cli = "{\"id\":2,\"b\":20}\n{\"id\":6,\"b\":60}\n",
+        },
+        .{
+            .sql = "WITH c AS (SELECT g, sum(id) AS t FROM " ++ f ++ " GROUP BY g) SELECT g, t, (SELECT max(t) FROM c) AS m FROM c " ++
+                "WHERE t > (SELECT avg(t) FROM c)",
+            .cli = "{\"g\":3,\"t\":11,\"m\":11}\n",
+        },
     };
     for (cases) |c| {
         var body: std.Io.Writer.Allocating = .init(a);
@@ -2323,6 +2332,10 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
     defer a.free(refused);
     try expectStringField(refused, "reason", "SetOperationAll");
     try expectStringField(refused, "message", "sql: INTERSECT ALL and EXCEPT ALL are not supported yet\nSetOperationAll");
+    const rows = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " WHERE id > (SELECT id FROM " ++ f ++ ")\"}", &pool, null);
+    defer a.free(rows);
+    try expectStringField(rows, "reason", "SubqueryRows");
+    try expectStringField(rows, "message", "sql: a subquery used as a value gives more than one row\nSubqueryRows");
 }
 
 test "a SQL request's staged files are charged to its budget, and a window trace stays out of its response" {

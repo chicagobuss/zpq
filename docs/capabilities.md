@@ -120,6 +120,16 @@ them `JoinRowsFloat` (a group's float key is not a row's value), and `SELECT *` 
 `JoinRowsShape`. `--explain` is not available. libzpq and the service run them as the CLI does, and refuse a request
 whose staged files hold more than its memory budget (`ScratchTooLarge`). A refusal exits as the stage that refused would on its own (see [exit status](cli-output-contract.md)), and `--summary=json` describes the last query.
 
+**A subquery as a value** (`WHERE x > (SELECT avg(y) FROM 'f')`): in `WHERE`, `HAVING`, `SELECT`, a join's conditions and any
+expression in them. It must give one column. No row is NULL, as in DuckDB, and more than one row is `SubqueryRows`. Each
+subquery runs once, before the query, under the same memory limit, and its value compares as a column of its type does: a
+FLOAT column against a DOUBLE value compares as DOUBLE, and an integer does not compare with a DATE. It sees the
+query's `WITH` tables. Types: integers, DECIMAL, DOUBLE, DATE, TIMESTAMP, VARCHAR and BOOLEAN. An unsigned or
+millisecond-timestamp value is compared, but refused inside an expression, and as a `SELECT` item. Refused by name
+(`SubqueryNotSupported`): a subquery that reads a column of the query around it, and a value that is a FLOAT, a TIME, a
+timestamp with a time zone or nanoseconds, NaN, an infinity, or text with a NUL. A `SELECT` item that holds a subquery needs an
+alias, and beside aggregates or `GROUP BY` it must be a number. `--explain` is not available.
+
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a
 run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions do. At the parser ceiling, 994 operators in a

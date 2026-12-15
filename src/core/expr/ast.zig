@@ -1214,6 +1214,8 @@ pub const PostExpr = union(enum) {
     col: struct { column: usize, mean: bool = false },
     /// A number literal's text, typed by it (an integer, an exact decimal or a double).
     number: []const u8,
+    /// `CAST(5 AS BIGINT)`: a number of a type of its own, or NULL. `v` is an integer, or a DECIMAL's unscaled digits.
+    typed: Typed,
     neg: *const PostExpr,
     binary: struct { op: PostOp, left: *const PostExpr, right: *const PostExpr },
     /// `round(value)` or `round(value, digits)`; `digits` is an integer literal.
@@ -1221,6 +1223,8 @@ pub const PostExpr = union(enum) {
     abs: *const PostExpr,
     /// `nullif(value, other)`: `value`, or NULL where it equals `other` (NULL `other` leaves it).
     nullif: struct { value: *const PostExpr, other: *const PostExpr },
+
+    pub const Typed = struct { type: union(enum) { int: IntType, dec: Dec, float }, v: ?i128 };
 };
 
 pub const PostOp = enum { add, sub, mul, div };
@@ -1303,11 +1307,14 @@ pub const CmpOp = enum {
 };
 
 /// A HAVING literal as written: a number's text, typed only against the result column it meets (an integer, an
-/// exact decimal or a double), a string's bytes, or NULL.
+/// exact decimal or a double), a string's bytes, a DATE (days), TIMESTAMP (microseconds) or BOOLEAN, or NULL.
 pub const HavingLiteral = union(enum) {
     null,
     number: []const u8,
+    /// `CAST(5 AS BIGINT)`: a number that compares with numbers (and BOOLEAN) only.
+    typed: []const u8,
     string: []const u8,
+    moment: struct { type: enum { date, timestamp, boolean }, v: i64 },
 };
 
 /// A HAVING predicate over a result row's columns (`OrderKey.column` positions). NOT is pushed to the leaves, so a

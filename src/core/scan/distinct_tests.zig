@@ -710,6 +710,8 @@ test "runMultiAggregate: a LIMIT with no ORDER BY over few dictionary entries gr
                 .result_order = .{ .limit = 5 },
                 // Without the cost rules the first keys are cut as before.
                 .ndv_policy = policy,
+                // The planner's own dispatch is what this pins: a near-unique dictionary's plain pass is the fold's.
+                .direct_hash_fold = .off,
             });
         }
         defer for (&answers) |*a| a.deinit(gpa);

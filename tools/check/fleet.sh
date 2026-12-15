@@ -8,7 +8,7 @@
 #
 # Every target builds at once on its first two idle builders (idle by the fleet o11y feed), each from a
 # warm Zig cache kept on that builder (tools/check/fleet-build.sh). The first bundle done is the one hosts get; the
-# two builds' hashes are recorded, a free reproducibility check. This host is the reference: it
+# two builds' hashes are recorded, a free reproducibility check. An available x86 host is the reference. It
 # runs the x86_64 baseline bundle's answers and makes the fixtures. Every other host starts the moment its target's
 # bundle and the fixtures exist, all hosts at once (tools/check/fleet-host.sh), and its answers manifest must equal
 # the reference's, case for case. A host in a timing window (its zpq-HOST-* units, a bench or timing unit, a held
@@ -98,7 +98,17 @@ for h in "${hosts[@]}"; do
   if [[ -n $why ]]; then skip[$h]=$why; phase "skip $h: $why"
   else free+=("$h"); target_of[$h]=$(field "$h" target x86_64-linux-musl); fi
 done
-[[ -z ${skip[$me]:-} ]] || { echo "fleet: the reference host $me is not usable: ${skip[$me]}" >&2; exit 2; }
+reference=$me
+if [[ -n ${skip[$me]:-} ]]; then
+  ((landing && !release && !full)) || { echo "fleet: reference unavailable" >&2; exit 2; }
+  # The coordinator can ship files and compare manifests while its CPUs
+  # are reserved. Run the cases on a free x86 builder with the pinned CLI.
+  for b in ${BUILDERS[x86_64-linux-musl]}; do
+    if [[ ${target_of[$b]:-} == x86_64-linux-musl && ${state[$b]} == idle* ]]; then reference=$b; break; fi
+  done
+  [[ $reference != "$me" ]] || { phase "no free x86 reference builder"; exit 2; }
+fi
+phase "reference on $reference"
 
 # Placement: each target a free host needs (and the reference's) builds on its first two idle builders at once, or
 # here when none is idle. The first bundle done is the one every host gets; the other's hashes are the
@@ -117,6 +127,7 @@ for t in x86_64-linux-musl aarch64-macos aarch64-linux-musl; do
       if ((landing)); then room[$b]=0; break; fi
     fi
   done
+  if [[ -z ${builders[$t]:-} && -n ${skip[$me]:-} ]]; then phase "no free builder for $t"; exit 2; fi
   builders[$t]=${builders[$t]:-$me}
   phase "build $t on ${builders[$t]# }"
 done
@@ -205,12 +216,34 @@ PYTHON
 else
   ls tools/check/cases/*.json | grep -v clickbench > "$W/cases"
 fi
-(cd "$W/common" && xargs -P 4 -I{} sh -c 'n=$(basename "$1" .json)
+run_reference() (
+  cd common
+  xargs -P 4 -I{} sh -c 'n=$(basename "$1" .json)
   s=$(date +%s%N)
   ZPQ_FLEET_EVIDENCE="$4/evidence" "$2/zpq-check" --cases "$1" --zpq "$2/zpq" --work "zig-out/fleet-work/$n" --python "$3" --answers-only \
     --manifest "$4/$n.txt" > "$4/$n.log" 2>&1 || echo "$n" >> "$4/failed"
   echo "$(( $(date +%s%N) - s )) $1" >> "$4/times"' \
-    sh {} "$PWD/../bundle/x86_64-linux-musl/zig-out/bin" "$py" "$PWD/../ref" < ../cases)
+    sh {} "$1" "$2" "$PWD/../ref" < ../cases
+)
+if [[ $reference == "$me" ]]; then
+  (cd "$W" && run_reference "$PWD/bundle/x86_64-linux-musl/zig-out/bin" "$py")
+else
+  d=.cache/zpq-fleet/reference
+  ssh "$reference" "mkdir -p $d"
+  rsync -a --delete "$W/common" "$W/ref" "$W/cases" "$ref/zig-out" "$reference:$d/"
+  { declare -f run_reference; cat <<'REMOTE'
+set -eu
+cd .cache/zpq-fleet/reference
+py=$HOME/.cache/zpq-fleet/reference-venv/bin/python
+[[ -x $py ]] || uv venv -q "${py%/bin/python}"
+uv pip install -q -p "$py" -r common/tools/check/requirements.txt
+run_reference "$PWD/zig-out/bin" "$py"
+REMOTE
+  } | ssh "$reference" 'export XDG_RUNTIME_DIR=/run/user/$(id -u)
+    timeout 600 flock -n ~/.cache/zpq-bench.lock systemd-run --user --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 bash -s'
+  rsync -a "$reference:$d/ref/" "$W/ref/"
+  rsync -a "$reference:$d/common/zig-out/" "$W/common/zig-out/"
+fi
 # Hosts start the slowest files first, as this run timed them, so their parallel lanes end together.
 sort -rn "$W/ref/times" | cut -d' ' -f2 > "$W/common/order.txt"
 LC_ALL=C sort "$W/ref"/*.txt > "$R/answers-reference.txt"
@@ -221,7 +254,7 @@ phase "reference answers: $(wc -l < "$R/answers-reference.txt") cases"
 check() {  # host: ship its bundle, run, fetch its manifest, compare it with the reference
   local h=$1 t=${target_of[$1]} d=.cache/zpq-fleet/check
   await "$W/bundle/$t" || { echo "no $t bundle"; return 1; }
-  if [[ $h == "$me" ]]; then cp "$R/answers-reference.txt" "$R/answers-$h.txt"
+  if [[ $h == "$reference" ]]; then cp "$R/answers-reference.txt" "$R/answers-$h.txt"
   else
     ssh "$h" "mkdir -p $d/common $d/zig-out" || return 1
     rsync -a --delete "$W/common/" "$h:$d/common/" && rsync -a --delete "$W/bundle/$t/zig-out/" "$h:$d/zig-out/" || return 1

@@ -1943,6 +1943,19 @@ test "a DECIMAL becomes the double nearest it, ties to even, however far below a
     try std.testing.expectEqual(@as(f64, 0x1p53 + 2), expr_ast.decimalToDouble((two53 + 1) * ten19 + 1, 19));
     try std.testing.expectEqual(@as(f64, 0x1p53), expr_ast.decimalToDouble((two53 + 1) * ten19 - 1, 19));
     try std.testing.expectEqual(@as(f64, 0x1p53), expr_ast.decimalToDouble((two53 + 1) * ten19, 19));
+    // Either side of the scales whose power of ten passes i64 (19) and stops being an exact double (23): 0.5, five
+    // units, and the largest value the short division takes, each the double nearest its literal.
+    inline for (.{ 18, 19, 20, 21, 22, 23 }) |scale| {
+        const unit = std.math.pow(i192, 10, scale - 1);
+        const small = try std.fmt.parseFloat(f64, std.fmt.comptimePrint("5e-{d}", .{scale}));
+        const most = try std.fmt.parseFloat(f64, std.fmt.comptimePrint("9007199254740992e-{d}", .{scale}));
+        inline for (.{ 1, -1 }) |sign| {
+            const s: f64 = sign;
+            try std.testing.expectEqual(s * 0.5, expr_ast.decimalToDouble(sign * 5 * unit, scale));
+            try std.testing.expectEqual(s * small, expr_ast.decimalToDouble(sign * 5, scale));
+            try std.testing.expectEqual(s * most, expr_ast.decimalToDouble(sign * two53, scale));
+        }
+    }
     // Sums past 128 bits still convert.
     try std.testing.expectEqual(@as(f64, 0x1p150), expr_ast.decimalToDouble(@as(i192, 1) << 150, 0));
 }

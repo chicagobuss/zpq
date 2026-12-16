@@ -119,6 +119,7 @@
 - An `IN` list or a `BETWEEN` that mixes a DOUBLE constant with other numbers compares in DOUBLE, as in DuckDB: `f IN (0.1, 5e0)` found a FLOAT 0.1.
 - `HAVING` dropped groups where a DOUBLE result met a DECIMAL past 2^53, or a DECIMAL result a DOUBLE past 2^53 (`max(d) = 9007199254740993.000000`).
 - A constant with a decimal point and more than 38 digits is a DOUBLE in a comparison with a DECIMAL or integer column, as in DuckDB. It was compared digit by digit.
+- A DECIMAL with 19 to 22 digits after the point became an incorrect DOUBLE when its value was small (below about 0.0009 at 19 digits): `CAST(m AS DOUBLE)` of 0.0005 in a DECIMAL(38,19) gave -0.00059. `sqrt(m)`, arithmetic and comparisons with a DOUBLE, in `WHERE` and `HAVING` too, read the same value: `CAST(m AS DOUBLE) > 0.0` found none of the small positive rows. It affected 0.6.0 to 0.6.4.
 
 ## 0.6.4 — 2026-12-13
 

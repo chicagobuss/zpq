@@ -183,6 +183,13 @@ pub fn pow10(n: u8) i128 {
     return pow10_table[n];
 }
 
+/// 10^n as the doubles DuckDB multiplies and divides by (`NumericHelper::DOUBLE_POWERS_OF_TEN`), parsed, not computed.
+/// Exact to 10^22.
+pub const double_powers_of_ten = [_]f64{
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38,
+};
+
 /// The double nearest `sum / 10^scale`, ties to even: DuckDB's cast of a DECIMAL to DOUBLE, which is exact to the last
 /// bit (0 of 240000 probed casts differ). A quotient of at least 55 bits is cut at 53, the rest deciding the rounding
 /// with the remainder as a sticky bit; a 113-bit quotient would lose a tie plus a digit 19 places below the point.
@@ -190,7 +197,7 @@ pub fn decimalToDouble(sum: i192, scale: u8) f64 {
     if (sum == 0) return 0;
     // Two doubles held exactly (a value to 2^53, a power of ten to 10^22) divide with one rounding, to the nearest.
     if (scale <= 22 and sum >= -(1 << 53) and sum <= (1 << 53)) {
-        return @as(f64, @floatFromInt(@as(i64, @intCast(sum)))) / @as(f64, @floatFromInt(@as(i64, @intCast(pow10(scale)))));
+        return @as(f64, @floatFromInt(@as(i64, @intCast(sum)))) / double_powers_of_ten[scale];
     }
     const n: u256 = @abs(sum);
     const d: u256 = @intCast(pow10(scale));

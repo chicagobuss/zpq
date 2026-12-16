@@ -2627,12 +2627,6 @@ fn evalAbsDecimal(arena: std.mem.Allocator, batch: *const Batch, column_lookup: 
     return .{ .i128 = .{ .values = out, .def_levels = def, .max_def = if (def != null) 1 else 0, .has_nulls = def != null } };
 }
 
-/// 10^n as the doubles DuckDB multiplies and divides by (`NumericHelper::DOUBLE_POWERS_OF_TEN`), parsed, not computed.
-const double_powers_of_ten = [_]f64{
-    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38,
-};
-
 /// `x` rounded to a whole number, a tie to the even one: how DuckDB takes a DOUBLE to an integer.
 fn roundHalfEven(x: f64) f64 {
     const t = @trunc(x);
@@ -3106,7 +3100,7 @@ fn evalCast(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
                 },
                 .cast_dec => {
                     const out = try arena.alloc(i128, n);
-                    const factor = double_powers_of_ten[target_dec.scale];
+                    const factor = ast.double_powers_of_ten[target_dec.scale];
                     const bound = ast.pow10(target_dec.precision);
                     for (in.values, out, 0..) |v, *o, i| {
                         const scaled = @round(v * factor);

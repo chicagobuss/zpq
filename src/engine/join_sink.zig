@@ -1,4 +1,4 @@
-//! Bounded-window output sink, in-memory `MemTable` builder, and transparent Parquet spill.
+//! Bounded-window output sink: the rows become a `MemTable`, or a Parquet file when the plan names one.
 
 const std = @import("std");
 const local_fs = @import("../local_fs.zig");
@@ -722,11 +722,7 @@ pub const JoinSink = struct {
     }
 
     pub fn finalize(self: *JoinSink) !Result {
-        if (self.spill == null and self.spill_path != null and
-            self.mem_acc.rows > 0 and self.mem_acc.bytes_est > self.budget.available())
-        {
-            try self.startSpillAndFlush(null);
-        }
+        if (self.spill == null and self.spill_path != null) try self.startSpillAndFlush(null);
         if (self.spill) |sp| {
             self.spill = null;
             errdefer sp.deinitRemoving();

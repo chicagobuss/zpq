@@ -71,6 +71,14 @@ pub const core = struct {
             @import("core/expr/sql_join.zig")
         else
             struct {};
+        pub const sql_join_stage = if (@import("build_options").enable_sql)
+            @import("core/expr/sql_join_stage.zig")
+        else
+            struct {};
+        pub const sql_literals = if (@import("build_options").enable_sql)
+            @import("core/expr/sql_literals.zig")
+        else
+            struct {};
     };
     pub const system = @import("core/system.zig");
     pub const bytes = @import("core/bytes.zig");

@@ -383,7 +383,7 @@ pub fn hasAlias(item: []const u8) bool {
     return sql_setops.wordAt(name, 0).len == name.len;
 }
 
-fn quoted(arena: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
+pub fn quoted(arena: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
     try out.append(arena, '"');
     for (name) |ch| {
         if (ch == '"') try out.append(arena, '"');

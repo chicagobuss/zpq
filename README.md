@@ -143,9 +143,10 @@ cover N:1 star and snowflake equi-joins over local or S3 Parquet (`INNER`, `LEFT
 single-column two-table `INNER`/`LEFT` `USING`, self-joins, and standalone two-base-table `RIGHT [OUTER] JOIN ... ON`,
 normalized to an N:1 `LEFT` join with the right table preserved as the probe and the left table as the null-supplying
 unique build side), up to 64 tables. Each lookup (build) table must be a single Parquet file with unique join keys and
-fit in `--max-memory`. Multi-table or compound `RIGHT JOIN`, `RIGHT USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN`,
-and non-tree/M:N shapes are refused by name. For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do
-the Parquet part.
+fit in `--max-memory`. Inner joins of local files whose keys repeat on both sides, or that close a cycle, run as a hash
+join. Multi-table or compound `RIGHT JOIN`, `RIGHT USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN` and joins without a
+key equality are refused by name. For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do the Parquet
+part.
 
 ## How fast
 

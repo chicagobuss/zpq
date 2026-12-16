@@ -926,9 +926,10 @@ const Resolved = struct {
     semis: []const syntax.Semi,
 };
 
-const Owners = struct {
+/// What the footers say of the tables, for `sql_join.Tables`.
+pub const Owners = struct {
     metas: []const *const schema.FileMetaData,
-    fn has(raw: *const anyopaque, table: usize, name: []const u8) bool {
+    pub fn has(raw: *const anyopaque, table: usize, name: []const u8) bool {
         const self: *const Owners = @ptrCast(@alignCast(raw));
         _ = metadata.resolveColumn(self.metas[table], name) catch return false;
         return true;
@@ -943,8 +944,12 @@ const Owners = struct {
     }
 
     fn domain(self: *const Owners, table: usize, name: []const u8) ?KeyDomain {
+        return KeyDomain.of(self.elem(table, name) orelse return null);
+    }
+
+    pub fn elem(self: *const Owners, table: usize, name: []const u8) ?schema.SchemaElement {
         const leaf = metadata.resolveColumn(self.metas[table], name) catch return null;
-        return KeyDomain.of(metadata.leafSchemaElement(self.metas[table], leaf) orelse return null);
+        return metadata.leafSchemaElement(self.metas[table], leaf);
     }
 };
 
@@ -1170,6 +1175,11 @@ pub fn parseSqlPlan(allocator: std.mem.Allocator, sql: []const u8) !ParsedQuery 
     return parseSql(true, allocator, sql, .{});
 }
 
+/// A query the binder wrote from folded text, with the literals that text names (`markers`).
+pub fn parsePiece(allocator: std.mem.Allocator, sql: []const u8, markers: literals.Markers) !ParsedQuery {
+    return parseFolded(true, allocator, sql, markers, null, false);
+}
+
 /// The plan of a single-table SELECT, the text admitted by `admit`.
 pub fn parseSqlPlanWith(allocator: std.mem.Allocator, sql: []const u8, admit: Admit) !ParsedQuery {
     return parseSql(true, allocator, sql, admit);
@@ -1245,7 +1255,7 @@ test "comments are written over by spaces, nested block comments whole, and an o
 }
 
 /// `sql` with its typed literals and sugar folded (`sql_literals.rewrite`); `report.markers` say how to read it back.
-fn fold(allocator: std.mem.Allocator, raw: []const u8, report: *literals.Report) ![]u8 {
+pub fn fold(allocator: std.mem.Allocator, raw: []const u8, report: *literals.Report) ![]u8 {
     const sql = try stripComments(allocator, raw);
     defer allocator.free(sql);
     return literals.rewrite(allocator, sql, report) catch |err| {

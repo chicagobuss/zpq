@@ -462,7 +462,7 @@ test "gather reads an unsigned column by its values or by its codes alone" {
     }
 }
 
-fn writeTestFile(a: std.mem.Allocator, path: []const u8, cols: anytype) !void {
+pub fn writeTestFile(a: std.mem.Allocator, path: []const u8, cols: anytype) !void {
     const fd = try engine_write.createFile(path);
     defer local_fs.close(fd);
     var sink: engine_write.FdSink = .{ .fd = fd };
@@ -521,9 +521,13 @@ test "a join folds into the groups of its stored rows, the same at every thread 
     try writeTestFile(a, paths[4], .{ k64[0..1200], g[0..1200] });
     try writeTestFile(a, paths[5], .{ k64[0..0], g[0..0] });
     var diag: Diag = .{};
-    var steps = [_]join_input.StepSpec{.{ .build = .{ .parquet = paths[4..5] }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }};
+    var files: [5]join_input.ParquetSource = undefined;
+    const sets = [5][]const []const u8{ paths[0..3], paths[4..5], paths[5..6], paths[2..4], &.{ paths[3], paths[2] } };
+    for (&files, sets) |*file, set| file.* = try .open(testing.allocator, set);
+    defer for (&files) |*file| file.deinit();
+    var steps = [_]join_input.StepSpec{.{ .build = .{ .parquet = &files[1] }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }};
     var plan: join_input.Plan = .{
-        .probe = .{ .parquet = paths[0..3] },
+        .probe = .{ .parquet = &files[0] },
         .steps = &steps,
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "g" }, .{ .side = 0, .col = 2, .name = "f" }, .{ .side = 0, .col = 3, .name = "v" }, .{ .side = 1, .col = 1, .name = "w" } },
         .diag = &diag,
@@ -552,11 +556,11 @@ test "a join folds into the groups of its stored rows, the same at every thread 
             try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
         }
     }
-    steps[0].build = .{ .parquet = paths[5..6] };
+    steps[0].build = .{ .parquet = &files[2] };
     try testing.expectEqual(@as(usize, 0), (try groupTestJoin(a, &budget, plan, "sum(f) as s")).len);
     // Whichever file comes first, unlike types are refused by name: `sum` never binds to bytes.
-    for ([2][2][]const u8{ .{ paths[2], paths[3] }, .{ paths[3], paths[2] } }) |pair| {
-        plan.probe = .{ .parquet = &pair };
+    for (files[3..], sets[3..]) |*file, pair| {
+        plan.probe = .{ .parquet = file };
         diag = .{};
         try testing.expectError(error.SchemaMismatch, groupTestJoin(a, &budget, plan, "sum(v) as s"));
         try testing.expectEqualStrings(pair[1], diag.input.?);

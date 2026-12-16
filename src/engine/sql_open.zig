@@ -6,6 +6,7 @@ const bound_plan = @import("bound_plan.zig");
 const syntax_plan = @import("syntax_plan.zig");
 const types = @import("types.zig");
 const mem_stage = @import("mem_stage.zig");
+const sql_join_run = @import("sql_join_run.zig");
 const frontend = zpq.frontend;
 const JoinSchemas = frontend.JoinSchemas;
 const sql_parser = zpq.core.expr.sql_parser;
@@ -32,8 +33,6 @@ pub fn mayRetry(output: Output, kind: bound_plan.Kind) bool {
 pub const Staged = struct {
     store: *mem_stage.Store,
     threads: usize,
-    /// `--explain` reads every table from a file.
-    explain: bool,
 };
 
 pub const Open = struct {
@@ -51,6 +50,21 @@ pub const Open = struct {
     limit: ?usize = null,
     output: Output,
     staged: ?Staged = null,
+    /// 0: as many as the machine has.
+    threads: usize = 0,
+    /// The plan is wanted, not the answer. It reads every table from a file.
+    explain: bool = false,
+
+    pub fn schemas(open: Open) JoinSchemas {
+        return .{
+            .arena = open.arena,
+            .io = open.ctx.io,
+            .env = open.ctx.env,
+            .diag = open.ctx.diag,
+            .local = .{ .arena = open.arena, .pin_remote = true, .ctx = open.ctx, .max_memory = open.max_memory },
+            .staged = open.staged,
+        };
+    }
 };
 
 /// A query bound to its tables, for one attempt.
@@ -65,6 +79,8 @@ pub const Bound = struct {
     /// The binder's footers and read policies, for `QueryArgs`, when the query joins and read S3.
     remote_footers: ?*const types.RemoteFooters,
     remote_read_policies: ?*const types.RemoteReadPolicies,
+    /// Where a join keeps the rows it didn't hold in memory (`sql_join_run`).
+    scratch: ?[]const u8 = null,
 };
 
 /// Binds the query and hands it to `exec`, as often as it takes: a join whose build repeats its key is bound once more
@@ -77,7 +93,7 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     var root: ?[]const u8 = null;
     var prior: Diag = .{};
     var rebound = false;
-    while (true) : (diag.* = .{}) {
+    const refused = while (true) : (diag.* = .{}) {
         var join: ?zpq.core.expr.syntax.Join = null;
         const err = attempt: {
             const bound = bind(open, &memo, root) catch |err| break :attempt err;
@@ -89,15 +105,19 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
         };
         switch (err) {
             error.DuplicateBuildKey => {
-                if (root != null) return error.JoinNonUnique;
-                root = frontend.retryJoinRoot(join orelse return err, diag.input) orelse return err;
+                if (root != null) break error.JoinNonUnique;
+                root = frontend.retryJoinRoot(join orelse return err, diag.input) orelse break err;
                 prior = diag.*;
             },
             error.UnsupportedJoin => {
-                if (root == null) return err;
+                if (root == null) break err;
                 diag.* = prior;
-                return error.DuplicateBuildKey;
+                break error.DuplicateBuildKey;
             },
+            error.JoinKeyNotFound, error.JoinResidualNotSupported, error.JoinMultiFileBuild => break err,
+            // The hash join keeps in files what doesn't fit. How much the lookup needs, and so which of its refusals
+            // comes first, depends on the thread count; left to stand, these would hide a repeated key at some.
+            error.JoinBuildExceedsBudget, error.JoinRowsExceedBudget => break err,
             // An object now bypasses its memoized footer; the parse stands until a fresh open shows it changed.
             error.S3IfMatchRejected => root = null,
             error.AlignedJoinSnapshotChanged => {
@@ -108,19 +128,21 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
             },
             else => return err,
         }
-    }
+    };
+    // The lookup refuses the join, so the hash join runs it. What that refuses too keeps the lookup's own words.
+    const said = diag.*;
+    diag.* = .{};
+    const joined = try sql_join_run.open(open, &memo) orelse {
+        diag.* = said;
+        return refused;
+    };
+    defer joined.deinit();
+    return exec(caller, joined.bound);
 }
 
 fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {
     const ctx = open.ctx;
-    var schemas: JoinSchemas = .{
-        .arena = open.arena,
-        .io = ctx.io,
-        .env = ctx.env,
-        .diag = ctx.diag,
-        .local = .{ .arena = open.arena, .pin_remote = true, .ctx = ctx, .max_memory = open.max_memory },
-        .staged = open.staged,
-    };
+    var schemas = open.schemas();
     schemas.restore(memo);
     defer schemas.save(memo);
     defer schemas.deinit();
@@ -135,7 +157,7 @@ fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {
     const joins = pq.syntax.?.join != null;
     var mem_table: ?*mem_stage.MemTable = null;
     if (open.staged) |st| if (st.store.get(name)) |tbl| {
-        if (joins or st.explain) _ = try st.store.materializeToDisk(ctx.io, name, st.threads) else mem_table = tbl;
+        if (joins or open.explain) _ = try st.store.materializeToDisk(ctx.io, name, st.threads) else mem_table = tbl;
     };
     const inputs = if (mem_table != null) try open.arena.dupe([]const u8, &.{name}) else try schemas.listing(name);
     if (inputs.len == 0) {

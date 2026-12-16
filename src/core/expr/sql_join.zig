@@ -141,19 +141,19 @@ fn stripQuotes(s: []const u8) []const u8 {
     return s;
 }
 
-fn span(p: [*c]const u8) []const u8 {
+pub fn span(p: [*c]const u8) []const u8 {
     return if (p == null) "" else std.mem.span(p);
 }
 
-const Parsed = struct {
+pub const Parsed = struct {
     arena: *c.arena_t,
     root: *c.LpNode,
-    fn deinit(self: Parsed) void {
+    pub fn deinit(self: Parsed) void {
         c.arena_destroy(self.arena);
     }
 };
 
-fn parse(sql: [:0]const u8) Error!Parsed {
+pub fn parse(sql: [:0]const u8) Error!Parsed {
     return parseAdmit(sql, null);
 }
 
@@ -214,20 +214,20 @@ fn unquoteAliases(root: *c.LpNode, arena: *c.arena_t) Error!void {
     if (state.failed) return error.OutOfMemory;
 }
 
-const FromTable = struct {
+pub const FromTable = struct {
     path: []const u8,
     alias: ?[]const u8,
 
     /// What the table's columns may be qualified with where the query wrote this FROM: its alias, else the file's own
     /// name (`t.k` for `FROM 'dir/t.parquet'`), as DuckDB names a file it reads and the single-table parser does.
-    fn name(t: FromTable) []const u8 {
+    pub fn name(t: FromTable) []const u8 {
         if (t.alias) |al| return al;
         const base = std.fs.path.basename(t.path);
         return if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
     }
 };
 
-fn fromTable(n: *c.LpNode) ?FromTable {
+pub fn fromTable(n: *c.LpNode) ?FromTable {
     if (n.kind != c.LP_FROM_TABLE or n.u.from_table.name == null) return null;
     return .{ .path = stripQuotes(span(n.u.from_table.name)), .alias = if (n.u.from_table.alias) |a| span(a) else null };
 }
@@ -275,7 +275,7 @@ pub fn tablesAdmit(a: std.mem.Allocator, sql: [:0]const u8, admit: ?sql_parser.A
 
 /// An outer join's null-supplying table, by its place in the FROM list, and its ON conjuncts: they decide which of its
 /// rows match a probe row, never which probe rows exist, so they stay apart from the WHERE.
-const NullSide = struct { table: usize, on: std.ArrayList(*c.LpNode) = .empty };
+pub const NullSide = struct { table: usize, on: std.ArrayList(*c.LpNode) = .empty };
 
 /// Whether `n` is the bounded two-table `a RIGHT [OUTER] JOIN b ON ...` shape: two base tables, no USING or NATURAL,
 /// and no enclosing join. Normalized in `flattenFrom` to `b` preserved (probe) and `a` null-supplying (LEFT build).
@@ -293,7 +293,7 @@ fn isBoundedRightJoin(n: *c.LpNode) bool {
 /// The FROM tables of a join tree in order, the INNER ON conditions into `on` and each outer join's into `nulls`.
 /// Comma, INNER and LEFT joins (a LEFT JOIN's right side one table), plus a standalone two-table RIGHT [OUTER] JOIN
 /// ... ON (its left side the null-supplying table): NATURAL, RIGHT USING, multi-table RIGHT and FULL joins refuse.
-fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), a: std.mem.Allocator) Error!void {
+pub fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), a: std.mem.Allocator) Error!void {
     if (isBoundedRightJoin(n)) {
         const j = n.u.join;
         try out.append(a, j.left.?);
@@ -369,7 +369,7 @@ fn flattenOp(n: ?*c.LpNode, op: c_uint, list: *std.ArrayList(*c.LpNode), a: std.
     }
 }
 
-fn flatten(n: ?*c.LpNode, list: *std.ArrayList(*c.LpNode), a: std.mem.Allocator) !void {
+pub fn flatten(n: ?*c.LpNode, list: *std.ArrayList(*c.LpNode), a: std.mem.Allocator) !void {
     return flattenOp(n, c.LP_OP_AND, list, a);
 }
 
@@ -509,7 +509,7 @@ const Refs = struct {
 };
 
 /// Every column reference under `n`, subqueries excluded.
-fn columnRefs(n: *c.LpNode, a: std.mem.Allocator) ![]*c.LpNode {
+pub fn columnRefs(n: *c.LpNode, a: std.mem.Allocator) ![]*c.LpNode {
     const Visit = struct {
         fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
             const refs: *Refs = @ptrCast(@alignCast(v.*.user_data));
@@ -555,7 +555,7 @@ fn orderByAlias(select: *c.LpNode, term: *c.LpNode) bool {
 }
 
 /// The ORDER BY terms that name a column: a bare reference that is no alias (`orderByAlias`), qualified or not.
-fn orderColumns(a: std.mem.Allocator, select: *c.LpNode) ![]*c.LpNode {
+pub fn orderColumns(a: std.mem.Allocator, select: *c.LpNode) ![]*c.LpNode {
     var out: std.ArrayList(*c.LpNode) = .empty;
     const s = select.u.select;
     for (0..@intCast(s.order_by.count)) |i| {
@@ -569,7 +569,7 @@ fn orderColumns(a: std.mem.Allocator, select: *c.LpNode) ![]*c.LpNode {
 /// The probe query resolves a bare ORDER BY name as a select alias first, and the binder leaves every reference
 /// bare. A column an ORDER BY term names (`columns`, taken before any was rewritten) whose name is now an alias too
 /// would so rank by another item: qualified by the probe's table (`probe`, its path), it is the column again.
-fn keepOrderColumns(a: std.mem.Allocator, select: *c.LpNode, columns: []const *c.LpNode, probe: []const u8) !void {
+pub fn keepOrderColumns(a: std.mem.Allocator, select: *c.LpNode, columns: []const *c.LpNode, probe: []const u8) !void {
     const s = select.u.select;
     for (columns) |e| {
         const name = span(e.u.column_ref.column);
@@ -584,7 +584,7 @@ fn keepOrderColumns(a: std.mem.Allocator, select: *c.LpNode, columns: []const *c
     }
 }
 
-const Sides = struct {
+pub const Sides = struct {
     t: Tables,
     /// Original table indices of the tables in play (all of them, or two after a reduction).
     tables: []const usize,
@@ -597,7 +597,7 @@ const Sides = struct {
         return s.at(ref);
     }
 
-    fn at(s: Sides, ref: *c.LpNode) Error!?usize {
+    pub fn at(s: Sides, ref: *c.LpNode) Error!?usize {
         const col = span(ref.u.column_ref.column);
         if (ref.u.column_ref.table) |q| {
             // A reference the binder wrote (`lowerUsing`) holds its table's own name string: that table, whatever
@@ -630,13 +630,13 @@ const Sides = struct {
     }
 
     /// Whether `l = x` (positions in `tables`) can be one more part of a key (`Tables.same_key`).
-    fn keyable(s: Sides, l: usize, l_ref: *c.LpNode, x: usize, x_ref: *c.LpNode) bool {
+    pub fn keyable(s: Sides, l: usize, l_ref: *c.LpNode, x: usize, x_ref: *c.LpNode) bool {
         const same = s.t.same_key orelse return true;
         return same(s.t.ctx, s.tables[l], span(l_ref.u.column_ref.column), s.tables[x], span(x_ref.u.column_ref.column));
     }
 
     /// The tables `n` reads, as a bit set over positions in `tables`.
-    fn reads(s: Sides, n: *c.LpNode, a: std.mem.Allocator) Error!u64 {
+    pub fn reads(s: Sides, n: *c.LpNode, a: std.mem.Allocator) Error!u64 {
         var set: u64 = 0;
         for (try columnRefs(n, a)) |ref| if (try s.at(ref)) |i| {
             set |= @as(u64, 1) << @intCast(i);
@@ -646,7 +646,7 @@ const Sides = struct {
 };
 
 /// `L.k = X.m` between two column references of different tables: (L's position, its ref, X's ref).
-fn keyEquality(s: Sides, n: *c.LpNode) Error!?struct { l: usize, l_ref: *c.LpNode, x: usize, x_ref: *c.LpNode } {
+pub fn keyEquality(s: Sides, n: *c.LpNode) Error!?struct { l: usize, l_ref: *c.LpNode, x: usize, x_ref: *c.LpNode } {
     if (n.kind != c.LP_EXPR_BINARY_OP or n.u.binary.op != c.LP_OP_EQ) return null;
     const l = n.u.binary.left orelse return null;
     const r = n.u.binary.right orelse return null;
@@ -753,7 +753,7 @@ fn sameEquality(s: Sides, x: *c.LpNode, y: *c.LpNode) !bool {
 /// filter or the probe's), which the OR implies, so its rows narrow before the join. What is left of the OR reads
 /// both tables and narrows after the lookups (a residual). Null when no OR has such a key. The implied conditions
 /// are copies: the planner rewrites a condition's column references in place, as the table it lands on reads them.
-fn hoistOrs(a: std.mem.Allocator, p: Parsed, s: Sides, conjuncts: []*c.LpNode) Error!?std.ArrayList(*c.LpNode) {
+pub fn hoistOrs(a: std.mem.Allocator, p: Parsed, s: Sides, conjuncts: []*c.LpNode) Error!?std.ArrayList(*c.LpNode) {
     var out: std.ArrayList(*c.LpNode) = .empty;
     var changed = false;
     for (conjuncts) |node| {
@@ -824,7 +824,7 @@ fn hoistOrs(a: std.mem.Allocator, p: Parsed, s: Sides, conjuncts: []*c.LpNode) E
     return if (changed) out else null;
 }
 
-fn andOf(a: std.mem.Allocator, nodes: []const *c.LpNode) !?*c.LpNode {
+pub fn andOf(a: std.mem.Allocator, nodes: []const *c.LpNode) !?*c.LpNode {
     if (nodes.len == 0) return null;
     var acc = nodes[0];
     for (nodes[1..]) |n| {
@@ -839,13 +839,13 @@ fn andOf(a: std.mem.Allocator, nodes: []const *c.LpNode) !?*c.LpNode {
     return acc;
 }
 
-fn toSql(a: std.mem.Allocator, p: Parsed, n: *c.LpNode) ![]const u8 {
+pub fn toSql(a: std.mem.Allocator, p: Parsed, n: *c.LpNode) ![]const u8 {
     const text = c.lp_ast_to_sql(n, p.arena) orelse return error.SqlParseError;
     return a.dupe(u8, std.mem.span(text));
 }
 
 /// USING publishes the left key unqualified. Lower the single-key two-table form to the existing ON machinery.
-fn lowerUsing(a: std.mem.Allocator, root: *c.LpNode, t: Tables) Error!void {
+pub fn lowerUsing(a: std.mem.Allocator, root: *c.LpNode, t: Tables) Error!void {
     const sel = &root.u.select;
     const from = sel.from orelse return;
     if (from.*.kind != c.LP_JOIN_CLAUSE) return;
@@ -882,18 +882,27 @@ fn lowerUsing(a: std.mem.Allocator, root: *c.LpNode, t: Tables) Error!void {
 
 /// Refuses a three-part name (`d.s.v`: a struct's field by its table) anywhere in `root`, its subqueries and ONs too. The
 /// binder tells columns apart by their last part alone, so `d.s.v` would read as `d.v`.
-fn refuseNested(root: *c.LpNode) Error!void {
+pub fn refuseNested(root: *c.LpNode) Error!void {
+    if (try count(root, struct {
+        fn is(node: *c.LpNode) bool {
+            return node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.schema != null;
+        }
+    }.is) > 0) return error.JoinNestedColumn;
+}
+
+/// The nodes under `root`, itself included, that `is` holds for.
+pub fn count(root: *c.LpNode, comptime is: fn (*c.LpNode) bool) Error!usize {
     const Visit = struct {
         fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
-            const found: *bool = @ptrCast(@alignCast(v.*.user_data));
-            if (node.*.kind == c.LP_EXPR_COLUMN_REF and node.*.u.column_ref.schema != null) found.* = true;
+            const found: *usize = @ptrCast(@alignCast(v.*.user_data));
+            found.* += @intFromBool(is(node));
             return 0;
         }
     };
-    var found = false;
+    var found: usize = 0;
     var visitor: c.LpVisitor = .{ .user_data = &found, .enter = Visit.enter, .leave = null };
     if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
-    if (found) return error.JoinNestedColumn;
+    return found;
 }
 
 /// Split `sql` into the probe query and the build specs: one build for a two-table join or an IN, one per dimension for
@@ -1187,7 +1196,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
 }
 
 /// `name`'s place in `list`, added when new.
-fn addName(a: std.mem.Allocator, list: *std.ArrayList([]const u8), name: []const u8) !usize {
+pub fn addName(a: std.mem.Allocator, list: *std.ArrayList([]const u8), name: []const u8) !usize {
     for (list.items, 0..) |b, i| if (std.mem.eql(u8, b, name)) return i;
     try list.append(a, try a.dupe(u8, name));
     return list.items.len - 1;
@@ -1196,7 +1205,7 @@ fn addName(a: std.mem.Allocator, list: *std.ArrayList([]const u8), name: []const
 /// The name a build column goes by in the probe query when its own would be ambiguous there: its table's name and its
 /// own, as one identifier. No table of the join has a column of that name, no other build column goes by it, and the
 /// query spells it nowhere (underscores are added until all three hold), so nothing the query wrote can mean it.
-fn publishedName(a: std.mem.Allocator, sql: []const u8, t: Tables, taken: []const []const u8, table: []const u8, column: []const u8) ![]const u8 {
+pub fn publishedName(a: std.mem.Allocator, sql: []const u8, t: Tables, taken: []const []const u8, table: []const u8, column: []const u8) ![]const u8 {
     var name: std.ArrayList(u8) = .empty;
     for ([_][]const u8{ table, "_", column }) |part| for (part) |ch| {
         try name.append(a, if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_');

@@ -940,7 +940,9 @@ fn runParsed(
             .max_memory = max_memory,
             .limit = options.limit,
             .output = if (output == null or std.mem.eql(u8, output.?, "-")) .shared else .own,
-            .staged = if (options.mem_store) |s| .{ .store = s, .threads = eff_threads, .explain = explain } else null,
+            .threads = eff_threads,
+            .explain = explain,
+            .staged = if (options.mem_store) |s| .{ .store = s, .threads = eff_threads } else null,
         }, q, execute);
     } else {
         diagnosticPrint("zpq: this build has no SQL frontend — `query` ({s}) needs a build with -Dsql=true\n", .{q_str});

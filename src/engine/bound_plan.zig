@@ -58,6 +58,8 @@ pub const Source = struct {
     /// The source's bind leaves its trees final and tied to their program (the join's, which copies the calls it binds
     /// into a group-join): the cache neither rewrites them nor builds a program again.
     settled: bool = false,
+    /// The rows are a hash join's, which the aggregate folds as they come (`join_fold.zig`): the engine opens no input.
+    hash_join: ?*const @import("sql_join_run.zig").HashJoin = null,
 };
 
 pub const Cache = struct {

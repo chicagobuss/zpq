@@ -431,7 +431,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             .{ diag.input orelse "the build", diag.column.get() },
         ),
         error.JoinNonUnique => diagnosticPrint(
-            "zpq query: join lookup keys are not unique after re-rooting; many-to-many joins are not supported\n",
+            "zpq query: join lookup keys are not unique after re-rooting; a many-to-many join takes inner joins of local files, with no subquery beside them\n",
             .{},
         ),
         error.JoinBuildExceedsBudget => diagnosticPrint(

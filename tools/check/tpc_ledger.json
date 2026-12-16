@@ -436,9 +436,10 @@
       "n": 17,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -572,9 +573,10 @@
       "n": 25,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -627,10 +629,30 @@
       "suite": "ds",
       "n": 29,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of cs_bill_customer_sk twice: this build joins N:1 only"
+      "accept": [
+        {
+          "column": "store_sales_quantity",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "store_returns_quantity",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "catalog_sales_quantity",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -703,9 +725,10 @@
       "n": 37,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of cs_item_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of cs_item_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of cs_item_sk twice: this build joins N:1 only"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -801,10 +824,10 @@
       "n": 47,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
-      "order": "refused:'<path> holds a key of i_category twice: this build joins N:1 only"
+      "j1": "refused:unexpected character in expression",
+      "j16": "refused:unexpected character in expression",
+      "mem": "refused:unexpected character in expression",
+      "order": "refused:StarWithItemsNotSupported"
     },
     {
       "suite": "ds",
@@ -946,10 +969,10 @@
       "n": 57,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of i_category twice: this build joins N:1 only",
-      "order": "refused:'<path> holds a key of i_category twice: this build joins N:1 only"
+      "j1": "refused:unexpected character in expression",
+      "j16": "refused:unexpected character in expression",
+      "mem": "refused:unexpected character in expression",
+      "order": "refused:StarWithItemsNotSupported"
     },
     {
       "suite": "ds",
@@ -965,9 +988,10 @@
       "n": 59,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "j16": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported",
-      "mem": "refused:join lookup keys are not unique after re-rooting; many-to-many joins are not supported"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1197,9 +1221,10 @@
       "n": 82,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of inv_item_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of inv_item_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of inv_item_sk twice: this build joins N:1 only"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1215,10 +1240,11 @@
       "n": 84,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only",
-      "order": "refused:'<path> holds a key of sr_cdemo_sk twice: this build joins N:1 only"
+      "j1": "answered",
+      "rows": 4,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",
@@ -1283,9 +1309,10 @@
       "n": 91,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of cr_returning_customer_sk twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of cr_returning_customer_sk twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of cr_returning_customer_sk twice: this build joins N:1 only",
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
       "order": "refused:sql parse error: 1:1276: near \"~\": syntax error zpq query: invalid SQL; check the syntax shown above"
     },
     {
@@ -1322,10 +1349,10 @@
       "n": 95,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only",
-      "order": "refused:'<path> holds a key of ws_order_number twice: this build joins N:1 only"
+      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "order": "refused:sql parse error: 1:803: near \"SELECT\": syntax error zpq query: invalid SQL; check the syntax shown above"
     },
     {
       "suite": "ds",
@@ -1375,8 +1402,8 @@
     },
     {
       "change": "drop",
-      "query": "ds 67",
-      "result": "99 rows, the query has 100"
+      "query": "ds 59",
+      "result": "3 rows, the query has 100"
     },
     {
       "change": "swap",

@@ -38,7 +38,7 @@ pub fn validateReadableColumn(elem: schema.SchemaElement, dec: ?expr_ast.Dec) !v
     if (phys == .FIXED_LEN_BYTE_ARRAY and dec == null) return error.UnsupportedColumnType;
 }
 
-pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: []const []const u8 };
+pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: *const ParquetSource };
 pub const KeyPair = struct { left_step: usize = 0, left_col: usize, right_col: usize };
 pub const StepSpec = struct { build: Input, keys: []const KeyPair };
 pub const OutCol = struct { side: usize, col: usize, name: []const u8 };
@@ -47,6 +47,7 @@ pub const Plan = struct {
     probe: Input,
     steps: []const StepSpec,
     outputs: []const OutCol,
+    /// The file the joined rows end in; without one they are a table in memory, or don't fit.
     spill_path: ?[]const u8 = null,
     threads: usize = 1,
     diag: ?*Diag = null,
@@ -182,6 +183,11 @@ pub const ParquetSource = struct {
         for (self.mmaps) |m| m.unmap();
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// `error.InputChanged` once a file changed under its mapping (`local_fs.Mapped.intact`).
+    pub fn intact(self: *const ParquetSource) !void {
+        for (self.mmaps, self.paths) |m, path| try m.intact(path);
     }
 
     /// Refuses a read of a column no lane holds, or of one whose files share no type (naming both in `diag`).
@@ -409,23 +415,15 @@ pub const SideMeta = struct {
     elems: []const schema.SchemaElement,
     decs: []const ?expr_ast.Dec,
     mem_tbl: ?*const mem_stage.MemTable = null,
-    pq: ?ParquetSource = null,
+    pq: ?*const ParquetSource = null,
     rows: usize,
     diag: ?*Diag = null,
 
-    pub fn open(gpa: std.mem.Allocator, input: Input) !SideMeta {
+    pub fn of(input: Input) SideMeta {
         return switch (input) {
             .mem => |tbl| .{ .elems = tbl.elems, .decs = tbl.decs, .mem_tbl = tbl, .rows = tbl.rows },
-            .parquet => |paths| blk: {
-                const pq = try ParquetSource.open(gpa, paths);
-                break :blk .{ .elems = pq.leaf_elems, .decs = pq.leaf_decs, .pq = pq, .rows = pq.total_rows };
-            },
+            .parquet => |pq| .{ .elems = pq.leaf_elems, .decs = pq.leaf_decs, .pq = pq, .rows = pq.total_rows },
         };
-    }
-
-    pub fn deinit(self: *SideMeta) void {
-        if (self.pq) |*pq| pq.deinit();
-        self.* = undefined;
     }
 };
 
@@ -433,8 +431,7 @@ pub const SideMeta = struct {
 pub fn joinedSchema(gpa: std.mem.Allocator, arena: std.mem.Allocator, plan: Plan) !schema.FileMetaData {
     const elems = try arena.alloc(schema.SchemaElement, plan.outputs.len);
     for (0..plan.steps.len + 1) |side| {
-        var meta = try SideMeta.open(gpa, if (side == 0) plan.probe else plan.steps[side - 1].build);
-        defer meta.deinit();
+        const meta: SideMeta = .of(if (side == 0) plan.probe else plan.steps[side - 1].build);
         const need = try gpa.alloc(bool, meta.elems.len);
         defer gpa.free(need);
         @memset(need, false);
@@ -444,7 +441,7 @@ pub fn joinedSchema(gpa: std.mem.Allocator, arena: std.mem.Allocator, plan: Plan
             e.* = try mem_stage.cloneSchemaElem(arena, meta.elems[out.col], out.name);
         };
         // Before a query binds to the first file's types: unlike ones are the same refusal in either file order.
-        if (meta.pq) |*pq| try pq.checkReads(need, plan.diag);
+        if (meta.pq) |pq| try pq.checkReads(need, plan.diag);
     }
     return mem_stage.metaOf(arena, elems, 0);
 }
@@ -456,14 +453,12 @@ pub const BuiltStep = struct {
     elems: []const schema.SchemaElement,
     decs: []const ?expr_ast.Dec,
     table: hash_join.Table,
-    meta: SideMeta,
 
     pub fn deinit(self: *BuiltStep) void {
         self.table.deinit();
         for (self.owners) |o_opt| if (o_opt) |o| o.release();
         if (self.owners.len > 0) self.gpa.free(self.owners);
         if (self.cols.len > 0) self.gpa.free(self.cols);
-        self.meta.deinit();
         self.* = undefined;
     }
 };
@@ -479,9 +474,7 @@ pub fn buildStep(
     later_steps: []const StepSpec,
     threads: usize,
 ) !BuiltStep {
-    var meta = try SideMeta.open(gpa, spec.build);
-    errdefer meta.deinit();
-    meta.diag = probe_meta.diag;
+    const meta: SideMeta = .of(spec.build);
 
     const ncols = meta.elems.len;
     const keep_cols = try gpa.alloc(bool, ncols);
@@ -519,8 +512,8 @@ pub fn buildStep(
 
     if (meta.mem_tbl) |tbl| {
         @memcpy(cols, tbl.cols);
-    } else if (meta.pq) |*pq| {
-        try pq.checkReads(need_load, meta.diag);
+    } else if (meta.pq) |pq| {
+        try pq.checkReads(need_load, probe_meta.diag);
         pq.decodeRgs(gpa, budget, null, pq.rg_spans, 0, pq.total_rows, need_load, cols, owners, threads) catch |e| {
             return if (e == error.OutOfMemory or e == error.ExceededMemoryBudget)
                 error.JoinBuildExceedsBudget
@@ -549,6 +542,5 @@ pub fn buildStep(
         .elems = meta.elems,
         .decs = meta.decs,
         .table = table,
-        .meta = meta,
     };
 }

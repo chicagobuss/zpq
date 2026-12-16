@@ -350,10 +350,74 @@
    "oracle": {"compare": "ordered", "sql": "SELECT f.fk, d.grp, count(*) AS n, sum(f.v) AS total FROM '{fixture:group_glob}' f JOIN '{fixture:group_dim}' d ON f.fk = d.pk GROUP BY f.fk, d.grp HAVING count(*) > 5 ORDER BY total DESC, f.fk LIMIT 4 OFFSET 2"}
   },
   {
-   "id": "join:reroot:many-to-many",
+   "id": "join:repeats:both-sides",
    "fixture": "reroot_both",
-   "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:reroot_both}' u JOIN '{fixture:reroot_repeated}' f ON u.k = f.fk"],
-   "refuse": {"error": "exit 1", "diag": "many-to-many joins are not supported", "exit": 1, "no_output": true}
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:reroot_both}' u JOIN '{fixture:reroot_repeated}' f ON u.k = f.fk"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:reroot_both}' u JOIN '{fixture:reroot_repeated}' f ON u.k = f.fk"
+   }
+  },
+  {
+   "id": "join:repeats:group",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT d.dl, d.dmode, count(*) AS n, count(d.dval) AS c, sum(f.cq) AS q, sum(f.camt) AS a, min(d.dname) AS lo, max(d.ddt) AS hi FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy AND f.cl = d.dl GROUP BY d.dl, d.dmode ORDER BY d.dl, d.dmode"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT d.dl, d.dmode, count(*) AS n, count(d.dval) AS c, sum(f.cq) AS q, sum(f.camt) AS a, min(d.dname) AS lo, max(d.ddt) - DATE '1970-01-01' AS hi FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy AND f.cl = d.dl GROUP BY d.dl, d.dmode ORDER BY d.dl, d.dmode"}
+  },
+  {
+   "id": "join:repeats:having",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT f.ct, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cq < 3 AND d.dval > 40 GROUP BY f.ct HAVING count(*) > 900 ORDER BY n DESC, f.ct NULLS LAST LIMIT 7 OFFSET 2"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.ct, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cq < 3 AND d.dval > 40 GROUP BY f.ct HAVING count(*) > 900 ORDER BY n DESC, f.ct NULLS LAST LIMIT 7 OFFSET 2"}
+  },
+  {
+   "id": "join:repeats:rows",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT f.cid, f.cq, d.dname, f.ct AS ct FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND f.cid < 60 ORDER BY f.cid, d.dname, d.dval NULLS LAST LIMIT 200"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.cid, f.cq, d.dname, f.ct AS ct FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND f.cid < 60 ORDER BY f.cid, d.dname, d.dval NULLS LAST LIMIT 200"}
+  },
+  {
+   "id": "join:repeats:condition-across",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT f.cq, count(*) AS n, sum(d.dval) AS s FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND (f.cid % 20 < d.dval OR f.ct = d.dt) GROUP BY f.cq ORDER BY f.cq"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.cq, count(*) AS n, sum(d.dval) AS s FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND (f.cid % 20 < d.dval OR f.ct = d.dt) GROUP BY f.cq ORDER BY f.cq"}
+  },
+  {
+   "id": "join:repeats:same-name",
+   "fixture": "comp_dim",
+   "cli": ["query", "--query", "SELECT a.dl AS l, b.dl AS r, count(*) AS n FROM '{fixture:comp_dim}' a JOIN '{fixture:comp_dim}' b ON a.dy = b.dy WHERE a.dval < b.dval GROUP BY a.dl, b.dl ORDER BY l NULLS LAST, r NULLS LAST"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.dl AS l, b.dl AS r, count(*) AS n FROM '{fixture:comp_dim}' a JOIN '{fixture:comp_dim}' b ON a.dy = b.dy WHERE a.dval < b.dval GROUP BY a.dl, b.dl ORDER BY l NULLS LAST, r NULLS LAST"}
+  },
+  {
+   "id": "join:repeats:cycle",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT d.dmode, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND d.dval = e.dval GROUP BY d.dmode ORDER BY d.dmode"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT d.dmode, count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND d.dval = e.dval GROUP BY d.dmode ORDER BY d.dmode"}
+  },
+  {
+   "id": "join:repeats:none-match",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT d.dl, count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy WHERE d.dval < 0 GROUP BY d.dl"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT d.dl, count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy WHERE d.dval < 0 GROUP BY d.dl"}
   },
   {
    "id": "join:reroot:left-pinned",
@@ -1692,7 +1756,7 @@
    }
   },
   {
-   "id": "join:refuse:snowflake-duplicate-key",
+   "id": "join:repeats:snowflake",
    "fixture": "fact",
    "cli": [
     "query",
@@ -1707,9 +1771,9 @@
      "jobs": 3
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "holds a key of"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim}' d, '{fixture:dim_dup}' x WHERE f.fk = d.pk AND d.grp = x.pk AND x.grp > 0"
    }
   },
   {
@@ -3032,7 +3096,7 @@
    }
   },
   {
-   "id": "join:refuse:duplicate-build-key",
+   "id": "join:repeats:count",
    "fixture": "fact",
    "cli": [
     "query",
@@ -3040,11 +3104,16 @@
     "SELECT count(*) AS n FROM '{fixture:fact}', '{fixture:dim_dup}' WHERE fk = pk"
    ],
    "axes": [
-    {}
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "many-to-many joins are not supported"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}', '{fixture:dim_dup}' WHERE fk = pk"
    }
   },
   {
@@ -3276,9 +3345,9 @@
      }
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "holds a key of xpk twice: this build joins N:1 only"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT d.grp, count(*) AS n FROM '{fixture:review-fact}' f, '{fixture:review-dim}' d, '{fixture:review-dup}' x WHERE f.fk = d.pk AND f.fk = x.xpk GROUP BY d.grp ORDER BY d.grp"
    }
   },
   {
@@ -3580,7 +3649,7 @@
    ],
    "refuse": {
     "error": "exit 1",
-    "diag": "does not fit --max-memory"
+    "diag": "more memory than --max-memory allows"
    }
   },
   {
@@ -6112,7 +6181,7 @@
    }
   },
   {
-   "id": "join:rows:refuse-rows-past-the-ledger",
+   "id": "join:rows:past-the-ledger",
    "fixture": "fact",
    "cli": [
     "query",
@@ -6129,13 +6198,13 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "held in memory in this release"
+   "oracle": {
+    "compare": "tied_rows",
+    "sql": "SELECT f.q, d.grp FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk"
    }
   },
   {
-   "id": "join:rows:refuse-groups-past-the-ledger",
+   "id": "join:rows:groups-past-the-ledger",
    "fixture": "fact",
    "cli": [
     "query",
@@ -6152,9 +6221,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "held in memory in this release"
+   "oracle": {
+    "compare": "tied_rows",
+    "sql": "SELECT f.id, d.kind FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk"
    }
   },
   {
@@ -12183,7 +12252,7 @@
    }
   },
   {
-   "id": "join:strkey:refuse:duplicate-key",
+   "id": "join:strkey:repeats",
    "fixture": "fact",
    "cli": [
     "query",
@@ -12198,9 +12267,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "join lookup keys are not unique after re-rooting"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:str_fact}' f JOIN '{fixture:str_dup}' d ON f.sk = d.dkey"
    }
   },
   {
@@ -13460,7 +13529,7 @@
    }
   },
   {
-   "id": "join:composite:refuse:many-to-many",
+   "id": "join:composite:repeats",
    "fixture": "comp_fact",
    "cli": [
     "query",
@@ -13475,9 +13544,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "many-to-many joins are not supported"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:comp_dim}' d ON f.cy = d.dy AND f.cl = d.dl"
    }
   },
   {
@@ -13497,8 +13566,8 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
-    "diag": "many-to-many joins are not supported"
+    "error": "exit 2",
+    "diag": "type mismatch in expression `BIGINT = VARCHAR`"
    }
   },
   {
@@ -15036,15 +15105,25 @@
    }
   },
   {
-   "id": "join:in-repeats:inner-repeats-refuse",
+   "id": "join:in-repeats:inner-repeats",
    "fixture": "inrep_fact",
    "cli": [
     "query",
     "--query",
     "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_dup}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k"
    ],
-   "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "holds a key of k twice", "exit": 1, "no_output": true}
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_dup}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k"
+   }
   },
   {
    "id": "join:in-repeats:inner-repeats-beside-list-refuse",

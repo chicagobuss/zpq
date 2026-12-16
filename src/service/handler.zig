@@ -666,6 +666,7 @@ const SqlStages = struct {
             .max_memory = self.options.max_memory,
             // A stage's file and the response are built anew by each attempt; an embedder's sink has taken what it got.
             .output = if (run.out == null and self.options.columnar_sink != null) .shared else .own,
+            .threads = self.options.parallelism,
         }, query, executeBound);
     }
 
@@ -722,11 +723,15 @@ const ScratchCharge = struct {
     dirs: std.ArrayList([]const u8) = .empty,
 
     fn charge(self: *ScratchCharge, io: std.Io, arena: std.mem.Allocator, out: ?[]const u8) !void {
-        if (out) |path| if (std.fs.path.dirname(path)) |dir| {
+        return self.chargeDir(io, arena, std.fs.path.dirname(out orelse ""));
+    }
+
+    fn chargeDir(self: *ScratchCharge, io: std.Io, arena: std.mem.Allocator, added: ?[]const u8) !void {
+        if (added) |dir| {
             for (self.dirs.items) |seen| {
                 if (std.mem.eql(u8, seen, dir)) break;
             } else try self.dirs.append(arena, try arena.dupe(u8, dir));
-        };
+        }
         var held: u64 = 0;
         for (self.dirs.items) |dir| {
             const nested = for (self.dirs.items) |outer| {
@@ -892,6 +897,7 @@ fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
     const allocator = ctx.gpa;
     const result_memory = query.stages.result_memory;
     const pq = b.pq;
+    if (b.scratch) |dir| try query.stages.scratch.chargeDir(ctx.io, query.stages.arena, dir);
     var qa = query.stages.options;
     qa.inputs = b.inputs;
     // A coordinator's pins (`source_snapshots`) are checked against fresh footers, never the binder's.

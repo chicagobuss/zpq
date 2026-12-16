@@ -30,6 +30,7 @@ pub const Result = join_sink.Result;
 const Column = join_input.Column;
 const RgSpan = join_input.RgSpan;
 const SideMeta = join_input.SideMeta;
+const ParquetSource = join_input.ParquetSource;
 const BuiltStep = join_input.BuiltStep;
 const JoinSink = join_sink.JoinSink;
 
@@ -199,7 +200,7 @@ fn processParquetRg(
     probe_cols: []Column,
     rg_idx: usize,
 ) !void {
-    const pq = &ctx.probe_meta.pq.?;
+    const pq = ctx.probe_meta.pq.?;
     const sp = ctx.pq_rg_list[rg_idx];
     const has_work = sp.num_rows > 0 and sp.num_chunks > 0;
     if (has_work) if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, sp.chunk_base);
@@ -399,8 +400,7 @@ fn runStage(
     ext_cons: ?Consumer,
 ) !?Result {
     if (plan.steps.len == 0) return error.BadColumn;
-    var probe_meta = try SideMeta.open(gpa, plan.probe);
-    defer probe_meta.deinit();
+    var probe_meta: SideMeta = .of(plan.probe);
     probe_meta.diag = plan.diag;
 
     const probe_need = try gpa.alloc(bool, probe_meta.elems.len);
@@ -420,7 +420,7 @@ fn runStage(
             probe_need[kp.left_col] = true;
         }
     };
-    if (probe_meta.pq) |*pq| try pq.checkReads(probe_need, plan.diag);
+    if (probe_meta.pq) |pq| try pq.checkReads(probe_need, plan.diag);
 
     var built_steps = try gpa.alloc(BuiltStep, plan.steps.len);
     defer gpa.free(built_steps);
@@ -1173,10 +1173,15 @@ test "join_stage streams Parquet inputs, custom Consumer seam (Step 2d), and bud
         _ = try f2.finish(&b_cols);
     }
 
+    var probe_file = try ParquetSource.open(gpa, &.{p_path});
+    defer probe_file.deinit();
+    var build_file = try ParquetSource.open(gpa, &.{b_path});
+    defer build_file.deinit();
+
     var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
     const plan: Plan = .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
         .threads = 2,
     };
@@ -1295,10 +1300,15 @@ test "join_stage DecodeBudget throttles multi-RG Parquet decode across workers a
         _ = try f2.finish(&b_cols);
     }
 
+    var probe_file = try ParquetSource.open(gpa, &.{p_path});
+    defer probe_file.deinit();
+    var build_file = try ParquetSource.open(gpa, &.{b_path});
+    defer build_file.deinit();
+
     var big_b: core_memory.SharedBudget = .{ .limit = 32 << 20 };
     const r1 = try run(gpa, t.io, &big_b, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
         .threads = 1,
     });
@@ -1307,8 +1317,8 @@ test "join_stage DecodeBudget throttles multi-RG Parquet decode across workers a
     // Tight budget (~512 KiB) fits ~2 RGs at once; 8 workers must throttle via DecodeBudget without refusing.
     var tight_b: core_memory.SharedBudget = .{ .limit = 512 << 10 };
     const r8 = try run(gpa, t.io, &tight_b, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
         .spill_path = sp_path,
         .threads = 8,
@@ -1328,8 +1338,8 @@ test "join_stage DecodeBudget throttles multi-RG Parquet decode across workers a
     // Budget smaller than a single RG (~64 KiB) must refuse cleanly with zero leaked budget credit.
     var too_small: core_memory.SharedBudget = .{ .limit = 64 << 10 };
     try t.expectError(error.ExceededMemoryBudget, run(gpa, t.io, &too_small, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
         .spill_path = sp_path,
         .threads = 8,
@@ -1360,8 +1370,8 @@ test "join_stage DecodeBudget throttles multi-RG Parquet decode across workers a
     var sc1: SumCons = .{ .io = t.io };
     var b_c1: core_memory.SharedBudget = .{ .limit = 4 << 20 };
     try runWithConsumer(gpa, t.io, &b_c1, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
         .threads = 1,
     }, .{ .ptr = &sc1, .consume = SumCons.consume, .finish_chunk = SumCons.finish });
@@ -1369,8 +1379,8 @@ test "join_stage DecodeBudget throttles multi-RG Parquet decode across workers a
     var sc8: SumCons = .{ .io = t.io };
     var b_c8: core_memory.SharedBudget = .{ .limit = 4 << 20 };
     try runWithConsumer(gpa, t.io, &b_c8, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bw" } },
         .threads = 8,
     }, .{ .ptr = &sc8, .consume = SumCons.consume, .finish_chunk = SumCons.finish });
@@ -1521,18 +1531,23 @@ test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when
         _ = try f2.finish(&b_cols);
     }
 
+    var probe_file = try ParquetSource.open(gpa, &.{p_path});
+    defer probe_file.deinit();
+    var build_file = try ParquetSource.open(gpa, &.{b_path});
+    defer build_file.deinit();
+
     var budget: core_memory.SharedBudget = .{ .limit = 16 << 20 };
     // Reading the unannotated 8-byte FLBA output column must fail cleanly instead of decoding corrupt bytes.
     try t.expectError(error.UnsupportedColumnType, run(gpa, t.io, &budget, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "fb" }, .{ .side = 1, .col = 1, .name = "bv" } },
     }));
 
     // Unreferenced FLBA columns in the same file do not block reading other columns.
     const ok = try run(gpa, t.io, &budget, .{
-        .probe = .{ .parquet = &.{p_path} },
-        .steps = &.{.{ .build = .{ .parquet = &.{b_path} }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+        .probe = .{ .parquet = &probe_file },
+        .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 0, .name = "pk" }, .{ .side = 1, .col = 1, .name = "bv" } },
     });
     defer ok.deinit(gpa);

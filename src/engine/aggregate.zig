@@ -9,6 +9,8 @@ const engine_projection = @import("projection.zig");
 const engine_input = @import("input.zig");
 const engine_join = @import("join.zig");
 const engine_join_topk = @import("join_topk.zig");
+const join_fold = @import("join_fold.zig");
+const HashJoin = @import("sql_join_run.zig").HashJoin;
 const engine_write = @import("write.zig");
 const engine_env = @import("env.zig");
 const engine_print = @import("print.zig");
@@ -32,6 +34,7 @@ const core_memory = @import("../core/memory.zig");
 const consumer = @import("../core/consumer.zig");
 const invariant = @import("../core/invariant.zig");
 const scan = @import("../core/scan.zig");
+const scan_execute = @import("../core/scan/execute.zig");
 const ResultProgram = @import("../core/result_program.zig").ResultProgram;
 const Diag = @import("../core/diag.zig").Diag;
 const agg_plan = @import("../core/agg_plan.zig");
@@ -275,9 +278,38 @@ fn executeAggregate(
     var cache: engine_types.bound_plan.Cache = .{};
     const args = initial_args.withPlanCache(&cache);
     if (args.text_output != null and args.aggregate_sink != null) return error.ConflictingAggregateSinks;
+    if (args.plan_source) |source| if (source.hash_join) |joined| {
+        if (explain) return error.UnsupportedJoin;
+        return foldJoin(ctx, arena, args, joined);
+    };
     var changed = false;
     return executeAggregateOver(ctx, arena, args, agg_str, explain, &changed) catch |err|
         if (changed) error.InputChanged else err;
+}
+
+/// A GROUP BY over a hash join's rows, on the ledger that holds the join's tables.
+fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *const HashJoin) !AggResult {
+    const ledger = joined.budget;
+    defer if (args.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), ledger.limit);
+    const cache = args.plan_cache.?;
+    cache.ledger = ledger;
+    cache.tree_plans = ctx.tuning.tree_plans;
+    defer {
+        cache.releaseProgram();
+        cache.ledger = null;
+    }
+    var t: Timings = .{};
+    var scan_args = aggregateScanArgs(ctx, args, "", &.{}, (&joined.meta)[0..1], args.result_order, ledger);
+    scan_args.dependent_keys = false;
+    scan_args.bound_aggregate = try args.boundAggregate(arena, &joined.meta);
+    const q = try scan_execute.bindAggregateQuery(arena, scan_args, &joined.meta);
+    defer ledger.release(q.program_charged);
+    var answer = join_fold.run(ctx.gpa, arena, ctx.io, ledger, joined.plan, &joined.meta, &q) catch |err| return joined.failure(err);
+    defer ledger.release(answer.charge);
+    answer.result.files_in = args.inputs.len;
+    if (args.result_order.hidden.len > 0) answer.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
+    const intact: Intact = .{ .ctx = joined, .check = HashJoin.intact };
+    return answerAggregate(ctx, arena, args, &answer.result, ledger, &t, .{}, intact, null);
 }
 
 /// A GROUP BY answer whose fetched values wait as their keys (`AggOutput.deferred_fetch`) gets them now when the

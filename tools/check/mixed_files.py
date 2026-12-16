@@ -101,12 +101,21 @@ def fits_bigint(specs):
     return True
 
 
+def dec_parts(t):
+    return DEC[t] if t in DEC else (DIGITS[t], 0)
+
+
 def dec_union(a, b):
-    def ps(t):
-        return DEC[t] if t in DEC else (DIGITS[t], 0)
-    (p1, s1), (p2, s2) = ps(a), ps(b)
+    (p1, s1), (p2, s2) = dec_parts(a), dec_parts(b)
     scale = max(s1, s2)
     return "DECIMAL(%d,%d)" % (max(p1 - s1, p2 - s2) + scale, scale)
+
+
+def decimal_hold(types):
+    """One DECIMAL for every integer and DECIMAL in the set. A pair's union can be tighter."""
+    parts = [dec_parts(t) for t in dict.fromkeys(types)]
+    scale = max(s for _, s in parts)
+    return "DECIMAL(%d,%d)" % (max(p - s for p, s in parts) + scale, scale)
 
 
 def pair_type(a, b, specs):
@@ -147,9 +156,22 @@ def set_type(types, specs):
     if len(uniq) == 1:
         return SQL[uniq[0]]
     # One pair that refuses refuses the set, whatever the other pairs widen to.
-    pairs = [pair_type(a, b, specs) for i, a in enumerate(uniq) for b in uniq[i + 1:]]
+    # A DECIMAL holds two integer types that refuse each other, such as UINT64 beside INTEGER.
+    # Pairs of two integer types do not count when every file is an integer or a DECIMAL.
+    # INTEGER, DECIMAL and DOUBLE still refuse: the DOUBLE pair is not two integers.
+    held = any(t in DEC for t in uniq) and all(t in INTS or t in DEC for t in uniq)
+    pairs = []
+    for i, a in enumerate(uniq):
+        for b in uniq[i + 1:]:
+            if held and a in INTS and b in INTS:
+                continue
+            pairs.append(pair_type(a, b, specs))
     if "refuses" in pairs:
         return "refuses"
+    # The integers disagree with each other, and each DECIMAL pair can name a different width.
+    # zpq writes the one DECIMAL that holds every file.
+    if held:
+        return decimal_hold(uniq)
     return pairs[0] if len(set(pairs)) == 1 else None
 
 

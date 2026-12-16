@@ -291,7 +291,10 @@ def one_join_domain(types):
 
 def join_refusal(types, specs):
     """The join's message, or None when the keys compare."""
-    # The build key is the first file. An all-null column is stored as the null type.
+    # The build key is the first file. A DECIMAL one compares with DECIMALs of any scale and with integers.
+    if types[0] in DEC and all(t in DEC or t in INTS or t == "null" for t in types):
+        return None
+    # An all-null column is stored as the null type.
     if types[0] not in JOIN_KEY or all(v is None for v in values_of(specs[0])):
         return "key"
     if error_name(types, specs) == "schema" and set_type(types, specs) == "refuses":

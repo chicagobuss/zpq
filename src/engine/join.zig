@@ -763,10 +763,14 @@ const Task = struct {
     diag: Diag = .{},
     leaf: Leaf = undefined,
     err: ?anyerror = null,
+    /// Its place among the query's builds, and the first of them that failed (`lookup.Spec.Others`).
+    place: usize = 0,
+    failed: *std.atomic.Value(usize),
 
     fn run(t: *Task) void {
-        t.leaf = build(t, t.edge, t.build, t.kind, t.aligned) catch |err| {
+        t.leaf = build(t, t.edge, t.build, t.kind, t.aligned, .outer) catch |err| {
             t.err = err;
+            _ = t.failed.fetchMin(t.place, .monotonic);
             return;
         };
     }
@@ -814,7 +818,7 @@ fn bloomFromEnv(env: std.process.Environ) @FieldType(lookup.Spec, "bloom") {
     return .auto;
 }
 
-fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, aligned: ?types.AlignedJoin) !Leaf {
+fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, aligned: ?types.AlignedJoin, depth: enum { outer, inner }) !Leaf {
     var b = build_syntax;
     if (b.key_more.len == 0) b.key_more = edge.key_more;
     const fk = edge.fk;
@@ -836,14 +840,14 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
     var filter: ?filter_ast.Filter = if (filter_syntax) |f| try filters.bindSyntax(arena, f, meta, diag) else null;
     const semis = try arena.alloc(Leaf, b.semis.len);
     for (b.semis, semis) |s, *inner| {
-        inner.* = try build(t, .of(s), s.build, semiKind(s), null);
+        inner.* = try build(t, .of(s), s.build, semiKind(s), null, .inner);
         inner.join.not_exists = s.not_exists;
         filter = try withLookup(arena, filter, try leafOf(arena, meta, inner.*, diag));
     }
     // A snowflake's tables under this build: INNER lookups of its filter, whose columns it publishes (`lookup.chain`).
     const dims = try arena.alloc(Leaf, b.dims.len);
     for (b.dims, dims) |d, *inner| {
-        inner.* = try build(t, .of(d), d.build, .inner, null);
+        inner.* = try build(t, .of(d), d.build, .inner, null, .inner);
         filter = try withLookup(arena, filter, try leafOf(arena, meta, inner.*, diag));
     }
     const payload = try arena.alloc(usize, b.columns.len);
@@ -881,6 +885,7 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
         .bloom = bloomFromEnv(t.ctx.env),
         .trace = t.ctx.tuning.join_trace,
         .exact = store.exactAllocator(),
+        .others = .{ .failed = t.failed, .place = t.place, .inner = depth == .inner },
     };
     var demoted: []Leaf.Demoted = &.{};
     const j = lookup.build(store.allocator(), p.charge.allocator(), file.bytes, meta, spec) catch |packed_err| blk: {
@@ -953,8 +958,10 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
     errdefer p.releaseBuilds();
     // The main build, the probe's SEMI joins, then a star's dimensions: one task each.
     const tasks = try arena.alloc(Task, 1 + sj.semis.len + sj.dims.len);
+    var failed: std.atomic.Value(usize) = .init(lookup.Spec.Others.none);
     const task: Task = .{
         .p = p,
+        .failed = &failed,
         .ctx = ctx,
         .threads = threads,
         .remote_footers = args.remote_footers,
@@ -972,7 +979,10 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
         .aligned_store = .init(p.charge.allocator()),
     };
     // A copy of an arena or a store that has allocated nothing is a fresh one.
-    for (tasks) |*t| t.* = task;
+    for (tasks, 0..) |*t, i| {
+        t.* = task;
+        t.place = i;
+    }
     tasks[0].edge = .of(sj.*);
     tasks[0].edge.demotes = sj.kind == .inner;
     tasks[0].build = sj.build;
@@ -994,7 +1004,7 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
     p.tasks = tasks;
     runTasks(tasks);
     // The first failing build's error, in the order the query names them, whatever the scheduling.
-    for (tasks) |*t| if (t.err) |err| {
+    for (tasks) |*t| if (t.err) |err| if (err != error.JoinAbandoned) {
         if (args.diag) |d| {
             d.column = t.diag.column;
             d.unknown = t.diag.unknown;
@@ -1286,4 +1296,51 @@ test "a build file rewritten after its build refuses at the result cut" {
     try local_fs.writeAll(fd, "PAR1 rewritten PAR1");
     local_fs.close(fd);
     try std.testing.expectError(error.InputChanged, p.intact());
+}
+
+test "a build of many rows is refused when a key repeats anywhere, and only then" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 1 << 18;
+    const k = try a.alloc(i64, n);
+    const g = try a.alloc(i64, n);
+    // No `k` repeats but the last, when it does, and that one under another `g` or the same.
+    for (k, g, 0..) |*kv, *gv, i| {
+        kv.* = @intCast(i * 5 % n * 3);
+        gv.* = @intCast(i % 4);
+    }
+    const path = try std.fmt.allocPrint(a, "{s}/build.parquet", .{tmp.path});
+    const last = k[n - 1];
+    for ([_]struct { k: i64, one: bool, two: bool }{
+        .{ .k = last, .one = false, .two = false },
+        .{ .k = k[n - 2], .one = true, .two = false },
+        .{ .k = k[3], .one = true, .two = true },
+        .{ .k = k[n - 5], .one = true, .two = true },
+    }) |case| {
+        k[n - 1] = case.k;
+        try @import("join_fold.zig").writeTestFile(a, path, .{ k, g });
+        var file: @import("join_input.zig").ParquetSource = try .open(std.testing.allocator, &.{path});
+        defer file.deinit();
+        for ([_]usize{ 1, 8 }) |threads| for ([_]bool{ false, true }) |pair| {
+            var store: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer store.deinit();
+            const built = lookup.build(store.allocator(), std.testing.allocator, file.mmaps[0].bytes, &file.metas[0], .{
+                .kind = .inner,
+                .build_name = "",
+                .key_name = "",
+                .key = 0,
+                .key_more = if (pair) &.{1} else &.{},
+                .payload = &.{},
+                .filter = null,
+                .threads = threads,
+                .budget = null,
+            });
+            if (if (pair) case.two else case.one) {
+                try std.testing.expectError(error.DuplicateBuildKey, built);
+            } else try std.testing.expectEqual(@as(usize, n), (try built).n);
+        };
+    }
 }

@@ -90,17 +90,30 @@ fn pruneLookup(rg: *const schema.RowGroup, l: ast.Lookup, file_meta: ?*const sch
     if (j.cols.len != 0 or l.more.len != 0 or (j.domain != .signed and j.domain != .date)) return .unknown;
     // The bounds below read as signed.
     if (j.fk_read != .same) return .unknown;
-    const cm = (if (l.col_idx < rg.columns.items.len) rg.columns.items[l.col_idx].meta_data else null) orelse return .unknown;
-    if (widenedRange(rg, l.col_idx, file_meta, .corroborated)) |w|
-        return if (w[1] < j.lo or w[0] > j.hi) .skip else .unknown;
-    const b = statistics.chunkStats(rg, l.col_idx, file_meta, .corroborated).bounds orelse return .unknown;
-    const range: ?[2]i64 = switch (cm.type) {
-        .INT32 => if (encoded.readFixedLE(i32, b.min)) |lo| if (encoded.readFixedLE(i32, b.max)) |hi| .{ lo, hi } else null else null,
-        .INT64 => if (encoded.readFixedLE(i64, b.min)) |lo| if (encoded.readFixedLE(i64, b.max)) |hi| .{ lo, hi } else null else null,
+    const r = integerRange(rg, l.col_idx, file_meta) orelse return .unknown;
+    return if (r[1] < j.lo or r[0] > j.hi) .skip else .unknown;
+}
+
+/// The least and greatest value a row group's footer gives an integer column, read as signed; null where it gives none.
+pub fn integerRange(rg: *const schema.RowGroup, ci: usize, file_meta: ?*const schema.FileMetaData) ?[2]i64 {
+    const cm = (if (ci < rg.columns.items.len) rg.columns.items[ci].meta_data else null) orelse return null;
+    if (widenedRange(rg, ci, file_meta, .corroborated)) |w| return w;
+    const b = statistics.chunkStats(rg, ci, file_meta, .corroborated).bounds orelse return null;
+    return switch (cm.type) {
+        .INT32 => .{ encoded.readFixedLE(i32, b.min) orelse return null, encoded.readFixedLE(i32, b.max) orelse return null },
+        .INT64 => .{ encoded.readFixedLE(i64, b.min) orelse return null, encoded.readFixedLE(i64, b.max) orelse return null },
         else => null,
     };
-    const r = range orelse return .unknown;
-    return if (r[1] < j.lo or r[0] > j.hi) .skip else .unknown;
+}
+
+/// `integerRange` over every row group; null where one gives none.
+pub fn columnRange(meta: *const schema.FileMetaData, ci: usize) ?[2]i64 {
+    var out: ?[2]i64 = null;
+    for (meta.row_groups.items) |*rg| {
+        const r = integerRange(rg, ci, meta) orelse return null;
+        out = if (out) |o| .{ @min(o[0], r[0]), @max(o[1], r[1]) } else r;
+    }
+    return out;
 }
 
 /// The bounds of an integer chunk stored narrower than its column was settled at (`column_types.settle`), read as the

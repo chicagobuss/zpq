@@ -24,6 +24,7 @@ const column_mod = @import("../parquet/column.zig");
 const metadata = @import("../parquet/metadata.zig");
 const decimal = @import("../parquet/decimal.zig");
 const hw = @import("../hw.zig");
+const prune = @import("../filter/prune.zig");
 const Column = filter_eval.Batch.Column;
 const Selection = selection.SelectionVector;
 
@@ -817,6 +818,28 @@ pub const Spec = struct {
     /// Where the Bloom filter is drawn: exactly its bytes, freed with the build. An arena's next block grows with
     /// what it already holds, so a small filter there could draw a block many times its size. Null draws on `a`.
     exact: ?std.mem.Allocator = null,
+    /// The query's other builds, when it has some.
+    others: ?Others = null,
+
+    /// The query's builds run beside each other, and its error is the first failing one's in the query's order. So a
+    /// build stops once an earlier one failed; after a later one has, its own keys can still refuse, its payloads
+    /// would be read for nothing.
+    pub const Others = struct {
+        /// The first build that failed, by its place; `none` before any did.
+        failed: *std.atomic.Value(usize),
+        place: usize,
+        /// Read for one of the query's builds, whose own keys come after.
+        inner: bool = false,
+
+        pub const none = std.math.maxInt(usize);
+    };
+
+    /// Fails where the build would go on for nothing. `keyed`: its own keys are laid out, without a refusal.
+    fn goOn(s: Spec, keyed: bool) error{JoinAbandoned}!void {
+        const o = s.others orelse return;
+        const failed = o.failed.load(.monotonic);
+        if (failed < o.place or (keyed and !o.inner and failed != Others.none)) return error.JoinAbandoned;
+    }
 
     fn defers(s: Spec, p: usize) bool {
         return p < s.deferred.len and s.deferred[p];
@@ -909,7 +932,7 @@ const Local = struct {
     }
 };
 
-pub const BuildError = error{ DuplicateBuildKey, JoinKeyType, JoinKeyRange, JoinPayloadType, JoinBuildExceedsBudget, OutOfMemory };
+pub const BuildError = error{ DuplicateBuildKey, JoinAbandoned, JoinKeyType, JoinKeyRange, JoinPayloadType, JoinBuildExceedsBudget, OutOfMemory };
 
 const Ctx = struct {
     /// Per build row group, one for the row group and one per payload (`arena`): its survivors' dictionaries and
@@ -921,19 +944,46 @@ const Ctx = struct {
     /// One scratch arena per worker (`parallel`), reset between its row groups but kept: a row group's scratch
     /// mapped afresh and unmapped again faulted SF30 orders' 45M rows in at ~3.6 GB of new pages.
     workers: []std.heap.ArenaAllocator,
-    bytes: []const u8,
-    meta: *const schema.FileMetaData,
+    bytes: []const u8 = &.{},
+    meta: *const schema.FileMetaData = undefined,
     spec: Spec,
     /// By key column: how its stored integers read (`KeyDomain.own`).
     reads: []const KeyRead,
     parts: []Part,
     /// By leaf: what the filter reads, the key among it. These decode first, with the filter (`buildPart`).
-    filter_cols: []const bool,
+    filter_cols: []const bool = &.{},
     /// The payloads (indices into `spec.payload`) no filter reads: each decodes on its own, per row group
     /// (`LateLocal`), so a build of few row groups and many payloads still has a task per core.
-    late: []const usize,
+    late: []const usize = &.{},
     /// By payload: held plain (`Payload.plain`), a column no row group's chunk dictionary-encodes (a filter's, numeric).
-    plain: []const bool,
+    plain: []const bool = &.{},
+    repeats: ?Repeats = null,
+    /// The order the row groups are read in.
+    order: []const usize = &.{},
+
+    /// `n` parts, their arenas and the workers' in `a`.
+    fn init(a: std.mem.Allocator, gpa: std.mem.Allocator, n: usize, spec: Spec, reads: []const KeyRead) !Ctx {
+        const parts = try a.alloc(Part, n);
+        @memset(parts, .{});
+        const arenas = try a.alloc(std.heap.ArenaAllocator, n * (spec.payload.len + 1));
+        const workers = try a.alloc(std.heap.ArenaAllocator, max_workers);
+        for (arenas) |*ar| ar.* = .init(gpa);
+        for (workers) |*w| w.* = .init(gpa);
+        return .{ .arenas = arenas, .gpa = gpa, .workers = workers, .spec = spec, .reads = reads, .parts = parts };
+    }
+
+    fn deinit(c: *Ctx) void {
+        for (c.parts) |*p| p.freeLarge(c.gpa);
+        for (c.arenas) |*ar| ar.deinit();
+        for (c.workers) |*w| w.deinit();
+        if (c.repeats) |r| c.gpa.free(r.last);
+    }
+
+    /// Refuses a part whose keys show that the build repeats one (`Repeats`).
+    fn twice(c: *Ctx, part: *const Part) !void {
+        const r = if (c.repeats) |*r| r else return;
+        if (r.in(part)) return error.DuplicateBuildKey;
+    }
 
     fn arena(c: *const Ctx, rg_index: usize, slot: usize) std.mem.Allocator {
         return c.arenas[rg_index * (c.spec.payload.len + 1) + slot].allocator();
@@ -1085,6 +1135,7 @@ fn localOf(c: *const Ctx, sa: std.mem.Allocator, rg: *const schema.RowGroup, p: 
 /// One row group's filter pass: decode what the filter reads, keep the rows it passes with a non-NULL key, and take
 /// the local dictionaries of the payloads it decoded. The other payloads decode after, on their own (`LateLocal`).
 fn buildPart(c: *Ctx, worker: usize, rg_index: usize) !void {
+    try c.spec.goOn(false);
     const scratch = &c.workers[worker];
     defer _ = scratch.reset(.retain_capacity);
     const sa = scratch.allocator();
@@ -1108,6 +1159,18 @@ fn buildPart(c: *Ctx, worker: usize, rg_index: usize) !void {
     const key_col = cols.items[lookup[c.spec.key].?];
     const key_more = try sa.alloc(Column, c.spec.key_more.len);
     for (c.spec.key_more, key_more) |leaf, *col| col.* = cols.items[lookup[leaf].?];
+    const keep = try keepKeys(c, sa, rg_index, key_col, key_more, &sel);
+    for (c.spec.payload, part.local, 0..) |p, *l, pi| if (c.filter_cols[p]) {
+        const col = cols.items[lookup[p].?];
+        const pa = c.arena(rg_index, 1 + pi);
+        l.* = if (c.plain[pi]) try plainLocal(pa, col, keep) else try c.keepLocal(pa, try localOf(c, sa, rg, p, keep, col));
+    };
+    if (c.late.len != 0 or c.spec.deferred.len != 0) part.kept = try c.gpa.dupe(u64, sel.mask);
+}
+
+/// The rows of `sel` with no NULL in their key, which `sel` then holds alone; their keys become part `index`'s.
+fn keepKeys(c: *Ctx, sa: std.mem.Allocator, index: usize, key_col: Column, key_more: []const Column, sel: *Selection) ![]const u32 {
+    const part = &c.parts[index];
     const kept = sel.count();
     var keep: std.ArrayList(u32) = try .initCapacity(sa, kept);
     var keys: std.ArrayList(i64) = try .initCapacity(sa, kept);
@@ -1133,14 +1196,8 @@ fn buildPart(c: *Ctx, worker: usize, rg_index: usize) !void {
         lo = @min(lo, key);
         hi = @max(hi, key);
     }
-    for (c.spec.payload, part.local, 0..) |p, *l, pi| if (c.filter_cols[p]) {
-        const col = cols.items[lookup[p].?];
-        const pa = c.arena(rg_index, 1 + pi);
-        l.* = if (c.plain[pi]) try plainLocal(pa, col, keep.items) else try c.keepLocal(pa, try localOf(c, sa, rg, p, keep.items, col));
-    };
-    if (c.late.len != 0 or c.spec.deferred.len != 0) part.kept = try c.gpa.dupe(u64, sel.mask);
     if (key_col == .string or key_more.len != 0) {
-        const a = c.arena(rg_index, 0);
+        const a = c.arena(index, 0);
         part.key_cols = try a.alloc(Part.KeyValues, 1 + key_more.len);
         @memset(part.key_cols, .{});
         for (part.key_cols, 0..) |*kv, i| switch (if (i == 0) key_col else key_more[i - 1]) {
@@ -1151,11 +1208,14 @@ fn buildPart(c: *Ctx, worker: usize, rg_index: usize) !void {
             .string => |kc| kv.strings = try c.keepLocal(a, try localDict([]const u8, sa, kc, keep.items)),
             else => return error.JoinKeyType,
         };
-        return;
+        try c.twice(part);
+        return keep.items;
     }
     part.keys = try Keys.from(c.gpa, keys.items, lo, hi);
     part.lo = lo;
     part.hi = hi;
+    try c.twice(part);
+    return keep.items;
 }
 
 fn nullAmong(cols: []const Column, r: usize) bool {
@@ -1173,6 +1233,7 @@ const LateLocal = struct {
 
     fn run(self: @This(), worker: usize, i: usize) !void {
         const c = self.c;
+        try c.spec.goOn(true);
         const rg_index = i / c.late.len;
         const pi = c.late[i % c.late.len];
         const scratch = &c.workers[worker];
@@ -1826,8 +1887,100 @@ const FillCodes = struct {
     }
 };
 
-/// Read the build side once: decode its key, filter and payload columns per row group in parallel, keep its
-/// survivors, pick the key structure from their verified domain, and lay every payload out by slot.
+const KeysLaid = struct {
+    join: *Join,
+    /// A hash's slots by part (`ParInsert`), on the build's `gpa`; none for a dense map.
+    bases: []const u32,
+    /// What the key structure holds, its Bloom filter aside.
+    bytes: usize,
+};
+
+/// The join of the parts' keys, without its payloads: the structure is picked from the keys' verified domain.
+fn layKeys(a: std.mem.Allocator, c: *Ctx, domains: []const KeyDomain) !KeysLaid {
+    const spec = c.spec;
+    const gpa = c.gpa;
+    const parts = c.parts;
+    const key_cols: []const KeyColumn = if (domains[0].text() or domains.len > 1) try packKeys(a, c, domains) else &.{};
+    var n: usize = 0;
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    var null_key = false;
+    for (parts) |p| {
+        n += p.keys.len();
+        lo = @min(lo, p.lo);
+        hi = @max(hi, p.hi);
+        null_key = null_key or p.null_key;
+    }
+    const j = try a.create(Join);
+    j.* = .{ .kind = spec.kind, .build_name = spec.build_name, .key_name = spec.key_name, .n = n, .keys = undefined, .payloads = &.{}, .bytes = 0, .domain = domains[0], .null_key = null_key, .cols = key_cols };
+    if (key_cols.len == 0) {
+        j.lo = lo;
+        j.hi = hi;
+    }
+    // Bytes per structure, from the survivors' own domain: a bit per possible key plus a rank per 64, against two
+    // positions per key of an entry each, and past a worker's L2 a Bloom word per key.
+    const span: u128 = if (n == 0) 0 else @as(u128, @intCast(@as(i128, hi) - lo)) + 1;
+    const dense_bytes: u128 = (span / 64 + 1) * 12;
+    const hash_cap: usize = std.math.ceilPowerOfTwoAssert(usize, @max(16, n * 2));
+    const hash_bytes: u128 = @as(u128, hash_cap) * 12;
+    const payload_bytes: usize = n * 4 * spec.payload.len;
+    const key_bytes: usize = @intCast(@min(dense_bytes, hash_bytes));
+    j.bytes = key_bytes + payload_bytes;
+    if (spec.budget) |b| if (j.bytes > b) return error.JoinBuildExceedsBudget;
+    // Slots are u32, and `ParInsert` claims a position with the one value below `EMPTY`.
+    if (n >= ParInsert.busy) return error.JoinBuildExceedsBudget;
+    // A hash's Bloom filter where the budget leaves room past the table's estimate: from the build and the query's
+    // budget alone, never the host or the probes' choice to read it, so neither the structure, the memory held nor a
+    // refusal changes with them.
+    const bloom_words: usize = if (dense_bytes <= hash_bytes) 0 else bloomWords(n);
+    const bloomed = bloom_words != 0 and if (spec.budget) |b| j.bytes +| bloom_words * @sizeOf(u64) <= b else true;
+    // A hash's slots by part (`ParInsert`); FillCodes reads a unique key's slot from them instead of the table.
+    const slot_bases = try gpa.alloc(u32, if (dense_bytes <= hash_bytes) 0 else parts.len);
+    errdefer gpa.free(slot_bases);
+    if (dense_bytes <= hash_bytes) {
+        const words: usize = @intCast(span / 64 + 1);
+        const d: Dense = .{ .lo = if (n == 0) 0 else lo, .bits = try a.alloc(u64, words), .rank = try a.alloc(u32, words) };
+        @memset(d.bits, 0);
+        var dup = std.atomic.Value(bool).init(false);
+        const disjoint = try SetBits.disjointParts(gpa, parts);
+        try parallel(parts.len, spec.threads, SetBits{ .parts = parts, .d = &d, .dup = &dup, .disjoint = disjoint }, SetBits.run);
+        // A SEMI join keeps a probe row with any match: a key twice is still one key.
+        if (dup.load(.monotonic) and spec.kind.unique()) return error.DuplicateBuildKey;
+        var r: u32 = 0;
+        for (d.bits, d.rank) |w, *rk| {
+            rk.* = r;
+            r += @popCount(w);
+        }
+        j.keys = .{ .dense = d };
+    } else {
+        var h: Hash = .{ .keys = try a.alloc(i64, hash_cap), .slots = try a.alloc(u32, hash_cap) };
+        @memset(h.slots, EMPTY);
+        // Each part inserts its own keys, a key's slot its part's base plus its row: (row group, row) order, the
+        // order one thread would number unique keys in, whatever the threads. A key twice keeps its least slot.
+        var base: u32 = 0;
+        for (parts, slot_bases) |p, *b| {
+            b.* = base;
+            base += @intCast(p.keys.len());
+        }
+        var dup = std.atomic.Value(bool).init(false);
+        try parallel(parts.len, spec.threads, ParInsert{ .h = &h, .parts = parts, .bases = slot_bases, .dup = &dup }, ParInsert.run);
+        if (dup.load(.monotonic) and spec.kind.unique()) return error.DuplicateBuildKey;
+        if (bloomed) {
+            h.bloom = try (spec.exact orelse a).alloc(u64, bloom_words);
+            @memset(h.bloom, 0);
+            h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, bloom_words)));
+            try parallel(parts.len, spec.threads, FillBloom{ .h = &h, .parts = parts }, FillBloom.run);
+            h.use_bloom = switch (spec.bloom) {
+                .on => true,
+                .off => false,
+                .auto => hash_cap * 12 > hw.l2BytesPerWorkerOrDefault(),
+            };
+        }
+        j.keys = .{ .hash = h };
+    }
+    return .{ .join = j, .bases = slot_bases, .bytes = key_bytes };
+}
+
 fn lap(what: []const u8, since: i64) i64 {
     const now = @import("../../clock.zig").monoNs();
     if (@import("builtin").os.tag == .windows) {
@@ -1863,6 +2016,59 @@ fn holdsPlain(meta: *const schema.FileMetaData, leaf: usize, filter_col: bool) b
     return true;
 }
 
+/// Finds a key the build holds twice while its rows are still being read: such a build is refused, and the sooner the
+/// less is read for nothing. Each key is packed into an integer of its own by its columns' footer bounds, and compared
+/// with the last one that fell on its slot. A pair it misses, `layKeys` finds.
+const Repeats = struct {
+    cols: []const KeyColumn,
+    last: []u64,
+    /// Keys looked at so far, of all parts. A build without repeats pays for `tries` of them.
+    seen: std.atomic.Value(usize) = .init(0),
+
+    const tries = 1 << 21;
+    const slots_log2 = 18;
+
+    /// Null for a key that can't be packed so, a build of few rows, and one whose budget is small.
+    fn of(a: std.mem.Allocator, gpa: std.mem.Allocator, meta: *const schema.FileMetaData, spec: Spec, domains: []const KeyDomain) !?Repeats {
+        const slots = 1 << slots_log2;
+        if (!spec.kind.unique() or meta.num_rows < slots / 2) return null;
+        if (spec.budget) |b| if (b < 64 * slots * @sizeOf(u64)) return null;
+        const cols = try a.alloc(KeyColumn, domains.len);
+        var weight: u64 = 1;
+        for (cols, domains, 0..) |*col, domain, i| {
+            if (domain != .signed and domain != .date) return null;
+            const range = prune.columnRange(meta, if (i == 0) spec.key else spec.key_more[i - 1]) orelse return null;
+            const span = std.math.cast(u64, @as(i128, range[1]) - range[0] + 1) orelse return null;
+            col.* = .{ .domain = domain, .lo = range[0], .span = span, .weight = weight };
+            weight = std.math.mul(u64, weight, span) catch return null;
+        }
+        const last = try gpa.alloc(u64, slots);
+        @memset(last, 0);
+        return .{ .cols = cols, .last = last };
+    }
+
+    fn in(r: *Repeats, part: *const Part) bool {
+        const n = if (part.key_cols.len != 0) part.key_cols[0].ints.len else part.keys.len();
+        if (r.seen.fetchAdd(n, .monotonic) >= tries) return false;
+        rows: for (0..n) |row| {
+            // 0 is an empty slot.
+            var key: u64 = 1;
+            for (r.cols, 0..) |col, i| {
+                const v: i64 = if (part.key_cols.len != 0) part.key_cols[i].ints[row] else switch (part.keys) {
+                    inline else => |keys| Keys.of(keys[row], part.lo),
+                };
+                key += col.place(v) orelse continue :rows;
+            }
+            const slot = &r.last[@intCast((key *% 0x9E3779B97F4A7C15) >> (64 - slots_log2))];
+            if (@atomicLoad(u64, slot, .monotonic) == key) return true;
+            @atomicStore(u64, slot, key, .monotonic);
+        }
+        return false;
+    }
+};
+
+/// Read the build side once: decode its key, filter and payload columns per row group in parallel, keep its
+/// survivors, pick the key structure from their verified domain, and lay every payload out by slot.
 /// The build lives in `a` (used from this thread only) as long as the query; `gpa` (thread-safe) backs each row
 /// group's survivors and decode scratch until the build is laid out. Both draw from the query's ledger as they
 /// allocate (`engine/join.zig`), so a build that does not fit refuses while it builds.
@@ -1875,16 +2081,9 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
         d.* = KeyDomain.of(element) orelse return error.JoinKeyType;
         read.* = d.own();
     }
-    const domain = domains[0];
-    const parts = try a.alloc(Part, meta.row_groups.items.len);
-    @memset(parts, .{});
-    const arenas = try a.alloc(std.heap.ArenaAllocator, parts.len * (spec.payload.len + 1));
-    for (arenas) |*ar| ar.* = .init(gpa);
-    defer for (arenas) |*ar| ar.deinit();
-    var workers: [max_workers]std.heap.ArenaAllocator = undefined;
-    for (&workers) |*w| w.* = .init(gpa);
-    defer for (&workers) |*w| w.deinit();
-    defer for (parts) |*p| p.freeLarge(gpa);
+    var ctx: Ctx = try .init(a, gpa, meta.row_groups.items.len, spec, reads);
+    defer ctx.deinit();
+    const parts = ctx.parts;
     // By the row groups' leaves: a build with none decodes nothing, and its filter marks nothing.
     const leaves = if (parts.len == 0) 0 else meta.row_groups.items[0].columns.items.len;
     const filter_cols = try gpa.alloc(bool, leaves);
@@ -1907,98 +2106,39 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     const plain = try gpa.alloc(bool, spec.payload.len);
     defer gpa.free(plain);
     for (spec.payload, plain) |leaf, *pl| pl.* = parts.len != 0 and holdsPlain(meta, leaf, filter_cols[leaf]);
-    var ctx: Ctx = .{ .arenas = arenas, .gpa = gpa, .workers = &workers, .bytes = bytes, .meta = meta, .spec = spec, .reads = reads, .parts = parts, .filter_cols = filter_cols, .late = late.items, .plain = plain };
+    ctx.bytes = bytes;
+    ctx.meta = meta;
+    ctx.filter_cols = filter_cols;
+    ctx.late = late.items;
+    ctx.plain = plain;
+    ctx.repeats = try .of(a, gpa, meta, spec, domains);
     const trace = spec.trace;
     var t = @import("../../clock.zig").monoNs();
     if (trace) t = lap("start", t);
+    // Row groups the filter can't match come last: a key that repeats is found before they are read.
+    const order = try gpa.alloc(usize, parts.len);
+    defer gpa.free(order);
+    var matched: usize = 0;
+    for (meta.row_groups.items, 0..) |*rg, i| {
+        const last = ctx.repeats != null and spec.filter != null and prune.pruneRowGroup(rg, spec.filter.?, meta) == .skip;
+        order[if (last) parts.len - 1 - (i - matched) else matched] = i;
+        matched += @intFromBool(!last);
+    }
+    ctx.order = order;
     try parallel(parts.len, spec.threads, &ctx, struct {
         fn f(c: *Ctx, worker: usize, i: usize) anyerror!void {
-            return buildPart(c, worker, i);
+            return buildPart(c, worker, c.order[i]);
         }
     }.f);
     if (trace) t = lap("decode+local dictionaries", t);
-    const key_cols: []const KeyColumn = if (domain.text() or domains.len > 1) try packKeys(a, &ctx, domains) else &.{};
-    var n: usize = 0;
-    var lo: i64 = std.math.maxInt(i64);
-    var hi: i64 = std.math.minInt(i64);
-    var null_key = false;
-    for (parts) |p| {
-        n += p.keys.len();
-        lo = @min(lo, p.lo);
-        hi = @max(hi, p.hi);
-        null_key = null_key or p.null_key;
-    }
-    const j = try a.create(Join);
-    j.* = .{ .kind = spec.kind, .build_name = spec.build_name, .key_name = spec.key_name, .n = n, .keys = undefined, .payloads = &.{}, .bytes = 0, .domain = domain, .null_key = null_key, .cols = key_cols };
-    if (key_cols.len == 0) {
-        j.lo = lo;
-        j.hi = hi;
-    }
-    // Bytes per structure, from the survivors' own domain: a bit per possible key plus a rank per 64, against two
-    // positions per key of an entry each, and past a worker's L2 a Bloom word per key.
-    const span: u128 = if (n == 0) 0 else @as(u128, @intCast(@as(i128, hi) - lo)) + 1;
-    const dense_bytes: u128 = (span / 64 + 1) * 12;
-    const hash_cap: usize = std.math.ceilPowerOfTwoAssert(usize, @max(16, n * 2));
-    const hash_bytes: u128 = @as(u128, hash_cap) * 12;
-    const payload_bytes: usize = n * 4 * spec.payload.len;
-    const key_bytes: usize = @intCast(@min(dense_bytes, hash_bytes));
-    j.bytes = key_bytes + payload_bytes;
-    if (spec.budget) |b| if (j.bytes > b) return error.JoinBuildExceedsBudget;
-    // Slots are u32, and `ParInsert` claims a position with the one value below `EMPTY`.
-    if (n >= ParInsert.busy) return error.JoinBuildExceedsBudget;
-    // A hash's Bloom filter where the budget leaves room past the table's estimate: from the build and the query's
-    // budget alone, never the host or the probes' choice to read it, so neither the structure, the memory held nor a
-    // refusal changes with them.
-    const bloom_words: usize = if (dense_bytes <= hash_bytes) 0 else bloomWords(n);
-    const bloomed = bloom_words != 0 and if (spec.budget) |b| j.bytes +| bloom_words * @sizeOf(u64) <= b else true;
-    // A hash's slots by part (`ParInsert`); FillCodes reads a unique key's slot from them instead of the table.
-    const slot_bases = try gpa.alloc(u32, if (dense_bytes <= hash_bytes) 0 else parts.len);
-    defer gpa.free(slot_bases);
+    const laid = try layKeys(a, &ctx, domains);
+    defer gpa.free(laid.bases);
+    const j = laid.join;
+    const n = j.n;
+    if (trace) t = lap(if (j.keys == .dense) "dense map" else "hash table", t);
+    try spec.goOn(true);
     try parallel(parts.len * late.items.len, spec.threads, LateLocal{ .c = &ctx }, LateLocal.run);
     if (trace) t = lap("payloads' local dictionaries", t);
-    if (dense_bytes <= hash_bytes) {
-        const words: usize = @intCast(span / 64 + 1);
-        const d: Dense = .{ .lo = if (n == 0) 0 else lo, .bits = try a.alloc(u64, words), .rank = try a.alloc(u32, words) };
-        @memset(d.bits, 0);
-        var dup = std.atomic.Value(bool).init(false);
-        const disjoint = try SetBits.disjointParts(gpa, parts);
-        try parallel(parts.len, spec.threads, SetBits{ .parts = parts, .d = &d, .dup = &dup, .disjoint = disjoint }, SetBits.run);
-        // A SEMI join keeps a probe row with any match: a key twice is still one key.
-        if (dup.load(.monotonic) and spec.kind.unique()) return error.DuplicateBuildKey;
-        var r: u32 = 0;
-        for (d.bits, d.rank) |w, *rk| {
-            rk.* = r;
-            r += @popCount(w);
-        }
-        j.keys = .{ .dense = d };
-        if (trace) t = lap("dense map", t);
-    } else {
-        var h: Hash = .{ .keys = try a.alloc(i64, hash_cap), .slots = try a.alloc(u32, hash_cap) };
-        @memset(h.slots, EMPTY);
-        // Each part inserts its own keys, a key's slot its part's base plus its row: (row group, row) order, the
-        // order one thread would number unique keys in, whatever the threads. A key twice keeps its least slot.
-        var base: u32 = 0;
-        for (parts, slot_bases) |p, *b| {
-            b.* = base;
-            base += @intCast(p.keys.len());
-        }
-        var dup = std.atomic.Value(bool).init(false);
-        try parallel(parts.len, spec.threads, ParInsert{ .h = &h, .parts = parts, .bases = slot_bases, .dup = &dup }, ParInsert.run);
-        if (dup.load(.monotonic) and spec.kind.unique()) return error.DuplicateBuildKey;
-        if (bloomed) {
-            h.bloom = try (spec.exact orelse a).alloc(u64, bloom_words);
-            @memset(h.bloom, 0);
-            h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, bloom_words)));
-            try parallel(parts.len, spec.threads, FillBloom{ .h = &h, .parts = parts }, FillBloom.run);
-            h.use_bloom = switch (spec.bloom) {
-                .on => true,
-                .off => false,
-                .auto => hash_cap * 12 > hw.l2BytesPerWorkerOrDefault(),
-            };
-        }
-        j.keys = .{ .hash = h };
-        if (trace) t = lap("hash table", t);
-    }
     const has_deferred = for (spec.deferred) |d| {
         if (d) break true;
     } else false;
@@ -2073,12 +2213,12 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     };
     j.payloads = payloads;
     if (trace) t = lap("unify dictionaries", t);
-    const bases: []const u32 = if (spec.kind.unique()) slot_bases else &.{};
+    const bases: []const u32 = if (spec.kind.unique()) laid.bases else &.{};
     // With no payload (a SEMI or ANTI build, or one the query reads no column of) nothing is filled.
     if (spec.payload.len != 0) try parallel(parts.len, spec.threads, FillCodes{ .j = j, .gpa = gpa, .parts = parts, .codes = codes, .plain = fill_plain, .deferred = spec.deferred, .locators = locators, .bases = bases }, FillCodes.run);
     if (trace) _ = lap("codes by slot", t);
     // An estimate, now that each payload's code width is known; the caller measures what `a` holds.
-    j.bytes = key_bytes + if (j.keys == .hash) j.keys.hash.bloom.len * @sizeOf(u64) else 0;
+    j.bytes = laid.bytes + if (j.keys == .hash) j.keys.hash.bloom.len * @sizeOf(u64) else 0;
     for (payloads) |p| j.bytes += p.codes.bytes() + p.dict.len() * 16;
     return j;
 }

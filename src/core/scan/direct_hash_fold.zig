@@ -15,7 +15,7 @@
 //!     key, or an integer the footers bound to fewer than `agg_coded.max_int_range` values;
 //!   - but a dictionary with more than one entry in `rows_per_entry` rows codes nothing, and its
 //!     query is the fold's;
-//!   - and where a `GroupSink` takes the groups, a coded number key whose run would still hash
+//!   - and where a `GroupSink` takes the groups, a coded key whose run would still hash
 //!     `piped_hashed_tenths` of the rows is the fold's too (`KeyCoding.hashed`): it builds no answer;
 //!   - a bare LIMIT's first keys, and a scalar query: their own routes;
 //!   - a count cut with two or more aggregates beside the count, and no filter: the sketch finds the
@@ -245,12 +245,14 @@ pub const Keys = union(enum) {
     pair_i32: []const KeyMeta,
     /// One string key, NULL-able (`StrKey`).
     str: expr_ast.ColRef,
+    /// Two keys: one numeric (`KeyMeta`) and one string (`ColRef`), in either order (`num_first`).
+    num_str: struct { num: KeyMeta, str: expr_ast.ColRef, num_first: bool },
 
     /// The keys held as 64-bit images: none for a string.
     fn images(k: Keys) []const KeyMeta {
         return switch (k) {
             .each, .pair_i32 => |ks| ks,
-            .str => &.{},
+            .str, .num_str => &.{},
         };
     }
 
@@ -696,6 +698,30 @@ fn keysOf(
         }
     }
     if (exprs.len == 0 or exprs.len > 2) return null;
+    if (exprs.len == 2) {
+        const strCol = struct {
+            fn f(e: expr_ast.Expr) ?expr_ast.ColRef {
+                if (e != .col_ref) return null;
+                const c = e.col_ref;
+                return if (c.expr_type == .str and c.physical_type == .BYTE_ARRAY) c else null;
+            }
+        }.f;
+        const s0 = strCol(exprs[0]);
+        const s1 = strCol(exprs[1]);
+        if ((s0 != null) != (s1 != null)) {
+            // Two NULL bits leave 30 bits of row ordinal (`ordMask`).
+            if (rows >= 1 << 30) return null;
+            const num_first = s1 != null;
+            const num_e = if (num_first) exprs[0] else exprs[1];
+            const str_c = if (num_first) s1.? else s0.?;
+            const image = KeyImage.of(num_e) orelse return null;
+            if (keyStorage(metas, image.col()) == null) return null;
+            if (keyStorage(metas, str_c) == null) return null;
+            const num_null = isLeafNullable(metas, work, image.col().col_idx) orelse return null;
+            if (isLeafNullable(metas, work, str_c.col_idx) == null) return null;
+            return .{ .num_str = .{ .num = .{ .image = image, .nullable = num_null }, .str = str_c, .num_first = num_first } };
+        }
+    }
     const keys = try arena.alloc(KeyMeta, exprs.len);
     var pair_i32 = exprs.len == 2;
     for (exprs, keys) |e, *km| {
@@ -761,7 +787,10 @@ pub fn admit(
     } else false;
     // The fold adds DOUBLEs partial by partial, the general grouping row by row, and partials can pass the largest
     // DOUBLE where the rows' own order does not. Only a plain column's sums are the fold's.
-    if (wants_f64) for (keys.images()) |km| if (km.image != .leaf) return null;
+    if (wants_f64) {
+        for (keys.images()) |km| if (km.image != .leaf) return null;
+        if (keys == .num_str and keys.num_str.num.image != .leaf) return null;
+    }
 
     const pubs = try join_lookup.publishers(arena, plan.query.filter);
     const specs = try arena.alloc(CallSpec, calls.len);
@@ -781,7 +810,7 @@ pub fn admit(
     var f64_filters: [max_f64_values]?*const filter_ast.Filter = @splat(null);
 
     // `IntSpec`'s entry holds one u64 and no NULL bit.
-    var general = keys == .str or keys.two() or (keys == .each and keys.each[0].nullable);
+    var general = keys == .str or keys == .num_str or keys.two() or (keys == .each and keys.each[0].nullable);
     for (specs, call_metas) |spec, *cm| {
         const slot: CallSlot = switch (spec.target) {
             .group_count => .group_count,
@@ -972,12 +1001,18 @@ const StrKey = extern struct {
     }
 };
 
+const NumStrKey = extern struct {
+    num: u64,
+    str: StrKey,
+};
+
 fn keyCount(comptime K: type) usize {
-    return if (K == StrKey) 1 else @typeInfo(K).array.len;
+    return if (K == StrKey) 1 else if (K == NumStrKey) 2 else @typeInfo(K).array.len;
 }
 
 /// The NULL-able keys of the general and DOUBLE entries: key `i`'s NULL bit is bit `31 - i` of `first_and_null`
 /// (one key: bit 31), the rest the first row's ordinal (`admit` keeps two-key folds under 2^30 rows).
+/// For `NumStrKey`, bit 31 tracks the numeric key's NULL and bit 30 the string key's NULL regardless of query order.
 fn ordMask(comptime n_keys: usize) u32 {
     return (@as(u32, 1) << (32 - n_keys)) - 1;
 }
@@ -992,6 +1027,11 @@ inline fn packKeys(comptime K: type, keys: anytype, ord: u32) struct { K, u32 } 
     const null_bit: u32 = 1 << 31;
     if (K == StrKey) {
         return .{ StrKey.of(keys orelse ""), ord | if (keys == null) null_bit else 0 };
+    } else if (K == NumStrKey) {
+        var first = ord;
+        if (keys.num == null) first |= null_bit;
+        if (keys.str == null) first |= null_bit >> 1;
+        return .{ .{ .num = keys.num orelse 0, .str = StrKey.of(keys.str orelse "") }, first };
     } else {
         const ks: [keyCount(K)]?u64 = if (comptime keyCount(K) == 1) .{keys} else keys;
         var vals: K = undefined;
@@ -1006,7 +1046,11 @@ inline fn packKeys(comptime K: type, keys: anytype, ord: u32) struct { K, u32 } 
 inline fn keysHash(e: anytype) u64 {
     const n_keys = comptime keyCount(@TypeOf(e.key));
     const nulls = e.first_and_null & ~ordMask(n_keys);
-    if (@TypeOf(e.key) == StrKey) return mix64(e.key.hash ^ @as(u64, nulls)) else if (n_keys == 1)
+    if (@TypeOf(e.key) == StrKey)
+        return mix64(e.key.hash ^ @as(u64, nulls))
+    else if (@TypeOf(e.key) == NumStrKey)
+        return mix64(e.key.num ^ mix64(e.key.str.hash ^ @as(u64, nulls)))
+    else if (n_keys == 1)
         return hashF64Key(e.key[0], nulls != 0)
     else
         return mix64(e.key[0] ^ mix64(e.key[1] ^ nulls));
@@ -1014,16 +1058,26 @@ inline fn keysHash(e: anytype) u64 {
 inline fn sameKeys(a: anytype, b: anytype) bool {
     const m = ~ordMask(comptime keyCount(@TypeOf(a.key)));
     if ((a.first_and_null & m) != (b.first_and_null & m)) return false;
-    return if (@TypeOf(a.key) == StrKey) a.key.eql(&b.key) else std.mem.eql(u64, &a.key, &b.key);
+    if (@TypeOf(a.key) == StrKey) return a.key.eql(&b.key);
+    if (@TypeOf(a.key) == NumStrKey) return a.key.num == b.key.num and a.key.str.eql(&b.key.str);
+    return std.mem.eql(u64, &a.key, &b.key);
 }
 
 /// An entry's key as one it keeps: a spilled string's bytes copied out of the batch into the worker's slab pool.
 inline fn ownKey(pool: *SlabPool, e: anytype) !void {
-    if (@TypeOf(e.key) == StrKey) if (e.key.len > inline_str_bytes) {
-        const copy = try pool.allocSlice(u8, e.key.len);
-        @memcpy(copy, e.key.slice());
-        e.key.setPtr(copy.ptr);
-    };
+    if (@TypeOf(e.key) == StrKey) {
+        if (e.key.len > inline_str_bytes) {
+            const copy = try pool.allocSlice(u8, e.key.len);
+            @memcpy(copy, e.key.slice());
+            e.key.setPtr(copy.ptr);
+        }
+    } else if (@TypeOf(e.key) == NumStrKey) {
+        if (e.key.str.len > inline_str_bytes) {
+            const copy = try pool.allocSlice(u8, e.key.str.len);
+            @memcpy(copy, e.key.str.slice());
+            e.key.str.setPtr(copy.ptr);
+        }
+    }
 }
 
 comptime {
@@ -1624,7 +1678,7 @@ fn readFloatVal(col: eval.Batch.Column, row: usize) error{BadColumn}!f64 {
 
 /// What a key reader gives a row, for an entry whose key is a `K`.
 fn KeyCell(comptime K: type) type {
-    return if (K == StrKey) ?[]const u8 else if (K == [2]u64) [2]?u64 else ?u64;
+    return if (K == StrKey) ?[]const u8 else if (K == NumStrKey) struct { num: ?u64, str: ?[]const u8 } else if (K == [2]u64) [2]?u64 else ?u64;
 }
 
 const PairKey = struct {
@@ -1675,12 +1729,23 @@ const TwoKey = struct {
     }
 };
 
+const NumStrKeyReader = struct {
+    const Cell = KeyCell(NumStrKey);
+    num: OneKey,
+    str: StrKeyReader,
+
+    inline fn read(k: NumStrKeyReader, r: usize) !Cell {
+        return .{ .num = try k.num.read(r), .str = try k.str.read(r) };
+    }
+};
+
 /// The reader of a batch's keys, chosen once a batch. The scan and the selector's sample both read through it.
 const KeyReader = union(enum) {
     one: OneKey,
     two: TwoKey,
     pair: PairKey,
     str: StrKeyReader,
+    num_str: NumStrKeyReader,
 
     fn init(keys: Keys, view: *const eval.Batch, lookup: []const ?usize) !KeyReader {
         switch (keys) {
@@ -1693,6 +1758,10 @@ const KeyReader = union(enum) {
                 .k1 = try .init(try ks[1].image.column(view, lookup)),
             } },
             .str => |c| return .{ .str = .{ .col = try validateBatchCol(view, lookup, c.col_idx, true) } },
+            .num_str => |ns| return .{ .num_str = .{
+                .num = try .init(ns.num, view, lookup),
+                .str = .{ .col = try validateBatchCol(view, lookup, ns.str.col_idx, true) },
+            } },
         }
     }
 };
@@ -1990,13 +2059,20 @@ inline fn fastKeyBits(layout: *const Layout, e: anytype, k_idx: usize) ?u64 {
     return switch (layout.keys) {
         .pair_i32 => |ks| @bitCast(unpackTwoI32(bits, k_idx, ks[k_idx].image.col().unsigned_32)),
         .each => bits,
-        .str => unreachable,
+        .str, .num_str => unreachable,
     };
 }
 
 fn fastKeyValue(layout: *const Layout, ep: anytype, k_idx: usize) AggValue {
     if (@TypeOf(ep.key) == StrKey) {
         return if (keyNull(ep.*, 0)) .null_val else .{ .s = ep.key.slice() };
+    } else if (@TypeOf(ep.key) == NumStrKey) {
+        const ns = layout.keys.num_str;
+        const is_num = (k_idx == 0) == ns.num_first;
+        if (is_num) {
+            return if (keyNull(ep.*, 0)) .null_val else ns.num.image.value(ep.key.num);
+        }
+        return if (keyNull(ep.*, 1)) .null_val else .{ .s = ep.key.str.slice() };
     } else {
         const bits = fastKeyBits(layout, ep.*, k_idx) orelse return .null_val;
         return layout.keys.images()[k_idx].image.value(bits);
@@ -2006,6 +2082,11 @@ fn fastKeyValue(layout: *const Layout, ep: anytype, k_idx: usize) AggValue {
 /// The bytes `writeFastKeys` writes for the entry at `ep`.
 fn keyBytes(layout: *const Layout, ep: anytype) usize {
     if (@TypeOf(ep.key) == StrKey) return if (keyNull(ep.*, 0)) 1 else 5 + ep.key.len;
+    if (@TypeOf(ep.key) == NumStrKey) {
+        const num_n: usize = 1 + if (keyNull(ep.*, 0)) 0 else layout.keys.num_str.num.image.valueBytes();
+        const str_n: usize = if (keyNull(ep.*, 1)) 1 else 5 + ep.key.str.len;
+        return num_n + str_n;
+    }
     if (layout.key_stride_fixed != 0) return layout.key_stride_fixed;
     var n: usize = 0;
     for (layout.keys.images(), 0..) |km, i|
@@ -2021,6 +2102,33 @@ fn writeFastKeys(layout: *const Layout, e: anytype, dst: []u8) void {
         if (dst[0] == 0) return;
         std.mem.writeInt(u32, dst[1..5], e.key.len, .little);
         @memcpy(dst[5..], e.key.slice());
+        return;
+    }
+    if (@TypeOf(e.key) == NumStrKey) {
+        const ns = layout.keys.num_str;
+        var at: usize = 0;
+        inline for (0..2) |pos| {
+            const is_num = (pos == 0) == ns.num_first;
+            if (is_num) {
+                const null_num = keyNull(e, 0);
+                dst[at] = @intFromBool(!null_num);
+                at += 1;
+                if (!null_num) {
+                    const vb = ns.num.image.valueBytes();
+                    ns.num.image.write(e.key.num, dst[at..][0..vb]);
+                    at += vb;
+                }
+            } else {
+                const null_str = keyNull(e, 1);
+                dst[at] = @intFromBool(!null_str);
+                at += 1;
+                if (!null_str) {
+                    std.mem.writeInt(u32, dst[at..][0..4], e.key.str.len, .little);
+                    @memcpy(dst[at + 4 ..][0..e.key.str.len], e.key.str.slice());
+                    at += 4 + e.key.str.len;
+                }
+            }
+        }
         return;
     }
     var at: usize = 0;
@@ -2238,7 +2346,7 @@ fn GeneralLanes(comptime n: comptime_int) type {
 fn NumSpec(comptime K: type, comptime n: comptime_int) type {
     return struct {
         const Key = K;
-        const spills = K == StrKey;
+        const spills = K == StrKey or K == NumStrKey;
         const Entry = extern struct {
             key: K,
             first_and_null: u32,
@@ -2293,7 +2401,7 @@ const F64Spec = F64SpecOf([1]u64, 1, 0);
 fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_int) type {
     return struct {
         const Key = K;
-        const spills = K == StrKey;
+        const spills = K == StrKey or K == NumStrKey;
         const Entry = F64Entry(K, nv, nl);
         const Chunks = OrderedChunkList(Entry, 64);
         /// Neumaier sums depend on merge order: partials fold in `(work_item, sub)` order, identical for every `-j`.
@@ -2602,58 +2710,68 @@ const SpecKind = enum {
     general,
     general2,
     str,
+    num_str,
     general8,
     general2_8,
     str8,
+    num_str8,
     f64,
     f64_2,
     str_f64,
+    num_str_f64,
     f64v2,
     f64_2v2,
     str_f64v2,
+    num_str_f64v2,
     f64v4,
     f64_2v4,
     str_f64v4,
+    num_str_f64v4,
     f64v8,
     f64_2v8,
     str_f64v8,
+    num_str_f64v8,
     /// DOUBLE values beside general lanes, `n` of each: the most either needs, rounded up to 2, 4 or 8.
     mix2,
     mix2_2,
     str_mix2,
+    num_str_mix2,
     mix4,
     mix2_4,
     str_mix4,
+    num_str_mix4,
     mix8,
     mix2_8,
     str_mix8,
+    num_str_mix8,
 };
 
 comptime {
-    std.debug.assert(@typeInfo(SpecKind).@"enum".field_names.len == 30);
+    std.debug.assert(@typeInfo(SpecKind).@"enum".field_names.len == 39);
 }
 
 fn specKind(layout: *const Layout) SpecKind {
     const two = layout.keys.two();
     const str = layout.keys == .str;
+    const num_str = layout.keys == .num_str;
     if (layout.isF64() and layout.fast_lanes > 0) {
         const n = @max(layout.f64_len, layout.fast_lanes);
         return if (n <= 2)
-            (if (two) .mix2_2 else if (str) .str_mix2 else .mix2)
+            (if (two) .mix2_2 else if (str) .str_mix2 else if (num_str) .num_str_mix2 else .mix2)
         else if (n <= 4)
-            (if (two) .mix2_4 else if (str) .str_mix4 else .mix4)
-        else if (two) .mix2_8 else if (str) .str_mix8 else .mix8;
+            (if (two) .mix2_4 else if (str) .str_mix4 else if (num_str) .num_str_mix4 else .mix4)
+        else if (two) .mix2_8 else if (str) .str_mix8 else if (num_str) .num_str_mix8 else .mix8;
     }
     if (layout.isF64()) return if (layout.f64_len <= 1)
-        (if (two) .f64_2 else if (str) .str_f64 else .f64)
+        (if (two) .f64_2 else if (str) .str_f64 else if (num_str) .num_str_f64 else .f64)
     else if (layout.f64_len == 2)
-        (if (two) .f64_2v2 else if (str) .str_f64v2 else .f64v2)
+        (if (two) .f64_2v2 else if (str) .str_f64v2 else if (num_str) .num_str_f64v2 else .f64v2)
     else if (layout.f64_len <= 4)
-        (if (two) .f64_2v4 else if (str) .str_f64v4 else .f64v4)
-    else if (two) .f64_2v8 else if (str) .str_f64v8 else .f64v8;
+        (if (two) .f64_2v4 else if (str) .str_f64v4 else if (num_str) .num_str_f64v4 else .f64v4)
+    else if (two) .f64_2v8 else if (str) .str_f64v8 else if (num_str) .num_str_f64v8 else .f64v8;
     if (layout.general) return if (layout.fast_lanes <= 2)
-        (if (two) .general2 else if (str) .str else .general)
-    else if (two) .general2_8 else if (str) .str8 else .general8;
+        (if (two) .general2 else if (str) .str else if (num_str) .num_str else .general)
+    else if (two) .general2_8 else if (str) .str8 else if (num_str) .num_str8 else .general8;
     if (!layout.wide_lanes) return .int;
     return if (layout.fast_lanes == 1) .wide1 else .wide2;
 }
@@ -2667,30 +2785,39 @@ fn Spec(comptime kind: SpecKind) type {
         .general => NumSpec([1]u64, 2),
         .general2 => NumSpec([2]u64, 2),
         .str => NumSpec(StrKey, 2),
+        .num_str => NumSpec(NumStrKey, 2),
         .general8 => NumSpec([1]u64, 8),
         .general2_8 => NumSpec([2]u64, 8),
         .str8 => NumSpec(StrKey, 8),
+        .num_str8 => NumSpec(NumStrKey, 8),
         .f64 => F64Spec,
         .f64_2 => F64SpecOf([2]u64, 1, 0),
         .str_f64 => F64SpecOf(StrKey, 1, 0),
+        .num_str_f64 => F64SpecOf(NumStrKey, 1, 0),
         .f64v2 => F64SpecOf([1]u64, 2, 0),
         .f64_2v2 => F64SpecOf([2]u64, 2, 0),
         .str_f64v2 => F64SpecOf(StrKey, 2, 0),
+        .num_str_f64v2 => F64SpecOf(NumStrKey, 2, 0),
         .f64v4 => F64SpecOf([1]u64, 4, 0),
         .f64_2v4 => F64SpecOf([2]u64, 4, 0),
         .str_f64v4 => F64SpecOf(StrKey, 4, 0),
+        .num_str_f64v4 => F64SpecOf(NumStrKey, 4, 0),
         .f64v8 => F64SpecOf([1]u64, 8, 0),
         .f64_2v8 => F64SpecOf([2]u64, 8, 0),
         .str_f64v8 => F64SpecOf(StrKey, 8, 0),
+        .num_str_f64v8 => F64SpecOf(NumStrKey, 8, 0),
         .mix2 => F64SpecOf([1]u64, 2, 2),
         .mix2_2 => F64SpecOf([2]u64, 2, 2),
         .str_mix2 => F64SpecOf(StrKey, 2, 2),
+        .num_str_mix2 => F64SpecOf(NumStrKey, 2, 2),
         .mix4 => F64SpecOf([1]u64, 4, 4),
         .mix2_4 => F64SpecOf([2]u64, 4, 4),
         .str_mix4 => F64SpecOf(StrKey, 4, 4),
+        .num_str_mix4 => F64SpecOf(NumStrKey, 4, 4),
         .mix8 => F64SpecOf([1]u64, 8, 8),
         .mix2_8 => F64SpecOf([2]u64, 8, 8),
         .str_mix8 => F64SpecOf(StrKey, 8, 8),
+        .num_str_mix8 => F64SpecOf(NumStrKey, 8, 8),
     };
 }
 
@@ -2701,30 +2828,39 @@ const AnyWorkers = union(SpecKind) {
     general: Workers(Spec(.general)),
     general2: Workers(Spec(.general2)),
     str: Workers(Spec(.str)),
+    num_str: Workers(Spec(.num_str)),
     general8: Workers(Spec(.general8)),
     general2_8: Workers(Spec(.general2_8)),
     str8: Workers(Spec(.str8)),
+    num_str8: Workers(Spec(.num_str8)),
     f64: Workers(Spec(.f64)),
     f64_2: Workers(Spec(.f64_2)),
     str_f64: Workers(Spec(.str_f64)),
+    num_str_f64: Workers(Spec(.num_str_f64)),
     f64v2: Workers(Spec(.f64v2)),
     f64_2v2: Workers(Spec(.f64_2v2)),
     str_f64v2: Workers(Spec(.str_f64v2)),
+    num_str_f64v2: Workers(Spec(.num_str_f64v2)),
     f64v4: Workers(Spec(.f64v4)),
     f64_2v4: Workers(Spec(.f64_2v4)),
     str_f64v4: Workers(Spec(.str_f64v4)),
+    num_str_f64v4: Workers(Spec(.num_str_f64v4)),
     f64v8: Workers(Spec(.f64v8)),
     f64_2v8: Workers(Spec(.f64_2v8)),
     str_f64v8: Workers(Spec(.str_f64v8)),
+    num_str_f64v8: Workers(Spec(.num_str_f64v8)),
     mix2: Workers(Spec(.mix2)),
     mix2_2: Workers(Spec(.mix2_2)),
     str_mix2: Workers(Spec(.str_mix2)),
+    num_str_mix2: Workers(Spec(.num_str_mix2)),
     mix4: Workers(Spec(.mix4)),
     mix2_4: Workers(Spec(.mix2_4)),
     str_mix4: Workers(Spec(.str_mix4)),
+    num_str_mix4: Workers(Spec(.num_str_mix4)),
     mix8: Workers(Spec(.mix8)),
     mix2_8: Workers(Spec(.mix2_8)),
     str_mix8: Workers(Spec(.str_mix8)),
+    num_str_mix8: Workers(Spec(.num_str_mix8)),
 };
 
 const Phase2 = struct {
@@ -2971,6 +3107,7 @@ const Drain = struct {
         const n_keys: usize = switch (layout.keys) {
             .each, .pair_i32 => |ks| ks.len,
             .str => 1,
+            .num_str => 2,
         };
         const reads = to.takes(to.ctx, outputs, cols, n_keys) orelse return null;
         const read_types = try scratch.alloc(GroupColType, reads.len);
@@ -3491,6 +3628,13 @@ const SampleSink = struct {
             if (str.len > inline_str_bytes) s.spill_bytes += str.len;
             return s.insert(std.hash.Wyhash.hash(0, str), keys == null);
         }
+        if (@TypeOf(keys) == KeyCell(NumStrKey)) {
+            const str = keys.str orelse "";
+            s.key_bytes += if (keys.str == null) 1 else 5 + str.len;
+            if (str.len > inline_str_bytes) s.spill_bytes += str.len;
+            const nulls = @as(u64, @intFromBool(keys.num == null)) | @as(u64, @intFromBool(keys.str == null)) << 1;
+            return s.insert((keys.num orelse 0) ^ mix64(std.hash.Wyhash.hash(0, str) ^ nulls), nulls != 0);
+        }
         if (@TypeOf(keys) == ?u64) return s.insert(keys orelse 0, keys == null);
         const nulls = @as(u64, @intFromBool(keys[0] == null)) | @as(u64, @intFromBool(keys[1] == null)) << 1;
         return s.insert((keys[0] orelse 0) ^ mix64((keys[1] orelse 0) ^ nulls), nulls != 0);
@@ -3775,7 +3919,7 @@ fn estimatedAnswerBytesPerRow(
     const as_is = order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
         order.hidden.len == 0;
     const typed = args.typed_answer and as_is and layout.keep_limit == null;
-    const str_key = layout.keys == .str;
+    const str_key = layout.keys == .str or layout.keys == .num_str;
     const str_per_row: u64 = if (str_key) (std.mem.alignForward(u64, @max(@as(u64, 1), key_out), 16) +| 16) else 0;
     if (!typed) {
         const width: u64 = @max(outputs.len, args.result_width);
@@ -3784,7 +3928,12 @@ fn estimatedAnswerBytesPerRow(
     var per_row: u64 = 0;
     for (outputs) |out| {
         per_row +|= @sizeOf(u32) + switch (out.source) {
-            .key => |k_idx| if (str_key) @as(u64, 16) else layout.keys.images()[k_idx].image.valueBytes(),
+            .key => |k_idx| if (layout.keys == .str)
+                @as(u64, 16)
+            else if (layout.keys == .num_str) blk: {
+                const ns = layout.keys.num_str;
+                break :blk if ((k_idx == 0) == ns.num_first) ns.num.image.valueBytes() else @as(u64, 16);
+            } else layout.keys.images()[k_idx].image.valueBytes(),
             .agg => |a_idx| switch (layout.calls_raw[a_idx].func) {
                 .avg => if (layout.calls[a_idx].op == .avg_d) @as(u64, 24) else @as(u64, 16),
                 .sum => if (layout.calls[a_idx].op == .sum_d) @as(u64, 16) else @as(u64, 8),
@@ -3903,6 +4052,7 @@ fn estimateLivePeakBytes(
     // A string key's bytes are the sample's; any other key is priced present, the most it takes.
     var key_out: u64 = @intFromFloat(@ceil(keys.out));
     for (layout.keys.images()) |km| key_out += 1 + km.image.valueBytes();
+    if (layout.keys == .num_str) key_out += 1 + layout.keys.num_str.num.image.valueBytes();
     const part_groups_bytes: u64 = if (layout.keep_limit == null and full_envelope) est_groups *| entry_bytes else 0;
 
     // `runCharged`'s `scratch_arena` (ScanWorker states, Sink/Task/ReadAhead arrays, arena slack) stays live through 2b.
@@ -3981,7 +4131,7 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
 /// domain), which only a plain table spends. A partitioned, sketched or first-keys table, and a string key that
 /// `owner_strings` answers in one shared table, hold far less, so those keep the margin.
 fn incumbentBytes(scan_plan: ScanPlan, layout: *const Layout) ?u64 {
-    const str_key = layout.keys == .str;
+    const str_key = layout.keys == .str or layout.keys == .num_str;
     return if (scan_plan.dispatch.strategy == .plain_hash and !str_key) scan_plan.group_bytes else null;
 }
 
@@ -4063,7 +4213,7 @@ pub fn selectForAuto(
     const codes_nothing = !coding.ranged and if (coding.entries) |n| n *| rows_per_entry > layout.rows else false;
     const coded = dec.join_coded_key or coding.ranged or (coding.rows > 0 and !codes_nothing);
     // A DOUBLE sum keeps the route whose digits it has without a sink.
-    const to_sink = coded and !dense_active and !dec.join_coded_key and !coding.ranged and layout.keys != .str and
+    const to_sink = coded and !dense_active and !dec.join_coded_key and !coding.ranged and
         !dec.is_f64 and coding.hashed *| 10 >= layout.rows *| piped_hashed_tenths and
         try sinkTakes(arena, args, metas, &layout, calls, agg_sources, keys_opt.?, outputs_opt);
     const spares = cutSparesPayload(calls, args.filtered());
@@ -4077,7 +4227,7 @@ pub fn selectForAuto(
 
     // Short of memory, a query that is the fold's only for its sink runs as it does without one, reruns included.
     const unfunded: plan_types.FoldDecline = if (to_sink) .incumbent_kept else .insufficient_headroom;
-    const str_key = layout.keys == .str;
+    const str_key = layout.keys == .str or layout.keys == .num_str;
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
@@ -5915,6 +6065,167 @@ test "direct_hash_fold: a key image's value and frame are those the general grou
     try testing.expectEqual(null, KeyImage.of(.{ .col_ref = bytes }));
 }
 
+test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, NULLs, invalid UTF-8, and GroupSink" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 256-byte strings differing only at the very last byte, plus empty, NUL-containing, and invalid UTF-8.
+    var long_a_buf: [256]u8 = @splat('x');
+    long_a_buf[255] = 'a';
+    var long_b_buf: [256]u8 = @splat('x');
+    long_b_buf[255] = 'b';
+    const long_a: []const u8 = &long_a_buf;
+    const long_b: []const u8 = &long_b_buf;
+    const strs = [_][]const u8{
+        "",
+        "x",
+        "1",
+        "\xff\xfe\x80",
+        "abc\x00def",
+        long_a,
+        long_b,
+    };
+    const nums = [_]i64{ 1, 0, -1, 1, 42 };
+
+    // RG 0: dictionary-coded (repeated keys); RG 1: PLAIN (>100k unique strings / high distinctness) plus overlapping
+    // strings from RG 0 so the same string coded in RG 0 and plain in RG 1 must merge into one group.
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "f", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = &.{} } } },
+    };
+    for ([_]bool{ false, true }) |plain_rg| {
+        const rg_rows: usize = 2048;
+        const k = try a.alloc(i64, rg_rows);
+        const k_def = try a.alloc(u32, rg_rows);
+        const s = try a.alloc([]const u8, rg_rows);
+        const s_def = try a.alloc(u32, rg_rows);
+        const v = try a.alloc(i64, rg_rows);
+        const v_def = try a.alloc(u32, rg_rows);
+        const f = try a.alloc(f64, rg_rows);
+        for (0..rg_rows) |i| {
+            k[i] = nums[i % nums.len];
+            k_def[i] = @intFromBool(i % 7 != 0);
+            s_def[i] = @intFromBool(i % 11 != 0);
+            s[i] = if (plain_rg and i >= 256)
+                try std.fmt.allocPrint(a, "plain-{d:0>8}-tail-{d}", .{ i, i % 3 })
+            else
+                strs[i % strs.len];
+            v[i] = @as(i64, @intCast(i % 29)) - 10;
+            v_def[i] = @intFromBool(i % 5 != 0);
+            f[i] = @as(f64, @floatFromInt(i % 17)) * 0.25;
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i64 = .{ .values = k, .def_levels = k_def, .max_def = 1 } };
+        cols[1].col = .{ .string = .{ .values = s, .def_levels = s_def, .max_def = 1 } };
+        cols[2].col = .{ .i64 = .{ .values = v, .def_levels = v_def, .max_def = 1 } };
+        cols[3].col = .{ .f64 = .{ .values = f } };
+        try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const meta = try metadata.open(a, sink.buffer.items);
+    const inputs = [_]types.Input{.{ .name = "num_str.parquet", .bytes = sink.buffer.items }};
+
+    // Verify exact parity and first-appearance order across (k, s), (s, k), and coded+plain s at -j 1 and -j 16.
+    for ([_][]const u8{ "k, s", "s, k", "s" }) |group| {
+        for ([_][]const u8{ "count(*) AS c, sum(v) AS sv, min(v) AS mn", "count(*) AS c, sum(f) AS sf, sum(v) AS sv" }) |agg| {
+            var base: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = agg,
+                .group_by = group,
+                .parallelism = 1,
+                .direct_hash_fold = .off,
+            };
+            const want = try scan_execute.runMultiAggregate(gpa, a, base);
+            defer freeResult(want);
+            for ([_]usize{ 1, 4, 16 }) |jobs| {
+                base.parallelism = jobs;
+                base.direct_hash_fold = .force;
+                const got = try scan_execute.runMultiAggregate(gpa, a, base);
+                defer freeResult(got);
+                try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+                try expectSameAnswer(want, got);
+            }
+        }
+    }
+
+    // Coded string key + GroupSink: auto must route to direct_hash_fold when >=30% of rows are hashed.
+    const pipe_count = struct {
+        const S = struct {
+            rows: usize = 0,
+            fn takes(_: *anyopaque, _: []const BoundOutputColumn, _: []const GroupColType, _: usize) ?[]const usize {
+                return &.{};
+            }
+            fn begin(_: *anyopaque, _: *core_memory.SharedBudget, _: usize) anyerror!void {}
+            fn consume(ctx: *anyopaque, _: usize, g: TypedAnswer, _: []const u32) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.rows += g.rows;
+            }
+            fn finish(_: *anyopaque) anyerror!void {}
+            fn reset(_: *anyopaque) void {}
+        };
+    };
+    for ([_][]const u8{ "s", "k, s", "s, k" }) |group| {
+        var counter: pipe_count.S = .{};
+        const piped_res = try scan_execute.runMultiAggregate(gpa, a, .{
+            .inputs = &inputs,
+            .aggregate = "count(*) AS c",
+            .group_by = group,
+            .parallelism = 4,
+            .direct_hash_fold = .auto,
+            .group_sink = .{
+                .ctx = &counter,
+                .takes = pipe_count.S.takes,
+                .begin = pipe_count.S.begin,
+                .consume = pipe_count.S.consume,
+                .finish = pipe_count.S.finish,
+                .reset = pipe_count.S.reset,
+            },
+        });
+        defer freeResult(piped_res);
+        try testing.expect(piped_res.timings.core.paths.has(.direct_hash_fold));
+        try testing.expect(piped_res.piped);
+        try testing.expect(counter.rows > 0);
+    }
+
+    // Low max_memory sweeps at -j1 and -j16: fold never refuses a query that .off answers.
+    for ([_]usize{ 1, 16 }) |jobs| {
+        for ([_]usize{ 16 << 20, 4 << 20, 2 << 20, 1 << 20 }) |mem| {
+            var base: MultiAggArgs = .{
+                .inputs = &inputs,
+                .aggregate = "count(*) AS c, sum(v) AS sv",
+                .group_by = "s, k",
+                .parallelism = jobs,
+                .max_memory = mem,
+                .direct_hash_fold = .off,
+            };
+            const want_res = scan_execute.runMultiAggregate(gpa, a, base);
+            base.direct_hash_fold = .auto;
+            const auto_res = scan_execute.runMultiAggregate(gpa, a, base);
+            if (want_res) |w| {
+                defer freeResult(w);
+                const g = try auto_res;
+                defer freeResult(g);
+                try expectSameAnswer(w, g);
+            } else |e| {
+                if (auto_res) |g| {
+                    freeResult(g);
+                } else |ge| {
+                    try testing.expectEqual(e, ge);
+                }
+            }
+        }
+    }
+    _ = meta;
+}
+
 test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 1.02x across kinds, LIMIT/no-LIMIT, and -j1/4/16" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -6039,6 +6350,9 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
         .{ .name = "general8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "kn", .expect_kind = .general8 },
         .{ .name = "str", .agg = "sum(v1) AS s", .group = "s", .expect_kind = .str },
         .{ .name = "str8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "s", .expect_kind = .str8 },
+        .{ .name = "num_str", .agg = "sum(v1) AS s", .group = "kn, s", .expect_kind = .num_str },
+        .{ .name = "str_num", .agg = "sum(v1) AS s", .group = "s, kd", .expect_kind = .num_str },
+        .{ .name = "num_str8", .agg = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v1) AS mn", .group = "kn, s", .expect_kind = .num_str8 },
         .{ .name = "f64", .agg = "sum(d1) AS s", .group = "k", .expect_kind = .f64 },
         .{ .name = "f64v4", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(d4) AS s4", .group = "k", .expect_kind = .f64v4 },
         .{ .name = "f64v8", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(d4) AS s4, sum(d5) AS s5", .group = "k", .expect_kind = .f64v8 },
@@ -6047,6 +6361,8 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
         .{ .name = "mix8", .agg = "sum(d1) AS s1, sum(d2) AS s2, sum(d3) AS s3, sum(d4) AS s4, sum(d5) AS s5, sum(v2) AS s6", .group = "k", .expect_kind = .mix8 },
         .{ .name = "str_f64", .agg = "sum(d1) AS s1", .group = "s", .expect_kind = .str_f64 },
         .{ .name = "str_mix2", .agg = "sum(d1) AS s1, sum(v2) AS s2", .group = "s", .expect_kind = .str_mix2 },
+        .{ .name = "num_str_f64", .agg = "sum(d1) AS s1", .group = "kn, s", .expect_kind = .num_str_f64 },
+        .{ .name = "num_str_mix2", .agg = "sum(d1) AS s1, sum(v2) AS s2", .group = "s, k2", .expect_kind = .num_str_mix2 },
     };
 
     const expr_parser = @import("../expr/parser.zig");
@@ -6104,7 +6420,7 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                 try testing.expectEqual(tc.expect_kind, specKind(&layout));
 
                 const eff_workers = @max(1, @min(jobs, @max(@as(usize, 1), work.len)));
-                const str_key = layout.keys == .str;
+                const str_key = layout.keys == .str or layout.keys == .num_str;
                 const decode = decodeBytes(&.{meta}, work);
                 const est = estimateLivePeakBytes(
                     &layout,

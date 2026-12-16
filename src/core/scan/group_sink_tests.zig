@@ -27,6 +27,7 @@ const Recorder = struct {
     takes_them: bool = true,
     lock: std.Io.Mutex = .init,
     groups: std.AutoHashMapUnmanaged(i64, i128) = .empty,
+    str_groups: std.StringHashMapUnmanaged(i128) = .empty,
     ledger: ?*core_memory.SharedBudget = null,
     begins: usize = 0,
     /// Groups an attempt that stopped had handed over.
@@ -63,19 +64,42 @@ const Recorder = struct {
         r.ledger = ledger;
     }
 
+    fn deinit(r: *Recorder, a: std.mem.Allocator) void {
+        r.groups.deinit(a);
+        var it = r.str_groups.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        r.str_groups.deinit(a);
+    }
+
     fn consume(ctx: *anyopaque, _: usize, groups: TypedAnswer, _: []const u32) anyerror!void {
         const r = of(ctx);
         r.lock.lockUncancelable(testing.io);
         defer r.lock.unlock(testing.io);
-        for (groups.columns[1].i64.values, 0..) |k, i| {
-            const s: i128 = switch (groups.columns[0]) {
-                .i64 => |c| c.values[i],
-                .dec => |c| c.values[i],
-                else => return error.UnexpectedLane,
-            };
-            if ((try r.groups.fetchPut(testing.allocator, k, s)) != null) r.repeated = true;
+        switch (groups.columns[1]) {
+            .i64 => |ks| for (ks.values, 0..) |k, i| {
+                const s: i128 = switch (groups.columns[0]) {
+                    .i64 => |c| c.values[i],
+                    .dec => |c| c.values[i],
+                    else => return error.UnexpectedLane,
+                };
+                if ((try r.groups.fetchPut(testing.allocator, k, s)) != null) r.repeated = true;
+            },
+            .string => |ks| for (ks.values, 0..) |k, i| {
+                const s: i128 = switch (groups.columns[0]) {
+                    .i64 => |c| c.values[i],
+                    .dec => |c| c.values[i],
+                    else => return error.UnexpectedLane,
+                };
+                const dup = try testing.allocator.dupe(u8, k);
+                errdefer testing.allocator.free(dup);
+                if (try r.str_groups.fetchPut(testing.allocator, dup, s)) |prev| {
+                    testing.allocator.free(prev.key);
+                    r.repeated = true;
+                }
+            },
+            else => return error.UnexpectedLane,
         }
-        if (r.stop_at == .consume and r.groups.count() > 1000) return error.ExceededMemoryBudget;
+        if (r.stop_at == .consume and r.groups.count() + r.str_groups.count() > 1000) return error.ExceededMemoryBudget;
     }
 
     fn finish(ctx: *anyopaque) anyerror!void {
@@ -90,8 +114,11 @@ const Recorder = struct {
         const r = of(ctx);
         if (r.ledger) |l| l.release(held);
         r.ledger = null;
-        r.dropped += r.groups.count();
+        r.dropped += r.groups.count() + r.str_groups.count();
         r.groups.clearRetainingCapacity();
+        var it = r.str_groups.keyIterator();
+        while (it.next()) |k| testing.allocator.free(k.*);
+        r.str_groups.clearRetainingCapacity();
         r.finished = false;
     }
 };
@@ -128,8 +155,12 @@ fn table(a: std.mem.Allocator, hot: i64, hot_values: [5]i64) ![]const u8 {
 fn expectSameGroups(want: MultiAggResult, r: *const Recorder) !void {
     try testing.expect(r.finished and !r.repeated);
     const rows_want = want.output.group_rows.?;
-    try testing.expectEqual(rows_want.len, r.groups.count());
-    for (rows_want) |row| try testing.expectEqual(row[1].i, r.groups.get(@intCast(row[0].i)).?);
+    try testing.expectEqual(rows_want.len, r.groups.count() + r.str_groups.count());
+    for (rows_want) |row| switch (row[0]) {
+        .i => |k| try testing.expectEqual(row[1].i, r.groups.get(@intCast(k)).?),
+        .s => |k| try testing.expectEqual(row[1].i, r.str_groups.get(k).?),
+        else => unreachable,
+    };
 }
 
 test "a sink is given every group once at any -j, and one that stops at any step leaves the answer it has without it" {
@@ -155,7 +186,7 @@ test "a sink is given every group once at any -j, and one that stops at any step
         const held = ledger.used.load(.monotonic);
         for (std.enums.values(Recorder.Step)) |step| {
             var r: Recorder = .{ .stop_at = step };
-            defer r.groups.deinit(testing.allocator);
+            defer r.deinit(testing.allocator);
             args.group_sink = r.sink();
             const got = try runMultiAggregate(testing.allocator, a, args);
             defer freeResult(got);
@@ -219,7 +250,7 @@ test "a sum that outgrows its lane after some groups were handed over hands ever
         args.direct_hash_fold = .force;
         for ([_]usize{ 1, 4 }) |jobs| {
             var r: Recorder = .{};
-            defer r.groups.deinit(testing.allocator);
+            defer r.deinit(testing.allocator);
             args.parallelism = jobs;
             args.group_sink = r.sink();
             const got = try runMultiAggregate(testing.allocator, a, args);
@@ -267,8 +298,9 @@ test "auto gives a sink the groups of a coded key where a run by codes would sti
         .{ .plain = 7, .filter = "v >= 0", .piped = true },
         .{ .plain = 7, .sink = .none, .piped = false },
         .{ .plain = 7, .sink = .declines, .piped = false },
-        // A string key's groups cost the fold more memory, and a DOUBLE sum keeps the digits it has without a sink.
-        .{ .plain = 7, .group_by = "t AS k", .piped = false },
+        // A string key follows the same 3-in-10 rule; a DOUBLE sum keeps the digits it has without a sink.
+        .{ .plain = 5, .group_by = "t AS k", .piped = false },
+        .{ .plain = 7, .group_by = "t AS k", .piped = true },
         .{ .plain = 7, .aggregate = "sum(d) AS s", .piped = false },
         // Short of memory the query runs as it does without a sink.
         .{ .plain = 7, .limit = 3 << 20, .piped = false },
@@ -315,7 +347,7 @@ test "auto gives a sink the groups of a coded key where a run by codes would sti
             const want = try runMultiAggregate(testing.allocator, a, args);
             defer freeResult(want);
             var r: Recorder = .{ .takes_them = c.sink != .declines };
-            defer r.groups.deinit(testing.allocator);
+            defer r.deinit(testing.allocator);
             if (c.sink != .none) args.group_sink = r.sink();
             const got = try runMultiAggregate(testing.allocator, a, args);
             defer freeResult(got);

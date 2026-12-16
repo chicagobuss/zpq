@@ -90,7 +90,7 @@ when the file loads, as is a file with no cases):
   when two columns share a name. A column's name is compared only when the query gives it one, an alias or a bare
   column reference, read from DuckDB's parse tree. An unaliased expression is matched by position. An `accept`
   entry is one column whose query type is DOUBLE and whose written type is DECIMAL, or whose query type is HUGEINT
-  and whose written type is BIGINT: that column is cast to the written type on the query side, in `sql` and in
+  or INTEGER and whose written type is BIGINT: that column is cast to the written type on the query side, in `sql` and in
   `whole`, and then compared exactly. A value the cast cannot hold fails the check. Any other pair is refused. Rows match with their repeats, and sort columns match in file
   order. Rows may trade places only inside a tie. A sort column that is not in the output fails, and an empty
   `order` fails. When `whole` is set, that text is the query with its outer LIMIT removed; each written row must

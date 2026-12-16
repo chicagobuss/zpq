@@ -393,7 +393,7 @@ def columns_of_file(path):
 
 
 def type_pairs(q, work, point, sql):
-    """The two accepted pairs, by position. The accept key is the query's name."""
+    """The accepted pairs, by position. The accept key is the query's name."""
     ident = f"{q['suite']}{q['n']:02d}_{point}"
     path = os.path.join(work, ident + "-out.parquet")
     if not os.path.exists(path):
@@ -408,6 +408,9 @@ def type_pairs(q, work, point, sql):
         elif dt == "HUGEINT" and wt == "BIGINT":
             pairs.append({"column": dn, "duck": "HUGEINT", "written": "BIGINT",
                           "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"})
+        elif dt == "INTEGER" and wt == "BIGINT":
+            pairs.append({"column": dn, "duck": "INTEGER", "written": "BIGINT",
+                          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"})
     return pairs
 
 

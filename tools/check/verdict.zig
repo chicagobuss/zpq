@@ -2643,7 +2643,7 @@ fn acceptedCast(spec: Spec, column: []const u8) ?[]const u8 {
 
 fn pairAllowed(a: AcceptedDifference) bool {
     return (std.mem.eql(u8, a.duck, "DOUBLE") and isDecimalType(a.written)) or
-        (std.mem.eql(u8, a.duck, "HUGEINT") and std.mem.eql(u8, a.written, "BIGINT"));
+        ((std.mem.eql(u8, a.duck, "HUGEINT") or std.mem.eql(u8, a.duck, "INTEGER")) and std.mem.eql(u8, a.written, "BIGINT"));
 }
 
 fn asF(v: Val) ?f64 {

@@ -44,6 +44,22 @@ const Key = struct {
     name: []const u8,
 };
 
+/// The keys a GROUP BY clause names, each once, where it has a ROLLUP, CUBE or GROUPING SETS; else null.
+pub fn keysOf(arena: std.mem.Allocator, group: []const u8) Error!?[]const []const u8 {
+    var keys: std.ArrayList(Key) = .empty;
+    var grouped = false;
+    if (group.len == 0) return null;
+    for (try commaList(arena, group)) |item_text| {
+        const item = std.mem.trim(u8, item_text, " \t\r\n");
+        if (item.len == 0) return error.SqlParseError;
+        if (try element(arena, item, &keys) != null) grouped = true else _ = try keyIndex(arena, &keys, item);
+    }
+    if (!grouped) return null;
+    const out = try arena.alloc([]const u8, keys.items.len);
+    for (keys.items, out) |k, *text| text.* = k.text;
+    return out;
+}
+
 /// The rewrite of `sql`, or null when it has no ROLLUP, CUBE or GROUPING SETS to rewrite.
 pub fn expand(arena: std.mem.Allocator, sql: []const u8) Error!?setops.Compound {
     const text = std.mem.trim(u8, sql, " \t\r\n;");
@@ -264,7 +280,7 @@ fn commaList(arena: std.mem.Allocator, text: []const u8) Error![]const []const u
 }
 
 /// `text` cut at the commas outside parentheses and quotes.
-fn split(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+pub fn split(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var depth: usize = 0;
     var start: usize = 0;

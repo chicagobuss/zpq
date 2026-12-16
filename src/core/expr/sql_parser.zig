@@ -203,7 +203,7 @@ fn freeSelectCols(allocator: std.mem.Allocator, cols: []const ast.SelectColumn) 
     allocator.free(cols);
 }
 
-fn stripQuotes(name: []const u8) []const u8 {
+pub fn stripQuotes(name: []const u8) []const u8 {
     if (name.len >= 2 and ((name[0] == '\'' and name[name.len - 1] == '\'') or (name[0] == '"' and name[name.len - 1] == '"'))) {
         return name[1 .. name.len - 1];
     }
@@ -542,7 +542,7 @@ fn markQualifiedOrder(root: *c.LpNode, qualifier: []const u8) void {
 }
 
 /// Whether `expr` is a bare name a SELECT alias may answer to: an unqualified column reference, as it was written.
-fn mayBeAlias(expr: *const c.LpNode) bool {
+pub fn mayBeAlias(expr: *const c.LpNode) bool {
     return expr.kind == c.LP_EXPR_COLUMN_REF and expr.u.column_ref.schema == null and expr.u.column_ref.table == null and
         expr.u.column_ref.quoted & was_qualified == 0;
 }
@@ -769,7 +769,7 @@ fn aliasIs(raw: []const u8, name: []const u8) bool {
 
 /// The output name an alias spells: the parser keeps a quoted one in its delimiters (`"n m"`, `"a""b"`, `` `n` ``, `'n'`,
 /// `[n]`); the name is its text, a doubled delimiter one delimiter, as DuckDB names it.
-fn aliasText(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+pub fn aliasText(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     const close = aliasClose(raw) orelse return allocator.dupe(u8, raw);
     if (raw[0] == '[') return allocator.dupe(u8, raw[1 .. raw.len - 1]);
     return std.mem.replaceOwned(u8, allocator, raw[1 .. raw.len - 1], &.{ close, close }, &.{close});
@@ -1376,6 +1376,48 @@ fn parseFolded(
     return planRoot(structured, allocator, root, lp_arena, folded_sql, sql_c, markers, join_rows);
 }
 
+pub const Select = struct { root: *c.LpNode, markers: literals.Markers };
+
+/// The one SELECT of `sql` as the parser reads it (literals folded, its one table's qualifier dropped), for a rewrite
+/// that plans from the tree. Null where the parser reads no single SELECT there, or GROUP BY ALL: the query's own run
+/// says why, so nothing is said here.
+pub fn readSelect(allocator: std.mem.Allocator, lp_arena: *c.arena_t, sql: []const u8, admit: Admit) !?Select {
+    const saved = diagnostic_fn;
+    diagnostic_fn = muteDiagnostics;
+    defer diagnostic_fn = saved;
+    var report: literals.Report = .{};
+    const folded = fold(allocator, sql, &report) catch return null;
+    var error_msg: [*c]const u8 = null;
+    const stmts = parseAll(try allocator.dupeSentinel(u8, folded, 0), lp_arena, &error_msg, admit) catch return null;
+    if (stmts == null or stmts.*.count != 1) return null;
+    const root = stmts.*.items[0] orelse return null;
+    if (root.*.kind != c.LP_STMT_SELECT) return null;
+    const sel = &root.*.u.select;
+    if (sel.group_by.count == 1) if (sel.group_by.items[0]) |term| if (term.*.kind == c.LP_EXPR_COLUMN_REF)
+        if (std.mem.eql(u8, std.mem.span(term.*.u.column_ref.column orelse return null), report.markers.groupAll())) return null;
+    if (sel.from) |from| if (from.*.kind == c.LP_FROM_TABLE and from.*.u.from_table.name != null) {
+        const alias: ?[]const u8 = if (from.*.u.from_table.alias) |a| std.mem.span(a) else null;
+        const qualifier = tableQualifier(stripQuotes(std.mem.span(from.*.u.from_table.name)), alias);
+        markQualifiedOrder(root, qualifier);
+        _ = try dropTableQualifier(root, qualifier);
+    };
+    return .{ .root = root, .markers = report.markers };
+}
+
+/// Whether `node`, which reads no column outside an aggregate, is one the aggregate path computes itself: a call, or
+/// what `PostBuilder` builds over calls and numbers.
+pub fn aggregatesOnly(arena: std.mem.Allocator, lp_arena: *c.arena_t, node: *c.LpNode) bool {
+    if (isAggregateCall(node)) return node.u.function.over == null;
+    var hidden: std.ArrayList(ast.SelectColumn) = .empty;
+    var builder: PostBuilder = .{ .allocator = arena, .arena = arena, .lp_arena = lp_arena, .n_select = 0, .hidden = &hidden, .lower = null };
+    const saved = diagnostic_fn;
+    diagnostic_fn = muteDiagnostics;
+    defer diagnostic_fn = saved;
+    // Too deep for it is still its own item: the refusal is the aggregate path's.
+    _ = builder.build(node, 0) catch |err| return err == error.PostAggregateTooDeep;
+    return true;
+}
+
 /// Plan a SELECT node a stage rule built from the user's own parse tree, with no SQL text to read. Planning normalizes
 /// the tree in place, so it plans a clone: a rule that declines after this still holds the tree it analysed. With no
 /// text, no item is named from it (`namableItems`): the rule gives every computed item an alias.
@@ -1888,7 +1930,7 @@ fn rowOrder(
 }
 
 /// The expression of SELECT item `i`, `*` excepted.
-fn selectExpr(sel: anytype, i: usize) ?*c.LpNode {
+pub fn selectExpr(sel: anytype, i: usize) ?*c.LpNode {
     if (i >= @as(usize, @intCast(sel.result_columns.count))) return null;
     const rc = sel.result_columns.items[i] orelse return null;
     return if (rc.*.kind == c.LP_RESULT_COLUMN) rc.*.u.result_column.expr else rc;
@@ -1920,7 +1962,7 @@ const PostArena = struct {
 
 /// Whether `node` is itself one aggregate call (`sum(x)`, `count(*)`), which the scan computes as it is: not an
 /// expression over aggregates, which `PostBuilder` turns into a derived column.
-fn isAggregateCall(node: *const c.LpNode) bool {
+pub fn isAggregateCall(node: *const c.LpNode) bool {
     if (node.kind != c.LP_EXPR_FUNCTION) return false;
     const name = std.mem.span(node.u.function.name orelse return false);
     return parser.isSqlAggName(name);
@@ -2506,7 +2548,7 @@ fn columnsGrouped(allocator: std.mem.Allocator, sel: anytype, lp_arena: *c.arena
 
 /// Whether `expr` (unparsed as `text`, quotes stripped) is the term `other`: the same column reference, case and
 /// quoting aside, or the same expression text.
-fn sameTerm(lp_arena: *c.arena_t, expr: *c.LpNode, text: []const u8, other: *c.LpNode) !bool {
+pub fn sameTerm(lp_arena: *c.arena_t, expr: *c.LpNode, text: []const u8, other: *c.LpNode) !bool {
     if (sameColumnRef(expr, other)) |same| return same;
     const other_c = c.lp_ast_to_sql(other, lp_arena);
     if (other_c == null) return error.UnparseError;

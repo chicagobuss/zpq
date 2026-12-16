@@ -34,6 +34,7 @@ const stage_plan = zpq.core.expr.stage_plan;
 const sql_cte = zpq.core.expr.sql_cte;
 const sql_columns = zpq.core.expr.sql_columns;
 const sql_grouping = zpq.core.expr.sql_grouping;
+const sql_items = zpq.core.expr.sql_items;
 const sql_parser = zpq.core.expr.sql_parser;
 const sql_setops = zpq.core.expr.sql_setops;
 const sql_values = zpq.core.expr.sql_values;
@@ -514,6 +515,13 @@ fn preflight(arena: std.mem.Allocator, admit: sql_parser.Admit, texts: []const [
     for (texts) |text| try sql_parser.admitText(arena, text, admit);
 }
 
+/// `text`, a query `sql_items` made of the user's, dispatched in its place: its derived table stages.
+fn rewritten(req: Request, text: []const u8) anyerror!DispatchOutcome {
+    var next = req;
+    next.raw_query = text;
+    return dispatch(next);
+}
+
 /// Entry point for stage recognition and multi-stage SQL dispatch.
 /// Returns `{ .handled = true }` if execution completed through stage runners; otherwise returns
 /// `{ .handled = false, .query = clean_or_expanded_sql }` with zero heap work for single-stage queries.
@@ -525,6 +533,7 @@ pub fn dispatch(req: Request) !DispatchOutcome {
     if (!hints.stage and !hints.grouping) {
         const clean_fast = try sql_parser.stripComments(req.arena, req.raw_query);
         const expanded = try expandColumns(req, clean_fast);
+        if (try sql_items.rewrite(req.arena, expanded, req.admit)) |text| return rewritten(req, text);
         return .{ .handled = false, .query = expanded };
     }
     const clean = try sql_parser.stripComments(req.arena, req.raw_query);
@@ -622,6 +631,9 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         }
         return err;
     };
+
+    // A set operation's branches come back here one by one.
+    if (combination == null) if (try sql_items.rewrite(req.arena, stripped, req.admit)) |text| return rewritten(req, text);
 
     const sets = if (combination != null) null else sql_grouping.expand(req.arena, stripped) catch |err| {
         switch (err) {

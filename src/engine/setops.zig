@@ -451,11 +451,13 @@ fn nullItems(arena: std.mem.Allocator, sql: []const u8, ncols: usize) ?[]const b
     const saved = sql_parser.diagnostic_fn;
     sql_parser.diagnostic_fn = sql_parser.muteDiagnostics;
     defer sql_parser.diagnostic_fn = saved;
-    const query = sql_parser.parseSqlPlan(arena, sql) catch return null;
-    const items = (query.syntax orelse return null).select orelse return null;
-    if (items.len != ncols) return null;
+    // The text answers for a branch that runs only rewritten, which the parser plans otherwise or not at all.
+    const written = zpq.core.expr.sql_items.bareNulls(arena, sql, ncols);
+    const query = sql_parser.parseSqlPlan(arena, sql) catch return written;
+    const items = (query.syntax orelse return written).select orelse return written;
+    if (items.len != ncols) return written;
     const out = arena.alloc(bool, ncols) catch return null;
-    for (items, out) |item, *is_null| is_null.* = item.expr == .null_;
+    for (items, out, 0..) |item, *is_null, i| is_null.* = item.expr == .null_ or (written != null and written.?[i]);
     return out;
 }
 

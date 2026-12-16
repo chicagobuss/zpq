@@ -88,9 +88,9 @@ keys and each other (the elements of a GROUP BY multiply, as DuckDB's do; a repe
 ORDER BY / LIMIT / OFFSET for the whole result. The empty set is a scalar aggregate, so ROLLUP over no rows gives its grand-total
 row, as DuckDB. A query is run as the UNION ALL of one GROUP BY query per set (the set-operation driver above): ROLLUP of n
 keys scans its input n + 1 times and CUBE 2^n times, at most 64 sets (`GroupingSetsTooMany`). A key that some set leaves out
-must be a column or the alias of a select item that is one (`GroupingSetsKey`), and its output is NULL in that set; a select item
-that is an expression of such a key (`coalesce(a, 'all')`) is refused by the ordinary GROUP BY check. Refused by name:
-`SELECT DISTINCT` over grouping sets (`GroupingSetsDistinct`), ROLLUP or CUBE inside GROUPING SETS (`GroupingSetsNesting`), and
+must be a column or the alias of a select item that is one (`GroupingSetsKey`), and its output is NULL in that set, as is what
+a select item computes from it (`coalesce(a, 'all')` reads `all` there). Refused by name:
+`SELECT DISTINCT` over grouping sets whose select items are the keys and aggregates themselves (`GroupingSetsDistinct`), ROLLUP or CUBE inside GROUPING SETS (`GroupingSetsNesting`), and
 `GROUPING` of anything but a grouping key (`GroupingSetsGrouping`). A grouping-set query stands alone: as a branch of a set
 operation it is not rewritten. Lists follow DuckDB's grammar: one trailing comma is ignored (`GROUPING SETS ((a),)`), any
 other empty entry and an empty `ROLLUP ()`, `CUBE ()` or `GROUPING SETS ()` are syntax errors, and `()` among the sets is the
@@ -132,7 +132,7 @@ query's `WITH` tables. Types: integers, DECIMAL, DOUBLE, DATE, TIMESTAMP, VARCHA
 millisecond-timestamp value is compared, but refused inside an expression, and as a `SELECT` item. Refused by name
 (`SubqueryNotSupported`): a subquery that reads a column of the query around it, and a value that is a FLOAT, a TIME, a
 timestamp with a time zone or nanoseconds, NaN, an infinity, or text with a NUL. A `SELECT` item that holds a subquery needs an
-alias, and beside aggregates or `GROUP BY` it must be a number. `--explain` is not available.
+alias. `--explain` is not available.
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
 depth counts the expression nodes on the longest path under a clause's expression (an operator, a call, a cast, a CASE, a leaf), and a
@@ -311,7 +311,7 @@ and not NULL. `%` takes the sign of the dividend; `//` truncates toward zero; `/
 DECIMALs is an error, and so is the minimum of a signed type over -1; a DOUBLE `%` is C's `fmod` (`x % 0` and `inf % x` are `-nan` on every host, as DuckDB prints them on x86_64 Linux), and
 `//` of anything but two integers is `/` with a zero-divisor error. `%` of DECIMALs is exact: a DECIMAL of the larger
 integer part and the larger scale, or a DOUBLE where that passes 38 digits. `%` and `//` over aggregates are refused by name
-(`PostAggNotSupported`). A SQL WHERE predicate takes them and matches DuckDB; only the `--filter` flag refuses them. The string functions count and cut text in characters (UTF-8 code points, as DuckDB does: a combining mark is a
+in HAVING and ORDER BY (`PostAggNotSupported`); a SELECT item takes them. A SQL WHERE predicate takes them and matches DuckDB; only the `--filter` flag refuses them. The string functions count and cut text in characters (UTF-8 code points, as DuckDB does: a combining mark is a
 character); `upper` and `lower` map one code point to one with DuckDB's own table, so `ß` upper-cases to `ẞ` and
 there is no final-sigma form. Their other arguments are constants (a column there is refused; an empty `lpad`/`rpad`
 pad is an error only where padding is needed, as in DuckDB). `split_part(s, sep, n)` takes the `n`th field (1-based, a
@@ -378,7 +378,16 @@ column of the name wins, as in DuckDB); `HAVING` compares aggregates or keys wit
 in the types `WHERE` does: a date or time only with one of its own type and unit, a TIMESTAMP literal with any unit (only
 TRUE keeps a group; without GROUP BY the one group may be dropped); ORDER BY may rank by aggregates or keys the SELECT
 list lacks, or by an expression of the keys (`GROUP BY k ORDER BY k * 2`: one more key, which cannot change the groups).
-A SELECT item, a HAVING comparison or an ORDER BY term may be an expression over aggregates: `+ - * /`, unary minus,
+A SELECT item beside aggregates or under GROUP BY may be a literal, or any expression a plain SELECT computes over grouping
+keys (columns or expressions), literals and aggregates: `'x' AS kind`, `a / 2` and `coalesce(s, '?')` beside `GROUP BY a, s`,
+`upper(substr(s, 1, 1))` beside `GROUP BY substr(s, 1, 1)`, `CASE WHEN sum(v) > 100 THEN a END`, `sqrt(sum(v))`,
+and under ROLLUP `grouping(a) + 1`. HAVING may compute from keys (`HAVING upper(s) = 'AB'`), and ORDER BY may use any of these. Such a query
+runs as two stages, the groups and then the items over them, and takes a plain SELECT's types and names; ORDER BY with its
+LIMIT runs with the groups where each of its terms is a key, an aggregate or an alias of one. A column that is neither grouped
+nor aggregated is refused by name (`ColumnMustBeGrouped`). A comparison or other condition as an item of its own
+(`a > 1 AS big`) is refused as it is in a plain SELECT.
+
+A SELECT item over aggregates alone, a HAVING comparison or an ORDER BY term may be an arithmetic expression over them: `+ - * /`, unary minus,
 `round(x [, n])`, `abs(x)` and `nullif(x, y)` over aggregate calls and number literals (`sum(a) / sum(b)`, `100 * sum(CASE ...) / sum(...)`,
 `round(avg(x), 2)`, `HAVING sum(a) > avg(a) * 1000`, `ORDER BY sum(a) / count(*) DESC`). Each is evaluated once per
 group after aggregation, never per input row, and typed as DuckDB types it: `+ - *` stay exact over integers and
@@ -394,7 +403,7 @@ bits: COUNT is BIGINT, SUM HUGEINT, MIN and MAX their column's own type, a liter
 its value fits it, and a result outside the type is an overflow error (`count(*) + 9223372036854775807`,
 `max(int32_col) + 2147483647`, `max(tinyint_col) + max(tinyint_col)`); a product of two DECIMALs that each fit 18 digits
 keeps 18, with an overflow error past 10^18, as DuckDB's does. Arithmetic on the MIN or MAX of an expression or of a
-FLOAT column is refused (`PostAggTypeUnknown`): its SQL type is not one zpq resolves. The rest (`%`,
+FLOAT column is refused (`PostAggTypeUnknown`): its SQL type is not one zpq resolves. In HAVING and ORDER BY the rest (`%`,
 `||`, other functions, CASE, a string in the expression) is refused by name (`PostAggNotSupported`), and a column beside
 an aggregate in one is refused (`ColumnMustBeGrouped`) as it always was. A HAVING term is evaluated only for the groups
 it keeps, and a SELECT item before the ranking reads it. `SELECT DISTINCT a, b`

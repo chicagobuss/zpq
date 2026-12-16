@@ -280,9 +280,10 @@
       "n": 4,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -338,9 +339,9 @@
       "n": 8,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
+      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
     },
     {
       "suite": "ds",
@@ -365,9 +366,10 @@
       "n": 11,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -406,10 +408,18 @@
       "suite": "ds",
       "n": 14,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:PostAggNotSupported",
-      "j16": "refused:PostAggNotSupported",
-      "mem": "refused:PostAggNotSupported"
+      "accept": [
+        {
+          "column": "sum_number_sales",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -611,10 +621,36 @@
       "suite": "ds",
       "n": 27,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "accept": [
+        {
+          "column": "g_state",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "agg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg3",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "agg4",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -714,11 +750,19 @@
       "suite": "ds",
       "n": 36,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped",
-      "order": "refused:ColumnMustBeGrouped"
+      "accept": [
+        {
+          "column": "lochierarchy",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",
@@ -938,10 +982,24 @@
       "suite": "ds",
       "n": 54,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "accept": [
+        {
+          "column": "SEGMENT",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        },
+        {
+          "column": "segment_base",
+          "duck": "INTEGER",
+          "written": "BIGINT",
+          "why": "DuckDB's integer literal is INTEGER; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1066,9 +1124,10 @@
       "n": 66,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1105,9 +1164,10 @@
       "n": 70,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:GroupingSetsGrouping",
-      "j16": "refused:GroupingSetsGrouping",
-      "mem": "refused:GroupingSetsGrouping",
+      "j1": "answered",
+      "rows": 3,
+      "j16": "answered",
+      "mem": "answered",
       "order": "refused:GroupingSetsGrouping"
     },
     {
@@ -1146,9 +1206,10 @@
       "n": 74,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped"
+      "j1": "answered",
+      "rows": 7,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1250,21 +1311,36 @@
       "suite": "ds",
       "n": 85,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:ColumnMustBeGrouped",
-      "j16": "refused:ColumnMustBeGrouped",
-      "mem": "refused:ColumnMustBeGrouped",
-      "order": "refused:ColumnMustBeGrouped"
+      "accept": [
+        {
+          "column": "avg2",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "avg(wr_fee)",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:unknown scalar function in expression"
     },
     {
       "suite": "ds",
       "n": 86,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:GroupingSetsGrouping",
-      "j16": "refused:GroupingSetsGrouping",
-      "mem": "refused:GroupingSetsGrouping",
-      "order": "refused:GroupingSetsGrouping"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",

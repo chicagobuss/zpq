@@ -67,6 +67,10 @@ pub const core = struct {
         else
             struct {};
         pub const sql_grouping = @import("core/expr/sql_grouping.zig");
+        pub const sql_items = if (@import("build_options").enable_sql)
+            @import("core/expr/sql_items.zig")
+        else
+            struct {};
         pub const sql_join = if (@import("build_options").enable_sql)
             @import("core/expr/sql_join.zig")
         else

@@ -110,6 +110,11 @@
 
 **Queries that now answer:**
 
+- **A select item beside aggregates may be a literal, or computed from grouping keys, literals and aggregates:**
+  `SELECT s, 'web' AS channel, a / 2, sum(v) ... GROUP BY s, a`, `SELECT 'x', count(*)`, `coalesce(s, 'all')` under
+  ROLLUP, `CASE` or a function over aggregates. HAVING may compute from keys (`HAVING upper(s) = 'AB'`). A column that
+  is neither grouped nor aggregated is still refused by name.
+
 - **A subquery can stand for a value:** `WHERE x > (SELECT avg(y) FROM 'f.parquet')`, also in `HAVING`, `SELECT`, `CASE`, `BETWEEN` and an `IN` list. It may read the query's `WITH` tables. No row gives NULL, and more than one is refused (`SubqueryRows`). A subquery that reads a column of the query around it is refused by name, and so is a value zpq cannot compare yet: a FLOAT, a TIME, a timestamp with a time zone or nanoseconds, NaN or an infinity. TPC-H queries 11 and 15 and TPC-DS queries 24 and 44 now run.
 
 - **A constant cast to its type works in a comparison:** `WHERE b > CAST(5 AS BIGINT)`, `s = CAST('a' AS VARCHAR)`, `flag = CAST(TRUE AS BOOLEAN)`. `HAVING` takes such constants too, a DATE, TIMESTAMP or BOOLEAN among them, and compares a TIMESTAMP with a result of any timestamp unit. So do a constant quotient (`n > 7 / 2`) and, in `HAVING`, constant arithmetic and `BETWEEN` two results (`sum(n) BETWEEN 1 AND count(*)`).

@@ -21,6 +21,7 @@ const agg = @import("agg.zig");
 const DecodeBudget = @import("../consumer.zig").DecodeBudget;
 const huge_pages = @import("../huge_pages.zig");
 const path_registry = @import("../path_registry.zig");
+const column_mod = @import("../parquet/column.zig");
 
 const Column = filter_eval.Batch.Column;
 const Sel = filter_selection.SelectionVector;
@@ -46,6 +47,64 @@ pub fn codedArg(call: AggCall, batch: *const filter_eval.Batch, lookup: []const 
     if (col.codes() == null) return null;
     if (col.nullInfo().max_rep > 0) return null;
     return col;
+}
+
+/// The dictionary column a computed argument of `call` reads alone, when `selected` rows make evaluating the
+/// argument once per entry the cheaper way.
+pub fn entrySource(call: AggCall, batch: *const filter_eval.Batch, lookup: []const ?usize, selected: usize) ?Column {
+    if (call.func.extended() or call.arg2 != null) return null;
+    const arg = call.arg orelse return null;
+    if (arg == .col_ref or arg.typeOf() == .dec) return null;
+    const source = plan_facts.singleColRef(arg) orelse return null;
+    const col = batch.cols[lookup[source.col_idx] orelse return null];
+    if (col.codes() == null or col.nullInfo().max_rep > 0) return null;
+    const entries = col.dictLen();
+    if (entries == 0 or entries *| column_mod.dictionary_rows_per_entry > selected) return null;
+    return col;
+}
+
+/// `arg` over the entries of `col`'s dictionary: another dictionary under the same codes. Null, for the row path,
+/// when an entry fails (which the rows raise only if a selected one holds it), when an entry gives NULL, or when the
+/// column has NULLs and a NULL row would give a value.
+fn entryValues(ra: std.mem.Allocator, col: Column, arg: expr_ast.Expr, lookup_len: usize) Error!?Column {
+    const n = col.dictLen();
+    const has_nulls = columnHasNulls(col);
+    const cols = [_]Column{if (has_nulls) try col.dictColumnWithNull(ra) else col.dictColumn()};
+    const entries: filter_eval.Batch = .{ .cols = &cols, .num_rows = n + @intFromBool(has_nulls) };
+    const source = plan_facts.singleColRef(arg).?;
+    const lookup = try filter_eval.singleLookup(ra, lookup_len, source.col_idx);
+    const out = expr_eval.evalExpr(ra, &entries, lookup, arg) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    // The folds read the lane of the argument's type, one value per entry.
+    const lane = switch (arg.typeOf()) {
+        .i64 => out == .i64,
+        .f64 => out == .f64,
+        .str => out == .string,
+        .dec => false,
+    };
+    if (!lane) return null;
+    switch (out) {
+        inline else => |c| {
+            if (c.codes != null or c.unscaled != null or c.max_rep > 0) return null;
+            if (c.def_levels) |levels| {
+                for (levels[0..n]) |d| if (d < c.max_def) return null;
+                if (has_nulls and levels[n] == c.max_def) return null;
+            } else if (has_nulls) return null;
+        },
+    }
+    var values = try out.sliceRows(0, n);
+    switch (values) {
+        inline else => |*c| c.def_levels = null,
+    }
+    return values;
+}
+
+fn columnHasNulls(col: Column) bool {
+    return switch (col) {
+        inline else => |c| c.has_nulls,
+    };
 }
 
 /// Count selected rows per code. Four interleaved tables break the store-to-load chain that runs of one code
@@ -115,10 +174,7 @@ fn selectWithNulls(
         own = try outer.cloneAlloc(arena);
         try filter_eval.evaluate(pred, batch, &own.?, lookup, arena);
     }
-    const has_nulls = switch (col) {
-        inline else => |c| c.has_nulls,
-    };
-    if (has_nulls) {
+    if (columnHasNulls(col)) {
         if (own == null) own = try outer.cloneAlloc(arena);
         agg.intersectPresentMask(&own.?, col);
     }
@@ -160,38 +216,57 @@ pub fn updateOneCoded(
             return true;
         }
     };
-    const col = codedArg(call, batch, lookup) orelse return false;
-    const c = call.arg.?.col_ref;
+    const computed = entrySource(call, batch, lookup, outer_sel.count());
+    const col = computed orelse codedArg(call, batch, lookup) orelse return false;
+    // The entries first: a fallback to the rows must leave nothing done.
+    const dict = if (computed != null)
+        try entryValues(arena, col, call.arg.?, lookup.len) orelse return false
+    else
+        try widenDict(arena, col, call.arg.?.col_ref);
+    const unsigned_64 = computed == null and call.arg.?.col_ref.unsigned_64;
     var own = try selectWithNulls(arena, call, col, batch, lookup, outer_sel);
     defer if (own) |*s| s.deinit();
     const sel: *const Sel = if (own) |*s| s else outer_sel;
-    if (call.func == .count_distinct) {
-        const dict = try widenDict(arena, col, c);
-        try foldDistinctCoded(arena, persist, state, col.codes().?, col.dictLen(), dict, sel);
-        return true;
-    }
+    if (computed != null) path_registry.note(.entry_args);
+    try foldCodes(arena, persist, state, call, col.codes().?, dict, sel, unsigned_64, charge);
+    return true;
+}
+
+/// Fold the selected rows of a column held as `codes` into its dictionary `dict`.
+fn foldCodes(
+    arena: std.mem.Allocator,
+    persist: std.mem.Allocator,
+    state: *Accumulator,
+    call: AggCall,
+    codes: []const u32,
+    dict: Column,
+    sel: *const Sel,
+    unsigned_64: bool,
+    charge: ?*agg.WinnerCharge,
+) Error!void {
+    const entries = switch (dict) {
+        inline else => |d| d.values.len,
+    };
+    if (call.func == .count_distinct) return foldDistinctCoded(arena, persist, state, codes, entries, dict, sel);
     // A float sum reads its entries row by row, in the order every path sums in: a histogram's count × entry
     // rounds otherwise.
     if (floatSum(call)) {
-        if (!sel.any()) return true; // no values: leave a NULL sum NULL, as the row fold does
-        const dict = (try widenDict(arena, col, c)).f64.values;
-        const codes = col.codes().?;
+        if (!sel.any()) return; // no values: leave a NULL sum NULL, as the row fold does
+        const values = dict.f64.values;
         switch (state.*) {
-            .sum_f => |*t| t.* = agg.sumBlocksCodedF64(t.* orelse agg.F64Sum.identity, codes, dict, sel),
+            .sum_f => |*t| t.* = agg.sumBlocksCodedF64(t.* orelse agg.F64Sum.identity, codes, values, sel),
             .avg => |*a| {
                 const seed = if (a.count == 0) agg.F64Sum.identity else a.floatSum();
-                a.setFloatSum(agg.sumBlocksCodedF64(seed, codes, dict, sel));
+                a.setFloatSum(agg.sumBlocksCodedF64(seed, codes, values, sel));
                 a.is_int = false;
                 a.count += sel.count();
             },
             else => return error.UnsupportedAggType,
         }
-        return true;
+        return;
     }
-    const hist = try histogram(arena, col.codes().?, col.dictLen(), sel);
-    const dict = try widenDict(arena, col, c);
-    try foldHist(persist, state, call, dict, hist, c.unsigned_64, charge);
-    return true;
+    const hist = try histogram(arena, codes, entries, sel);
+    try foldHist(persist, state, call, dict, hist, unsigned_64, charge);
 }
 
 inline fn setBit(bs: []u64, code: u32) void {

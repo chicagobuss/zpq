@@ -74,6 +74,8 @@ pub const Path = enum(u6) {
     census_distinct = 30,
     /// A count(DISTINCT) census could not certify and handed off to the pair owner.
     census_distinct_handoff = 31,
+    /// An aggregate argument over one dictionary column, evaluated once per entry and folded by code.
+    entry_args = 32,
 };
 
 pub const Taken = struct {
@@ -153,8 +155,8 @@ test "taken paths pin u6/u64 mask, row_run_recovered at ordinal 26 and keyed_fol
     try std.testing.expectEqual(@as(u6, 28), @backingInt(Path.direct_hash_fold));
     try std.testing.expectEqual(@as(u6, 29), @backingInt(Path.direct_hash_fold_f64));
 
-    // Past the last registered ordinal the mask has room that no path owns: bits 32 and 63 survive a merge unnamed.
-    var t: Taken = .{ .bits = Taken.bit(32) | Taken.bit(63) };
+    // Past the last registered ordinal the mask has room that no path owns: bits 34 and 63 survive a merge unnamed.
+    var t: Taken = .{ .bits = Taken.bit(34) | Taken.bit(63) };
     try std.testing.expect(@TypeOf(t.bits) == u64);
     for (std.enums.values(Path)) |p| try std.testing.expect(!t.has(p));
     t.merge(.{ .bits = Taken.bit(26) });

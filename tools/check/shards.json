@@ -31,6 +31,7 @@
     "csv.json": 28,
     "decimal_double.json": 2,
     "dict_expr.json": 1,
+    "entry_args.json": 1,
     "direct_hash_fold.json": 2,
     "double_accuracy.json": 4,
     "exact_tiles.json": 1,

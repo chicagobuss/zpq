@@ -1,0 +1,44 @@
+{
+  "fixtures": [
+    {"name": "main", "copy": "COPY (SELECT (i % 50)::INT AS x, ((i % 40) * 0.1)::DOUBLE AS d, (i % 30)::VARCHAR AS s, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7)::INT END AS n, ((i % 21) - 10)::INT AS y FROM range(200000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50000)"}
+  ],
+  "jobs": [1, 4, 16],
+  "cases": [
+    {
+      "id": "entry_args:route",
+      "cli": ["query", "--query", "SELECT sum(x * 2 + 1) AS a, sum(x * x) AS b, min(x + 1) AS c, max(x - 7) AS e, avg(x * 3) AS f, count(x * 2) AS g, count(DISTINCT x % 7) AS h, sum(d * 3) AS i, max(d * d) AS j, min(s || 'q') AS k FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 2 + 1) AS a, sum(x * x) AS b, min(x + 1) AS c, max(x - 7) AS e, avg(x * 3) AS f, count(x * 2) AS g, count(DISTINCT x % 7) AS h, sum(d * 3) AS i, max(d * d) AS j, min(s || 'q') AS k FROM '{path}'", "took": ["entry_args"]}
+    },
+    {
+      "id": "entry_args:filtered",
+      "cli": ["query", "--query", "SELECT sum(x * 2) FILTER (WHERE y > 0) AS a, sum(x * 3) AS b FROM '{path}' WHERE x <> 3", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 2) FILTER (WHERE y > 0) AS a, sum(x * 3) AS b FROM '{path}' WHERE x <> 3", "took": ["entry_args"]}
+    },
+    {
+      "id": "entry_args:nulls",
+      "cli": ["query", "--query", "SELECT sum(n * 2) AS a, count(n + 1) AS b, sum(coalesce(n, 1) * 2) AS c FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(n * 2) AS a, count(n + 1) AS b, sum(coalesce(n, 1) * 2) AS c FROM '{path}'", "took": ["entry_args"]}
+    },
+    {
+      "id": "entry_args:unused-entries-overflow",
+      "cli": ["query", "--query", "SELECT sum(x * 100000000) AS a, sum(x * 100000000) FILTER (WHERE x < 3) AS b FROM '{path}' WHERE x < 20", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x * 100000000) AS a, sum(x * 100000000) FILTER (WHERE x < 3) AS b FROM '{path}' WHERE x < 20"}
+    },
+    {
+      "id": "entry_args:used-entry-overflow",
+      "cli": ["query", "--query", "SELECT sum(x * 100000000) AS a FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
+    },
+    {
+      "id": "entry_args:double-bits",
+      "axes": [
+        {"jobs": 1, "force": {"ZPQ_ENCODED": "0"}},
+        {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}},
+        {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}},
+        {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}
+      ],
+      "cli": ["query", "--query", "SELECT sum(d * 1000000.1 + 0.3) AS a, sum(d / 7) AS b, avg(d * d * 0.7) AS c, sum(d * 1000000.1) FILTER (WHERE d < 2) AS e FROM '{path}'"],
+      "same": "DOUBLE sums folded by code must be the row path's bits (ZPQ_ENCODED=0) at every -j"
+    }
+  ]
+}

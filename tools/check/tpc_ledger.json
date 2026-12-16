@@ -1313,7 +1313,7 @@
       "rows": 0,
       "j16": "answered",
       "mem": "answered",
-      "order": "refused:sql parse error: 1:1276: near \"~\": syntax error zpq query: invalid SQL; check the syntax shown above"
+      "order": "refused:sql parse error: near \"~\": syntax error zpq query: invalid SQL; check the syntax shown above"
     },
     {
       "suite": "ds",
@@ -1352,7 +1352,7 @@
       "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
       "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
       "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "order": "refused:sql parse error: 1:803: near \"SELECT\": syntax error zpq query: invalid SQL; check the syntax shown above"
+      "order": "refused:sql parse error: near \"SELECT\": syntax error zpq query: invalid SQL; check the syntax shown above"
     },
     {
       "suite": "ds",

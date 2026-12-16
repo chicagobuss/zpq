@@ -328,15 +328,12 @@ def reason_of(msg, sql, jobs=None, memory=None):
         if result.returncode not in (1, 2) or not result.stderr.strip():
             raise RuntimeError("clipped refusal did not repeat: " + msg)
         msg = result.stderr.strip()
+    # A parse error's position counts bytes of the text zpq parsed, which holds
+    # the data paths and, after a rewrite, isn't the query's own text.
+    msg = re.sub(r"sql parse error: \d+:\d+:", "sql parse error:", msg)
     # Preserve the original 180-byte SQL excerpt. Its first data root
-    # occupied 48 bytes. Account for that width before collapsing spaces.
+    # occupied 48 bytes.
     delta = 48 - len(DATA.encode())
-    location = re.search(r"sql parse error: (\d+):(\d+):", msg)
-    if location:
-        line, column = map(int, location.groups())
-        before = sql.splitlines()[line - 1].encode()[:column - 1]
-        column += before.count(DATA.encode()) * delta
-        msg = msg[:location.start(2)] + str(column) + msg[location.end(2):]
     if "HAVING " in msg and DATA in msg and ".zpq-cte-" not in msg:
         msg = msg.encode()[:180 - delta].decode(errors="ignore")
     text = re.sub(r"/[^'\n]*?/\.zpq-cte-[0-9a-f-]+/[^'\s]+'?", "<path>", msg)

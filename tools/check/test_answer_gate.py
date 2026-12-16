@@ -48,6 +48,10 @@ class TPC(unittest.TestCase):
         b = a.replace("cte-1", "cte-2")
         self.assertEqual(tpc.reason_of(a, ""), tpc.reason_of(b, ""))
         self.assertNotEqual(tpc.reason_of(a, ""), tpc.reason_of(b.replace("not supported", "new error"), ""))
+        # The position moves with the length of the data paths.
+        a = 'sql parse error: 1:765: near "SELECT": syntax error\nzpq query: invalid SQL'
+        self.assertEqual(tpc.reason_of(a, ""), tpc.reason_of(a.replace("765", "829"), ""))
+        self.assertNotEqual(tpc.reason_of(a, ""), tpc.reason_of(a.replace("SELECT", "FROM"), ""))
 
 
 if __name__ == "__main__":

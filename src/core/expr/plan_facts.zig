@@ -137,6 +137,44 @@ pub fn singleColRef(e: Expr) ?ast.ColRef {
     return if (collectCol(e, &ref)) ref else null;
 }
 
+/// The one column `e` reads, in CASE conditions too; null when it reads none or several.
+pub fn soleColumn(e: Expr) ?usize {
+    var found: ?usize = null;
+    return if (readsOnly(e, &found)) found else null;
+}
+
+fn readsOnly(e: Expr, found: *?usize) bool {
+    return switch (e) {
+        .literal => true,
+        .col_ref => |c| sameColumn(found, c.col_idx),
+        .binop => |b| readsOnly(b.left.*, found) and readsOnly(b.right.*, found),
+        .call => |c| for (c.args) |a| {
+            if (!readsOnly(a.*, found)) break false;
+        } else true,
+        .case_ => |c| for (c.whens) |w| {
+            if (!filterReadsOnly(w.cond, found)) break false;
+            if (w.then) |t| if (!readsOnly(t.*, found)) break false;
+        } else if (c.else_) |x| readsOnly(x.*, found) else true,
+    };
+}
+
+fn filterReadsOnly(f: filter_ast.Filter, found: *?usize) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |c| for (c.children) |child| {
+            if (!filterReadsOnly(child, found)) break false;
+        } else true,
+        .expr => |x| readsOnly(x.left.*, found) and readsOnly(x.right.*, found),
+        .lookup => false,
+        inline else => |leaf| sameColumn(found, leaf.col_idx),
+    };
+}
+
+fn sameColumn(found: *?usize, ci: usize) bool {
+    if (found.*) |first| return first == ci;
+    found.* = ci;
+    return true;
+}
+
 /// The lone column index `x` reads across both sides, if any (excluding CASE).
 pub fn singleCompareCol(x: filter_ast.ExprCompare) ?usize {
     var ref: ?ast.ColRef = null;

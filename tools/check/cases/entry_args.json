@@ -59,6 +59,41 @@
       "id": "entry_args:split-sum-row-overflow",
       "cli": ["query", "--query", "SELECT sum(p + r) AS a FROM '{path}'", "--summary=json"],
       "refuse": {"error": "IntegerOverflowAdd", "diag": "integer overflow in +", "exit": 1}
+    },
+    {
+      "id": "entry_args:case-key",
+      "cli": ["query", "--query", "SELECT CASE WHEN x < 10 THEN 'small' WHEN x < 30 THEN 'mid' ELSE 'big' END AS k, count(*) AS c, sum(y) AS a FROM '{path}' GROUP BY 1 ORDER BY 1", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN x < 10 THEN 'small' WHEN x < 30 THEN 'mid' ELSE 'big' END AS k, count(*) AS c, sum(y) AS a FROM '{path}' GROUP BY 1 ORDER BY 1", "took": ["entry_keys"]}
+    },
+    {
+      "id": "entry_args:case-key-nulls",
+      "cli": ["query", "--query", "SELECT CASE WHEN n < 3 THEN 'a' ELSE 'b' END AS k, count(*) AS c FROM '{path}' GROUP BY 1 ORDER BY 1", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN n < 3 THEN 'a' ELSE 'b' END AS k, count(*) AS c FROM '{path}' GROUP BY 1 ORDER BY 1"}
+    },
+    {
+      "id": "entry_args:case-key-no-else",
+      "cli": ["query", "--query", "SELECT CASE WHEN x < 3 THEN 'a' END AS k, count(*) AS c FROM '{path}' GROUP BY 1 ORDER BY 1 NULLS LAST", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN x < 3 THEN 'a' END AS k, count(*) AS c FROM '{path}' GROUP BY 1 ORDER BY 1 NULLS LAST"}
+    },
+    {
+      "id": "entry_args:case-key-unused-entries-overflow",
+      "cli": ["query", "--query", "SELECT CASE WHEN x > 2 THEN x * 100000000 ELSE 0 END AS k, count(*) AS c FROM '{path}' WHERE x < 20 GROUP BY 1 ORDER BY 1", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT CASE WHEN x > 2 THEN x * 100000000 ELSE 0 END AS k, count(*) AS c FROM '{path}' WHERE x < 20 GROUP BY 1 ORDER BY 1"}
+    },
+    {
+      "id": "entry_args:case-key-used-entry-overflow",
+      "cli": ["query", "--query", "SELECT CASE WHEN x > 2 THEN x * 100000000 ELSE 0 END AS k, count(*) AS c FROM '{path}' GROUP BY 1", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
+    },
+    {
+      "id": "entry_args:case-argument",
+      "cli": ["query", "--query", "SELECT sum(CASE WHEN x < 10 THEN 1 ELSE 0 END) AS a, max(CASE WHEN x < 10 THEN x * 3 ELSE 0 - x END) AS b, min(CASE WHEN s = '7' OR s = '9' THEN 'hit' ELSE 'miss' END) AS c, sum(CASE WHEN x = 0 THEN 0 ELSE 1000 // x END) AS e FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN x < 10 THEN 1 ELSE 0 END) AS a, max(CASE WHEN x < 10 THEN x * 3 ELSE 0 - x END) AS b, min(CASE WHEN s = '7' OR s = '9' THEN 'hit' ELSE 'miss' END) AS c, sum(CASE WHEN x = 0 THEN 0 ELSE 1000 // x END) AS e FROM '{path}'", "took": ["entry_args"]}
+    },
+    {
+      "id": "entry_args:case-argument-two-columns",
+      "cli": ["query", "--query", "SELECT sum(CASE WHEN x < 10 THEN y ELSE 0 END) AS a, sum(CASE WHEN n IS NULL THEN 1 ELSE 0 END) AS b FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN x < 10 THEN y ELSE 0 END) AS a, sum(CASE WHEN n IS NULL THEN 1 ELSE 0 END) AS b FROM '{path}'"}
     }
   ]
 }

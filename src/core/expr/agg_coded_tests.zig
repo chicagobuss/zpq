@@ -1538,8 +1538,8 @@ test "INT96 calendar keys group by dictionary entry, merging the entries of one 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqual(@as(usize, 0), ac.entryKeyRef(Int96Key.trunc).?.col_idx);
-    try testing.expectEqual(@as(usize, 0), ac.entryKeyRef(Int96Key.cast).?.col_idx);
+    try testing.expectEqual(@as(usize, 0), ac.entryKeyColumn(Int96Key.trunc).?);
+    try testing.expectEqual(@as(usize, 0), ac.entryKeyColumn(Int96Key.cast).?);
     // A calendar key is no string rewrite, even under count(*) alone.
     try testing.expect(ac.rewriteSource(Int96Key.calls[1..], &.{Int96Key.trunc}) == null);
 
@@ -1910,14 +1910,14 @@ test "M3 GROUP BY: single-column expressions take entry_keys, preserve colliding
     {
         const args = [_]*expr_ast.Expr{&s_ref};
         const key_lower: expr_ast.Expr = .{ .call = .{ .func = .lower, .args = &args, .result_type = .str, .depth = 2 } };
-        try testing.expectEqual(@as(usize, 0), ac.entryKeyRef(key_lower).?.col_idx);
+        try testing.expectEqual(@as(usize, 0), ac.entryKeyColumn(key_lower).?);
 
-        // regexp_replace must NOT be taken by entryKeyRef (keeps its dedicated rewrite path).
+        // regexp_replace must NOT be taken by entryKeyColumn (keeps its dedicated rewrite path).
         var pat: expr_ast.Expr = .{ .literal = .{ .str = "a" } };
         var rep: expr_ast.Expr = .{ .literal = .{ .str = "b" } };
         const rr_args = [_]*expr_ast.Expr{ &s_ref, &pat, &rep };
         const key_rr: expr_ast.Expr = .{ .call = .{ .func = .regexp_replace, .args = &rr_args, .result_type = .str, .depth = 2 } };
-        try testing.expect(ac.entryKeyRef(key_rr) == null);
+        try testing.expect(ac.entryKeyColumn(key_rr) == null);
 
         // Row 0: 'alpha' (code 2, 1e16), Row 1: 'Beta' (code 1, 2.5), Row 2: 'Alpha' (code 0, 1.0),
         // Row 3: NULL (def 0, 9.0), Row 4: 'alpha' (code 2, -1e16), Row 5: 'Alpha' (code 0, 1.0).

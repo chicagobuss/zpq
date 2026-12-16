@@ -64,8 +64,7 @@ fn entrySource(call: AggCall, batch: *const filter_eval.Batch, lookup: []const ?
     if (call.func.extended() or call.arg2 != null) return null;
     const arg = call.arg orelse return null;
     if (arg == .col_ref or arg.typeOf() == .dec) return null;
-    const source = plan_facts.singleColRef(arg) orelse return null;
-    return fewEntries(batch, lookup, source.col_idx, selected);
+    return fewEntries(batch, lookup, plan_facts.soleColumn(arg) orelse return null, selected);
 }
 
 /// The two dictionary columns of `sum(a + b)` or `sum(a - b)` over integers without NULLs.
@@ -156,8 +155,7 @@ fn entryValues(ra: std.mem.Allocator, col: Column, arg: expr_ast.Expr, lookup_le
     const has_nulls = columnHasNulls(col);
     const cols = [_]Column{if (has_nulls) try col.dictColumnWithNull(ra) else col.dictColumn()};
     const entries: filter_eval.Batch = .{ .cols = &cols, .num_rows = n + @intFromBool(has_nulls) };
-    const source = plan_facts.singleColRef(arg).?;
-    const lookup = try filter_eval.singleLookup(ra, lookup_len, source.col_idx);
+    const lookup = try filter_eval.singleLookup(ra, lookup_len, plan_facts.soleColumn(arg).?);
     const out = expr_eval.evalExpr(ra, &entries, lookup, arg) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -689,17 +687,16 @@ pub fn groupedCoded(
 /// A key expression evaluated over its source column's dictionary, by code. Other expressions keep the row path.
 pub fn codedKeyRef(key: expr_ast.Expr) ?expr_ast.ColRef {
     if (key == .col_ref) return key.col_ref;
-    if (entryKeyRef(key)) |source| return source;
-    if (key != .call or key.call.func != .regexp_replace) return null;
+    if (key != .call or key.call.func != .regexp_replace) return plan_facts.singleColRef(key);
     const arg = key.call.args[0].*;
     return if (arg == .col_ref and arg.col_ref.expr_type == .str) arg.col_ref else null;
 }
 
-/// Any single-column key expression (excluding bare column refs and regexp_replace's dedicated rewrite path):
-/// evaluated once per dictionary entry, with colliding entries renumbered to share a group code.
-pub fn entryKeyRef(key: expr_ast.Expr) ?expr_ast.ColRef {
+/// The column of a key evaluated once per dictionary entry, with colliding entries renumbered to share a group code:
+/// any expression over one column, CASE included. Bare columns and regexp_replace's rewrite have their own paths.
+pub fn entryKeyColumn(key: expr_ast.Expr) ?usize {
     if (key == .col_ref or (key == .call and key.call.func == .regexp_replace)) return null;
-    return plan_facts.singleColRef(key);
+    return plan_facts.soleColumn(key);
 }
 
 /// A single dictionary supplies all keys and values. Weighted folds are exact for counts, byte lengths and
@@ -780,7 +777,7 @@ pub fn groupedCodedWithContext(
 ) !bool {
     if (!try groupedCodedFold(ra, gpa, calls, keys, table, pos_base, batch, lookup, sel, budget, region, ctx)) return false;
     path_registry.note(.coded_group_by);
-    for (keys) |k| if (entryKeyRef(k) != null) path_registry.note(.entry_keys);
+    for (keys) |k| if (entryKeyColumn(k) != null) path_registry.note(.entry_keys);
     return true;
 }
 
@@ -815,11 +812,12 @@ fn groupedCodedFold(
     const strides = try ra.alloc(usize, keys.len);
     var space: usize = 1;
     for (keys, 0..) |k, i| {
-        const source = codedKeyRef(k) orelse return false;
-        const pos = lookup[source.col_idx] orelse return false;
+        const entry_column = entryKeyColumn(k);
+        const source = entry_column orelse (codedKeyRef(k) orelse return false).col_idx;
+        const pos = lookup[source] orelse return false;
         if (batch.cols[pos].codes() == null) return false;
         entry_kd[i] = null;
-        const col = if (entryKeyRef(k) != null) entry: {
+        const col = if (entry_column != null) entry: {
             const e = (try entryKeyCodes(ra, batch.cols[pos], k, source, lookup.len)) orelse return false;
             entry_kd[i] = e.keys;
             break :entry e.col;
@@ -1012,7 +1010,7 @@ fn groupedHist(
 
 /// The dictionary of a key column as a group-key column: entries 0..n-1, then a null at n.
 pub fn keyDictColumn(ra: std.mem.Allocator, col: Column, c: expr_ast.ColRef, lookup_len: usize) !Column {
-    return dictKeyExpr(ra, col, .{ .col_ref = c }, c, lookup_len);
+    return dictKeyExpr(ra, col, .{ .col_ref = c }, c.col_idx, lookup_len);
 }
 
 /// An entry key's column with its codes renumbered so entries of one key value share a code, which keeps one code
@@ -1024,10 +1022,10 @@ fn entryKeyCodes(
     ra: std.mem.Allocator,
     col: Column,
     key: expr_ast.Expr,
-    c: expr_ast.ColRef,
+    ci: usize,
     lookup_len: usize,
 ) !?struct { col: Column, keys: Column } {
-    const keyed = dictKeyExpr(ra, col, key, c, lookup_len) catch |err| switch (err) {
+    const keyed = dictKeyExpr(ra, col, key, ci, lookup_len) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
@@ -1102,11 +1100,11 @@ fn entryKeyCodes(
     };
 }
 
-/// `e`, a key over column `c` alone, evaluated once per entry of `col`'s dictionary plus a trailing null entry.
-fn dictKeyExpr(ra: std.mem.Allocator, col: Column, e: expr_ast.Expr, c: expr_ast.ColRef, lookup_len: usize) !Column {
+/// `e`, a key over column `ci` alone, evaluated once per entry of `col`'s dictionary plus a trailing null entry.
+fn dictKeyExpr(ra: std.mem.Allocator, col: Column, e: expr_ast.Expr, ci: usize, lookup_len: usize) !Column {
     const cols = [_]Column{try col.dictColumnWithNull(ra)};
     const fake: filter_eval.Batch = .{ .cols = &cols, .num_rows = col.dictLen() + 1 };
-    return expr_eval.evalGroupKeyExpr(ra, &fake, try filter_eval.singleLookup(ra, lookup_len, c.col_idx), e);
+    return expr_eval.evalGroupKeyExpr(ra, &fake, try filter_eval.singleLookup(ra, lookup_len, ci), e);
 }
 
 /// `agg.serializeRowKey` with each key column at its own row.

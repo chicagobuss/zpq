@@ -183,7 +183,12 @@ pub const ReadStart = struct {
 pub const GroupSink = struct {
     ctx: *anyopaque,
     /// Whether it takes groups of these columns, and which of them it reads. Asked before anything is read.
-    takes: *const fn (ctx: *anyopaque, names: []const []const u8, types: []const GroupColType) ?[]const usize,
+    takes: *const fn (
+        ctx: *anyopaque,
+        outputs: []const BoundOutputColumn,
+        types: []const GroupColType,
+        n_keys: usize,
+    ) ?[]const usize,
     /// Starts with no groups, whatever an attempt that stopped had handed over, and draws on `ledger`.
     begin: *const fn (ctx: *anyopaque, ledger: *expr_agg.SharedBudget, workers: usize) anyerror!void,
     /// Some groups: the columns `takes` named, in its order. They last until this returns.

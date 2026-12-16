@@ -372,7 +372,12 @@ test "the reason of an attempt is a decline whichever worker met it, and never h
 
 /// A `GroupSink` that no scan here reaches.
 const Unused = struct {
-    fn takes(_: *anyopaque, _: []const []const u8, _: []const scan_types.GroupColType) ?[]const usize {
+    fn takes(
+        _: *anyopaque,
+        _: []const scan_types.BoundOutputColumn,
+        _: []const scan_types.GroupColType,
+        _: usize,
+    ) ?[]const usize {
         return null;
     }
     fn begin(_: *anyopaque, _: *expr_agg.SharedBudget, _: usize) anyerror!void {}

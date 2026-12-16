@@ -66,11 +66,16 @@ pub const Pipe = struct {
         return .{ .ctx = p, .takes = takes, .begin = begin, .consume = consume, .finish = finish, .reset = reset };
     }
 
-    fn takes(ctx: *anyopaque, names: []const []const u8, cols: []const GroupColType) ?[]const usize {
+    fn takes(
+        ctx: *anyopaque,
+        outputs: []const scan.scan_types.BoundOutputColumn,
+        cols: []const GroupColType,
+        n_keys: usize,
+    ) ?[]const usize {
         const p: *Pipe = @ptrCast(@alignCast(ctx));
         reset(p);
         _ = p.arena.reset(.retain_capacity);
-        p.reader = Reader.init(p.arena.allocator(), p.*, names, cols) catch return null;
+        p.reader = Reader.init(p.arena.allocator(), p.*, outputs, cols, n_keys) catch return null;
         return (p.reader orelse return null).reads;
     }
 
@@ -151,6 +156,25 @@ pub const Pipe = struct {
     }
 };
 
+/// True when `outer_keys` covers every inner group key directly, keeping group cardinality near the inner scan.
+fn outerCoversInnerKeys(
+    outer_keys: []const expr_ast.Expr,
+    inner_outputs: []const scan.scan_types.BoundOutputColumn,
+    n_inner_keys: usize,
+) bool {
+    if (n_inner_keys == 0 or outer_keys.len < n_inner_keys) return false;
+    for (0..n_inner_keys) |ki| {
+        const covered = for (outer_keys) |ok| {
+            if (ok == .col_ref) {
+                const out = inner_outputs[ok.col_ref.col_idx];
+                if (out.derived == null and out.source == .key and out.source.key == ki) break true;
+            }
+        } else false;
+        if (!covered) return false;
+    }
+    return true;
+}
+
 /// Outer GROUP BY keys supported by the pipe: integer, date, or DECIMAL inner group keys / aggregate results.
 fn isSupportedGroupKey(k: expr_ast.Expr, elem: schema.SchemaElement, col: GroupColType) bool {
     if (k != .col_ref) return false;
@@ -197,7 +221,13 @@ const Reader = struct {
 
     /// Null where the order groups come in could show in the answer, or the query does more than aggregate them. An
     /// error is the query's own, which it reports when it runs.
-    fn init(a: std.mem.Allocator, p: Pipe, names: []const []const u8, cols: []const GroupColType) !?Reader {
+    fn init(
+        a: std.mem.Allocator,
+        p: Pipe,
+        outputs: []const scan.scan_types.BoundOutputColumn,
+        cols: []const GroupColType,
+        n_inner_keys: usize,
+    ) !?Reader {
         const pq = try sql_parser.parseSqlPlanWith(a, p.sql, p.admit);
         const query = pq.syntax orelse return null;
         if (query.join != null or !query.aggregate) return null;
@@ -222,8 +252,8 @@ const Reader = struct {
             ),
             .avg, .avg_dec => unreachable,
         };
-        const own = try a.alloc([]const u8, names.len);
-        for (names, own) |from, *to| to.* = try a.dupe(u8, from);
+        const own = try a.alloc([]const u8, outputs.len);
+        for (outputs, own) |from, *to| to.* = try a.dupe(u8, from.name);
         const outs = try write.typedColumns(a, own, cols, .{ .rows = 0, .columns = none });
         const elems = try a.alloc(schema.SchemaElement, cols.len);
         for (outs.items, elems) |out, *e| e.* = consumer.aggLeafElem(out);
@@ -254,6 +284,7 @@ const Reader = struct {
             for (keys) |k| if (k != .col_ref or
                 !isSupportedGroupKey(k, elems[k.col_ref.col_idx], cols[k.col_ref.col_idx]))
                 return null;
+            if (outerCoversInnerKeys(keys, outputs, n_inner_keys)) return null;
             const group_outs = q.outputs orelse return null;
             for (group_outs) |out| if (out.derived != null) return null;
         }
@@ -690,6 +721,15 @@ test "outer GROUP BY reads the groups of its stage as they finish" {
             .outer_having = " HAVING count(*) > 999999",
             .order_by = " ORDER BY c",
         },
+        // Hidden group key in outer HAVING and ORDER BY must not change the group count or skip the pipe.
+        .{
+            .select = "count(*) AS n",
+            .group_by = "c",
+            .outer_having = " HAVING c > 1",
+            .order_by = " ORDER BY c",
+        },
+        // Outer keys covering every inner key keep today's route before the scan starts.
+        .{ .select = "k, count(*) AS n", .group_by = "k", .order_by = " ORDER BY k LIMIT 5", .piped = false },
         // Bare LIMIT without ORDER BY keeps today's route; LIMIT 0 stays piped.
         .{ .select = "c, count(*) AS n", .group_by = "c", .order_by = " LIMIT 2", .piped = false },
         .{ .select = "c, count(*) AS n", .group_by = "c", .order_by = " LIMIT 0", .piped = true },

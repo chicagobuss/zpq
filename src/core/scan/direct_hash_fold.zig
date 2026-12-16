@@ -2968,9 +2968,11 @@ const Drain = struct {
     fn init(scratch: Allocator, args: MultiAggArgs, layout: *const Layout, outputs: []const BoundOutputColumn, cols: []const GroupColType) !?Drain {
         const to = args.group_sink orelse return null;
         if (layout.keep_limit != null or !types.allRescannable(args.inputs)) return null;
-        const names = try scratch.alloc([]const u8, outputs.len);
-        for (outputs, names) |out, *name| name.* = out.name;
-        const reads = to.takes(to.ctx, names, cols) orelse return null;
+        const n_keys: usize = switch (layout.keys) {
+            .each, .pair_i32 => |ks| ks.len,
+            .str => 1,
+        };
+        const reads = to.takes(to.ctx, outputs, cols, n_keys) orelse return null;
         const read_types = try scratch.alloc(GroupColType, reads.len);
         for (reads, read_types) |ci, *ty| ty.* = cols[ci];
         return .{ .to = to, .reads = reads, .types = read_types };

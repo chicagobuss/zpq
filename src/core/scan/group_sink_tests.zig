@@ -44,8 +44,13 @@ const Recorder = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn takes(ctx: *anyopaque, names: []const []const u8, _: []const scan_types.GroupColType) ?[]const usize {
-        std.debug.assert(std.mem.eql(u8, names[0], "k") and std.mem.eql(u8, names[1], "s"));
+    fn takes(
+        ctx: *anyopaque,
+        outputs: []const scan_types.BoundOutputColumn,
+        _: []const scan_types.GroupColType,
+        _: usize,
+    ) ?[]const usize {
+        std.debug.assert(std.mem.eql(u8, outputs[0].name, "k") and std.mem.eql(u8, outputs[1].name, "s"));
         return if (of(ctx).takes_them) &.{ 1, 0 } else null;
     }
 

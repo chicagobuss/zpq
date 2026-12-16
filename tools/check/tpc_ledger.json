@@ -704,9 +704,10 @@
       "n": 31,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (ws1_web_sales): that needs rows grouped by a float's exact bits. Ag",
-      "j16": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (ws1_web_sales): that needs rows grouped by a float's exact bits. Ag",
-      "mem": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (ws1_web_sales): that needs rows grouped by a float's exact bits. Ag"
+      "j1": "answered",
+      "rows": 3,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -789,9 +790,10 @@
       "n": 39,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (mean): that needs rows grouped by a float's exact bits. Aggregate i",
-      "j16": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (mean): that needs rows grouped by a float's exact bits. Aggregate i",
-      "mem": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (mean): that needs rows grouped by a float's exact bits. Aggregate i"
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1254,10 +1256,11 @@
       "n": 79,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:JoinRowsShape",
-      "j16": "refused:JoinRowsShape",
-      "mem": "refused:JoinRowsShape",
-      "order": "refused:JoinRowsShape"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:the rows of a join name their columns: SELECT * is not supported in this one, and an expression needs AS"
     },
     {
       "suite": "ds",
@@ -1291,10 +1294,30 @@
       "suite": "ds",
       "n": 83,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (sr_item_qty): that needs rows grouped by a float's exact bits. Aggr",
-      "j16": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (sr_item_qty): that needs rows grouped by a float's exact bits. Aggr",
-      "mem": "refused:the rows of a join do not show a FLOAT or DOUBLE column in this release (sr_item_qty): that needs rows grouped by a float's exact bits. Aggr"
+      "accept": [
+        {
+          "column": "sr_item_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "cr_item_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "wr_item_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1439,7 +1462,7 @@
       "rows": 1,
       "j16": "answered",
       "mem": "answered",
-      "order": "refused:JoinRowsShape"
+      "order": "refused:the rows of a join name their columns: SELECT * is not supported in this one, and an expression needs AS"
     },
     {
       "suite": "ds",

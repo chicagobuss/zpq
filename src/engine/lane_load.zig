@@ -149,7 +149,20 @@ pub const Sink = struct {
     defs: ?[]u32,
     has_nulls: *std.atomic.Value(bool),
     kind: ?decimal_mod.Kind,
+    /// Bytes of each value of a fixed-length column that is no DECIMAL: its pages don't say.
+    width: usize = 0,
 };
+
+/// A FIXED_LEN_BYTE_ARRAY column whose values are the bytes it stores: no DECIMAL and no FLOAT16.
+pub fn fixedBytes(elem: schema.SchemaElement) bool {
+    return elem.type == .FIXED_LEN_BYTE_ARRAY and (elem.type_length orelse 0) > 0 and
+        decimal_mod.kindFromSchema(&elem) == null and !schema.isFloat16(elem);
+}
+
+/// `Sink.width` for `elem`.
+pub fn widthOf(elem: schema.SchemaElement) usize {
+    return if (fixedBytes(elem)) @intCast(elem.type_length.?) else 0;
+}
 
 /// Decodes one row group's chunk of a column into `sink` at `row_start`. A text chunk is left in `job.text`.
 /// `bad_len` is the error for a chunk that decodes to the wrong number of values.
@@ -177,7 +190,10 @@ pub fn decodeChunk(
             sc.* = .{ .child = gpa, .budget = budget };
             var sa = std.heap.ArenaAllocator.init(sc.allocator());
             errdefer sa.deinit();
-            const got = try consumer_column.decodeColumnTWithOptions([]const u8, sa.allocator(), chunk, cm.codec, levels, n, opts);
+            const got = if (cm.type == .FIXED_LEN_BYTE_ARRAY)
+                try consumer_column.decodeFlbaColumnWithOptions(sa.allocator(), chunk, cm.codec, levels, n, sink.width, opts)
+            else
+                try consumer_column.decodeColumnTWithOptions([]const u8, sa.allocator(), chunk, cm.codec, levels, n, opts);
             if (got.values.len != n) return bad_len;
             recordLevels(sink, got.def_levels, @intCast(levels.max_def), row_start, n);
             job.text = .{ .values = got.values, .arena = sa, .charged = sc };

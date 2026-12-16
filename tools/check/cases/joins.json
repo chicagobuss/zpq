@@ -6160,88 +6160,32 @@
    }
   },
   {
-   "id": "join:rows:refuse-double",
+   "id": "join:rows:double",
    "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.id, f.amt FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk ORDER BY f.id LIMIT 3"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (amt)"
-   }
+   "cli": ["query", "--query", "SELECT f.id, f.amt FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk ORDER BY f.id LIMIT 3"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.id, f.amt FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk ORDER BY f.id LIMIT 3"}
   },
   {
-   "id": "join:rows:refuse-double-order-only",
+   "id": "join:rows:double-order-only",
    "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.id FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk ORDER BY f.amt LIMIT 3"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (amt)"
-   }
+   "cli": ["query", "--query", "SELECT f.id FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk ORDER BY f.amt LIMIT 3"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.id FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk ORDER BY f.amt LIMIT 3"}
   },
   {
-   "id": "join:rows:refuse-star",
+   "id": "join:rows:star",
    "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT * FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 2",
-    "diag": "the rows of a join name their columns"
-   }
+   "cli": ["query", "--query", "SELECT * FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk", "-o", "{out}"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "written_sql", "sql": "SELECT * FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk"}
   },
   {
-   "id": "join:rows:refuse-unaliased-expression",
+   "id": "join:rows:unaliased-expression",
    "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.id + 1 FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 2",
-    "diag": "the rows of a join name their columns"
-   }
+   "cli": ["query", "--query", "SELECT f.id + 1 FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk", "-o", "{out}"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "written_sql", "sql": "SELECT f.id + 1 FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk"}
   },
   {
    "id": "join:rows:past-the-ledger",

@@ -1470,7 +1470,7 @@ test "join_stage spills at tight budget regardless of worker count for in-memory
     try expectMemTablesEqual(store.get("m1").?, store.get("m16").?);
 }
 
-test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when read" {
+test "join_stage reads a FIXED_LEN_BYTE_ARRAY column by its length and refuses INT96 and FLOAT16" {
     const t = std.testing;
     const gpa = t.allocator;
     var tmp = test_scratch.tmpDir(.{});
@@ -1482,10 +1482,10 @@ test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when
         error.UnsupportedColumnType,
         join_input.validateReadableColumn(testElem("i96", .INT96, false, null), null),
     );
-    try t.expectError(
-        error.UnsupportedColumnType,
-        join_input.validateReadableColumn(flba_elem, null),
-    );
+    try join_input.validateReadableColumn(flba_elem, null);
+    flba_elem.type_length = 2;
+    flba_elem.logical_type = .{ .FLOAT16 = .{} };
+    try t.expectError(error.UnsupportedColumnType, join_input.validateReadableColumn(flba_elem, null));
     try join_input.validateReadableColumn(
         testDecElem("dec", 38, 2),
         .{ .precision = 38, .scale = 2 },
@@ -1541,14 +1541,16 @@ test "join_stage refuses non-decimal FIXED_LEN_BYTE_ARRAY and INT96 columns when
     defer build_file.deinit();
 
     var budget: core_memory.SharedBudget = .{ .limit = 16 << 20 };
-    // Reading the unannotated 8-byte FLBA output column must fail cleanly instead of decoding corrupt bytes.
-    try t.expectError(error.UnsupportedColumnType, run(gpa, t.io, &budget, .{
+    // Each value starts like a BYTE_ARRAY's length, and is eight bytes all the same.
+    const read = try run(gpa, t.io, &budget, .{
         .probe = .{ .parquet = &probe_file },
         .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
         .outputs = &.{ .{ .side = 0, .col = 1, .name = "fb" }, .{ .side = 1, .col = 1, .name = "bv" } },
-    }));
+    });
+    defer read.deinit(gpa);
+    try t.expectEqualStrings("\x04\x00\x00\x000000", read.mem.cols[0].string.values[0]);
+    try t.expectEqual(8, read.mem.elems[0].type_length);
 
-    // Unreferenced FLBA columns in the same file do not block reading other columns.
     const ok = try run(gpa, t.io, &budget, .{
         .probe = .{ .parquet = &probe_file },
         .steps = &.{.{ .build = .{ .parquet = &build_file }, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},

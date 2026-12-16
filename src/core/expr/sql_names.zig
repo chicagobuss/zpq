@@ -21,6 +21,15 @@ const Work = union(enum) {
 /// over a stack of work, so a name's length never nests the stack: the limit on how deep a printed expression may
 /// sit (`limits.name_print_depth`) is DuckDB's habit of not naming what it nests so far, not ours.
 pub fn of(allocator: std.mem.Allocator, node: *const c.LpNode) Error![]u8 {
+    return named(allocator, node, false);
+}
+
+/// `of` for an item of a join, which may read its columns by their tables: `(a.price + 1)`.
+pub fn ofJoin(allocator: std.mem.Allocator, node: *const c.LpNode) Error![]u8 {
+    return named(allocator, node, true);
+}
+
+fn named(allocator: std.mem.Allocator, node: *const c.LpNode, tables: bool) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var work: std.ArrayList(Work) = .empty;
@@ -28,7 +37,7 @@ pub fn of(allocator: std.mem.Allocator, node: *const c.LpNode) Error![]u8 {
     try work.append(allocator, .{ .node = .{ .node = node, .depth = 0 } });
     while (work.pop()) |item| switch (item) {
         .text => |text| try out.appendSlice(allocator, text),
-        .node => |n| try print(allocator, &out, &work, n.node, n.depth),
+        .node => |n| try print(allocator, &out, &work, n.node, n.depth, tables),
     };
     return out.toOwnedSlice(allocator);
 }
@@ -50,6 +59,7 @@ fn print(
     work: *std.ArrayList(Work),
     node: *const c.LpNode,
     depth: u32,
+    tables: bool,
 ) Error!void {
     if (depth > max_depth) return error.Unnameable;
     switch (node.kind) {
@@ -58,8 +68,12 @@ fn print(
         },
         c.LP_EXPR_COLUMN_REF => {
             const ref = node.u.column_ref;
-            // A qualified name is a path DuckDB prints another way.
-            if (ref.schema != null or ref.table != null) return error.Unnameable;
+            // Only a join's items keep the qualifiers they were written with.
+            if (ref.schema != null or (ref.table != null and !tables)) return error.Unnameable;
+            if (ref.table) |table| {
+                try writeName(allocator, out, std.mem.span(table));
+                try out.append(allocator, '.');
+            }
             const name = std.mem.span(ref.column orelse return error.Unnameable);
             if (std.mem.indexOfScalar(u8, name, '.') != null) return error.Unnameable;
             try writeName(allocator, out, name);

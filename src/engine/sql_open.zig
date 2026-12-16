@@ -52,6 +52,8 @@ pub const Open = struct {
     staged: ?Staged = null,
     /// 0: as many as the machine has.
     threads: usize = 0,
+    /// Another query of the same text reads what this one writes.
+    stage: bool = false,
     /// The plan is wanted, not the answer. It reads every table from a file.
     explain: bool = false,
 
@@ -118,6 +120,8 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
             // The hash join compares more pairs of key types. Which of the two errors a pair gets depends on the table
             // the lookup builds, so both go on.
             error.JoinKeyType, error.JoinKeyTypeMismatch => break err,
+            // A FLOAT or DOUBLE among a join's rows, `SELECT *`, and types no build carries.
+            error.JoinRowsFloat, error.JoinRowsShape, error.JoinPayloadType => break err,
             // The hash join keeps in files what doesn't fit. How much the lookup needs, and so which of its refusals
             // comes first, depends on the thread count; left to stand, these would hide a repeated key at some.
             error.JoinBuildExceedsBudget, error.JoinRowsExceedBudget => break err,
@@ -135,9 +139,10 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     // The lookup refuses the join, so the hash join runs it. What that refuses too keeps the lookup's own words.
     const said = diag.*;
     diag.* = .{};
+    const own_words = refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch;
     const opened = sql_join_run.open(open, &memo) catch |err| switch (err) {
         // A table whose files share no type for the key: the lookup named the column.
-        error.SchemaMismatch => if (refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch) null else return err,
+        error.SchemaMismatch, error.JoinKeyType, error.JoinIntervalUse, error.JoinBytesUse => if (own_words) null else return err,
         else => return err,
     };
     const joined = opened orelse {
@@ -145,7 +150,12 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
         return refused;
     };
     defer joined.deinit();
-    return exec(caller, joined.bound);
+    return exec(caller, joined.bound) catch |err| {
+        // Files that widen the key to a type that is none: aggregates find out as they start the join.
+        if (err != error.JoinKeyType or !own_words) return err;
+        diag.* = said;
+        return refused;
+    };
 }
 
 fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {

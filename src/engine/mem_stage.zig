@@ -435,6 +435,7 @@ pub const Capture = struct {
                 const phys = elem.type orelse return false;
                 switch (phys) {
                     .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
+                    .FIXED_LEN_BYTE_ARRAY => if (!lane_load.fixedBytes(elem)) return false,
                     else => return false,
                 }
             }
@@ -839,6 +840,7 @@ pub fn tryLoadSimpleSelect(
             const phys = elem.type orelse return false;
             switch (phys) {
                 .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
+                .FIXED_LEN_BYTE_ARRAY => if (!lane_load.fixedBytes(elem)) return false,
                 else => return false,
             }
             leaf_decs[i] = null;
@@ -859,14 +861,14 @@ pub fn tryLoadSimpleSelect(
             const nr: usize = @intCast(rg.num_rows);
             try rg_spans.append(arena, .{ .file = fi, .rg = ri, .row_start = total_rows, .num_rows = nr });
             total_rows = std.math.add(usize, total_rows, nr) catch return false;
-            for (leaf_cis, leaf_elems, leaf_decs, leaf_kinds) |ci, elem, dec, dk| {
+            for (leaf_cis, leaf_elems, leaf_kinds) |ci, elem, dk| {
                 const cm = rg.columns.items[ci].meta_data orelse return false;
                 if (cm.total_uncompressed_size < 0) return false;
                 const uncomp: usize = @intCast(cm.total_uncompressed_size);
                 const lane: LaneTag = if (dk != null) .i128 else lane_load.laneOf(elem.type.?);
                 const nullable = (elem.repetition_type orelse .REQUIRED) != .REQUIRED;
                 max_chunk_bytes = @max(max_chunk_bytes, lane_load.chunkScratchBytes(nr, uncomp, lane, nullable));
-                if (elem.type == .BYTE_ARRAY and dec == null) est_bytes +|= uncomp;
+                if (lane == .string) est_bytes +|= uncomp;
             }
         }
     }
@@ -876,7 +878,7 @@ pub fn tryLoadSimpleSelect(
             .BOOLEAN => 1,
             .INT32, .FLOAT => 4,
             .INT64, .DOUBLE => 8,
-            .BYTE_ARRAY => 16,
+            .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => 16,
             else => 8,
         };
         est_bytes +|= total_rows *| w;
@@ -945,6 +947,7 @@ pub fn tryLoadSimpleSelect(
             rg_spans: []const RgSpan,
             leaf_cis: []const usize,
             leaf_kinds: []const ?decimal_mod.Kind,
+            leaf_elems: []const schema.SchemaElement,
             cols: []Column,
             col_defs: []const ?[]u32,
             col_has_nulls: []std.atomic.Value(bool),
@@ -977,7 +980,7 @@ pub fn tryLoadSimpleSelect(
                         job.err = e;
                         continue;
                     };
-                    const sink: lane_load.Sink = .{ .col = w.cols[oi], .defs = w.col_defs[oi], .has_nulls = &w.col_has_nulls[oi], .kind = w.leaf_kinds[oi] };
+                    const sink: lane_load.Sink = .{ .col = w.cols[oi], .defs = w.col_defs[oi], .has_nulls = &w.col_has_nulls[oi], .kind = w.leaf_kinds[oi], .width = lane_load.widthOf(w.leaf_elems[oi]) };
                     const opts = column_mod.chunkOptions(.{ .fast_levels = w.fast_levels }, meta, cm);
                     lane_load.decodeChunk(w.gpa, w.budget, &scratch_arena, w.reset_mode, sink, job, chunk, cm, meta.storedLevels(cm.path_in_schema.items), opts, span.row_start, span.num_rows, error.MemTableUnsupported) catch |e| {
                         job.err = e;
@@ -997,6 +1000,7 @@ pub fn tryLoadSimpleSelect(
                 .rg_spans = rg_spans.items,
                 .leaf_cis = leaf_cis,
                 .leaf_kinds = leaf_kinds,
+                .leaf_elems = leaf_elems,
                 .cols = tbl.cols,
                 .col_defs = col_defs,
                 .col_has_nulls = col_has_nulls,

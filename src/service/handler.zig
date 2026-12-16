@@ -667,6 +667,7 @@ const SqlStages = struct {
             // A stage's file and the response are built anew by each attempt; an embedder's sink has taken what it got.
             .output = if (run.out == null and self.options.columnar_sink != null) .shared else .own,
             .threads = self.options.parallelism,
+            .stage = run.out != null,
         }, query, executeBound);
     }
 
@@ -2266,7 +2267,7 @@ test "regression: an SQL request whose rows are a join's or an IN (SELECT ...)'s
     const star = "{\"sql\":\"SELECT * FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3)\"}";
     const refused = try handle(std.testing.io, a, .empty, star, &pool, null);
     defer a.free(refused);
-    try std.testing.expect(std.mem.indexOf(u8, refused, "JoinRowsShape") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "the rows of a join name their columns") != null);
     const counted = "{\"sql\":\"SELECT count(*) AS n FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3)\"}";
     const answer = try handle(std.testing.io, a, .empty, counted, &pool, null);
     defer a.free(answer);

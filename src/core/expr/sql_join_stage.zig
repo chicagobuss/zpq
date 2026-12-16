@@ -8,6 +8,9 @@ const sql_parser = @import("sql_parser.zig");
 const syntax = @import("syntax.zig");
 const literals = @import("sql_literals.zig");
 const sql_columns = @import("sql_columns.zig");
+const sql_names = @import("sql_names.zig");
+const schema = @import("../schema.zig");
+const decimal = @import("../parquet/decimal.zig");
 const hash_join = @import("../join/hash_join.zig");
 const span = join.span;
 
@@ -95,6 +98,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     const p = try join.parse(sql);
     defer p.deinit();
     try join.refuseNested(p.root);
+    const using = try usingKey(p.root);
     if (try join.count(p.root, isSelect) > 1) return error.UnsupportedJoin;
     try join.lowerUsing(a, p.root, t);
     const sel = &p.root.u.select;
@@ -111,10 +115,15 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     const aliases = try a.alloc([]const u8, n);
     const all = try a.alloc(usize, n);
     for (nodes.items, aliases, all, 0..) |node, *al, *slot, i| {
-        al.* = try a.dupe(u8, join.fromTable(node).?.name());
+        // `Sides.at` knows a reference written here by this very string.
+        const from_table = join.fromTable(node).?;
+        al.* = from_table.alias orelse try a.dupeSentinel(u8, from_table.name(), 0);
         slot.* = i;
     }
     const sides: join.Sides = .{ .t = t, .tables = all, .aliases = aliases };
+    try expandStars(a, sel, sides, using);
+    try nameItems(a, sel, sql_parser.selectAsWritten(sql, markers));
+    try refuseMisuse(a, p.root, conjuncts.items, sides);
     if (try join.hoistOrs(a, p, sides, conjuncts.items)) |rewritten| conjuncts = rewritten;
 
     var cols: Columns = .{ .a = a, .sql = sql, .sides = sides, .of = try a.alloc(std.ArrayList([]const u8), n) };
@@ -153,7 +162,6 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
         const rc = sel.result_columns.items[i];
         if (rc.*.kind != c.LP_RESULT_COLUMN or rc.*.u.result_column.expr == null) return error.UnsupportedJoin;
         const e = rc.*.u.result_column.expr;
-        if (e.*.kind == c.LP_EXPR_STAR) return error.UnsupportedJoin;
         const bare = rc.*.u.result_column.alias == null and e.*.kind == c.LP_EXPR_COLUMN_REF;
         nm.* = if (bare) try a.dupeSentinel(u8, span(e.*.u.column_ref.column), 0) else null;
     }
@@ -199,6 +207,250 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     };
 }
 
+/// Refuses what the reader would answer from a UUID's, a fixed-length binary's or an INTERVAL's stored bytes and SQL
+/// wouldn't (`join.Carried`).
+fn refuseMisuse(a: std.mem.Allocator, root: *c.LpNode, conditions: []const *c.LpNode, sides: join.Sides) !void {
+    const carried = sides.t.carried orelse return;
+    if (c.lp_fix_parents(root) != 0) return error.OutOfMemory;
+    const kinds: Kinds = .{ .a = a, .sides = sides, .items = root.u.select.result_columns, .carried = carried };
+    for (try join.columnRefs(root, a)) |ref| try kinds.check(ref);
+    // `columnRefs` leaves out a term that only names a select item.
+    const sel = &root.u.select;
+    for (nodesOf(sel.order_by)) |term| try kinds.checkTerm(term.*.u.order_term.expr);
+    for (nodesOf(sel.group_by)) |key| try kinds.checkTerm(key);
+    // An item is a key of every grouping that shows it, `GROUP BY ALL` included.
+    if (sel.distinct != 0 or sel.group_by.count != 0) for (kinds.list()) |rc| try kinds.grouped(rc);
+    for (conditions) |node| {
+        // A USING's equality is in no tree yet.
+        if (c.lp_fix_parents(node) != 0) return error.OutOfMemory;
+        for (try join.columnRefs(node, a)) |ref| try kinds.check(ref);
+    }
+}
+
+/// The parser gives an empty list no items to point at.
+fn nodesOf(list: anytype) []const [*c]c.LpNode {
+    return if (list.count == 0) &.{} else list.items[0..@intCast(list.count)];
+}
+
+const Kinds = struct {
+    a: std.mem.Allocator,
+    sides: join.Sides,
+    items: @FieldType(@FieldType(@FieldType(c.LpNode, "u"), "select"), "result_columns"),
+    carried: *const fn (ctx: *const anyopaque, table: usize, name: []const u8) join.Carried,
+
+    fn list(k: Kinds) []const [*c]c.LpNode {
+        return nodesOf(k.items);
+    }
+
+    fn refuse(k: Kinds, kind: join.Carried, name: []const u8) error{ JoinIntervalUse, JoinBytesUse, OutOfMemory } {
+        if (k.sides.t.misused) |to| to.* = try k.a.dupe(u8, name);
+        return if (kind == .interval) error.JoinIntervalUse else error.JoinBytesUse;
+    }
+
+    /// What a table's column holds. Names that are no one table's are the plan's to refuse.
+    fn column(k: Kinds, ref: *c.LpNode) join.Carried {
+        const table = (k.sides.at(ref) catch return .value) orelse return .value;
+        return k.carried(k.sides.t.ctx, table, span(ref.u.column_ref.column));
+    }
+
+    /// What an expression gives: a column's kind, through an aggregate that gives back one of its values.
+    fn of(k: Kinds, expr: *c.LpNode) join.Carried {
+        var e = expr;
+        while (e.kind == c.LP_EXPR_FUNCTION and picks(e) and e.u.function.args.count != 0) e = e.u.function.args.items[0];
+        return if (e.kind == c.LP_EXPR_COLUMN_REF) k.column(e) else .value;
+    }
+
+    fn check(k: Kinds, ref: *c.LpNode) !void {
+        const name = span(ref.u.column_ref.column);
+        const kind = blk: {
+            // A bare name may be a select item's.
+            if (ref.u.column_ref.table == null) for (k.list()) |rc| {
+                const alias = rc.*.u.result_column.alias;
+                if (alias != null and std.ascii.eqlIgnoreCase(span(alias), name)) {
+                    const item = k.of(rc.*.u.result_column.expr orelse continue);
+                    if (item != .value) break :blk item;
+                }
+            };
+            break :blk k.column(ref);
+        };
+        if (kind == .value) return;
+        var at = ref;
+        while (kind != .interval and !k.sides.t.stage) {
+            const up: *c.LpNode = at.parent orelse break;
+            if (up.kind != c.LP_EXPR_FUNCTION or !picks(up)) break;
+            at = up;
+        }
+        const up: *c.LpNode = at.parent orelse return k.refuse(kind, name);
+        const fine = switch (up.kind) {
+            c.LP_RESULT_COLUMN => !k.sides.t.stage,
+            c.LP_EXPR_FUNCTION => std.ascii.eqlIgnoreCase(span(up.u.function.name), "count") and (kind != .interval or up.u.function.distinct == 0),
+            c.LP_EXPR_BINARY_OP => switch (up.u.binary.op) {
+                c.LP_OP_IS, c.LP_OP_ISNOT => up.u.binary.right.*.kind == c.LP_EXPR_LITERAL_NULL or k.compare(kind, &.{ up.u.binary.left, up.u.binary.right }),
+                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE => k.compare(kind, &.{ up.u.binary.left, up.u.binary.right }),
+                else => false,
+            },
+            c.LP_EXPR_IN => up.u.in.select == null and k.compare(kind, &.{up.u.in.expr}) and
+                k.compare(kind, nodesOf(up.u.in.values)),
+            c.LP_EXPR_BETWEEN => k.compare(kind, &.{ up.u.between.expr, up.u.between.low, up.u.between.high }),
+            c.LP_ORDER_TERM, c.LP_STMT_SELECT => kind != .interval,
+            else => false,
+        };
+        if (!fine) return k.refuse(kind, name);
+    }
+
+    /// Whether `kind` compares with each of `nodes`: one of its own kind, or a literal.
+    fn compare(k: Kinds, kind: join.Carried, nodes: []const [*c]c.LpNode) bool {
+        if (kind == .interval) return false;
+        for (nodes) |node| switch (node.*.kind) {
+            c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BLOB, c.LP_EXPR_LITERAL_NULL => {},
+            else => if (k.of(node) != kind) return false,
+        };
+        return true;
+    }
+
+    /// An ORDER BY or GROUP BY term that takes a select item by its name or its place.
+    fn checkTerm(k: Kinds, term: *c.LpNode) !void {
+        switch (term.kind) {
+            c.LP_EXPR_COLUMN_REF => {
+                const name = span(term.u.column_ref.column);
+                if (term.u.column_ref.table == null) for (k.list()) |rc| {
+                    const alias = rc.*.u.result_column.alias;
+                    if (alias != null and std.ascii.eqlIgnoreCase(span(alias), name)) try k.grouped(rc);
+                };
+            },
+            c.LP_EXPR_LITERAL_INT => {
+                const place = std.fmt.parseInt(usize, span(term.u.literal.value), 10) catch return;
+                if (place >= 1 and place <= k.list().len) try k.grouped(k.list()[place - 1]);
+            },
+            else => {},
+        }
+    }
+
+    /// No INTERVAL is sorted or told apart from another.
+    fn grouped(k: Kinds, rc: *c.LpNode) !void {
+        var e: *c.LpNode = rc.u.result_column.expr orelse return;
+        if (k.of(e) != .interval) return;
+        while (e.kind == c.LP_EXPR_FUNCTION) e = e.u.function.args.items[0];
+        return k.refuse(.interval, span(e.u.column_ref.column));
+    }
+
+    /// Whether an aggregate gives back one of its first argument's values.
+    fn picks(f: *c.LpNode) bool {
+        for ([_][]const u8{ "min", "max", "first", "last", "any_value", "arg_min", "arg_max", "min_by", "max_by", "mode" }) |name|
+            if (std.ascii.eqlIgnoreCase(span(f.u.function.name), name)) return true;
+        return false;
+    }
+};
+
+/// The column a join's USING names, which `lowerUsing` takes out of the query: it reads one.
+fn usingKey(root: *c.LpNode) !?[]const u8 {
+    const from = root.u.select.from orelse return null;
+    if (from.*.kind != c.LP_JOIN_CLAUSE or from.*.u.join.using_columns.count != 1) return null;
+    const key = from.*.u.join.using_columns.items[0] orelse return null;
+    return if (key.*.kind == c.LP_EXPR_COLUMN_REF) span(key.*.u.column_ref.column) else null;
+}
+
+/// The `*` or `t.*` a select item is.
+fn starOf(rc: *c.LpNode) ?*c.LpNode {
+    const n: *c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse return null else rc;
+    return if (n.kind == c.LP_EXPR_STAR) n else null;
+}
+
+/// Gives `item`, the column `name`, that name among `names`, or the first of `name_1`, `name_2`, ... that none has, as
+/// DuckDB writes it to a file.
+fn freeName(a: std.mem.Allocator, names: *std.ArrayList([]const u8), item: *c.LpNode, name: []const u8) !void {
+    var unused = name;
+    var n: usize = 0;
+    while (for (names.items) |other| {
+        if (std.ascii.eqlIgnoreCase(other, unused)) break true;
+    } else false) {
+        n += 1;
+        unused = try std.fmt.allocPrint(a, "{s}_{d}", .{ name, n });
+    }
+    if (n != 0) item.u.result_column.alias = (try a.dupeSentinel(u8, unused, 0)).ptr;
+    try names.append(a, unused);
+}
+
+/// Names each computed item of a query for rows that has no alias as DuckDB does, by its text: `as_written` says that
+/// the tree still holds it. An aggregate query's items are named by the reader.
+fn nameItems(a: std.mem.Allocator, sel: anytype, as_written: bool) !void {
+    if (sel.group_by.count != 0 or sel.having != null or sel.distinct != 0) return;
+    const items = sel.result_columns.items[0..@intCast(sel.result_columns.count)];
+    for (items) |rc| if ((try sql_parser.analyzeExpr(rc)).has_agg) return;
+    for (items) |rc| {
+        if (rc.*.kind != c.LP_RESULT_COLUMN or rc.*.u.result_column.alias != null) continue;
+        const e: *c.LpNode = rc.*.u.result_column.expr orelse continue;
+        if (e.kind == c.LP_EXPR_COLUMN_REF) continue;
+        if (!as_written) return error.JoinColumnNeedsAlias;
+        const name = sql_names.ofJoin(a, e) catch |err| return if (err == error.OutOfMemory) err else error.JoinColumnNeedsAlias;
+        rc.*.u.result_column.alias = (try a.dupeSentinel(u8, name, 0)).ptr;
+    }
+}
+
+/// Writes each star of the select list out as its columns, table by table. A bare `*` shows `using` once.
+fn expandStars(a: std.mem.Allocator, sel: anytype, sides: join.Sides, using: ?[]const u8) !void {
+    const written = sel.result_columns.items[0..@intCast(sel.result_columns.count)];
+    for (written) |rc| {
+        if (starOf(rc) != null) break;
+    } else return;
+    const columns = sides.t.columns orelse return error.UnsupportedJoin;
+    var items: std.ArrayList([*c]c.LpNode) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (written) |rc| {
+        const star = starOf(rc) orelse {
+            try items.append(a, rc);
+            const item = &rc.*.u.result_column;
+            if (item.alias != null)
+                try names.append(a, span(item.alias))
+            else if (item.expr.*.kind == c.LP_EXPR_COLUMN_REF)
+                try freeName(a, &names, rc, span(item.expr.*.u.column_ref.column));
+            continue;
+        };
+        const only: ?[]const u8 = if (star.u.star.table != null) span(star.u.star.table) else null;
+        var shown = false;
+        for (sides.aliases, 0..) |alias, table| {
+            if (only) |name| if (!std.ascii.eqlIgnoreCase(alias, name)) continue;
+            shown = true;
+            for (try columns(sides.t.ctx, a, table) orelse return error.UnsupportedJoin) |name| {
+                if (only == null and table != 0) if (using) |key| if (std.ascii.eqlIgnoreCase(key, name)) continue;
+                const ref = try join.create(a, c.LP_EXPR_COLUMN_REF);
+                ref.u.column_ref.column = (try a.dupeSentinel(u8, name, 0)).ptr;
+                ref.u.column_ref.table = @constCast(alias.ptr);
+                const item = try join.create(a, c.LP_RESULT_COLUMN);
+                item.u.result_column.expr = ref;
+                try freeName(a, &names, item, name);
+                try items.append(a, item);
+            }
+        }
+        if (!shown) return error.UnsupportedJoin;
+    }
+    sel.result_columns = .{ .items = items.items.ptr, .count = @intCast(items.items.len), .capacity = @intCast(items.items.len) };
+}
+
+/// `sql_join.Tables.columns`, from the footers.
+pub fn columnsOf(raw: *const anyopaque, a: std.mem.Allocator, table: usize) std.mem.Allocator.Error!?[]const []const u8 {
+    const owners: *const sql_parser.Owners = @ptrCast(@alignCast(raw));
+    const fields = owners.metas[table].schema.items[1..];
+    const names = try a.alloc([]const u8, fields.len);
+    for (fields, names) |f, *name| {
+        if ((f.num_children orelse 0) > 0 or f.repetition_type == .REPEATED) return null;
+        name.* = f.name;
+    }
+    return names;
+}
+
+/// `sql_join.Tables.carried`, from the footers.
+pub fn carriedOf(raw: *const anyopaque, table: usize, name: []const u8) join.Carried {
+    const owners: *const sql_parser.Owners = @ptrCast(@alignCast(raw));
+    return carriedAs(owners.elem(table, name) orelse return .value);
+}
+
+pub fn carriedAs(elem: schema.SchemaElement) join.Carried {
+    if (elem.type != .FIXED_LEN_BYTE_ARRAY or schema.isFloat16(elem) or decimal.kindFromSchema(&elem) != null) return .value;
+    if (elem.converted_type == .INTERVAL) return .interval;
+    return if (elem.logical_type != null and elem.logical_type.? == .UUID) .uuid else .bytes;
+}
+
 fn isSelect(node: *c.LpNode) bool {
     return node.kind == c.LP_STMT_SELECT;
 }
@@ -235,6 +487,45 @@ test "a plan gives each table its own conditions, joins on the keys and leaves t
     try t.expect(!std.mem.eql(u8, "v", p.outputs[2].name));
     try t.expectEqualStrings("rows", p.reader.table_name);
     try t.expect(p.reader.syntax.?.filter != null);
+
+    try t.expectError(error.UnsupportedJoin, plan(a, "SELECT * FROM 'x' a, 'y' b WHERE a.k = b.k", .{}, tables, "rows"));
+    var shown = tables;
+    shown.columns = struct {
+        fn columns(_: *const anyopaque, arena_a: std.mem.Allocator, table: usize) std.mem.Allocator.Error!?[]const []const u8 {
+            return try arena_a.dupe([]const u8, if (table == 0) &.{ "k", "v" } else &.{ "k", "V", "w" });
+        }
+    }.columns;
+    for ([_]struct { [:0]const u8, []const []const u8 }{
+        .{ "SELECT * FROM 'x' a, 'y' b WHERE a.k = b.k", &.{ "k", "v", "k_1", "V_1", "w" } },
+        .{ "SELECT * FROM 'x' a JOIN 'y' b USING (k)", &.{ "k", "v", "V_1", "w" } },
+        .{ "SELECT b.*, a.v + 1 AS k_1, a.* FROM 'x' a JOIN 'y' b USING (k)", &.{ "k", "V", "w", "k_1", "k_2", "v_1" } },
+        .{ "SELECT a.*, b.v, a.v * b.w FROM 'x' a JOIN 'y' b USING (k)", &.{ "k", "v", "v_1", "(a.v * b.w)" } },
+        .{ "SELECT * FROM 'x' JOIN 'x' ON 'x'.k = 'x'.k", &.{} },
+    }) |q| {
+        const s = plan(a, q[0], .{}, shown, "rows") catch |err| {
+            try t.expect(q[1].len == 0 and err == error.AmbiguousJoinColumn);
+            continue;
+        };
+        const items = s.reader.select_cols;
+        try t.expectEqual(q[1].len, items.len);
+        for (items, q[1]) |item, want| try t.expectEqualStrings(want, item.alias orelse item.expr);
+    }
+
+    // Queries with no ORDER BY, no GROUP BY or neither: the lists they leave out are read for misuse too.
+    shown.carried = struct {
+        fn carried(_: *const anyopaque, _: usize, name: []const u8) join.Carried {
+            return if (std.mem.eql(u8, name, "w")) .interval else .value;
+        }
+    }.carried;
+    for ([_]struct { [:0]const u8, bool }{
+        .{ "SELECT b.w FROM 'x' a, 'y' b WHERE a.k = b.k", true },
+        .{ "SELECT b.w FROM 'x' a, 'y' b WHERE a.k = b.k ORDER BY a.v", true },
+        .{ "SELECT a.v, count(b.w) AS n FROM 'x' a, 'y' b WHERE a.k = b.k GROUP BY a.v", true },
+        .{ "SELECT b.w FROM 'x' a, 'y' b WHERE a.k = b.k ORDER BY 1", false },
+        .{ "SELECT min(b.w) AS m FROM 'x' a, 'y' b WHERE a.k = b.k", false },
+    }) |q| {
+        if (q[1]) _ = try plan(a, q[0], .{}, shown, "rows") else try t.expectError(error.JoinIntervalUse, plan(a, q[0], .{}, shown, "rows"));
+    }
 
     try t.expectError(error.JoinKeyNotFound, plan(a, "SELECT a.k FROM 'x' a, 'y' b WHERE a.v < b.v", .{}, tables, "rows"));
     try t.expectError(error.UnsupportedJoin, plan(a, "SELECT a.k FROM 'x' a LEFT JOIN 'y' b ON a.k = b.k", .{}, tables, "rows"));

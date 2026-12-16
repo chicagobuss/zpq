@@ -504,6 +504,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: a join or an IN (SELECT ...) does not read a struct's field by a three-part name (t.s.v) in this release\n",
             .{},
         ),
+        error.JoinRowsShape => diagnosticPrint(
+            "zpq query: the rows of a join name their columns: SELECT * is not supported in this one, and an expression needs AS\n",
+            .{},
+        ),
         error.JoinRowsFloat => diagnosticPrint(
             "zpq query: the rows of a join do not show a FLOAT or DOUBLE column in this release ({s}):\n" ++
                 "  that needs rows grouped by a float's exact bits. Aggregate it, CAST it to a DECIMAL, or leave it out\n",
@@ -530,6 +534,16 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         error.JoinPayloadType => diagnosticPrint(
             "zpq query: a column the query reads from '{s}' holds NULLs or a type a join does not carry in this release\n",
             .{diag.input orelse "the build"},
+        ),
+        error.JoinIntervalUse => diagnosticPrint(
+            "zpq query: this join can show the INTERVAL column {s}, count it and test it for NULL, but not compare, sort,\n" ++
+                "  group or compute with it, nor hand it to an outer query\n",
+            .{diag.column.get()},
+        ),
+        error.JoinBytesUse => diagnosticPrint(
+            "zpq query: this join can't compute with the UUID or fixed-length binary column {s}, nor hand it to an outer\n" ++
+                "  query; it can show, compare, sort, group and count it\n",
+            .{diag.column.get()},
         ),
         error.JoinKeyTypeMismatch => diagnosticPrint(
             "zpq query: the join compares {s} with a key of another SQL type; a join's keys must share one\n",

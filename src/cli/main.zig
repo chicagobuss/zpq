@@ -942,6 +942,8 @@ fn runParsed(
             .output = if (output == null or std.mem.eql(u8, output.?, "-")) .shared else .own,
             .threads = eff_threads,
             .explain = explain,
+            .stage = options.mem_capture_key != null or
+                (if (output) |path| setops.isScratchName(std.fs.path.dirname(path) orelse "") else false),
             .staged = if (options.mem_store) |s| .{ .store = s, .threads = eff_threads } else null,
         }, q, execute);
     } else {

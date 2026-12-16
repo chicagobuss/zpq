@@ -68,6 +68,7 @@ pub const KeySpec = struct {
         const b = try SideDomain.of(build_elem);
         return switch (p) {
             .string => if (b == .string) .{ .domain = .string } else error.JoinKeyType,
+            .uuid => if (b == .uuid) .{ .domain = .string } else error.JoinKeyType,
             .date => if (b == .date) .{ .domain = .i32 } else error.JoinKeyType,
             .time => |pt| switch (b) {
                 .time => |bt| if (pt.unit == bt.unit and pt.utc == bt.utc)
@@ -124,6 +125,7 @@ const SideDomain = union(enum) {
     time: Temporal,
     timestamp: Temporal,
     string,
+    uuid,
 
     const Temporal = struct { unit: std.meta.Tag(schema.TimeUnit), utc: bool };
     const IntInfo = struct {
@@ -162,7 +164,8 @@ const SideDomain = union(enum) {
                 .string
             else
                 error.JoinKeyType,
-            .FLOAT, .DOUBLE, .BOOLEAN, .INT96, .FIXED_LEN_BYTE_ARRAY => error.JoinKeyType,
+            .FIXED_LEN_BYTE_ARRAY => if (elem.type_length == 16 and elem.logical_type != null and elem.logical_type.? == .UUID) .uuid else error.JoinKeyType,
+            .FLOAT, .DOUBLE, .BOOLEAN, .INT96 => error.JoinKeyType,
         };
     }
 };
@@ -1295,7 +1298,7 @@ test "hash_join resolves admitted key pairs and matches filter/parser `=` except
             // - FLOAT / DOUBLE / FLOAT16 (vs float or numeric) refused with JoinKeyType in 0.7.0
             // - BOOLEAN (vs bool or numeric) refused in 0.7.0
             // - INT96 refused as a join key in 0.7.0
-            // - non-decimal FIXED_LEN_BYTE_ARRAY / UUID / INTERVAL refused as join keys in 0.7.0
+            // - non-decimal FIXED_LEN_BYTE_ARRAY / INTERVAL refused as join keys in 0.7.0, and a UUID joins only a UUID
             // - TIMESTAMP UTC vs local refused in join keys (filter/eval checks temporal unit only)
             // - TIME compared strictly as matching-unit temporal in join keys (expr/parser binds TIME as plain i64)
             const diff_float = (is_float(ca.name) and (is_float(cb.name) or is_num(cb.name) or
@@ -1320,7 +1323,8 @@ test "hash_join resolves admitted key pairs and matches filter/parser `=` except
             if (!intentional_diff) {
                 try std.testing.expectEqual(where_ok, join_ok);
             } else {
-                try std.testing.expect(!join_ok or (is_tm(ca.name) and std.mem.eql(u8, ca.name, cb.name)));
+                const one_kind = std.mem.eql(u8, ca.name, cb.name) and (is_tm(ca.name) or std.mem.eql(u8, ca.name, "uuid"));
+                try std.testing.expectEqual(one_kind, join_ok);
             }
         }
     }

@@ -93,7 +93,7 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     defer schemas.deinit();
 
     const plan = planQuietly(q, &schemas) catch |err| switch (err) {
-        error.OutOfMemory, error.ExceededMemoryBudget => return err,
+        error.OutOfMemory, error.ExceededMemoryBudget, error.JoinIntervalUse, error.JoinBytesUse => return err,
         else => return null,
     };
     if (q.limit != null and plan.reader.result_order.limit != null) {
@@ -129,6 +129,14 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
         }
         side.* = .{ .name = name, .paths = listed, .table = .{ .rows = rows, .files = metas } };
         at.* = i;
+        // The plan read the first file's footer.
+        for (in.columns) |col| {
+            const kind = carried(metas[0], col) orelse continue;
+            for (metas[1..]) |meta| if (@backingInt(carried(meta, col) orelse continue) > @backingInt(kind)) {
+                o.deinit();
+                return null;
+            };
+        }
     }
     // The smallest first: its keys then cut down the larger ones it is joined to.
     std.mem.sort(usize, first, sides, struct {
@@ -186,8 +194,12 @@ fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan 
         meta.* = try frontend.JoinSchemas.footer(schemas, path);
     }
     const owners: sql_parser.Owners = .{ .metas = metas };
-    const tables: zpq.core.expr.sql_join.Tables = .{ .paths = paths, .has = sql_parser.Owners.has, .same_key = join_sql.sameKey, .rows = &.{}, .ctx = &owners };
-    return join_sql.plan(a, folded, report.markers, tables, "joined rows");
+    var misused: []const u8 = "";
+    const tables: zpq.core.expr.sql_join.Tables = .{ .paths = paths, .has = sql_parser.Owners.has, .same_key = join_sql.sameKey, .columns = join_sql.columnsOf, .carried = join_sql.carriedOf, .misused = &misused, .stage = q.stage, .rows = &.{}, .ctx = &owners };
+    return join_sql.plan(a, folded, report.markers, tables, "joined rows") catch |err| {
+        if (err == error.JoinIntervalUse or err == error.JoinBytesUse) zpq.core.diag.Diag.setColumn(q.ctx.diag, misused);
+        return err;
+    };
 }
 
 /// One table as the join reads it.
@@ -212,7 +224,7 @@ fn load(o: *Opened, plan: *const join_sql.Plan, sides: []Side, loaded: []const u
     var keys: join_keys.Keys = .{ .charged = .{ .child = o.open.ctx.gpa, .budget = &o.store.budget }, .use = .fromEnv(o.open.ctx.env) };
     defer keys.deinit();
     // A file with a nested column, read or not, is none the join opens.
-    const file = if (in.where != null) null else o.openFile(side.paths) catch |err| if (err == error.BadColumn) null else return err;
+    const file = if (in.where != null or try converts(side.table.files, in.columns)) null else o.openFile(side.paths) catch |err| if (err == error.BadColumn) null else return err;
     const keyed = try keys.choose(a, side.table, file, try keySources(a, plan, sides, loaded, t), threads);
     const direct = file orelse return loadRows(o, plan, side, t, if (keyed) &keys else null, true, threads);
     if (keyed) if (loadRows(o, plan, side, t, &keys, false, threads)) return else |err| {
@@ -226,6 +238,20 @@ fn load(o: *Opened, plan: *const join_sql.Plan, sides: []Side, loaded: []const u
     side.input = .{ .parquet = direct };
     side.columns = columns;
     side.rows = direct.total_rows;
+}
+
+fn carried(file: *const schema.FileMetaData, name: []const u8) ?zpq.core.expr.sql_join.Carried {
+    const leaf = metadata.resolveColumn(file, name) catch return null;
+    return join_sql.carriedAs(metadata.leafSchemaElement(file, leaf) orelse return null);
+}
+
+/// Whether a file stores one of `columns` as a type that zpq reads as another: the table's own query converts it.
+fn converts(files: []const *const schema.FileMetaData, columns: []const []const u8) !bool {
+    for (files) |f| for (columns) |name| {
+        const elem = metadata.leafSchemaElement(f, try metadata.resolveColumn(f, name)) orelse continue;
+        if (elem.type == .INT96 or schema.isFloat16(elem)) return true;
+    };
+    return false;
 }
 
 /// The tables among `loaded` whose keys may cut `t` down: those joined to it that were cut down themselves.
@@ -342,13 +368,20 @@ fn takes(a: std.mem.Allocator, source: bound_plan.Source, meta: *const schema.Fi
     return query == .aggregate and join_fold.takes(&query.aggregate);
 }
 
-/// Runs the join into a scratch file, which the reader then opens as any other.
+/// Runs the join into a scratch file, which the reader then opens as any other. Beside tables that nearly fill the
+/// memory, every worker's batches may not fit; nobody has read the file yet, so fewer workers then write it again.
 fn storeRows(o: *Opened, plan: join_input.Plan) ![]const u8 {
     const ctx = o.open.ctx;
     const path = try o.scratchFile("joined");
     var spilling = plan;
     spilling.spill_path = path;
-    ctx.gpa.free((try join_stage.run(ctx.gpa, ctx.io, &o.store.budget, spilling)).spilled);
+    const stored = while (true) : (spilling.threads = @max(1, spilling.threads / 4)) {
+        break join_stage.run(ctx.gpa, ctx.io, &o.store.budget, spilling) catch |err| switch (err) {
+            error.ExceededMemoryBudget, error.OutOfMemory => if (spilling.threads > 1) continue else return err,
+            else => return err,
+        };
+    };
+    ctx.gpa.free(stored.spilled);
     for (o.names) |name| o.store.remove(name);
     return path;
 }

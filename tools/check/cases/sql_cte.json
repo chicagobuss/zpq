@@ -3126,19 +3126,11 @@
    }
   },
   {
-   "id": "sql_cte:refuse:row-join",
+   "id": "sql_cte:rows:self-join",
    "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT a.g, a.s FROM c a, c b WHERE a.g = b.g",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "JoinRowsFloat",
-    "diag": "do not show a FLOAT or DOUBLE column",
-    "exit": 1
-   }
+   "cli": ["query", "--query", "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT a.g, a.s FROM c a, c b WHERE a.g = b.g ORDER BY a.g"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "WITH c AS (SELECT g, sum(v) AS s FROM '{fixture:cf}' GROUP BY g) SELECT a.g, a.s FROM c a, c b WHERE a.g = b.g ORDER BY a.g"}
   },
   {
    "id": "sql_cte:rows:in-subquery",

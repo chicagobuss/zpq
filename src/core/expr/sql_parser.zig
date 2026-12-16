@@ -359,10 +359,7 @@ fn rowsAsGroups(root: *c.LpNode, lp_arena: *c.arena_t) !bool {
         const expr = selectExpr(sel.*, i) orelse return error.SqlParseError;
         // A key is named as it is written and a row's computed column as DuckDB names it: only an alias is both.
         const aliased = rc.*.kind == c.LP_RESULT_COLUMN and rc.*.u.result_column.alias != null;
-        if (expr.kind == c.LP_EXPR_STAR or (expr.kind != c.LP_EXPR_COLUMN_REF and !aliased)) {
-            diagnosticPrint("sql: the rows of a join name their columns: SELECT * is not supported there, and an expression needs AS\n", .{});
-            return error.JoinRowsShape;
-        }
+        if (expr.kind == c.LP_EXPR_STAR or (expr.kind != c.LP_EXPR_COLUMN_REF and !aliased)) return error.JoinRowsShape;
         try pushGroupTerm(sel, lp_arena, expr);
     }
     for (0..@intCast(sel.order_by.count)) |t| {
@@ -1294,6 +1291,12 @@ fn selectRegion(sql: []const u8) ?struct { start: usize, end: usize } {
     return .{ .start = start, .end = sql.len };
 }
 
+/// Whether the literal fold left the SELECT list of `sql`, its text, as the query wrote it.
+pub fn selectAsWritten(sql: []const u8, markers: literals.Markers) bool {
+    const list = selectRegion(sql) orelse return false;
+    return !markers.touches(list.start, list.end);
+}
+
 /// Per select item of `root`: whether DuckDB's name for it can be made from its text. Not where a rewrite changed the
 /// SELECT list (`folded_sql` to `sql_c`, or the literal fold's own, which `markers` placed), nor where the item reads a
 /// column through a table qualifier, which is dropped from the tree.
@@ -1304,7 +1307,7 @@ fn namableItems(allocator: std.mem.Allocator, root: *c.LpNode, folded_sql: []con
     var clean = false;
     if (selectRegion(folded_sql)) |before| if (selectRegion(sql_c)) |after| {
         clean = std.mem.eql(u8, folded_sql[before.start..before.end], sql_c[after.start..after.end]) and
-            !markers.touches(before.start, before.end);
+            selectAsWritten(folded_sql, markers);
     };
     const Visit = struct {
         fn enter(data: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {

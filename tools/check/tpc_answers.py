@@ -7,7 +7,7 @@ parquet files the way the coverage probe rewrites them. Neither the queries
 nor the data are committed.
 """
 
-import argparse, json, os, re, shutil, subprocess, sys
+import argparse, itertools, json, os, re, shutil, subprocess, sys
 
 DUCK = os.path.expanduser("~/.cache/zpq-duckdb2/bin-2.0.1/duckdb")
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -207,6 +207,10 @@ def queries(suite):
     return planned
 
 
+# stddev_samp over avg: DuckDB's own last digits differ between runs of more than one thread.
+BOUNDS = {("ds", 39): {"columns": ["cov1", "cov"], "max_ulps": 4}}
+
+
 def case(q, point, sql, order, accept):
     """One point. A refusal of this point is not mixed with another point's answer."""
     spec = {"compare": "answer", "sql": sql}
@@ -216,6 +220,12 @@ def case(q, point, sql, order, accept):
         spec["order"] = order
     if accept:
         spec["accept"] = accept
+    bound = BOUNDS.get((q["suite"], q["n"]))
+    if bound:
+        spec["bound"] = bound
+        # A bounded column that only breaks ties is in no order of its own: the check stops at the keys before it.
+        if order:
+            spec["order"] = list(itertools.takewhile(lambda key: key["column"] not in bound["columns"], order))
     body = {
         "id": f"{q['suite']}{q['n']:02d}_{point}",
         "input": os.path.join(DATA, "h", "nation.parquet"),

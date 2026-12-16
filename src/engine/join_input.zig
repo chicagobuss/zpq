@@ -30,12 +30,12 @@ pub const Error = error{ JoinAborted, BadColumn, UnsupportedColumnType } ||
     hash_join.ProbeError ||
     engine_types.Error;
 
-/// Non-decimal `FIXED_LEN_BYTE_ARRAY` and `INT96` columns cannot be decoded through `lane_load.laneOf`,
-/// which reads them as length-prefixed `BYTE_ARRAY`. Refuse them explicitly wherever read.
+/// An INT96 or a FLOAT16 reads as another type than its file stores, so no lane here holds one: a table with such a
+/// column joins through its own query (`sql_join_run.load`).
 pub fn validateReadableColumn(elem: schema.SchemaElement, dec: ?expr_ast.Dec) !void {
     const phys = elem.type orelse return error.BadColumn;
     if (phys == .INT96) return error.UnsupportedColumnType;
-    if (phys == .FIXED_LEN_BYTE_ARRAY and dec == null) return error.UnsupportedColumnType;
+    if (phys == .FIXED_LEN_BYTE_ARRAY and dec == null and !lane_load.fixedBytes(elem)) return error.UnsupportedColumnType;
 }
 
 pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: *const ParquetSource };
@@ -303,6 +303,7 @@ pub const ParquetSource = struct {
                             .defs = w.col_defs[oi],
                             .has_nulls = &w.col_hn[oi],
                             .kind = w.src.leaf_kinds[ci],
+                            .width = lane_load.widthOf(w.src.leaf_elems[ci]),
                         };
                         const opts = column_mod.chunkOptions(.{ .fast_levels = false }, meta, cm);
                         if (meta.widened(cm.path_in_schema.items)) |wide| if (wide.converts()) {

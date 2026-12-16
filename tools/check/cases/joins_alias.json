@@ -30,34 +30,16 @@
   "join:alias:sweep:join:probe-fk:quoted-upper:qualified:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:probe-fk:quoted-upper:qualified-quoted:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:probe-fk:quoted-upper:qualified-quoted:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
-  "join:alias:sweep:join:double-column:plain:qualified:all": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:plain:qualified:limit": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:plain:qualified:offset": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
   "join:alias:sweep:join:double-column:plain:qualified:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:double-column:plain:qualified:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
-  "join:alias:sweep:join:double-column:plain:qualified-quoted:all": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:plain:qualified-quoted:limit": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:plain:qualified-quoted:offset": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
   "join:alias:sweep:join:double-column:plain:qualified-quoted:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:double-column:plain:qualified-quoted:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
-  "join:alias:sweep:join:double-column:quoted:qualified:all": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted:qualified:limit": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted:qualified:offset": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
   "join:alias:sweep:join:double-column:quoted:qualified:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:double-column:quoted:qualified:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
-  "join:alias:sweep:join:double-column:quoted:qualified-quoted:all": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted:qualified-quoted:limit": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted:qualified-quoted:offset": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
   "join:alias:sweep:join:double-column:quoted:qualified-quoted:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:double-column:quoted:qualified-quoted:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
-  "join:alias:sweep:join:double-column:quoted-upper:qualified:all": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted-upper:qualified:limit": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted-upper:qualified:offset": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
   "join:alias:sweep:join:double-column:quoted-upper:qualified:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:double-column:quoted-upper:qualified:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
-  "join:alias:sweep:join:double-column:quoted-upper:qualified-quoted:all": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted-upper:qualified-quoted:limit": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
-  "join:alias:sweep:join:double-column:quoted-upper:qualified-quoted:offset": {"error": "exit 1", "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"},
   "join:alias:sweep:join:double-column:quoted-upper:qualified-quoted:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:double-column:quoted-upper:qualified-quoted:distinct-offset": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
   "join:alias:sweep:join:build-column:plain:qualified:distinct": {"error": "exit 2", "diag": "must be in the GROUP BY list or aggregated"},
@@ -608,109 +590,39 @@
    }
   },
   {
-   "id": "join:alias:review:double-refuses",
+   "id": "join:alias:review:double",
    "fixture": "alias_review_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl LIMIT 2"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"
-   }
+   "cli": ["query", "--query", "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl LIMIT 2"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl LIMIT 2"}
   },
   {
-   "id": "join:alias:review:double-quoted-refuses",
+   "id": "join:alias:review:double-quoted",
    "fixture": "alias_review_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.v AS \"dbl\" FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY \"f\".\"dbl\" LIMIT 2"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"
-   }
+   "cli": ["query", "--query", "SELECT f.v AS \"dbl\" FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY \"f\".\"dbl\" LIMIT 2"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.v AS \"dbl\" FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY \"f\".\"dbl\" LIMIT 2"}
   },
   {
-   "id": "join:alias:review:double-offset-refuses",
+   "id": "join:alias:review:double-offset",
    "fixture": "alias_review_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl LIMIT 1 OFFSET 1"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"
-   }
+   "cli": ["query", "--query", "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl LIMIT 1 OFFSET 1"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl LIMIT 1 OFFSET 1"}
   },
   {
-   "id": "join:alias:review:double-in-an-expression-refuses",
+   "id": "join:alias:review:double-in-an-expression",
    "fixture": "alias_review_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl + 0 LIMIT 2"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (dbl)"
-   }
+   "cli": ["query", "--query", "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl + 0 LIMIT 2"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.dbl + 0 LIMIT 2"}
   },
   {
-   "id": "join:alias:review:double-from-arithmetic-refuses",
+   "id": "join:alias:review:double-from-arithmetic",
    "fixture": "alias_review_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.id / 2.0 LIMIT 2"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "do not show a FLOAT or DOUBLE column in this release (id)"
-   }
+   "cli": ["query", "--query", "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.id / 2.0 LIMIT 2"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.v AS dbl FROM '{fixture:alias_review_fact}' f JOIN '{fixture:alias_review_dim}' d ON f.fk = d.pk ORDER BY f.id / 2.0 LIMIT 2"}
   },
   {
    "id": "join:alias:review:double-in-a-semi-join-refuses",

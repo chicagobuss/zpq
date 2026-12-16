@@ -111,6 +111,11 @@ pub const Exists = struct {
 };
 
 /// What the caller knows of the tables (from their footers): whether a column name is theirs, and their rows.
+/// What a join may do with a column's values. Expressions and comparisons see both other kinds as the bytes they are
+/// stored in: the right order for a `uuid` and for the `bytes` of a fixed-length binary, though text to a function, and
+/// neither an order nor an equality for an `interval`, whose fields are little-endian and where 30 days are a month.
+pub const Carried = enum { value, bytes, uuid, interval };
+
 pub const Tables = struct {
     paths: []const []const u8,
     has: *const fn (ctx: *const anyopaque, table: usize, name: []const u8) bool,
@@ -123,6 +128,14 @@ pub const Tables = struct {
     /// The FROM is as the query wrote it, so a table without an alias goes by its file's name. False for the binder's
     /// own text (a probe query, a build's filter), whose FROM has lost the alias the query gave it.
     user_from: bool = true,
+    /// A table's columns in order, for `*`; null when a join can't show one of them.
+    columns: ?*const fn (ctx: *const anyopaque, a: std.mem.Allocator, table: usize) std.mem.Allocator.Error!?[]const []const u8 = null,
+    /// What a join may do with a column's values; null takes them all for `.value`.
+    carried: ?*const fn (ctx: *const anyopaque, table: usize, name: []const u8) Carried = null,
+    /// Set to the column that `JoinIntervalUse` or `JoinBytesUse` is about.
+    misused: ?*[]const u8 = null,
+    /// The query's rows go to another query: a WITH, a subquery, a branch of a set operation, a window's input.
+    stage: bool = false,
     /// The alias `reduce` gives the key of an IN it writes, by which `planSemi` tells it from one the query wrote: a
     /// name the query spells nowhere (`reducedMark`).
     reduced_mark: []const u8 = "__zpq_reduced_in",
@@ -657,7 +670,7 @@ pub fn keyEquality(s: Sides, n: *c.LpNode) Error!?struct { l: usize, l_ref: *c.L
     return .{ .l = ls, .l_ref = l, .x = rs, .x_ref = r };
 }
 
-fn create(a: std.mem.Allocator, kind: c_uint) !*c.LpNode {
+pub fn create(a: std.mem.Allocator, kind: c_uint) !*c.LpNode {
     const n = try a.create(c.LpNode);
     n.* = std.mem.zeroes(c.LpNode);
     n.kind = @intCast(kind);

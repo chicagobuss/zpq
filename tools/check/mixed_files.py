@@ -146,17 +146,11 @@ def set_type(types, specs):
     uniq = list(dict.fromkeys(types))
     if len(uniq) == 1:
         return SQL[uniq[0]]
-    got = None
-    for i, a in enumerate(uniq):
-        for b in uniq[i + 1:]:
-            t = pair_type(a, b, specs)
-            if t == "refuses":
-                return "refuses"
-            if got is None:
-                got = t
-            elif t != got:
-                return None
-    return got
+    # One pair that refuses refuses the set, whatever the other pairs widen to.
+    pairs = [pair_type(a, b, specs) for i, a in enumerate(uniq) for b in uniq[i + 1:]]
+    if "refuses" in pairs:
+        return "refuses"
+    return pairs[0] if len(set(pairs)) == 1 else None
 
 
 def arrow_type(name):
@@ -294,8 +288,11 @@ def one_join_domain(types):
 
 def join_refusal(types, specs):
     """The join's message, or None when the keys compare."""
-    # The build key is the first file. A DECIMAL one compares with DECIMALs of any scale and with integers.
-    if types[0] in DEC and all(t in DEC or t in INTS or t == "null" for t in types):
+    # The build key is the first file. DECIMALs of any scale and integers compare with each other, whichever comes first.
+    if types[0] in JOIN_KEY | set(DEC) and all(t in DEC or t in INTS or t == "null" for t in types) and any(t in DEC for t in types):
+        return None
+    # Text against files that widen to BLOB compares by the stored bytes.
+    if types[0] == "str" and set_type(types, specs) == "BLOB":
         return None
     # An all-null column is stored as the null type.
     if types[0] not in JOIN_KEY or all(v is None for v in values_of(specs[0])):

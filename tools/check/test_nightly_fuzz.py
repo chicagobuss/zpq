@@ -203,6 +203,8 @@ class NightlyCoverage(unittest.TestCase):
         m = re.search(r"^\s+batch:\s*(\[[^\]]+\])\s*$", jobs["fuzz"], re.M)
         self.assertIsNotNone(m, "fuzz missing matrix batch")
         self.assertEqual(json.loads(m.group(1)), nightly["fuzz_batches"])
+        self.assertIn("needs: [x86]", jobs["fuzz"])
+        self.assertIn("if: always() && github.server_url != 'https://github.com'", jobs["fuzz"])
         self.assertIn("fail-fast: false", jobs["fuzz"])
         self.assertIn(f'NIGHTLY_SECONDS: "{nightly["fuzz_seconds"]}"', jobs["fuzz"])
         self.assertIn("name: answers-x86-${{ matrix.batch }}", jobs["fuzz"])
@@ -210,10 +212,9 @@ class NightlyCoverage(unittest.TestCase):
         for name, body in jobs.items():
             job_t = re.search(r"^    timeout-minutes:\s*(\d+)\s*$", body, re.M)
             self.assertIsNotNone(job_t, f"{name} missing job timeout-minutes")
-            jt = int(job_t.group(1))
-            self.assertLessEqual(jt, 170, f"{name} job timeout {jt} exceeds 170")
-            for step_t in re.finditer(r"^        timeout-minutes:\s*(\d+)\s*$", body, re.M):
-                self.assertLess(int(step_t.group(1)), jt, f"{name} step timeout must fire before job timeout")
+            self.assertEqual(int(job_t.group(1)), 170, f"{name} job timeout must be 170")
+            step_ts = [int(m.group(1)) for m in re.finditer(r"^        timeout-minutes:\s*(\d+)\s*$", body, re.M)]
+            self.assertEqual(step_ts, [160], f"{name} step timeout must be 160")
 
 
 class NightlyJudge(unittest.TestCase):
@@ -227,13 +228,13 @@ class NightlyJudge(unittest.TestCase):
         jobs = []
         job_docs = {}
 
-        def add_job(name, status, steps):
+        def add_job(name, status, steps, duration="12m34s"):
             if name in drop:
                 return
             if name in overrides:
                 status, steps = overrides[name]
             idx = len(jobs)
-            jobs.append({"id": idx + 1, "name": name, "status": status})
+            jobs.append({"id": idx + 1, "name": name, "status": status, "duration": "" if status == "skipped" else duration})
             if status != "skipped":
                 job_docs[idx] = {
                     "index": idx,
@@ -279,7 +280,11 @@ class NightlyJudge(unittest.TestCase):
     def test_full_all_pass(self):
         view, docs = self.make_run("full")
         res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
-        self.assertEqual(res, {"ok": True, "full_ok": True, "failures": []})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["full_ok"])
+        self.assertEqual(res["failures"], [])
+        self.assertEqual(len(res["jobs"]), 15)
+        self.assertTrue(all(j["duration"] == "12m34s" for j in res["jobs"]))
 
     def test_full_missing_skipped_cancelled_failed_groups(self):
         view, docs = self.make_run("full", drop=("arm (night-cpu)",))
@@ -334,7 +339,10 @@ class NightlyJudge(unittest.TestCase):
     def test_fuzz_mode(self):
         view, docs = self.make_run("fuzz")
         res = nightly_judge.judge("fuzz", SHA, self.shards_doc, view, docs)
-        self.assertEqual(res, {"ok": True, "full_ok": False, "failures": []})
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertEqual(res["failures"], [])
+        self.assertEqual(len(res["jobs"]), 3)
 
         view, docs = self.make_run("fuzz", overrides={"fuzz (fuzz-3)": ("cancelled", [])}, run_status="cancelled")
         res = nightly_judge.judge("fuzz", SHA, self.shards_doc, view, docs)
@@ -344,7 +352,10 @@ class NightlyJudge(unittest.TestCase):
     def test_smoke_mode(self):
         view, docs = self.make_run("smoke")
         res = nightly_judge.judge("smoke", SHA, self.shards_doc, view, docs)
-        self.assertEqual(res, {"ok": True, "full_ok": False, "failures": []})
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertEqual(res["failures"], [])
+        self.assertEqual(len(res["jobs"]), 15)
 
         view, docs = self.make_run("smoke", overrides={"arm (night-depth)": ("failure", [("Prepare", "success"), ("Evidence", "failure")])}, run_status="failure")
         res = nightly_judge.judge("smoke", SHA, self.shards_doc, view, docs)
@@ -356,6 +367,66 @@ class NightlyJudge(unittest.TestCase):
         res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
         self.assertFalse(res["ok"])
         self.assertFalse(res["full_ok"])
+
+    def run_cli(self, mode, sweep, kind, view, docs):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / "rec"
+            rec.mkdir()
+            (rec / "view.json").write_text(json.dumps(view))
+            for idx, doc in docs.items():
+                (rec / f"job-{idx}.json").write_text(json.dumps(doc))
+            last_full = Path(tmp) / "last-full"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = nightly_judge.main([mode, SHA, str(ROOT / "tools/check/shards.json"), str(rec), sweep, kind, str(last_full)])
+            return (
+                rc,
+                buf.getvalue(),
+                (rec / "status").read_text().strip(),
+                (rec / "timings").read_text() if (rec / "timings").exists() else "",
+                last_full.read_text().strip() if last_full.exists() else None,
+            )
+
+    def test_cli_prints_timings_and_writes_last_full(self):
+        view, docs = self.make_run("full")
+        rc, out, status, timings, last_full = self.run_cli("full", "passed", "night", view, docs)
+        self.assertEqual(rc, 0)
+        self.assertEqual(status, "fleet passed, full")
+        self.assertEqual(last_full, SHA)
+        self.assertIn("arm (night-units)", out)
+        self.assertIn("12m34s", out)
+        self.assertEqual(out, timings)
+
+        # Failed ARM group must not write last-full.
+        view, docs = self.make_run("full", overrides={"arm (night-cpu)": ("cancelled", [])}, run_status="cancelled")
+        rc, _, status, _, last_full = self.run_cli("full", "passed", "night", view, docs)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(last_full)
+        self.assertIn("arm (night-cpu): cancelled", status)
+
+        # Failed fuzz batch still writes last-full when both full tiers and fleet sweep passed, but fails the night.
+        view, docs = self.make_run(
+            "full",
+            overrides={"fuzz (fuzz-1)": ("failure", [("Prepare", "success"), ("Fuzz binary", "success"), ("Long fuzzers", "failure"), ("Evidence", "success")])},
+            run_status="failure",
+        )
+        rc, _, status, _, last_full = self.run_cli("full", "passed", "night", view, docs)
+        self.assertEqual(rc, 1)
+        self.assertEqual(last_full, SHA)
+        self.assertIn("fuzz (fuzz-1): failure (Long fuzzers)", status)
+
+        # Failed fleet sweep must not write last-full.
+        view, docs = self.make_run("full")
+        rc, _, status, _, last_full = self.run_cli("full", "failed", "night", view, docs)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(last_full)
+
+        # ARM unavailable fallback runs fuzz mode with sweep != skipped and must fail naming ARM unavailable.
+        view, docs = self.make_run("fuzz")
+        rc, _, status, _, last_full = self.run_cli("fuzz", "passed", "night", view, docs)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(last_full)
+        self.assertEqual(status, "fleet passed, fuzz failed: ARM unavailable")
 
 
 class MixedFilesDraw(unittest.TestCase):

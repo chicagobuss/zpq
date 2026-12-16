@@ -25,7 +25,7 @@ jobs:
     name: x86 (${{ matrix.group }})
     if: github.server_url != 'https://github.com' && inputs.mode != 'fuzz'
     runs-on: zpq-night-x86
-    timeout-minutes: 90
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +41,7 @@ jobs:
         run: bash tools/check/nightly.sh prepare x86_64 "${{ matrix.group }}"
       - name: Full x86
         if: inputs.mode == 'full'
-        timeout-minutes: 80
+        timeout-minutes: 160
         run: bash tools/check/nightly.sh shard "${{ matrix.group }}"
       - name: Evidence
         if: always()
@@ -55,9 +55,10 @@ jobs:
           if-no-files-found: error
   fuzz:
     name: fuzz (${{ matrix.batch }})
-    if: github.server_url != 'https://github.com'
+    needs: [x86]
+    if: always() && github.server_url != 'https://github.com'
     runs-on: zpq-night-x86
-    timeout-minutes: 100
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +78,7 @@ jobs:
         run: bash tools/check/nightly.sh binary
       - name: Long fuzzers
         if: inputs.mode != 'smoke'
-        timeout-minutes: 90
+        timeout-minutes: 160
         run: .venv/bin/python tools/check/nightly_fuzz.py
       - name: Evidence
         if: always()

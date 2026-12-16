@@ -136,17 +136,6 @@ for i in $(jq -r '.state.run.jobs | to_entries[] | select(.value.status != "skip
     {index: $idx, name: .run.jobs[$idx].name, status: .run.jobs[$idx].status,
      steps: ((.currentJob.steps // []) | map({summary, status}))}' > "$record/job-$i.json"
 done
-judge_json=$(python3 "$here/nightly_judge.py" "$mode" "$sha" tools/check/shards.json "$record")
-full_ok=$(jq -r '.full_ok' <<<"$judge_json")
-judge_ok=$(jq -r '.ok' <<<"$judge_json")
-bad=$(jq -r '.failures | join("; ")' <<<"$judge_json")
-if [[ $mode == full ]]; then
-  if [[ $full_ok == true && $sweep != failed ]]; then
-    if [[ $kind == night ]]; then echo "$sha" > "$night_dir/last-full"; fi
-  else rc=1; fi
-fi
-[[ $judge_ok == true ]] || rc=1
-if [[ $mode == fuzz && $sweep != skipped ]]; then bad="ARM unavailable${bad:+; $bad}"; fi
-note "fleet $sweep, $mode${bad:+ failed: $bad}"
+python3 "$here/nightly_judge.py" "$mode" "$sha" tools/check/shards.json "$record" "$sweep" "$kind" "$night_dir/last-full" || rc=1
 cat "$record/status"
 exit "$rc"

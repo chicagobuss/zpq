@@ -465,6 +465,8 @@ pub const Chain = struct {
     parts_tried: bool,
     /// The one-worker scan has run again on a small decode budget (`narrowed`).
     lean_tried: bool = false,
+    /// Tightened `decode_limit` once at full parallelism to force slicing before dropping to one worker.
+    decode_tightened: bool = false,
     /// Query-wide budget for the one allowed estimate-admitted serial restart.
     estimate_restart_used: bool = false,
     /// Auto declined an admitted direct fold; allow one serial last-resort attempt before refusing.
@@ -566,6 +568,17 @@ pub fn narrowed(
         next.charge_decode = false;
         return next;
     };
+    // Before dropping all the way to one worker on a decode refusal, tighten the decode budget once at full
+    // parallelism so row groups slice instead of holding whole-group arenas on every worker.
+    if (taken.contains(.decode_memory) and !taken.contains(.merge_memory) and
+        attempt.parallelism > 1 and !chain.decode_tightened)
+    {
+        if (attempt.decode_limit) |l| if (l > 1) {
+            chain.decode_tightened = true;
+            next.decode_limit = @max(1, l / 4);
+            return next;
+        };
+    }
     if (taken.contains(.worker_tables) or one_decoder) {
         if (taken.contains(.worker_tables) and taken.contains(.partitions_fit) and !chain.parts_tried) {
             next.partagg = true;
@@ -575,6 +588,7 @@ pub fn narrowed(
         if (may_fit or one_decoder) {
             next.parallelism = 1;
             next.partagg = args.partagg;
+            next.decode_limit = args.decode_limit;
             return next;
         }
     }

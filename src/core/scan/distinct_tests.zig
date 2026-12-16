@@ -940,15 +940,15 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
                 a.dense,             a.spill,            a.distinct_pairs != .off, a.partition_cost,
                 a.partagg,           a.parallelism == 1, a.plain_rules,            st.chain.parts_tried,
                 st.may_fit,          st.cut,             st.plain,                 st.scans > 1,
-                st.chain.lean_tried, a.private_runs,     a.integer_records,
+                st.chain.lean_tried, a.private_runs,     a.integer_records,        st.chain.decode_tightened,
             }, 0..) |b, i| k |= @as(u16, @intFromBool(b)) << @intCast(i);
             return k;
         }
 
         /// The most scans any sequence of refusals from `st` runs; every one of them ends.
         fn longest(args: MultiAggArgs, st: State, depth: usize) !usize {
-            try testing.expect(depth < 9);
-            var seen: [1 << 15]bool = @splat(false);
+            try testing.expect(depth < 10);
+            var seen: [1 << 16]bool = @splat(false);
             var most: usize = 1;
             var candidates: [std.enums.values(FastPath).len]FastPath = undefined;
             var count: usize = 0;
@@ -1113,13 +1113,13 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(scan_types.DirectFoldMode.off, order2_fold_off.direct_hash_fold);
     // And with the restart already spent, last_resort must not fire after worker_tables fails.
     try testing.expect(narrowed(args, lean_attempt, S.initMany(&.{.worker_tables}), &order2_chain, false) == null);
-    // The cost rules' shared partitions, a fast path's mask, the plain tables, the forced partitions, one worker, and
-    // one worker on a small decode budget.
-    try testing.expectEqual(@as(usize, 7), try Walk.longest(args, start, 0));
+    // The cost rules' shared partitions, a fast path's mask, the plain tables, the forced partitions, tightened
+    // decode_limit at full parallelism, one worker, and one worker on a small decode budget.
+    try testing.expectEqual(@as(usize, 8), try Walk.longest(args, start, 0));
     var forced = args;
     forced.partagg = true;
-    // A forced-partition request may take a cut: its cost-rule fallback, serial retry, then lean decode.
-    try testing.expectEqual(@as(usize, 4), try Walk.longest(forced, .{
+    // A forced-partition request may take a cut: its cost-rule fallback, tightened decode, serial retry, lean decode.
+    try testing.expectEqual(@as(usize, 5), try Walk.longest(forced, .{
         .a = forced,
         .chain = .{ .parts_tried = true },
         .may_fit = false,
@@ -1147,10 +1147,13 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     chain = .{ .parts_tried = false };
     const cut = narrowed(args, args, S.initMany(&.{ .plain_rule, .dense, .worker_tables }), &chain, false).?;
     try testing.expect(!cut.plain_rules and cut.dense and cut.parallelism == 4 and !chain.parts_tried);
-    // Refused decode memory: one worker, without copies of the keys or any table at all; then a small decode budget
-    // there; then the refusal is the query's.
+    // Refused decode memory: first tighten decode_limit once at full parallelism so row groups slice; then one worker
+    // with the original decode budget; then a small uncharged decode budget there; then the refusal is the query's.
     chain = .{ .parts_tried = true };
-    const decoder = narrowed(args, args, S.initMany(&.{.decode_memory}), &chain, false).?;
+    const sliced = narrowed(args, args, S.initMany(&.{.decode_memory}), &chain, false).?;
+    try testing.expect(sliced.parallelism == args.parallelism and sliced.decode_limit.? == args.decode_limit.? / 4);
+    try testing.expect(chain.decode_tightened);
+    const decoder = narrowed(args, sliced, S.initMany(&.{.decode_memory}), &chain, false).?;
     try testing.expect(decoder.parallelism == 1 and decoder.decode_limit.? == args.decode_limit.?);
     const lean = narrowed(args, decoder, S.initMany(&.{.decode_memory}), &chain, false).?;
     try testing.expect(lean.parallelism == 1 and !lean.charge_decode);
@@ -1554,11 +1557,14 @@ test "worker refusal races replay an earlier corrupt row group in either complet
             .diag = &diag,
         };
         const replay = narrowed(args, args, std.EnumSet(FastPath).initMany(&.{.decode_memory}), &chain, false).?;
-        try testing.expectEqual(@as(usize, 1), replay.parallelism);
+        try testing.expectEqual(@as(usize, 2), replay.parallelism);
+        try testing.expectEqual(@as(?usize, (1 << 20) / 4), replay.decode_limit);
         try testing.expectError(error.UnexpectedPage, runMultiAggregate(testing.allocator, a, replay));
         try testing.expectEqual(@as(usize, 0), diag.detail.decode.row_group);
         try testing.expectEqual(@as(?u32, 0), diag.detail.decode.page);
         try testing.expectEqualStrings("s", diag.detail.decode.column.get());
+        const serial = narrowed(args, replay, std.EnumSet(FastPath).initMany(&.{.decode_memory}), &chain, false).?;
+        try testing.expectEqual(@as(usize, 1), serial.parallelism);
     };
 }
 

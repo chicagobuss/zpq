@@ -448,6 +448,13 @@
    "oracle": {"compare": "ordered", "sql": "SELECT e.dmode, count(*) AS n, sum(f.cq) AS q FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.ct = e.dt AND f.cl = e.dl AND d.dval < 60 AND e.dval > 500 AND f.cid > 2000 GROUP BY e.dmode ORDER BY e.dmode"}
   },
   {
+   "id": "join:repeats:decimal-and-integer",
+   "fixture": "fact",
+   "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.id) AS s, max(x.dk) AS hi FROM '{fixture:fact}' f, '{fixture:review-dec-d}' x WHERE f.q = x.dk"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.id) AS s, max(x.dk) AS hi FROM '{fixture:fact}' f, '{fixture:review-dec-d}' x WHERE f.q = x.dk"}
+  },
+  {
    "id": "join:repeats:condition-across",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT f.cq, count(*) AS n, sum(d.dval) AS s FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND (f.cid % 20 < d.dval OR f.ct = d.dt) GROUP BY f.cq ORDER BY f.cq"],
@@ -3671,9 +3678,9 @@
      }
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "is not an integer, DATE, TIME or TIMESTAMP column"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:review-dec-f}', '{fixture:review-dec-d}' WHERE d = dk"
    }
   },
   {

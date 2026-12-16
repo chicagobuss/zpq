@@ -3101,11 +3101,12 @@ fn evalCast(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
                 .cast_dec => {
                     const out = try arena.alloc(i128, n);
                     const factor = ast.double_powers_of_ten[target_dec.scale];
-                    const bound = ast.pow10(target_dec.precision);
+                    // The bound is the DOUBLE nearest 10^precision, as in DuckDB: 1e38 has 39 digits even though the DOUBLE
+                    // is a little below 10^38. It also keeps the integer conversion defined, and NaN is below nothing.
+                    const bound = ast.double_powers_of_ten[target_dec.precision];
                     for (in.values, out, 0..) |v, *o, i| {
                         const scaled = @round(v * factor);
-                        // 2^126 is far above any 38-digit bound and keeps the integer conversion defined.
-                        if (std.math.isFinite(scaled) and @abs(scaled) < 0x1p126 and @abs(@as(i128, @intFromFloat(scaled))) < @as(u128, @intCast(bound))) {
+                        if (@abs(scaled) < bound) {
                             o.* = @intFromFloat(scaled);
                         } else o.* = @intCast(try castFails(c, &nulls, batch, col, i, error.ConversionOutOfRange));
                     }

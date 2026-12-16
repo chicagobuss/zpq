@@ -51,6 +51,7 @@ const cacheDictionary = workspace_module.cacheDictionary;
 const budget_module = @import("budget.zig");
 const DecodeBudget = budget_module.DecodeBudget;
 const decodeEstimate = budget_module.decodeEstimate;
+const decodeEstimateWithKeys = budget_module.decodeEstimateWithKeys;
 const DecodeOptions = column_mod.DecodeOptions;
 const SliceReader = @import("slice_reader.zig").SliceReader;
 const Kept = @import("slice_reader.zig").Kept;
@@ -1085,7 +1086,8 @@ fn planDecode(
     if (in.subgroup) |subgroup| {
         var fallback: DecodeBudget = .{ .limit = decode_options.expand_limit };
         const b = ws.budget orelse &fallback;
-        const per_row = @max(1, decodeEstimate(in, in.read, calls, true) / @max(1, num_rows));
+        const est = decodeEstimateWithKeys(in, in.read, calls, target.grouped.keys, true);
+        const per_row = @max(1, est / @max(1, num_rows));
         const rows = subgroup.rows.hi - subgroup.rows.lo;
         dropRegion(ws);
         const kept = try scanRGSliced(
@@ -1103,13 +1105,14 @@ fn planDecode(
         return .{ .kept = kept orelse return error.NestedNotSupported };
     }
     const b = ws.budget orelse return .{};
-    const ordinary = decodeEstimate(in, in.read, calls, target == .grouped);
+    const keys: []const expr_ast.Expr = if (target == .grouped) target.grouped.keys else &.{};
+    const ordinary = decodeEstimateWithKeys(in, in.read, calls, keys, target == .grouped);
     const full = if (target == .grouped and target.grouped.records != null)
         target.grouped.records.?.decodeReservation(ordinary)
     else
         ordinary;
     if (target == .grouped and target.grouped.table.countOnly()) {
-        const keys_only = decodeEstimate(in, in.read, &.{}, true);
+        const keys_only = decodeEstimateWithKeys(in, in.read, &.{}, keys, true);
         std.debug.assert(full == keys_only);
     }
     var plan: DecodePlan = .{ .reserved = full, .full_estimate = full };

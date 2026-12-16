@@ -1,6 +1,8 @@
 const std = @import("std");
 const blocking = @import("../blocking.zig");
+const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
+const filter_ast = @import("../filter/ast.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const AggRowGroup = @import("types.zig").AggRowGroup;
 
@@ -55,11 +57,95 @@ pub const DecodeBudget = struct {
     }
 };
 
+fn exprColumnBytes(in: AggRowGroup, e: expr_ast.Expr) usize {
+    return switch (e) {
+        .literal => 0,
+        .col_ref => |c| blk: {
+            const cm = in.rg.columnMeta(c.col_idx) orelse break :blk 0;
+            if (cm.type != .BYTE_ARRAY and cm.type != .FIXED_LEN_BYTE_ARRAY) break :blk 0;
+            break :blk @intCast(@max(0, cm.total_uncompressed_size));
+        },
+        .binop => |b| exprColumnBytes(in, b.left.*) +| exprColumnBytes(in, b.right.*),
+        .call => |c| blk: {
+            var sum: usize = 0;
+            for (c.args) |a| sum +|= exprColumnBytes(in, a.*);
+            break :blk sum;
+        },
+        .case_ => |c| blk: {
+            var sum: usize = if (c.else_) |el| exprColumnBytes(in, el.*) else 0;
+            for (c.whens) |w| if (w.then) |t| {
+                sum +|= exprColumnBytes(in, t.*);
+            };
+            break :blk sum;
+        },
+    };
+}
+
+fn exprCopyBytes(in: AggRowGroup, e: expr_ast.Expr, rows: usize) usize {
+    return switch (e) {
+        .literal, .col_ref => 0,
+        .binop => |b| blk: {
+            var sum = exprCopyBytes(in, b.left.*, rows) +| exprCopyBytes(in, b.right.*, rows);
+            if (b.op == .concat) sum +|= @max(rows *| 16, exprColumnBytes(in, e) *| 2);
+            break :blk sum;
+        },
+        .call => |c| blk: {
+            var sum: usize = 0;
+            for (c.args) |a| sum +|= exprCopyBytes(in, a.*, rows);
+            const copies = switch (c.func) {
+                .upper, .lower, .replace, .regexp_replace, .lpad, .rpad, .repeat, .concat_ws => true,
+                .cast_text, .strftime, .date_name, .chr => true,
+                else => false,
+            };
+            if (copies) sum +|= @max(rows *| 16, exprColumnBytes(in, e) *| 2);
+            break :blk sum;
+        },
+        .case_ => |c| blk: {
+            var sum: usize = if (c.else_) |el| exprCopyBytes(in, el.*, rows) else 0;
+            for (c.whens) |w| {
+                sum +|= filterEstimate(in, w.cond, rows);
+                if (w.then) |t| sum +|= exprCopyBytes(in, t.*, rows);
+            }
+            break :blk sum;
+        },
+    };
+}
+
+fn exprEstimate(in: AggRowGroup, e: expr_ast.Expr, rows: usize) usize {
+    if (e == .col_ref or e == .literal) return 0;
+    // Input leaf columns are already counted above (`depth == 1`), so only charge operator outputs (`depth - 1`).
+    const ops: usize = @max(1, e.depth() -| 1);
+    return rows *| 16 *| ops +| exprCopyBytes(in, e, rows);
+}
+
+fn filterEstimate(in: AggRowGroup, f: filter_ast.Filter, rows: usize) usize {
+    return switch (f) {
+        .expr => |e| exprEstimate(in, e.left.*, rows) +| exprEstimate(in, e.right.*, rows),
+        .and_filter, .or_filter => |c| blk: {
+            var sum: usize = 0;
+            for (c.children) |child| sum +|= filterEstimate(in, child, rows);
+            break :blk sum;
+        },
+        else => 0,
+    };
+}
+
 /// Bytes decoding `cols` of `in` takes, from its metadata: each leaf's values in its batch lane (a string as a slice
 /// plus its page bytes, which the values point into), its levels, and a computed argument's intermediate columns.
 /// An estimate, kept on the high side; it decides waiting and staging, not correctness. Saturating: each footer count
 /// is bounded (`metadata.max_row_count`), but a wide schema sums many of them.
 pub fn decodeEstimate(in: AggRowGroup, cols: []const bool, calls: []const expr_agg.AggCall, grouped: bool) usize {
+    return decodeEstimateWithKeys(in, cols, calls, &.{}, grouped);
+}
+
+/// Like `decodeEstimate`, also counting computed GROUP BY keys and any expression-based WHERE/FILTER predicates.
+pub fn decodeEstimateWithKeys(
+    in: AggRowGroup,
+    cols: []const bool,
+    calls: []const expr_agg.AggCall,
+    keys: []const expr_ast.Expr,
+    grouped: bool,
+) usize {
     const rows: usize = @intCast(@max(0, in.rg.num_rows));
     var total: usize = rows / 8 + 64; // selection
     for (cols, 0..) |needed, ci| {
@@ -87,10 +173,12 @@ pub fn decodeEstimate(in: AggRowGroup, cols: []const bool, calls: []const expr_a
         if (levels.max_def > 0) total +|= n *| 4;
         if (levels.max_rep > 0) total +|= n *| 4;
     }
-    // A computed argument materializes a 16-byte column per operator; a grouped scan a group id per row.
-    for (calls) |c| if (c.arg) |a| if (a != .col_ref) {
-        total +|= rows *| 16 *| a.depth();
-    };
+    // Computed expressions materialize a 16-byte lane per operator plus copied string buffers for allocating ops.
+    for (calls) |c| {
+        if (c.arg) |a| total +|= exprEstimate(in, a, rows);
+        if (c.where) |w| total +|= filterEstimate(in, w, rows);
+    }
+    for (keys) |k| total +|= exprEstimate(in, k, rows);
     return total +| if (grouped) rows *| 4 else 0;
 }
 
@@ -115,4 +203,89 @@ test "a decode budget's waiting worker sleeps until a release makes room, then h
     try std.testing.expectEqual(@as(usize, 50), budget.used.load(.monotonic));
     try std.testing.expectError(error.RowGroupTooLarge, budget.acquire(101));
     budget.release(50);
+}
+
+test "decodeEstimateWithKeys counts computed GROUP BY keys and copied string bytes without raising plain columns" {
+    const schema_mod = @import("../schema.zig");
+    var path_buf = [_][]const u8{"s"};
+    var path_list: std.ArrayList([]const u8) = .initBuffer(&path_buf);
+    path_list.items.len = 1;
+    const col_meta: schema_mod.ColumnMetaData = .{
+        .type = .BYTE_ARRAY,
+        .encodings = .empty,
+        .path_in_schema = path_list,
+        .codec = .UNCOMPRESSED,
+        .num_values = 100_000,
+        .total_uncompressed_size = 4 << 20,
+        .total_compressed_size = 4 << 20,
+        .data_page_offset = 0,
+        .index_page_offset = null,
+        .dictionary_page_offset = null,
+    };
+    var cols_buf = [_]schema_mod.ColumnChunk{.{ .file_path = null, .file_offset = 0, .meta_data = col_meta }};
+    var cols_list: std.ArrayList(schema_mod.ColumnChunk) = .initBuffer(&cols_buf);
+    cols_list.items.len = 1;
+    var rg: schema_mod.RowGroup = .{
+        .columns = cols_list,
+        .total_byte_size = 4 << 20,
+        .num_rows = 100_000,
+    };
+    var meta: schema_mod.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = 100_000,
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    const read = [_]bool{true};
+    const in: AggRowGroup = .{
+        .src = .{ .bytes = &.{}, .byte_origin = 0 },
+        .rg = &rg,
+        .meta = &meta,
+        .read = &read,
+        .consumed = &read,
+        .filter = null,
+    };
+    var col_expr: expr_ast.Expr = .{ .col_ref = .{
+        .col_idx = 0,
+        .physical_type = .BYTE_ARRAY,
+        .expr_type = .str,
+    } };
+    var start_lit: expr_ast.Expr = .{ .literal = .{ .i64 = 1 } };
+    var len_lit: expr_ast.Expr = .{ .literal = .{ .i64 = 20 } };
+    var sub_args = [_]*expr_ast.Expr{ &col_expr, &start_lit, &len_lit };
+    const sub_expr: expr_ast.Expr = .{ .call = .{
+        .func = .substring,
+        .args = &sub_args,
+        .result_type = .str,
+        .depth = 2,
+    } };
+    var up_args = [_]*expr_ast.Expr{&col_expr};
+    const up_expr: expr_ast.Expr = .{ .call = .{
+        .func = .upper,
+        .args = &up_args,
+        .result_type = .str,
+        .depth = 2,
+    } };
+
+    const plain = decodeEstimate(in, &read, &.{}, true);
+    try std.testing.expectEqual(plain, decodeEstimateWithKeys(in, &read, &.{}, &.{col_expr}, true));
+    const sub_est = decodeEstimateWithKeys(in, &read, &.{}, &.{sub_expr}, true);
+    try std.testing.expectEqual(plain + 100_000 * 16, sub_est);
+    const up_est = decodeEstimateWithKeys(in, &read, &.{}, &.{up_expr}, true);
+    try std.testing.expectEqual(sub_est + (8 << 20), up_est);
+
+    // Computed copying string in an aggregate argument and per-agg FILTER gets the same copy reservation.
+    const agg_call: expr_agg.AggCall = .{ .func = .min, .arg = up_expr, .where = null, .alias = "m", .result = .bytes };
+    try std.testing.expectEqual(up_est, decodeEstimateWithKeys(in, &read, &.{agg_call}, &.{}, true));
+    var rhs_lit: expr_ast.Expr = .{ .literal = .{ .str = "X" } };
+    var up_copy = up_expr;
+    const filt_call: expr_agg.AggCall = .{
+        .func = .count,
+        .arg = null,
+        .where = .{ .expr = .{ .op = .Eq, .left = &up_copy, .right = &rhs_lit } },
+        .alias = "c",
+        .result = .i64,
+    };
+    try std.testing.expectEqual(up_est, decodeEstimateWithKeys(in, &read, &.{filt_call}, &.{}, true));
 }

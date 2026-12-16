@@ -642,7 +642,8 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(fast.libzpq_shared);
     };
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "check-self", "plain", 900)) |r| {
-        r.addArg("--");
+        // The runner, then the nightly wrapper: each must fail what it is there to reject.
+        r.addArgs(&.{ "--", "sh", "-ec", "\"$1\" tools/check/test_nightly_fuzz.py; shift; exec \"$@\"", "check-self", python });
         r.addArtifactArg(runner);
         r.addArgs(&.{ "--self-test", "--no-cache", "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ parquet_dir, "check-self" }), "--zpq" });
         r.addArtifactArg(fast.cli);

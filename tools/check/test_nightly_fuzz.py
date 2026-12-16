@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""nightly_fuzz.py must fail a suite that can't show it judged this commit."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import nightly_fuzz
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+SEED = 7
+# argv: the draw's folder, the report's text or "" for none, the exit code.
+FAKE = """import pathlib, sys
+draw = pathlib.Path(sys.argv[1]); draw.mkdir(exist_ok=True)
+if sys.argv[2]: (draw / "report.json").write_text(sys.argv[2])
+sys.exit(int(sys.argv[3]))"""
+
+
+class NightlyFuzz(unittest.TestCase):
+    def night(self, report, rc=0, seconds="0.01", old=None):
+        """One fake suite through main: its exit status and its line in suites.txt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "nightly"
+            if old:
+                (out / "fake" / str(SEED)).mkdir(parents=True)
+                (out / "fake" / str(SEED) / "report.json").write_text(old)
+            with mock.patch.object(nightly_fuzz, "OUT", out), \
+                    mock.patch.object(nightly_fuzz, "command", lambda name, seed, draw: [
+                        sys.executable, "-c", FAKE, str(draw), report, str(rc)]), \
+                    mock.patch.object(nightly_fuzz.secrets, "randbits", lambda bits: SEED), \
+                    mock.patch.dict(os.environ, {"EXPECT_SHA": SHA, "NIGHTLY_SECONDS": seconds}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = nightly_fuzz.main(("fake",))
+            lines = (out / "suites.txt").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        return status, lines[0]
+
+    def fails(self, why, report, **how):
+        status, line = self.night(report, **how)
+        self.assertEqual(status, 1, line)
+        self.assertRegex(line, "^fake: .*FAILED: .*" + why)
+
+    @staticmethod
+    def report(commit=SHA[:12], seed=SEED, judged=5, causes="[]"):
+        return f'{{"commit": "{commit}", "seed": {seed}, "judged": {judged}, "causes": {causes}}}'
+
+    def test_judged_draw_passes(self):
+        status, line = self.night(self.report())
+        self.assertEqual(status, 0, line)
+        draws = int(line.split()[1])
+        self.assertGreater(draws, 0)
+        self.assertEqual(line, f"fake: {draws} draws, {5 * draws} queries judged, zpq {SHA[:12]}, ok")
+
+    def test_finding_fails(self):
+        status, line = self.night(self.report(causes='["sum"]'), rc=1)
+        self.assertEqual((status, line.rsplit(", ", 1)[1]), (1, "1 causes found"))
+
+    def test_no_report(self):
+        for rc in (0, 1, 2):
+            self.fails("no report", "", rc=rc)
+
+    def test_old_report(self):
+        self.fails("no report", "", old=self.report())
+
+    def test_wrong_commit(self):
+        for commit in ("f" * 12, SHA[:12] + "-dirty", SHA[:7], "unknown", ""):
+            self.fails("the binary is", self.report(commit=commit))
+
+    def test_wrong_seed(self):
+        self.fails("the report is for seed 8", self.report(seed=8))
+
+    def test_nothing_judged(self):
+        self.fails("no query was judged", self.report(judged=0))
+
+    def test_exit_code_and_causes_disagree(self):
+        self.fails("harness exit 1 with 0 causes", self.report(), rc=1)
+        self.fails("harness exit 2", self.report(), rc=2)
+
+    def test_no_draw(self):
+        self.fails("no draw was started", self.report(), seconds="-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

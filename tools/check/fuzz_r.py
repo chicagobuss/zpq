@@ -72,6 +72,8 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 
+import draw_report
+
 pa.set_cpu_count(1)
 pa.set_io_thread_count(1)
 
@@ -2002,6 +2004,8 @@ def main() -> int:
     thread_mismatches = 0
     harness_errors: List[str] = []
     examples: Dict[str, Dict[str, Any]] = {}
+    judged = 0
+    causes = set()
 
     evaluate = guarded(eval_query_duckdb if args.oracle == "duckdb" else eval_query)
     tasks = [(i, tag, sql, os.path.abspath(args.zpq), args.timeout) for i, (tag, sql) in enumerate(queries)]
@@ -2017,6 +2021,9 @@ def main() -> int:
             if res["thread_mismatch"]:
                 thread_mismatches += 1
                 found = True
+                causes.add(res["rule"] + "/threads")
+            # Two runs that fail alike match, so a binary that answers nothing would too.
+            judged += any(cell["rc_on"] == 0 or cell["rc_off"] == 0 for cell in res["cells"])
             for cell in res["cells"]:
                 key = f"{cell['sev']}:{cell['cls']}"
                 classes[key] += 1
@@ -2024,6 +2031,7 @@ def main() -> int:
                     by_mode[cell["mode"]][key] += 1
                 if is_finding(cell["sev"]):
                     found = True
+                    causes.add("/".join((res["rule"], cell["sev"], cell["cls"])))
                     examples.setdefault(key, {"sql": res["sql"], "fmt": cell["fmt"], "threads": cell["threads"],
                                               "detail": cell["detail"][:300]})
             if found:
@@ -2043,7 +2051,8 @@ def main() -> int:
     }
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, sort_keys=True)
-    print(f"[fuzz_r] done in {elapsed:.1f}s: {total_q} queries", flush=True)
+    draw_report.write(args.out, args.zpq, args.seed, judged, causes)
+    print(f"[fuzz_r] done in {elapsed:.1f}s: {total_q} queries, {judged} answered", flush=True)
     if by_mode:
         print("  rules the stage planner admitted (rewrites on):")
         for rule, n in sorted(rules.items()):

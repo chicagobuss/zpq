@@ -1,7 +1,14 @@
-"""Three hours per fuzzer in parallel. Keep the first failing draw for each cause."""
+"""Three hours per fuzzer in parallel. Keep the first failing draw for each cause.
+
+A draw counts only if it left a report (draw_report.py) with the expected commit, its own seed and at least one
+judged query. A suite that can't show one fails the job by name, so a suite that never ran can't pass.
+NIGHTLY_SECONDS and NIGHTLY_QUERIES shrink the time and each draw, to try the same command in a minute or two.
+"""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -9,40 +16,54 @@ import subprocess
 import time
 
 OUT = Path("zig-out/nightly")
-BUDGET = 3 * 3600
+SUITES = ("mixed_files", "typed_values", "fuzz_r")
 
 
-def causes(name, draw):
+def command(name, seed, draw):
+    cmd = [".venv/bin/python", f"tools/check/{name}.py", "--seed", str(seed), "--zpq", "zig-out/bin/zpq"]
     if name != "fuzz_r":
-        return set(json.loads((draw / "report.json").read_text())["causes"])
-    found = set()
-    for line in (draw / "findings.jsonl").read_text().splitlines():
-        case = json.loads(line)
-        if case["thread_mismatch"]:
-            found.add(case["rule"] + "/threads")
-        for cell in case["cells"]:
-            if cell["sev"] in ("P0", "P1", "P2"):
-                found.add("/".join((case["rule"], cell["sev"], cell["cls"])))
-    return found
+        cmd += ["--long", "--duckdb", "/opt/duckdb/duckdb", "--check", "zig-out/bin/zpq-check", "--workdir", str(draw)]
+    else:
+        cmd += ["--workers", "4", "--oracle", "diff", "--out", str(draw)]
+    if queries := os.environ.get("NIGHTLY_QUERIES"):
+        cmd += ["--queries", queries]
+    return cmd
 
 
-def fuzz(name, deadline):
+def read_report(path, seed, sha):
+    """The draw's report, or ValueError with why it doesn't show that this commit was judged."""
+    try:
+        report = json.loads(path.read_text())
+        commit, judged, causes = report["commit"], report["judged"], report["causes"]
+    except FileNotFoundError:
+        raise ValueError("no report") from None
+    except (ValueError, KeyError) as e:
+        raise ValueError(f"unreadable report: {e!r}") from None
+    # The binary prints 12 digits or all 40, and "-dirty" or "unknown" when it can't name a commit.
+    if not re.fullmatch("[0-9a-f]{12,40}", commit) or not sha.startswith(commit):
+        raise ValueError(f"the binary is {commit}, not {sha[:12]}")
+    if report["seed"] != seed:
+        raise ValueError(f"the report is for seed {report['seed']}")
+    if judged <= 0:
+        raise ValueError("no query was judged")
+    return commit, judged, set(causes)
+
+
+def fuzz(name, deadline, sha):
     out = OUT / name
     out.mkdir(parents=True, exist_ok=True)
     seen = set()
-    slowest = 0
+    slowest = draws = total = 0
+    commit = broken = None
     # A draw has until five minutes past the deadline. Start none that would be cut off
     # there, because a draw that times out is a finding.
-    while time.monotonic() + max(0, slowest - 300) < deadline:
+    while not broken and time.monotonic() + max(0, slowest - 300) < deadline:
         start = time.monotonic()
         seed = secrets.randbits(63)
         draw = out / str(seed)
-        cmd = [".venv/bin/python", f"tools/check/{name}.py", "--seed", str(seed),
-               "--zpq", "zig-out/bin/zpq"]
-        if name != "fuzz_r":
-            cmd += ["--long", "--duckdb", "/opt/duckdb/duckdb", "--check", "zig-out/bin/zpq-check", "--workdir", str(draw)]
-        else:
-            cmd += ["--queries", "5000", "--workers", "4", "--oracle", "diff", "--out", str(draw)]
+        # Whatever report is there afterwards, this draw wrote it.
+        (draw / "report.json").unlink(missing_ok=True)
+        cmd = command(name, seed, draw)
         replay = shlex.join(cmd)
         print(f"{name} seed {seed}", flush=True)
         with (out / "commands.txt").open("a") as seeds:
@@ -54,13 +75,17 @@ def fuzz(name, deadline):
                                 stdout=f, stderr=subprocess.STDOUT).returncode
         slowest = max(slowest, time.monotonic() - start)
         issues = set()
-        if rc:
-            try:
-                issues = causes(name, draw)
-            except (OSError, ValueError, KeyError):
-                pass
-            if not issues or rc != 1:
-                issues.add(f"harness exit {rc}")
+        try:
+            commit, judged, issues = read_report(draw / "report.json", seed, sha)
+            draws += 1
+            total += judged
+            if rc not in (0, 1) or bool(rc) != bool(issues):
+                broken = f"harness exit {rc} with {len(issues)} causes reported"
+        except ValueError as e:
+            last = (log.read_text(errors="replace").strip().splitlines() or ["no output"])[-1]
+            broken = f"{e} (harness exit {rc}: {last[:200]})"
+        if broken:
+            issues.add(broken)
         if issues - seen:
             draw.mkdir(exist_ok=True)
             (draw / "replay.txt").write_text(replay + "\n")
@@ -76,15 +101,26 @@ def fuzz(name, deadline):
             seen.update(issues)
         elif draw.exists():
             shutil.rmtree(draw)
-        if f"harness exit {rc}" in issues:
-            break
-    return len(seen)
+    if not draws and not broken:
+        broken = "no draw was started"
+    verdict = f"FAILED: {broken}" if broken else f"{len(seen)} causes found" if seen else "ok"
+    line = f"{name}: {draws} draws, {total} queries judged, zpq {commit}, {verdict}"
+    with (OUT / "suites.txt").open("a") as f:
+        print(line, file=f)
+    print(line, flush=True)
+    return not broken and not seen
+
+
+def main(suites=SUITES):
+    sha = os.environ.get("EXPECT_SHA") or subprocess.run(
+        ["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "suites.txt").unlink(missing_ok=True)
+    deadline = time.monotonic() + float(os.environ.get("NIGHTLY_SECONDS") or 3 * 3600)
+    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+        good = list(pool.map(lambda name: fuzz(name, deadline, sha), suites))
+    return 0 if all(good) else 1
 
 
 if __name__ == "__main__":
-    if not Path("zig-out/bin/zpq").is_file():
-        raise SystemExit("fuzz binary missing")
-    end = time.monotonic() + BUDGET
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = [pool.submit(fuzz, name, end) for name in ("mixed_files", "typed_values", "fuzz_r")]
-        raise SystemExit(int(sum(job.result() for job in jobs) != 0))
+    raise SystemExit(main())

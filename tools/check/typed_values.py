@@ -15,6 +15,8 @@ fails the run, a crash and a missing file included. KNOWN holds faults that are 
 import argparse, collections, datetime as dt, decimal, json, math, os, random, re, resource, shutil, struct
 import subprocess, sys, time
 
+import draw_report
+
 D = decimal.Decimal
 decimal.getcontext().prec = 80
 SUM_ULPS = 4
@@ -851,8 +853,7 @@ def main():
     if refused > drawn // 5:
         causes.append("too many refusals")
         print("more than a fifth of the draw was refused")
-    with open(os.path.join(work, "report.json"), "w") as f:
-        json.dump({"seed": seed, "causes": causes}, f)
+    draw_report.write(work, args.zpq, seed, drawn - refused, causes)
     return 1 if causes else 0
 
 

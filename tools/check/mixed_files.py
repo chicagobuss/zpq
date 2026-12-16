@@ -8,6 +8,8 @@ today's date. A repro is the work directory plus `zpq-check --only ID`.
 
 import argparse, datetime, decimal, json, os, random, re, resource, shutil, subprocess, sys, time
 
+import draw_report
+
 TYPES = ["i32", "i64", "u32", "u64", "f32", "f64", "dec0", "dec2", "dec4",
          "date", "tsms", "tsus", "tsns", "bool", "str", "bytes"]
 SIGNED = ("i16", "i32", "i64")
@@ -455,6 +457,7 @@ def main():
     ap.add_argument("--short", action="store_true")
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--queries", type=int, default=None, help="judge this many of the cases, picked by the seed")
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--duckdb", default=os.environ.get("ZPQ_DUCKDB", "duckdb"))
     ap.add_argument("--zpq", default=os.environ.get("ZPQ_BIN", "zpq"))
@@ -479,6 +482,8 @@ def main():
     path = os.path.join(work, "mixedfiles.json")
     open(path, "w").close()
     cases = build(work, mode, seed)
+    if args.queries is not None and args.queries < len(cases):
+        cases = random.Random(seed).sample(cases, args.queries)
     with open(path, "w") as f:
         json.dump({"jobs": [1, 16], "cases": cases}, f)
         f.write("\n")
@@ -498,11 +503,10 @@ def main():
     # The nightly keeps one draw for each cause: the query's shape and why it failed.
     causes = sorted({"%s: %s" % (ident.rsplit("-", 1)[-1], re.sub(r"\d+", "N", why)[:80])
                      for ident, why in re.findall(r"^FAIL (\S+)  (.*)$", proc.stdout, re.M)})
-    with open(os.path.join(work, "report.json"), "w") as f:
-        json.dump({"seed": seed, "causes": causes}, f)
     match = re.search(r"check: (\d+)/(\d+) checks match", proc.stdout)
     judged = int(match.group(2)) if match else None
     expect = len(cases) * 2
+    draw_report.write(work, args.zpq, seed, (judged or 0) // 2, causes)
     print("elapsed %.2fs" % elapsed)
     print("judged %s checks, wrote %d cases (%d checks at -j1 and -j16)" % (judged, len(cases), expect))
     if judged != expect:

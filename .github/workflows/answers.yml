@@ -57,6 +57,11 @@ jobs:
         run: |
           .venv/bin/python tools/check/mixed_files.py --short --check "$PWD/zig-out/bin/zpq-check" \
             --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/mixed-draw
+      - name: Typed values
+        # About a minute. The limit ends a hang, so it leaves room for a busy machine.
+        run: |
+          timeout -k 20 300 .venv/bin/python tools/check/typed_values.py --short --check "$PWD/zig-out/bin/zpq-check" \
+            --zpq "$PWD/zig-out/bin/zpq" --workdir zig-out/typed-draw
       - name: TPC answers
         run: |
           .venv/bin/python tools/check/test_answer_gate.py

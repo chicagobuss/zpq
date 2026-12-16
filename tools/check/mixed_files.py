@@ -495,6 +495,11 @@ def main():
     proc = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     elapsed = time.time() - started
     sys.stdout.write(proc.stdout)
+    # The nightly keeps one draw for each cause: the query's shape and why it failed.
+    causes = sorted({"%s: %s" % (ident.rsplit("-", 1)[-1], re.sub(r"\d+", "N", why)[:80])
+                     for ident, why in re.findall(r"^FAIL (\S+)  (.*)$", proc.stdout, re.M)})
+    with open(os.path.join(work, "report.json"), "w") as f:
+        json.dump({"seed": seed, "causes": causes}, f)
     match = re.search(r"check: (\d+)/(\d+) checks match", proc.stdout)
     judged = int(match.group(2)) if match else None
     expect = len(cases) * 2

@@ -734,7 +734,7 @@ pub fn buildWith(
         const windowed = try b.mark(expr);
         any_window = any_window or windowed;
         const lowered = try b.lowered(expr, .value);
-        const shown: []const u8 = if (alias) |al| al else if (windowed) return error.SelectAliasRequired else if (expr.kind == c.LP_EXPR_COLUMN_REF and
+        const shown: []const u8 = if (alias) |al| al else if (expr.kind == c.LP_EXPR_COLUMN_REF and
             expr.u.column_ref.table == null and expr.u.column_ref.schema == null)
             try quoteName(arena, std.mem.span(expr.u.column_ref.column))
         else blk: {
@@ -978,6 +978,31 @@ test "windows: a RANGE offset is refused where no key or offset of the query rea
     try std.testing.expectError(error.WindowNotSupported, build(a, "SELECT sum(v) OVER (ORDER BY i RANGE BETWEEN NULL PRECEDING AND CURRENT ROW) AS s FROM t", &why, null));
     // An offset that reaches the other way from the key is what the engine refuses, not the planner.
     _ = try build(a, "SELECT sum(v) OVER (ORDER BY i RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS s FROM t", &why, null);
+}
+
+test "an unaliased window item takes the name DuckDB prints" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const columns: []const []const u8 = &.{ "id", "v" };
+    const cases = [_][2][]const u8{
+        .{ "SELECT v + 1, sum(v) OVER (ORDER BY v) FROM t", "AS \"(v + 1)\", " },
+        .{ "SELECT v + 1, sum(v) OVER (ORDER BY v) FROM t", "AS \"sum(v) OVER (ORDER BY v)\"" },
+        .{ "SELECT SUM(v) OVER (ORDER BY v) FROM t", "AS \"sum(v) OVER (ORDER BY v)\"" },
+        .{ "SELECT count(*) OVER () FROM t", "AS \"count() OVER ()\"" },
+        .{ "SELECT rank() OVER (ORDER BY v ASC) FROM t", "AS \"rank() OVER (ORDER BY v ASC)\"" },
+        .{ "SELECT sum(v) OVER (ORDER BY v DESC NULLS FIRST) FROM t", "AS \"sum(v) OVER (ORDER BY v DESC NULLS FIRST)\"" },
+        .{ "SELECT sum(v) OVER (PARTITION BY id ORDER BY v) FROM t", "AS \"sum(v) OVER (PARTITION BY id ORDER BY v)\"" },
+        .{ "SELECT sum((v + 1)) OVER (ORDER BY v) FROM t", "AS \"sum((v + 1)) OVER (ORDER BY v)\"" },
+        .{ "SELECT sum(v) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING) FROM t", "AS \"sum(v) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\"" },
+        .{ "SELECT sum(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", "AS \"sum(v) OVER (ORDER BY v)\"" },
+        .{ "SELECT lag(v, 1, 0) OVER (ORDER BY id) FROM t", "AS \"lag(v, 1, 0) OVER (ORDER BY id)\"" },
+    };
+    for (cases) |case| {
+        var why: Refusal = .{};
+        const plan = try build(a, try std.fmt.allocPrintSentinel(a, "{s}", .{case[0]}, 0), &why, columns);
+        try std.testing.expect(std.mem.indexOf(u8, plan.final_items, case[1]) != null);
+    }
 }
 
 /// The one select item of `text`'s final query, as the parser reads it back.

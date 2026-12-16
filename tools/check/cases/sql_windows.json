@@ -65,6 +65,29 @@
    }
   },
   {
+   "id": "sql_windows:unaliased-name",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT v + 1, sum(v) OVER (ORDER BY v) FROM '{fixture:wn}'",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT v + 1, sum(v) OVER (ORDER BY v) FROM '{fixture:wn}'"
+   }
+  },
+  {
    "id": "sql_windows:rank-ties",
    "fixture": "wn",
    "cli": [
@@ -954,18 +977,26 @@
    }
   },
   {
-   "id": "sql_windows:refuse:unaliased-window",
+   "id": "sql_windows:unaliased-row-number",
    "fixture": "wn",
    "cli": [
     "query",
     "--query",
     "SELECT id, row_number() OVER (ORDER BY id) FROM '{fixture:wn}'",
-    "--summary=json"
+    "-o",
+    "{out}"
    ],
-   "refuse": {
-    "error": "SelectAliasRequired",
-    "diag": "needs an alias",
-    "exit": 2
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, row_number() OVER (ORDER BY id) FROM '{fixture:wn}'"
    }
   },
   {

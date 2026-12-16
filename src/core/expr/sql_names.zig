@@ -1,6 +1,7 @@
 //! The name DuckDB gives a select item that has no alias: the expression printed back, every binary operation in
-//! parentheses (`(n + 1)`), a function's name lower-cased, and any name that is a keyword in double quotes
-//! (`"year"(d)`). Only the forms whose printing is known exactly are named; for the rest the caller asks for an alias.
+//! parentheses (`(n + 1)`), a function's name lower-cased, a window call with the OVER clause DuckDB prints
+//! (`sum(v) OVER (ORDER BY v)`), and any name that is a keyword in double quotes (`"year"(d)`). Only the forms whose
+//! printing is known exactly are named; for the rest the caller asks for an alias.
 const std = @import("std");
 const limits = @import("../limits.zig");
 const c = @import("liteparser_c");
@@ -119,7 +120,7 @@ fn print(
         },
         c.LP_EXPR_FUNCTION => {
             const f = node.u.function;
-            if (f.over != null or f.filter != null or f.distinct != 0 or f.is_ctime_kw != 0 or f.keyword_form != 0 or f.order_by.count != 0)
+            if (f.filter != null or f.distinct != 0 or f.is_ctime_kw != 0 or f.keyword_form != 0 or f.order_by.count != 0)
                 return error.Unnameable;
             const written = std.mem.span(f.name);
             for (written) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.Unnameable;
@@ -128,19 +129,30 @@ fn print(
             if (written.len > lower.len) return error.Unnameable;
             const name = std.ascii.lowerString(&lower, written);
             // DuckDB reads these as the one operation, which it prints in capitals and never quotes.
-            if (std.mem.eql(u8, name, "coalesce") or std.mem.eql(u8, name, "ifnull")) {
+            if (f.over == null and (std.mem.eql(u8, name, "coalesce") or std.mem.eql(u8, name, "ifnull"))) {
                 try out.appendSlice(allocator, "COALESCE");
-            } else if (!plainCall(name)) {
+            } else if (f.over == null and !plainCall(name)) {
+                return error.Unnameable;
+            } else if (f.over != null and !windowCall(name) and !plainCall(name)) {
                 return error.Unnameable;
             } else try writeName(allocator, out, name);
             try out.append(allocator, '(');
-            // The arguments, separated by commas, then the parenthesis: pushed last first.
+            // `count(*)` over a window is `count()`. A star anywhere else stays unnamed, as it was.
+            const star = f.args.count == 1 and starArg(f.args.items[0]);
+            if (star and (f.over == null or !std.mem.eql(u8, name, "count"))) return error.Unnameable;
+            // The OVER clause is written after the closing parenthesis, so it is pushed first. Then the parenthesis,
+            // then the arguments, last first.
+            if (f.over) |ov| try after(allocator, work, try overClause(allocator, ov));
             try after(allocator, work, ")");
-            var i: usize = @intCast(f.args.count);
-            while (i > 0) {
-                i -= 1;
-                try then(allocator, work, f.args.items[i] orelse return error.Unnameable, depth + 1);
-                if (i > 0) try after(allocator, work, ", ");
+            if (!star) {
+                var i: usize = @intCast(f.args.count);
+                while (i > 0) {
+                    i -= 1;
+                    const arg: *const c.LpNode = f.args.items[i] orelse return error.Unnameable;
+                    if (f.over != null and arg.kind == c.LP_EXPR_STAR) return error.Unnameable;
+                    try then(allocator, work, arg, depth + 1);
+                    if (i > 0) try after(allocator, work, ", ");
+                }
             }
         },
         c.LP_EXPR_CAST => {
@@ -195,17 +207,128 @@ fn plainCall(name: []const u8) bool {
     return known.has(name);
 }
 
+/// A window function the planner accepts. Named only with an OVER clause, so a plain `sum(v)` keeps the name it had.
+fn windowCall(name: []const u8) bool {
+    return windows.has(name);
+}
+
+fn starArg(node: ?*const c.LpNode) bool {
+    const n = node orelse return false;
+    return n.kind == c.LP_EXPR_STAR;
+}
+
+/// ` OVER (...)` as DuckDB prints it. The default frame (RANGE, unbounded preceding to the current row) is left out.
+/// A frame, exclude or named window whose spelling is not that one stays unnamed.
+fn overClause(allocator: std.mem.Allocator, node: *const c.LpNode) Error![]const u8 {
+    if (node.kind != c.LP_WINDOW_DEF) return error.Unnameable;
+    const wd = node.u.window_def;
+    if (wd.name != null or wd.base_name != null) return error.Unnameable;
+    var clause: std.ArrayList(u8) = .empty;
+    errdefer clause.deinit(allocator);
+    try clause.appendSlice(allocator, " OVER (");
+    if (wd.partition_by.count > 0) {
+        try clause.appendSlice(allocator, "PARTITION BY ");
+        try writeExprs(allocator, &clause, &wd.partition_by);
+    }
+    if (wd.order_by.count > 0) {
+        if (wd.partition_by.count > 0) try clause.append(allocator, ' ');
+        try clause.appendSlice(allocator, "ORDER BY ");
+        for (0..@intCast(wd.order_by.count)) |i| {
+            if (i > 0) try clause.appendSlice(allocator, ", ");
+            const term: *const c.LpNode = wd.order_by.items[i] orelse return error.Unnameable;
+            if (term.kind != c.LP_ORDER_TERM) return error.Unnameable;
+            const ord = term.u.order_term;
+            const text = try of(allocator, ord.expr orelse return error.Unnameable);
+            defer allocator.free(text);
+            try clause.appendSlice(allocator, text);
+            switch (ord.direction) {
+                c.LP_SORT_ASC => try clause.appendSlice(allocator, " ASC"),
+                c.LP_SORT_DESC => try clause.appendSlice(allocator, " DESC"),
+                else => {},
+            }
+            switch (ord.nulls) {
+                c.LP_SORT_ASC => try clause.appendSlice(allocator, " NULLS FIRST"),
+                c.LP_SORT_DESC => try clause.appendSlice(allocator, " NULLS LAST"),
+                else => {},
+            }
+        }
+    }
+    if (wd.frame) |fr| if (try frameClause(allocator, fr)) |frame| {
+        defer allocator.free(frame);
+        try clause.append(allocator, ' ');
+        try clause.appendSlice(allocator, frame);
+    };
+    try clause.append(allocator, ')');
+    return clause.toOwnedSlice(allocator);
+}
+
+fn writeExprs(allocator: std.mem.Allocator, out: *std.ArrayList(u8), list: *const c.LpNodeList) Error!void {
+    for (0..@intCast(list.count)) |i| {
+        if (i > 0) try out.appendSlice(allocator, ", ");
+        const item: *const c.LpNode = list.items[i] orelse return error.Unnameable;
+        const text = try of(allocator, item);
+        defer allocator.free(text);
+        try out.appendSlice(allocator, text);
+    }
+}
+
+fn frameClause(allocator: std.mem.Allocator, node: *const c.LpNode) Error!?[]u8 {
+    if (node.kind != c.LP_WINDOW_FRAME) return error.Unnameable;
+    const frame = node.u.window_frame;
+    if (frame.exclude != c.LP_EXCLUDE_NONE and frame.exclude != c.LP_EXCLUDE_NO_OTHERS) return error.Unnameable;
+    if (frame.type != c.LP_FRAME_ROWS and frame.type != c.LP_FRAME_RANGE) return error.Unnameable;
+    const start = boundKind(frame.start) orelse return error.Unnameable;
+    const end = boundKind(frame.end) orelse return error.Unnameable;
+    if (frame.type == c.LP_FRAME_RANGE and start == c.LP_BOUND_UNBOUNDED_PRECEDING and end == c.LP_BOUND_CURRENT_ROW)
+        return null;
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    try text.appendSlice(allocator, if (frame.type == c.LP_FRAME_ROWS) "ROWS BETWEEN " else "RANGE BETWEEN ");
+    try appendBound(allocator, &text, frame.start.?);
+    try text.appendSlice(allocator, " AND ");
+    try appendBound(allocator, &text, frame.end.?);
+    return try text.toOwnedSlice(allocator);
+}
+
+fn boundKind(node: ?*const c.LpNode) ?c_uint {
+    const n = node orelse return null;
+    if (n.kind != c.LP_FRAME_BOUND) return null;
+    return n.u.frame_bound.type;
+}
+
+fn appendBound(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *const c.LpNode) Error!void {
+    if (node.kind != c.LP_FRAME_BOUND) return error.Unnameable;
+    const bound = node.u.frame_bound;
+    switch (bound.type) {
+        c.LP_BOUND_CURRENT_ROW => try out.appendSlice(allocator, "CURRENT ROW"),
+        c.LP_BOUND_UNBOUNDED_PRECEDING => try out.appendSlice(allocator, "UNBOUNDED PRECEDING"),
+        c.LP_BOUND_UNBOUNDED_FOLLOWING => try out.appendSlice(allocator, "UNBOUNDED FOLLOWING"),
+        c.LP_BOUND_PRECEDING, c.LP_BOUND_FOLLOWING => {
+            const text = try of(allocator, bound.expr orelse return error.Unnameable);
+            defer allocator.free(text);
+            try out.appendSlice(allocator, text);
+            try out.appendSlice(allocator, if (bound.type == c.LP_BOUND_PRECEDING) " PRECEDING" else " FOLLOWING");
+        },
+        else => return error.Unnameable,
+    }
+}
+
+const windows = std.StaticStringMap(void).initComptime(.{
+    .{"row_number"}, .{"rank"}, .{"dense_rank"},  .{"percent_rank"}, .{"cume_dist"}, .{"ntile"},
+    .{"lag"},        .{"lead"}, .{"first_value"}, .{"last_value"},   .{"nth_value"}, .{"sum"},
+    .{"count"},      .{"avg"},  .{"min"},         .{"max"},
+});
+
 const known = std.StaticStringMap(void).initComptime(.{
-    .{"abs"}, .{"ascii"}, .{"atan2"}, .{"cbrt"}, .{"ceil"}, .{"ceiling"}, .{"chr"}, .{"concat"}, .{"concat_ws"},
-    .{"contains"}, .{"date_diff"}, .{"date_part"}, .{"date_trunc"}, .{"datediff"}, .{"datepart"}, .{"day"}, .{"dayname"},
-    .{"dayofmonth"}, .{"dayofweek"}, .{"dayofyear"}, .{"degrees"}, .{"ends_with"}, .{"epoch"}, .{"epoch_ms"},
-    .{"epoch_ns"}, .{"epoch_us"}, .{"floor"}, .{"greatest"}, .{"hour"}, .{"instr"}, .{"isodow"}, .{"last_day"},
-    .{"lcase"}, .{"least"}, .{"left"}, .{"length"}, .{"lower"}, .{"lpad"}, .{"ltrim"}, .{"make_date"}, .{"minute"},
-    .{"mod"}, .{"month"}, .{"monthname"}, .{"nullif"}, .{"prefix"}, .{"quarter"}, .{"radians"}, .{"regexp_extract"},
-    .{"regexp_matches"}, .{"regexp_replace"}, .{"repeat"}, .{"replace"}, .{"right"}, .{"round"}, .{"rpad"}, .{"rtrim"},
-    .{"second"}, .{"sign"}, .{"sinh"}, .{"split_part"}, .{"sqrt"}, .{"starts_with"}, .{"strftime"}, .{"strlen"},
-    .{"strpos"}, .{"substr"}, .{"substring"}, .{"suffix"}, .{"trim"}, .{"trunc"}, .{"ucase"}, .{"upper"}, .{"week"},
-    .{"weekofyear"}, .{"year"},
+    .{"abs"},       .{"ascii"},     .{"atan2"},      .{"cbrt"},           .{"ceil"},           .{"ceiling"},        .{"chr"},        .{"concat"},    .{"concat_ws"},
+    .{"contains"},  .{"date_diff"}, .{"date_part"},  .{"date_trunc"},     .{"datediff"},       .{"datepart"},       .{"day"},        .{"dayname"},   .{"dayofmonth"},
+    .{"dayofweek"}, .{"dayofyear"}, .{"degrees"},    .{"ends_with"},      .{"epoch"},          .{"epoch_ms"},       .{"epoch_ns"},   .{"epoch_us"},  .{"floor"},
+    .{"greatest"},  .{"hour"},      .{"instr"},      .{"isodow"},         .{"last_day"},       .{"lcase"},          .{"least"},      .{"left"},      .{"length"},
+    .{"lower"},     .{"lpad"},      .{"ltrim"},      .{"make_date"},      .{"minute"},         .{"mod"},            .{"month"},      .{"monthname"}, .{"nullif"},
+    .{"prefix"},    .{"quarter"},   .{"radians"},    .{"regexp_extract"}, .{"regexp_matches"}, .{"regexp_replace"}, .{"repeat"},     .{"replace"},   .{"right"},
+    .{"round"},     .{"rpad"},      .{"rtrim"},      .{"second"},         .{"sign"},           .{"sinh"},           .{"split_part"}, .{"sqrt"},      .{"starts_with"},
+    .{"strftime"},  .{"strlen"},    .{"strpos"},     .{"substr"},         .{"substring"},      .{"suffix"},         .{"trim"},       .{"trunc"},     .{"ucase"},
+    .{"upper"},     .{"week"},      .{"weekofyear"}, .{"year"},
 });
 
 const Spelling = union(enum) {
@@ -219,8 +342,8 @@ const Spelling = union(enum) {
 
 fn castTarget(written: []const u8) Spelling {
     const fixed = [_]struct { []const u8, []const u8 }{
-        .{ "bigint", "BIGINT" },   .{ "integer", "INTEGER" }, .{ "int", "INTEGER" },        .{ "smallint", "SMALLINT" },
-        .{ "float", "FLOAT" },     .{ "real", "FLOAT" },      .{ "varchar", "VARCHAR" },    .{ "timestamp", "TIMESTAMP" },
+        .{ "bigint", "BIGINT" }, .{ "integer", "INTEGER" }, .{ "int", "INTEGER" },     .{ "smallint", "SMALLINT" },
+        .{ "float", "FLOAT" },   .{ "real", "FLOAT" },      .{ "varchar", "VARCHAR" }, .{ "timestamp", "TIMESTAMP" },
     };
     for (fixed) |entry| if (std.ascii.eqlIgnoreCase(written, entry[0])) return .{ .fixed = entry[1] };
     const as_typed = [_][]const u8{ "double", "date", "tinyint", "text", "string" };

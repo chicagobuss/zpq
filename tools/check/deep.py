@@ -325,9 +325,42 @@ def posix(path):
     return str(path).replace("\\", "/")
 
 
-def run(argv, timeout, stdin=None, env=None):
-    p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, input=stdin, env=env)
+def run(argv, timeout, stdin=None, env=None, demote=None):
+    p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, input=stdin, env=env, preexec_fn=demote)
     return {"rc": p.returncode, "out": p.stdout, "err": p.stderr[-2000:]}
+
+
+def server_account():
+    """The account PostgreSQL runs as when this process is root, or None. initdb refuses uid 0."""
+    if os.geteuid() != 0:
+        return None
+    import pwd
+    try:
+        return pwd.getpwnam("nobody")
+    except KeyError:
+        raise RuntimeError("initdb cannot run as root, and this host has no unprivileged account named nobody")
+
+
+def traversable(path):
+    path = Path(path)
+    mode = path.stat().st_mode
+    if not mode & 0o001:
+        os.chmod(path, mode | 0o001)
+
+
+def share_server_bins(bindir):
+    """The unprivileged server has to exec these binaries and read the libraries beside them."""
+    tree = Path(bindir).parent
+    for dirpath, _dirs, filenames in os.walk(tree):
+        os.chmod(dirpath, os.stat(dirpath).st_mode | 0o755)
+        for name in filenames:
+            path = Path(dirpath) / name
+            mode = path.stat().st_mode
+            os.chmod(path, mode | (0o755 if mode & 0o111 else 0o644))
+    current = tree
+    while current != Path("/"):
+        traversable(current)
+        current = current.parent
 
 
 class DuckDB:
@@ -370,19 +403,43 @@ class Postgres:
         self.cache = cache
         self.sha = sha256_file(self.bin / "postgres")
         self.dir = Path(tempfile.mkdtemp(prefix="deep-pg-", dir=scratch))
+        account = server_account()
+        self.demote = None
+        log = self.dir / "log"
+        if account:
+            # The scratch stays root's, so this process can write the SQL. data/ and run/ are the server's,
+            # and the scratch is readable and traversable by that user. Nothing here runs when the uid is not 0.
+            for name in ("data", "run"):
+                owned = self.dir / name
+                owned.mkdir()
+                os.chown(owned, account.pw_uid, account.pw_gid)
+                os.chmod(owned, 0o700)
+            os.chmod(self.dir, 0o755)
+            traversable(scratch)
+            share_server_bins(self.bin)
+            log = self.dir / "run" / "log"
+
+            def demote(uid=account.pw_uid, gid=account.pw_gid, name=account.pw_name):
+                os.initgroups(name, gid)
+                os.setgid(gid)
+                os.setuid(uid)
+
+            self.demote = demote
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": "C", "TZ": "UTC"}
+        if account:
+            env["HOME"] = str(self.dir)
         self.env = env
-        a = run([str(self.bin / "initdb"), "-D", str(self.dir / "data"), "-U", "zpq", "--auth=trust", "-E", "UTF8", "--no-locale"], 300, env=env)
+        a = run([str(self.bin / "initdb"), "-D", str(self.dir / "data"), "-U", "zpq", "--auth=trust", "-E", "UTF8", "--no-locale"], 300, env=env, demote=self.demote)
         if a["rc"] != 0:
             raise RuntimeError(f"initdb: {a['err']}")
         # Disable LLVM JIT: PG 16 built with --with-llvm trips jit_optimize_above_cost on flat:or's
         # 50,000-branch OR CFG and stalls past 900s in LLVM optimization; -c jit=off is accepted on
         # non-LLVM builds too and answers in ~41s with identical semantics.
         opts = f"-c max_stack_depth={self.depth} -c port={self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c fsync=off -c shared_buffers=16MB -c jit=off"
-        a = run(["sh", "-c", 'ulimit -s "$1" && shift && exec "$@"', "sh", str(self.stack_kib), str(self.bin / "pg_ctl"), "-D", str(self.dir / "data"), "-l", str(self.dir / "log"), "-w", "-o", opts, "start"], 300, env=env)
+        a = run(["sh", "-c", 'ulimit -s "$1" && shift && exec "$@"', "sh", str(self.stack_kib), str(self.bin / "pg_ctl"), "-D", str(self.dir / "data"), "-l", str(log), "-w", "-o", opts, "start"], 300, env=env, demote=self.demote)
         if a["rc"] != 0:
             self.stop()
             raise RuntimeError(f"pg_ctl start: {a['err']} {a['out']}")
@@ -402,7 +459,7 @@ class Postgres:
 
     def stop(self):
         if getattr(self, "started", False):
-            run([str(self.bin / "pg_ctl"), "-D", str(self.dir / "data"), "-m", "immediate", "-w", "stop"], 120, env=self.env)
+            run([str(self.bin / "pg_ctl"), "-D", str(self.dir / "data"), "-m", "immediate", "-w", "stop"], 120, env=self.env, demote=self.demote)
             self.started = False
         shutil.rmtree(self.dir, ignore_errors=True)
 

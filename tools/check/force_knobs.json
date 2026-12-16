@@ -274,5 +274,27 @@
     ],
     "evidence": "unavailable",
     "note": "the count-distinct pair owner's recent-record cache: on this zipf case it serves about 7,000 trial hits (ZPQ_CD_TRACE=1), none with it off; JSON and Parquet bytes must not change"
+  },
+  {
+    "name": "ZPQ_JOIN_KEYS",
+    "off": "0",
+    "cases": ["join-keys:path-parity"],
+    "evidence": "unavailable",
+    "note": "0 scans for no loaded key set and the default may; a fact of 70,000 rows is large enough for the default to build one. Answers match"
+  },
+  {
+    "name": "ZPQ_JOIN_KEYS",
+    "alternate": "1",
+    "cases": ["join-keys:path-parity"],
+    "evidence": "unavailable",
+    "pair_kind": "force_on",
+    "note": "1 builds every key set the join can, including one the default's cost rule would skip. Answers match"
+  },
+  {
+    "name": "ZPQ_GROUP_PIPE",
+    "off": "0",
+    "cases": ["piped-groups:cte"],
+    "evidence": "piped_groups",
+    "note": "a grouped subquery's groups are folded into the aggregate that reads them (piped_groups); 0 writes that answer and reads it back. The CLI runs it: the in-process runner has no stages. Answers match"
   }
 ]

@@ -97,5 +97,11 @@ class MixedFilesDraw(unittest.TestCase):
                         self.assertTrue(mixed_files.build("work", mode, seed))
 
 
+class RegisteredSwitches(unittest.TestCase):
+    def test_every_execution_switch_is_registered(self):
+        import path_parity
+        path_parity.assert_registered()
+
+
 if __name__ == "__main__":
     unittest.main()

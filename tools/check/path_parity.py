@@ -172,6 +172,14 @@ def check_evidence(kind, before, after, case_mode="answer"):
         assert a["strategy"] == "sketch"
         assert a["sketch"]["census_allowed"] or a["sketch"]["census_fused"]
         assert not b["sketch"]["census_allowed"] and not b["sketch"]["census_fused"]
+    elif kind == "piped_groups":
+        validate_event_evidence(before, "default")
+        validate_event_evidence(after, "disabled")
+        bpaths = validate_paths(before, "default")
+        apaths = validate_paths(after, "disabled")
+        assert "piped_groups" in bpaths, f"default did not take piped_groups: {sorted(bpaths)}"
+        assert "piped_groups" not in apaths, f"ZPQ_GROUP_PIPE=0 still took piped_groups: {sorted(apaths)}"
+        return "default took piped_groups and ZPQ_GROUP_PIPE=0 did not"
     else:
         raise AssertionError(f"unknown evidence rule: {kind}")
     return "existing EXPLAIN proves the forced choice"
@@ -203,11 +211,70 @@ def execution_switches(root):
     return switches
 
 
-def run(args):
+def assert_registered():
+    """Every execution switch the engine reads is in force_knobs.json. The night and the commit tier both call this."""
     knobs = json.loads(REGISTRY.read_text())
     names = {k["name"] for k in knobs}
     switches = execution_switches(ROOT)
     assert switches <= names, f"unregistered execution switches: {switches - names}"
+
+
+def summary_paths(stderr):
+    found = None
+    for line in stderr.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") == "summary":
+            found = obj.get("paths") or []
+    if found is None:
+        raise AssertionError(f"no summary line:\n{stderr[-800:]}")
+    return found
+
+
+def run_cli_case(zpq, con, case, case_file, work, env):
+    """A case the in-process runner cannot stage (a subquery), run through the CLI. Writes the same proof files."""
+    assert zpq, "a CLI case needs --zpq"
+    work.mkdir(parents=True, exist_ok=True)
+    doc = json.loads(Path(case_file).read_text())
+    built = {}
+    for spec in doc.get("fixtures", []):
+        if spec["name"] != case["fixture"] and "{fixture:" + spec["name"] + "}" not in " ".join(case["cli"]):
+            continue
+        dest = work / f"{spec['name']}.parquet"
+        con.execute(spec["copy"].replace("{path}", dest.as_posix()))
+        built[spec["name"]] = dest
+    sql = case["cli"][case["cli"].index("--query") + 1].replace("{path}", built[case["fixture"]].as_posix())
+    for name, dest in built.items():
+        sql = sql.replace("{fixture:" + name + "}", dest.as_posix())
+    proofs = {}
+    for fmt in ("json", "parquet"):
+        cmd = [str(zpq), "query", "--query", sql, "--format", fmt, "-j", "4", "--summary=json"]
+        out = work / f"parity.{fmt}"
+        if fmt == "parquet":
+            cmd += ["-o", str(out)]
+        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, f"cli {fmt}: {proc.stderr[-800:]}"
+        if fmt == "json":
+            out.write_text(proc.stdout)
+        proofs[fmt] = {
+            "dropped": 0, "event_names": ["query"], "events": [1],
+            "paths": summary_paths(proc.stderr), "error": None, "explain": "{}",
+        }
+    (work / "parity-json-proof.json").write_text(json.dumps(proofs["json"]))
+    (work / "parity-proof.json").write_text(json.dumps({
+        "case_id": case["id"], "fixture": built[case["fixture"]].as_posix(), "parquet": proofs["parquet"],
+    }))
+
+
+def run(args):
+    assert_registered()
+    knobs = json.loads(REGISTRY.read_text())
+    names = {k["name"] for k in knobs}
     cases = {}
     case_specs = {}
     for path in sorted((ROOT / "tools/check/cases").glob("*.json")):
@@ -248,13 +315,20 @@ def run(args):
             for mode, value in modes:
                 assert time.monotonic() - started < 900, "path-parity stage exceeded 15 minutes"
                 work = args.out / f"{knob['name']}-{index}-{mode}"
-                cmd = [str(args.check), "--cases", str(cases[case_id]), "--duckdb", str(args.duckdb),
-                       "--python", os.sys.executable, "--work", str(work), "--parity-case", case_id]
-                if value is not None:
-                    cmd.extend(["--force", f"{knob['name']}={value}"])
-                with (args.out / f"{work.name}.log").open("w") as log:
-                    proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-                assert proc.returncode == 0, f"{knob['name']} {mode}: see {work.name}.log"
+                spec = case_specs.get(case_id)
+                if spec and spec.get("cli") and not spec.get("sql"):
+                    run_env = dict(env)
+                    if value is not None:
+                        run_env[knob["name"]] = value
+                    run_cli_case(args.zpq, con, spec, cases[case_id], work, run_env)
+                else:
+                    cmd = [str(args.check), "--cases", str(cases[case_id]), "--duckdb", str(args.duckdb),
+                           "--python", os.sys.executable, "--work", str(work), "--parity-case", case_id]
+                    if value is not None:
+                        cmd.extend(["--force", f"{knob['name']}={value}"])
+                    with (args.out / f"{work.name}.log").open("w") as log:
+                        proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
+                    assert proc.returncode == 0, f"{knob['name']} {mode}: see {work.name}.log"
                 folders[mode] = work
             if evidence_kind == "unavailable":
                 status = "unverified"
@@ -426,6 +500,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", type=Path)
     parser.add_argument("--duckdb", type=Path)
+    parser.add_argument("--zpq", type=Path, help="CLI, for a case the in-process runner cannot stage")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--self-test", action="store_true", help="Run automated harness self-tests only")
     parsed = parser.parse_args()

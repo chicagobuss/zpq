@@ -804,6 +804,8 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         if (add(b, &stages, wanted, runner, dir, tier_name, "path-parity", "plain", 1800)) |r| {
             r.addArgs(&.{ "--", python, "tools/check/path_parity.py", "--duckdb", duckdb, "--out", b.pathJoin(&.{ parquet_dir, "path-parity" }), "--check" });
             r.addArtifactArg(runner);
+            r.addArg("--zpq");
+            r.addArtifactArg(fast.cli);
         }
         // Hardware choices must preserve output bytes: the same cases, answers only, through native-CPU and
         // baseline-CPU builds, must hash alike case for case. 2400 s per part, not 1800: the part holding

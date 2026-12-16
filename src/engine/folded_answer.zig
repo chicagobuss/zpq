@@ -1,0 +1,117 @@
+//! What was folded outside a scan, as the result a scan leaves for `aggregate.answerAggregate` to finish.
+
+const std = @import("std");
+const schema = @import("../core/schema.zig");
+const core_memory = @import("../core/memory.zig");
+const expr_agg = @import("../core/expr/agg.zig");
+const scan = @import("../core/scan.zig");
+const scan_merge = @import("../core/scan/merge.zig");
+const scan_rows = @import("../core/scan/rows.zig");
+const slot_sort = @import("../core/scan/slot_sort.zig");
+const key_decode = @import("../core/scan/key_decode.zig");
+const MergedSlot = @import("../core/scan/count_cut.zig").MergedSlot;
+const BoundQuery = @import("../core/scan/execute.zig").BoundQueryPhase;
+
+pub const Answer = struct {
+    result: scan.MultiAggResult,
+    /// What the answer holds of the ledger until `deinit`.
+    charge: usize,
+
+    pub fn deinit(a: *Answer, gpa: std.mem.Allocator, budget: *core_memory.SharedBudget) void {
+        a.result.deinit(gpa);
+        budget.release(a.charge);
+    }
+};
+
+/// The groups of `tables`, at least one, in the order their first rows came in. The caller still owns the tables, emptied
+/// or not. `arena` outlives the answer, `scratch` only the call, and `lists` is charged to `budget`.
+pub fn ofTables(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    lists: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    tables: []expr_agg.GroupTable,
+    q: *const BoundQuery,
+    meta: *const schema.FileMetaData,
+    threads: usize,
+    matched: u64,
+) !Answer {
+    for (tables) |*t| t.releaseSlack();
+    // As past a scan: an answer of groups the tables admitted may hold the ceiling's slack past the limit.
+    budget.limit += core_memory.finalize_allowance;
+    defer budget.limit -= core_memory.finalize_allowance;
+
+    const calls = q.calls;
+    const keys = q.keys.?;
+    var groups: usize = 0;
+    for (tables) |t| groups += t.groupCount();
+    var slots: std.ArrayList(MergedSlot) = .empty;
+    defer slots.deinit(lists);
+    var accs: std.ArrayList(expr_agg.Accumulator) = .empty;
+    defer {
+        scan_merge.freeAccumulatorRanges(gpa, accs.items, threads);
+        accs.deinit(lists);
+    }
+    const folded = tables.len > 1;
+    const in_place = folded and scan_merge.mergesInPlace(calls, null);
+    if (folded) {
+        try scan_merge.premergeLargeDistinctSets(gpa, scratch, lists, tables, calls, threads);
+        const refs = try lists.alloc(scan_merge.MergeGroupRef, groups);
+        defer lists.free(refs);
+        scan_merge.finishGroupRanges(tables, refs, null, threads, false);
+        try scan_merge.mergeFoldedRefs(gpa, lists, tables, refs, calls, threads, null, in_place, &slots, &accs);
+    } else {
+        try slots.resize(lists, groups);
+        scan_merge.finishGroupRanges(tables, null, slots.items, threads, false);
+    }
+    try slot_sort.sortSlotsByFirst(lists, slots.items, threads);
+
+    const outputs = q.outputs.?;
+    const key_types = try scratch.alloc(key_decode.KeyType, keys.len);
+    for (keys, key_types) |k, *t| t.* = key_decode.keyTypeFromExpr(k);
+    const col_types = try scan.scan_binding.groupColTypes(arena, outputs, keys, calls, q.sources, meta);
+    const src: scan_rows.RowSource = .{
+        .slots = slots.items,
+        .outputs = outputs,
+        .calls = calls,
+        .key_types = key_types,
+        .key_exprs = keys,
+        .accs = if (folded) accs.items else tables[0].accumulators.items,
+        .folded = folded,
+        .in_place = if (in_place) tables else &.{},
+        .single = if (folded) null else &tables[0],
+        .fixed_keys = tables[0].fixed_stride != 0,
+    };
+    const bytes = scan_rows.answerBytesParallel(slots.items, col_types, key_types, false, threads) +| src.winnerStringBytes();
+    const charge = budget.drawExact(bytes) orelse return error.ExceededMemoryBudget;
+    errdefer budget.release(charge);
+    var output: scan.AggOutput = .{};
+    errdefer output.deinit(gpa);
+    const rows = try gpa.alloc([]const scan.AggValue, slots.items.len);
+    @memset(rows, &.{});
+    output.group_rows = rows;
+    try scan_rows.buildGroupRows(gpa, &output.slab, src, rows, threads, null);
+    const names = try gpa.alloc([]const u8, outputs.len);
+    @memset(names, "");
+    output.group_cols = names;
+    for (outputs, names) |out, *name| name.* = try gpa.dupe(u8, out.name);
+    return .{ .charge = charge, .result = .{
+        .files_in = 0,
+        .rows_in = @intCast(matched),
+        .rows_scanned = @intCast(matched),
+        .rows_matched = @intCast(matched),
+        .bytes_in = 0,
+        .row_groups_in = 0,
+        .row_groups_pruned = 0,
+        .cols_stat_pruned = 0,
+        .timings = .{},
+        .output = output,
+        .state = .{
+            .accumulators = &.{},
+            .agg_calls = calls,
+            .group_col_types = col_types,
+            .agg_sources = q.sources,
+        },
+    } };
+}

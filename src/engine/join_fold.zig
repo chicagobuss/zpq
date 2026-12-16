@@ -16,22 +16,19 @@ const expr_ast = @import("../core/expr/ast.zig");
 const expr_agg = @import("../core/expr/agg.zig");
 const filter_selection = @import("../core/filter/selection.zig");
 const scan = @import("../core/scan.zig");
-const scan_merge = @import("../core/scan/merge.zig");
-const scan_rows = @import("../core/scan/rows.zig");
-const slot_sort = @import("../core/scan/slot_sort.zig");
-const key_decode = @import("../core/scan/key_decode.zig");
-const MergedSlot = @import("../core/scan/count_cut.zig").MergedSlot;
 const orderSensitive = @import("../core/scan/plan.zig").orderSensitive;
 const BlockMerge = @import("../core/scan/block_merge.zig").BlockMerge;
 const execute = @import("../core/scan/execute.zig");
 const local_fs = @import("../local_fs.zig");
 const test_scratch = @import("../test_scratch.zig");
 const engine_write = @import("write.zig");
+const folded_answer = @import("folded_answer.zig");
 const join_input = @import("join_input.zig");
 const join_stage = @import("join_stage.zig");
 const lane_load = @import("lane_load.zig");
 
 const Diag = @import("../core/diag.zig").Diag;
+const Answer = folded_answer.Answer;
 const BoundQuery = execute.BoundQueryPhase;
 const Column = join_input.Column;
 const MatchedBatch = join_input.MatchedBatch;
@@ -48,18 +45,6 @@ pub fn takes(q: *const BoundQuery) bool {
     for (q.outputs orelse return false) |out| if (out.derived != null) return false;
     return true;
 }
-
-pub const Answer = struct {
-    /// Groups in the order their first rows come in, for `aggregate.answerAggregate` to finish.
-    result: scan.MultiAggResult,
-    /// What the answer holds of the ledger until `deinit`.
-    charge: usize,
-
-    pub fn deinit(a: *Answer, gpa: std.mem.Allocator, budget: *core_memory.SharedBudget) void {
-        a.result.deinit(gpa);
-        budget.release(a.charge);
-    }
-};
 
 /// Runs `plan` and groups its rows by `q`, bound to `meta` (`join_input.joinedSchema`): column `i` is
 /// `plan.outputs[i]`. `arena` outlives the answer.
@@ -321,7 +306,6 @@ const Fold = struct {
     fn answer(f: *Fold, arena: std.mem.Allocator, lists: std.mem.Allocator) !Answer {
         // No build row or no probe row: no job ran.
         if (f.workers.len == 0) try begin(f, 1, 0);
-        const gpa = f.gpa;
         const threads = @max(1, f.plan.threads);
         var matched: u64 = 0;
         for (f.workers) |*w| {
@@ -332,82 +316,7 @@ const Fold = struct {
         }
         f.workers = &.{};
         const tables = if (f.ordered) f.parts else f.tables;
-        for (tables) |*t| t.releaseSlack();
-        // As past a scan: an answer of groups the tables admitted may hold the ceiling's slack past the limit.
-        f.budget.limit += core_memory.finalize_allowance;
-        defer f.budget.limit -= core_memory.finalize_allowance;
-
-        const calls = f.q.calls;
-        var groups: usize = 0;
-        for (tables) |t| groups += t.groupCount();
-        var slots: std.ArrayList(MergedSlot) = .empty;
-        defer slots.deinit(lists);
-        var accs: std.ArrayList(expr_agg.Accumulator) = .empty;
-        defer {
-            scan_merge.freeAccumulatorRanges(gpa, accs.items, threads);
-            accs.deinit(lists);
-        }
-        const folded = tables.len > 1;
-        const in_place = folded and scan_merge.mergesInPlace(calls, null);
-        if (folded) {
-            try scan_merge.premergeLargeDistinctSets(gpa, f.arena, lists, tables, calls, threads);
-            const refs = try lists.alloc(scan_merge.MergeGroupRef, groups);
-            defer lists.free(refs);
-            scan_merge.finishGroupRanges(tables, refs, null, threads, false);
-            try scan_merge.mergeFoldedRefs(gpa, lists, tables, refs, calls, threads, null, in_place, &slots, &accs);
-        } else {
-            try slots.resize(lists, groups);
-            scan_merge.finishGroupRanges(tables, null, slots.items, threads, false);
-        }
-        try slot_sort.sortSlotsByFirst(lists, slots.items, threads);
-
-        const outputs = f.q.outputs.?;
-        const key_types = try f.arena.alloc(key_decode.KeyType, f.keys.len);
-        for (f.keys, key_types) |k, *t| t.* = key_decode.keyTypeFromExpr(k);
-        const col_types = try scan.scan_binding.groupColTypes(arena, outputs, f.keys, calls, f.q.sources, f.meta);
-        const src: scan_rows.RowSource = .{
-            .slots = slots.items,
-            .outputs = outputs,
-            .calls = calls,
-            .key_types = key_types,
-            .key_exprs = f.keys,
-            .accs = if (folded) accs.items else tables[0].accumulators.items,
-            .folded = folded,
-            .in_place = if (in_place) tables else &.{},
-            .single = if (folded) null else &tables[0],
-            .fixed_keys = tables[0].fixed_stride != 0,
-        };
-        const bytes = scan_rows.answerBytesParallel(slots.items, col_types, key_types, false, threads) +| src.winnerStringBytes();
-        const charge = f.budget.drawExact(bytes) orelse return error.ExceededMemoryBudget;
-        errdefer f.budget.release(charge);
-        var output: scan.AggOutput = .{};
-        errdefer output.deinit(gpa);
-        const rows = try gpa.alloc([]const scan.AggValue, slots.items.len);
-        @memset(rows, &.{});
-        output.group_rows = rows;
-        try scan_rows.buildGroupRows(gpa, &output.slab, src, rows, threads, null);
-        const names = try gpa.alloc([]const u8, outputs.len);
-        @memset(names, "");
-        output.group_cols = names;
-        for (outputs, names) |out, *name| name.* = try gpa.dupe(u8, out.name);
-        return .{ .charge = charge, .result = .{
-            .files_in = 0,
-            .rows_in = @intCast(matched),
-            .rows_scanned = @intCast(matched),
-            .rows_matched = @intCast(matched),
-            .bytes_in = 0,
-            .row_groups_in = 0,
-            .row_groups_pruned = 0,
-            .cols_stat_pruned = 0,
-            .timings = .{},
-            .output = output,
-            .state = .{
-                .accumulators = &.{},
-                .agg_calls = calls,
-                .group_col_types = col_types,
-                .agg_sources = f.q.sources,
-            },
-        } };
+        return folded_answer.ofTables(f.gpa, arena, f.arena, lists, f.budget, tables, f.q, f.meta, threads, matched);
     }
 };
 

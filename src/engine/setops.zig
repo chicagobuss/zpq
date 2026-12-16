@@ -1,5 +1,5 @@
 //! `SELECT ... UNION [ALL] | INTERSECT | EXCEPT SELECT ...` for the CLI. Each branch runs as an ordinary query into a
-//! Parquet file in a scratch directory, a pass over it names its columns `c0`, `c1`, ... and gives them the types the
+//! Parquet file in a scratch directory, a pass over it names its columns `__zs_c0`, `__zs_c1`, ... and gives them the types the
 //! two sides of the operator share, and the operator is an ordinary query over those files: UNION ALL reads them
 //! together, UNION is a DISTINCT, INTERSECT and EXCEPT group the rows of both sides by every column and keep the groups
 //! that have rows on the sides the operator asks for. The query's own ORDER BY / LIMIT / OFFSET, output format and
@@ -15,6 +15,10 @@ const metadata = zpq.core.parquet.metadata;
 const schema = zpq.core.schema;
 const schema_tree = zpq.core.parquet.schema_tree;
 const local_fs = zpq.local_fs;
+
+/// A prepared column's name. The query's own ORDER BY runs over these columns, so it is one no query writes: a plain
+/// `c0` would let `ORDER BY c0` sort by the first column instead of naming an unknown one.
+const scratch_column = "__zs_c{d}";
 
 /// Whose text a query is: what admits it (`sql_parser.Admit`) follows.
 pub const Origin = enum {
@@ -102,7 +106,7 @@ const Col = struct {
 const Dataset = struct {
     files: []const []const u8,
     cols: []const Col,
-    /// The files already hold `c0`, `c1`, ... in their final kinds, castable ones nullable.
+    /// The files already hold `__zs_c0`, `__zs_c1`, ... in their final kinds, castable ones nullable.
     prepared: bool,
 };
 
@@ -238,12 +242,12 @@ const Run = struct {
         return std.fmt.allocPrint(self.arena, fmt, args);
     }
 
-    /// `"c0", "c1", ...`
+    /// `__zs_c0, __zs_c1, ...`
     fn columnList(self: *Run, n: usize) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         for (0..n) |i| {
             if (i > 0) try out.appendSlice(self.arena, ", ");
-            try out.print(self.arena, "c{d}", .{i});
+            try out.print(self.arena, scratch_column, .{i});
         }
         return out.items;
     }
@@ -302,7 +306,7 @@ const Run = struct {
         var select: std.ArrayList(u8) = .empty;
         for (ds.cols, kinds, 0..) |c, k, j| {
             if (j > 0) try select.appendSlice(self.arena, ", ");
-            const source = if (ds.prepared) try self.format("c{d}", .{j}) else try quoted(self.arena, c.name);
+            const source = if (ds.prepared) try self.format(scratch_column, .{j}) else try quoted(self.arena, c.name);
             const keep = if (keep_req) |kr| kr[j] else (self.preserve_required_i64 and c.required_i64 and k == .int);
             if (keep) {
                 try select.appendSlice(self.arena, source);
@@ -330,14 +334,14 @@ const Run = struct {
                 .decimal => |d| try select.print(self.arena, "TRY_CAST({s} AS DECIMAL({d},{d}))", .{ source, d.precision, d.scale }),
                 .plain => try select.appendSlice(self.arena, source),
             }
-            try select.print(self.arena, " AS c{d}", .{j});
+            try select.print(self.arena, " AS " ++ scratch_column, .{j});
         }
         if (tag) |t| try select.print(self.arena, ", {d} AS zpq_side", .{t});
         const cols = try self.arena.alloc(Col, ds.cols.len);
         for (cols, ds.cols, kinds, 0..) |*c, was, k, j| {
             const keep = if (keep_req) |kr| kr[j] else (self.preserve_required_i64 and was.required_i64 and k == .int);
             c.* = .{
-                .name = try self.format("c{d}", .{j}),
+                .name = try self.format(scratch_column, .{j}),
                 .kind = k,
                 .optional = if (keep) false else switch (k) {
                     .plain => was.optional,
@@ -845,7 +849,7 @@ pub fn runWith(
         .preserve_required_i64 = opts.preserve_required_i64,
     };
     var result = try state.evalNode(compound.root);
-    // A single branch (one grouping set) has not been through the pass that names its columns `c0`, `c1`, ...
+    // A single branch (one grouping set) has not been through the pass that names its columns `__zs_c0`, `__zs_c1`, ...
     if (!result.prepared) {
         const kinds = try arena.alloc(Kind, result.cols.len);
         for (result.cols, kinds) |c, *k| k.* = c.kind;
@@ -856,7 +860,7 @@ pub fn runWith(
     var select: std.ArrayList(u8) = .empty;
     for (state.names, 0..) |n, i| {
         if (i > 0) try select.appendSlice(arena, ", ");
-        try select.print(arena, "c{d} AS {s}", .{ i, try quoted(arena, n) });
+        try select.print(arena, scratch_column ++ " AS {s}", .{ i, try quoted(arena, n) });
     }
     const sql = try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}' {s}", .{ select.items, source, compound.tail });
     // The tail is the user's own ORDER BY, LIMIT and OFFSET, which no earlier parse has read.
@@ -1078,7 +1082,7 @@ test "preserve_required_i64 keeps non-nullable INT64 only when all unified sides
 
     // A prepared REQUIRED column must match when both keep_req=true, and re-prepare when keep_req=false.
     const ds_req: Dataset = .{ .files = &.{"/tmp/a.parquet"}, .cols = &.{.{
-        .name = "c0",
+        .name = "__zs_c0",
         .kind = .int,
         .optional = false,
         .required_i64 = true,

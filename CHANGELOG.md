@@ -4,6 +4,8 @@
 
 - **An unaliased window item is named as DuckDB names the expression** (`(v + 1)`, `sum(v) OVER (ORDER BY v)`). The query used to be refused for want of an alias. A window whose text is not that name still asks for one.
 
+- **`ORDER BY c0` after a set operation is an unknown column**, as it is in DuckDB. The scratch columns were named `c0`, `c1`, so that `ORDER BY` sorted by the first column. They now use names a query does not write. `ORDER BY` an output name or a position is unchanged.
+
 - **A window query with a column alias such as `c1` or `w0` no longer sorts by that column when ORDER BY names a column the query does not select.** zpq's internal columns in a window query carried those names.
 
 - `zpq query --format arrow` streams query results as Arrow IPC to stdout or a local output file.

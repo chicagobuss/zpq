@@ -87,10 +87,15 @@ target_gb=$compile_gb
 load() {  # host [required GB]: "offline", "busy", or "idle N", N the target builds its free memory holds (tools/check/fleet_load.py)
   "$py" tools/check/fleet_load.py "$W/o11y.json" "$(field "$1" o11y_name "$1")" "${2:-$target_gb}"
 }
-probe() {  # host: why it must not be used, or nothing
-  if [[ $1 == "$me" ]]; then sh tools/check/fleet-host.sh timing "$1" $timing_locks
-  else ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" sh -s -- timing "$1" $timing_locks \
-    < tools/check/fleet-host.sh 2>/dev/null || echo "unreachable"; fi
+probe() {  # host: why it must not be used, or nothing. One that does not answer is tried again for about two minutes.
+  local i out
+  if [[ $1 == "$me" ]]; then sh tools/check/fleet-host.sh timing "$1" $timing_locks; return; fi
+  for i in 1 2 3 4 5; do
+    if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" sh -s -- timing "$1" $timing_locks \
+        < tools/check/fleet-host.sh 2>/dev/null); then printf '%s\n' "$out"; return; fi
+    if ((i < 5)); then sleep 30; fi
+  done
+  echo unreachable
 }
 declare -A skip state target_of
 for h in "${hosts[@]}"; do state[$h]=$(load "$h"); ( probe "$h" | head -1 > "$W/log/probe-$h" ) & done
@@ -125,6 +130,25 @@ for h in "${hosts[@]}"; do
   if [[ -n $why ]]; then skip[$h]=$why; phase "skip $h: $why"
   else free+=("$h"); target_of[$h]=$(field "$h" target x86_64-linux-musl); fi
 done
+# The same rule as the closing check, before a build: arm at least 1, x86 at least 2, and a release skips nobody.
+if ((landing)); then
+  arm=0; x86=0
+  for h in "${free[@]}"; do case ${target_of[$h]} in aarch64-*) arm=$((arm + 1)) ;; x86_64-*) x86=$((x86 + 1)) ;; esac; done
+  if ((arm < 1 || x86 < 2 || (release && ${#skip[@]}))); then
+    msg="fleet: insufficient architecture coverage:"
+    if ((arm < 1)); then msg+=" no aarch64"; fi
+    if ((x86 < 2)); then msg+=" x86_64=$x86 need 2"; fi
+    if ((release && ${#skip[@]})); then msg+=" a host was skipped"; fi
+    echo "$msg" >&2
+    for h in "${!skip[@]}"; do
+      t=$(field "$h" target "")
+      if ((release)) || [[ ($arm -eq 0 && $t == aarch64-*) || ($x86 -lt 2 && $t == x86_64-*) ]]; then
+        echo "fleet: skipped $h${t:+ ($t)}: ${skip[$h]}" >&2
+      fi
+    done
+    exit 1
+  fi
+fi
 reference=$me
 if [[ -n ${skip[$me]:-} ]]; then
   ((landing && !release && !full)) || { echo "fleet: reference unavailable" >&2; exit 2; }

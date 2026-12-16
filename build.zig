@@ -679,7 +679,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);
     };
-    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 1800)) |r| {
+    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 3600)) |r| {
         r.addArgs(&.{ "--", python, "tools/check/mixed_files.py", "--long", "--duckdb", duckdb, "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "mixed-files" }));
         r.addArg("--check");

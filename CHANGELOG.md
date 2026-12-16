@@ -100,7 +100,7 @@
 - **A date or time no longer compares with a number, nor with another unit, where DuckDB refuses it or zpq compared stored counts.** These queries answered, by the count of days, milliseconds or microseconds that the file stores, and are now refused with a message that says what to write:
 
   - A DATE, TIMESTAMP or TIME against a number, in `WHERE`, `CASE`, `IN`, `BETWEEN` or `HAVING` (`ts > 5`, `max(dt) >= 19782`), and `ts > '5'`: write the date (`ts > TIMESTAMP '2024-01-31 12:00:00'`, `dt > DATE '2024-01-31'`, `t > '12:00:00'`), or make the column a number: `epoch_us(ts) > 5`, or `epoch_ns(ts)` for the nanoseconds of an INT96 column.
-  - A TIME column against a number column (`t > i`), as a DATE and a TIMESTAMP already were.
+  - A TIME column against a number column (`t > i`), as a DATE and a TIMESTAMP already were, and against `CAST(NULL AS DOUBLE)`, which DuckDB answers: write `NULL`.
   - In `HAVING`, a date or time result against a number result (`max(ts) > max(i)`, `avg(t) = max(t)`): compare `max(epoch_us(ts))`.
   - In `HAVING`, two results of different types or units: a DATE and a TIMESTAMP, or a TIMESTAMP in milliseconds and one in microseconds. `WHERE` already refused the columns. Cast one: `max(CAST(dt AS TIMESTAMP)) = max(ts)`.
 

@@ -618,6 +618,31 @@ test "regression: DECIMAL literals bind exactly at the column's scale, a fractio
     }
 }
 
+test "a DECIMAL against a SQL DOUBLE keeps its leaf up to 15 digits, whose statistics prune" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var meta = try synthFileMeta(a);
+    defer meta.deinit(a);
+    // `dec` is DECIMAL(20,2), so 1e13 is the first number of 16 digits in hundredths.
+    for ([_]struct { []const u8, ?i128 }{
+        .{ "5e2", 50_000 },
+        .{ "-5e2", -50_000 },
+        .{ "5.001e0", 500 },
+        .{ "9.99999999999999e12", 999_999_999_999_999 },
+        .{ "1e13", null },
+        .{ "-1e13", null },
+        .{ "1e300", null },
+    }) |c| {
+        const f = try bindSyntax(a, .{ .comparison = .{
+            .operand = .{ .column = "dec" },
+            .op = .LtEq,
+            .value = .{ .sql_number = c[0] },
+        } }, &meta, null);
+        if (c[1]) |units| try testing.expectEqual(units, f.decimal.value) else try testing.expect(f == .expr);
+    }
+}
+
 test "make_date(c) compares the DATE an integer column counts, on its stored days" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

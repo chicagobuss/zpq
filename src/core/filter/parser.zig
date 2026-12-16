@@ -1565,10 +1565,14 @@ fn refuseTimeAgainstNumber(diag: ?*Diag, col: []const u8, kind: expr_ast.Compara
 }
 
 /// Whether a column's values may round on the way to DOUBLE, where DuckDB compares them with the DOUBLE `number`: an
-/// exact comparison with it would answer otherwise, so the expression's is the one to make. A 64-bit integer rounds
-/// past 2^53, which only a number as large can tell.
+/// exact comparison with it would answer otherwise, so the expression's is the one to make, which skips no row group.
+/// Only a number as large as the values that round can tell: from 15 digits on in a DECIMAL's own units, and from 2^53
+/// on in a 64-bit integer.
 fn roundsAsDouble(elem: *const schema.SchemaElement, number: f64) bool {
-    if (decimal_mod.kindFromSchema(elem)) |k| return k.precision > 15;
+    if (decimal_mod.kindFromSchema(elem)) |k| {
+        const units = @abs(number) * std.math.pow(f64, 10, @floatFromInt(k.scale));
+        return k.precision > 15 and units >= 1e15;
+    }
     // A BOOLEAN's leaf takes only TRUE and FALSE.
     if (elem.type == .BOOLEAN) return true;
     if (elem.type != .INT64 and elem.type != .INT32) return false;

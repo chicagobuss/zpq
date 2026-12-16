@@ -114,7 +114,10 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
                 diag.* = prior;
                 break error.DuplicateBuildKey;
             },
-            error.JoinKeyNotFound, error.JoinResidualNotSupported, error.JoinMultiFileBuild, error.JoinKeyType => break err,
+            error.JoinKeyNotFound, error.JoinResidualNotSupported, error.JoinMultiFileBuild => break err,
+            // The hash join compares more pairs of key types. Which of the two errors a pair gets depends on the table
+            // the lookup builds, so both go on.
+            error.JoinKeyType, error.JoinKeyTypeMismatch => break err,
             // The hash join keeps in files what doesn't fit. How much the lookup needs, and so which of its refusals
             // comes first, depends on the thread count; left to stand, these would hide a repeated key at some.
             error.JoinBuildExceedsBudget, error.JoinRowsExceedBudget => break err,
@@ -134,7 +137,7 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     diag.* = .{};
     const opened = sql_join_run.open(open, &memo) catch |err| switch (err) {
         // A table whose files share no type for the key: the lookup named the column.
-        error.SchemaMismatch => if (refused == error.JoinKeyType) null else return err,
+        error.SchemaMismatch => if (refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch) null else return err,
         else => return err,
     };
     const joined = opened orelse {

@@ -12294,25 +12294,11 @@
    }
   },
   {
-   "id": "join:strkey:refuse:string-with-blob",
+   "id": "join:strkey:string-with-blob",
    "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:str_fact}' f JOIN '{fixture:blob_dim}' d ON f.sk = d.bkey"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "the join compares sk with a key of another SQL type"
-   }
+   "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:str_fact}' f JOIN '{fixture:blob_dim}' d ON f.sk = d.bkey"],
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:str_fact}' f JOIN '{fixture:blob_dim}' d ON encode(f.sk) = d.bkey"}
   },
   {
    "id": "join:strkey:repeats",

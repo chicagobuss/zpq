@@ -363,7 +363,9 @@ pub const KeyDomain = union(enum) {
     }
 
     /// How a foreign key of this domain reads as a `key` of the build's; null where the two do not compare.
+    /// Text and BLOBs compare by their stored bytes.
     pub fn reads(fk: KeyDomain, key: KeyDomain) ?KeyRead {
+        if (fk.text() and key.text()) return .same;
         if (!fk.integer() or !key.integer()) return if (std.meta.eql(fk, key)) .same else null;
         if (fk.own() == .zero_extend) return .zero_extend;
         const wide: KeyDomain = .{ .unsigned = .INT64 };

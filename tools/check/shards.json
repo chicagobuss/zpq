@@ -49,6 +49,7 @@
     "joins.json": 17,
     "joins_alias.json": 23,
     "joins_topk.json": 14,
+    "joins_types.json": 8,
     "layout.json": 151,
     "oracle_precision.json": 1,
     "order.json": 1,

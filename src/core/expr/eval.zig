@@ -604,7 +604,7 @@ const RowAssembly = struct {
                 .f64 => |v| v[i] = switch (col) {
                     .f64 => |x| x.values[i],
                     .i64 => |x| @floatFromInt(x.values[i]),
-                    .i128 => |x| @as(f64, @floatFromInt(x.values[i])) / std.math.pow(f64, 10, @floatFromInt(scale)),
+                    .i128 => |x| ast.decimalToDouble(x.values[i], scale),
                     else => return error.TypeMismatch,
                 },
                 .str => |v| v[i] = switch (col) {

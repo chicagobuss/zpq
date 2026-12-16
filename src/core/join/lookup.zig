@@ -180,6 +180,13 @@ const Dense = struct {
     bits: []u64,
     rank: []u32,
 
+    /// How many keys are less than `k`, which lies in the domain.
+    fn below(d: *const Dense, k: i64) u32 {
+        const i: u64 = @bitCast(k -% d.lo);
+        const w: usize = @intCast(i >> 6);
+        return d.rank[w] + @popCount(d.bits[w] & ((@as(u64, 1) << @intCast(i & 63)) - 1));
+    }
+
     fn slot(d: *const Dense, k: i64) ?u32 {
         if (k < d.lo) return null;
         const i: u64 = @bitCast(k -% d.lo);
@@ -420,6 +427,36 @@ pub const Join = struct {
         return switch (j.keys) {
             inline else => |*s| s.slot(k),
         };
+    }
+
+    /// How many different keys the build holds.
+    pub fn distinct(j: *const Join) usize {
+        switch (j.keys) {
+            .dense => |d| return d.rank[d.rank.len - 1] + @popCount(d.bits[d.bits.len - 1]),
+            .hash => |h| {
+                var n: usize = 0;
+                for (h.slots) |s| n += @intFromBool(s != EMPTY);
+                return n;
+            },
+        }
+    }
+
+    /// How many of its `distinct` keys lie in `[lo, hi]`, for one integer column: a hash's are taken to lie evenly.
+    pub fn within(j: *const Join, all: f64, lo: i64, hi: i64) f64 {
+        const from = @max(lo, j.lo);
+        const to = @min(hi, j.hi);
+        if (from > to) return 0;
+        switch (j.keys) {
+            .dense => |*d| return @floatFromInt(d.below(to) + @intFromBool(d.slot(to) != null) - d.below(from)),
+            .hash => {
+                const f = struct {
+                    fn span(a: i64, b: i64) f64 {
+                        return @as(f64, @floatFromInt(b)) - @as(f64, @floatFromInt(a)) + 1;
+                    }
+                };
+                return all * f.span(from, to) / f.span(j.lo, j.hi);
+            },
+        }
     }
 
     /// Whether a foreign key's value is the key itself: one integer column. Only then does a key read a build row
@@ -2223,6 +2260,38 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
     return j;
 }
 
+/// The keys among `rows` rows held in memory, as a SEMI lookup: `cols` are the key's columns, stored as `domains` say.
+/// Allocates as `build` does.
+pub fn keysOf(a: std.mem.Allocator, gpa: std.mem.Allocator, cols: []const Column, domains: []const KeyDomain, rows: usize, threads: usize) !*Join {
+    const part_rows = 1 << 16;
+    const reads = try a.alloc(KeyRead, domains.len);
+    for (domains, reads) |d, *read| read.* = d.own();
+    const n = std.math.divCeil(usize, rows, part_rows) catch unreachable;
+    var c: Ctx = try .init(a, gpa, n, .{ .kind = .semi, .build_name = "", .key_name = "", .key = 0, .payload = &.{}, .filter = null, .threads = threads, .budget = null }, reads);
+    defer c.deinit();
+    const Task = struct {
+        c: *Ctx,
+        cols: []const Column,
+        rows: usize,
+
+        fn run(t: @This(), worker: usize, i: usize) !void {
+            const scratch = &t.c.workers[worker];
+            defer _ = scratch.reset(.retain_capacity);
+            const sa = scratch.allocator();
+            const at = i * part_rows;
+            const len = @min(part_rows, t.rows - at);
+            const own = try sa.alloc(Column, t.cols.len);
+            for (t.cols, own) |col, *o| o.* = try col.sliceRows(at, len);
+            var sel: Selection = try .init(sa, len);
+            _ = try keepKeys(t.c, sa, i, own[0], own[1..], &sel);
+        }
+    };
+    try parallel(n, threads, Task{ .c = &c, .cols = cols, .rows = rows }, Task.run);
+    const laid = try layKeys(a, &c, domains);
+    gpa.free(laid.bases);
+    return laid.join;
+}
+
 /// Publish `inner`'s payloads through `j` (a snowflake): each slot of `j` reads the `inner` slot its payloads `fks`,
 /// the FK into `inner`, name, and the codes keep `inner`'s dictionaries. Every slot has one: `inner`'s lookup in `j`'s
 /// build filter kept only the rows it matches. The payloads are `j`'s after its own, `inner`'s own publishing through
@@ -3473,6 +3542,43 @@ test "a string key's numbers are its first appearances in (row group, row) order
                 try std.testing.expectEqual(want_number.get(pool.items[pick]).?, p.key_cols[0].strings.globalOf(row));
             };
         }
+    }
+}
+
+test "a key set from columns in memory keeps the rows whose key is among them, NULLs aside, on any threads" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Two parts of rows: every third number below 60,000 twice, the second time beside a NULL in the text column.
+    const n = 120_000;
+    const ids = try a.alloc(i64, n);
+    const texts = try a.alloc([]const u8, n);
+    const defs = try a.alloc(u32, n);
+    for (ids, texts, defs, 0..) |*id, *text, *def, i| {
+        id.* = @intCast(i % 60_000 / 3 * 3);
+        text.* = if (i % 2 == 0) "even" else "odd";
+        def.* = @intFromBool(i < 60_000);
+    }
+    const id_col: Column = .{ .i64 = .{ .values = ids } };
+    const text_col: Column = .{ .string = .{ .values = texts, .def_levels = defs, .max_def = 1 } };
+    const probe_ids = [_]i32{ 0, 1, 3, 59_997, 59_999, -3, 60_000, 3 };
+    const probe_texts = [_][]const u8{ "even", "even", "odd", "odd", "odd", "even", "even", "none" };
+    for ([_]usize{ 1, 4 }) |threads| {
+        const one = try keysOf(a, std.testing.allocator, &.{id_col}, &.{.signed}, n, threads);
+        try std.testing.expectEqual(@as(usize, 20_000), one.distinct());
+        try std.testing.expectEqual(@as(f64, 34), one.within(20_000, -5, 100));
+        try std.testing.expectEqual(@as(f64, 0), one.within(20_000, 59_998, 1 << 40));
+        var sel: Selection = try .init(a, probe_ids.len);
+        try narrow(one, .{ .i32 = .{ .values = &probe_ids } }, &.{}, &sel, a, null);
+        try std.testing.expectEqual(@as(u64, 0b1000_1101), sel.mask[0]);
+        const two = try keysOf(a, std.testing.allocator, &.{ id_col, text_col }, &.{ .signed, .string }, n, threads);
+        try std.testing.expectEqual(@as(usize, 40_000), two.distinct());
+        sel = try .init(a, probe_ids.len);
+        try narrow(two, .{ .i32 = .{ .values = &probe_ids } }, &.{.{ .string = .{ .values = &probe_texts } }}, &sel, a, null);
+        try std.testing.expectEqual(@as(u64, 0b0000_1101), sel.mask[0]);
+        const none = try keysOf(a, std.testing.allocator, &.{id_col}, &.{.signed}, 0, threads);
+        try std.testing.expectEqual(@as(usize, 0), none.distinct());
+        try std.testing.expectEqual(@as(f64, 0), none.within(0, 0, 100));
     }
 }
 

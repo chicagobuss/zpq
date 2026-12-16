@@ -6,6 +6,7 @@ const zpq = @import("../zpq.zig");
 const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const core_memory = @import("../core/memory.zig");
+const monoNs = @import("../clock.zig").monoNs;
 const local_fs = @import("../local_fs.zig");
 const sql_open = @import("sql_open.zig");
 const bound_plan = @import("bound_plan.zig");
@@ -15,9 +16,11 @@ const mem_stage = @import("mem_stage.zig");
 const setops = @import("setops.zig");
 const print = @import("print.zig");
 const write = @import("write.zig");
+const env_mod = @import("env.zig");
 const join_input = @import("join_input.zig");
 const join_stage = @import("join_stage.zig");
 const join_fold = @import("join_fold.zig");
+const join_keys = @import("join_keys.zig");
 const join_sql = zpq.core.expr.sql_join_stage;
 const sql_parser = zpq.core.expr.sql_parser;
 const frontend = zpq.frontend;
@@ -110,14 +113,39 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     const threads = if (q.threads > 0) q.threads else zpq.core.system.discoverAvailableParallelism(q.ctx.env);
 
     const sides = try a.alloc(Side, plan.inputs.len);
+    const first = try a.alloc(usize, plan.inputs.len);
     const names = try a.alloc([]const u8, plan.inputs.len);
     for (names, 0..) |*name, i| name.* = try std.fmt.allocPrint(a, "join input {d}", .{i});
     o.names = names;
     var paths: std.ArrayList([]const u8) = .empty;
-    for (sides, names, 0..) |*side, name, i| {
-        const listed = try schemas.listing(plan.inputs[i].path);
+    for (sides, plan.inputs, names, first, 0..) |*side, in, name, *at, i| {
+        const listed = try schemas.listing(in.path);
         try paths.appendSlice(a, listed);
-        side.* = try load(o, &plan, i, name, listed, threads);
+        const metas = try a.alloc(*const schema.FileMetaData, listed.len);
+        var rows: usize = 0;
+        for (listed, metas) |path, *meta| {
+            meta.* = try @import("join.zig").LocalSchemas.footer(&schemas.local, path);
+            rows += @intCast(@max(0, meta.*.num_rows));
+        }
+        side.* = .{ .name = name, .paths = listed, .table = .{ .rows = rows, .files = metas } };
+        at.* = i;
+    }
+    // The smallest first: its keys then cut down the larger ones it is joined to.
+    std.mem.sort(usize, first, sides, struct {
+        fn less(all: []const Side, x: usize, y: usize) bool {
+            return all[x].table.rows < all[y].table.rows or (all[x].table.rows == all[y].table.rows and x < y);
+        }
+    }.less);
+    const trace = env_mod.tuningFromEnv(q.ctx.env).join_trace;
+    for (first, 0..) |i, loaded| {
+        const start = if (trace) monoNs() else 0;
+        try load(o, &plan, sides, first[0..loaded], i, threads);
+        if (trace) std.debug.print("join load: {s}, {d} of {d} rows, {d:.1} ms\n", .{
+            std.fs.path.basename(sides[i].paths[0]),
+            sides[i].rows,
+            sides[i].table.rows,
+            @as(f64, @floatFromInt(monoNs() - start)) / 1e6,
+        });
     }
 
     const joined = try a.create(HashJoin);
@@ -164,32 +192,83 @@ fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan 
 
 /// One table as the join reads it.
 const Side = struct {
-    input: join_input.Input,
+    name: []const u8,
+    paths: []const []const u8,
+    table: join_keys.Table,
+    input: join_input.Input = undefined,
     /// By place in `Input.columns`: the column's place in `input`.
-    columns: []const usize,
-    rows: usize,
+    columns: []const usize = undefined,
+    rows: usize = undefined,
+    /// Whether `input` is the table's own query's rows, not the table.
+    cut: bool = false,
 };
 
-/// A table without conditions is the join's to read. One with them goes through its own query: into memory, or to a
-/// scratch file when its rows don't fit there, which the join reads as it needs.
-fn load(o: *Opened, plan: *const join_sql.Plan, t: usize, name: []const u8, paths: []const []const u8, threads: usize) !Side {
+/// A table without conditions is the join's to read, unless the keys of those `loaded` leave little of it. Any other
+/// goes through its own query.
+fn load(o: *Opened, plan: *const join_sql.Plan, sides: []Side, loaded: []const usize, t: usize, threads: usize) !void {
     const a = o.open.arena;
     const in = plan.inputs[t];
-    const columns = try a.alloc(usize, in.columns.len);
+    const side = &sides[t];
+    var keys: join_keys.Keys = .{ .charged = .{ .child = o.open.ctx.gpa, .budget = &o.store.budget }, .use = .fromEnv(o.open.ctx.env) };
+    defer keys.deinit();
     // A file with a nested column, read or not, is none the join opens.
-    if (in.where == null) if (o.openFile(paths)) |file| {
-        for (in.columns, columns) |col, *at| at.* = try metadata.resolveColumn(&file.metas[0], col);
-        return .{ .input = .{ .parquet = file }, .columns = columns, .rows = file.total_rows };
-    } else |err| if (err != error.BadColumn) return err;
+    const file = if (in.where != null) null else o.openFile(side.paths) catch |err| if (err == error.BadColumn) null else return err;
+    const keyed = try keys.choose(a, side.table, file, try keySources(a, plan, sides, loaded, t), threads);
+    const direct = file orelse return loadRows(o, plan, side, t, if (keyed) &keys else null, true, threads);
+    if (keyed) if (loadRows(o, plan, side, t, &keys, false, threads)) return else |err| {
+        // The join reads the table itself where its own query can't give the rows, so nothing is refused for the keys.
+        if (err == error.OutOfMemory) return err;
+        keys.deinit();
+        if (o.open.ctx.diag) |d| d.* = .{};
+    };
+    const columns = try a.alloc(usize, in.columns.len);
+    for (in.columns, columns) |col, *at| at.* = try metadata.resolveColumn(&direct.metas[0], col);
+    side.input = .{ .parquet = direct };
+    side.columns = columns;
+    side.rows = direct.total_rows;
+}
+
+/// The tables among `loaded` whose keys may cut `t` down: those joined to it that were cut down themselves.
+fn keySources(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side, loaded: []const usize, t: usize) ![]const join_keys.Source {
+    var out: std.ArrayList(join_keys.Source) = .empty;
+    for (loaded) |u| if (sides[u].cut) {
+        var columns: std.ArrayList(usize) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        var fks: std.ArrayList([]const u8) = .empty;
+        for (plan.edges) |e| {
+            const own, const other = if (e.left.table == t) .{ e.left, e.right } else .{ e.right, e.left };
+            if (own.table != t or other.table != u) continue;
+            try columns.append(a, sides[u].columns[other.at]);
+            try names.append(a, plan.inputs[u].columns[other.at]);
+            try fks.append(a, plan.inputs[t].columns[own.at]);
+        }
+        if (fks.items.len != 0) try out.append(a, .{
+            .table = sides[u].table,
+            .input = sides[u].input,
+            .rows = sides[u].rows,
+            .columns = columns.items,
+            .names = names.items,
+            .fks = fks.items,
+        });
+    };
+    return out.items;
+}
+
+/// A table's own query, with `keys` for further conditions: into memory, or, with `spills`, to a scratch file when its
+/// rows don't fit there, which the join reads as it needs.
+fn loadRows(o: *Opened, plan: *const join_sql.Plan, side: *Side, t: usize, keys: ?*join_keys.Keys, spills: bool, threads: usize) !void {
+    const a = o.open.arena;
+    const columns = try a.alloc(usize, plan.inputs[t].columns.len);
     for (columns, 0..) |*at, i| at.* = i;
     const pq = try plan.query(a, t);
+    const own = syntax_plan.source(pq.syntax.?);
     const budget = &o.store.budget;
     const reading = budget.available() / 4;
-    var capture: mem_stage.Capture = .{ .store = o.store, .key = name };
+    var capture: mem_stage.Capture = .{ .store = o.store, .key = side.name };
     defer capture.deinit();
     var args: types.QueryArgs = .{
-        .inputs = paths,
-        .plan_source = syntax_plan.source(pq.syntax.?),
+        .inputs = side.paths,
+        .plan_source = if (keys) |k| k.source(own) else own,
         .stage_timestamps = true,
         .filter = pq.filter_str,
         .select = pq.select_str,
@@ -204,18 +283,26 @@ fn load(o: *Opened, plan: *const join_sql.Plan, t: usize, name: []const u8, path
     budget.force(reading);
     const printed = print.runPrintTo(o.open.ctx, args, .parquet, null, none, 0);
     budget.release(reading);
+    side.columns = columns;
+    side.cut = true;
     if (printed) |_| {
-        const table = o.store.get(name).?;
-        return .{ .input = .{ .mem = table }, .columns = columns, .rows = table.rows };
-    } else |err| if (err != error.MemCaptureDeclined and err != error.ExceededMemoryBudget) return err;
+        const table = o.store.get(side.name).?;
+        side.input = .{ .mem = table };
+        side.rows = table.rows;
+        return;
+    } else |err| if (!spills or (err != error.MemCaptureDeclined and err != error.ExceededMemoryBudget)) {
+        side.cut = false;
+        return err;
+    }
     capture.deinit();
     if (args.diag) |d| d.* = .{};
     args.mem_capture = null;
     args.max_memory = budget.available();
-    args.output = try o.scratchFile(name);
+    args.output = try o.scratchFile(side.name);
     _ = try write.runWrite(o.open.ctx, args, args.output.?);
     const file = try o.openFile(try a.dupe([]const u8, &.{args.output.?}));
-    return .{ .input = .{ .parquet = file }, .columns = columns, .rows = file.total_rows };
+    side.input = .{ .parquet = file };
+    side.rows = file.total_rows;
 }
 
 /// The largest table probes; the others build, smallest first among those a key joins to what is there.
@@ -274,6 +361,8 @@ const TestRun = struct {
     max_memory: usize,
     threads: usize,
     change: ?[]const u8 = null,
+    /// A setting of the environment.
+    setting: ?[*:0]const u8 = null,
     /// Where the join kept rows, when it did.
     scratch: ?[]const u8 = null,
 
@@ -310,8 +399,9 @@ const TestRun = struct {
             testing.allocator.free(dir);
             t.scratch = null;
         };
+        const lines = [_:null]?[*:0]const u8{t.setting};
         const got = sql_open.run(i128, .{
-            .ctx = .{ .gpa = testing.allocator, .io = testing.io, .env = .empty, .diag = &diag },
+            .ctx = .{ .gpa = testing.allocator, .io = testing.io, .env = if (t.setting == null) .empty else .{ .block = .{ .slice = &lines } }, .diag = &diag },
             .arena = arena.allocator(),
             .sql = sql,
             .admit = .{},
@@ -375,4 +465,53 @@ test "a join of repeated keys answers the same at every thread count and budget,
     if (comptime @import("../test_skip.zig").lacks(.posix)) return;
     var t: TestRun = .{ .max_memory = 64 << 20, .threads = 2, .change = few };
     try testing.expectError(error.InputChanged, t.run(grouped));
+}
+
+test "keys of one table on the scan of the next change no answer" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // `large` holds the keys of 0 to 999 and as INT32, `small` of 900 to 1899, each key twice and a third of them in group 1.
+    const n = 200_000;
+    const k32 = try a.alloc(i32, n);
+    const k64 = try a.alloc(i64, 2000);
+    const g = try a.alloc(i64, n);
+    for (k32, g, 0..) |*kv, *gv, i| {
+        kv.* = @intCast(i % 1000);
+        gv.* = @intCast(i / 1000);
+    }
+    const large = try std.fmt.allocPrint(a, "{s}/large.parquet", .{tmp.path});
+    const small = try std.fmt.allocPrint(a, "{s}/small.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, large, .{ k32, g });
+    for (k64, g[0..2000], 0..) |*kv, *gv, i| {
+        kv.* = @intCast(900 + i % 1000);
+        gv.* = @intCast(i % 1000 % 3);
+    }
+    try join_fold.writeTestFile(a, small, .{ k64, g[0..2000] });
+    const from = try std.fmt.allocPrint(a, "FROM '{s}' l JOIN '{s}' s ON l.k = s.k WHERE s.g", .{ large, small });
+    // 33 of the 100 shared keys are in group 1, each in 200 rows on one side and 2 on the other.
+    const cases = [_]struct { []const u8, i128 }{
+        .{ try std.fmt.allocPrint(a, "SELECT count(*) AS n {s} = 1", .{from}), 33 * 400 },
+        .{ try std.fmt.allocPrint(a, "SELECT count(*) AS n {s} = 1 AND l.g < 50", .{from}), 33 * 100 },
+        .{ try std.fmt.allocPrint(a, "SELECT count(DISTINCT l.g) AS n {s} = 1", .{from}), 200 },
+        .{ try std.fmt.allocPrint(a, "SELECT count(*) AS n {s} = 7", .{from}), 0 },
+    };
+    for ([_]?[*:0]const u8{ null, "ZPQ_JOIN_KEYS=0", "ZPQ_JOIN_KEYS=1" }) |setting| for (cases) |case| {
+        var budget: usize = 64 << 20;
+        while (budget > 256 << 10) : (budget /= 2) {
+            var serial: TestRun = .{ .max_memory = budget, .threads = 1, .setting = setting };
+            const alone = serial.run(case[0]);
+            if (alone) |got| {
+                try testing.expectEqual(case[1], got);
+            } else |err| try testing.expect(budget < 8 << 20 and err == error.ExceededMemoryBudget);
+            for ([_]usize{ 2, 16 }) |threads| {
+                var t: TestRun = .{ .max_memory = budget, .threads = threads, .setting = setting };
+                try testing.expectEqual(alone, t.run(case[0]));
+            }
+        }
+    };
 }

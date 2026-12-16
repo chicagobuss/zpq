@@ -78,6 +78,7 @@ accept decimal bytes or uppercase `K` / `M` binary suffixes:
 | `ZPQ_MAX_EXPRESSION_DEPTH` | The service's and the Lambda's expression-depth limit (default 1000), set by the operator. libzpq's `max_expression_depth` option of `zpq_open` takes precedence; the CLI does not read it (use `--max-expression-depth`), and a request cannot set it |
 | `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
 | `ZPQ_JOIN_BLOOM` | A hashed join build's Bloom filter: unset has probes read it where the table outgrows a worker's L2; `1` reads it always, `0` never. The filter is built either way, so the structure, the memory held, refusals and answers do not change |
+| `ZPQ_JOIN_KEYS` | Whether a hash join's larger tables are scanned for the keys of the smaller ones loaded before them: unset decides by row counts, footer ranges and a sample of four row groups; `1` always, `0` never. Answers do not change, but a join that fits `--max-memory` one way may not the other |
 | `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read once per query, from the query's environment |
 
 A positive `ZPQ_DECODE_BATCH_ROWS` caps windows at that many rows, rounded down

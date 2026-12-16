@@ -626,7 +626,7 @@ fn demotedConditions(arena: std.mem.Allocator, meta: *const schema.FileMetaData,
     }
 }
 
-fn leafOf(arena: std.mem.Allocator, meta: *const schema.FileMetaData, l: Leaf, diag: ?*Diag) !filter_ast.Filter {
+pub fn leafOf(arena: std.mem.Allocator, meta: *const schema.FileMetaData, l: Leaf, diag: ?*Diag) !filter_ast.Filter {
     const j = l.join;
     const leaves = try arena.alloc(usize, 1 + l.fk_more.len);
     for (leaves, 0..) |*leaf, i| {
@@ -653,7 +653,7 @@ fn leafOf(arena: std.mem.Allocator, meta: *const schema.FileMetaData, l: Leaf, d
 }
 
 /// The filter's top-level AND with the lookup last: the cheaper conjuncts narrow first.
-fn withLookup(arena: std.mem.Allocator, f: ?filter_ast.Filter, leaf: filter_ast.Filter) !filter_ast.Filter {
+pub fn withLookup(arena: std.mem.Allocator, f: ?filter_ast.Filter, leaf: filter_ast.Filter) !filter_ast.Filter {
     const base = f orelse return leaf;
     if (base == .and_filter and base.and_filter.in_set == null and !base.and_filter.null_member) {
         const kids = try arena.alloc(filter_ast.Filter, base.and_filter.children.len + 1);

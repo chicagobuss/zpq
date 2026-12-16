@@ -109,6 +109,26 @@ class MixedFilesDraw(unittest.TestCase):
             self.assertIn("DECIMAL(38,2)", summed["oracle"]["sql"])
             grouped = next(case for case in cases if case["id"] == label + "-group")
             self.assertIn("DECIMAL(22,2)", grouped["oracle"]["sql"])
+        for order in mixed_files.FLOAT_ORDERS:
+            label = "float-%s" % "-".join(order)
+            for name, _, _, _ in mixed_files.hold_queries():
+                self.assertIn("%s-%s" % (label, name), ids)
+            grouped = next(case for case in cases if case["id"] == label + "-group")
+            self.assertIn("DOUBLE", grouped["oracle"]["sql"])
+            summed = next(case for case in cases if case["id"] == label + "-sum")
+            self.assertIn("AS DOUBLE", summed["oracle"]["sql"])
+
+    def test_double_holds_the_integer_float_refuses(self):
+        def specs(*types):
+            return [mixed_files.spec(t) for t in types]
+        self.assertEqual(mixed_files.set_type(["i32", "f32", "f64"], specs("i32", "f32", "f64")), "DOUBLE")
+        self.assertEqual(mixed_files.set_type(["u32", "f32", "f64"], specs("u32", "f32", "f64")), "DOUBLE")
+        self.assertEqual(mixed_files.set_type(["i64", "f32", "f64"], specs("i64", "f32", "f64")), "refuses")
+        self.assertEqual(mixed_files.set_type(["i32", "f32"], specs("i32", "f32")), "refuses")
+        self.assertEqual(mixed_files.set_type(["i32", "dec0", "f64"], specs("i32", "dec0", "f64")), "refuses")
+        self.assertEqual(mixed_files.set_type(["f32", "dec2"], specs("f32", "dec2")), "refuses")
+        self.assertEqual(mixed_files.set_type(["dec2", "f64"], specs("dec2", "f64")), "refuses")
+        self.assertEqual(mixed_files.set_type(["f32", "f64", "dec4"], specs("f32", "f64", "dec4")), "refuses")
 
 
 class RegisteredSwitches(unittest.TestCase):

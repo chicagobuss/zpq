@@ -159,11 +159,17 @@ def set_type(types, specs):
     # A DECIMAL holds two integer types that refuse each other, such as UINT64 beside INTEGER.
     # Pairs of two integer types do not count when every file is an integer or a DECIMAL.
     # INTEGER, DECIMAL and DOUBLE still refuse: the DOUBLE pair is not two integers.
+    # A DOUBLE holds an integer that FLOAT refuses. That pair does not count when a DOUBLE is
+    # in the set and every file is an integer or a float. The pairs with DOUBLE still decide.
+    # FLOAT or DOUBLE beside a DECIMAL still refuses: the set is not only integers and floats.
     held = any(t in DEC for t in uniq) and all(t in INTS or t in DEC for t in uniq)
+    floated = "f64" in uniq and all(t in INTS or t in ("f32", "f64") for t in uniq)
     pairs = []
     for i, a in enumerate(uniq):
         for b in uniq[i + 1:]:
             if held and a in INTS and b in INTS:
+                continue
+            if floated and "f32" in (a, b) and (a in INTS or b in INTS):
                 continue
             pairs.append(pair_type(a, b, specs))
     if "refuses" in pairs:
@@ -240,6 +246,17 @@ HOLD_VALUES = {
              decimal.Decimal("7.00"), decimal.Decimal("-9999999.99")],
 }
 HOLD_SUM = "DECIMAL(38,2)"  # 27670116108406843787.26
+# INTEGER, FLOAT and DOUBLE. FLOAT refuses the integer; the DOUBLE holds it, so h is DOUBLE.
+FLOAT_ORDERS = (
+    ("i32", "f32", "f64"), ("i32", "f64", "f32"),
+    ("f32", "i32", "f64"), ("f32", "f64", "i32"),
+    ("f64", "i32", "f32"), ("f64", "f32", "i32"),
+)
+FLOAT_VALUES = {
+    "i32": [-2147483648, 7, 2147483647],
+    "f32": [-1.5, 0.0, 7.0],
+    "f64": [-1.5, 7.0, 2147483647.0],
+}
 
 
 def hold_queries():
@@ -417,8 +434,8 @@ def case_for(ident, glob, sql, outputs_h, order, typ, name, types, specs):
     return body
 
 
-def add_hold(cases, directory, specs, label):
-    """One file order of the pinned integers and DECIMAL. The sum is cast to the DECIMAL zpq writes."""
+def add_hold(cases, directory, specs, label, sum_type):
+    """One pinned file order. The column's type comes from the set; the sum is cast to sum_type."""
     write_files(directory, specs)
     glob = os.path.join(directory, "*.parquet")
     types = [s["type"] for s in specs]
@@ -426,7 +443,7 @@ def add_hold(cases, directory, specs, label):
     for name, sql, outputs_h, order in hold_queries():
         body = case_for("%s-%s" % (label, name), glob, sql, outputs_h, order, typ, name, types, specs)
         if name == "sum":
-            body["oracle"]["sql"] = body["oracle"]["sql"].replace("sum(h)", "CAST(sum(h) AS %s)" % HOLD_SUM)
+            body["oracle"]["sql"] = body["oracle"]["sql"].replace("sum(h)", "CAST(sum(h) AS %s)" % sum_type)
         cases.append(body)
 
 
@@ -480,7 +497,12 @@ def build(work, mode, seed):
     for order in HOLD_ORDERS:
         specs = [spec(t, values=HOLD_VALUES[t]) for t in order]
         label = "hold-%s" % "-".join(order)
-        add_hold(cases, os.path.join(work, "files", "%04d-%s" % (n, label)), specs, label)
+        add_hold(cases, os.path.join(work, "files", "%04d-%s" % (n, label)), specs, label, HOLD_SUM)
+        n += 1
+    for order in FLOAT_ORDERS:
+        specs = [spec(t, values=FLOAT_VALUES[t]) for t in order]
+        label = "float-%s" % "-".join(order)
+        add_hold(cases, os.path.join(work, "files", "%04d-%s" % (n, label)), specs, label, "DOUBLE")
         n += 1
     for a in TYPES:
         for b in TYPES:

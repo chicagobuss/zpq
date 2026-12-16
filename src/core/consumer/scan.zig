@@ -262,7 +262,7 @@ pub fn foldGroupedBatch(
     path_registry.note(.hash_group_by);
     const kept = sel.count();
     if (may_gather and table.sketch == null and kept != sel.len and sel.len <= std.math.maxInt(u32)) {
-        if (try gatherUnder(arena, batch.cols, key_cols, sel, kept)) |g| {
+        if (try gatherUnder(arena, batch.cols, key_cols, sel, kept, ctx.ordinals)) |g| {
             try resolver.resolveBatch(arena, table, g.key_cols, calls, pos, &g.sel, ids, g.ordinals);
             if (!table.countOnly()) for (calls, 0..) |_, i| {
                 try expr_agg.updateTableGroupedWithContext(arena, gpa, table, ids, i, calls, &g.batch, lookup, &g.sel, ctx);
@@ -270,7 +270,7 @@ pub fn foldGroupedBatch(
             return;
         }
     }
-    try resolver.resolveBatch(arena, table, key_cols, calls, pos, sel, ids, null);
+    try resolver.resolveBatch(arena, table, key_cols, calls, pos, sel, ids, ctx.ordinals);
     try expr_agg.sinkSketchRows(table, ids, sel);
     if (!table.countOnly()) for (calls, 0..) |_, i| {
         try expr_agg.updateTableGroupedWithContext(arena, gpa, table, ids, i, calls, batch, lookup, sel, ctx);
@@ -290,11 +290,12 @@ fn gatherUnder(
     key_cols: []const filter_eval.Batch.Column,
     sel: *const filter_selection.SelectionVector,
     kept: usize,
+    ordinals: ?[]const u32,
 ) !?GatheredFold {
     const rows = try arena.alloc(u32, kept);
     var w: usize = 0;
     for (0..sel.len) |i| if (sel.isActive(i)) {
-        rows[w] = @intCast(i);
+        rows[w] = if (ordinals) |ords| ords[i] else @intCast(i);
         w += 1;
     };
     const out_cols = try arena.alloc(filter_eval.Batch.Column, cols.len);

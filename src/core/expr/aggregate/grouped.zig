@@ -24,6 +24,8 @@ const splitMix64 = @import("census.zig").splitMix64;
 pub const FoldContext = struct {
     winner_charge: ?*@import("accumulator.zig").WinnerCharge = null,
     distinct_pairs: ?*DistinctPairs = null,
+    /// Per-row input ordinal when folding already-grouped inputs; null uses batch row indices.
+    ordinals: ?[]const u32 = null,
 };
 
 /// A row's place in the input, for first-appearance group order: its row group's ordinal across all inputs (files

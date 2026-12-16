@@ -191,8 +191,8 @@ pub const GroupSink = struct {
     ) ?[]const usize,
     /// Starts with no groups, whatever an attempt that stopped had handed over, and draws on `ledger`.
     begin: *const fn (ctx: *anyopaque, ledger: *expr_agg.SharedBudget, workers: usize) anyerror!void,
-    /// Some groups: the columns `takes` named, in its order. They last until this returns.
-    consume: *const fn (ctx: *anyopaque, worker: usize, groups: TypedAnswer) anyerror!void,
+    /// Some groups: the columns `takes` named, in its order, with each group's first input row. Lasts until return.
+    consume: *const fn (ctx: *anyopaque, worker: usize, groups: TypedAnswer, first: []const u32) anyerror!void,
     /// Every group has been handed over, and its workers have stopped.
     finish: *const fn (ctx: *anyopaque) anyerror!void,
     /// Drops what it holds and gives back what it drew.

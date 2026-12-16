@@ -800,7 +800,7 @@ fn groupedCodedFold(
 ) !bool {
     if (table.discovery != null) return false;
     const num_rows = batch.num_rows;
-    if (keys.len == 1 and keys[0] == .col_ref) if (lookup[keys[0].col_ref.col_idx]) |pos| {
+    if (ctx.ordinals == null and keys.len == 1 and keys[0] == .col_ref) if (lookup[keys[0].col_ref.col_idx]) |pos| {
         if (batch.cols[pos].hist() != null) {
             try groupedHist(ra, calls, keys[0].col_ref, batch.cols[pos], table, pos_base, lookup.len);
             return true;
@@ -891,7 +891,10 @@ fn groupedCodedFold(
     // One pass finds each composite's first selected row; only composites that occur get resolved, each at that
     // row, so a new group's position is where it first appears. Resolved in code order: a group keeps the least
     // position it is asked for and the answer orders by that, so the order groups are made in decides nothing.
-    const first_row = try compositeFirstRows(ra, comp, space, reachable, sel);
+    const first_row = if (ctx.ordinals) |ords|
+        try compositeFirstOrdinals(ra, comp, space, sel, ords)
+    else
+        try compositeFirstRows(ra, comp, space, reachable, sel);
     for (first_row, 0..) |fr, cp| {
         if (fr == no_row) continue;
         var rem: usize = cp;
@@ -2610,6 +2613,30 @@ pub fn compositeFirstRows(
                     found += 1;
                 }
             }
+        }
+    }
+    return first;
+}
+
+/// Minimum `ordinals[r]` per occurring composite across active rows in `sel`.
+fn compositeFirstOrdinals(
+    ra: std.mem.Allocator,
+    comp: []const u32,
+    space: usize,
+    sel: *const Sel,
+    ordinals: []const u32,
+) ![]u32 {
+    std.debug.assert(ordinals.len >= comp.len);
+    const first = try ra.alloc(u32, space);
+    @memset(first, no_row);
+    var w: usize = 0;
+    while (w * 64 < comp.len) : (w += 1) {
+        var bits = sel.mask[w];
+        const base = w * 64;
+        while (bits != 0) : (bits &= bits - 1) {
+            const r = base + @ctz(bits);
+            const slot = &first[comp[r]];
+            slot.* = @min(slot.*, ordinals[r]);
         }
     }
     return first;

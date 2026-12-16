@@ -43,7 +43,6 @@ pub fn ofTables(
     meta: *const schema.FileMetaData,
     threads: usize,
     matched: u64,
-    ordered: bool,
     order: expr_ast.ResultOrder,
 ) !Answer {
     for (tables) |*t| t.releaseSlack();
@@ -109,7 +108,7 @@ pub fn ofTables(
                 scan_merge.finishGroupRanges(tables, null, slots.items, threads, false);
             }
         }
-        if (ordered) try slot_sort.sortSlotsByFirst(lists, slots.items, threads);
+        try slot_sort.sortSlotsByFirst(lists, slots.items, threads);
     }
 
     const col_types = try scan.scan_binding.groupColTypes(arena, outputs, keys, calls, q.sources, meta);

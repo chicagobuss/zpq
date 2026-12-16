@@ -63,7 +63,7 @@ const Recorder = struct {
         r.ledger = ledger;
     }
 
-    fn consume(ctx: *anyopaque, _: usize, groups: TypedAnswer) anyerror!void {
+    fn consume(ctx: *anyopaque, _: usize, groups: TypedAnswer, _: []const u32) anyerror!void {
         const r = of(ctx);
         r.lock.lockUncancelable(testing.io);
         defer r.lock.unlock(testing.io);

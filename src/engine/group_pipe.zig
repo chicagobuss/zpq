@@ -38,6 +38,7 @@ pub const Pipe = struct {
     admit: sql_parser.Admit,
     /// What lasts until the answer is read: the bound query, and the answer's state.
     arena: std.heap.ArenaAllocator,
+    inner_ordered: bool = false,
     reader: ?Reader = null,
     answer: ?folded_answer.Answer = null,
 
@@ -63,6 +64,7 @@ pub const Pipe = struct {
     pub fn sink(p: *Pipe, order: expr_ast.ResultOrder) ?scan.scan_types.GroupSink {
         if (order.limit != null or order.offset != 0 or order.post or order.repeat != null or order.hidden.len > 0)
             return null;
+        p.inner_ordered = order.keys.len > 0;
         return .{ .ctx = p, .takes = takes, .begin = begin, .consume = consume, .finish = finish, .reset = reset };
     }
 
@@ -85,9 +87,9 @@ pub const Pipe = struct {
         try p.reader.?.begin(p.gpa, p.arena.allocator(), ledger, workers);
     }
 
-    fn consume(ctx: *anyopaque, worker: usize, groups: scan.TypedAnswer) anyerror!void {
+    fn consume(ctx: *anyopaque, worker: usize, groups: scan.TypedAnswer, first: []const u32) anyerror!void {
         const p: *Pipe = @ptrCast(@alignCast(ctx));
-        try p.reader.?.fold(p.gpa, &p.reader.?.workers[worker], groups);
+        try p.reader.?.fold(p.gpa, &p.reader.?.workers[worker], groups, first);
     }
 
     fn finish(ctx: *anyopaque) anyerror!void {
@@ -114,7 +116,6 @@ pub const Pipe = struct {
                 &r.meta,
                 threads,
                 matched,
-                false,
                 r.order,
             ) catch |e| return lists_charged.refusal(e);
             r.dropTables();
@@ -209,14 +210,12 @@ const Reader = struct {
     tables: []expr_agg.GroupTable = &.{},
 
     const Worker = struct {
-        id: usize = 0,
         charged: core_memory.Charged,
         scratch: std.heap.ArenaAllocator,
         accs: []expr_agg.Accumulator,
         table: ?*expr_agg.GroupTable = null,
         winners: *expr_agg.WinnerCharge,
         matched: u64 = 0,
-        seen: u64 = 0,
     };
 
     /// Null where the order groups come in could show in the answer, or the query does more than aggregate them. An
@@ -235,8 +234,8 @@ const Reader = struct {
         if (pq.result_order.post or pq.result_order.repeat != null) return null;
         if (query.keys == null) {
             if (pq.result_order.hidden.len > 0) return null;
-        } else if (pq.result_order.keys.len == 0 and
-            (pq.result_order.offset > 0 or (pq.result_order.limit orelse 0) > 0))
+        } else if (p.inner_ordered or (pq.result_order.keys.len == 0 and
+            (pq.result_order.offset > 0 or (pq.result_order.limit orelse 0) > 0)))
         {
             return null;
         }
@@ -357,7 +356,6 @@ const Reader = struct {
         const winners = try r.winners.initWorkers(a, n);
         for (workers, winners, 0..) |*w, *charge, i| {
             w.* = .{
-                .id = i,
                 .charged = .{ .child = gpa, .budget = ledger },
                 .scratch = undefined,
                 .accs = if (tables.len == 0) accs[i * calls.len ..][0..calls.len] else &.{},
@@ -369,7 +367,13 @@ const Reader = struct {
         r.workers = workers;
     }
 
-    fn fold(r: *const Reader, gpa: std.mem.Allocator, w: *Worker, groups: scan.TypedAnswer) !void {
+    fn fold(
+        r: *const Reader,
+        gpa: std.mem.Allocator,
+        w: *Worker,
+        groups: scan.TypedAnswer,
+        first: []const u32,
+    ) !void {
         _ = w.scratch.reset(.retain_capacity);
         const a = w.scratch.allocator();
         const outs = try write.typedColumns(a, r.names, r.types, groups);
@@ -390,12 +394,10 @@ const Reader = struct {
                 .lookup = r.lookup,
                 .consumed = r.consumed,
                 .budget = null,
-                .context = .{ .winner_charge = w.winners },
+                .context = .{ .winner_charge = w.winners, .ordinals = first },
                 .try_coded = true,
             };
-            const pos = (@as(u64, w.id) << 40) + w.seen;
-            w.seen += groups.rows;
-            _ = chunk.fold(a, cols, groups.rows, &sel, pos) catch |e| return w.charged.refusal(e);
+            _ = chunk.fold(a, cols, groups.rows, &sel, 0) catch |e| return w.charged.refusal(e);
             return;
         }
         for (r.q.calls, w.accs) |call, *acc|
@@ -465,6 +467,7 @@ const TestQuery = struct {
     aggregate: []const u8 = totals,
     group_by: []const u8 = "k",
     having: ?[]const u8 = null,
+    inner_order_by: []const u8 = "",
     sql: []const u8,
     threads: usize = 1,
     max_memory: usize = 1 << 30,
@@ -494,20 +497,27 @@ const TestQuery = struct {
             .parallelism = t.threads,
             .max_memory = t.max_memory,
         };
+        const inner_order = if (t.having != null or t.inner_order_by.len > 0) blk: {
+            const h_clause = if (t.having) |h|
+                try std.fmt.allocPrint(t.a, " HAVING {s}", .{h})
+            else
+                "";
+            break :blk (try sql_parser.parseSqlPlanWith(t.a, try std.fmt.allocPrint(
+                t.a,
+                "SELECT {s}, {s} FROM '{s}' GROUP BY {s}{s}{s}",
+                .{ t.group_by, t.aggregate, t.input, t.group_by, h_clause, t.inner_order_by },
+            ), .{})).result_order;
+        } else expr_ast.ResultOrder{};
         var inner = try aggregate.runQuery(ctx, .{
             .inputs = &.{t.input},
             .aggregate = t.aggregate,
             .group_by = t.group_by,
-            .result_order = if (t.having) |h| (try sql_parser.parseSqlPlanWith(t.a, try std.fmt.allocPrint(
-                t.a,
-                "SELECT {s}, {s} FROM '{s}' GROUP BY {s} HAVING {s}",
-                .{ t.group_by, t.aggregate, t.input, t.group_by, h },
-            ), .{})).result_order else .{},
+            .result_order = inner_order,
             .output = t.stage,
             .typed_answer = true,
             .parallelism = t.threads,
             .max_memory = t.max_memory,
-            .group_sink = if (piped != null) pipe.sink(.{}) else null,
+            .group_sink = if (piped != null) pipe.sink(inner_order) else null,
         });
         inner.deinit(testing.allocator);
         const took = pipe.answer != null;
@@ -663,7 +673,7 @@ test "outer GROUP BY reads the groups of its stage as they finish" {
     const v = try a.alloc(i64, n);
     for (k, g, f, v, 0..) |*kv, *gv, *fv, *vv, i| {
         kv.* = @as(i64, @intCast(i % 20_000)) * 1_000_003;
-        gv.* = @intCast(i % 10);
+        gv.* = @intCast(9 - (i % 10));
         fv.* = 1.0 / @as(f64, @floatFromInt(i + 1));
         vv.* = if (i == 777) std.math.maxInt(i64) / 2 else @intCast(i % 1000);
     }
@@ -682,21 +692,20 @@ test "outer GROUP BY reads the groups of its stage as they finish" {
         order_by: []const u8 = "",
         aggregate: []const u8 = totals,
         having: ?[]const u8 = null,
+        inner_order_by: []const u8 = "",
         where: []const u8 = "",
         outer_having: []const u8 = "",
         piped: bool = true,
         fails: bool = false,
     };
+    const cn = "c, count(*) AS n";
+    const mn = "m, count(*) AS n";
+    const ma = "min(g) AS m, count(*) AS c";
     for ([_]Case{
         .{ .select = "c, count(*) AS n, max(s) AS hi", .group_by = "c", .order_by = " ORDER BY c" },
         .{ .select = "c, sum(s) AS t, count(*) AS n", .group_by = "c", .order_by = " ORDER BY t DESC, c LIMIT 3" },
-        .{
-            .select = "c, m, count(*) AS n",
-            .group_by = "c, m",
-            .aggregate = "min(g) AS m, count(*) AS c",
-            .order_by = " ORDER BY c, m",
-        },
-        // NULL outer key from filtered inner aggregate (k = 0 always has g = 0).
+        .{ .select = "c, m, count(*) AS n", .group_by = "c, m", .aggregate = ma, .order_by = " ORDER BY c, m" },
+        // NULL outer key from filtered inner aggregate (k = 9 always has g = 0).
         .{
             .select = "sg, count(*) AS n",
             .group_by = "sg",
@@ -705,7 +714,7 @@ test "outer GROUP BY reads the groups of its stage as they finish" {
         },
         // Hidden aggregate in outer HAVING and ORDER BY, plus outer WHERE and inner HAVING.
         .{
-            .select = "c, count(*) AS n",
+            .select = cn,
             .group_by = "c",
             .having = "count(*) > 1",
             .where = " WHERE k >= 0",
@@ -713,26 +722,21 @@ test "outer GROUP BY reads the groups of its stage as they finish" {
             .order_by = " ORDER BY max(s) DESC, c LIMIT 5",
         },
         // Zero groups (inner HAVING, outer WHERE, outer HAVING).
-        .{ .select = "c, count(*) AS n", .group_by = "c", .having = "count(*) > 99", .order_by = " ORDER BY c" },
-        .{ .select = "c, count(*) AS n", .group_by = "c", .where = " WHERE c < 0", .order_by = " ORDER BY c" },
-        .{
-            .select = "c, count(*) AS n",
-            .group_by = "c",
-            .outer_having = " HAVING count(*) > 999999",
-            .order_by = " ORDER BY c",
-        },
+        .{ .select = cn, .group_by = "c", .having = "count(*) > 99", .order_by = " ORDER BY c" },
+        .{ .select = cn, .group_by = "c", .where = " WHERE c < 0", .order_by = " ORDER BY c" },
+        .{ .select = cn, .group_by = "c", .outer_having = " HAVING count(*) > 999999", .order_by = " ORDER BY c" },
         // Hidden group key in outer HAVING and ORDER BY must not change the group count or skip the pipe.
-        .{
-            .select = "count(*) AS n",
-            .group_by = "c",
-            .outer_having = " HAVING c > 1",
-            .order_by = " ORDER BY c",
-        },
+        .{ .select = "count(*) AS n", .group_by = "c", .outer_having = " HAVING c > 1", .order_by = " ORDER BY c" },
         // Outer keys covering every inner key keep today's route before the scan starts.
         .{ .select = "k, count(*) AS n", .group_by = "k", .order_by = " ORDER BY k LIMIT 5", .piped = false },
+        // First appearance differs from key order (m arrives 9..0): keeps today's order without ORDER BY and on ties.
+        .{ .select = mn, .group_by = "m", .aggregate = ma },
+        .{ .select = mn, .group_by = "m", .aggregate = ma, .order_by = " ORDER BY n LIMIT 3" },
+        // Inner ORDER BY sets the stored stage's first appearance, so outer GROUP BY keeps today's route.
+        .{ .select = mn, .group_by = "m", .aggregate = ma, .inner_order_by = " ORDER BY m", .piped = false },
         // Bare LIMIT without ORDER BY keeps today's route; LIMIT 0 stays piped.
-        .{ .select = "c, count(*) AS n", .group_by = "c", .order_by = " LIMIT 2", .piped = false },
-        .{ .select = "c, count(*) AS n", .group_by = "c", .order_by = " LIMIT 0", .piped = true },
+        .{ .select = cn, .group_by = "c", .order_by = " LIMIT 2", .piped = false },
+        .{ .select = cn, .group_by = "c", .order_by = " LIMIT 0", .piped = true },
         // Overflow error from stored stage; unsupported keys/aggs keep today's route.
         .{ .select = "c, sum(s * 4) AS t", .group_by = "c", .order_by = " ORDER BY c", .piped = false, .fails = true },
         .{
@@ -749,6 +753,7 @@ test "outer GROUP BY reads the groups of its stage as they finish" {
         var q = base;
         q.aggregate = tc.aggregate;
         q.having = tc.having;
+        q.inner_order_by = tc.inner_order_by;
         q.sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'{s} GROUP BY {s}{s}{s}", .{
             tc.select, q.stage, tc.where, tc.group_by, tc.outer_having, tc.order_by,
         });

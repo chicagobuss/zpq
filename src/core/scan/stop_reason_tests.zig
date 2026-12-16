@@ -381,7 +381,7 @@ const Unused = struct {
         return null;
     }
     fn begin(_: *anyopaque, _: *expr_agg.SharedBudget, _: usize) anyerror!void {}
-    fn consume(_: *anyopaque, _: usize, _: TypedAnswer) anyerror!void {}
+    fn consume(_: *anyopaque, _: usize, _: TypedAnswer, _: []const u32) anyerror!void {}
     fn finish(_: *anyopaque) anyerror!void {}
     fn reset(_: *anyopaque) void {}
 };

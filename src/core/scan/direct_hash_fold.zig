@@ -2984,19 +2984,22 @@ const Drain = struct {
 
     fn put(d: Drain, comptime S: type, a: Allocator, worker: usize, layout: *const Layout, outputs: []const BoundOutputColumn, entries: []const S.Entry) !void {
         if (entries.len == 0) return;
-        if (d.reads.len == 0) return d.to.consume(d.to.ctx, worker, .{ .rows = entries.len, .columns = &.{} });
+        if (d.reads.len == 0) return d.to.consume(d.to.ctx, worker, .{ .rows = entries.len, .columns = &.{} }, &.{});
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         var lo: usize = 0;
         while (lo < entries.len) : (lo += types.row_block) {
             _ = arena.reset(.retain_capacity);
             const part = entries[lo..@min(entries.len, lo + types.row_block)];
+            const ta = arena.allocator();
             var answer: TypedAnswer = undefined;
-            try TypedAnswer.init(arena.allocator(), d.types, part.len, &answer, 1);
+            try TypedAnswer.init(ta, d.types, part.len, &answer, 1);
             for (answer.columns, d.types, d.reads) |*col, ty, ci| for (part, 0..) |*e, i|
                 try TypedAnswer.put(col, ty, i, S.orderValue(layout, outputs, e, ci));
             try answer.seal(d.types);
-            try d.to.consume(d.to.ctx, worker, answer);
+            const first = try ta.alloc(u32, part.len);
+            for (part, first) |*e, *f| f.* = S.first(e.*);
+            try d.to.consume(d.to.ctx, worker, answer, first);
         }
     }
 };

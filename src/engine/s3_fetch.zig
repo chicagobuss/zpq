@@ -198,8 +198,9 @@ pub const FetchWindow = struct {
     binder_tail_bytes: ?*u64 = null,
 };
 
-/// Footer and metadata worker loops. One worker holds one permit. A worker sleeping in retry backoff still holds
-/// its slot, so live concurrency can dip below this while a host throttles. Data fetches pass `s3.inFlight`;
+/// Footer and metadata worker loops, one permit each. A batch of more files than this gets more when it reads only
+/// footers (`footerPermits`) or opens a scan (`fetchMetaBatch`). A worker sleeping in retry backoff still holds its
+/// slot, so live concurrency can dip below this while a host throttles. Data fetches pass `s3.inFlight`;
 /// `s3.DataWave` holds the first of those at `s3.firstWaveCap` (`ZPQ_S3_FIRST_WAVE`, default `S3_FIRST_WAVE`) until
 /// a data-range response header arrives.
 pub const READ_CONCURRENCY: usize = s3.S3_FIRST_WAVE;
@@ -839,6 +840,12 @@ fn noteSuffixOverlap(lo: *u64, hi: *u64, tail_lo: u64, tail_hi: u64, start: u64,
     hi.* = @max(hi.*, b);
 }
 
+/// Footer-only reads at once. Nothing else shares the pool with them, so they may fill it, as far as `budget` holds
+/// the response of `probe` bytes and the footer's copy for each.
+fn footerPermits(budget: u64, probe: u64) usize {
+    return @intCast(std.math.clamp(budget / (2 * @max(probe, 1)), 1, POOL_SIZE));
+}
+
 pub fn fetchMetaBatch(
     ctx: Context,
     arena: std.mem.Allocator,
@@ -857,8 +864,9 @@ pub fn fetchMetaBatch(
     const bulk = specs.len > READ_CONCURRENCY and specs.len >= in_flight and !footer_only and
         ctx.meta_cache == null and ctx.worker_io == null and !system.onLambda(ctx.env) and
         winEnvValue(ctx.env, "ZPQ_S3_FOOTER_PROBE") == null and account.limit >= 2 * in_flight * BULK_FOOTER_PROBE;
-    const permits = if (bulk) in_flight else normal_permits;
     const probe = if (bulk) BULK_FOOTER_PROBE else normal_probe;
+    const many_footers = footer_only and specs.len > READ_CONCURRENCY;
+    var permits = if (bulk) in_flight else if (many_footers) footerPermits(account.limit, probe) else normal_permits;
     var arena_mutex: std.Io.Mutex = .init;
     const TaskCtx = struct {
         ctx: Context,
@@ -871,7 +879,14 @@ pub fn fetchMetaBatch(
         account: *ByteAccount,
         probe: u64,
         normal_probe: u64,
-        retry: bool = false,
+        /// What a footer that starts before the suffix costs: a GET for the missing part, or a second pass over such
+        /// files, with the normal probe or with a suffix of exactly the footer.
+        on_miss: enum { read_rest, normal_probe, whole_footer },
+        /// The suffix the next pass asks for; zero when this file needs none.
+        retry_probe: u64 = 0,
+        /// Whether this pass reads more at once than `READ_CONCURRENCY`.
+        wide: bool,
+        slowed: bool = false,
         /// The fetching thread's profile buffer, set when the task runs.
         prof: ?*profile.Thread = null,
         /// 0 cold, 1 cached footer revalidated, 2 cached footer stale.
@@ -894,11 +909,16 @@ pub fn fetchMetaBatch(
             const span = profile.Span.begin(t.prof);
             defer span.end(.footer_fetch, profile.args(.{ t.sp.file_index, t.cache }));
             doFetchMeta(t, scratch_state.allocator()) catch |err| {
-                if (err == error.RetryWithNormalProbe) {
-                    t.sp.etag = "";
-                    t.sp.rtt_ns = 0;
-                    t.retry = true;
-                } else t.sp.err = err;
+                // S3 refused this read until its attempts ran out. Fewer at once may still be let through.
+                t.slowed = err == error.SlowDown and t.wide;
+                if (t.slowed) t.retry_probe = @max(t.probe, t.normal_probe);
+                if (t.retry_probe == 0) {
+                    t.sp.err = err;
+                    return;
+                }
+                t.sp.etag = "";
+                t.sp.rtt_ns = 0;
+                t.sp.failure = null;
             };
         }
     };
@@ -914,10 +934,12 @@ pub fn fetchMetaBatch(
         .account = account,
         .probe = probe,
         .normal_probe = normal_probe,
+        .on_miss = if (bulk) .normal_probe else if (many_footers) .whole_footer else .read_rest,
+        .wide = permits > normal_permits,
     };
     // One worker loop per permit rather than one task per file: `Io.Group.concurrent` grows the thread pool on every
     // submission that finds all workers busy, so a thousand-file glob spawned a thousand.
-    for ([_]usize{ permits, normal_permits }) |workers| {
+    while (true) {
         var shared: AtomicWorkCursor(TaskCtx) = .{ .items = task_ctxs };
         const Item = struct {
             fn run(_: void, tc: *TaskCtx) std.Io.Cancelable!void {
@@ -926,21 +948,31 @@ pub fn fetchMetaBatch(
         };
         var group: std.Io.Group = .init;
         defer group.cancel(ctx.io);
-        try work_cursor.startWorkers(TaskCtx, &group, ctx.io, &shared, @min(workers, task_ctxs.len), {}, Item.run);
+        try work_cursor.startWorkers(TaskCtx, &group, ctx.io, &shared, @min(permits, task_ctxs.len), {}, Item.run);
         try group.await(ctx.io);
-        if (!bulk) break;
-        // Keep large footers on the normal worker bound. The retry also preserves the leading magic check
-        // for objects the normal suffix would cover in full.
         var retries: usize = 0;
+        var largest: u64 = 0;
+        var slowed = false;
         for (task_ctxs) |tc| {
-            if (!tc.retry) continue;
+            if (tc.retry_probe == 0) continue;
+            slowed = slowed or tc.slowed;
+            largest = @max(largest, tc.retry_probe);
             task_ctxs[retries] = tc;
-            task_ctxs[retries].probe = normal_probe;
-            task_ctxs[retries].retry = false;
             retries += 1;
         }
         if (retries == 0) break;
         task_ctxs = task_ctxs[0..retries];
+        // Keep a scan's large footers on the normal worker bound. Its retry also preserves the leading magic check
+        // for objects the normal suffix would cover in full.
+        const held = footerPermits(account.limit, largest);
+        permits = if (bulk) normal_permits else if (slowed) @min(normal_permits, held) else held;
+        for (task_ctxs) |*tc| {
+            tc.probe = tc.retry_probe;
+            tc.retry_probe = 0;
+            tc.on_miss = .read_rest;
+            tc.wide = permits > normal_permits;
+            tc.slowed = false;
+        }
     }
     for (specs) |sp| if (sp.err) |err| {
         if (err == error.AlignedJoinSnapshotChanged or err == error.InputChanged)
@@ -1100,11 +1132,13 @@ fn populateFromTailResponse(t: anytype, scratch: std.mem.Allocator, tail_resp: h
     const footer_len: u64 = std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little);
     if (footer_len + 8 > sp.total_size) return error.NotParquet;
     const footer_actual_start = sp.total_size - 8 - footer_len;
-    if (t.probe < t.normal_probe and
-        (footer_actual_start < sp.tail_start or (sp.tail_start > 0 and sp.total_size <= t.normal_probe)))
-    {
-        return error.RetryWithNormalProbe;
-    }
+    const missed = footer_actual_start < sp.tail_start;
+    t.retry_probe = switch (t.on_miss) {
+        .read_rest => 0,
+        .normal_probe => if (missed or (sp.tail_start > 0 and sp.total_size <= t.normal_probe)) t.normal_probe else 0,
+        .whole_footer => if (missed) footer_len + 8 else 0,
+    };
+    if (t.retry_probe != 0) return error.RetryFooter;
     // The suffix included offset 0, so the leading magic is in hand.
     if (sp.tail_start == 0) try ensureHeadMagic(0, tail);
 
@@ -1117,7 +1151,7 @@ fn populateFromTailResponse(t: anytype, scratch: std.mem.Allocator, tail_resp: h
     sp.footer_offset = footer_actual_start;
 
     // One more GET when the footer did not fit in the suffix; charged before it is asked for.
-    if (footer_actual_start < sp.tail_start) {
+    if (missed) {
         const need_len: usize = @intCast(sp.tail_start - footer_actual_start);
         t.account.add(need_len);
         defer t.account.sub(need_len);

@@ -87,6 +87,8 @@ pub const FakeS3 = struct {
     /// Raw response head for framing tests, followed by fail_body. Leave the socket open.
     fail_response_head: ?[]const u8 = null,
     fails_left: u32 = 1,
+    /// `fail` refuses nothing until this many data GETs have been served.
+    fail_after_gets: u32 = 0,
     /// When set, a CompleteMultipartUpload answers 200 at once and then a space every `complete_keepalive_every_ms`
     /// for this long before its result, as S3 does while it assembles a large object.
     complete_keepalive_ms: u32 = 0,
@@ -354,7 +356,7 @@ pub const FakeS3 = struct {
         var lose = false;
         stall_reply = null;
         if (std.mem.eql(u8, method, "POST") and std.mem.indexOf(u8, target, "?uploads") != null) self.creates += 1;
-        if (self.fail) |pat| if (std.mem.indexOf(u8, desc, pat) != null) {
+        if (self.fail) |pat| if (self.gets >= self.fail_after_gets and std.mem.indexOf(u8, desc, pat) != null) {
             self.failed += 1;
             self.fails_left -|= 1;
             if (self.fails_left == 0) self.fail = null;

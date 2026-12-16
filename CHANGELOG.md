@@ -18,6 +18,8 @@
 
 - **Opening many S3 files no longer reads 1 MiB per footer, and a scan over many S3 files overlaps its fetch batches.** Answers and error messages are unchanged.
 
+- **`zpq fanout` over a glob, a join of S3 tables and `--explain` read the footers of many files sooner.** They read 8 at a time, where a plain query over the same files reads 64. Now they read up to 64 too, or fewer when `--max-memory` holds fewer, and a fan-out reads each footer in one request instead of two unless it is longer than 64 KiB. When S3 answers SlowDown until a footer read runs out of attempts, it is tried again with at most 8 at a time before the query fails. A plain query over many S3 files now does this too.
+
 - **`zpq fanout` chooses its own number of workers, and shares a glob's work by bytes.** Without `--workers` it used 32. It now uses one for each 128 MiB the query reads, up to `--concurrency` (128) or 32, whichever is more, and fewer than 32 only when each would read under 16 MiB. `--concurrency` still limits how many run at once. A glob's files are shared out by the bytes of the columns the query reads, where each row group counted the same before. Named files have no sizes without reading their footers, so their row groups (`--counts`) or their number stand in. A width the caller gives is used as it is, and answers are unchanged.
 
 - **`zpq fanout` no longer fails because its own workers hold every free Lambda slot.** A call that Lambda refused for want of concurrency (HTTP 429) was given up after three attempts, a few seconds, while the query's other calls were still running. It now waits for one of them to end and is sent again. When none is running, three refusals in a row still fail the query with Lambda's error.

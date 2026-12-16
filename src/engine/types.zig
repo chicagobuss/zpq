@@ -23,7 +23,7 @@ const TextKind = text_format.TextKind;
 const AnswerType = text_format.AnswerType;
 const DecimalColumns = text_format.DecimalColumns;
 
-/// S3 pool permits. Data fetches may use all of them; footer fetches stay at `READ_CONCURRENCY`.
+/// S3 pool permits. Data fetches may use all of them, and so may a batch of footers (`s3_fetch.fetchMetaBatch`).
 pub const POOL_SIZE: usize = s3.S3_IN_FLIGHT_MAX;
 
 /// Permits for an S3 output's part uploads, apart from the input reads' so neither waits for the other, over the same

@@ -162,7 +162,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     var bound_args = args;
     bound_args.plan_source = syntax_plan.source(&query);
     bound_args = bound_args.withPlanCache(&cache);
-    var opened = try input.openInputs(ctx, a, bound_args, .{ .limit = args.max_memory, .footer_only = true });
+    var opened = try input.openInputs(ctx, a, bound_args, .{ .limit = args.max_memory, .footer_only = true, .footer_probe = s3_fetch.FOOTER_PROBE_MIN });
     defer opened.deinit();
     const declared = try input.materializeMetas(a, opened, args.diag, null);
     if (declared.len == 0) return error.NoInputs;
@@ -385,7 +385,7 @@ fn keyFile(ctx: types.Context, a: std.mem.Allocator, args: types.QueryArgs, path
     footer_args.join = null;
     footer_args.row_groups = null;
     footer_args.pin_input_generation = true;
-    var opened = try input.openInputs(ctx, a, footer_args, .{ .limit = args.max_memory, .footer_only = true });
+    var opened = try input.openInputs(ctx, a, footer_args, .{ .limit = args.max_memory, .footer_only = true, .footer_probe = s3_fetch.FOOTER_PROBE_MIN });
     defer opened.deinit();
     const metas = try input.materializeMetas(a, opened, args.diag, null);
     const snapshot = opened.snapshots[0] orelse return error.JoinBuildNoSnapshot;

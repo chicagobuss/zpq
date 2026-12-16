@@ -41,6 +41,7 @@ const page_index = @import("../core/writer/page_index.zig");
 const s3 = @import("../io/s3.zig");
 const s3_window = @import("../io/s3_window.zig");
 const tls = @import("../io/tls.zig");
+const retry = @import("../io/retry.zig");
 const http = @import("../io/http.zig");
 const sigv4 = @import("../io/sigv4.zig");
 const multipart_sink = @import("../io/multipart_sink.zig");
@@ -429,6 +430,91 @@ test "many files keep a count under the memory budget" {
     // RSS is not asserted here. VmHWM is the whole test process's lifetime high-water, so earlier tests fail it
     // even when this query stays inside the allowance. The loose bound runs in its own process; see the integration
     // test.
+}
+
+test "footers of many S3 files: one GET each, as many at once as the budget holds, through SlowDown too" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    const n: u32 = POOL_SIZE + 2 * READ_CONCURRENCY;
+    const probe = engine_s3_fetch.FOOTER_PROBE_MIN;
+    const small = try metadata.readFileSlice("ci/fixtures/parquet/group_order.parquet", gpa);
+    defer gpa.free(small);
+    // Its footer is longer than the probe.
+    const large = try metadata.readFileSlice("ci/fixtures/parquet/many_tiny.parquet", gpa);
+    defer gpa.free(large);
+    const footer_len: u64 = std.mem.readInt(u32, large[large.len - 8 ..][0..4], .little);
+    try std.testing.expect(footer_len > probe);
+
+    const few: u32 = READ_CONCURRENCY + 1;
+    const all_attempts: u32 = retry.max_attempts;
+    const Case = struct {
+        file: []const u8,
+        files: u32 = n,
+        max_memory: usize = 512 << 20,
+        footer_only: bool = true,
+        at_once: ?u32 = null,
+        gets: u32,
+        refused: u32 = 0,
+        refused_after: u32 = 0,
+    };
+    for ([_]Case{
+        .{ .file = small, .at_once = POOL_SIZE, .gets = n },
+        .{ .file = small, .max_memory = 2 << 20, .at_once = 16, .gets = n },
+        .{ .file = small, .gets = n, .refused = POOL_SIZE },
+        // The probes first, then each footer whole.
+        .{ .file = large, .gets = 2 * n },
+        .{ .file = large, .max_memory = 4 << 20, .gets = 2 * n },
+        // Every attempt is refused, so the files are read again, fewer at once: the probes, the whole footers after
+        // them, and a scan's footers.
+        .{ .file = small, .files = few, .gets = few, .refused = few * all_attempts },
+        .{ .file = large, .files = few, .gets = 2 * few, .refused = few * all_attempts, .refused_after = few },
+        .{ .file = small, .files = POOL_SIZE, .footer_only = false, .gets = POOL_SIZE, .refused = POOL_SIZE * all_attempts },
+    }) |case| {
+        errdefer std.debug.print("{d} files of {d} bytes, max_memory {d}, refused {d}\n", .{ case.files, case.file.len, case.max_memory, case.refused });
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const paths = try a.alloc([]const u8, case.files);
+        for (paths, 0..) |*path, i| {
+            const key = try std.fmt.allocPrint(a, "t/f{d:0>3}.parquet", .{i});
+            try fake.serveBytes(key, case.file);
+            path.* = try std.fmt.allocPrint(a, "s3://bkt/{s}", .{key});
+        }
+        if (case.refused > 0) {
+            fake.fail = "GET /bkt/t/";
+            fake.fails_left = case.refused;
+            fake.fail_after_gets = case.refused_after;
+        }
+        // Every GET waits at the server until no more arrive.
+        fake.hold_gets = case.at_once != null;
+        const Watch = struct {
+            fn run(f: *fake_s3.FakeS3, want: u32) void {
+                var waited: u32 = 0;
+                while (waited < 5000 and f.max_waiting.load(.acquire) < want) : (waited += 5)
+                    std.testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
+                std.testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+                f.release_gets.store(true, .release);
+            }
+        };
+        const watcher = if (case.at_once) |want| try std.Thread.spawn(.{}, Watch.run, .{ &fake, want }) else null;
+        const endpoint = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
+        const lines = [_:null]?[*:0]const u8{ endpoint, "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
+        const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
+        const result = openInputs(ctx, a, .{ .inputs = paths, .max_memory = case.max_memory }, .{ .limit = case.max_memory, .footer_only = case.footer_only, .footer_probe = probe });
+        if (watcher) |w| w.join();
+        var opened = try result;
+        defer opened.deinit();
+
+        const want = try metadata.open(a, case.file);
+        for (opened.metas) |meta| try std.testing.expectEqual(want.num_rows, meta.num_rows);
+        try std.testing.expectEqual(case.refused, fake.failed);
+        try std.testing.expectEqual(case.gets, fake.gets);
+        if (case.at_once) |most| try std.testing.expectEqual(most, fake.max_waiting.load(.acquire));
+        try std.testing.expect(opened.footer_resident_peak <= case.max_memory);
+    }
 }
 
 // ── Windowed S3 fetch ──

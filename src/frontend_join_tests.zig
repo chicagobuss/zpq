@@ -350,7 +350,7 @@ test "binder: a listing is found again, and a failed file named, after the parse
     try std.testing.expectEqualStrings(fixtures ++ "no_such_file.parquet", diag.input orelse "unnamed");
 }
 
-test "binder: a glob of many files keeps no more footer reads in flight than the S3 read concurrency" {
+test "binder: a glob of many files keeps no more footer reads in flight than the pool has connections" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(std.testing.allocator);
@@ -358,7 +358,8 @@ test "binder: a glob of many files keeps no more footer reads in flight than the
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const files = 3 * s3_fetch.READ_CONCURRENCY;
+    const limit = engine.POOL_SIZE;
+    const files = limit + 2 * s3_fetch.READ_CONCURRENCY;
     const bytes = try metadata.readFileSlice(fixtures ++ "group_order.parquet", a);
     var names: [files][]const u8 = undefined;
     for (&names, 0..) |*name, i| {
@@ -372,7 +373,7 @@ test "binder: a glob of many files keeps no more footer reads in flight than the
         fn run(f: *fake_s3.FakeS3, peak: *u32) void {
             var waited: u32 = 0;
             // Until the cap is reached, then a moment longer to see whether anything goes past it.
-            while (waited < 5000 and f.max_waiting.load(.acquire) < s3_fetch.READ_CONCURRENCY) : (waited += 5) {
+            while (waited < 5000 and f.max_waiting.load(.acquire) < limit) : (waited += 5) {
                 std.testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
             }
             std.testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
@@ -387,7 +388,7 @@ test "binder: a glob of many files keeps no more footer reads in flight than the
     defer schemas.deinit();
     try frontend.JoinSchemas.prefetch(&schemas, &names);
     watcher.join();
-    try std.testing.expectEqual(@as(u32, s3_fetch.READ_CONCURRENCY), peak);
+    try std.testing.expectEqual(@as(u32, limit), peak);
     try std.testing.expectEqual(@as(u32, files), fake.gets);
     try std.testing.expectEqual(@as(usize, files), schemas.local.remote.count());
 }
@@ -400,7 +401,7 @@ test "binder: a batch of footer reads holds the footers, not the 64 KiB tails th
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const files = 4 * s3_fetch.READ_CONCURRENCY;
+    const files = 2 * engine.POOL_SIZE;
     const bytes = try metadata.readFileSlice(fixtures ++ "group_order.parquet", a);
     var names: [files][]const u8 = undefined;
     for (&names, 0..) |*name, i| {
@@ -413,7 +414,7 @@ test "binder: a batch of footer reads holds the footers, not the 64 KiB tails th
     const window: s3_fetch.FetchWindow = .{ .limit = 1 << 30, .footer_only = true, .footer_probe = s3_fetch.FOOTER_PROBE_MIN };
     var opened = try @import("engine/input.zig").openInputs(ctx, a, .{ .inputs = &names, .diag = &diag }, window);
     defer opened.deinit();
-    // In flight at most one probe per read slot, and a retained tail would add up to one more per file.
+    // In flight at most one probe per connection, and a retained tail would add up to one more per file.
     try std.testing.expect(opened.footer_resident_peak < files * s3_fetch.FOOTER_PROBE_MIN);
 }
 

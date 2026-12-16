@@ -392,6 +392,34 @@
    "oracle": {"compare": "ordered", "sql": "SELECT f.cid, f.cq, d.dname, f.ct AS ct FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl AND f.cid < 60 ORDER BY f.cid, d.dname, d.dval NULLS LAST LIMIT 200"}
   },
   {
+   "id": "join:repeats:aggregates",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT count(*) AS n, count(d.dval) AS c, sum(f.cq) AS q, sum(f.camt) AS a, min(d.dname) AS lo, max(d.ddt) AS hi, avg(d.dval) AS m, sum(f.cid) FILTER (WHERE f.cq < 3) AS s FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}, {"jobs": 16, "max_memory": "4M"}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, count(d.dval) AS c, sum(f.cq) AS q, sum(f.camt) AS a, min(d.dname) AS lo, max(d.ddt) - DATE '1970-01-01' AS hi, avg(d.dval) AS m, sum(f.cid) FILTER (WHERE f.cq < 3) AS s FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND f.cl = d.dl"}
+  },
+  {
+   "id": "join:repeats:aggregates-none-match",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT count(*) AS n, sum(f.cq) AS q, min(d.dname) AS lo FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND d.dval < 0"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(f.cq) AS q, min(d.dname) AS lo FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND d.dval < 0"}
+  },
+  {
+   "id": "join:repeats:aggregates-having",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT count(*) AS n, max(f.cq) AS q FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy HAVING count(*) < 0"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, max(f.cq) AS q FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy HAVING count(*) < 0"}
+  },
+  {
+   "id": "join:repeats:count-three-tables",
+   "fixture": "comp_fact",
+   "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.cl = d.dl AND d.dy = e.dy"],
+   "axes": [{"jobs": 1}, {"jobs": 2}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d, '{fixture:comp_dim}' e WHERE f.cy = d.dy AND f.cl = d.dl AND d.dy = e.dy"}
+  },
+  {
    "id": "join:repeats:condition-across",
    "fixture": "comp_fact",
    "cli": ["query", "--query", "SELECT f.cq, count(*) AS n, sum(d.dval) AS s FROM '{fixture:comp_fact}' f, '{fixture:comp_dim}' d WHERE f.cy = d.dy AND (f.cid % 20 < d.dval OR f.ct = d.dt) GROUP BY f.cq ORDER BY f.cq"],

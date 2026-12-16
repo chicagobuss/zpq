@@ -1,10 +1,11 @@
-//! A GROUP BY over a join, folded straight from the probe: the runner's other consumer beside `join_sink.zig`. No
-//! joined row is stored. Each worker gathers the columns the keys and aggregates read into one reused buffer and folds
-//! it into a group table whenever it fills.
+//! Aggregates over a join, with a GROUP BY or without, folded straight from the probe: the runner's other consumer
+//! beside `join_sink.zig`. No joined row is stored. Each worker gathers the columns the keys and aggregates read into
+//! one reused buffer and folds it whenever it fills, into a group table or, without keys, into a state per aggregate.
+//! Rows that are only counted are not gathered either.
 //!
 //! The answer, and the error when there is one, is the same at every `threads`. What a job (`Consumer.begin`) folds,
 //! and where its buffers are cut, depends on its rows alone. Where the order partial states meet in can show in the
-//! answer (`orderSensitive`), each job has a table of its own and they merge in job order.
+//! answer (`orderSensitive`), each job has a table or states of its own and they merge in job order.
 
 const std = @import("std");
 const schema = @import("../core/schema.zig");
@@ -16,6 +17,7 @@ const expr_ast = @import("../core/expr/ast.zig");
 const expr_agg = @import("../core/expr/agg.zig");
 const filter_selection = @import("../core/filter/selection.zig");
 const scan = @import("../core/scan.zig");
+const owned_merge = @import("../core/scan/owned_merge.zig");
 const orderSensitive = @import("../core/scan/plan.zig").orderSensitive;
 const BlockMerge = @import("../core/scan/block_merge.zig").BlockMerge;
 const execute = @import("../core/scan/execute.zig");
@@ -30,6 +32,8 @@ const lane_load = @import("lane_load.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const Answer = folded_answer.Answer;
 const BoundQuery = execute.BoundQueryPhase;
+const Aggregate = @import("bound_plan.zig").Aggregate;
+const Batch = @import("../core/filter/eval.zig").Batch;
 const Column = join_input.Column;
 const MatchedBatch = join_input.MatchedBatch;
 
@@ -39,14 +43,19 @@ const BATCH_ROWS = 16_384;
 
 /// Whether a block over a join folds here rather than reading stored rows. The query's shape alone decides: never
 /// `threads`, the memory limit or a row count, and a refusal here is the query's.
-pub fn takes(q: *const BoundQuery) bool {
-    const keys = q.keys orelse return false;
-    if (keys.len == 0 or q.filter != null) return false;
+pub fn takes(q: *const Aggregate) bool {
+    if (q.filter != null) return false;
+    const keys = q.keys orelse {
+        // Nothing charges a set of distinct values here.
+        for (q.calls) |call| if (call.func == .count_distinct) return false;
+        return true;
+    };
+    if (keys.len == 0) return false;
     for (q.outputs orelse return false) |out| if (out.derived != null) return false;
     return true;
 }
 
-/// Runs `plan` and groups its rows by `q`, bound to `meta` (`join_input.joinedSchema`): column `i` is
+/// Runs `plan` and aggregates its rows by `q`, bound to `meta` (`join_input.joinedSchema`): column `i` is
 /// `plan.outputs[i]`. `arena` outlives the answer.
 pub fn run(
     gpa: std.mem.Allocator,
@@ -57,7 +66,6 @@ pub fn run(
     meta: *const schema.FileMetaData,
     q: *const BoundQuery,
 ) !Answer {
-    std.debug.assert(takes(q));
     return attempt(gpa, arena, io, budget, plan, meta, q) catch |e| {
         // Several workers hold a table each. One needs the least, as a scan's last attempt does, and meets the query's
         // own error where a refusal came first.
@@ -88,7 +96,7 @@ fn attempt(
         .budget = budget,
         .plan = plan,
         .q = q,
-        .keys = q.keys.?,
+        .keys = q.keys orelse &.{},
         .ordered = orderSensitive(q.calls),
         .winners = .{ .ledger = budget },
         .meta = meta,
@@ -103,10 +111,18 @@ fn attempt(
         .start_job = Fold.startJob,
         .finish_job = Fold.finishJob,
         .on_abort = Fold.abort,
+        .consume_count = if (countsRows(q)) Fold.count else null,
         // The buffer, up to 20 bytes a value, and about as much again for the keys, ids and arguments worked out from it.
         .worker_bytes = @max(2 << 20, 3 * 20 * BATCH_ROWS * std.mem.countScalar(bool, f.reads, true)),
     }) catch |e| return charged.refusal(e);
     return f.answer(arena, charged.allocator()) catch |e| return charged.refusal(e);
+}
+
+/// Whether the answer is the number of joined rows and nothing else.
+fn countsRows(q: *const BoundQuery) bool {
+    if (q.keys != null) return false;
+    for (q.calls) |call| if (call.func != .count or call.arg != null or call.where != null) return false;
+    return true;
 }
 
 /// The lane a column is folded in: its own, but a narrow unsigned integer is widened, as a scan decodes it.
@@ -133,6 +149,8 @@ const Worker = struct {
     job: usize = 0,
     /// The job's own when `Fold.ordered`, set by `startJob`.
     table: *expr_agg.GroupTable,
+    /// Without keys, instead of `table`.
+    states: []expr_agg.Accumulator = &.{},
     winners: *expr_agg.WinnerCharge,
 };
 
@@ -151,8 +169,16 @@ const Fold = struct {
     tables: []expr_agg.GroupTable = &.{},
     parts: []expr_agg.GroupTable = &.{},
     merge: ?BlockMerge = null,
+    /// Without keys, instead of `tables`: the states of all calls for one worker, or one job when `ordered`, then the next.
+    states: []expr_agg.Accumulator = &.{},
+    /// Joined rows no worker gathered (`countsRows`).
+    counted: std.atomic.Value(u64) = .init(0),
     winners: expr_agg.WinnerCharge,
     workers: []Worker = &.{},
+
+    fn statesOf(f: *const Fold, i: usize) []expr_agg.Accumulator {
+        return f.states[i * f.q.calls.len ..][0..f.q.calls.len];
+    }
 
     fn deinit(f: *Fold) void {
         for (f.workers) |*w| {
@@ -162,6 +188,7 @@ const Fold = struct {
         if (f.merge) |*m| m.deinit();
         for (f.tables) |*t| t.deinit();
         for (f.parts) |*t| t.deinit();
+        owned_merge.freeOwnedAccumulatorStrings(f.gpa, f.states);
         f.winners.settle(0);
     }
 
@@ -170,8 +197,14 @@ const Fold = struct {
         const a = f.arena;
         f.lookup = try a.alloc(?usize, f.reads.len);
         for (f.lookup, 0..) |*l, i| l.* = i;
-        const tables = try a.alloc(expr_agg.GroupTable, if (f.ordered) jobs else workers);
-        const parts = try a.alloc(expr_agg.GroupTable, if (f.ordered) BlockMerge.partsFor(workers, f.budget.limit) else 0);
+        const grouped = f.q.keys != null;
+        const folds = if (f.ordered) jobs else workers;
+        if (!grouped) {
+            f.states = try a.alloc(expr_agg.Accumulator, folds * f.q.calls.len);
+            for (f.states, 0..) |*state, i| state.* = .init(f.q.calls[i % f.q.calls.len]);
+        }
+        const tables = try a.alloc(expr_agg.GroupTable, if (grouped) folds else 0);
+        const parts = try a.alloc(expr_agg.GroupTable, if (grouped and f.ordered) BlockMerge.partsFor(workers, f.budget.limit) else 0);
         f.budget.block = core_memory.SharedBudget.blockFor(f.budget.limit, @min(tables.len, 2 * workers) + parts.len);
         const stride = expr_agg.fixedGroupStride(f.keys) orelse 0;
         for ([_][]expr_agg.GroupTable{ tables, parts }) |set| for (set) |*t| {
@@ -182,7 +215,7 @@ const Fold = struct {
         };
         f.tables = tables;
         f.parts = parts;
-        if (f.ordered) f.merge = try .init(a, f.gpa, tables, parts, f.q.calls, 2 * workers, f.budget);
+        if (grouped and f.ordered) f.merge = try .init(a, f.gpa, tables, parts, f.q.calls, 2 * workers, f.budget);
         const winners = try f.winners.initWorkers(a, workers);
         const ws = try a.alloc(Worker, workers);
         for (ws, winners, 0..) |*w, *charge, i| {
@@ -190,7 +223,8 @@ const Fold = struct {
                 .charged = .{ .child = f.gpa, .budget = f.budget },
                 .buffers = undefined,
                 .scratch = undefined,
-                .table = if (f.ordered) undefined else &tables[i],
+                .table = if (grouped and !f.ordered) &tables[i] else undefined,
+                .states = if (grouped or f.ordered) &.{} else f.statesOf(i),
                 .winners = charge,
             };
             w.buffers = .init(w.charged.allocator());
@@ -207,7 +241,12 @@ const Fold = struct {
         if (f.merge) |*m| {
             if (!m.awaitTurn(job)) return error.JoinAborted;
             w.table = &f.tables[job];
-        }
+        } else if (f.ordered) w.states = f.statesOf(job);
+    }
+
+    fn count(ptr: *anyopaque, _: usize, rows: u64) anyerror!void {
+        const f: *Fold = @ptrCast(@alignCast(ptr));
+        _ = f.counted.fetchAdd(rows, .monotonic);
     }
 
     fn consume(ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void {
@@ -263,6 +302,21 @@ const Fold = struct {
             };
         }
         var sel = try filter_selection.SelectionVector.init(a, n);
+        defer {
+            w.folded += n;
+            w.matched += n;
+            w.rows = 0;
+            @memset(w.nulls, false);
+        }
+        if (f.q.keys == null) {
+            const batch: Batch = .{ .cols = cols, .num_rows = n };
+            const handled = try a.alloc(bool, w.states.len);
+            @memset(handled, false);
+            if (try expr_agg.updateSharedInteger(a, f.q.calls, w.states, handled, &batch, f.lookup, &sel)) return;
+            for (f.q.calls, w.states) |call, *state|
+                try expr_agg.updateOneWithCharge(a, f.gpa, state, call, &batch, f.lookup, &sel, w.winners);
+            return;
+        }
         const chunk: consumer.ChunkFold = .{
             .gpa = f.gpa,
             .table = w.table,
@@ -278,10 +332,6 @@ const Fold = struct {
         };
         // A row group may join to more rows than `firstPosition` has room for.
         _ = try chunk.fold(a, cols, n, &sel, (@as(u64, w.job) << 40) + w.folded);
-        w.folded += n;
-        w.matched += n;
-        w.rows = 0;
-        @memset(w.nulls, false);
     }
 
     fn finishChunk(_: *anyopaque, _: usize) anyerror!void {}
@@ -307,7 +357,10 @@ const Fold = struct {
         // No build row or no probe row: no job ran.
         if (f.workers.len == 0) try begin(f, 1, 0);
         const threads = @max(1, f.plan.threads);
-        var matched: u64 = 0;
+        var matched = f.counted.load(.monotonic);
+        if (countsRows(f.q)) for (f.statesOf(0)) |*state| {
+            state.* = .{ .count = @intCast(matched) };
+        };
         for (f.workers) |*w| {
             w.scratch.deinit();
             w.buffers.deinit();
@@ -315,6 +368,10 @@ const Fold = struct {
             matched += w.matched;
         }
         f.workers = &.{};
+        if (f.q.keys == null) {
+            f.winners.settle(0);
+            return folded_answer.ofAccumulators(f.gpa, arena, f.budget, f.states, f.q, matched);
+        }
         const tables = if (f.ordered) f.parts else f.tables;
         return folded_answer.ofTables(f.gpa, arena, f.arena, lists, f.budget, tables, f.q, f.meta, threads, matched);
     }
@@ -391,12 +448,22 @@ pub fn writeTestFile(a: std.mem.Allocator, path: []const u8, cols: anytype) !voi
 fn groupTestJoin(a: std.mem.Allocator, budget: *core_memory.SharedBudget, plan: join_input.Plan, aggs: []const u8) ![]const []const scan.AggValue {
     const meta = try join_input.joinedSchema(testing.allocator, a, plan);
     const q = try execute.bindAggregateQuery(a, .{ .inputs = &.{}, .aggregate = aggs, .group_by = "g", .dependent_keys = false }, &meta);
-    try testing.expect(takes(&q));
     var answer = try run(testing.allocator, a, testing.io, budget, plan, &meta, &q);
     defer answer.deinit(testing.allocator, budget);
     const rows = try a.dupe([]const scan.AggValue, answer.result.output.group_rows.?);
     for (rows) |*row| row.* = try a.dupe(scan.AggValue, row.*);
     return rows;
+}
+
+/// The one row of `aggs`, strings aside.
+fn aggregateTestJoin(a: std.mem.Allocator, budget: *core_memory.SharedBudget, plan: join_input.Plan, aggs: []const u8) ![]const scan.AggValue {
+    const meta = try join_input.joinedSchema(testing.allocator, a, plan);
+    const q = try execute.bindAggregateQuery(a, .{ .inputs = &.{}, .aggregate = aggs, .dependent_keys = false }, &meta);
+    var answer = try run(testing.allocator, a, testing.io, budget, plan, &meta, &q);
+    defer answer.deinit(testing.allocator, budget);
+    const row = try a.alloc(scan.AggValue, q.calls.len);
+    for (row, answer.result.output.aggs) |*v, item| v.* = item.value;
+    return row;
 }
 
 test "a join folds into the groups of its stored rows, the same at every thread count and limit, or raises its first error" {
@@ -445,14 +512,24 @@ test "a join folds into the groups of its stored rows, the same at every thread 
     const stored = try join_stage.run(testing.allocator, testing.io, &budget, plan);
     var want: std.AutoArrayHashMapUnmanaged(i64, f64) = .empty;
     for (stored.mem.cols[0].i64.values, stored.mem.cols[1].f64.values) |gv, fv| (try want.getOrPutValue(a, gv, 0)).value_ptr.* += fv;
+    const stored_rows: i64 = @intCast(stored.mem.cols[0].i64.values.len);
     stored.deinit(testing.allocator);
     const one = try groupTestJoin(a, &budget, plan, "sum(f) as s");
     for (want.keys(), want.values(), one) |gv, sum, row| {
         try testing.expectEqual(gv, row[0].i);
         try testing.expectApproxEqRel(sum, row[1].f, 1e-12);
     }
+    const totals = "sum(f) as s, count(f) as n, count(*) as m, min(g) as lo, max(g) as hi, avg(w) as w";
+    const row = try aggregateTestJoin(a, &budget, plan, totals);
+    var total: f64 = 0;
+    for (want.values()) |sum| total += sum;
+    try testing.expectApproxEqRel(total, row[0].f, 1e-12);
+    const joined: scan.AggValue = .{ .i = stored_rows };
+    try testing.expectEqualDeep(&[_]scan.AggValue{ joined, joined, .{ .i = 0 }, .{ .i = 3 * n - 1 }, .{ .f = 4 } }, row[1..]);
     for ([_]usize{ 1, 2, 8 }) |threads| {
         plan.threads = threads;
+        try testing.expectError(error.IntegerOverflowMul, aggregateTestJoin(a, &budget, plan, "sum(v + w) as x, sum(v * w) as y"));
+        try testing.expectEqualDeep(&[_]scan.AggValue{ joined, joined }, try aggregateTestJoin(a, &budget, plan, "count(*) as x, count(*) as y"));
         try testing.expectError(error.IntegerOverflowMul, groupTestJoin(a, &budget, plan, "sum(v + w) as x, sum(v * w) as y"));
         try testing.expectError(error.IntegerOverflowAdd, groupTestJoin(a, &budget, plan, "sum(v + w) as x"));
         for ([_]usize{ 1024, 24, 12, 6, 3 }) |mib| {
@@ -463,10 +540,19 @@ test "a join folds into the groups of its stored rows, the same at every thread 
                 try testing.expectEqualDeep(one, rows);
             } else |e| try testing.expect(e == error.ExceededMemoryBudget and mib < 1024);
             try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            if (aggregateTestJoin(a, &budget, plan, totals)) |got| {
+                try testing.expectEqualDeep(row, got);
+            } else |e| try testing.expect(e == error.ExceededMemoryBudget and mib < 24);
+            try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
         }
     }
     steps[0].build = .{ .parquet = &files[2] };
     try testing.expectEqual(@as(usize, 0), (try groupTestJoin(a, &budget, plan, "sum(f) as s")).len);
+    for ([_][]const u8{ "count(*) as n", "count(f) as n, sum(f) as s, min(g) as lo" }) |aggs| {
+        const none = try aggregateTestJoin(a, &budget, plan, aggs);
+        try testing.expectEqual(@as(i128, 0), none[0].i);
+        for (none[1..]) |value| try testing.expect(value == .null_val);
+    }
     // Whichever file comes first, unlike types are refused by name: `sum` never binds to bytes.
     for (files[3..], sets[3..]) |*file, pair| {
         plan.probe = .{ .parquet = file };

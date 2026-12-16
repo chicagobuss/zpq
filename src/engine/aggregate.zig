@@ -287,7 +287,7 @@ fn executeAggregate(
         if (changed) error.InputChanged else err;
 }
 
-/// A GROUP BY over a hash join's rows, on the ledger that holds the join's tables.
+/// Aggregates over a hash join's rows, with a GROUP BY or without, on the ledger that holds the join's tables.
 fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *const HashJoin) !AggResult {
     const ledger = joined.budget;
     defer if (args.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), ledger.limit);

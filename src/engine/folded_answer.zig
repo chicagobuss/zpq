@@ -6,6 +6,9 @@ const core_memory = @import("../core/memory.zig");
 const expr_agg = @import("../core/expr/agg.zig");
 const scan = @import("../core/scan.zig");
 const scan_merge = @import("../core/scan/merge.zig");
+const scan_worker = @import("../core/scan/worker.zig");
+const owned_merge = @import("../core/scan/owned_merge.zig");
+const materializeOne = @import("../core/scan/materialize.zig").materializeOne;
 const scan_rows = @import("../core/scan/rows.zig");
 const slot_sort = @import("../core/scan/slot_sort.zig");
 const key_decode = @import("../core/scan/key_decode.zig");
@@ -96,7 +99,44 @@ pub fn ofTables(
     @memset(names, "");
     output.group_cols = names;
     for (outputs, names) |out, *name| name.* = try gpa.dupe(u8, out.name);
-    return .{ .charge = charge, .result = .{
+    return .{ .charge = charge, .result = result(output, &.{}, col_types, q, matched) };
+}
+
+/// The one row of a query without GROUP BY. `sets` holds the states of all calls for one worker, then the next, and they
+/// merge in that order; none at all is the answer over no rows. Their strings move into the answer, which alone is
+/// charged from here on. `arena` outlives the answer.
+pub fn ofAccumulators(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    sets: []expr_agg.Accumulator,
+    q: *const BoundQuery,
+    matched: u64,
+) !Answer {
+    const calls = q.calls;
+    const states = try arena.alloc(expr_agg.Accumulator, calls.len);
+    for (states, calls) |*state, call| state.* = .init(call);
+    errdefer owned_merge.freeOwnedAccumulatorStrings(gpa, states);
+    for (sets, 0..) |*from, i| try owned_merge.mergeOwnedAccumulator(&states[i % calls.len], from, gpa);
+    // The states keep their strings beside the answer's copies.
+    var bytes = 2 * scan_worker.ownedWinnerBytes(states);
+    for (calls) |call| bytes += @sizeOf(scan.AggOutputItem) + call.alias.len;
+    const charge = budget.drawExact(bytes) orelse return error.ExceededMemoryBudget;
+    errdefer budget.release(charge);
+    var output: scan.AggOutput = .{};
+    errdefer output.deinit(gpa);
+    const items = try gpa.alloc(scan.AggOutputItem, calls.len);
+    @memset(items, .{ .alias = "", .value = .null_val });
+    output.aggs = items;
+    for (calls, states, items) |call, state, *item| {
+        item.alias = try gpa.dupe(u8, call.alias);
+        item.value = try materializeOne(gpa, call, state);
+    }
+    return .{ .charge = charge, .result = result(output, states, &.{}, q, matched) };
+}
+
+fn result(output: scan.AggOutput, states: []expr_agg.Accumulator, col_types: anytype, q: *const BoundQuery, matched: u64) scan.MultiAggResult {
+    return .{
         .files_in = 0,
         .rows_in = @intCast(matched),
         .rows_scanned = @intCast(matched),
@@ -108,10 +148,10 @@ pub fn ofTables(
         .timings = .{},
         .output = output,
         .state = .{
-            .accumulators = &.{},
-            .agg_calls = calls,
+            .accumulators = states,
+            .agg_calls = q.calls,
             .group_col_types = col_types,
             .agg_sources = q.sources,
         },
-    } };
+    };
 }

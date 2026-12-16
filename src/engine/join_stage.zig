@@ -340,6 +340,10 @@ fn cascadeOrEmit(
     }
 
     const pchunk = try step.table.prepareProbe(&wb.scratches[step_idx], kcols, prev_len);
+    if (step_idx + 1 == ctx.steps.len) if (ctx.cons.consume_count) |cc| {
+        if (ctx.stopped(wb.job)) return error.JoinAborted;
+        return cc(ctx.cons.ptr, chunk_id, try step.table.countMatches(&pchunk, null));
+    };
     var cursor: hash_join.Cursor = .{};
     var pairs = &wb.pairs[step_idx];
     const next_rows = wb.side_stacks[step_idx];

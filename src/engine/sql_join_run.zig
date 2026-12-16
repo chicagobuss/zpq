@@ -1,4 +1,4 @@
-//! A join the lookup refuses, run on the hash join: each table's own query into memory, then either the GROUP BY folded
+//! A join the lookup refuses, run on the hash join: each table's own query into memory, then either the aggregates folded
 //! over the joined rows as they come (`join_fold.zig`) or the rows stored and read as any file.
 
 const std = @import("std");
@@ -7,7 +7,6 @@ const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const core_memory = @import("../core/memory.zig");
 const local_fs = @import("../local_fs.zig");
-const execute = @import("../core/scan/execute.zig");
 const sql_open = @import("sql_open.zig");
 const bound_plan = @import("bound_plan.zig");
 const syntax_plan = @import("syntax_plan.zig");
@@ -128,7 +127,7 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     joined.meta = try join_input.joinedSchema(q.ctx.gpa, a, joined.plan);
     const pq = plan.reader;
     var source = syntax_plan.source(pq.syntax.?);
-    const folds = try takes(a, pq, source, &joined.meta, q.ctx.diag);
+    const folds = try takes(a, source, &joined.meta, q.ctx.diag);
     if (folds) source.hash_join = joined;
     o.bound = .{
         .pq = pq,
@@ -250,20 +249,10 @@ fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) 
     return .{ .probe = sides[probe].input, .steps = steps, .outputs = outputs };
 }
 
-/// Whether the reader's GROUP BY folds the rows as they come. A query that doesn't bind fails here, before the join.
-fn takes(a: std.mem.Allocator, pq: sql_parser.ParsedQuery, source: bound_plan.Source, meta: *const schema.FileMetaData, diag: ?*zpq.core.diag.Diag) !bool {
+/// Whether the reader's aggregates fold the rows as they come. A query that doesn't bind fails here, before the join.
+fn takes(a: std.mem.Allocator, source: bound_plan.Source, meta: *const schema.FileMetaData, diag: ?*zpq.core.diag.Diag) !bool {
     const query = try source.bind_fn(source.context, a, meta, diag, .{ .trust_stats = false, .nested_output = false });
-    if (source.kind != .grouped) return false;
-    const q = try execute.bindAggregateQuery(a, .{
-        .inputs = &.{},
-        .aggregate = "",
-        .select_cols = pq.select_cols,
-        .result_order = pq.result_order,
-        .bound_aggregate = &query.aggregate,
-        .dependent_keys = false,
-        .diag = diag,
-    }, meta);
-    return join_fold.takes(&q);
+    return query == .aggregate and join_fold.takes(&query.aggregate);
 }
 
 /// Runs the join into a scratch file, which the reader then opens as any other.
@@ -358,14 +347,19 @@ test "a join of repeated keys answers the same at every thread count and budget,
     const from = try std.fmt.allocPrint(a, "FROM '{s}' m JOIN '{s}' f ON m.k = f.k WHERE m.g >= 5000", .{ many, few });
     const grouped = try std.fmt.allocPrint(a, "SELECT f.g AS g, count(*) AS n, sum(m.g) AS s {s} GROUP BY f.g", .{from});
     const counted = try std.fmt.allocPrint(a, "SELECT count(*) AS n {s}", .{from});
+    const summed = try std.fmt.allocPrint(a, "SELECT sum(m.g) AS s {s}", .{from});
+    // Reads stored rows.
+    const distinct = try std.fmt.allocPrint(a, "SELECT count(DISTINCT m.g) AS n {s}", .{from});
     var want: i128 = 0;
+    var sum: i128 = 0;
     for (0..1000) |i| for (0..n / 500) |j| {
         const v = i % 500 + 500 * j;
         if (v >= 5000) want += @intCast((i % 3 + 1) * (1000 + v));
+        if (v >= 5000) sum += @intCast(v);
     };
     var budget: usize = 64 << 20;
     while (budget > 64 << 10) : (budget -= budget / 6) {
-        for ([_][]const u8{ grouped, counted }, [_]i128{ want, 110_000 }) |sql, answer| {
+        for ([_][]const u8{ grouped, counted, summed, distinct }, [_]i128{ want, 110_000, sum, 55_000 }) |sql, answer| {
             var serial: TestRun = .{ .max_memory = budget, .threads = 1 };
             const alone = serial.run(sql);
             if (alone) |got| {

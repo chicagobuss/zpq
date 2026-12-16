@@ -90,6 +90,9 @@ const PassB = struct {
     calls: std.ArrayList(usize) = .empty,
 };
 
+const input_column = "__zw_c{d}";
+const window_column = "__zw_w{d}";
+
 const Builder = struct {
     arena: std.mem.Allocator,
     lp: *c.arena_t,
@@ -113,11 +116,12 @@ const Builder = struct {
         return self.arena.dupe(u8, std.mem.span(text_c));
     }
 
-    /// The input column that holds the expression `text`.
+    /// The input column that holds the expression `text`. Its name, and a window result's (`window_column`), must be one
+    /// no query writes: the last stage's ORDER BY reads a name as a select alias before it reads it as a column.
     fn input(self: *Builder, text: []const u8) Error![]const u8 {
-        for (self.inputs.items, 0..) |t, i| if (std.mem.eql(u8, t, text)) return std.fmt.allocPrint(self.arena, "c{d}", .{i});
+        for (self.inputs.items, 0..) |t, i| if (std.mem.eql(u8, t, text)) return std.fmt.allocPrint(self.arena, input_column, .{i});
         try self.inputs.append(self.arena, text);
-        return std.fmt.allocPrint(self.arena, "c{d}", .{self.inputs.items.len - 1});
+        return std.fmt.allocPrint(self.arena, input_column, .{self.inputs.items.len - 1});
     }
 
     /// A window-free expression as an input column's name.
@@ -547,7 +551,7 @@ const Builder = struct {
             try self.passes.append(self.arena, .{ .sort = sort.items, .partition = partition.items, .order = order.items });
             pass_index = self.passes.items.len - 1;
         }
-        const result = try std.fmt.allocPrint(self.arena, "w{d}", .{self.wins.items.len});
+        const result = try std.fmt.allocPrint(self.arena, window_column, .{self.wins.items.len});
         try self.wins.append(self.arena, .{ .name = result, .pass = pass_index.?, .call = call });
         try self.passes.items[pass_index.?].calls.append(self.arena, self.wins.items.len - 1);
         return result;
@@ -806,7 +810,7 @@ pub fn buildWith(
     try input.appendSlice(arena, "SELECT ");
     for (b.inputs.items, 0..) |expr_text, i| {
         if (i > 0) try input.appendSlice(arena, ", ");
-        try input.print(arena, "{s} AS \"c{d}\"", .{ expr_text, i });
+        try input.print(arena, "{s} AS \"" ++ input_column ++ "\"", .{ expr_text, i });
     }
     try input.append(arena, ' ');
     try input.appendSlice(arena, from_text);
@@ -850,17 +854,17 @@ test "QUALIFY is the final query's WHERE over the window columns, and a column o
     var why: Refusal = .{};
     const text: [:0]const u8 = "SELECT id, rank() OVER (PARTITION BY g ORDER BY v) AS r FROM t QUALIFY r <= 2 AND row_number() OVER (ORDER BY id) BETWEEN 1 AND 9 ORDER BY id LIMIT 3";
     const plan = try build(a, text, &why, &.{ "id", "g", "v" });
-    try std.testing.expectEqualStrings("\"w0\" <= 2 AND \"w1\" BETWEEN 1 AND 9", plan.final_where);
+    try std.testing.expectEqualStrings("\"__zw_w0\" <= 2 AND \"__zw_w1\" BETWEEN 1 AND 9", plan.final_where);
     try std.testing.expectEqual(@as(usize, 2), plan.passes.len);
     try std.testing.expect(std.mem.indexOf(u8, plan.final_tail, "LIMIT 3") != null);
     // `r` is a column of this table: QUALIFY reads the column, not the window call that is called `r`.
     const column_first = try build(a, text, &why, &.{ "id", "g", "v", "r" });
-    try std.testing.expect(std.mem.indexOf(u8, column_first.final_where, "\"w0\" <= 2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, column_first.final_where, "\"__zw_w0\" <= 2") == null);
     try std.testing.expect(std.mem.indexOf(u8, column_first.final_where, "<= 2") != null);
     // And with nothing but that column QUALIFY holds no window call, which DuckDB takes when the select list has one.
     const only_column: [:0]const u8 = "SELECT id, rank() OVER (ORDER BY v) AS r FROM t QUALIFY r <= 2";
     const filtered = try build(a, only_column, &why, &.{ "id", "v", "r" });
-    try std.testing.expect(std.mem.indexOf(u8, filtered.final_where, "\"w0\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.final_where, "\"__zw_w0\"") == null);
     // Without the table's columns the name cannot be told, and is refused rather than guessed.
     try std.testing.expectError(error.WindowNotSupported, build(a, text, &why, null));
 }
@@ -876,11 +880,11 @@ test "QUALIFY binds a name to the last select item of that alias, in any select 
     try std.testing.expectEqualStrings("100 = 100", dup.final_where);
     // An alias of an expression with no window call.
     const plain = try build(a, "SELECT id, v + 1 AS x, row_number() OVER (ORDER BY id) AS rn FROM t QUALIFY x > 15 AND rn <= 4 ORDER BY id", &why, columns);
-    try std.testing.expectEqualStrings("\"c1\" > 15 AND \"w0\" <= 4", plain.final_where);
-    try std.testing.expect(std.mem.indexOf(u8, plain.input_sql, "v + 1 AS \"c1\"") != null);
+    try std.testing.expectEqualStrings("\"__zw_c1\" > 15 AND \"__zw_w0\" <= 4", plain.final_where);
+    try std.testing.expect(std.mem.indexOf(u8, plain.input_sql, "v + 1 AS \"__zw_c1\"") != null);
     // An alias inside a call.
     const nested = try build(a, "SELECT id, rank() OVER (ORDER BY v) AS r FROM t QUALIFY abs(r) > 2 ORDER BY id", &why, columns);
-    try std.testing.expectEqualStrings("abs(\"w0\") > 2", nested.final_where);
+    try std.testing.expectEqualStrings("abs(\"__zw_w0\") > 2", nested.final_where);
     // The window written in the select list and again through its alias is one column.
     const once = try build(a, "SELECT rank() OVER (ORDER BY v) AS r FROM t QUALIFY r <= 2 AND rank() OVER (ORDER BY v) < 9", &why, columns);
     try std.testing.expectEqual(@as(usize, 1), once.passes[0].calls.len);
@@ -997,16 +1001,16 @@ test "operations on window calls are written with parentheses only where precede
     const sum = "sum(v) OVER ()";
     const rank = "rank() OVER (ORDER BY i)";
     for ([_][2][]const u8{
-        .{ sum ++ " + " ++ rank ++ " * 2", "\"w0\" + \"w1\" * 2" },
-        .{ "(" ++ sum ++ " + " ++ rank ++ ") * 2", "(\"w0\" + \"w1\") * 2" },
-        .{ sum ++ " - " ++ rank ++ " - 1", "\"w0\" - \"w1\" - 1" },
-        .{ sum ++ " - (" ++ rank ++ " - 1)", "\"w0\" - (\"w1\" - 1)" },
-        .{ sum ++ " || " ++ rank ++ " + 1", "\"w0\" || \"w1\" + 1" },
-        .{ sum ++ " + (" ++ rank ++ " + 1)", "\"w0\" + (\"w1\" + 1)" },
-        .{ "-(" ++ sum ++ " + 1)", "-(\"w0\" + 1)" },
-        .{ "-" ++ sum ++ " * 2", "-\"w0\" * 2" },
-        .{ "abs(" ++ sum ++ " + 1) + " ++ rank, "abs(\"w0\" + 1) + \"w1\"" },
-        .{ "CAST(" ++ sum ++ " + 1 AS DOUBLE) / " ++ rank, "CAST(\"w0\" + 1 AS DOUBLE) / \"w1\"" },
+        .{ sum ++ " + " ++ rank ++ " * 2", "\"__zw_w0\" + \"__zw_w1\" * 2" },
+        .{ "(" ++ sum ++ " + " ++ rank ++ ") * 2", "(\"__zw_w0\" + \"__zw_w1\") * 2" },
+        .{ sum ++ " - " ++ rank ++ " - 1", "\"__zw_w0\" - \"__zw_w1\" - 1" },
+        .{ sum ++ " - (" ++ rank ++ " - 1)", "\"__zw_w0\" - (\"__zw_w1\" - 1)" },
+        .{ sum ++ " || " ++ rank ++ " + 1", "\"__zw_w0\" || \"__zw_w1\" + 1" },
+        .{ sum ++ " + (" ++ rank ++ " + 1)", "\"__zw_w0\" + (\"__zw_w1\" + 1)" },
+        .{ "-(" ++ sum ++ " + 1)", "-(\"__zw_w0\" + 1)" },
+        .{ "-" ++ sum ++ " * 2", "-\"__zw_w0\" * 2" },
+        .{ "abs(" ++ sum ++ " + 1) + " ++ rank, "abs(\"__zw_w0\" + 1) + \"__zw_w1\"" },
+        .{ "CAST(" ++ sum ++ " + 1 AS DOUBLE) / " ++ rank, "CAST(\"__zw_w0\" + 1 AS DOUBLE) / \"__zw_w1\"" },
     }) |case| {
         var why: Refusal = .{};
         const plan = try build(a, try std.fmt.allocPrintSentinel(a, "SELECT {s} AS s FROM t", .{case[0]}, 0), &why, columns);
@@ -1014,11 +1018,11 @@ test "operations on window calls are written with parentheses only where precede
     }
     // A predicate likewise: AND binds tighter than OR, a comparison tighter than both, NOT and BETWEEN stand alone.
     for ([_][2][]const u8{
-        .{ rank ++ " = 1 OR " ++ sum ++ " > 2 AND i < 5", "\"w1\" = 1 OR \"w0\" > 2 AND \"c0\" < 5" },
-        .{ "(" ++ rank ++ " = 1 OR " ++ sum ++ " > 2) AND i < 5", "(\"w1\" = 1 OR \"w0\" > 2) AND \"c0\" < 5" },
-        .{ rank ++ " = 1 AND (" ++ sum ++ " > 2 AND (i < 5 OR i > 9))", "\"w1\" = 1 AND (\"w0\" > 2 AND (\"c0\" < 5 OR \"c0\" > 9))" },
-        .{ "NOT (" ++ rank ++ " = 1 OR " ++ sum ++ " > 2)", "NOT (\"w1\" = 1 OR \"w0\" > 2)" },
-        .{ rank ++ " BETWEEN 1 AND 3 OR " ++ rank ++ " + 1 > 2", "\"w1\" BETWEEN 1 AND 3 OR \"w1\" + 1 > 2" },
+        .{ rank ++ " = 1 OR " ++ sum ++ " > 2 AND i < 5", "\"__zw_w1\" = 1 OR \"__zw_w0\" > 2 AND \"__zw_c0\" < 5" },
+        .{ "(" ++ rank ++ " = 1 OR " ++ sum ++ " > 2) AND i < 5", "(\"__zw_w1\" = 1 OR \"__zw_w0\" > 2) AND \"__zw_c0\" < 5" },
+        .{ rank ++ " = 1 AND (" ++ sum ++ " > 2 AND (i < 5 OR i > 9))", "\"__zw_w1\" = 1 AND (\"__zw_w0\" > 2 AND (\"__zw_c0\" < 5 OR \"__zw_c0\" > 9))" },
+        .{ "NOT (" ++ rank ++ " = 1 OR " ++ sum ++ " > 2)", "NOT (\"__zw_w1\" = 1 OR \"__zw_w0\" > 2)" },
+        .{ rank ++ " BETWEEN 1 AND 3 OR " ++ rank ++ " + 1 > 2", "\"__zw_w1\" BETWEEN 1 AND 3 OR \"__zw_w1\" + 1 > 2" },
     }) |case| {
         var why: Refusal = .{};
         const plan = try build(a, try std.fmt.allocPrintSentinel(a, "SELECT i, " ++ sum ++ " AS t FROM t QUALIFY {s}", .{case[0]}, 0), &why, columns);
@@ -1142,7 +1146,7 @@ test "a long chain over a window call reaches the final stage as a chain, and it
         const plan = try buildWith(a, try a.dupeSentinel(u8, text.items, 0), &why, columns, long_chains);
         try std.testing.expectEqual(@as(usize, 1), plan.passes[0].calls.len);
         try std.testing.expect(std.mem.indexOfScalar(u8, plan.final_where, '(') == null);
-        try std.testing.expectEqual(@as(usize, 5_001), std.mem.count(u8, plan.final_where, "\"w0\""));
+        try std.testing.expectEqual(@as(usize, 5_001), std.mem.count(u8, plan.final_where, "\"__zw_w0\""));
         const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer c.arena_destroy(lp);
         var msg: [*c]const u8 = null;
@@ -1160,6 +1164,6 @@ test "a long chain over a window call reaches the final stage as a chain, and it
     try sum.appendSlice(a, " AS s FROM t");
     const plan = try buildWith(a, try a.dupeSentinel(u8, sum.items, 0), &why, columns, long_chains);
     // The inputs are numbered in the order the text reaches them: x, then the window's v and i, then y once.
-    try std.testing.expectEqualStrings("SELECT x AS \"c0\", v AS \"c1\", i AS \"c2\", y AS \"c3\" FROM t", plan.input_sql);
-    try std.testing.expect(std.mem.startsWith(u8, plan.final_items, "\"c0\" + \"w0\" + \"c3\" + \"c3\""));
+    try std.testing.expectEqualStrings("SELECT x AS \"__zw_c0\", v AS \"__zw_c1\", i AS \"__zw_c2\", y AS \"__zw_c3\" FROM t", plan.input_sql);
+    try std.testing.expect(std.mem.startsWith(u8, plan.final_items, "\"__zw_c0\" + \"__zw_w0\" + \"__zw_c3\" + \"__zw_c3\""));
 }

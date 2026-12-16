@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A window query with a column alias such as `c1` or `w0` no longer sorts by that column when ORDER BY names a column the query does not select.** zpq's internal columns in a window query carried those names.
+
 - `zpq query --format arrow` streams query results as Arrow IPC to stdout or a local output file.
 
 - **`--summary=json` names the fast paths a query's scan took**, in a new `paths` list (`coded_group_by`, `entry_keys`, `owner_groups`, `ordered_parts` and the others in docs/output-format.md), and `--explain` lists the ones its plan commits to before it reads a row group. The names are stable, so a script or a test can tell which path answered. Answers and timings are unchanged.

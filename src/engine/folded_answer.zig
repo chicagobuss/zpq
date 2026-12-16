@@ -3,7 +3,9 @@
 const std = @import("std");
 const schema = @import("../core/schema.zig");
 const core_memory = @import("../core/memory.zig");
+const expr_ast = @import("../core/expr/ast.zig");
 const expr_agg = @import("../core/expr/agg.zig");
+const result_program = @import("../core/result_program.zig");
 const scan = @import("../core/scan.zig");
 const scan_merge = @import("../core/scan/merge.zig");
 const scan_worker = @import("../core/scan/worker.zig");
@@ -12,7 +14,9 @@ const materializeOne = @import("../core/scan/materialize.zig").materializeOne;
 const scan_rows = @import("../core/scan/rows.zig");
 const slot_sort = @import("../core/scan/slot_sort.zig");
 const key_decode = @import("../core/scan/key_decode.zig");
-const MergedSlot = @import("../core/scan/count_cut.zig").MergedSlot;
+const scan_count_cut = @import("../core/scan/count_cut.zig");
+const scan_rank_cut = @import("../core/scan/rank_cut.zig");
+const MergedSlot = scan_count_cut.MergedSlot;
 const BoundQuery = @import("../core/scan/execute.zig").BoundQueryPhase;
 
 pub const Answer = struct {
@@ -39,6 +43,8 @@ pub fn ofTables(
     meta: *const schema.FileMetaData,
     threads: usize,
     matched: u64,
+    ordered: bool,
+    order: expr_ast.ResultOrder,
 ) !Answer {
     for (tables) |*t| t.releaseSlack();
     // As past a scan: an answer of groups the tables admitted may hold the ceiling's slack past the limit.
@@ -47,6 +53,17 @@ pub fn ofTables(
 
     const calls = q.calls;
     const keys = q.keys.?;
+    const outputs = q.outputs.?;
+    const key_types = try scratch.alloc(key_decode.KeyType, keys.len);
+    for (keys, key_types) |k, *t| t.* = key_decode.keyTypeFromExpr(k);
+    const cut_order = result_program.ResultProgram.cutOrder(order);
+    var cut = scan_rank_cut.resultCut(outputs, calls, cut_order, false);
+    if (cut) |*rc| {
+        rc.key_types = key_types;
+        rc.fixed_keys = tables[0].fixed_stride != 0;
+        rc.memory = lists;
+    }
+
     var groups: usize = 0;
     for (tables) |t| groups += t.groupCount();
     var slots: std.ArrayList(MergedSlot) = .empty;
@@ -57,22 +74,44 @@ pub fn ofTables(
         accs.deinit(lists);
     }
     const folded = tables.len > 1;
-    const in_place = folded and scan_merge.mergesInPlace(calls, null);
-    if (folded) {
-        try scan_merge.premergeLargeDistinctSets(gpa, scratch, lists, tables, calls, threads);
-        const refs = try lists.alloc(scan_merge.MergeGroupRef, groups);
-        defer lists.free(refs);
-        scan_merge.finishGroupRanges(tables, refs, null, threads, false);
-        try scan_merge.mergeFoldedRefs(gpa, lists, tables, refs, calls, threads, null, in_place, &slots, &accs);
-    } else {
-        try slots.resize(lists, groups);
-        scan_merge.finishGroupRanges(tables, null, slots.items, threads, false);
+    const in_place = folded and scan_merge.mergesInPlace(calls, cut);
+    if (groups > 0) {
+        if (folded) {
+            if (cut == null or !cut.?.ranking_first)
+                try scan_merge.premergeLargeDistinctSets(gpa, scratch, lists, tables, calls, threads);
+            const refs = try lists.alloc(scan_merge.MergeGroupRef, groups);
+            defer lists.free(refs);
+            scan_merge.finishGroupRanges(tables, refs, null, threads, false);
+            try scan_merge.mergeFoldedRefs(gpa, lists, tables, refs, calls, threads, cut, in_place, &slots, &accs);
+            if (cut) |rc| {
+                if (rc.ranking_first) {
+                    try scan_rank_cut.keepResultTop(gpa, lists, calls, rc, &slots, &accs);
+                } else {
+                    const count_cut: scan_count_cut.CountCut = .{ .a_idx = rc.a_idx, .k = rc.k };
+                    try scan_count_cut.keepCountTop(gpa, lists, calls, count_cut, &slots, &accs);
+                }
+            }
+        } else {
+            const cut_ids = if (cut) |rc|
+                try scan_rank_cut.resultLimitGroupsWithCut(scratch, &tables[0], calls, rc)
+            else
+                null;
+            defer if (cut_ids) |ids| if (ids.len > 0) lists.free(ids);
+            if (cut_ids) |ids| {
+                try slots.ensureTotalCapacity(lists, ids.len);
+                for (ids) |g| slots.appendAssumeCapacity(.{
+                    .key = tables[0].keyAt(g),
+                    .first = tables[0].first.items[g],
+                    .idx = g,
+                });
+            } else {
+                try slots.resize(lists, groups);
+                scan_merge.finishGroupRanges(tables, null, slots.items, threads, false);
+            }
+        }
+        if (ordered) try slot_sort.sortSlotsByFirst(lists, slots.items, threads);
     }
-    try slot_sort.sortSlotsByFirst(lists, slots.items, threads);
 
-    const outputs = q.outputs.?;
-    const key_types = try scratch.alloc(key_decode.KeyType, keys.len);
-    for (keys, key_types) |k, *t| t.* = key_decode.keyTypeFromExpr(k);
     const col_types = try scan.scan_binding.groupColTypes(arena, outputs, keys, calls, q.sources, meta);
     const src: scan_rows.RowSource = .{
         .slots = slots.items,

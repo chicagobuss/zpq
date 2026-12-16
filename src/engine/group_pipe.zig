@@ -89,11 +89,32 @@ pub const Pipe = struct {
         const p: *Pipe = @ptrCast(@alignCast(ctx));
         const r = &p.reader.?;
         const a = p.arena.allocator();
+        const threads = @max(1, r.workers.len);
         var matched: u64 = 0;
         for (r.workers) |w| matched += w.matched;
         r.stop();
         const ledger = r.ledger.?;
-        var made = try folded_answer.ofAccumulators(p.gpa, a, ledger, r.accs, &r.q, matched);
+        var made = if (r.q.keys != null) blk: {
+            var lists_charged: core_memory.Charged = .{ .child = p.gpa, .budget = ledger };
+            var scratch = std.heap.ArenaAllocator.init(lists_charged.allocator());
+            defer scratch.deinit();
+            const ans = folded_answer.ofTables(
+                p.gpa,
+                a,
+                scratch.allocator(),
+                lists_charged.allocator(),
+                ledger,
+                r.tables,
+                &r.q,
+                &r.meta,
+                threads,
+                matched,
+                false,
+                r.order,
+            ) catch |e| return lists_charged.refusal(e);
+            r.dropTables();
+            break :blk ans;
+        } else try folded_answer.ofAccumulators(p.gpa, a, ledger, r.accs, &r.q, matched);
         // The stage's ledger ends with it: the store holds the answer until the query has read it.
         const charge = made.charge;
         made.charge = 0;
@@ -121,6 +142,8 @@ pub const Pipe = struct {
         if (args.diag) |d| d.execution_started = true;
         var t: types.Timings = .{};
         t.core.paths.mark(.piped_groups);
+        if (args.result_order.hidden.len > 0)
+            made.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
         const intact: aggregate.Intact = .{ .ctx = p, .check = struct {
             fn check(_: *const anyopaque) anyerror!void {}
         }.check };
@@ -128,28 +151,48 @@ pub const Pipe = struct {
     }
 };
 
+/// Outer GROUP BY keys supported by the pipe: integer, date, or DECIMAL inner group keys / aggregate results.
+fn isSupportedGroupKey(k: expr_ast.Expr, elem: schema.SchemaElement, col: GroupColType) bool {
+    if (k != .col_ref) return false;
+    return switch (col.lane) {
+        .dec => true,
+        .i64 => switch (elem.type orelse return false) {
+            .INT32, .INT64 => if (elem.effectiveLogicalType()) |lt| lt == .INTEGER or lt == .DATE else true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 /// The query that reads the groups, bound to the columns they have.
 const Reader = struct {
     meta: schema.FileMetaData,
     q: execute.BoundQueryPhase,
+    order: expr_ast.ResultOrder,
     /// The stage's columns the query reads, their names and types, and where each column of the stage is among them.
     reads: []const usize,
+    consumed: []const bool,
     names: []const []const u8,
     types: []const GroupColType,
     lookup: []const ?usize,
 
     ledger: ?*core_memory.SharedBudget = null,
+    saved_block: usize = 0,
     workers: []Worker = &.{},
     winners: expr_agg.WinnerCharge = undefined,
-    /// One per call for each worker.
+    /// One per call for each worker (scalar), or one GroupTable per worker (grouped).
     accs: []expr_agg.Accumulator = &.{},
+    tables: []expr_agg.GroupTable = &.{},
 
     const Worker = struct {
+        id: usize = 0,
         charged: core_memory.Charged,
         scratch: std.heap.ArenaAllocator,
         accs: []expr_agg.Accumulator,
+        table: ?*expr_agg.GroupTable = null,
         winners: *expr_agg.WinnerCharge,
         matched: u64 = 0,
+        seen: u64 = 0,
     };
 
     /// Null where the order groups come in could show in the answer, or the query does more than aggregate them. An
@@ -157,8 +200,16 @@ const Reader = struct {
     fn init(a: std.mem.Allocator, p: Pipe, names: []const []const u8, cols: []const GroupColType) !?Reader {
         const pq = try sql_parser.parseSqlPlanWith(a, p.sql, p.admit);
         const query = pq.syntax orelse return null;
-        if (query.join != null or !query.aggregate or query.keys != null) return null;
-        if (!std.mem.eql(u8, pq.table_name, p.stage) or pq.result_order.hidden.len > 0) return null;
+        if (query.join != null or !query.aggregate) return null;
+        if (!std.mem.eql(u8, pq.table_name, p.stage)) return null;
+        if (pq.result_order.post or pq.result_order.repeat != null) return null;
+        if (query.keys == null) {
+            if (pq.result_order.hidden.len > 0) return null;
+        } else if (pq.result_order.keys.len == 0 and
+            (pq.result_order.offset > 0 or (pq.result_order.limit orelse 0) > 0))
+        {
+            return null;
+        }
         for (cols) |c| if (c.lane == .avg or c.lane == .avg_dec) return null;
 
         // The columns as the stage's file would have them.
@@ -184,18 +235,33 @@ const Reader = struct {
             .plan_source = syntax_plan.source(query),
             .plan_cache = &cache,
             .aggregate = pq.aggregate_str,
+            .group_by = pq.group_by_str,
+            .select_cols = pq.select_cols,
             .result_order = pq.result_order,
         };
         const bound = (try args.boundAggregate(a, &meta)) orelse return null;
         const q = try execute.bindAggregateQuery(a, .{
             .inputs = &.{},
             .aggregate = pq.aggregate_str orelse "",
+            .group_by = pq.group_by_str,
+            .select_cols = pq.select_cols,
+            .result_order = pq.result_order,
+            .dependent_keys = false,
             .bound_aggregate = bound,
         }, &meta);
+        if (q.keys) |keys| {
+            if (keys.len == 0) return null;
+            for (keys) |k| if (k != .col_ref or
+                !isSupportedGroupKey(k, elems[k.col_ref.col_idx], cols[k.col_ref.col_idx]))
+                return null;
+            const group_outs = q.outputs orelse return null;
+            for (group_outs) |out| if (out.derived != null) return null;
+        }
         if (orderSensitive(q.calls)) return null;
         for (q.calls) |call| if (!mem_stage.isSupportedScalarAggCall(call)) return null;
 
-        const read = try agg_plan.consumedColumns(a, q.calls, null, cols.len);
+        const consumed = try agg_plan.consumedColumns(a, q.calls, q.keys, cols.len);
+        const read = try a.dupe(bool, consumed);
         if (q.filter) |f| try agg_plan.markFilterColumns(a, f, read);
         const n = std.mem.countScalar(bool, read, true);
         const reads = try a.alloc(usize, n);
@@ -216,7 +282,9 @@ const Reader = struct {
         return .{
             .meta = meta,
             .q = q,
+            .order = pq.result_order,
             .reads = reads,
+            .consumed = consumed,
             .names = read_names,
             .types = read_types,
             .lookup = lookup,
@@ -231,22 +299,42 @@ const Reader = struct {
         n: usize,
     ) !void {
         const calls = r.q.calls;
-        const accs = try a.alloc(expr_agg.Accumulator, n * calls.len);
-        for (accs, 0..) |*acc, i| acc.* = .init(calls[i % calls.len]);
-        const workers = try a.alloc(Worker, n);
+        r.ledger = ledger;
+        r.saved_block = ledger.block;
         r.winners = .{ .ledger = ledger };
+        errdefer r.drop(gpa);
+
+        var accs: []expr_agg.Accumulator = &.{};
+        var tables: []expr_agg.GroupTable = &.{};
+        if (r.q.keys) |keys| {
+            tables = try a.alloc(expr_agg.GroupTable, n);
+            const stride = expr_agg.fixedGroupStride(keys) orelse 0;
+            for (tables) |*t| {
+                t.* = .init(gpa, 0);
+                t.shared = ledger;
+                t.fixed_stride = stride;
+                t.compact.configure(calls);
+            }
+            r.tables = tables;
+            ledger.block = core_memory.SharedBudget.blockFor(ledger.limit, n);
+        } else {
+            accs = try a.alloc(expr_agg.Accumulator, n * calls.len);
+            for (accs, 0..) |*acc, i| acc.* = .init(calls[i % calls.len]);
+            r.accs = accs;
+        }
+        const workers = try a.alloc(Worker, n);
         const winners = try r.winners.initWorkers(a, n);
         for (workers, winners, 0..) |*w, *charge, i| {
             w.* = .{
+                .id = i,
                 .charged = .{ .child = gpa, .budget = ledger },
                 .scratch = undefined,
-                .accs = accs[i * calls.len ..][0..calls.len],
+                .accs = if (tables.len == 0) accs[i * calls.len ..][0..calls.len] else &.{},
+                .table = if (tables.len > 0) &tables[i] else null,
                 .winners = charge,
             };
             w.scratch = .init(w.charged.allocator());
         }
-        r.ledger = ledger;
-        r.accs = accs;
         r.workers = workers;
     }
 
@@ -262,20 +350,49 @@ const Reader = struct {
         const kept = sel.count();
         if (kept == 0) return;
         w.matched += kept;
+        if (w.table) |tbl| {
+            const chunk: consumer.ChunkFold = .{
+                .gpa = gpa,
+                .table = tbl,
+                .calls = r.q.calls,
+                .keys = r.q.keys.?,
+                .lookup = r.lookup,
+                .consumed = r.consumed,
+                .budget = null,
+                .context = .{ .winner_charge = w.winners },
+                .try_coded = true,
+            };
+            const pos = (@as(u64, w.id) << 40) + w.seen;
+            w.seen += groups.rows;
+            _ = chunk.fold(a, cols, groups.rows, &sel, pos) catch |e| return w.charged.refusal(e);
+            return;
+        }
         for (r.q.calls, w.accs) |call, *acc|
-            try expr_agg.updateOneWithCharge(a, gpa, acc, call, &batch, r.lookup, &sel, w.winners);
+            expr_agg.updateOneWithCharge(a, gpa, acc, call, &batch, r.lookup, &sel, w.winners) catch |e|
+                return w.charged.refusal(e);
     }
 
-    /// The workers give back everything but their accumulators.
+    /// The workers give back everything but their accumulators (and grouped tables until `dropTables`).
     fn stop(r: *Reader) void {
-        for (r.workers) |*w| w.scratch.deinit();
+        for (r.workers) |*w| {
+            w.scratch.deinit();
+            w.winners.releaseSlack();
+        }
         r.workers = &.{};
+        if (r.tables.len == 0) r.winners.settle(0);
+        if (r.ledger) |l| l.block = r.saved_block;
+    }
+
+    fn dropTables(r: *Reader) void {
+        for (r.tables) |*t| t.deinit();
+        r.tables = &.{};
         r.winners.settle(0);
     }
 
     fn drop(r: *Reader, gpa: std.mem.Allocator) void {
         if (r.ledger == null) return;
         r.stop();
+        r.dropTables();
         scan.owned_merge.freeOwnedAccumulatorStrings(gpa, r.accs);
         r.accs = &.{};
         r.ledger = null;
@@ -315,14 +432,15 @@ const TestQuery = struct {
     input: []const u8,
     stage: []const u8,
     aggregate: []const u8 = totals,
+    group_by: []const u8 = "k",
+    having: ?[]const u8 = null,
     sql: []const u8,
     threads: usize = 1,
     max_memory: usize = 1 << 30,
     /// The pipe's and its store's.
     gpa: std.mem.Allocator = testing.allocator,
 
-    /// The one row of the answer, and whether the pipe gave it. The stage is written where it did not, as the CLI does.
-    fn run(t: TestQuery, piped: ?*bool) ![]const scan.AggValue {
+    fn exec(t: TestQuery, piped: ?*bool) !types.AggResult {
         const env = [_:null]?[*:0]const u8{"ZPQ_DIRECT_HASH_FOLD=1"};
         const ctx: types.Context = .{
             .gpa = testing.allocator,
@@ -338,6 +456,7 @@ const TestQuery = struct {
             .inputs = &.{t.stage},
             .plan_source = syntax_plan.source(pq.syntax.?),
             .aggregate = pq.aggregate_str,
+            .group_by = pq.group_by_str,
             .filter = pq.filter_str,
             .select_cols = pq.select_cols,
             .result_order = pq.result_order,
@@ -347,7 +466,12 @@ const TestQuery = struct {
         var inner = try aggregate.runQuery(ctx, .{
             .inputs = &.{t.input},
             .aggregate = t.aggregate,
-            .group_by = "k",
+            .group_by = t.group_by,
+            .result_order = if (t.having) |h| (try sql_parser.parseSqlPlanWith(t.a, try std.fmt.allocPrint(
+                t.a,
+                "SELECT {s}, {s} FROM '{s}' GROUP BY {s} HAVING {s}",
+                .{ t.group_by, t.aggregate, t.input, t.group_by, h },
+            ), .{})).result_order else .{},
             .output = t.stage,
             .typed_answer = true,
             .parallelism = t.threads,
@@ -357,16 +481,36 @@ const TestQuery = struct {
         inner.deinit(testing.allocator);
         const took = pipe.answer != null;
         if (piped) |p| p.* = took;
-        var got = if (took)
+        const got = if (took)
             (try mem_stage.tryExecuteScalarAgg(ctx, &store, store.get(t.stage).?, outer)).?
         else
             (try aggregate.runQuery(ctx, outer)).aggregate;
-        defer got.deinit(testing.allocator);
+        errdefer {
+            var tmp = got;
+            tmp.deinit(testing.allocator);
+        }
         try testing.expectEqual(took, got.timings.core.paths.has(.piped_groups));
+        if (took) try testing.expectEqual(0, store.budget.used.load(.monotonic));
+        return got;
+    }
+
+    /// The one row of a scalar answer, and whether the pipe gave it.
+    fn run(t: TestQuery, piped: ?*bool) ![]const scan.AggValue {
+        var got = try t.exec(piped);
+        defer got.deinit(testing.allocator);
         const row = try t.a.alloc(scan.AggValue, got.output.aggs.len);
         for (row, got.output.aggs) |*v, item| v.* = item.value;
-        if (took) try testing.expectEqual(0, store.budget.used.load(.monotonic));
         return row;
+    }
+
+    /// The rows of a grouped answer, and whether the pipe gave them.
+    fn runRows(t: TestQuery, piped: ?*bool) ![]const []const scan.AggValue {
+        var got = try t.exec(piped);
+        defer got.deinit(testing.allocator);
+        const src = got.output.group_rows.?;
+        const rows = try t.a.alloc([]const scan.AggValue, src.len);
+        for (src, rows) |r, *dst| dst.* = try t.a.dupe(scan.AggValue, r);
+        return rows;
     }
 };
 
@@ -472,4 +616,146 @@ test "a query reads the groups of its stage as they finish, and answers or fails
         }
     };
     try testing.expect(answered > 4);
+}
+
+test "outer GROUP BY reads the groups of its stage as they finish" {
+    const join_fold = @import("join_fold.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 60_000;
+    const k = try a.alloc(i64, n);
+    const g = try a.alloc(i32, n);
+    const f = try a.alloc(f64, n);
+    const v = try a.alloc(i64, n);
+    for (k, g, f, v, 0..) |*kv, *gv, *fv, *vv, i| {
+        kv.* = @as(i64, @intCast(i % 20_000)) * 1_000_003;
+        gv.* = @intCast(i % 10);
+        fv.* = 1.0 / @as(f64, @floatFromInt(i + 1));
+        vv.* = if (i == 777) std.math.maxInt(i64) / 2 else @intCast(i % 1000);
+    }
+    const input = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, input, .{ k, g, f, v });
+    const base: TestQuery = .{
+        .a = a,
+        .input = input,
+        .stage = try std.fmt.allocPrint(a, "{s}/stage.parquet", .{tmp.path}),
+        .sql = undefined,
+    };
+
+    const Case = struct {
+        select: []const u8,
+        group_by: []const u8,
+        order_by: []const u8 = "",
+        aggregate: []const u8 = totals,
+        having: ?[]const u8 = null,
+        where: []const u8 = "",
+        outer_having: []const u8 = "",
+        piped: bool = true,
+        fails: bool = false,
+    };
+    for ([_]Case{
+        .{ .select = "c, count(*) AS n, max(s) AS hi", .group_by = "c", .order_by = " ORDER BY c" },
+        .{ .select = "c, sum(s) AS t, count(*) AS n", .group_by = "c", .order_by = " ORDER BY t DESC, c LIMIT 3" },
+        .{
+            .select = "c, m, count(*) AS n",
+            .group_by = "c, m",
+            .aggregate = "min(g) AS m, count(*) AS c",
+            .order_by = " ORDER BY c, m",
+        },
+        // NULL outer key from filtered inner aggregate (k = 0 always has g = 0).
+        .{
+            .select = "sg, count(*) AS n",
+            .group_by = "sg",
+            .aggregate = "sum(g) FILTER (WHERE g > 0) AS sg",
+            .order_by = " ORDER BY sg NULLS FIRST LIMIT 5",
+        },
+        // Hidden aggregate in outer HAVING and ORDER BY, plus outer WHERE and inner HAVING.
+        .{
+            .select = "c, count(*) AS n",
+            .group_by = "c",
+            .having = "count(*) > 1",
+            .where = " WHERE k >= 0",
+            .outer_having = " HAVING sum(s) > 100",
+            .order_by = " ORDER BY max(s) DESC, c LIMIT 5",
+        },
+        // Zero groups (inner HAVING, outer WHERE, outer HAVING).
+        .{ .select = "c, count(*) AS n", .group_by = "c", .having = "count(*) > 99", .order_by = " ORDER BY c" },
+        .{ .select = "c, count(*) AS n", .group_by = "c", .where = " WHERE c < 0", .order_by = " ORDER BY c" },
+        .{
+            .select = "c, count(*) AS n",
+            .group_by = "c",
+            .outer_having = " HAVING count(*) > 999999",
+            .order_by = " ORDER BY c",
+        },
+        // Bare LIMIT without ORDER BY keeps today's route; LIMIT 0 stays piped.
+        .{ .select = "c, count(*) AS n", .group_by = "c", .order_by = " LIMIT 2", .piped = false },
+        .{ .select = "c, count(*) AS n", .group_by = "c", .order_by = " LIMIT 0", .piped = true },
+        // Overflow error from stored stage; unsupported keys/aggs keep today's route.
+        .{ .select = "c, sum(s * 4) AS t", .group_by = "c", .order_by = " ORDER BY c", .piped = false, .fails = true },
+        .{
+            .select = "mx, count(*) AS n",
+            .group_by = "mx",
+            .aggregate = "max(f) AS mx",
+            .order_by = " ORDER BY mx",
+            .piped = false,
+        },
+        .{ .select = "c + 1 AS k1, count(*) AS n", .group_by = "c + 1", .order_by = " ORDER BY k1", .piped = false },
+        .{ .select = "c, count(distinct k) AS n", .group_by = "c", .order_by = " ORDER BY c", .piped = false },
+    }) |tc| {
+        errdefer std.debug.print("GROUP BY {s} ({s})\n", .{ tc.group_by, tc.select });
+        var q = base;
+        q.aggregate = tc.aggregate;
+        q.having = tc.having;
+        q.sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'{s} GROUP BY {s}{s}{s}", .{
+            tc.select, q.stage, tc.where, tc.group_by, tc.outer_having, tc.order_by,
+        });
+        const want = q.runRows(null);
+        for ([_]usize{ 1, 4, 16 }) |threads| {
+            q.threads = threads;
+            var piped = false;
+            const got = q.runRows(&piped);
+            if (want) |rows| try testing.expectEqualDeep(rows, try got) else |e| try testing.expectError(e, got);
+            const no_error = tc.fails and !std.meta.isError(want);
+            try testing.expectEqual(tc.piped or no_error, piped);
+        }
+    }
+
+    for ([_][]const u8{ " ORDER BY c", " ORDER BY t DESC, c LIMIT 3" }) |tail| {
+        var q = base;
+        const tmpl = "SELECT c, count(*) AS n, sum(s) AS t FROM '{s}' WHERE k >= 5000 GROUP BY c{s}";
+        q.sql = try std.fmt.allocPrint(a, tmpl, .{ q.stage, tail });
+        const want = try q.runRows(null);
+        var fail: FailOnce = .{ .child = testing.allocator, .at = 0 };
+        var declined: usize = 0;
+        while (true) : (fail.at += 1) {
+            errdefer std.debug.print("grouped allocation {d} failed\n", .{fail.at});
+            fail.count = 0;
+            q.gpa = fail.allocator();
+            var piped = false;
+            try testing.expectEqualDeep(want, try q.runRows(&piped));
+            declined += @intFromBool(!piped);
+            if (fail.count <= fail.at) break;
+        }
+        try testing.expect(declined > 10 and fail.at > declined / 2);
+        q.gpa = testing.allocator;
+
+        var answered: usize = 0;
+        for ([_]usize{ 1, 4 }) |threads| for ([_]usize{ 64, 16, 8, 6, 5, 4, 3, 2, 1 }) |mib| {
+            errdefer std.debug.print("grouped -j{d}, {d} MiB\n", .{ threads, mib });
+            q.threads = threads;
+            q.max_memory = mib << 20;
+            var piped = false;
+            if (q.runRows(&piped)) |rows| {
+                try testing.expectEqualDeep(want, rows);
+                answered += 1;
+            } else |e| {
+                try testing.expectEqual(error.ExceededMemoryBudget, e);
+                try testing.expectError(error.ExceededMemoryBudget, q.runRows(null));
+            }
+        };
+        try testing.expect(answered > 4);
+    }
 }

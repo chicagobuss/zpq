@@ -373,7 +373,7 @@ const Fold = struct {
             return folded_answer.ofAccumulators(f.gpa, arena, f.budget, f.states, f.q, matched);
         }
         const tables = if (f.ordered) f.parts else f.tables;
-        return folded_answer.ofTables(f.gpa, arena, f.arena, lists, f.budget, tables, f.q, f.meta, threads, matched);
+        return folded_answer.ofTables(f.gpa, arena, f.arena, lists, f.budget, tables, f.q, f.meta, threads, matched, true, .{});
     }
 };
 

@@ -18,6 +18,7 @@ const sql_parser = @import("sql_parser.zig");
 const sql_setops = @import("sql_setops.zig");
 const sql_windows = @import("sql_windows.zig");
 const sql_names = @import("sql_names.zig");
+const sql_join = @import("sql_join.zig");
 const expr_parser = @import("parser.zig");
 const pq_schema = @import("../schema.zig");
 const decimal = @import("../parquet/decimal.zig");
@@ -202,6 +203,7 @@ pub const RuleKind = enum {
     count_distinct_fold,
     inline_projection_derived_table,
     grouped_projection,
+    group_key_predicate_pushdown,
 };
 
 pub const Action = union(enum) {
@@ -390,6 +392,7 @@ pub fn analyze(
         tryRule1(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule3(arena, root, parser_text, provider, lp, text_rewritten);
     if (first) |d| if (d.rule != null) return d;
+    if (tryGroupKeyPredicatePushdown(arena, root, parser_text, clean_sql, provider, lp, text_rewritten)) |d| return d;
     if (!text_rewritten) if (tryGroupedProjection(arena, root, parser_text, provider, lp)) |d| return d;
     // Rules 5 and 6 come last: they admit what an earlier rule declined, but never replace its reason with theirs.
     if (tryRule56(arena, root, parser_text, provider, lp)) |d| if (d.rule != null or first == null) return d;
@@ -710,6 +713,7 @@ pub const BoundCol = struct {
     max_i64: i64 = 0,
     required_plain_i64: bool = false,
     src_col_name: ?[]const u8 = null,
+    qualifier: ?[]const u8 = null,
 };
 
 pub const BoundSchema = struct {
@@ -718,18 +722,7 @@ pub const BoundSchema = struct {
     cols: []const BoundCol,
 
     pub fn findCol(self: BoundSchema, tbl_opt: ?[]const u8, col_name: []const u8) ?ColOrdinal {
-        if (tbl_opt) |tq| {
-            const sq = self.qualifier orelse return null;
-            if (!std.ascii.eqlIgnoreCase(tq, sq)) return null;
-        }
-        var matched: ?ColOrdinal = null;
-        for (self.cols, 0..) |col, idx| {
-            if (std.mem.eql(u8, col.name, col_name)) {
-                if (matched != null) return null; // ambiguous column name across exact duplicates
-                matched = @intCast(idx);
-            }
-        }
-        return matched;
+        return findColStrict(self, tbl_opt, col_name) catch null;
     }
 };
 
@@ -824,17 +817,21 @@ const OrderAliasMode = enum {
 };
 
 fn findColStrict(schema: BoundSchema, tbl_opt: ?[]const u8, col_name: []const u8) BindError!ColOrdinal {
-    if (tbl_opt) |tq| {
-        const sq = schema.qualifier orelse return error.UnboundColumn;
-        if (!std.ascii.eqlIgnoreCase(tq, sq)) return error.UnboundColumn;
-    }
     var matched: ?ColOrdinal = null;
+    var ci_matches: usize = 0;
     for (schema.cols, 0..) |col, idx| {
+        const cq = col.qualifier orelse schema.qualifier;
+        if (tbl_opt) |tq| {
+            if (cq == null or !std.ascii.eqlIgnoreCase(tq, cq.?)) continue;
+        } else if (col.qualifier != null and std.ascii.eqlIgnoreCase(col.name, col_name)) {
+            ci_matches += 1;
+        }
         if (std.mem.eql(u8, col.name, col_name)) {
             if (matched != null) return error.AmbiguousColumn;
             matched = @intCast(idx);
         }
     }
+    if (matched != null and tbl_opt == null and ci_matches > 1) return error.AmbiguousColumn;
     return matched orelse error.UnboundColumn;
 }
 
@@ -1322,13 +1319,60 @@ fn winExprMayFault(expr: *const BoundExpr, src: TableSource) bool {
     return boundExprMayFault(expr, false);
 }
 
+const AggFaultCtx = struct {
+    schema: BoundSchema,
+    max_rows: ?i64,
+};
+
+fn aggCallMayFault(f: anytype, ctx: AggFaultCtx) bool {
+    const af = expr_parser.resolveAggFunc(f.name) orelse return true;
+    if (f.args.len != 1) return true;
+    const arg = f.args[0];
+    if (af == .count and arg.* == .star) return false;
+    if (arg.* == .star or boundContainsAgg(arg) or boundExprMayFault(arg, false)) return true;
+    const t = inferBoundType(arg, ctx.schema);
+    if (t == .unknown or t == .other) return true;
+    return switch (af) {
+        .count => false,
+        .min, .max => t == .int and t.int == .u64,
+        .avg, .stddev_samp, .stddev_pop, .var_samp, .var_pop => switch (t) {
+            .decimal => |d| af == .avg and d.precision > 34,
+            .int => t.int == .u64,
+            .float16 => true,
+            else => false,
+        },
+        .sum => switch (t) {
+            .float32, .float64 => false,
+            else => blk: {
+                if (arg.* != .col_ref or ctx.max_rows == null) break :blk true;
+                const bc = ctx.schema.cols[arg.col_ref.ordinal];
+                const cm: ColMeta = .{
+                    .name = bc.name,
+                    .col_type = bc.col_type,
+                    .non_null = bc.non_null,
+                    .has_minmax = bc.has_minmax,
+                    .min_i64 = bc.min_i64,
+                    .max_i64 = bc.max_i64,
+                    .required_plain_i64 = bc.required_plain_i64,
+                };
+                break :blk !branchSumSafe(cm, ctx.max_rows.?);
+            },
+        },
+        else => true,
+    };
+}
+
 fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
+    return boundExprMayFaultWith(expr, allow_count_star, null);
+}
+
+fn boundExprMayFaultWith(expr: *const BoundExpr, allow_count_star: bool, agg_ctx: ?AggFaultCtx) bool {
     return switch (expr.*) {
         .col_ref, .lit, .star => false,
         .unary => |u| blk: {
             if (u.op == c.LP_UOP_MINUS and u.operand.* != .lit) break :blk true;
             if (u.op != c.LP_UOP_NOT and u.op != c.LP_UOP_PLUS and u.op != c.LP_UOP_MINUS) break :blk true;
-            break :blk boundExprMayFault(u.operand, allow_count_star);
+            break :blk boundExprMayFaultWith(u.operand, allow_count_star, agg_ctx);
         },
         .binary => |b| blk: {
             switch (b.op) {
@@ -1354,33 +1398,37 @@ fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
                 },
                 else => break :blk true,
             }
-            break :blk boundExprMayFault(b.left, allow_count_star) or
-                boundExprMayFault(b.right, allow_count_star);
+            break :blk boundExprMayFaultWith(b.left, allow_count_star, agg_ctx) or
+                boundExprMayFaultWith(b.right, allow_count_star, agg_ctx);
         },
-        .between => |bt| boundExprMayFault(bt.expr, allow_count_star) or
-            boundExprMayFault(bt.low, allow_count_star) or
-            boundExprMayFault(bt.high, allow_count_star),
+        .between => |bt| boundExprMayFaultWith(bt.expr, allow_count_star, agg_ctx) or
+            boundExprMayFaultWith(bt.low, allow_count_star, agg_ctx) or
+            boundExprMayFaultWith(bt.high, allow_count_star, agg_ctx),
         .in_list => |iv| blk: {
-            if (boundExprMayFault(iv.expr, allow_count_star)) break :blk true;
+            if (boundExprMayFaultWith(iv.expr, allow_count_star, agg_ctx)) break :blk true;
             for (iv.values) |v| {
-                if (boundExprMayFault(v, allow_count_star)) break :blk true;
+                if (boundExprMayFaultWith(v, allow_count_star, agg_ctx)) break :blk true;
             }
             break :blk false;
         },
         .case_ => |cs| blk: {
-            if (cs.operand != null and boundExprMayFault(cs.operand.?, allow_count_star)) break :blk true;
+            if (cs.operand != null and boundExprMayFaultWith(cs.operand.?, allow_count_star, agg_ctx)) break :blk true;
             for (cs.when_exprs) |w| {
-                if (boundExprMayFault(w, allow_count_star)) break :blk true;
+                if (boundExprMayFaultWith(w, allow_count_star, agg_ctx)) break :blk true;
             }
-            if (cs.else_expr != null and boundExprMayFault(cs.else_expr.?, allow_count_star)) break :blk true;
+            if (cs.else_expr != null and
+                boundExprMayFaultWith(cs.else_expr.?, allow_count_star, agg_ctx)) break :blk true;
             break :blk false;
         },
         .func => |f| blk: {
             if (allow_count_star and isBoundCountStar(expr)) break :blk false;
             if (f.has_filter or f.distinct) break :blk true;
+            if (agg_ctx) |ctx| if (f.win == null and expr_parser.isSqlAggName(f.name)) {
+                break :blk aggCallMayFault(f, ctx);
+            };
             const safe_scalar = std.ascii.eqlIgnoreCase(f.name, "coalesce") or
                 std.ascii.eqlIgnoreCase(f.name, "ifnull");
-            const safe_win = f.win != null and (std.ascii.eqlIgnoreCase(f.name, "row_number") or
+            const safe_win = agg_ctx == null and f.win != null and (std.ascii.eqlIgnoreCase(f.name, "row_number") or
                 std.ascii.eqlIgnoreCase(f.name, "rank") or
                 std.ascii.eqlIgnoreCase(f.name, "dense_rank") or
                 std.ascii.eqlIgnoreCase(f.name, "percent_rank") or
@@ -1400,14 +1448,14 @@ fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
             if (f.win != null and f.args.len > 2 and (std.ascii.eqlIgnoreCase(f.name, "lag") or
                 std.ascii.eqlIgnoreCase(f.name, "lead")) and !lagDefaultFits(f.args[0], f.args[2])) break :blk true;
             for (f.args) |a| {
-                if (boundExprMayFault(a, allow_count_star)) break :blk true;
+                if (boundExprMayFaultWith(a, allow_count_star, agg_ctx)) break :blk true;
             }
             if (f.win) |w| {
                 for (w.partition_by) |p| {
-                    if (boundExprMayFault(p, allow_count_star)) break :blk true;
+                    if (boundExprMayFaultWith(p, allow_count_star, agg_ctx)) break :blk true;
                 }
                 for (w.order_by) |o| {
-                    if (boundExprMayFault(o.expr, allow_count_star)) break :blk true;
+                    if (boundExprMayFaultWith(o.expr, allow_count_star, agg_ctx)) break :blk true;
                 }
             }
             break :blk false;
@@ -1667,22 +1715,12 @@ fn bindBaseSource(
     else
         null;
     const qual = tableQualifierFromPath(raw_path, tbl_al);
-    const bcols = arena.alloc(BoundCol, meta.cols.len) catch return null;
-    for (meta.cols, bcols) |cm, *bc| {
-        bc.* = .{
-            .name = cm.name,
-            .col_type = cm.col_type,
-            .non_null = cm.non_null,
-            .has_minmax = cm.has_minmax,
-            .min_i64 = cm.min_i64,
-            .max_i64 = cm.max_i64,
-            .required_plain_i64 = cm.required_plain_i64,
-        };
-    }
+    var bcols: std.ArrayList(BoundCol) = .empty;
+    addMetaCols(arena, &bcols, meta, null) catch return null;
     return .{
         .path = raw_path,
         .meta = meta,
-        .schema = .{ .rel_id = rel_id, .qualifier = qual, .cols = bcols },
+        .schema = .{ .rel_id = rel_id, .qualifier = qual, .cols = bcols.items },
     };
 }
 
@@ -1879,6 +1917,13 @@ fn intersectWindowPartitions(
     return null;
 }
 
+fn isExactKeyType(ct: ColType) bool {
+    return switch (ct) {
+        .int, .decimal, .string, .bool_, .date, .timestamp, .time => true,
+        .float16, .float32, .float64, .other, .unknown => false,
+    };
+}
+
 /// Whether a conjunct keeps or drops whole partitions of every window, so it may run below them: each column it reads
 /// is a partition key they all share (through the derived table's `items`, when there is one). It must read the column
 /// itself: the scan refuses a filter over an inner item computed from it (P2-3a) or over a FLOAT16 column (P2-2).
@@ -1887,6 +1932,7 @@ fn pushable(
     conj: *const BoundExpr,
     common: []const *const BoundExpr,
     items: ?[]const BoundSelectItem,
+    reject_floats: bool,
 ) error{OutOfMemory}!bool {
     var refs: std.ArrayList(BoundRef) = .empty;
     try collectBoundRefs(arena, conj, &refs);
@@ -1894,7 +1940,12 @@ fn pushable(
     for (refs.items) |r| {
         var direct: BoundExpr = .{ .col_ref = r };
         const e: *const BoundExpr = if (items) |its| its[r.ordinal].expr else &direct;
-        if (e.* != .col_ref or e.col_ref.col_type == .float16) return false;
+        if (e.* != .col_ref) return false;
+        if (reject_floats) {
+            if (!isExactKeyType(e.col_ref.col_type)) return false;
+        } else if (e.col_ref.col_type == .float16) {
+            return false;
+        }
         for (common) |cp| {
             if (boundExprEqual(e, cp)) break;
         } else return false;
@@ -2009,7 +2060,7 @@ fn tryRule1Qualify(
         const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return decline("out_of_memory");
         sub.computed = false;
         if (!boundContainsWindow(conj) and !boundExprMayFault(conj, false) and
-            pushable(arena, conj, common_part.items, null) catch return decline("out_of_memory"))
+            pushable(arena, conj, common_part.items, null, false) catch return decline("out_of_memory"))
         {
             if (!sub.run(copy)) return decline("out_of_memory");
             // The scan filters a column, not an expression an alias names (P2-3a): that conjunct stays.
@@ -2146,7 +2197,7 @@ fn tryRule1(
     for (conj_nodes.items, conjuncts) |node, conj| {
         const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return decline("out_of_memory");
         if (!boundExprMayFault(conj, false) and
-            pushable(arena, conj, common_part.items, in_items) catch return decline("out_of_memory"))
+            pushable(arena, conj, common_part.items, in_items, false) catch return decline("out_of_memory"))
         {
             if (!sub.run(copy)) return decline("out_of_memory");
             q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, copy) catch return decline("out_of_memory");
@@ -3522,6 +3573,236 @@ fn oneNode(lp: *c.arena_t, node: *c.LpNode) ?c.LpNodeList {
     return .{ .items = items, .count = 1, .capacity = 1 };
 }
 
+const InnerSource = struct {
+    schema: BoundSchema,
+    is_join: bool,
+    max_rows: ?i64,
+};
+
+fn addMetaCols(arena: std.mem.Allocator, cols: *std.ArrayList(BoundCol), meta: TableMeta, qual: ?[]const u8) !void {
+    for (meta.cols) |cm| {
+        try cols.append(arena, .{
+            .name = cm.name,
+            .col_type = cm.col_type,
+            .non_null = cm.non_null,
+            .has_minmax = cm.has_minmax,
+            .min_i64 = cm.min_i64,
+            .max_i64 = cm.max_i64,
+            .required_plain_i64 = cm.required_plain_i64,
+            .qualifier = qual,
+        });
+    }
+}
+
+fn bindInnerSource(
+    arena: std.mem.Allocator,
+    sel_node: *const c.LpNode,
+    forbidden_cte: ?[]const u8,
+    rel_id: RelationId,
+    provider: SchemaProvider,
+    guard: stack_guard.Guard,
+) ?InnerSource {
+    if (sel_node.kind != c.LP_STMT_SELECT or sel_node.u.select.with != null) return null;
+    const from: *c.LpNode = sel_node.u.select.from orelse return null;
+    if (from.kind == c.LP_FROM_TABLE) {
+        const src = bindBaseSource(arena, sel_node, forbidden_cte, rel_id, provider) orelse return null;
+        return .{ .schema = src.schema, .is_join = false, .max_rows = src.meta.num_rows };
+    }
+    if (from.kind != c.LP_JOIN_CLAUSE) return null;
+    var nodes: std.ArrayList(*c.LpNode) = .empty;
+    var ons: std.ArrayList(*c.LpNode) = .empty;
+    var nulls: std.ArrayList(sql_join.NullSide) = .empty;
+    sql_join.flattenFrom(from, &nodes, &ons, &nulls, arena) catch return null;
+    if (nulls.items.len != 0 or nodes.items.len < 2) return null;
+    var cols: std.ArrayList(BoundCol) = .empty;
+    var quals: std.ArrayList([]const u8) = .empty;
+    var max_rows: ?i64 = 1;
+    for (nodes.items) |node| {
+        if (node.kind != c.LP_FROM_TABLE or node.u.from_table.schema != null or
+            node.u.from_table.func_args.count != 0) return null;
+        const raw_path = spanOrEmpty(node.u.from_table.name);
+        if (raw_path.len == 0) return null;
+        if (forbidden_cte) |cname| if (std.ascii.eqlIgnoreCase(raw_path, cname)) return null;
+        const meta = provider.get(arena, raw_path) orelse return null;
+        const al: ?[]const u8 = if (node.u.from_table.alias != null) spanOrEmpty(node.u.from_table.alias) else null;
+        const qual = tableQualifierFromPath(raw_path, al);
+        for (quals.items) |prev| if (std.ascii.eqlIgnoreCase(prev, qual)) return null;
+        quals.append(arena, qual) catch return null;
+        addMetaCols(arena, &cols, meta, qual) catch return null;
+        max_rows = if (max_rows) |m|
+            (if (meta.num_rows >= 0) std.math.mul(i64, m, meta.num_rows) catch null else null)
+        else
+            null;
+    }
+    const schema: BoundSchema = .{ .rel_id = rel_id, .qualifier = null, .cols = cols.items };
+    for (ons.items) |on_n| {
+        const ob = bindExpr(arena, on_n, schema, guard) catch return null;
+        if (boundContainsWindow(ob) or boundExprMayFault(ob, false)) return null;
+    }
+    return .{ .schema = schema, .is_join = true, .max_rows = max_rows };
+}
+
+fn countCteRefsInTree(arena: std.mem.Allocator, root: *c.LpNode, cte_name: []const u8) ?usize {
+    const Counter = struct {
+        arena: std.mem.Allocator,
+        name: []const u8,
+        count: usize = 0,
+        failed: bool = false,
+
+        fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            if (node.*.kind != c.LP_FROM_TABLE) return 0;
+            const ft = node.*.u.from_table;
+            if (ft.single_quoted != 0 or ft.schema != null or ft.func_args.count != 0) return 0;
+            const raw = spanOrEmpty(ft.name);
+            const nm = if (raw.len >= 2 and (raw[0] == '"' or raw[0] == '[' or raw[0] == '`'))
+                parseSqlAlias(self.arena, raw) catch {
+                    self.failed = true;
+                    return 2;
+                }
+            else
+                raw;
+            if (std.ascii.eqlIgnoreCase(nm, self.name)) self.count += 1;
+            return 0;
+        }
+    };
+    var st: Counter = .{ .arena = arena, .name = cte_name };
+    var vis: c.LpVisitor = .{ .user_data = &st, .enter = Counter.enter, .leave = null };
+    if (c.lp_ast_walk(root, &vis) != 0 or st.failed) return null;
+    return st.count;
+}
+
+/// String columns compared with numbers invoke `CAST(col AS BIGINT)`, which can fault inside the scan.
+fn pairNeedsStrCast(a: *const BoundExpr, b: *const BoundExpr, schema: BoundSchema) bool {
+    const ta = inferBoundType(a, schema);
+    const tb = inferBoundType(b, schema);
+    if (ta == .unknown or tb == .unknown) return false;
+    return (a.* != .lit and ta == .string and tb != .string) or
+        (b.* != .lit and tb == .string and ta != .string);
+}
+
+fn predHasImplicitCast(e: *const BoundExpr, schema: BoundSchema) bool {
+    return switch (e.*) {
+        .col_ref, .lit, .star => false,
+        .unary => |u| predHasImplicitCast(u.operand, schema),
+        .binary => |b| blk: {
+            const cmp = switch (b.op) {
+                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE => true,
+                else => false,
+            };
+            if (cmp and pairNeedsStrCast(b.left, b.right, schema)) break :blk true;
+            break :blk predHasImplicitCast(b.left, schema) or predHasImplicitCast(b.right, schema);
+        },
+        .between => |bt| pairNeedsStrCast(bt.expr, bt.low, schema) or
+            pairNeedsStrCast(bt.expr, bt.high, schema) or predHasImplicitCast(bt.expr, schema),
+        .in_list => |iv| predHasImplicitCast(iv.expr, schema) or for (iv.values) |v| {
+            if (pairNeedsStrCast(iv.expr, v, schema) or predHasImplicitCast(v, schema)) break true;
+        } else false,
+        .case_ => |cs| (cs.operand != null and predHasImplicitCast(cs.operand.?, schema)) or
+            (cs.else_expr != null and predHasImplicitCast(cs.else_expr.?, schema)) or for (cs.when_exprs) |w|
+        {
+            if (predHasImplicitCast(w, schema)) break true;
+        } else false,
+        .func => |f| for (f.args) |a| {
+            if (predHasImplicitCast(a, schema)) break true;
+        } else false,
+        else => true,
+    };
+}
+
+/// Push outer WHERE conjuncts over plain exact GROUP BY keys inside a grouped subquery or CTE.
+fn tryGroupKeyPredicatePushdown(
+    arena: std.mem.Allocator,
+    root: *c.LpNode,
+    parser_text: []const u8,
+    clean_sql: []const u8,
+    provider: SchemaProvider,
+    lp: *c.arena_t,
+    text_rewritten: bool,
+) ?Decision {
+    if (root.kind != c.LP_STMT_SELECT or scanSyntaxHints(clean_sql).grouping) return null;
+    const os = root.u.select;
+    if (os.where == null) return null;
+    const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
+    if (env.cte_name) |cname| if ((countCteRefsInTree(arena, root, cname) orelse return null) != 1) return null;
+    if (env.inner.kind != c.LP_STMT_SELECT) return null;
+    const ins = env.inner.u.select;
+    if (ins.group_by.count == 0 or ins.distinct != 0 or ins.limit != null or
+        ins.order_by.count != 0 or ins.window_defs.count != 0) return null;
+
+    const guard = stack_guard.Guard.start();
+    const inner_src = bindInnerSource(arena, env.inner, env.cte_name, 0, provider, guard) orelse return null;
+    if (bindOpt(arena, ins.where, inner_src.schema, guard) catch return null) |iw| {
+        if (boundContainsWindow(iw) or boundExprMayFault(iw, false)) return null;
+    }
+    const in_items = bindSelectList(arena, ins.result_columns, inner_src.schema, guard, false, false) catch
+        return null;
+    if (hasDuplicateOutputNames(in_items)) return null;
+    const agg_ctx: AggFaultCtx = .{ .schema = inner_src.schema, .max_rows = inner_src.max_rows };
+    for (in_items) |it| {
+        if (boundContainsWindow(it.expr) or boundExprMayFaultWith(it.expr, false, agg_ctx)) return null;
+    }
+    if (bindOpt(arena, ins.having, inner_src.schema, guard) catch return null) |hv| {
+        if (boundContainsWindow(hv) or boundExprMayFaultWith(hv, false, agg_ctx)) return null;
+    }
+
+    var group_keys: std.ArrayList(*const BoundExpr) = .empty;
+    for (0..@intCast(ins.group_by.count)) |i| {
+        const gn: *c.LpNode = ins.group_by.items[i] orelse return null;
+        if (gn.kind == c.LP_EXPR_LITERAL_INT) return null;
+        const gb = bindExpr(arena, gn, inner_src.schema, guard) catch return null;
+        if (boundContainsWindow(gb) or boundExprMayFault(gb, false)) return null;
+        if (gb.* == .col_ref) {
+            if (std.ascii.eqlIgnoreCase(gb.col_ref.name, "all")) return null;
+            if (gn.kind == c.LP_EXPR_COLUMN_REF and gn.u.column_ref.table == null) {
+                for (in_items) |it| if (it.explicit_alias and
+                    std.ascii.eqlIgnoreCase(it.out_name, gb.col_ref.name) and !boundExprEqual(it.expr, gb)) return null;
+            }
+            group_keys.append(arena, gb) catch return null;
+        }
+    }
+    if (group_keys.items.len == 0) return null;
+
+    const derived = buildOutputSchemaAndAliases(arena, in_items, inner_src.schema, 1, env.outer_qualifier) catch
+        return null;
+    var conj_nodes: std.ArrayList(*c.LpNode) = .empty;
+    splitNodeAnd(arena, os.where, &conj_nodes) catch return null;
+    const conjuncts = arena.alloc(*const BoundExpr, conj_nodes.items.len) catch return null;
+    for (conj_nodes.items, conjuncts) |n, *b| {
+        b.* = bindExpr(arena, n, derived.schema, guard) catch return null;
+        if (boundContainsWindow(b.*)) return null;
+    }
+    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
+    prepareForUnparse(arena, lp, q, text_rewritten) catch return null;
+    const q_inner: *c.LpNode = if (env.cte_name != null)
+        q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
+    else
+        q.u.select.from.*.u.from_subquery.select;
+    var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns };
+    var residual: ?*c.LpNode = null;
+    var any_pushed = false;
+    for (conj_nodes.items, conjuncts) |node, conj| {
+        const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return null;
+        if (!boundExprMayFault(conj, false) and !predHasImplicitCast(conj, derived.schema) and
+            (pushable(arena, conj, group_keys.items, in_items, true) catch return null))
+        {
+            if (!sub.run(copy)) return null;
+            q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, copy) catch return null;
+            any_pushed = true;
+        } else {
+            if (boundExprMayFault(conj, false)) return null;
+            residual = andNodes(lp, residual, copy) catch return null;
+        }
+    }
+    if (!any_pushed) return null;
+    q.u.select.where = residual;
+    return .{
+        .rule = .group_key_predicate_pushdown,
+        .reason = "pushed_group_key_predicate_into_grouped_subquery",
+        .action = .{ .rewritten_sql = .{ .sql = unparsed(arena, lp, q) orelse return null } },
+    };
+}
+
 /// Keep the grouping intact. Only the result list of a single-reader stage shrinks.
 fn tryGroupedProjection(
     arena: std.mem.Allocator,
@@ -4234,6 +4515,8 @@ fn testTableMeta(_: *anyopaque, _: std.mem.Allocator, path: []const u8) !?TableM
                 .min_i64 = 0,
                 .max_i64 = 1,
             },
+            .{ .name = "v_f16", .col_type = .float16, .non_null = false },
+            .{ .name = "v_iv", .col_type = .{ .other = "FIXED_LEN_BYTE_ARRAY(12)/INTERVAL" }, .non_null = false },
         },
     };
 }
@@ -5288,7 +5571,7 @@ test "grouped projection keeps grouping, readers and aggregates" {
     const body = "SELECT kind, label, count(*) AS c FROM 't.parquet' GROUP BY kind, label";
     for ([_][]const u8{
         "SELECT label FROM (" ++ body ++ ") t",
-        "WITH t AS (" ++ body ++ ") SELECT count(*) FROM t WHERE label = 'x'",
+        "WITH t AS (" ++ body ++ ") SELECT count(*) FROM t WHERE label || '' = 'x'",
         "SELECT c FROM (" ++ body ++ ") t ORDER BY label",
     }) |sql| {
         const d = analyze(arena.allocator(), sql, prov, .{});
@@ -5336,4 +5619,76 @@ test "grouped projection keeps grouping, readers and aggregates" {
         "SELECT count(*) FROM (SELECT kind AS k FROM 't.parquet' GROUP BY k)",
         "SELECT count(*) FROM (SELECT DISTINCT kind FROM 't.parquet' GROUP BY kind)",
     }) |sql| try T.expect(analyze(arena.allocator(), sql, prov, .{}).rule != .grouped_projection);
+}
+
+test "stage_plan group_key_predicate_pushdown admits safe shapes and declines unsafe ones" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var ctx: u8 = 0;
+    const prov: SchemaProvider = .{ .ctx = &ctx, .table_meta = testTableMeta };
+    const a = arena.allocator();
+
+    for ([_][]const u8{
+        "SELECT count(*), max(m) FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "WITH q AS (SELECT kind, label, count(*) AS c FROM 't.parquet' GROUP BY kind, label) " ++
+            "SELECT count(*) FROM q WHERE label = 'x'",
+        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn HAVING count(*) > 1) q " ++
+            "WHERE k_nn = 1 AND m > 0",
+        "SELECT count(*), max(m) FROM (SELECT a.k_nn AS k, b.x_col AS x, avg(a.v_small) AS m " ++
+            "FROM 'a.parquet' a, 'b.parquet' b WHERE a.k_nn = b.k_nn GROUP BY a.k_nn, b.x_col) q WHERE k = 1",
+        "WITH q AS (SELECT a.k_nn AS k, b.x_col AS x, avg(a.v_small) AS m FROM 'a.parquet' a " ++
+            "JOIN 'b.parquet' b ON a.k_nn = b.k_nn GROUP BY a.k_nn, b.x_col) SELECT count(*) FROM q WHERE x = 1",
+    }) |sql| {
+        const d = analyze(a, sql, prov, .{});
+        try T.expectEqual(RuleKind.group_key_predicate_pushdown, d.rule.?);
+        try T.expect(d.action.?.rewritten_sql.sql.len > 0);
+    }
+
+    for ([_][]const u8{
+        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE m > 1",
+        "SELECT * FROM (SELECT v_flt, count(*) AS c FROM 't.parquet' GROUP BY v_flt) q WHERE v_flt = 0.0",
+        "SELECT * FROM (SELECT v_f16, count(*) AS c FROM 't.parquet' GROUP BY v_f16) q WHERE v_f16 > 0",
+        "SELECT * FROM (SELECT v_iv, count(*) AS c FROM 't.parquet' GROUP BY v_iv) q WHERE v_iv IS NOT NULL",
+        "SELECT * FROM (SELECT label, count(*) AS c FROM 't.parquet' GROUP BY label HAVING count(*) > 2) q " ++
+            "WHERE label = 1",
+        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1 AND 1/k_nn > 0",
+        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1 AND 1/m > 0",
+        "SELECT * FROM (SELECT k_nn, avg(1 / zero_denom) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, sum(v_huge) AS s FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY ROLLUP(k_nn)) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY CUBE(k_nn)) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY GROUPING SETS((k_nn), ())) q " ++
+            "WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn LIMIT 5) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT DISTINCT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, v_small FROM 't.parquet') q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT count(*) AS n FROM 't.parquet') q WHERE n = 0",
+        "SELECT * FROM (SELECT k_nn, sum(count(*)) OVER () AS w FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT a.k_nn AS k, count(*) AS c FROM 'a.parquet' a LEFT JOIN 'b.parquet' b " ++
+            "ON a.k_nn = b.k_nn GROUP BY a.k_nn) q WHERE k = 1",
+        "SELECT * FROM (SELECT k_nn, count(*) FILTER (WHERE 1 / zero_denom > 0) AS c " ++
+            "FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT (SELECT count(*) FROM q) AS n FROM q WHERE k_nn = 1",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT count(*) AS n FROM q WHERE k_nn = 1 AND c >= (SELECT min(c) FROM q)",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT count(*) AS n FROM q WHERE k_nn = 1 AND k_nn IN (SELECT k_nn FROM q)",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT count(*) AS n FROM q a WHERE a.k_nn = 1 AND EXISTS (SELECT 1 FROM q b WHERE b.k_nn = a.k_nn)",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT k_nn FROM q WHERE k_nn = 1 GROUP BY k_nn HAVING count(*) < (SELECT count(*) FROM q)",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT k_nn FROM q WHERE k_nn = 1 ORDER BY CASE WHEN k_nn = 1 THEN (SELECT count(*) FROM q) ELSE 0 END",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT count(*) FROM q q1 JOIN 'b.parquet' b ON q1.k_nn = b.k_nn AND " ++
+            "b.x_col <= (SELECT count(*) FROM q) WHERE q1.k_nn = 1",
+        "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn), " ++
+            "r AS (SELECT count(*) AS n FROM q) SELECT (SELECT n FROM r), count(*) FROM q WHERE k_nn = 1",
+        "WITH \"q\"\"1\" AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT (SELECT count(*) FROM \"q\"\"1\") FROM \"q\"\"1\" WHERE k_nn = 1",
+        "WITH Q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT (SELECT count(*) FROM q) FROM Q WHERE k_nn = 1",
+    }) |sql| try T.expect(analyze(a, sql, prov, .{}).rule != .group_key_predicate_pushdown);
 }

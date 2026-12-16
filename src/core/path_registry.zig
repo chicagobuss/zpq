@@ -76,6 +76,8 @@ pub const Path = enum(u6) {
     census_distinct_handoff = 31,
     /// An aggregate argument over one dictionary column, evaluated once per entry and folded by code.
     entry_args = 32,
+    /// `sum(a ± b)` of two dictionary columns folded as `sum(a) ± sum(b)`.
+    split_sum = 33,
 };
 
 pub const Taken = struct {

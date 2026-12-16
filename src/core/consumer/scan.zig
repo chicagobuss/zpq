@@ -1000,8 +1000,8 @@ fn foldScalarFloatPlan(
     const roots = try pa.alloc(?usize, calls.len);
     @memset(roots, null);
     for (calls, handled, roots) |*call, h, *root| {
-        // An argument over one dictionary column is evaluated per entry (`updateOneCoded`), not per row.
-        if (!h and agg_coded.entrySource(call.*, batch, lookup, sel.count()) == null)
+        // An argument `updateOneCoded` folds by code is not evaluated per row.
+        if (!h and !agg_coded.foldsByCode(call.*, batch, lookup, sel.count()))
             root.* = try agg_coded.sharedRoot(&plan, pa, batch, lookup, call);
     }
     if (plan.nodes.items.len == 0) return false;

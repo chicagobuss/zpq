@@ -49,18 +49,103 @@ pub fn codedArg(call: AggCall, batch: *const filter_eval.Batch, lookup: []const 
     return col;
 }
 
-/// The dictionary column a computed argument of `call` reads alone, when `selected` rows make evaluating the
-/// argument once per entry the cheaper way.
-pub fn entrySource(call: AggCall, batch: *const filter_eval.Batch, lookup: []const ?usize, selected: usize) ?Column {
-    if (call.func.extended() or call.arg2 != null) return null;
-    const arg = call.arg orelse return null;
-    if (arg == .col_ref or arg.typeOf() == .dec) return null;
-    const source = plan_facts.singleColRef(arg) orelse return null;
-    const col = batch.cols[lookup[source.col_idx] orelse return null];
+/// Column `ci` of the batch as codes, when its dictionary is small enough that work per entry beats work per row
+/// over `selected` rows.
+fn fewEntries(batch: *const filter_eval.Batch, lookup: []const ?usize, ci: usize, selected: usize) ?Column {
+    const col = batch.cols[lookup[ci] orelse return null];
     if (col.codes() == null or col.nullInfo().max_rep > 0) return null;
     const entries = col.dictLen();
     if (entries == 0 or entries *| column_mod.dictionary_rows_per_entry > selected) return null;
     return col;
+}
+
+/// The dictionary column a computed argument of `call` reads alone, when it is worth evaluating per entry.
+fn entrySource(call: AggCall, batch: *const filter_eval.Batch, lookup: []const ?usize, selected: usize) ?Column {
+    if (call.func.extended() or call.arg2 != null) return null;
+    const arg = call.arg orelse return null;
+    if (arg == .col_ref or arg.typeOf() == .dec) return null;
+    const source = plan_facts.singleColRef(arg) orelse return null;
+    return fewEntries(batch, lookup, source.col_idx, selected);
+}
+
+/// The two dictionary columns of `sum(a + b)` or `sum(a - b)` over integers without NULLs.
+fn columnTerms(call: AggCall, batch: *const filter_eval.Batch, lookup: []const ?usize, selected: usize) ?[2]Column {
+    if (call.func != .sum or call.offset != 0 or call.arg2 != null) return null;
+    const arg = call.arg orelse return null;
+    if (arg != .binop or arg.typeOf() != .i64) return null;
+    const b = arg.binop;
+    if ((b.op != .add and b.op != .sub) or b.left.* != .col_ref or b.right.* != .col_ref) return null;
+    if (b.left.col_ref.col_idx == b.right.col_ref.col_idx) return null; // one column: `entrySource`
+    var cols: [2]Column = undefined;
+    for (&cols, [_]expr_ast.ColRef{ b.left.col_ref, b.right.col_ref }) |*col, ref| {
+        if (ref.expr_type != .i64 or ref.unsigned_64) return null;
+        col.* = fewEntries(batch, lookup, ref.col_idx, selected) orelse return null;
+        if ((col.* != .i32 and col.* != .i64) or columnHasNulls(col.*)) return null;
+    }
+    return cols;
+}
+
+/// Whether `updateOneCoded` takes this computed argument, so that the row plan (`sharedRoot`) leaves it alone.
+pub fn foldsByCode(call: AggCall, batch: *const filter_eval.Batch, lookup: []const ?usize, selected: usize) bool {
+    return entrySource(call, batch, lookup, selected) != null or columnTerms(call, batch, lookup, selected) != null;
+}
+
+/// The least and greatest entry of an integer dictionary, each twice: in order for the left term of a pair and
+/// alternating for the right one, so that the four rows are the four corners.
+fn rangeCorners(ra: std.mem.Allocator, col: Column, right: bool) !Column {
+    return switch (col) {
+        inline .i32, .i64 => |c, tag| blk: {
+            var lo = c.dict[0];
+            var hi = lo;
+            for (c.dict) |v| {
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+            const values = try ra.dupe(@TypeOf(lo), if (right) &.{ lo, hi, lo, hi } else &.{ lo, lo, hi, hi });
+            break :blk @unionInit(Column, @tagName(tag), .{ .values = values });
+        },
+        else => unreachable,
+    };
+}
+
+/// `sum(a ± b)` as `sum(a) ± sum(b)`. A row's `a ± b` lies within what the corners of the two dictionaries' ranges
+/// give, so when the argument evaluates over those, no row can fault. False, for the row path, when one does.
+fn foldColumnTerms(
+    arena: std.mem.Allocator,
+    persist: std.mem.Allocator,
+    state: *Accumulator,
+    call: AggCall,
+    cols: [2]Column,
+    batch: *const filter_eval.Batch,
+    lookup: []const ?usize,
+    outer_sel: *const Sel,
+    charge: ?*agg.WinnerCharge,
+) Error!bool {
+    if (state.* != .sum_i) return false;
+    const b = call.arg.?.binop;
+    const refs = [2]expr_ast.ColRef{ b.left.col_ref, b.right.col_ref };
+    const corners = [2]Column{ try rangeCorners(arena, cols[0], false), try rangeCorners(arena, cols[1], true) };
+    const at = try arena.alloc(?usize, lookup.len);
+    @memset(at, null);
+    for (refs, 0..) |ref, i| at[ref.col_idx] = i;
+    const four: filter_eval.Batch = .{ .cols = &corners, .num_rows = 4 };
+    _ = expr_eval.evalExpr(arena, &four, at, call.arg.?) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    var own = try selectWithNulls(arena, call, cols[0], batch, lookup, outer_sel);
+    defer if (own) |*s| s.deinit();
+    const sel: *const Sel = if (own) |*s| s else outer_sel;
+    var terms = [2]Accumulator{ .{ .sum_i = null }, .{ .sum_i = null } };
+    for (&terms, cols, refs) |*term, col, ref| {
+        const dict = try widenDict(arena, col, ref);
+        try foldCodes(arena, persist, term, call, col.codes().?, dict, sel, false, charge);
+    }
+    path_registry.note(.split_sum);
+    const left = terms[0].sum_i orelse return true; // no row selected
+    const right = terms[1].sum_i.?;
+    state.sum_i = (state.sum_i orelse 0) + left + if (b.op == .sub) -right else right;
+    return true;
 }
 
 /// `arg` over the entries of `col`'s dictionary: another dictionary under the same codes. Null, for the row path,
@@ -216,6 +301,8 @@ pub fn updateOneCoded(
             return true;
         }
     };
+    if (columnTerms(call, batch, lookup, outer_sel.count())) |cols|
+        return foldColumnTerms(arena, persist, state, call, cols, batch, lookup, outer_sel, charge);
     const computed = entrySource(call, batch, lookup, outer_sel.count());
     const col = computed orelse codedArg(call, batch, lookup) orelse return false;
     // The entries first: a fallback to the rows must leave nothing done.

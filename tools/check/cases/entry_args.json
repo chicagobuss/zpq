@@ -1,6 +1,6 @@
 {
   "fixtures": [
-    {"name": "main", "copy": "COPY (SELECT (i % 50)::INT AS x, ((i % 40) * 0.1)::DOUBLE AS d, (i % 30)::VARCHAR AS s, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7)::INT END AS n, ((i % 21) - 10)::INT AS y FROM range(200000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50000)"}
+    {"name": "main", "copy": "COPY (SELECT (i % 50)::INT AS x, ((i % 40) * 0.1)::DOUBLE AS d, (i % 30)::VARCHAR AS s, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7)::INT END AS n, ((i % 21) - 10)::INT AS y, (CASE WHEN i % 2 = 0 THEN 2000000000 ELSE 0 END)::INT AS p, (CASE WHEN i % 2 = 1 THEN 2000000000 ELSE 0 END)::INT AS q, (CASE WHEN i % 2 = 0 THEN 2000000000 ELSE 0 END)::INT AS r FROM range(200000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 50000)"}
   ],
   "jobs": [1, 4, 16],
   "cases": [
@@ -39,6 +39,26 @@
       ],
       "cli": ["query", "--query", "SELECT sum(d * 1000000.1 + 0.3) AS a, sum(d / 7) AS b, avg(d * d * 0.7) AS c, sum(d * 1000000.1) FILTER (WHERE d < 2) AS e FROM '{path}'"],
       "same": "DOUBLE sums folded by code must be the row path's bits (ZPQ_ENCODED=0) at every -j"
+    },
+    {
+      "id": "entry_args:split-sum",
+      "cli": ["query", "--query", "SELECT sum(x - y) AS a, sum(y + x) AS b, sum(x - y) FILTER (WHERE y > 0) AS c, sum(y - x) AS e FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x - y) AS a, sum(y + x) AS b, sum(x - y) FILTER (WHERE y > 0) AS c, sum(y - x) AS e FROM '{path}'", "took": ["split_sum"]}
+    },
+    {
+      "id": "entry_args:split-sum-nulls",
+      "cli": ["query", "--query", "SELECT sum(x - n) AS a, sum(n + y) AS b FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(x - n) AS a, sum(n + y) AS b FROM '{path}'"}
+    },
+    {
+      "id": "entry_args:split-sum-ranges-overflow-rows-do-not",
+      "cli": ["query", "--query", "SELECT sum(p + q) AS a FROM '{path}'", "--summary=json"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(p + q) AS a FROM '{path}'"}
+    },
+    {
+      "id": "entry_args:split-sum-row-overflow",
+      "cli": ["query", "--query", "SELECT sum(p + r) AS a FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowAdd", "diag": "integer overflow in +", "exit": 1}
     }
   ]
 }

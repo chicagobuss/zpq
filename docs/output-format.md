@@ -214,7 +214,8 @@ a LIMIT top-N, whose workers may each read a row group before a cut passes over 
 
 `paths` names the fast paths the query's scan took, as a list in a fixed order: `hash_group_by` (keys hashed per row),
 `coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry), `entry_args`
-(an aggregate argument over one column evaluated once per dictionary entry),
+(an aggregate argument over one column evaluated once per dictionary entry), `split_sum`
+(`sum(a ± b)` of two integer columns folded as two sums),
 `dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
 parts), `census_distinct` (hash-class census pruning for `COUNT(DISTINCT)`), `census_distinct_handoff` (census trial
 handed off to the pair owner), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per

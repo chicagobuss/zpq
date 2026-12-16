@@ -3722,16 +3722,29 @@ fn tryGroupKeyPredicatePushdown(
 ) ?Decision {
     if (root.kind != c.LP_STMT_SELECT or scanSyntaxHints(clean_sql).grouping) return null;
     const os = root.u.select;
-    if (os.where == null) return null;
-    const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
-    if (env.cte_name) |cname| if ((countCteRefsInTree(arena, root, cname) orelse return null) != 1) return null;
-    if (env.inner.kind != c.LP_STMT_SELECT) return null;
-    const ins = env.inner.u.select;
+    const env_opt = unwrapEnvelope(arena, root, parser_text);
+    const join_cte = env_opt == null and os.with != null and os.from != null and os.from.*.kind == c.LP_JOIN_CLAUSE;
+    if ((os.where == null and !join_cte) or (env_opt == null and !join_cte)) return null;
+
+    var cte_name: ?[]const u8 = null;
+    const inner_node: *c.LpNode = if (env_opt) |env| blk: {
+        cte_name = env.cte_name;
+        break :blk env.inner;
+    } else blk: {
+        const w = os.with.*.u.with;
+        if (w.recursive != 0 or w.ctes.count != 1) return null;
+        const cte: *c.LpNode = w.ctes.items[0] orelse return null;
+        if (cte.u.cte.columns.count != 0) return null;
+        cte_name = parseSqlAlias(arena, spanOrEmpty(cte.u.cte.name)) catch return null;
+        break :blk cte.u.cte.select orelse return null;
+    };
+    if (inner_node.kind != c.LP_STMT_SELECT) return null;
+    const ins = inner_node.u.select;
     if (ins.group_by.count == 0 or ins.distinct != 0 or ins.limit != null or
         ins.order_by.count != 0 or ins.window_defs.count != 0) return null;
 
     const guard = stack_guard.Guard.start();
-    const inner_src = bindInnerSource(arena, env.inner, env.cte_name, 0, provider, guard) orelse return null;
+    const inner_src = bindInnerSource(arena, inner_node, cte_name, 0, provider, guard) orelse return null;
     if (bindOpt(arena, ins.where, inner_src.schema, guard) catch return null) |iw| {
         if (boundContainsWindow(iw) or boundExprMayFault(iw, false)) return null;
     }
@@ -3763,39 +3776,190 @@ fn tryGroupKeyPredicatePushdown(
     }
     if (group_keys.items.len == 0) return null;
 
-    const derived = buildOutputSchemaAndAliases(arena, in_items, inner_src.schema, 1, env.outer_qualifier) catch
-        return null;
-    var conj_nodes: std.ArrayList(*c.LpNode) = .empty;
-    splitNodeAnd(arena, os.where, &conj_nodes) catch return null;
-    const conjuncts = arena.alloc(*const BoundExpr, conj_nodes.items.len) catch return null;
-    for (conj_nodes.items, conjuncts) |n, *b| {
-        b.* = bindExpr(arena, n, derived.schema, guard) catch return null;
-        if (boundContainsWindow(b.*)) return null;
+    if (env_opt) |env| {
+        if (env.cte_name) |cname| if ((countCteRefsInTree(arena, root, cname) orelse return null) != 1) return null;
+        const derived = buildOutputSchemaAndAliases(arena, in_items, inner_src.schema, 1, env.outer_qualifier) catch
+            return null;
+        var conj_nodes: std.ArrayList(*c.LpNode) = .empty;
+        splitNodeAnd(arena, os.where, &conj_nodes) catch return null;
+        const conjuncts = arena.alloc(*const BoundExpr, conj_nodes.items.len) catch return null;
+        for (conj_nodes.items, conjuncts) |n, *b| {
+            b.* = bindExpr(arena, n, derived.schema, guard) catch return null;
+            if (boundContainsWindow(b.*)) return null;
+        }
+        const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
+        prepareForUnparse(arena, lp, q, text_rewritten) catch return null;
+        const q_inner: *c.LpNode = if (env.cte_name != null)
+            q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
+        else
+            q.u.select.from.*.u.from_subquery.select;
+        var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns };
+        var residual: ?*c.LpNode = null;
+        var any_pushed = false;
+        for (conj_nodes.items, conjuncts) |node, conj| {
+            const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return null;
+            if (!boundExprMayFault(conj, false) and !predHasImplicitCast(conj, derived.schema) and
+                (pushable(arena, conj, group_keys.items, in_items, true) catch return null))
+            {
+                if (!sub.run(copy)) return null;
+                q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, copy) catch return null;
+                any_pushed = true;
+            } else {
+                if (boundExprMayFault(conj, false)) return null;
+                residual = andNodes(lp, residual, copy) catch return null;
+            }
+        }
+        if (!any_pushed) return null;
+        q.u.select.where = residual;
+        return .{
+            .rule = .group_key_predicate_pushdown,
+            .reason = "pushed_group_key_predicate_into_grouped_subquery",
+            .action = .{ .rewritten_sql = .{ .sql = unparsed(arena, lp, q) orelse return null } },
+        };
     }
-    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
-    prepareForUnparse(arena, lp, q, text_rewritten) catch return null;
-    const q_inner: *c.LpNode = if (env.cte_name != null)
-        q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
-    else
-        q.u.select.from.*.u.from_subquery.select;
-    var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns };
-    var residual: ?*c.LpNode = null;
-    var any_pushed = false;
-    for (conj_nodes.items, conjuncts) |node, conj| {
-        const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return null;
-        if (!boundExprMayFault(conj, false) and !predHasImplicitCast(conj, derived.schema) and
-            (pushable(arena, conj, group_keys.items, in_items, true) catch return null))
-        {
-            if (!sub.run(copy)) return null;
-            q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, copy) catch return null;
-            any_pushed = true;
+
+    // Mode 2: single CTE referenced in an outer INNER/comma join (keep outer filters intact).
+    var outer_nodes: std.ArrayList(*c.LpNode) = .empty;
+    var outer_ons: std.ArrayList(*c.LpNode) = .empty;
+    var outer_nulls: std.ArrayList(sql_join.NullSide) = .empty;
+    sql_join.flattenFrom(os.from, &outer_nodes, &outer_ons, &outer_nulls, arena) catch return null;
+    if (outer_nulls.items.len != 0 or outer_nodes.items.len < 2) return null;
+
+    const derived_base = buildOutputSchemaAndAliases(arena, in_items, inner_src.schema, 1, null) catch return null;
+    var outer_cols: std.ArrayList(BoundCol) = .empty;
+    var outer_quals: std.ArrayList([]const u8) = .empty;
+    var cte_quals: std.ArrayList([]const u8) = .empty;
+    for (outer_nodes.items) |node| {
+        if (node.kind != c.LP_FROM_TABLE or node.u.from_table.schema != null or
+            node.u.from_table.func_args.count != 0) return null;
+        const ft = node.u.from_table;
+        const raw_name = spanOrEmpty(ft.name);
+        if (raw_name.len == 0) return null;
+        const is_cte = ft.single_quoted == 0 and std.ascii.eqlIgnoreCase(
+            parseSqlAlias(arena, raw_name) catch return null,
+            cte_name.?,
+        );
+        const al_raw: ?[]const u8 = if (ft.alias != null) spanOrEmpty(ft.alias) else null;
+        const qual = if (is_cte)
+            (parseSqlAlias(arena, al_raw orelse raw_name) catch return null)
+        else
+            tableQualifierFromPath(raw_name, al_raw);
+        for (outer_quals.items) |pq| if (std.ascii.eqlIgnoreCase(pq, qual)) return null;
+        outer_quals.append(arena, qual) catch return null;
+        if (is_cte) {
+            cte_quals.append(arena, qual) catch return null;
+            for (derived_base.schema.cols) |dc| {
+                var col = dc;
+                col.qualifier = qual;
+                outer_cols.append(arena, col) catch return null;
+            }
         } else {
-            if (boundExprMayFault(conj, false)) return null;
-            residual = andNodes(lp, residual, copy) catch return null;
+            addMetaCols(arena, &outer_cols, provider.get(arena, raw_name) orelse return null, qual) catch
+                return null;
         }
     }
-    if (!any_pushed) return null;
-    q.u.select.where = residual;
+    const n_refs = countCteRefsInTree(arena, root, cte_name.?) orelse return null;
+    if (cte_quals.items.len == 0 or n_refs != cte_quals.items.len) return null;
+    const outer_schema: BoundSchema = .{ .rel_id = 1, .qualifier = null, .cols = outer_cols.items };
+
+    var all_conjs: std.ArrayList(*c.LpNode) = .empty;
+    for (outer_ons.items) |on_n| all_conjs.append(arena, on_n) catch return null;
+    if (os.where != null) splitNodeAnd(arena, os.where, &all_conjs) catch return null;
+
+    const PushCand = struct { node: *c.LpNode, ref_idx: usize, inner_qual: ?[]const u8 };
+    var cands: std.ArrayList(PushCand) = .empty;
+    for (all_conjs.items) |cn| {
+        const cb = bindExpr(arena, cn, outer_schema, guard) catch return null;
+        if (boundContainsWindow(cb)) return null;
+        var refs: std.ArrayList(BoundRef) = .empty;
+        collectBoundRefs(arena, cb, &refs) catch return null;
+        var target_ref: ?usize = null;
+        for (refs.items) |r| {
+            const rq = outer_cols.items[r.ordinal].qualifier.?;
+            const idx: ?usize = for (cte_quals.items, 0..) |cq, ci| {
+                if (std.ascii.eqlIgnoreCase(rq, cq)) break ci;
+            } else null;
+            if (idx == null or (target_ref != null and target_ref.? != idx.?)) {
+                target_ref = null;
+                break;
+            }
+            target_ref = idx;
+        }
+        var pushed = false;
+        if (target_ref) |ridx| {
+            const d_j: BoundSchema = .{
+                .rel_id = 1,
+                .qualifier = cte_quals.items[ridx],
+                .cols = derived_base.schema.cols,
+            };
+            if (bindExpr(arena, cn, d_j, guard) catch null) |cj| {
+                if (!boundExprMayFault(cj, false) and !predHasImplicitCast(cj, d_j) and
+                    (pushable(arena, cj, group_keys.items, in_items, true) catch return null))
+                {
+                    var irefs: std.ArrayList(BoundRef) = .empty;
+                    collectBoundRefs(arena, cj, &irefs) catch return null;
+                    var iq: ?[]const u8 = null;
+                    var multi_iq = false;
+                    for (irefs.items) |ir| {
+                        const ir_ord = in_items[ir.ordinal].expr.col_ref.ordinal;
+                        const col_q = inner_src.schema.cols[ir_ord].qualifier orelse "";
+                        if (iq == null) iq = col_q else if (!std.ascii.eqlIgnoreCase(iq.?, col_q)) multi_iq = true;
+                    }
+                    cands.append(arena, .{
+                        .node = cn,
+                        .ref_idx = ridx,
+                        .inner_qual = if (multi_iq) null else iq,
+                    }) catch return null;
+                    pushed = true;
+                }
+            }
+        }
+        if (!pushed and boundExprMayFault(cb, false)) return null;
+    }
+
+    var shared_iq: ?[]const u8 = null;
+    if (cte_quals.items.len >= 2 and inner_src.is_join) {
+        shared_iq = for (cands.items) |cand| {
+            const iq = cand.inner_qual orelse continue;
+            const ok = for (0..cte_quals.items.len) |rj| {
+                if (!for (cands.items) |c2| {
+                    if (c2.ref_idx == rj and c2.inner_qual != null and
+                        std.ascii.eqlIgnoreCase(c2.inner_qual.?, iq)) break true;
+                } else false) break false;
+            } else true;
+            if (ok) break iq;
+        } else return null;
+    } else for (0..cte_quals.items.len) |rj| {
+        if (!for (cands.items) |c2| {
+            if (c2.ref_idx == rj) break true;
+        } else false) return null;
+    }
+
+    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
+    prepareForUnparse(arena, lp, q, text_rewritten) catch return null;
+    const q_inner: *c.LpNode = q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select;
+    var combined: ?*c.LpNode = null;
+    for (0..cte_quals.items.len) |rj| {
+        const d_j: BoundSchema = .{ .rel_id = 1, .qualifier = cte_quals.items[rj], .cols = derived_base.schema.cols };
+        var sub: Substitute = .{ .lp = lp, .schema = d_j, .items = ins.result_columns };
+        var p_j: ?*c.LpNode = null;
+        for (cands.items) |cand| {
+            if (cand.ref_idx != rj) continue;
+            if (shared_iq) |siq| if (cand.inner_qual == null or
+                !std.ascii.eqlIgnoreCase(cand.inner_qual.?, siq)) continue;
+            const copy: *c.LpNode = c.lp_node_clone(lp, cand.node) orelse return null;
+            if (!sub.run(copy)) return null;
+            p_j = andNodes(lp, p_j, copy) catch return null;
+        }
+        if (combined == null) combined = p_j else {
+            const or_n: *c.LpNode = c.lp_node_alloc(lp, c.LP_EXPR_BINARY_OP) orelse return null;
+            or_n.u.binary.op = c.LP_OP_OR;
+            or_n.u.binary.left = combined;
+            or_n.u.binary.right = p_j orelse return null;
+            combined = or_n;
+        }
+    }
+    q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, combined orelse return null) catch return null;
     return .{
         .rule = .group_key_predicate_pushdown,
         .reason = "pushed_group_key_predicate_into_grouped_subquery",
@@ -5639,6 +5803,10 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
             "FROM 'a.parquet' a, 'b.parquet' b WHERE a.k_nn = b.k_nn GROUP BY a.k_nn, b.x_col) q WHERE k = 1",
         "WITH q AS (SELECT a.k_nn AS k, b.x_col AS x, avg(a.v_small) AS m FROM 'a.parquet' a " ++
             "JOIN 'b.parquet' b ON a.k_nn = b.k_nn GROUP BY a.k_nn, b.x_col) SELECT count(*) FROM q WHERE x = 1",
+        "WITH q AS (SELECT a.k_nn AS k, b.x_col AS x, avg(a.v_small) AS m FROM 'a.parquet' a " ++
+            "JOIN 'b.parquet' b ON a.k_nn = b.k_nn GROUP BY a.k_nn, b.x_col) " ++
+            "SELECT count(*) AS n, max(q1.m) AS m1, max(q2.m) AS m2 FROM q q1, q q2 " ++
+            "WHERE q1.k = q2.k AND q1.x = 1 AND q2.x = 2",
     }) |sql| {
         const d = analyze(a, sql, prov, .{});
         try T.expectEqual(RuleKind.group_key_predicate_pushdown, d.rule.?);
@@ -5690,5 +5858,14 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
             "SELECT (SELECT count(*) FROM \"q\"\"1\") FROM \"q\"\"1\" WHERE k_nn = 1",
         "WITH Q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
             "SELECT (SELECT count(*) FROM q) FROM Q WHERE k_nn = 1",
+        "WITH q AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT count(*) AS n FROM q q1, q q2 WHERE q1.k_nn = q2.k_nn AND q1.k_nn = 1",
+        "WITH q AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT count(*) AS n FROM q q1 LEFT JOIN q q2 ON q1.k_nn = q2.k_nn WHERE q1.k_nn = 1 AND q2.k_nn = 2",
+        "WITH q AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) " ++
+            "SELECT (SELECT count(*) FROM q), count(*) FROM q q1, q q2 " ++
+            "WHERE q1.k_nn = q2.k_nn AND q1.k_nn = 1 AND q2.k_nn = 2",
+        "WITH q AS (SELECT label, count(*) AS c FROM 't.parquet' GROUP BY label) " ++
+            "SELECT count(*) FROM q q1, q q2 WHERE q1.label = q2.label AND q1.label = 1 AND q2.label = 2",
     }) |sql| try T.expect(analyze(a, sql, prov, .{}).rule != .group_key_predicate_pushdown);
 }

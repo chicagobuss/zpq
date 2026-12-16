@@ -168,6 +168,8 @@ pub const QueryArgs = struct {
     columnar_sink: ?ColumnarSink = null,
     /// Optional in-memory stage capture sink (CLI staged subqueries/CTEs); null on normal output paths.
     mem_capture: ?*@import("mem_stage.zig").Capture = null,
+    /// The query that reads this stage's groups, which may take them as they finish (`group_pipe.zig`).
+    group_sink: ?scan.scan_types.GroupSink = null,
     empty_scalar: bool = false,
     quiet_diagnostics: bool = false,
     filter: ?[]const u8 = null,

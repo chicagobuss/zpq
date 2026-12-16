@@ -117,6 +117,7 @@ pub const placeChunk = encode_module.placeChunk;
 pub const AggEncode = encode_module.AggEncode;
 pub const answer_rg_rows = encode_module.answer_rg_rows;
 pub const writeAggregateRows = encode_module.writeAggregateRows;
+pub const aggLeafElem = encode_module.aggLeafElem;
 pub const AggregateFile = encode_module.AggregateFile;
 pub const bufRows = output.bufRows;
 pub const appendRows = output.appendRows;

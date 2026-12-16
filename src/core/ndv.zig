@@ -230,7 +230,7 @@ fn dictBytes(cm: schema.ColumnMetaData) ?u64 {
 }
 
 /// The most entries a stored dictionary holds, were it not compressed: 8 bytes each for INT64, 4 for the others.
-fn storedEntries(cm: schema.ColumnMetaData) ?u64 {
+pub fn storedEntries(cm: schema.ColumnMetaData) ?u64 {
     return (dictBytes(cm) orelse return null) / @as(u64, if (cm.type == .INT64) 8 else 4);
 }
 

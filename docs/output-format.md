@@ -218,7 +218,8 @@ a LIMIT top-N, whose workers may each read a row group before a cut passes over 
 (`sum(a ± b)` of two integer columns folded as two sums),
 `dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
 parts), `census_distinct` (hash-class census pruning for `COUNT(DISTINCT)`), `census_distinct_handoff` (census trial
-handed off to the pair owner), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
+handed off to the pair owner), `piped_groups` (a subquery's groups folded straight into the aggregate that reads
+them), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
 dictionary entry), and `float_plan_program`, `exact_plan_program` and `exact_tiles_program` (a computed DOUBLE,
 checked INT32/INT64, or DECIMAL argument planned from the query's program rather than flattened from its tree; the exact tiles name a tile that
 folded). A scan path appears when any row group took it. Ordered row output also records the route that

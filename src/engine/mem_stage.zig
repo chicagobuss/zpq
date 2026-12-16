@@ -32,6 +32,7 @@ const engine_projection = @import("projection.zig");
 const engine_print = @import("print.zig");
 const engine_input = @import("input.zig");
 const lane_load = @import("lane_load.zig");
+const Pipe = @import("group_pipe.zig").Pipe;
 const LaneTag = lane_load.LaneTag;
 const chunkOf = lane_load.chunkOf;
 const spawnTasks = lane_load.spawnTasks;
@@ -160,6 +161,8 @@ pub const MemTable = struct {
     owners: []*ColOwner,
     /// Arena for duped column names / schema metadata owned by this table wrapper itself.
     meta_arena: std.heap.ArenaAllocator,
+    /// The table has no rows: the query that reads it has its answer here already.
+    piped: ?*Pipe = null,
 
     fn initEmpty(gpa: std.mem.Allocator, rows: usize) !*MemTable {
         const tbl = try gpa.create(MemTable);
@@ -273,6 +276,8 @@ pub const Store = struct {
     gpa: std.mem.Allocator,
     budget: core_memory.SharedBudget,
     tables: std.StringHashMapUnmanaged(*MemTable) = .empty,
+    /// Where the stage about to run may send its groups.
+    pipe: ?*Pipe = null,
 
     pub fn init(gpa: std.mem.Allocator, max_memory: usize) Store {
         return .{
@@ -303,6 +308,26 @@ pub const Store = struct {
             };
             gop.value_ptr.* = tbl;
         }
+    }
+
+    pub fn pipeFor(self: *const Store, key: []const u8) ?*Pipe {
+        const p = self.pipe orelse return null;
+        return if (std.mem.eql(u8, p.stage, key)) p else null;
+    }
+
+    /// A table of `elems`, its rows already folded into `pipe`'s answer.
+    pub fn putPiped(self: *Store, key: []const u8, elems: []const schema.SchemaElement, pipe: *Pipe) !void {
+        const tbl = try MemTable.initEmpty(self.gpa, 0);
+        errdefer tbl.deinit();
+        tbl.piped = pipe;
+        const ma = tbl.meta_arena.allocator();
+        tbl.elems = try self.gpa.alloc(schema.SchemaElement, elems.len);
+        tbl.names = try self.gpa.alloc([]const u8, elems.len);
+        for (elems, tbl.elems, tbl.names) |from, *to, *name| {
+            to.* = try cloneSchemaElem(ma, from, null);
+            name.* = to.name;
+        }
+        try self.put(key, tbl);
     }
 
     pub fn get(self: *const Store, key: []const u8) ?*MemTable {
@@ -356,6 +381,8 @@ pub const Store = struct {
     pub fn materializeToDisk(self: *Store, io: std.Io, key: []const u8, threads: usize) !bool {
         const tbl = self.take(key) orelse return false;
         defer tbl.deinit();
+        // Its rows are gone; only the query they were folded for may read it.
+        if (tbl.piped != null) return error.PipedStage;
         try tbl.writeParquetFile(self.gpa, io, key, &self.budget, threads);
         return true;
     }
@@ -1284,7 +1311,7 @@ pub fn tryProjectToMemTable(
     return true;
 }
 
-fn isSupportedScalarAggCall(call: expr_agg.AggCall) bool {
+pub fn isSupportedScalarAggCall(call: expr_agg.AggCall) bool {
     if (call.state or call.arg2 != null) return false;
     return switch (call.func) {
         .count, .sum, .min, .max, .avg => true,
@@ -1364,6 +1391,11 @@ pub fn tryExecuteScalarAgg(
     tbl: *const MemTable,
     initial_args: engine_types.QueryArgs,
 ) !?engine_types.AggResult {
+    if (tbl.piped) |p| {
+        var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+        defer arena.deinit();
+        return try p.finishQuery(ctx, arena.allocator(), initial_args);
+    }
     if (initial_args.group_by != null) return null;
     if (initial_args.result_order.hidden.len > 0) return null;
     if (initial_args.plan_source == null) return null;

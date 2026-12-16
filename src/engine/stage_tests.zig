@@ -135,7 +135,7 @@ const Read = struct {
         };
         const gpa = std.heap.page_allocator;
         const result = switch (p) {
-            .cte => |cp| cte.run(gpa, self.rec.io, cp, job.dir, self.rec.stager()),
+            .cte => |cp| cte.run(gpa, self.rec.io, cp, job.dir, self.rec.stager(), null),
             .setop => |sp| setops.run(gpa, self.rec.io, sp, job.hint, self.rec.stager()),
         };
         result catch |err| {

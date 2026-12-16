@@ -540,6 +540,7 @@ fn executeAggregateOver(
         };
     }
     scan_args.inputs = scan_inputs;
+    scan_args.group_sink = args.group_sink;
     var probe_sink: DictProbeSink = .{ .inputs = scan_inputs, .mmaps = opened.mmaps };
     if (args.kind() == .grouped and allLocal(opened)) {
         probe_sink.cold = try arena.alloc(DictProbeSink.Cold, scan_inputs.len);
@@ -608,7 +609,31 @@ fn executeAggregateOver(
     if (joined) |j| if (fingerprint) |fp| {
         fingerprint = engine_join.replicaFingerprint(j, fp);
     };
+    if (r.piped) {
+        errdefer r.deinit(ctx.gpa);
+        try intact.check(intact.ctx);
+        return pipedResult(&r, t, probed);
+    }
     return answerAggregate(ctx, arena, args, &r, &ledger, &t, probed, intact, fingerprint);
+}
+
+/// A stage whose groups went to the query that reads them: what it read, and no answer.
+fn pipedResult(r: *const scan.MultiAggResult, t: Timings, probed: membership.Stats) AggResult {
+    return .{
+        .files_in = r.files_in,
+        .rows_in = r.rows_in,
+        .rows_scanned = r.rows_scanned,
+        .rows_matched = r.rows_matched,
+        .bytes_in = r.bytes_in,
+        .bytes_out = 0,
+        .row_groups_in = r.row_groups_in,
+        .row_groups_pruned = r.row_groups_pruned,
+        .row_groups_full_match = r.row_groups_full_match,
+        .cols_stat_pruned = r.cols_stat_pruned,
+        .membership = probed,
+        .timings = t,
+        .output = r.output,
+    };
 }
 
 /// Where an aggregate's input is checked unchanged before its answer is printed (`OpenedInputs.intact`, or a CSV

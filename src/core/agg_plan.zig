@@ -320,7 +320,7 @@ pub fn consumedColumns(
     return cols;
 }
 
-fn markFilterColumns(arena: std.mem.Allocator, f: filter_ast.Filter, cols: []bool) !void {
+pub fn markFilterColumns(arena: std.mem.Allocator, f: filter_ast.Filter, cols: []bool) !void {
     var list: std.ArrayList(usize) = .empty;
     defer list.deinit(arena);
     try f.collectColumns(&list, arena);

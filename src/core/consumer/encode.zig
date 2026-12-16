@@ -571,7 +571,8 @@ fn cloneColumnMeta(
 
 /// The schema leaf an aggregate output column is written under. An exact DECIMAL is annotated DECIMAL(p, s), both
 /// ways (logical and converted type), at the physical width `Dec.physical` gives its precision.
-fn aggLeafElem(out_col: expr_agg.OutputCol) schema.SchemaElement {
+/// The schema element an answer column is written under.
+pub fn aggLeafElem(out_col: expr_agg.OutputCol) schema.SchemaElement {
     var elem: schema.SchemaElement = .{
         .type = out_col.parquet_type,
         .type_length = out_col.type_length,

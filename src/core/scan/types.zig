@@ -11,6 +11,7 @@ const expr_agg = @import("../expr/agg.zig");
 const expr_ast = @import("../expr/ast.zig");
 const filter_ast = @import("../filter/ast.zig");
 const testing = std.testing;
+const TypedAnswer = @import("typed_answer.zig").TypedAnswer;
 
 pub const Error = error{
     NoInputs,
@@ -135,6 +136,9 @@ pub const StructuralDecline = error{
     CountRankedDistinctDeclined,
     /// A census cut of a grouped DISTINCT gives way to the pair owner.
     CensusDistinctHandoff,
+    /// What reads the groups (`GroupSink`) could not take them all, for whatever reason: the answer is built instead,
+    /// and the query that reads it reports its own error.
+    GroupSinkDeclined,
 };
 
 /// Why a scan attempt that may run again stopped. Every other error is the query's.
@@ -172,6 +176,22 @@ pub const ReadStart = struct {
     abandon: ?*const fn (ctx: *anyopaque) void = null,
     /// Planning has read every probe it will: what was probed only for planning can go back.
     planned: ?*const fn (ctx: *anyopaque) void = null,
+};
+
+/// Takes a GROUP BY's finished groups in place of an answer: each once, in any order, from several workers at a time.
+/// Any error it returns runs the scan again without it.
+pub const GroupSink = struct {
+    ctx: *anyopaque,
+    /// Whether it takes groups of these columns, and which of them it reads. Asked before anything is read.
+    takes: *const fn (ctx: *anyopaque, names: []const []const u8, types: []const GroupColType) ?[]const usize,
+    /// Starts with no groups, whatever an attempt that stopped had handed over, and draws on `ledger`.
+    begin: *const fn (ctx: *anyopaque, ledger: *expr_agg.SharedBudget, workers: usize) anyerror!void,
+    /// Some groups: the columns `takes` named, in its order. They last until this returns.
+    consume: *const fn (ctx: *anyopaque, worker: usize, groups: TypedAnswer) anyerror!void,
+    /// Every group has been handed over, and its workers have stopped.
+    finish: *const fn (ctx: *anyopaque) anyerror!void,
+    /// Drops what it holds and gives back what it drew.
+    reset: *const fn (ctx: *anyopaque) void,
 };
 
 pub const DirectFoldMode = enum { off, force, auto, last_resort };
@@ -280,6 +300,8 @@ pub const MultiAggArgs = struct {
     /// Adaptive direct hash-group fold over decoded batches (`.auto` default at planner entry, `.force` for testing,
     /// `.off` to keep incumbent routes). Controlled by `ZPQ_DIRECT_HASH_FOLD`.
     direct_hash_fold: DirectFoldMode = .auto,
+    /// Reads the groups instead of the caller, where the direct fold runs (`MultiAggResult.piped`).
+    group_sink: ?GroupSink = null,
     /// Give every integer SUM lane of the direct fold i128, whatever the footers say (`error.LaneOverflow`).
     direct_fold_wide: bool = false,
     /// Run the direct fold on one worker (`FastPath.direct_fold_serial`).
@@ -388,6 +410,7 @@ pub const RetryOptions = struct {
     decode_limit: ?usize,
     shared_strings: bool,
     direct_hash_fold: DirectFoldMode,
+    group_sink: ?GroupSink,
     direct_fold_wide: bool,
     direct_fold_serial: bool,
     estimate_serial: bool,

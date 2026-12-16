@@ -65,6 +65,8 @@ pub const MultiAggResult = struct {
     timings: Timings,
     /// The answer. A caller keeping it takes it and leaves `state` to `ScanState.deinit`.
     output: AggOutput,
+    /// `MultiAggArgs.group_sink` took the groups: `output` is empty, and is not the answer.
+    piped: bool = false,
     /// The shared-partition GROUP BY executor ran. False when the query kept the per-worker tables.
     part_agg: bool = false,
     /// Grouped count(DISTINCT) was answered through pairs (`foldDistinctPairs`).

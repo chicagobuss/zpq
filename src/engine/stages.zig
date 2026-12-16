@@ -601,7 +601,8 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         defer req.host.set_cte_dir(req.host.ctx, null);
         req.host.set_mem_store(req.host.ctx, store_ptr);
         defer req.host.set_mem_store(req.host.ctx, req.mem_store);
-        try cte.run(req.gpa, req.io, plan, dir, mem_stager);
+        const pipe = if (engine_env.envDisables(req.env, "ZPQ_GROUP_PIPE")) null else req.admit;
+        try cte.run(req.gpa, req.io, plan, dir, mem_stager, pipe);
         return .{ .handled = true, .query = clean };
     }
 

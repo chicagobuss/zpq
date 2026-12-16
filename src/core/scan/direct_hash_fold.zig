@@ -15,6 +15,8 @@
 //!     key, or an integer the footers bound to fewer than `agg_coded.max_int_range` values;
 //!   - but a dictionary with more than one entry in `rows_per_entry` rows codes nothing, and its
 //!     query is the fold's;
+//!   - and where a `GroupSink` takes the groups, a coded number key whose run would still hash
+//!     `piped_hashed_tenths` of the rows is the fold's too (`KeyCoding.hashed`): it builds no answer;
 //!   - a bare LIMIT's first keys, and a scalar query: their own routes;
 //!   - a count cut with two or more aggregates beside the count, and no filter: the sketch finds the
 //!     winners and computes the payload for those groups alone;
@@ -57,6 +59,7 @@ const join_lookup = @import("../join/lookup.zig");
 const spawn_util = @import("../spawn.zig");
 const SelectedBatch = @import("../selected_batch.zig").SelectedBatch;
 const types = @import("types.zig");
+const TypedAnswer = @import("typed_answer.zig").TypedAnswer;
 const MultiAggArgs = types.MultiAggArgs;
 const WorkItem = types.WorkItem;
 const BoundOutputColumn = types.BoundOutputColumn;
@@ -2748,6 +2751,7 @@ fn runPhase2(
     ledger: *core_memory.SharedBudget,
     requested_workers: usize,
     can_leave: bool,
+    sink: ?Drain,
 ) !Phase2 {
     const w_states = workers.states;
     var flushes: u64 = 0;
@@ -2791,6 +2795,8 @@ fn runPhase2(
         child_alloc: std.mem.Allocator,
         fold_budget: *const core_memory.SharedBudget,
         peak: usize = 0,
+        worker: usize,
+        sink: ?Drain,
         /// Without a LIMIT, each partition's groups at their exact size: the bytes held, and so the budget that
         /// refuses them, do not depend on how many tasks merge (one grown list per task would).
         groups: [][]S.Entry,
@@ -2823,7 +2829,9 @@ fn runPhase2(
                 if (len > 0) hint_groups = @max(hint_groups, len);
                 try declineOverflow(S, entries[0..len]);
                 const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
-                if (t.heap.layout.keep_limit == null) {
+                if (t.sink) |to| {
+                    try to.groups(S, a, t.worker, t.heap.layout, t.heap.outputs, kept);
+                } else if (t.heap.layout.keep_limit == null) {
                     t.groups[pid] = try a.dupe(S.Entry, kept);
                 } else for (kept) |item| try t.heap.offer(a, item);
                 t.peak = @max(t.peak, t.fold_budget.used.load(.monotonic));
@@ -2836,7 +2844,10 @@ fn runPhase2(
     @memset(part_groups, &.{});
     defer for (part_groups) |g| ca.free(g);
     const tasks = try scratch.alloc(Task, merge_workers);
-    for (tasks) |*t| t.* = .{
+    if (sink) |s| s.to.begin(s.to.ctx, ledger, merge_workers) catch return error.GroupSinkDeclined;
+    for (tasks, 0..) |*t, i| t.* = .{
+        .worker = i,
+        .sink = sink,
         .heap = heap_init,
         .having = args.result_order.having,
         .groups = part_groups,
@@ -2854,6 +2865,20 @@ fn runPhase2(
     for (tasks) |t| if (t.err) |e| return e;
     var phase2_peak: usize = fold_budget.used.load(.monotonic);
     for (tasks) |t| phase2_peak = @max(phase2_peak, t.peak);
+
+    if (sink != null) {
+        for (tasks) |*t| t.deinit();
+        workers.deinit();
+        return .{
+            .slots = &.{},
+            .accs = &.{},
+            .key_bytes = &.{},
+            .flushes = flushes,
+            .entries = flushed_entries,
+            .merge_workers = merge_workers,
+            .peak = phase2_peak,
+        };
+    }
 
     // Release Phase 1 partial slabs before materializing the merged output buffers, unless they hold spilled keys
     // or an exiting LIMIT process leaves them to exit cleanup.
@@ -2931,6 +2956,48 @@ fn runPhase2(
     if (!can_leave) workers.deinit();
     return out;
 }
+
+/// Hands a partition's groups to a `GroupSink` as they finish.
+const Drain = struct {
+    to: types.GroupSink,
+    /// The columns the sink reads, and their types.
+    reads: []const usize,
+    types: []const GroupColType,
+
+    /// Whether `args.group_sink` takes the groups of `outputs`, all of them.
+    fn init(scratch: Allocator, args: MultiAggArgs, layout: *const Layout, outputs: []const BoundOutputColumn, cols: []const GroupColType) !?Drain {
+        const to = args.group_sink orelse return null;
+        if (layout.keep_limit != null or !types.allRescannable(args.inputs)) return null;
+        const names = try scratch.alloc([]const u8, outputs.len);
+        for (outputs, names) |out, *name| name.* = out.name;
+        const reads = to.takes(to.ctx, names, cols) orelse return null;
+        const read_types = try scratch.alloc(GroupColType, reads.len);
+        for (reads, read_types) |ci, *ty| ty.* = cols[ci];
+        return .{ .to = to, .reads = reads, .types = read_types };
+    }
+
+    fn groups(d: Drain, comptime S: type, a: Allocator, worker: usize, layout: *const Layout, outputs: []const BoundOutputColumn, entries: []const S.Entry) !void {
+        d.put(S, a, worker, layout, outputs, entries) catch return error.GroupSinkDeclined;
+    }
+
+    fn put(d: Drain, comptime S: type, a: Allocator, worker: usize, layout: *const Layout, outputs: []const BoundOutputColumn, entries: []const S.Entry) !void {
+        if (entries.len == 0) return;
+        if (d.reads.len == 0) return d.to.consume(d.to.ctx, worker, .{ .rows = entries.len, .columns = &.{} });
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        var lo: usize = 0;
+        while (lo < entries.len) : (lo += types.row_block) {
+            _ = arena.reset(.retain_capacity);
+            const part = entries[lo..@min(entries.len, lo + types.row_block)];
+            var answer: TypedAnswer = undefined;
+            try TypedAnswer.init(arena.allocator(), d.types, part.len, &answer, 1);
+            for (answer.columns, d.types, d.reads) |*col, ty, ci| for (part, 0..) |*e, i|
+                try TypedAnswer.put(col, ty, i, S.orderValue(layout, outputs, e, ci));
+            try answer.seal(d.types);
+            try d.to.consume(d.to.ctx, worker, answer);
+        }
+    }
+};
 
 /// The fold adds DOUBLEs in its own order, so where finite values overflow a sum it stops, before HAVING or a LIMIT
 /// reads one, and the query runs again on the hash route.
@@ -3022,6 +3089,7 @@ pub fn run(
     var answer_charge: usize = 0;
 
     var left_fold = false;
+    var piped = false;
     // Whatever ends it, a fold gives back all it drew, unless it leaves its tables for process exit with its answer.
     defer if (!left_fold) {
         std.debug.assert(fold_budget.used.load(.monotonic) == 0);
@@ -3046,8 +3114,11 @@ pub fn run(
         timings,
         &answer_charge,
         &left_fold,
+        &piped,
     ) catch |e| {
         const why = charged.refusal(e);
+        // With a sink beside it the fold held more than it does alone.
+        if (why == error.ExceededMemoryBudget and piped) return error.GroupSinkDeclined;
         if (why == error.ExceededMemoryBudget) if (args.taken) |taken| {
             // Any direct fold that overruns on several workers tries one worker, which every -j runs alike, before
             // giving up to the incumbent, so the answering budget never drifts with `-j` (and DOUBLE keeps its
@@ -3090,6 +3161,7 @@ fn runCharged(
     timings: Timings,
     answer_charge_out: *usize,
     left_fold_out: *bool,
+    piped: *bool,
 ) !?MultiAggResult {
     left_fold_out.* = false;
     const ca = charged.allocator();
@@ -3109,6 +3181,13 @@ fn runCharged(
     const serial = args.direct_fold_serial or args.estimate_serial;
     const workers = if (serial) 1 else @max(1, @min(requested_workers, work.len));
     if (@import("builtin").is_test) test_last_workers.store(workers, .monotonic);
+
+    const key_types = try scratch.alloc(KeyType, keys.len);
+    for (keys, key_types) |key_expr, *kt| kt.* = keyTypeFromExpr(key_expr);
+    const col_types_tmp = try scan_binding.groupColTypes(scratch, outputs, keys, calls, agg_sources, &metas[0]);
+    const sink = try Drain.init(scratch, args, &layout, outputs, col_types_tmp);
+    piped.* = sink != null;
+    errdefer if (sink) |s| s.to.reset(s.to.ctx);
 
     const item_bases = try scratch.alloc(u64, work.len);
     var pos_cursor: u64 = 0;
@@ -3177,6 +3256,7 @@ fn runCharged(
             // Phase 2 merges on the workers Phase 1 ran on when serial, so one worker decides the whole run.
             if (serial) 1 else requested_workers,
             can_leave,
+            sink,
         ),
     };
     defer ca.free(merged.slots);
@@ -3190,23 +3270,7 @@ fn runCharged(
     const accs = merged.accs;
     const t2 = nowMonoNs();
 
-    const key_types = try scratch.alloc(KeyType, keys.len);
-    for (keys, key_types) |key_expr, *kt| kt.* = keyTypeFromExpr(key_expr);
-    const col_types_tmp = try scratch.alloc(GroupColType, outputs.len);
-    for (outputs, col_types_tmp) |out, *ct| ct.* = switch (out.source) {
-        .key => |k_idx| .{
-            .nullable = true,
-            .lane = switch (key_types[k_idx]) {
-                .i64, .u64 => .i64,
-                .f64 => .f64,
-                .string => .string,
-                .dec => .dec,
-            },
-            .dec = if (key_types[k_idx] == .dec) key_types[k_idx].dec else null,
-            .source = leafSchemaElem(&metas[0], keys[k_idx].col_ref.col_idx),
-        },
-        .agg => |a_idx| GroupColType.ofAgg(calls[a_idx], agg_sources[a_idx]),
-    };
+    if (sink) |s| s.to.finish(s.to.ctx) catch return error.GroupSinkDeclined;
 
     var row_src: RowSource = .{
         .slots = kept_slots,
@@ -3259,7 +3323,9 @@ fn runCharged(
         return error.ExceededMemoryBudget;
     };
 
-    if (typed) {
+    if (sink != null) {
+        // The sink holds the groups.
+    } else if (typed) {
         output.typed = .{ .rows = 0, .columns = &.{} };
         try buildGroupColumns(gpa, &output.typed.?, row_src, col_types_tmp, workers);
     } else {
@@ -3308,6 +3374,7 @@ fn runCharged(
         .membership = membership_stats,
         .timings = result_timings,
         .output = output,
+        .piped = sink != null,
         .part_agg = true,
         .state = .{
             .accumulators = &.{},
@@ -3574,6 +3641,10 @@ const KeyCoding = struct {
     entries: ?u64 = null,
     /// Every key is a small integer range.
     ranged: bool = false,
+    /// What a run by codes hashes, in rows: each row of a row group where some key has no dictionary, and 2/5 for each
+    /// dictionary entry of the others (of several keys, the widest one's, which the groups are at least). The footers'
+    /// dictionary sizes count entries low where they are compressed.
+    hashed: u64 = 0,
 };
 
 /// Whether the footers bound an integer key to fewer values than `agg_coded.max_int_range`.
@@ -3603,7 +3674,9 @@ fn footerKeyCoding(
     for (work) |item| {
         const rg = &metas[item.file].row_groups.items[item.rg];
         if (rg.num_rows <= 0) continue;
+        const rg_rows: u64 = @intCast(rg.num_rows);
         var all_coded = true;
+        var widest: u64 = 0;
         for (keys, ranged) |key, r| {
             if (r) continue;
             const ci = key.col_ref.col_idx;
@@ -3614,12 +3687,22 @@ fn footerKeyCoding(
                 break;
             }
             if (likely) |n| likely = if (ndv.likelyEntries(&cm.?)) |e| n +| e else null;
+            widest = @max(widest, ndv.storedEntries(cm.?) orelse 0);
         }
-        if (all_coded) out.rows +|= @intCast(rg.num_rows);
+        if (all_coded) out.rows +|= rg_rows;
+        // An entry counts 2/5 of a row: fitted to measurements, see `piped_hashed_tenths`.
+        out.hashed +|= if (all_coded) @min(widest, rg_rows) * 2 / 5 else rg_rows;
     }
     out.entries = proven_entries orelse likely;
+    if (out.entries) |n| out.hashed = n;
     return out;
 }
+
+/// The share of the rows a run by codes still hashes (`KeyCoding.hashed`), in tenths, from which the fold beats it where
+/// a `GroupSink` takes the groups. This and the 2/5 are fitted to measurements, not derived: 2M to 100M rows with 20,000
+/// groups and more, up to 30% of the rows plain, on 1, 4 and 16 workers. The bound is where one worker stops losing;
+/// several already win well below it.
+const piped_hashed_tenths = 3;
 
 /// Whether a join publishes a coded dictionary for any of the keys.
 fn joinKeyCoded(arena: std.mem.Allocator, plan: *const agg_plan.Plan, keys: []const expr_ast.Expr) !bool {
@@ -3903,6 +3986,23 @@ fn peakFits(est: LivePeakEstimate, avail: u64, incumbent_state: ?u64) bool {
     return est.peak +| est.peak / 64 <= avail and est.peak < incumbent_peak;
 }
 
+/// Whether `args.group_sink` takes the groups of this query.
+fn sinkTakes(
+    arena: std.mem.Allocator,
+    args: MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    layout: *const Layout,
+    calls: []const expr_agg.AggCall,
+    agg_sources: []const ?schema.SchemaElement,
+    keys: []const expr_ast.Expr,
+    outputs_opt: ?[]const BoundOutputColumn,
+) !bool {
+    if (args.group_sink == null) return false;
+    const outputs = outputs_opt orelse return false;
+    const cols = try scan_binding.groupColTypes(arena, outputs, keys, calls, agg_sources, &metas[0]);
+    return try Drain.init(arena, args, layout, outputs, cols) != null;
+}
+
 /// Auto route choice: the fold takes a query exactly when the plan without it is the generic hash route
 /// (`Incumbent`), and the ledger funds its live peak. The incumbent comes from the plan and the footers, so the choice
 /// reads no cache size and no worker count; only the headroom check does, where the budget is the limit.
@@ -3915,6 +4015,7 @@ pub fn selectForAuto(
     scan_plan: ScanPlan,
     work: []const WorkItem,
     calls: []const expr_agg.AggCall,
+    agg_sources: []const ?schema.SchemaElement,
     keys_opt: ?[]const expr_ast.Expr,
     outputs_opt: ?[]const BoundOutputColumn,
     ndv_stat: ?ndv.Stat,
@@ -3956,7 +4057,12 @@ pub fn selectForAuto(
     // plan makes of it.
     const codes_nothing = !coding.ranged and if (coding.entries) |n| n *| rows_per_entry > layout.rows else false;
     const coded = dec.join_coded_key or coding.ranged or (coding.rows > 0 and !codes_nothing);
-    var incumbent = classifyIncumbent(scan_plan, dense_active, coded, cutSparesPayload(calls, args.filtered()));
+    // A DOUBLE sum keeps the route whose digits it has without a sink.
+    const to_sink = coded and !dense_active and !dec.join_coded_key and !coding.ranged and layout.keys != .str and
+        !dec.is_f64 and coding.hashed *| 10 >= layout.rows *| piped_hashed_tenths and
+        try sinkTakes(arena, args, metas, &layout, calls, agg_sources, keys_opt.?, outputs_opt);
+    const spares = cutSparesPayload(calls, args.filtered());
+    var incumbent = classifyIncumbent(scan_plan, dense_active, coded and !to_sink, spares);
     if (incumbent == .hash_group_by and est_sel *| rows_per_entry < layout.rows) incumbent = .few_rows;
     dec.incumbent = incumbent;
     if (incumbent != .hash_group_by) {
@@ -3964,6 +4070,8 @@ pub fn selectForAuto(
         return dec;
     }
 
+    // Short of memory, a query that is the fold's only for its sink runs as it does without one, reruns included.
+    const unfunded: plan_types.FoldDecline = if (to_sink) .incumbent_kept else .insufficient_headroom;
     const str_key = layout.keys == .str;
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
@@ -3979,7 +4087,7 @@ pub fn selectForAuto(
     const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
     dec.est_live_peak = min_peak.peak;
     if (!peakFits(min_peak, avail, incumbent_state)) {
-        dec.reason = .insufficient_headroom;
+        dec.reason = unfunded;
         return dec;
     }
 
@@ -4003,11 +4111,11 @@ pub fn selectForAuto(
     const stats = switch (try sampleFirstRg(gpa, ledger, args, metas, plan, work, keys_opt.?, &layout)) {
         .ok => |s| s,
         .budget => {
-            dec.reason = .sample_budget;
+            dec.reason = if (to_sink) .incumbent_kept else .sample_budget;
             return dec;
         },
         .unknown => {
-            dec.reason = .sample_unknown;
+            dec.reason = if (to_sink) .incumbent_kept else .sample_unknown;
             return dec;
         },
     };
@@ -4024,7 +4132,7 @@ pub fn selectForAuto(
     });
     dec.est_live_peak = est_peak.peak;
     if (!peakFits(est_peak, avail, incumbent_state)) {
-        dec.reason = .insufficient_headroom;
+        dec.reason = unfunded;
         return dec;
     }
 
@@ -4704,7 +4812,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
             args.filter = c.filter;
             var routed = sp;
             routed.dispatch.strategy = c.strategy;
-            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, if (c.wide) wide_calls else calls, keys, &outputs, stat, c.share, c.dense, 4);
+            const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, if (c.wide) wide_calls else calls, &.{}, keys, &outputs, stat, c.share, c.dense, 4);
             try testing.expectEqual(c.reason, dec.reason);
             try testing.expectEqual(c.reason == .generic_hash, dec.use_direct);
             // Sampling draws on the ledger and gives every byte back.
@@ -4724,12 +4832,12 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     var args = sel_args;
     args.max_memory = 1 << 30;
     args.ledger = &probe;
-    const probe_worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
+    const probe_worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
     const tight_limit: usize = @intCast(probe_worst / 3 * 4);
     var tight_probe: core_memory.SharedBudget = .{ .limit = tight_limit };
     args.max_memory = tight_limit;
     args.ledger = &tight_probe;
-    const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
+    const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
     const worst_layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
     const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
     const worst_table = worst -| worst_est.answer;
@@ -4747,7 +4855,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         var with_incumbent = sp;
         with_incumbent.group_bytes = c.incumbent;
         with_incumbent.dispatch.strategy = c.strategy;
-        const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, with_incumbent, work, calls, keys, &outputs, unknown_stat, 1.0, false, 4);
+        const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, with_incumbent, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, 4);
         try testing.expectEqual(c.reason, dec.reason);
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     }
@@ -7430,7 +7538,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
                 .ledger = &sel_budget,
                 .result_order = .{ .keys = &order_keys, .limit = 20 },
             };
-            const dec = try selectForAuto(gpa, a, auto_args, &.{meta}, &plan, sp, work, calls, keys, &outputs, unknown_stat, 1.0, false, jobs);
+            const dec = try selectForAuto(gpa, a, auto_args, &.{meta}, &plan, sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, jobs);
             const layout = (try admit(a, auto_args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
             const decode = decodeBytes(&.{meta}, work);
             const unsampled_serial = estimateLivePeakBytes(&layout, &outputs, auto_args, total_rows, total_rows, false, 1.0, 1, 1, work.len, decode, .{}).peak;

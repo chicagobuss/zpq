@@ -1205,6 +1205,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         .writer = .{ .fd = if (fmt != .arrow or to_stdout) std.Io.File.stdout().handle else publication.fd orelse return error.BadOutputUrl },
     };
     errdefer if (fmt == .arrow and to_stdout) ipc.abort();
+    const group_pipe = if (options.mem_store) |s| if (options.mem_capture_key) |key| s.pipeFor(key) else null else null;
     const query_args: engine.QueryArgs = .{
         .columnar_sink = if (fmt == .arrow) ipc.sink() else null,
         .inputs = inputs,
@@ -1222,6 +1223,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
             .fd = if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd orelse return error.BadOutputUrl,
         } else null,
         .quiet_diagnostics = machine_diagnostics,
+        .group_sink = if (group_pipe) |p| p.sink(result_order) else null,
         .empty_scalar = group_by == null and (limit == 0 or result_order.offset > 0),
         .filter = filter,
         .columns = if (columns_csv) |csv| try splitCsv(arena, csv) else null,
@@ -1278,6 +1280,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         if (!handled_mem) {
             var result = try engine.runQuery(ctx, query_args);
             defer result.deinit(gpa);
+            // The query that reads this stage took its groups: there is no file to publish.
+            if (group_pipe) |p| if (p.answer != null) return;
             const ar = result.aggregate;
             const answer = ar.output;
             rows = if (query_args.empty_scalar) 0 else answer.rowCount();

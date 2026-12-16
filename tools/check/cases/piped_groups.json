@@ -1,0 +1,54 @@
+{
+  "fixtures": [
+    {"name": "pg", "copy": "COPY (SELECT (i * 7919 % 40000)::BIGINT * 1000003 AS k, CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 31 % 30000)::INTEGER * 1009 END AS kn, 18446744073709551615::UBIGINT - (i * 17 % 25000)::UBIGINT * 1013 AS ku, ((i * 7 % 35000)::DECIMAL(12,2) + 0.25)::DECIMAL(12,2) AS kd, (DATE '1960-01-01' + (i * 3 % 20000)::INTEGER) AS kt, 'key ' || (i * 11 % 30000) AS ks, CASE WHEN i % 10 = 3 THEN NULL ELSE (i * 101 % 1999 - 700)::BIGINT END AS v, (i % 977 / 4.0)::DECIMAL(10,2) AS dc, i / 8.0::DOUBLE AS d FROM range(80000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 10240, DICTIONARY_SIZE_LIMIT 1)"},
+    {"name": "pg_part", "copy": "COPY (SELECT CASE WHEN i < 7 * 4096 THEN i ELSE i % 64 END * 1000003 AS k, i % 1000 AS v FROM range(81920) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096, DICTIONARY_SIZE_LIMIT 1000)"},
+    {"name": "pg_coded", "copy": "COPY (SELECT CASE WHEN i < 5 * 4096 THEN i ELSE i % 64 END * 1000003 AS k, i % 1000 AS v FROM range(81920) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096, DICTIONARY_SIZE_LIMIT 1000)"},
+    {"name": "pg_big", "copy": "COPY (SELECT i % 20000 * 1000003 AS k, CASE WHEN i % 20000 = 777 THEN 4611686018427387904 ELSE i % 7 END AS v, CASE WHEN i = 777 THEN 4611686018427387904 ELSE i % 7 END AS w FROM range(60000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 10240, DICTIONARY_SIZE_LIMIT 1)"}
+  ],
+  "axes": {
+    "piped": [{"jobs": 4, "took": ["piped_groups"]}, {"jobs": 1, "took": ["piped_groups"]}, {"jobs": 16, "took": ["piped_groups"]}, {"jobs": 4, "force": {"ZPQ_GROUP_PIPE": "0"}}, {"jobs": 16, "max_memory": "6MB"}],
+    "plain": [{"jobs": 4}, {"jobs": 1}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_GROUP_PIPE": "0"}}]
+  },
+  "matrices": [{
+    "vars": {
+      "key": {
+        "bigint": {"K": "k", "A": "k"},
+        "null-int": {"K": "kn", "A": "kn"},
+        "ubigint": {"K": "ku", "A": "ku"},
+        "decimal": {"K": "kd", "A": "kd"},
+        "date": {"K": "kt", "A": "kt"},
+        "two": {"K": "k, kt", "A": "k"}
+      },
+      "q": {
+        "count": {"O": "count(*) AS n", "I": "count(*) AS c", "W": "", "H": ""},
+        "read": {"O": "count(*) AS n, sum(c) AS t, max(c) AS m, min(x) AS lo, count(x) AS cx, avg(x) AS a", "I": "count(*) AS c, sum(v) AS x", "W": "", "H": ""},
+        "decimal": {"O": "sum(x) AS t, min(x) AS lo, max(c) AS m", "I": "sum(dc) AS x, max(v) AS c", "W": "", "H": ""},
+        "where": {"O": "count(*) AS n, sum(x) AS t, sum(c + 1) FILTER (WHERE x < 500) AS f", "I": "count(*) AS c, sum(v) AS x", "W": " WHERE c > 1 AND x > -100", "H": ""},
+        "none": {"O": "count(*) AS n, sum(x) AS t", "I": "count(*) AS c, sum(v) AS x", "W": " WHERE c < 0", "H": ""},
+        "having": {"O": "count(*) AS n, sum(x) AS t", "I": "count(*) AS c, sum(v) AS x", "W": "", "H": " HAVING count(*) > 2"},
+        "key": {"O": "count(${A}) AS n, count(*) AS m", "I": "max(v) AS x", "W": " WHERE ${A} IS NULL OR x IS NOT NULL", "H": ""}
+      }
+    },
+    "case": {"id": "piped-groups:${key}:${q}", "fixture": "pg", "axes": "piped", "cli": ["query", "--query", "SELECT ${O} FROM (SELECT ${K}, ${I} FROM '{path}' GROUP BY ${K}${H}) t${W}", "--summary=json"], "oracle": {"compare": "ordered", "sql": "SELECT ${O} FROM (SELECT ${K}, ${I} FROM '{path}' GROUP BY ${K}${H}) t${W}"}}
+  }],
+  "cases": [
+    {"id": "piped-groups:cte", "fixture": "pg", "cli": ["query", "--query", "WITH t AS (SELECT k, count(*) AS c FROM '{path}' GROUP BY k) SELECT count(*) AS n, max(c) AS m FROM t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "WITH t AS (SELECT k, count(*) AS c FROM '{path}' GROUP BY k) SELECT count(*) AS n, max(c) AS m FROM t"}},
+    {"id": "piped-groups:chain", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) AS n, sum(c) AS t FROM (SELECT k, count(*) AS c FROM (SELECT k, v FROM '{path}' WHERE v > 0) s GROUP BY k) t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(c) AS t FROM (SELECT k, count(*) AS c FROM (SELECT k, v FROM '{path}' WHERE v > 0) s GROUP BY k) t"}},
+    {"id": "piped-groups:string-key", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) AS n, min(ks) AS lo, max(ks) AS hi, sum(c) AS t FROM (SELECT ks, count(*) AS c FROM '{path}' GROUP BY ks) t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, min(ks) AS lo, max(ks) AS hi, sum(c) AS t FROM (SELECT ks, count(*) AS c FROM '{path}' GROUP BY ks) t"}},
+    {"id": "piped-groups:double-sum", "fixture": "pg", "cli": ["query", "--query", "SELECT count(x) AS n, min(k) AS lo FROM (SELECT k, sum(d) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(x) AS n, min(k) AS lo FROM (SELECT k, sum(d) AS x FROM '{path}' GROUP BY k) t"}},
+    {"id": "piped-groups:filter", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) AS n, sum(x) AS t FROM (SELECT k, sum(v) AS x FROM '{path}' WHERE v > -300 GROUP BY k) t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(x) AS t FROM (SELECT k, sum(v) AS x FROM '{path}' WHERE v > -300 GROUP BY k) t"}},
+    {"id": "piped-groups:order-by", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) AS n, sum(x) AS t FROM (SELECT k, sum(v) AS x FROM '{path}' GROUP BY k ORDER BY x) t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(x) AS t FROM (SELECT k, sum(v) AS x FROM '{path}' GROUP BY k ORDER BY x) t"}},
+    {"id": "piped-groups:part-coded", "fixture": "pg_part", "cli": ["query", "--query", "SELECT count(*) AS n, sum(c) AS t, max(x) AS m FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(c) AS t, max(x) AS m FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t"}},
+    {"id": "piped-groups:outer-limit-0", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) AS n FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t LIMIT 0", "--summary=json"], "axes": "piped", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t LIMIT 0"}},
+    {"id": "piped-groups:coded", "fixture": "pg_coded", "cli": ["query", "--query", "SELECT count(*) AS n, sum(c) AS t, max(x) AS m FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(c) AS t, max(x) AS m FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:inner-limit", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) AS n, sum(c) AS t FROM (SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY c DESC, k LIMIT 500) t", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(c) AS t FROM (SELECT k, count(*) AS c FROM '{path}' GROUP BY k ORDER BY c DESC, k LIMIT 500) t", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:double-read", "fixture": "pg", "cli": ["query", "--query", "SELECT round(sum(x), 3) AS t FROM (SELECT k, sum(d) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "SELECT round(sum(x), 3) AS t FROM (SELECT k, sum(d) AS x FROM '{path}' GROUP BY k) t", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:distinct", "fixture": "pg", "cli": ["query", "--query", "SELECT count(DISTINCT c) AS n FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "SELECT count(DISTINCT c) AS n FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:outer-group", "fixture": "pg", "cli": ["query", "--query", "SELECT c, count(*) AS n FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t GROUP BY c ORDER BY c", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "SELECT c, count(*) AS n FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t GROUP BY c ORDER BY c", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:computed", "fixture": "pg", "cli": ["query", "--query", "SELECT count(*) * 2 AS n, sum(c) - 1 AS t FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "SELECT count(*) * 2 AS n, sum(c) - 1 AS t FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:read-twice", "fixture": "pg", "cli": ["query", "--query", "WITH t AS (SELECT k, count(*) AS c FROM '{path}' GROUP BY k) SELECT count(*) AS n FROM t a JOIN t b ON a.k = b.k", "--summary=json"], "axes": "plain", "oracle": {"compare": "ordered", "sql": "WITH t AS (SELECT k, count(*) AS c FROM '{path}' GROUP BY k) SELECT count(*) AS n FROM t a JOIN t b ON a.k = b.k", "avoided": ["piped_groups"]}},
+    {"id": "piped-groups:outer-overflow", "fixture": "pg_big", "cli": ["query", "--query", "SELECT sum(x * 3) AS t FROM (SELECT k, sum(w) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "refuse": {"error": "IntegerOverflowMul", "no_output": true}},
+    {"id": "piped-groups:inner-overflow", "fixture": "pg_big", "cli": ["query", "--query", "SELECT count(*) AS n, max(x) AS m FROM (SELECT k, sum(v) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "refuse": {"error": "AggIntTooWide", "no_output": true}},
+    {"id": "piped-groups:outer-column", "fixture": "pg", "cli": ["query", "--query", "SELECT sum(nope) AS t FROM (SELECT k, count(*) AS c, sum(v) AS x FROM '{path}' GROUP BY k) t", "--summary=json"], "axes": "plain", "refuse": {"error": "UnknownColumn", "no_output": true}}
+  ]
+}

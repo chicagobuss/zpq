@@ -27,11 +27,20 @@ eight, whose survivors the incumbent groups alone. The rule reads only the plan 
 footers. The memory check after it prices the fold for the workers that will
 run and the host's L2, so close to the memory limit the route can differ with `-j` or the machine, and the answer does
 not. A DOUBLE or FLOAT sum or average is priced on one worker and a fixed cache size, so its route and digits are the
-same at every `-j`. `0`/`off` disables the fold and keeps those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
+same at every `-j`. Where the query that reads a subquery takes its groups (`ZPQ_GROUP_PIPE`), the fold also takes
+number keys that `coded_group_by` would keep, when the footers show that a run by codes would still hash at least
+three rows in ten, a dictionary entry counting as 2/5 of one, unless a DOUBLE or FLOAT is summed. `0`/`off` disables the fold and keeps those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
 routes use Neumaier compensated binary64 summation, carrying the compensation term through partial merges and
 finalization. Grouped DOUBLE SUM and AVG are the same at every `-j`. Their last digits can differ with the memory
 setting or the execution route, which add in different orders; where large values nearly cancel, more than the last
 digits can differ. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes.
+
+`ZPQ_GROUP_PIPE=0` turns off the folding of a subquery's groups straight into the aggregate that reads them
+(`piped_groups` in `paths`): `SELECT count(*), max(c) FROM (SELECT k, count(*) AS c FROM t GROUP BY k)`. It applies
+where the subquery or the last CTE runs on the direct fold and keeps all its groups, and the query over it has no GROUP
+BY, join, ORDER BY over hidden terms, or aggregate whose value depends on the order of its rows (DOUBLE `SUM`, `AVG`,
+`MIN` and `MAX`, `COUNT(DISTINCT)`). Anything that stops it, a memory limit included, runs the query as it does with the
+pipe off.
 
 The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
 its overrides are in the catalog too.

@@ -21,6 +21,7 @@ const MultiAggArgs = scan_types.MultiAggArgs;
 const RetryOptions = scan_types.RetryOptions;
 const StopReason = scan_types.StopReason;
 const StructuralDecline = scan_types.StructuralDecline;
+const TypedAnswer = @import("typed_answer.zig").TypedAnswer;
 const WorkItem = scan_types.WorkItem;
 const Worker = @import("worker_contracts.zig").Worker;
 const firstWorkerFailure = @import("worker.zig").firstWorkerFailure;
@@ -369,10 +370,35 @@ test "the reason of an attempt is a decline whichever worker met it, and never h
     try testing.expectEqual(error.UnexpectedPage, firstWorkerFailure(&workers, null).?.err);
 }
 
+/// A `GroupSink` that no scan here reaches.
+const Unused = struct {
+    fn takes(_: *anyopaque, _: []const []const u8, _: []const scan_types.GroupColType) ?[]const usize {
+        return null;
+    }
+    fn begin(_: *anyopaque, _: *expr_agg.SharedBudget, _: usize) anyerror!void {}
+    fn consume(_: *anyopaque, _: usize, _: TypedAnswer) anyerror!void {}
+    fn finish(_: *anyopaque) anyerror!void {}
+    fn reset(_: *anyopaque) void {}
+};
+
 test "every structural decline is a stop reason, and no route after one is the owner or a refusal" {
     try testing.expectEqual(StopReason.memory, StopReason.of(error.ExceededMemoryBudget).?);
     try testing.expectEqual(null, StopReason.of(error.OutOfMemory));
-    const args: MultiAggArgs = .{ .inputs = &.{}, .aggregate = "count(*)", .parallelism = 8, .sketch_topk = .{} };
+    var nothing: u8 = 0;
+    const args: MultiAggArgs = .{
+        .inputs = &.{},
+        .aggregate = "count(*)",
+        .parallelism = 8,
+        .sketch_topk = .{},
+        .group_sink = .{
+            .ctx = &nothing,
+            .takes = Unused.takes,
+            .begin = Unused.begin,
+            .consume = Unused.consume,
+            .finish = Unused.finish,
+            .reset = Unused.reset,
+        },
+    };
     var serial = args;
     serial.parallelism = 1;
     serial.estimate_serial = true;
@@ -384,6 +410,7 @@ test "every structural decline is a stop reason, and no route after one is the o
         .{ error.CompactTieOverflow, "compact_pairs", false },
         .{ error.CountRankedDistinctDeclined, "count_ranked_distinct", .off },
         .{ error.CensusDistinctHandoff, "sketch_topk", null },
+        .{ error.GroupSinkDeclined, "group_sink", null },
     };
     // The last-resort fold's decline too: a refusal of it ends the query, data it cannot hold does not.
     var last = args;

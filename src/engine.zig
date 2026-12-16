@@ -31,6 +31,7 @@ pub const join_fold = @import("engine/join_fold.zig");
 pub const sql_join_run = @import("engine/sql_join_run.zig");
 pub const window = @import("engine/window.zig");
 pub const mem_stage = @import("engine/mem_stage.zig");
+pub const group_pipe = @import("engine/group_pipe.zig");
 /// Multi-stage SQL: the stage-rewrite dispatcher and the CTE, set-operation and window runners it hands to.
 pub const stages = @import("engine/stages.zig");
 /// The one place a SQL query's tables are opened, and its run repeated when one of them changes under it.

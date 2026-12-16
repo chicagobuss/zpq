@@ -55,6 +55,7 @@
     "ordered_parts.json": 4,
     "packed_count.json": 10,
     "parquet_version.json": 1,
+    "piped_groups.json": 4,
     "planner.json": 5,
     "private_decode.json": 9,
     "product.json": 3,

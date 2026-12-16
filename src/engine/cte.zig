@@ -3,14 +3,17 @@
 const std = @import("std");
 const zpq = @import("../zpq.zig");
 const sql_cte = zpq.core.expr.sql_cte;
+const sql_parser = zpq.core.expr.sql_parser;
 const setops = @import("setops.zig");
+const Pipe = @import("group_pipe.zig").Pipe;
 
 /// The scratch directory a query's stages go in: `.zpq-cte-PID` where a set operation would put its own.
 pub fn scratchDir(arena: std.mem.Allocator, sql: []const u8, dir_hint: ?[]const u8) ![]const u8 {
     return setops.scratchDirPath(arena, &.{sql}, dir_hint, ".zpq-cte-");
 }
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const u8, stager: setops.Stager) !void {
+/// `pipe`: how a query's text is admitted, where a stage's groups may be folded into the query that reads them.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const u8, stager: setops.Stager, pipe: ?sql_parser.Admit) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -24,8 +27,20 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
     if (stager.mem_store == null) try setops.createScratch(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
-    for (plan.stages) |s| {
+    // The last stage's groups may go straight into the query. Declared before the query runs, which reads its answer.
+    var last: ?Pipe = null;
+    defer if (last) |*p| p.deinit();
+    for (plan.stages, 1..) |s, n| {
         if (s.columns.len == 0) {
+            const store = stager.mem_store;
+            const outer = if (store) |st| st.pipe else null;
+            if (n == plan.stages.len) if (store) |st| if (pipe) |admit| {
+                last = .init(st, s.out, plan.sql, admit);
+                st.pipe = &last.?;
+            };
+            defer if (store) |st| {
+                st.pipe = outer;
+            };
             try stager.stage(stager.ptr, s.sql, s.out, true);
             continue;
         }

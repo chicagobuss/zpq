@@ -1,8 +1,8 @@
-"""Three hours per fuzzer in parallel. Keep the first failing draw for each cause.
+"""One-hour batch per fuzzer in parallel (three independent batches make the three-hour night). Keep the first failing draw for each cause.
 
 A draw counts only if it left a report (draw_report.py) with the expected commit, its own seed and at least one
 judged query. A suite that can't show one fails the job by name, so a suite that never ran can't pass.
-NIGHTLY_SECONDS and NIGHTLY_QUERIES shrink the time and each draw, to try the same command in a minute or two.
+NIGHTLY_SECONDS (default 3600) and NIGHTLY_QUERIES shrink the time and each draw, to try the same command in a minute or two.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -116,7 +116,7 @@ def main(suites=SUITES):
         ["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "suites.txt").unlink(missing_ok=True)
-    deadline = time.monotonic() + float(os.environ.get("NIGHTLY_SECONDS") or 3 * 3600)
+    deadline = time.monotonic() + float(os.environ.get("NIGHTLY_SECONDS") or 3600)
     with ThreadPoolExecutor(max_workers=len(suites)) as pool:
         good = list(pool.map(lambda name: fuzz(name, deadline, sha), suites))
     return 0 if all(good) else 1

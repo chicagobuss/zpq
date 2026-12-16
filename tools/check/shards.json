@@ -13,7 +13,18 @@
     "os": {"stages": ["contracts", "path-parity", "cross-macos", "wasm-compile"], "minutes": 5},
     "cpu": {"stages": ["cpu-parity-1", "cpu-parity-2", "cpu-parity-3", "depth-parity-1", "depth-parity-2", "depth-parity-3"], "minutes": 12},
     "deep": {"stages": ["deep"], "minutes": 8},
-    "libzpq": {"stages": ["libzpq"], "minutes": 8}
+    "libzpq": {"stages": ["libzpq"], "minutes": 8},
+    "night-units": {"stages": ["units-core", "units-lambda", "units-cli", "units-service", "units-libzpq", "integration"], "minutes": 17},
+    "night-cases": {"stages": ["cases-fresh-1", "cases-fresh-2", "cases-fresh-3", "corpus", "corpus-odd", "canonical", "clickbench"], "minutes": 32, "needs": ["clickbench"]},
+    "night-mixed": {"stages": ["check-self", "keyed-k0", "rows-switch", "stage-rewrites", "mixed-files", "r-fuzz", "bench-self", "release-checks"], "minutes": 22},
+    "night-cpu": {"stages": ["cpu-parity-1", "cpu-parity-2", "cpu-parity-3"], "minutes": 26},
+    "night-depth": {"stages": ["depth-parity-1", "depth-parity-2", "depth-parity-3"], "minutes": 29},
+    "night-deep": {"stages": ["units-core-hw0", "fanout-self", "arrow-ipc", "grammar", "stack-lint", "stack-musl", "contracts", "path-parity", "cross-macos", "wasm-compile", "deep", "libzpq"], "minutes": 29}
+  },
+  "nightly": {
+    "groups": ["night-units", "night-cases", "night-mixed", "night-cpu", "night-depth", "night-deep"],
+    "fuzz_batches": ["fuzz-1", "fuzz-2", "fuzz-3"],
+    "fuzz_seconds": 3600
   },
   "case_parts": 3,
   "case_seconds": {

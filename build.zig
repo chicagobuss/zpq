@@ -643,6 +643,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     };
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "check-self", "plain", 900)) |r| {
         // The runner, then the nightly wrapper: each must fail what it is there to reject.
+        r.setEnvironmentVariable("ZIG", b.graph.zig_exe);
         r.addArgs(&.{ "--", "sh", "-ec", "\"$1\" tools/check/test_nightly_fuzz.py; shift; exec \"$@\"", "check-self", python });
         r.addArtifactArg(runner);
         r.addArgs(&.{ "--self-test", "--no-cache", "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ parquet_dir, "check-self" }), "--zpq" });
@@ -895,6 +896,10 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     verdict.addArgs(&.{ "verdict", "--dir", dir, "--expect", names.items });
     if (stages.items.len != 0) verdict.step.dependOn(&stages.items[stages.items.len - 1].run.step);
     b.step("check", "Run a gate: -Dtier=edit|commit|full [-Dshard=NAME]; receipts in zig-out/receipts").dependOn(&verdict.step);
+
+    const print_stages = b.addSystemCommand(&.{ "printf", "%s\n", names.items });
+    print_stages.has_side_effects = true;
+    b.step("check-stages", "Print the stage names of a gate (-Dtier=edit|commit|full [-Dshard=NAME])").dependOn(&print_stages.step);
 }
 
 /// The case files a tier runs: every file under tools/check/cases, less the full tier's own sweeps, and the type

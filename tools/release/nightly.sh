@@ -130,23 +130,23 @@ note "fleet $sweep, $mode run interrupted"
 wait_run inspect
 [[ $status == "success done" ]] || rc=1
 stop_runners
+cp "$work/view.json" "$record/view.json"
 for i in $(jq -r '.state.run.jobs | to_entries[] | select(.value.status != "skipped") | .key' "$work/view.json"); do
-  view "$run" "$i" | jq -e --arg sha "$sha" '.state | select(.run.commit.link | endswith($sha)) |
-    .currentJob.steps | map({summary,status})' > "$record/job-$i.json"
+  view "$run" "$i" | jq -e --arg sha "$sha" --argjson idx "$i" '.state | select(.run.commit.link | endswith($sha)) |
+    {index: $idx, name: .run.jobs[$idx].name, status: .run.jobs[$idx].status,
+     steps: ((.currentJob.steps // []) | map({summary, status}))}' > "$record/job-$i.json"
 done
-passed() { jq -es --arg step "$1" --argjson count "${2:-1}" \
-  '[.[][] | select(.summary==$step and .status=="success")] | length == $count' "$record"/job-*.json >/dev/null; }
+judge_json=$(python3 "$here/nightly_judge.py" "$mode" "$sha" tools/check/shards.json "$record")
+full_ok=$(jq -r '.full_ok' <<<"$judge_json")
+judge_ok=$(jq -r '.ok' <<<"$judge_json")
+bad=$(jq -r '.failures | join("; ")' <<<"$judge_json")
 if [[ $mode == full ]]; then
-  if passed 'Full x86' && passed 'Full ARM' && [[ $sweep != failed ]]; then
+  if [[ $full_ok == true && $sweep != failed ]]; then
     if [[ $kind == night ]]; then echo "$sha" > "$night_dir/last-full"; fi
   else rc=1; fi
 fi
-n=2
-if [[ $mode == fuzz ]]; then n=1; fi
-if [[ $mode != smoke ]]; then passed 'Long fuzzers' || rc=1; fi
-passed Prepare "$n" && passed Evidence "$n" || rc=1
-bad=$(jq -rs '[.[][] | select(.status=="failure") | .summary] | unique | join(", ")' "$record"/job-*.json)
-if [[ $mode == fuzz && $sweep != skipped ]]; then bad="ARM unavailable ${bad}"; fi
-note "fleet $sweep, $mode${bad:+ failed steps $bad}"
+[[ $judge_ok == true ]] || rc=1
+if [[ $mode == fuzz && $sweep != skipped ]]; then bad="ARM unavailable${bad:+; $bad}"; fi
+note "fleet $sweep, $mode${bad:+ failed: $bad}"
 cat "$record/status"
 exit "$rc"

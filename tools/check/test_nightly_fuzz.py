@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""nightly_fuzz.py must fail a suite that can't show it judged this commit."""
+"""nightly_fuzz.py, nightly stage coverage, and controller judging self-tests."""
 import contextlib
+import copy
 import io
+import json
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/release"))
+
 import mixed_files
 import nightly_fuzz
+import nightly_judge
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 SEED = 7
@@ -19,6 +28,69 @@ FAKE = """import pathlib, sys
 draw = pathlib.Path(sys.argv[1]); draw.mkdir(exist_ok=True)
 if sys.argv[2]: (draw / "report.json").write_text(sys.argv[2])
 sys.exit(int(sys.argv[3]))"""
+
+
+def check_nightly_coverage(full_stages, shards_doc, linux=True):
+    """Raise AssertionError unless the nightly groups partition the full tier's stages."""
+    groups = shards_doc["nightly"]["groups"]
+    shards = shards_doc["shards"]
+    missing_groups = [g for g in groups if g not in shards]
+    if missing_groups:
+        raise AssertionError(f"nightly groups absent from shards.json: {missing_groups}")
+    seen = {}
+    duplicates = []
+    for g in groups:
+        for st in shards[g]["stages"]:
+            if st in seen:
+                duplicates.append((st, seen[st], g))
+            else:
+                seen[st] = g
+    if duplicates:
+        raise AssertionError(f"stages in multiple nightly groups: {duplicates}")
+    # build.zig shardStages prepends "fixtures" to every shard automatically.
+    covered = set(seen) | {"fixtures"}
+    expected = set(full_stages)
+    if not linux:
+        # stack-musl is Linux-only in build.zig, while nightly runs on Linux x86 and ARM.
+        expected.add("stack-musl")
+    missing = sorted(expected - covered)
+    extra = sorted(covered - expected)
+    if missing or extra:
+        raise AssertionError(f"nightly coverage mismatch: missing={missing}, extra={extra}")
+
+
+def full_tier_stages():
+    zig = os.environ.get("ZIG") or shutil.which("zig")
+    if not zig:
+        raise AssertionError("ZIG not set and zig not on PATH")
+    res = subprocess.run([zig, "build", "check-stages", "-Dtier=full"],
+                         cwd=ROOT, text=True, capture_output=True, check=True)
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise AssertionError("zig build check-stages produced no output")
+    return lines[-1].split(",")
+
+
+def parse_workflow_jobs(text):
+    """Extract per-job blocks from .github/workflows/nightly.yml without PyYAML."""
+    jobs = {}
+    in_jobs = False
+    cur = None
+    for line in text.splitlines():
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if not in_jobs:
+            continue
+        if line and not line.startswith(" "):
+            break
+        m = re.match(r"^  ([a-z0-9_-]+):\s*$", line)
+        if m:
+            cur = m.group(1)
+            jobs[cur] = []
+        elif cur is not None:
+            jobs[cur].append(line)
+    return {k: "\n".join(v) for k, v in jobs.items()}
 
 
 class NightlyFuzz(unittest.TestCase):
@@ -83,6 +155,207 @@ class NightlyFuzz(unittest.TestCase):
 
     def test_no_draw(self):
         self.fails("no draw was started", self.report(), seconds="-1")
+
+
+class NightlyCoverage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shards_doc = json.loads((ROOT / "tools/check/shards.json").read_text())
+        cls.full_stages = full_tier_stages()
+
+    def test_nightly_groups_cover_full_tier(self):
+        check_nightly_coverage(self.full_stages, self.shards_doc, linux=(sys.platform == "linux"))
+
+    def test_missing_full_stage_fails_coverage(self):
+        for removed in ("grammar", "units-core", "stack-musl"):
+            doc = copy.deepcopy(self.shards_doc)
+            for g in doc["nightly"]["groups"]:
+                stages = doc["shards"][g]["stages"]
+                if removed in stages:
+                    stages.remove(removed)
+            with self.assertRaisesRegex(AssertionError, re.escape(removed)):
+                check_nightly_coverage(self.full_stages, doc, linux=(sys.platform == "linux"))
+
+    def test_duplicate_and_unknown_stage_fails_coverage(self):
+        doc = copy.deepcopy(self.shards_doc)
+        g0, g1 = doc["nightly"]["groups"][:2]
+        doc["shards"][g1]["stages"].append(doc["shards"][g0]["stages"][0])
+        with self.assertRaisesRegex(AssertionError, "multiple nightly groups"):
+            check_nightly_coverage(self.full_stages, doc, linux=(sys.platform == "linux"))
+
+        doc2 = copy.deepcopy(self.shards_doc)
+        doc2["shards"][g0]["stages"].append("nonexistent-stage")
+        with self.assertRaisesRegex(AssertionError, "nonexistent-stage"):
+            check_nightly_coverage(self.full_stages, doc2, linux=(sys.platform == "linux"))
+
+    def test_nightly_workflow_matches_shards(self):
+        jobs = parse_workflow_jobs((ROOT / ".github/workflows/nightly.yml").read_text())
+        self.assertEqual(set(jobs), {"x86", "fuzz", "arm"})
+        nightly = self.shards_doc["nightly"]
+
+        for arch in ("x86", "arm"):
+            m = re.search(r"^\s+group:\s*(\[[^\]]+\])\s*$", jobs[arch], re.M)
+            self.assertIsNotNone(m, f"{arch} missing matrix group")
+            self.assertEqual(json.loads(m.group(1)), nightly["groups"])
+            self.assertIn("fail-fast: false", jobs[arch])
+            self.assertIn(f"name: answers-{arch}-${{{{ matrix.group }}}}", jobs[arch])
+
+        m = re.search(r"^\s+batch:\s*(\[[^\]]+\])\s*$", jobs["fuzz"], re.M)
+        self.assertIsNotNone(m, "fuzz missing matrix batch")
+        self.assertEqual(json.loads(m.group(1)), nightly["fuzz_batches"])
+        self.assertIn("fail-fast: false", jobs["fuzz"])
+        self.assertIn(f'NIGHTLY_SECONDS: "{nightly["fuzz_seconds"]}"', jobs["fuzz"])
+        self.assertIn("name: answers-x86-${{ matrix.batch }}", jobs["fuzz"])
+
+        for name, body in jobs.items():
+            job_t = re.search(r"^    timeout-minutes:\s*(\d+)\s*$", body, re.M)
+            self.assertIsNotNone(job_t, f"{name} missing job timeout-minutes")
+            jt = int(job_t.group(1))
+            self.assertLessEqual(jt, 170, f"{name} job timeout {jt} exceeds 170")
+            for step_t in re.finditer(r"^        timeout-minutes:\s*(\d+)\s*$", body, re.M):
+                self.assertLess(int(step_t.group(1)), jt, f"{name} step timeout must fire before job timeout")
+
+
+class NightlyJudge(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shards_doc = json.loads((ROOT / "tools/check/shards.json").read_text())
+
+    def make_run(self, mode, overrides=None, drop=(), run_status="success", done=True, sha=SHA):
+        overrides = overrides or {}
+        nightly = self.shards_doc["nightly"]
+        jobs = []
+        job_docs = {}
+
+        def add_job(name, status, steps):
+            if name in drop:
+                return
+            if name in overrides:
+                status, steps = overrides[name]
+            idx = len(jobs)
+            jobs.append({"id": idx + 1, "name": name, "status": status})
+            if status != "skipped":
+                job_docs[idx] = {
+                    "index": idx,
+                    "name": name,
+                    "status": status,
+                    "steps": [{"summary": s, "status": st} for s, st in steps],
+                }
+
+        for g in nightly["groups"]:
+            if mode == "fuzz":
+                add_job(f"x86 ({g})", "skipped", [])
+            elif mode == "smoke":
+                add_job(f"x86 ({g})", "success", [("Prepare", "success"), ("Full x86", "skipped"), ("Evidence", "success")])
+            else:
+                add_job(f"x86 ({g})", "success", [("Prepare", "success"), ("Full x86", "success"), ("Evidence", "success")])
+
+        for b in nightly["fuzz_batches"]:
+            if mode == "smoke":
+                add_job(f"fuzz ({b})", "success", [("Prepare", "success"), ("Fuzz binary", "skipped"), ("Long fuzzers", "skipped"), ("Evidence", "success")])
+            else:
+                add_job(f"fuzz ({b})", "success", [("Prepare", "success"), ("Fuzz binary", "success"), ("Long fuzzers", "success"), ("Evidence", "success")])
+
+        for g in nightly["groups"]:
+            if mode == "fuzz":
+                add_job(f"arm ({g})", "skipped", [])
+            elif mode == "smoke":
+                add_job(f"arm ({g})", "success", [("Prepare", "success"), ("Full ARM", "skipped"), ("Evidence", "success")])
+            else:
+                add_job(f"arm ({g})", "success", [("Prepare", "success"), ("Full ARM", "success"), ("Evidence", "success")])
+
+        view_doc = {
+            "state": {
+                "run": {
+                    "status": run_status,
+                    "done": done,
+                    "commit": {"link": f"/joshua/zpq/commit/{sha}"},
+                    "jobs": jobs,
+                }
+            }
+        }
+        return view_doc, job_docs
+
+    def test_full_all_pass(self):
+        view, docs = self.make_run("full")
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertEqual(res, {"ok": True, "full_ok": True, "failures": []})
+
+    def test_full_missing_skipped_cancelled_failed_groups(self):
+        view, docs = self.make_run("full", drop=("arm (night-cpu)",))
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertIn("arm (night-cpu): missing", res["failures"])
+
+        view, docs = self.make_run("full", overrides={"x86 (night-deep)": ("skipped", [])})
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertIn("x86 (night-deep): skipped", res["failures"])
+
+        view, docs = self.make_run("full", overrides={"arm (night-units)": ("cancelled", [])}, run_status="cancelled")
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertIn("arm (night-units): cancelled", res["failures"])
+
+        view, docs = self.make_run(
+            "full",
+            overrides={"x86 (night-mixed)": ("failure", [("Prepare", "success"), ("Full x86", "failure"), ("Evidence", "success")])},
+            run_status="failure",
+        )
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertIn("x86 (night-mixed): failure (Full x86)", res["failures"])
+
+        # A job reporting success whose required step was skipped must still fail.
+        view, docs = self.make_run(
+            "full",
+            overrides={"arm (night-cases)": ("success", [("Prepare", "success"), ("Full ARM", "skipped"), ("Evidence", "success")])},
+        )
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["full_ok"])
+        self.assertIn("arm (night-cases): Full ARM skipped", res["failures"])
+
+    def test_full_fuzz_failure_keeps_full_ok(self):
+        view, docs = self.make_run(
+            "full",
+            overrides={"fuzz (fuzz-2)": ("failure", [("Prepare", "success"), ("Fuzz binary", "success"), ("Long fuzzers", "failure"), ("Evidence", "success")])},
+            run_status="failure",
+        )
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["full_ok"])
+        self.assertEqual(res["failures"], ["fuzz (fuzz-2): failure (Long fuzzers)"])
+
+    def test_fuzz_mode(self):
+        view, docs = self.make_run("fuzz")
+        res = nightly_judge.judge("fuzz", SHA, self.shards_doc, view, docs)
+        self.assertEqual(res, {"ok": True, "full_ok": False, "failures": []})
+
+        view, docs = self.make_run("fuzz", overrides={"fuzz (fuzz-3)": ("cancelled", [])}, run_status="cancelled")
+        res = nightly_judge.judge("fuzz", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertIn("fuzz (fuzz-3): cancelled", res["failures"])
+
+    def test_smoke_mode(self):
+        view, docs = self.make_run("smoke")
+        res = nightly_judge.judge("smoke", SHA, self.shards_doc, view, docs)
+        self.assertEqual(res, {"ok": True, "full_ok": False, "failures": []})
+
+        view, docs = self.make_run("smoke", overrides={"arm (night-depth)": ("failure", [("Prepare", "success"), ("Evidence", "failure")])}, run_status="failure")
+        res = nightly_judge.judge("smoke", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertIn("arm (night-depth): failure (Evidence)", res["failures"])
+
+    def test_wrong_commit_fails(self):
+        view, docs = self.make_run("full", sha="f" * 40)
+        res = nightly_judge.judge("full", SHA, self.shards_doc, view, docs)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["full_ok"])
 
 
 class MixedFilesDraw(unittest.TestCase):

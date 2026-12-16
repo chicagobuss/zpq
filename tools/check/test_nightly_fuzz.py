@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import mixed_files
 import nightly_fuzz
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -82,6 +83,18 @@ class NightlyFuzz(unittest.TestCase):
 
     def test_no_draw(self):
         self.fails("no draw was started", self.report(), seconds="-1")
+
+
+class MixedFilesDraw(unittest.TestCase):
+    def test_every_seed_builds(self):
+        """A draw that dies while it is built ends the suite for the night."""
+        for type_name in mixed_files.TYPES:
+            self.assertIn(type_name, mixed_files.SQL)
+        with mock.patch.object(mixed_files, "write_files", lambda directory, specs: "dim.parquet"):
+            for mode in ("short", "long"):
+                for seed in range(int(os.environ.get("MIXED_SEEDS") or 40)):
+                    with self.subTest(mode=mode, seed=seed):
+                        self.assertTrue(mixed_files.build("work", mode, seed))
 
 
 if __name__ == "__main__":

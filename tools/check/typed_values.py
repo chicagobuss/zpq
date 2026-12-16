@@ -130,6 +130,9 @@ def pool(kind, prec, scale, calm, rng, n):
         if calm:  # quarters: sums are exact in any order
             return [0.0, 0.25, -0.25] + [rng.randint(-40000, 40000) / 4 for _ in range(n)]
         ends = [0.0, -0.0, math.inf, -math.inf, math.nan, 1.5, -1.5, 0.1, 16777217.0, float(1 << 53), 1e-40, 3.4e38]
+        # The limit of a DECIMAL(p,s) is a power of ten, and from 10^23 on its DOUBLE is not exact.
+        limits = [float("1e%d" % k) * rng.choice((1, -1)) for k in range(1, 39)]
+        ends += limits + [math.nextafter(x, 0) for x in limits]
         if kind == "f64":
             ends += [5e-324, 1.7976931348623157e308, 9007199254740993.0, 2.0 ** 63, 2.0 ** 64, 0.5, 2.5]
             wild = [struct.unpack("d", rng.randbytes(8))[0] for _ in range(n // 2)]
@@ -465,9 +468,11 @@ def op_unary(c, cols, rng):
 
 def op_cast_number(c, cols, rng):
     n, items = c.name, []
-    for to in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "DOUBLE") + ("DECIMAL",) * 4:
-        if to == "DECIMAL":
-            p = rng.randint(1, 38)
+    # A DOUBLE meets each precision's limit in its own rounding, so a FLOAT or DOUBLE column is cast to them all.
+    widths = range(1, 39) if c.kind in FLOATS else [rng.randint(1, 38) for _ in range(4)]
+    for to in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "DOUBLE", *widths):
+        if isinstance(to, int):
+            p = to
             # Often near the column's own scale, where the cast keeps digits and has to round.
             to = "DECIMAL(%d,%d)" % (p, rng.choice((rng.randint(0, p), min(p, max(c.scale - 1, 0)))))
         elif c.kind == "u64":

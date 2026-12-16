@@ -21,7 +21,8 @@ DIGITS = {"i16": 5, "i32": 10, "i64": 19, "u16": 5, "u32": 10, "u64": 20}
 SQL = {"i16": "SMALLINT", "i32": "INTEGER", "i64": "BIGINT", "u16": "USMALLINT",
        "u32": "UINTEGER", "u64": "UBIGINT", "f32": "DOUBLE", "f64": "DOUBLE",
        "date": "DATE", "tsms": "TIMESTAMP_MS", "tsus": "TIMESTAMP", "tsns": "TIMESTAMP_NS",
-       "bool": "BOOLEAN", "str": "VARCHAR", "bytes": "BLOB"}
+       "bool": "BOOLEAN", "str": "VARCHAR", "bytes": "BLOB",
+       **{name: "DECIMAL(%d,%d)" % digits for name, digits in DEC.items()}}
 # Integer pairs that answer, and the type they widen to.
 OWED = {
     frozenset(("i16", "i32")): "INTEGER", frozenset(("i16", "i64")): "BIGINT",

@@ -2821,6 +2821,7 @@ fn runPhase2(
                 if (pid >= t.n_parts) return t.heap.cut();
                 const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid, hint_groups, t.seed_groups);
                 if (len > 0) hint_groups = @max(hint_groups, len);
+                try declineOverflow(S, entries[0..len]);
                 const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
                 if (t.heap.layout.keep_limit == null) {
                     t.groups[pid] = try a.dupe(S.Entry, kept);
@@ -2929,6 +2930,13 @@ fn runPhase2(
     }
     if (!can_leave) workers.deinit();
     return out;
+}
+
+/// The fold adds DOUBLEs in its own order, so where finite values overflow a sum it stops, before HAVING or a LIMIT
+/// reads one, and the query runs again on the hash route.
+fn declineOverflow(comptime S: type, entries: []const S.Entry) error{DirectFoldFallback}!void {
+    if (!@hasField(S.Entry, "fsum")) return;
+    for (entries) |*e| for (e.fsum) |f| if (f.overflowed()) return error.DirectFoldFallback;
 }
 
 /// The groups HAVING keeps, compacted in place. It runs before the heap ranks, so a LIMIT's winners are the
@@ -5043,7 +5051,7 @@ fn firstGroupDouble(
     return .{ row[1].f, row[2].f };
 }
 
-test "direct_hash_fold: DOUBLE sums that overflow in partials stay finite under a DECIMAL or computed key" {
+test "direct_hash_fold: a DOUBLE sum that overflows only in the fold's order is run again, an Infinity or NaN is not" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -5065,16 +5073,26 @@ test "direct_hash_fold: DOUBLE sums that overflow in partials stay finite under 
     v[4096] = 1e308;
     v[4097] = 1e308;
     const exact = [2]f64{ 1e308, 1e308 / 3.0 };
-    const inf: [2]f64 = @splat(std.math.inf(f64));
     for ([_]usize{ k.len, 8192 }) |rg_rows| {
         const bytes = try writeDoubleKeyFile(a, k, v, rg_rows);
         for ([_]usize{ 1, 16 }) |jobs| {
             for ([_][]const u8{ "k + 1 AS g", "d" }) |key| for ([_]bool{ true, false }) |fold|
                 try testing.expectEqual(exact, try firstGroupDouble(gpa, a, bytes, key, jobs, fold, false));
             try testing.expectEqual(exact, try firstGroupDouble(gpa, a, bytes, "k", jobs, false, false));
-            // A known fault, pinned so that a change to it shows: the fold loses a plain key's finite sum.
-            try testing.expectEqual(inf, try firstGroupDouble(gpa, a, bytes, "k", jobs, true, true));
+            // The fold's partials of a plain key overflow, so the hash route runs the query again.
+            try testing.expectEqual(exact, try firstGroupDouble(gpa, a, bytes, "k", jobs, true, false));
         }
+    }
+    // Values that hold an Infinity or a NaN, met in different partials: the fold's answer stands.
+    const inf = std.math.inf(f64);
+    const nan = std.math.nan(f64);
+    for ([_][3]f64{ .{ inf, 1e308, inf }, .{ inf, -inf, nan }, .{ nan, 1e308, nan } }) |case| {
+        v[0] = case[0];
+        v[4096] = case[1];
+        v[4097] = 0;
+        const bytes = try writeDoubleKeyFile(a, k, v, 8192);
+        for (try firstGroupDouble(gpa, a, bytes, "k", 16, true, true)) |got|
+            try testing.expect(if (std.math.isNan(case[2])) std.math.isNan(got) else got == case[2]);
     }
 }
 

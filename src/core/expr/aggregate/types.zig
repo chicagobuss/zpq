@@ -395,6 +395,10 @@ pub const F64Sum = extern struct {
     /// including `-0.0` and `+0.0`).
     pub const identity: F64Sum = .{ .sum = -0.0, .comp = 0.0 };
 
+    /// The `comp` of a non-finite sum that finite values overflowed. Every other non-finite sum has `comp == 0`: its
+    /// values hold an Infinity or a NaN. Nothing reads either as a compensation.
+    pub const overflow_mark: f64 = 1.0;
+
     /// Value magnitude bound for the branchless finite Neumaier fast path (`2^900 ~= 8.45e270`).
     /// Starting from `isSafeFinite()` (`|sum|, |comp| < 2^960`), up to `2^30` additions of values with
     /// `|v| < 2^900` satisfy `|sum|, |comp| < 2^961 << 2^1024`, so `t = s + v` and `(big - t) + small`
@@ -436,13 +440,20 @@ pub const F64Sum = extern struct {
         }
         // Deterministic first-NaN-wins (quieted): if `s` is already NaN, quiet and keep its payload
         // regardless of whether codegen commuted `s + v` into `v + s`.
+        const marked = if (std.math.isFinite(s)) std.math.isFinite(v) else self.comp == overflow_mark;
         self.sum = if (std.math.isNan(s)) @bitCast(@as(u64, @bitCast(s)) | 0x0008_0000_0000_0000) else t;
-        self.comp = 0.0;
+        self.comp = if (marked) overflow_mark else 0.0;
     }
 
     pub inline fn merge(dst: *F64Sum, src: F64Sum) void {
         dst.add(src.sum);
-        if (src.comp != 0.0) dst.add(src.comp);
+        if (src.comp == 0.0) return;
+        if (std.math.isFinite(src.sum)) dst.add(src.comp) else dst.comp = overflow_mark;
+    }
+
+    /// Whether finite values overflowed the sum: added in another order they may not.
+    pub inline fn overflowed(self: F64Sum) bool {
+        return !std.math.isFinite(self.sum) and self.comp == overflow_mark;
     }
 
     pub inline fn result(self: F64Sum) f64 {
@@ -640,6 +651,16 @@ test "F64Sum: Neumaier cancellation, partial-merge correction, signed zero, infi
     nan_acc.add(std.math.nan(f64));
     nan_acc.add(2.0);
     try testing.expect(std.math.isNan(nan_acc.result()));
+
+    // Only finite values overflowing a sum mark it, and the mark outlasts later values and merges.
+    try testing.expect(!pinf.overflowed() and !inf_cancel.overflowed() and !nan_acc.overflowed());
+    var big = F64Sum.init(1e308);
+    big.add(1e308);
+    var whole = F64Sum.init(-1e308);
+    whole.merge(big);
+    try testing.expect(big.overflowed() and whole.overflowed() and std.math.isPositiveInf(whole.result()));
+    whole.merge(ninf);
+    try testing.expect(whole.overflowed() and std.math.isNan(whole.result()));
 
     // AvgState float cancellation + partial merge preserves comp and exact 0.875 mean.
     var a1: AvgState = .{};

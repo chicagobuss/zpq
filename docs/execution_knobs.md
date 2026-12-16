@@ -29,13 +29,12 @@ run and the host's L2, so close to the memory limit the route can differ with `-
 not. A DOUBLE or FLOAT sum or average is priced on one worker and a fixed cache size, so its route and digits are the
 same at every `-j`. `0`/`off` disables the fold and keeps those routes; `1`/`force` forces eligible shapes onto the direct kernel. All grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG`
 routes use Neumaier compensated binary64 summation, carrying the compensation term through partial merges and
-finalization. Grouped DOUBLE SUM and AVG are deterministic across repeats and worker counts at a given memory setting
-for a given execution route. Their last digits may differ across memory settings or execution routes. A `SUM` of only
-`-0.0` values returns `-0.0` consistently across zpq routes.
+finalization. Grouped DOUBLE SUM and AVG are the same at every `-j`. Their last digits can differ with the memory
+setting or the execution route, which add in different orders; where large values nearly cancel, more than the last
+digits can differ. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes.
 
 The [packed byte-key SUM path](byte_topk.md) sizes its partitions and decode windows from the shared L2 and L3 caches;
 its overrides are in the catalog too.
 
 None of these settings changes group identity, output order, integer or DECIMAL results, or non-NaN float bits on
-routes other than `DOUBLE`/`FLOAT` `SUM` and `AVG` (whose last digits can differ across execution routes or memory
-settings, as noted above).
+routes other than `DOUBLE`/`FLOAT` `SUM` and `AVG` (which can differ as noted above).

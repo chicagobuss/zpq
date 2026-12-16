@@ -226,6 +226,38 @@ def write_files(directory, specs):
     return dim
 
 
+# UINT64, INTEGER and DECIMAL(9,2), in every file order. A DECIMAL holds both integers, so the
+# column is DECIMAL(22,2) whichever file is first. sum of that column is DECIMAL(38,2).
+HOLD_ORDERS = (
+    ("u64", "i32", "dec2"), ("u64", "dec2", "i32"),
+    ("i32", "u64", "dec2"), ("i32", "dec2", "u64"),
+    ("dec2", "u64", "i32"), ("dec2", "i32", "u64"),
+)
+HOLD_VALUES = {
+    "u64": [18446744073709551615, 9223372036854775808, 7, None],
+    "i32": [-5, 7, -2147483648],
+    "dec2": [decimal.Decimal("1.25"), decimal.Decimal("-5.00"),
+             decimal.Decimal("7.00"), decimal.Decimal("-9999999.99")],
+}
+HOLD_SUM = "DECIMAL(38,2)"  # 27670116108406843787.26
+
+
+def hold_queries():
+    """The shapes run for every hold order: grouping, order, distinct, min, max, count, sum, two filters."""
+    g = "{path}"
+    return [
+        ("group", "SELECT h, count(*) AS c FROM '%s' GROUP BY h" % g, True, None),
+        ("order", "SELECT h FROM '%s' ORDER BY h" % g, True, [{"column": "h"}]),
+        ("distinct", "SELECT count(DISTINCT h) AS n FROM '%s'" % g, False, None),
+        ("min", "SELECT min(h) AS n FROM '%s'" % g, True, None),
+        ("max", "SELECT max(h) AS n FROM '%s'" % g, True, None),
+        ("count", "SELECT count(h) AS n FROM '%s'" % g, False, None),
+        ("sum", "SELECT sum(h) AS s FROM '%s'" % g, False, None),
+        ("notnull", "SELECT count(*) AS n FROM '%s' WHERE h IS NOT NULL" % g, False, None),
+        ("seven", "SELECT count(*) AS n FROM '%s' WHERE h = 7" % g, False, None),
+    ]
+
+
 def queries():
     """name, SQL, whether the output column is h, order keys."""
     g = "{path}"
@@ -385,6 +417,19 @@ def case_for(ident, glob, sql, outputs_h, order, typ, name, types, specs):
     return body
 
 
+def add_hold(cases, directory, specs, label):
+    """One file order of the pinned integers and DECIMAL. The sum is cast to the DECIMAL zpq writes."""
+    write_files(directory, specs)
+    glob = os.path.join(directory, "*.parquet")
+    types = [s["type"] for s in specs]
+    typ = set_type(types, specs)
+    for name, sql, outputs_h, order in hold_queries():
+        body = case_for("%s-%s" % (label, name), glob, sql, outputs_h, order, typ, name, types, specs)
+        if name == "sum":
+            body["oracle"]["sql"] = body["oracle"]["sql"].replace("sum(h)", "CAST(sum(h) AS %s)" % HOLD_SUM)
+        cases.append(body)
+
+
 def short_names(types, rng):
     """One shape from the whole list. A timestamp pair also takes min and max."""
     pool = [q[0] for q in queries()]
@@ -431,6 +476,11 @@ def build(work, mode, seed):
         if where_literal(types):
             pin = tuple(pin) + ("where",)
         add_set(cases, os.path.join(work, "files", "%04d-%s" % (n, label)), specs, label, names | set(pin))
+        n += 1
+    for order in HOLD_ORDERS:
+        specs = [spec(t, values=HOLD_VALUES[t]) for t in order]
+        label = "hold-%s" % "-".join(order)
+        add_hold(cases, os.path.join(work, "files", "%04d-%s" % (n, label)), specs, label)
         n += 1
     for a in TYPES:
         for b in TYPES:

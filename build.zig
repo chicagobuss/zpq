@@ -669,8 +669,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(fast.cli);
     };
     // Several files of one table that disagree. The short run is the commit gate, at a fixed
-    // seed: each pair draws one query shape, and the temporal and exactness cases
-    // are always there. The long run is the full gate. With no --seed the seed is the date.
+    // seed: each pair draws one query shape, and the temporal, exactness and hold orders
+    // (UINT64, INTEGER, DECIMAL in every file order) are always there. The long run is the
+    // full gate. With no --seed the seed is the date.
     if (tier == .commit) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 300)) |r| {
         r.addArgs(&.{ "--", python, "tools/check/mixed_files.py", "--short", "--seed", "70", "--duckdb", duckdb, "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "mixed-files" }));

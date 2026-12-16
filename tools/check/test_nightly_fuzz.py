@@ -96,6 +96,20 @@ class MixedFilesDraw(unittest.TestCase):
                     with self.subTest(mode=mode, seed=seed):
                         self.assertTrue(mixed_files.build("work", mode, seed))
 
+    def test_hold_orders_stay_in_the_short_draw(self):
+        """File order must not be left to the random sets. Every order is in the commit draw."""
+        with mock.patch.object(mixed_files, "write_files", lambda directory, specs: "dim.parquet"):
+            cases = mixed_files.build("work", "short", 70)
+        ids = {case["id"] for case in cases}
+        for order in mixed_files.HOLD_ORDERS:
+            label = "hold-%s" % "-".join(order)
+            for name, _, _, _ in mixed_files.hold_queries():
+                self.assertIn("%s-%s" % (label, name), ids)
+            summed = next(case for case in cases if case["id"] == label + "-sum")
+            self.assertIn("DECIMAL(38,2)", summed["oracle"]["sql"])
+            grouped = next(case for case in cases if case["id"] == label + "-group")
+            self.assertIn("DECIMAL(22,2)", grouped["oracle"]["sql"])
+
 
 class RegisteredSwitches(unittest.TestCase):
     def test_every_execution_switch_is_registered(self):

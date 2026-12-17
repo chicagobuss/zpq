@@ -243,7 +243,8 @@ def run_cli_case(zpq, con, case, case_file, work, env):
     doc = json.loads(Path(case_file).read_text())
     built = {}
     for spec in doc.get("fixtures", []):
-        if spec["name"] != case["fixture"] and "{fixture:" + spec["name"] + "}" not in " ".join(case["cli"]):
+        name = spec.get("name")  # a script or recipe writes several files and has no name: no CLI case here reads one
+        if name is None or (name != case["fixture"] and "{fixture:" + name + "}" not in " ".join(case["cli"])):
             continue
         dest = work / f"{spec['name']}.parquet"
         con.execute(spec["copy"].replace("{path}", dest.as_posix()))

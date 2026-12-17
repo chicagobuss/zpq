@@ -303,5 +303,12 @@
     "cases": ["join:left-to-inner:where"],
     "evidence": "unavailable",
     "note": "a LEFT JOIN whose WHERE drops its unmatched rows runs as an INNER JOIN; 0 keeps it a LEFT JOIN. The CLI runs it: the in-process runner plans no join text. Answers match"
+  },
+  {
+    "name": "ZPQ_LEFT_ANTI",
+    "off": "0",
+    "cases": ["join:left-anti:key-is-null-with-null-keys"],
+    "evidence": "unavailable",
+    "note": "a LEFT JOIN whose WHERE keeps only its unmatched rows runs as an anti join; 0 keeps it a LEFT JOIN with that WHERE. The CLI runs it: the in-process runner plans no join text. Answers match"
   }
 ]

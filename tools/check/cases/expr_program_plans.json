@@ -1196,7 +1196,7 @@
       "cli": [
         "query",
         "--query",
-        "SELECT k, sum(x * y + abs(z)) AS a, sum(x * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k",
+        "SELECT k, sum(x * y + abs(z)) AS a, sum(abs(x) * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k",
         "--summary=json"
       ],
       "axes": [
@@ -1233,7 +1233,7 @@
       ],
       "oracle": {
         "compare": "ordered",
-        "sql": "SELECT k, sum(x * y + abs(z)) AS a, sum(x * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k",
+        "sql": "SELECT k, sum(x * y + abs(z)) AS a, sum(abs(x) * (y + k)) AS b FROM '{path}' GROUP BY k ORDER BY k",
         "avoided": [
           "float_plan_program"
         ]

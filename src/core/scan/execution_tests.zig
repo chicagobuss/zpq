@@ -503,6 +503,8 @@ test "runMultiAggregate: a sketched COUNT cut answers as the full scan, certifie
 }
 
 test "runMultiAggregate: computed-key early bail stops scan, works with spill, and retries sketch on refusal" {
+    // The stop needs two workers scanning at once, which one core never gives.
+    if ((std.Thread.getCpuCount() catch 1) < 2) return error.SkipZigTest;
     const path = "ci/fixtures/parquet/topk_skew.parquet";
     const bytes = (try loadFixture(path)) orelse return error.SkipZigTest;
     defer testing.allocator.free(bytes);

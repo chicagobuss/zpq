@@ -1626,7 +1626,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
                             {"name": "a4", "type": "DOUBLE"},
                         ],
                     )
-                    polars_py = Path.home() / "bench/zpq-fair/venv-polars2/bin/python"
+                    polars_py = engines.POLARS
                     if polars_py.is_file():
                         p_probe = engines.probe_schema(
                             "polars", {"kind": "polars", "path": str(polars_py)},

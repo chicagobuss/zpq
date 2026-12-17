@@ -137,7 +137,7 @@ Exit 0 means the requested host work completed within that allowance, 2 means de
 and 3 means an answer failure or performance flag. Release disposition remains separate.
 
 The command python -m bench arch aliases the same A/B backend. The portable standalone arch.zig
-runner retains optional DuckDB 2.0.1 / Polars 2.0.0 checks and the corrected exact-number comparator.
+runner retains optional DuckDB 2.0.1 / Polars 2.2.0 checks and the corrected exact-number comparator.
 Set rivals: true with already provisioned arch_runner and duckdb path/SHA-256 objects; optional
 polars_python enables that retained adapter. This mode needs the full mini catalog and a baseline
 CPU/ReleaseFast/stripped build. It uses only time left after A/B, with missing rival reps incomplete.
@@ -157,9 +157,16 @@ temporary directories explicitly.
 
 ## Full scorecard
 
-The scorecard: zpq against DuckDB 2.0 and Polars 2.0 on ClickBench, the study matrix, PDS-H, read shapes, writes, votes
+The scorecard: zpq against DuckDB 2.0.1 and Polars 2.2.0 on ClickBench, the study matrix, PDS-H, read shapes, writes, votes
 and a join's top 20 (`suites.py`, 465 cases; the join's inputs come from `joins_data.py`), with the previous zpq build as a same-host control. Every answer is judged by
-`zpq-check compare`, the comparer the correctness gates use, against DuckDB 2.0; only judged answers are timed.
+`zpq-check compare`, the comparer the correctness gates use, against DuckDB 2.0.1; only judged answers are timed.
+
+Create the pinned Polars environment (versions live in `bench/arch_polars.json` and `bench/arch_duckdb.json`):
+
+```sh
+uv venv --python 3.12 ~/.cache/zpq-polars/2.2.0
+uv pip install --python ~/.cache/zpq-polars/2.2.0/bin/python polars==2.2.0 polars-runtime-32==2.2.0
+```
 
 ```sh
 zig build check-runner -Doptimize=ReleaseSafe          # zig-out/bin/zpq-check

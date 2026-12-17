@@ -12,8 +12,10 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DUCKDB = Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb"
-POLARS = Path.home() / "bench/zpq-fair/venv-polars2/bin/python"
+DUCKDB_VERSION = json.loads((ROOT / "bench/arch_duckdb.json").read_text())["version"]
+POLARS_VERSION = json.loads((ROOT / "bench/arch_polars.json").read_text())["version"]
+DUCKDB = Path.home() / f".cache/zpq-duckdb2/bin-{DUCKDB_VERSION}/duckdb"
+POLARS = Path.home() / f".cache/zpq-polars/{POLARS_VERSION}/bin/python"
 KINDS = {"zpq": "zpq", "zpq_prev": "zpq", "duckdb20": "duckdb", "polars": "polars"}
 
 
@@ -33,6 +35,8 @@ def describe(name, path):
     out = {"kind": kind, "path": str(path), "sha256": sha256(path),
            "version": subprocess.check_output(version, text=True, timeout=30).strip()}
     if kind == "polars":
+        if out["version"] != POLARS_VERSION:
+            raise ValueError(f"Polars {POLARS_VERSION} required, got {out['version']} at {path}")
         out["polars_run_sha256"] = sha256(ROOT / "bench/polars_run.py")
     return out
 

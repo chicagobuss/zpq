@@ -819,7 +819,7 @@ def fleet(config_path, host_name, out, candidate=None, base=None, budget_seconds
     package = out / "package" / "bench"
     package.mkdir(parents=True)
     (package / "__init__.py").write_bytes(b"")
-    for name in ("quick.py", "env.py", "arch_remote.sh", "arch_polars.py"):
+    for name in ("quick.py", "env.py", "arch_remote.sh", "arch_polars.py", "arch_duckdb.json", "arch_polars.json"):
         (package / name).write_bytes(Path(__file__).with_name(name).read_bytes())
     transfer([str(package.parent) + "/"], str(run_root) + "/", host_name, lock)
     manifest = read(manifest_path)

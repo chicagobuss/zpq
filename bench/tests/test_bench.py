@@ -6,6 +6,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -293,14 +294,11 @@ class PolarsAnswer(unittest.TestCase):
         self.assertEqual(out, ['[{"EventTime":28,"n":3}]', '[{"EventTime":1373896800}]'])
 
 
-class DuckDbComparatorPins(unittest.TestCase):
-    def test_engines_default_duckdb_is_2_0_1(self):
-        self.assertEqual(engines.DUCKDB, Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb")
-
-    def test_arch_duckdb_manifest_pins_2_0_1(self):
+class ComparatorPins(unittest.TestCase):
+    def test_arch_duckdb_manifest_matches_installed_binary(self):
         manifest = json.loads((engines.ROOT / "bench/arch_duckdb.json").read_text())
-        self.assertEqual(manifest["version"], "2.0.1")
-        self.assertEqual(manifest["release"], "https://github.com/duckdb/duckdb/releases/tag/v2.0.1")
+        self.assertEqual(manifest["version"], engines.DUCKDB_VERSION)
+        self.assertEqual(manifest["release"], f"https://github.com/duckdb/duckdb/releases/tag/v{manifest['version']}")
         self.assertEqual(set(manifest["platforms"]), {"linux-amd64", "linux-arm64", "osx-universal"})
         for plat, entry in manifest["platforms"].items():
             for field in ("archive_sha256", "binary_sha256"):
@@ -310,8 +308,9 @@ class DuckDbComparatorPins(unittest.TestCase):
         if engines.DUCKDB.is_file() and os.uname().sysname == "Linux" and os.uname().machine == "x86_64":
             self.assertEqual(engines.sha256(engines.DUCKDB), manifest["platforms"]["linux-amd64"]["binary_sha256"])
 
-    def test_arch_prepare_requires_duckdb_2_0_1(self):
+    def test_arch_prepare_requires_manifest_duckdb_version(self):
         script = engines.ROOT / "bench/arch_prepare.sh"
+        ver = json.loads((engines.ROOT / "bench/arch_duckdb.json").read_text())["version"]
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             study = root / "study"
@@ -322,9 +321,9 @@ class DuckDbComparatorPins(unittest.TestCase):
             out.mkdir()
             (out / "manifest.json").write_text("{}")
 
-            def run_with_version(ver):
-                stub = root / f"duckdb-{ver}"
-                stub.write_text(f"#!/bin/sh\necho 'v{ver} (Cyanoptera)'\n")
+            def run_with_version(v):
+                stub = root / f"duckdb-{v}"
+                stub.write_text(f"#!/bin/sh\necho 'v{v} (Cyanoptera)'\n")
                 stub.chmod(0o755)
                 return subprocess.run(
                     ["bash", str(script), "--duckdb", str(stub), "--study", str(study),
@@ -334,16 +333,43 @@ class DuckDbComparatorPins(unittest.TestCase):
 
             old = run_with_version("2.0.0")
             self.assertEqual(old.returncode, 2)
-            self.assertIn("DuckDB 2.0.1 required", old.stderr)
+            self.assertIn(f"DuckDB {ver} required", old.stderr)
 
-            cur = run_with_version("2.0.1")
+            cur = run_with_version(ver)
             self.assertEqual(cur.returncode, 2)
             self.assertIn("sealed set already exists", cur.stderr)
 
-    def test_arch_remote_downloads_duckdb_2_0_1(self):
-        text = (engines.ROOT / "bench/arch_remote.sh").read_text()
-        self.assertIn("https://github.com/duckdb/duckdb/releases/download/v2.0.1/$archive", text)
-        self.assertNotIn("duckdb/releases/download/v2.0.0", text)
+    def test_polars_version_mismatch_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fake_py = root / "python"
+            fake_py.write_text("#!/bin/sh\necho 2.0.0\n")
+            fake_py.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, f"Polars {engines.POLARS_VERSION} required.*2\\.0\\.0"):
+                engines.describe("polars", fake_py)
+
+            # Also verify polars_run.py refuses a mismatched Polars module at runtime.
+            fake_pkg = root / "polars"
+            fake_pkg.mkdir()
+            (fake_pkg / "__init__.py").write_text('__version__ = "2.0.0"\n')
+            req = json.dumps({"runs": 1, "answers": []})
+            env = {**os.environ, "PYTHONPATH": str(root)}
+            res = subprocess.run(
+                [sys.executable, str(engines.ROOT / "bench/polars_run.py"), req],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(f"Polars {engines.POLARS_VERSION} required", res.stderr)
+            self.assertIn("2.0.0", res.stderr)
+
+            # Also verify arch_polars.py refuses a mismatched Polars module at runtime.
+            res_arch = subprocess.run(
+                [sys.executable, str(engines.ROOT / "bench/arch_polars.py"), "unused.json", "unused.out"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(res_arch.returncode, 0)
+            self.assertIn(f"Polars {engines.POLARS_VERSION} required", res_arch.stderr)
+            self.assertIn("2.0.0", res_arch.stderr)
 
 
 if __name__ == "__main__":

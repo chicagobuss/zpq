@@ -93,6 +93,9 @@ def main():
     req = json.loads(sys.argv[1])
     import polars as pl
 
+    expected = json.loads(Path(__file__).with_name("arch_polars.json").read_text())["version"]
+    if pl.__version__ != expected:
+        raise SystemExit(f"Polars {expected} required, got {pl.__version__} ({sys.executable})")
     pl.Config.set_engine_affinity("streaming")
     if req.get("schema_only"):
         query = plan(pl, req)

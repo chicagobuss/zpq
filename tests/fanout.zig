@@ -1200,3 +1200,128 @@ test "fanout fixture: CLI join S3 errors match plain query diagnostics" {
         if (std.mem.eql(u8, name, "bad-auth.parquet")) try std.testing.expect(std.mem.indexOf(u8, joined.stderr, "check AWS_ACCESS_KEY_ID") != null);
     }
 }
+
+fn writeFloatParquet(scratch: std.mem.Allocator, path: []const u8, k: []const i64, d: []const f64, f: []const f32) !void {
+    const fd = try zpq.local_fs.createFile(path);
+    defer zpq.local_fs.close(fd);
+    var fd_sink: zpq.engine.write.FdSink = .{ .fd = fd };
+    var file = try zpq.core.consumer.AggregateFile.init(scratch, fd_sink.sink());
+    defer file.deinit();
+    const cols = [_]zpq.core.expr.agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = false, .col = .{ .i64 = .{ .values = k } } },
+        .{ .name = "d", .parquet_type = .DOUBLE, .nullable = false, .col = .{ .f64 = .{ .values = d } } },
+        .{ .name = "f", .parquet_type = .FLOAT, .nullable = false, .col = .{ .f32 = .{ .values = f } } },
+    };
+    try file.append(&cols, k.len, .UNCOMPRESSED, .{}, .{ .workers = 1 });
+    _ = try file.finish(&cols);
+}
+
+test "fanout parity: non-finite DOUBLE and FLOAT sums, averages, min, max, and overflow across two and three workers" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+
+    const inf = std.math.inf(f64);
+    const nan = std.math.nan(f64);
+    const inf32 = std.math.inf(f32);
+    const nan32 = std.math.nan(f32);
+
+    // Two-worker files:
+    //   k=1: NaN in worker 0 only; k=2: +Inf in worker 0, -Inf in worker 1 (NaN);
+    //   k=3: group only in worker 0 (NaN + finite); k=4: group only in worker 1 (-Inf + finite);
+    //   k=5: worker 0 overflows DOUBLE sum to Infinity, worker 1 adds -1e308 (stays Infinity);
+    //   k=6: finite control.
+    const two0 = try std.fmt.allocPrint(scratch, "{s}/two0.parquet", .{dir});
+    const two1 = try std.fmt.allocPrint(scratch, "{s}/two1.parquet", .{dir});
+    try writeFloatParquet(
+        scratch,
+        two0,
+        &.{ 1, 2, 3, 3, 5, 5, 6 },
+        &.{ nan, inf, nan, 5.0, 1e308, 1e308, 1.5 },
+        &.{ nan32, inf32, nan32, 5.0, 1e30, 1e30, 1.5 },
+    );
+    try writeFloatParquet(
+        scratch,
+        two1,
+        &.{ 1, 2, 4, 4, 5, 6 },
+        &.{ 2.0, -inf, -inf, 3.0, -1e308, 2.5 },
+        &.{ 2.0, -inf32, -inf32, 3.0, -1e30, 2.5 },
+    );
+
+    // Three-worker files:
+    //   k=1: NaN in worker 1 only; k=2: +Inf in w0, finite in w1, -Inf in w2 (NaN);
+    //   k=3: group only in worker 2 (+Inf); k=4: w0 overflows to Infinity, w1/w2 finite.
+    const tri0 = try std.fmt.allocPrint(scratch, "{s}/tri0.parquet", .{dir});
+    const tri1 = try std.fmt.allocPrint(scratch, "{s}/tri1.parquet", .{dir});
+    const tri2 = try std.fmt.allocPrint(scratch, "{s}/tri2.parquet", .{dir});
+    try writeFloatParquet(
+        scratch,
+        tri0,
+        &.{ 1, 2, 4, 4 },
+        &.{ 1.0, inf, 1e308, 1e308 },
+        &.{ 1.0, inf32, 1e30, 1e30 },
+    );
+    try writeFloatParquet(
+        scratch,
+        tri1,
+        &.{ 1, 2, 4 },
+        &.{ nan, 4.0, 1.0 },
+        &.{ nan32, 4.0, 1.0 },
+    );
+    try writeFloatParquet(
+        scratch,
+        tri2,
+        &.{ 1, 2, 3, 4 },
+        &.{ 3.0, -inf, inf, -1e308 },
+        &.{ 3.0, -inf32, inf32, -1e30 },
+    );
+
+    const agg_all = "sum(d) AS sd, avg(d) AS ad, min(d) AS mnd, max(d) AS mxd, sum(f) AS sf, avg(f) AS af, min(f) AS mnf, max(f) AS mxf";
+    const RunCase = struct { c: Case, workers: usize };
+    const run_cases = [_]RunCase{
+        // 2 workers: grouped + ungrouped (NaN-only-in-one, +Inf/-Inf, single-worker group, overflow)
+        .{ .c = .{ .inputs = &.{ two0, two1 }, .aggregate = agg_all, .group_by = "k" }, .workers = 2 },
+        .{ .c = .{ .inputs = &.{ two0, two1 }, .aggregate = agg_all, .filter = "k = 1" }, .workers = 2 },
+        .{ .c = .{ .inputs = &.{ two0, two1 }, .aggregate = agg_all, .filter = "k = 2" }, .workers = 2 },
+        .{ .c = .{ .inputs = &.{ two0, two1 }, .aggregate = agg_all, .filter = "k = 3" }, .workers = 2 },
+        .{ .c = .{ .inputs = &.{ two0, two1 }, .aggregate = agg_all, .filter = "k = 5" }, .workers = 2 },
+        .{ .c = .{ .inputs = &.{ two0, two1 }, .aggregate = agg_all }, .workers = 2 },
+        // 3 workers: grouped + ungrouped
+        .{ .c = .{ .inputs = &.{ tri0, tri1, tri2 }, .aggregate = agg_all, .group_by = "k" }, .workers = 3 },
+        .{ .c = .{ .inputs = &.{ tri0, tri1, tri2 }, .aggregate = agg_all, .filter = "k = 1" }, .workers = 3 },
+        .{ .c = .{ .inputs = &.{ tri0, tri1, tri2 }, .aggregate = agg_all, .filter = "k = 2" }, .workers = 3 },
+        .{ .c = .{ .inputs = &.{ tri0, tri1, tri2 }, .aggregate = agg_all, .filter = "k = 3" }, .workers = 3 },
+        .{ .c = .{ .inputs = &.{ tri0, tri1, tri2 }, .aggregate = agg_all, .filter = "k = 4" }, .workers = 3 },
+        .{ .c = .{ .inputs = &.{ tri0, tri1, tri2 }, .aggregate = agg_all }, .workers = 3 },
+    };
+    for (run_cases) |rc| {
+        const req = try request(scratch, rc.c);
+        const whole = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(
+            client.transport().ctx,
+            scratch,
+            0,
+            try std.json.Stringify.valueAlloc(scratch, req, .{}),
+        ));
+        const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = rc.workers, .concurrency = 4 });
+        const got_agg = try get(out, "agg");
+        const whole_agg = try get(whole, "agg");
+        if (!same(got_agg, whole_agg)) {
+            std.debug.print("non-finite mismatch workers={d} filter={s} group_by={s}\ngot={s}\nwhole={s}\n", .{
+                rc.workers,
+                rc.c.filter orelse "",
+                rc.c.group_by orelse "",
+                try std.json.Stringify.valueAlloc(scratch, got_agg, .{}),
+                try std.json.Stringify.valueAlloc(scratch, whole_agg, .{}),
+            });
+            return error.AnswerMismatch;
+        }
+    }
+}

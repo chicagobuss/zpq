@@ -360,26 +360,67 @@ const Decimal = struct {
         return .{ .number_string = try std.fmt.allocPrint(a, "{d}e{d}", .{ self.coefficient, -@as(i64, self.scale) }) };
     }
 };
+fn specialFloat(v: V) ?f64 {
+    if (v != .string) return null;
+    if (std.mem.eql(u8, v.string, "Infinity")) return std.math.inf(f64);
+    if (std.mem.eql(u8, v.string, "-Infinity")) return -std.math.inf(f64);
+    if (std.mem.eql(u8, v.string, "NaN")) return std.math.nan(f64);
+    return null;
+}
+fn jsonFloat(f: f64) V {
+    if (std.math.isFinite(f)) return .{ .float = f };
+    if (std.math.isNan(f)) return text("NaN");
+    return text(if (f > 0) "Infinity" else "-Infinity");
+}
+fn floatValue(v: V) !f64 {
+    return switch (v) {
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidAggregateState,
+        .string => specialFloat(v) orelse return error.InvalidAggregateState,
+        else => error.InvalidAggregateState,
+    };
+}
+fn finalizeSum(v: V) !V {
+    if (v == .number_string) {
+        const f = std.fmt.parseFloat(f64, v.number_string) catch return error.InvalidAggregateState;
+        if (!std.math.isFinite(f)) return jsonFloat(f);
+    }
+    return v;
+}
 fn add(a: A, left: V, right: V) !V {
     if (left == .null) return right;
     if (right == .null) return left;
-    const l = try Decimal.read(left);
-    const r = try Decimal.read(right);
-    const scale = @max(l.scale, r.scale);
-    return (Decimal{ .coefficient = try std.math.add(i256, try l.aligned(scale), try r.aligned(scale)), .scale = scale }).value(a);
+    if (left == .number_string and right == .number_string) {
+        const exact = blk: {
+            const l = Decimal.read(left) catch |err| break :blk err;
+            const r = Decimal.read(right) catch |err| break :blk err;
+            const scale = @max(l.scale, r.scale);
+            const la = l.aligned(scale) catch |err| break :blk err;
+            const ra = r.aligned(scale) catch |err| break :blk err;
+            break :blk Decimal{ .coefficient = std.math.add(i256, la, ra) catch |err| break :blk err, .scale = scale };
+        };
+        if (exact) |d| return d.value(a) else |err| if (err != error.Overflow) return err;
+    }
+    return jsonFloat(try floatValue(left) + try floatValue(right));
 }
 fn compare(left: V, right: V) !std.math.Order {
     if (left == .number_string and right == .number_string) {
-        const l = try Decimal.read(left);
-        const r = try Decimal.read(right);
-        const scale = @max(l.scale, r.scale);
-        return std.math.order(try l.aligned(scale), try r.aligned(scale));
+        const exact = blk: {
+            const l = Decimal.read(left) catch |err| break :blk err;
+            const r = Decimal.read(right) catch |err| break :blk err;
+            const scale = @max(l.scale, r.scale);
+            break :blk std.math.order(l.aligned(scale) catch |err| break :blk err, r.aligned(scale) catch |err| break :blk err);
+        };
+        if (exact) |ord| return ord else |err| if (err != error.Overflow) return err;
+        return std.math.order(try floatValue(left), try floatValue(right));
     }
-    if ((left == .float and (right == .float or right == .number_string)) or
-        (right == .float and left == .number_string))
+    const lf: ?f64 = if (left == .float) left.float else specialFloat(left);
+    const rf: ?f64 = if (right == .float) right.float else specialFloat(right);
+    if ((lf != null and (rf != null or right == .number_string)) or
+        (rf != null and left == .number_string))
     {
-        const l = if (left == .float) left.float else try std.fmt.parseFloat(f64, left.number_string);
-        const r = if (right == .float) right.float else try std.fmt.parseFloat(f64, right.number_string);
+        const l = lf orelse try floatValue(left);
+        const r = rf orelse try floatValue(right);
         // DuckDB orders NaN after every other number, with NaN equal to NaN.
         if (std.math.isNan(l) or std.math.isNan(r))
             return if (std.math.isNan(l) == std.math.isNan(r)) .eq else if (std.math.isNan(l)) .gt else .lt;
@@ -422,8 +463,9 @@ fn mean(a: A, state: V, input: ?V) !V {
     const count = try member(state, "count");
     if (sum == .null) return .null;
     const dec = input orelse {
-        const n = try std.fmt.parseFloat(f64, count.number_string);
-        return if (n == 0) .null else .{ .float = try std.fmt.parseFloat(f64, sum.number_string) / n };
+        if (count != .number_string) return error.InvalidAggregateState;
+        const n = std.fmt.parseFloat(f64, count.number_string) catch return error.InvalidAggregateState;
+        return if (n == 0) .null else jsonFloat(try floatValue(sum) / n);
     };
     const precision = try smallInt(try member(dec, "precision"));
     const scale = try smallInt(try member(dec, "scale"));
@@ -452,8 +494,12 @@ fn finish(a: A, acc: V, aggs: []V, groups: []V, avg_decimal: V) !V {
     }
     for (aggs, 0..) |agg, i| {
         const key = try std.fmt.allocPrint(a, "_a{d}", .{i});
+        const fn_name = try string(try member(agg, "function"));
         var v = try member(acc, key);
-        if (std.mem.eql(u8, try string(try member(agg, "function")), "avg")) v = try mean(a, v, avg_decimal.object.get(key));
+        if (std.mem.eql(u8, fn_name, "avg"))
+            v = try mean(a, v, avg_decimal.object.get(key))
+        else if (std.mem.eql(u8, fn_name, "sum"))
+            v = try finalizeSum(v);
         try put(a, &out, try string(try member(agg, "name")), v);
     }
     return out;
@@ -1522,4 +1568,102 @@ test "fanout aligned: only explicit version acknowledgement is cached; physical 
     try std.testing.expectError(error.UnsupportedPlanVersion, run(a, std.heap.smp_allocator, transport, req, .{ .workers = 1 }));
     try std.testing.expect(!known);
     try std.testing.expectEqual(@as(usize, 3), mock.plans);
+}
+
+test "fanout: non-finite float SUM, AVG, MIN, MAX and overflowed worker sums merge across two and three workers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head =
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"sum","name":"s"},{"function":"avg","name":"a"},{"function":"min","name":"mn"},{"function":"max","name":"mx"}],"agg":
+    ;
+    const w_one = try parse(a, head ++ \\{"_a0":1.0,"_a1":{"sum":1.0,"count":1},"_a2":1.0,"_a3":1.0}}
+    );
+    const w_two = try parse(a, head ++ \\{"_a0":2.0,"_a1":{"sum":2.0,"count":1},"_a2":2.0,"_a3":2.0}}
+    );
+    const w_nan = try parse(a, head ++ \\{"_a0":"NaN","_a1":{"sum":"NaN","count":1},"_a2":"NaN","_a3":"NaN"}}
+    );
+    const w_inf = try parse(a, head ++ \\{"_a0":"Infinity","_a1":{"sum":"Infinity","count":1},"_a2":"Infinity","_a3":"Infinity"}}
+    );
+    const w_ninf = try parse(a, head ++ \\{"_a0":"-Infinity","_a1":{"sum":"-Infinity","count":1},"_a2":"-Infinity","_a3":"-Infinity"}}
+    );
+    const w_big = try parse(a, head ++ \\{"_a0":1e308,"_a1":{"sum":1e308,"count":1},"_a2":1e308,"_a3":1e308}}
+    );
+    const w_neg_big = try parse(a, head ++ \\{"_a0":-1e308,"_a1":{"sum":-1e308,"count":1},"_a2":-1e308,"_a3":-1e308}}
+    );
+
+    // NaN in one worker only (2 and 3 workers): SUM/AVG/MAX are NaN, MIN keeps finite minimum.
+    for ([_][]const V{ &.{ w_nan, w_one }, &.{ w_one, w_nan, w_two } }) |parts| {
+        const out = try merge(a, parts);
+        try std.testing.expectEqualStrings("NaN", (try member(out, "s")).string);
+        try std.testing.expectEqualStrings("NaN", (try member(out, "a")).string);
+        try std.testing.expectEqual(@as(f64, 1.0), try floatValue(try member(out, "mn")));
+        try std.testing.expectEqualStrings("NaN", (try member(out, "mx")).string);
+    }
+
+    // +Infinity in one worker and -Infinity in another (2 and 3 workers): SUM/AVG are NaN, MIN=-Inf, MAX=+Inf.
+    for ([_][]const V{ &.{ w_inf, w_ninf }, &.{ w_inf, w_one, w_ninf } }) |parts| {
+        const out = try merge(a, parts);
+        try std.testing.expectEqualStrings("NaN", (try member(out, "s")).string);
+        try std.testing.expectEqualStrings("NaN", (try member(out, "a")).string);
+        try std.testing.expectEqualStrings("-Infinity", (try member(out, "mn")).string);
+        try std.testing.expectEqualStrings("Infinity", (try member(out, "mx")).string);
+    }
+
+    // Worker sum overflowing to Infinity merges as Infinity (both alone and with finite/-1e308 workers);
+    // two finite 1e308 workers also finalize as Infinity for SUM and AVG.
+    for ([_][]const V{ &.{ w_inf, w_neg_big }, &.{ w_inf, w_one, w_neg_big }, &.{ w_big, w_big } }) |parts| {
+        const out = try merge(a, parts);
+        try std.testing.expectEqualStrings("Infinity", (try member(out, "s")).string);
+        try std.testing.expectEqualStrings("Infinity", (try member(out, "a")).string);
+    }
+
+    // Grouped: group present in only one worker (NaN, -Infinity, +Infinity) plus multi-worker groups.
+    const ghead =
+        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":["k"],"avg_decimal":{},"aggregates":[{"function":"sum","name":"s"},{"function":"avg","name":"a"},{"function":"min","name":"mn"},{"function":"max","name":"mx"}],"agg":
+    ;
+    const gw0 = try parse(a, ghead ++
+        \\[{"_g0":1,"_a0":"NaN","_a1":{"sum":"NaN","count":1},"_a2":"NaN","_a3":"NaN"},{"_g0":2,"_a0":"Infinity","_a1":{"sum":"Infinity","count":1},"_a2":"Infinity","_a3":"Infinity"},{"_g0":3,"_a0":"-Infinity","_a1":{"sum":"-Infinity","count":1},"_a2":"-Infinity","_a3":"-Infinity"}]}
+    );
+    const gw1 = try parse(a, ghead ++
+        \\[{"_g0":1,"_a0":2.0,"_a1":{"sum":2.0,"count":1},"_a2":2.0,"_a3":2.0},{"_g0":2,"_a0":"-Infinity","_a1":{"sum":"-Infinity","count":1},"_a2":"-Infinity","_a3":"-Infinity"},{"_g0":4,"_a0":"NaN","_a1":{"sum":"NaN","count":1},"_a2":"NaN","_a3":"NaN"}]}
+    );
+    const gw2 = try parse(a, ghead ++
+        \\[{"_g0":1,"_a0":5.0,"_a1":{"sum":5.0,"count":1},"_a2":5.0,"_a3":5.0}]}
+    );
+    const rows = try array(try merge(a, &.{ gw0, gw1, gw2 }));
+    try std.testing.expectEqual(@as(usize, 4), rows.len);
+    for (rows) |row| {
+        const k = try smallInt(try member(row, "k"));
+        switch (k) {
+            1 => {
+                try std.testing.expectEqualStrings("NaN", (try member(row, "s")).string);
+                try std.testing.expectEqualStrings("NaN", (try member(row, "a")).string);
+                try std.testing.expectEqual(@as(f64, 2.0), try floatValue(try member(row, "mn")));
+                try std.testing.expectEqualStrings("NaN", (try member(row, "mx")).string);
+            },
+            2 => {
+                try std.testing.expectEqualStrings("NaN", (try member(row, "s")).string);
+                try std.testing.expectEqualStrings("NaN", (try member(row, "a")).string);
+                try std.testing.expectEqualStrings("-Infinity", (try member(row, "mn")).string);
+                try std.testing.expectEqualStrings("Infinity", (try member(row, "mx")).string);
+            },
+            3 => {
+                try std.testing.expectEqualStrings("-Infinity", (try member(row, "s")).string);
+                try std.testing.expectEqualStrings("-Infinity", (try member(row, "a")).string);
+                try std.testing.expectEqualStrings("-Infinity", (try member(row, "mn")).string);
+                try std.testing.expectEqualStrings("-Infinity", (try member(row, "mx")).string);
+            },
+            4 => {
+                try std.testing.expectEqualStrings("NaN", (try member(row, "s")).string);
+                try std.testing.expectEqualStrings("NaN", (try member(row, "a")).string);
+                try std.testing.expectEqualStrings("NaN", (try member(row, "mn")).string);
+                try std.testing.expectEqualStrings("NaN", (try member(row, "mx")).string);
+            },
+            else => unreachable,
+        }
+    }
+
+    // String MIN/MAX containing literal "Infinity" still compares as text against ordinary strings.
+    try std.testing.expectEqual(std.math.Order.lt, try compare(text("Infinity"), text("apple")));
 }

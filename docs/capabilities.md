@@ -636,7 +636,9 @@ S3 and Lambda) keeps files in the order given, then row groups, then rows, at an
 order they first appear in the input. Every scalar, grouped, and window `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses
 Neumaier compensated binary64 summation and preserves `-0.0` when summing only `-0.0` values; grouped `DOUBLE` `SUM` and
 `AVG` are the same at every `-j`. Their last digits can differ with the memory setting or the execution route, which add
-in different orders; where large values nearly cancel, more than the last digits can differ. For float results each
+in different orders; where large values nearly cancel, more than the last digits can differ. A `DOUBLE` sum whose
+running total passes the `DOUBLE` range is `Infinity`, as in DuckDB, even where later values would bring it back. For
+float results each
 fixed block of row groups folds into its own table and the blocks merge in input order, which can take up to about twice
 the GROUP BY memory of `--unordered` (`--max-memory` counts it). `--unordered` (the Lambda's `"ordered": false`) gives
 both up for speed: groups in no set order, float aggregates free to differ in their last bits.

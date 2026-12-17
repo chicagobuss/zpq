@@ -237,9 +237,9 @@ fn check(shape: Shape, sizes: [2]usize) !void {
                     try std.testing.expectEqual(@as(usize, 0), r.rec.over);
                 },
                 .union_all => {
-                    // A raw file and a prepared one per branch, and each branch prepared once.
-                    try std.testing.expectEqual(2 * n, r.rec.files);
-                    try std.testing.expectEqual(n, r.rec.over);
+                    // Matching branches skip prepareWith: one raw file per branch and no extra rewrite stages.
+                    try std.testing.expectEqual(n, r.rec.files);
+                    try std.testing.expectEqual(@as(usize, 0), r.rec.over);
                 },
                 .union_distinct => try std.testing.expect(r.rec.over >= n - 1),
             }

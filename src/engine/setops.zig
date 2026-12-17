@@ -92,6 +92,8 @@ const Col = struct {
     name: []const u8,
     kind: Kind,
     optional: bool,
+    /// Flat top-level leaf schema from the staged Parquet file, when the file has no nested groups.
+    elem: ?schema.SchemaElement = null,
     required_i64: bool = false,
     /// An integer column that is known to hold no value: a NULL literal item of the query (DuckDB's INTEGER NULL), or any
     /// integer column of a branch with no rows. Known from the query, never from a file's statistics. Empty typed integer
@@ -108,6 +110,8 @@ const Dataset = struct {
     cols: []const Col,
     /// The files already hold `__zs_c0`, `__zs_c1`, ... in their final kinds, castable ones nullable.
     prepared: bool,
+    /// The files already hold `Run.names` in their final kinds, physical types, and nullability.
+    named: bool = false,
 };
 
 const Run = struct {
@@ -119,6 +123,8 @@ const Run = struct {
     next_file: usize = 0,
     /// The first branch's own column names: what the combination's result is called.
     names: []const []const u8 = &.{},
+    /// Whether `names` has no case-insensitive duplicate (required to read combined branches by original name).
+    unique_names: bool = false,
 
     fn path(self: *Run, comptime stem: []const u8) ![]const u8 {
         self.next_file += 1;
@@ -167,10 +173,42 @@ const Run = struct {
             const names = try self.arena.alloc([]const u8, cols.len);
             for (cols, names) |c, *n| n.* = c.name;
             self.names = names;
+            self.unique_names = hasUniqueNames(names);
         }
         const files = try self.arena.alloc([]const u8, 1);
         files[0] = out;
         return .{ .files = files, .cols = cols, .prepared = false };
+    }
+
+    fn hasUniqueNames(names: []const []const u8) bool {
+        for (names, 0..) |a, i| for (names[i + 1 ..]) |b| {
+            if (std.ascii.eqlIgnoreCase(a, b)) return false;
+        };
+        return true;
+    }
+
+    /// True when both sides already have `self.names` with identical flat Parquet leaf declarations so `prepareWith`
+    /// and final column renaming can be skipped without changing the Parquet schema.
+    fn matchesNamed(self: *const Run, left: Dataset, right: Dataset, kinds: []const Kind) bool {
+        if (!self.unique_names or left.cols.len != self.names.len or right.cols.len != self.names.len) return false;
+        for (left.cols, right.cols, kinds, self.names) |l, r, k, n| {
+            if (!std.mem.eql(u8, l.name, n) or !std.mem.eql(u8, r.name, n)) return false;
+            if (!l.kind.eql(k) or !r.kind.eql(k)) return false;
+            if (l.null_literal or r.null_literal) return false;
+            const le = l.elem orelse return false;
+            const re = r.elem orelse return false;
+            if (!metadata.sameDeclaration(&le, &re)) return false;
+        }
+        return true;
+    }
+
+    fn namedList(self: *Run) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (self.names, 0..) |n, i| {
+            if (i > 0) try out.appendSlice(self.arena, ", ");
+            try out.appendSlice(self.arena, try quoted(self.arena, n));
+        }
+        return out.items;
     }
 
     fn evalBin(self: *Run, op: sql_setops.Op, left: Dataset, right: Dataset) !Dataset {
@@ -181,19 +219,19 @@ const Run = struct {
         const kinds = try self.unify(left.cols, right.cols);
         const keep_req = try self.unifyKeepRequired(left.cols, right.cols);
         switch (op) {
-            .union_all => {
-                const l = try self.prepareWith(left, kinds, keep_req, null);
-                const r = try self.prepareWith(right, kinds, keep_req, null);
+            .union_all, .union_distinct => {
+                const named = self.matchesNamed(left, right, kinds);
+                const l = if (named) left else try self.prepareWith(left, kinds, keep_req, null);
+                const r = if (named) right else try self.prepareWith(right, kinds, keep_req, null);
                 const files = try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files });
-                return .{ .files = files, .cols = try bothNull(self.arena, l.cols, r.cols), .prepared = true };
-            },
-            .union_distinct => {
-                const l = try self.prepareWith(left, kinds, keep_req, null);
-                const r = try self.prepareWith(right, kinds, keep_req, null);
-                const source = try self.glob(try std.mem.concat(self.arena, []const u8, &.{ l.files, r.files }));
+                const cols = try bothNull(self.arena, l.cols, r.cols);
+                if (op == .union_all) return .{ .files = files, .cols = cols, .prepared = !named, .named = named };
+                const source = try self.glob(files);
+                const list = if (named) try self.namedList() else try self.columnList(kinds.len);
                 const out = try self.path("u");
-                try self.stager.stage(self.stager.ptr, try self.format("SELECT DISTINCT {s} FROM '{s}'", .{ try self.columnList(kinds.len), source }), out, false);
-                return self.single(out, try bothNull(self.arena, l.cols, r.cols));
+                const sql = try self.format("SELECT DISTINCT {s} FROM '{s}'", .{ list, source });
+                try self.stager.stage(self.stager.ptr, sql, out, false);
+                return self.single(out, cols, named);
             },
             .intersect, .except => {
                 const l = try self.prepareWith(left, kinds, keep_req, 0);
@@ -205,13 +243,14 @@ const Run = struct {
                 try self.stager.stage(self.stager.ptr, try self.format("SELECT {s} FROM '{s}' GROUP BY {s} HAVING {s}", .{ list, source, list, keep }), out, false);
                 const out_cols = try self.arena.dupe(Col, l.cols);
                 for (out_cols, r.cols) |*c, y| c.null_literal = c.null_literal and y.null_literal;
-                return self.single(out, out_cols);
+                return self.single(out, out_cols, false);
             },
         }
     }
 
-    /// The result of a combining query: one file named `c0`, `c1`, ..., whose nullability is the data's.
-    fn single(self: *Run, out: []const u8, cols: []const Col) !Dataset {
+    /// The result of a combining query: one file named `c0`, `c1`, ... (or `self.names` when `named`), whose
+    /// nullability is the data's.
+    fn single(self: *Run, out: []const u8, cols: []const Col, named: bool) !Dataset {
         const files = try self.arena.alloc([]const u8, 1);
         files[0] = out;
         const written = try readColumns(self.arena, out);
@@ -224,12 +263,13 @@ const Run = struct {
                 .name = w.name,
                 .kind = c.kind,
                 .optional = if (keep) false else w.optional,
+                .elem = w.elem,
                 .required_i64 = keep,
                 .all_null = c.all_null,
                 .null_literal = c.null_literal and c.kind == .int,
             };
         }
-        return .{ .files = files, .cols = merged, .prepared = false };
+        return .{ .files = files, .cols = merged, .prepared = false, .named = named };
     }
 
     fn say(self: *Run, comptime fmt: []const u8, args: anytype) void {
@@ -428,17 +468,28 @@ pub fn readColumns(arena: std.mem.Allocator, path: []const u8) ![]Col {
     const meta = try metadata.open(arena, m.bytes);
     const tree = try schema_tree.SchemaTree.build(arena, meta.schema.items);
     const cols = try arena.alloc(Col, tree.leaves.len);
+    const flat = meta.schema.items.len == tree.leaves.len + 1;
     for (tree.leaves, cols, 0..) |leaf, *c, ci| {
+        const raw_elem = if (leaf.path.len == 1 and leaf.max_rep == 0) metadata.leafSchemaElement(&meta, ci) else null;
         const kind: Kind = if (leaf.path.len != 1 or leaf.max_rep > 0)
             .{ .plain = "nested" }
-        else if (metadata.leafSchemaElement(&meta, ci)) |elem|
+        else if (raw_elem) |elem|
             try kindFromColType(arena, try stage_plan.ColType.fromElement(arena, elem))
         else
             .{ .plain = "unknown" };
+        const name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]);
+        var owned_elem: ?schema.SchemaElement = null;
+        if (flat) if (raw_elem) |e| {
+            var copy = e;
+            copy.name = name;
+            copy.logical_type_raw = try arena.dupe(u8, e.logical_type_raw);
+            owned_elem = copy;
+        };
         c.* = .{
-            .name = try arena.dupe(u8, leaf.path[leaf.path.len - 1]),
+            .name = name,
             .kind = kind,
             .optional = leaf.repetition != .REQUIRED,
+            .elem = owned_elem,
             .required_i64 = leaf.type == .INT64 and leaf.repetition == .REQUIRED and
                 leaf.logical_type == null and leaf.converted_type == null,
         };
@@ -865,19 +916,27 @@ pub fn runWith(
     };
     var result = try state.evalNode(compound.root);
     // A single branch (one grouping set) has not been through the pass that names its columns `__zs_c0`, `__zs_c1`, ...
-    if (!result.prepared) {
+    if (!result.prepared and !result.named) {
         const kinds = try arena.alloc(Kind, result.cols.len);
         for (result.cols, kinds) |c, *k| k.* = c.kind;
         result = try state.prepareWith(result, kinds, null, null);
     }
     const source = try state.glob(result.files);
 
-    var select: std.ArrayList(u8) = .empty;
-    for (state.names, 0..) |n, i| {
-        if (i > 0) try select.appendSlice(arena, ", ");
-        try select.print(arena, scratch_column ++ " AS {s}", .{ i, try quoted(arena, n) });
-    }
-    const sql = try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}' {s}", .{ select.items, source, compound.tail });
+    const bare = std.mem.trim(u8, compound.tail, " \t\r\n;").len == 0;
+    const sql = if (result.named and bare)
+        // Only a bare `SELECT *` copies pages. A tail may hold `ORDER BY 1`, which counts named columns, not a star.
+        try std.fmt.allocPrint(arena, "SELECT * FROM '{s}'", .{source})
+    else if (result.named)
+        try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}' {s}", .{ try state.namedList(), source, compound.tail })
+    else blk: {
+        var select: std.ArrayList(u8) = .empty;
+        for (state.names, 0..) |n, i| {
+            if (i > 0) try select.appendSlice(arena, ", ");
+            try select.print(arena, scratch_column ++ " AS {s}", .{ i, try quoted(arena, n) });
+        }
+        break :blk try std.fmt.allocPrint(arena, "SELECT {s} FROM '{s}' {s}", .{ select.items, source, compound.tail });
+    };
     // The tail is the user's own ORDER BY, LIMIT and OFFSET, which no earlier parse has read.
     try stager.finish(stager.ptr, sql, .user);
 }
@@ -1393,4 +1452,59 @@ test "setops: readColumns and unify accept equivalent v1/v2 annotations and refu
     try std.testing.expectEqualStrings("tm_us_local", tm_loc.name);
     try std.testing.expectError(error.SetOperationTypes, r.unify(&.{v1[3]}, &.{tm_loc}));
     try std.testing.expectError(error.SetOperationTypes, r.unify(&.{v2[3]}, &.{tm_loc}));
+}
+
+test "setops: matchesNamed skips prepareWith only when declarations and names match" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const r: Run = .{
+        .arena = arena_state.allocator(),
+        .dir = "",
+        .stager = .{ .ptr = undefined, .stage = undefined, .finish = undefined, .say = silent },
+        .leaves = &.{},
+        .names = &.{ "k", "p" },
+        .unique_names = true,
+    };
+    const dec: Kind = .{ .decimal = .{ .precision = 7, .scale = 2 } };
+    const ke: schema.SchemaElement = .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "k",
+        .num_children = 0,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+        .logical_type = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } },
+    };
+    const pe: schema.SchemaElement = .{
+        .type = .INT32,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "p",
+        .num_children = 0,
+        .scale = 2,
+        .precision = 7,
+        .field_id = null,
+        .converted_type = .DECIMAL,
+    };
+    const ok = [_]Col{
+        .{ .name = "k", .kind = .int, .optional = true, .elem = ke },
+        .{ .name = "p", .kind = dec, .optional = true, .elem = pe },
+    };
+    const ds: Dataset = .{ .files = &.{"a.parquet"}, .cols = &ok, .prepared = false };
+    const kinds = [_]Kind{ .int, dec };
+    try std.testing.expect(r.matchesNamed(ds, ds, &kinds));
+    // Mismatched width, nullability, physical type, name, bare NULL, nested (null elem), or duplicate names decline.
+    var bad_cases = [_][2]Col{ ok, ok, ok, ok, ok, ok };
+    bad_cases[0][0].elem.?.type = .INT32;
+    bad_cases[1][0].elem.?.repetition_type = .REQUIRED;
+    bad_cases[2][1].elem.?.type = .INT64;
+    bad_cases[3][0].name = "other";
+    bad_cases[4][0].null_literal = true;
+    bad_cases[5][0].elem = null;
+    for (&bad_cases) |*bc| {
+        try std.testing.expect(!r.matchesNamed(ds, .{ .files = &.{"b"}, .cols = bc, .prepared = false }, &kinds));
+    }
+    try std.testing.expect(!Run.hasUniqueNames(&.{ "a", "A" }));
 }

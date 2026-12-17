@@ -28,6 +28,8 @@ pub const PlanInputs = struct {
     sampled_pass: ?f64 = null,
     /// Exact retained-domain reservation, only when the existing dense fold can consume this plan.
     dense_bytes: ?usize = null,
+    /// Slot count of a footer-hinted computed integer range domain (`agg_dense.Axis.int_range`), when admitted.
+    dense_range_ids: ?usize = null,
     /// The count was asked for but the inputs' bytes do not hold that row group (S3, explained from its footer): the
     /// estimate decides alone, as the execution reading them would not.
     sample_unread: bool = false,

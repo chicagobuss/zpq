@@ -1063,3 +1063,107 @@ test "cannotFail proves fault-free expressions and predicates and refuses fallib
     u.prog.props.items(.cannot_fail)[u.prog.roots[0].node] = false;
     try expectMismatch(a, &file, &u, roots);
 }
+
+test "evalIntRange: checked i128 interval analysis covers arithmetic, //, %, abs, casts, date_part and CASE" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try testFile(a);
+    // Add a TIMESTAMP_MICROS column `ts` for date_part tests.
+    const ts_elem: schema.SchemaElement = .{
+        .name = "ts",
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .num_children = null,
+        .converted_type = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+        .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } },
+    };
+    file.schema.items[0].num_children = (file.schema.items[0].num_children orelse 0) + 1;
+    try file.schema.append(a, ts_elem);
+
+    const Bounds = struct {
+        map: [7]?program.Range = .{ null, null, null, null, null, null, null },
+        fn get(self: @This(), ref: ast.ColRef) ?program.Range {
+            return if (ref.col_idx < self.map.len) self.map[ref.col_idx] else null;
+        }
+    };
+    var bounds: Bounds = .{};
+    // a = col 0 (INT64), b = col 1 (INT64), c = col 2 (INT32)
+    bounds.map[0] = .{ .lo = -100, .hi = 250 };
+    bounds.map[1] = .{ .lo = 10, .hi = 20 };
+    bounds.map[2] = .{ .lo = -50, .hi = 50 };
+
+    const sql =
+        \\SELECT
+        \\  a // 60 AS r0,
+        \\  a // -60 AS r1,
+        \\  a % 60 AS r2,
+        \\  b % 100 AS r3,
+        \\  a + 10 AS r4,
+        \\  a - 10 AS r5,
+        \\  c * 3 AS r6,
+        \\  abs(a) AS r7,
+        \\  CAST(c AS SMALLINT) AS r8,
+        \\  TRY_CAST(a AS TINYINT) AS r9,
+        \\  date_part('hour', ts) AS r10,
+        \\  date_part('dow', ts) AS r11,
+        \\  date_part('doy', ts) AS r12,
+        \\  date_part('year', ts) AS r13,
+        \\  CASE WHEN a < 0 THEN -5 WHEN a = 0 THEN NULL ELSE 12 END AS r14,
+        \\  CASE WHEN a < 0 THEN a // 0 ELSE 1 END AS r15,
+        \\  a // 0 AS r16,
+        \\  a % 0 AS r17,
+        \\  100 // a AS r18,
+        \\  CAST(a AS TINYINT) AS r19
+        \\FROM 't'
+    ;
+    const built = try build(a, &file, sql);
+    const expectRange = struct {
+        fn check(e: ast.Expr, b_ctx: Bounds, lo: i128, hi: i128) !void {
+            const rg = program.evalIntRange(e, b_ctx, Bounds.get) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(lo, rg.lo);
+            try testing.expectEqual(hi, rg.hi);
+        }
+    }.check;
+
+    try expectRange(built.select[0].expr, bounds, -1, 4); // -100//60=-1, 250//60=4
+    try expectRange(built.select[1].expr, bounds, -4, 1); // -100//-60=1, 250//-60=-4
+    try expectRange(built.select[2].expr, bounds, -59, 59); // [-100,250] % 60
+    try expectRange(built.select[3].expr, bounds, 10, 20); // [10,20] % 100
+    try expectRange(built.select[4].expr, bounds, -90, 260);
+    try expectRange(built.select[5].expr, bounds, -110, 240);
+    try expectRange(built.select[6].expr, bounds, -150, 150);
+    try expectRange(built.select[7].expr, bounds, 0, 250);
+    try expectRange(built.select[8].expr, bounds, -50, 50); // CAST i32 [-50,50] to i16 fits
+    try expectRange(built.select[9].expr, bounds, -100, 127); // TRY_CAST [-100,250] to i8 clamps
+    try expectRange(built.select[10].expr, bounds, 0, 23);
+    try expectRange(built.select[11].expr, bounds, 0, 6);
+    try expectRange(built.select[12].expr, bounds, 1, 366);
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[13].expr, bounds, Bounds.get)); // year
+    try expectRange(built.select[14].expr, bounds, -5, 12); // CASE with NULL branch
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[15].expr, bounds, Bounds.get)); // CASE branch with // 0
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[16].expr, bounds, Bounds.get)); // // 0
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[17].expr, bounds, Bounds.get)); // % 0
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[18].expr, bounds, Bounds.get)); // 0 in divisor
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[19].expr, bounds, Bounds.get)); // non-lenient CAST overflow
+
+    // Overflow checks in i64 and narrow i32.
+    try testing.expectEqual(@as(?program.Range, null), program.intBinRange(.add, .i64, .{ .lo = std.math.maxInt(i64), .hi = std.math.maxInt(i64) }, .{ .lo = 1, .hi = 1 }));
+    try testing.expectEqual(@as(?program.Range, null), program.intBinRange(.sub, .i64, .{ .lo = std.math.minInt(i64), .hi = std.math.minInt(i64) }, .{ .lo = 1, .hi = 1 }));
+    try testing.expectEqual(@as(?program.Range, null), program.intBinRange(.intdiv, .i64, .{ .lo = std.math.minInt(i64), .hi = 0 }, .{ .lo = -1, .hi = -1 }));
+    try testing.expectEqual(@as(?program.Range, null), program.intBinRange(.intdiv, .i32, .{ .lo = std.math.minInt(i32), .hi = 0 }, .{ .lo = -1, .hi = -1 }));
+    try testing.expectEqual(@as(?program.Range, null), program.intBinRange(.add, .i32, .{ .lo = std.math.maxInt(i32), .hi = std.math.maxInt(i32) }, .{ .lo = 1, .hi = 1 }));
+    try testing.expectEqual(@as(?program.Range, null), program.intBinRange(.sub, .u32, .{ .lo = 0, .hi = 10 }, .{ .lo = 1, .hi = 1 }));
+
+    // Missing footer stats: static fallback keeps % 60 tight, while a // 60 spans full INT64.
+    const no_bounds: Bounds = .{};
+    try expectRange(built.select[2].expr, no_bounds, -59, 59);
+    const wide = program.evalIntRange(built.select[0].expr, no_bounds, Bounds.get).?;
+    try testing.expect(wide.hi - wide.lo > (1 << 40));
+    // abs(a) without footer bounds can hit minInt(i64) -> null.
+    try testing.expectEqual(@as(?program.Range, null), program.evalIntRange(built.select[7].expr, no_bounds, Bounds.get));
+}

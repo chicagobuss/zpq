@@ -663,6 +663,7 @@ pub fn inlinePackedAnswer(
                         @as(i128, values[id])
                     else
                         @as(i64, @bitCast(values[id])) },
+                    .int_range => |r| .{ .i = @as(i128, r.lo) + @as(i128, @intCast(id)) },
                 };
             },
         };

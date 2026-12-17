@@ -1668,6 +1668,179 @@ pub fn intRangeFits(int_opt: ?ast.IntType, rg: Range) bool {
     };
 }
 
+/// Full checked integer interval arithmetic for `+`, `-`, `*`, `//` and `%` in i128.
+/// Returns null whenever any value in `[lr] op [rr]` could overflow i64/int_opt or divide by zero.
+pub fn intBinRange(op: ast.Op, int_opt: ?ast.IntType, lr: ?Range, rr: ?Range) ?Range {
+    const l = lr orelse return null;
+    const r = rr orelse return null;
+    if (l.lo > l.hi or r.lo > r.hi) return null;
+    if (l.lo < std.math.minInt(i64) or l.hi > std.math.maxInt(i64)) return null;
+    if (r.lo < std.math.minInt(i64) or r.hi > std.math.maxInt(i64)) return null;
+    const rg: Range = switch (op) {
+        .add, .sub, .mul => binRange(op, .i64, l, r) orelse return null,
+        .intdiv => blk: {
+            if (r.lo <= 0 and r.hi >= 0) return null;
+            if (r.lo <= -1 and r.hi >= -1) {
+                if (l.lo <= std.math.minInt(i64)) return null;
+                if (int_opt) |t| switch (t) {
+                    .i8, .i16, .i32 => if (l.lo <= t.minValue()) return null,
+                    else => {},
+                };
+            }
+            const c0 = @divTrunc(l.lo, r.lo);
+            const c1 = @divTrunc(l.lo, r.hi);
+            const c2 = @divTrunc(l.hi, r.lo);
+            const c3 = @divTrunc(l.hi, r.hi);
+            const lo = @min(c0, c1, c2, c3);
+            const hi = @max(c0, c1, c2, c3);
+            if (lo < std.math.minInt(i64) or hi > std.math.maxInt(i64)) return null;
+            break :blk .{ .lo = lo, .hi = hi, .column = l.column or r.column };
+        },
+        .mod => blk: {
+            if (r.lo <= 0 and r.hi >= 0) return null;
+            const abs_lo: i128 = @intCast(@abs(r.lo));
+            const abs_hi: i128 = @intCast(@abs(r.hi));
+            const max_abs_r = @max(abs_lo, abs_hi);
+            const min_abs_r = @min(abs_lo, abs_hi);
+            const bound = max_abs_r - 1;
+            const lo: i128 = if (l.lo >= 0) (if (l.hi < min_abs_r) l.lo else 0) else @max(l.lo, -bound);
+            const hi: i128 = if (l.hi <= 0) (if (l.lo > -min_abs_r) l.hi else 0) else @min(l.hi, bound);
+            if (lo < std.math.minInt(i64) or hi > std.math.maxInt(i64)) return null;
+            break :blk .{ .lo = lo, .hi = hi, .column = l.column or r.column };
+        },
+        else => return null,
+    };
+    if (!intRangeFits(int_opt, rg)) return null;
+    return rg;
+}
+
+/// Fixed integer bounds of calendar `date_part`/`extract` fields that do not depend on column statistics.
+pub fn datePartRange(part: ast.DatePart) ?Range {
+    return switch (part) {
+        .dow => .{ .lo = 0, .hi = 6, .column = true },
+        .isodow => .{ .lo = 1, .hi = 7, .column = true },
+        .month => .{ .lo = 1, .hi = 12, .column = true },
+        .quarter => .{ .lo = 1, .hi = 4, .column = true },
+        .day => .{ .lo = 1, .hi = 31, .column = true },
+        .hour => .{ .lo = 0, .hi = 23, .column = true },
+        .minute => .{ .lo = 0, .hi = 59, .column = true },
+        .second => .{ .lo = 0, .hi = 59, .column = true },
+        .week => .{ .lo = 1, .hi = 53, .column = true },
+        .doy => .{ .lo = 1, .hi = 366, .column = true },
+        .millisecond => .{ .lo = 0, .hi = 59_999, .column = true },
+        .year, .microsecond, .nanosecond => null,
+    };
+}
+
+/// Evaluate an integer expression's interval in i128 using caller-supplied column bounds (`colRange`), falling back
+/// to static physical type bounds when footer stats are unavailable. Returns null if any value in the interval could
+/// overflow i64 or a narrow SQL integer type, divide/mod by zero, or fail a non-lenient cast.
+pub fn evalIntRange(
+    e: ast.Expr,
+    ctx: anytype,
+    comptime colRange: fn (@TypeOf(ctx), ast.ColRef) ?Range,
+) ?Range {
+    if (e.typeOf() != .i64) return null;
+    return switch (e) {
+        .literal => |l| switch (l) {
+            .i64 => |v| .{ .lo = v, .hi = v },
+            .bool_ => |v| .{ .lo = @intFromBool(v), .hi = @intFromBool(v) },
+            else => null,
+        },
+        .col_ref => |c| blk: {
+            if (c.expr_type != .i64 or c.unsigned_64 or c.fetch != null) return null;
+            if (colRange(ctx, c)) |rg| {
+                if (rg.lo > rg.hi or rg.lo < std.math.minInt(i64) or rg.hi > std.math.maxInt(i64)) return null;
+                break :blk .{ .lo = rg.lo, .hi = rg.hi, .column = true };
+            }
+            break :blk switch (c.physical_type) {
+                .BOOLEAN => .{ .lo = 0, .hi = 1, .column = true },
+                .INT32 => if (c.unsigned_32)
+                    .{ .lo = 0, .hi = std.math.maxInt(u32), .column = true }
+                else
+                    .{ .lo = std.math.minInt(i32), .hi = std.math.maxInt(i32), .column = true },
+                .INT64 => .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64), .column = true },
+                else => null,
+            };
+        },
+        .binop => |b| blk: {
+            if (b.result_type != .i64) return null;
+            const lr = evalIntRange(b.left.*, ctx, colRange);
+            const rr = evalIntRange(b.right.*, ctx, colRange);
+            break :blk intBinRange(b.op, b.int, lr, rr);
+        },
+        .call => |c| blk: {
+            if (c.result_type != .i64) return null;
+            switch (c.func) {
+                .abs => {
+                    if (c.args.len != 1 or c.args[0].typeOf() != .i64) return null;
+                    const a = evalIntRange(c.args[0].*, ctx, colRange) orelse return null;
+                    const t = c.int orelse .i64;
+                    if (a.lo <= std.math.minInt(i64) or a.lo <= t.minValue()) return null;
+                    const rg: Range = if (a.lo >= 0)
+                        a
+                    else if (a.hi <= 0)
+                        .{ .lo = -a.hi, .hi = -a.lo, .column = a.column }
+                    else
+                        .{ .lo = 0, .hi = @max(-a.lo, a.hi), .column = a.column };
+                    if (!intRangeFits(c.int, rg)) return null;
+                    break :blk rg;
+                },
+                .cast_i8, .cast_i16, .cast_i32, .cast_i64 => {
+                    if (c.args.len != 1 or c.args[0].typeOf() != .i64) return null;
+                    if (c.args[0].* == .col_ref and c.args[0].col_ref.unsigned_64) return null;
+                    const a = evalIntRange(c.args[0].*, ctx, colRange) orelse return null;
+                    if (c.func == .cast_i64) break :blk a;
+                    const t = c.int orelse return null;
+                    const tlo: i128 = t.minValue();
+                    const thi: i128 = t.maxValue();
+                    if (c.lenient) {
+                        const lo = @max(a.lo, tlo);
+                        const hi = @min(a.hi, thi);
+                        if (lo > hi) return null;
+                        break :blk .{ .lo = lo, .hi = hi, .column = a.column };
+                    }
+                    if (a.lo < tlo or a.hi > thi) return null;
+                    break :blk a;
+                },
+                .date_part => {
+                    if (c.args.len != 2) return null;
+                    const part = c.part orelse return null;
+                    break :blk datePartRange(part);
+                },
+                else => return null,
+            }
+        },
+        .case_ => |c| blk: {
+            if (c.result_type != .i64) return null;
+            var lo: i128 = std.math.maxInt(i128);
+            var hi: i128 = std.math.minInt(i128);
+            var any = false;
+            var has_col = false;
+            for (c.whens) |w| {
+                const then_expr = w.then orelse continue;
+                if (then_expr.* == .literal and then_expr.literal == .null_) continue;
+                const br = evalIntRange(then_expr.*, ctx, colRange) orelse return null;
+                lo = @min(lo, br.lo);
+                hi = @max(hi, br.hi);
+                has_col = has_col or br.column;
+                any = true;
+            }
+            if (c.else_) |else_expr| {
+                if (!(else_expr.* == .literal and else_expr.literal == .null_)) {
+                    const br = evalIntRange(else_expr.*, ctx, colRange) orelse return null;
+                    lo = @min(lo, br.lo);
+                    hi = @max(hi, br.hi);
+                    has_col = has_col or br.column;
+                    any = true;
+                }
+            }
+            if (!any) return null;
+            break :blk .{ .lo = lo, .hi = hi, .column = has_col };
+        },
+    };
+}
+
 pub fn decBinSafe(op: ast.Op, spec_opt: ?ast.Dec, l: ?ast.Dec, r: ?ast.Dec) bool {
     const spec = spec_opt orelse return false;
     const ls = l orelse return false;

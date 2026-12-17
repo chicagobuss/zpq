@@ -713,6 +713,24 @@ fn evalGroupKeyBinOp(
     b: ast.BinOp,
 ) Error!Batch.Column {
     if (b.result_type == .dec) return .{ .i128 = try decBinOp(arena, batch, column_lookup, b) };
+    if (b.result_type == .i64 and b.right.* == .literal and b.right.literal == .i64) {
+        const l_raw = try evalGroupKeyExpr(arena, batch, column_lookup, b.left.*);
+        const l_col = try keyOperandAs(arena, l_raw, b.left.*, .i64);
+        const consumed: Consumed = .{ .sel = batch.sel };
+        const rv = b.right.literal.i64;
+        if (b.op == .intdiv) if (b.int) |t| switch (t) {
+            .i8, .i16, .i32 => if (rv == -1) {
+                const min_v: i64 = @intCast(t.minValue());
+                for (l_col.i64.values, 0..) |lv, i| {
+                    if (lv == min_v and !rowIsNull(l_col, i) and consumed.has(i)) return error.IntegerOverflowDiv;
+                }
+            },
+            else => {},
+        };
+        const res = try evalGroupKeyNumericConstBinOp(arena, b.op, l_col, rv, consumed);
+        try narrowRangeValues(b.op, b.int, res.i64.values, consumed, l_col, null);
+        return res;
+    }
     const l_raw = try evalGroupKeyExpr(arena, batch, column_lookup, b.left.*);
     const r_raw = try evalGroupKeyExpr(arena, batch, column_lookup, b.right.*);
     const l_col = try keyOperandAs(arena, l_raw, b.left.*, b.result_type);
@@ -772,6 +790,76 @@ fn keyOperandAs(arena: std.mem.Allocator, col: Batch.Column, e: ast.Expr, target
             else => return error.TypeMismatch,
         },
     }
+}
+
+fn evalGroupKeyNumericConstBinOp(
+    arena: std.mem.Allocator,
+    op: ast.Op,
+    l_col: Batch.Column,
+    rv: i64,
+    consumed: Consumed,
+) Error!Batch.Column {
+    const l_vals = l_col.i64.values;
+    const out = try arena.alloc(i64, l_vals.len);
+    const needs_nulls = colHasNulls(l_col);
+    if (!needs_nulls) {
+        switch (op) {
+            .intdiv => {
+                if (rv == 0) {
+                    for (0..l_vals.len) |i| if (consumed.has(i)) return error.DivisionByZero;
+                    @memset(out, 0);
+                } else if (rv == -1) {
+                    for (l_vals, out, 0..) |lv, *o, i| {
+                        if (lv == std.math.minInt(i64)) {
+                            if (consumed.has(i)) return error.IntegerOverflowDiv;
+                            o.* = 0;
+                        } else o.* = -lv;
+                    }
+                } else {
+                    for (l_vals, out) |lv, *o| o.* = @divTrunc(lv, rv);
+                }
+            },
+            .mod => {
+                if (rv == 0) {
+                    for (0..l_vals.len) |i| if (consumed.has(i)) return error.DivisionByZero;
+                    @memset(out, 0);
+                } else if (rv == -1) {
+                    @memset(out, 0);
+                } else {
+                    for (l_vals, out) |lv, *o| o.* = @rem(lv, rv);
+                }
+            },
+            else => {
+                for (l_vals, out, 0..) |lv, *o, i| {
+                    o.* = applyScalarKernel(i64, op, lv, rv) catch |err| if (consumed.has(i)) return err else 0;
+                }
+            },
+        }
+        return .{ .i64 = .{
+            .values = out,
+            .def_levels = null,
+            .max_def = 0,
+            .has_nulls = false,
+        } };
+    }
+    const def_out = try arena.alloc(u32, l_vals.len);
+    var any_null = false;
+    for (l_vals, out, def_out, 0..) |lv, *o, *d, i| {
+        if (rowIsNull(l_col, i)) {
+            d.* = 0;
+            o.* = 0;
+            any_null = true;
+            continue;
+        }
+        d.* = 1;
+        o.* = applyScalarKernel(i64, op, lv, rv) catch |err| if (consumed.has(i)) return err else 0;
+    }
+    return .{ .i64 = .{
+        .values = out,
+        .def_levels = def_out,
+        .max_def = 1,
+        .has_nulls = any_null,
+    } };
 }
 
 fn evalGroupKeyNumericBinOp(

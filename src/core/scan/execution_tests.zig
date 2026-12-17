@@ -2053,3 +2053,559 @@ test "poisoned stats: a zero null count with no bounds decodes by default and is
         .{ .filter = "n IS NOT NULL", .n = 1280, .trusted = 1480 },
     });
 }
+
+// ============================================================ Computed integer dense_fold tests.
+
+fn writeIntTestParquet(
+    a: std.mem.Allocator,
+    x_vals: []const i64,
+    x_defs: ?[]const u32,
+    v_vals: []const i64,
+    ts_vals: ?[]const i64,
+    rg_rows: usize,
+    as_i32: bool,
+) ![]u8 {
+    const streaming = @import("../writer/streaming.zig");
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var cols_buf: [3]expr_agg.OutputCol = undefined;
+    var ncols: usize = 0;
+    if (as_i32) {
+        const x32 = try a.alloc(i32, x_vals.len);
+        for (x_vals, x32) |src, *dst| dst.* = @intCast(src);
+        cols_buf[ncols] = .{
+            .name = "x",
+            .parquet_type = .INT32,
+            .nullable = x_defs != null,
+            .col = .{ .i32 = .{ .values = x32, .def_levels = x_defs, .max_def = if (x_defs != null) 1 else 0 } },
+        };
+    } else {
+        cols_buf[ncols] = .{
+            .name = "x",
+            .parquet_type = .INT64,
+            .nullable = x_defs != null,
+            .col = .{ .i64 = .{ .values = x_vals, .def_levels = x_defs, .max_def = if (x_defs != null) 1 else 0 } },
+        };
+    }
+    ncols += 1;
+    cols_buf[ncols] = .{
+        .name = "v",
+        .parquet_type = .INT64,
+        .nullable = false,
+        .col = .{ .i64 = .{ .values = v_vals } },
+    };
+    ncols += 1;
+    if (ts_vals) |ts| {
+        cols_buf[ncols] = .{
+            .name = "ts",
+            .parquet_type = .INT64,
+            .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } },
+            .nullable = false,
+            .col = .{ .i64 = .{ .values = ts } },
+        };
+        ncols += 1;
+    }
+    _ = try @import("../consumer/encode.zig").writeAggregateRowsEncoded(a, sink.sink(), cols_buf[0..ncols], @intCast(x_vals.len), rg_rows, .SNAPPY, .{}, .{});
+    return sink.buffer.items;
+}
+
+test "dense_fold computed integer key: parity, first-seen order, NULLs, negatives, filters, HAVING, ORDER BY LIMIT ties" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 2000;
+    const x = try a.alloc(i64, n);
+    const x_def = try a.alloc(u32, n);
+    const v = try a.alloc(i64, n);
+    const ts = try a.alloc(i64, n);
+    for (0..n) |i| {
+        const ii: i64 = @intCast(i);
+        // Mix negative, zero, positive values, and NULLs across 4 row groups.
+        x[i] = @rem(ii * 37, 201) - 100;
+        x_def[i] = @intFromBool(i % 13 != 0);
+        v[i] = @rem(ii * 11, 50) - 20;
+        ts[i] = 1_700_000_000_000_000 + ii * 1_800_000_000;
+    }
+    const bytes = try writeIntTestParquet(a, x, x_def, v, ts, 500, false);
+    const inputs = [_]Input{.{ .name = "computed-dense.parquet", .bytes = bytes }};
+
+    const order_desc_keys = [_]expr_ast.OrderKey{.{ .column = 1, .descending = true }};
+    const having_gt: expr_ast.Having = .{ .cmp = .{ .column = 1, .op = .gt, .literal = .{ .number = "5" } } };
+
+    const Case = struct {
+        group_by: []const u8,
+        aggregate: []const u8 = "count(*) AS c",
+        filter: ?[]const u8 = null,
+        order: expr_ast.ResultOrder = .{},
+        expect_dense: bool = true,
+    };
+    const cases = [_]Case{
+        .{ .group_by = "x // 7 AS k" },
+        .{ .group_by = "x // -7 AS k" },
+        .{ .group_by = "x % 7 AS k" },
+        .{ .group_by = "x + 15 AS k" },
+        .{ .group_by = "x - 15 AS k" },
+        .{ .group_by = "x * 2 AS k" },
+        .{ .group_by = "abs(x) AS k" },
+        .{ .group_by = "date_part('hour', ts) AS k" },
+        .{ .group_by = "CASE WHEN x < -20 THEN -1 WHEN x <= 20 THEN 0 ELSE 1 END AS k" },
+        .{ .group_by = "x // 7 AS k", .aggregate = "count(*) AS c, sum(v) AS s, avg(v) AS a, min(v) AS mn, max(v) AS mx" },
+        .{ .group_by = "x // 7 AS k", .filter = "v > 0", .order = .{ .having = &having_gt } },
+        .{ .group_by = "x // 7 AS k", .order = .{ .keys = &order_desc_keys, .limit = 5 } },
+        .{ .group_by = "x // 7 AS k", .order = .{ .limit = 4 } },
+    };
+    for (cases) |tc| for ([_]usize{ 1, 4 }) |j| {
+        var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run_arena.deinit();
+        const base_args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .group_by = tc.group_by,
+            .aggregate = tc.aggregate,
+            .filter = tc.filter,
+            .result_order = tc.order,
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = false,
+        };
+        var want = try runMultiAggregate(testing.allocator, run_arena.allocator(), base_args);
+        defer freeResult(want);
+        try want.output.applyResultOrder(testing.allocator, tc.order);
+        var dense_args = base_args;
+        dense_args.dense = true;
+        var got = try runMultiAggregate(testing.allocator, run_arena.allocator(), dense_args);
+        defer freeResult(got);
+        try got.output.applyResultOrder(testing.allocator, tc.order);
+        if (tc.expect_dense and j == 1) try testing.expect(got.timings.core.paths.has(.dense_fold));
+        try expectSameAnswer(want, got);
+    };
+    // SQL-parsed integer casts (CAST / TRY_CAST) bound through sql_parser -> BoundAggregate.
+    const meta = try metadata.open(a, bytes);
+    const expr_parser = @import("../expr/parser.zig");
+    const sql_parser = @import("../expr/sql_parser.zig");
+    for ([_][]const u8{
+        "SELECT CAST(x AS SMALLINT) AS k FROM 't'",
+        "SELECT TRY_CAST(x // 2 AS TINYINT) AS k FROM 't'",
+    }) |sql| for ([_]usize{ 1, 4 }) |j| {
+        var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        const plan = try sql_parser.parseSqlPlan(ra, sql);
+        const key_expr = try expr_parser.bindSyntax(ra, plan.syntax.?.select.?[0].expr, &meta, null);
+        const keys = [_]expr_ast.Expr{key_expr};
+        const calls = try expr_parser.parseAggList(ra, "count(*) AS c", &meta, null);
+        const outputs = [_]scan_types.BoundOutputColumn{
+            .{ .name = "k", .source = .{ .key = 0 } },
+            .{ .name = "c", .source = .{ .agg = 0 } },
+        };
+        const bound: scan_types.BoundAggregate = .{ .calls = calls, .keys = &keys, .outputs = &outputs, .filter = null };
+        const base_args: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = "",
+            .bound_aggregate = &bound,
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = false,
+        };
+        const want = try runMultiAggregate(testing.allocator, ra, base_args);
+        defer freeResult(want);
+        var dense_args = base_args;
+        dense_args.dense = true;
+        const got = try runMultiAggregate(testing.allocator, ra, dense_args);
+        defer freeResult(got);
+        if (j == 1) try testing.expect(got.timings.core.paths.has(.dense_fold));
+        try expectSameAnswer(want, got);
+    };
+}
+
+test "dense_fold computed integer key: unused/filtered dictionary entry never raises error or creates a group" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Low-cardinality column -> dictionary-encoded; row 0 has x = 0, remaining rows have x in 1..20.
+    const n = 2000;
+    const x = try a.alloc(i64, n);
+    const v = try a.alloc(i64, n);
+    for (0..n) |i| {
+        x[i] = if (i % 500 == 0) 0 else @intCast((i % 20) + 1);
+        v[i] = @intCast(i);
+    }
+    const bytes = try writeIntTestParquet(a, x, null, v, null, 500, false);
+    const inputs = [_]Input{.{ .name = "dict-zero.parquet", .bytes = bytes }};
+
+    // CASE has bounded integer outputs, but its THEN branch divides by zero on x = 0; WHERE x > 0 filters x = 0 out.
+    const key_div = "CASE WHEN x = 0 THEN 100 // x ELSE x // 5 END AS k";
+    for ([_]usize{ 1, 4 }) |j| {
+        var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run_arena.deinit();
+        const want = try runMultiAggregate(testing.allocator, run_arena.allocator(), .{
+            .inputs = &inputs,
+            .group_by = key_div,
+            .aggregate = "count(*) AS c",
+            .filter = "x > 0",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = false,
+        });
+        defer freeResult(want);
+        const got = try runMultiAggregate(testing.allocator, run_arena.allocator(), .{
+            .inputs = &inputs,
+            .group_by = key_div,
+            .aggregate = "count(*) AS c",
+            .filter = "x > 0",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = true,
+        });
+        defer freeResult(got);
+        try expectSameAnswer(want, got);
+    }
+    // Without the filter, x = 0 is selected and must raise DivisionByZero on both routes.
+    var err_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer err_arena.deinit();
+    try testing.expectError(error.DivisionByZero, runMultiAggregate(testing.allocator, err_arena.allocator(), .{
+        .inputs = &inputs,
+        .group_by = key_div,
+        .aggregate = "count(*) AS c",
+        .parallelism = 1,
+        .dense = true,
+    }));
+
+    // Filtered-out non-erroring dictionary value (x in 0..9) must never create a group.
+    for ([_]usize{ 1, 4 }) |j| {
+        var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run_arena.deinit();
+        const got = try runMultiAggregate(testing.allocator, run_arena.allocator(), .{
+            .inputs = &inputs,
+            .group_by = "x // 10 AS k",
+            .aggregate = "count(*) AS c",
+            .filter = "x >= 10",
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = true,
+        });
+        defer freeResult(got);
+        if (j == 1) try testing.expect(got.timings.core.paths.has(.dense_fold));
+        // Only x in 10..20 survive -> buckets 1 and 2, never bucket 0.
+        for (got.output.group_rows.?) |row| try testing.expect(row[0].i >= 1);
+    }
+}
+
+test "dense_fold computed integer key: wrong footer min/max routes out-of-range values to GroupTable in first-seen order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 2000;
+    const x = try a.alloc(i64, n);
+    const x_def = try a.alloc(u32, n);
+    const v = try a.alloc(i64, n);
+    for (0..n) |i| {
+        // Place out-of-range values before, between, and after in-range values [0, 100].
+        x[i] = switch (i) {
+            0 => -500,
+            1 => 5000,
+            500 => 9999,
+            1000 => -9999,
+            1999 => 12345,
+            else => @intCast((i * 7) % 101),
+        };
+        x_def[i] = @intFromBool(i != 7 and i != 777);
+        v[i] = @intCast(i % 31);
+    }
+    const raw = try writeIntTestParquet(a, x, x_def, v, null, 500, false);
+    // Patch every RG footer to claim x is in [0, 100].
+    const lo_bytes = std.mem.toBytes(std.mem.nativeToLittle(i64, 0));
+    const hi_bytes = std.mem.toBytes(std.mem.nativeToLittle(i64, 100));
+    const edit = struct {
+        var lo: [8]u8 = undefined;
+        var hi: [8]u8 = undefined;
+        fn f(meta: *schema.FileMetaData) void {
+            for (meta.row_groups.items) |*rg| {
+                const st = &rg.columns.items[0].meta_data.?.statistics.?;
+                st.min_value = &lo;
+                st.max_value = &hi;
+                st.min = &lo;
+                st.max = &hi;
+            }
+        }
+    };
+    edit.lo = lo_bytes;
+    edit.hi = hi_bytes;
+    const poisoned = try rewritten(raw, .{ .footer = edit.f });
+    defer testing.allocator.free(poisoned);
+    const inputs = [_]Input{.{ .name = "wrong-bounds.parquet", .bytes = poisoned }};
+
+    const order_desc_keys = [_]expr_ast.OrderKey{.{ .column = 1, .descending = true }};
+    const Case = struct {
+        aggregate: []const u8 = "count(*) AS c",
+        order: expr_ast.ResultOrder = .{},
+    };
+    const queries = [_]Case{
+        .{},
+        .{ .order = .{ .limit = 4 } },
+        .{ .order = .{ .keys = &order_desc_keys, .limit = 6 } },
+        .{ .aggregate = "count(*) AS c, sum(v) AS s, min(v) AS mn, max(v) AS mx" },
+    };
+    for (queries) |q| for ([_]usize{ 1, 4 }) |j| {
+        var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run_arena.deinit();
+        var want = try runMultiAggregate(testing.allocator, run_arena.allocator(), .{
+            .inputs = &inputs,
+            .group_by = "x // 10 AS k",
+            .aggregate = q.aggregate,
+            .result_order = q.order,
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = false,
+        });
+        defer freeResult(want);
+        try want.output.applyResultOrder(testing.allocator, q.order);
+        var got = try runMultiAggregate(testing.allocator, run_arena.allocator(), .{
+            .inputs = &inputs,
+            .group_by = "x // 10 AS k",
+            .aggregate = q.aggregate,
+            .result_order = q.order,
+            .parallelism = j,
+            .min_bytes_per_worker = 1,
+            .dense = true,
+        });
+        defer freeResult(got);
+        try got.output.applyResultOrder(testing.allocator, q.order);
+        try testing.expect(got.timings.core.paths.has(.dense_fold));
+        try expectSameAnswer(want, got);
+    };
+}
+
+test "dense_fold computed integer key: multi-file differing ranges, missing stats, all-NULL RG, mixed INT32/INT64" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 1000;
+    const x1 = try a.alloc(i64, n);
+    const x2 = try a.alloc(i64, n);
+    const x_null = try a.alloc(i64, n);
+    const def_all_null = try a.alloc(u32, n);
+    const def_all_present = try a.alloc(u32, n);
+    const v = try a.alloc(i64, n);
+    for (0..n) |i| {
+        x1[i] = @intCast(i % 100);
+        x2[i] = @intCast(500 + (i % 100));
+        x_null[i] = 0;
+        def_all_null[i] = 0;
+        def_all_present[i] = 1;
+        v[i] = @intCast(i % 17);
+    }
+    const f1_i64 = try writeIntTestParquet(a, x1, def_all_present, v, null, 500, false);
+    const f2_i64 = try writeIntTestParquet(a, x2, def_all_present, v, null, 500, false);
+    const f_null_i64 = try writeIntTestParquet(a, x_null, def_all_null, v, null, 500, false);
+    const f1_i32 = try writeIntTestParquet(a, x1, def_all_present, v, null, 500, true);
+    const strip = struct {
+        fn f(meta: *schema.FileMetaData) void {
+            for (meta.row_groups.items) |*rg| {
+                rg.columns.items[0].meta_data.?.statistics = null;
+            }
+        }
+    }.f;
+    const f2_no_stats = try rewritten(f2_i64, .{ .footer = strip });
+    defer testing.allocator.free(f2_no_stats);
+
+    // 1. Differing ranges across files: takes dense and preserves file-then-row order.
+    {
+        const inputs = [_]Input{ .{ .name = "f1", .bytes = f1_i64 }, .{ .name = "f2", .bytes = f2_i64 } };
+        for ([_]usize{ 1, 4 }) |j| {
+            var ra = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ra.deinit();
+            const want = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = j, .min_bytes_per_worker = 1, .dense = false });
+            defer freeResult(want);
+            const got = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = j, .min_bytes_per_worker = 1, .dense = true });
+            defer freeResult(got);
+            if (j == 1) try testing.expect(got.timings.core.paths.has(.dense_fold));
+            try expectSameAnswer(want, got);
+        }
+    }
+    // 2. One file missing stats: // 10 declines dense, % 10 still takes dense; both match.
+    {
+        const inputs = [_]Input{ .{ .name = "f1", .bytes = f1_i64 }, .{ .name = "f2-nostats", .bytes = f2_no_stats } };
+        var ra = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ra.deinit();
+        const want_div = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = 2, .min_bytes_per_worker = 1, .dense = false });
+        defer freeResult(want_div);
+        const got_div = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = 2, .min_bytes_per_worker = 1, .dense = true });
+        defer freeResult(got_div);
+        try testing.expect(!got_div.timings.core.paths.has(.dense_fold));
+        try expectSameAnswer(want_div, got_div);
+
+        const want_mod = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x % 10 AS k", .aggregate = "count(*) AS c", .parallelism = 2, .min_bytes_per_worker = 1, .dense = false });
+        defer freeResult(want_mod);
+        const got_mod = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x % 10 AS k", .aggregate = "count(*) AS c", .parallelism = 2, .min_bytes_per_worker = 1, .dense = true });
+        defer freeResult(got_mod);
+        try testing.expect(got_mod.timings.core.paths.has(.dense_fold));
+        try expectSameAnswer(want_mod, got_mod);
+    }
+    // 3. One file with an all-NULL RG: corroborated all-NULL RG is skipped in bounds, dense still runs.
+    {
+        const inputs = [_]Input{ .{ .name = "f1", .bytes = f1_i64 }, .{ .name = "fnull", .bytes = f_null_i64 } };
+        for ([_]usize{ 1, 4 }) |j| {
+            var ra = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ra.deinit();
+            const want = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = j, .min_bytes_per_worker = 1, .dense = false });
+            defer freeResult(want);
+            const got = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = j, .min_bytes_per_worker = 1, .dense = true });
+            defer freeResult(got);
+            if (j == 1) try testing.expect(got.timings.core.paths.has(.dense_fold));
+            try expectSameAnswer(want, got);
+        }
+    }
+    // 4. Mixed INT32 and INT64 files: matches dense=false cleanly.
+    {
+        const inputs = [_]Input{ .{ .name = "f1-i32", .bytes = f1_i32 }, .{ .name = "f2-i64", .bytes = f2_i64 } };
+        for ([_]usize{ 1, 4 }) |j| {
+            var ra = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ra.deinit();
+            const want = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = j, .min_bytes_per_worker = 1, .dense = false });
+            defer freeResult(want);
+            const got = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = j, .min_bytes_per_worker = 1, .dense = true });
+            defer freeResult(got);
+            try expectSameAnswer(want, got);
+        }
+    }
+}
+
+test "dense_fold computed integer key: few rows and sparse ranges stay on hash route" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 50;
+    const x = try a.alloc(i64, n);
+    const v = try a.alloc(i64, n);
+    for (0..n) |i| {
+        x[i] = if (i == 0) 0 else if (i == 1) 100_000 else @intCast(i * 10);
+        v[i] = @intCast(i);
+    }
+    const bytes = try writeIntTestParquet(a, x, null, v, null, 50, false);
+    const inputs = [_]Input{.{ .name = "few-sparse.parquet", .bytes = bytes }};
+    var ra = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ra.deinit();
+    const want = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = 1, .dense = false });
+    defer freeResult(want);
+    const got = try runMultiAggregate(testing.allocator, ra.allocator(), .{ .inputs = &inputs, .group_by = "x // 10 AS k", .aggregate = "count(*) AS c", .parallelism = 1, .dense = true });
+    defer freeResult(got);
+    try testing.expect(!got.timings.core.paths.has(.dense_fold));
+    try expectSameAnswer(want, got);
+}
+
+fn formatGroupAnswerBytes(a: std.mem.Allocator, res: @import("result.zig").MultiAggResult) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const rows = res.output.group_rows orelse &.{};
+    for (rows) |row| {
+        for (row, 0..) |cell, ci| {
+            if (ci > 0) try out.append(a, ',');
+            var num_buf: [64]u8 = undefined;
+            switch (cell) {
+                .null_val => try out.appendSlice(a, "NULL"),
+                .i => |iv| try out.appendSlice(a, std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable),
+                .f => |fv| try out.appendSlice(a, std.fmt.bufPrint(&num_buf, "{d}", .{fv}) catch unreachable),
+                .s => |sv| try out.appendSlice(a, sv),
+                else => try out.appendSlice(a, "?"),
+            }
+        }
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
+
+test "dense_fold computed integer key: late lying footer in last row group preserves earlier work across COUNT, SUM and first-appearance order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Test both dictionary-coded (scale=10) and PLAIN-encoded (scale=100000, all-distinct raw values) 20-RG files.
+    // Every RG 0..18 has values strictly inside [0, 100 * scale]; RG 19 (the LAST RG) has in-range values overlapping
+    // earlier RGs plus one late out-of-range value on its very last row, while ONLY RG 19's footer lies about max_value.
+    const specs = [_]struct { name: []const u8, scale: i64, group_by: []const u8 }{
+        .{ .name = "late-lie-dict.parquet", .scale = 10, .group_by = "x // 10 AS k" },
+        .{ .name = "late-lie-plain.parquet", .scale = 100_000, .group_by = "x // 100000 AS k" },
+    };
+    const n_rgs: usize = 20;
+    const rg_rows: usize = 500;
+    const n: usize = n_rgs * rg_rows;
+    for (specs) |sp| {
+        const x = try a.alloc(i64, n);
+        const x_def = try a.alloc(u32, n);
+        const v = try a.alloc(i64, n);
+        const true_max: i64 = 100 * sp.scale + (if (sp.scale > 10) @as(i64, @intCast(rg_rows - 1)) else 0);
+        const late_bucket: i64 = 500;
+        for (0..n) |i| {
+            const bucket: i64 = @intCast((i * 17) % 101);
+            x[i] = if (i == n - 1)
+                late_bucket * sp.scale
+            else if (sp.scale > 10)
+                bucket * sp.scale + @as(i64, @intCast(i % rg_rows))
+            else
+                bucket * sp.scale;
+            x_def[i] = @intFromBool(i % 97 != 0 or i == n - 1);
+            v[i] = @as(i64, @intCast((i % 29) + 1));
+        }
+        const raw = try writeIntTestParquet(a, x, x_def, v, null, rg_rows, false);
+        // Patch ONLY the LAST row group's footer min/max so it falsely claims [0, true_max].
+        const edit = struct {
+            var lo: [8]u8 = undefined;
+            var hi: [8]u8 = undefined;
+            fn f(meta: *schema.FileMetaData) void {
+                const last = &meta.row_groups.items[meta.row_groups.items.len - 1];
+                const st = &last.columns.items[0].meta_data.?.statistics.?;
+                st.min_value = &lo;
+                st.max_value = &hi;
+                st.min = &lo;
+                st.max = &hi;
+            }
+        };
+        edit.lo = std.mem.toBytes(std.mem.nativeToLittle(i64, 0));
+        edit.hi = std.mem.toBytes(std.mem.nativeToLittle(i64, true_max));
+        const poisoned = try rewritten(raw, .{ .footer = edit.f });
+        defer testing.allocator.free(poisoned);
+        const inputs = [_]Input{.{ .name = sp.name, .bytes = poisoned }};
+
+        const aggs = [_][]const u8{
+            "count(*) AS c",
+            "sum(v) AS s",
+            "count(*) AS c, sum(v) AS s",
+        };
+        for (aggs) |agg_str| for ([_]usize{ 1, 16 }) |j| {
+            var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer run_arena.deinit();
+            const ra = run_arena.allocator();
+            const want = try runMultiAggregate(testing.allocator, ra, .{
+                .inputs = &inputs,
+                .group_by = sp.group_by,
+                .aggregate = agg_str,
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+                .dense = false,
+            });
+            defer freeResult(want);
+            const got = try runMultiAggregate(testing.allocator, ra, .{
+                .inputs = &inputs,
+                .group_by = sp.group_by,
+                .aggregate = agg_str,
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+                .dense = true,
+            });
+            defer freeResult(got);
+            try testing.expect(got.timings.core.paths.has(.dense_fold));
+            try expectSameAnswer(want, got);
+            const want_bytes = try formatGroupAnswerBytes(ra, want);
+            const got_bytes = try formatGroupAnswerBytes(ra, got);
+            try testing.expectEqualStrings(want_bytes, got_bytes);
+            // Verify the late out-of-range group appears last with count/sum from the last row,
+            // and earlier groups retained all 20 RGs of work (total rows = n).
+            const rows = got.output.group_rows.?;
+            try testing.expectEqual(@as(usize, 103), rows.len); // 101 in-range + NULL + late_bucket
+            try testing.expectEqual(@as(i128, late_bucket), rows[rows.len - 1][0].i);
+            if (std.mem.startsWith(u8, agg_str, "count(*)")) {
+                var total_rows: i128 = 0;
+                for (rows) |row| total_rows += row[1].i;
+                try testing.expectEqual(@as(i128, n), total_rows);
+            }
+        };
+    }
+}

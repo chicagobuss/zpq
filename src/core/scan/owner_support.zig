@@ -57,10 +57,16 @@ pub fn footerIntBounds(metas: []const schema.FileMetaData, work: ?[]const WorkIt
         const rgs = if (work) |w| meta.row_groups.items[w[i].rg .. w[i].rg + 1] else meta.row_groups.items;
         for (rgs) |*rg| {
             if (rg.num_rows <= 0) continue;
-            const b = @import("../parquet/statistics.zig").chunkStats(rg, ref.col_idx, meta, .corroborated).bounds orelse return null;
-            if (b.min.len != width or b.max.len != width) return null;
-            lo = @min(lo, readStatInt(b.min, ref));
-            hi = @max(hi, readStatInt(b.max, ref));
+            const cs = @import("../parquet/statistics.zig").chunkStats(rg, ref.col_idx, meta, .corroborated);
+            if (cs.bounds) |b| {
+                if (b.min.len != width or b.max.len != width) return null;
+                lo = @min(lo, readStatInt(b.min, ref));
+                hi = @max(hi, readStatInt(b.max, ref));
+            } else if (cs.null_count != null and cs.null_count.? == rg.num_rows) {
+                continue;
+            } else {
+                return null;
+            }
         }
     }
     return if (lo <= hi) .{ .lo = lo, .hi = hi } else null;

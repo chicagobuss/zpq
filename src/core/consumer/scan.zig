@@ -1571,7 +1571,7 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
         return true;
     }
     const dense = if (g.dense) |d| decode_options.encoded and
-        try d.foldKeys(
+        try d.foldKeysWithFallback(
             ra,
             gpa,
             g.keys,
@@ -1581,6 +1581,7 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
             &batch,
             lookup,
             sel,
+            g.table,
         ) else false;
     if (dense) ws.timings.paths.mark(.dense_fold);
     if (dense or (decode_options.encoded and
@@ -2600,7 +2601,7 @@ fn scanRGSlicedExact(
                     continue;
                 }
                 if (!discovering and decode_options.encoded) if (g.dense) |d| {
-                    if (try d.foldKeys(
+                    if (try d.foldKeysWithFallback(
                         sa,
                         gpa,
                         g.keys,
@@ -2610,6 +2611,7 @@ fn scanRGSlicedExact(
                         window.batch,
                         lookup,
                         &sel,
+                        g.table,
                     )) {
                         ws.timings.paths.mark(.dense_fold);
                         continue;

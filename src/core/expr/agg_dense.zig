@@ -21,6 +21,7 @@ const huge_pages = @import("../huge_pages.zig");
 const SelectedBatch = @import("../selected_batch.zig").SelectedBatch;
 const key_pack = @import("key_pack.zig");
 const expr_eval = @import("eval.zig");
+const plan_facts = @import("plan_facts.zig");
 
 const Accumulator = agg.Accumulator;
 const AggCall = agg.AggCall;
@@ -31,15 +32,19 @@ const Sel = filter_selection.SelectionVector;
 pub const max_ids: usize = 1 << 20;
 const unseen = std.math.maxInt(u64);
 
+/// Contiguous signed integer value range `[lo, lo + len - 1]`. Slot `len` holds NULL.
+pub const IntRange = struct { lo: i64, len: usize };
+
 /// One exact value domain. Dictionary codes are local; these owned values and translations establish identity.
 pub const Axis = struct {
-    values: union(enum) { int32: []u64, int64: []u64, bytes: [][]u8 },
+    values: union(enum) { int32: []u64, int64: []u64, bytes: [][]u8, int_range: IntRange },
     trans: [][]u32,
     file_base: []usize,
     bytes: usize,
 
     pub fn len(d: *const Axis) usize {
         return switch (d.values) {
+            .int_range => |r| r.len,
             inline else => |v| v.len,
         };
     }
@@ -57,6 +62,7 @@ pub const Axis = struct {
                 for (v) |key| gpa.free(key);
                 gpa.free(v);
             },
+            .int_range => {},
             inline else => |v| gpa.free(v),
         }
         d.* = undefined;
@@ -88,6 +94,7 @@ pub const Axis = struct {
                 for (col.string.dict, trans[0..col.dictLen()]) |v, id|
                     if (id >= values.len or !std.mem.eql(u8, values[id], v)) return false;
             },
+            .int_range => return false,
         }
         return true;
     }
@@ -117,6 +124,11 @@ pub const Axis = struct {
                 for (out, values) |*v, key| v.* = key;
                 break :blk .{ .string = .{ .values = &.{}, .dict = out } };
             },
+            .int_range => |r| blk: {
+                const out = try arena.alloc(i64, r.len);
+                for (out, 0..) |*v, i| v.* = @intCast(@as(i128, r.lo) + @as(i128, @intCast(i)));
+                break :blk .{ .i64 = .{ .values = &.{}, .dict = out } };
+            },
         };
     }
 };
@@ -144,6 +156,14 @@ pub inline fn productId(axes: anytype, r: usize, comptime nullable: bool) !usize
 pub const Domain = struct {
     axes: []Axis,
     bytes: usize,
+    /// Total input rows and per-slot lane bytes when any axis is `.int_range` (for profitability gating).
+    range_rows: u64 = 0,
+    range_slot_bytes: usize = 0,
+
+    pub fn hasRangeAxis(d: *const Domain) bool {
+        for (d.axes) |axis| if (axis.values == .int_range) return true;
+        return false;
+    }
 
     pub fn deinit(d: *Domain, gpa: std.mem.Allocator) void {
         for (d.axes) |*axis| axis.deinit(gpa);
@@ -197,6 +217,13 @@ pub const Domain = struct {
     }
 
     pub fn globalFits(d: *const Domain, workers: usize) bool {
+        if (d.hasRangeAxis()) {
+            // Sweep-verified profitability gate: keeps few-row, sparse, and heavy-accumulator ranges on hash.
+            const ids_n = d.ids();
+            if (ids_n > max_ids or ids_n *| 2 > d.range_rows) return false;
+            const slot_bytes = if (d.range_slot_bytes != 0) d.range_slot_bytes else @sizeOf(u64) + @sizeOf(u32);
+            return @as(u128, workers) * @as(u128, ids_n) * @as(u128, slot_bytes) <= @as(u128, d.range_rows) * 24;
+        }
         return d.ids() <= max_ids and workers *| d.ids() <= d.entries();
     }
 
@@ -237,6 +264,7 @@ pub const Domain = struct {
                 .{ .i = @as(u32, @truncate(values[id])) }
             else
                 .{ .i = @as(i64, @bitCast(values[id])) },
+            .int_range => |r| .{ .i = @as(i128, r.lo) + @as(i128, @intCast(id)) },
         };
     }
 
@@ -263,6 +291,7 @@ pub const Domain = struct {
 pub fn shapeOk(calls: []const AggCall, keys: []const expr_ast.Expr) bool {
     if (countOnly(calls) or (keys.len > 1 and (sumCall(calls) != null or numericCalls(calls)))) {
         if (keys.len == 0) return false;
+        if (keys.len == 1 and keys[0] != .col_ref) return keys[0].typeOf() == .i64;
         for (keys) |key| {
             if (key != .col_ref) return false;
             const c = key.col_ref;
@@ -271,9 +300,13 @@ pub fn shapeOk(calls: []const AggCall, keys: []const expr_ast.Expr) bool {
         }
         return true;
     }
-    if (keys.len != 1 or keys[0] != .col_ref) return false;
-    const k = keys[0].col_ref;
-    if (k.expr_type != .i64 or (k.physical_type != .INT32 and k.physical_type != .INT64)) return false;
+    if (keys.len != 1) return false;
+    if (keys[0] == .col_ref) {
+        const k = keys[0].col_ref;
+        if (k.expr_type != .i64 or (k.physical_type != .INT32 and k.physical_type != .INT64)) return false;
+    } else if (keys[0].typeOf() != .i64) {
+        return false;
+    }
     for (calls) |call| {
         switch (call.func) {
             .count => {},
@@ -412,7 +445,7 @@ pub fn charge(
     else
         0;
     const lanes = laneBytes(ids, calls, rows, product_sum);
-    const partials = if (product_numeric) numericScratchBytes(ids, calls) else 0;
+    const partials = if (product_numeric or (d.hasRangeAxis() and !countOnly(calls))) numericScratchBytes(ids, calls) else 0;
     const raw_keys = for (d.axes) |axis| {
         if (axis.values == .bytes) break false;
     } else true;
@@ -807,7 +840,26 @@ pub const Lanes = struct {
         lookup: []const ?usize,
         sel: *const Sel,
     ) !bool {
+        return l.foldKeysWithFallback(ra, gpa, keys, file, rg, pos_base, batch, lookup, sel, null);
+    }
+
+    /// Like `foldKeys`, with `fallback` receiving individual out-of-range rows from a range-hinted key.
+    pub fn foldKeysWithFallback(
+        l: *Lanes,
+        ra: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        keys: []const expr_ast.Expr,
+        file: usize,
+        rg: usize,
+        pos_base: u64,
+        batch: *const filter_eval.Batch,
+        lookup: []const ?usize,
+        sel: *const Sel,
+        fallback: ?*agg.GroupTable,
+    ) !bool {
         if (keys.len != l.domain.axes.len or !shapeOk(l.calls, keys)) return false;
+        if (keys.len == 1 and l.domain.axes[0].values == .int_range)
+            return l.foldRange(ra, gpa, keys[0], pos_base, batch, lookup, sel, fallback);
         if (keys.len == 1) return l.fold(ra, gpa, keys[0].col_ref, file, rg, pos_base, batch, lookup, sel);
         if (l.domain.ids() > max_ids or (!countOnly(l.calls) and l.rows >= present)) return false;
         if (!countOnly(l.calls) and sumCall(l.calls) == null and !numericFits(l.domain.ids(), l.calls)) return false;
@@ -1220,6 +1272,301 @@ pub const Lanes = struct {
     fn sameDictionary(l: *const Lanes, col: Column, trans: []const u32) bool {
         return l.domain.axes.len == 1 and l.domain.axes[0].sameDictionary(col, trans);
     }
+
+    const oob_sentinel: u32 = std.math.maxInt(u32);
+
+    fn insertOobCount(table: *agg.GroupTable, calls: []const AggCall, value: i64, pos: u64) !void {
+        var key_buf: [9]u8 = undefined;
+        key_buf[0] = 1;
+        std.mem.writeInt(i64, key_buf[1..9], value, .little);
+        const g = try table.getOrInsert(&key_buf, calls, pos);
+        if (table.compact.stride != 0) {
+            table.compact.addCount(g, 0, 1);
+        } else {
+            table.accumulators.items[g * calls.len].count += 1;
+        }
+    }
+
+    /// Fold a single computed integer key into an `.int_range` axis.
+    /// The range is a hint only: out-of-range values route to `fallback` (or decline the RG) with their true
+    /// first-seen position; errors on unused dictionary entries decline cleanly to the row path.
+    fn foldRange(
+        l: *Lanes,
+        ra: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        key: expr_ast.Expr,
+        pos_base: u64,
+        batch: *const filter_eval.Batch,
+        lookup: []const ?usize,
+        sel: *const Sel,
+        fallback: ?*agg.GroupTable,
+    ) !bool {
+        const r = l.domain.axes[0].values.int_range;
+        const null_slot: u32 = @intCast(r.len);
+        const is_count = countOnly(l.calls);
+
+        // Fast path: single-column dictionary-coded chunk -> evaluate key once per dict entry.
+        if (plan_facts.soleColumn(key)) |ci| if (ci < lookup.len) if (lookup[ci]) |pos| {
+            const col = batch.cols[pos];
+            if (col.codes() != null and col.nullInfo().max_rep == 0) {
+                const keyed = agg_coded.dictKeyExpr(ra, col, key, ci, lookup.len) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    // Any expression error on an entry (which may be unused/filtered out) defers to the row path.
+                    else => return false,
+                };
+                if (keyed != .i64) return false;
+                const kv = keyed.i64;
+                const n = col.dictLen();
+                const trans = try ra.alloc(u32, n + 1);
+                var any_oob = false;
+                for (0..n + 1) |e| {
+                    const is_null = if (kv.def_levels) |dl| dl[e] < kv.max_def else false;
+                    if (is_null) {
+                        trans[e] = null_slot;
+                    } else {
+                        const off: u64 = @bitCast(kv.values[e] -% r.lo);
+                        if (off >= r.len) {
+                            trans[e] = oob_sentinel;
+                            any_oob = true;
+                        } else {
+                            trans[e] = @intCast(off);
+                        }
+                    }
+                }
+                const codes = col.codes().?;
+                const ni = col.nullInfo();
+                if (codes.len < batch.num_rows) return error.BadColumn;
+                if (ni.def_levels) |dl| if (dl.len < batch.num_rows) return error.BadColumn;
+                if (is_count) {
+                    if (any_oob and fallback == null) return false;
+                    try l.ensure(gpa);
+                    if (!any_oob) {
+                        if (l.counts32.len != 0) {
+                            try l.foldCounts(u32, l.counts32, codes, trans, ni, pos_base, batch.num_rows, sel);
+                        } else try l.foldCounts(u64, l.counts64, codes, trans, ni, pos_base, batch.num_rows, sel);
+                    } else {
+                        if (l.counts32.len != 0) {
+                            try l.foldCodedRangeCountsOob(u32, l.counts32, codes, trans, kv.values, ni, pos_base, batch.num_rows, sel, fallback.?);
+                        } else try l.foldCodedRangeCountsOob(u64, l.counts64, codes, trans, kv.values, ni, pos_base, batch.num_rows, sel, fallback.?);
+                    }
+                    return true;
+                }
+                // General integer aggregates (SUM/AVG/MIN/MAX/COUNT): check all reached entries are in range first.
+                const space = trans.len;
+                const comp: []const u32 = if (ni.def_levels) |dl| comp: {
+                    const out = try ra.alloc(u32, batch.num_rows);
+                    const local_null: u32 = @intCast(n);
+                    for (out, codes[0..batch.num_rows], dl) |*cp, code, d| cp.* = if (d < ni.max_def) local_null else code;
+                    break :comp out;
+                } else codes[0..batch.num_rows];
+                const reachable = n + @intFromBool(ni.def_levels != null);
+                const first_row = try agg_coded.compositeFirstRows(ra, comp, space, reachable, sel);
+                if (any_oob) {
+                    for (first_row, trans) |fr, id| if (fr != agg_coded.no_row and id == oob_sentinel) return false;
+                }
+                try l.ensure(gpa);
+                for (first_row, trans) |fr, id| if (fr != agg_coded.no_row) {
+                    l.first[id] = @min(l.first[id], pos_base + fr);
+                };
+                const n_calls = l.calls.len;
+                for (l.calls, 0..) |call, ai| {
+                    try @call(.never_inline, agg_coded.foldGroupedCall, .{
+                        ra, gpa, l.accs, trans, comp, space, ai, n_calls, call, batch, lookup, sel, null,
+                    });
+                }
+                return true;
+            }
+        };
+
+        // General path: evaluate expression on the batch (PLAIN/mixed/multi-column) and fold into lanes.
+        var restricted = batch.restrictedTo(sel);
+        const eval_col = try expr_eval.evalGroupKeyExpr(ra, &restricted, lookup, key);
+        if (eval_col != .i64) return false;
+        const ic = eval_col.i64;
+        if (ic.max_rep != 0 or ic.values.len < batch.num_rows) return error.BadColumn;
+        const ni = eval_col.nullInfo();
+        if (ni.def_levels) |dl| if (dl.len < batch.num_rows) return error.BadColumn;
+
+        if (is_count) {
+            if (fallback == null) {
+                // Without a fallback table (direct unit call), verify range before mutating lanes.
+                var oob = false;
+                agg_coded.forEachActive(sel, batch.num_rows, struct {
+                    fn row(c: anytype, row_i: usize) void {
+                        if (c.ni.def_levels) |dl| if (dl[row_i] < c.ni.max_def) return;
+                        const off: u64 = @bitCast(c.vals[row_i] -% c.lo);
+                        if (off >= c.len) c.oob.* = true;
+                    }
+                }.row, .{ .vals = ic.values, .ni = ni, .lo = r.lo, .len = r.len, .oob = &oob });
+                if (oob) return false;
+            }
+            try l.ensure(gpa);
+            if (l.counts32.len != 0) {
+                try l.foldRangeCounts(u32, l.counts32, ic.values, ni, r, pos_base, batch.num_rows, sel, fallback);
+            } else try l.foldRangeCounts(u64, l.counts64, ic.values, ni, r, pos_base, batch.num_rows, sel, fallback);
+            return true;
+        }
+
+        // General integer aggregates over evaluated batch: map active rows to global IDs, declining before mutation on OOB.
+        const comp = try ra.alloc(u32, batch.num_rows);
+        @memset(comp, 0);
+        var oob = false;
+        agg_coded.forEachActive(sel, batch.num_rows, struct {
+            fn row(c: anytype, row_i: usize) void {
+                if (c.ni.def_levels) |dl| if (dl[row_i] < c.ni.max_def) {
+                    c.comp[row_i] = c.null_slot;
+                    return;
+                };
+                const off: u64 = @bitCast(c.vals[row_i] -% c.lo);
+                if (off >= c.len) {
+                    c.oob.* = true;
+                    return;
+                }
+                c.comp[row_i] = @intCast(off);
+            }
+        }.row, .{ .vals = ic.values, .ni = ni, .lo = r.lo, .len = r.len, .null_slot = null_slot, .comp = comp, .oob = &oob });
+        if (oob) return false;
+        try l.ensure(gpa);
+        agg_coded.forEachActive(sel, batch.num_rows, struct {
+            fn row(c: anytype, row_i: usize) void {
+                const id = c.comp[row_i];
+                c.first[id] = @min(c.first[id], c.base + row_i);
+            }
+        }.row, .{ .comp = comp, .first = l.first, .base = pos_base });
+        const ids_n = l.domain.ids();
+        const gids = try ra.alloc(u32, ids_n);
+        for (gids, 0..) |*gid, id| gid.* = @intCast(id);
+        const n_calls = l.calls.len;
+        for (l.calls, 0..) |call, ai| {
+            try @call(.never_inline, agg_coded.foldGroupedCall, .{
+                ra, gpa, l.accs, gids, comp, ids_n, ai, n_calls, call, batch, lookup, sel, null,
+            });
+        }
+        return true;
+    }
+
+    fn foldCodedRangeCountsOob(
+        l: *Lanes,
+        comptime T: type,
+        counts: []T,
+        codes: []const u32,
+        trans: []const u32,
+        dict_vals: []const i64,
+        ni: @TypeOf(@as(Column, undefined).nullInfo()),
+        pos_base: u64,
+        rows: usize,
+        sel: *const Sel,
+        fallback: *agg.GroupTable,
+    ) !void {
+        var err_out: ?anyerror = null;
+        agg_coded.forEachActive(sel, rows, struct {
+            fn row(c: anytype, r_i: usize) void {
+                if (c.err.* != null) return;
+                const is_null = if (c.ni.def_levels) |dl| dl[r_i] < c.ni.max_def else false;
+                const code = if (is_null) c.trans.len - 1 else c.codes[r_i];
+                if (!is_null and code >= c.trans.len - 1) {
+                    c.err.* = error.BadColumn;
+                    return;
+                }
+                const id = c.trans[code];
+                if (id == oob_sentinel) {
+                    insertOobCount(c.fallback, c.calls, c.dict_vals[code], c.base + r_i) catch |e| {
+                        c.err.* = e;
+                    };
+                    return;
+                }
+                c.counts[id] += 1;
+                c.first[id] = @min(c.first[id], c.base + r_i);
+            }
+        }.row, .{
+            .counts = counts,
+            .first = l.first,
+            .codes = codes,
+            .trans = trans,
+            .dict_vals = dict_vals,
+            .ni = ni,
+            .base = pos_base,
+            .fallback = fallback,
+            .calls = l.calls,
+            .err = &err_out,
+        });
+        if (err_out) |e| return e;
+    }
+
+    fn foldRangeCounts(
+        l: *Lanes,
+        comptime T: type,
+        counts: []T,
+        vals: []const i64,
+        ni: @TypeOf(@as(Column, undefined).nullInfo()),
+        r: IntRange,
+        pos_base: u64,
+        rows: usize,
+        sel: *const Sel,
+        fallback: ?*agg.GroupTable,
+    ) !void {
+        var err_out: ?anyerror = null;
+        if (ni.def_levels == null) {
+            agg_coded.forEachActive(sel, rows, struct {
+                fn row(c: anytype, row_i: usize) void {
+                    if (c.err.* != null) return;
+                    const v = c.vals[row_i];
+                    const off: u64 = @bitCast(v -% c.r.lo);
+                    if (off < c.r.len) {
+                        const id: usize = @intCast(off);
+                        c.counts[id] += 1;
+                        c.first[id] = @min(c.first[id], c.base + row_i);
+                        return;
+                    }
+                    insertOobCount(c.fallback.?, c.calls, v, c.base + row_i) catch |e| {
+                        c.err.* = e;
+                    };
+                }
+            }.row, .{
+                .counts = counts,
+                .first = l.first,
+                .vals = vals,
+                .r = r,
+                .base = pos_base,
+                .fallback = fallback,
+                .calls = l.calls,
+                .err = &err_out,
+            });
+        } else {
+            agg_coded.forEachActive(sel, rows, struct {
+                fn row(c: anytype, row_i: usize) void {
+                    if (c.err.* != null) return;
+                    if (c.ni.def_levels.?[row_i] < c.ni.max_def) {
+                        c.counts[c.r.len] += 1;
+                        c.first[c.r.len] = @min(c.first[c.r.len], c.base + row_i);
+                        return;
+                    }
+                    const v = c.vals[row_i];
+                    const off: u64 = @bitCast(v -% c.r.lo);
+                    if (off < c.r.len) {
+                        const id: usize = @intCast(off);
+                        c.counts[id] += 1;
+                        c.first[id] = @min(c.first[id], c.base + row_i);
+                        return;
+                    }
+                    insertOobCount(c.fallback.?, c.calls, v, c.base + row_i) catch |e| {
+                        c.err.* = e;
+                    };
+                }
+            }.row, .{
+                .counts = counts,
+                .first = l.first,
+                .vals = vals,
+                .ni = ni,
+                .r = r,
+                .base = pos_base,
+                .fallback = fallback,
+                .calls = l.calls,
+                .err = &err_out,
+            });
+        }
+        if (err_out) |e| return e;
+    }
 };
 
 /// Merge every worker's lanes by id into `table`, one group per id some row reached, at the least position any worker
@@ -1248,11 +1595,13 @@ pub fn intoTable(
     if (table.fixed_stride != 0) try table.reserveFixed(groups, calls.len);
 
     // The domain's values as the key column the scan decodes, so each key's image is the one the row path packs.
-    const kd = try arena.alloc(Column, keys.len);
-    for (domain.axes, keys, kd) |*axis, key, *out|
-        out.* = try agg_coded.keyDictColumn(arena, try axis.dictionary(arena), key.col_ref, lookup_len);
+    const kd = try arena.alloc(?Column, keys.len);
+    for (domain.axes, keys, kd) |*axis, key, *out| {
+        out.* = if (axis.values == .int_range) null else try agg_coded.keyDictColumn(arena, try axis.dictionary(arena), key.col_ref, lookup_len);
+    }
     const indices = try arena.alloc(usize, keys.len);
     var key_scratch: std.ArrayList(u8) = .empty;
+    var part_scratch: std.ArrayList(u8) = .empty;
     var image: [32]u8 = undefined;
     for (selected) |id| {
         const f = into.position(id);
@@ -1261,7 +1610,23 @@ pub fn intoTable(
             row.* = rem % axis.ids();
             rem /= axis.ids();
         }
-        try agg_coded.serializeKeyAt(&key_scratch, arena, kd, indices);
+        key_scratch.clearRetainingCapacity();
+        for (domain.axes, kd, indices) |*axis, col_opt, row| {
+            if (axis.values == .int_range) {
+                const r = axis.values.int_range;
+                if (row == r.len) {
+                    try key_scratch.append(arena, 0);
+                } else {
+                    try key_scratch.append(arena, 1);
+                    var buf: [8]u8 = undefined;
+                    std.mem.writeInt(i64, &buf, @intCast(@as(i128, r.lo) + @as(i128, @intCast(row))), .little);
+                    try key_scratch.appendSlice(arena, &buf);
+                }
+            } else {
+                try agg_coded.serializeKeyAt(&part_scratch, arena, &.{col_opt.?}, &.{row});
+                try key_scratch.appendSlice(arena, part_scratch.items);
+            }
+        }
         const key = if (table.fixed_stride != 0)
             agg.fixedImage(table.fixed_stride, key_scratch.items, &image) orelse return error.BadGroupKey
         else

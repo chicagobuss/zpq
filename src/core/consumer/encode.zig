@@ -834,7 +834,7 @@ pub fn writeAggregateRows(
 
 /// `writeAggregateRows` under `encode`, whatever the answer's size, in row groups of `rg_rows` (`answer_rg_rows`); the
 /// bytes written are the same for every `encode`.
-fn writeAggregateRowsEncoded(
+pub fn writeAggregateRowsEncoded(
     arena: std.mem.Allocator,
     sink: streaming.Sink,
     output_cols: []const expr_agg.OutputCol,

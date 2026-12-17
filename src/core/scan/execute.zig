@@ -1498,6 +1498,43 @@ fn prepareAggregateWithMetas(
             )) |answer| return answer;
         }
     }
+    if (domain == null and args.dense and args.encoded) if (group_by_keys) |keys| if (ndv_stat) |stat| {
+        if (keys.len == 1 and keys[0] != .col_ref and keys[0].typeOf() == .i64 and agg_dense.shapeOk(agg_calls, keys)) {
+            const Ctx = struct {
+                metas: []const schema.FileMetaData,
+                work: []const WorkItem,
+                scan_all: bool,
+            };
+            const ctx: Ctx = .{ .metas = metas, .work = work_items.items, .scan_all = args.scan_all };
+            const colRange = struct {
+                fn get(c: Ctx, ref: expr_ast.ColRef) ?program.Range {
+                    if (c.scan_all) return null;
+                    const b = owner_support.footerIntBounds(c.metas, c.work, ref) orelse return null;
+                    return .{ .lo = b.lo, .hi = b.hi, .column = true };
+                }
+            }.get;
+            if (program.evalIntRange(keys[0], ctx, colRange)) |rg| {
+                const span: i128 = rg.hi - rg.lo + 1;
+                if (span > 0 and span < agg_dense.max_ids and
+                    rg.lo >= std.math.minInt(i64) and rg.hi <= std.math.maxInt(i64))
+                {
+                    var work_rows: u64 = 0;
+                    for (work_items.items) |item| {
+                        work_rows +|= @intCast(@max(0, metas[item.file].row_groups.items[item.rg].num_rows));
+                    }
+                    const slot_bytes = agg_dense.laneBytes(1, agg_calls, stat.rows, false);
+                    const axes = try gpa.alloc(agg_dense.Axis, 1);
+                    axes[0] = .{
+                        .values = .{ .int_range = .{ .lo = @intCast(rg.lo), .len = @intCast(span) } },
+                        .trans = &.{},
+                        .file_base = &.{},
+                        .bytes = 0,
+                    };
+                    domain = .{ .axes = axes, .bytes = 0, .range_rows = work_rows, .range_slot_bytes = slot_bytes };
+                }
+            }
+        }
+    };
     // Generic composite states share their cache-bound admission with execution and EXPLAIN.
     const dense_supported = if (domain) |*d|
         d.axes.len == 1 or agg_dense.countOnly(agg_calls) or agg_dense.sumCall(agg_calls) != null or
@@ -1574,7 +1611,10 @@ fn prepareAggregateWithMetas(
                 if (share <= selective_share)
                     dense_profitable = quote <= selectedGroupBytes(ndv_stat.?, agg_calls.len, n_workers, share);
             }
-            if (dense_profitable) plan_inputs.dense_bytes = quote;
+            if (dense_profitable) {
+                plan_inputs.dense_bytes = quote;
+                if (d.hasRangeAxis()) plan_inputs.dense_range_ids = d.ids();
+            }
         }
     };
     var scan_plan = planAggregate(plan_inputs);
@@ -1583,6 +1623,7 @@ fn prepareAggregateWithMetas(
         p.len != 0 and p.distinct_arg == null and args.result_order.limit != null
     else
         false;
+    const dict_domain: ?*const agg_dense.Domain = if (domain) |*d| (if (d.hasRangeAxis()) null else d) else null;
     if (plan_inputs.dense_bytes == null or !dense_profitable or payload_top) {
         if (explain) {
             if (explained_record_path == null) {
@@ -1596,7 +1637,7 @@ fn prepareAggregateWithMetas(
                     agg_calls,
                     group_by_keys,
                     group_outputs,
-                    if (domain) |*d| d else null,
+                    dict_domain,
                     ndv_stat,
                     if (plan_inputs.sampled_pass) |sampled|
                         provenPassShare(plan_inputs) * sampled
@@ -1617,7 +1658,7 @@ fn prepareAggregateWithMetas(
             agg_calls,
             group_by_keys,
             group_outputs,
-            if (domain) |*d| d else null,
+            dict_domain,
             ndv_stat,
             if (plan_inputs.sampled_pass) |sampled|
                 provenPassShare(plan_inputs) * sampled
@@ -1629,7 +1670,7 @@ fn prepareAggregateWithMetas(
         )) |answer| return answer;
     }
     // Keep the established small-domain table/dense choice; owners replace a multi-pass count cut.
-    if (plan_inputs.readers or scan_plan.dispatch.strategy == .sketch or !dense_profitable) if (domain) |*d| {
+    if (plan_inputs.readers or scan_plan.dispatch.strategy == .sketch or !dense_profitable) if (dict_domain) |d| {
         if (explain) {
             if (explained_record_path == null) {
                 explained_record_path = try inlinePackedAnswer(
@@ -1955,6 +1996,7 @@ fn prepareAggregateWithMetas(
     const dense_rule = if (plan_inputs.dense_bytes != null and decision.strategy == .plain_hash) rule: {
         var ordinary = plan_inputs;
         ordinary.dense_bytes = null;
+        ordinary.dense_range_ids = null;
         break :rule planAggregate(ordinary).dispatch.strategy != .plain_hash;
     } else false;
     if (dense_rule) if (args.taken) |taken| taken.insert(.plain_rule);
@@ -2278,7 +2320,9 @@ fn prepareAggregateWithMetas(
         const dense_table = &all_tables[n_tables];
         const dense_keys = group_by_keys.?;
         var dense_lookup: usize = 0;
-        for (dense_keys) |key| dense_lookup = @max(dense_lookup, key.col_ref.col_idx + 1);
+        for (dense_keys) |key| if (key == .col_ref) {
+            dense_lookup = @max(dense_lookup, key.col_ref.col_idx + 1);
+        };
         group_budget.release(dense_table_charge);
         dense_charge -= dense_table_charge;
         const cut = if (dense_cut) |h| only_lanes: {
@@ -2298,7 +2342,7 @@ fn prepareAggregateWithMetas(
                 dense_direct = merged.lanes;
                 dense_ranges = merged.ranges;
             }
-        } else try agg_dense.intoTable(gpa, arena, dense_lanes, dense_keys, dense_table, dense_lookup, n_workers, cut, denseFirst(args, group_outputs));
+        } else try agg_dense.intoTable(gpa, arena, dense_lanes, dense_keys, dense_table, dense_lookup, n_workers, cut, if (dense_verified) denseFirst(args, group_outputs) else null);
         t.core.paths.mark(.dense_fold);
         if (prof != null) profile.record(
             prof,

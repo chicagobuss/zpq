@@ -437,6 +437,15 @@ pub fn applyCostRules(in: PlanInputs, stat: NdvStat, plan: *ScanPlan) void {
         plainDispatch(plan, .plain_hash);
         plan.reasons.insert(.selective_filter);
     }
+    if (in.args.plain_rules and plan.dispatch.strategy == .sketch and !plan.dispatch.distinct_census and
+        !state_unknown and in.dense_bytes != null and in.dense_bytes.? <= in.args.max_memory / 8)
+    {
+        if (in.dense_range_ids) |ids| if (in.calls.len == 1 or ids <= 1 << 14) {
+            plainDispatch(plan, .plain_hash);
+            plan.reasons.insert(.small_ndv);
+            return;
+        };
+    }
     if (small and !bail_census) {
         plainDispatch(plan, .plain_hash);
         plan.reasons.insert(.small_ndv);

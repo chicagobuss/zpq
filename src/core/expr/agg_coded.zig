@@ -1104,7 +1104,7 @@ fn entryKeyCodes(
 }
 
 /// `e`, a key over column `ci` alone, evaluated once per entry of `col`'s dictionary plus a trailing null entry.
-fn dictKeyExpr(ra: std.mem.Allocator, col: Column, e: expr_ast.Expr, ci: usize, lookup_len: usize) !Column {
+pub fn dictKeyExpr(ra: std.mem.Allocator, col: Column, e: expr_ast.Expr, ci: usize, lookup_len: usize) !Column {
     const cols = [_]Column{try col.dictColumnWithNull(ra)};
     const fake: filter_eval.Batch = .{ .cols = &cols, .num_rows = col.dictLen() + 1 };
     return expr_eval.evalGroupKeyExpr(ra, &fake, try filter_eval.singleLookup(ra, lookup_len, ci), e);

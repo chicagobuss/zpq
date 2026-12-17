@@ -497,8 +497,12 @@ fn kindFromColType(arena: std.mem.Allocator, ct: stage_plan.ColType) !Kind {
 /// not matter; a directory only an input's own (and unwritable) is skipped for what it cannot hold. Null when nowhere
 /// can hold one: a query that never spills never needs one, so the caller names the failure where it makes the directory.
 pub fn scratchParent(leaves: []const []const u8, dir_hint: ?[]const u8) ?[]const u8 {
-    if (dir_hint) |hint| if (!readsFrom(leaves, hint)) return hint;
     const env_tmp = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else "";
+    return scratchParentWith(leaves, dir_hint, env_tmp);
+}
+
+fn scratchParentWith(leaves: []const []const u8, dir_hint: ?[]const u8, env_tmp: []const u8) ?[]const u8 {
+    if (dir_hint) |hint| if (!readsFrom(leaves, hint)) return hint;
     for ([_][]const u8{ env_tmp, "/tmp" }) |dir| {
         if (dir.len > 0 and writable(dir)) return dir;
     }
@@ -759,11 +763,22 @@ pub fn scratchDirPath(
     dir_hint: ?[]const u8,
     prefix: []const u8,
 ) ![]const u8 {
+    const env_tmp = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else "";
+    return scratchDirPathWith(arena, leaves, dir_hint, prefix, env_tmp);
+}
+
+fn scratchDirPathWith(
+    arena: std.mem.Allocator,
+    leaves: []const []const u8,
+    dir_hint: ?[]const u8,
+    prefix: []const u8,
+    env_tmp: []const u8,
+) ![]const u8 {
     const is_win = @import("builtin").os.tag == .windows;
     const parent = if (is_win)
         try scratchParentWindows(arena, leaves, dir_hint)
     else
-        scratchParent(leaves, dir_hint) orelse "/tmp";
+        scratchParentWith(leaves, dir_hint, env_tmp) orelse "/tmp";
     const pid: u32 = if (is_win) std.os.windows.GetCurrentProcessId() else @bitCast(std.posix.system.getpid());
     const seq = next_scratch_seq.fetchAdd(1, .monotonic);
     const name = try std.fmt.allocPrint(arena, "{s}{d}-{x}-{d}", .{ prefix, pid, processNonce(), seq });
@@ -943,7 +958,7 @@ test "scratch files do not go in a directory a branch reads from" {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const here = try std.fmt.bufPrint(&buf, "{s}", .{tmp.path});
     const env_tmp = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else "";
-    const system_tmp = if (env_tmp.len > 0) env_tmp else "/tmp";
+    const system_tmp = if (env_tmp.len > 0 and writable(env_tmp)) env_tmp else "/tmp";
     var q1: [320]u8 = undefined;
     const reads_here = try std.fmt.bufPrint(&q1, "SELECT x FROM '{s}/in.parquet' WHERE y > 1", .{here});
     try std.testing.expectEqualStrings(system_tmp, scratchParent(&.{reads_here}, here).?);
@@ -955,8 +970,6 @@ test "scratch files do not go in a directory a branch reads from" {
     try std.testing.expectEqualStrings(system_tmp, scratchParent(&.{"SELECT x FROM 'a.parquet'"}, null).?);
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
 
 test "scratch goes in TMPDIR, not beside a read-only input, when there is no output directory" {
@@ -968,26 +981,34 @@ test "scratch goes in TMPDIR, not beside a read-only input, when there is no out
     const a = arena_state.allocator();
     const ro = try std.fmt.allocPrintSentinel(a, "{s}/ro", .{tmp.path}, 0);
     const work = try std.fmt.allocPrintSentinel(a, "{s}/work", .{tmp.path}, 0);
+    const long_name: [120]u8 = @splat('d');
+    const long_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp.path, &long_name });
+    const missing = try std.fmt.allocPrint(a, "{s}/missing", .{tmp.path});
+    const too_long = try a.alloc(u8, std.Io.Dir.max_path_bytes + 8);
+    @memset(too_long, 'a');
+    too_long[0] = '/';
     try std.Io.Dir.cwd().createDirPath(std.testing.io, ro);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, work);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, long_dir);
     try std.testing.expectEqual(@as(c_int, 0), chmod(ro, 0o555));
     defer _ = chmod(ro, 0o755);
-    const saved = if (std.c.getenv("TMPDIR")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved) |v| {
-        _ = setenv("TMPDIR", v, 1);
-    } else {
-        _ = unsetenv("TMPDIR");
-    };
-    _ = setenv("TMPDIR", work, 1);
 
+    // Pass TMPDIR values directly rather than mutating the process environment with libc setenv/unsetenv:
+    // unsetenv shifts the startup envp array in place and writes NULL into the fixed-length slice that
+    // std.testing.environ captured at process start, crashing later test_scratch.tmpDir() calls at 0x0.
     const reads_ro = try std.fmt.allocPrint(a, "SELECT x FROM '{s}/in.parquet'", .{ro});
-    const dir = try scratchDirPath(a, &.{reads_ro}, null, ".zpq-cte-");
+    const dir = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", work);
     try std.testing.expect(std.mem.startsWith(u8, dir, work));
     try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
-    // A TMPDIR that cannot be written is skipped for the next candidate.
-    _ = setenv("TMPDIR", ro, 1);
-    const other = try scratchDirPath(a, &.{reads_ro}, null, ".zpq-cte-");
+    const from_long = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", long_dir);
+    try std.testing.expect(std.mem.startsWith(u8, from_long, long_dir));
+    // A TMPDIR that cannot be written, does not exist, or exceeds PATH_MAX is skipped for the next candidate.
+    const other = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", ro);
     try std.testing.expect(!std.mem.startsWith(u8, other, ro));
+    const from_missing = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", missing);
+    try std.testing.expect(std.mem.startsWith(u8, from_missing, "/tmp/.zpq-cte-"));
+    const from_too_long = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", too_long);
+    try std.testing.expect(std.mem.startsWith(u8, from_too_long, "/tmp/.zpq-cte-"));
     // A directory that cannot be made is named for what it is, and only where a query makes it.
     try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/sub", .{ro})));
 }
@@ -997,14 +1018,9 @@ test "an input in /tmp does not stop scratch going in /tmp, with TMPDIR unset" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const saved = if (std.c.getenv("TMPDIR")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved) |v| {
-        _ = setenv("TMPDIR", v, 1);
-    };
-    _ = unsetenv("TMPDIR");
     const reads_tmp = "SELECT count(*) FROM '/tmp/in.parquet'";
-    try std.testing.expectEqualStrings("/tmp", scratchParent(&.{reads_tmp}, null).?);
-    const dir = try scratchDirPath(a, &.{reads_tmp}, null, ".zpq-cte-");
+    try std.testing.expectEqualStrings("/tmp", scratchParentWith(&.{reads_tmp}, null, "").?);
+    const dir = try scratchDirPathWith(a, &.{reads_tmp}, null, ".zpq-cte-", "");
     try std.testing.expect(std.mem.startsWith(u8, dir, "/tmp/.zpq-cte-"));
 }
 

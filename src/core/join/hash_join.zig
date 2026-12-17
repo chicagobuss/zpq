@@ -62,6 +62,11 @@ pub const KeySpec = struct {
     probe: Side = .{},
     build: Side = .{},
 
+    /// Whether `elem` is of a type the hash join admits as a join key.
+    pub fn isKeyable(elem: schema.SchemaElement) bool {
+        return if (SideDomain.of(elem)) |_| true else |_| false;
+    }
+
     /// Resolves the comparison spec matching zpq's `=` rules (with 0.7.0 refusing FLOAT/DOUBLE/BOOLEAN/INT96).
     pub fn resolvePair(probe_elem: schema.SchemaElement, build_elem: schema.SchemaElement) BuildError!KeySpec {
         const p = try SideDomain.of(probe_elem);

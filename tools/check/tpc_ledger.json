@@ -261,9 +261,10 @@
       "n": 2,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "answered",
+      "rows": 2513,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -339,9 +340,10 @@
       "n": 8,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -564,9 +566,9 @@
       "n": 23,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "refused:StarWithItemsNotSupported",
+      "j16": "refused:StarWithItemsNotSupported",
+      "mem": "refused:StarWithItemsNotSupported"
     },
     {
       "suite": "ds",
@@ -656,10 +658,48 @@
       "suite": "ds",
       "n": 28,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "accept": [
+        {
+          "column": "B1_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B2_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B3_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B4_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B5_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        },
+        {
+          "column": "B6_LP",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(11,6)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1068,9 +1108,10 @@
       "n": 61,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1237,9 +1278,10 @@
       "n": 77,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "answered",
+      "rows": 10,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1380,9 +1422,10 @@
       "n": 88,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1399,9 +1442,10 @@
       "n": 90,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "j16": "refused:a join needs one key equality between its tables; expression join keys are not supported",
-      "mem": "refused:a join needs one key equality between its tables; expression join keys are not supported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1501,8 +1545,8 @@
     },
     {
       "change": "drop",
-      "query": "ds 59",
-      "result": "3 rows, the query has 100"
+      "query": "ds 2",
+      "result": "53 rows, the query has 2513"
     },
     {
       "change": "swap",

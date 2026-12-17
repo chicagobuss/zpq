@@ -289,6 +289,7 @@ fn processProbeChunk(
     var cursor0: hash_join.Cursor = .{};
     var pairs0 = &wb.pairs[0];
     while (true) {
+        if (ctx.stopped(wb.job)) return error.JoinAborted;
         pairs0.len = 0;
         const done = try step0.table.probe(&chunk0, null, &cursor0, pairs0);
         if (pairs0.len > 0) {
@@ -348,6 +349,7 @@ fn cascadeOrEmit(
     var pairs = &wb.pairs[step_idx];
     const next_rows = wb.side_stacks[step_idx];
     while (true) {
+        if (ctx.stopped(wb.job)) return error.JoinAborted;
         pairs.len = 0;
         const done = try step.table.probe(&pchunk, null, &cursor, pairs);
         if (pairs.len > 0) {

@@ -99,6 +99,14 @@ GROUP BY prints one row per group: the keys first, then the aggregates. A NULL k
 every `-j`. `--unordered` gives up that order, and `ORDER BY` in SQL sets one. A GROUP BY that matches no rows prints
 no rows: nothing in NDJSON, and `[]` in JSON.
 
+## Join order
+
+Without `ORDER BY`, a join's rows (and first-seen `GROUP BY` groups over a join) follow a deterministic stream order that
+is identical at every `-j` and `--max-memory`: the largest table (after single-table filters, ties broken by earlier `FROM`
+position) is read in input order as the probe, and matching build rows for each probe row follow build input order. Because
+table sizes decide which side probes, a `LEFT` or `INNER` join's row order can differ from the order of its written left
+table; add `ORDER BY` when SQL output order matters.
+
 ```
 $ zpq query tiny.parquet --group-by group --aggregate 'count(*) AS n, avg(value) AS mean'
 {"group":"a","n":2,"mean":15}

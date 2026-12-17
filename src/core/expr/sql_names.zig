@@ -15,6 +15,7 @@ const max_depth = limits.default.name_print_depth;
 const Work = union(enum) {
     node: struct { node: *const c.LpNode, depth: u32 },
     text: []const u8,
+    owned_text: []u8,
 };
 
 /// The name of the select item `node`, or `error.Unnameable` where it is not printed exactly. The printing is a loop
@@ -33,10 +34,17 @@ fn named(allocator: std.mem.Allocator, node: *const c.LpNode, tables: bool) Erro
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var work: std.ArrayList(Work) = .empty;
-    defer work.deinit(allocator);
+    defer {
+        for (work.items) |item| if (item == .owned_text) allocator.free(item.owned_text);
+        work.deinit(allocator);
+    }
     try work.append(allocator, .{ .node = .{ .node = node, .depth = 0 } });
     while (work.pop()) |item| switch (item) {
         .text => |text| try out.appendSlice(allocator, text),
+        .owned_text => |text| {
+            defer allocator.free(text);
+            try out.appendSlice(allocator, text);
+        },
         .node => |n| try print(allocator, &out, &work, n.node, n.depth, tables),
     };
     return out.toOwnedSlice(allocator);
@@ -45,6 +53,11 @@ fn named(allocator: std.mem.Allocator, node: *const c.LpNode, tables: bool) Erro
 /// Write `text` after whatever the work above it writes.
 fn after(allocator: std.mem.Allocator, work: *std.ArrayList(Work), text: []const u8) Error!void {
     try work.append(allocator, .{ .text = text });
+}
+
+fn afterOwned(allocator: std.mem.Allocator, work: *std.ArrayList(Work), text: []u8) Error!void {
+    errdefer allocator.free(text);
+    try work.append(allocator, .{ .owned_text = text });
 }
 
 /// Write `node` after what is pushed above it.
@@ -173,14 +186,14 @@ fn print(
             // A TRY_CAST is named `TRY_CAST(...)`, which no caller of this builds.
             if (node.u.cast.is_try != 0) return error.Unnameable;
             const written = std.mem.span(node.u.cast.type_name);
-            const target: []const u8 = switch (castTarget(written)) {
-                .fixed => |name| name,
-                .as_written => written,
-                .unknown => return error.Unnameable,
-            };
-            try out.appendSlice(allocator, if (node.u.cast.is_try != 0) "TRY_CAST(" else "CAST(");
+            try out.appendSlice(allocator, "CAST(");
             try after(allocator, work, ")");
-            try after(allocator, work, target);
+            switch (try castTarget(allocator, written)) {
+                .fixed => |name| try after(allocator, work, name),
+                .as_written => try after(allocator, work, written),
+                .allocated => |name| try afterOwned(allocator, work, name),
+                .unknown => return error.Unnameable,
+            }
             try after(allocator, work, " AS ");
             try then(allocator, work, node.u.cast.expr orelse return error.Unnameable, depth + 1);
         },
@@ -350,11 +363,13 @@ const Spelling = union(enum) {
     fixed: []const u8,
     /// A type it prints as it was written: `double`, `date`, `tinyint`, `text` and `string` keep the case they were typed in.
     as_written,
+    /// Canonical DuckDB spelling allocated in `allocator` (e.g. `DECIMAL(15, 4)`).
+    allocated: []u8,
     /// A size or precision, or a type with no known printing.
     unknown,
 };
 
-fn castTarget(written: []const u8) Spelling {
+fn castTarget(allocator: std.mem.Allocator, written: []const u8) Error!Spelling {
     const fixed = [_]struct { []const u8, []const u8 }{
         .{ "bigint", "BIGINT" }, .{ "integer", "INTEGER" }, .{ "int", "INTEGER" },     .{ "smallint", "SMALLINT" },
         .{ "float", "FLOAT" },   .{ "real", "FLOAT" },      .{ "varchar", "VARCHAR" }, .{ "timestamp", "TIMESTAMP" },
@@ -362,5 +377,40 @@ fn castTarget(written: []const u8) Spelling {
     for (fixed) |entry| if (std.ascii.eqlIgnoreCase(written, entry[0])) return .{ .fixed = entry[1] };
     const as_typed = [_][]const u8{ "double", "date", "tinyint", "text", "string" };
     for (as_typed) |name| if (std.ascii.eqlIgnoreCase(written, name)) return .as_written;
-    return .unknown;
+    const open = std.mem.indexOfScalar(u8, written, '(') orelse written.len;
+    const base = std.mem.trim(u8, written[0..open], " \t");
+    if (!std.ascii.eqlIgnoreCase(base, "decimal") and !std.ascii.eqlIgnoreCase(base, "numeric") and !std.ascii.eqlIgnoreCase(base, "dec")) {
+        return .unknown;
+    }
+    if (open == written.len) return .{ .fixed = "DECIMAL" };
+    const close = std.mem.lastIndexOfScalar(u8, written, ')') orelse return .unknown;
+    if (close <= open + 1 or std.mem.trim(u8, written[close + 1 ..], " \t").len != 0) return .unknown;
+    var parts = std.mem.splitScalar(u8, written[open + 1 .. close], ',');
+    const p = std.fmt.parseInt(u8, std.mem.trim(u8, parts.next() orelse return .unknown, " \t"), 10) catch return .unknown;
+    if (p == 0 or p > 38) return .unknown;
+    if (parts.next()) |s_txt| {
+        const s = std.fmt.parseInt(u8, std.mem.trim(u8, s_txt, " \t"), 10) catch return .unknown;
+        if (s > p or parts.next() != null) return .unknown;
+        return .{ .allocated = try std.fmt.allocPrint(allocator, "DECIMAL({d}, {d})", .{ p, s }) };
+    }
+    return .{ .allocated = try std.fmt.allocPrint(allocator, "DECIMAL({d})", .{p}) };
+}
+
+test "DECIMAL cast names match DuckDB spelling with no leaks" {
+    const t = std.testing;
+    const sql_join = @import("sql_join.zig");
+    const cases = [_]struct { [:0]const u8, []const u8 }{
+        .{ "SELECT cast(a AS decimal(15,4)) FROM t", "CAST(a AS DECIMAL(15, 4))" },
+        .{ "SELECT cast(a AS decimal(15, 4)) / cast(b AS numeric(10,2)) * 100 FROM t", "((CAST(a AS DECIMAL(15, 4)) / CAST(b AS DECIMAL(10, 2))) * 100)" },
+        .{ "SELECT cast(a AS dec(15)) FROM t", "CAST(a AS DECIMAL(15))" },
+        .{ "SELECT cast(a AS decimal) FROM t", "CAST(a AS DECIMAL)" },
+    };
+    for (cases) |case| {
+        const p = try sql_join.parse(case[0]);
+        defer p.deinit();
+        const rc = p.root.u.select.result_columns.items[0];
+        const got = try ofJoin(t.allocator, rc.*.u.result_column.expr);
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(case[1], got);
+    }
 }

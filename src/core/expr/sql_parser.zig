@@ -3354,6 +3354,7 @@ test "sql_parser names an unaliased computed row column as DuckDB does, and leav
         .{ "d::date", "CAST(d AS date)" },
         .{ "date_trunc('month', d)::date", "CAST(date_trunc('month', d) AS date)" },
         .{ "n::INT + n::BIGINT", "(CAST(n AS INTEGER) + CAST(n AS BIGINT))" },
+        .{ "n::decimal(10,2)", "CAST(n AS DECIMAL(10, 2))" },
     };
     for (named) |case| {
         const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM 'f.parquet'", .{case[0]});
@@ -3372,7 +3373,6 @@ test "sql_parser names an unaliased computed row column as DuckDB does, and leav
         "position('a' IN s)",
         "TRY_CAST(n AS SMALLINT)",
         "n::tinyint2",
-        "n::decimal(10,2)",
         "n::varchar(10)",
         "CASE WHEN n > 1 THEN 1 ELSE 0 END",
         "DATE '2020-01-01' + n",

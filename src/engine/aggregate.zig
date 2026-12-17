@@ -299,7 +299,7 @@ fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *co
         cache.ledger = null;
     }
     var t: Timings = .{};
-    var scan_args = aggregateScanArgs(ctx, args, "", &.{}, (&joined.meta)[0..1], args.result_order, ledger);
+    var scan_args = aggregateScanArgs(ctx, args, "", &.{}, (&joined.meta)[0..1], ResultProgram.cutOrder(args.result_order), ledger);
     scan_args.dependent_keys = false;
     scan_args.bound_aggregate = try args.boundAggregate(arena, &joined.meta);
     const q = try scan_execute.bindAggregateQuery(arena, scan_args, &joined.meta);

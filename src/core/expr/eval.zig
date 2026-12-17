@@ -76,6 +76,7 @@ pub const Error = error{
     ComparisonValueOutOfRange,
     /// A text that is no number of the type it is cast to.
     ConversionInvalid,
+    DecodeInvalidUtf8,
     /// A DECIMAL column reached exact evaluation without its unscaled values (see `ColumnT.unscaled`).
     DecimalUnavailable,
     /// A CASE condition over a repeated (nested) column.
@@ -2122,6 +2123,7 @@ fn evalCall(
         .strftime => return evalStrftime(arena, batch, column_lookup, c),
         .regexp_replace => return evalRegexpReplace(arena, batch, column_lookup, c, false),
         .cast_text => return evalCastText(arena, batch, column_lookup, c.args[0].*, c.lenient),
+        .decode => return evalDecode(arena, batch, column_lookup, c.args[0].*),
         .abs => return evalAbs(arena, batch, column_lookup, c),
         .length => return evalLength(arena, batch, column_lookup, c.args[0].*),
         .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .repeat => return evalStringFn(arena, batch, column_lookup, c),
@@ -3043,7 +3045,20 @@ fn evalLeastGreatest(arena: std.mem.Allocator, batch: *const Batch, column_looku
             }
             return .{ .i128 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = std.mem.indexOfScalar(u32, def, 0) != null } };
         },
-        .str => return error.TypeMismatch,
+        .str => {
+            const out = try arena.alloc([]const u8, n);
+            @memset(out, "");
+            for (c.args) |a| {
+                const rows = try stringRows(arena, batch, column_lookup, a.*);
+                for (rows.values, out, def, 0..) |v, *o, *d, i| {
+                    if (rowIsNull(rows.col, i)) continue;
+                    const ord = std.mem.order(u8, v, o.*);
+                    if (d.* == 0 or (if (largest) ord == .gt else ord == .lt)) o.* = v;
+                    d.* = 1;
+                }
+            }
+            return .{ .string = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = std.mem.indexOfScalar(u32, def, 0) != null } };
+        },
     }
 }
 
@@ -3806,8 +3821,8 @@ fn evalFormat(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []co
     };
 }
 
-/// `CAST(s AS VARCHAR)`: the argument's texts as they are, a bare column read as decoded, codes and all; any other
-/// argument is printed (`evalFormat`).
+/// `CAST(s AS VARCHAR)`: text as it is (a bare column read as decoded, codes and all); a BLOB formatted with DuckDB's
+/// `\xHH` escapes; any other argument printed (`evalFormat`).
 fn evalCastText(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr, lenient: bool) Error!Batch.Column {
     if (arg.typeOf() != .str) return evalFormat(arena, batch, column_lookup, arg, lenient);
     const col = if (arg == .col_ref)
@@ -3821,7 +3836,76 @@ fn evalCastText(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
     if (s.max_rep > 0) return error.NestedNotSupported;
     // A column decoded to lengths alone (for `= ''`) has no texts to pass on.
     if (s.codes == null and s.values.len != s.rowCount()) return error.LengthsOnlyColumn;
-    return col;
+    if (!arg.isBlob()) return col;
+    return formatBlobColumn(arena, batch, col, s);
+}
+
+fn formatBlobColumn(arena: std.mem.Allocator, batch: *const Batch, col: Batch.Column, s: ColumnT([]const u8)) Error!Batch.Column {
+    var bytes: std.ArrayList(u8) = .empty;
+    if (s.codes) |codes| {
+        const ends = try arena.alloc(usize, s.dict.len);
+        for (s.dict, ends) |entry, *end| {
+            try text_format.writeBlob(&bytes, arena, entry);
+            end.* = bytes.items.len;
+        }
+        const dict = try arena.alloc([]const u8, s.dict.len);
+        var start: usize = 0;
+        for (dict, ends) |*view, end| {
+            view.* = bytes.items[start..end];
+            start = end;
+        }
+        const values = try arena.alloc([]const u8, codes.len);
+        for (codes, values) |code, *o| o.* = if (code < dict.len) dict[code] else "";
+        return .{ .string = .{ .values = values, .def_levels = s.def_levels, .max_def = s.max_def, .has_nulls = s.has_nulls } };
+    }
+    const n = s.values.len;
+    const ends = try arena.alloc(usize, n);
+    for (s.values, ends, 0..) |v, *end, i| {
+        if (!quietRow(batch, col, i)) try text_format.writeBlob(&bytes, arena, v);
+        end.* = bytes.items.len;
+    }
+    const views = try arena.alloc([]const u8, n);
+    var start: usize = 0;
+    for (views, ends) |*view, end| {
+        view.* = bytes.items[start..end];
+        start = end;
+    }
+    return .{ .string = .{ .values = views, .def_levels = s.def_levels, .max_def = s.max_def, .has_nulls = s.has_nulls } };
+}
+
+/// `decode(b)`: validates that every active non-NULL BLOB value is valid UTF-8, returning the bytes unchanged as VARCHAR.
+fn evalDecode(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr) Error!Batch.Column {
+    if (arg == .literal and arg.literal == .null_) {
+        const vals = try arena.alloc([]const u8, batch.num_rows);
+        @memset(vals, "");
+        const def = try arena.alloc(u32, batch.num_rows);
+        @memset(def, 0);
+        return .{ .string = .{ .values = vals, .def_levels = def, .max_def = 1, .has_nulls = batch.num_rows > 0 } };
+    }
+    const input = try stringArgument(arena, batch, column_lookup, arg);
+    const s = input.s;
+    if (s.codes) |codes| {
+        const checked = try arena.alloc(bool, s.dict.len);
+        @memset(checked, false);
+        const values = try arena.alloc([]const u8, codes.len);
+        for (codes, values, 0..) |code, *o, i| {
+            if (quietRow(batch, input.col, i) or code >= s.dict.len) {
+                o.* = "";
+                continue;
+            }
+            if (!checked[code]) {
+                if (!std.unicode.utf8ValidateSlice(s.dict[code])) return error.DecodeInvalidUtf8;
+                checked[code] = true;
+            }
+            o.* = s.dict[code];
+        }
+        return .{ .string = .{ .values = values, .def_levels = s.def_levels, .max_def = s.max_def, .has_nulls = s.has_nulls } };
+    }
+    for (s.values, 0..) |v, i| {
+        if (quietRow(batch, input.col, i)) continue;
+        if (!std.unicode.utf8ValidateSlice(v)) return error.DecodeInvalidUtf8;
+    }
+    return input.col;
 }
 
 /// Coded grouping consumes this view directly; ordinary expression consumers retain their row value lanes.
@@ -3986,7 +4070,7 @@ fn evalTemporal(
             };
             if (def) |d| return .{ .i64 = .{ .values = out, .def_levels = d, .max_def = 1, .has_nulls = true } };
         },
-        .widen_timestamp_ns, .store_timestamp_ns, .coalesce, .strlen, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .date_diff, .strftime, .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .cast_bool, .floor, .ceil, .sqrt, .round, .least, .greatest, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .math, .sign, .trunc, .str_test, .regexp_matches, .strpos, .concat_ws, .date_name, .last_day, .ascii, .chr, .repeat => unreachable,
+        .widen_timestamp_ns, .store_timestamp_ns, .coalesce, .strlen, .decode, .regexp_replace, .cast_text, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .date_diff, .strftime, .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_date, .cast_timestamp, .cast_bool, .floor, .ceil, .sqrt, .round, .least, .greatest, .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .math, .sign, .trunc, .str_test, .regexp_matches, .strpos, .concat_ws, .date_name, .last_day, .ascii, .chr, .repeat => unreachable,
     }
     return .{ .i64 = .{
         .values = out,

@@ -39,11 +39,7 @@ ALLOWED = ()
 # A match fails the run: take the entry out, and what op_choose or op_cast_text leaves out for it.
 MIXED = "coalesce of a DECIMAL and a DOUBLE is off in the last digit (580e62dd)"
 NO_ZERO = "CAST of a DECIMAL(p,p) to VARCHAR prints a zero before the point, where DuckDB prints none (1214745d)"
-BLOB = "a BLOB inside an expression turns into a VARCHAR (f6b7ee68)"
 KNOWN = (
-    ("blob-varchar", "SELECT CAST({bytes} AS VARCHAR) AS v FROM '{path}'", BLOB),
-    ("blob-coalesce", "SELECT coalesce({bytes}, {bytes}) AS v FROM '{path}'", BLOB),
-    ("blob-case", "SELECT CASE WHEN {bool} THEN {bytes} END AS v FROM '{path}'", BLOB),
     ("coalesce-column", "SELECT coalesce(mixed, x) AS v FROM '{path}'", MIXED),
     ("coalesce-constant", "SELECT coalesce(mixed, 1.5e0) AS v FROM '{path}'", MIXED),
     ("text-no-zero", "SELECT CAST(d18 AS VARCHAR) AS v FROM '{path}'", NO_ZERO),
@@ -513,7 +509,7 @@ def op_choose(c, cols, rng):
         forms = ["CASE WHEN %s THEN {0} ELSE {1} END" % b, "CASE WHEN %s IS NULL THEN {1} WHEN %s THEN {0} END" % (b, b)]
         if c.kind != "bool" and not mixed:  # coalesce of BOOLEANs is refused by name, and the mixed one is in KNOWN
             forms += ["coalesce({0}, {1})", "coalesce({1}, {0}, {1})"]
-        if c.kind not in ("bool", "str"):
+        if c.kind != "bool":
             forms += ["least({0}, {1})", "greatest({0}, {1})"]
         form = rng.choice(forms)
         items.append(E(form.format(x.z, y.z), form.format(x.d, y.d), t))
@@ -667,8 +663,8 @@ HAVES = tuple(k for k in KINDS if k not in TIMES + ("bool",))  # HAVING refuses 
 PARTS = ("date",) + STAMPS + ("tz_ms", "tz_us")
 OPS = (
     (op_bare, KINDS), (op_filter, KINDS), (op_filter_rows, KINDS), (op_compare, KINDS), (op_arith, MATH), (op_unary, MATH),
-    (op_cast_number, NUMS), (op_cast_double, MATH), (op_cast_text, tuple(k for k in KINDS if k not in ("bytes", "u64"))),
-    (op_choose, MATH + ("bool", "str", "date") + TIMES + STAMPS + ZONED), (op_time_part, PARTS), (op_text, ("str",)),
+    (op_cast_number, NUMS), (op_cast_double, MATH), (op_cast_text, tuple(k for k in KINDS if k != "u64")),
+    (op_choose, MATH + ("bool", "str", "bytes", "date") + TIMES + STAMPS + ZONED), (op_time_part, PARTS), (op_text, ("str",)),
     (op_total, KINDS), (op_group, KINDS), (op_group_value, KINDS), (op_having, HAVES), (op_having_key, HAVES),
     (op_distinct, KINDS), (op_order, KINDS), (op_top_group, KINDS), (op_window, KINDS), (op_window_group, KINDS), (op_rounded_total, ("i32", "str", "dec8")),
 )
@@ -747,11 +743,15 @@ def round_trip(args, work):
     reads them. zpq-check compares values, and DuckDB reads a TIME in any unit as one type."""
     import pyarrow as pa, pyarrow.parquet as pq
     ms, us = [0, 3723500, None, 86399999], [1, None, None, 3723500000]
+    raw_b = [b"\xffa", b"\"'\\", None, b"\x00z"]
+    utf_b = [b"caf\xc3\xa9", b"hi", None, b"ok"]
     pq.write_table(pa.table({
         "id": range(4), "b": [True, False, True, False], "ms": pa.array(ms, pa.time32("ms")), "us": pa.array(us, pa.time64("us")),
         "ns": pa.array([None if v is None else v * 1000 + 1 for v in us], pa.time64("ns")),
         "day": pa.array([0, 1, None, 3], pa.date32()), "ts": pa.array([0, 1, None, 3], pa.timestamp("ms")),
-        "tz": pa.array([0, 1, None, 3], pa.timestamp("ns", "UTC"))}), os.path.join(work, "trip.parquet"))
+        "tz": pa.array([0, 1, None, 3], pa.timestamp("ns", "UTC")),
+        "y": pa.array(raw_b, pa.binary()), "yu": pa.array(utf_b, pa.binary()),
+        "s": pa.array(["x", "y", None, "z"], pa.string())}), os.path.join(work, "trip.parquet"))
     wide = [None if v is None else v * 1000 for v in ms]
     want = (
         ("CASE WHEN b THEN ms ELSE us END", pa.time64("us"), [wide[0], us[1], wide[2], us[3]]),
@@ -762,6 +762,13 @@ def round_trip(args, work):
         ("coalesce(day, day)", pa.date32(), [0, 1, None, 3]),
         ("CASE WHEN id >= 0 THEN ts END", pa.timestamp("ms"), [0, 1, None, 3]),
         ("coalesce(tz, tz)", pa.timestamp("ns", "UTC"), [0, 1, None, 3]),
+        ("coalesce(y, y)", pa.binary(), raw_b),
+        ("CASE WHEN b THEN y ELSE s END", pa.binary(), [b"\xffa", b"y", None, b"z"]),
+        ("least(y, yu)", pa.binary(), [b"caf\xc3\xa9", b"\"'\\", None, b"\x00z"]),
+        ("y || '!'", pa.binary(), [b"\xffa!", b"\"'\\!", None, b"\x00z!"]),
+        ("upper(yu)", pa.binary(), [b"CAF\xc3\x89", b"HI", None, b"OK"]),
+        ("CAST(y AS VARCHAR)", pa.string(), ["\\xFFa", "\\x22\\x27\\x5C", None, "\\x00z"]),
+        ("decode(yu)", pa.string(), ["caf\u00e9", "hi", None, "ok"]),
     )
     out = os.path.join(work, "trip-out.parquet")
     sql = "SELECT %s FROM '%s' ORDER BY id" % (", ".join("%s AS v%d" % (w[0], i) for i, w in enumerate(want)), os.path.join(work, "trip.parquet"))
@@ -771,7 +778,10 @@ def round_trip(args, work):
     got, faults = pq.read_table(out), []
     for i, (expr, kind, values) in enumerate(want):
         col = got.column(i)
-        raw = col.cast(pa.int32() if kind.bit_width == 32 else pa.int64()).to_pylist()
+        if pa.types.is_binary(kind) or pa.types.is_string(kind):
+            raw = col.to_pylist()
+        else:
+            raw = col.cast(pa.int32() if kind.bit_width == 32 else pa.int64()).to_pylist()
         if col.type != kind or raw != values:
             faults.append("%s: %s %s, expected %s %s" % (expr, col.type, raw, kind, values))
     return faults

@@ -378,6 +378,8 @@ pub const ColRef = struct {
     temporal: ?Temporal = null,
     /// The TIMESTAMP is UTC-adjusted (TIMESTAMP WITH TIME ZONE): the same integers, another SQL type.
     utc: bool = false,
+    /// What a `.str` column holds: UTF-8 text or unannotated/binary bytes (BLOB).
+    bytes: BytesKind = .text,
     /// A join's build column whose value another column's determines (`Fetch`): as a GROUP BY key it is dropped
     /// when that column is a key too, and its value fetched once per group.
     fetch: ?*const Fetch = null,
@@ -416,6 +418,8 @@ pub const BinOp = struct {
     /// The SQL integer type of a `mod` or `intdiv` result, where the binder proves it: the type their minimum divided by
     /// -1 overflows in.
     int: ?IntType = null,
+    /// What a `.str` concat result holds: BLOB if either operand is BLOB.
+    bytes: BytesKind = .text,
     /// This node in the query's program, set once the whole query is bound.
     ref: ?*const Ref = null,
 };
@@ -454,6 +458,8 @@ pub const Func = enum {
     regexp_replace,
     /// `CAST(s AS VARCHAR)` (or TEXT, STRING) of a string: the same values, typed as text wherever they leave.
     cast_text,
+    /// `decode(b)`: a BLOB validated as UTF-8 and typed VARCHAR; invalid UTF-8 is `DecodeInvalidUtf8`.
+    decode,
     /// `abs(x)` of a number, in the argument's own type: an integer whose magnitude its column's SQL type cannot hold
     /// (`abs(-2147483648)` of an INTEGER) is an overflow error, as DuckDB's.
     abs,
@@ -781,6 +787,12 @@ pub const DatePart = enum {
     }
 };
 
+/// What a `.str`-lane expression holds: UTF-8 text or raw/unannotated binary bytes (BLOB).
+pub const BytesKind = enum {
+    text,
+    blob,
+};
+
 pub const Call = struct {
     func: Func,
     args: []const *Expr,
@@ -793,6 +805,8 @@ pub const Call = struct {
     temporal: ?Temporal = null,
     /// A TIMESTAMP result is UTC-adjusted (`date_trunc` or `coalesce` of UTC-adjusted values).
     utc: bool = false,
+    /// What a `.str` result holds (`Expr.bytesKind`).
+    bytes: BytesKind = .text,
     /// `date_trunc`/`date_part`'s part, resolved from the literal first argument.
     part: ?DatePart = null,
     /// `date_diff`'s unit.
@@ -824,6 +838,7 @@ pub const Call = struct {
 pub const Case = struct {
     temporal: ?Temporal = null,
     utc: bool = false,
+    bytes: BytesKind = .text,
     whens: []const When,
     else_: ?*Expr,
     result_type: Type,
@@ -957,6 +972,42 @@ pub const Expr = union(enum) {
     pub fn instant(self: Expr) ?Temporal {
         const t = self.temporal() orelse return null;
         return if (t.isTimeOfDay()) null else t;
+    }
+
+    /// What this `.str` expression holds: UTF-8 text or BLOB bytes.
+    pub fn bytesKind(self: Expr) BytesKind {
+        return switch (self) {
+            .col_ref => |c| c.bytes,
+            .binop => |b| b.bytes,
+            .call => |c| c.bytes,
+            .case_ => |c| c.bytes,
+            .literal => .text,
+        };
+    }
+
+    pub fn isBlob(self: Expr) bool {
+        return self.bytesKind() == .blob;
+    }
+
+    /// The Parquet leaf for a computed non-UTF8 byte expression (BLOB), where the `.str` lane alone would be
+    /// written as STRING/UTF8. Null for text or non-string expressions.
+    pub fn bytesElement(self: Expr) ?schema.SchemaElement {
+        if (self.typeOf() != .str) return null;
+        return switch (self.bytesKind()) {
+            .text => null,
+            .blob => .{
+                .type = .BYTE_ARRAY,
+                .type_length = null,
+                .repetition_type = .OPTIONAL,
+                .name = "",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+                .converted_type = null,
+                .logical_type = null,
+            },
+        };
     }
 
     /// The Parquet leaf a computed date or time is written as, exported as and printed by: a DATE or a TIME in
@@ -1157,7 +1208,7 @@ pub const Expr = union(enum) {
                 break :blk false;
             },
             .call => |c| switch (c.func) {
-                .strlen, .epoch_ms, .regexp_replace, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .strftime, .floor, .ceil, .sqrt, .round, .sign, .trunc, .ascii, .chr, .repeat => c.args[0].mayBeNull(),
+                .strlen, .decode, .epoch_ms, .regexp_replace, .abs, .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .regexp_extract, .strftime, .floor, .ceil, .sqrt, .round, .sign, .trunc, .ascii, .chr, .repeat => c.args[0].mayBeNull(),
                 .math => for (c.args) |a| {
                     if (a.mayBeNull()) break true;
                 } else false,

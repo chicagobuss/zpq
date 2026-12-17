@@ -307,6 +307,13 @@ pub fn computedSchemaElem(c: OutputCol.Computed) schema.SchemaElement {
         elem.num_children = 0;
         return elem;
     };
+    if (c.expr.bytesElement()) |bytes| {
+        var elem = bytes;
+        elem.repetition_type = if (c.expr.mayBeNull()) .OPTIONAL else .REQUIRED;
+        elem.name = c.alias;
+        elem.num_children = 0;
+        return elem;
+    }
     // An aliased UINT64 reference carries the column's raw bits through the i64 lane; keep the annotation so they
     // are printed and written as the unsigned values they are.
     const unsigned_64 = c.expr == .col_ref and c.expr.col_ref.unsigned_64;

@@ -475,7 +475,7 @@ pub fn groupColTypes(
                 // A fetched build column passes its own values through, as a bare key does: its DATE or TIMESTAMP
                 // is the answer's. The key that stands in for it until the fetch is another column.
                 .source = if (out.derived) |d|
-                    (if (d == .col_ref) leafSchemaElem(meta, d.col_ref.col_idx) else null)
+                    (if (d == .col_ref) leafSchemaElem(meta, d.col_ref.col_idx) else computedAnswer(d))
                 else if (keys[k_idx] == .col_ref)
                     leafSchemaElem(meta, keys[k_idx].col_ref.col_idx)
                 else

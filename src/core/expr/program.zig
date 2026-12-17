@@ -78,6 +78,7 @@ pub const CallAttr = struct {
     dec: ?ast.Dec,
     temporal: ?ast.Temporal,
     utc: bool,
+    bytes: ast.BytesKind,
     part: ?ast.DatePart,
     diff: ?ast.DiffPart,
     int: ?ast.IntType,
@@ -89,7 +90,7 @@ pub const CallAttr = struct {
     compiled: u4,
 };
 
-pub const CaseAttr = struct { temporal: ?ast.Temporal, utc: bool, result_type: ast.Type, dec: ?ast.Dec };
+pub const CaseAttr = struct { temporal: ?ast.Temporal, utc: bool, bytes: ast.BytesKind, result_type: ast.Type, dec: ?ast.Dec };
 pub const BinAttr = struct {
     op: ast.Op,
     /// The binder's DECIMAL spec. Not a function of the operands alone: `-x` is `0 - x` with x's own spec.
@@ -98,6 +99,7 @@ pub const BinAttr = struct {
     /// `+ - *` and `//` read. Null where the binder stored none, even where a type could be derived from the operands:
     /// an evaluator that checks a range the tree does not would fail a query the tree answers.
     int: ?ast.IntType = null,
+    bytes: ast.BytesKind = .text,
 };
 /// An AND or OR: the IN list's prepared set (compared by identity) and the NULL member flag.
 pub const SetAttr = struct { null_member: bool, in_set: usize };
@@ -129,6 +131,7 @@ pub const Props = struct {
     int: ?ast.IntType,
     temporal: ?ast.Temporal,
     utc: bool,
+    bytes: ast.BytesKind,
     /// `Expr.mayBeNull`.
     nullable: bool,
     /// `Expr.isBoolean`.
@@ -925,6 +928,7 @@ pub const Builder = struct {
             .int = null,
             .temporal = null,
             .utc = false,
+            .bytes = .text,
             .nullable = false,
             .boolean = false,
             .float32 = .none,
@@ -974,6 +978,7 @@ pub const Builder = struct {
                 };
                 p.temporal = col.temporal;
                 p.utc = col.utc;
+                p.bytes = col.bytes;
                 p.nullable = col.nullable;
                 p.boolean = col.physical_type == .BOOLEAN;
                 p.float32 = if (col.expr_type == .f64 and col.physical_type == .FLOAT) .exact else .none;
@@ -1002,6 +1007,7 @@ pub const Builder = struct {
                 const r = self.P(c.b);
                 p.dec = widenedDec(node.kind, b.dec, ast.Dec.ofInt(19));
                 // A DATE or TIMESTAMP loses its unit under arithmetic, so `temporal` and `utc` stay empty.
+                p.bytes = b.bytes;
                 p.height = 1 + @max(l.height, r.height);
                 p.nullable = l.nullable or r.nullable;
                 p.involves_float = l.involves_float or r.involves_float;
@@ -1028,6 +1034,7 @@ pub const Builder = struct {
                 p.dec = widenedDec(node.kind, call.dec, ast.Dec.ofInt(19));
                 p.temporal = call.temporal;
                 p.utc = call.utc;
+                p.bytes = call.bytes;
                 var deepest: u32 = 0;
                 for (c.args) |a| deepest = @max(deepest, self.P(a).height);
                 p.height = 1 + deepest;
@@ -1086,6 +1093,7 @@ pub const Builder = struct {
                 p.dec = widenedDec(node.kind, k.dec, ast.Dec.ofInt(19));
                 p.temporal = k.temporal;
                 p.utc = k.utc;
+                p.bytes = k.bytes;
                 const whens = (c.args.len - 1) / 2;
                 var deepest: u32 = 0;
                 var mix: Mix = .{};
@@ -1171,6 +1179,7 @@ pub const Builder = struct {
         const first_int96 = args.len > 0 and self.P(args[0]).temporal == .ts_ns and self.P(args[0]).kind == .dec;
         return switch (call.func) {
             .strlen,
+            .decode,
             .epoch_ms,
             .regexp_replace,
             .abs,
@@ -1317,7 +1326,7 @@ pub const Builder = struct {
                         .ctx = f.ctx,
                         .a = l,
                         .b = r,
-                        .attr = .{ .bin = .{ .op = b.op, .dec = b.dec, .int = b.int } },
+                        .attr = .{ .bin = .{ .op = b.op, .dec = b.dec, .int = b.int, .bytes = b.bytes } },
                     });
                     try self.visit(e, idx);
                     try self.slots.append(self.tmp, .{ .slot = &@constCast(e).binop.ref, .node = idx });
@@ -1372,6 +1381,7 @@ pub const Builder = struct {
                 .attr = .{ .case = .{
                     .temporal = k.temporal,
                     .utc = k.utc,
+                    .bytes = k.bytes,
                     .result_type = k.result_type,
                     .dec = k.dec,
                 } },
@@ -1613,6 +1623,7 @@ fn callAttr(c: ast.Call) CallAttr {
         .dec = c.dec,
         .temporal = c.temporal,
         .utc = c.utc,
+        .bytes = c.bytes,
         .part = c.part,
         .diff = c.diff,
         .int = c.int,

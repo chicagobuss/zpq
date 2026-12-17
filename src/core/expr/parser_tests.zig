@@ -344,12 +344,13 @@ test "parse: floor, ceil, sqrt, round, least and greatest type their results as 
         .{ .src = "least(i, 3)", .t = .i64 },
         .{ .src = "greatest(i, f)", .t = .f64 },
         .{ .src = "least(i, f, 2.5)", .t = .f64 },
+        .{ .src = "least(s, s)", .t = .str },
     }) |c| {
         const e = try parseExprOnly(a, c.src, &file, null);
         try testing.expectEqual(c.t, e.typeOf());
     }
     try testing.expectError(error.TypeMismatch, parseExprOnly(a, "floor(s)", &file, null));
-    try testing.expectError(error.TypeMismatch, parseExprOnly(a, "least(s, s)", &file, null));
+    try testing.expectError(error.TypeMismatch, parseExprOnly(a, "least(s, i)", &file, null));
     try testing.expectError(error.TypeMismatch, parseExprOnly(a, "round(i, -1)", &file, null));
     try testing.expectError(error.TypeMismatch, parseExprOnly(a, "round(f, i)", &file, null));
     try testing.expectError(error.WrongArity, parseExprOnly(a, "least(i)", &file, null));
@@ -836,6 +837,52 @@ test "parse: a TIME stays a TIME through CASE, coalesce, least and greatest, in 
         "-us",              "abs(us)",        "us % 2",                              "hour(us)",        "epoch(us)",
         "epoch_ms(us)",     "CAST(us AS DATE)",
     }) |src|
+        if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
+}
+
+test "parse: a BLOB stays BLOB through expressions; CAST to VARCHAR and decode give text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try fakeFile(a, &.{ "y", "s", "n" }, &.{ .BYTE_ARRAY, .BYTE_ARRAY, .INT64 });
+    file.schema.items[2].logical_type = .{ .STRING = .{} };
+    for ([_][]const u8{
+        "coalesce(y, y)",
+        "coalesce(y, '')",
+        "coalesce(y, s)",
+        "CASE WHEN n > 0 THEN y ELSE s END",
+        "CASE WHEN n > 0 THEN y ELSE '' END",
+        "least(y, y)",
+        "greatest(y, s)",
+        "upper(y)",
+        "y || 'x'",
+    }) |src| {
+        const e = try parseExprOnly(a, src, &file, null);
+        try testing.expectEqual(ast.BytesKind.blob, e.bytesKind());
+        const elem = e.bytesElement().?;
+        try testing.expectEqual(schema.Type.BYTE_ARRAY, elem.type.?);
+        try testing.expect(elem.logical_type == null and elem.converted_type == null);
+    }
+    for ([_][]const u8{
+        "decode(y)",
+        "decode(upper(y))",
+        "upper(s)",
+        "least(s, s)",
+    }) |src| {
+        const e = try parseExprOnly(a, src, &file, null);
+        try testing.expectEqual(ast.BytesKind.text, e.bytesKind());
+        try testing.expect(e.bytesElement() == null);
+    }
+    var s_null: syntax.Expr = .null_;
+    var s_y: syntax.Expr = .{ .column = "y" };
+    const cast_y = try bindSyntax(a, .{ .call = .{ .name = "cast$varchar", .args = &.{&s_y} } }, &file, null);
+    try testing.expectEqual(ast.BytesKind.text, cast_y.bytesKind());
+    try testing.expect(cast_y.bytesElement() == null);
+    const dec_null = try bindSyntax(a, .{ .call = .{ .name = "decode", .args = &.{&s_null} } }, &file, null);
+    try testing.expectEqual(ast.BytesKind.text, dec_null.bytesKind());
+    const least_blob_null = try bindSyntax(a, .{ .call = .{ .name = "least", .args = &.{ &s_y, &s_null } } }, &file, null);
+    try testing.expectEqual(ast.BytesKind.blob, least_blob_null.bytesKind());
+    for ([_][]const u8{ "decode(s)", "decode(n)", "decode(y, y)" }) |src|
         if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
 }
 

@@ -736,6 +736,20 @@ fn columnTemporal(elem: *const schema.SchemaElement) ?ast.Temporal {
     };
 }
 
+/// Whether a BYTE_ARRAY column holds unannotated/binary bytes (BLOB, BSON, etc.) rather than UTF-8 text.
+fn columnBytes(elem: *const schema.SchemaElement) ast.BytesKind {
+    if (elem.type != .BYTE_ARRAY) return .text;
+    if (elem.logical_type) |lt| switch (lt) {
+        .STRING, .ENUM, .JSON => return .text,
+        else => return .blob,
+    };
+    if (elem.converted_type) |ct| switch (ct) {
+        .UTF8, .ENUM, .JSON => return .text,
+        else => return .blob,
+    };
+    return .blob;
+}
+
 /// Whether a TIME or TIMESTAMP column is UTC-adjusted, which DuckDB types `WITH TIME ZONE`.
 fn columnUtc(elem: *const schema.SchemaElement) bool {
     if (elem.type == .INT96) return false;
@@ -845,6 +859,7 @@ fn findThen(src: []const u8, from: usize) Error!?usize {
 pub fn resolveFunc(name: []const u8) ?ast.Func {
     if (asciiEqIgnoreCase(name, "coalesce")) return .coalesce;
     if (asciiEqIgnoreCase(name, "strlen")) return .strlen;
+    if (asciiEqIgnoreCase(name, "decode")) return .decode;
     if (asciiEqIgnoreCase(name, "make_date")) return .make_date;
     if (asciiEqIgnoreCase(name, "epoch_ms")) return .epoch_ms;
     if (asciiEqIgnoreCase(name, "epoch")) return .epoch;
@@ -948,6 +963,12 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
                     a.isInt96() != args[0].isInt96()) return error.TypeMismatch;
             }
             return t;
+        },
+        .decode => {
+            if (args.len != 1) return error.WrongArity;
+            if (isNullLiteral(args[0].*)) return .str;
+            if (args[0].typeOf() != .str or args[0].bytesKind() != .blob) return error.TypeMismatch;
+            return .str;
         },
         .strlen => {
             if (args.len != 1) return error.WrongArity;
@@ -1169,11 +1190,13 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (args.len < 2) return error.WrongArity;
             var t = args[0].typeOf();
             for (args) |a| {
-                // Times of one unit and zone order by their counts. INT96 has a lane of its own.
+                // Times of one unit and zone order by their counts; bytes/text order bytewise. INT96 has a lane of its own.
                 if (if (a.temporal()) |unit|
                     a.isInt96() or unit != args[0].temporal() or a.isUtc() != args[0].isUtc()
+                else if (a.typeOf() == .str)
+                    args[0].typeOf() != .str
                 else
-                    !plainNumber(a.*) or args[0].temporal() != null) return error.TypeMismatch;
+                    !plainNumber(a.*) or args[0].temporal() != null or args[0].typeOf() == .str) return error.TypeMismatch;
                 t = ast.Type.promote(t, a.typeOf()) orelse return error.TypeMismatch;
             }
             return t;
@@ -1281,6 +1304,7 @@ pub fn makeBinopIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, 
         .depth = depth,
         .dec = dec,
         .int = int,
+        .bytes = if (result_type == .str and (l.isBlob() or r.isBlob())) .blob else .text,
     } };
 }
 
@@ -1421,7 +1445,7 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
     }
     if (e.isBoolean()) return t.append("BOOLEAN");
     switch (e.typeOf()) {
-        .str => t.append("VARCHAR"),
+        .str => t.append(if (e.isBlob()) "BLOB" else "VARCHAR"),
         .f64 => t.append(if (e.float32() == .exact) "FLOAT" else "DOUBLE"),
         .dec => {
             var buf: [24]u8 = undefined;
@@ -1851,6 +1875,7 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
             .dec = dec,
             .temporal = columnTemporal(&elem),
             .utc = columnUtc(&elem),
+            .bytes = if (expr_type == .str) columnBytes(&elem) else .text,
             .nullable = blk: {
                 const path = (try metadata.leafPathSegments(arena, file, col_idx)) orelse break :blk true;
                 break :blk file.settledLevels(path).max_def > 0;
@@ -2051,7 +2076,7 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
         if (n == 0) return args[0].*;
         if (n == 1) {
             try rejectUnsigned64Operand(kept[0].*);
-            if (func != .coalesce and (kept[0].isInt96() or (kept[0].temporal() == null and !plainNumber(kept[0].*))))
+            if (func != .coalesce and (kept[0].isInt96() or (kept[0].temporal() == null and kept[0].typeOf() != .str and !plainNumber(kept[0].*))))
                 return noteCall(error.TypeMismatch, diag, file, name, func_named, args_named);
             return kept[0].*;
         }
@@ -2127,7 +2152,7 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
                 .epoch_ms, .make_timestamp, .date_trunc, .cast_timestamp => .ts_us,
                 // Values of one unit (and one time zone) keep it; `resolveCallType` refuses a mix.
                 .coalesce, .least, .greatest => args[0].temporal(),
-                .strlen, .date_part, .regexp_replace, .cast_text, .abs => null,
+                .strlen, .decode, .date_part, .regexp_replace, .cast_text, .abs => null,
                 .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => null,
                 .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad => null,
                 .split_part, .regexp_extract, .date_diff, .strftime => null,
@@ -2141,6 +2166,12 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
                 .date_trunc => args[1].isUtc(),
                 .coalesce, .least, .greatest => args[0].isUtc(),
                 else => false,
+            },
+            .bytes = if (result_type != .str) .text else switch (func) {
+                .cast_text, .decode, .strftime, .date_name, .chr => .text,
+                else => for (args) |a| {
+                    if (a.isBlob()) break .blob;
+                } else .text,
             },
             .int = switch (func) {
                 .abs => if (args[0].typeOf() == .i64) abs_int else null,
@@ -2272,9 +2303,11 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
     var common_time: CommonTime = .{};
     for (0..whens.len + 1) |i| if (branches.at(i)) |v| if (!isNullLiteral(v.*)) common_time.add(v.*);
     var first: ?*ast.Expr = null;
+    var any_blob = false;
     for (0..whens.len + 1) |i| {
         const v = branches.at(i) orelse continue;
         if (isNullLiteral(v.*)) continue;
+        if (v.isBlob()) any_blob = true;
         if (common_time.micros()) v.* = try timeInUnit(arena, v.*, .time_us);
         if (has_int96) {
             if (v.instant() == null or v.isUtc()) {
@@ -2308,6 +2341,7 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
         .else_ = else_,
         .temporal = first.?.temporal(),
         .utc = first.?.isUtc(),
+        .bytes = if (result_type == .str and any_blob) .blob else .text,
         .result_type = result_type,
         .depth = depth,
         .dec = if (result_type == .dec) dec else null,

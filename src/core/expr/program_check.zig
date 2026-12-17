@@ -337,6 +337,7 @@ const Checker = struct {
         self.expectEqual("dec", node, e.decSpec(), p.dec);
         self.expectEqual("temporal", node, e.temporal(), p.temporal);
         self.expectEqual("utc", node, e.isUtc(), p.utc);
+        self.expectEqual("bytes", node, e.bytesKind(), p.bytes);
         self.expectEqual("nullable", node, e.mayBeNull(), p.nullable);
         self.expectEqual("boolean", node, e.isBoolean(), p.boolean);
         self.expectEqual("float32", node, e.float32(), p.float32);

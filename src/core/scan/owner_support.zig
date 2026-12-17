@@ -236,8 +236,9 @@ pub fn ownerIdentity(
 
 /// min/max of a bare column returns one of that column's values, so its output can carry the column's type.
 pub fn passThroughSource(call: expr_agg.AggCall, meta: *const schema.FileMetaData) ?schema.SchemaElement {
-    if (call.func != .min and call.func != .max and call.func != .arg_max and call.func != .arg_min) return null;
     const arg = call.arg orelse return null;
+    if (call.func == .string_agg) return arg.bytesElement();
+    if (call.func != .min and call.func != .max and call.func != .arg_max and call.func != .arg_min) return null;
     if (arg != .col_ref) return computedAnswer(arg);
     if (call.as_date) return date_answer;
     return leafSchemaElem(meta, arg.col_ref.col_idx);
@@ -254,7 +255,7 @@ pub fn computedAnswer(e: expr_ast.Expr) ?schema.SchemaElement {
         elem.converted_type = null;
         return elem;
     }
-    return e.temporalElement();
+    return e.temporalElement() orelse e.bytesElement();
 }
 
 /// The type `min`/`max` of `make_date(col)` answers as (`AggCall.as_date`), whatever integer type `col` has, and a

@@ -153,6 +153,18 @@ fn writeClock(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast.Tempora
     try out.appendSlice(gpa, std.mem.trimEnd(u8, text, "0"));
 }
 
+/// A BLOB as DuckDB 2.0 prints it: printable ASCII except `"`, `'` and `\` as itself, every other byte as `\xHH`.
+pub fn writeBlob(out: *std.ArrayList(u8), gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!void {
+    const hex = "0123456789ABCDEF";
+    for (value) |b| {
+        if (b >= 0x20 and b <= 0x7E and b != '"' and b != '\'' and b != '\\') {
+            try out.append(gpa, b);
+        } else {
+            try out.appendSlice(gpa, &.{ '\\', 'x', hex[b >> 4], hex[b & 0x0F] });
+        }
+    }
+}
+
 fn expectFloat(comptime T: type, x: T, want: []const u8) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
@@ -283,6 +295,22 @@ test "TIME text is DuckDB 2.0.1's" {
     // A file can hold a count that is no time of day.
     try testing.expectError(error.ConversionOutOfRange, writeTime(&out, a, .time_us, false, -1));
     try testing.expectError(error.ConversionOutOfRange, writeTime(&out, a, .time_ms, false, 86400001));
+}
+
+test "BLOB text is DuckDB 2.0.1's" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+    const cases = [_]struct { v: []const u8, want: []const u8 }{
+        .{ .v = "", .want = "" },
+        .{ .v = "abc ~!", .want = "abc ~!" },
+        .{ .v = &.{ 0x00, 0x0A, '"', '\'', '\\', 0x7F, 0x80, 0xFF, 'a' }, .want = "\\x00\\x0A\\x22\\x27\\x5C\\x7F\\x80\\xFFa" },
+    };
+    for (cases) |c| {
+        out.clearRetainingCapacity();
+        try writeBlob(&out, a, c.v);
+        try testing.expectEqualStrings(c.want, out.items);
+    }
 }
 
 test "a millisecond count that overflows microseconds is a conversion error in text; a time below the TIMESTAMP minimum prints" {

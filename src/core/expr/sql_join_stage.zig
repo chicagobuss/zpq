@@ -271,6 +271,15 @@ const RawStage = struct {
     inner_on: std.ArrayList(RawConj) = .empty,
     table_mask: u64 = 0,
     local_nulls: u64 = 0,
+
+    /// The member whose residual holds an INNER JOIN's condition that reads the members of `read_m`: the last of them.
+    /// When one is a LEFT JOIN's, its own residual would null-extend the rows the condition drops, so it is the member
+    /// the condition's own join brought in: always an INNER one, and joined after every member the condition may read.
+    fn filterMember(st: RawStage, read_m: u64, intro_member: usize) usize {
+        for (st.members.items, 0..) |m, i| if (m.left_join and (read_m >> @intCast(i)) & 1 != 0) return intro_member;
+        const last = 63 - @clz(read_m);
+        return if (last == 0) intro_member else last;
+    }
 };
 
 fn hasLeftJoin(n: *c.LpNode) bool {
@@ -538,9 +547,10 @@ pub fn planWithMetas(
                 if (is_root) {
                     try across.append(a, node);
                 } else {
-                    const target_m = if (mi == 0) @as(usize, 1) else mi;
-                    if (mi == 0) st_deps[target_m] |= 1;
-                    try res_lists[target_m].append(a, node);
+                    const read_m = @as(u64, 1) << @intCast(mi);
+                    const at = rs.filterMember(read_m, ic.intro_member);
+                    st_deps[at] |= read_m & ~(@as(u64, 1) << @intCast(at));
+                    try res_lists[at].append(a, node);
                 }
                 continue;
             }
@@ -657,17 +667,9 @@ pub fn planWithMetas(
                 for (0..n) |tbl| if ((reads & (@as(u64, 1) << @intCast(tbl))) != 0) {
                     read_m |= @as(u64, 1) << @intCast(member_of[tbl]);
                 };
-                var hi: usize = 0;
-                var found_hi = false;
-                for (0..m_count) |mi| {
-                    if ((read_m & (@as(u64, 1) << @intCast(mi))) != 0 and !rs.members.items[mi].left_join) {
-                        hi = mi;
-                        found_hi = true;
-                    }
-                }
-                if (!found_hi or hi == 0) hi = @max(@as(usize, 1), ic.intro_member);
-                st_deps[hi] |= (read_m | @as(u64, 1)) & ~(@as(u64, 1) << @intCast(hi));
-                try res_lists[hi].append(a, node);
+                const at = rs.filterMember(read_m, ic.intro_member);
+                st_deps[at] |= (read_m | @as(u64, 1)) & ~(@as(u64, 1) << @intCast(at));
+                try res_lists[at].append(a, node);
             }
         }
 

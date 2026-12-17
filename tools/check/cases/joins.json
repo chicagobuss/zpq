@@ -15746,6 +15746,20 @@
    "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON 1 = 0 ORDER BY i, j, h"}
   },
   {
+   "id": "join:hb1b:child-inner-condition-on-left-table",
+   "fixture": "hb1b_crash_t",
+   "cli": ["query", "--query", "SELECT x0.a AS i, x1.a AS j, x2.a AS k, x3.a AS l FROM '{fixture:hb1b_crash_t}' x0 LEFT JOIN ('{fixture:hb1b_crash_t}' x1 LEFT JOIN '{fixture:hb1b_crash_t}' x2 ON x1.a = x2.a AND x2.b = 0 JOIN '{fixture:hb1b_crash_t}' x3 ON x1.a = x3.a AND x2.a < 5) ON x0.a = x1.a ORDER BY i, j, k, l"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT x0.a AS i, x1.a AS j, x2.a AS k, x3.a AS l FROM '{fixture:hb1b_crash_t}' x0 LEFT JOIN ('{fixture:hb1b_crash_t}' x1 LEFT JOIN '{fixture:hb1b_crash_t}' x2 ON x1.a = x2.a AND x2.b = 0 JOIN '{fixture:hb1b_crash_t}' x3 ON x1.a = x3.a AND x2.a < 5) ON x0.a = x1.a ORDER BY i, j, k, l"}
+  },
+  {
+   "id": "join:hb1b:child-inner-condition-on-left-and-earlier-table",
+   "fixture": "hb1b_crash_t",
+   "cli": ["query", "--query", "SELECT x0.a AS i, x1.a AS j, x2.a AS k, x3.a AS l FROM '{fixture:hb1b_crash_t}' x0 LEFT JOIN ('{fixture:hb1b_crash_t}' x1 JOIN '{fixture:hb1b_crash_t}' y ON x1.a = y.a LEFT JOIN '{fixture:hb1b_crash_t}' x2 ON y.a = x2.a AND x2.b = 0 JOIN '{fixture:hb1b_crash_t}' x3 ON x1.a = x3.a AND y.b < x2.a + 3) ON x0.a = x1.a ORDER BY i, j, k, l"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT x0.a AS i, x1.a AS j, x2.a AS k, x3.a AS l FROM '{fixture:hb1b_crash_t}' x0 LEFT JOIN ('{fixture:hb1b_crash_t}' x1 JOIN '{fixture:hb1b_crash_t}' y ON x1.a = y.a LEFT JOIN '{fixture:hb1b_crash_t}' x2 ON y.a = x2.a AND x2.b = 0 JOIN '{fixture:hb1b_crash_t}' x3 ON x1.a = x3.a AND y.b < x2.a + 3) ON x0.a = x1.a ORDER BY i, j, k, l"}
+  },
+  {
    "id": "join:hb1b:empty-last-table-two-table-cond",
    "fixture": "hb1b_crash_t",
    "cli": ["query", "--query", "SELECT x1.b AS g, count(*) AS n FROM '{fixture:hb1b_crash_t}' x0 JOIN '{fixture:hb1b_crash_t}' x1 ON x0.a = x1.a AND x0.b = x1.b JOIN '{fixture:hb1b_crash_empty}' x2 ON x0.s = x2.s AND x1.a + x2.b < 9 GROUP BY x1.b"],

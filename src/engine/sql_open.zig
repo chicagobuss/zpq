@@ -123,76 +123,76 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     var direct_rows = false;
     var prior: Diag = .{};
     var rebound = false;
-    const refused = while (true) : (diag.* = .{}) {
-        var join: ?zpq.core.expr.syntax.Join = null;
-        const err = attempt: {
-            const bound = bind(req, &memo, root, direct_rows) catch |err| break :attempt err;
-            join = bound.pq.syntax.?.join;
-            if (exec(caller, bound)) |r| return r else |err| {
-                if (mayRetry(req.output, bound.plan_source.kind) or isPrePublishJoinRefusal(err)) break :attempt err;
-                return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
+    while (true) {
+        const refused = while (true) : (diag.* = .{}) {
+            var join: ?zpq.core.expr.syntax.Join = null;
+            const err = attempt: {
+                const bound = bind(req, &memo, root, direct_rows) catch |err| break :attempt err;
+                join = bound.pq.syntax.?.join;
+                if (exec(caller, bound)) |r| return r else |err| {
+                    if (mayRetry(req.output, bound.plan_source.kind) or isPrePublishJoinRefusal(err)) break :attempt err;
+                    return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
+                }
+            };
+            switch (err) {
+                error.DuplicateBuildKey => {
+                    if (root != null) break error.JoinNonUnique;
+                    root = frontend.retryJoinRoot(join orelse return err, diag.input) orelse break err;
+                    prior = diag.*;
+                },
+                error.UnsupportedJoin => {
+                    if (root == null) break err;
+                    diag.* = prior;
+                    break error.DuplicateBuildKey;
+                },
+                error.JoinKeyNotFound, error.JoinResidualNotSupported, error.JoinMultiFileBuild => break err,
+                error.LeftJoinOn, error.LeftJoinWhere, error.UsingJoinNotSupported => break err,
+                // The hash join compares more pairs of key types. Which of the two errors a pair gets depends on the table
+                // the lookup builds, so both go on.
+                error.JoinKeyType, error.JoinKeyTypeMismatch => break err,
+                // `SELECT *`, unaliased computed expressions, and types no build carries. FLOAT or DOUBLE among ordered rows:
+                // the hash join runs them on every core, and only what it refuses is ranked as the probe prints it, on one.
+                error.JoinRowsFloat, error.JoinRowsShape, error.JoinPayloadType => break err,
+                // The hash join keeps in files what doesn't fit. How much the lookup needs, and so which of its refusals
+                // comes first, depends on the thread count; left to stand, these would hide a repeated key at some.
+                error.JoinBuildExceedsBudget, error.JoinRowsExceedBudget => break err,
+                // An object now bypasses its memoized footer; the parse stands until a fresh open shows it changed.
+                error.S3IfMatchRejected => root = null,
+                error.AlignedJoinSnapshotChanged => {
+                    if (rebound) return error.InputChanged;
+                    rebound = true;
+                    memo.resetRemote();
+                    root = null;
+                },
+                else => return err,
             }
         };
-        switch (err) {
-            error.DuplicateBuildKey => {
-                if (root != null) break error.JoinNonUnique;
-                root = frontend.retryJoinRoot(join orelse return err, diag.input) orelse break err;
-                prior = diag.*;
-            },
-            error.UnsupportedJoin => {
-                if (root == null) break err;
-                diag.* = prior;
-                break error.DuplicateBuildKey;
-            },
-            error.JoinKeyNotFound, error.JoinResidualNotSupported, error.JoinMultiFileBuild => break err,
-            error.LeftJoinOn, error.LeftJoinWhere, error.UsingJoinNotSupported => break err,
-            // The hash join compares more pairs of key types. Which of the two errors a pair gets depends on the table
-            // the lookup builds, so both go on.
-            error.JoinKeyType, error.JoinKeyTypeMismatch => break err,
-            // An ordered join with FLOAT or DOUBLE retries directly through the row-sort path (no grouping of floats).
-            error.JoinRowsFloat => {
-                if (!direct_rows) {
-                    direct_rows = true;
-                    continue;
-                }
-                break err;
-            },
-            // `SELECT *`, unaliased computed expressions, and types no build carries.
-            error.JoinRowsShape, error.JoinPayloadType => break err,
-            // The hash join keeps in files what doesn't fit. How much the lookup needs, and so which of its refusals
-            // comes first, depends on the thread count; left to stand, these would hide a repeated key at some.
-            error.JoinBuildExceedsBudget, error.JoinRowsExceedBudget => break err,
-            // An object now bypasses its memoized footer; the parse stands until a fresh open shows it changed.
-            error.S3IfMatchRejected => root = null,
-            error.AlignedJoinSnapshotChanged => {
-                if (rebound) return error.InputChanged;
-                rebound = true;
-                memo.resetRemote();
-                root = null;
-            },
+        // The lookup refuses the join, so the hash join runs it. What that refuses too keeps the lookup's own words.
+        const said = diag.*;
+        diag.* = .{};
+        const own_words = refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch;
+        const opened = sql_join_run.open(req, &memo) catch |err| switch (err) {
+            // A table whose files share no type for the key: the lookup named the column.
+            error.SchemaMismatch, error.JoinKeyType, error.JoinKeyTypeMismatch, error.JoinIntervalUse, error.JoinBytesUse => if (own_words) null else return err,
             else => return err,
-        }
-    };
-    // The lookup refuses the join, so the hash join runs it. What that refuses too keeps the lookup's own words.
-    const said = diag.*;
-    diag.* = .{};
-    const own_words = refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch;
-    const opened = sql_join_run.open(req, &memo) catch |err| switch (err) {
-        // A table whose files share no type for the key: the lookup named the column.
-        error.SchemaMismatch, error.JoinKeyType, error.JoinKeyTypeMismatch, error.JoinIntervalUse, error.JoinBytesUse => if (own_words) null else return err,
-        else => return err,
-    };
-    const joined = opened orelse {
-        diag.* = said;
-        return refused;
-    };
-    defer joined.deinit();
-    return exec(caller, joined.bound) catch |err| {
-        // Files that widen the key to a type that is none: aggregates find out as they start the join.
-        if (err != error.JoinKeyType or !own_words) return err;
-        diag.* = said;
-        return refused;
-    };
+        };
+        const joined = opened orelse {
+            if (refused == error.JoinRowsFloat and !direct_rows) {
+                direct_rows = true;
+                diag.* = .{};
+                continue;
+            }
+            diag.* = said;
+            return refused;
+        };
+        defer joined.deinit();
+        return exec(caller, joined.bound) catch |err| {
+            // Files that widen the key to a type that is none: aggregates find out as they start the join.
+            if (err != error.JoinKeyType or !own_words) return err;
+            diag.* = said;
+            return refused;
+        };
+    }
 }
 
 fn simplifyOuter(open: Open, memo: *frontend.JoinMemo) !?[]const u8 {

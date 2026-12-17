@@ -10,6 +10,7 @@ const expr_ast = @import("../core/expr/ast.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const program = @import("../core/expr/program.zig");
 const program_check = @import("../core/expr/program_check.zig");
+const plan_facts = @import("../core/expr/plan_facts.zig");
 const filters = @import("../core/filter/parser.zig");
 const lookup = @import("../core/join/lookup.zig");
 const core_memory = @import("../core/memory.zig");
@@ -391,14 +392,23 @@ pub const Prepared = struct {
         // So does each key equality a build could not pack into its key (`Leaf.demoted`).
         for (self.dims, 0..) |_, i| try demotedConditions(arena, meta, self.dims[i], &residual, diag);
         try demotedConditions(arena, meta, self.main, &residual, diag);
-        for (self.semis) |s| if (s.join.n <= self.main.join.n) {
+        // A semi or anti build larger than the main one waits for it, unless the residual can raise: it must never see a
+        // row the semi drops.
+        const late = blk: {
+            const deferral = program_check.deferred(.join_residual);
+            defer deferral.end();
+            break :blk for (residual.items) |r| {
+                if (!plan_facts.filterCannotFail(r)) break false;
+            } else true;
+        };
+        for (self.semis) |s| if (!late or s.join.n <= self.main.join.n) {
             a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
         };
         for (self.dims) |d| a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, d, diag));
         var main_leaf = try leafOf(arena, meta, self.main, diag);
         if (residual.items.len != 0) main_leaf.lookup.residual = try self.residualOf(arena, residual.items);
         a.filter = try withLookup(arena, a.filter, main_leaf);
-        for (self.semis) |s| if (s.join.n > self.main.join.n) {
+        for (self.semis) |s| if (late and s.join.n > self.main.join.n) {
             a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
         };
         const j = self.main.join;

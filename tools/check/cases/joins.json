@@ -6,6 +6,9 @@
   {"name": "jkp_nullfact", "copy": "COPY (SELECT (CASE WHEN i // 2048 = 2 OR i % 10 = 0 THEN NULL ELSE i // 2 END)::BIGINT AS fk, (i * 7 % 101)::BIGINT AS v FROM range(0, 10000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
   {"name": "jkp_floatfact", "copy": "COPY (SELECT (i // 2)::DOUBLE AS dk, (i * 7 % 101)::BIGINT AS v FROM range(0, 10000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
   {"name": "jkp_dim", "copy": "COPY (SELECT i::BIGINT AS k, (i % 4)::BIGINT AS k2, i::VARCHAR AS sk, i::DOUBLE AS dk, (i // 500)::BIGINT AS band, (i % 9)::BIGINT AS g FROM range(0, 30000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"},
+  {"name": "anti_a", "copy": "COPY (SELECT * FROM (VALUES (1, 3, 21), (2, NULL, 32), (3, 1, 20), (4, 2, 15), (5, 1, 0), (6, 4, 0), (7, 3, 5), (8, 5, 7)) t(id, k, v)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "anti_text", "copy": "COPY (SELECT * FROM (VALUES (1, 1, 'bad'), (2, 3, '10')) t(id, k, x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "anti_drop", "copy": "COPY (SELECT * FROM (VALUES (1), (3), (5), (9)) t(k)) TO '{path}' (FORMAT PARQUET)"},
   {"name": "group_glob_a", "copy": "COPY (SELECT i % 10 AS fk, i AS v FROM range(0, 100) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"},
   {"name": "group_glob_b", "copy": "COPY (SELECT i % 10 AS fk, i AS v FROM range(0, 9000) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
   {"name": "group_glob", "glob": "group_glob_*.parquet"},
@@ -7153,6 +7156,7 @@
     "sql": "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE COALESCE(d.w, 0) > 100 OR COALESCE(z.w, 0) > 0"
    }
   },
+  {"id": "join:left-anti:dropped-rows-never-raise", "fixture": "anti_a", "cli": ["query", "--query", "SELECT a.id FROM '{fixture:anti_a}' a JOIN '{fixture:anti_text}' s ON a.k = s.k LEFT JOIN '{fixture:anti_drop}' b ON a.id = b.k WHERE b.k IS NULL AND CAST(s.x AS INT) > a.v"], "axes": [{"jobs": 1}, {"jobs": 16}], "oracle": {"compare": "ordered", "sql": "SELECT a.id FROM '{fixture:anti_a}' a JOIN '{fixture:anti_text}' s ON a.k = s.k LEFT JOIN '{fixture:anti_drop}' b ON a.id = b.k WHERE b.k IS NULL AND CAST(s.x AS INT) > a.v"}},
   {
    "id": "join:left-anti:key-is-null-with-null-keys",
    "fixture": "fact",

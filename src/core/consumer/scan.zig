@@ -973,6 +973,15 @@ fn foldScalarCache(
     return true;
 }
 
+fn hasCodedOrMixedF64(e: expr_ast.Expr, batch: *const filter_eval.Batch, lookup: []const ?usize) bool {
+    return switch (e) {
+        .col_ref => |c| if (c.expr_type != .f64) true else if (lookup[c.col_idx]) |p| batch.cols[p].codes() != null else false,
+        .binop => |b| hasCodedOrMixedF64(b.left.*, batch, lookup) or hasCodedOrMixedF64(b.right.*, batch, lookup),
+        .call => |c| c.func == .cast_double or (c.args.len == 1 and hasCodedOrMixedF64(c.args[0].*, batch, lookup)),
+        else => false,
+    };
+}
+
 /// Share numeric expressions in aligned windows. Other calls run on the original batch.
 fn foldScalarFloatPlan(
     ra: std.mem.Allocator,
@@ -989,7 +998,7 @@ fn foldScalarFloatPlan(
     var computed = false;
     for (calls, handled) |call, h| {
         if (h) continue;
-        if (call.arg) |arg| if (arg == .binop and (arg.typeOf() == .i64 or (arg.typeOf() == .f64 and calls.len > 1))) {
+        if (call.arg) |arg| if (arg == .binop and (arg.typeOf() == .i64 or (arg.typeOf() == .f64 and (calls.len > 1 or hasCodedOrMixedF64(arg, batch, lookup))))) {
             computed = true;
             break;
         };

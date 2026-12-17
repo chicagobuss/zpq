@@ -339,23 +339,32 @@ test "a float plan declines what the tree's declines, and nodes are shared as th
     var prng = std.Random.DefaultPrng.init(5);
     const fx = try FloatFixture.init(a, prng.random(), 100, 40);
     const batch: Batch = .{ .cols = &fx.cols, .num_rows = 100 };
-    // A column the batch holds as another lane, an integer column, an integer sub-expression and a string literal all
-    // decline the whole plan, as does a column the batch does not have.
+    // A column the batch holds as another lane, an integer sub-expression mixed with DOUBLE now admits equally in both
+    // tree and program plans, while a mismatched-lane column and a missing column still decline both plans.
     const x = try fcol(a, 0, .DOUBLE);
     const shared = try fbin(a, .add, x, try flit(a, 1));
     const declines = [_]*ast.Expr{
         try fbin(a, .add, x, try icol(a, 1)),
-        try fbin(a, .add, x, try fbin(a, .add, try lit(a, 2), try lit(a, 3))),
         try fbin(a, .add, x, try fcol(a, 2, .DOUBLE)),
     };
     // Column 2 is one this batch does not hold, as far as the lookup says.
-    const lookups = [_][3]?usize{ float_lookup, float_lookup, .{ 0, 1, null } };
+    const lookups = [_][3]?usize{ float_lookup, .{ 0, 1, null } };
     for (declines, lookups) |d, lookup| {
         const pair = try Pair.init(a, &.{d}, false);
         var plain: eval.FloatPlan = .{};
         var tied: eval.FloatPlan = .{};
         try testing.expectEqual(@as(?usize, null), try plain.add(a, &batch, &lookup, &pair.plain[0].arg.?));
         try testing.expectEqual(@as(?usize, null), try tied.add(a, &batch, &lookup, &pair.tied[0].arg.?));
+    }
+    // Mixed DOUBLE + integer sub-expression admits identically in tree and program plans.
+    {
+        const mixed = try fbin(a, .add, x, try fbin(a, .add, try lit(a, 2), try lit(a, 3)));
+        const mpair = try Pair.init(a, &.{mixed}, false);
+        var plain: eval.FloatPlan = .{};
+        var tied: eval.FloatPlan = .{};
+        const want = try plain.add(a, &batch, &float_lookup, &mpair.plain[0].arg.?);
+        try testing.expect(want != null);
+        try testing.expectEqual(want, try tied.add(a, &batch, &float_lookup, &mpair.tied[0].arg.?));
     }
     // `x + 1` appears as a root and again under `(x + 1) * (x + 1)`: x, 1, x + 1 and the product are the four nodes
     // the tree's plan has, and the program's.

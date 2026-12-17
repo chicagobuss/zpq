@@ -51,6 +51,7 @@
     "exact_tiles.json": 1,
     "expr_depth.json": 15,
     "expr_predicates.json": 2,
+    "expr_speed.json": 2,
     "filter_groups.json": 5,
     "filter_projection.json": 30,
     "filtered_records.json": 5,

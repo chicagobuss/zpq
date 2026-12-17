@@ -1,0 +1,56 @@
+{
+  "fixtures": [
+    {"script": "tools/check/prepare_expr_speed.py", "files": ["expr_speed"]}
+  ],
+  "cases": [
+    {
+      "id": "expr_speed:float_plan:coded-cast-mul-i64",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS BIGINT) * rh_n) AS sn, sum(CAST(u32 AS BIGINT) * rh) AS su FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS BIGINT) * rh_n) AS sn, sum(CAST(u32 AS BIGINT) * rh) AS su FROM '{path}'", "took": ["float_plan_program"]}
+    },
+    {
+      "id": "expr_speed:float_plan:coded-cast-mul-f64",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(rw AS DOUBLE) * rh) AS s FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(rw AS DOUBLE) * rh) AS s FROM '{path}'", "took": ["float_plan_program"]}
+    },
+    {
+      "id": "expr_speed:float_plan:bigint-over-2p53-and-neg0",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT min(CAST(big AS DOUBLE) * 1.0) AS lo, max(CAST(big AS DOUBLE) * 1.0) AS hi, sum(neg0 + neg0) AS sz FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT min(CAST(big AS DOUBLE) * 1.0) AS lo, max(CAST(big AS DOUBLE) * 1.0) AS hi, sum(neg0 + neg0) AS sz FROM '{path}'", "took": ["float_plan_program"]}
+    },
+    {
+      "id": "expr_speed:float_plan:grouped-coded-cast",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT g, sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS DOUBLE) * rh_n) AS sf FROM '{path}' GROUP BY g ORDER BY g", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT g, sum(CAST(rw AS BIGINT) * rh) AS s, sum(CAST(rw_n AS DOUBLE) * rh_n) AS sf FROM '{path}' GROUP BY g ORDER BY g", "took": ["float_plan_program"]}
+    },
+    {
+      "id": "expr_speed:float_plan:decimal-and-u64-exact",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(dec * 2) AS sd, min(u64) AS lo, max(u64) AS hi FROM '{path}'", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(dec * 2) AS sd, min(u64) AS lo, max(u64) AS hi FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:float_plan:overflow-still-raises",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowMul", "exit": 1}
+    },
+    {
+      "id": "expr_speed:float_plan:overflow-filtered-out",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}' WHERE id < 100", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}' WHERE id < 100"}
+    }
+  ]
+}

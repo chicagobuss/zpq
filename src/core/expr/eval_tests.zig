@@ -1781,3 +1781,66 @@ test "FloatPlan folds int literal inside DOUBLE expression at plan time without 
     try std.testing.expectEqual(@as(f64, 1.0), vals[1].f64.values[0]);
     try std.testing.expectEqual(@as(f64, 10.0), vals[2].f64.values[9]);
 }
+
+test "FloatPlan handles dictionary-coded columns, CAST(AS BIGINT/DOUBLE), mixed i64/f64, NULLs, all-NULL dict, u32, and BIGINT > 2^53" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n = 8;
+    const codes = [_]u32{ 0, 1, 2, 0, 1, 2, 0, 1 };
+    const dict_i32 = [_]i32{ 1920, -100, 0 };
+    const dict_u32 = [_]i32{ @bitCast(@as(u32, 0xFFFF_FFFF)), 7, 0 };
+    const dict_i64 = [_]i64{ (1 << 53) + 1, (1 << 53) + 3, -42 };
+    const dict_f64 = [_]f64{ -0.0, std.math.nan(f64), 2.5 };
+    const defs_some = [_]u32{ 1, 0, 1, 1, 1, 0, 1, 1 };
+    const defs_none: [n]u32 = @splat(0);
+    const cols = [_]Batch.Column{
+        .{ .i32 = .{ .values = &.{}, .codes = &codes, .dict = &dict_i32 } },
+        .{ .i32 = .{ .values = &.{}, .codes = &codes, .dict = &dict_u32, .def_levels = &defs_some, .max_def = 1, .has_nulls = true } },
+        .{ .i64 = .{ .values = &.{}, .codes = &codes, .dict = &dict_i64 } },
+        .{ .i32 = .{ .values = &.{}, .codes = &codes, .dict = &.{}, .def_levels = &defs_none, .max_def = 1, .has_nulls = true } },
+        .{ .f64 = .{ .values = &.{}, .codes = &codes, .dict = &dict_f64 } },
+    };
+    const batch: Batch = .{ .cols = &cols, .num_rows = n };
+    const lookup = [_]?usize{ 0, 1, 2, 3, 4 };
+
+    var c_i32: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } };
+    var c_u32: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64, .unsigned_32 = true } };
+    var c_big: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    var c_allnull: ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .INT32, .expr_type = .i64 } };
+    var c_f64: ast.Expr = .{ .col_ref = .{ .col_idx = 4, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var cast_big_i64: ast.Expr = .{ .call = .{ .func = .cast_i64, .args = &.{&c_i32}, .result_type = .i64, .int = .i64, .depth = 2 } };
+    var cast_big_f64: ast.Expr = .{ .call = .{ .func = .cast_double, .args = &.{&c_big}, .result_type = .f64, .depth = 2 } };
+    var mul_u32: ast.Expr = .{ .binop = .{ .op = .mul, .left = &cast_big_i64, .right = &c_u32, .result_type = .i64, .int = .i64, .depth = 3 } };
+    var mul_f64: ast.Expr = .{ .binop = .{ .op = .mul, .left = &cast_big_f64, .right = &c_i32, .result_type = .f64, .depth = 3 } };
+    var add_null: ast.Expr = .{ .binop = .{ .op = .add, .left = &c_allnull, .right = &c_i32, .result_type = .i64, .int = .i64, .depth = 2 } };
+    var add_neg0: ast.Expr = .{ .binop = .{ .op = .add, .left = &c_f64, .right = &c_f64, .result_type = .f64, .depth = 2 } };
+
+    var plan: FloatPlan = .{};
+    defer plan.deinit(a);
+    const r_u32 = (try plan.add(a, &batch, &lookup, &mul_u32)).?;
+    const r_f64 = (try plan.add(a, &batch, &lookup, &mul_f64)).?;
+    const r_null = (try plan.add(a, &batch, &lookup, &add_null)).?;
+    const r_neg0 = (try plan.add(a, &batch, &lookup, &add_neg0)).?;
+    const vals = try plan.evaluate(a, &batch, &lookup);
+
+    // Row 0: 1920 * 0xFFFF_FFFF
+    try std.testing.expectEqual(@as(i64, 1920 * @as(i64, 0xFFFF_FFFF)), vals[r_u32].i64.values[0]);
+    try std.testing.expectEqual(@as(u32, 0), vals[r_u32].i64.def_levels.?[1]);
+    // BIGINT > 2^53 rounded to DOUBLE identically to @floatFromInt
+    try std.testing.expectEqual(@as(f64, @floatFromInt(dict_i64[0])) * 1920.0, vals[r_f64].f64.values[0]);
+    try std.testing.expectEqual(@as(f64, @floatFromInt(dict_i64[1])) * -100.0, vals[r_f64].f64.values[1]);
+    // All-NULL dict.len == 0 yields all-NULL output without OOB
+    try std.testing.expect(vals[r_null].i64.has_nulls);
+    for (vals[r_null].i64.def_levels.?) |d| try std.testing.expectEqual(@as(u32, 0), d);
+    // -0.0 + -0.0 preserves negative zero; NaN stays NaN
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(vals[r_neg0].f64.values[0])));
+    try std.testing.expect(std.math.isNan(vals[r_neg0].f64.values[1]));
+
+    // UINT64 column must be declined by FloatPlan.
+    var c_u64: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64, .unsigned_64 = true } };
+    var p_u64: FloatPlan = .{};
+    defer p_u64.deinit(a);
+    try std.testing.expect((try p_u64.add(a, &batch, &lookup, &c_u64)) == null);
+}

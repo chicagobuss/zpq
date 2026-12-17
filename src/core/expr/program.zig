@@ -327,6 +327,15 @@ pub const Walk = struct {
                 }
                 continue;
             }
+            if (n.tag == .call and f.step < n.b) {
+                const child = self.prog.args[n.a + f.step];
+                f.step += 1;
+                if (!done(ctx, child)) {
+                    self.stack[self.top] = .{ .node = child, .step = 0 };
+                    self.top += 1;
+                }
+                continue;
+            }
             self.top -= 1;
             return f.node;
         }

@@ -135,6 +135,7 @@ pub const FloatPlan = struct {
         lit_i64: i64,
         col: *const ast.ColRef,
         op: struct { op: ast.Op, int: ?ast.IntType },
+        cast_double,
     };
 
     pub fn nodeLane(self: *const FloatPlan, idx: usize) Lane {
@@ -149,6 +150,7 @@ pub const FloatPlan = struct {
             .lit_f64, .lit_i64 => 8,
             .col => |c| if (c.physical_type == .FLOAT or c.physical_type == .INT32) 16 else 12,
             .op => 12,
+            .cast_double => 8,
             .tree => |e| switch (e.*) {
                 .literal => 8,
                 .col_ref => |c| if (c.physical_type == .FLOAT or c.physical_type == .INT32) 16 else 12,
@@ -224,11 +226,7 @@ pub const FloatPlan = struct {
     }
 
     fn binopLane(kind: ast.Type, op: ast.Op, ln: Node, rn: Node) ?Lane {
-        if (kind == .f64) {
-            if (op == .concat) return null;
-            if ((ln.lane != .f64 and !isLiteralNode(ln)) or (rn.lane != .f64 and !isLiteralNode(rn))) return null;
-            return .f64;
-        }
+        if (kind == .f64) return if (op == .concat) null else .f64;
         if (kind == .i64 and isIntOp(op) and ln.lane == .i64 and rn.lane == .i64) return .i64;
         return null;
     }
@@ -294,6 +292,21 @@ pub const FloatPlan = struct {
                     children = .{ li, ri };
                     break :blk .{ .op = .{ .op = bin.op, .int = bin.int } };
                 },
+                .call => blk: {
+                    const ca = prog.attrs[n.aux].call;
+                    if (n.b != 1 or ca.lenient) return null;
+                    const child = self.at.get(prog.args[n.a]) orelse return null;
+                    const clane = self.nodes.items[child].lane;
+                    if ((ca.func == .cast_i64 and clane == .i64) or (ca.func == .cast_double and clane == .f64)) {
+                        try self.at.put(a, k, @intCast(child));
+                        continue;
+                    }
+                    if (ca.func != .cast_double) return null;
+                    self.nodes.items[child].used_i64 = true;
+                    lane = .f64;
+                    children = .{ child, child };
+                    break :blk .cast_double;
+                },
                 else => return null,
             };
             try self.nodes.append(a, .{ .src = src, .lane = lane, .children = children });
@@ -303,11 +316,12 @@ pub const FloatPlan = struct {
         return self.at.get(r.node).?;
     }
 
-    /// A DOUBLE or signed INT32/INT64/BOOLEAN column this batch holds flat and unnested.
+    /// A DOUBLE or signed INT32/INT64/BOOLEAN column (flat or dictionary-coded) this batch holds unnested.
     fn leafAdmits(_: *const FloatPlan, batch: *const Batch, lookup: []const ?usize, c: *const ast.ColRef) ?Lane {
         const p = lookup[c.col_idx] orelse return null;
         const col = batch.cols[p];
-        if (col.nullInfo().max_rep != 0 or col.codes() != null or col.levelsOnly()) return null;
+        if (col.nullInfo().max_rep != 0 or col.levelsOnly() or col.hist() != null) return null;
+        if (col == .boolean and col.codes() != null) return null;
         if (c.expr_type == .f64 and (col == .f64 or col == .f32)) return .f64;
         if (c.expr_type == .i64 and !c.unsigned_64 and (col == .i32 or col == .i64 or col == .boolean)) return .i64;
         return null;
@@ -346,7 +360,17 @@ pub const FloatPlan = struct {
                 self.markUse(lane, left, right);
                 break :blk .{ left, right };
             },
-            .call, .case_ => return null,
+            .call => |c| blk: {
+                if (c.args.len != 1 or c.lenient) return null;
+                const child = (try self.addTree(a, batch, lookup, c.args[0])) orelse return null;
+                const clane = self.nodes.items[child].lane;
+                if ((c.func == .cast_i64 and clane == .i64) or (c.func == .cast_double and clane == .f64)) return child;
+                if (c.func != .cast_double) return null;
+                self.nodes.items[child].used_i64 = true;
+                lane = .f64;
+                break :blk .{ child, child };
+            },
+            .case_ => return null,
         };
         try self.nodes.append(a, .{ .src = .{ .tree = e }, .lane = lane, .children = children });
         return self.nodes.items.len - 1;
@@ -354,6 +378,11 @@ pub const FloatPlan = struct {
 
     fn asF64Operand(a: std.mem.Allocator, col: Batch.Column, node: Node, num_rows: usize) Error!Batch.Column {
         if (col == .f64) return col;
+        if (col == .i64) {
+            const out = try a.alloc(f64, col.i64.values.len);
+            for (col.i64.values, out) |v, *o| o.* = @floatFromInt(v);
+            return withNullsOf(.{ .f64 = .{ .values = out } }, col);
+        }
         const v: f64 = switch (node.src) {
             .lit_i64 => |x| @floatFromInt(x),
             .tree => |e| @floatFromInt(e.literal.i64),
@@ -386,6 +415,10 @@ pub const FloatPlan = struct {
         for (self.nodes.items[0..stop_at], values, 0..) |node, *out, ni| {
             const at_limit = if (limit_fault) |lf| ni == lf.node else false;
             if (node.children) |ch| {
+                if (node.src == .cast_double or (node.src == .tree and node.src.tree.* == .call)) {
+                    out.* = try asF64Operand(a, values[ch[0]], self.nodes.items[ch[0]], batch.num_rows);
+                    continue;
+                }
                 const op: ast.Op = switch (node.src) {
                     .op => |o| o.op,
                     .tree => |e| e.binop.op,
@@ -451,7 +484,7 @@ pub const FloatPlan = struct {
                     try colRefAsColumn(a, batch, lookup, e.col_ref)
                 else
                     try evalAs(a, batch, lookup, e.*, .f64),
-                .op => unreachable,
+                .op, .cast_double => unreachable,
             }
         }
         if (limit_fault) |lf| return .{ .fault = lf };
@@ -4524,11 +4557,24 @@ fn withNullsOf(out: Batch.Column, src: Batch.Column) Batch.Column {
     return r;
 }
 
+/// Each row's dictionary value, widened; a row whose code has no entry is NULL and gets 0.
+fn gatherDict(comptime Out: type, comptime In: type, comptime unsigned: bool, arena: std.mem.Allocator, codes: []const u32, dict: []const In) Error![]Out {
+    const out = try arena.alloc(Out, codes.len);
+    if (dict.len == 0) {
+        @memset(out, 0);
+    } else {
+        for (codes, out) |k, *o| o.* = if (k < dict.len) (if (unsigned) @as(u32, @bitCast(dict[k])) else dict[k]) else 0;
+    }
+    return out;
+}
+
 /// `widenToI64` for a column reference: an unsigned column in the i32 lane zero-extends.
 pub fn widenColRefToI64(arena: std.mem.Allocator, col: Batch.Column, c: ast.ColRef) Error![]i64 {
     if (c.unsigned_32 and col == .i32) {
-        const out = try arena.alloc(i64, col.i32.values.len);
-        for (col.i32.values, 0..) |v, i| out[i] = @as(u32, @bitCast(v));
+        const ic = col.i32;
+        if (ic.codesOnly()) return gatherDict(i64, i32, true, arena, ic.codes.?, ic.dict);
+        const out = try arena.alloc(i64, ic.values.len);
+        for (ic.values, 0..) |v, i| out[i] = @as(u32, @bitCast(v));
         return out;
     }
     return widenToI64(arena, col);
@@ -4536,7 +4582,7 @@ pub fn widenColRefToI64(arena: std.mem.Allocator, col: Batch.Column, c: ast.ColR
 
 pub fn widenToI64(arena: std.mem.Allocator, col: Batch.Column) Error![]i64 {
     return switch (col) {
-        .i32 => |c| blk: {
+        .i32 => |c| if (c.codesOnly()) gatherDict(i64, i32, false, arena, c.codes.?, c.dict) else blk: {
             const out = try arena.alloc(i64, c.values.len);
             for (c.values, 0..) |v, i| out[i] = v;
             break :blk out;
@@ -4547,7 +4593,7 @@ pub fn widenToI64(arena: std.mem.Allocator, col: Batch.Column) Error![]i64 {
         // Pre-fix this was alloc + memcpy; profile (2026-05-07) showed
         // 14% of decode-heavy aggregate CPU was spent in this memcpy
         // for queries like `sum(int64_col)`.
-        .i64 => |c| @constCast(c.values),
+        .i64 => |c| if (c.codesOnly()) gatherDict(i64, i64, false, arena, c.codes.?, c.dict) else @constCast(c.values),
         // BOOLEAN → 0/1 so it flows through the i64 aggregate path
         // (count/sum/min/max). Null slots carry a placeholder the caller's
         // selection mask has already cleared.
@@ -4573,14 +4619,14 @@ fn borrowStr(col: Batch.Column) Error![]const []const u8 {
 
 pub fn widenToF64(arena: std.mem.Allocator, col: Batch.Column) Error![]f64 {
     return switch (col) {
-        .f32 => |c| blk: {
+        .f32 => |c| if (c.codesOnly()) gatherDict(f64, f32, false, arena, c.codes.?, c.dict) else blk: {
             const out = try arena.alloc(f64, c.values.len);
             for (c.values, 0..) |v, i| out[i] = v;
             break :blk out;
         },
         // Already f64 — borrow, don't copy. See widenToI64 for the
         // why. (Same fix; same 14% memcpy.)
-        .f64 => |c| @constCast(c.values),
+        .f64 => |c| if (c.codesOnly()) gatherDict(f64, f64, false, arena, c.codes.?, c.dict) else @constCast(c.values),
         // The col_ref's expr_type only resolves to .f64 for FLOAT or
         // DOUBLE physical types — a parser invariant. If we end up
         // here for INT32/INT64 it means evalAs is being called with

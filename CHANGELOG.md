@@ -139,6 +139,7 @@
 - A DECIMAL with 19 to 22 digits after the point became an incorrect DOUBLE when its value was small (below about 0.0009 at 19 digits): `CAST(m AS DOUBLE)` of 0.0005 in a DECIMAL(38,19) gave -0.00059. `sqrt(m)`, arithmetic and comparisons with a DOUBLE, in `WHERE` and `HAVING` too, read the same value: `CAST(m AS DOUBLE) > 0.0` found none of the small positive rows. It affected 0.6.0 to 0.6.4.
 - A CASE that gives a DECIMAL in one branch and a DOUBLE in another could be off in its last digit: 890044953920718.03 in a DECIMAL(18,2) came out as 890044953920718.1, not 890044953920718.0. It now gives the nearest DOUBLE, as `CAST(m AS DOUBLE)` does.
 - A DOUBLE or FLOAT from 2^126 (about 8.5e37) up to 10^38 fits a DECIMAL(38,0), but `TRY_CAST(x AS DECIMAL(38,0))` gave NULL and `CAST` refused it. The same holds for any scale where the value takes 38 digits. A DOUBLE that is a power of ten with more digits than the DECIMAL has no longer fits because its DOUBLE is slightly smaller: `TRY_CAST(1e23 AS DECIMAL(23,0))` on a DOUBLE column gave 99999999999999991611392 and is NULL, as in DuckDB.
+- A TIME inside an expression was its stored count: `CAST(t AS VARCHAR)` gave `3723000000`, not `01:02:03`, and CASE, `coalesce`, `least` and `greatest` returned a BIGINT, with milliseconds and microseconds mixed as they were. They now return a TIME. Arithmetic on a TIME and `sum(t)`, which added the counts, are refused, as in DuckDB. `least` and `greatest` also take dates and timestamps now.
 
 ## 0.6.4 — 2026-12-13
 

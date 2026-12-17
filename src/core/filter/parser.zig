@@ -120,14 +120,14 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
     for (sides) |e| if (e.float32() == .computed) return error.FloatArithmeticComparison;
     // A DATE literal against a computed TIMESTAMP means midnight, just as on the column-literal path.
     for (sides, 0..) |*side, i| {
-        if (sides[1 - i].isInt96() and side.temporal() != null and !side.isUtc()) {
+        if (sides[1 - i].isInt96() and side.instant() != null and !side.isUtc()) {
             side.* = expr_parser.exactTimestamp(arena, side.*, .widen_timestamp_ns) catch |err| return intoError(err);
         }
         if (side.* == .call and side.call.func == .make_date and side.call.args.len == 1 and
             side.call.args[0].* == .literal and sides[1 - i].temporal() == .ts_us and !sides[1 - i].isUtc())
             side.* = expr_parser.asTimestamp(arena, file, side.*) catch |err| return intoError(err);
     }
-    if (!expr_ast.Comparand.of(file, sides[0]).comparable(.of(file, sides[1])))
+    if (!expr_ast.Comparand.of(sides[0]).comparable(.of(sides[1])))
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
 }

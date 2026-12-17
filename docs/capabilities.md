@@ -270,9 +270,9 @@ that is no such number is `ConversionInvalid`, NULL for `TRY_CAST`; a text colum
 by name, a constant text to DATE or TIMESTAMP is the value it spells),
 `CAST(x AS VARCHAR)` (also `TEXT`, `STRING`, `VARCHAR(n)` and `x::VARCHAR`; over a UBIGINT column, only `CAST` and
 `TRY_CAST` to `DECIMAL(p, s)` are supported, and other casts and functions are refused) of an integer, BOOLEAN, DECIMAL (at its scale),
-DOUBLE, FLOAT column, DATE or TIMESTAMP as DuckDB 2.0 prints it (a DOUBLE by its shortest round-trip digits, fixed from
+DOUBLE, FLOAT column, DATE, TIME or TIMESTAMP as DuckDB 2.0 prints it (a DOUBLE by its shortest round-trip digits, fixed from
 `0.0001` to `1000000000000000.0` and `1e+16` beyond, `nan`, `inf`, `-0.0`; a FLOAT the way DuckDB's formatter settles on
-its digits, which is not always the shortest; a year before 1 as `0001-12-31 (BC)`; a TIMESTAMP with its fraction cut of
+its digits, which is not always the shortest; a year before 1 as `0001-12-31 (BC)`; a TIME or TIMESTAMP with its fraction cut of
 trailing zeros in the unit's own 3, 6 or 9 digits, a UTC-adjusted one with `+00`), in a SELECT, an aggregate argument or a
 GROUP BY key (a NaN prints with its sign, `-nan` as well as `nan`, and `-x` of a DOUBLE flips the sign bit, a zero's and a
 NaN's too; a TIMESTAMP_MS whose microseconds overflow is a conversion error, as in DuckDB, where ±9223372036854775807 milliseconds are the infinite timestamps); an expression computed from a FLOAT, which DuckDB evaluates in single precision, is refused by name,
@@ -291,7 +291,7 @@ timestamp outside its range raises `Int96OutOfRange`. Direct comparisons, `min` 
 retain the exact nanoseconds, including timestamps outside the INT64 nanosecond range. `floor`, `ceil`/`ceiling`, `sqrt` and
 `round(x [, n])` of a number (a DECIMAL floors and ceils to DECIMAL(p, 0) and rounds half away from zero, in the
 precision DuckDB gives it; an integer or a DOUBLE floors and ceils to a DOUBLE; `sqrt` is a DOUBLE and NaN below zero;
-`n` is a constant, and an integer is not rounded to tens or up), `least` and `greatest` over numbers (NULLs skipped,
+`n` is a constant, and an integer is not rounded to tens or up), `least` and `greatest` over numbers, or over dates and times of one type (NULLs skipped,
 NULL where all are, NaN above every number), `year`, `quarter`, `month`, `week`, `day`/`dayofmonth`, `hour`, `minute`,
 `second`, `dayofweek`, `isodow` and `dayofyear` of a date or timestamp (spellings of `date_part`; every part of an
 infinite date or time is NULL, and its `date_trunc` is that infinity, as in DuckDB), `ifnull(a, b)` (a
@@ -336,7 +336,10 @@ separators (U+0020, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000), n
 DuckDB 2.0.1 is not: `year(t)` of a TIMESTAMP_NS within 500 ns below a year's start is the year before (DuckDB's
 `year()` rounds up, its `date_part('year', t)` agrees with zpq), and `epoch_ms` of a TIMESTAMP_NS answers where DuckDB
 raises an error.
-A computed date or time (`make_date`, the casts, `date_trunc`, `epoch_ms`, `coalesce` of timestamps) is the DATE or
+A TIME in CASE, `coalesce`, `least` and `greatest` stays a TIME; milliseconds beside microseconds give microseconds,
+and nanoseconds (DuckDB's TIME_NS) mix with neither, as in DuckDB. Arithmetic, `sum` and a cast to anything but VARCHAR are
+refused, as in DuckDB; so are the date parts, `epoch`, `avg` and `median` of a TIME, which DuckDB answers.
+A computed date or time (`make_date`, the casts, `date_trunc`, `epoch_ms`, `coalesce` of timestamps) is the DATE, TIME or
 TIMESTAMP a column of it would be, in its unit and time zone, wherever it leaves: a Parquet type, CSV text, a group key,
 a `min` or `max`; JSON and JSONL print the stored integer, as for a column. Each distinct text is computed once, a dictionary-coded
 column once per entry. A DOUBLE column and a DECIMAL default (`coalesce(d, 0.0)`) coalesce to DOUBLE, as in DuckDB.

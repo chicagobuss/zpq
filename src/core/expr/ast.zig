@@ -374,7 +374,7 @@ pub const ColRef = struct {
     dec: ?Dec = null,
     /// The column can hold NULL (a definition level above zero). Unknown is assumed nullable.
     nullable: bool = true,
-    /// A DATE or TIMESTAMP column: the unit its integers count.
+    /// A DATE, TIME or TIMESTAMP column: the unit its integers count.
     temporal: ?Temporal = null,
     /// The TIMESTAMP is UTC-adjusted (TIMESTAMP WITH TIME ZONE): the same integers, another SQL type.
     utc: bool = false,
@@ -610,6 +610,17 @@ pub const Temporal = enum {
     ts_ms,
     ts_us,
     ts_ns,
+    /// A TIME: a count since midnight, of no day. No date function takes one.
+    time_ms,
+    time_us,
+    time_ns,
+
+    pub fn isTimeOfDay(self: Temporal) bool {
+        return switch (self) {
+            .date, .ts_ms, .ts_us, .ts_ns => false,
+            .time_ms, .time_us, .time_ns => true,
+        };
+    }
 };
 
 /// What a value is to a comparison. Numbers compare with numbers, text with text, and a date or time only with one of
@@ -660,38 +671,17 @@ pub const Comparand = enum {
         };
     }
 
-    pub fn of(file: *const schema.FileMetaData, e: Expr) Comparand {
+    pub fn of(e: Expr) Comparand {
         if (e.isBoolean()) return .boolean;
         if (e.temporal()) |t| return switch (t) {
             inline else => |unit| @field(Comparand, @tagName(unit)),
         };
-        if (timeOfDay(file, e)) |t| return t;
         if (e.float32() != .none or e.isFloat16()) return .float;
         return switch (e.typeOf()) {
             .str => .string,
             .f64 => .double,
             .i64, .dec => .exact,
         };
-    }
-
-    /// The TIME an expression stands for, which the integer lane does not say.
-    fn timeOfDay(file: *const schema.FileMetaData, e: Expr) ?Comparand {
-        switch (e) {
-            .col_ref => |c| {
-                const elem = @import("../parquet/metadata.zig").leafSchemaElement(file, c.col_idx) orelse return null;
-                const kind = ofElement(&elem);
-                return if (kind.isTime()) kind else null;
-            },
-            .call => |c| if (c.func == .coalesce or c.func == .least or c.func == .greatest) {
-                for (c.args) |arg| if (timeOfDay(file, arg.*)) |t| return t;
-            },
-            .case_ => |k| {
-                for (k.whens) |w| if (w.then) |x| if (timeOfDay(file, x.*)) |t| return t;
-                if (k.else_) |x| return timeOfDay(file, x.*);
-            },
-            .literal, .binop => {},
-        }
-        return null;
     }
 
     /// A DATE, TIMESTAMP or TIME.
@@ -956,12 +946,19 @@ pub const Expr = union(enum) {
         };
     }
 
-    /// The Parquet leaf a computed date or timestamp is written as, exported as and printed by: a DATE as INT32, a
-    /// TIMESTAMP as INT64 in its unit (UTC-adjusted or not), where the i64 lane alone says nothing.
+    /// What this expression stands for where a date function takes it: a DATE or TIMESTAMP, not a TIME.
+    pub fn instant(self: Expr) ?Temporal {
+        const t = self.temporal() orelse return null;
+        return if (t.isTimeOfDay()) null else t;
+    }
+
+    /// The Parquet leaf a computed date or time is written as, exported as and printed by: a DATE or a TIME in
+    /// milliseconds as INT32, any other TIME or a TIMESTAMP as INT64 in its unit (UTC-adjusted or not), where the i64
+    /// lane alone says nothing.
     pub fn temporalElement(self: Expr) ?schema.SchemaElement {
         const t = self.temporal() orelse return null;
         var elem: schema.SchemaElement = .{
-            .type = if (t == .date) .INT32 else .INT64,
+            .type = if (t == .date or t == .time_ms) .INT32 else .INT64,
             .type_length = null,
             .repetition_type = .OPTIONAL,
             .name = "",
@@ -985,6 +982,18 @@ pub const Expr = union(enum) {
                 elem.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = self.isUtc(), .unit = switch (t) {
                     .ts_ms => .{ .MILLIS = .{} },
                     .ts_us => .{ .MICROS = .{} },
+                    else => .{ .NANOS = .{} },
+                } } };
+            },
+            .time_ms, .time_us, .time_ns => {
+                elem.converted_type = if (!self.isUtc()) null else switch (t) {
+                    .time_ms => .TIME_MILLIS,
+                    .time_us => .TIME_MICROS,
+                    else => null,
+                };
+                elem.logical_type = .{ .TIME = .{ .isAdjustedToUTC = self.isUtc(), .unit = switch (t) {
+                    .time_ms => .{ .MILLIS = .{} },
+                    .time_us => .{ .MICROS = .{} },
                     else => .{ .NANOS = .{} },
                 } } };
             },

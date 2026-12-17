@@ -617,7 +617,7 @@ fn defaultIn(comptime T: type, default: Default) error{WindowDefaultType}!T {
 fn checkDefault(t: Table, call: Call) !void {
     const ci = try argOf(call);
     if (call.default != .null) if (t.elems[ci].effectiveLogicalType()) |lt| {
-        if (lt == .DATE) return error.WindowDefaultType;
+        if (lt == .DATE or lt == .TIME) return error.WindowDefaultType;
         if (lt == .TIMESTAMP) return error.WindowTimestampDefault;
     };
     if (call.default == .int) {

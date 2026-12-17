@@ -218,7 +218,6 @@ pub fn bindGroupOutputs(
 /// Refuse a HAVING comparison whose sides do not compare, before any row is read.
 pub fn checkHavingLanes(
     arena: std.mem.Allocator,
-    meta: *const schema.FileMetaData,
     having: expr_ast.Having,
     outputs: ?[]const BoundOutputColumn,
     agg_calls: []const expr_agg.AggCall,
@@ -227,10 +226,10 @@ pub fn checkHavingLanes(
     const result_program = @import("../result_program.zig");
     const Lane = expr_ast.Comparand;
     const aggLane = struct {
-        fn of(m: *const schema.FileMetaData, call: expr_agg.AggCall) Lane {
+        fn of(call: expr_agg.AggCall) Lane {
             if (call.as_date) return .date;
             const picks = call.func == .min or call.func == .max or call.func == .arg_min or call.func == .arg_max;
-            if (picks) if (call.arg) |x| return .of(m, x);
+            if (picks) if (call.arg) |x| return .of(x);
             return switch (call.result) {
                 .bytes => .string,
                 .avg_dec => .mean,
@@ -242,13 +241,13 @@ pub fn checkHavingLanes(
     const lanes = if (outputs) |outs| blk: {
         const l = try arena.alloc(Lane, outs.len);
         for (outs, l) |o, *lane| lane.* = switch (o.source) {
-            .key => |k| .of(meta, keys.?[k]),
-            .agg => |a| aggLane(meta, agg_calls[a]),
+            .key => |k| .of(keys.?[k]),
+            .agg => |a| aggLane(agg_calls[a]),
         };
         break :blk l;
     } else blk: {
         const l = try arena.alloc(Lane, agg_calls.len);
-        for (agg_calls, l) |call, *lane| lane.* = aggLane(meta, call);
+        for (agg_calls, l) |call, *lane| lane.* = aggLane(call);
         break :blk l;
     };
     try result_program.checkHaving(having, lanes);

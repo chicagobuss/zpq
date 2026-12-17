@@ -39,16 +39,11 @@ ALLOWED = ()
 # A match fails the run: take the entry out, and what op_choose or op_cast_text leaves out for it.
 MIXED = "coalesce of a DECIMAL and a DOUBLE is off in the last digit (580e62dd)"
 NO_ZERO = "CAST of a DECIMAL(p,p) to VARCHAR prints a zero before the point, where DuckDB prints none (1214745d)"
-TIME_BLOB = "TIME and BLOB inside an expression give wrong answers (f6b7ee68)"
+BLOB = "a BLOB inside an expression turns into a VARCHAR (f6b7ee68)"
 KNOWN = (
-    ("time-varchar", "SELECT CAST({tm_us} AS VARCHAR) AS v FROM '{path}'", TIME_BLOB),
-    ("time-case", "SELECT CASE WHEN {bool} THEN {tm_ms} ELSE {tm_us} END AS v FROM '{path}'", TIME_BLOB),
-    ("time-coalesce", "SELECT coalesce({tm_ns}, {tm_ns}) AS v FROM '{path}'", TIME_BLOB),
-    ("time-least", "SELECT least({tm_us}, {tm_us}) AS v FROM '{path}'", TIME_BLOB),
-    ("time-minus", "SELECT {tm_us} - {tm_ms} AS v FROM '{path}'", TIME_BLOB),
-    ("blob-varchar", "SELECT CAST({bytes} AS VARCHAR) AS v FROM '{path}'", TIME_BLOB),
-    ("blob-coalesce", "SELECT coalesce({bytes}, {bytes}) AS v FROM '{path}'", TIME_BLOB),
-    ("blob-case", "SELECT CASE WHEN {bool} THEN {bytes} END AS v FROM '{path}'", TIME_BLOB),
+    ("blob-varchar", "SELECT CAST({bytes} AS VARCHAR) AS v FROM '{path}'", BLOB),
+    ("blob-coalesce", "SELECT coalesce({bytes}, {bytes}) AS v FROM '{path}'", BLOB),
+    ("blob-case", "SELECT CASE WHEN {bool} THEN {bytes} END AS v FROM '{path}'", BLOB),
     ("coalesce-column", "SELECT coalesce(mixed, x) AS v FROM '{path}'", MIXED),
     ("coalesce-constant", "SELECT coalesce(mixed, 1.5e0) AS v FROM '{path}'", MIXED),
     ("text-no-zero", "SELECT CAST(d18 AS VARCHAR) AS v FROM '{path}'", NO_ZERO),
@@ -500,7 +495,9 @@ def op_choose(c, cols, rng):
     for _ in range(6):
         # Half of a DECIMAL's or a DOUBLE's partners are of the other family: they meet at DOUBLE.
         across = DECS if c.kind in FLOATS else FLOATS if c.kind in DECS else MATH
-        other = pick(rng, cols, (c.kind,) if c.kind not in NUMS else rng.choice((across, MATH)))
+        # A TIME in milliseconds and one in microseconds are one type, and TIME_NS is another.
+        same = ("tm_ms", "tm_us") if c.kind in ("tm_ms", "tm_us") else (c.kind,)
+        other = pick(rng, cols, same if c.kind not in NUMS else rng.choice((across, MATH)))
         mixed = {c.kind, other.kind} & set(DECS) and {c.kind, other.kind} & set(FLOATS)
         x, y, t = col(c), col(other), "other"
         if c.kind in NUMS:
@@ -516,7 +513,7 @@ def op_choose(c, cols, rng):
         forms = ["CASE WHEN %s THEN {0} ELSE {1} END" % b, "CASE WHEN %s IS NULL THEN {1} WHEN %s THEN {0} END" % (b, b)]
         if c.kind != "bool" and not mixed:  # coalesce of BOOLEANs is refused by name, and the mixed one is in KNOWN
             forms += ["coalesce({0}, {1})", "coalesce({1}, {0}, {1})"]
-        if c.kind in NUMS:
+        if c.kind not in ("bool", "str"):
             forms += ["least({0}, {1})", "greatest({0}, {1})"]
         form = rng.choice(forms)
         items.append(E(form.format(x.z, y.z), form.format(x.d, y.d), t))
@@ -670,8 +667,8 @@ HAVES = tuple(k for k in KINDS if k not in TIMES + ("bool",))  # HAVING refuses 
 PARTS = ("date",) + STAMPS + ("tz_ms", "tz_us")
 OPS = (
     (op_bare, KINDS), (op_filter, KINDS), (op_filter_rows, KINDS), (op_compare, KINDS), (op_arith, MATH), (op_unary, MATH),
-    (op_cast_number, NUMS), (op_cast_double, MATH), (op_cast_text, tuple(k for k in KINDS if k not in TIMES + ("bytes", "u64"))),
-    (op_choose, MATH + ("bool", "str", "date") + STAMPS + ZONED), (op_time_part, PARTS), (op_text, ("str",)),
+    (op_cast_number, NUMS), (op_cast_double, MATH), (op_cast_text, tuple(k for k in KINDS if k not in ("bytes", "u64"))),
+    (op_choose, MATH + ("bool", "str", "date") + TIMES + STAMPS + ZONED), (op_time_part, PARTS), (op_text, ("str",)),
     (op_total, KINDS), (op_group, KINDS), (op_group_value, KINDS), (op_having, HAVES), (op_having_key, HAVES),
     (op_distinct, KINDS), (op_order, KINDS), (op_top_group, KINDS), (op_window, KINDS), (op_window_group, KINDS), (op_rounded_total, ("i32", "str", "dec8")),
 )
@@ -743,6 +740,41 @@ def build(work, rng, rows, queries, nfiles, long):
         add("q%d" % drawn, path, q, points, "%s %s" % (op.__name__[3:], kind))
         drawn += 1
     return cases, about, drawn
+
+
+def round_trip(args, work):
+    """Faults in the types of written files: the values of these queries and the types of their columns, as PyArrow
+    reads them. zpq-check compares values, and DuckDB reads a TIME in any unit as one type."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    ms, us = [0, 3723500, None, 86399999], [1, None, None, 3723500000]
+    pq.write_table(pa.table({
+        "id": range(4), "b": [True, False, True, False], "ms": pa.array(ms, pa.time32("ms")), "us": pa.array(us, pa.time64("us")),
+        "ns": pa.array([None if v is None else v * 1000 + 1 for v in us], pa.time64("ns")),
+        "day": pa.array([0, 1, None, 3], pa.date32()), "ts": pa.array([0, 1, None, 3], pa.timestamp("ms")),
+        "tz": pa.array([0, 1, None, 3], pa.timestamp("ns", "UTC"))}), os.path.join(work, "trip.parquet"))
+    wide = [None if v is None else v * 1000 for v in ms]
+    want = (
+        ("CASE WHEN b THEN ms ELSE us END", pa.time64("us"), [wide[0], us[1], wide[2], us[3]]),
+        ("coalesce(us, ms)", pa.time64("us"), [us[0], wide[1], None, us[3]]),
+        ("coalesce(ms, ms)", pa.time32("ms"), ms),
+        ("coalesce(ns, ns)", pa.time64("ns"), [None if v is None else v * 1000 + 1 for v in us]),
+        ("least(ms, us)", pa.time64("us"), [0, wide[1], None, us[3]]),
+        ("coalesce(day, day)", pa.date32(), [0, 1, None, 3]),
+        ("CASE WHEN id >= 0 THEN ts END", pa.timestamp("ms"), [0, 1, None, 3]),
+        ("coalesce(tz, tz)", pa.timestamp("ns", "UTC"), [0, 1, None, 3]),
+    )
+    out = os.path.join(work, "trip-out.parquet")
+    sql = "SELECT %s FROM '%s' ORDER BY id" % (", ".join("%s AS v%d" % (w[0], i) for i, w in enumerate(want)), os.path.join(work, "trip.parquet"))
+    p = subprocess.run([args.zpq, "query", "--query", sql, "-o", out], capture_output=True, text=True, errors="replace", timeout=60)
+    if p.returncode:
+        return ["refused: " + p.stderr.strip()[:300]]
+    got, faults = pq.read_table(out), []
+    for i, (expr, kind, values) in enumerate(want):
+        col = got.column(i)
+        raw = col.cast(pa.int32() if kind.bit_width == 32 else pa.int64()).to_pylist()
+        if col.type != kind or raw != values:
+            faults.append("%s: %s %s, expected %s %s" % (expr, col.type, raw, kind, values))
+    return faults
 
 
 def duckdb(args, sql, timeout=60):
@@ -847,13 +879,16 @@ def main():
         print(peek(args, about[ident], os.path.join(work, ident + ".parquet")) if ident.startswith("q") else "", flush=True)
     for ident, task in mended:
         print("MENDED %s  it matches DuckDB now: take it out of KNOWN (%s)" % (ident, task))
+    trips = round_trip(args, work)
+    for fault in trips:
+        print("TYPE  " + fault)
     refused = len(shared) + sum(allowed.values())
     answered = drawn - refused - sum(i.startswith("q") for i, _ in faults)
     for why, n in allowed.most_common():
         print("allowed refusal %d  %s" % (n, why))
     print("elapsed %.1fs: %d of %d drawn queries match DuckDB, %d refused by both, %d allowed, %d wrong, %d known faults" % (
         time.time() - started, answered, drawn, len(shared), sum(allowed.values()), len(faults), len(KNOWN) - len(mended)))
-    causes = sorted({about[i]["cause"] for i, _ in faults} | {"mended " + i for i, _ in mended})
+    causes = sorted({about[i]["cause"] for i, _ in faults} | {"mended " + i for i, _ in mended} | ({"written types"} if trips else set()))
     # Queries both engines refuse check little. A draw of mostly those is a broken draw.
     if refused > drawn // 5:
         causes.append("too many refusals")

@@ -2111,6 +2111,7 @@ fn evalCall(
                 .ts_ms => std.time.ns_per_ms,
                 .ts_us => std.time.ns_per_us,
                 .ts_ns => 1,
+                .time_ms, .time_us, .time_ns => return error.TypeMismatch,
             };
             const out = try arena.alloc(i128, col.values.len);
             for (col.values, out) |v, *o| o.* = @as(i128, v) * factor;
@@ -3424,7 +3425,7 @@ fn epochCount(func: ast.Func, unit: ast.Temporal, v: i64) error{ConversionOutOfR
         .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
         // `epoch_us` floors the nanoseconds; `epoch_ms` takes them to the nearest microsecond first, as a cast does.
         .ts_ns => if (func == .to_epoch_us) @divFloor(v, 1000) else roundDivAway(v, 1000),
-        .date => unreachable,
+        .date, .time_ms, .time_us, .time_ns => unreachable,
     };
     return switch (func) {
         .to_epoch_us => us,
@@ -3545,9 +3546,10 @@ fn temporalCast(to_date: bool, unit: ast.Temporal, utc: bool, v: i64) error{Conv
     if (unit == .ts_ns and utc and to_date) return @divFloor(v, ns_per_day);
     const us: i64 = switch (unit) {
         .ts_us => v,
-        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
+        // A TIME in milliseconds meets one in microseconds through this cast (`parser.timeInMicros`).
+        .ts_ms, .time_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
         .ts_ns => roundDivAway(v, 1000),
-        .date => unreachable,
+        .date, .time_us, .time_ns => unreachable,
     };
     return if (to_date) @divFloor(us, us_per_day) else us;
 }
@@ -3762,7 +3764,11 @@ fn evalFormat(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []co
             .i64 => |v| if (is_bool)
                 try text_format.writeBool(&bytes, arena, v.values[i] != 0)
             else if (temporal) |unit|
-                if (unit == .date) try text_format.writeDate(&bytes, arena, v.values[i]) else try text_format.writeTimestamp(&bytes, arena, unit, utc, v.values[i])
+                switch (unit) {
+                    .date => try text_format.writeDate(&bytes, arena, v.values[i]),
+                    .ts_ms, .ts_us, .ts_ns => try text_format.writeTimestamp(&bytes, arena, unit, utc, v.values[i]),
+                    .time_ms, .time_us, .time_ns => try text_format.writeTime(&bytes, arena, unit, utc, v.values[i]),
+                }
             else
                 try text_format.writeInt(&bytes, arena, v.values[i]),
             .f64 => |v| if (is_float)

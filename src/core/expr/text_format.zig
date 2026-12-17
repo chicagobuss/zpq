@@ -116,33 +116,41 @@ pub fn writeTimestamp(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast
     // DuckDB reads Parquet milliseconds as microseconds, an error where they do not fit. Nothing else is refused: a
     // time below its documented minimum (290309-12-22 BC) still prints, as a UTC-adjusted one always did.
     if (unit == .ts_ms) _ = std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange;
-    const per_sec: i64 = switch (unit) {
-        .ts_ms => 1_000,
-        .ts_us => 1_000_000,
-        .ts_ns => 1_000_000_000,
+    const per_day = perSecond(unit) * 86_400;
+    if (try writeCivil(out, gpa, @divFloor(v, per_day))) try out.appendSlice(gpa, " (BC)");
+    try out.append(gpa, ' ');
+    try writeClock(out, gpa, unit, @intCast(@mod(v, per_day)));
+    if (utc) try out.appendSlice(gpa, "+00");
+}
+
+/// A TIME counted in `unit` since midnight, as a TIMESTAMP's time is written. `24:00:00` is the last one SQL has.
+pub fn writeTime(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast.Temporal, utc: bool, v: i64) error{ OutOfMemory, ConversionOutOfRange }!void {
+    if (v < 0 or v > perSecond(unit) * 86_400) return error.ConversionOutOfRange;
+    try writeClock(out, gpa, unit, @intCast(v));
+    if (utc) try out.appendSlice(gpa, "+00");
+}
+
+fn perSecond(unit: ast.Temporal) i64 {
+    return switch (unit) {
+        .ts_ms, .time_ms => 1_000,
+        .ts_us, .time_us => 1_000_000,
+        .ts_ns, .time_ns => 1_000_000_000,
         .date => unreachable,
     };
-    const secs = @divFloor(v, per_sec);
-    const frac: u64 = @intCast(@mod(v, per_sec));
-    const days = @divFloor(secs, 86_400);
-    const of_day: u64 = @intCast(@mod(secs, 86_400));
-    const bc = try writeCivil(out, gpa, days);
-    if (bc) try out.appendSlice(gpa, " (BC)");
+}
+
+fn writeClock(out: *std.ArrayList(u8), gpa: std.mem.Allocator, unit: ast.Temporal, of_day: u64) std.mem.Allocator.Error!void {
+    const per_sec: u64 = @intCast(perSecond(unit));
+    const secs = of_day / per_sec;
     var buf: [16]u8 = undefined;
-    try out.appendSlice(gpa, std.fmt.bufPrint(&buf, " {d:0>2}:{d:0>2}:{d:0>2}", .{ of_day / 3600, of_day / 60 % 60, of_day % 60 }) catch unreachable);
-    if (frac != 0) {
-        const width: usize = switch (unit) {
-            .ts_ms => 3,
-            .ts_us => 6,
-            .ts_ns => 9,
-            .date => unreachable,
-        };
-        var fb: [9]u8 = undefined;
-        const text = std.fmt.bufPrint(&fb, "{d:0>[1]}", .{ frac, width }) catch unreachable;
-        try out.append(gpa, '.');
-        try out.appendSlice(gpa, std.mem.trimEnd(u8, text, "0"));
-    }
-    if (utc) try out.appendSlice(gpa, "+00");
+    try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ secs / 3600, secs / 60 % 60, secs % 60 }) catch unreachable);
+    const frac = of_day % per_sec;
+    if (frac == 0) return;
+    const width = std.math.log10_int(per_sec);
+    var fb: [9]u8 = undefined;
+    const text = std.fmt.bufPrint(&fb, "{d:0>[1]}", .{ frac, width }) catch unreachable;
+    try out.append(gpa, '.');
+    try out.appendSlice(gpa, std.mem.trimEnd(u8, text, "0"));
 }
 
 fn expectFloat(comptime T: type, x: T, want: []const u8) !void {
@@ -253,6 +261,28 @@ test "DECIMAL, DATE and TIMESTAMP text is DuckDB 2.0.0's" {
         try writeTimestamp(&out, a, c.u, c.z, c.v);
         try testing.expectEqualStrings(c.want, out.items);
     }
+}
+
+test "TIME text is DuckDB 2.0.1's" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+    const times = [_]struct { u: ast.Temporal, z: bool = false, v: i64, want: []const u8 }{
+        .{ .u = .time_ms, .v = 0, .want = "00:00:00" },
+        .{ .u = .time_ms, .v = 3723500, .want = "01:02:03.5" },
+        .{ .u = .time_us, .v = 3723000001, .want = "01:02:03.000001" },
+        .{ .u = .time_us, .z = true, .v = 3723000000, .want = "01:02:03+00" },
+        .{ .u = .time_ns, .v = 86399999999999, .want = "23:59:59.999999999" },
+        .{ .u = .time_us, .v = 86400000000, .want = "24:00:00" },
+    };
+    for (times) |c| {
+        out.clearRetainingCapacity();
+        try writeTime(&out, a, c.u, c.z, c.v);
+        try testing.expectEqualStrings(c.want, out.items);
+    }
+    // A file can hold a count that is no time of day.
+    try testing.expectError(error.ConversionOutOfRange, writeTime(&out, a, .time_us, false, -1));
+    try testing.expectError(error.ConversionOutOfRange, writeTime(&out, a, .time_ms, false, 86400001));
 }
 
 test "a millisecond count that overflows microseconds is a conversion error in text; a time below the TIMESTAMP minimum prints" {

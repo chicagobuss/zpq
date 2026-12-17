@@ -790,7 +790,7 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
         try checkAggAliases(agg_calls, args.diag);
         break :blk null;
     };
-    if (args.result_order.having) |h| try checkHavingLanes(arena, meta0, h.*, group_outputs, agg_calls, group_by_keys);
+    if (args.result_order.having) |h| try checkHavingLanes(arena, h.*, group_outputs, agg_calls, group_by_keys);
     const error_group_keys = group_by_keys;
     const error_outputs = group_outputs;
     if (args.dependent_keys and !args.unordered) if (group_by_keys) |keys| {

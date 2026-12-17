@@ -717,7 +717,7 @@ fn parseCall(
     return if (bound) bindNamedCall(arena, file, lex.diag, name, func, args.items) else .{ .call = .{ .name = name, .args = try syntaxArgs(arena, args.items) } };
 }
 
-/// The unit a DATE or TIMESTAMP column's integers count; INT96 decodes to nanoseconds.
+/// The unit a DATE, TIME or TIMESTAMP column's integers count; INT96 decodes to nanoseconds.
 fn columnTemporal(elem: *const schema.SchemaElement) ?ast.Temporal {
     if (elem.type == .INT96) return .ts_ns;
     return switch (elem.effectiveLogicalType() orelse return null) {
@@ -727,15 +727,20 @@ fn columnTemporal(elem: *const schema.SchemaElement) ?ast.Temporal {
             .MICROS => .ts_us,
             .NANOS => .ts_ns,
         },
+        .TIME => |t| switch (t.unit) {
+            .MILLIS => .time_ms,
+            .MICROS => .time_us,
+            .NANOS => .time_ns,
+        },
         else => null,
     };
 }
 
-/// Whether a TIMESTAMP column is UTC-adjusted, which DuckDB types TIMESTAMP WITH TIME ZONE.
+/// Whether a TIME or TIMESTAMP column is UTC-adjusted, which DuckDB types `WITH TIME ZONE`.
 fn columnUtc(elem: *const schema.SchemaElement) bool {
     if (elem.type == .INT96) return false;
     return switch (elem.effectiveLogicalType() orelse return false) {
-        .TIMESTAMP => |ts| ts.isAdjustedToUTC,
+        inline .TIME, .TIMESTAMP => |t| t.isAdjustedToUTC,
         else => false,
     };
 }
@@ -920,7 +925,7 @@ fn isStrLiteral(e: ast.Expr) bool {
 /// The kind of time DuckDB keeps apart from the rest: UTC-adjusted microseconds (TIMESTAMP WITH TIME ZONE), nanoseconds
 /// (TIMESTAMP_NS) and UTC-adjusted nanoseconds (TIMESTAMPTZ_NS). Null for a DATE, a TIMESTAMP and a TIMESTAMP_MS.
 fn separateClock(e: ast.Expr) ?u2 {
-    const t = e.temporal() orelse return null;
+    const t = e.instant() orelse return null;
     if (t == .ts_ns) return if (e.isUtc()) 3 else 2;
     return if (e.isUtc() and t != .date) 1 else null;
 }
@@ -962,7 +967,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         // DuckDB reads INT96 as TIMESTAMP for formatting, even though we keep its nanoseconds.
         .strftime => {
             if (args.len != 2) return error.WrongArity;
-            const t = args[0].temporal() orelse return error.TypeMismatch;
+            const t = args[0].instant() orelse return error.TypeMismatch;
             if ((t == .ts_ns and !args[0].isInt96()) or !isStrLiteral(args[1].*)) return error.TypeMismatch;
             return .str;
         },
@@ -970,7 +975,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (args.len != 3) return error.WrongArity;
             if (!isStrLiteral(args[0].*)) return error.TypeMismatch;
             if (ast.DiffPart.parse(args[0].literal.str) == null) return error.UnsupportedDatePart;
-            if (args[1].temporal() == null or args[2].temporal() == null) return error.TypeMismatch;
+            if (args[1].instant() == null or args[2].instant() == null) return error.TypeMismatch;
             // DuckDB keeps three clocks apart, each accepting itself, a DATE, a TIMESTAMP and a TIMESTAMP_MS but no other:
             // UTC-adjusted microseconds, nanoseconds, and UTC-adjusted nanoseconds. The last it counts in nanoseconds
             // (the day between one nanosecond before the epoch and its DATE is 0), which zpq's microseconds do not.
@@ -987,7 +992,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         },
         .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => {
             if (args.len != 1) return error.WrongArity;
-            const t = args[0].temporal() orelse return error.TypeMismatch;
+            const t = args[0].instant() orelse return error.TypeMismatch;
             // DuckDB has no epoch of a TIMESTAMPTZ_NS (UTC-adjusted nanoseconds).
             if (t == .ts_ns and args[0].isUtc()) return error.TypeMismatch;
             return if (func == .epoch) .f64 else .i64;
@@ -996,7 +1001,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (args.len != 2) return error.WrongArity;
             if (args[0].* != .literal or args[0].literal != .str) return error.TypeMismatch;
             const part = ast.DatePart.parse(args[0].literal.str) orelse return error.UnsupportedDatePart;
-            if (args[1].temporal() == null) return error.TypeMismatch;
+            if (args[1].instant() == null) return error.TypeMismatch;
             if (part == .nanosecond and args[1].temporal() != .ts_ns) return error.UnsupportedDatePart;
             // DuckDB has no date_trunc or date_part of a TIMESTAMPTZ_NS (UTC-adjusted nanoseconds).
             if (args[1].temporal() == .ts_ns and args[1].isUtc()) return error.TypeMismatch;
@@ -1088,7 +1093,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         },
         .date_name, .last_day => {
             if (args.len != 1) return error.WrongArity;
-            const t = args[0].temporal() orelse return error.TypeMismatch;
+            const t = args[0].instant() orelse return error.TypeMismatch;
             if (t == .ts_ns and args[0].isUtc()) return error.TypeMismatch;
             return if (func == .date_name) .str else .i64;
         },
@@ -1164,7 +1169,11 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
             if (args.len < 2) return error.WrongArity;
             var t = args[0].typeOf();
             for (args) |a| {
-                if (!plainNumber(a.*)) return error.TypeMismatch;
+                // Times of one unit and zone order by their counts. INT96 has a lane of its own.
+                if (if (a.temporal()) |unit|
+                    a.isInt96() or unit != args[0].temporal() or a.isUtc() != args[0].isUtc()
+                else
+                    !plainNumber(a.*) or args[0].temporal() != null) return error.TypeMismatch;
                 t = ast.Type.promote(t, a.typeOf()) orelse return error.TypeMismatch;
             }
             return t;
@@ -1181,7 +1190,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         .cast_date, .cast_timestamp => {
             if (args.len != 1) return error.WrongArity;
             if (isNullLiteral(args[0].*)) return .i64;
-            if (args[0].temporal() == null) return error.TypeMismatch;
+            if (args[0].instant() == null) return error.TypeMismatch;
             // A TIMESTAMPTZ_NS (UTC-adjusted nanoseconds) casts to a DATE but not to a TIMESTAMP.
             if (func == .cast_timestamp and args[0].temporal() == .ts_ns and args[0].isUtc()) return error.TypeMismatch;
             return .i64;
@@ -1334,7 +1343,7 @@ fn bindNegate(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: 
         const d = noteMismatch(diag) orelse return err;
         d.what.set("-");
         appendType(&d.what, file, inner);
-        d.hint = temporal_hint;
+        d.hint = if (inner.temporal() != null and inner.temporal().?.isTimeOfDay()) time_hint else temporal_hint;
         return err;
     };
 }
@@ -1404,13 +1413,13 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
             .ts_ms => "TIMESTAMP_MS",
             .ts_us => "TIMESTAMP",
             .ts_ns => "TIMESTAMP_NS",
+            .time_ms, .time_us => "TIME",
+            .time_ns => "TIME_NS",
         });
         if (e.isUtc()) t.append(" WITH TIME ZONE");
         return;
     }
     if (e.isBoolean()) return t.append("BOOLEAN");
-    const kind = ast.Comparand.of(file, e);
-    if (kind.isTime()) return t.append(kind.name());
     switch (e.typeOf()) {
         .str => t.append("VARCHAR"),
         .f64 => t.append(if (e.float32() == .exact) "FLOAT" else "DOUBLE"),
@@ -1436,9 +1445,13 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
 const temporal_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
     "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";
 
+const time_hint = "a TIME takes no arithmetic; compare it with its text (`t > '12:00:00'`)";
+
 fn binopHint(op: ast.Op, l: ast.Expr, r: ast.Expr) []const u8 {
+    if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
     const lt = l.temporal();
     const rt = r.temporal();
+    for ([_]?ast.Temporal{ lt, rt }) |t| if (t != null and t.?.isTimeOfDay()) return time_hint;
     if (lt != null and rt != null and op == .sub) return if (lt == .date or rt == .date)
         "DuckDB gives an INTERVAL, which zpq does not compute; cast both to\n" ++
             "  DATE for whole days, or use date_diff('unit', start, end)"
@@ -1446,7 +1459,6 @@ fn binopHint(op: ast.Op, l: ast.Expr, r: ast.Expr) []const u8 {
         "DuckDB gives an INTERVAL, which zpq does not compute; use\n" ++
             "  date_diff('unit', start, end)";
     if (lt != null or rt != null) return temporal_hint;
-    if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
     return "";
 }
 
@@ -1475,8 +1487,8 @@ fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
 /// named in `diag` by the comparison over the sides' types.
 pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_ast.Operator, l: ast.Expr, r: ast.Expr) error{TypeMismatch} {
     const d = noteMismatch(diag) orelse return error.TypeMismatch;
-    const lt = ast.Comparand.of(file, l);
-    const rt = ast.Comparand.of(file, r);
+    const lt = ast.Comparand.of(l);
+    const rt = ast.Comparand.of(r);
     appendType(&d.what, file, l);
     d.what.append(switch (op) {
         .Eq => " = ",
@@ -2012,7 +2024,7 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     var func = func_named;
     var args = args_named;
     // `epoch_ms` of a time counts milliseconds (of an integer it makes the TIMESTAMP); `date_part('epoch', t)` is `epoch(t)`.
-    if (func == .epoch_ms and args.len == 1 and args[0].temporal() != null) func = .to_epoch_ms;
+    if (func == .epoch_ms and args.len == 1 and args[0].instant() != null) func = .to_epoch_ms;
     if (func == .date_part and args.len == 2 and args[0].* == .literal and args[0].literal == .str and
         asciiEqIgnoreCase(args[0].literal.str, "epoch"))
     {
@@ -2038,10 +2050,17 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     if (func == .coalesce and for (args) |a| {
         if (a.isInt96()) break true;
     } else false) {
-        for (args) |a| if (a.temporal() == null or a.isUtc())
+        for (args) |a| if (a.instant() == null or a.isUtc())
             return noteCall(error.TypeMismatch, diag, file, name, func, args);
         // Each argument converts only on the rows reached by COALESCE.
         for (args) |a| a.* = try exactTimestamp(arena, a.*, .widen_timestamp_ns);
+    }
+    if (func == .coalesce or func == .least or func == .greatest) {
+        var common: CommonTime = .{};
+        for (args) |a| common.add(a.*);
+        if (common.micros()) for (args) |a| {
+            a.* = try timeInMicros(arena, a.*);
+        };
     }
     // Named as written: `date_part('epoch', x)` keeps its first argument.
     var e = bindCall(arena, file, func, args) catch |err| return noteCall(err, diag, file, name, func_named, args_named);
@@ -2097,20 +2116,20 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
                 .widen_timestamp_ns, .store_timestamp_ns => unreachable,
                 .epoch_ms, .make_timestamp, .date_trunc, .cast_timestamp => .ts_us,
                 // Values of one unit (and one time zone) keep it; `resolveCallType` refuses a mix.
-                .coalesce => args[0].temporal(),
+                .coalesce, .least, .greatest => args[0].temporal(),
                 .strlen, .date_part, .regexp_replace, .cast_text, .abs => null,
                 .epoch, .to_epoch_ms, .to_epoch_us, .to_epoch_ns => null,
                 .length, .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad => null,
                 .split_part, .regexp_extract, .date_diff, .strftime => null,
                 .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_bool => null,
-                .floor, .ceil, .sqrt, .round, .least, .greatest, .math, .sign, .trunc, .str_test, .regexp_matches => null,
+                .floor, .ceil, .sqrt, .round, .math, .sign, .trunc, .str_test, .regexp_matches => null,
                 .date_name, .strpos, .concat_ws, .ascii, .chr, .repeat => null,
             },
             // A truncated or coalesced TIMESTAMP is as UTC-adjusted as its argument, DuckDB's TIMESTAMP WITH TIME ZONE;
             // every cast and `epoch_ms` give a plain TIMESTAMP.
             .utc = switch (func) {
                 .date_trunc => args[1].isUtc(),
-                .coalesce => args[0].isUtc(),
+                .coalesce, .least, .greatest => args[0].isUtc(),
                 else => false,
             },
             .int = switch (func) {
@@ -2175,6 +2194,40 @@ pub fn exactTimestamp(arena: std.mem.Allocator, e: ast.Expr, func: ast.Func) Err
     } };
 }
 
+/// Whether values that meet in one type are TIMEs in milliseconds and in microseconds, which DuckDB both types TIME.
+/// Its TIME_NS is another type and mixes with neither.
+const CommonTime = struct {
+    ms: bool = false,
+    us: bool = false,
+
+    fn add(self: *CommonTime, e: ast.Expr) void {
+        if (e.temporal() == .time_ms) self.ms = true;
+        if (e.temporal() == .time_us) self.us = true;
+    }
+
+    fn micros(self: CommonTime) bool {
+        return self.ms and self.us;
+    }
+};
+
+/// A TIME in milliseconds as one in microseconds; anything else as it is.
+fn timeInMicros(arena: std.mem.Allocator, e: ast.Expr) Error!ast.Expr {
+    if (e.temporal() != .time_ms) return e;
+    if (e.depth() >= MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+    const args = try arena.alloc(*ast.Expr, 1);
+    args[0] = try arena.create(ast.Expr);
+    args[0].* = e;
+    // The cast multiplies the count alike for a TIMESTAMP_MS and a TIME.
+    return .{ .call = .{
+        .func = .cast_timestamp,
+        .args = args,
+        .depth = e.depth() + 1,
+        .temporal = .time_us,
+        .utc = e.isUtc(),
+        .result_type = .i64,
+    } };
+}
+
 pub fn asTimestamp(arena: std.mem.Allocator, file: *const schema.FileMetaData, e: ast.Expr) Error!ast.Expr {
     if (e.temporal() == .ts_us) return e;
     const args = try arena.alloc(*ast.Expr, 1);
@@ -2204,11 +2257,14 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
     const common_us = for (0..whens.len + 1) |i| {
         if (branches.at(i)) |v| if (v.temporal() == .ts_us and !v.isUtc()) break true;
     } else false;
+    var common_time: CommonTime = .{};
+    for (0..whens.len + 1) |i| if (branches.at(i)) |v| common_time.add(v.*);
     var first: ?*ast.Expr = null;
     for (0..whens.len + 1) |i| {
         const v = branches.at(i) orelse continue;
+        if (common_time.micros()) v.* = try timeInMicros(arena, v.*);
         if (has_int96) {
-            if (v.temporal() == null or v.isUtc()) {
+            if (v.instant() == null or v.isUtc()) {
                 if (noteMismatch(diag)) |d| {
                     d.what.append("CASE mixes INT96 and ");
                     appendType(&d.what, file, v.*);

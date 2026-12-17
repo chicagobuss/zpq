@@ -1862,7 +1862,7 @@ pub fn callCannotFail(func: ast.Func, lenient: bool, is_dec: bool, a0: ?ast.Type
         .coalesce, .least, .greatest => !is_dec,
         .floor, .ceil, .trunc, .round => a0 != .dec,
         .abs => a0 != .i64,
-        .cast_text => t0 != .ts_ms,
+        .cast_text => if (t0) |t| t != .ts_ms and !t.isTimeOfDay() else true,
         .cast_double => a0 != .str or lenient,
         .cast_i64 => a0 == .i64 or lenient,
         .cast_i8, .cast_i16, .cast_i32, .cast_dec => lenient,

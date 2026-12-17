@@ -791,6 +791,40 @@ test "parse: date/time functions bind DuckDB's argument types and carry their un
     try testing.expectError(error.WrongArity, parseExprOnly(a, "date_part('minute')", &file, null));
 }
 
+test "parse: a TIME stays a TIME through CASE, coalesce, least and greatest, in microseconds where units meet" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try fakeFile(a, &.{ "ms", "us", "ns", "d", "n" }, &.{ .INT32, .INT64, .INT64, .INT32, .INT64 });
+    file.schema.items[1].logical_type = .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .MILLIS = .{} } } };
+    file.schema.items[2].logical_type = .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } };
+    file.schema.items[3].logical_type = .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } };
+    file.schema.items[4].logical_type = .{ .DATE = .{} };
+    for ([_]struct { src: []const u8, t: ast.Temporal }{
+        .{ .src = "coalesce(ms, ms)", .t = .time_ms },
+        .{ .src = "coalesce(ms, us)", .t = .time_us },
+        .{ .src = "least(us, ms, us)", .t = .time_us },
+        .{ .src = "greatest(ns, ns)", .t = .time_ns },
+        .{ .src = "CASE WHEN n > 0 THEN us ELSE ms END", .t = .time_us },
+        .{ .src = "CASE WHEN n > 0 THEN ms END", .t = .time_ms },
+        .{ .src = "least(d, d)", .t = .date },
+    }) |c| {
+        const e = try parseExprOnly(a, c.src, &file, null);
+        try testing.expectEqual(c.t, e.temporal().?);
+        const elem = e.temporalElement().?;
+        try testing.expectEqual(c.t == .time_ms or c.t == .date, elem.type == .INT32);
+        try testing.expect(if (c.t == .date) elem.logical_type.? == .DATE else elem.logical_type.? == .TIME);
+    }
+    // DuckDB's TIME_NS meets neither of the others, and no TIME is a number or a moment.
+    for ([_][]const u8{
+        "coalesce(us, ns)", "least(ms, ns)",  "CASE WHEN n > 0 THEN ns ELSE us END", "coalesce(us, n)", "least(n, us)",
+        "coalesce(us, d)",  "least(d, us)",   "CASE WHEN n > 0 THEN us ELSE d END",  "us - ms",         "us + 1",
+        "-us",              "abs(us)",        "us % 2",                              "hour(us)",        "epoch(us)",
+        "epoch_ms(us)",     "CAST(us AS DATE)",
+    }) |src|
+        if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
+}
+
 test "parse: a DATE or TIMESTAMP constant is a value of its type; time arithmetic names what it refuses" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -100,6 +100,7 @@
     "stats_order.json": 7,
     "string_groups.json": 2,
     "tail.json": 6,
+    "time_values.json": 1,
     "update.json": 1,
     "writer_defaults.json": 2,
     "writer_wire.json": 3

@@ -751,8 +751,8 @@ pub fn admit(
 ) !?Layout {
     if (work.len == 0 or args.result_order.repeat != null) return null;
     if (args.start_reads != null and args.taken == null) return null;
-    // HAVING then reads only output columns: Phase 2 applies it before it ranks (`runPhase2`).
-    if (args.result_order.post or args.result_order.hidden.len != 0) return null;
+    // HAVING then reads only bound outputs (visible or hidden): Phase 2 applies it before it ranks (`runPhase2`).
+    if (args.result_order.post) return null;
     // Group-joins fold inside `GroupJoin` and overwrite `group_rows`; decline cleanly so `GroupJoin` answers once.
     if (join_lookup.ofFilter(plan.query.filter)) |j| if (j.group != null) return null;
     for (args.inputs) |in| if (!in.rescannable()) return null;
@@ -767,6 +767,7 @@ pub fn admit(
 
     const outputs = outputs_opt orelse return null;
     for (outputs) |out| if (out.derived != null) return null;
+    if (args.result_order.having) |h| if (!havingInBounds(h.*, outputs.len)) return null;
     var keep_limit: ?usize = null;
     const order = args.result_order;
     if (if (order.limit) |lim| order.offset +| lim else order.having_keep) |keep_u64| {
@@ -3358,7 +3359,7 @@ const Drain = struct {
     /// Whether `args.group_sink` takes the groups of `outputs`, all of them.
     fn init(scratch: Allocator, args: MultiAggArgs, layout: *const Layout, outputs: []const BoundOutputColumn, cols: []const GroupColType) !?Drain {
         const to = args.group_sink orelse return null;
-        if (layout.keep_limit != null or !types.allRescannable(args.inputs)) return null;
+        if (layout.keep_limit != null or args.result_order.hidden.len != 0 or !types.allRescannable(args.inputs)) return null;
         const n_keys: usize = switch (layout.keys) {
             .each, .pair_i32 => |ks| ks.len,
             .str => 1,
@@ -3401,6 +3402,17 @@ const Drain = struct {
 fn declineOverflow(comptime S: type, entries: []const S.Entry) error{DirectFoldFallback}!void {
     if (!@hasField(S.Entry, "fsum")) return;
     for (entries) |*e| for (e.fsum) |f| if (f.overflowed()) return error.DirectFoldFallback;
+}
+
+fn havingInBounds(h: expr_ast.Having, n_outputs: usize) bool {
+    return switch (h) {
+        .all, .any => |terms| for (terms) |t| {
+            if (!havingInBounds(t, n_outputs)) break false;
+        } else true,
+        .null_check => |nc| nc.column < n_outputs,
+        .cmp => |c| c.column < n_outputs,
+        .cmp_col => |c| c.left < n_outputs and c.right < n_outputs,
+    };
 }
 
 /// The groups HAVING keeps, compacted in place. It runs before the heap ranks, so a LIMIT's winners are the
@@ -3778,6 +3790,10 @@ fn runCharged(
         .membership = membership_stats,
         .timings = result_timings,
         .output = output,
+        .visible_cols = if (args.result_order.hidden.len > 0)
+            (if (args.select_cols) |sc| scan_binding.scanColumns(sc) else null)
+        else
+            null,
         .piped = sink != null,
         .part_agg = true,
         .state = .{

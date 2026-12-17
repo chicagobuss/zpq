@@ -2944,3 +2944,151 @@ test "dense_fold computed integer key: late lying footer in last row group prese
         };
     }
 }
+
+test "direct_hash_fold: hidden HAVING and ORDER BY aggregates match hash route in first-appearance order" {
+    const sql_parser = @import("../expr/sql_parser.zig");
+    const result_program = @import("../result_program.zig");
+    const streaming = @import("../writer/streaming.zig");
+    const encode = @import("../consumer/encode.zig");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 16 RGs x 256 rows = 4096 rows; 64 distinct keys (including NULL) with INT, DECIMAL(12,2), and DOUBLE columns.
+    // Group k=3 has all-NULL v, d, dec to exercise NULL sums/avgs/mins/maxes under HAVING.
+    const n: usize = 4096;
+    const k_vals = try a.alloc(i64, n);
+    const k_defs = try a.alloc(u32, n);
+    const v_vals = try a.alloc(i64, n);
+    const v_defs = try a.alloc(u32, n);
+    const dec_vals = try a.alloc(i128, n);
+    const dec_defs = try a.alloc(u32, n);
+    const d_vals = try a.alloc(f64, n);
+    const d_defs = try a.alloc(u32, n);
+    for (0..n) |i| {
+        const g: i64 = @intCast((i * 17) % 64);
+        k_vals[i] = g;
+        k_defs[i] = @intFromBool(g != 0);
+        const all_null_g = (g == 3);
+        v_vals[i] = @as(i64, @intCast((i * 31) % 200)) - 90;
+        v_defs[i] = @intFromBool(!all_null_g and (i % 7 != 0));
+        dec_vals[i] = @as(i128, @intCast((i * 23) % 5000)) - 2000;
+        dec_defs[i] = @intFromBool(!all_null_g and (i % 9 != 0));
+        d_vals[i] = @as(f64, @floatFromInt(@as(i64, @intCast((i * 13) % 400)) - 180)) * 0.25;
+        d_defs[i] = @intFromBool(!all_null_g and (i % 11 != 0));
+    }
+    var sink: streaming.MemorySink = .{ .arena = a };
+    const dec_spec: expr_ast.Dec = .{ .precision = 12, .scale = 2 };
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = k_vals, .def_levels = k_defs, .max_def = 1 } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = v_vals, .def_levels = v_defs, .max_def = 1 } } },
+        .{ .name = "dec", .parquet_type = dec_spec.physical(), .nullable = true, .dec = dec_spec, .col = .{ .i128 = .{ .values = dec_vals, .def_levels = dec_defs, .max_def = 1 } } },
+        .{ .name = "d", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = d_vals, .def_levels = d_defs, .max_def = 1 } } },
+    };
+    _ = try encode.writeAggregateRowsEncoded(a, sink.sink(), &cols, @intCast(n), 256, .SNAPPY, .{}, .{});
+    const inputs = [_]Input{.{ .name = "hidden.parquet", .bytes = sink.buffer.items }};
+
+    const queries = [_][]const u8{
+        // Several hidden aggregates (INT), no ORDER BY (checks first-appearance order).
+        "SELECT k FROM 'hidden.parquet' GROUP BY k HAVING sum(v) > 0 AND count(*) >= 50 AND min(v) > -95 AND max(v) < 120 AND avg(v) > -20",
+        // Hidden mixed with shown aggregates, no ORDER BY.
+        "SELECT k, count(*) AS c, min(v) AS mn FROM 'hidden.parquet' GROUP BY k HAVING sum(v) > 100 AND max(v) > 50",
+        // DECIMAL hidden sum & avg, no ORDER BY.
+        "SELECT k FROM 'hidden.parquet' GROUP BY k HAVING sum(dec) > 100.00 AND avg(dec) > 1.00",
+        // DOUBLE hidden sum & avg, including NULL sum group (k=3).
+        "SELECT k FROM 'hidden.parquet' GROUP BY k HAVING sum(d) IS NULL OR sum(d) > 10.0",
+        "SELECT k, count(d) AS cd FROM 'hidden.parquet' GROUP BY k HAVING sum(d) IS NOT NULL AND avg(d) < 5.0",
+        // HAVING keeping nothing and keeping everything.
+        "SELECT k FROM 'hidden.parquet' GROUP BY k HAVING sum(v) > 99999999",
+        "SELECT k FROM 'hidden.parquet' GROUP BY k HAVING count(*) >= 1",
+        // ORDER BY a hidden aggregate with LIMIT (ties broken by first-appearance order).
+        "SELECT k FROM 'hidden.parquet' GROUP BY k ORDER BY count(*) DESC LIMIT 10",
+        "SELECT k FROM 'hidden.parquet' GROUP BY k HAVING sum(v) > 0 ORDER BY sum(dec) DESC LIMIT 8",
+    };
+
+    const meta = try @import("../parquet/metadata.zig").open(a, sink.buffer.items);
+    const expr_parser = @import("../expr/parser.zig");
+    const scan_binding = @import("binding.zig");
+
+    for (queries) |sql| {
+        const pq = try sql_parser.parseSqlPlan(a, sql);
+        const syn = pq.syntax.?;
+        const cut_order = result_program.ResultProgram.cutOrder(pq.result_order);
+        const calls = try a.alloc(expr_agg.AggCall, syn.calls.len);
+        for (syn.calls, calls) |c, *o| o.* = try expr_parser.bindAggSyntax(a, c, &meta, null);
+        const key_items = try a.alloc(expr_ast.SelectItem, syn.keys.?.len);
+        const key_exprs = try a.alloc(expr_ast.Expr, syn.keys.?.len);
+        for (syn.keys.?, key_items, key_exprs) |k, *ki, *ke| {
+            ke.* = try expr_parser.bindSyntax(a, k.expr, &meta, null);
+            ki.* = .{ .expr = ke.*, .alias = k.alias };
+        }
+        var kn = try scan_binding.KeyNames.init(a, &meta, key_items);
+        kn.sql = true;
+        const bound_outputs = try scan_binding.bindGroupOutputs(a, &kn, calls, &meta, .{
+            .inputs = &inputs,
+            .aggregate = "",
+            .select_cols = pq.select_cols,
+            .result_order = cut_order,
+        });
+        const bound_agg: scan_types.BoundAggregate = .{ .calls = calls, .keys = key_exprs, .outputs = bound_outputs, .filter = null };
+        var j1_bytes: ?[]u8 = null;
+        for ([_]usize{ 1, 16 }) |j| {
+            var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer run_arena.deinit();
+            const ra = run_arena.allocator();
+            var want = try runMultiAggregate(testing.allocator, ra, .{
+                .inputs = &inputs,
+                .aggregate = "",
+                .bound_aggregate = &bound_agg,
+                .select_cols = pq.select_cols,
+                .result_order = cut_order,
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+                .direct_hash_fold = .off,
+            });
+            defer freeResult(want);
+            const prog_w: result_program.ResultProgram = .{
+                .order = pq.result_order,
+                .visible = want.visible_cols,
+                .select = pq.select_cols,
+                .calls = want.state.agg_calls,
+                .sources = want.state.agg_sources,
+                .workers = j,
+            };
+            try prog_w.finish(testing.allocator, &want.output, &want.state.group_col_types);
+
+            var got = try runMultiAggregate(testing.allocator, ra, .{
+                .inputs = &inputs,
+                .aggregate = "",
+                .bound_aggregate = &bound_agg,
+                .select_cols = pq.select_cols,
+                .result_order = cut_order,
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+                .direct_hash_fold = .force,
+            });
+            defer freeResult(got);
+            try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+            const prog_g: result_program.ResultProgram = .{
+                .order = pq.result_order,
+                .visible = got.visible_cols,
+                .select = pq.select_cols,
+                .calls = got.state.agg_calls,
+                .sources = got.state.agg_sources,
+                .workers = j,
+            };
+            try prog_g.finish(testing.allocator, &got.output, &got.state.group_col_types);
+
+            const want_bytes = try formatGroupAnswerBytes(ra, want);
+            const got_bytes = try formatGroupAnswerBytes(ra, got);
+            try testing.expectEqualStrings(want_bytes, got_bytes);
+            try testing.expectEqual(want.output.group_cols.?.len, got.output.group_cols.?.len);
+            if (j1_bytes) |prev| {
+                try testing.expectEqualStrings(prev, got_bytes);
+            } else {
+                j1_bytes = try a.dupe(u8, got_bytes);
+            }
+        }
+    }
+}

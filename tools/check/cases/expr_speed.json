@@ -51,6 +51,90 @@
       "axes": [{"jobs": 1}, {"jobs": 16}],
       "cli": ["query", "--query", "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}' WHERE id < 100", "-o", "{out}"],
       "oracle": {"compare": "ordered", "sql": "SELECT sum(CAST(big_ov AS BIGINT) * big_ov) AS s FROM '{path}' WHERE id < 100"}
+    },
+    {
+      "id": "expr_speed:filter:coded-cast-mul",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE CAST(rw AS BIGINT) * rh > 1000000", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE CAST(rw AS BIGINT) * rh > 1000000", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:dict-mod",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE big % 10 = 3", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE big % 10 = 3", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:nulls-and-literal-left",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 100000 < CAST(rw_n AS BIGINT) * rh_n", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE 100000 < CAST(rw_n AS BIGINT) * rh_n", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:u32-and-f64-mixed",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE CAST(u32 AS BIGINT) + rh > 2147483648 OR CAST(rw AS DOUBLE) * 0.5 > 500.0", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE CAST(u32 AS BIGINT) + rh > 2147483648 OR CAST(rw AS DOUBLE) * 0.5 > 500.0", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:nan-and-neg0",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS eq_nan, sum(CASE WHEN (dbl + 0.0) > 1e308 THEN 1 ELSE 0 END) AS gt_big, sum(CASE WHEN (neg0 + 0.0) = 0.0 THEN 1 ELSE 0 END) AS z_eq FROM '{path}' WHERE (dbl + 0.0) = dbl", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS eq_nan, sum(CASE WHEN (dbl + 0.0) > 1e308 THEN 1 ELSE 0 END) AS gt_big, sum(CASE WHEN (neg0 + 0.0) = 0.0 THEN 1 ELSE 0 END) AS z_eq FROM '{path}' WHERE (dbl + 0.0) = dbl", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-div0-and",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE div_b <> 0 AND id // div_b > 2 AND id / div_b > 2", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE div_b <> 0 AND id // div_b > 2 AND id / div_b > 2", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-overflow-and",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-under-or",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE (div_b <> 0 AND id // div_b > 2) OR (id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5)", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{path}' WHERE (div_b <> 0 AND id // div_b > 2) OR (id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5)", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:removed-row-in-filter-and-case",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) FILTER (WHERE div_b <> 0 AND id // div_b > 2) AS c1, count(*) FILTER (WHERE id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5) AS c2, sum(CASE WHEN id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5 THEN 1 ELSE 0 END) AS c3 FROM '{path}'", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN div_b <> 0 AND id // div_b > 2 THEN 1 ELSE 0 END) AS c1, sum(CASE WHEN id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5 THEN 1 ELSE 0 END) AS c2, sum(CASE WHEN id < 100 AND CAST(big_ov AS BIGINT) * big_ov > 5 THEN 1 ELSE 0 END) AS c3 FROM '{path}'", "took": ["float_plan_filter"]}
+    },
+    {
+      "id": "expr_speed:filter:real-overflow-raises",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE CAST(big_ov AS BIGINT) * big_ov > 5", "--summary=json"],
+      "refuse": {"error": "IntegerOverflowMul", "exit": 1}
+    },
+    {
+      "id": "expr_speed:filter:real-div0-raises",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE id // div_b > 2", "--summary=json"],
+      "refuse": {"error": "DivisionByZero", "exit": 1}
+    },
+    {
+      "id": "expr_speed:filter:decimal-and-u64-exact",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'"}
     }
   ]
 }

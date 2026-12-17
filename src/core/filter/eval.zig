@@ -960,8 +960,13 @@ fn withRowExact(filter: ast.Filter, batch: *const Batch, column_lookup: []const 
 fn evalExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
     if (try compareColumns(x, batch, sel, column_lookup, arena)) return;
     if (plan_facts.singleCompareCol(x)) |ci| {
-        if (try evalDictExpr(ci, x, evalExprCompareRows, batch, sel, column_lookup, arena)) return;
+        if (try evalDictExpr(ci, x, evalExprCompareNoDict, batch, sel, column_lookup, arena)) return;
     }
+    return evalExprCompareNoDict(x, batch, sel, column_lookup, arena);
+}
+
+fn evalExprCompareNoDict(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (try evalFloatPlanCompare(x, batch, sel, column_lookup, arena)) return;
     return evalExprCompareRows(x, batch, sel, column_lookup, arena);
 }
 
@@ -1120,6 +1125,127 @@ fn evalDictExpr(
     if (!null_match) applyCodeMatch(codes, match, ni.def_levels, ni.max_def, sel) else if (ni.def_levels) |dl| {
         var it = sel.iterator();
         while (it.next()) |r| if (dl[r] == ni.max_def and match[codes[r]] == 0) sel.set(r, false);
+    }
+    return true;
+}
+
+inline fn laneVal(comptime T: type, col: Batch.Column, row: usize) T {
+    if (T == i64) return col.i64.values[row];
+    return if (col == .f64) col.f64.values[row] else @floatFromInt(col.i64.values[row]);
+}
+
+fn applyCompareMask(comptime T: type, op: ast.Operator, lc: Batch.Column, rc: ?Batch.Column, r_lit: ?T, mask: []u64, n: usize) void {
+    const ln = lc.nullInfo();
+    const rn = if (rc) |c| c.nullInfo() else null;
+    const has_nulls = ln.def_levels != null or (rn != null and rn.?.def_levels != null);
+    switch (op) {
+        inline else => |o| for (mask, 0..) |*w, wi| {
+            const orig = w.*;
+            if (orig == 0) continue;
+            const row0 = wi * 64;
+            const lim = @min(64, n - row0);
+            var keep: u64 = 0;
+            if (!has_nulls and orig == std.math.maxInt(u64) and lim == 64) {
+                for (0..64) |b| {
+                    const row = row0 + b;
+                    if (ast.applyOp(T, laneVal(T, lc, row), o, r_lit orelse laneVal(T, rc.?, row))) keep |= @as(u64, 1) << @intCast(b);
+                }
+            } else {
+                var bits = orig;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const b: u6 = @intCast(@ctz(bits));
+                    const row = row0 + b;
+                    if (row >= n) break;
+                    if (has_nulls and (rowIsNull(ln.def_levels, ln.max_def, row) or
+                        (rn != null and rowIsNull(rn.?.def_levels, rn.?.max_def, row)))) continue;
+                    if (ast.applyOp(T, laneVal(T, lc, row), o, r_lit orelse laneVal(T, rc.?, row))) keep |= @as(u64, 1) << b;
+                }
+            }
+            w.* = orig & keep;
+        },
+    }
+}
+
+/// Evaluate numeric `x.left op x.right` in L2-sized windows through `FloatPlan`, avoiding full-row-group
+/// allocations. Any faulting window is redone on `evalExprCompareRows` over that window's active rows only.
+fn evalFloatPlanCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!bool {
+    if (batch.num_rows == 0 or sel.count() == 0) return true;
+    if (sel.len != batch.num_rows) return false;
+    const ls = Side.of(x.left.*);
+    const rs = Side.of(x.right.*);
+    if (ls.unsigned or rs.unsigned) return false;
+    const lane = expr_ast.Type.promote(ls.lane, rs.lane) orelse return false;
+    if (lane != .i64 and lane != .f64) return false;
+    if (lane == .f64 and (ls.lane != .f64 or ls.float32) and (rs.lane != .f64 or rs.float32)) return false;
+
+    const swap = x.left.* == .literal and x.right.* != .literal;
+    const l_expr = if (swap) x.right else x.left;
+    const r_expr = if (swap) x.left else x.right;
+    const op: ast.Operator = if (!swap) x.op else switch (x.op) {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        else => x.op,
+    };
+
+    var planning = std.heap.ArenaAllocator.init(arena);
+    defer planning.deinit();
+    const pa = planning.allocator();
+    var plan: expr_eval.FloatPlan = .{};
+    const l_root = (try plan.add(pa, batch, column_lookup, l_expr)) orelse return false;
+    const r_lit_i64: ?i64 = if (lane == .i64 and r_expr.* == .literal and r_expr.literal == .i64) r_expr.literal.i64 else null;
+    const r_lit_f64: ?f64 = if (lane == .f64 and r_expr.* == .literal) switch (r_expr.literal) {
+        .f64 => |v| v,
+        .i64 => |v| @floatFromInt(v),
+        .dec => |v| v.f,
+        else => null,
+    } else null;
+    const r_root: ?usize = if (r_lit_i64 != null or r_lit_f64 != null) null else (try plan.add(pa, batch, column_lookup, r_expr)) orelse return false;
+
+    const fixed = (plan.nodes.items.len + batch.cols.len) * @sizeOf(Batch.Column);
+    const batch_rows = expr_eval.floatBatchRows(plan.liveBytesPerRow(), fixed, batch.expr_batch_rows);
+    if (batch_rows == 0) return false;
+    path_registry.note(.float_plan_filter);
+
+    const win_cols = try pa.alloc(Batch.Column, batch.cols.len);
+    var scratch = std.heap.ArenaAllocator.init(arena);
+    defer scratch.deinit();
+    var off: usize = 0;
+    while (off < batch.num_rows) {
+        _ = scratch.reset(.retain_capacity);
+        const n = @min(batch_rows, batch.num_rows - off);
+        const base_w = off / 64;
+        const words = (n + 63) / 64;
+        const win_mask = sel.mask[base_w..][0..words];
+        if (for (win_mask) |m| {
+            if (m != 0) break false;
+        } else true) {
+            off += n;
+            continue;
+        }
+        const win_sel = sel.alignedWindow(off, n) catch unreachable;
+        for (batch.cols, win_cols) |col, *out| out.* = try col.sliceRows(off, n);
+        const win: Batch = .{ .cols = win_cols, .num_rows = n, .sel = &win_sel };
+        const vals = switch (try plan.evaluateWindow(scratch.allocator(), &win, column_lookup, null)) {
+            .cols => |v| v,
+            .fault => {
+                var row_sel = try selection.SelectionVector.init(arena, sel.len);
+                row_sel.clearAll();
+                @memcpy(row_sel.mask[base_w..][0..words], win_mask);
+                try evalExprCompareRows(x, batch, &row_sel, column_lookup, arena);
+                @memcpy(win_mask, row_sel.mask[base_w..][0..words]);
+                off += n;
+                continue;
+            },
+        };
+        const lc = vals[l_root];
+        const rc = if (r_root) |ri| vals[ri] else null;
+        if (lane == .i64)
+            applyCompareMask(i64, op, lc, rc, r_lit_i64, win_mask, n)
+        else
+            applyCompareMask(f64, op, lc, rc, r_lit_f64, win_mask, n);
+        off += n;
     }
     return true;
 }
@@ -2665,4 +2791,83 @@ test "a per-entry WHERE leaves to the row path a dictionary larger than the rows
         try evalExprCompareRows(f.expr, &batch, &want, &.{0}, a);
         try std.testing.expectEqualSlices(u64, want.mask, sel.mask);
     }
+}
+
+test "FloatPlan filter predicates: removed-row faults, real overflow, NaN/-0.0, NULLs, and path mark" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Removed rows must never raise (division by zero & mul overflow only in deselected rows),
+    // while a kept overflowing row still raises IntegerOverflowMul.
+    var a_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    var b_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    var div_e: expr_ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &a_ref, .right = &b_ref, .result_type = .i64, .depth = 2 } };
+    var lit2: expr_ast.Expr = .{ .literal = .{ .i64 = 2 } };
+    const f_div: ast.Filter = .{ .expr = .{ .op = .Gt, .left = &div_e, .right = &lit2 } };
+
+    const a_vals = [_]i64{ 10, 99, 20, 4 };
+    const b_vals = [_]i64{ 2, 0, 5, 2 };
+    const div_cols = [_]Batch.Column{
+        .{ .i64 = .{ .values = &a_vals } },
+        .{ .i64 = .{ .values = &b_vals } },
+    };
+    const div_batch: Batch = .{ .cols = &div_cols, .num_rows = 4 };
+    var sel = try selection.SelectionVector.init(a, 4);
+    sel.set(1, false); // earlier predicate `b <> 0` removed row 1
+    _ = path_registry.drain();
+    try evaluate(f_div, &div_batch, &sel, &.{ 0, 1 }, a);
+    try std.testing.expect(path_registry.drain().has(.float_plan_filter));
+    try std.testing.expectEqual(@as(usize, 2), sel.count());
+    try std.testing.expect(sel.isActive(0) and sel.isActive(2));
+
+    // Overflow in deselected row is ignored; overflow in kept row raises IntegerOverflowMul.
+    var mul_e: expr_ast.Expr = .{ .binop = .{ .op = .mul, .left = &a_ref, .right = &a_ref, .result_type = .i64, .depth = 2 } };
+    var lit5: expr_ast.Expr = .{ .literal = .{ .i64 = 5 } };
+    const f_mul: ast.Filter = .{ .expr = .{ .op = .Gt, .left = &mul_e, .right = &lit5 } };
+    const ov_vals = [_]i64{ 3, 4_000_000_000, 2, 4_000_000_000 };
+    const ov_cols = [_]Batch.Column{.{ .i64 = .{ .values = &ov_vals } }};
+    const ov_batch: Batch = .{ .cols = &ov_cols, .num_rows = 4 };
+    var sel_ok = try selection.SelectionVector.init(a, 4);
+    sel_ok.set(1, false);
+    sel_ok.set(3, false);
+    try evaluate(f_mul, &ov_batch, &sel_ok, &.{0}, a);
+    try std.testing.expectEqual(@as(usize, 1), sel_ok.count());
+    try std.testing.expect(sel_ok.isActive(0));
+
+    var sel_bad = try selection.SelectionVector.init(a, 4);
+    try std.testing.expectError(error.IntegerOverflowMul, evaluate(f_mul, &ov_batch, &sel_bad, &.{0}, a));
+
+    // 2. NaN == NaN, NaN > +Inf, -0.0 == 0.0, NULLs, and literal-on-left.
+    var d_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var lit0: expr_ast.Expr = .{ .literal = .{ .f64 = 0.0 } };
+    var add0: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &d_ref, .right = &lit0, .result_type = .f64, .depth = 2 } };
+    const d_vals = [_]f64{ std.math.nan(f64), std.math.inf(f64), -0.0, 0.0 };
+    const d_defs = [_]u32{ 1, 1, 1, 0 };
+    const d_cols = [_]Batch.Column{.{ .f64 = .{ .values = &d_vals, .def_levels = &d_defs, .max_def = 1, .has_nulls = true } }};
+    const d_batch: Batch = .{ .cols = &d_cols, .num_rows = 4 };
+
+    // (d + 0.0) = d keeps NaN, +Inf, -0.0; drops NULL (row 3).
+    const f_eq: ast.Filter = .{ .expr = .{ .op = .Eq, .left = &add0, .right = &d_ref } };
+    var sel_eq = try selection.SelectionVector.init(a, 4);
+    _ = path_registry.drain();
+    try evaluate(f_eq, &d_batch, &sel_eq, &.{0}, a);
+    try std.testing.expect(path_registry.drain().has(.float_plan_filter));
+    try std.testing.expectEqual(@as(usize, 3), sel_eq.count());
+    try std.testing.expect(!sel_eq.isActive(3));
+
+    // +Inf < (d + 0.0): literal on left; keeps NaN (row 0) only!
+    var lit_inf: expr_ast.Expr = .{ .literal = .{ .f64 = std.math.inf(f64) } };
+    const f_lt: ast.Filter = .{ .expr = .{ .op = .Lt, .left = &lit_inf, .right = &add0 } };
+    var sel_lt = try selection.SelectionVector.init(a, 4);
+    try evaluate(f_lt, &d_batch, &sel_lt, &.{0}, a);
+    try std.testing.expectEqual(@as(usize, 1), sel_lt.count());
+    try std.testing.expect(sel_lt.isActive(0));
+
+    // (d + 0.0) = 0.0 keeps -0.0 (row 2), drops NULL (row 3).
+    const f_z: ast.Filter = .{ .expr = .{ .op = .Eq, .left = &add0, .right = &lit0 } };
+    var sel_z = try selection.SelectionVector.init(a, 4);
+    try evaluate(f_z, &d_batch, &sel_z, &.{0}, a);
+    try std.testing.expectEqual(@as(usize, 1), sel_z.count());
+    try std.testing.expect(sel_z.isActive(2));
 }

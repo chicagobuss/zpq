@@ -149,7 +149,7 @@ pub fn reducedMark(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     return name.items;
 }
 
-fn stripQuotes(s: []const u8) []const u8 {
+pub fn stripQuotes(s: []const u8) []const u8 {
     if (s.len >= 2 and (s[0] == '\'' or s[0] == '"') and s[s.len - 1] == s[0]) return s[1 .. s.len - 1];
     return s;
 }
@@ -170,20 +170,29 @@ pub fn parse(sql: [:0]const u8) Error!Parsed {
     return parseAdmit(sql, null);
 }
 
-/// `admit` is given for the text a user wrote and not for a piece the binder unparsed.
-fn parseAdmit(sql: [:0]const u8, admit: ?sql_parser.Admit) Error!Parsed {
+/// Parse a single SELECT with optional `admit` and alias unquoting, leaving NOTs in place; `null` when not one SELECT.
+pub fn parseRaw(sql: [:0]const u8, admit: ?sql_parser.Admit) Error!?Parsed {
     const arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
-    errdefer c.arena_destroy(arena);
+    var ok = false;
+    defer if (!ok) c.arena_destroy(arena);
     var msg: [*c]const u8 = null;
     const stmts = try sql_parser.parseAll(sql.ptr, arena, &msg, admit);
-    if (stmts == null or stmts.*.count != 1) return error.SqlParseError;
-    const root = stmts.*.items[0] orelse return error.SqlParseError;
-    if (root.*.kind != c.LP_STMT_SELECT) return error.SqlParseError;
+    if (stmts == null or stmts.*.count != 1) return null;
+    const root = stmts.*.items[0] orelse return null;
+    if (root.*.kind != c.LP_STMT_SELECT) return null;
+    try unquoteAliases(root, arena);
+    ok = true;
+    return .{ .arena = arena, .root = root };
+}
+
+/// `admit` is given for the text a user wrote and not for a piece the binder unparsed.
+fn parseAdmit(sql: [:0]const u8, admit: ?sql_parser.Admit) Error!Parsed {
+    const p = (try parseRaw(sql, admit)) orelse return error.SqlParseError;
+    errdefer p.deinit();
     // The plan's pieces are unparsed and read back (`toSql`): with NOT only above leaves they mean what was written,
     // as the single-table parser's do, however the planner regroups the conditions (`hoistOrs`).
-    @import("sql_parser.zig").pushNotsDown(root, arena) catch return error.OutOfMemory;
-    try unquoteAliases(root, arena);
-    return .{ .arena = arena, .root = root };
+    @import("sql_parser.zig").pushNotsDown(p.root, p.arena) catch return error.OutOfMemory;
+    return p;
 }
 
 /// Every alias as the name it spells. The grammar keeps a quoted alias in its quotes (`AS "dup"` is held as `"dup"`),

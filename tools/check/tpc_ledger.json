@@ -240,9 +240,9 @@
       "n": 21,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditio",
-      "j16": "refused:subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditio",
-      "mem": "refused:subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditio"
+      "j1": "refused:subqueries are not supported yet sql: subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_co",
+      "j16": "refused:subqueries are not supported yet sql: subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_co",
+      "mem": "refused:subqueries are not supported yet sql: subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_co"
     },
     {
       "suite": "h",
@@ -921,10 +921,18 @@
       "suite": "ds",
       "n": 47,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:unexpected character in expression",
-      "j16": "refused:unexpected character in expression",
-      "mem": "refused:unexpected character in expression",
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
       "order": "refused:StarWithItemsNotSupported"
     },
     {
@@ -1081,10 +1089,18 @@
       "suite": "ds",
       "n": 57,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:unexpected character in expression",
-      "j16": "refused:unexpected character in expression",
-      "mem": "refused:unexpected character in expression",
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
       "order": "refused:StarWithItemsNotSupported"
     },
     {
@@ -1488,10 +1504,18 @@
       "suite": "ds",
       "n": 89,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:unexpected character in expression",
-      "j16": "refused:unexpected character in expression",
-      "mem": "refused:unexpected character in expression",
+      "accept": [
+        {
+          "column": "avg_monthly_sales",
+          "duck": "DOUBLE",
+          "written": "DECIMAL(38,2)",
+          "why": "DuckDB averages a DECIMAL as DOUBLE; zpq writes that DECIMAL"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
       "order": "refused:StarWithItemsNotSupported"
     },
     {

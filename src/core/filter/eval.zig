@@ -595,6 +595,7 @@ pub fn evaluate(
         .expr => |x| try evalExprCompare(x, batch, sel, column_lookup, arena),
         .expr_like => |m| try evalExprLike(m, batch, sel, column_lookup, arena),
         .expr_in => |e| try evalExprIn(e, batch, sel, column_lookup, arena),
+        .expr_null_check => |m| try evalExprNullCheck(m, batch, sel, column_lookup, arena),
         .int32 => |leaf| {
             const col_pos = column_lookup[leaf.col_idx] orelse return error.BadColumn;
             const col = batch.cols[col_pos];
@@ -968,6 +969,25 @@ fn evalExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.Sele
 fn evalExprCompareNoDict(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
     if (try evalFloatPlanCompare(x, batch, sel, column_lookup, arena)) return;
     return evalExprCompareRows(x, batch, sel, column_lookup, arena);
+}
+
+fn evalExprNullCheck(m: ast.ExprNullCheck, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (plan_facts.singleColRef(m.expr.*)) |ref| {
+        if (try evalDictExpr(ref.col_idx, m, evalExprNullCheckRows, batch, sel, column_lookup, arena)) return;
+    }
+    return evalExprNullCheckRows(m, batch, sel, column_lookup, arena);
+}
+
+fn evalExprNullCheckRows(m: ast.ExprNullCheck, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (sel.count() == 0) return;
+    const exact = try withRowExact(.{ .expr_null_check = m }, batch, column_lookup, arena);
+    const wanted = exact.restrictedTo(sel);
+    const vals = try expr_eval.evalGroupKeyExpr(arena, &wanted, column_lookup, m.expr.*);
+    var it = sel.iterator();
+    while (it.next()) |row| {
+        const is_null = valueAt(vals, row) == null;
+        if (is_null == m.is_not) sel.set(row, false);
+    }
 }
 
 fn evalExprLike(m: ast.ExprLike, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
@@ -1461,7 +1481,7 @@ fn leafColumn(f: ast.Filter) ?usize {
         .boolean => |l| l.col_idx,
         .like => |l| l.col_idx,
         // A lookup reads its key's codes or values itself (dictionary-direct).
-        .null_check, .and_filter, .or_filter, .lookup, .expr, .expr_like, .expr_in => null,
+        .null_check, .and_filter, .or_filter, .lookup, .expr, .expr_like, .expr_in, .expr_null_check => null,
     };
 }
 

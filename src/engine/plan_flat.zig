@@ -58,6 +58,7 @@ const Tag = enum {
     xcmp,
     xlike,
     xin,
+    xnull,
     /// `TRUE` / `FALSE`, and the NULL literal, as expressions (`bool` and `null` are predicates).
     lbool,
     lnull,
@@ -83,7 +84,7 @@ fn slotCount(s: Src) usize {
             .not_ => 1,
             .comparison, .null_check, .like, .in_list, .between, .boolean => 0,
             .expr_compare => 2,
-            .expr_like => 1,
+            .expr_like, .expr_null_check => 1,
             .expr_in => |x| 1 + x.values.len,
         },
     };
@@ -109,6 +110,7 @@ fn slotAt(s: Src, i: usize) ?Src {
             .not_ => |c| return .{ .pred = c },
             .expr_compare => |x| return .{ .expr = if (i == 0) x.left else x.right },
             .expr_like => |x| return .{ .expr = x.expr },
+            .expr_null_check => |x| return .{ .expr = x.expr },
             .expr_in => |x| return .{ .expr = if (i == 0) x.expr else &x.values[i - 1] },
             .comparison, .null_check, .like, .in_list, .between, .boolean => unreachable,
         },
@@ -141,7 +143,7 @@ fn wrapOf(s: Src, slot: usize) u32 {
             .number, .string, .column, .bool_, .null_ => unreachable,
         },
         .pred => |p| switch (p.*) {
-            .and_, .or_, .expr_compare, .expr_like => 2,
+            .and_, .or_, .expr_compare, .expr_like, .expr_null_check => 2,
             .expr_in => if (slot == 0) 2 else 3,
             .not_ => 1,
             .comparison, .null_check, .like, .in_list, .between, .boolean => unreachable,
@@ -159,7 +161,7 @@ fn floorOf(s: Src) u32 {
         },
         .pred => |p| switch (p.*) {
             .not_, .boolean => 1,
-            .and_, .or_, .expr_compare, .null_check => 2,
+            .and_, .or_, .expr_compare, .null_check, .expr_null_check => 2,
             .like => |l| if (l.pattern == .flag) @as(u32, 2) else 3,
             .expr_like => |l| if (l.pattern == .flag) @as(u32, 2) else 3,
             .expr_in => 3,
@@ -539,6 +541,11 @@ pub const Flat = struct {
                     try jw.endArray();
                     try jw.write(x.negate);
                 },
+                .expr_null_check => |x| {
+                    try jw.write("xnull");
+                    try writeId(jw, kids[0]);
+                    try jw.write(x.is_not);
+                },
             },
         }
         try jw.endArray();
@@ -839,6 +846,10 @@ const Decoder = struct {
                 const negate = try flag(try c.next());
                 break :blk .{ .pred = .{ .expr_in = .{ .expr = expr_, .values = values, .negate = negate } } };
             },
+            .xnull => blk: {
+                const expr_ = try d.expr(try c.next(), at);
+                break :blk .{ .pred = .{ .expr_null_check = .{ .expr = expr_, .is_not = try flag(try c.next()) } } };
+            },
         };
         if (c.i != c.fields.len) return invalid();
         return slot;
@@ -1005,6 +1016,7 @@ test "plan_flat: every node kind survives a round trip, roots in order" {
             .{ .expr_compare = .{ .left = &sum, .op = .Lt, .right = &case } },
             .{ .expr_like = .{ .expr = &text, .pattern = .{ .sql_string = "'%news%'" }, .negate = false, .fold = true } },
             .{ .expr_in = .{ .expr = &sum, .values = &.{ one, s, .null_ }, .negate = true } },
+            .{ .expr_null_check = .{ .expr = &case, .is_not = true } },
         } },
         .{ .or_ = &.{} },
     } };

@@ -63,6 +63,8 @@ pub const Tag = enum(u8) {
     pred_expr_like,
     /// `expr IN (literals)` (`a`); `aux` names its prepared probe by identity.
     pred_expr_in,
+    /// `expr IS [NOT] NULL` (`a`); `aux` holds `is_not`.
+    pred_expr_null,
 };
 
 /// One node: no pointers, so nothing in it can be followed. `a` and `b` are the operands of a binary node, the
@@ -125,6 +127,7 @@ pub const Attr = union(enum) {
     cmp: filter_ast.Operator,
     expr_like: ExprLikeAttr,
     expr_in: ExprInAttr,
+    expr_null: bool,
 };
 
 /// An integer interval of a tree of INT32/INT64/BOOLEAN columns and integer literals, `+ - *` only, that fits i64
@@ -247,7 +250,7 @@ pub const Program = struct {
                     try stack.append(gpa, n.b);
                     try stack.append(gpa, n.a);
                 },
-                .pred_expr_like, .pred_expr_in => try stack.append(gpa, n.a),
+                .pred_expr_like, .pred_expr_in, .pred_expr_null => try stack.append(gpa, n.a),
                 .call, .case, .pred_and, .pred_or => {
                     var i = n.b;
                     while (i > 0) {
@@ -352,7 +355,7 @@ pub fn forEachLeafColumn(
     const R = @typeInfo(@TypeOf(cb)).@"fn".return_type.?;
     const failable = @typeInfo(R) == .error_union;
     switch (leaf) {
-        .and_filter, .or_filter, .expr, .expr_like, .expr_in => unreachable,
+        .and_filter, .or_filter, .expr, .expr_like, .expr_in, .expr_null_check => unreachable,
         .lookup => |l| {
             if (failable) try cb(ctx, l.col_idx) else cb(ctx, l.col_idx);
             for (l.more) |ci| if (failable) try cb(ctx, ci) else cb(ctx, ci);
@@ -433,13 +436,14 @@ fn attrEql(a: Attr, b: Attr) bool {
         .expr_like => |m| m.kind == b.expr_like.kind and m.negate == b.expr_like.negate and
             m.fold == b.expr_like.fold and std.mem.eql(u8, m.operand, b.expr_like.operand),
         .expr_in => |e| e.ptr == b.expr_in.ptr,
+        .expr_null => |is_not| is_not == b.expr_null,
     };
 }
 
 fn hashLeaf(h: *std.hash.Wyhash, f: filter_ast.Filter) void {
     h.update(std.mem.asBytes(&@as(u8, @backingInt(std.meta.activeTag(f)))));
     switch (f) {
-        .and_filter, .or_filter, .expr, .expr_like, .expr_in => unreachable,
+        .and_filter, .or_filter, .expr, .expr_like, .expr_in, .expr_null_check => unreachable,
         .lookup => |l| h.update(std.mem.asBytes(&l.col_idx)),
         .string => |l| {
             h.update(std.mem.asBytes(&l.col_idx));
@@ -501,6 +505,7 @@ fn hashAttr(h: *std.hash.Wyhash, a: Attr) void {
             h.update(m.operand);
         },
         .expr_in => |e| h.update(std.mem.asBytes(&e.ptr)),
+        .expr_null => |is_not| h.update(std.mem.asBytes(&@as(u8, @intFromBool(is_not)))),
     }
 }
 
@@ -1178,7 +1183,7 @@ pub const Builder = struct {
                     (lk == .f64 or rk == .f64 or (lk != .dec and rk != .dec));
                 p.cols = try self.unionOf(&.{ c.a, c.b });
             },
-            .expr_like, .expr_in => {
+            .expr_like, .expr_in, .expr_null => {
                 p.cannot_fail = self.P(c.a).cannot_fail;
                 p.cols = self.P(c.a).cols;
             },
@@ -1548,6 +1553,24 @@ pub const Builder = struct {
                         .ctx = f.ctx,
                         .a = a,
                         .attr = .{ .expr_in = .{ .ptr = @intFromPtr(e) } },
+                    });
+                    try self.visitFilter(fl, idx);
+                    try self.finishN(1, idx);
+                },
+            },
+            .expr_null_check => |m| switch (f.step) {
+                0 => {
+                    self.frames.items[top].step = 1;
+                    try self.pushChild(f, .{ .expr = m.expr }, f.ctx);
+                },
+                else => {
+                    const a = self.results.items[self.results.items.len - 1];
+                    const idx = try self.intern(.{
+                        .tag = .pred_expr_null,
+                        .kind = .pred,
+                        .ctx = f.ctx,
+                        .a = a,
+                        .attr = .{ .expr_null = m.is_not },
                     });
                     try self.visitFilter(fl, idx);
                     try self.finishN(1, idx);
@@ -2046,7 +2069,7 @@ fn stop(err: Error, charged: *const memory.Charged, b: *const Builder) AttachErr
 /// asks no plan-time question of any program.
 fn filterHasExpression(f: *const filter_ast.Filter) bool {
     return switch (f.*) {
-        .expr, .expr_like, .expr_in => true,
+        .expr, .expr_like, .expr_in, .expr_null_check => true,
         .and_filter, .or_filter => |c| for (c.children) |*child| {
             if (filterHasExpression(child)) break true;
         } else false,

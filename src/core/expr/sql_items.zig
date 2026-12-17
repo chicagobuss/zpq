@@ -10,6 +10,8 @@ const c = @import("liteparser_c");
 const sql = @import("sql_parser.zig");
 const setops = @import("sql_setops.zig");
 const grouping = @import("sql_grouping.zig");
+const unnest = @import("sql_unnest.zig");
+const expr_parser = @import("parser.zig");
 
 /// The inner query's names. A query that holds the prefix itself is not rewritten.
 const prefix = "__zpq_";
@@ -81,6 +83,7 @@ const State = struct {
     /// The grouping keys as expressions, and each one's inner column once something reads it.
     terms: []const *c.LpNode = &.{},
     term_names: []?[]const u8 = &.{},
+    having_items: ?[]const Item = null,
     aggregates: std.ArrayList(struct { text: []const u8, name: []const u8 }) = .empty,
     replaced: bool = false,
     failed: ?anyerror = null,
@@ -111,6 +114,17 @@ const State = struct {
             try s.replace(node, s.term_names[g].?);
             return 1;
         }
+        if (s.having_items) |items| if (sql.mayBeAlias(node)) if (node.u.column_ref.column) |raw_col| {
+            const name = sql.stripQuotes(std.mem.span(raw_col));
+            for (items) |item| if (item.alias != null and std.ascii.eqlIgnoreCase(item.alias.?, name)) {
+                if (item.inner) |col| {
+                    try s.replace(node, col);
+                    node.u.column_ref.quoted = c.LP_QUOTED_COLUMN;
+                    return 1;
+                }
+                break;
+            };
+        };
         if (node.kind != c.LP_EXPR_FUNCTION or node.u.function.over != null) return 0;
         if (!sql.isAggregateCall(node) and !isGrouping(node)) return 0;
         const text = try s.spell(node);
@@ -201,45 +215,103 @@ fn isCondition(node: *const c.LpNode) bool {
 }
 
 /// The first column under `root` that is none of the inner query's.
-fn leftover(root: *c.LpNode) !?*c.LpNode {
+fn leftover(root: *c.LpNode, inner_items: ?[]const Item) !?*c.LpNode {
     const Find = struct {
+        items: ?[]const Item,
         hit: ?*c.LpNode = null,
         fn enter(v: [*c]c.LpVisitor, node: [*c]c.LpNode) callconv(.c) c_int {
             if (node.*.kind != c.LP_EXPR_COLUMN_REF) return 0;
             const column = node.*.u.column_ref.column orelse return 0;
-            if (std.mem.startsWith(u8, std.mem.span(column), prefix)) return 0;
+            const col = sql.stripQuotes(std.mem.span(column));
+            if (std.mem.startsWith(u8, col, prefix)) return 0;
             const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            if (node.*.u.column_ref.table == null) if (self.items) |items| {
+                for (items) |item| if (item.inner) |ic| if (std.ascii.eqlIgnoreCase(ic, col)) return 0;
+            };
             self.hit = node;
             return 2;
         }
     };
-    var find: Find = .{};
+    var find: Find = .{ .items = inner_items };
     var visitor: c.LpVisitor = .{ .user_data = &find, .enter = Find.enter, .leave = null };
     if (c.lp_ast_walk(root, &visitor) != 0) return error.OutOfMemory;
     return find.hit;
 }
 
-/// Whether HAVING computes from a key (`a * 2 > 4`, `upper(s) = 'AB'`), which it can only where keys are columns.
-fn computesFromKeys(s: *State, node: *c.LpNode, depth: u32) !bool {
-    if (depth > 64 or try s.term(node) != null) return false;
+/// Whether a HAVING expression reads a group result (key, aggregate, or SELECT column), as opposed to a bare literal.
+fn havingReadsResult(node: *const c.LpNode) !bool {
     const info = try sql.analyzeExpr(node);
-    if (!info.has_bare_col) return false;
-    switch (node.kind) {
-        c.LP_EXPR_COLUMN_REF => return false,
-        c.LP_EXPR_FUNCTION, c.LP_EXPR_CASE, c.LP_EXPR_CAST => return true,
-        c.LP_EXPR_BINARY_OP => {
+    return info.has_agg or info.has_bare_col;
+}
+
+/// Whether one HAVING operand is outside what `HavingBuilder` + `PostBuilder` evaluate natively (e.g. `lower(s)`,
+/// `sum(id) % 7`, `CASE WHEN sum(id) ...`, `sum(id) + g`, or `alias % 7`), so HAVING should move to the outer WHERE.
+fn havingOperandNeedsOuter(s: *State, items: []const Item, node: *c.LpNode) !bool {
+    const info = try sql.analyzeExpr(node);
+    if (!info.has_agg and !info.has_bare_col) return false;
+    if (try s.term(node) != null) return false;
+    if (sql.isAggregateCall(node) and node.u.function.over == null) return false;
+    if (named(items, node)) |item| return item.inner == null;
+    if (info.has_agg and !info.has_bare_col and sql.aggregatesOnly(s.arena, s.lp, node)) return false;
+    if (node.kind == c.LP_EXPR_COLUMN_REF) return false;
+    return true;
+}
+
+/// Whether HAVING holds a predicate or operand that `HavingBuilder` does not run natively (`LIKE`, `%`, `//`, functions,
+/// `CASE`, key expressions), so moving HAVING to the outer WHERE answers it without touching native fast HAVING routes.
+fn havingNeedsOuter(s: *State, items: []const Item, node: *c.LpNode, depth: u32) !bool {
+    if (depth > 64) return false;
+    const info = try sql.analyzeExpr(node);
+    if (info.has_subquery or info.has_window) return false;
+    return switch (node.kind) {
+        c.LP_EXPR_UNARY_OP => node.u.unary.op == c.LP_UOP_NOT and
+            if (node.u.unary.operand) |o| try havingNeedsOuter(s, items, o, depth + 1) else false,
+        c.LP_EXPR_BINARY_OP => blk: {
+            const left = node.u.binary.left orelse break :blk false;
+            const right = node.u.binary.right orelse break :blk false;
             switch (node.u.binary.op) {
-                c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_DIV, c.LP_OP_MOD, c.LP_OP_CONCAT => return true,
-                else => {},
+                c.LP_OP_AND, c.LP_OP_OR => break :blk (try havingNeedsOuter(s, items, left, depth + 1)) or
+                    (try havingNeedsOuter(s, items, right, depth + 1)),
+                c.LP_OP_LIKE => break :blk try havingReadsResult(left),
+                c.LP_OP_IS, c.LP_OP_ISNOT => break :blk right.*.kind == c.LP_EXPR_LITERAL_NULL and
+                    try havingOperandNeedsOuter(s, items, left),
+                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE => {
+                    if (!(try havingReadsResult(left)) and !(try havingReadsResult(right))) break :blk false;
+                    break :blk (try havingOperandNeedsOuter(s, items, left)) or
+                        (try havingOperandNeedsOuter(s, items, right));
+                },
+                else => break :blk false,
             }
-            if (node.u.binary.left) |l| if (try computesFromKeys(s, l, depth + 1)) return true;
-            return if (node.u.binary.right) |r| computesFromKeys(s, r, depth + 1) else false;
         },
-        c.LP_EXPR_UNARY_OP => return if (node.u.unary.operand) |o| computesFromKeys(s, o, depth + 1) else false,
-        c.LP_EXPR_BETWEEN => return if (node.u.between.expr) |e| computesFromKeys(s, e, depth + 1) else false,
-        c.LP_EXPR_IN => return if (node.u.in.expr) |e| computesFromKeys(s, e, depth + 1) else false,
-        else => return false,
-    }
+        c.LP_EXPR_BETWEEN => blk: {
+            const b = node.u.between;
+            const e = b.expr orelse break :blk false;
+            if (!(try havingReadsResult(e))) break :blk false;
+            if (try havingOperandNeedsOuter(s, items, e)) break :blk true;
+            if (b.low) |lo| if (try havingOperandNeedsOuter(s, items, lo)) break :blk true;
+            break :blk if (b.high) |hi| try havingOperandNeedsOuter(s, items, hi) else false;
+        },
+        c.LP_EXPR_IN => blk: {
+            const in = node.u.in;
+            if (in.select != null or in.values.count == 0) break :blk false;
+            const e = in.expr orelse break :blk false;
+            if (!(try havingReadsResult(e))) break :blk false;
+            if (try havingOperandNeedsOuter(s, items, e)) break :blk true;
+            for (0..@intCast(in.values.count)) |i| {
+                const v = in.values.items[i] orelse continue;
+                if (try havingOperandNeedsOuter(s, items, v)) break :blk true;
+            }
+            break :blk false;
+        },
+        c.LP_EXPR_FUNCTION => blk: {
+            const f = node.u.function;
+            if (f.over != null or f.distinct != 0 or f.filter != null or f.order_by.count != 0) break :blk false;
+            const name_ = std.mem.span(f.name orelse break :blk false);
+            const func = expr_parser.resolveFunc(name_) orelse break :blk false;
+            break :blk (func == .str_test or func == .regexp_matches) and try havingReadsResult(node);
+        },
+        else => false,
+    };
 }
 
 fn quoted(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
@@ -331,6 +403,8 @@ pub fn rewrite(arena: std.mem.Allocator, raw: []const u8, admit: sql.Admit) !?[]
         item.name = item.alias orelse
             if (expr.kind == c.LP_EXPR_COLUMN_REF) std.mem.span(expr.u.column_ref.column) else spelled;
     }
+    const having: ?*c.LpNode = if (at.having != text.len) sel.having else null;
+    if (having) |h| aggregated = aggregated or try holdsAggregate(h);
     if (!has_keys and !aggregated and !join) return null;
     const rows_of_join = join and !has_keys and !aggregated;
     // A window reads the join's rows by their own names, which rows run as groups do not keep.
@@ -389,8 +463,7 @@ pub fn rewrite(arena: std.mem.Allocator, raw: []const u8, admit: sql.Admit) !?[]
         try inner.append(arena, if (item.alias != null) item.text else try std.fmt.allocPrint(arena, "{s} AS {s}", .{ item.text, item.inner.? }));
     }
 
-    const having: ?*c.LpNode = if (at.having != text.len) sel.having else null;
-    const move_having = if (having) |h| try computesFromKeys(&s, h, 0) else false;
+    const move_having = if (having) |h| try havingNeedsOuter(&s, items, h, 0) else false;
     if (!computed and !move_having) return null;
     if (rows_of_join and (inner.items.len == 0 or having != null)) return null;
 
@@ -405,7 +478,7 @@ pub fn rewrite(arena: std.mem.Allocator, raw: []const u8, admit: sql.Admit) !?[]
         }
         s.replaced = false;
         try s.lift(item.expr);
-        if (try leftover(item.expr)) |column| return refuse(&s, items, column, item.spelled);
+        if (try leftover(item.expr, null)) |column| return refuse(&s, items, column, item.spelled);
         if (!s.replaced and item.alias != null) {
             try outer.appendSlice(arena, item.text);
         } else try outer.print(arena, "{s} AS {s}", .{ if (s.replaced) try s.spell(item.expr) else item.text, name });
@@ -415,8 +488,13 @@ pub fn rewrite(arena: std.mem.Allocator, raw: []const u8, admit: sql.Admit) !?[]
     if (move_having) {
         const h = having.?;
         const spelled = try s.spell(h);
+        s.having_items = items;
+        defer s.having_items = null;
         try s.lift(h);
-        if (try leftover(h)) |column| return refuse(&s, items, column, spelled);
+        if (try leftover(h, items)) |column| {
+            if (has_keys and setops.eql(keys_text, "all")) return null;
+            return refuse(&s, items, column, spelled);
+        }
         where = try std.fmt.allocPrint(arena, " WHERE {s}", .{try s.spell(h)});
     }
 
@@ -450,7 +528,7 @@ pub fn rewrite(arena: std.mem.Allocator, raw: []const u8, admit: sql.Admit) !?[]
                     out = try std.fmt.allocPrint(arena, "{s}{s}", .{ try quoted(arena, item.name), parts.suffix });
                 } else {
                     try s.lift(node);
-                    if (try leftover(node)) |left| return refuse(&s, items, left, spelled);
+                    if (try leftover(node, null)) |left| return refuse(&s, items, left, spelled);
                     if (node.kind == c.LP_EXPR_COLUMN_REF) column = std.mem.span(node.u.column_ref.column);
                     out = try std.fmt.allocPrint(arena, "{s}{s}", .{ try s.spell(node), parts.suffix });
                 }
@@ -502,9 +580,7 @@ pub fn rewrite(arena: std.mem.Allocator, raw: []const u8, admit: sql.Admit) !?[]
         order.items,
         tail,
     });
-    // An ILIKE the rewrite had to unparse reads back as an ESCAPE clause, which is refused: leave the query as it is.
-    if (std.mem.indexOf(u8, staged, read.markers.ilikeEscape()) != null) return null;
-    return staged;
+    return try unnest.restoreMarkers(arena, staged, read.markers);
 }
 
 /// The output column an ORDER BY term names, where it is a bare name of one.
@@ -594,4 +670,28 @@ test "grouped items: a bare NULL item is read from the text" {
     defer arena.deinit();
     const got = bareNulls(arena.allocator(), "SELECT NULL, NULL AS n, NULL + 1, 'null' FROM t", 4).?;
     try std.testing.expectEqualSlices(bool, &.{ true, true, false, false }, got);
+}
+
+test "grouped items: HAVING expressions outside HavingBuilder move to outer WHERE, native ones stay" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "SELECT g, count(*) AS c FROM t GROUP BY g HAVING count(*) > 20000",
+        "SELECT g, sum(n) AS s FROM t GROUP BY g HAVING sum(n) / count(*) BETWEEN -1 AND 1",
+        "SELECT g, sum(n) AS s FROM t GROUP BY g HAVING s > 10",
+        "SELECT g, count(*) AS c FROM t GROUP BY g HAVING 1 IN (2, 3)",
+        "SELECT g, count(*) AS c FROM t GROUP BY g HAVING 9 IS NULL",
+    }) |q| try std.testing.expectEqual(null, try rewrite(a, q, .{}));
+
+    const mod_in = try expectRewrite(a, "SELECT s, sum(id) AS sm FROM t GROUP BY s HAVING sum(id) % 7 IN (1, 2, 3)");
+    try std.testing.expect(std.mem.indexOf(u8, mod_in, "WHERE __zpq_a0 % 7 IN (1, 2, 3)") != null);
+    const alias_mod = try expectRewrite(a, "SELECT s, sum(id) AS sm FROM t GROUP BY s HAVING sm % 7 IN (1, 2, 3)");
+    try std.testing.expect(std.mem.indexOf(u8, alias_mod, "WHERE \"sm\" % 7 IN (1, 2, 3)") != null);
+    const ilike = try expectRewrite(a, "SELECT s, count(*) AS c FROM t GROUP BY s HAVING lower(s) ILIKE 'al%'");
+    try std.testing.expect(std.mem.indexOf(u8, ilike, "ILIKE 'al%'") != null);
+    const like_key = try expectRewrite(a, "SELECT s, count(*) AS c FROM t GROUP BY s HAVING s LIKE 'al%'");
+    try std.testing.expect(std.mem.indexOf(u8, like_key, "WHERE __zpq_k0 LIKE 'al%'") != null);
+    const scalar = try expectRewrite(a, "SELECT 1 AS one FROM t HAVING sum(id) % 7 = 0");
+    try std.testing.expect(std.mem.indexOf(u8, scalar, "WHERE __zpq_a0 % 7 = 0") != null);
 }

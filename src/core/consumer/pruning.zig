@@ -24,7 +24,7 @@ fn collectConjunctiveLeaves(f: filter_ast.Filter, list: *std.ArrayList(Conjuncti
         // A NULL-member AND passes no row; what its leaves prove of pages says nothing of that.
         .and_filter => |c| if (!c.null_member) for (c.children) |child| try collectConjunctiveLeaves(child, list, allocator),
         // A lookup proves nothing of a page's statistics.
-        .or_filter, .lookup, .expr, .expr_like, .expr_in => {},
+        .or_filter, .lookup, .expr, .expr_like, .expr_in, .expr_null_check => {},
         else => {
             const col_idx = switch (f) {
                 .int32 => |l| l.col_idx,
@@ -215,7 +215,6 @@ pub fn pagePruning(
         .col_index = pi.col_index,
     };
 }
-
 
 fn columnCanCompact(in: AggRowGroup, ci: usize) bool {
     const cm = in.rg.columns.items[ci].meta_data orelse return false;

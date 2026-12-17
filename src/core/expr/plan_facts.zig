@@ -88,6 +88,7 @@ pub fn filterCannotFail(f: filter_ast.Filter) bool {
             cannotFail(x.left.*) and cannotFail(x.right.*),
         .expr_like => |m| cannotFail(m.expr.*),
         .expr_in => |e| cannotFail(e.expr.*),
+        .expr_null_check => |m| cannotFail(m.expr.*),
         .lookup => false,
         else => true,
     };
@@ -168,6 +169,7 @@ fn filterReadsOnly(f: filter_ast.Filter, found: *?usize) bool {
         .expr => |x| readsOnly(x.left.*, found) and readsOnly(x.right.*, found),
         .expr_like => |m| readsOnly(m.expr.*, found),
         .expr_in => |e| readsOnly(e.expr.*, found),
+        .expr_null_check => |m| readsOnly(m.expr.*, found),
         .lookup => false,
         inline else => |leaf| sameColumn(found, leaf.col_idx),
     };
@@ -337,6 +339,7 @@ pub const tree = struct {
                 tree.cannotFail(x.left.*) and tree.cannotFail(x.right.*),
             .expr_like => |m| tree.cannotFail(m.expr.*),
             .expr_in => |e| tree.cannotFail(e.expr.*),
+            .expr_null_check => |m| tree.cannotFail(m.expr.*),
             .lookup => false,
             else => true,
         };

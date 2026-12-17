@@ -69,7 +69,7 @@ pub fn pruneRowGroup(
         .like => .unknown,
         .lookup => |l| pruneLookup(rg, l, file_meta),
         // Two columns' ranges could prove `a < b` for a whole row group; not yet.
-        .expr, .expr_like, .expr_in => .unknown,
+        .expr, .expr_like, .expr_in, .expr_null_check => .unknown,
         .and_filter, .or_filter => |c| blk: {
             if (c.neverTrue(filter == .and_filter)) break :blk .skip;
             var d = pruneRowGroup(rg, c.children[0], file_meta);
@@ -1093,7 +1093,7 @@ pub fn prunePage(
     // Callers may supply an index directly; writer suppression also covers null-only predicates.
     switch (filter) {
         .and_filter, .or_filter => {},
-        .expr, .expr_like, .expr_in => return .unknown,
+        .expr, .expr_like, .expr_in, .expr_null_check => return .unknown,
         inline else => |leaf| {
             const col = leaf.col_idx;
             if (col >= col_indexes.len or col >= rg.columns.items.len) return .unknown;
@@ -1105,7 +1105,7 @@ pub fn prunePage(
         },
     }
     switch (filter) {
-        .null_check, .like, .lookup, .and_filter, .or_filter, .expr, .expr_like, .expr_in => {},
+        .null_check, .like, .lookup, .and_filter, .or_filter, .expr, .expr_like, .expr_in, .expr_null_check => {},
         inline else => |leaf| if (!statistics.boundsReadable(rg, leaf.col_idx, file_meta)) return .unknown,
     }
     return switch (filter) {
@@ -1118,7 +1118,7 @@ pub fn prunePage(
         .string => |leaf| prunePageBytes(page_idx, leaf.col_idx, leaf.op, leaf.value, .BYTE_ARRAY, col_indexes),
         .boolean => |leaf| prunePageBoolean(page_idx, leaf.col_idx, leaf.op, leaf.value, col_indexes),
         .null_check => |nc| prunePageNullCheck(page_idx, nc.col_idx, nc.is_not, col_indexes),
-        .like, .lookup, .expr, .expr_like, .expr_in => .unknown,
+        .like, .lookup, .expr, .expr_like, .expr_in, .expr_null_check => .unknown,
         .and_filter, .or_filter => |c| blk: {
             if (c.neverTrue(filter == .and_filter)) break :blk .skip;
             var d = prunePage(rg, page_idx, c.children[0], col_indexes, file_meta, trust_stats);

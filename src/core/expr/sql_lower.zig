@@ -813,7 +813,13 @@ pub const Lower = struct {
                     if (right.kind != c.LP_EXPR_LITERAL_NULL) return error.BadOperator;
                     const is_null = constantIsNull(left) orelse if (try self.foldsToValue(left)) false else null;
                     if (is_null) |yes| break :blk try self.always(yes == (b.op == c.LP_OP_IS));
-                    break :blk .{ .null_check = .{ .column = try self.name(left), .is_not = b.op == c.LP_OP_ISNOT } };
+                    if (left.kind == c.LP_EXPR_COLUMN_REF)
+                        break :blk .{ .null_check = .{ .column = try self.name(left), .is_not = b.op == c.LP_OP_ISNOT } };
+                    if (left.kind == c.LP_EXPR_BINARY_OP and (left.u.binary.op == c.LP_OP_IS or left.u.binary.op == c.LP_OP_ISNOT))
+                        return error.ExpressionInPredicate;
+                    const lhs_expr = try self.arena.create(syntax.Expr);
+                    lhs_expr.* = try self.side(left, depth + 1);
+                    break :blk .{ .expr_null_check = .{ .expr = lhs_expr, .is_not = b.op == c.LP_OP_ISNOT } };
                 }
                 if (b.op == c.LP_OP_LIKE) {
                     // ILIKE reaches here as `LIKE .. ESCAPE '<marker>'` (`sql_literals`); any other ESCAPE is refused.

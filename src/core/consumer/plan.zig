@@ -1081,5 +1081,8 @@ fn markFilter(u: CodeUses, f: filter_ast.Filter) void {
         .expr_in => |e| {
             if (plan_facts.singleColRef(e.expr.*)) |ref| mark(u.code, ref.col_idx) else plan_facts.markSet(u.value, e.expr.*, true);
         },
+        .expr_null_check => |m| {
+            if (plan_facts.singleColRef(m.expr.*)) |ref| mark(u.code, ref.col_idx) else plan_facts.markSet(u.value, m.expr.*, true);
+        },
     }
 }

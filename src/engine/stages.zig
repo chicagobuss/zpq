@@ -851,7 +851,8 @@ pub fn dispatch(req: Request) !DispatchOutcome {
 }
 
 fn expandColumns(req: Request, clean: []const u8) ![]const u8 {
-    return sql_columns.expand(req.arena, clean, .{ .ctx = req.host.ctx, .names = req.host.table_columns }) catch |err| {
+    const cols_schema: sql_columns.Schema = .{ .ctx = req.host.ctx, .names = req.host.table_columns };
+    const expanded = sql_columns.expand(req.arena, clean, cols_schema) catch |err| {
         switch (err) {
             error.ColumnsNotSupported => req.stager.say(
                 "sql: COLUMNS(...) is supported as select items over one local table, " ++
@@ -865,4 +866,5 @@ fn expandColumns(req: Request, clean: []const u8) ![]const u8 {
         }
         return err;
     };
+    return sql_columns.expandStarOrder(req.arena, expanded, cols_schema);
 }

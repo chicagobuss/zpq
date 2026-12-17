@@ -52,7 +52,12 @@
           "case": {"sql": "SELECT x, y, CASE WHEN x - y <= 3 THEN s END AS label FROM '{path}'"},
           "numeric": {"sql": "SELECT x, y, CASE WHEN x - y <= 3 THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS n FROM '{path}'"},
           "count": {"sql": "SELECT count(CASE WHEN x - y BETWEEN -1 AND 3 THEN x END) AS n FROM '{path}'"},
-          "filter": {"sql": "SELECT count(*) FILTER (WHERE x - y <= 3) AS n FROM '{path}'"}
+          "filter": {"sql": "SELECT count(*) FILTER (WHERE x - y <= 3) AS n FROM '{path}'"},
+          "case-is-not-null": {"sql": "SELECT x, y FROM '{path}' WHERE CASE WHEN x > 0 THEN y ELSE NULL END IS NOT NULL"},
+          "case-is-null": {"sql": "SELECT x, y FROM '{path}' WHERE CASE WHEN x > 0 THEN y ELSE NULL END IS NULL"},
+          "not-case-is-null": {"sql": "SELECT x, y FROM '{path}' WHERE NOT (CASE WHEN x > 0 THEN y ELSE NULL END IS NULL)"},
+          "abs-is-not-null": {"sql": "SELECT x, y FROM '{path}' WHERE abs(x - y) IS NOT NULL"},
+          "filter-expr-null": {"sql": "SELECT count(*) FILTER (WHERE CASE WHEN x > 0 THEN y ELSE NULL END IS NOT NULL) AS n FROM '{path}'"}
         }
       },
       "case": {

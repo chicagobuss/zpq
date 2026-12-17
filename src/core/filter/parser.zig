@@ -314,6 +314,7 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Predicate, file: *const s
         .expr_compare => |x| bindExprCompare(arena, x.left.*, x.op, x.right.*, file, diag, depth),
         .expr_like => |l| bindSyntaxExprLike(arena, l, file, diag, depth),
         .expr_in => |list| bindSyntaxExprIn(arena, list, file, diag, depth),
+        .expr_null_check => |n| bindSyntaxExprNullCheck(arena, n, file, diag, depth),
         .between => |b| blk: {
             const operand = try bindOperand(file, b.operand.column, b.operand.make_date, diag);
             const lo = try bindSyntaxComparison(arena, file, b.operand.column, operand, .GtEq, b.low, diag, depth);
@@ -885,6 +886,7 @@ pub fn negateFilter(arena: std.mem.Allocator, f: ast.Filter) Error!ast.Filter {
         .expr => |e| .{ .expr = .{ .op = e.op.negate(), .left = e.left, .right = e.right } },
         .expr_like => |m| .{ .expr_like = .{ .expr = m.expr, .kind = m.kind, .operand = m.operand, .negate = !m.negate, .fold = m.fold } },
         .expr_in => |e| .{ .expr_in = try e.negate(arena) },
+        .expr_null_check => |m| .{ .expr_null_check = .{ .expr = m.expr, .is_not = !m.is_not } },
         // De Morgan, a node at a time: the tree is at most a few levels deep (see `ast.Composite`).
         .and_filter, .or_filter => |c| blk: {
             const children = try arena.alloc(ast.Filter, c.children.len);
@@ -1777,6 +1779,20 @@ fn bindSyntaxLike(
         .sql_bool => refuseStringLiteral(diag, elem.name, .boolean),
         .flag, .sql_string, .sql_typed => |s| parseLike(true, arena, l.column, s, l.negate, l.fold, file, diag),
     };
+}
+
+fn bindSyntaxExprNullCheck(
+    arena: std.mem.Allocator,
+    n: @FieldType(syntax.Predicate, "expr_null_check"),
+    file: *const schema.FileMetaData,
+    diag: ?*Diag,
+    depth: u32,
+) Error!ast.Filter {
+    const expr_parser = @import("../expr/parser.zig");
+    const level = Limits.groupLevel(depth) + 1;
+    const e = try arena.create(expr_ast.Expr);
+    e.* = expr_parser.bindSyntaxIn(arena, n.expr.*, file, diag, level) catch |err| return intoError(err);
+    return .{ .expr_null_check = .{ .expr = e, .is_not = n.is_not } };
 }
 
 fn bindSyntaxExprLike(

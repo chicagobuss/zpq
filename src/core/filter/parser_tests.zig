@@ -1260,7 +1260,7 @@ test "a FLOAT column compares with a SQL DOUBLE exactly, and with any other numb
     const ops = [_]ast.Operator{ .Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq };
     // At, beside and far from a value; below DOUBLE's reach of one, past FLOAT's range and under its smallest number.
     for ([_][]const u8{
-        "0.1",            "1e-1",  "1.0000000149011612e-1", "9.999999e-2", "5", "5e0",
+        "0.1",            "1e-1",  "1.0000000149011612e-1", "9.999999e-2", "5",                                           "5e0",
         "5.0000000001e0", "1e-50", "-1e-50",                "1e39",        "0.10000000000000000000000000000000000000001",
     }) |text| {
         const double = text.len > 40 or std.mem.indexOfScalar(u8, text, 'e') != null;
@@ -2225,6 +2225,12 @@ test "bindSyntax: expr_like and expr_in bind to single-pass nodes and preserve e
         .pattern = .{ .sql_string = "'%1%'" },
         .negate = false,
     } }, &meta, null));
+
+    // expr IS [NOT] NULL binds to .expr_null_check and NOT flips is_not.
+    const xnull = try bindSyntax(a, .{ .expr_null_check = .{ .expr = &id_plus, .is_not = false } }, &meta, null);
+    try testing.expect(xnull == .expr_null_check and !xnull.expr_null_check.is_not);
+    const xnot_null = try bindSyntax(a, .{ .not_ = &.{ .expr_null_check = .{ .expr = &id_plus, .is_not = false } } }, &meta, null);
+    try testing.expect(xnot_null == .expr_null_check and xnot_null.expr_null_check.is_not);
 
     // expr IN (strings + NULL) -> .expr_in (.string probe, null_member = true).
     const xin_str = try bindSyntax(a, .{ .expr_in = .{

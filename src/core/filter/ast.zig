@@ -132,6 +132,12 @@ pub const ExprLike = struct {
     fold: bool = false,
 };
 
+/// `expr IS [NOT] NULL` over an expression.
+pub const ExprNullCheck = struct {
+    expr: *const expr_ast.Expr,
+    is_not: bool,
+};
+
 /// `expr IN (literals)` / `expr NOT IN (literals)` evaluated once on `expr` and probed in one set.
 pub const ExprIn = struct {
     expr: *const expr_ast.Expr,
@@ -168,6 +174,7 @@ pub fn reads(f: Filter, ci: usize) bool {
         .expr => |e| e.readsColumn(ci),
         .expr_like => |m| exprReads(m.expr.*, ci),
         .expr_in => |e| exprReads(e.expr.*, ci),
+        .expr_null_check => |m| exprReads(m.expr.*, ci),
         // A lookup carrying a residual reads the residual's columns too (`Residual.reads`): a probe column it compares
         // is filter input, decoded with its values, not a code stream only a fold reads.
         .lookup => |l| l.col_idx == ci or std.mem.indexOfScalar(usize, l.more, ci) != null or
@@ -488,6 +495,8 @@ pub const Filter = union(enum) {
     expr_like: ExprLike,
     /// `expr IN (literals)` probed in one set. No statistic prunes it.
     expr_in: *const ExprIn,
+    /// `expr IS [NOT] NULL` over an expression. No statistic prunes it.
+    expr_null_check: ExprNullCheck,
 
     /// Walk the AST collecting every leaf's column index.
     /// Useful for the "fetch only filter columns first" pattern.
@@ -514,6 +523,7 @@ pub const Filter = union(enum) {
             },
             .expr_like => |m| try appendExprColumns(m.expr.*, list, allocator),
             .expr_in => |e| try appendExprColumns(e.expr.*, list, allocator),
+            .expr_null_check => |m| try appendExprColumns(m.expr.*, list, allocator),
             .and_filter, .or_filter => |c| for (c.children) |child| try child.collectColumns(list, allocator),
         }
     }
@@ -545,7 +555,7 @@ pub const Residual = struct {
 /// The column a leaf reads; null for a composite.
 pub fn leafColumn(f: Filter) ?usize {
     return switch (f) {
-        .and_filter, .or_filter, .expr, .expr_like, .expr_in => null,
+        .and_filter, .or_filter, .expr, .expr_like, .expr_in, .expr_null_check => null,
         // With a residual or a composite key it reads more than one column.
         .lookup => |l| if (l.residual == null and l.more.len == 0) l.col_idx else null,
         inline else => |leaf| leaf.col_idx,
@@ -558,7 +568,7 @@ pub fn leafColumn(f: Filter) ?usize {
 pub fn markNonMandatoryColumns(f: Filter, cols: []bool) void {
     switch (f) {
         .and_filter => |c| for (c.children) |child| markNonMandatoryColumns(child, cols),
-        .or_filter, .expr, .expr_like, .expr_in, .lookup => markAllColumns(f, cols, true),
+        .or_filter, .expr, .expr_like, .expr_in, .expr_null_check, .lookup => markAllColumns(f, cols, true),
         .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => {},
     }
 }
@@ -596,6 +606,7 @@ pub fn eql(a: Filter, b: Filter) bool {
         .expr_like => |m| m.expr == b.expr_like.expr and m.kind == b.expr_like.kind and m.negate == b.expr_like.negate and
             m.fold == b.expr_like.fold and std.mem.eql(u8, m.operand, b.expr_like.operand),
         .expr_in => |e| e == b.expr_in,
+        .expr_null_check => |m| m.expr == b.expr_null_check.expr and m.is_not == b.expr_null_check.is_not,
         .like => |m| m.col_idx == b.like.col_idx and m.kind == b.like.kind and m.negate == b.like.negate and
             m.fold == b.like.fold and std.mem.eql(u8, m.operand, b.like.operand),
         inline .int32, .int64, .uint64, .decimal, .boolean => |l, tag| blk: {
@@ -659,7 +670,7 @@ fn withTrust(arena: std.mem.Allocator, f: Filter, plausible: bool) std.mem.Alloc
             if (plausible) out.trust_stats = true;
             break :blk .{ .null_check = out };
         },
-        .lookup, .expr, .expr_like, .expr_in => f,
+        .lookup, .expr, .expr_like, .expr_in, .expr_null_check => f,
         .and_filter, .or_filter => |c| blk: {
             const children = try arena.alloc(Filter, c.children.len);
             for (c.children, children) |child, *n| n.* = try withTrust(arena, child, plausible);
@@ -678,6 +689,7 @@ pub fn markAllColumns(f: Filter, cols: []bool, v: bool) void {
         .expr => |e| e.setColumns(cols, v),
         .expr_like => |m| setExprColumns(m.expr.*, cols, v),
         .expr_in => |e| setExprColumns(e.expr.*, cols, v),
+        .expr_null_check => |m| setExprColumns(m.expr.*, cols, v),
         .lookup => |l| {
             if (l.col_idx < cols.len) cols[l.col_idx] = v;
             for (l.more) |ci| if (ci < cols.len) {
@@ -731,7 +743,7 @@ pub fn cost(f: Filter) Cost {
         // A probe of a build structure per row: dearer than a compare, so it runs on what the cheap leaves left.
         .lookup => .string,
         // Two expressions evaluated per row before they compare: after the leaves that test one column.
-        .expr, .expr_like, .expr_in => .like_search,
+        .expr, .expr_like, .expr_in, .expr_null_check => .like_search,
         .like => |m| if (m.fold) .like_search else switch (m.kind) {
             .exact, .prefix, .suffix => .like_anchored,
             .contains, .general => .like_search,

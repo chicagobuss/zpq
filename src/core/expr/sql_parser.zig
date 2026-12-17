@@ -1909,6 +1909,10 @@ fn rowOrder(
                 return error.OrderByNotSupported;
             }
             expr = selectExpr(sel, @intCast(pos - 1)) orelse return error.SqlParseError;
+            if (expr.kind == c.LP_EXPR_STAR) {
+                diagnosticPrint("sql: ORDER BY position {d} cannot refer to SELECT *\n", .{pos});
+                return error.OrderByNotSupported;
+            }
         } else if (orderName(expr)) {
             const name = std.mem.span(expr.u.column_ref.column);
             for (select_cols, 0..) |col, idx| if (col.alias) |alias| if (std.ascii.eqlIgnoreCase(alias, name)) {
@@ -2832,14 +2836,12 @@ test "sql_parser: comparison plans keep literal leaves and bind expression opera
     var double = try parseSqlPlan(a, "SELECT count(*) AS n FROM 't' WHERE 1e20 < n");
     defer double.deinit(a);
     try std.testing.expectEqualStrings("1e20", double.syntax.?.filter.?.comparison.value.text());
-    var leaves = try parseSqlPlan(a,
-        "SELECT sum(CASE WHEN n <= 3 THEN 1 END) AS c FROM 't' WHERE s IN ('x','y') AND n BETWEEN 1 AND 4");
+    var leaves = try parseSqlPlan(a, "SELECT sum(CASE WHEN n <= 3 THEN 1 END) AS c FROM 't' WHERE s IN ('x','y') AND n BETWEEN 1 AND 4");
     defer leaves.deinit(a);
     const terms = leaves.syntax.?.filter.?.and_;
     try std.testing.expect(terms[0] == .in_list and terms[1] == .between);
     try std.testing.expect(leaves.syntax.?.calls[0].arg.?.case_.whens[0].cond == .comparison);
-    var computed = try parseSqlPlan(a,
-        "SELECT sum(CASE WHEN a - b <= 30 THEN 1 END) AS c FROM 't' WHERE substring(s,1,2) IN ('13','31')");
+    var computed = try parseSqlPlan(a, "SELECT sum(CASE WHEN a - b <= 30 THEN 1 END) AS c FROM 't' WHERE substring(s,1,2) IN ('13','31')");
     defer computed.deinit(a);
     const xin = computed.syntax.?.filter.?.expr_in;
     try std.testing.expect(xin.values.len == 2 and !xin.negate);
@@ -2855,6 +2857,13 @@ test "sql_parser: comparison plans keep literal leaves and bind expression opera
     defer xilike.deinit(a);
     try std.testing.expect(xilike.syntax.?.filter.? == .expr_like);
     try std.testing.expect(xilike.syntax.?.filter.?.expr_like.fold);
+    var xnull = try parseSqlPlan(a, "SELECT id FROM 't' WHERE CASE WHEN a > 0 THEN b ELSE NULL END IS NOT NULL");
+    defer xnull.deinit(a);
+    try std.testing.expect(xnull.syntax.?.filter.? == .expr_null_check and xnull.syntax.?.filter.?.expr_null_check.is_not);
+    var col_null = try parseSqlPlan(a, "SELECT id FROM 't' WHERE a IS NULL");
+    defer col_null.deinit(a);
+    try std.testing.expect(col_null.syntax.?.filter.? == .null_check and !col_null.syntax.?.filter.?.null_check.is_not);
+    try std.testing.expectError(error.OrderByNotSupported, parseSqlPlan(a, "SELECT * FROM 't' ORDER BY 1"));
     for ([_][]const u8{
         "SELECT count(*) FILTER (WHERE s <> t) AS n FROM 't'",
         "SELECT CASE WHEN s = t THEN 1 ELSE 0 END AS k FROM 't'",

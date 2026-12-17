@@ -1273,6 +1273,7 @@ fn predicateReads(f: syntax.Predicate, name: []const u8) bool {
         .boolean => |n| std.ascii.eqlIgnoreCase(n, name),
         .expr_compare => |x| exprReads(x.left.*, name) or exprReads(x.right.*, name),
         .expr_like => |m| exprReads(m.expr.*, name),
+        .expr_null_check => |m| exprReads(m.expr.*, name),
         .expr_in => |x| exprReads(x.expr.*, name) or for (x.values) |v| {
             if (exprReads(v, name)) break true;
         } else false,

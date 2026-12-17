@@ -123,6 +123,7 @@ fn filterEstimate(in: AggRowGroup, f: filter_ast.Filter, rows: usize) usize {
         .expr => |e| exprEstimate(in, e.left.*, rows) +| exprEstimate(in, e.right.*, rows),
         .expr_like => |m| exprEstimate(in, m.expr.*, rows),
         .expr_in => |e| exprEstimate(in, e.expr.*, rows),
+        .expr_null_check => |m| exprEstimate(in, m.expr.*, rows),
         .and_filter, .or_filter => |c| blk: {
             var sum: usize = 0;
             for (c.children) |child| sum +|= filterEstimate(in, child, rows);

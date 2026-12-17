@@ -986,7 +986,7 @@ pub fn filterExprsCannotFail(f: filter_ast.Filter) bool {
         .and_filter, .or_filter => |c| for (c.children) |child| {
             if (!filterExprsCannotFail(child)) break false;
         } else true,
-        .expr, .expr_like, .expr_in => plan_facts.filterCannotFail(f),
+        .expr, .expr_like, .expr_in, .expr_null_check => plan_facts.filterCannotFail(f),
         else => true,
     };
 }

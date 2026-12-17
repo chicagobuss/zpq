@@ -124,6 +124,8 @@ pub const Predicate = union(enum) {
     expr_like: struct { expr: *const Expr, pattern: Literal, negate: bool, fold: bool = false },
     /// `expr IN (v1, v2, ...)` / `expr NOT IN (...)` where the left side is an expression and members read no column.
     expr_in: struct { expr: *const Expr, values: []const Expr, negate: bool },
+    /// `expr IS [NOT] NULL` where the operand is an expression, not a bare column.
+    expr_null_check: struct { expr: *const Expr, is_not: bool },
 };
 
 pub const Aggregate = struct {
@@ -247,14 +249,14 @@ test "a wire literal's text must be what its tag says" {
         }
     };
     for ([_][]const u8{
-        "\"02\"",                 "{\"sql_string\":\"'02'\"}",     "{\"sql_int\":\"-2\"}",
-        "{\"sql_number\":\"1.5\"}",   "{\"sql_number\":\"- -1e400\"}",  "{\"sql_number\":\"9223372036854775808\"}",
-        "{\"sql_typed\":\"DATE '2020-01-02'\"}", "{\"sql_bool\":true}", "{\"sql_null\":null}",
+        "\"02\"",                                "{\"sql_string\":\"'02'\"}",     "{\"sql_int\":\"-2\"}",
+        "{\"sql_number\":\"1.5\"}",              "{\"sql_number\":\"- -1e400\"}", "{\"sql_number\":\"9223372036854775808\"}",
+        "{\"sql_typed\":\"DATE '2020-01-02'\"}", "{\"sql_bool\":true}",           "{\"sql_null\":null}",
     }) |ok| try std.testing.expect(try T.decode(ok) != null);
     for ([_][]const u8{
-        "{\"sql_typed\":\"02\"}",      "{\"sql_int\":\"true\"}",     "{\"sql_int\":\"1.5\"}",
+        "{\"sql_typed\":\"02\"}",                "{\"sql_int\":\"true\"}",   "{\"sql_int\":\"1.5\"}",
         "{\"sql_int\":\"9223372036854775808\"}", "{\"sql_number\":\"abc\"}", "{\"sql_number\":\"2020-01-01\"}",
-        "{\"sql_string\":\"02\"}",     "{\"sql_bool\":\"true\"}",    "{\"flag\":\"02\"}",
-        "{\"sql_int\":\"1\",\"sql_null\":null}", "{\"sql_null\":false}", "2",
+        "{\"sql_string\":\"02\"}",               "{\"sql_bool\":\"true\"}",  "{\"flag\":\"02\"}",
+        "{\"sql_int\":\"1\",\"sql_null\":null}", "{\"sql_null\":false}",     "2",
     }) |bad| try std.testing.expect(try T.decode(bad) == null);
 }

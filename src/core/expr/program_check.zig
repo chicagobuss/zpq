@@ -557,6 +557,13 @@ const Checker = struct {
                     self.expectEqual("expr_in", node, @intFromPtr(e), prog.attrs[n.aux].expr_in.ptr);
                 }
             },
+            .expr_null_check => |m| {
+                self.expectEqual("tag", node, program.Tag.pred_expr_null, n.tag);
+                if (n.tag == .pred_expr_null) {
+                    self.operand("expr", node, n.a, m.expr);
+                    self.expectEqual("is_not", node, m.is_not, prog.attrs[n.aux].expr_null);
+                }
+            },
             else => {
                 self.expectEqual("tag", node, program.Tag.pred_leaf, n.tag);
                 if (n.tag == .pred_leaf) {
@@ -575,7 +582,7 @@ const Checker = struct {
             const ok = switch (n.tag) {
                 .lit, .col, .pred_leaf => true,
                 .binop, .pred_expr => n.a < i and n.b < i,
-                .pred_expr_like, .pred_expr_in => n.a < i,
+                .pred_expr_like, .pred_expr_in, .pred_expr_null => n.a < i,
                 .call, .case, .pred_and, .pred_or => for (prog.args[n.a..][0..n.b]) |a| {
                     if (a != program.none and a >= i) break false;
                 } else true,

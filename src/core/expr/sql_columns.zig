@@ -29,6 +29,152 @@ pub fn expandStars(arena: std.mem.Allocator, sql: []const u8, schema: Schema) an
     return expandWith(arena, sql, schema, true);
 }
 
+/// A lone `SELECT *` whose top-level `ORDER BY` names a position (`ORDER BY 1`, `ORDER BY a - b, 1, 2`): the positions
+/// index the table's columns in schema order, so the star is written as those columns where the one local table's schema
+/// is known. Any other query — including `SELECT *, expr` or an unknown/joined table — returns `sql` unchanged so its own
+/// refusal or path runs as before.
+pub fn expandStarOrder(arena: std.mem.Allocator, sql: []const u8, schema: Schema) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, sql, '*') == null) return sql;
+    const head = selectStart(sql) orelse return sql;
+    var depth: usize = 0;
+    var from_at: ?usize = null;
+    var i = head;
+    while (i < sql.len) {
+        const ch = sql[i];
+        if (ch == '\'' or ch == '"') {
+            i = sql_setops.quotedEnd(sql, i);
+            continue;
+        }
+        switch (ch) {
+            '(', '[' => depth += 1,
+            ')', ']' => {
+                if (depth == 0) return sql;
+                depth -= 1;
+            },
+            ',' => if (depth == 0) return sql,
+            else => {},
+        }
+        if (depth == 0 and sql_setops.startsWord(sql, i)) {
+            const word = sql_setops.wordAt(sql, i);
+            if (sql_setops.eql(word, "from")) {
+                from_at = i;
+                break;
+            }
+            i += word.len;
+            continue;
+        }
+        i += 1;
+    }
+    const at = from_at orelse return sql;
+    if (!std.mem.eql(u8, std.mem.trim(u8, sql[head..at], " \t\r\n"), "*")) return sql;
+    if (!hasPositionalOrder(sql[at + 4 ..])) return sql;
+    const table = tableOf(arena, sql[at + 4 ..]) catch return sql;
+    const names = schema.names(schema.ctx, arena, table) catch return sql;
+    if (names.len == 0) return sql;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, sql[0..head]);
+    try out.append(arena, ' ');
+    for (names, 0..) |name, idx| {
+        if (idx != 0) try out.appendSlice(arena, ", ");
+        try quoted(arena, &out, name);
+    }
+    try out.append(arena, ' ');
+    try out.appendSlice(arena, sql[at..]);
+    return out.items;
+}
+
+/// Whether `after_from` has a top-level `ORDER BY` clause with at least one positional integer term.
+fn hasPositionalOrder(after_from: []const u8) bool {
+    var depth: usize = 0;
+    var order_start: ?usize = null;
+    var order_end: usize = after_from.len;
+    var i: usize = 0;
+    while (i < after_from.len) {
+        const ch = after_from[i];
+        if (ch == '\'' or ch == '"') {
+            i = sql_setops.quotedEnd(after_from, i);
+            continue;
+        }
+        if (ch == '(' or ch == '[') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (ch == ')' or ch == ']') {
+            depth -|= 1;
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and ch == ';' and order_start != null) {
+            order_end = i;
+            break;
+        }
+        if (depth == 0 and sql_setops.startsWord(after_from, i)) {
+            const word = sql_setops.wordAt(after_from, i);
+            if (sql_setops.eql(word, "union") or sql_setops.eql(word, "intersect") or
+                sql_setops.eql(word, "except") or sql_setops.eql(word, "window") or sql_setops.eql(word, "qualify"))
+                return false;
+            if (order_start == null and sql_setops.eql(word, "order")) {
+                const next = sql_setops.nextWord(after_from, i + word.len);
+                if (sql_setops.eql(next.word, "by")) {
+                    order_start = next.end;
+                    i = next.end;
+                    continue;
+                }
+            } else if (order_start != null and (sql_setops.eql(word, "limit") or sql_setops.eql(word, "offset"))) {
+                order_end = i;
+                break;
+            }
+            i += word.len;
+            continue;
+        }
+        i += 1;
+    }
+    const start = order_start orelse return false;
+    const body = after_from[start..order_end];
+    var d: usize = 0;
+    var term_start: usize = 0;
+    var k: usize = 0;
+    while (k <= body.len) : (k += 1) {
+        if (k < body.len) {
+            const ch = body[k];
+            if (ch == '\'' or ch == '"') {
+                k = sql_setops.quotedEnd(body, k) -| 1;
+                continue;
+            }
+            if (ch == '(' or ch == '[') {
+                d += 1;
+                continue;
+            }
+            if (ch == ')' or ch == ']') {
+                d -|= 1;
+                continue;
+            }
+            if (ch != ',' or d != 0) continue;
+        }
+        if (isPositionalOrderTerm(body[term_start..k])) return true;
+        term_start = k + 1;
+    }
+    return false;
+}
+
+fn isPositionalOrderTerm(raw: []const u8) bool {
+    var end = std.mem.trimEnd(u8, raw, " \t\r\n").len;
+    while (true) {
+        var start = end;
+        while (start > 0 and std.ascii.isAlphabetic(raw[start - 1])) start -= 1;
+        const word = raw[start..end];
+        var is_mod = false;
+        inline for (.{ "asc", "desc", "nulls", "first", "last" }) |w| is_mod = is_mod or sql_setops.eql(word, w);
+        if (!is_mod or start == 0 or (!std.ascii.isWhitespace(raw[start - 1]) and raw[start - 1] != ')')) break;
+        end = std.mem.trimEnd(u8, raw[0..start], " \t\r\n").len;
+    }
+    const expr = std.mem.trim(u8, raw[0..end], " \t\r\n");
+    if (expr.len == 0) return false;
+    for (expr) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
 /// The top-level column names of the one local table `sql` reads, or null where that is not known (a join, a subquery, S3, a
 /// missing file).
 pub fn tableColumns(arena: std.mem.Allocator, sql: []const u8, schema: Schema) ?[]const []const u8 {
@@ -489,3 +635,26 @@ test "COLUMNS: a subquery in FROM is no table to read the columns of" {
     try std.testing.expect(tableColumns(a, "SELECT id FROM (SELECT 1) t", schema) == null);
 }
 
+test "COLUMNS: lone SELECT * expands for positional ORDER BY and leaves others alone" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dummy: u8 = 0;
+    const schema: Schema = .{ .ctx = &dummy, .names = testNames };
+    try std.testing.expectEqualStrings(
+        "SELECT \"id\", \"d\", \"dn\", \"tu\", \"tm\", \"tz\" FROM f WHERE d > 0 ORDER BY d - dn, 1 DESC NULLS FIRST, 2 LIMIT 5",
+        try expandStarOrder(a, "SELECT * FROM f WHERE d > 0 ORDER BY d - dn, 1 DESC NULLS FIRST, 2 LIMIT 5", schema),
+    );
+    try std.testing.expectEqualStrings(
+        "SELECT DISTINCT \"id\", \"d\", \"dn\", \"tu\", \"tm\", \"tz\" FROM f ORDER BY 2",
+        try expandStarOrder(a, "SELECT DISTINCT * FROM f ORDER BY 2", schema),
+    );
+    // No positional ORDER BY, star beside other items, or non-positional expression: untouched.
+    for ([_][]const u8{
+        "SELECT * FROM f WHERE d > 0 ORDER BY d",
+        "SELECT * FROM f ORDER BY 1 + d",
+        "SELECT *, id + 1 AS one FROM f ORDER BY 1",
+        "SELECT * FROM f JOIN g ON f.id = g.id ORDER BY 1",
+        "SELECT * FROM (SELECT * FROM f) t ORDER BY 1",
+    }) |q| try std.testing.expectEqualStrings(q, try expandStarOrder(a, q, schema));
+}

@@ -293,7 +293,21 @@
   {"name": "hb1r_e", "copy": "COPY (SELECT * FROM (VALUES (11,1,1)) t(id,k,x) WHERE false) TO '{path}' (FORMAT PARQUET)"},
   {"name": "hb1r_one", "copy": "COPY (SELECT * FROM (VALUES (1,1,10)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
   {"name": "hb1r_many", "copy": "COPY (SELECT i::INTEGER id, 1::INTEGER k, i::INTEGER x FROM range(65539) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)"},
-  {"name": "hb1r_p65", "copy": "COPY (SELECT i::INTEGER id, CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 7)::INTEGER END k, i::INTEGER x FROM range(65) t(i)) TO '{path}' (FORMAT PARQUET)"}
+  {"name": "hb1r_p65", "copy": "COPY (SELECT i::INTEGER id, CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 7)::INTEGER END k, i::INTEGER x FROM range(65) t(i)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_dex_d1", "copy": "COPY (SELECT * FROM (VALUES (11::INTEGER, 1::INTEGER, 1.0::DECIMAL(10,1)), (12::INTEGER, 1::INTEGER, NULL::DECIMAL(10,1))) t(id,k,dx)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_dex_d2", "copy": "COPY (SELECT * FROM (VALUES (13::INTEGER, 2::INTEGER, 0.00::DECIMAL(11,2)), (14::INTEGER, NULL::INTEGER, 1.00::DECIMAL(11,2)), (15::INTEGER, 5::INTEGER, 10.00::DECIMAL(11,2)), (16::INTEGER, 4::INTEGER, 2.00::DECIMAL(11,2)), (17::INTEGER, 4::INTEGER, 1.00::DECIMAL(11,2))) t(id,k,dx)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_dex", "glob": "hb1r_dex_*.parquet"},
+  {"name": "hb1r_dexrev_d1", "copy": "COPY (SELECT * FROM (VALUES (13::INTEGER, 2::INTEGER, 0.00::DECIMAL(11,2)), (14::INTEGER, NULL::INTEGER, 1.00::DECIMAL(11,2)), (15::INTEGER, 5::INTEGER, 10.00::DECIMAL(11,2)), (16::INTEGER, 4::INTEGER, 2.00::DECIMAL(11,2)), (17::INTEGER, 4::INTEGER, 1.00::DECIMAL(11,2))) t(id,k,dx)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_dexrev_d2", "copy": "COPY (SELECT * FROM (VALUES (11::INTEGER, 1::INTEGER, 1.0::DECIMAL(10,1)), (12::INTEGER, 1::INTEGER, NULL::DECIMAL(10,1))) t(id,k,dx)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_dexrev", "glob": "hb1r_dexrev_*.parquet"},
+  {"name": "hb1r_decmap", "copy": "COPY (SELECT * FROM (VALUES (21::INTEGER, 0.00::DECIMAL(12,2)), (22::INTEGER, 1.00::DECIMAL(12,2)), (23::INTEGER, 2.00::DECIMAL(12,2)), (24::INTEGER, 3.00::DECIMAL(12,2)), (25::INTEGER, NULL::DECIMAL(12,2)), (26::INTEGER, 4.00::DECIMAL(12,2)), (99::INTEGER, 0.20::DECIMAL(12,2))) t(id,dx)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_i32i64_d1", "copy": "COPY (SELECT * FROM (VALUES (11::INTEGER, 1::INTEGER, 1::INTEGER), (12::INTEGER, 1::INTEGER, NULL::INTEGER)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_i32i64_d2", "copy": "COPY (SELECT * FROM (VALUES (13::INTEGER, 2::INTEGER, 0::BIGINT), (14::INTEGER, 4::INTEGER, 3000000000::BIGINT)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_i32i64", "glob": "hb1r_i32i64_*.parquet"},
+  {"name": "hb1r_i64i32_d1", "copy": "COPY (SELECT * FROM (VALUES (13::INTEGER, 2::INTEGER, 0::BIGINT), (14::INTEGER, 4::INTEGER, 3000000000::BIGINT)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_i64i32_d2", "copy": "COPY (SELECT * FROM (VALUES (11::INTEGER, 1::INTEGER, 1::INTEGER), (12::INTEGER, 1::INTEGER, NULL::INTEGER)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1r_i64i32", "glob": "hb1r_i64i32_*.parquet"},
+  {"name": "hb1r_i64map", "copy": "COPY (SELECT * FROM (VALUES (21::INTEGER, 0::BIGINT), (22::INTEGER, 1::BIGINT), (23::INTEGER, 2::BIGINT), (24::INTEGER, 3000000000::BIGINT)) t(id,x)) TO '{path}' (FORMAT PARQUET)"}
  ],
  "cases": [
   {"id": "join:hashprobe:path-parity", "fixture": "jhp_fact", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g", "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"}},
@@ -15472,6 +15486,90 @@
    "cli": ["query", "--max-memory", "8MB", "--query", "SELECT count(*) n FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
+  },
+  {
+   "id": "join:hb1a:scale:dex-left-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dex}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dex}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1a:scale:dex-left-fold",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dex}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dex}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"}
+  },
+  {
+   "id": "join:hb1a:scale:dex-inner-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dex}' b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dex}', union_by_name=true) b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1a:scale:dex-inner-fold",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dex}' b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dex}', union_by_name=true) b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"}
+  },
+  {
+   "id": "join:hb1a:scale:dexrev-left-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dexrev}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dexrev}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1a:scale:dexrev-left-fold",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dexrev}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dexrev}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"}
+  },
+  {
+   "id": "join:hb1a:scale:dexrev-inner-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dexrev}' b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dexrev}', union_by_name=true) b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1a:scale:dexrev-inner-fold",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_dexrev}' b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_dexrev}', union_by_name=true) b ON a.k = b.k JOIN '{fixture:hb1r_decmap}' c ON coalesce(b.dx, 2) = c.dx"}
+  },
+  {
+   "id": "join:hb1a:scale:i32i64-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_i32i64}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_i32i64}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1a:scale:i32i64-fold",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_i32i64}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_i32i64}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x"}
+  },
+  {
+   "id": "join:hb1a:scale:i64i32-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_i64i32}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_i64i32}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1a:scale:i64i32-fold",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_i64i32}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_i64i32}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x"}
   }
  ]
 }

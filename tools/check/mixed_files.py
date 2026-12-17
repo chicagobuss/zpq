@@ -481,6 +481,82 @@ def spec(type_name, values=None, nullable=False, required=False):
     return s
 
 
+def add_left_decimal_fill(cases, directory):
+    """Mixed DECIMAL scales on a LEFT JOIN key source: matched NULL and unmatched row must agree."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    D = decimal.Decimal
+    os.makedirs(directory, exist_ok=True)
+    a_path = os.path.join(directory, "a.parquet")
+    decmap_path = os.path.join(directory, "decmap.parquet")
+    pq.write_table(pa.table({
+        "id": pa.array([1, 2, 3, 4, 5, 6], type=pa.int32()),
+        "k": pa.array([1, 2, 3, None, 1, 4], type=pa.int32()),
+    }), a_path, compression="SNAPPY")
+    pq.write_table(pa.table({
+        "id": pa.array([21, 22, 23, 24, 25, 26, 99], type=pa.int32()),
+        "dx": pa.array([D("0.00"), D("1.00"), D("2.00"), D("3.00"), None, D("4.00"), D("0.20")], type=pa.decimal128(12, 2)),
+    }), decmap_path, compression="SNAPPY")
+
+    d1_tbl = pa.table({
+        "id": pa.array([11, 12], type=pa.int32()),
+        "k": pa.array([1, 1], type=pa.int32()),
+        "dx": pa.array([D("1.0"), None], type=pa.decimal128(10, 1)),
+    })
+    d2_tbl = pa.table({
+        "id": pa.array([13, 14, 15, 16, 17], type=pa.int32()),
+        "k": pa.array([2, None, 5, 4, 4], type=pa.int32()),
+        "dx": pa.array([D("0.00"), D("1.00"), D("10.00"), D("2.00"), D("1.00")], type=pa.decimal128(11, 2)),
+    })
+
+    for order_name, first_tbl, second_tbl in (("dex", d1_tbl, d2_tbl), ("dexrev", d2_tbl, d1_tbl)):
+        subdir = os.path.join(directory, order_name)
+        os.makedirs(subdir, exist_ok=True)
+        pq.write_table(first_tbl, os.path.join(subdir, "d1.parquet"), compression="SNAPPY")
+        pq.write_table(second_tbl, os.path.join(subdir, "d2.parquet"), compression="SNAPPY")
+        glob = os.path.join(subdir, "*.parquet")
+        g_esc = glob.replace("'", "''")
+        a_esc = a_path.replace("'", "''")
+        m_esc = decmap_path.replace("'", "''")
+        rows_sql = (
+            "SELECT a.id AS i, b.id AS j, c.id AS h "
+            "FROM '%s' a LEFT JOIN '%s' b ON a.k = b.k "
+            "LEFT JOIN '%s' c ON coalesce(b.dx, 2) = c.dx "
+            "ORDER BY i, j, h" % (a_esc, g_esc, m_esc)
+        )
+        rows_oracle = (
+            "SELECT a.id AS i, b.id AS j, c.id AS h "
+            "FROM '%s' a LEFT JOIN read_parquet('%s', union_by_name=true) b ON a.k = b.k "
+            "LEFT JOIN '%s' c ON coalesce(b.dx, 2) = c.dx "
+            "ORDER BY i, j, h" % (a_esc, g_esc, m_esc)
+        )
+        cases.append({
+            "id": "left-dec-fill-%s-rows" % order_name,
+            "input": glob,
+            "timeout_s": 60,
+            "cli": ["query", "--query", rows_sql, "-o", "{out}"],
+            "oracle": {"compare": "answer", "sql": rows_oracle,
+                       "order": [{"column": "i"}, {"column": "j"}, {"column": "h"}]},
+        })
+        fold_sql = (
+            "SELECT sum(c.id) AS s "
+            "FROM '%s' a LEFT JOIN '%s' b ON a.k = b.k "
+            "LEFT JOIN '%s' c ON coalesce(b.dx, 2) = c.dx" % (a_esc, g_esc, m_esc)
+        )
+        fold_oracle = (
+            "SELECT CAST(sum(c.id) AS BIGINT) AS s "
+            "FROM '%s' a LEFT JOIN read_parquet('%s', union_by_name=true) b ON a.k = b.k "
+            "LEFT JOIN '%s' c ON coalesce(b.dx, 2) = c.dx" % (a_esc, g_esc, m_esc)
+        )
+        cases.append({
+            "id": "left-dec-fill-%s-fold" % order_name,
+            "input": glob,
+            "timeout_s": 60,
+            "cli": ["query", "--query", fold_sql, "-o", "{out}"],
+            "oracle": {"compare": "answer", "sql": fold_oracle},
+        })
+
+
 def build(work, mode, seed):
     all_names = {q[0] for q in queries()}
     shape_rng = random.Random(seed)
@@ -541,6 +617,7 @@ def build(work, mode, seed):
             k = rng.choice((2, 2, 3, 4))
             chosen = [rng.choice(TYPES) for _ in range(k)]
             emit([spec(t, nullable=(j == k - 1)) for j, t in enumerate(chosen)], "rand%d" % i)
+    add_left_decimal_fill(cases, os.path.join(work, "files", "left-dec-fill"))
     return cases
 
 

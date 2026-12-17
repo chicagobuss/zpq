@@ -4,6 +4,7 @@
 const std = @import("std");
 const zpq = @import("../zpq.zig");
 const schema = @import("../core/schema.zig");
+const column_types = @import("../core/parquet/column_types.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const core_memory = @import("../core/memory.zig");
 const monoNs = @import("../clock.zig").monoNs;
@@ -13,6 +14,7 @@ const bound_plan = @import("bound_plan.zig");
 const syntax_plan = @import("syntax_plan.zig");
 const types = @import("types.zig");
 const mem_stage = @import("mem_stage.zig");
+const join = @import("join.zig");
 const setops = @import("setops.zig");
 const print = @import("print.zig");
 const write = @import("write.zig");
@@ -213,6 +215,23 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     return o;
 }
 
+/// Multi-file globs may widen column types or decimal scales across files; settle them before
+/// binding expression keys and their all-NULL fill values so `empty_fill` matches the loaded lane.
+fn settledFooter(a: std.mem.Allocator, schemas: *frontend.JoinSchemas, path: []const u8) !*const schema.FileMetaData {
+    const first = try frontend.JoinSchemas.footer(schemas, path);
+    const files = try schemas.listing(path);
+    if (files.len <= 1) return first;
+    const raw = try a.alloc(schema.FileMetaData, files.len);
+    for (files, raw) |file, *dst| dst.* = (try join.LocalSchemas.footer(&schemas.local, file)).*;
+    const settled = try column_types.settle(a, raw);
+    const combined = try a.create(schema.FileMetaData);
+    combined.* = settled[0];
+    combined.num_rows = first.num_rows;
+    // `column_types.settleTypes` clones `schema` without rebuilding `leaf_index`.
+    if (combined.leaf_index != null) try combined.indexLeaves(a);
+    return combined;
+}
+
 /// The lookup's refusal stands where this planner refuses too, so nothing here prints.
 fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan {
     const a = q.arena;
@@ -225,7 +244,7 @@ fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan 
     const metas = try a.alloc(*const schema.FileMetaData, paths.len);
     for (paths, metas) |path, *meta| {
         if (std.mem.startsWith(u8, path, "s3://")) return error.UnsupportedJoin;
-        meta.* = try frontend.JoinSchemas.footer(schemas, path);
+        meta.* = try settledFooter(a, schemas, path);
     }
     const owners: sql_parser.Owners = .{ .metas = metas };
     var misused: []const u8 = "";

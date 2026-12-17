@@ -15,12 +15,15 @@ def make_rg(id_start, n, all_null=False, high_card=False):
         u32 = [((i * 1000003) & 0xFFFFFFFF) for i in range(n)]
         big = [(1 << 53) + (i * 17) for i in range(n)]
         s_plain = [f"u_{i:06d}_" + ("x" * (i % 40)) for i in range(n)]
+        s_plain[17] = "a" * 55
+        s_plain[99] = "日本" * 20
+        s_plain[250] = "a" * 55
     else:
         rw = [1920, 1366, 1280, -320, 0, 2560, 800, 1024] * (n // 8)
         rh = [1080, 768, 720, 240, 0, 1440, 600, 768] * (n // 8)
         u32 = [0xFFFFFFFF, 0x80000000, 12345, 0, 7, 100, 0xFFFFFFFE, 42] * (n // 8)
         big = [(1 << 53) + 1, (1 << 53) + 2, (1 << 53) + 3, -(1 << 53) - 1, 0, 100, (1 << 60), 7] * (n // 8)
-        s_plain = ["", "abc", "é" * 5, "a" * 12, "日本" * 4, "hello", "é" * 10, "z" * 11] * (n // 8)
+        s_plain = ["", "abc", "é" * 5, "a" * 55, "日本" * 20, "hello", "é" * 10, "z" * 11] * (n // 8)
 
     if all_null:
         rw_n = [None] * n
@@ -41,6 +44,8 @@ def make_rg(id_start, n, all_null=False, high_card=False):
     div_b = [((i % 7) + 1) if (id_start + i) < 100 else (0 if i % 3 == 0 else 2) for i in range(n)]
     big_ov = [100 if (id_start + i) < 100 else (1 << 40) for i in range(n)]
     neg0 = [-0.0] * n
+    b_pat = [b"", b"abc", b"\xff\xfe\x80\x81", b"\xc0\xaf" * 15, b"hello world", b"\x80" * 40, b"z" * 20, b"\xf0\x9f\x98\x80" * 8]
+    b_raw = [b_pat[i % 8] for i in range(n)]
 
     return pa.table({
         "id": pa.array(ids, type=pa.int32()),
@@ -59,6 +64,7 @@ def make_rg(id_start, n, all_null=False, high_card=False):
         "big_ov": pa.array(big_ov, type=pa.int64()),
         "s_req": pa.array(s_plain, type=pa.string()),
         "s_opt": pa.array(s_opt, type=pa.string()),
+        "b_raw": pa.array(b_raw, type=pa.binary()),
     })
 
 # Build 3 row groups: RG0 dictionary-coded, RG1 all-NULL optional cols, RG2 high-card dict+PLAIN fallback
@@ -79,6 +85,7 @@ schema = pa.schema([
     pa.field("big_ov", pa.int64(), nullable=False),
     pa.field("s_req", pa.string(), nullable=False),
     pa.field("s_opt", pa.string(), nullable=True),
+    pa.field("b_raw", pa.binary(), nullable=False),
 ])
 
 with pq.ParquetWriter(path, schema, use_dictionary=True, dictionary_pagesize_limit=16384, data_page_size=16384) as w:

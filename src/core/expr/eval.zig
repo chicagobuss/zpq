@@ -2193,7 +2193,7 @@ fn stringArgument(arena: std.mem.Allocator, batch: *const Batch, column_lookup: 
 }
 
 /// Characters of `text`: its UTF-8 code points (a continuation byte starts none).
-fn charCount(text: []const u8) usize {
+pub fn charCount(text: []const u8) usize {
     var n: usize = 0;
     for (text) |b| n += @intFromBool(b & 0xC0 != 0x80);
     return n;

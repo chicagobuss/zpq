@@ -22,6 +22,7 @@ const envDisables = @import("env.zig").envDisables;
 const std = @import("std");
 const schema = @import("../core/schema.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const column_mod = @import("../core/parquet/column.zig");
 const statistics = @import("../core/parquet/statistics.zig");
 const consumer = @import("../core/consumer.zig");
 const scan = @import("../core/scan.zig");
@@ -1745,6 +1746,7 @@ const RankWorker = struct {
     /// Offer one row group's filtered rows to the heap, by their keys alone.
     fn rank(w: *RankWorker, rg: *const schema.RowGroup, meta: *const schema.FileMetaData, item: RankedRG) !void {
         const s = w.shared;
+        if (try w.rankLengthStream(rg, meta, item)) return;
         defer w.decode.rewind();
         const da = w.decode.allocator();
         var rg_arena = std.heap.ArenaAllocator.init(da);
@@ -1817,20 +1819,143 @@ const RankWorker = struct {
                     local_run.offerCells(s.run_bound.?, scratch, pos) catch return error.SortDeclined;
                     continue;
                 }
-                const relation: std.math.Order = if (s.h != 0 and w.heap.count() == s.h and
-                    TopRows.before(s.keys, scratch, pos, w.heap.peek().?.cells, w.heap.peek().?.pos)) .gt else .eq;
-                switch (top_n.admission(s.h, w.heap.count(), relation)) {
-                    .skip => continue,
-                    .replace => {
-                        const old = w.heap.pop().?;
-                        if (w.reuse(old, scratch, pos)) continue;
-                        w.free(old);
-                    },
-                    .append => {},
-                }
-                try w.admit(scratch, pos);
+                try w.offerHeap(scratch, pos);
             }
         }
+    }
+
+    fn offerHeap(w: *RankWorker, cells: []const SortCell, pos: RowPos) !void {
+        const s = w.shared;
+        const relation: std.math.Order = if (s.h != 0 and w.heap.count() == s.h and
+            TopRows.before(s.keys, cells, pos, w.heap.peek().?.cells, w.heap.peek().?.pos)) .gt else .eq;
+        switch (top_n.admission(s.h, w.heap.count(), relation)) {
+            .skip => return,
+            .replace => {
+                const old = w.heap.pop().?;
+                if (w.reuse(old, cells, pos)) return;
+                w.free(old);
+            },
+            .append => {},
+        }
+        try w.admit(cells, pos);
+    }
+
+    fn tightenLen(cell: SortCell, nf: bool, min_len: *i64, skip_null: *bool) void {
+        if (cell == .null and nf) min_len.* = std.math.maxInt(i64);
+        if (cell == .int) {
+            min_len.* = @max(min_len.*, @as(i64, @intCast(cell.int)));
+            if (!nf) skip_null.* = true;
+        }
+    }
+
+    /// Streaming top-K for `ORDER BY length(col) DESC [, col] LIMIT K` (and `strlen`), skipping
+    /// values whose byte length is below the current cutoff before UTF-8 counting or string copies.
+    fn rankLengthStream(w: *RankWorker, rg: *const schema.RowGroup, meta: *const schema.FileMetaData, item: RankedRG) !bool {
+        const s = w.shared;
+        if (s.filter != null or s.h == 0 or w.radix != null or w.normalized != null or
+            s.keys.len == 0 or s.keys.len > 2 or !s.keys[0].descending or s.keys[0].spec != .computed) return false;
+        const e = s.keys[0].spec.computed.expr;
+        if (e != .call or (e.call.func != .length and e.call.func != .strlen) or e.call.args.len != 1 or
+            e.call.args[0].* != .col_ref or e.call.args[0].col_ref.expr_type != .str) return false;
+        const ci = e.call.args[0].col_ref.col_idx;
+        if (s.keys.len == 2 and (s.keys[1].spec != .passthrough or s.keys[1].spec.passthrough.ci != ci)) return false;
+        const cm = if (ci < rg.columns.items.len) rg.columns.items[ci].meta_data orelse return false else return false;
+        const levels = meta.storedLevels(cm.path_in_schema.items);
+        if (cm.type != .BYTE_ARRAY or cm.num_values != rg.num_rows or levels.max_rep != 0 or
+            meta.widened(cm.path_in_schema.items) != null) return false;
+        for (cm.encodings.items) |enc| switch (enc) {
+            .PLAIN, .PLAIN_DICTIONARY, .RLE_DICTIONARY, .RLE, .BIT_PACKED => {},
+            else => return false,
+        };
+        const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
+        const clen: usize = @intCast(cm.total_compressed_size);
+        if (start + clen > s.inputs[item.file].bytes.len) return error.MissingChunkBytes;
+        const is_char = e.call.func == .length;
+        const nf = s.keys[0].nulls_first;
+        defer w.decode.rewind();
+        const da = w.decode.allocator();
+        var page_arena = std.heap.ArenaAllocator.init(da);
+        defer page_arena.deinit();
+        var scratch: column_mod.DecodeScratch = .init(s.gpa);
+        defer scratch.deinit();
+        var reader = column_mod.ColumnChunkReader([]const u8).initWithOptions(
+            s.inputs[item.file].bytes[start..][0..clen], cm.codec, levels, page_arena.allocator(), column_mod.chunkOptions(s.options, meta, cm), &scratch,
+        );
+        reader.recycleDataPages();
+        reader.dictionary_arena = da;
+        reader.pages.dictionary_arena = da;
+        reader.value_budget = @intCast(cm.num_values);
+        var cut_min: i64 = -1;
+        var skip_null = false;
+        if (w.cut) |c| tightenLen(c, nf, &cut_min, &skip_null);
+        if (w.heap.count() == s.h) tightenLen(w.heap.peek().?.cells[0], nf, &cut_min, &skip_null);
+        var dict_max: i64 = -1;
+        var row_ord: u32 = 0;
+        const t0 = nowMonoNs();
+        while (true) {
+            _ = page_arena.reset(.retain_capacity);
+            if (!try reader.nextPage()) break;
+            const rows = reader.current_page_num_values;
+            if (rows == 0) continue;
+            var rem_present: usize = rows;
+            const defs: ?[]u32 = if (levels.max_def == 0 or reader.current_def_all_present) null else blk: {
+                const d = try page_arena.allocator().alloc(u32, rows);
+                try reader.readDefLevels(d);
+                rem_present = 0;
+                for (d) |v| rem_present += @intFromBool(v == levels.max_def);
+                break :blk d;
+            };
+            const is_plain = reader.active == .plain;
+            if (!is_plain) {
+                if (reader.active != .rle_dict) return error.UnexpectedPage;
+                if (dict_max < 0) {
+                    dict_max = 0;
+                    for (reader.active.rle_dict.dictionary) |v| dict_max = @max(dict_max, @as(i64, @intCast(v.len)));
+                }
+            }
+            if ((if (is_plain) cut_min == std.math.maxInt(i64) else dict_max < cut_min) and (defs == null or skip_null)) {
+                row_ord += @intCast(rows);
+                continue;
+            }
+            var slice_buf: [256][]const u8 = undefined;
+            var bp: usize = 0;
+            var bl: usize = 0;
+            for (0..rows) |r| {
+                const rp: RowPos = .{ .file = item.file, .rg = item.rg, .ord = row_ord };
+                row_ord += 1;
+                if (defs) |d| if (d[r] < levels.max_def) {
+                    if (!skip_null) try w.offerLength(null, "", rp, &cut_min, &skip_null);
+                    continue;
+                };
+                if (bp == bl) {
+                    const want = slice_buf[0..@min(rem_present, slice_buf.len)];
+                    bl = (if (is_plain) reader.active.plain.decode(want) else reader.active.rle_dict.decode(want)) catch return error.UnexpectedPage;
+                    bp = 0;
+                    if (bl == 0) return error.UnexpectedPage;
+                    rem_present -= bl;
+                }
+                const slice = slice_buf[bp];
+                bp += 1;
+                if (@as(i64, @intCast(slice.len)) < cut_min) continue;
+                const val: i64 = @intCast(if (is_char) expr_eval.charCount(slice) else slice.len);
+                if (val < cut_min) continue;
+                try w.offerLength(val, slice, rp, &cut_min, &skip_null);
+            }
+        }
+        if (row_ord != rg.num_rows) return error.UnexpectedPage;
+        w.timings.decode_ns += @intCast(nowMonoNs() - t0);
+        w.timings.paths.mark(.length_top_k);
+        w.ranked += 1;
+        w.timings.rows_scanned += @intCast(rg.num_rows);
+        w.timings.rows_matched += @intCast(rg.num_rows);
+        if (s.touched.len != 0) s.touched[w.at] = true;
+        return true;
+    }
+
+    fn offerLength(w: *RankWorker, val_opt: ?i64, slice: []const u8, pos: RowPos, min_len: *i64, skip_null: *bool) !void {
+        var cells: [2]SortCell = if (val_opt) |v| .{ .{ .int = v }, .{ .str = slice } } else .{ .null, .null };
+        try w.offerHeap(cells[0..w.shared.keys.len], pos);
+        if (w.heap.count() == w.shared.h) tightenLen(w.heap.peek().?.cells[0], w.shared.keys[0].nulls_first, min_len, skip_null);
     }
 
     /// Push a row into the heap (which has room), its cells and strings copied into one reserved block.
@@ -2618,6 +2743,7 @@ const RankRun = struct {
             t.core.eval_ns += w.timings.eval_ns;
             t.core.rows_scanned += w.timings.rows_scanned;
             t.core.rows_matched += w.timings.rows_matched;
+            t.core.paths.merge(w.timings.paths);
             if (w.err != null and (failed == null or w.err_at < failed.?.err_at)) failed = w;
         }
         if (failed) |w| {

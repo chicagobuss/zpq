@@ -1984,7 +1984,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return self.current_def_levels != null or self.current_def_stream != null or self.current_def_bits != null;
         }
 
-        fn readDefLevels(self: *Self, out: []u32) Error!void {
+        pub fn readDefLevels(self: *Self, out: []u32) Error!void {
             if (self.current_def_bits) |bits| {
                 hybrid_rle.bitsToLevels(out, bits, self.current_def_pos);
             } else if (self.current_def_stream) |*stream| {

@@ -135,6 +135,62 @@
       "axes": [{"jobs": 1}, {"jobs": 16}],
       "cli": ["query", "--query", "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'", "-o", "{out}"],
       "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'"}
+    },
+    {
+      "id": "expr_speed:rank:length-multibyte-and-tie-key",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:strlen-bytes-vs-chars",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, strlen(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, strlen(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:nullable-nulls-last",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS LAST, s_opt LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS LAST, s_opt LIMIT 5", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:nullable-nulls-first",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 5", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 5", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:nullable-nulls-first-past-nulls",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 2000", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, length(s_opt) AS l FROM '{path}' ORDER BY l DESC NULLS FIRST, s_opt LIMIT 2000", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:offset",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5 OFFSET 3", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 5 OFFSET 3", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:limit-larger-than-rows",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 50000", "--summary=json", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' ORDER BY l DESC, s_req LIMIT 50000", "took": ["length_top_k"]}
+    },
+    {
+      "id": "expr_speed:rank:with-where-fallback",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_req, length(s_req) AS l FROM '{path}' WHERE id < 500 ORDER BY l DESC, s_req LIMIT 5", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_req, length(s_req) AS l FROM '{path}' WHERE id < 500 ORDER BY l DESC, s_req LIMIT 5"}
     }
   ]
 }

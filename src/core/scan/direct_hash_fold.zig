@@ -109,6 +109,8 @@ const min_parts = 64;
 /// table keeps one capacity on every host. Exact integer lanes size theirs from the cache (`cachedLocalCap`).
 const canonical_local_cap = 2048;
 const max_local_cap: usize = 16384;
+/// Promote `L2 / 4` to `max_local_cap` only when estimated groups need the bigger table and fit within 3/4 load.
+const large_table_max_groups: u64 = max_local_cap * 3 / 4;
 const merge_init_slots = 32768;
 const max_pushdown_keep = 4096;
 const fast_row_limit: u64 = 1 << 31;
@@ -1300,7 +1302,7 @@ fn WorkerState(comptime S: type) type {
         entries_flushed: u64 = 0,
         deinited: bool = false,
 
-        fn init(w: *W, child: std.mem.Allocator, n_parts: usize, max_slab: usize) !void {
+        fn init(w: *W, child: std.mem.Allocator, n_parts: usize, max_slab: usize, est_groups: ?u64) !void {
             w.* = .{
                 .pool = SlabPool.init(child, max_slab),
                 .scratch = .init(child),
@@ -1309,7 +1311,7 @@ fn WorkerState(comptime S: type) type {
             errdefer w.pool.deinit();
             w.parts = try w.pool.allocSlice(S.Chunks, n_parts);
             @memset(w.parts, .{});
-            const cap = S.localCap(max_slab);
+            const cap = S.localCap(max_slab, est_groups);
             w.local = try w.pool.allocSlice(S.Entry, cap);
             // Twice the entries keeps linear probing short; a power of two keeps the slot mask.
             w.local_slots = try w.pool.allocSlice(u32, 2 * cap);
@@ -1352,6 +1354,8 @@ fn WorkerState(comptime S: type) type {
                 w.entries_flushed += 1;
                 try ownKey(&w.pool, &row);
                 try w.append(&row);
+                // Re-arm local probing after 8192 direct rows in both table sizes: extending to `local.len * 4` (65536)
+                // inflated ClickBench numeric RSS +7..+13% and slowed `UserID, SearchPhrase` +7..+9%.
                 if (w.direct_rows >= 8192) {
                     w.use_local = true;
                     w.direct_rows = 0;
@@ -2435,8 +2439,8 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
         /// Partials may span work items; a new item only re-arms the local table's bypass heuristic.
         const flush_per_item = false;
 
-        fn localCap(_: usize) usize {
-            return cachedLocalCap(@sizeOf(Entry), null);
+        fn localCap(max_slab: usize, est_groups: ?u64) usize {
+            return cachedLocalCap(@sizeOf(Entry), max_slab, est_groups);
         }
         const orderValue = fastOrderValue;
         const acc = fastEntryAcc;
@@ -2603,8 +2607,10 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
         const orderValue = fastOrderValue;
         const acc = fastEntryAcc;
 
-        fn localCap(max_slab: usize) usize {
-            return cachedLocalCap(@sizeOf(Entry), if (spills) max_slab else null);
+        /// Without an estimate (plain pages, no dictionary) a string table stays large: a group that misses it spills its
+        /// key bytes into the slab pool, which costs far more than a wider table does.
+        fn localCap(max_slab: usize, est_groups: ?u64) usize {
+            return cachedLocalCap(@sizeOf(Entry), max_slab, est_groups orelse if (spills) large_table_max_groups else null);
         }
         inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, _: u32) !void {
             try c.append(pool, e);
@@ -2666,7 +2672,7 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_
         /// The local table flushes when the work item changes: no partial spans two items, so `ordered` can sort them.
         const flush_per_item = true;
 
-        fn localCap(_: usize) usize {
+        fn localCap(_: usize, _: ?u64) usize {
             return canonical_local_cap;
         }
         const orderValue = fastF64OrderValue;
@@ -2931,10 +2937,11 @@ fn Workers(comptime S: type) type {
             item_bases: []const u64,
             record_sinks: []consumer.RecordSink,
             max_slab: usize,
+            est_groups: ?u64,
         ) !void {
             self.states = try scratch.alloc(WorkerState(S), record_sinks.len);
             for (self.states) |*ws| {
-                try ws.init(ca, n_parts, max_slab);
+                try ws.init(ca, n_parts, max_slab, est_groups);
                 self.ready += 1;
             }
             const sinks = try scratch.alloc(Sink(S), record_sinks.len);
@@ -3445,18 +3452,28 @@ fn keepHaving(
     return entries[0..n];
 }
 
-/// A quarter of the worker's L2 holds the local table (each entry plus its two u32 slots); the rest stays for the
-/// decode batch and the partition tails that flushes stream into. Spilling string specs pass `max_slab` so wider
-/// string entries still fit medium-cardinality tables before spilling bytes into the slab pool.
-fn cachedLocalCap(entry_bytes: usize, spill_slab: ?usize) usize {
+/// A quarter of the worker's L2 holds the local table by default (160-224 KiB on 1 MiB L2, keeping high-cardinality
+/// numeric shapes and `g/s_hi_sumint` fast and bounded). When route choice estimates medium group counts that outgrow
+/// `L2 / 4` (3/4 load) but fit within `large_table_max_groups` (`12,288` for `16,384` entries, e.g. `ndv=10K` with 30%
+/// plain pages at `-j1`), promote to `max_slab` up to `max_local_cap` instead of spilling to `SlabPool`.
+fn cachedLocalCap(entry_bytes: usize, max_slab: usize, est_groups: ?u64) usize {
     const l2 = hw.l2BytesPerWorkerOrDefault();
     const l2_budget = l2 / 4;
-    const budget = if (spill_slab) |ms|
-        (if (l2 >= 256 << 10 and ms >= 512 << 10) @max(l2_budget, ms) else l2_budget)
-    else
-        l2_budget;
-    const cap = std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
-    return if (spill_slab != null) @min(max_local_cap, cap) else cap;
+    const stride = entry_bytes + 2 * @sizeOf(u32);
+    const l2_cap = std.math.floorPowerOfTwo(usize, @max(1, l2_budget / stride));
+    if (est_groups) |est| {
+        if (est > (l2_cap * 3) / 4 and est <= large_table_max_groups and l2 >= 256 << 10 and max_slab >= 512 << 10) {
+            return @min(max_local_cap, std.math.floorPowerOfTwo(usize, @max(1, @max(l2_budget, max_slab) / stride)));
+        }
+    }
+    return l2_cap;
+}
+
+fn localCapEstimate(ndv_stat: ?ndv.Stat) ?u64 {
+    const st = ndv_stat orelse return null;
+    if (st.estimate) |n| return n;
+    if (st.confidence == .upper_bound and st.hi <= large_table_max_groups) return st.hi;
+    return st.widest_dict;
 }
 
 /// The L2 a DOUBLE fold sizes its partitions by: its memory estimate picks its route under a tight budget
@@ -3492,6 +3509,7 @@ pub fn run(
     keys_opt: ?[]const expr_ast.Expr,
     outputs_opt: ?[]const BoundOutputColumn,
     requested_workers: usize,
+    est_groups: ?u64,
     membership_stats: membership.Stats,
     timings: Timings,
 ) !?MultiAggResult {
@@ -3527,6 +3545,7 @@ pub fn run(
         keys_opt,
         outputs_opt,
         requested_workers,
+        est_groups,
         membership_stats,
         timings,
         &answer_charge,
@@ -3574,6 +3593,7 @@ fn runCharged(
     keys_opt: ?[]const expr_ast.Expr,
     outputs_opt: ?[]const BoundOutputColumn,
     requested_workers: usize,
+    est_groups: ?u64,
     membership_stats: membership.Stats,
     timings: Timings,
     answer_charge_out: *usize,
@@ -3628,7 +3648,7 @@ fn runCharged(
     const max_slab = slabMaxBytes(ledger.limit);
     const record_sinks = try scratch.alloc(consumer.RecordSink, workers);
     switch (fold) {
-        inline else => |*w| try w.start(scratch, ca, &layout, n_parts, item_bases, record_sinks, max_slab),
+        inline else => |*w| try w.start(scratch, ca, &layout, n_parts, item_bases, record_sinks, max_slab, est_groups),
     }
     const starts = try scratch.alloc(u32, work.len);
     @memset(starts, 0);
@@ -3815,6 +3835,7 @@ pub const AutoDecision = struct {
     rows: u64 = 0,
     rg_count: usize = 0,
     ndv_hi: ?u64 = null,
+    est_groups: ?u64 = null,
     covered_rows: u64 = 0,
     join_coded_key: bool = false,
     sample_rows: u64 = 0,
@@ -4270,6 +4291,7 @@ fn estimateLivePeakBytes(
     merge_req_workers: usize,
     rg_count: usize,
     decode: u64,
+    est_groups_cap: ?u64,
     keys: struct { spill: f64 = 0, out: f64 = 0 },
 ) LivePeakEstimate {
     const max_slab: u64 = slabMaxBytes(if (args.ledger) |l| l.limit else args.max_memory);
@@ -4279,7 +4301,7 @@ fn estimateLivePeakBytes(
             .header = @sizeOf(Spec(k).Chunks),
             .node = @sizeOf(Spec(k).Chunks.Node),
             .node_items = @typeInfo(@FieldType(Spec(k).Chunks.Node, "items")).array.len,
-            .cap = Spec(k).localCap(@intCast(max_slab)),
+            .cap = Spec(k).localCap(@intCast(max_slab), est_groups_cap),
             .per_item = Spec(k).flush_per_item,
             .spills = Spec(k).spills,
         },
@@ -4517,6 +4539,8 @@ pub fn selectForAuto(
     const unfunded: plan_types.FoldDecline = if (cuts_before_answer) .incumbent_kept else .insufficient_headroom;
     const str_key = layout.keys == .str or layout.keys == .num_str;
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
+    const cap_est = localCapEstimate(ndv_stat);
+    dec.est_groups = cap_est;
 
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
     const peak_workers: usize = if (dec.is_f64 or serial) 1 else eff_workers;
@@ -4526,7 +4550,7 @@ pub fn selectForAuto(
     const decode = decodeBytes(metas, work);
 
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
-    const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, .{});
+    const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, cap_est, .{});
     dec.est_live_peak = min_peak.peak;
     if (!peakFits(min_peak, avail, incumbent_state)) {
         dec.reason = unfunded;
@@ -4540,7 +4564,7 @@ pub fn selectForAuto(
         if (!sampleReads(in)) break false;
     } else true;
     if (!str_key and readable) {
-        const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 1.0, peak_workers, peak_merge_workers, work.len, decode, .{});
+        const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 1.0, peak_workers, peak_merge_workers, work.len, decode, cap_est, .{});
         if (peakFits(worst, avail, incumbent_state)) {
             dec.est_live_peak = worst.peak;
             dec.use_direct = true;
@@ -4568,7 +4592,7 @@ pub fn selectForAuto(
     dec.local_groups_per_row = lg;
 
     // Full live-peak funding check (worker tables + partitions + partials + merge peak), as `peakFits` funds it.
-    const est_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, lg, peak_workers, peak_merge_workers, work.len, decode, .{
+    const est_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, lg, peak_workers, peak_merge_workers, work.len, decode, cap_est, .{
         .spill = @as(f64, @floatFromInt(stats.spill_bytes)) / sampled,
         .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
     });
@@ -5318,7 +5342,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     args.ledger = &tight_probe;
     const worst = (try selectForAuto(gpa, a, args, &.{meta}, &plan, sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, 4)).est_live_peak;
     const worst_layout = (try admit(a, args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
-    const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), .{});
+    const worst_est = estimateLivePeakBytes(&worst_layout, &outputs, args, worst_layout.rows, worst_layout.rows, false, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), null, .{});
     const worst_table = worst -| worst_est.answer;
     // Only a plain table spends what `group_bytes` prices; shared partitions keep the margin.
     const Margin = struct { incumbent: ?u64, reason: FoldDecline, strategy: @TypeOf(sp.dispatch.strategy) = .plain_hash };
@@ -6730,7 +6754,7 @@ test "direct_hash_fold: coded-batch pre-fold matches uncoded parity across 1/2 k
             .keep_limit = null,
         };
         var ws_str: WorkerState(Spec(.str)) = undefined;
-        try ws_str.init(a, 64, slab_bytes);
+        try ws_str.init(a, 64, slab_bytes, null);
         defer ws_str.deinit();
         ws_str.current_item = 0;
         var sink_str: Sink(Spec(.str)) = .{ .worker = &ws_str, .layout = &lay_str, .item_bases = &.{0} };
@@ -6775,7 +6799,7 @@ test "direct_hash_fold: coded-batch pre-fold matches uncoded parity across 1/2 k
             .keep_limit = null,
         };
         var ws_f64: WorkerState(Spec(.general)) = undefined;
-        try ws_f64.init(a, 64, slab_bytes);
+        try ws_f64.init(a, 64, slab_bytes, null);
         defer ws_f64.deinit();
         ws_f64.current_item = 0;
         var sink_f64: Sink(Spec(.general)) = .{ .worker = &ws_f64, .layout = &lay_f64k, .item_bases = &.{0} };
@@ -6834,7 +6858,7 @@ test "direct_hash_fold: coded-batch pre-fold matches uncoded parity across 1/2 k
             .keep_limit = null,
         };
         var ws_s: WorkerState(Spec(.str)) = undefined;
-        try ws_s.init(a, 64, slab_bytes);
+        try ws_s.init(a, 64, slab_bytes, null);
         defer ws_s.deinit();
         ws_s.current_item = 0;
         var sink_s: Sink(Spec(.str)) = .{ .worker = &ws_s, .layout = &lay_s, .item_bases = &.{0} };
@@ -6874,7 +6898,7 @@ test "direct_hash_fold: coded-batch pre-fold matches uncoded parity across 1/2 k
             .keep_limit = null,
         };
         var ws_ns: WorkerState(Spec(.num_str)) = undefined;
-        try ws_ns.init(a, 64, slab_bytes);
+        try ws_ns.init(a, 64, slab_bytes, null);
         defer ws_ns.deinit();
         ws_ns.current_item = 0;
         var sink_ns: Sink(Spec(.num_str)) = .{ .worker = &ws_ns, .layout = &lay_ns, .item_bases = &.{0} };
@@ -7128,6 +7152,7 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                     jobs,
                     work.len,
                     decode,
+                    null,
                     .{
                         .spill = if (str_key) 38.0 else 0,
                         .out = if (str_key) 42.0 else 0,
@@ -7146,6 +7171,7 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                     keys,
                     outputs,
                     jobs,
+                    null,
                     .{},
                     .{},
                 )).?;
@@ -7845,7 +7871,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .force,
         };
-        if (run(gpa, a, attempt, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings)) |r| {
+        if (run(gpa, a, attempt, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, null, mstats, empty_timings)) |r| {
             freeResult(r.?);
             if (test_lim == lo) break;
             hi = test_lim;
@@ -7870,7 +7896,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
         .parallelism = 1,
         .min_bytes_per_worker = 1,
         .direct_hash_fold = .force,
-    }, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, mstats, empty_timings)).?;
+    }, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, null, mstats, empty_timings)).?;
     defer freeResult(want);
     try want.output.applyResultOrder(gpa, order);
     try testing.expect(want.timings.core.paths.has(.direct_hash_fold));
@@ -8139,7 +8165,7 @@ test "W6: mergePartition adaptive active_slots, tagged probe collisions, zero-al
     {
         const S = Spec(.general8);
         var ws: [1]WorkerState(S) = undefined;
-        try ws[0].init(gpa, 8, max_slab_bytes);
+        try ws[0].init(gpa, 8, max_slab_bytes, null);
         defer ws[0].deinit();
 
         const makeEntry = struct {
@@ -8246,9 +8272,9 @@ test "W6: mergePartition adaptive active_slots, tagged probe collisions, zero-al
     {
         const S = Spec(.f64v4);
         var ws: [2]WorkerState(S) = undefined;
-        try ws[0].init(gpa, 4, max_slab_bytes);
+        try ws[0].init(gpa, 4, max_slab_bytes, null);
         defer ws[0].deinit();
-        try ws[1].init(gpa, 4, max_slab_bytes);
+        try ws[1].init(gpa, 4, max_slab_bytes, null);
         defer ws[1].deinit();
 
         const vals = [_]f64{ 1e16, 0.1, -1e16, 1.0, 3.3e-3, -0.7, 2.5e15, -2.5e15 };
@@ -8359,7 +8385,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         inline for (.{ Spec(.int), Spec(.f64), Spec(.general8) }) |S| {
             const node_sz: u64 = @sizeOf(S.Chunks.Node);
             for ([_]usize{ slab_bytes, 512 << 10, max_slab_bytes }) |cap| {
-                const cap_loc = S.localCap(cap);
+                const cap_loc = S.localCap(cap, null);
                 const per_table: u64 = @max(slab_bytes, n_parts * @sizeOf(S.Chunks)) +
                     @max(slab_bytes, cap_loc * @sizeOf(S.Entry)) +
                     @max(slab_bytes, 2 * cap_loc * @sizeOf(u32));
@@ -8368,7 +8394,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
                     var sum_bytes: u64 = 0;
                     for (sp) |cnt| {
                         var ws: WorkerState(S) = undefined;
-                        try ws.init(gpa, n_parts, cap);
+                        try ws.init(gpa, n_parts, cap, null);
                         defer ws.deinit();
                         for (0..cnt) |_| _ = try ws.pool.create(S.Chunks.Node);
                         sum_bytes += ws.pool.total_bytes;
@@ -8412,7 +8438,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
             .aggregate = "",
             .max_memory = avail,
         };
-        const est = estimateLivePeakBytes(&lay, &outputs, tight_args, lay.rows, lay.rows, false, 1012.0 / 4096.0, 1, 1, 49, 0, .{});
+        const est = estimateLivePeakBytes(&lay, &outputs, tight_args, lay.rows, lay.rows, false, 1012.0 / 4096.0, 1, 1, 49, 0, null, .{});
         try testing.expect(est.peak + est.peak / 64 <= avail);
     }
 
@@ -8440,7 +8466,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
             .calls_raw = &.{},
             .keys = .{ .each = &.{} },
         };
-        try fold.start(scratch, ca, &layout, min_parts, &item_bases, sinks, max_slab_bytes);
+        try fold.start(scratch, ca, &layout, min_parts, &item_bases, sinks, max_slab_bytes, null);
         try testing.expectEqual(@as(usize, 4), fold.ready);
         try testing.expect(budget.used.load(.monotonic) > 0);
 
@@ -8556,7 +8582,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
             const dec = try selectForAuto(gpa, a, auto_args, &.{meta}, &plan, sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, jobs);
             const layout = (try admit(a, auto_args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
             const decode = decodeBytes(&.{meta}, work);
-            const unsampled_serial = estimateLivePeakBytes(&layout, &outputs, auto_args, total_rows, total_rows, false, 1.0, 1, 1, work.len, decode, .{}).peak;
+            const unsampled_serial = estimateLivePeakBytes(&layout, &outputs, auto_args, total_rows, total_rows, false, 1.0, 1, 1, work.len, decode, null, .{}).peak;
             try testing.expect(unsampled_serial > 169_000_000);
             if (limit == (512 << 20)) {
                 try testing.expect(dec.use_direct);
@@ -8579,6 +8605,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
                 keys,
                 &outputs,
                 jobs,
+                null,
                 .{},
                 .{},
             )).?;
@@ -9200,4 +9227,63 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         }
     }
     try testing.expect(saw_strings_serial_restart);
+}
+
+test "direct_hash_fold: group-count local table sizing and 10x mis-estimate parity" {
+    const saved_cpu = hw.test_cpu;
+    defer hw.test_cpu = saved_cpu;
+    hw.test_cpu = .{}; // default x86_64 1 MiB L2/worker => L2/4 = 256 KiB
+
+    // Small/null/over-cap estimates stay at L2/4 (4096 int, 2048 str); medium estimates (10K) promote to 16384.
+    const int_entry = @sizeOf(Spec(.int).Entry);
+    const str_entry = @sizeOf(Spec(.str).Entry);
+    try testing.expectEqual(@as(usize, 4096), cachedLocalCap(int_entry, max_slab_bytes, null));
+    try testing.expectEqual(@as(usize, 4096), cachedLocalCap(int_entry, max_slab_bytes, 64));
+    try testing.expectEqual(@as(usize, 4096), cachedLocalCap(int_entry, max_slab_bytes, 3072));
+    try testing.expectEqual(@as(usize, 16384), cachedLocalCap(int_entry, max_slab_bytes, 10_000));
+    try testing.expectEqual(@as(usize, 16384), cachedLocalCap(int_entry, max_slab_bytes, 12_288));
+    try testing.expectEqual(@as(usize, 4096), cachedLocalCap(int_entry, max_slab_bytes, 12_289));
+    try testing.expectEqual(@as(usize, 2048), cachedLocalCap(str_entry, max_slab_bytes, 1536));
+    try testing.expectEqual(@as(usize, 16384), cachedLocalCap(str_entry, max_slab_bytes, 10_000));
+    try testing.expectEqual(@as(usize, 2048), cachedLocalCap(str_entry, max_slab_bytes, 12_289));
+    // Tight slab cap or F64 stays bounded.
+    try testing.expectEqual(@as(usize, 2048), cachedLocalCap(str_entry, slab_bytes, 10_000));
+    try testing.expectEqual(@as(usize, canonical_local_cap), Spec(.f64).localCap(max_slab_bytes, 10_000));
+
+    // localCapEstimate prefers complete union estimate, then bounded upper_bound, else widest_dict.
+    try testing.expectEqual(@as(?u64, null), localCapEstimate(null));
+    try testing.expectEqual(@as(?u64, 9_500), localCapEstimate(.{ .estimate = 9_500, .hi = 50_000, .widest_dict = 50_000 }));
+    try testing.expectEqual(@as(?u64, 10_000), localCapEstimate(.{ .confidence = .upper_bound, .hi = 10_000, .widest_dict = 20_000 }));
+    try testing.expectEqual(@as(?u64, 10_000), localCapEstimate(.{ .confidence = .upper_bound, .hi = 3_700_000, .widest_dict = 10_000 }));
+    try testing.expectEqual(@as(?u64, null), localCapEstimate(.{ .confidence = .unknown, .hi = 10_000_000, .widest_dict = null }));
+
+    // 10x under-estimate (est=1K) and 10x over-estimate (est=100K) match null baseline on exact results.
+    const a = testing.allocator;
+    const bytes = try metadata.readFileSlice("ci/fixtures/parquet/full_match.parquet", a);
+    defer a.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const inputs = [_]types.Input{.{ .name = "full_match.parquet", .bytes = bytes }};
+    var meta = try metadata.open(aa, bytes);
+    const expr_parser = @import("../expr/parser.zig");
+    const calls = try expr_parser.parseAggList(aa, "count(*) AS c, sum(x) AS s", &meta, null);
+    const key_items = try expr_parser.parseGroupByOf(aa, "n", &meta, null, &.{});
+    const keys = [_]expr_ast.Expr{key_items[0].expr};
+    const agg_sources = try aa.alloc(?schema.SchemaElement, calls.len);
+    for (calls, agg_sources) |c, *src| src.* = if (c.arg) |arg| if (arg == .col_ref) leafSchemaElem(&meta, arg.col_ref.col_idx) else null else null;
+    const outputs = try aa.alloc(BoundOutputColumn, 1 + calls.len);
+    outputs[0] = .{ .source = .{ .key = 0 }, .name = "n" };
+    for (calls, 0..) |c, ci| outputs[1 + ci] = .{ .source = .{ .agg = ci }, .name = c.alias };
+    const args: MultiAggArgs = .{ .inputs = &inputs, .aggregate = "count(*) AS c, sum(x) AS s", .group_by = "n", .max_memory = 1 << 30, .direct_hash_fold = .force };
+    const plan: agg_plan.Plan = try .init(aa, .{ .filter = null, .calls = calls, .group_keys = &keys }, &.{meta}, .fromFlags(false, false));
+    const work = try aa.alloc(WorkItem, meta.row_groups.items.len);
+    for (work, 0..) |*w, ri| w.* = .{ .file = 0, .rg = @intCast(ri), .agg_start = 0, .agg_len = calls.len, .columns = plan.columns, .accumulators = &.{} };
+    const base_res = (try run(a, aa, args, &.{meta}, &plan, work, calls, agg_sources, &keys, outputs, 2, null, .{}, .{})).?;
+    defer freeResult(base_res);
+    for ([_]?u64{ 1_000, 100_000 }) |wrong_est| {
+        const res = (try run(a, aa, args, &.{meta}, &plan, work, calls, agg_sources, &keys, outputs, 2, wrong_est, .{}, .{})).?;
+        defer freeResult(res);
+        try expectSameAnswer(base_res, res);
+    }
 }

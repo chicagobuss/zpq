@@ -1070,6 +1070,7 @@ fn tryFold(
                 group_by_keys,
                 group_outputs,
                 n_workers,
+                auto_sel.est_groups,
                 membership_stats,
                 t,
             ) orelse return error.DirectFoldFallback;
@@ -1397,6 +1398,7 @@ fn prepareAggregateWithMetas(
             group_by_keys,
             group_outputs,
             n_workers,
+            null,
             membership_stats,
             t,
         )) |result| return result;

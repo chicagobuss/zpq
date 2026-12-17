@@ -44,6 +44,8 @@ pub const Stat = struct {
     /// group's rows as `entries` is: a dictionary may hold more entries than its rows use, and a union counts them
     /// all. With `entries`; null where it is.
     dictionary_values: ?u64 = null,
+    /// Largest dictionary entry count seen across covered row groups when every key has at least one coded RG.
+    widest_dict: ?u64 = null,
     /// A lone key's dictionary entries summed over row groups (one more where nulls may be, at most the row group's
     /// rows), when every row group is covered: from the headers, and what grouping by codes resolves, entry by entry.
     /// Null otherwise.
@@ -427,6 +429,10 @@ pub fn collectRetaining(
         floor *|= n;
     };
     stat.hi_floor = @min(stat.hi, floor);
+    const all_keys_seen = for (values) |v| {
+        if (v == 0) break false;
+    } else values.len > 0;
+    if (all_keys_seen) stat.widest_dict = widest;
     if (known and keys.len == 1 and stat.covered_rows == stat.rows) {
         stat.entries = sums[0];
         stat.dictionary_values = values[0];

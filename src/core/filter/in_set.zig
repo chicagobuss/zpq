@@ -58,6 +58,10 @@ inline fn home(x: u64, bits: u6) usize {
     return @intCast((x *% 0x9E3779B97F4A7C15) >> @intCast(@as(u7, 64) - bits));
 }
 
+inline fn hashBits(comptime K: type, k: K) u64 {
+    return if (@bitSizeOf(K) > 64) @truncate(k ^ (k >> 64)) else @as(u64, k);
+}
+
 /// Slots `[0, 2^bits + window)` with each key at most `window - 1` past `home(key, bits)`; the window never wraps.
 /// Doubles the table until every key fits, which a load factor of 1/4 makes the first try almost always; null once it
 /// would pass the power of two at or above `max_growth` slots per key, as keys picked to share a home can force.
@@ -69,7 +73,7 @@ fn windowTable(comptime K: type, arena: std.mem.Allocator, keys: []const K, empt
         const slots = try arena.alloc(K, (@as(usize, 1) << @intCast(bits)) + window);
         @memset(slots, empty);
         for (keys) |k| {
-            const h = home(@as(u64, k), bits);
+            const h = home(hashBits(K, k), bits);
             for (slots[h..][0..window]) |*s| {
                 if (s.* == empty) {
                     s.* = k;
@@ -163,13 +167,13 @@ pub fn NumSet(comptime T: type) type {
             }
             if (is_int) {
                 const min = distinct[0];
-                const wide: i129 = @as(i129, distinct[distinct.len - 1]) - min + 1;
+                const wide: i130 = @as(i130, distinct[distinct.len - 1]) - min + 1;
                 if (wide <= bitmap_max_bits) {
                     const span: u64 = @intCast(wide);
                     const bits = try arena.alloc(u64, @intCast((span + 63) / 64));
                     @memset(bits, 0);
                     for (distinct) |v| {
-                        const off: u64 = @as(Bits, @bitCast(v -% min));
+                        const off: u64 = @intCast(@as(Bits, @bitCast(v -% min)));
                         bits[@intCast(off / 64)] |= @as(u64, 1) << @intCast(off % 64);
                     }
                     return .{ .how = .{ .bitmap = .{ .min = min, .max = distinct[distinct.len - 1], .bits = bits } } };
@@ -201,12 +205,12 @@ pub fn NumSet(comptime T: type) type {
                     // Both bounds, not one unsigned compare of `v - min`: that wraps back into range for a value near
                     // the other end of T. Out of range reads word 0, so the load needs no branch either.
                     const in_range = @intFromBool(v >= b.min) & @intFromBool(v <= b.max) == 1;
-                    const off: u64 = if (in_range) @as(Bits, @bitCast(v -% b.min)) else 0;
+                    const off: u64 = if (in_range) @intCast(@as(Bits, @bitCast(v -% b.min))) else 0;
                     return in_range and (b.bits[@intCast(off / 64)] >> @intCast(off % 64)) & 1 == 1;
                 },
                 .hash => |h| {
                     const key: Bits = @bitCast(if (is_int) v else v + 0.0);
-                    const at = home(@as(u64, key), h.bits);
+                    const at = home(hashBits(Bits, key), h.bits);
                     const slots: W = h.slots[at..][0..window].*;
                     // A NaN row has NaN bits, which no literal has; the empty marker matches free slots, so exclude it.
                     return @reduce(.Or, slots == @as(W, @splat(key))) and key != h.empty;

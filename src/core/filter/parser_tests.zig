@@ -2177,3 +2177,86 @@ test "regression: bindSyntax distinguishes flag literals from typed SQL literals
     try testing.expectEqualStrings("02", (try bindSyntax(a, try parseSyntax(a, "status = 02"), &meta, null)).string.value);
     try testing.expectEqualStrings("true", (try bindSyntax(a, try parseSyntax(a, "status = true"), &meta, null)).string.value);
 }
+
+test "bindSyntax: expr_like and expr_in bind to single-pass nodes and preserve errors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var meta = try synthFileMeta(a);
+    defer meta.deinit(a);
+
+    // lower(status) LIKE '%ok%' -> .expr_like (.contains)
+    const status_col: syntax.Expr = .{ .column = "status" };
+    const lower_status: syntax.Expr = .{ .call = .{ .name = "lower", .args = &.{&status_col} } };
+    const xl = try bindSyntax(a, .{ .expr_like = .{
+        .expr = &lower_status,
+        .pattern = .{ .sql_string = "'%ok%'" },
+        .negate = false,
+        .fold = false,
+    } }, &meta, null);
+    try testing.expect(xl == .expr_like);
+    try testing.expectEqual(ast.LikeKind.contains, xl.expr_like.kind);
+    try testing.expectEqualStrings("ok", xl.expr_like.operand);
+    try testing.expect(!xl.expr_like.negate and !xl.expr_like.fold);
+
+    // NOT (lower(status) ILIKE '%OK%') flips negate and lowercases pattern.
+    const xli = try bindSyntax(a, .{ .not_ = &.{ .expr_like = .{
+        .expr = &lower_status,
+        .pattern = .{ .sql_string = "'%OK%'" },
+        .negate = false,
+        .fold = true,
+    } } }, &meta, null);
+    try testing.expect(xli == .expr_like and xli.expr_like.negate and xli.expr_like.fold);
+    try testing.expectEqualStrings("%ok%", xli.expr_like.operand);
+
+    // NULL pattern yields unknown; non-string expression refuses.
+    const xl_null = try bindSyntax(a, .{ .expr_like = .{
+        .expr = &lower_status,
+        .pattern = .sql_null,
+        .negate = false,
+    } }, &meta, null);
+    try testing.expect(xl_null == .or_filter and xl_null.or_filter.null_member);
+
+    const id_col: syntax.Expr = .{ .column = "id" };
+    const one: syntax.Expr = .{ .number = .{ .token = "1", .floating = false } };
+    const id_plus: syntax.Expr = .{ .binary = .{ .op = .add, .left = &id_col, .right = &one } };
+    try testing.expectError(error.UnsupportedType, bindSyntax(a, .{ .expr_like = .{
+        .expr = &id_plus,
+        .pattern = .{ .sql_string = "'%1%'" },
+        .negate = false,
+    } }, &meta, null));
+
+    // expr IN (strings + NULL) -> .expr_in (.string probe, null_member = true).
+    const xin_str = try bindSyntax(a, .{ .expr_in = .{
+        .expr = &lower_status,
+        .values = &.{ .{ .string = "ok" }, .{ .string = "err" }, .null_ },
+        .negate = false,
+    } }, &meta, null);
+    try testing.expect(xin_str == .expr_in);
+    try testing.expect(xin_str.expr_in.null_member and !xin_str.expr_in.negated);
+    try testing.expect(xin_str.expr_in.probe == .string);
+
+    // expr NOT IN (mixed int + decimal) skips non-integer decimal 2.5 and keeps integer set.
+    const xin_num = try bindSyntax(a, .{ .expr_in = .{
+        .expr = &id_plus,
+        .values = &.{
+            .{ .number = .{ .token = "1", .floating = false } },
+            .{ .number = .{ .token = "2.5", .floating = true } },
+            .{ .number = .{ .token = "3.00", .floating = true } },
+        },
+        .negate = true,
+    } }, &meta, null);
+    try testing.expect(xin_num == .expr_in);
+    try testing.expect(xin_num.expr_in.negated and !xin_num.expr_in.null_member);
+    try testing.expect(xin_num.expr_in.probe == .i64);
+    try testing.expect(xin_num.expr_in.probe.i64.contains(1));
+    try testing.expect(!xin_num.expr_in.probe.i64.contains(2));
+    try testing.expect(xin_num.expr_in.probe.i64.contains(3));
+
+    // Incompatible literal type in expr_in still refuses with TypeMismatch.
+    try testing.expectError(error.TypeMismatch, bindSyntax(a, .{ .expr_in = .{
+        .expr = &lower_status,
+        .values = &.{ .{ .string = "ok" }, one },
+        .negate = false,
+    } }, &meta, null));
+}

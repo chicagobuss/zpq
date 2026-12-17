@@ -478,6 +478,8 @@ fn filterAllCols(
         } else true,
         .lookup => false,
         .expr => |e| exprAllCols(e.left.*, ctx, colFn, true) and exprAllCols(e.right.*, ctx, colFn, true),
+        .expr_like => |m| exprAllCols(m.expr.*, ctx, colFn, true),
+        .expr_in => |e| exprAllCols(e.expr.*, ctx, colFn, true),
         inline else => |leaf| colFn(ctx, .{
             .col_idx = leaf.col_idx,
             .physical_type = undefined,

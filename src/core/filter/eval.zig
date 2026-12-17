@@ -593,6 +593,8 @@ pub fn evaluate(
             if (leaf.residual) |r| try evalResidual(r, batch, sel, column_lookup, arena, null);
         },
         .expr => |x| try evalExprCompare(x, batch, sel, column_lookup, arena),
+        .expr_like => |m| try evalExprLike(m, batch, sel, column_lookup, arena),
+        .expr_in => |e| try evalExprIn(e, batch, sel, column_lookup, arena),
         .int32 => |leaf| {
             const col_pos = column_lookup[leaf.col_idx] orelse return error.BadColumn;
             const col = batch.cols[col_pos];
@@ -765,7 +767,26 @@ fn UnsignedLane(comptime L: type) type {
 }
 
 /// One row's value of an evaluated side, by lane; null for a NULL. A coded column reads through its dictionary.
-const Value = union(enum) { int: i64, float: f64, dec: i128, str: []const u8 };
+pub const Value = union(enum) { int: i64, float: f64, dec: i128, str: []const u8 };
+
+pub const ConstResult = union(enum) {
+    unsupported,
+    null_,
+    val: Value,
+};
+
+/// Evaluate a column-free expression once at bind time for `expr IN (...)`. Any non-OOM evaluation error returns
+/// `.unsupported` so the caller keeps the row-evaluated comparison path and its exact short-circuit error behavior.
+pub fn evalConst(arena: std.mem.Allocator, e: expr_ast.Expr) error{OutOfMemory}!ConstResult {
+    if (plan_facts.soleColumn(e) != null) return .unsupported;
+    const empty: Batch = .{ .cols = &.{}, .num_rows = 1 };
+    const col = expr_eval.evalGroupKeyExpr(arena, &empty, &.{}, e) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unsupported,
+    };
+    const v = valueAt(col, 0) orelse return .null_;
+    return .{ .val = v };
+}
 
 fn valueAt(col: Batch.Column, r: usize) ?Value {
     const info = col.nullInfo();
@@ -785,7 +806,7 @@ fn valueAt(col: Batch.Column, r: usize) ?Value {
 }
 
 /// What a comparison needs to know of one side beyond its lane, as DuckDB types it.
-const Side = struct {
+pub const Side = struct {
     lane: expr_ast.Type,
     /// A bare UINT64 column: its i64 lane holds raw bits, read as u64.
     unsigned: bool,
@@ -794,7 +815,7 @@ const Side = struct {
     /// Its DECIMAL type in exact arithmetic (an integer's widening; UINT64's is DECIMAL(20, 0)).
     dec: ?expr_ast.Dec,
 
-    fn of(e: expr_ast.Expr) Side {
+    pub fn of(e: expr_ast.Expr) Side {
         const unsigned = e == .col_ref and e.col_ref.unsigned_64;
         return .{
             .lane = e.typeOf(),
@@ -809,7 +830,7 @@ const Side = struct {
         return e.float32() == .exact or e.isFloat16();
     }
 
-    fn int(s: Side, v: Value) i128 {
+    pub fn int(s: Side, v: Value) i128 {
         return switch (v) {
             .int => |i| if (s.unsigned) @as(u64, @bitCast(i)) else i,
             .dec => |d| d,
@@ -817,7 +838,7 @@ const Side = struct {
         };
     }
 
-    fn double(s: Side, v: Value) f64 {
+    pub fn double(s: Side, v: Value) f64 {
         return switch (v) {
             .float => |f| f,
             .int => @floatFromInt(s.int(v)),
@@ -891,14 +912,14 @@ pub fn evalResidual(
     try evaluate(r.filter, &ext, sel, lookup, arena);
 }
 
-/// `batch` with each coded DECIMAL column `x` reads given its exact integers row by row, from the dictionary's
+/// `batch` with each coded DECIMAL column `pred` reads given its exact integers row by row, from the dictionary's
 /// (`dict_unscaled`) through the codes: a column decoded for an exact fold carries them only per entry, and the
 /// sides' arithmetic reads them per row (`expr_eval.exactColumn`). Codes-only values are materialized as well.
-fn withRowExact(x: ast.ExprCompare, batch: *const Batch, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!Batch {
+fn withRowExact(filter: ast.Filter, batch: *const Batch, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!Batch {
     var cols: ?[]Batch.Column = null;
     for (column_lookup, 0..) |pos_opt, ci| {
         const pos = pos_opt orelse continue;
-        if (!x.readsColumn(ci)) continue;
+        if (!ast.reads(filter, ci)) continue;
         switch (batch.cols[pos]) {
             inline else => |c, tag| {
                 const codes = c.codes orelse continue;
@@ -938,8 +959,117 @@ fn withRowExact(x: ast.ExprCompare, batch: *const Batch, column_lookup: []const 
 /// common DECIMAL when either is DECIMAL, else an integer wide enough for UINT64 and BIGINT alike.
 fn evalExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
     if (try compareColumns(x, batch, sel, column_lookup, arena)) return;
-    if (try evalDictExprCompare(x, batch, sel, column_lookup, arena)) return;
+    if (plan_facts.singleCompareCol(x)) |ci| {
+        if (try evalDictExpr(ci, x, evalExprCompareRows, batch, sel, column_lookup, arena)) return;
+    }
     return evalExprCompareRows(x, batch, sel, column_lookup, arena);
+}
+
+fn evalExprLike(m: ast.ExprLike, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (plan_facts.singleColRef(m.expr.*)) |ref| {
+        if (try evalDictExpr(ref.col_idx, m, evalExprLikeRows, batch, sel, column_lookup, arena)) return;
+    }
+    return evalExprLikeRows(m, batch, sel, column_lookup, arena);
+}
+
+fn evalExprLikeRows(m: ast.ExprLike, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (sel.count() == 0) return;
+    const exact = try withRowExact(.{ .expr_like = m }, batch, column_lookup, arena);
+    const wanted = exact.restrictedTo(sel);
+    const vals = try expr_eval.evalGroupKeyExpr(arena, &wanted, column_lookup, m.expr.*);
+    var it = sel.iterator();
+    while (it.next()) |row| {
+        const v = valueAt(vals, row) orelse {
+            sel.set(row, false);
+            continue;
+        };
+        const hit = ast.exprLikeMatches(m, v.str);
+        if (hit == m.negate) sel.set(row, false);
+    }
+}
+
+fn evalExprIn(e: *const ast.ExprIn, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (e.null_member and e.negated and plan_facts.cannotFail(e.expr.*)) {
+        sel.clearAll();
+        return;
+    }
+    if (plan_facts.singleColRef(e.expr.*)) |ref| {
+        if (try evalDictExpr(ref.col_idx, e, evalExprInRows, batch, sel, column_lookup, arena)) return;
+    }
+    return evalExprInRows(e, batch, sel, column_lookup, arena);
+}
+
+fn evalExprInRows(e: *const ast.ExprIn, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (sel.count() == 0) return;
+    const exact = try withRowExact(.{ .expr_in = e }, batch, column_lookup, arena);
+    const wanted = exact.restrictedTo(sel);
+    const vals = try expr_eval.evalGroupKeyExpr(arena, &wanted, column_lookup, e.expr.*);
+    if (e.null_member and e.negated) {
+        sel.clearAll();
+        return;
+    }
+    const ls = Side.of(e.expr.*);
+    var it = sel.iterator();
+    switch (e.probe) {
+        .empty => {
+            if (!e.negated) {
+                sel.clearAll();
+            } else {
+                while (it.next()) |row| {
+                    if (valueAt(vals, row) == null) sel.set(row, false);
+                }
+            }
+        },
+        .i64 => |*set| while (it.next()) |row| {
+            const v = valueAt(vals, row) orelse {
+                sel.set(row, false);
+                continue;
+            };
+            const hit = set.contains(v.int);
+            if (hit == e.negated) sel.set(row, false);
+        },
+        .u64 => |*set| while (it.next()) |row| {
+            const v = valueAt(vals, row) orelse {
+                sel.set(row, false);
+                continue;
+            };
+            const u: u64 = @bitCast(v.int);
+            const hit = set.contains(u);
+            if (hit == e.negated) sel.set(row, false);
+        },
+        .f32 => |*set| while (it.next()) |row| {
+            const v = valueAt(vals, row) orelse {
+                sel.set(row, false);
+                continue;
+            };
+            const hit = set.contains(@floatCast(ls.double(v)));
+            if (hit == e.negated) sel.set(row, false);
+        },
+        .f64 => |*set| while (it.next()) |row| {
+            const v = valueAt(vals, row) orelse {
+                sel.set(row, false);
+                continue;
+            };
+            const hit = set.contains(ls.double(v));
+            if (hit == e.negated) sel.set(row, false);
+        },
+        .dec => |*set| while (it.next()) |row| {
+            const v = valueAt(vals, row) orelse {
+                sel.set(row, false);
+                continue;
+            };
+            const hit = set.contains(ls.int(v));
+            if (hit == e.negated) sel.set(row, false);
+        },
+        .string => |*set| while (it.next()) |row| {
+            const v = valueAt(vals, row) orelse {
+                sel.set(row, false);
+                continue;
+            };
+            const hit = set.contains(v.str);
+            if (hit == e.negated) sel.set(row, false);
+        },
+    }
 }
 
 /// One-column lookup table mapping `ci` to slot 0 and every other column to null.
@@ -952,8 +1082,15 @@ pub fn singleLookup(arena: std.mem.Allocator, len: usize, ci: usize) ![]?usize {
 
 /// Single-column expression predicate over a coded column: evaluate once per dictionary entry (plus a trailing
 /// null entry when nullable) and apply by code; any non-OOM fault falls back to row evaluation.
-fn evalDictExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!bool {
-    const ci = plan_facts.singleCompareCol(x) orelse return false;
+fn evalDictExpr(
+    ci: usize,
+    payload: anytype,
+    comptime evalRowsFn: fn (@TypeOf(payload), *const Batch, *selection.SelectionVector, []const ?usize, std.mem.Allocator) Error!void,
+    batch: *const Batch,
+    sel: *selection.SelectionVector,
+    column_lookup: []const ?usize,
+    arena: std.mem.Allocator,
+) Error!bool {
     // A fast path raises nothing of its own: the row path decides what a missing or repeated column means.
     const col = batch.cols[column_lookup[ci] orelse return false];
     const codes = col.codes() orelse return false;
@@ -968,7 +1105,7 @@ fn evalDictExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.
     const dict_cols = [_]Batch.Column{if (nullable) try col.dictColumnWithNull(arena) else col.dictColumn()};
     const dict_lookup = try singleLookup(arena, column_lookup.len, ci);
     var dict_sel = try selection.SelectionVector.init(arena, n_eval);
-    evalExprCompareRows(x, &.{ .cols = &dict_cols, .num_rows = n_eval }, &dict_sel, dict_lookup, arena) catch |err| switch (err) {
+    evalRowsFn(payload, &.{ .cols = &dict_cols, .num_rows = n_eval }, &dict_sel, dict_lookup, arena) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -990,7 +1127,7 @@ fn evalDictExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.
 /// `evalExprCompare` for any two sides, a row at a time at DuckDB's common type: the answer every fast path must give.
 fn evalExprCompareRows(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
     if (sel.count() == 0) return;
-    const exact = try withRowExact(x, batch, column_lookup, arena);
+    const exact = try withRowExact(.{ .expr = x }, batch, column_lookup, arena);
     const wanted = exact.restrictedTo(sel);
     const l = try expr_eval.evalGroupKeyExpr(arena, &wanted, column_lookup, x.left.*);
     const r = try expr_eval.evalGroupKeyExpr(arena, &wanted, column_lookup, x.right.*);
@@ -1198,7 +1335,7 @@ fn leafColumn(f: ast.Filter) ?usize {
         .boolean => |l| l.col_idx,
         .like => |l| l.col_idx,
         // A lookup reads its key's codes or values itself (dictionary-direct).
-        .null_check, .and_filter, .or_filter, .lookup, .expr => null,
+        .null_check, .and_filter, .or_filter, .lookup, .expr, .expr_like, .expr_in => null,
     };
 }
 

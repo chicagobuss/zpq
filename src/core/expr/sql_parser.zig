@@ -2833,9 +2833,20 @@ test "sql_parser: comparison plans keep literal leaves and bind expression opera
     var computed = try parseSqlPlan(a,
         "SELECT sum(CASE WHEN a - b <= 30 THEN 1 END) AS c FROM 't' WHERE substring(s,1,2) IN ('13','31')");
     defer computed.deinit(a);
-    const list = computed.syntax.?.filter.?.or_;
-    try std.testing.expect(list.len == 2 and list[0].expr_compare.left == list[1].expr_compare.left);
+    const xin = computed.syntax.?.filter.?.expr_in;
+    try std.testing.expect(xin.values.len == 2 and !xin.negate);
     try std.testing.expect(computed.syntax.?.calls[0].arg.?.case_.whens[0].cond == .expr_compare);
+    var computed_one = try parseSqlPlan(a, "SELECT count(*) AS c FROM 't' WHERE substring(s,1,2) IN ('13')");
+    defer computed_one.deinit(a);
+    try std.testing.expect(computed_one.syntax.?.filter.?.or_.len == 1 and computed_one.syntax.?.filter.?.or_[0] == .expr_compare);
+    var xlike = try parseSqlPlan(a, "SELECT count(*) AS c FROM 't' WHERE lower(s) LIKE '%news%'");
+    defer xlike.deinit(a);
+    try std.testing.expect(xlike.syntax.?.filter.? == .expr_like);
+    try std.testing.expect(!xlike.syntax.?.filter.?.expr_like.fold);
+    var xilike = try parseSqlPlan(a, "SELECT count(*) AS c FROM 't' WHERE lower(s) ILIKE '%news%'");
+    defer xilike.deinit(a);
+    try std.testing.expect(xilike.syntax.?.filter.? == .expr_like);
+    try std.testing.expect(xilike.syntax.?.filter.?.expr_like.fold);
     for ([_][]const u8{
         "SELECT count(*) FILTER (WHERE s <> t) AS n FROM 't'",
         "SELECT CASE WHEN s = t THEN 1 ELSE 0 END AS k FROM 't'",

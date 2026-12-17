@@ -312,6 +312,8 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Predicate, file: *const s
             break :blk bindIn(arena, operand.col_idx, list.negate, leaves.items, has_null);
         },
         .expr_compare => |x| bindExprCompare(arena, x.left.*, x.op, x.right.*, file, diag, depth),
+        .expr_like => |l| bindSyntaxExprLike(arena, l, file, diag, depth),
+        .expr_in => |list| bindSyntaxExprIn(arena, list, file, diag, depth),
         .between => |b| blk: {
             const operand = try bindOperand(file, b.operand.column, b.operand.make_date, diag);
             const lo = try bindSyntaxComparison(arena, file, b.operand.column, operand, .GtEq, b.low, diag, depth);
@@ -881,6 +883,8 @@ pub fn negateFilter(arena: std.mem.Allocator, f: ast.Filter) Error!ast.Filter {
         .lookup => error.UnsupportedType,
         // NULL on either side keeps the row out both ways, as for a leaf.
         .expr => |e| .{ .expr = .{ .op = e.op.negate(), .left = e.left, .right = e.right } },
+        .expr_like => |m| .{ .expr_like = .{ .expr = m.expr, .kind = m.kind, .operand = m.operand, .negate = !m.negate, .fold = m.fold } },
+        .expr_in => |e| .{ .expr_in = try e.negate(arena) },
         // De Morgan, a node at a time: the tree is at most a few levels deep (see `ast.Composite`).
         .and_filter, .or_filter => |c| blk: {
             const children = try arena.alloc(ast.Filter, c.children.len);
@@ -1773,6 +1777,223 @@ fn bindSyntaxLike(
         .sql_bool => refuseStringLiteral(diag, elem.name, .boolean),
         .flag, .sql_string, .sql_typed => |s| parseLike(true, arena, l.column, s, l.negate, l.fold, file, diag),
     };
+}
+
+fn bindSyntaxExprLike(
+    arena: std.mem.Allocator,
+    l: @FieldType(syntax.Predicate, "expr_like"),
+    file: *const schema.FileMetaData,
+    diag: ?*Diag,
+    depth: u32,
+) Error!ast.Filter {
+    const expr_parser = @import("../expr/parser.zig");
+    const level = Limits.groupLevel(depth) + 1;
+    const e = try arena.create(expr_ast.Expr);
+    e.* = expr_parser.bindSyntaxIn(arena, l.expr.*, file, diag, level) catch |err| return intoError(err);
+    if (l.expr.* != .null_ and e.typeOf() != .str) {
+        Diag.set(diag, "LIKE", .{ .like_non_string = .{ .type_name = @tagName(e.typeOf()) } });
+        return error.UnsupportedType;
+    }
+    const pattern = switch (l.pattern) {
+        .sql_null => return unknown,
+        .sql_int, .sql_number => return refuseStringLiteral(diag, "LIKE", .number),
+        .sql_bool => return refuseStringLiteral(diag, "LIKE", .boolean),
+        .flag, .sql_string, .sql_typed => |s| try stringValue(arena, file, "LIKE", s, diag),
+    };
+    if (l.expr.* == .null_) return unknown;
+    if (l.fold) {
+        const lowered = try arena.alloc(u8, pattern.len);
+        for (pattern, lowered) |ch, *out| {
+            if (ch >= 0x80) {
+                Diag.setColumn(diag, "LIKE");
+                return error.IlikePatternNotAscii;
+            }
+            out.* = std.ascii.toLower(ch);
+        }
+        return .{ .expr_like = .{ .expr = e, .kind = .general, .operand = lowered, .negate = l.negate, .fold = true } };
+    }
+    const c = classifyLike(pattern);
+    return .{ .expr_like = .{ .expr = e, .kind = c.kind, .operand = c.operand, .negate = l.negate } };
+}
+
+fn bindSyntaxExprIn(
+    arena: std.mem.Allocator,
+    list: @FieldType(syntax.Predicate, "expr_in"),
+    file: *const schema.FileMetaData,
+    diag: ?*Diag,
+    depth: u32,
+) Error!ast.Filter {
+    if (list.values.len == 0) return error.BadValue;
+    const expr_parser = @import("../expr/parser.zig");
+    const eval = @import("eval.zig");
+    const level = Limits.groupLevel(depth) + 1;
+    const lhs = try arena.create(expr_ast.Expr);
+    lhs.* = expr_parser.bindSyntaxIn(arena, list.expr.*, file, diag, level) catch |err| return intoError(err);
+    const op: ast.Operator = if (list.negate) .NotEq else .Eq;
+
+    const bound = try arena.alloc(expr_ast.Expr, list.values.len);
+    const is_null = try arena.alloc(bool, list.values.len);
+    var null_member = false;
+    var non_null_count: usize = 0;
+    var can_set = list.expr.* != .null_ and !lhs.isInt96();
+    if (list.expr.* != .null_ and lhs.float32() == .computed) return error.FloatArithmeticComparison;
+    for (list.values, bound, is_null) |val, *bm, *nul| {
+        bm.* = expr_parser.bindSyntaxIn(arena, val, file, diag, level) catch |err| return intoError(err);
+        if (list.expr.* == .null_ or val == .null_) {
+            nul.* = true;
+            if (val == .null_) null_member = true;
+            continue;
+        }
+        nul.* = false;
+        if (expr_ast.Type.promote(lhs.typeOf(), bm.typeOf()) == null)
+            return expr_parser.noteCompare(diag, file, op, lhs.*, bm.*);
+        if (bm.float32() == .computed) return error.FloatArithmeticComparison;
+        if (bm.isInt96() and lhs.temporal() != null and !lhs.isUtc()) {
+            can_set = false;
+        } else if (bm.* == .call and bm.call.func == .make_date and bm.call.args.len == 1 and
+            bm.call.args[0].* == .literal and lhs.temporal() == .ts_us and !lhs.isUtc())
+        {
+            bm.* = expr_parser.asTimestamp(arena, file, bm.*) catch |err| return intoError(err);
+        } else if (lhs.* == .call and lhs.call.func == .make_date and lhs.call.args.len == 1 and
+            lhs.call.args[0].* == .literal and bm.temporal() == .ts_us and !bm.isUtc())
+        {
+            can_set = false;
+        }
+        if (!expr_ast.Comparand.of(lhs.*).comparable(.of(bm.*)))
+            return expr_parser.noteCompare(diag, file, op, lhs.*, bm.*);
+        non_null_count += 1;
+    }
+
+    if (list.expr.* == .null_) return unknown;
+
+    if (can_set) {
+        if (non_null_count == 0 and null_member) {
+            const node = try arena.create(ast.ExprIn);
+            node.* = .{ .expr = lhs, .negated = list.negate, .null_member = true, .probe = .empty };
+            return .{ .expr_in = node };
+        }
+        if (non_null_count > 0) {
+            if (try buildExprInProbe(arena, eval, lhs.*, bound, is_null, &null_member)) |probe| {
+                const node = try arena.create(ast.ExprIn);
+                node.* = .{ .expr = lhs, .negated = list.negate, .null_member = null_member, .probe = probe };
+                return .{ .expr_in = node };
+            }
+        }
+    }
+
+    var children: std.ArrayList(ast.Filter) = .empty;
+    for (list.values, bound, is_null) |val, *bm, nul| {
+        if (nul) {
+            try children.append(arena, unknown);
+        } else if (lhs.isInt96() or bm.isInt96() or
+            (lhs.* == .call and lhs.call.func == .make_date and bm.temporal() == .ts_us))
+        {
+            try children.append(arena, try bindExprCompare(arena, list.expr.*, op, val, file, diag, depth));
+        } else {
+            try children.append(arena, .{ .expr = .{ .op = op, .left = lhs, .right = bm } });
+        }
+    }
+    return ast.join(arena, list.negate, children.items);
+}
+
+fn buildExprInProbe(
+    arena: std.mem.Allocator,
+    comptime eval: type,
+    lhs: expr_ast.Expr,
+    bound: []const expr_ast.Expr,
+    is_null: []const bool,
+    null_member: *bool,
+) Error!?ast.ExprIn.Probe {
+    const Item = struct { val: eval.Value, side: eval.Side };
+    var items: std.ArrayList(Item) = .empty;
+    try items.ensureTotalCapacity(arena, bound.len);
+    for (bound, is_null) |bm, nul| {
+        if (nul) continue;
+        switch (try eval.evalConst(arena, bm)) {
+            .unsupported => return null,
+            .null_ => null_member.* = true,
+            .val => |v| items.appendAssumeCapacity(.{ .val = v, .side = eval.Side.of(bm) }),
+        }
+    }
+    if (items.items.len == 0) return .empty;
+
+    const ls = eval.Side.of(lhs);
+    if (ls.lane == .str) {
+        const strs = try arena.alloc([]const u8, items.items.len);
+        for (items.items, strs) |it, *s| s.* = it.val.str;
+        return .{ .string = try in_set.StrSet.init(arena, strs) };
+    }
+
+    var any_f64 = ls.lane == .f64;
+    var all_f32 = ls.lane != .f64 or ls.float32;
+    for (items.items) |it| {
+        if (it.side.lane == .f64) {
+            any_f64 = true;
+            if (!it.side.float32) all_f32 = false;
+        }
+    }
+    if (any_f64) {
+        if (all_f32) {
+            const vals = try arena.alloc(f32, items.items.len);
+            for (items.items, vals) |it, *o| o.* = @floatCast(it.side.double(it.val));
+            return .{ .f32 = try in_set.NumSet(f32).init(arena, vals) };
+        }
+        const vals = try arena.alloc(f64, items.items.len);
+        for (items.items, vals) |it, *o| o.* = it.side.double(it.val);
+        return .{ .f64 = try in_set.NumSet(f64).init(arena, vals) };
+    }
+
+    // Exact numeric comparison: `.i64` (signed/unsigned) or `.dec`.
+    const ld = ls.dec orelse return null;
+    var max_scale: u8 = ld.scale;
+    for (items.items) |it| {
+        const rd = it.side.dec orelse return null;
+        if (rd.scale > max_scale) max_scale = rd.scale;
+    }
+    // Preserve `ComparisonValueOutOfRange` whenever rescaling any side to `max_scale` could exceed 38 digits.
+    if (@as(u16, ld.precision) + (max_scale - ld.scale) > expr_ast.Dec.max_precision) return null;
+    for (items.items) |it| {
+        const rd = it.side.dec.?;
+        if (@as(u16, rd.precision) + (max_scale - rd.scale) > expr_ast.Dec.max_precision) return null;
+    }
+
+    if (ls.lane == .dec) {
+        var vals: std.ArrayList(i128) = .empty;
+        for (items.items) |it| {
+            const scaled = rescaleMemberExact(it.side.int(it.val), it.side.dec.?.scale, ld.scale) orelse continue;
+            try vals.append(arena, scaled);
+        }
+        if (vals.items.len == 0) return .empty;
+        return .{ .dec = try in_set.NumSet(i128).init(arena, vals.items) };
+    }
+    if (ls.unsigned) {
+        var vals: std.ArrayList(u64) = .empty;
+        for (items.items) |it| {
+            const scaled = rescaleMemberExact(it.side.int(it.val), it.side.dec.?.scale, 0) orelse continue;
+            const u = std.math.cast(u64, scaled) orelse continue;
+            try vals.append(arena, u);
+        }
+        if (vals.items.len == 0) return .empty;
+        return .{ .u64 = try in_set.NumSet(u64).init(arena, vals.items) };
+    }
+    var vals: std.ArrayList(i64) = .empty;
+    for (items.items) |it| {
+        const scaled = rescaleMemberExact(it.side.int(it.val), it.side.dec.?.scale, 0) orelse continue;
+        const i = std.math.cast(i64, scaled) orelse continue;
+        try vals.append(arena, i);
+    }
+    if (vals.items.len == 0) return .empty;
+    return .{ .i64 = try in_set.NumSet(i64).init(arena, vals.items) };
+}
+
+fn rescaleMemberExact(v: i128, from_scale: u8, to_scale: u8) ?i128 {
+    if (from_scale <= to_scale) {
+        const factor = expr_ast.pow10(to_scale - from_scale);
+        return std.math.mul(i128, v, factor) catch null;
+    }
+    const factor = expr_ast.pow10(from_scale - to_scale);
+    if (@rem(v, factor) != 0) return null;
+    return @divTrunc(v, factor);
 }
 
 const StringCastRhs = union(enum) { int: i64, text: []const u8 };

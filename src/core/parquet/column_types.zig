@@ -559,6 +559,8 @@ const Marks = struct {
                 r.expr(e.left.*);
                 r.expr(e.right.*);
             },
+            .expr_like => |m| r.expr(m.expr.*),
+            .expr_in => |e| r.expr(e.expr.*),
             else => filter_ast.markColumns(f, r.values),
         }
     }

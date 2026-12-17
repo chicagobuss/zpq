@@ -59,6 +59,10 @@ pub const Tag = enum(u8) {
     pred_leaf,
     /// A comparison of two expressions (`a`, `b`); `aux` names its operator.
     pred_expr,
+    /// `expr LIKE pattern` (`a`); `aux` holds its pattern and flags.
+    pred_expr_like,
+    /// `expr IN (literals)` (`a`); `aux` names its prepared probe by identity.
+    pred_expr_in,
 };
 
 /// One node: no pointers, so nothing in it can be followed. `a` and `b` are the operands of a binary node, the
@@ -104,6 +108,8 @@ pub const BinAttr = struct {
 };
 /// An AND or OR: the IN list's prepared set (compared by identity) and the NULL member flag.
 pub const SetAttr = struct { null_member: bool, in_set: usize };
+pub const ExprLikeAttr = struct { kind: filter_ast.LikeKind, operand: []const u8, negate: bool, fold: bool };
+pub const ExprInAttr = struct { ptr: usize };
 
 /// What a node carries besides its tag and operands. A pointer-valued field is a tree-side or file-side object the
 /// node merely names (a column's `Fetch`), never another node.
@@ -117,6 +123,8 @@ pub const Attr = union(enum) {
     /// A predicate on one column and a literal (or a null check, a LIKE, a join lookup).
     leaf: filter_ast.Filter,
     cmp: filter_ast.Operator,
+    expr_like: ExprLikeAttr,
+    expr_in: ExprInAttr,
 };
 
 /// An integer interval of a tree of INT32/INT64/BOOLEAN columns and integer literals, `+ - *` only, that fits i64
@@ -239,6 +247,7 @@ pub const Program = struct {
                     try stack.append(gpa, n.b);
                     try stack.append(gpa, n.a);
                 },
+                .pred_expr_like, .pred_expr_in => try stack.append(gpa, n.a),
                 .call, .case, .pred_and, .pred_or => {
                     var i = n.b;
                     while (i > 0) {
@@ -334,7 +343,7 @@ pub fn forEachLeafColumn(
     const R = @typeInfo(@TypeOf(cb)).@"fn".return_type.?;
     const failable = @typeInfo(R) == .error_union;
     switch (leaf) {
-        .and_filter, .or_filter, .expr => unreachable,
+        .and_filter, .or_filter, .expr, .expr_like, .expr_in => unreachable,
         .lookup => |l| {
             if (failable) try cb(ctx, l.col_idx) else cb(ctx, l.col_idx);
             for (l.more) |ci| if (failable) try cb(ctx, ci) else cb(ctx, ci);
@@ -358,7 +367,7 @@ fn reaches(comptime T: type, comptime U: type) bool {
 /// so a tree walk has nothing to follow. The attribute types may name a tree-side object (a column's `Fetch`), never an
 /// IR one; the union `Attr` is held to the same rule through its payloads, which are all in the list.
 fn irHoldsNoPointers() void {
-    const ir = [_]type{ Node, CallAttr, CaseAttr, BinAttr, SetAttr, Range, Props, Root, Visit, FilterVisit, RootTree };
+    const ir = [_]type{ Node, CallAttr, CaseAttr, BinAttr, SetAttr, ExprLikeAttr, ExprInAttr, Range, Props, Root, Visit, FilterVisit, RootTree };
     inline for (ir) |T| {
         inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, FieldType| {
             inline for (.{ Node, Props, Root, Program }) |U| {
@@ -412,13 +421,16 @@ fn attrEql(a: Attr, b: Attr) bool {
         .set => |x| std.meta.eql(x, b.set),
         .leaf => |l| leafSame(l, b.leaf),
         .cmp => |o| o == b.cmp,
+        .expr_like => |m| m.kind == b.expr_like.kind and m.negate == b.expr_like.negate and
+            m.fold == b.expr_like.fold and std.mem.eql(u8, m.operand, b.expr_like.operand),
+        .expr_in => |e| e.ptr == b.expr_in.ptr,
     };
 }
 
 fn hashLeaf(h: *std.hash.Wyhash, f: filter_ast.Filter) void {
     h.update(std.mem.asBytes(&@as(u8, @backingInt(std.meta.activeTag(f)))));
     switch (f) {
-        .and_filter, .or_filter, .expr => unreachable,
+        .and_filter, .or_filter, .expr, .expr_like, .expr_in => unreachable,
         .lookup => |l| h.update(std.mem.asBytes(&l.col_idx)),
         .string => |l| {
             h.update(std.mem.asBytes(&l.col_idx));
@@ -475,6 +487,11 @@ fn hashAttr(h: *std.hash.Wyhash, a: Attr) void {
         .set => |x| h.update(std.mem.asBytes(&x.in_set)),
         .leaf => |l| hashLeaf(h, l),
         .cmp => |o| h.update(std.mem.asBytes(&@as(u8, @backingInt(o)))),
+        .expr_like => |m| {
+            h.update(std.mem.asBytes(&@as(u8, @backingInt(m.kind))));
+            h.update(m.operand);
+        },
+        .expr_in => |e| h.update(std.mem.asBytes(&e.ptr)),
     }
 }
 
@@ -1152,6 +1169,10 @@ pub const Builder = struct {
                     (lk == .f64 or rk == .f64 or (lk != .dec and rk != .dec));
                 p.cols = try self.unionOf(&.{ c.a, c.b });
             },
+            .expr_like, .expr_in => {
+                p.cannot_fail = self.P(c.a).cannot_fail;
+                p.cols = self.P(c.a).cols;
+            },
         }
         return p;
     }
@@ -1485,6 +1506,42 @@ pub const Builder = struct {
                     });
                     try self.visitFilter(fl, idx);
                     try self.finishN(2, idx);
+                },
+            },
+            .expr_like => |m| switch (f.step) {
+                0 => {
+                    self.frames.items[top].step = 1;
+                    try self.pushChild(f, .{ .expr = m.expr }, f.ctx);
+                },
+                else => {
+                    const a = self.results.items[self.results.items.len - 1];
+                    const idx = try self.intern(.{
+                        .tag = .pred_expr_like,
+                        .kind = .pred,
+                        .ctx = f.ctx,
+                        .a = a,
+                        .attr = .{ .expr_like = .{ .kind = m.kind, .operand = m.operand, .negate = m.negate, .fold = m.fold } },
+                    });
+                    try self.visitFilter(fl, idx);
+                    try self.finishN(1, idx);
+                },
+            },
+            .expr_in => |e| switch (f.step) {
+                0 => {
+                    self.frames.items[top].step = 1;
+                    try self.pushChild(f, .{ .expr = e.expr }, f.ctx);
+                },
+                else => {
+                    const a = self.results.items[self.results.items.len - 1];
+                    const idx = try self.intern(.{
+                        .tag = .pred_expr_in,
+                        .kind = .pred,
+                        .ctx = f.ctx,
+                        .a = a,
+                        .attr = .{ .expr_in = .{ .ptr = @intFromPtr(e) } },
+                    });
+                    try self.visitFilter(fl, idx);
+                    try self.finishN(1, idx);
                 },
             },
             .lookup => |l| {
@@ -1980,7 +2037,7 @@ fn stop(err: Error, charged: *const memory.Charged, b: *const Builder) AttachErr
 /// asks no plan-time question of any program.
 fn filterHasExpression(f: *const filter_ast.Filter) bool {
     return switch (f.*) {
-        .expr => true,
+        .expr, .expr_like, .expr_in => true,
         .and_filter, .or_filter => |c| for (c.children) |*child| {
             if (filterHasExpression(child)) break true;
         } else false,

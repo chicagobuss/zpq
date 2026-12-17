@@ -18,6 +18,10 @@
   {
    "name": "deccmp_dim",
    "copy": "COPY (SELECT i::BIGINT AS k, (((i * 7) % 41) - 20) * 0.5::DECIMAL(5, 2) AS cur FROM range(0, 50) t(i)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "nanin",
+   "copy": "COPY (SELECT i::INTEGER AS id, (CASE WHEN i % 10 = 0 THEN -0.0 WHEN i % 10 = 1 THEN 0.0 WHEN i % 10 = 2 THEN 'NaN'::DOUBLE WHEN i % 10 = 3 THEN NULL WHEN i % 10 = 4 THEN 1.5 WHEN i % 10 = 5 THEN -2.5 ELSE (i % 7)::DOUBLE END)::DOUBLE AS x, (CASE WHEN i % 9 = 0 THEN NULL WHEN i % 3 = 0 THEN 'News_' || (i % 15) WHEN i % 3 = 1 THEN 'BLOG_' || (i % 15) ELSE 'other_' || (i % 15) END) AS title, (i % 4)::BIGINT AS d FROM range(0, 1200) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 300)"
   }
  ],
  "cases": [
@@ -2363,6 +2367,90 @@
     "compare": "ordered",
     "sql": "SELECT count(*) AS n FROM '{fixture:deccmp}' f JOIN '{fixture:deccmp_dim}' d ON f.k = d.k WHERE f.a72 <= d.cur"
    }
+  },
+  {
+   "id": "expr:in-set:str-in-and-not-in",
+   "fixture": "exprfix",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE substring(s, 1, 2) IN ('k1', 'k2', 'k5', 'k9') AND substring(t, 1, 2) NOT IN ('k0', 'k3')",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 3, "force": {"ZPQ_DECODE_BATCH_ROWS": "512"}}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE substring(s, 1, 2) IN ('k1', 'k2', 'k5', 'k9') AND substring(t, 1, 2) NOT IN ('k0', 'k3')"}
+  },
+  {
+   "id": "expr:in-set:null-member-in",
+   "fixture": "exprfix",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE substring(s, 1, 2) IN ('k1', NULL, 'k2')",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE substring(s, 1, 2) IN ('k1', NULL, 'k2')"}
+  },
+  {
+   "id": "expr:in-set:null-member-not-in",
+   "fixture": "exprfix",
+   "sql": "SELECT count(*) AS n FROM '{path}' WHERE substring(s, 1, 2) NOT IN ('k1', NULL, 'k2')",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE substring(s, 1, 2) NOT IN ('k1', NULL, 'k2')"}
+  },
+  {
+   "id": "expr:in-set:mixed-numeric-and-decimal-scales",
+   "fixture": "exprfix",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (a + 1) IN (1, 2.5, 3.00, 10, 20) AND (p + 0.01) IN (0.01, 0.020, 0.035, 1, 2.5)",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (a + 1) IN (1, 2.5, 3.00, 10, 20) AND (p + 0.01) IN (0.01, 0.020, 0.035, 1, 2.5)"}
+  },
+  {
+   "id": "expr:in-set:mixed-int-double",
+   "fixture": "exprfix",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (a + 1) IN (1, 2.5e0, 10, 20)",
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (a + 1) IN (1, 2.5e0, 10, 20)"}
+  },
+  {
+   "id": "expr:in-set:double-nan-negzero-in",
+   "fixture": "nanin",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (x + 0.0) IN (-0.0, CAST('NaN' AS DOUBLE), 1.5)",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (x + 0.0) IN (-0.0, CAST('NaN' AS DOUBLE), 1.5)"}
+  },
+  {
+   "id": "expr:in-set:double-nan-negzero-not-in",
+   "fixture": "nanin",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (x + 0.0) NOT IN (-0.0, CAST('NaN' AS DOUBLE), 1.5)",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (x + 0.0) NOT IN (-0.0, CAST('NaN' AS DOUBLE), 1.5)"}
+  },
+  {
+   "id": "expr:in-set:double-not-in-keeps-nan",
+   "fixture": "nanin",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (x + 0.0) NOT IN (-0.0, 1.5)",
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE (x + 0.0) NOT IN (-0.0, 1.5)"}
+  },
+  {
+   "id": "expr:in-set:short-circuit-div-zero",
+   "fixture": "nanin",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE d > 0 AND (12 // d) IN (4, 6)",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE d > 0 AND (12 // d) IN (4, 6)"}
+  },
+  {
+   "id": "expr:like:lower-contains-and-not-like",
+   "fixture": "nanin",
+   "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE lower(title) LIKE '%news%' AND upper(title) NOT LIKE 'NEWS_1%'",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}, {"jobs": 3, "force": {"ZPQ_DECODE_BATCH_ROWS": "256"}}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(id) AS s FROM '{path}' WHERE lower(title) LIKE '%news%' AND upper(title) NOT LIKE 'NEWS_1%'"}
+  },
+  {
+   "id": "expr:like:ilike-and-case",
+   "fixture": "nanin",
+   "sql": "SELECT sum(CASE WHEN lower(title) LIKE '%blog%' THEN 1 ELSE 0 END) AS b, count(*) FILTER (WHERE substring(title, 1, 4) ILIKE 'news') AS n FROM '{path}'",
+   "axes": [{"jobs": 1}, {"jobs": 4}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(CASE WHEN lower(title) LIKE '%blog%' THEN 1 ELSE 0 END) AS b, count(*) FILTER (WHERE substring(title, 1, 4) ILIKE 'news') AS n FROM '{path}'"}
+  },
+  {
+   "id": "expr:like:null-pattern",
+   "fixture": "nanin",
+   "sql": "SELECT count(*) AS n FROM '{path}' WHERE lower(title) LIKE NULL OR lower(title) NOT LIKE NULL",
+   "axes": [{"jobs": 1}, {"jobs": 4}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{path}' WHERE lower(title) LIKE NULL OR lower(title) NOT LIKE NULL"}
   }
  ]
 }

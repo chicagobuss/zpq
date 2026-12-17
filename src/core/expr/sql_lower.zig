@@ -827,7 +827,11 @@ pub const Lower = struct {
                     }
                     const pattern = try self.literal(right);
                     if (pattern == .sql_typed) return error.BadValue;
-                    break :blk .{ .like = .{ .column = try self.name(left), .pattern = pattern, .negate = false, .fold = fold } };
+                    if (left.kind == c.LP_EXPR_COLUMN_REF)
+                        break :blk .{ .like = .{ .column = try self.name(left), .pattern = pattern, .negate = false, .fold = fold } };
+                    const lhs_expr = try self.arena.create(syntax.Expr);
+                    lhs_expr.* = try self.side(left, depth + 1);
+                    break :blk .{ .expr_like = .{ .expr = lhs_expr, .pattern = pattern, .negate = false, .fold = fold } };
                 }
                 const op: filter.Operator = switch (b.op) {
                     c.LP_OP_EQ => .Eq,
@@ -878,8 +882,26 @@ pub const Lower = struct {
                 const list = node.u.in;
                 const x = list.expr orelse return error.BadOperator;
                 const not = list.is_not != 0;
-                const column = try self.leafOperand(x) orelse
-                    break :blk try self.comparisons(x, list.values, not, depth);
+                const column = try self.leafOperand(x) orelse {
+                    const n: usize = @intCast(list.values.count);
+                    var all_const = n >= 2;
+                    if (all_const) {
+                        for (0..n) |i| {
+                            const member = list.values.items[i] orelse return error.BadValue;
+                            if (try readsColumn(member)) {
+                                all_const = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!all_const) break :blk try self.comparisons(x, list.values, not, depth);
+                    const sides = try self.arena.alloc(syntax.Expr, 1 + n);
+                    sides[0] = try self.side(x, depth + 1);
+                    for (sides[1..], 0..) |*member, i|
+                        member.* = try self.side(list.values.items[i] orelse return error.BadValue, depth + 1);
+                    try self.sidesInOneType(list.values.items[0..n], sides[1..]);
+                    break :blk .{ .expr_in = .{ .expr = &sides[0], .values = sides[1..], .negate = not } };
+                };
                 const values = try self.arena.alloc(syntax.Literal, @intCast(list.values.count));
                 for (values, 0..) |*out, i| {
                     const member = list.values.items[i] orelse return error.BadValue;

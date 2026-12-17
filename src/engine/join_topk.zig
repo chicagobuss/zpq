@@ -124,7 +124,7 @@ fn narrowTo(
 /// Whether some leaf of `f` compares expressions, which can fail on a row's values.
 fn hasExpr(f: filter_ast.Filter) bool {
     return switch (f) {
-        .expr => true,
+        .expr, .expr_like, .expr_in => true,
         .and_filter, .or_filter => |c| for (c.children) |k| {
             if (hasExpr(k)) break true;
         } else false,

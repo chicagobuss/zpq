@@ -86,6 +86,8 @@ pub fn filterCannotFail(f: filter_ast.Filter) bool {
         } else true,
         .expr => |x| ast.Type.promote(x.left.typeOf(), x.right.typeOf()) != .dec and
             cannotFail(x.left.*) and cannotFail(x.right.*),
+        .expr_like => |m| cannotFail(m.expr.*),
+        .expr_in => |e| cannotFail(e.expr.*),
         .lookup => false,
         else => true,
     };
@@ -164,6 +166,8 @@ fn filterReadsOnly(f: filter_ast.Filter, found: *?usize) bool {
             if (!filterReadsOnly(child, found)) break false;
         } else true,
         .expr => |x| readsOnly(x.left.*, found) and readsOnly(x.right.*, found),
+        .expr_like => |m| readsOnly(m.expr.*, found),
+        .expr_in => |e| readsOnly(e.expr.*, found),
         .lookup => false,
         inline else => |leaf| sameColumn(found, leaf.col_idx),
     };
@@ -331,6 +335,8 @@ pub const tree = struct {
             } else true,
             .expr => |x| ast.Type.promote(x.left.typeOf(), x.right.typeOf()) != .dec and
                 tree.cannotFail(x.left.*) and tree.cannotFail(x.right.*),
+            .expr_like => |m| tree.cannotFail(m.expr.*),
+            .expr_in => |e| tree.cannotFail(e.expr.*),
             .lookup => false,
             else => true,
         };

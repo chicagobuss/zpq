@@ -120,6 +120,10 @@ pub const Predicate = union(enum) {
     boolean: []const u8,
     /// A comparison of two expressions (`l_commitdate < l_receiptdate`, `price * (1 - discount) > 500`).
     expr_compare: struct { left: *const Expr, op: filter.Operator, right: *const Expr },
+    /// `expr LIKE pattern` / `expr ILIKE pattern` where the left side is an expression, not a bare column.
+    expr_like: struct { expr: *const Expr, pattern: Literal, negate: bool, fold: bool = false },
+    /// `expr IN (v1, v2, ...)` / `expr NOT IN (...)` where the left side is an expression and members read no column.
+    expr_in: struct { expr: *const Expr, values: []const Expr, negate: bool },
 };
 
 pub const Aggregate = struct {

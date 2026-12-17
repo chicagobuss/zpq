@@ -123,6 +123,42 @@ pub const ExprCompare = struct {
     }
 };
 
+/// `expr LIKE pattern` / `expr ILIKE pattern` over a string expression.
+pub const ExprLike = struct {
+    expr: *const expr_ast.Expr,
+    kind: LikeKind,
+    operand: []const u8,
+    negate: bool,
+    fold: bool = false,
+};
+
+/// `expr IN (literals)` / `expr NOT IN (literals)` evaluated once on `expr` and probed in one set.
+pub const ExprIn = struct {
+    expr: *const expr_ast.Expr,
+    negated: bool,
+    null_member: bool,
+    probe: Probe,
+
+    pub const Probe = union(enum) {
+        /// No member can equal any non-null value of `expr` (e.g. `int_expr IN (1.5, 2.5)`):
+        /// `IN` drops every row, `NOT IN` (without `null_member`) keeps every non-null row.
+        empty,
+        i64: in_set_mod.NumSet(i64),
+        u64: in_set_mod.NumSet(u64),
+        f32: in_set_mod.NumSet(f32),
+        f64: in_set_mod.NumSet(f64),
+        dec: in_set_mod.NumSet(i128),
+        string: in_set_mod.StrSet,
+    };
+
+    pub fn negate(self: *const ExprIn, arena: std.mem.Allocator) !*const ExprIn {
+        const out = try arena.create(ExprIn);
+        out.* = self.*;
+        out.negated = !self.negated;
+        return out;
+    }
+};
+
 /// Whether some leaf of `f` reads column `ci`.
 pub fn reads(f: Filter, ci: usize) bool {
     return switch (f) {
@@ -130,6 +166,8 @@ pub fn reads(f: Filter, ci: usize) bool {
             if (reads(child, ci)) break true;
         } else false,
         .expr => |e| e.readsColumn(ci),
+        .expr_like => |m| exprReads(m.expr.*, ci),
+        .expr_in => |e| exprReads(e.expr.*, ci),
         // A lookup carrying a residual reads the residual's columns too (`Residual.reads`): a probe column it compares
         // is filter input, decoded with its values, not a code stream only a fold reads.
         .lookup => |l| l.col_idx == ci or std.mem.indexOfScalar(usize, l.more, ci) != null or
@@ -388,6 +426,11 @@ pub fn leafMatches(m: LikeMatch, value: []const u8) bool {
     return if (m.fold) likeGlobFold(m.operand, value) else likeMatches(m.kind, m.operand, value);
 }
 
+/// Apply an `ExprLike` to one value (before the NOT flip).
+pub fn exprLikeMatches(m: ExprLike, value: []const u8) bool {
+    return if (m.fold) likeGlobFold(m.operand, value) else likeMatches(m.kind, m.operand, value);
+}
+
 test "containsBytes finds a lone needle at every offset of every length, and no near miss" {
     var hay: [100]u8 = undefined;
     for ([_][]const u8{ "go", "goo", "google", "googlexx" }) |needle| {
@@ -441,6 +484,10 @@ pub const Filter = union(enum) {
     lookup: Lookup,
     /// Two expressions compared (`ExprCompare`): the one leaf that reads more than one column. No statistic prunes it.
     expr: ExprCompare,
+    /// `expr LIKE pattern` over a string expression. No statistic prunes it.
+    expr_like: ExprLike,
+    /// `expr IN (literals)` probed in one set. No statistic prunes it.
+    expr_in: *const ExprIn,
 
     /// Walk the AST collecting every leaf's column index.
     /// Useful for the "fetch only filter columns first" pattern.
@@ -465,6 +512,8 @@ pub const Filter = union(enum) {
                 try appendExprColumns(e.left.*, list, allocator);
                 try appendExprColumns(e.right.*, list, allocator);
             },
+            .expr_like => |m| try appendExprColumns(m.expr.*, list, allocator),
+            .expr_in => |e| try appendExprColumns(e.expr.*, list, allocator),
             .and_filter, .or_filter => |c| for (c.children) |child| try child.collectColumns(list, allocator),
         }
     }
@@ -496,7 +545,7 @@ pub const Residual = struct {
 /// The column a leaf reads; null for a composite.
 pub fn leafColumn(f: Filter) ?usize {
     return switch (f) {
-        .and_filter, .or_filter, .expr => null,
+        .and_filter, .or_filter, .expr, .expr_like, .expr_in => null,
         // With a residual or a composite key it reads more than one column.
         .lookup => |l| if (l.residual == null and l.more.len == 0) l.col_idx else null,
         inline else => |leaf| leaf.col_idx,
@@ -509,7 +558,7 @@ pub fn leafColumn(f: Filter) ?usize {
 pub fn markNonMandatoryColumns(f: Filter, cols: []bool) void {
     switch (f) {
         .and_filter => |c| for (c.children) |child| markNonMandatoryColumns(child, cols),
-        .or_filter, .expr, .lookup => markAllColumns(f, cols, true),
+        .or_filter, .expr, .expr_like, .expr_in, .lookup => markAllColumns(f, cols, true),
         .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => {},
     }
 }
@@ -544,6 +593,9 @@ pub fn eql(a: Filter, b: Filter) bool {
             std.mem.eql(usize, l.more, b.lookup.more),
         // The same bound sides only: two spellings of one comparison are not recognized as one.
         .expr => |e| e.op == b.expr.op and e.left == b.expr.left and e.right == b.expr.right,
+        .expr_like => |m| m.expr == b.expr_like.expr and m.kind == b.expr_like.kind and m.negate == b.expr_like.negate and
+            m.fold == b.expr_like.fold and std.mem.eql(u8, m.operand, b.expr_like.operand),
+        .expr_in => |e| e == b.expr_in,
         .like => |m| m.col_idx == b.like.col_idx and m.kind == b.like.kind and m.negate == b.like.negate and
             m.fold == b.like.fold and std.mem.eql(u8, m.operand, b.like.operand),
         inline .int32, .int64, .uint64, .decimal, .boolean => |l, tag| blk: {
@@ -607,7 +659,7 @@ fn withTrust(arena: std.mem.Allocator, f: Filter, plausible: bool) std.mem.Alloc
             if (plausible) out.trust_stats = true;
             break :blk .{ .null_check = out };
         },
-        .lookup, .expr => f,
+        .lookup, .expr, .expr_like, .expr_in => f,
         .and_filter, .or_filter => |c| blk: {
             const children = try arena.alloc(Filter, c.children.len);
             for (c.children, children) |child, *n| n.* = try withTrust(arena, child, plausible);
@@ -624,6 +676,8 @@ pub fn markAllColumns(f: Filter, cols: []bool, v: bool) void {
     switch (f) {
         .and_filter, .or_filter => |c| for (c.children) |child| markAllColumns(child, cols, v),
         .expr => |e| e.setColumns(cols, v),
+        .expr_like => |m| setExprColumns(m.expr.*, cols, v),
+        .expr_in => |e| setExprColumns(e.expr.*, cols, v),
         .lookup => |l| {
             if (l.col_idx < cols.len) cols[l.col_idx] = v;
             for (l.more) |ci| if (ci < cols.len) {
@@ -677,7 +731,7 @@ pub fn cost(f: Filter) Cost {
         // A probe of a build structure per row: dearer than a compare, so it runs on what the cheap leaves left.
         .lookup => .string,
         // Two expressions evaluated per row before they compare: after the leaves that test one column.
-        .expr => .like_search,
+        .expr, .expr_like, .expr_in => .like_search,
         .like => |m| if (m.fold) .like_search else switch (m.kind) {
             .exact, .prefix, .suffix => .like_anchored,
             .contains, .general => .like_search,

@@ -539,6 +539,24 @@ const Checker = struct {
                     self.expectEqual("operator", node, x.op, prog.attrs[n.aux].cmp);
                 }
             },
+            .expr_like => |m| {
+                self.expectEqual("tag", node, program.Tag.pred_expr_like, n.tag);
+                if (n.tag == .pred_expr_like) {
+                    self.operand("expr", node, n.a, m.expr);
+                    const a = prog.attrs[n.aux].expr_like;
+                    self.expectEqual("kind", node, m.kind, a.kind);
+                    self.expectEqual("negate", node, m.negate, a.negate);
+                    self.expectEqual("fold", node, m.fold, a.fold);
+                    self.expectEqual("operand", node, true, std.mem.eql(u8, m.operand, a.operand));
+                }
+            },
+            .expr_in => |e| {
+                self.expectEqual("tag", node, program.Tag.pred_expr_in, n.tag);
+                if (n.tag == .pred_expr_in) {
+                    self.operand("expr", node, n.a, e.expr);
+                    self.expectEqual("expr_in", node, @intFromPtr(e), prog.attrs[n.aux].expr_in.ptr);
+                }
+            },
             else => {
                 self.expectEqual("tag", node, program.Tag.pred_leaf, n.tag);
                 if (n.tag == .pred_leaf) {
@@ -557,6 +575,7 @@ const Checker = struct {
             const ok = switch (n.tag) {
                 .lit, .col, .pred_leaf => true,
                 .binop, .pred_expr => n.a < i and n.b < i,
+                .pred_expr_like, .pred_expr_in => n.a < i,
                 .call, .case, .pred_and, .pred_or => for (prog.args[n.a..][0..n.b]) |a| {
                     if (a != program.none and a >= i) break false;
                 } else true,

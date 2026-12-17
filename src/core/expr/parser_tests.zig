@@ -953,7 +953,15 @@ test "parse: UUID and FLBA stay typed; FLOAT16, DECIMAL and INTERVAL never becom
     try testing.expectEqual(ast.Type.dec, ed.typeOf());
     try testing.expectEqual(ast.BytesKind.text, ed.bytesKind());
     const eiv = try parseExprOnly(a, "iv", &file, null);
-    try testing.expectEqual(ast.BytesKind.text, eiv.bytesKind());
+    try testing.expectEqual(ast.BytesKind.interval, eiv.bytesKind());
+    try testing.expect(eiv.isInterval());
+    // INTERVAL refuses expressions, casts, text functions, and non-count aggregates.
+    var s_iv: syntax.Expr = .{ .column = "iv" };
+    var s_null: syntax.Expr = .null_;
+    try testing.expectError(error.TypeMismatch, bindSyntax(a, .{ .call = .{ .name = "cast$varchar", .args = &.{&s_iv} } }, &file, null));
+    try testing.expectError(error.TypeMismatch, bindSyntax(a, .{ .call = .{ .name = "coalesce", .args = &.{ &s_iv, &s_null } } }, &file, null));
+    for ([_][]const u8{ "coalesce(iv, iv)", "least(iv, iv)", "greatest(iv, iv)", "upper(iv)", "decode(iv)", "iv || 'x'", "CASE WHEN n > 0 THEN iv ELSE iv END" }) |src|
+        if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
     // UUID refuses text functions, ||, decode, and mixing with VARCHAR/BLOB/FLBA.
     for ([_][]const u8{ "upper(u)", "lower(u)", "length(u)", "strlen(u)", "u || 'x'", "decode(u)", "coalesce(u, s)", "coalesce(u, y)", "coalesce(u, f4)", "coalesce(u, 'a')", "least(u, s)", "CASE WHEN n > 0 THEN u ELSE s END" }) |src|
         if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};

@@ -38,6 +38,7 @@
     "cli_contract.json": 10,
     "cli_formats.json": 10,
     "blob_values.json": 1,
+    "interval_values.json": 1,
     "uuid_flba_values.json": 1,
     "cli_smoke.json": 8,
     "constant_compare.json": 67,

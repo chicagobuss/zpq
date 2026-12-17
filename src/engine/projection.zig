@@ -8,7 +8,8 @@ const expr_parser = @import("../core/expr/parser.zig");
 const program = @import("../core/expr/program.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_parser = @import("../core/filter/parser.zig");
-const Diag = @import("../core/diag.zig").Diag;
+const diag_mod = @import("../core/diag.zig");
+const Diag = diag_mod.Diag;
 const QueryArgs = @import("types.zig").QueryArgs;
 const RowSortKey = @import("types.zig").RowSortKey;
 
@@ -337,6 +338,22 @@ pub fn rowSortKey(
     display: []const u8,
     diag: ?*Diag,
 ) !RowSortKey {
+    if (e.isInterval()) {
+        if (diag) |d| {
+            var what = diag_mod.Text.of("ORDER BY INTERVAL");
+            if (display.len > 0) {
+                what.append(" (");
+                what.append(display);
+                what.append(")");
+            }
+            d.column.set(display);
+            d.detail = .{ .type_mismatch = .{
+                .what = what,
+                .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
+            } };
+        }
+        return error.TypeMismatch;
+    }
     if (e == .col_ref) {
         const ci = e.col_ref.col_idx;
         const path = (try metadata.leafPathSegments(arena, meta, ci)) orelse return error.UnknownColumn;

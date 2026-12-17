@@ -687,6 +687,7 @@ pub const ResolveError = error{ BadAggArg, UnsupportedAggType };
 /// arg type. Called at parse time so the AST carries the result
 /// shape forward to accumulator init + finalization.
 pub fn resolveResult(func: AggFunc, arg: ?expr_ast.Expr) ResolveError!ResultShape {
+    if (func != .count) if (arg) |e| if (e.isInterval()) return error.UnsupportedAggType;
     return switch (func) {
         .count => .i64,
         .count_distinct => blk: {

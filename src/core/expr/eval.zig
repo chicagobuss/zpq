@@ -3841,6 +3841,7 @@ fn evalCastText(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
         .text => col,
         .blob, .fixed => formatBytesColumn(false, arena, batch, col, s),
         .uuid => formatBytesColumn(true, arena, batch, col, s),
+        .interval => error.TypeMismatch,
     };
 }
 

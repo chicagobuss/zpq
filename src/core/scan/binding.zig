@@ -6,7 +6,8 @@ const expr_agg = @import("../expr/agg.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_parser = @import("../expr/parser.zig");
 const group_dependencies = @import("../expr/group_dependencies.zig");
-const Diag = @import("../diag.zig").Diag;
+const diag_mod = @import("../diag.zig");
+const Diag = diag_mod.Diag;
 const scan_types = @import("types.zig");
 const Error = scan_types.Error;
 const MultiAggArgs = scan_types.MultiAggArgs;
@@ -195,15 +196,34 @@ pub fn bindGroupOutputs(
     args: MultiAggArgs,
 ) ![]const BoundOutputColumn {
     try checkAggAliases(agg_calls, args.diag);
-    for (keys.items, 0..) |item, k| if (item.alias == null and item.expr == .col_ref) {
-        _ = keys.label(k) catch |err| {
-            if (err == error.DuplicateOutputColumn) {
-                const segments = (try metadata.leafPathSegments(arena, meta, item.expr.col_ref.col_idx)).?;
-                Diag.setColumn(args.diag, try metadata.quotePath(arena, segments));
+    for (keys.items, 0..) |item, k| {
+        if (item.expr.isInterval()) {
+            if (args.diag) |d| {
+                const name = keys.label(k) catch "";
+                var what = diag_mod.Text.of("GROUP BY / DISTINCT on INTERVAL");
+                if (name.len > 0) {
+                    what.append(" (");
+                    what.append(name);
+                    what.append(")");
+                }
+                d.column.set(name);
+                d.detail = .{ .type_mismatch = .{
+                    .what = what,
+                    .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
+                } };
             }
-            return err;
-        };
-    };
+            return error.TypeMismatch;
+        }
+        if (item.alias == null and item.expr == .col_ref) {
+            _ = keys.label(k) catch |err| {
+                if (err == error.DuplicateOutputColumn) {
+                    const segments = (try metadata.leafPathSegments(arena, meta, item.expr.col_ref.col_idx)).?;
+                    Diag.setColumn(args.diag, try metadata.quotePath(arena, segments));
+                }
+                return err;
+            };
+        }
+    }
     if (sqlBound(args.select_cols)) return bindSqlOutputs(arena, keys, agg_calls, args);
     const specs = try groupOutputSpecs(arena, keys, agg_calls, args.select_cols, args.column_order);
     const bound = try arena.alloc(BoundOutputColumn, specs.len);

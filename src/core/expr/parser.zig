@@ -435,15 +435,28 @@ pub fn bindAggSyntax(arena: std.mem.Allocator, node: syntax.Aggregate, file: *co
     if (arg == null and node.func != .count) return error.StarOnlyValidInCount;
     if (node.state and node.func != .avg) return error.BadAggArg;
     if (node.sql_temporals and (node.func == .sum or node.func == .avg) and arg != null and arg.?.temporal() != null)
-        return noteAggError(error.UnsupportedAggType, diag, file, node.func, arg);
-    checkSketchColumn(node.func, arg, file) catch |err| return noteAggError(err, diag, file, node.func, arg);
+        return noteAggError(error.UnsupportedAggType, diag, file, node.func, arg, null);
+    checkSketchColumn(node.func, arg, file) catch |err| return noteAggError(err, diag, file, node.func, arg, null);
     const second = if (node.arg2) |a| try bindSyntax(arena, a, file, diag) else null;
     return bindAggregate(node.func, arg, second, where, node.alias, node.default_name, node.state, node.boolean_only) catch |err|
-        noteAggError(err, diag, file, node.func, arg);
+        noteAggError(err, diag, file, node.func, arg, second);
 }
 
 /// `bool_and`/`bool_or` (`min`/`max` of a BOOLEAN) over another type, the one type mismatch an aggregate's binding has.
-fn noteAggError(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, func: agg.AggFunc, arg: ?ast.Expr) Error {
+fn noteAggError(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, func: agg.AggFunc, arg: ?ast.Expr, second: ?ast.Expr) Error {
+    if (err == error.UnsupportedAggType and ((arg != null and arg.?.isInterval()) or (second != null and second.?.isInterval()))) {
+        const d = noteMismatch(diag) orelse return error.TypeMismatch;
+        d.what.append(@tagName(func));
+        d.what.append("(");
+        if (arg) |a| appendType(&d.what, file, a);
+        if (second) |s| {
+            d.what.append(", ");
+            appendType(&d.what, file, s);
+        }
+        d.what.append(")");
+        d.hint = interval_hint;
+        return error.TypeMismatch;
+    }
     if (err == error.UnsupportedAggType and arg != null and (arg.?.isInt96() or
         ((func == .sum or func == .avg) and arg.?.temporal() != null)))
     {
@@ -787,7 +800,7 @@ const BytesMix = struct {
 fn columnBytes(elem: *const schema.SchemaElement) BytesInfo {
     if (schema.isFloat16(elem.*) or decimal_mod.kindFromSchema(elem) != null) return .{ .bytes = .text, .fixed_len = null };
     if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
-        if (elem.converted_type == .INTERVAL) return .{ .bytes = .text, .fixed_len = null };
+        if (elem.converted_type == .INTERVAL) return .{ .bytes = .interval, .fixed_len = null };
         if (elem.logical_type != null and elem.logical_type.? == .UUID) return .{ .bytes = .uuid, .fixed_len = null };
         return .{ .bytes = .fixed, .fixed_len = elem.type_length };
     }
@@ -1316,6 +1329,7 @@ pub fn makeBinop(arena: std.mem.Allocator, op: ast.Op, l: ast.Expr, r: ast.Expr)
 pub fn makeBinopIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, op: ast.Op, l: ast.Expr, r: ast.Expr) Error!ast.Expr {
     try rejectUnsigned64Operand(l);
     try rejectUnsigned64Operand(r);
+    if (l.isInterval() or r.isInterval()) return error.TypeMismatch;
     var result_type = ast.Type.promote(l.typeOf(), r.typeOf()) orelse return error.TypeMismatch;
     // Op/type compatibility first: `concat` is string-only, arithmetic ops numeric-only. A `||` over DECIMAL operands
     // must stop here, before the DECIMAL result spec below.
@@ -1430,7 +1444,12 @@ fn bindNegate(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: 
         const d = noteMismatch(diag) orelse return err;
         d.what.set("-");
         appendType(&d.what, file, inner);
-        d.hint = if (inner.temporal() != null and inner.temporal().?.isTimeOfDay()) time_hint else temporal_hint;
+        d.hint = if (inner.isInterval())
+            interval_hint
+        else if (inner.temporal() != null and inner.temporal().?.isTimeOfDay())
+            time_hint
+        else
+            temporal_hint;
         return err;
     };
 }
@@ -1510,6 +1529,7 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
     switch (e.typeOf()) {
         .str => t.append(switch (e.bytesKind()) {
             .uuid => "UUID",
+            .interval => "INTERVAL",
             .blob, .fixed => "BLOB",
             .text => "VARCHAR",
         }),
@@ -1538,7 +1558,10 @@ const temporal_hint = "a DATE takes only - DATE (whole days) and + or - an integ
 
 const time_hint = "a TIME takes no arithmetic; compare it with its text (`t > '12:00:00'`)";
 
+const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+
 fn binopHint(op: ast.Op, l: ast.Expr, r: ast.Expr) []const u8 {
+    if (l.isInterval() or r.isInterval()) return interval_hint;
     if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
     const lt = l.temporal();
     const rt = r.temporal();
@@ -1557,6 +1580,7 @@ const untyped_time_hint = "a constant time is typed: write DATE '2024-01-01' or\
     "  TIMESTAMP '2024-01-01 10:00:00', not the bare text";
 
 fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
+    for (args) |a| if (a.isInterval()) return interval_hint;
     for (args) |a| if (a.isUuid()) return switch (func) {
         .coalesce, .least, .greatest => "UUID does not mix with another type; use CAST(u AS VARCHAR)",
         else => "does not take UUID; use CAST(u AS VARCHAR)",
@@ -1596,7 +1620,9 @@ pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_as
     appendType(&d.what, file, r);
     const any_tod = (l.temporal() != null and l.temporal().?.isTimeOfDay()) or
         (r.temporal() != null and r.temporal().?.isTimeOfDay());
-    if (lt == .uuid or rt == .uuid)
+    if (lt == .interval or rt == .interval)
+        d.hint = interval_hint
+    else if (lt == .uuid or rt == .uuid)
         d.hint = "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`)"
     else if (lt.isTime() and rt.isTime())
         d.hint = if (any_tod)
@@ -1818,9 +1844,9 @@ fn parseAggCall(
     }
 
     return if (bound) blk: {
-        try checkSketchColumn(func, arg, file);
+        checkSketchColumn(func, arg, file) catch |err| return noteAggError(err, lex.diag, file, func, arg, null);
         break :blk bindAggregate(func, arg, second, where, alias, default_name, state, boolean_only) catch |err|
-            noteAggError(err, lex.diag, file, func, arg);
+            noteAggError(err, lex.diag, file, func, arg, second);
     } else .{ .func = func, .arg = arg, .arg2 = second, .where = where, .alias = alias, .default_name = default_name, .state = state, .boolean_only = boolean_only };
 }
 
@@ -2150,6 +2176,7 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
         if (n == 0) return args[0].*;
         if (n == 1) {
             try rejectUnsigned64Operand(kept[0].*);
+            if (kept[0].isInterval()) return noteCall(error.TypeMismatch, diag, file, name, func_named, args_named);
             if (func != .coalesce and (kept[0].isInt96() or (kept[0].temporal() == null and kept[0].typeOf() != .str and !plainNumber(kept[0].*))))
                 return noteCall(error.TypeMismatch, diag, file, name, func_named, args_named);
             return kept[0].*;
@@ -2192,6 +2219,7 @@ pub fn isTryCast(name: []const u8) bool {
 pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr) Error!ast.Expr {
     // A DECIMAL cast reads a UINT64 column whole: its i128 lane holds every value.
     for (args, 0..) |arg, i| if (!(func == .cast_dec and i == 0)) try rejectUnsigned64Operand(arg.*);
+    for (args) |a| if (a.isInterval()) return error.TypeMismatch;
     const result_type = try resolveCallType(func, args, file);
     // A UUID is not text: only CAST(u AS VARCHAR), coalesce, least and greatest accept it.
     switch (func) {
@@ -2395,6 +2423,13 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
     for (0..whens.len + 1) |i| {
         const v = branches.at(i) orelse continue;
         if (isNullLiteral(v.*)) continue;
+        if (v.isInterval()) {
+            if (noteMismatch(diag)) |d| {
+                d.what.append("CASE with INTERVAL");
+                d.hint = interval_hint;
+            }
+            return error.TypeMismatch;
+        }
         bm.add(v.*);
         if (common_time.micros()) v.* = try timeInUnit(arena, v.*, .time_us);
         if (has_int96) {
@@ -2500,8 +2535,8 @@ pub fn bindAggregate(
     var arg2: ?ast.Expr = null;
     if (func == .arg_max or func == .arg_min) {
         const s = second orelse return error.BadAggArg;
-        // What it orders by: an integer, date or time, a DECIMAL, a DOUBLE or text. Not a BOOLEAN.
-        if (s.isBoolean()) return error.UnsupportedAggType;
+        // What it orders by: an integer, date or time, a DECIMAL, a DOUBLE or text. Not a BOOLEAN or INTERVAL.
+        if (s.isBoolean() or s.isInterval()) return error.UnsupportedAggType;
         arg2 = s;
     }
     var sep: []const u8 = ",";

@@ -675,6 +675,8 @@ fn parseLike(
     if (elem.type != .BYTE_ARRAY) {
         const type_name = if (elem.logical_type != null and elem.logical_type.? == .UUID)
             "UUID"
+        else if (isIntervalColumn(&elem))
+            "INTERVAL"
         else
             @tagName(elem.type orelse .BYTE_ARRAY);
         Diag.set(diag, col_name, .{ .like_non_string = .{ .type_name = type_name } });
@@ -1091,7 +1093,7 @@ fn bindBooleanColumn(
     const col_idx = try resolveCol(file, name, diag);
     const elem = metadata.leafSchemaElement(file, col_idx) orelse return error.UnknownColumn;
     if (elem.type != .BOOLEAN) {
-        const type_name = @tagName(elem.type orelse .BOOLEAN);
+        const type_name = if (isIntervalColumn(&elem)) "INTERVAL" else @tagName(elem.type orelse .BOOLEAN);
         Diag.set(diag, metadata.unquoteIdent(name), .{ .bare_non_boolean = .{ .type_name = type_name } });
         return error.BadOperator;
     }
@@ -1195,6 +1197,8 @@ fn buildTypedComparison(
     }
     // FLOAT16 decodes into the f64 lane; leave `stored` unset so membership pruning never hashes f64 bytes against FLBA(2).
     if (schema.isFloat16(elem.*)) return buildLeafFilter(col_idx, op, val_str, .DOUBLE);
+    // INTERVAL values are 12-byte (months, days, millis) tuples; raw-byte comparisons disagree with SQL.
+    if (isIntervalColumn(elem)) return refuseIntervalCompare(diag, elem.name);
     // A UUID is stored as its 16 bytes; the literal is its text. Compared as text, it never matched.
     if (elem.logical_type != null and elem.logical_type.? == .UUID and elem.type == .FIXED_LEN_BYTE_ARRAY) {
         const bytes = try arena.create([16]u8);
@@ -1594,8 +1598,21 @@ fn unquoteLiteral(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
     return out[0..n];
 }
 
+fn isIntervalColumn(elem: *const schema.SchemaElement) bool {
+    return elem.type == .FIXED_LEN_BYTE_ARRAY and elem.converted_type == .INTERVAL;
+}
+
+fn refuseIntervalCompare(diag: ?*Diag, col: []const u8) Error {
+    Diag.set(diag, col, .{ .type_mismatch = .{
+        .what = diag_mod.Text.of("INTERVAL comparison"),
+        .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
+    } });
+    return error.TypeMismatch;
+}
+
 fn isStringColumn(elem: *const schema.SchemaElement) bool {
     if (decimal_mod.kindFromSchema(elem) != null or schema.isFloat16(elem.*)) return false;
+    if (isIntervalColumn(elem)) return false;
     if (elem.logical_type != null and elem.logical_type.? == .UUID and elem.type == .FIXED_LEN_BYTE_ARRAY) return false;
     return elem.type == .BYTE_ARRAY or elem.type == .FIXED_LEN_BYTE_ARRAY;
 }
@@ -1674,6 +1691,7 @@ fn bindSyntaxComparison(
     if (isNullSyntaxLiteral(lit)) return unknown;
     const is_str = !operand.make_date and isStringColumn(&operand.elem);
     const kind: expr_ast.Comparand = if (operand.make_date) .date else .ofElement(&operand.elem);
+    if (kind == .interval) return refuseIntervalCompare(diag, operand.elem.name);
     // A number means nothing as a date, quoted or not. `--filter` alone takes one, as the column's ticks.
     if (kind.isTime() and lit == .sql_string) {
         if (std.fmt.parseInt(i128, stripStringQuotes(lit.sql_string), 10)) |_| return error.BadValue else |_| {}
@@ -1742,6 +1760,8 @@ fn bindSyntaxLike(
     if (elem.type != .BYTE_ARRAY) {
         const type_name = if (elem.logical_type != null and elem.logical_type.? == .UUID)
             "UUID"
+        else if (isIntervalColumn(&elem))
+            "INTERVAL"
         else
             @tagName(elem.type orelse .BYTE_ARRAY);
         Diag.set(diag, col_name, .{ .like_non_string = .{ .type_name = type_name } });

@@ -65,7 +65,7 @@ pub const Spec = struct {
 };
 
 pub const Error = error{
-    /// A column of a type the pass does not carry (nested, INT96, fixed-length bytes that are no DECIMAL).
+    /// A column of a type the pass does not carry (nested, INT96, INTERVAL).
     WindowColumnType,
     /// More rows than the pass indexes.
     WindowTooManyRows,
@@ -2428,6 +2428,7 @@ fn runToMemInner(
     trace: bool,
 ) !void {
     const src = store.get(src_key) orelse return error.WindowColumnType;
+    for (src.elems) |elem| if (elem.type == .FIXED_LEN_BYTE_ARRAY and elem.converted_type == .INTERVAL) return error.WindowColumnType;
     const t_table: Table = .{
         .rows = src.rows,
         .cols = src.cols,

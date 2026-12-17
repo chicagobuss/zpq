@@ -804,6 +804,29 @@ def round_trip(args, work):
             raw = col.cast(pa.int32() if kind.bit_width == 32 else pa.int64()).to_pylist()
         if col.type != kind or raw != values:
             faults.append("%s: %s %s, expected %s %s" % (expr, col.type, raw, kind, values))
+    # INTERVAL (written via DuckDB since PyArrow cannot write month_day_nano_interval to Parquet):
+    # select/count/IS NULL must round-trip; ordering, grouping, comparison, min/max and expressions must refuse by name.
+    iv_in = os.path.join(work, "trip-iv.parquet")
+    iv_out = os.path.join(work, "trip-iv-out.parquet")
+    rc, _, err = duckdb(args, "COPY (SELECT * FROM (VALUES (1, INTERVAL 256 DAY), (2, INTERVAL 20 DAY), (3, INTERVAL 1 MONTH), (4, NULL)) AS t(id, iv)) TO '%s' (FORMAT PARQUET)" % iv_in)
+    if rc != 0:
+        faults.append("interval fixture: " + err[:200])
+        return faults
+    p = subprocess.run([args.zpq, "query", "--query", "SELECT id, iv FROM '%s' ORDER BY id" % iv_in, "-o", iv_out],
+                       capture_output=True, text=True, errors="replace", timeout=60)
+    if p.returncode != 0:
+        faults.append("interval select refused: " + p.stderr.strip()[:200])
+    else:
+        rc, diff, err = duckdb(args, "SELECT count(*) FROM ((SELECT id, iv FROM '%s') EXCEPT ALL (SELECT id, iv FROM '%s'))" % (iv_out, iv_in))
+        if rc != 0 or diff.splitlines()[-1] != "0":
+            faults.append("interval round-trip mismatch: %s %s" % (diff, err[:200]))
+    for q in ("SELECT id FROM '%s' ORDER BY iv", "SELECT iv, count(*) AS n FROM '%s' GROUP BY iv",
+              "SELECT DISTINCT iv FROM '%s'", "SELECT min(iv) AS m FROM '%s'", "SELECT max(iv) AS m FROM '%s'",
+              "SELECT id FROM '%s' WHERE iv < iv", "SELECT coalesce(iv, iv) AS v FROM '%s'",
+              "SELECT CAST(iv AS VARCHAR) AS v FROM '%s'"):
+        pr = subprocess.run([args.zpq, "query", "--query", q % iv_in], capture_output=True, text=True, errors="replace", timeout=60)
+        if pr.returncode == 0 or "INTERVAL" not in pr.stderr:
+            faults.append("interval should refuse by name (%s): rc=%d stderr=%s" % (q, pr.returncode, pr.stderr.strip()[:160]))
     return faults
 
 

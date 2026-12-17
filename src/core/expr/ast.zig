@@ -650,6 +650,7 @@ pub const Comparand = enum {
     boolean,
     string,
     uuid,
+    interval,
     date,
     ts_ms,
     ts_us,
@@ -669,6 +670,7 @@ pub const Comparand = enum {
             .FLOAT => return .float,
             .DOUBLE => return .double,
             .INT96 => return .ts_ns,
+            .FIXED_LEN_BYTE_ARRAY => if (e.converted_type == .INTERVAL) return .interval,
             else => {},
         }
         return switch (e.effectiveLogicalType() orelse return .exact) {
@@ -695,7 +697,11 @@ pub const Comparand = enum {
         };
         if (e.float32() != .none or e.isFloat16()) return .float;
         return switch (e.typeOf()) {
-            .str => if (e.bytesKind() == .uuid) .uuid else .string,
+            .str => switch (e.bytesKind()) {
+                .uuid => .uuid,
+                .interval => .interval,
+                .text, .blob, .fixed => .string,
+            },
             .f64 => .double,
             .i64, .dec => .exact,
         };
@@ -704,12 +710,13 @@ pub const Comparand = enum {
     /// A DATE, TIMESTAMP or TIME.
     pub fn isTime(self: Comparand) bool {
         return switch (self) {
-            .exact, .mean, .float, .double, .boolean, .string, .uuid => false,
+            .exact, .mean, .float, .double, .boolean, .string, .uuid, .interval => false,
             else => true,
         };
     }
 
     pub fn comparable(a: Comparand, b: Comparand) bool {
+        if (a == .interval or b == .interval) return false;
         return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string or a == .uuid or b == .uuid);
     }
 
@@ -722,6 +729,7 @@ pub const Comparand = enum {
             .boolean => "BOOLEAN",
             .string => "VARCHAR",
             .uuid => "UUID",
+            .interval => "INTERVAL",
             .date => "DATE",
             .ts_ms => "TIMESTAMP_MS",
             .ts_us => "TIMESTAMP",
@@ -798,6 +806,7 @@ pub const BytesKind = enum {
     blob,
     uuid,
     fixed,
+    interval,
 };
 
 pub const blob_elem: schema.SchemaElement = .{
@@ -1029,12 +1038,16 @@ pub const Expr = union(enum) {
         return self.bytesKind() == .uuid;
     }
 
+    pub fn isInterval(self: Expr) bool {
+        return self.bytesKind() == .interval;
+    }
+
     /// The Parquet leaf for a computed non-UTF8 byte expression (BLOB, UUID, or FLBA(n)), where the `.str` lane alone
     /// would be written as STRING/UTF8. Null for text or non-string expressions.
     pub fn bytesElement(self: Expr) ?schema.SchemaElement {
         if (self.typeOf() != .str) return null;
         return switch (self.bytesKind()) {
-            .text => null,
+            .text, .interval => null,
             .blob => blob_elem,
             .uuid => .{
                 .type = .FIXED_LEN_BYTE_ARRAY,

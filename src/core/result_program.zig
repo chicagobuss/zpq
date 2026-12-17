@@ -1271,7 +1271,10 @@ fn computeDerived(
 
 /// What a result column is to HAVING's comparisons.
 fn comparand(t: scan.GroupColType) Comparand {
-    if (t.source) |e| if (e.effectiveLogicalType()) |lt| if (lt == .UUID) return .uuid;
+    if (t.source) |e| {
+        if (e.type == .FIXED_LEN_BYTE_ARRAY and e.converted_type == .INTERVAL) return .interval;
+        if (e.effectiveLogicalType()) |lt| if (lt == .UUID) return .uuid;
+    }
     if (t.lane == .string) return .string;
     if (t.source) |e| return .ofElement(&e);
     return if (t.lane == .f64 or t.lane == .avg) .double else .exact;

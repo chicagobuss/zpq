@@ -24,7 +24,7 @@ if [[ ${1:-} != --worker ]]; then
   else
     git rev-parse HEAD > "$record/expected"
   fi
-  export SLOT_WAIT=90
+  export SLOT_WAIT=3600
   systemd-run --user --quiet --scope -p MemoryMax=14G -p MemorySwapMax=0 \
     timeout -k 150 11h flock -n -o "$night_dir/night.lock" "$build_slot" taskset -c "$cpus" \
     bash "$here/nightly.sh" --worker "$kind" "$ref" "$record"

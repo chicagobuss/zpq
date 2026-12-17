@@ -742,6 +742,179 @@ const PostType = union(enum) {
     }
 };
 
+pub const max_post_cols = 32;
+
+/// Compiled post-aggregate expressions for Phase 2 HAVING and ORDER BY ... LIMIT inside `direct_hash_fold`.
+/// Uses the exact same type resolution, `checkHaving`, and `eval` rules as `ResultProgram.finishPost`.
+pub const PostPlan = struct {
+    width: usize,
+    raw_index: []const ?usize,
+    programs: []const ?*const Compiled,
+    having: ?*const expr_ast.Having,
+    having_cols: []const usize,
+    rest_cols: []const usize,
+    order_keys: []const expr_ast.OrderKey,
+
+    pub fn init(
+        arena: std.mem.Allocator,
+        select: []const expr_ast.SelectColumn,
+        order: expr_ast.ResultOrder,
+        raw_types: []const scan.GroupColType,
+        calls: []const expr_agg.AggCall,
+        sources: []const ?schema.SchemaElement,
+    ) Error!PostPlan {
+        const width = select.len + order.hidden.len;
+        if (width > max_post_cols) return error.PostAggTypeUnknown;
+        const rp: ResultProgram = .{
+            .order = order,
+            .select = select,
+            .calls = calls,
+            .sources = sources,
+        };
+        const raw_index = try arena.alloc(?usize, width);
+        const types = try arena.alloc(scan.GroupColType, width);
+        const ints = try arena.alloc(?expr_ast.IntType, width);
+        const programs = try arena.alloc(?*const Compiled, width);
+        const means = try arena.alloc(bool, width);
+        @memset(raw_index, null);
+        @memset(programs, null);
+        @memset(ints, null);
+        @memset(means, false);
+        var raw: usize = 0;
+        var next_call: usize = 0;
+        for (0..width) |j| {
+            const role = rp.column(j).role;
+            if (role == .derived) continue;
+            if (raw >= raw_types.len) return error.PostAggTypeUnknown;
+            raw_index[j] = raw;
+            types[j] = raw_types[raw];
+            raw += 1;
+            if (role == .agg or role == .named) {
+                if (next_call < calls.len) {
+                    const source = if (next_call < sources.len) sources[next_call] else null;
+                    ints[j] = scan.GroupColType.intType(calls[next_call], source);
+                    means[j] = calls[next_call].result == .avg_dec;
+                }
+                next_call += 1;
+            }
+        }
+        if (raw != raw_types.len) return error.PostAggTypeUnknown;
+        for (0..width) |j| {
+            const spec = rp.column(j);
+            if (spec.role != .derived) continue;
+            const post = spec.post orelse return error.PostAggTypeUnknown;
+            const program = try compile(arena, post.*, types, .{ .ints = ints });
+            programs[j] = program;
+            types[j] = program.ty.column();
+        }
+        for (0..select.len) |j| for (0..j) |i| {
+            if (std.ascii.eqlIgnoreCase(rp.columnName(i), rp.columnName(j))) return error.DuplicateOutputColumn;
+        };
+        const in_having = try arena.alloc(bool, width);
+        @memset(in_having, false);
+        if (order.having) |h| {
+            const columns = try arena.alloc(Comparand, width);
+            for (columns, types, 0..) |*kind, t, j| {
+                kind.* = comparand(t);
+                if (kind.* == .exact) for (means, 0..) |mean, k| {
+                    if (mean and rp.readsThrough(j, rp.scanColumn(k).?, 0)) kind.* = .mean;
+                };
+            }
+            try checkHaving(h.*, columns);
+            const Reads = struct {
+                wanted: []bool,
+                fn mark(r: @This(), at: usize) void {
+                    if (at < r.wanted.len) r.wanted[at] = true;
+                }
+            };
+            h.eachColumn(Reads{ .wanted = in_having }, Reads.mark);
+            // Propagate dependencies from any derived column HAVING reads to earlier derived columns.
+            var j = width;
+            while (j > 0) {
+                j -= 1;
+                if (!in_having[j] or programs[j] == null) continue;
+                markPostCols(rp.column(j).post.?, in_having);
+            }
+        }
+        var h_list: std.ArrayList(usize) = .empty;
+        var r_list: std.ArrayList(usize) = .empty;
+        for (0..width) |j| {
+            if (programs[j] == null) continue;
+            if (in_having[j]) try h_list.append(arena, j) else try r_list.append(arena, j);
+        }
+        return .{
+            .width = width,
+            .raw_index = raw_index,
+            .programs = programs,
+            .having = order.having,
+            .having_cols = h_list.items,
+            .rest_cols = r_list.items,
+            .order_keys = order.keys,
+        };
+    }
+
+    fn markPostCols(e: *const expr_ast.PostExpr, wanted: []bool) void {
+        switch (e.*) {
+            .col => |c| if (c.column < wanted.len) {
+                wanted[c.column] = true;
+            },
+            .number, .typed => {},
+            .neg, .abs => |x| markPostCols(x, wanted),
+            .binary => |b| {
+                markPostCols(b.left, wanted);
+                markPostCols(b.right, wanted);
+            },
+            .round => |r| markPostCols(r.value, wanted),
+            .nullif => |n| {
+                markPostCols(n.value, wanted);
+                markPostCols(n.other, wanted);
+            },
+        }
+    }
+
+    /// Evaluate HAVING columns, test HAVING, and check remaining derived columns for faults on surviving groups
+    /// (matching `finishPost`, which evaluates all derived columns on surviving groups before ranking).
+    pub fn filterAndCheck(self: PostPlan, row_src: anytype) Error!bool {
+        var wide: [max_post_cols]scan.AggValue = undefined;
+        for (0..self.width) |j| {
+            wide[j] = if (self.raw_index[j]) |r| row_src.at(r) else .null_val;
+        }
+        for (self.having_cols) |j| {
+            const p = self.programs[j].?;
+            wide[j] = postCell(p.ty, try eval(p, wide[0..self.width]));
+        }
+        if (self.having) |h| {
+            const Slice = struct {
+                row: []const scan.AggValue,
+                pub fn at(s: @This(), c: usize) scan.AggValue {
+                    return s.row[c];
+                }
+            };
+            if (ResultProgram.truth(h.*, Slice{ .row = wide[0..self.width] }) != true) return false;
+        }
+        for (self.rest_cols) |j| {
+            const p = self.programs[j].?;
+            wide[j] = postCell(p.ty, try eval(p, wide[0..self.width]));
+        }
+        return true;
+    }
+
+    /// Evaluate wide column `col` for a group that already passed `filterAndCheck` (error-free).
+    pub fn valueAt(self: PostPlan, row_src: anytype, col: usize) scan.AggValue {
+        if (self.raw_index[col]) |r| return row_src.at(r);
+        var wide: [max_post_cols]scan.AggValue = undefined;
+        for (0..self.width) |j| {
+            wide[j] = if (self.raw_index[j]) |r| row_src.at(r) else .null_val;
+        }
+        for (0..col + 1) |j| {
+            if (self.programs[j]) |p| {
+                wide[j] = postCell(p.ty, eval(p, wide[0..self.width]) catch unreachable);
+            }
+        }
+        return wide[col];
+    }
+};
+
 /// A `PostExpr` with its types resolved against the result columns' lanes, once, before any group is read.
 const Compiled = struct {
     ty: PostType,

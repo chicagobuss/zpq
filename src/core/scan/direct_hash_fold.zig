@@ -754,8 +754,14 @@ pub fn admit(
 ) !?Layout {
     if (work.len == 0 or args.result_order.repeat != null) return null;
     if (args.start_reads != null and args.taken == null) return null;
-    // HAVING then reads only bound outputs (visible or hidden): Phase 2 applies it before it ranks (`runPhase2`).
-    if (args.result_order.post) return null;
+    // HAVING and ORDER BY ... LIMIT over post-aggregate expressions evaluate in Phase 2 (`PostPlan`),
+    // using the unmasked `post_order` while keeping `result_order` masked for every other strategy.
+    const post_order: ?expr_ast.ResultOrder = if (args.result_order.post) blk: {
+        const po = args.post_order orelse return null;
+        const sc = args.select_cols orelse return null;
+        if (sc.len + po.hidden.len > result_program.max_post_cols) return null;
+        break :blk po;
+    } else null;
     // Group-joins fold inside `GroupJoin` and overwrite `group_rows`; decline cleanly so `GroupJoin` answers once.
     if (join_lookup.ofFilter(plan.query.filter)) |j| if (j.group != null) return null;
     for (args.inputs) |in| if (!in.rescannable()) return null;
@@ -770,14 +776,15 @@ pub fn admit(
 
     const outputs = outputs_opt orelse return null;
     for (outputs) |out| if (out.derived != null) return null;
-    if (args.result_order.having) |h| if (!havingInBounds(h.*, outputs.len)) return null;
+    const order = post_order orelse args.result_order;
+    const order_width = if (post_order) |po| args.select_cols.?.len + po.hidden.len else outputs.len;
+    if (order.having) |h| if (!havingInBounds(h.*, order_width)) return null;
     var keep_limit: ?usize = null;
-    const order = args.result_order;
     if (if (order.limit) |lim| order.offset +| lim else order.having_keep) |keep_u64| {
         // Past a small keep, a cut pays where it drops most rows: each merge worker holds at most 2 * keep.
         const keep_fits = keep_u64 <= max_pushdown_keep or keep_u64 *| 4 <= tally.rows;
-        if (args.result_order.keys.len > 0 and keep_fits) {
-            for (args.result_order.keys) |ok| if (ok.column >= outputs.len) return null;
+        if (order.keys.len > 0 and keep_fits) {
+            for (order.keys) |ok| if (ok.column >= order_width) return null;
             keep_limit = @intCast(keep_u64);
         }
     }
@@ -2208,8 +2215,26 @@ fn FastHeap(comptime S: type) type {
         layout: *const Layout,
         outputs: []const BoundOutputColumn,
         order_keys: []const expr_ast.OrderKey,
+        post: ?*const result_program.PostPlan = null,
 
         fn before(self: *const @This(), a: S.Entry, b: S.Entry) bool {
+            if (self.post) |post| {
+                const Row = struct {
+                    layout: *const Layout,
+                    outputs: []const BoundOutputColumn,
+                    e: *const S.Entry,
+                    pub fn at(r: @This(), col: usize) AggValue {
+                        return S.orderValue(r.layout, r.outputs, r.e, col);
+                    }
+                };
+                for (post.order_keys) |ok| {
+                    const va = post.valueAt(Row{ .layout = self.layout, .outputs = self.outputs, .e = &a }, ok.column);
+                    const vb = post.valueAt(Row{ .layout = self.layout, .outputs = self.outputs, .e = &b }, ok.column);
+                    const ord = orderByKey(va, vb, ok);
+                    if (ord != .eq) return ord == .lt;
+                }
+                return S.first(a) < S.first(b);
+            }
             for (self.order_keys) |ok| {
                 const va = S.orderValue(self.layout, self.outputs, &a, ok.column);
                 const vb = S.orderValue(self.layout, self.outputs, &b, ok.column);
@@ -3152,6 +3177,7 @@ fn runPhase2(
     requested_workers: usize,
     can_leave: bool,
     sink: ?Drain,
+    post_plan: ?*const result_program.PostPlan,
 ) !Phase2 {
     const w_states = workers.states;
     var flushes: u64 = 0;
@@ -3183,11 +3209,13 @@ fn runPhase2(
         .cap = layout.keep_limit orelse 0,
         .layout = layout,
         .outputs = outputs,
-        .order_keys = args.result_order.keys,
+        .order_keys = if (post_plan) |p| p.order_keys else args.result_order.keys,
+        .post = post_plan,
     };
     const Task = struct {
         heap: Heap,
         having: ?*const expr_ast.Having,
+        post: ?*const result_program.PostPlan,
         worker_states: []const WorkerState(S),
         n_parts: usize,
         seed_groups: usize,
@@ -3228,7 +3256,10 @@ fn runPhase2(
                 const len = try mergePartition(S, a, &slots, &entries, &nodes, t.worker_states, pid, hint_groups, t.seed_groups);
                 if (len > 0) hint_groups = @max(hint_groups, len);
                 try declineOverflow(S, entries[0..len]);
-                const kept = keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
+                const kept = if (t.post) |p|
+                    try keepPost(S, p, t.heap.layout, t.heap.outputs, entries[0..len])
+                else
+                    keepHaving(S, t.having, t.heap.layout, t.heap.outputs, entries[0..len]);
                 if (t.sink) |to| {
                     try to.groups(S, a, t.worker, t.heap.layout, t.heap.outputs, kept);
                 } else if (t.heap.layout.keep_limit == null) {
@@ -3250,6 +3281,7 @@ fn runPhase2(
         .sink = sink,
         .heap = heap_init,
         .having = args.result_order.having,
+        .post = post_plan,
         .groups = part_groups,
         .worker_states = w_states,
         .n_parts = n_parts,
@@ -3367,7 +3399,7 @@ const Drain = struct {
     /// Whether `args.group_sink` takes the groups of `outputs`, all of them.
     fn init(scratch: Allocator, args: MultiAggArgs, layout: *const Layout, outputs: []const BoundOutputColumn, cols: []const GroupColType) !?Drain {
         const to = args.group_sink orelse return null;
-        if (layout.keep_limit != null or args.result_order.hidden.len != 0 or !types.allRescannable(args.inputs)) return null;
+        if (layout.keep_limit != null or args.result_order.hidden.len != 0 or args.result_order.post or !types.allRescannable(args.inputs)) return null;
         const n_keys: usize = switch (layout.keys) {
             .each, .pair_i32 => |ks| ks.len,
             .str => 1,
@@ -3446,6 +3478,35 @@ fn keepHaving(
     for (entries) |*e| {
         const row: Row = .{ .layout = layout, .outputs = outputs, .e = e };
         if (result_program.ResultProgram.truth(h.*, row) != true) continue;
+        entries[n] = e.*;
+        n += 1;
+    }
+    return entries[0..n];
+}
+
+/// Phase 2 post-aggregate filter & fault check: evaluates HAVING-referenced derived columns, tests HAVING,
+/// and evaluates remaining derived columns on survivors so any overflow or type error falls back cleanly to
+/// `ResultProgram.finishPost` rather than getting hidden by a LIMIT cut.
+fn keepPost(
+    comptime S: type,
+    post: *const result_program.PostPlan,
+    layout: *const Layout,
+    outputs: []const BoundOutputColumn,
+    entries: []S.Entry,
+) error{DirectFoldFallback}![]S.Entry {
+    const Row = struct {
+        layout: *const Layout,
+        outputs: []const BoundOutputColumn,
+        e: *const S.Entry,
+        pub fn at(r: @This(), col: usize) AggValue {
+            return S.orderValue(r.layout, r.outputs, r.e, col);
+        }
+    };
+    var n: usize = 0;
+    for (entries) |*e| {
+        const keep = post.filterAndCheck(Row{ .layout = layout, .outputs = outputs, .e = e }) catch
+            return error.DirectFoldFallback;
+        if (!keep) continue;
         entries[n] = e.*;
         n += 1;
     }
@@ -3622,6 +3683,18 @@ fn runCharged(
     const key_types = try scratch.alloc(KeyType, keys.len);
     for (keys, key_types) |key_expr, *kt| kt.* = keyTypeFromExpr(key_expr);
     const col_types_tmp = try scan_binding.groupColTypes(scratch, outputs, keys, calls, agg_sources, &metas[0]);
+    var post_plan_val: result_program.PostPlan = undefined;
+    const post_plan: ?*const result_program.PostPlan = if (args.result_order.post) blk: {
+        post_plan_val = result_program.PostPlan.init(
+            scratch,
+            args.select_cols.?,
+            args.post_order.?,
+            col_types_tmp,
+            calls,
+            agg_sources,
+        ) catch return error.DirectFoldFallback;
+        break :blk &post_plan_val;
+    } else null;
     const sink = try Drain.init(scratch, args, &layout, outputs, col_types_tmp);
     piped.* = sink != null;
     errdefer if (sink) |s| s.to.reset(s.to.ctx);
@@ -3694,6 +3767,7 @@ fn runCharged(
             if (serial) 1 else requested_workers,
             can_leave,
             sink,
+            post_plan,
         ),
     };
     defer ca.free(merged.slots);
@@ -3722,7 +3796,7 @@ fn runCharged(
     };
 
     const order = args.result_order;
-    const as_is = order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
+    const as_is = !order.post and order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
         order.hidden.len == 0;
     const typed = args.typed_answer and as_is and layout.keep_limit == null;
 
@@ -4216,7 +4290,7 @@ fn estimatedAnswerBytesPerRow(
     key_out: u64,
 ) u64 {
     const order = args.result_order;
-    const as_is = order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
+    const as_is = !order.post and order.keys.len == 0 and order.limit == null and order.offset == 0 and order.having == null and
         order.hidden.len == 0;
     const typed = args.typed_answer and as_is and layout.keep_limit == null;
     const str_key = layout.keys == .str or layout.keys == .num_str;
@@ -4338,7 +4412,7 @@ fn estimateLivePeakBytes(
     // admit on the Phase-1/merge envelope and let Phase 2b `drawExact(answer_charge)` decide against the exact
     // surviving group count at runtime (the taken bit sends a failed draw cleanly to the incumbent).
     const est_groups: u64 = @min(est_partials, ndv_hi);
-    const full_envelope = layout.keep_limit != null or (ndv_proven and args.result_order.having == null);
+    const full_envelope = layout.keep_limit != null or (ndv_proven and (if (args.post_order) |po| po.having == null else args.result_order.having == null));
     const n_kept: u64 = if (layout.keep_limit) |k| @min(est_groups, k) else est_groups;
     const merge_workers: u64 = @min(@as(u64, @max(1, merge_req_workers)), n_parts);
     const est_part_groups: u64 = std.math.divCeil(u64, est_groups, @max(1, n_parts)) catch est_groups;
@@ -4521,10 +4595,11 @@ pub fn selectForAuto(
         k <= max_pushdown_keep or (k *| 64 <= layout.rows and k *| 64 <= ndv_hi)
     else
         false;
+    const has_having = if (args.post_order) |po| po.having != null else args.result_order.having != null;
     // A DOUBLE sum keeps the route whose digits it has without a sink, HAVING, or a cutting LIMIT.
     const cuts_before_answer = coded and !dense_active and !dec.join_coded_key and !coding.ranged and
         !dec.is_f64 and coding.hashed *| 10 >= layout.rows *| piped_hashed_tenths and
-        (args.result_order.having != null or limit_cuts or
+        (has_having or limit_cuts or
             try sinkTakes(arena, args, metas, &layout, calls, agg_sources, keys_opt.?, outputs_opt));
     const spares = cutSparesPayload(calls, args.filtered());
     var incumbent = classifyIncumbent(scan_plan, dense_active, coded and !cuts_before_answer, spares);

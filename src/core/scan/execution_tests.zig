@@ -3092,3 +3092,197 @@ test "direct_hash_fold: hidden HAVING and ORDER BY aggregates match hash route i
         }
     }
 }
+
+test "direct_hash_fold: post-aggregate ORDER BY LIMIT and HAVING match hash route and preserve faults" {
+    const sql_parser = @import("../expr/sql_parser.zig");
+    const result_program = @import("../result_program.zig");
+    const streaming = @import("../writer/streaming.zig");
+    const encode = @import("../consumer/encode.zig");
+    const expr_parser = @import("../expr/parser.zig");
+    const scan_binding = @import("binding.zig");
+
+    const a_top = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a_top);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Multi-RG file with tie groups, NULLs, and one group (k=99) whose max(v) - min(v) overflows i64.
+    const n: usize = 600;
+    const ks = try a.alloc(i64, n);
+    const vs = try a.alloc(i64, n);
+    const ws = try a.alloc(i64, n);
+    const v_def = try a.alloc(u32, n);
+    for (0..n) |i| {
+        const g: i64 = @intCast(i % 20);
+        ks[i] = if (i == 10 or i == 11) 99 else if (i % 41 == 0) 0 else g;
+        v_def[i] = if (g == 7) 0 else 1;
+        ws[i] = @as(i64, @intCast((i % 13) * 10)) - 30;
+        vs[i] = if (i == 10)
+            std.math.maxInt(i64)
+        else if (i == 11)
+            -10
+        else if (g == 7)
+            0
+        else
+            ws[i];
+    }
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vs, .def_levels = v_def, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT64, .nullable = true },
+        .{ .name = "w", .col = .{ .i64 = .{ .values = ws } }, .parquet_type = .INT64, .nullable = false },
+    };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    _ = try encode.writeAggregateRowsEncoded(a, sink.sink(), &cols, @intCast(n), 120, .SNAPPY, .{}, .{});
+    const meta = try @import("../parquet/metadata.zig").open(a, sink.buffer.items);
+    const inputs = [_]Input{.{ .name = "post_order.parquet", .bytes = sink.buffer.items }};
+
+    // 1. Parity queries (excluding the overflowing group k=99 via WHERE k <> 99).
+    const queries = [_][]const u8{
+        "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' WHERE k <> 99 GROUP BY k ORDER BY d DESC, k LIMIT 6",
+        "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' WHERE k <> 99 GROUP BY k ORDER BY d DESC LIMIT 6",
+        "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' WHERE k <> 99 GROUP BY k ORDER BY d DESC NULLS FIRST, k LIMIT 6 OFFSET 2",
+        "SELECT k, sum(w) * 1.0 / count(*) AS r FROM 'post_order.parquet' WHERE k <> 99 GROUP BY k ORDER BY r DESC, k LIMIT 5",
+        "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' WHERE k <> 99 GROUP BY k HAVING max(v) - min(v) > 50",
+        "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' WHERE k <> 99 GROUP BY k HAVING max(v) - min(v) > 50 ORDER BY d DESC, k LIMIT 4",
+        // Group k=99 overflows max(v) - min(v), but HAVING count(*) > 5 drops k=99 before computing d.
+        "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' GROUP BY k HAVING count(*) > 5 ORDER BY d DESC, k LIMIT 5",
+    };
+
+    for (queries) |sql_text| {
+        const pq = try sql_parser.parseSqlPlan(a, sql_text);
+        const syn = pq.syntax.?;
+        const cut_order = result_program.ResultProgram.cutOrder(pq.result_order);
+        const calls = try a.alloc(expr_agg.AggCall, syn.calls.len);
+        for (syn.calls, calls) |c, *dst| dst.* = try expr_parser.bindAggSyntax(a, c, &meta, null);
+        const syn_keys = syn.keys.?;
+        const key_exprs = try a.alloc(expr_ast.Expr, syn_keys.len);
+        const key_items = try a.alloc(expr_ast.SelectItem, syn_keys.len);
+        for (syn_keys, key_exprs, key_items) |k, *ke, *ki| {
+            ke.* = try expr_parser.bindSyntax(a, k.expr, &meta, null);
+            ki.* = .{ .expr = ke.*, .alias = k.alias };
+        }
+        var kn = try scan_binding.KeyNames.init(a, &meta, key_items);
+        kn.sql = true;
+        const bound_outputs = try scan_binding.bindGroupOutputs(a, &kn, calls, &meta, .{
+            .inputs = &inputs,
+            .aggregate = "",
+            .select_cols = pq.select_cols,
+            .result_order = cut_order,
+        });
+        const bound_filter = if (syn.filter) |f| try filter_parser.bindSyntax(a, f, &meta, null) else null;
+        const bound_agg: scan_types.BoundAggregate = .{ .calls = calls, .keys = key_exprs, .outputs = bound_outputs, .filter = bound_filter };
+        var j1_bytes: ?[]u8 = null;
+        for ([_]usize{ 1, 16 }) |j| {
+            var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer run_arena.deinit();
+            const ra = run_arena.allocator();
+            var want = try runMultiAggregate(testing.allocator, ra, .{
+                .inputs = &inputs,
+                .aggregate = "",
+                .bound_aggregate = &bound_agg,
+                .select_cols = pq.select_cols,
+                .result_order = cut_order,
+                .result_width = pq.select_cols.len + pq.result_order.hidden.len,
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+                .direct_hash_fold = .off,
+            });
+            defer freeResult(want);
+            const prog_w: result_program.ResultProgram = .{
+                .order = pq.result_order,
+                .visible = want.visible_cols,
+                .select = pq.select_cols,
+                .calls = want.state.agg_calls,
+                .sources = want.state.agg_sources,
+                .workers = j,
+            };
+            try prog_w.finish(testing.allocator, &want.output, &want.state.group_col_types);
+
+            var got = try runMultiAggregate(testing.allocator, ra, .{
+                .inputs = &inputs,
+                .aggregate = "",
+                .bound_aggregate = &bound_agg,
+                .select_cols = pq.select_cols,
+                .result_order = cut_order,
+                .post_order = pq.result_order,
+                .result_width = pq.select_cols.len + pq.result_order.hidden.len,
+                .parallelism = j,
+                .min_bytes_per_worker = 1,
+                .direct_hash_fold = .force,
+            });
+            defer freeResult(got);
+            try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+            const prog_g: result_program.ResultProgram = .{
+                .order = pq.result_order,
+                .visible = got.visible_cols,
+                .select = pq.select_cols,
+                .calls = got.state.agg_calls,
+                .sources = got.state.agg_sources,
+                .workers = j,
+            };
+            try prog_g.finish(testing.allocator, &got.output, &got.state.group_col_types);
+
+            const want_bytes = try formatGroupAnswerBytes(ra, want);
+            const got_bytes = try formatGroupAnswerBytes(ra, got);
+            try testing.expectEqualStrings(want_bytes, got_bytes);
+            if (j1_bytes) |prev| {
+                try testing.expectEqualStrings(prev, got_bytes);
+            } else {
+                j1_bytes = try a.dupe(u8, got_bytes);
+            }
+        }
+    }
+
+    // 2. Overflow fault on a non-top-K group (k=99 has count=2, NOT in top 3 by count(*) DESC):
+    // direct_hash_fold must decline and ResultProgram must raise IntegerOverflowSub, never silently drop k=99.
+    {
+        const fault_sql = "SELECT k, max(v) - min(v) AS d FROM 'post_order.parquet' GROUP BY k ORDER BY count(*) DESC, k LIMIT 3";
+        const pq = try sql_parser.parseSqlPlan(a, fault_sql);
+        const syn = pq.syntax.?;
+        const cut_order = result_program.ResultProgram.cutOrder(pq.result_order);
+        const calls = try a.alloc(expr_agg.AggCall, syn.calls.len);
+        for (syn.calls, calls) |c, *dst| dst.* = try expr_parser.bindAggSyntax(a, c, &meta, null);
+        const syn_keys = syn.keys.?;
+        const key_exprs = try a.alloc(expr_ast.Expr, syn_keys.len);
+        const key_items = try a.alloc(expr_ast.SelectItem, syn_keys.len);
+        for (syn_keys, key_exprs, key_items) |k, *ke, *ki| {
+            ke.* = try expr_parser.bindSyntax(a, k.expr, &meta, null);
+            ki.* = .{ .expr = ke.*, .alias = k.alias };
+        }
+        var kn = try scan_binding.KeyNames.init(a, &meta, key_items);
+        kn.sql = true;
+        const bound_outputs = try scan_binding.bindGroupOutputs(a, &kn, calls, &meta, .{
+            .inputs = &inputs,
+            .aggregate = "",
+            .select_cols = pq.select_cols,
+            .result_order = cut_order,
+        });
+        const bound_agg: scan_types.BoundAggregate = .{ .calls = calls, .keys = key_exprs, .outputs = bound_outputs, .filter = null };
+        var run_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        var got = try runMultiAggregate(testing.allocator, ra, .{
+            .inputs = &inputs,
+            .aggregate = "",
+            .bound_aggregate = &bound_agg,
+            .select_cols = pq.select_cols,
+            .result_order = cut_order,
+            .post_order = pq.result_order,
+            .result_width = pq.select_cols.len + pq.result_order.hidden.len,
+            .parallelism = 4,
+            .min_bytes_per_worker = 1,
+            .direct_hash_fold = .force,
+        });
+        defer freeResult(got);
+        try testing.expect(!got.timings.core.paths.has(.direct_hash_fold));
+        const prog: result_program.ResultProgram = .{
+            .order = pq.result_order,
+            .visible = got.visible_cols,
+            .select = pq.select_cols,
+            .calls = got.state.agg_calls,
+            .sources = got.state.agg_sources,
+            .workers = 4,
+        };
+        try testing.expectError(error.IntegerOverflowSub, prog.finish(testing.allocator, &got.output, &got.state.group_col_types));
+    }
+}

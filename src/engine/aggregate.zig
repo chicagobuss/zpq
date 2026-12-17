@@ -806,6 +806,7 @@ inline fn aggregateScanArgs(
         .unordered = args.unordered,
         .select_cols = args.select_cols,
         .result_order = order,
+        .post_order = if (args.result_order.post) args.result_order else null,
         .result_width = if (args.result_order.post) args.select_cols.?.len + args.result_order.hidden.len else 0,
         // Rows that repeat (`ResultOrder.repeat`) are repeated as rows: no typed columns, no stream.
         .typed_answer = args.typed_answer and args.output != null and args.result_order.repeat == null,

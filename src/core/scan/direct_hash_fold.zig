@@ -4410,11 +4410,12 @@ fn estimateLivePeakBytes(
 
     // Phase 2 surviving groups & full phase envelope:
     // For LIMIT/top-K or proven NDV upper bounds without HAVING, price full Phase 2a/emit/sort/2b output.
-    // Under HAVING (or without a proven NDV bound), the pre-HAVING group count does not bound the answer size:
-    // admit on the Phase-1/merge envelope and let Phase 2b `drawExact(answer_charge)` decide against the exact
-    // surviving group count at runtime (the taken bit sends a failed draw cleanly to the incumbent).
+    // Under HAVING (even with a LIMIT, where the limit may still exceed post-HAVING survivors), the pre-HAVING
+    // group count does not bound the answer size: admit on the Phase-1/merge envelope (which still prices the
+    // top-K heap) and let Phase 2b `drawExact(answer_charge)` decide against the exact surviving count at runtime.
     const est_groups: u64 = @min(est_partials, ndv_hi);
-    const full_envelope = layout.keep_limit != null or (ndv_proven and (if (args.post_order) |po| po.having == null else args.result_order.having == null));
+    const has_having = if (args.post_order) |po| po.having != null else args.result_order.having != null;
+    const full_envelope = !has_having and (layout.keep_limit != null or ndv_proven);
     const n_kept: u64 = if (layout.keep_limit) |k| @min(est_groups, k) else est_groups;
     const merge_workers: u64 = @min(@as(u64, @max(1, merge_req_workers)), n_parts);
     const est_part_groups: u64 = std.math.divCeil(u64, est_groups, @max(1, n_parts)) catch est_groups;
@@ -4502,9 +4503,11 @@ fn emitSelectorDiag(args: MultiAggArgs, d: AutoDecision) void {
     );
 }
 
-/// Whether the fold's live peak is funded: within 60% of the available credit, or within all of it when the
-/// incumbent's own estimate (`incumbentBytes`, null where none sizes it) is larger still. Declining on headroom must
-/// never hand the query to a route that needs more memory than the fold.
+/// Whether the fold's live peak is funded: within 60% of the available credit normally (80% when HAVING, a cutting
+/// LIMIT, or a GroupSink drops groups before materialization, where declining hands every group to the incumbent and
+/// a runtime overrun still falls back cleanly), or within all of it when the incumbent's own estimate
+/// (`incumbentBytes`, null where none sizes it) is larger still. Declining on headroom must never hand the query to a
+/// route that needs more memory than the fold.
 /// The incumbent's group state as the plan sizes it: `group_bytes` prices the plain table's copies (or a dense
 /// domain), which only a plain table spends. A partitioned, sketched or first-keys table, and a string key that
 /// `owner_strings` answers in one shared table, hold far less, so those keep the margin.
@@ -4513,8 +4516,9 @@ fn incumbentBytes(scan_plan: ScanPlan, layout: *const Layout) ?u64 {
     return if (scan_plan.dispatch.strategy == .plain_hash and !str_key) scan_plan.group_bytes else null;
 }
 
-fn peakFits(est: LivePeakEstimate, avail: u64, incumbent_state: ?u64) bool {
-    if (est.peak <= (avail *| 6) / 10) return true;
+fn peakFits(est: LivePeakEstimate, avail: u64, incumbent_state: ?u64, cuts: bool) bool {
+    const cap_tenths: u64 = if (cuts) 8 else 6;
+    if (est.peak <= (avail *| cap_tenths) / 10) return true;
     const incumbent_peak = if (incumbent_state) |s| s +| est.answer else return false;
     return est.peak +| est.peak / 64 <= avail and est.peak < incumbent_peak;
 }
@@ -4598,11 +4602,15 @@ pub fn selectForAuto(
     else
         false;
     const has_having = if (args.post_order) |po| po.having != null else args.result_order.having != null;
+    const str_key = layout.keys == .str or layout.keys == .num_str;
+    const sink_takes = try sinkTakes(arena, args, metas, &layout, calls, agg_sources, keys_opt.?, outputs_opt);
+    const cuts = has_having or limit_cuts or sink_takes;
+    // A string key on `.sketch` (e.g. `GROUP BY URL ORDER BY count(*) DESC LIMIT 20` without HAVING) already cuts
+    // via a two-pass sketch without holding spilled strings in Phase 1.
+    const sketch_str = str_key and scan_plan.dispatch.strategy == .sketch;
     // A DOUBLE sum keeps the route whose digits it has without a sink, HAVING, or a cutting LIMIT.
     const cuts_before_answer = coded and !dense_active and !dec.join_coded_key and !coding.ranged and
-        !dec.is_f64 and coding.hashed *| 10 >= layout.rows *| piped_hashed_tenths and
-        (has_having or limit_cuts or
-            try sinkTakes(arena, args, metas, &layout, calls, agg_sources, keys_opt.?, outputs_opt));
+        !dec.is_f64 and !sketch_str and coding.hashed *| 10 >= layout.rows *| piped_hashed_tenths and cuts;
     const spares = cutSparesPayload(calls, args.filtered());
     var incumbent = classifyIncumbent(scan_plan, dense_active, coded and !cuts_before_answer, spares);
     if (incumbent == .hash_group_by and est_sel *| rows_per_entry < layout.rows) incumbent = .few_rows;
@@ -4614,7 +4622,6 @@ pub fn selectForAuto(
 
     // Short of memory, a query that is the fold's only for its sink or HAVING runs as it does without one, reruns included.
     const unfunded: plan_types.FoldDecline = if (cuts_before_answer) .incumbent_kept else .insufficient_headroom;
-    const str_key = layout.keys == .str or layout.keys == .num_str;
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
     const cap_est = localCapEstimate(ndv_stat);
     dec.est_groups = cap_est;
@@ -4629,7 +4636,7 @@ pub fn selectForAuto(
     // Fast pre-sample headroom check: avoid paying sampling cost when even minimum worker/table peak cannot fit.
     const min_peak = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 0.15, peak_workers, peak_merge_workers, work.len, decode, cap_est, .{});
     dec.est_live_peak = min_peak.peak;
-    if (!peakFits(min_peak, avail, incumbent_state)) {
+    if (!peakFits(min_peak, avail, incumbent_state, cuts)) {
         dec.reason = unfunded;
         return dec;
     }
@@ -4642,7 +4649,7 @@ pub fn selectForAuto(
     } else true;
     if (!str_key and readable) {
         const worst = estimateLivePeakBytes(&layout, outputs, args, est_sel, ndv_hi, ndv_proven, 1.0, peak_workers, peak_merge_workers, work.len, decode, cap_est, .{});
-        if (peakFits(worst, avail, incumbent_state)) {
+        if (peakFits(worst, avail, incumbent_state, cuts)) {
             dec.est_live_peak = worst.peak;
             dec.use_direct = true;
             dec.reason = .generic_hash;
@@ -4674,7 +4681,7 @@ pub fn selectForAuto(
         .out = @as(f64, @floatFromInt(stats.key_bytes)) / sampled,
     });
     dec.est_live_peak = est_peak.peak;
-    if (!peakFits(est_peak, avail, incumbent_state)) {
+    if (!peakFits(est_peak, avail, incumbent_state, cuts)) {
         dec.reason = unfunded;
         return dec;
     }
@@ -5437,6 +5444,30 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         with_incumbent.dispatch.strategy = c.strategy;
         const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, with_incumbent, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, 4);
         try testing.expectEqual(c.reason, dec.reason);
+        try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    }
+
+    // With HAVING (+ ORDER BY LIMIT), declining forces the incumbent to materialize every pre-HAVING group, so
+    // `peakFits` admits up to 80% of available credit (75% fits, 90% declines) and does not price pre-HAVING output.
+    var cut_args = sel_args;
+    cut_args.result_order.having = &having_gt1;
+    cut_args.result_order.keys = &order_by_sv;
+    cut_args.result_order.limit = 20;
+    const cut_layout = (try admit(a, cut_args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
+    const cut_est = estimateLivePeakBytes(&cut_layout, &outputs, cut_args, cut_layout.rows, cut_layout.rows, true, 1.0, 4, 4, work.len, decodeBytes(&.{meta}, work), null, .{});
+    try testing.expectEqual(@as(u64, 0), cut_est.answer);
+    for ([_]struct { limit: usize, want: FoldDecline }{
+        .{ .limit = @intCast(cut_est.peak * 4 / 3), .want = .generic_hash }, // 75% <= 80%
+        .{ .limit = @intCast(cut_est.peak * 10 / 9), .want = .insufficient_headroom }, // 90% > 80%
+    }) |tc| {
+        var budget: core_memory.SharedBudget = .{ .limit = tc.limit };
+        cut_args.max_memory = tc.limit;
+        cut_args.ledger = &budget;
+        var part_sp = sp;
+        part_sp.dispatch.strategy = .partitioned_hash;
+        part_sp.group_bytes = null;
+        const dec = try selectForAuto(gpa, a, cut_args, &.{meta}, &plan, part_sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, 4);
+        try testing.expectEqual(tc.want, dec.reason);
         try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     }
 }

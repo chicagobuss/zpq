@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DUCKDB = Path.home() / ".cache/zpq-duckdb2/bin-2.0.0/duckdb"
+DUCKDB = Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb"
 POLARS = Path.home() / "bench/zpq-fair/venv-polars2/bin/python"
 KINDS = {"zpq": "zpq", "zpq_prev": "zpq", "duckdb20": "duckdb", "polars": "polars"}
 

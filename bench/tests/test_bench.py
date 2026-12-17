@@ -4,6 +4,7 @@
 """
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -290,6 +291,59 @@ class PolarsAnswer(unittest.TestCase):
                 "print(p.answer(pl, f, {})); print(p.answer(pl, g, {}))")
         out = subprocess.check_output([str(engines.POLARS), "-c", code], cwd=engines.ROOT, text=True).split()
         self.assertEqual(out, ['[{"EventTime":28,"n":3}]', '[{"EventTime":1373896800}]'])
+
+
+class DuckDbComparatorPins(unittest.TestCase):
+    def test_engines_default_duckdb_is_2_0_1(self):
+        self.assertEqual(engines.DUCKDB, Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb")
+
+    def test_arch_duckdb_manifest_pins_2_0_1(self):
+        manifest = json.loads((engines.ROOT / "bench/arch_duckdb.json").read_text())
+        self.assertEqual(manifest["version"], "2.0.1")
+        self.assertEqual(manifest["release"], "https://github.com/duckdb/duckdb/releases/tag/v2.0.1")
+        self.assertEqual(set(manifest["platforms"]), {"linux-amd64", "linux-arm64", "osx-universal"})
+        for plat, entry in manifest["platforms"].items():
+            for field in ("archive_sha256", "binary_sha256"):
+                digest = entry[field]
+                self.assertEqual(len(digest), 64, f"{plat}.{field}")
+                self.assertTrue(all(c in "0123456789abcdef" for c in digest), f"{plat}.{field}")
+        if engines.DUCKDB.is_file() and os.uname().sysname == "Linux" and os.uname().machine == "x86_64":
+            self.assertEqual(engines.sha256(engines.DUCKDB), manifest["platforms"]["linux-amd64"]["binary_sha256"])
+
+    def test_arch_prepare_requires_duckdb_2_0_1(self):
+        script = engines.ROOT / "bench/arch_prepare.sh"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            study = root / "study"
+            study.mkdir()
+            dummy = root / "in.parquet"
+            dummy.write_bytes(b"")
+            out = root / "out"
+            out.mkdir()
+            (out / "manifest.json").write_text("{}")
+
+            def run_with_version(ver):
+                stub = root / f"duckdb-{ver}"
+                stub.write_text(f"#!/bin/sh\necho 'v{ver} (Cyanoptera)'\n")
+                stub.chmod(0o755)
+                return subprocess.run(
+                    ["bash", str(script), "--duckdb", str(stub), "--study", str(study),
+                     "--lineitem", str(dummy), "--clickbench", str(dummy), "--out", str(out)],
+                    capture_output=True, text=True,
+                )
+
+            old = run_with_version("2.0.0")
+            self.assertEqual(old.returncode, 2)
+            self.assertIn("DuckDB 2.0.1 required", old.stderr)
+
+            cur = run_with_version("2.0.1")
+            self.assertEqual(cur.returncode, 2)
+            self.assertIn("sealed set already exists", cur.stderr)
+
+    def test_arch_remote_downloads_duckdb_2_0_1(self):
+        text = (engines.ROOT / "bench/arch_remote.sh").read_text()
+        self.assertIn("https://github.com/duckdb/duckdb/releases/download/v2.0.1/$archive", text)
+        self.assertNotIn("duckdb/releases/download/v2.0.0", text)
 
 
 if __name__ == "__main__":

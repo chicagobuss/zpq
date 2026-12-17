@@ -1154,13 +1154,7 @@ class PinnedJudgeRoundTrip(unittest.TestCase):
             self.assertEqual(scored_zu["ship_bar"]["zpq_failed"], ["schema/test_case"])
 
             # Real DuckDB logical DESCRIBE probe vs lossy COPY-to-Parquet HUGEINT->double conversion.
-            duckdb_bin = next(
-                (p for p in (
-                    Path.home() / ".cache/zpq-duckdb2/bin-2.0.1/duckdb",
-                    Path.home() / ".cache/zpq-duckdb2/bin-2.0.0/duckdb",
-                ) if p.is_file()),
-                None,
-            )
+            duckdb_bin = engines.DUCKDB if engines.DUCKDB.is_file() else None
             try:
                 import pyarrow as pa
                 import pyarrow.parquet as pq

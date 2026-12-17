@@ -20,7 +20,7 @@ if [ "$action" = setup ]; then
     if [ ! -f "duckdb-$binary_sha/duckdb" ]; then
         archive="duckdb-cli-$duck_platform.tar.gz"
         curl -fLsS --connect-timeout 15 --max-time 180 \
-            "https://github.com/duckdb/duckdb/releases/download/v2.0.0/$archive" -o "$archive"
+            "https://github.com/duckdb/duckdb/releases/download/v2.0.1/$archive" -o "$archive"
         test "$(hash_file "$archive" | awk '{print $1}')" = "$archive_sha"
         tar -xzf "$archive" -C "duckdb-$binary_sha"
         rm "$archive"

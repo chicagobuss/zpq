@@ -137,7 +137,7 @@ Exit 0 means the requested host work completed within that allowance, 2 means de
 and 3 means an answer failure or performance flag. Release disposition remains separate.
 
 The command python -m bench arch aliases the same A/B backend. The portable standalone arch.zig
-runner retains optional DuckDB 2.0.0 / Polars 2.0.0 checks and the corrected exact-number comparator.
+runner retains optional DuckDB 2.0.1 / Polars 2.0.0 checks and the corrected exact-number comparator.
 Set rivals: true with already provisioned arch_runner and duckdb path/SHA-256 objects; optional
 polars_python enables that retained adapter. This mode needs the full mini catalog and a baseline
 CPU/ReleaseFast/stripped build. It uses only time left after A/B, with missing rival reps incomplete.

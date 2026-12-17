@@ -310,7 +310,9 @@
   {"name": "hb1r_i64i32_d1", "copy": "COPY (SELECT * FROM (VALUES (13::INTEGER, 2::INTEGER, 0::BIGINT), (14::INTEGER, 4::INTEGER, 3000000000::BIGINT)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
   {"name": "hb1r_i64i32_d2", "copy": "COPY (SELECT * FROM (VALUES (11::INTEGER, 1::INTEGER, 1::INTEGER), (12::INTEGER, 1::INTEGER, NULL::INTEGER)) t(id,k,x)) TO '{path}' (FORMAT PARQUET)"},
   {"name": "hb1r_i64i32", "glob": "hb1r_i64i32_*.parquet"},
-  {"name": "hb1r_i64map", "copy": "COPY (SELECT * FROM (VALUES (21::INTEGER, 0::BIGINT), (22::INTEGER, 1::BIGINT), (23::INTEGER, 2::BIGINT), (24::INTEGER, 3000000000::BIGINT)) t(id,x)) TO '{path}' (FORMAT PARQUET)"}
+  {"name": "hb1r_i64map", "copy": "COPY (SELECT * FROM (VALUES (21::INTEGER, 0::BIGINT), (22::INTEGER, 1::BIGINT), (23::INTEGER, 2::BIGINT), (24::INTEGER, 3000000000::BIGINT)) t(id,x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1b_crash_t", "copy": "COPY (SELECT i::INTEGER AS a, (i % 3)::INTEGER AS b, 'k' || (i % 5) AS s FROM range(10) t(i)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb1b_crash_empty", "copy": "COPY (SELECT 1::INTEGER AS a, 1::INTEGER AS b, 'x'::VARCHAR AS s WHERE false) TO '{path}' (FORMAT PARQUET)"}
  ],
  "cases": [
   {"id": "join:hashprobe:path-parity", "fixture": "jhp_fact", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g", "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"}},
@@ -15679,6 +15681,76 @@
    "cli": ["query", "--query", "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN '{fixture:hb1r_i64i32}' b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT sum(c.id) AS s FROM '{fixture:hb1r_a}' a LEFT JOIN read_parquet('{fixture:hb1r_i64i32}', union_by_name=true) b ON a.k = b.k LEFT JOIN '{fixture:hb1r_i64map}' c ON coalesce(b.x, 3000000000) = c.x"}
+  },
+  {
+   "id": "join:hb1b:bushy-left-rows",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:bushy-left-where-null",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k WHERE c.id IS NULL ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k WHERE c.id IS NULL ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:bushy-left-grouped",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.k, count(*) n, count(c.id) c1 FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k GROUP BY a.k ORDER BY a.k"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.k, count(*) n, count(c.id) c1 FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k GROUP BY a.k ORDER BY a.k"}
+  },
+  {
+   "id": "join:hb1b:bushy-nested-3lvl-left",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b LEFT JOIN '{fixture:hb1r_c}' c ON b.x = c.k) ON a.k = b.k ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b LEFT JOIN '{fixture:hb1r_c}' c ON b.x = c.k) ON a.k = b.k ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:inner-left-child-where-null",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a JOIN ('{fixture:hb1r_b}' b LEFT JOIN '{fixture:hb1r_c}' c ON b.x = c.k) ON a.k = b.k WHERE c.id IS NULL ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a JOIN ('{fixture:hb1r_b}' b LEFT JOIN '{fixture:hb1r_c}' c ON b.x = c.k) ON a.k = b.k WHERE c.id IS NULL ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:bushy-expr-key-inner-child",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, d.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k LEFT JOIN '{fixture:hb1r_c}' d ON coalesce(b.k, 0) = d.k ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, d.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON a.k = b.k LEFT JOIN '{fixture:hb1r_c}' d ON coalesce(b.k, 0) = d.k ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:bushy-expr-key-left-child",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, d.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b LEFT JOIN '{fixture:hb1r_c}' c ON b.x = c.k) ON a.k = b.k LEFT JOIN '{fixture:hb1r_c}' d ON coalesce(c.k, 0) = d.k ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, d.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b LEFT JOIN '{fixture:hb1r_c}' c ON b.x = c.k) ON a.k = b.k LEFT JOIN '{fixture:hb1r_c}' d ON coalesce(c.k, 0) = d.k ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:bushy-empty-child",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, e.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_e}' e ON b.k = e.k) ON a.k = b.k ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, e.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_e}' e ON b.k = e.k) ON a.k = b.k ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:bushy-on-false",
+   "fixture": "hb1r_a",
+   "cli": ["query", "--query", "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON 1 = 0 ORDER BY i, j, h"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT a.id i, b.id j, c.id h FROM '{fixture:hb1r_a}' a LEFT JOIN ('{fixture:hb1r_b}' b JOIN '{fixture:hb1r_c}' c ON b.k = c.k) ON 1 = 0 ORDER BY i, j, h"}
+  },
+  {
+   "id": "join:hb1b:empty-last-table-two-table-cond",
+   "fixture": "hb1b_crash_t",
+   "cli": ["query", "--query", "SELECT x1.b AS g, count(*) AS n FROM '{fixture:hb1b_crash_t}' x0 JOIN '{fixture:hb1b_crash_t}' x1 ON x0.a = x1.a AND x0.b = x1.b JOIN '{fixture:hb1b_crash_empty}' x2 ON x0.s = x2.s AND x1.a + x2.b < 9 GROUP BY x1.b"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT x1.b AS g, count(*) AS n FROM '{fixture:hb1b_crash_t}' x0 JOIN '{fixture:hb1b_crash_t}' x1 ON x0.a = x1.a AND x0.b = x1.b JOIN '{fixture:hb1b_crash_empty}' x2 ON x0.s = x2.s AND x1.a + x2.b < 9 GROUP BY x1.b"}
   }
  ]
 }

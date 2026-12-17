@@ -58,10 +58,12 @@ pub const Opened = struct {
     /// Names of the tables this join put in `store`.
     names: []const []const u8 = &.{},
     files: std.ArrayList(*join_input.ParquetSource) = .empty,
+    stage_results: std.ArrayList(join_stage.Result) = .empty,
     scratch: ?[]const u8 = null,
     bound: sql_open.Bound = undefined,
 
     pub fn deinit(o: *Opened) void {
+        for (o.stage_results.items) |r| r.deinit(o.open.ctx.gpa);
         for (o.names) |name| o.store.remove(name);
         for (o.files.items) |file| file.deinit();
         if (o.own) |s| s.deinit();
@@ -173,25 +175,60 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
             @as(f64, @floatFromInt(monoNs() - start)) / 1e6,
         });
     }
-    for (plan.edges) |e| {
-        const l_elem = join_input.SideMeta.of(sides[e.left.table].input).elems[sideCol(sides[e.left.table], e.left)];
-        const r_elem = join_input.SideMeta.of(sides[e.right.table].input).elems[sideCol(sides[e.right.table], e.right)];
-        _ = hash_join.KeySpec.resolvePair(l_elem, r_elem) catch {
-            if (!hash_join.KeySpec.isKeyable(l_elem)) {
-                zpq.core.diag.Diag.setColumn(q.ctx.diag, refDisplayName(&plan, e.left));
-                return error.JoinKeyType;
-            }
-            if (!hash_join.KeySpec.isKeyable(r_elem)) {
-                zpq.core.diag.Diag.setColumn(q.ctx.diag, refDisplayName(&plan, e.right));
-                return error.JoinKeyType;
-            }
-            zpq.core.diag.Diag.setColumn(q.ctx.diag, refDisplayName(&plan, e.left));
-            return error.JoinKeyTypeMismatch;
+    const stage_inputs = try a.alloc(join_input.Input, plan.stages.len);
+    for (0..plan.stages.len - 1) |si| {
+        const st = &plan.stages[si];
+        const views = try buildViews(a, &plan, sides, stage_inputs, st);
+        try validateEdges(q.ctx.diag, &plan, st, views);
+        const out_names = try a.alloc([]const u8, st.outputs.len);
+        for (out_names, 0..) |*nm, ci| nm.* = try std.fmt.allocPrint(a, "c{d}", .{ci});
+        var child_plan = try orderStage(a, &plan, st, views, st.outputs, out_names);
+        child_plan.diag = q.ctx.diag;
+        child_plan.spill_path = try o.scratchFile(try std.fmt.allocPrint(a, "stage_{d}", .{si}));
+        if (crossBudgetLimit(child_plan)) child_plan.max_output_bytes = o.store.budget.limit;
+
+        try o.stage_results.ensureUnusedCapacity(a, 1);
+        var stage_threads = threads;
+        const res = while (true) : (stage_threads = @max(1, stage_threads / 4)) {
+            child_plan.threads = stage_threads;
+            break join_stage.run(q.ctx.gpa, q.ctx.io, &o.store.budget, child_plan) catch |err| switch (err) {
+                error.ExceededMemoryBudget, error.OutOfMemory => if (stage_threads > 1) continue else {
+                    for (o.files.items) |file| file.intact() catch return error.InputChanged;
+                    return if (err == error.JoinBuildExceedsBudget) error.ExceededMemoryBudget else err;
+                },
+                else => {
+                    for (o.files.items) |file| file.intact() catch return error.InputChanged;
+                    return err;
+                },
+            };
+        };
+        o.stage_results.appendAssumeCapacity(res);
+        stage_inputs[si] = switch (res) {
+            .mem => |mt| .{ .mem = mt },
+            .spilled => |spath| blk: {
+                const pf = try o.openFile(try a.dupe([]const u8, &.{spath}));
+                break :blk .{ .parquet = pf };
+            },
+        };
+        for (st.members) |m| switch (m.kind) {
+            .table => |t_idx| o.store.remove(names[t_idx]),
+            .stage => {},
         };
     }
 
+    const root_stage = &plan.stages[plan.stages.len - 1];
+    const root_views = try buildViews(a, &plan, sides, stage_inputs, root_stage);
+    try validateEdges(q.ctx.diag, &plan, root_stage, root_views);
+
+    const out_refs = try a.alloc(join_sql.Ref, plan.outputs.len);
+    const out_names = try a.alloc([]const u8, plan.outputs.len);
+    for (plan.outputs, out_refs, out_names) |out, *r, *nm| {
+        r.* = out.ref;
+        nm.* = out.name;
+    }
+
     const joined = try a.create(HashJoin);
-    joined.* = .{ .budget = &o.store.budget, .plan = try order(a, &plan, sides), .meta = undefined, .files = o.files.items };
+    joined.* = .{ .budget = &o.store.budget, .plan = try orderStage(a, &plan, root_stage, root_views, out_refs, out_names), .meta = undefined, .files = o.files.items };
     joined.plan.threads = threads;
     joined.plan.diag = q.ctx.diag;
     joined.meta = try join_input.joinedSchema(q.ctx.gpa, a, joined.plan);
@@ -239,7 +276,7 @@ fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan 
     defer frontend.diagnostic_fn = said;
     var report: zpq.core.expr.sql_literals.Report = .{};
     const folded = try a.dupeSentinel(u8, try sql_parser.fold(a, q.sql, &report), 0);
-    const paths = (try zpq.core.expr.sql_join.tablesAdmit(a, folded, q.admit)) orelse return error.UnsupportedJoin;
+    const paths = (try join_sql.tablesAdmit(a, folded, q.admit)) orelse return error.UnsupportedJoin;
     const metas = try a.alloc(*const schema.FileMetaData, paths.len);
     for (paths, metas) |path, *meta| {
         if (std.mem.startsWith(u8, path, "s3://")) return error.UnsupportedJoin;
@@ -327,19 +364,25 @@ fn keySources(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const S
         var columns: std.ArrayList(usize) = .empty;
         var names: std.ArrayList([]const u8) = .empty;
         var fks: std.ArrayList([]const u8) = .empty;
-        for (plan.edges) |e| {
-            const own, const other = if (e.left.table == t) .{ e.left, e.right } else .{ e.right, e.left };
-            if (own.table != t or other.table != u) continue;
+        for (plan.stages) |stage| for (stage.edges) |e| {
+            const lm = stage.members[e.left_member];
+            const rm = stage.members[e.right_member];
+            if (lm.kind != .table or rm.kind != .table) continue;
+            const left_is_t = e.left.table == t and e.right.table == u;
+            const right_is_t = e.right.table == t and e.left.table == u;
+            if (!left_is_t and !right_is_t) continue;
+            const own, const other = if (left_is_t) .{ e.left, e.right } else .{ e.right, e.left };
+            const own_m = if (left_is_t) lm else rm;
             if (own.extra or other.extra) continue;
             // join_keys may narrow the immediate null-supplying side of LEFT, never the preserved side
             // nor a null_supplied table through a later INNER edge (e.g. A LEFT JOIN B JOIN C).
             if (e.is_left) {
-                if (!in_t.left_join or other.table >= t) continue;
+                if (!own_m.left_join or other.table >= t) continue;
             } else if (in_t.null_supplied) continue;
             try columns.append(a, sides[u].columns[other.at]);
             try names.append(a, plan.inputs[u].columns[other.at]);
             try fks.append(a, plan.inputs[t].columns[own.at]);
-        }
+        };
         if (fks.items.len != 0) try out.append(a, .{
             .table = sides[u].table,
             .input = sides[u].input,
@@ -407,30 +450,103 @@ fn loadRows(o: *Opened, plan: *const join_sql.Plan, side: *Side, t: usize, keys:
     side.rows = file.total_rows;
 }
 
-/// Picks the probe from the table-0 `INNER`-only component (never a `LEFT` table), then schedules
-/// ready tables (respecting outer-join dependencies) smallest first among connected ones, then disconnected.
-fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) !join_input.Plan {
-    const n = sides.len;
-    const step = try a.alloc(?usize, n);
+const SideView = struct {
+    input: join_input.Input,
+    rows: usize,
+    stage_plan: ?*const join_sql.StagePlan = null,
+    base_sides: []const Side = &.{},
+
+    fn colOf(self: SideView, ref: join_sql.Ref) usize {
+        if (self.stage_plan) |sp| {
+            for (sp.outputs, 0..) |out_ref, idx| {
+                if (std.meta.eql(out_ref, ref)) return idx;
+            }
+            unreachable;
+        }
+        return sideCol(self.base_sides[ref.table], ref);
+    }
+};
+
+fn buildViews(
+    a: std.mem.Allocator,
+    plan: *const join_sql.Plan,
+    sides: []const Side,
+    stage_inputs: []const join_input.Input,
+    stage: *const join_sql.StagePlan,
+) ![]const SideView {
+    const views = try a.alloc(SideView, stage.members.len);
+    for (stage.members, views) |m, *v| switch (m.kind) {
+        .table => |ti| v.* = .{ .input = sides[ti].input, .rows = sides[ti].rows, .base_sides = sides },
+        .stage => |cs| {
+            const inp = stage_inputs[cs];
+            v.* = .{
+                .input = inp,
+                .rows = join_input.SideMeta.of(inp).rows,
+                .stage_plan = &plan.stages[cs],
+            };
+        },
+    };
+    return views;
+}
+
+fn validateEdges(
+    diag: ?*zpq.core.diag.Diag,
+    plan: *const join_sql.Plan,
+    stage: *const join_sql.StagePlan,
+    views: []const SideView,
+) !void {
+    for (stage.edges) |e| {
+        const l_elem = join_input.SideMeta.of(views[e.left_member].input).elems[views[e.left_member].colOf(e.left)];
+        const r_elem = join_input.SideMeta.of(views[e.right_member].input).elems[views[e.right_member].colOf(e.right)];
+        _ = hash_join.KeySpec.resolvePair(l_elem, r_elem) catch {
+            if (!hash_join.KeySpec.isKeyable(l_elem)) {
+                zpq.core.diag.Diag.setColumn(diag, refDisplayName(plan, e.left));
+                return error.JoinKeyType;
+            }
+            if (!hash_join.KeySpec.isKeyable(r_elem)) {
+                zpq.core.diag.Diag.setColumn(diag, refDisplayName(plan, e.right));
+                return error.JoinKeyType;
+            }
+            zpq.core.diag.Diag.setColumn(diag, refDisplayName(plan, e.left));
+            return error.JoinKeyTypeMismatch;
+        };
+    }
+}
+
+/// Picks the probe from member 0's `INNER`-only eligible component (never a `LEFT` or dependent member),
+/// then schedules ready members (respecting outer-join dependencies) smallest first among connected ones, then disconnected.
+fn orderStage(
+    a: std.mem.Allocator,
+    plan: *const join_sql.Plan,
+    stage: *const join_sql.StagePlan,
+    views: []const SideView,
+    out_refs: []const join_sql.Ref,
+    out_names: []const []const u8,
+) !join_input.Plan {
+    const m = stage.members.len;
+    const step = try a.alloc(?usize, m);
     @memset(step, null);
-    const eligible = try a.alloc(bool, n);
+    const eligible = try a.alloc(bool, m);
     @memset(eligible, false);
     var has_left = false;
-    for (plan.inputs) |in| if (in.left_join) {
+    for (stage.members) |sm| if (sm.left_join or sm.deps != 0 or sm.residual != null) {
         has_left = true;
         break;
     };
     if (!has_left) {
         @memset(eligible, true);
-    } else if (!plan.inputs[0].left_join and plan.inputs[0].deps == 0) {
+    } else if (!stage.members[0].left_join and stage.members[0].deps == 0 and stage.members[0].residual == null) {
         eligible[0] = true;
         var changed = true;
         while (changed) {
             changed = false;
-            for (plan.edges) |e| if (!e.is_left) {
-                const l = e.left.table;
-                const r = e.right.table;
-                if (!plan.inputs[l].left_join and !plan.inputs[r].left_join and plan.inputs[l].deps == 0 and plan.inputs[r].deps == 0) {
+            for (stage.edges) |e| if (!e.is_left) {
+                const l = e.left_member;
+                const r = e.right_member;
+                if (!stage.members[l].left_join and !stage.members[r].left_join and
+                    stage.members[l].deps == 0 and stage.members[r].deps == 0 and
+                    stage.members[l].residual == null and stage.members[r].residual == null)
+                {
                     if (eligible[l] and !eligible[r]) {
                         eligible[r] = true;
                         changed = true;
@@ -443,60 +559,81 @@ fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) 
         }
     }
     var probe: usize = 0;
-    for (sides, 0..) |s, i| if (eligible[i] and s.rows > sides[probe].rows) {
+    for (views, 0..) |v, i| if (eligible[i] and v.rows > views[probe].rows) {
         probe = i;
     };
     step[probe] = 0;
     var placed_mask: u64 = @as(u64, 1) << @intCast(probe);
-    const steps = try a.alloc(join_input.StepSpec, n - 1);
+
+    const member_of = try a.alloc(usize, plan.inputs.len);
+    @memset(member_of, std.math.maxInt(usize));
+    for (stage.members, 0..) |sm, mi| switch (sm.kind) {
+        .table => |ti| member_of[ti] = mi,
+        .stage => |cs| {
+            const cmask = plan.stages[cs].table_mask;
+            for (0..plan.inputs.len) |ti| if ((cmask & (@as(u64, 1) << @intCast(ti))) != 0) {
+                member_of[ti] = mi;
+            };
+        },
+    };
+
+    const steps = try a.alloc(join_input.StepSpec, m - 1);
     for (steps, 1..) |*spec, at| {
         var next: ?usize = null;
-        for (plan.edges) |e| for ([_]usize{ e.left.table, e.right.table }, [_]usize{ e.right.table, e.left.table }) |there, new| {
+        for (stage.edges) |e| for ([_]usize{ e.left_member, e.right_member }, [_]usize{ e.right_member, e.left_member }) |there, new| {
             if (step[there] == null or step[new] != null) continue;
-            if ((plan.inputs[new].deps & placed_mask) != plan.inputs[new].deps) continue;
-            if (next == null or sides[new].rows < sides[next.?].rows) next = new;
+            if ((stage.members[new].deps & placed_mask) != stage.members[new].deps) continue;
+            if (next == null or views[new].rows < views[next.?].rows) next = new;
         };
         if (next == null) {
-            for (sides, 0..) |s, i| {
+            for (views, 0..) |v, i| {
                 if (step[i] != null) continue;
-                if ((plan.inputs[i].deps & placed_mask) != plan.inputs[i].deps) continue;
-                if (next == null or s.rows < sides[next.?].rows) next = i;
+                if ((stage.members[i].deps & placed_mask) != stage.members[i].deps) continue;
+                if (next == null or v.rows < views[next.?].rows) next = i;
             }
         }
         const build = next.?;
         step[build] = at;
         placed_mask |= @as(u64, 1) << @intCast(build);
         var keys: std.ArrayList(join_input.KeyPair) = .empty;
-        for (plan.edges) |e| {
-            const left, const right = if (e.right.table == build) .{ e.left, e.right } else if (e.left.table == build) .{ e.right, e.left } else continue;
-            const left_step = step[left.table] orelse continue;
+        for (stage.edges) |e| {
+            const left_m, const left_ref, const right_m, const right_ref =
+                if (e.right_member == build) .{ e.left_member, e.left, e.right_member, e.right } else if (e.left_member == build) .{ e.right_member, e.right, e.left_member, e.left } else continue;
+            _ = right_m;
+            const left_step = step[left_m] orelse continue;
             if (left_step == at) continue;
             try keys.append(a, .{
                 .left_step = left_step,
-                .left_col = sideCol(sides[left.table], left),
-                .right_col = sideCol(sides[build], right),
-                .empty_fill = if (left.extra) plan.inputs[left.table].extra[left.at].empty_fill else null,
+                .left_col = views[left_m].colOf(left_ref),
+                .right_col = views[build].colOf(right_ref),
+                .empty_fill = if (left_ref.extra) plan.inputs[left_ref.table].extra[left_ref.at].empty_fill else null,
             });
         }
-        const residual: ?join_input.ResidualSpec = if (plan.inputs[build].left_residual) |res| blk: {
+        const residual: ?join_input.ResidualSpec = if (stage.members[build].residual) |res| blk: {
             const rcols = try a.alloc(join_input.ResidualCol, res.refs.len);
-            for (res.refs, res.names, rcols) |ref, rname, *dst| dst.* = .{
-                .side = step[ref.table].?,
-                .col = sideCol(sides[ref.table], ref),
-                .name = rname,
-            };
+            for (res.refs, res.names, rcols) |ref, rname, *dst| {
+                const rm = member_of[ref.table];
+                dst.* = .{
+                    .side = step[rm].?,
+                    .col = views[rm].colOf(ref),
+                    .name = rname,
+                };
+            }
             break :blk .{ .cols = rcols, .predicate = res.predicate };
         } else null;
         spec.* = .{
-            .build = sides[build].input,
-            .kind = if (plan.inputs[build].left_join) .left else .inner,
+            .build = views[build].input,
+            .kind = if (stage.members[build].left_join) .left else .inner,
             .keys = keys.items,
             .residual = residual,
         };
     }
-    const outputs = try a.alloc(join_input.OutCol, plan.outputs.len);
-    for (plan.outputs, outputs) |out, *col| col.* = .{ .side = step[out.ref.table].?, .col = sideCol(sides[out.ref.table], out.ref), .name = out.name };
-    return .{ .probe = sides[probe].input, .steps = steps, .outputs = outputs };
+    const outputs = try a.alloc(join_input.OutCol, out_refs.len);
+    for (out_refs, out_names, outputs) |ref, nm, *col| {
+        const om = member_of[ref.table];
+        col.* = .{ .side = step[om].?, .col = views[om].colOf(ref), .name = nm };
+    }
+    return .{ .probe = views[probe].input, .steps = steps, .outputs = outputs };
 }
 
 /// Whether the reader's aggregates fold the rows as they come. A query that doesn't bind fails here, before the join.
@@ -1114,4 +1251,84 @@ test "join HB1a review fixes: null-row expr keys, pure-INNER probe order, and cr
     try testing.expectEqual(@as(i128, 4_257_890), try r_8mb.run(q_where_flt_cnt));
     try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_empty_left_store));
     try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_left_ineq_store));
+}
+
+test "HB1b bushy LEFT JOIN: o LEFT JOIN (s JOIN n), 3-level nested LEFT, inner LEFT child, empty child, and tight spill" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fo = try std.fmt.allocPrint(a, "{s}/o.parquet", .{tmp.path});
+    const fs = try std.fmt.allocPrint(a, "{s}/s.parquet", .{tmp.path});
+    const fn_p = try std.fmt.allocPrint(a, "{s}/n.parquet", .{tmp.path});
+    const fd = try std.fmt.allocPrint(a, "{s}/d.parquet", .{tmp.path});
+    const f_emp = try std.fmt.allocPrint(a, "{s}/emp.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, fo, .{ @as([]const i32, &.{ 1, 2, 3, 4 }), @as([]const i64, &.{ 10, 20, 30, 40 }) });
+    try join_fold.writeTestFile(a, fs, .{ @as([]const i32, &.{ 1, 2, 2 }), @as([]const i64, &.{ 5, 6, 7 }) });
+    try join_fold.writeTestFile(a, fn_p, .{ @as([]const i32, &.{ 5, 7 }), @as([]const i64, &.{ 100, 200 }) });
+    try join_fold.writeTestFile(a, fd, .{ @as([]const i32, &.{ 0, 1, 2 }), @as([]const i64, &.{ 500, 1000, 2000 }) });
+    try join_fold.writeTestFile(a, f_emp, .{ @as([]const i32, &.{}), @as([]const i64, &.{}) });
+
+    // 1. o LEFT JOIN (s JOIN n ON s.g = n.k) ON o.k = s.k:
+    // s JOIN n keeps (k=1,g=5,n=100) and (k=2,g=7,n=200); o.k=1->100, o.k=2->200, o.k=3->NULL, o.k=4->NULL => 4 rows, count(n.g)=2, sum(o.g)=100
+    const q_bushy = try std.fmt.allocPrint(a, "SELECT sum(o.g) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' n ON s.g = n.k) ON o.k = s.k", .{ fo, fs, fn_p });
+    const q_bushy_null = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' n ON s.g = n.k) ON o.k = s.k WHERE n.g IS NULL", .{ fo, fs, fn_p });
+    const q_bushy_grp = try std.fmt.allocPrint(a, "SELECT o.k, sum(o.g), count(*) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' n ON s.g = n.k AND n.g > 150) ON o.k = s.k WHERE n.g IS NOT NULL GROUP BY o.k", .{ fo, fs, fn_p });
+    // Only o.k=2 has n.g=200 > 150 -> (2, 20, 1) -> (2+1)*(20*1000+1) = 60003.
+    const q_bushy_outer_res = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' n ON s.g = n.k) ON o.k = s.k AND o.g < n.g WHERE n.g IS NULL", .{ fo, fs, fn_p });
+    // k=1 (o.g=10 < n.g=100 passes), k=2 (20 < 200 passes), k=3,4 unmatched -> 2 rows have n.g IS NULL.
+    const q_bushy_emp = try std.fmt.allocPrint(a, "SELECT sum(o.g) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' e ON s.g = e.k) ON o.k = s.k", .{ fo, fs, f_emp });
+    const q_bushy_on_false = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' n ON s.g = n.k) ON 1 = 0", .{ fo, fs, fn_p });
+
+    // 2. a JOIN (b LEFT JOIN c ON b.k = c.k) ON a.k = b.k: b=(1,5),(2,6),(2,7); c=(1,99) => b=1 has c=99; b=2 has c=NULL
+    const q_inner_left = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o JOIN ('{s}' s LEFT JOIN '{s}' c ON s.k = c.k) ON o.k = s.k AND c.g IS NULL", .{ fo, fs, fo });
+    // c.k in {1,2,3,4} matches ALL s.k={1,2}, so c.g IS NULL matches 0 rows!
+    const q_inner_left_some = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o JOIN ('{s}' s LEFT JOIN '{s}' c ON s.g = c.k) ON o.k = s.k WHERE c.g IS NULL", .{ fo, fs, fn_p });
+    // s=(1,5)->5 matches n.k=5; s=(2,6)->6 NO match n.k -> 1 row (o.k=2, s=(2,6), c=NULL)!
+
+    // 3. 3-level nested bushy LEFT: o LEFT JOIN (s LEFT JOIN (n JOIN o2))
+    const q_3lvl = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o LEFT JOIN ('{s}' s LEFT JOIN ('{s}' n JOIN '{s}' o2 ON n.k = o2.g) ON s.g = n.k) ON o.k = s.k", .{ fo, fs, fn_p, fo });
+    // n JOIN o2: n.k={5,7}, o2.g={10,20,30,40} -> 0 matches -> inner LEFT keeps all 3 s rows -> o.k=1(1)+o.k=2(2)+o.k=3(1)+o.k=4(1) = 5 rows.
+
+    // 4. Null-row expression keys over bushy children (both INNER child and LEFT child):
+    const q_bushy_expr_inner = try std.fmt.allocPrint(a, "SELECT count(d.g) FROM '{s}' o LEFT JOIN ('{s}' s JOIN '{s}' n ON s.g = n.k) ON o.k = s.k LEFT JOIN '{s}' d ON coalesce(s.k, 0) = d.k", .{ fo, fs, fn_p, fd });
+    const q_bushy_expr_left = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' o LEFT JOIN ('{s}' s LEFT JOIN '{s}' n ON s.g = n.k) ON o.k = s.k JOIN '{s}' d ON coalesce(n.k, 0) = d.k", .{ fo, fs, fn_p, fd });
+
+    for ([_]usize{ 1, 8 }) |threads| {
+        var r: TestRun = .{ .max_memory = 16 << 20, .threads = threads };
+        try testing.expectEqual(@as(i128, 100), try r.run(q_bushy));
+        try testing.expectEqual(@as(i128, 2), try r.run(q_bushy_null));
+        try testing.expectEqual(@as(i128, 60_003), try r.run(q_bushy_grp));
+        try testing.expectEqual(@as(i128, 2), try r.run(q_bushy_outer_res));
+        try testing.expectEqual(@as(i128, 100), try r.run(q_bushy_emp));
+        try testing.expectEqual(@as(i128, 4), try r.run(q_bushy_on_false));
+        try testing.expectEqual(@as(i128, 0), try r.run(q_inner_left));
+        try testing.expectEqual(@as(i128, 1), try r.run(q_inner_left_some));
+        try testing.expectEqual(@as(i128, 5), try r.run(q_3lvl));
+        try testing.expectEqual(@as(i128, 4), try r.run(q_bushy_expr_inner));
+        try testing.expectEqual(@as(i128, 3), try r.run(q_bushy_expr_left));
+    }
+
+    // 5. Child stage spills cleanly under tight --max-memory with repeated keys.
+    const fb1 = try std.fmt.allocPrint(a, "{s}/b1.parquet", .{tmp.path});
+    const fb2 = try std.fmt.allocPrint(a, "{s}/b2.parquet", .{tmp.path});
+    const fbig = try std.fmt.allocPrint(a, "{s}/big.parquet", .{tmp.path});
+    const k_b = try a.alloc(i32, 800);
+    const v_b = try a.alloc(i64, 800);
+    for (k_b, v_b, 0..) |*kp, *vp, idx| {
+        kp.* = @intCast(idx % 4);
+        vp.* = @intCast(idx);
+    }
+    try join_fold.writeTestFile(a, fb1, .{ k_b, v_b });
+    try join_fold.writeTestFile(a, fb2, .{ k_b, v_b }); // 4 keys * 200 * 200 = 160,000 rows in child
+    try join_fold.writeTestFile(a, fbig, .{ @as([]const i32, &.{ 0, 99 }), @as([]const i64, &.{ 1, 2 }) });
+    const q_spill = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' a LEFT JOIN ('{s}' b1 JOIN '{s}' b2 ON b1.k = b2.k) ON a.k = b1.k", .{ fbig, fb1, fb2 });
+    // a.k=0 matches 200*200 = 40,000 rows; a.k=99 matches 0 -> 1 NULL row => 40,001 rows.
+    for ([_]usize{ 1, 4 }) |threads| {
+        var r_spill: TestRun = .{ .max_memory = 12 << 20, .threads = threads };
+        try testing.expectEqual(@as(i128, 40_001), try r_spill.run(q_spill));
+    }
 }
